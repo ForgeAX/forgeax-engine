@@ -21,11 +21,14 @@ import {
   RGBAFormat,
   RGFormat,
   SRGBColorSpace,
-  Texture,
+  type Texture,
   UnsignedByteType,
   UVMapping,
 } from 'three/src/Three.Core.js';
+import { filteredEnvironmentSource, filteredEnvironmentTexture } from './environment-source';
 import { invalid, ThreeCompatibilityError, unsupported } from './errors';
+
+export { filteredEnvironmentSource, filteredEnvironmentTexture };
 
 /** A texture a render target writes: its color, or the depth texture it was given. */
 export function isTargetTexture(texture: Texture): boolean {
@@ -38,26 +41,6 @@ export function isTargetTexture(texture: Texture): boolean {
 function unwrap<T>(result: { ok: true; value: T } | { ok: false; error: unknown }): T {
   if (!result.ok) throw result.error;
   return result.value;
-}
-
-/** A filtered environment's texture and the cube target texture it was filtered from. */
-const filteredSources = new WeakMap<Texture, Texture>();
-
-/**
- * A texture that stands for the filtered environment of `source`, as r187
- * `PMREMGenerator.fromCubemap` returns one. It names the environment the
- * source's capture or preparation publishes, and none until then.
- */
-export function filteredEnvironmentTexture(source: Texture): Texture {
-  const texture = new Texture();
-  texture.name = 'PMREM.cubeUv';
-  texture.isRenderTargetTexture = true;
-  filteredSources.set(texture, source);
-  return texture;
-}
-
-export function filteredEnvironmentSource(texture: Texture): Texture | undefined {
-  return filteredSources.get(texture);
 }
 
 /** The color attachment shape: one Red/RG/RGBA attachment of a native storage type. */
@@ -267,7 +250,7 @@ export class RenderTargets {
 
   /** The native environment of a target texture; `undefined` while a filtered one is pending. */
   environment(texture: Texture): RenderTargetEnvironmentSource | undefined {
-    const source = filteredSources.get(texture);
+    const source = filteredEnvironmentSource(texture);
     const entry = this.environments.get(source ?? texture);
     if (entry === undefined && source !== undefined) return undefined;
     if (entry === undefined)
@@ -278,9 +261,15 @@ export class RenderTargets {
     return entry.source;
   }
 
+  private textureSource(
+    native: NativeTarget,
+    options: Parameters<Renderer['createRenderTargetTextureSource']>[1],
+  ): MaterialTextureValue {
+    return { source: unwrap(this.renderer.createRenderTargetTextureSource(native, options)) };
+  }
+
   target(target: RenderTarget): NativeTarget {
     const descriptor = targetDescriptor(target);
-    // WebGPU filters and blends 32-bit float color only with these device features.
     if (
       target.texture.type === FloatType &&
       !this.entries.has(target) &&
@@ -299,15 +288,11 @@ export class RenderTargets {
       entry.descriptor = descriptor;
       delete entry.chain;
       delete entry.depth;
-      entry.source = {
-        source: unwrap(
-          this.renderer.createRenderTargetTextureSource(entry.native, {
-            aspect: 'color',
-            dimension: descriptor.shape,
-            mipLevel: 0,
-          }),
-        ),
-      };
+      entry.source = this.textureSource(entry.native, {
+        aspect: 'color',
+        dimension: descriptor.shape,
+        mipLevel: 0,
+      });
     }
     if (entry === undefined) {
       const native = unwrap(this.renderer.createRenderTarget(descriptor));
@@ -316,15 +301,11 @@ export class RenderTargets {
         written: false,
         selected: false,
         descriptor,
-        source: {
-          source: unwrap(
-            this.renderer.createRenderTargetTextureSource(native, {
-              aspect: 'color',
-              dimension: descriptor.shape,
-              mipLevel: 0,
-            }),
-          ),
-        },
+        source: this.textureSource(native, {
+          aspect: 'color',
+          dimension: descriptor.shape,
+          mipLevel: 0,
+        }),
         dispose: () => this.retire(target),
       };
       this.entries.set(target, entry);
@@ -389,19 +370,14 @@ export class RenderTargets {
     if (entry === undefined) throw new Error('missing admitted render target');
     if (!entry.written) this.unready(target, entry.selected, texture.uuid, 'RenderTarget');
     if (!mipFiltered || texture instanceof CubeTexture) return entry.source;
-    entry.chain ??= {
-      source: unwrap(
-        this.renderer.createRenderTargetTextureSource(entry.native, {
-          aspect: 'color',
-          dimension: '2d',
-          mipLevel: 0,
-          mipLevels: 'chain',
-        }),
-      ),
-    };
+    entry.chain ??= this.textureSource(entry.native, {
+      aspect: 'color',
+      dimension: '2d',
+      mipLevel: 0,
+      mipLevels: 'chain',
+    });
     return entry.chain;
   }
-  /** The depth a target's last scene write left, read through its `depthTexture`. */
   private depthBinding(texture: DepthTexture): MaterialTextureValue {
     const target = texture.renderTarget;
     if (!(target instanceof RenderTarget) || target.depthTexture !== texture)
@@ -413,15 +389,11 @@ export class RenderTargets {
     const entry = this.entries.get(target);
     if (entry === undefined) throw new Error('missing admitted render target');
     if (!entry.written) this.unready(target, entry.selected, texture.uuid, 'RenderTarget depth');
-    entry.depth ??= {
-      source: unwrap(
-        this.renderer.createRenderTargetTextureSource(native, {
-          aspect: 'depth',
-          dimension: '2d',
-          mipLevel: 0,
-        }),
-      ),
-    };
+    entry.depth ??= this.textureSource(native, {
+      aspect: 'depth',
+      dimension: '2d',
+      mipLevel: 0,
+    });
     return entry.depth;
   }
   submitted(target: RenderTarget): void {

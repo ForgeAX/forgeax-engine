@@ -36,14 +36,8 @@ export function interleaveSpriteInstanceBuffer(
     const transformBase = i * 16;
     const regionBase = i * 4;
     for (let k = 0; k < 16; k++) out[dstBase + k] = transforms[transformBase + k] ?? 0;
-    if (includePrevious) {
-      for (let k = 0; k < 16; k++) {
-        out[dstBase + 16 + k] = transforms[transformBase + k] ?? 0;
-      }
-    }
-    for (let k = 0; k < 4; k++) {
-      out[dstBase + regionOffset + k] = regions[regionBase + k] ?? 0;
-    }
+    if (includePrevious) out.copyWithin(dstBase + 16, dstBase, dstBase + 16);
+    for (let k = 0; k < 4; k++) out[dstBase + regionOffset + k] = regions[regionBase + k] ?? 0;
   }
   return out;
 }

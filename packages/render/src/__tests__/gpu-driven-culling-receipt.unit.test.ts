@@ -195,9 +195,16 @@ describe('existing shadow culling readback producer receipt', () => {
     f.scene.dispose();
   });
 
-  it('keeps complete-readback copies regardless of counts-only demand', async () => {
+  it('skips complete-readback copies when demand is false and clears stale telemetry', async () => {
     const f = await fixture();
+    expect(f.view.selectionReadbackDemanded).toBe(true);
+    expect(f.encode()).toBe(3);
     f.view._setCullingReadbackDemand(false);
+    expect(f.view.selectionReadbackDemanded).toBe(false);
+    expect(await f.view.readLodSelection()).toBeUndefined();
+    expect(f.encode()).toBe(0);
+    expect(await f.view.readLodSelection()).toBeUndefined();
+    f.view._setCullingReadbackDemand(true);
     expect(f.encode()).toBe(3);
     f.view.dispose();
     f.scene.dispose();

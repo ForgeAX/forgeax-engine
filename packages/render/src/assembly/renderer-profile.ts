@@ -24,6 +24,8 @@ const RENDER_PROFILE_KEYS = new Set([
   'cloudMode0Model',
   'realtimeSkyCapture',
   'outputContract',
+  'forwardPrepass',
+  'directOutput',
   'featureReadOnlyDepthBatching',
   'roughRefraction',
   'featureReadOnlyDepthBatchDiagnostic',
@@ -50,6 +52,10 @@ const RENDER_PROFILE_KEYS = new Set([
   'postStages',
 ]);
 
+const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+const freezeOpt = <T extends object>(v: T): Readonly<T> => Object.freeze({ ...v });
+
 function validateConfigurationProfile(profile: RenderProfile): string | undefined {
   if (
     profile.configurationRevision !== undefined &&
@@ -73,38 +79,36 @@ function validateProfileFields(profile: RenderProfile): string | undefined {
 }
 
 export function validateRenderProfile(profile: RenderProfile): string | undefined {
-  // Validate automatic author intent against the Deferred feature vocabulary;
-  // the owner also validates its concrete device selection before applying it.
   if (profile?.renderPath === 'auto')
     return validateRenderProfile({ ...profile, renderPath: 'deferred' });
-  const fieldFailure = validateProfileFields(profile);
-  if (fieldFailure !== undefined) return fieldFailure;
-  const cloudFailure = validateCloudProfile(profile);
-  if (cloudFailure !== undefined) return cloudFailure;
-  const configurationFailure = validateConfigurationProfile(profile);
-  if (configurationFailure !== undefined) return configurationFailure;
-  let failure = validateStandardPipelineSelection(profile);
-  if (failure !== undefined) return failure;
-  failure = validateAtmosphereProfile(profile.atmosphere);
-  if (failure !== undefined) return failure;
-  failure = validateVolumetricFogProfile(profile.volumetricFog);
-  if (failure !== undefined) return failure;
-  failure = validateDiagnosticFlags(profile);
-  if (failure !== undefined) return failure;
-  failure = validateGbufferBatchOrderDiagnostic(profile.gbufferBatchOrderDiagnostic);
-  if (failure !== undefined) return failure;
-  if (profile.visibleSurface === true && profile.renderPath !== 'deferred')
-    return 'Visible surfaces require the Standard deferred path';
-  failure = validateProbePlacementProfile(profile);
-  if (failure !== undefined) return failure;
-  failure = validateDiffuseGiProfile(profile);
-  if (failure !== undefined) return failure;
-  for (const field of ['pbr', 'ibl'] as const) {
-    if (typeof profile[field] !== 'boolean') return `RenderProfile.${field} must be boolean`;
+  const validators: readonly (() => string | undefined)[] = [
+    () => validateProfileFields(profile),
+    () => validateCloudProfile(profile),
+    () => validateConfigurationProfile(profile),
+    () => validateStandardPipelineSelection(profile),
+    () => validateAtmosphereProfile(profile.atmosphere),
+    () => validateVolumetricFogProfile(profile.volumetricFog),
+    () => validateDiagnosticFlags(profile),
+    () => validateGbufferBatchOrderDiagnostic(profile.gbufferBatchOrderDiagnostic),
+    () =>
+      profile.visibleSurface === true && profile.renderPath !== 'deferred'
+        ? 'Visible surfaces require the Standard deferred path'
+        : undefined,
+    () => validateProbePlacementProfile(profile),
+    () => validateDiffuseGiProfile(profile),
+    () => {
+      for (const field of ['pbr', 'ibl'] as const)
+        if (typeof profile[field] !== 'boolean') return `RenderProfile.${field} must be boolean`;
+      return undefined;
+    },
+    () => validateSsaoProfile(profile),
+    () => validatePostStageOrder(profile),
+  ];
+  for (const run of validators) {
+    const failure = run();
+    if (failure !== undefined) return failure;
   }
-  failure = validateSsaoProfile(profile);
-  if (failure !== undefined) return failure;
-  return validatePostStageOrder(profile);
+  return undefined;
 }
 
 function validateCloudProfile(profile: RenderProfile): string | undefined {
@@ -131,36 +135,44 @@ function validatePostStageOrder(profile: RenderProfile): string | undefined {
   return undefined;
 }
 
-/** Pipeline identity, light budget, render path and subsurface quality. */
+const SINGLE_VALUE_PROFILE_OPTIONS: readonly (readonly [keyof RenderProfile, unknown, string])[] = [
+  [
+    'forwardDirectionalShadowReceiver',
+    'screen',
+    'RenderProfile.forwardDirectionalShadowReceiver must be screen when specified',
+  ],
+  [
+    'forwardShadowViewFade',
+    true,
+    'RenderProfile.forwardShadowViewFade must be true when specified',
+  ],
+  [
+    'forwardShadowSpotFilter',
+    'gather',
+    'RenderProfile.forwardShadowSpotFilter must be gather when specified',
+  ],
+  [
+    'deferredDirectionalShadowReceiver',
+    'projected',
+    'RenderProfile.deferredDirectionalShadowReceiver must be projected when specified',
+  ],
+];
+
 function validateStandardPipelineSelection(profile: RenderProfile): string | undefined {
-  if (profile.pipelineId !== STANDARD_PIPELINE_ID) {
+  if (profile.pipelineId !== STANDARD_PIPELINE_ID)
     return `RenderProfile.pipelineId must be '${STANDARD_PIPELINE_ID}'`;
-  }
-  if (!isStandardLightCount(profile.lightCount)) {
+  if (!isStandardLightCount(profile.lightCount))
     return `RenderProfile.lightCount must be an integer from 1 to ${STANDARD_MAX_LIGHT_COUNT}`;
-  }
-  if (profile.renderPath !== 'forward' && profile.renderPath !== 'deferred') {
+  if (profile.renderPath !== 'forward' && profile.renderPath !== 'deferred')
     return "RenderProfile.renderPath must be 'forward' or 'deferred'";
-  }
   if (
     profile.gbufferFormat !== undefined &&
     (profile.renderPath !== 'deferred' || profile.gbufferFormat !== 'default')
   )
     return "RenderProfile.gbufferFormat must be 'default' with renderPath 'deferred'";
-  if (
-    profile.forwardDirectionalShadowReceiver !== undefined &&
-    profile.forwardDirectionalShadowReceiver !== 'screen'
-  )
-    return 'RenderProfile.forwardDirectionalShadowReceiver must be screen when specified';
-  if (profile.forwardShadowViewFade !== undefined && profile.forwardShadowViewFade !== true)
-    return 'RenderProfile.forwardShadowViewFade must be true when specified';
-  if (profile.forwardShadowSpotFilter !== undefined && profile.forwardShadowSpotFilter !== 'gather')
-    return 'RenderProfile.forwardShadowSpotFilter must be gather when specified';
-  if (
-    profile.deferredDirectionalShadowReceiver !== undefined &&
-    profile.deferredDirectionalShadowReceiver !== 'projected'
-  )
-    return 'RenderProfile.deferredDirectionalShadowReceiver must be projected when specified';
+  for (const [field, expected, message] of SINGLE_VALUE_PROFILE_OPTIONS) {
+    if (profile[field] !== undefined && profile[field] !== expected) return message;
+  }
   if (
     profile.subsurfaceQuality !== undefined &&
     profile.subsurfaceQuality !== 'low' &&
@@ -209,9 +221,7 @@ function validAtmosphereNumber(value: unknown, min: number, max: number): boolea
 function validateVolumetricFogProfile(volume: RenderProfile['volumetricFog']): string | undefined {
   if (volume === undefined) return undefined;
   if (
-    typeof volume !== 'object' ||
-    volume === null ||
-    Array.isArray(volume) ||
+    !isPlainRecord(volume) ||
     Object.keys(volume).some((key) => !['quality', 'depth', 'tileSize'].includes(key)) ||
     (volume.quality !== 'low' && volume.quality !== 'high') ||
     (volume.depth !== 48 && volume.depth !== 64) ||
@@ -221,24 +231,23 @@ function validateVolumetricFogProfile(volume: RenderProfile['volumetricFog']): s
   return undefined;
 }
 
-/** Optional boolean switches for experiments and diagnostics. */
+const OPTIONAL_BOOLEAN_FLAGS = [
+  'roughRefraction',
+  'forwardPrepass',
+  'directOutput',
+  'featureReadOnlyDepthBatching',
+  'featureReadOnlyDepthBatchDiagnostic',
+  'visibleSurface',
+  'gpuOcclusion',
+] as const;
+
 function validateDiagnosticFlags(profile: RenderProfile): string | undefined {
-  if (profile.roughRefraction !== undefined && typeof profile.roughRefraction !== 'boolean')
-    return 'RenderProfile.roughRefraction must be boolean';
-  if (
-    profile.featureReadOnlyDepthBatching !== undefined &&
-    typeof profile.featureReadOnlyDepthBatching !== 'boolean'
-  )
-    return 'RenderProfile.featureReadOnlyDepthBatching must be boolean';
-  if (
-    profile.featureReadOnlyDepthBatchDiagnostic !== undefined &&
-    typeof profile.featureReadOnlyDepthBatchDiagnostic !== 'boolean'
-  )
-    return 'RenderProfile.featureReadOnlyDepthBatchDiagnostic must be boolean';
-  if (profile.visibleSurface !== undefined && typeof profile.visibleSurface !== 'boolean')
-    return 'RenderProfile.visibleSurface must be boolean';
-  if (profile.gpuOcclusion !== undefined && typeof profile.gpuOcclusion !== 'boolean')
-    return 'RenderProfile.gpuOcclusion must be boolean';
+  for (const field of OPTIONAL_BOOLEAN_FLAGS) {
+    if (profile[field] !== undefined && typeof profile[field] !== 'boolean')
+      return `RenderProfile.${field} must be boolean`;
+  }
+  if (profile.directOutput === true && profile.renderPath !== 'forward')
+    return 'Direct output requires Standard forward';
   return undefined;
 }
 
@@ -247,9 +256,7 @@ function validateGbufferBatchOrderDiagnostic(
 ): string | undefined {
   if (diagnostic === undefined) return undefined;
   if (
-    typeof diagnostic !== 'object' ||
-    diagnostic === null ||
-    Array.isArray(diagnostic) ||
+    !isPlainRecord(diagnostic) ||
     Object.keys(diagnostic).some((key) => key !== 'order' && key !== 'programDigests') ||
     (diagnostic.order !== 'near' && diagnostic.order !== 'far') ||
     !Array.isArray(diagnostic.programDigests) ||
@@ -266,9 +273,7 @@ function validateProbePlacementProfile(profile: RenderProfile): string | undefin
   const placement = profile.probePlacement;
   if (placement === undefined) return undefined;
   if (
-    typeof placement !== 'object' ||
-    placement === null ||
-    Array.isArray(placement) ||
+    !isPlainRecord(placement) ||
     Object.keys(placement).some((key) => !['seeds', 'global'].includes(key))
   )
     return 'Probe placement requires one seeds/global configuration object';
@@ -341,12 +346,7 @@ function validateDiffuseGiProfile(profile: RenderProfile): string | undefined {
 
 function validateSsaoProfile(profile: RenderProfile): string | undefined {
   const settings = profile.ambientOcclusion;
-  if (
-    typeof settings !== 'object' ||
-    settings === null ||
-    Array.isArray(settings) ||
-    typeof settings.enabled !== 'boolean'
-  )
+  if (!isPlainRecord(settings) || typeof settings.enabled !== 'boolean')
     return 'RenderProfile.ambientOcclusion requires a boolean enabled field';
   if (!hasStandardAoKeys(settings))
     return 'Use Standard SSAO or GTAO on indirect lighting; remove legacy AO parameters';
@@ -358,75 +358,64 @@ function validateSsaoProfile(profile: RenderProfile): string | undefined {
 }
 
 export function freezeRenderProfile(profile: RenderProfile): RenderProfile {
+  const { atmosphere, quality, gbufferBatchOrderDiagnostic: batchOrder, probePlacement } = profile;
+  const { diffuseGi, ambientOcclusion, volumetricFog } = profile;
+  const forceVisibleSurface =
+    probePlacement !== undefined ||
+    diffuseGi?.gather === 'exact' ||
+    (diffuseGi?.gather === 'screen-probe' && diffuseGi.field.hardwareRayTracing === false);
   return Object.freeze({
     ...profile,
-    ...(profile.atmosphere === undefined
-      ? {}
-      : { atmosphere: Object.freeze({ ...profile.atmosphere }) }),
-    ...(profile.quality === undefined
+    ...(atmosphere === undefined ? {} : { atmosphere: freezeOpt(atmosphere) }),
+    ...(quality === undefined
       ? {}
       : {
           quality: Object.freeze({
-            ...profile.quality,
-            ambientOcclusion: Object.freeze({ ...profile.quality.ambientOcclusion }),
-            ssr: Object.freeze({ ...profile.quality.ssr }),
+            ...quality,
+            ambientOcclusion: Object.freeze({ ...quality.ambientOcclusion }),
+            ssr: Object.freeze({ ...quality.ssr }),
           }),
         }),
-    ...(profile.gbufferBatchOrderDiagnostic === undefined
+    ...(batchOrder === undefined
       ? {}
       : {
           gbufferBatchOrderDiagnostic: Object.freeze({
-            order: profile.gbufferBatchOrderDiagnostic.order,
-            programDigests: Object.freeze([...profile.gbufferBatchOrderDiagnostic.programDigests]),
+            order: batchOrder.order,
+            programDigests: Object.freeze([...batchOrder.programDigests]),
           }),
         }),
-    ...(profile.probePlacement === undefined
+    ...(probePlacement === undefined
       ? {}
       : {
-          visibleSurface: true,
           probePlacement: Object.freeze({
             seeds: Object.freeze(
-              profile.probePlacement.seeds.map((seed) =>
+              probePlacement.seeds.map((seed) =>
                 Object.freeze({
                   ...seed,
                   position: Object.freeze([...seed.position]) as readonly [number, number, number],
                 }),
               ),
             ),
-            ...(profile.probePlacement.global === undefined
+            ...(probePlacement.global === undefined
               ? {}
               : {
                   global: Object.freeze({
-                    ...profile.probePlacement.global,
-                    ...(profile.probePlacement.global.cards === undefined
+                    ...probePlacement.global,
+                    ...(probePlacement.global.cards === undefined
                       ? {}
-                      : { cards: Object.freeze({ ...profile.probePlacement.global.cards }) }),
-                    grid: freezeGlobalSdfGrid(profile.probePlacement.global.grid),
+                      : { cards: freezeOpt(probePlacement.global.cards) }),
+                    grid: freezeGlobalSdfGrid(probePlacement.global.grid),
                   }),
                 }),
           }),
         }),
-    // Software Screen receivers reconstruct from the real deferred primitive,
-    // rather than treating the depth-derived point as an exact World origin.
-    ...(profile.diffuseGi === undefined
-      ? {}
-      : {
-          ...(profile.diffuseGi.gather === 'exact' ||
-          (profile.diffuseGi.gather === 'screen-probe' &&
-            profile.diffuseGi.field.hardwareRayTracing === false)
-            ? { visibleSurface: true }
-            : {}),
-          diffuseGi: freezeDiffuseGi(profile.diffuseGi),
-        }),
+    ...(forceVisibleSurface ? { visibleSurface: true } : {}),
+    ...(diffuseGi === undefined ? {} : { diffuseGi: freezeDiffuseGi(diffuseGi) }),
     ambientOcclusion: Object.freeze({
-      ...profile.ambientOcclusion,
-      ...(profile.ambientOcclusion.gtao === undefined
-        ? {}
-        : { gtao: Object.freeze({ ...profile.ambientOcclusion.gtao }) }),
+      ...ambientOcclusion,
+      ...(ambientOcclusion.gtao === undefined ? {} : { gtao: freezeOpt(ambientOcclusion.gtao) }),
     }),
-    ...(profile.volumetricFog === undefined
-      ? {}
-      : { volumetricFog: Object.freeze({ ...profile.volumetricFog }) }),
+    ...(volumetricFog === undefined ? {} : { volumetricFog: freezeOpt(volumetricFog) }),
     postStages: Object.freeze([...profile.postStages]) as RenderProfile['postStages'],
   });
 }

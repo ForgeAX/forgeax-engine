@@ -1,14 +1,22 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createMeasurementSeries } from '../execution/measurement';
+import { createMeasurementSeries } from '../execution/host-controller';
 
 describe('execution measurement series', () => {
-  it('uses native numeric sorting for finite measurements', () => {
+  it('sorts a finite window on inspection and updates consecutive inspections in place', () => {
     const series = createMeasurementSeries();
     const sort = vi.spyOn(Array.prototype, 'sort');
+    const numericSort = vi.spyOn(Float64Array.prototype, 'sort');
     try {
       for (let index = 0; index < 300; index++) series.add(((index * 193) % 331) / 10);
+      expect(numericSort).not.toHaveBeenCalled();
+      series.inspect();
+      series.add(2);
+      series.inspect();
+      series.inspect();
+      expect(numericSort).toHaveBeenCalledTimes(1);
       expect(sort).not.toHaveBeenCalled();
     } finally {
+      numericSort.mockRestore();
       sort.mockRestore();
     }
   });
@@ -39,7 +47,8 @@ describe('execution measurement series', () => {
         let jitter = 0;
         for (let index = 1; index < values.length; index++)
           jitter += Math.abs((values[index] ?? 0) - (values[index - 1] ?? 0));
-        expect(series.add(value)).toEqual({
+        series.add(value);
+        expect(series.inspect()).toEqual({
           samples,
           p50: pick(0.5),
           p95: pick(0.95),
@@ -48,7 +57,9 @@ describe('execution measurement series', () => {
         });
       }
       series.clear();
-      expect(series.add(1.5)).toEqual({
+      expect(series.inspect()).toBeNull();
+      series.add(1.5);
+      expect(series.inspect()).toEqual({
         samples: 1,
         p50: capacity < 1 ? 0 : 1.5,
         p95: capacity < 1 ? 0 : 1.5,
@@ -62,7 +73,8 @@ describe('execution measurement series', () => {
     series.add(100);
     series.add(2);
     series.add(3);
-    const report = series.add(4);
+    series.add(4);
+    const report = series.inspect();
     expect(report).toEqual({ samples: 4, p50: 3, p95: 4, p99: 4, jitter: 1 });
   });
 
@@ -70,6 +82,7 @@ describe('execution measurement series', () => {
     const series = createMeasurementSeries();
     series.add(1);
     series.clear();
-    expect(series.add(5).samples).toBe(1);
+    series.add(5);
+    expect(series.inspect()?.samples).toBe(1);
   });
 });

@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { environmentOf } from './environment';
 import type { CaptureEnvironment } from './protocol';
+import { environmentOf } from './report';
 
 function runtimeFiles(root: string, relative: string, out: string[]): void {
   const entries = readdirSync(join(root, relative), { withFileTypes: true });
@@ -59,7 +59,8 @@ export function moduleDigest(entry: string): string {
     const text = readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
     seen.set(file, text);
     for (const [, spec] of text.matchAll(/(?:from|import)\s*\(?\s*['"](\.\.?\/[^'"]+)['"]/g)) {
-      const base = join(dirname(file), spec as string);
+      // A query or hash suffix (a bundler's `?load=...`) names no file of its own.
+      const base = join(dirname(file), (spec as string).replace(/[?#].*$/, ''));
       const found = EXTENSIONS.map((extension) => base + extension).find(isFile);
       if (found === undefined)
         throw new Error(`moduleDigest: ${spec as string} (imported by ${file}) is not a file`);

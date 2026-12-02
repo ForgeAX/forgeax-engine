@@ -1,5 +1,9 @@
 import { resolve } from 'node:path';
-import type { ImporterRegistry, ImportRunnerFs } from '@forgeax/engine-import';
+import type {
+  ImporterRegistry,
+  ImportRunnerFs,
+  ScriptablePackProductionOptions,
+} from '@forgeax/engine-import';
 import {
   createDeclaredPackAssetSnapshotSource,
   materializePreparedScriptablePack,
@@ -41,11 +45,7 @@ import {
   type PackIndexEntry,
 } from '@forgeax/engine-types';
 import type { PluginPackInternalOptions } from '../plugin-contract.js';
-import { structuredPluginError } from '../structured-plugin-error.js';
-import {
-  createAuthoredPackProgressTiming,
-  timeAuthoredPackRecipe,
-} from './authored-pack-timing.js';
+import { stringifyPluginDiagnostic, structuredPluginError } from '../structured-plugin-error.js';
 import type { PluginServerProjectionState } from './plugin-server.js';
 
 interface AuthoredPackPublicationContext {
@@ -70,12 +70,96 @@ const DEV_PACK_PREFIX = '/__forgeax-ddc/';
 // The policy below is sink-free and depends only on the current product tuple.
 const DEV_PACK_TRANSPORT_IDENTITY = `vite-authored-pack/1:${DEV_PACK_PREFIX}:${RUNTIME_PACK_SUFFIX}`;
 
+type ProgressEvent = Parameters<NonNullable<ScriptablePackProductionOptions['onProgress']>>[0];
+
+const elapsedMs = (startedAt: number): number => Math.round(performance.now() - startedAt);
+
+function emitAuthoredTiming(record: Readonly<Record<string, unknown>>): void {
+  console.error(
+    '[forgeax.authored-pack.timing]',
+    stringifyPluginDiagnostic({ ...record, atMs: Math.round(performance.now()) }),
+  );
+}
+
 function publicationTiming(stage: string, startedAt: number, sourcePath?: string): void {
   if (process.env.FORGEAX_WORKSPACE_TIMING !== '1') return;
   console.error(
     '[forgeax.authored-pack.timing]',
-    JSON.stringify({ stage, elapsedMs: Math.round(performance.now() - startedAt), sourcePath }),
+    JSON.stringify({ stage, elapsedMs: elapsedMs(startedAt), sourcePath }),
   );
+}
+
+/** Observe the existing worklist; phase transitions include its original admission waits. */
+function createAuthoredPackProgressTiming() {
+  const startedAt = performance.now();
+  const pending = new Map<string, { readonly event: ProgressEvent; readonly startedAt: number }>();
+  const end = (sourcePath: string, status: 'end' | 'unfinished', failure?: unknown) => {
+    const previous = pending.get(sourcePath);
+    if (previous === undefined) return;
+    emitAuthoredTiming({
+      stage: 'produce-source',
+      ...previous.event,
+      status,
+      elapsedMs: elapsedMs(startedAt),
+      durationMs: elapsedMs(previous.startedAt),
+      ...(failure === undefined ? {} : { failure }),
+    });
+    pending.delete(sourcePath);
+  };
+  return {
+    onProgress(event: ProgressEvent): void {
+      end(event.sourcePath, 'end');
+      emitAuthoredTiming({
+        stage: 'produce-source',
+        ...event,
+        status: event.phase === 'ready' ? 'end' : 'start',
+        elapsedMs: elapsedMs(startedAt),
+        ...(event.phase === 'ready' ? { durationMs: 0 } : {}),
+      });
+      if (event.phase !== 'ready')
+        pending.set(event.sourcePath, { event, startedAt: performance.now() });
+    },
+    finish(failure?: unknown): void {
+      for (const sourcePath of pending.keys()) end(sourcePath, 'unfinished', failure);
+      emitAuthoredTiming({
+        stage: 'produce-and-cook',
+        status: failure === undefined ? 'end' : 'failed',
+        elapsedMs: elapsedMs(startedAt),
+        ...(failure === undefined ? {} : { failure }),
+      });
+    },
+  };
+}
+
+/** Recipe identity is the registered cooker key; never derive a new cache key. */
+async function timeAuthoredPackRecipe<T>(
+  stage: 'native-discover' | 'native-cook',
+  recipe: string,
+  input: unknown,
+  invoke: () => T | Promise<T>,
+): Promise<T> {
+  const id = (input !== null && typeof input === 'object' ? input : {}) as {
+    readonly sourcePath?: unknown;
+    readonly sourceKey?: unknown;
+    readonly guid?: unknown;
+  };
+  const record = {
+    stage,
+    recipe,
+    sourcePath: id.sourcePath,
+    sourceKey: id.sourceKey,
+    guid: id.guid,
+  };
+  const startedAt = performance.now();
+  emitAuthoredTiming({ ...record, status: 'start', durationMs: 0 });
+  try {
+    const result = await invoke();
+    emitAuthoredTiming({ ...record, status: 'end', durationMs: elapsedMs(startedAt) });
+    return result;
+  } catch (failure) {
+    emitAuthoredTiming({ ...record, status: 'failed', durationMs: elapsedMs(startedAt), failure });
+    throw failure;
+  }
 }
 
 function dynamicPluginError(value: unknown): Error {
@@ -324,9 +408,19 @@ async function publishWithExecutors(
     );
     publications.set(publication.sourcePath, publication);
   };
+  const runCookerStep = <T>(
+    stage: 'native-discover' | 'native-cook',
+    key: string,
+    input: unknown,
+    invoke: () => T | Promise<T>,
+  ): T | Promise<T> => {
+    assertPublicationOpen(context.signal);
+    return process.env.FORGEAX_WORKSPACE_TIMING === '1'
+      ? timeAuthoredPackRecipe(stage, key, input, invoke)
+      : invoke();
+  };
   const cookers = context.opts.cookers?.map((cooker) => {
-    const discover = cooker.discover;
-    const cacheIdentity = cooker.cacheIdentity;
+    const { discover, cacheIdentity } = cooker;
     return {
       key: cooker.key,
       ...(cooker.concurrency === undefined ? {} : { concurrency: cooker.concurrency }),
@@ -334,22 +428,14 @@ async function publishWithExecutors(
       ...(discover === undefined
         ? {}
         : {
-            discover(input: unknown) {
-              assertPublicationOpen(context.signal);
-              if (process.env.FORGEAX_WORKSPACE_TIMING === '1')
-                return timeAuthoredPackRecipe('native-discover', cooker.key, input, () =>
-                  discover.call(cooker, input),
-                );
-              return discover.call(cooker, input);
-            },
+            discover: (input: unknown) =>
+              runCookerStep('native-discover', cooker.key, input, () =>
+                discover.call(cooker, input),
+              ),
           }),
-      cook(input: unknown) {
-        // Drain an accepted cook, but do not start another output after close.
-        assertPublicationOpen(context.signal);
-        if (process.env.FORGEAX_WORKSPACE_TIMING === '1')
-          return timeAuthoredPackRecipe('native-cook', cooker.key, input, () => cooker.cook(input));
-        return cooker.cook(input);
-      },
+      // Drain an accepted cook, but do not start another output after close.
+      cook: (input: unknown) =>
+        runCookerStep('native-cook', cooker.key, input, () => cooker.cook(input)),
     };
   });
   const packages = new Map<

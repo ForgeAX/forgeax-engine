@@ -1,8 +1,8 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { maxOf } from './arrays';
 import { type Flow, type FlowGuide, flowAt, lineAngle } from './compute/line-field';
 import { atan2, hypot3 } from './dmath';
-import { type ModelingError, modelingError } from './errors';
+import { degenerateGeometry, invalidArgument, type ModelingError } from './errors';
 import { type Tuple3, triangleArea, triangleAspect } from './geom';
 import { EDGE_SHARP, type EditMesh, NONE } from './mesh';
 
@@ -59,16 +59,10 @@ export function resolveFlowGuides(
       g.border !== undefined &&
       !(typeof crossing === 'number' && crossing > 0 && crossing <= 90)
     ) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'a guide border.crossing is within (0, 90] degrees',
-          {
-            guide: i,
-            crossing,
-          },
-        ),
-      );
+      return invalidArgument('a guide border.crossing is within (0, 90] degrees', {
+        guide: i,
+        crossing,
+      });
     }
     const border = crossing === undefined ? {} : { crossing };
     if (g.faces === undefined) {
@@ -195,11 +189,9 @@ export function meshQuality(
   const merged: MeshQualityLimits = { ...MESH_QUALITY_LIMITS, ...limits };
   for (const [name, value] of Object.entries(merged)) {
     if (!(typeof value === 'number' && Number.isFinite(value) && value >= 0)) {
-      return err(
-        modelingError('model-invalid-argument', `limits.${name} is a finite number >= 0`, {
-          [name]: value,
-        }),
-      );
+      return invalidArgument(`limits.${name} is a finite number >= 0`, {
+        [name]: value,
+      });
     }
   }
   const region = new Set(faces);
@@ -217,12 +209,10 @@ export function meshQuality(
     for (const v of mesh.faceVertices(f)) {
       const p = mesh.position(v);
       if (!(Number.isFinite(p[0]) && Number.isFinite(p[1]) && Number.isFinite(p[2])))
-        return err(
-          modelingError('model-degenerate', 'every measured vertex position is finite', {
-            face: f,
-            vertex: v,
-          }),
-        );
+        return degenerateGeometry('every measured vertex position is finite', {
+          face: f,
+          vertex: v,
+        });
     }
   }
   for (const f of faces) {

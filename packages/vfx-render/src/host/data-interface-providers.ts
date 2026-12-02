@@ -61,13 +61,19 @@ export interface VfxDataInterfaceRegistry {
   ): Result<VfxDataInterfaceResolution, VfxDataInterfaceError>;
 }
 
-function duplicate(token: VfxDataInterfaceToken, providerId: string): VfxDataInterfaceError {
-  return {
-    code: 'vfx-data-interface-duplicate',
-    expected: 'at most one provider for each reflected Data Interface token',
-    hint: `remove provider ${providerId} or the existing provider for ${token} and retry`,
-    detail: { token, providerId },
-  };
+function providerError(
+  code: VfxDataInterfaceError['code'],
+  token: VfxDataInterfaceToken,
+  expected: string,
+  hint: string,
+  extra?: Partial<VfxDataInterfaceError['detail']>,
+): Result<never, VfxDataInterfaceError> {
+  return err({
+    code,
+    expected,
+    hint,
+    detail: { token, providerId: `${token}-provider`, ...extra },
+  });
 }
 
 function availableProvider<K extends VfxDataInterfaceKind>(
@@ -84,28 +90,25 @@ function availableProvider<K extends VfxDataInterfaceKind>(
     ...(source.retainRecovery === undefined ? {} : { retainRecovery: source.retainRecovery }),
     provide: (generation, context) => {
       if (!source.available(generation, context)) {
-        return err({
-          code: 'vfx-data-interface-missing',
-          expected: `an available ${kind} provider for ${token}`,
-          hint: `make ${token} available for generation ${generation} and retry rendering`,
-          detail: { token, providerId: `${token}-provider` },
-        });
+        return providerError(
+          'vfx-data-interface-missing',
+          token,
+          `an available ${kind} provider for ${token}`,
+          `make ${token} available for generation ${generation} and retry rendering`,
+        );
       }
       const prepared = source.resource?.(generation, context);
       if (prepared === undefined) {
-        return err({
-          code: 'vfx-data-interface-missing',
-          expected: `a resident ${kind} resource for ${token}`,
-          hint: `provide the generation-owned ${kind} resource before rendering`,
-          detail: {
-            token,
-            providerId: `${token}-provider`,
-            expectedResourceKind: kind === 'camera' ? 'buffer' : 'texture-view',
-          },
-        });
+        return providerError(
+          'vfx-data-interface-missing',
+          token,
+          `a resident ${kind} resource for ${token}`,
+          `provide the generation-owned ${kind} resource before rendering`,
+          { expectedResourceKind: kind === 'camera' ? 'buffer' : 'texture-view' },
+        );
       }
       const recovery = source.recovery?.(generation, context);
-      const resource: VfxDataInterfaceResource = {
+      return ok({
         token,
         kind,
         bindingType,
@@ -113,8 +116,7 @@ function availableProvider<K extends VfxDataInterfaceKind>(
         ...(source.sampleCount === undefined ? {} : { sampleCount: source.sampleCount }),
         resource: prepared,
         ...(recovery === undefined ? {} : { recovery }),
-      };
-      return ok(resource);
+      });
     },
   };
 }
@@ -135,38 +137,36 @@ export function createSceneDepthProvider(
 export function createWaterSurfaceProvider(
   source: VfxWaterSurfaceAvailabilitySource,
 ): VfxDataInterfaceProvider<'water-surface'> {
+  const token = 'vfx:water-surface' as const;
   return {
-    id: 'vfx:water-surface-provider',
-    token: 'vfx:water-surface',
+    id: `${token}-provider`,
+    token,
     kind: 'water-surface',
     bindingType: 'sampled-float-pair',
     provide(generation) {
       if (!source.available(generation))
-        return err({
-          code: 'vfx-data-interface-missing',
-          expected: 'an available paired Water grid + solver-normal source',
-          hint: `make the complete Water source pair available for host generation ${generation}`,
-          detail: { token: 'vfx:water-surface', providerId: 'vfx:water-surface-provider' },
-        });
+        return providerError(
+          'vfx-data-interface-missing',
+          token,
+          'an available paired Water grid + solver-normal source',
+          `make the complete Water source pair available for host generation ${generation}`,
+        );
       const surface = source.surface(generation);
       if (surface === undefined)
-        return err({
-          code: 'vfx-data-interface-missing',
-          expected: 'one complete generation-qualified Water grid + solver-normal pair',
-          hint: 'publish both Water texture views from the same accepted frame and lineage',
-          detail: { token: 'vfx:water-surface', providerId: 'vfx:water-surface-provider' },
-        });
+        return providerError(
+          'vfx-data-interface-missing',
+          token,
+          'one complete generation-qualified Water grid + solver-normal pair',
+          'publish both Water texture views from the same accepted frame and lineage',
+        );
       return ok({
-        token: 'vfx:water-surface',
+        token,
         kind: 'water-surface',
         bindingType: 'sampled-float-pair',
         generation,
         resource: { kind: 'texture-view', value: surface.grid.value },
         waterSurface: surface.identity,
-        textureViewPair: {
-          grid: surface.grid,
-          solverNormal: surface.solverNormal,
-        },
+        textureViewPair: { grid: surface.grid, solverNormal: surface.solverNormal },
       });
     },
   };
@@ -187,7 +187,12 @@ export function createVfxDataInterfaceRegistry(
     },
     register(provider) {
       if (entries.has(provider.token)) {
-        const error = duplicate(provider.token, provider.id);
+        const error: VfxDataInterfaceError = {
+          code: 'vfx-data-interface-duplicate',
+          expected: 'at most one provider for each reflected Data Interface token',
+          hint: `remove provider ${provider.id} or the existing provider for ${provider.token} and retry`,
+          detail: { token: provider.token, providerId: provider.id },
+        };
         registrationError ??= error;
         return err(error);
       }
@@ -229,29 +234,30 @@ export function createStructuredInputProvider(source: {
     context?: VfxDataInterfaceCaptureContext,
   ) => Uint8Array | undefined;
 }): VfxDataInterfaceProvider<'structured-input'> {
+  const token = 'vfx:structured-input' as const;
   return {
-    id: 'vfx:structured-input-provider',
-    token: 'vfx:structured-input',
+    id: `${token}-provider`,
+    token,
     kind: 'structured-input',
     bindingType: 'read-only-storage',
     provide(generation, context) {
       const bytes = source.snapshot(generation, context);
       if (bytes === undefined)
-        return err({
-          code: 'vfx-data-interface-missing',
-          expected: 'a live structured input snapshot',
-          hint: 'publish the current author input bank before extraction',
-          detail: { token: 'vfx:structured-input', providerId: 'vfx:structured-input-provider' },
-        });
+        return providerError(
+          'vfx-data-interface-missing',
+          token,
+          'a live structured input snapshot',
+          'publish the current author input bank before extraction',
+        );
       if (!isVfxStructuredInputData(bytes))
-        return err({
-          code: 'vfx-data-interface-wrong-type',
-          expected: '16..65536 bytes aligned to 16 bytes',
-          hint: 'publish a bounded detached Uint8Array',
-          detail: { token: 'vfx:structured-input', providerId: 'vfx:structured-input-provider' },
-        });
+        return providerError(
+          'vfx-data-interface-wrong-type',
+          token,
+          '16..65536 bytes aligned to 16 bytes',
+          'publish a bounded detached Uint8Array',
+        );
       return ok({
-        token: 'vfx:structured-input',
+        token,
         kind: 'structured-input',
         bindingType: 'read-only-storage',
         generation,

@@ -15,7 +15,7 @@ import type {
 } from '@forgeax/engine-rhi';
 import { RhiError } from '@forgeax/engine-rhi';
 import { ok, type Result } from '@forgeax/engine-types';
-import { GPU_SHADER_STAGE_FRAGMENT } from '../gpu-stage';
+import { bglTex, bgView, createFullscreenRenderPipeline, STAGE_F } from '../assembly/bgl-helpers';
 import { type TransparencyImages, transparencyTargetsFor } from '../oit/current-targets';
 import { OIT_COMPOSITE_EPSILON } from '../oit/weight';
 import { prepareMainPassPipelines, selectMainPassMaterials } from '../record/main-pass';
@@ -30,12 +30,25 @@ import {
   type RenderPipelineTopology,
 } from '../render-pipeline';
 import { FORWARD_PASS_SELECTOR, TRANSMISSION_BACK_PASS_SELECTOR } from '../systems/pass-selector';
+import { addTransmissionBackdropPasses, standardTransmissionRoute } from '../transmission/backdrop';
 import { currentTransmissionRaster } from '../transmission/current-backdrop';
 import {
   addTypedScenePass,
   type PhysicalSceneRaster,
   type TypedScenePassOptions,
 } from '../typed-render-graph-primitives';
+
+import { renderInternalCopySize } from './render-extent';
+import {
+  addSingleLayerMediumPasses,
+  addSingleLayerMediumRawDepthProducer,
+  requireSingleLayerMediumInputs,
+  type SingleLayerMediumMsaaPair,
+  type SingleLayerMediumNearestTargets,
+  type SingleLayerMediumPassInput,
+} from './single-layer-medium-passes';
+import type { StandardPipelineBuildContext } from './standard-build-context';
+import type { ReadViewHzb } from './standard-view-hzb';
 
 /** Pass names owned by the weighted blended OIT lane. */
 export const OIT_ACCUMULATE_PASS = 'oit-accumulate';
@@ -71,6 +84,152 @@ export interface StandardTransparencyInput {
   readonly currentTransparency?: boolean | undefined;
   readonly currentTransmission?: true;
   readonly template: StandardTransparentPassTemplate;
+}
+
+export interface StandardMediumInputs
+  extends Pick<SingleLayerMediumPassInput, 'gpuDriven' | 'temporal'> {
+  readonly nearestTargets: SingleLayerMediumNearestTargets | undefined;
+  readonly opaquePair?: SingleLayerMediumMsaaPair | undefined;
+  readonly targetCaptures?: GraphTextureView | undefined;
+  /** The opaque depth pyramid of an admitted SSR trace; the medium reflects through it. */
+  readonly reflectionHzb?: ReadViewHzb | undefined;
+}
+
+function addMaterialMedium(
+  context: StandardPipelineBuildContext,
+  input: StandardTransparencyInput,
+  medium: StandardMediumInputs,
+  backdrop: GraphTextureView | undefined,
+) {
+  const reflectionHzb = medium.reflectionHzb?.();
+  if (reflectionHzb !== undefined && !reflectionHzb.ok) return reflectionHzb;
+  const inputs = requireSingleLayerMediumInputs(
+    medium.nearestTargets,
+    medium.opaquePair?.color.view ?? backdrop,
+  );
+  if (!inputs.ok) return inputs;
+  const raw =
+    medium.opaquePair === undefined
+      ? addSingleLayerMediumRawDepthProducer({
+          graph: context.graph,
+          sourceColor: input.resolve ?? input.color,
+          sourceDepth: input.depth,
+          size: input.size,
+        })
+      : ok(medium.opaquePair.depth);
+  if (!raw.ok) return raw;
+  const reads = input.template.extraAccesses;
+  return addSingleLayerMediumPasses({
+    graph: context.graph,
+    size: input.size,
+    ...inputs.value.nearestTargets,
+    ...(reflectionHzb === undefined ? {} : { reflectionDepthPyramid: reflectionHzb.value.pyramid }),
+    ...input.template,
+    color: input.color,
+    colorResolve: input.resolve,
+    depth: input.depth,
+    extraAccesses:
+      medium.targetCaptures === undefined
+        ? reads
+        : [...(reads ?? []), { resource: medium.targetCaptures, usage: 'sampled-read' }],
+    surfacePair: {
+      opaqueColor: inputs.value.backdrop,
+      rawDepth: { status: 'available', view: raw.value.view },
+    },
+    temporal: medium.temporal,
+    gpuDriven: medium.gpuDriven,
+  });
+}
+
+/** Overlay transmitting backs and sorted surfaces onto the shared opaque backdrop in draw order. */
+export function addStandardMaterialTranslucency(
+  context: StandardPipelineBuildContext,
+  topology: RenderPipelineTopology,
+  input: StandardTransparencyInput,
+  medium: StandardMediumInputs,
+): Result<void, RenderGraphError> {
+  const { graph } = context;
+  const route = standardTransmissionRoute(topology);
+  if (!route.backdropActive) return addRemainingTransparentPasses(context, input);
+  const copy = {
+    graph,
+    source: input.resolve ?? input.color,
+    copySize: renderInternalCopySize(topology),
+    surfaceSize: topology.surface,
+    encodeRoughMip: context.encodeTransmissionMip,
+    includeConsumerPasses: false,
+  };
+  const template = {
+    ...input.template,
+    color: input.color,
+    depth: input.depth,
+    resolve: input.resolve,
+    colorLoadOp: 'load',
+    depthLoadOp: 'load',
+    transparentDepthWrite: true,
+  } as const;
+  if (route.sorted) {
+    if (route.demand.needsBackPass === true) {
+      const backdrop = addTransmissionBackdropPasses({
+        ...copy,
+        name: 'transmission-backdrop-backs',
+        demand: route.demand,
+      });
+      if (!backdrop.ok) return backdrop;
+      const backs = addTypedScenePass(graph, {
+        ...template,
+        name: 'transmission-backs',
+        selector: TRANSMISSION_BACK_PASS_SELECTOR,
+        recordMode: 'transmission',
+        transmissionBackdrop: backdrop.value.backdrop?.view,
+      });
+      if (!backs.ok) return backs;
+    }
+    const prefix = addTypedScenePass(graph, {
+      ...template,
+      name: 'transparent-before-transmission',
+      selector: FORWARD_PASS_SELECTOR,
+      recordMode: 'translucent-before-transmission',
+    });
+    if (!prefix.ok) return prefix;
+  }
+  const copied = addTransmissionBackdropPasses({
+    ...copy,
+    demand: medium.opaquePair === undefined ? route.backdropDemand : route.demand,
+  });
+  if (!copied.ok) return copied;
+  // The complete view carries the rough refraction mips. Mip zero is only the copy destination.
+  const backdrop = copied.value.backdrop?.view;
+  if (topology.singleLayerMedium === true) {
+    const surface = addMaterialMedium(context, input, medium, backdrop);
+    if (!surface.ok) return surface;
+  }
+  if (route.transmissionActive) {
+    const transmitting = addTypedScenePass(graph, {
+      ...template,
+      name: 'transmission-forward',
+      selector: FORWARD_PASS_SELECTOR,
+      recordMode: route.sorted ? 'translucent' : 'transmission',
+      transmissionBackdrop: backdrop,
+    });
+    if (!transmitting.ok) return transmitting;
+  }
+  return route.sorted ? ok(undefined) : addRemainingTransparentPasses(context, input);
+}
+
+function addRemainingTransparentPasses(
+  context: StandardPipelineBuildContext,
+  input: StandardTransparencyInput,
+) {
+  return addStandardTransparentPasses(
+    context.graph,
+    input.resolve === undefined
+      ? input
+      : {
+          ...input,
+          retainMsaaComposite: context.hasFeatureWork?.(undefined, 'scene') !== false,
+        },
+  );
 }
 
 /** Decide the single-sample view's material stages from its current queue. Each
@@ -211,6 +370,7 @@ export function addStandardTransparentPasses(
           input.template.executeIf === undefined &&
           (resolve !== undefined ||
             input.color.resolveTarget !== undefined ||
+            input.template.depthStoreOp === 'discard' ||
             (input.template.gpuDriven !== undefined &&
               input.template.gpuDriven.currentCameraWork === undefined))
             ? undefined
@@ -405,53 +565,46 @@ function oitCompositeEncoder(color: RenderPipelineTarget) {
       const factory =
         frame.runtime.immediateShaderModuleFactory ?? frame.runtime.shaderModuleFactory;
       if (factory === undefined)
-        throw new RhiError({
-          code: 'rhi-not-available',
-          expected: 'OIT composite shader module factory',
-          hint: 'construct the renderer through a backend pack with shader module support',
-        });
+        throw RhiError.unavailable(
+          'OIT composite shader module factory',
+          'construct the renderer through a backend pack with shader module support',
+        );
       const module = factory
         .createShaderModule({ code: OIT_COMPOSITE_WGSL, label: 'oit_composite' })
         .unwrap();
       const layout = device
         .createBindGroupLayout({
           label: 'oit-composite-bgl',
-          entries: [0, 1].map((binding) => ({
-            binding,
-            visibility: GPU_SHADER_STAGE_FRAGMENT,
-            texture: { sampleType: 'unfilterable-float' as const, viewDimension: '2d' as const },
-          })),
+          entries: [
+            bglTex(0, STAGE_F, 'unfilterable-float', '2d'),
+            bglTex(1, STAGE_F, 'unfilterable-float', '2d'),
+          ],
         })
         .unwrap();
       const pipelineLayout = device
         .createPipelineLayout({ label: 'oit-composite-pl', bindGroupLayouts: [layout] })
         .unwrap();
-      const pipeline = device
-        .createRenderPipeline({
-          label: 'oit_composite',
-          layout: pipelineLayout,
-          vertex: { module, entryPoint: 'vs_oit_composite', buffers: [] },
-          fragment: {
-            module,
-            entryPoint: 'fs_oit_composite',
-            targets: [
-              {
-                format: color.format,
-                blend: {
-                  color: {
-                    operation: 'add',
-                    srcFactor: 'src-alpha',
-                    dstFactor: 'one-minus-src-alpha',
-                  },
-                  alpha: { operation: 'add', srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
-                },
+      const pipeline = createFullscreenRenderPipeline(device, {
+        label: 'oit_composite',
+        layout: pipelineLayout,
+        module,
+        vertexEntry: 'vs_oit_composite',
+        fragmentEntry: 'fs_oit_composite',
+        targets: [
+          {
+            format: color.format,
+            blend: {
+              color: {
+                operation: 'add',
+                srcFactor: 'src-alpha',
+                dstFactor: 'one-minus-src-alpha',
               },
-            ],
+              alpha: { operation: 'add', srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
+            },
           },
-          primitive: { topology: 'triangle-list' },
-          multisample: { count: color.sampleCount },
-        })
-        .unwrap();
+        ],
+        sampleCount: color.sampleCount,
+      }).unwrap();
       state = { pipeline, layout, groups: new WeakMap() };
     }
     const layout = state.layout;
@@ -463,10 +616,7 @@ function oitCompositeEncoder(color: RenderPipelineTarget) {
           .createBindGroup({
             label: 'oit-composite-bg',
             layout,
-            entries: [
-              { binding: 0, resource: { kind: 'textureView', value: accum } },
-              { binding: 1, resource: { kind: 'textureView', value: weight } },
-            ],
+            entries: [bgView(0, accum), bgView(1, weight)],
           })
           .unwrap();
       const counts = (frame as _InternalRenderPipelineContext).bindGroupCounts;
@@ -488,6 +638,24 @@ function oitCompositeEncoder(color: RenderPipelineTarget) {
     pass.setPipeline(state.pipeline);
     pass.setBindGroup(0, group);
     pass.draw(3);
+  };
+}
+
+function requiredActiveView<T>(value: T | undefined, label: string): T {
+  if (value === undefined) throw new Error(`${label} requires an active view`);
+  return value;
+}
+
+function loadStoreDepthStencil(format: string, view: () => TextureView) {
+  return {
+    get view() {
+      return view();
+    },
+    depthLoadOp: 'load' as const,
+    depthStoreOp: 'store' as const,
+    ...(format.includes('stencil')
+      ? { stencilLoadOp: 'load' as const, stencilStoreOp: 'store' as const }
+      : {}),
   };
 }
 
@@ -520,10 +688,7 @@ function addCurrentWeightedPasses(
         let images: TransparencyImages | undefined;
         let sceneDepth: TextureView | undefined;
         let sceneColor: TextureView | undefined;
-        function required<T>(value: T | undefined): T {
-          if (value === undefined) throw new Error('Weighted transparency requires an active view');
-          return value;
-        }
+        const req = <T>(v: T | undefined) => requiredActiveView(v, 'Weighted transparency');
         const accumulatePass: RenderGraphNativePass = {
           kind: 'raster',
           name: OIT_ACCUMULATE_PASS,
@@ -532,7 +697,7 @@ function addCurrentWeightedPasses(
             colorAttachments: [
               {
                 get view() {
-                  return required(images).accum.view;
+                  return req(images).accum.view;
                 },
                 loadOp: 'clear',
                 storeOp: 'store',
@@ -540,26 +705,19 @@ function addCurrentWeightedPasses(
               },
               {
                 get view() {
-                  return required(images).weight.view;
+                  return req(images).weight.view;
                 },
                 loadOp: 'clear',
                 storeOp: 'store',
                 clearValue: { r: 0, g: 0, b: 0, a: 0 },
               },
             ],
-            depthStencilAttachment: {
-              get view() {
-                return required(sceneDepth);
-              },
-              depthLoadOp: 'load',
-              depthStoreOp: 'store',
-              ...(input.depth.format.includes('stencil')
-                ? { stencilLoadOp: 'load' as const, stencilStoreOp: 'store' as const }
-                : {}),
-            },
+            depthStencilAttachment: loadStoreDepthStencil(input.depth.format, () =>
+              req(sceneDepth),
+            ),
           },
           encode(pass) {
-            encodeScene(pass, required(frame), required(resources));
+            encodeScene(pass, req(frame), req(resources));
           },
         };
         const compositePass: RenderGraphNativePass = {
@@ -570,7 +728,7 @@ function addCurrentWeightedPasses(
             colorAttachments: [
               {
                 get view() {
-                  return required(sceneColor);
+                  return req(sceneColor);
                 },
                 loadOp: 'load',
                 storeOp: input.template.colorStoreOp === 'discard' ? 'discard' : 'store',
@@ -578,8 +736,8 @@ function addCurrentWeightedPasses(
             ],
           },
           encode(pass) {
-            const pair = required(images);
-            composite(pass, required(frame), pair.accum.view, pair.weight.view, pair);
+            const pair = req(images);
+            composite(pass, req(frame), pair.accum.view, pair.weight.view, pair);
           },
         };
         return builder.addSubgraphPass('weighted-transparency', {
@@ -624,10 +782,7 @@ function currentResidualRaster(input: StandardTransparencyInput): PhysicalSceneR
       let resources: GraphResourceResolver | undefined;
       let depth: TextureView | undefined;
       let color: TextureView | undefined;
-      function required<T>(value: T | undefined): T {
-        if (value === undefined) throw new Error('Residual transparency requires an active view');
-        return value;
-      }
+      const req = <T>(v: T | undefined) => requiredActiveView(v, 'Residual transparency');
       const pass: RenderGraphNativePass = {
         kind: 'raster',
         name: 'transparent',
@@ -636,25 +791,16 @@ function currentResidualRaster(input: StandardTransparencyInput): PhysicalSceneR
           colorAttachments: [
             {
               get view() {
-                return required(color);
+                return req(color);
               },
               loadOp: 'load',
               storeOp: 'store',
             },
           ],
-          depthStencilAttachment: {
-            get view() {
-              return required(depth);
-            },
-            depthLoadOp: 'load',
-            depthStoreOp: 'store',
-            ...(input.depth.format.includes('stencil')
-              ? { stencilLoadOp: 'load' as const, stencilStoreOp: 'store' as const }
-              : {}),
-          },
+          depthStencilAttachment: loadStoreDepthStencil(input.depth.format, () => req(depth)),
         },
         encode(encoder) {
-          encodeScene(encoder, required(frame), required(resources));
+          encodeScene(encoder, req(frame), req(resources));
         },
       };
       let issued = false;

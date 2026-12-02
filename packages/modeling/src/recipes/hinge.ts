@@ -1,10 +1,10 @@
-import { err, type Result } from '@forgeax/engine-types';
+import type { Result } from '@forgeax/engine-types';
 import { atan2 } from '../dmath';
-import { type ModelingError, modelingError } from '../errors';
+import { invalidArgument, type ModelingError } from '../errors';
 import { type Model, model } from '../model';
 import { sel } from '../selectors';
 import {
-  checkAll,
+  checkRanges,
   degrees,
   finishPart,
   inRange,
@@ -86,27 +86,20 @@ export function hinge(options: HingeOptions): Result<RecipePart, ModelingError> 
   const openAngle = options.openAngle ?? 180;
   const segments = options.segments ?? 24;
   const overhang = options.pinOverhang ?? 0;
-  const checked = checkAll([
-    () => inRange('length', length, HINGE_RANGES.length),
-    () => inRange('leafWidth', leafWidth, [length * 0.25, length]),
-    () => inRange('thickness', thickness, [length * 0.01, length * 0.05]),
-    () => inRange('pin', pin, [length * 0.02, length * 0.12]),
-    () => inRange('knuckles', knuckles, HINGE_RANGES.knuckles, true),
-    () => inRange('holes', holes, HINGE_RANGES.holes, true),
-    () => inRange('openAngle', openAngle, HINGE_RANGES.openAngle),
-    () => inRange('segments', segments, HINGE_RANGES.segments, true),
-    () => inRange('pinOverhang', overhang, [0, length * 0.5]),
+  const checked = checkRanges([
+    ['length', length, HINGE_RANGES.length],
+    ['leafWidth', leafWidth, [length * 0.25, length]],
+    ['thickness', thickness, [length * 0.01, length * 0.05]],
+    ['pin', pin, [length * 0.02, length * 0.12]],
+    ['knuckles', knuckles, HINGE_RANGES.knuckles, true],
+    ['holes', holes, HINGE_RANGES.holes, true],
+    ['openAngle', openAngle, HINGE_RANGES.openAngle],
+    ['segments', segments, HINGE_RANGES.segments, true],
+    ['pinOverhang', overhang, [0, length * 0.5]],
   ]);
   if (!checked.ok) return checked;
   if (knuckles % 2 === 0) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'knuckles is odd',
-        { knuckles },
-        'pass an odd knuckle count',
-      ),
-    );
+    return invalidArgument('knuckles is odd', { knuckles }, 'pass an odd knuckle count');
   }
   const hole = Math.min(leafWidth * 0.12, length / (holes * 2 + 1) / 2, thickness * 1.6);
   const bore = (pin / 2) * 1.06;

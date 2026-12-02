@@ -3,10 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::error::KernelError;
-use crate::mesh::geom::{
-    add, cross, dot, face_normal, length, newell, normalize, scale, sub, Vec3,
-};
-use crate::mesh::{CornerChannelKind, EditMesh, EDGE_SEAM, EDGE_SHARP, NONE};
+use crate::mesh::geom::{add, cross, dot, face_normal, length, newell, normalize, scale, sub, Vec3};
+use crate::mesh::{dmath, CornerChannelKind, EditMesh, EDGE_SEAM, EDGE_SHARP, NONE};
 
 use super::primitives::{mark_edge_flags, Attribution};
 use super::region::{extrude, RegionMode};
@@ -26,7 +24,7 @@ fn ensure_ccw_2d(pts: &[[f64; 2]]) -> Vec<[f64; 2]> {
     if clean.len() > 2 {
         let first = clean[0];
         let last = *clean.last().unwrap();
-        if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-12 {
+        if dmath::hypot2(first[0] - last[0], first[1] - last[1]) < 1e-12 {
             clean.pop();
         }
     }
@@ -53,16 +51,9 @@ struct PathFrame {
     sharp: bool,
 }
 
-fn compute_polyline_frames(
-    path: &[Vec3],
-    up: Vec3,
-    sharp_angle_rad: f64,
-) -> Result<Vec<PathFrame>, KernelError> {
+fn compute_polyline_frames(path: &[Vec3], up: Vec3, sharp_angle_rad: f64) -> Result<Vec<PathFrame>, KernelError> {
     if path.len() < 2 {
-        return Err(KernelError::invalid_value(
-            "path",
-            "sweep path needs at least 2 points",
-        ));
+        return Err(KernelError::invalid_value("path", "sweep path needs at least 2 points"));
     }
     let n = path.len();
     let mut tangents: Vec<Vec3> = Vec::with_capacity(n - 1);
@@ -73,10 +64,7 @@ fn compute_polyline_frames(
         let d = sub(path[i + 1], path[i]);
         let l = length(d);
         if l <= 1e-12 {
-            return Err(KernelError::degenerate(
-                "path",
-                "consecutive sweep path points coincide",
-            ));
+            return Err(KernelError::degenerate("path", "consecutive sweep path points coincide"));
         }
         tangents.push(scale(d, 1.0 / l));
         total += l;
@@ -87,11 +75,7 @@ fn compute_polyline_frames(
     let t0 = tangents[0];
     let mut up_ref = normalize(up);
     if dot(t0, up_ref).abs() > 0.999 {
-        up_ref = if t0[0].abs() < 0.9 {
-            [1.0, 0.0, 0.0]
-        } else {
-            [0.0, 0.0, 1.0]
-        };
+        up_ref = if t0[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] };
     }
     let x0 = normalize(cross(up_ref, t0));
     let y0 = cross(t0, x0);
@@ -121,11 +105,7 @@ fn compute_polyline_frames(
             let tb = tangents[i];
             let bis = add(ta, tb);
             let bl = length(bis);
-            if bl > 1e-12 {
-                scale(bis, 1.0 / bl)
-            } else {
-                ta
-            }
+            if bl > 1e-12 { scale(bis, 1.0 / bl) } else { ta }
         };
 
         // Rotation-minimizing parallel transport from prev_t -> seg_t
@@ -147,15 +127,11 @@ fn compute_polyline_frames(
         let (miter, miter_axis, sharp) = if i > 0 && i < n - 1 {
             let ta = tangents[i - 1];
             let tb = tangents[i];
-            let turn = length(cross(ta, tb)).atan2(dot(ta, tb));
+            let turn = dmath::atan2(length(cross(ta, tb)), dot(ta, tb));
             let c_half = dot(ta, seg_t).max(0.2);
             let m_dir = sub(tb, ta);
             let ml = length(m_dir);
-            let ma = if ml > 1e-12 {
-                scale(m_dir, 1.0 / ml)
-            } else {
-                cur_x
-            };
+            let ma = if ml > 1e-12 { scale(m_dir, 1.0 / ml) } else { cur_x };
             (1.0 / c_half, ma, turn >= sharp_angle_rad)
         } else {
             (1.0, cur_x, false)
@@ -187,14 +163,11 @@ pub fn sweep_polyline(
     attribution: Attribution,
 ) -> Result<usize, KernelError> {
     if profile_raw.len() < 3 {
-        return Err(KernelError::invalid_value(
-            "profile",
-            "profile needs at least 3 points",
-        ));
+        return Err(KernelError::invalid_value("profile", "profile needs at least 3 points"));
     }
     let profile = ensure_ccw_2d(profile_raw);
     let n = profile.len();
-    let sharp_rad = sharp_angle_deg.to_radians();
+    let sharp_rad = dmath::radians(sharp_angle_deg);
     let frames = compute_polyline_frames(path, up, sharp_rad)?;
     let rows = frames.len();
 
@@ -211,10 +184,10 @@ pub fn sweep_polyline(
         let d2 = [p_next[0] - p[0], p_next[1] - p[1]];
         let cross2 = (d1[0] * d2[1] - d1[1] * d2[0]).abs();
         let dot2 = d1[0] * d2[0] + d1[1] * d2[1];
-        if cross2.atan2(dot2) >= sharp_rad {
+        if dmath::atan2(cross2, dot2) >= sharp_rad {
             col_sharp[j] = true;
         }
-        run += d2[0].hypot(d2[1]);
+        run += dmath::hypot2(d2[0], d2[1]);
         u_coords.push(run);
     }
 
@@ -226,10 +199,7 @@ pub fn sweep_polyline(
             let o = add(scale(frame.x, p[0]), scale(frame.y, p[1]));
             let stretched = add(
                 o,
-                scale(
-                    frame.miter_axis,
-                    (frame.miter - 1.0) * dot(o, frame.miter_axis),
-                ),
+                scale(frame.miter_axis, (frame.miter - 1.0) * dot(o, frame.miter_axis)),
             );
             let pos = add(frame.point, stretched);
             row.push(mesh.add_vertex(pos[0], pos[1], pos[2])?);
@@ -296,8 +266,9 @@ pub fn sweep_polyline(
             mesh.add_tag(sf, attribution.tag);
         }
         for (ci, h) in mesh.face_halves(sf).into_iter().enumerate() {
+            // The start cap faces back along the path: mirror u so its texture reads unmirrored.
             let p = profile[start_cols[ci]];
-            mesh.set_corner(CornerChannelKind::Uv0, h, &[p[0] as f32, p[1] as f32]);
+            mesh.set_corner(CornerChannelKind::Uv0, h, &[-p[0] as f32, p[1] as f32]);
         }
         created_faces.push(sf);
 
@@ -366,11 +337,7 @@ fn bisect_face_set(
     eps: f64,
 ) -> Result<(), KernelError> {
     // Find every live face in `within` strictly straddling the plane
-    let candidates: Vec<i32> = within
-        .iter()
-        .copied()
-        .filter(|&f| mesh.is_face_alive(f))
-        .collect();
+    let candidates: Vec<i32> = within.iter().copied().filter(|&f| mesh.is_face_alive(f)).collect();
     let mut split_edges: HashMap<(i32, i32), i32> = HashMap::new();
     let mut to_split: Vec<i32> = Vec::new();
     let mut touched_neighbors: HashSet<i32> = HashSet::new();
@@ -535,17 +502,11 @@ pub fn panel_line_plane(
         return Err(KernelError::selection_empty("faces", "no faces selected"));
     }
     if !(width > 0.0) || !(depth > 0.0) {
-        return Err(KernelError::invalid_value(
-            "width/depth",
-            "panelLine width and depth must be > 0",
-        ));
+        return Err(KernelError::invalid_value("width/depth", "panelLine width and depth must be > 0"));
     }
     let n_len = length(normal_raw);
     if n_len <= 1e-12 {
-        return Err(KernelError::invalid_value(
-            "normal",
-            "panelLine normal must be non-zero",
-        ));
+        return Err(KernelError::invalid_value("normal", "panelLine normal must be non-zero"));
     }
     let normal = scale(normal_raw, 1.0 / n_len);
     let half = 0.5 * width;
@@ -568,10 +529,7 @@ pub fn panel_line_plane(
         .collect();
     strip.sort_unstable();
     if strip.is_empty() {
-        return Err(KernelError::precondition(
-            "panelLine",
-            "panel plane does not cross selected faces",
-        ));
+        return Err(KernelError::precondition("panelLine", "panel plane does not cross selected faces"));
     }
 
     // Extrude strip inward by `-depth`
@@ -610,10 +568,7 @@ pub fn panel_line_plane(
         }
         for h in mesh.face_halves(f) {
             let tf = mesh.h_face[(h ^ 1) as usize];
-            if tf == NONE
-                || !groove_set.contains(&tf)
-                || floor_set.contains(&f) != floor_set.contains(&tf)
-            {
+            if tf == NONE || !groove_set.contains(&tf) || floor_set.contains(&f) != floor_set.contains(&tf) {
                 sharp_edges.push(h >> 1);
             }
         }

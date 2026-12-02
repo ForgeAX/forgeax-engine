@@ -5,7 +5,7 @@ import {
   ensureReady,
   requestAdapter,
 } from '../../../../rhi-wgpu/src/index';
-import { DataTexture } from '../../device/data-texture';
+import { DataTexture } from '../../device/image-pages';
 import bakeCommon from '../../terrain/layer-bake-common.wgsl?raw';
 import bakeFragment from '../../terrain/layer-bake-fragment.wgsl?raw';
 
@@ -37,6 +37,9 @@ it.each([
   const pages = new DataTexture(device, 64 * 1024 * 1024, 'array-bake-source', 2048, () => {});
   const source = pages.capture();
   const uniform = device.createBuffer({ size: 208, usage: 72 }).unwrap();
+  // Each baked mip level names its own destination: plane, width, height, level.
+  const level = device.createBuffer({ size: 16, usage: 72 }).unwrap();
+  device.queue.writeBuffer(level, 0, new Uint32Array([2, 1, 1, 0])).unwrap();
   const sampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear' }).unwrap();
   const layout = device
     .createBindGroupLayout({
@@ -44,6 +47,7 @@ it.each([
         { binding: 0, visibility: 2, buffer: { type: 'uniform' } },
         { binding: 1, visibility: 2, texture: { sampleType: 'float', viewDimension: '2d-array' } },
         { binding: 2, visibility: 2, sampler: { type: 'filtering' } },
+        { binding: 7, visibility: 2, buffer: { type: 'uniform' } },
       ],
     })
     .unwrap();
@@ -60,6 +64,7 @@ it.each([
           },
         },
         { binding: 2, resource: { kind: 'sampler', value: sampler } },
+        { binding: 7, resource: { kind: 'buffer', value: { buffer: level } } },
       ],
     })
     .unwrap();

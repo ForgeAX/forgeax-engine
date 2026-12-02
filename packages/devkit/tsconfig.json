@@ -19,6 +19,7 @@
     { "path": "../project" },
     { "path": "../fbx" },
     { "path": "../font" },
+    { "path": "../geometry" },
     { "path": "../gltf" },
     { "path": "../graphics-extras" },
     { "path": "../host" },

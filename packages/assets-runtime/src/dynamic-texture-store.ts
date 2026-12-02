@@ -161,9 +161,7 @@ export class DynamicTextureStore {
    * map belong to the old device and cannot be reused after renderer recovery.
    */
   configureGpuDevice(device: DynamicTextureDevice): void {
-    if (this.device !== undefined && this.device !== device) {
-      this.destroyAll();
-    }
+    if (this.device !== undefined && this.device !== device) this.destroyAll();
     this.device = device;
   }
 
@@ -313,9 +311,7 @@ export class DynamicTextureStore {
     entry.writes++;
     entry.flipY = flipY;
     entry.generateMipmaps = generateMipmaps;
-    if (entry.mipLevelCount > 1) {
-      this.pendingMips.set(entry, entry.writes);
-    }
+    if (entry.mipLevelCount > 1) this.pendingMips.set(entry, entry.writes);
     if (entry !== previous) {
       this.install(key, entry, signal);
       if (previous !== undefined) {

@@ -24,15 +24,18 @@ import {
   type CloudMaterialInstanceAsset,
   type CloudParameter,
 } from '../contracts';
+import { cloudIdentity, digestCloudBytes } from './identity';
 import {
   type CloudAuthoringError,
   type CloudAuthoringLocation,
   cloudAuthoringError,
-} from '../errors';
-import { cloudIdentity, digestCloudBytes } from './identity';
-import { cloudGuid, cloudRecord, resolveCloudParameters, validateCloudMaterial } from './material';
+  cloudGuid,
+  cloudRecord,
+  resolveCloudMaterial,
+  resolveCloudParameters,
+  validateCloudMaterial,
+} from './material';
 import { cloudRendererParameterNames, cloudRendererProgram } from './renderer-program';
-import { resolveCloudMaterial } from './resolve';
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8', { fatal: true });
@@ -85,18 +88,31 @@ function cookError(error: CloudAuthoringError): never {
   throw new Error(JSON.stringify(error));
 }
 
+function failCook(
+  code: Parameters<typeof cloudAuthoringError>[0],
+  location: CloudAuthoringLocation,
+  field: string,
+  reason: string,
+): never {
+  cookError(cloudAuthoringError(code, location, field, reason));
+}
+
+function textureParameterRefs(parameters: Readonly<Record<string, CloudParameter>>): string[] {
+  return [
+    ...new Set(Object.values(parameters).flatMap((p) => (p.kind === 'texture' ? [p.default] : []))),
+  ].sort();
+}
+
 function readInput(input: unknown): CookInput {
   if (!cloudRecord(input) || !cloudGuid(input.guid) || typeof input.sourcePath !== 'string') {
-    cookError(
-      cloudAuthoringError(
-        'cloud-material-invalid',
-        {
-          guid: cloudRecord(input) ? String(input.guid ?? '') : '',
-          source: cloudRecord(input) ? String(input.sourcePath ?? '') : '',
-        },
-        'guid',
-        'expected a producer-owned GUID and Pack source path',
-      ),
+    failCook(
+      'cloud-material-invalid',
+      {
+        guid: cloudRecord(input) ? String(input.guid ?? '') : '',
+        source: cloudRecord(input) ? String(input.sourcePath ?? '') : '',
+      },
+      'guid',
+      'expected a producer-owned GUID and Pack source path',
     );
   }
   return { guid: input.guid, source: input.source, sourcePath: input.sourcePath };
@@ -253,31 +269,25 @@ function validateReferenceKernel(
         ).slice(7)
       : undefined;
   if (Object.keys(imports).length !== 2 || identity !== digest)
-    cookError(
-      cloudAuthoringError(
-        'cloud-program-invalid',
-        location,
-        'densityKernelIdentity',
-        'the identity must match the supplied canonical Engine density modules',
-      ),
+    failCook(
+      'cloud-program-invalid',
+      location,
+      'densityKernelIdentity',
+      'the identity must match the supplied canonical Engine density modules',
     );
   if (source.trim() !== REFERENCE_PROBE_MARKER)
-    cookError(
-      cloudAuthoringError(
-        'cloud-program-invalid',
-        location,
-        'model.source',
-        'a fixed reference material must select the canonical Engine probe without an authored wrapper',
-      ),
+    failCook(
+      'cloud-program-invalid',
+      location,
+      'model.source',
+      'a fixed reference material must select the canonical Engine probe without an authored wrapper',
     );
   if (!referenceProbeParameters(parameters))
-    cookError(
-      cloudAuthoringError(
-        'cloud-program-invalid',
-        location,
-        'parameters',
-        'the fixed reference probe requires its exact scalar, vector, static and texture roles',
-      ),
+    failCook(
+      'cloud-program-invalid',
+      location,
+      'parameters',
+      'the fixed reference probe requires its exact scalar, vector, static and texture roles',
     );
 }
 
@@ -289,13 +299,7 @@ async function cookMaterial(
   const checked = validateCloudMaterial(input.source, location);
   if (!checked.ok) cookError(checked.error);
   const { model, parameters } = checked.value;
-  const refs = [
-    ...new Set(
-      Object.values(parameters).flatMap((parameter) =>
-        parameter.kind === 'texture' ? [parameter.default] : [],
-      ),
-    ),
-  ].sort();
+  const refs = textureParameterRefs(parameters);
   const artifacts: Record<string, NativeCookArtifact> = {};
   const variants: CloudMaterialAsset['variants'][number][] = [];
   const dependencies: string[] = [];
@@ -309,9 +313,7 @@ async function cookMaterial(
             source: `fn evaluateCloudMedium(context: CloudMediumContext, parameters: CloudParameters) -> CloudMediumSample { return CloudMediumSample(${model.sample.extinctionPerMeter}, vec3f(${model.sample.albedo.join(', ')}), vec3f(${model.sample.emissivePerMeter.join(', ')}), ${model.sample.materialAO}); }`,
           }
         : await options.loadSource(input.sourcePath, programName).catch((cause: unknown) => {
-            return cookError(
-              cloudAuthoringError('cloud-program-invalid', location, 'model.source', String(cause)),
-            );
+            return failCook('cloud-program-invalid', location, 'model.source', String(cause));
           });
     dependencies.push(loaded.path);
     if (loaded.densityKernel !== undefined) {
@@ -336,14 +338,7 @@ async function cookMaterial(
           modules.imports,
         );
         if (!production.ok)
-          cookError(
-            cloudAuthoringError(
-              'cloud-program-invalid',
-              location,
-              'renderer',
-              JSON.stringify(production.error),
-            ),
-          );
+          failCook('cloud-program-invalid', location, 'renderer', JSON.stringify(production.error));
         const artifact = `renderer-${variants.length}.wgsl`;
         const bytes = textEncoder.encode(production.value.wgsl);
         artifacts[artifact] = { mediaType: 'text/wgsl', bytes };
@@ -364,32 +359,21 @@ async function cookMaterial(
         programName,
         loaded.densityKernel?.imports,
       );
-      if (!compiled.ok) {
-        cookError(
-          cloudAuthoringError(
-            'cloud-program-invalid',
-            location,
-            'model.source',
-            JSON.stringify(compiled.error),
-          ),
-        );
-      }
+      if (!compiled.ok)
+        failCook('cloud-program-invalid', location, 'model.source', JSON.stringify(compiled.error));
       if (
         !validCloudBindings(
           parameters,
           compiled.value.bindings,
           densityKernelIdentity !== undefined,
         )
-      ) {
-        cookError(
-          cloudAuthoringError(
-            'cloud-program-invalid',
-            location,
-            'model.source',
-            'reflected resource bindings exceed the cloud material interface',
-          ),
+      )
+        failCook(
+          'cloud-program-invalid',
+          location,
+          'model.source',
+          'reflected resource bindings exceed the cloud material interface',
         );
-      }
       const artifact = `program-${variants.length}.wgsl`;
       const bytes = textEncoder.encode(compiled.value.wgsl);
       artifacts[artifact] = { mediaType: 'text/wgsl', bytes };
@@ -433,16 +417,13 @@ async function cookMaterial(
 function cookInstance(input: CookInput): NativeCookDraft<CloudMaterialInstanceAsset> {
   const location = { guid: input.guid, source: input.sourcePath };
   const source = input.source;
-  if (!cloudRecord(source) || source.version !== 1 || !cloudGuid(source.material)) {
-    cookError(
-      cloudAuthoringError(
-        'cloud-material-invalid',
-        location,
-        'material',
-        'expected a v1 instance with a material GUID',
-      ),
+  if (!cloudRecord(source) || source.version !== 1 || !cloudGuid(source.material))
+    failCook(
+      'cloud-material-invalid',
+      location,
+      'material',
+      'expected a v1 instance with a material GUID',
     );
-  }
   const shape = validateCloudMaterial(
     {
       version: 1,
@@ -546,51 +527,71 @@ function prepareCloudClosure(
 
 type FailCloudDecode = (field: string, reason: string) => Result<never, AssetLoadError>;
 
+async function readCookedWgslArtifact(
+  { envelope, artifacts }: AssetDecoderInput<CloudMaterialAsset>,
+  artifactName: string,
+  field: string,
+  expectedDigest: string,
+  fail: FailCloudDecode,
+  labels: readonly [missing: string, digest: string, empty: string, utf8: string],
+): Promise<Result<string, AssetLoadError>> {
+  const descriptor = envelope.artifacts[artifactName];
+  if (descriptor?.mediaType !== 'text/wgsl') return fail(field, labels[0]);
+  const loaded = await artifacts.read(descriptor);
+  if (!loaded.ok) return loaded;
+  if (digestCloudBytes(loaded.value) !== expectedDigest) return fail(field, labels[1]);
+  try {
+    const source = textDecoder.decode(loaded.value);
+    return source ? ok(source) : fail(field, labels[2]);
+  } catch {
+    return fail(field, labels[3]);
+  }
+}
+
 async function verifyCookedCloudProgram(
-  { envelope, artifacts, signal }: AssetDecoderInput<CloudMaterialAsset>,
+  input: AssetDecoderInput<CloudMaterialAsset>,
   variant: CloudMaterialAsset['variants'][number],
   i: number,
   staticSelection: unknown,
   fail: FailCloudDecode,
 ): Promise<Result<void, AssetLoadError>> {
-  if (!cloudRecord(variant) || typeof variant.artifact !== 'string') {
+  if (!cloudRecord(variant) || typeof variant.artifact !== 'string')
     return fail(`variants.${i}`, 'invalid program variant descriptor');
-  }
-  if (signal.aborted) return fail('variants', 'cloud material load was cancelled');
+  if (input.signal.aborted) return fail('variants', 'cloud material load was cancelled');
   if (
     cloudIdentity(variant.staticValues) !== cloudIdentity(staticSelection) ||
     typeof variant.programIdentity !== 'string' ||
     !/^sha256:[0-9a-f]{64}$/.test(variant.programIdentity)
-  ) {
+  )
     return fail(`variants.${i}`, 'invalid program identity or static variant');
-  }
-  const descriptor = envelope.artifacts[variant.artifact];
-  if (descriptor?.mediaType !== 'text/wgsl')
-    return fail(variant.artifact, 'missing cooked WGSL artifact');
-  const loaded = await artifacts.read(descriptor);
-  if (!loaded.ok) return loaded;
-  const programDigest = digestCloudBytes(loaded.value);
   if (
-    variant.programDigest !== programDigest ||
     variant.programIdentity !==
-      cloudIdentity({
-        compiler: variant.compilerIdentity,
-        programDigest,
-        staticValues: variant.staticValues,
-        ...(variant.renderer === undefined ? {} : { renderer: variant.renderer }),
-      })
+    cloudIdentity({
+      compiler: variant.compilerIdentity,
+      programDigest: variant.programDigest,
+      staticValues: variant.staticValues,
+      ...(variant.renderer === undefined ? {} : { renderer: variant.renderer }),
+    })
   )
     return fail(variant.artifact, 'the artifact does not match its program identity');
-  try {
-    if (!textDecoder.decode(loaded.value)) return fail(variant.artifact, 'empty cooked WGSL');
-  } catch {
-    return fail(variant.artifact, 'invalid UTF-8 in cooked WGSL');
-  }
-  return ok(undefined);
+  const read = await readCookedWgslArtifact(
+    input,
+    variant.artifact,
+    variant.artifact,
+    variant.programDigest,
+    fail,
+    [
+      'missing cooked WGSL artifact',
+      'the artifact does not match its program identity',
+      'empty cooked WGSL',
+      'invalid UTF-8 in cooked WGSL',
+    ],
+  );
+  return read.ok ? ok(undefined) : read;
 }
 
 async function readCookedCloudRenderer(
-  { envelope, artifacts }: AssetDecoderInput<CloudMaterialAsset>,
+  input: AssetDecoderInput<CloudMaterialAsset>,
   renderer: NonNullable<CloudMaterialAsset['variants'][number]['renderer']>,
   parameters: CloudMaterialAsset['parameters'],
   hasTextureRefs: boolean,
@@ -609,20 +610,19 @@ async function readCookedCloudRenderer(
     hasTextureRefs
   )
     return fail('renderer', 'invalid renderer interface');
-  const descriptor = envelope.artifacts[renderer.artifact];
-  if (descriptor?.mediaType !== 'text/wgsl')
-    return fail('renderer', 'missing cooked renderer artifact');
-  const loaded = await artifacts.read(descriptor);
-  if (!loaded.ok) return loaded;
-  if (digestCloudBytes(loaded.value) !== renderer.programDigest)
-    return fail('renderer', 'renderer artifact digest differs');
-  try {
-    const source = textDecoder.decode(loaded.value);
-    if (!source) return fail('renderer', 'empty renderer artifact');
-    return ok(source);
-  } catch {
-    return fail('renderer', 'invalid renderer UTF-8');
-  }
+  return readCookedWgslArtifact(
+    input,
+    renderer.artifact,
+    'renderer',
+    renderer.programDigest,
+    fail,
+    [
+      'missing cooked renderer artifact',
+      'renderer artifact digest differs',
+      'empty renderer artifact',
+      'invalid renderer UTF-8',
+    ],
+  );
 }
 
 function verifyCookedCloudDescriptor(
@@ -675,13 +675,7 @@ async function decodeCloudMaterial(
   const { cookIdentity, ...facts } = payload;
   if (cookIdentity !== cloudIdentity(facts))
     return fail('cookIdentity', 'the Cook descriptor digest differs');
-  const refs = [
-    ...new Set(
-      Object.values(payload.parameters).flatMap((parameter) =>
-        parameter.kind === 'texture' ? [parameter.default] : [],
-      ),
-    ),
-  ].sort();
+  const refs = textureParameterRefs(payload.parameters);
   if (JSON.stringify(refs) !== JSON.stringify([...envelope.refs].sort())) {
     return fail('refs', 'texture GUID dependencies differ from the declared interface');
   }

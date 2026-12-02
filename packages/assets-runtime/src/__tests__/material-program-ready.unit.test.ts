@@ -649,6 +649,9 @@ it('loads and selects both Surface derivatives atomically through the same compl
 it.each([
   ['clipping', [0, 2]],
   ['coverage and clipping', [0, 1, 2, 3]],
+  // A cooked Standard floor publishes a reflecting sibling of each coverage form.
+  ['inline reflection', [0, 4]],
+  ['inline reflection and clipping', [0, 2, 4, 6]],
 ] as const)('loads a lazy %s family without mixing ordinary pass contexts', async (_name, masks) => {
   const { record } = fixture();
   const base = record.programs[0];
@@ -657,7 +660,9 @@ it.each([
     ...context,
     ...((mask & 1) !== 0 ? { lodCoverage: true as const } : {}),
     ...((mask & 2) !== 0 ? { viewClipping: true as const } : {}),
+    ...((mask & 4) !== 0 ? { inlineReflection: true as const } : {}),
   });
+  const declares = (bit: number) => masks.some((mask) => (mask & bit) !== 0);
   const key = (mask: number) => (mask === 0 ? 'Forward' : `Forward.coverage-${mask}`);
   const additions = masks.filter(Boolean).map((mask): MaterialCookProgram => {
     const bytes = new TextEncoder().encode(`Forward coverage ${mask}`);
@@ -681,12 +686,15 @@ it.each([
   const decode = vi.spyOn(TextDecoder.prototype, 'decode');
   try {
     const family = shaders.materialShaderManifestEntry('Forward');
-    expect(family?.variants.map((variant) => variant.defines)).toEqual(
-      masks.map((mask) => ({
-        CLIPPING_PLANES: (mask & 2) !== 0,
-        ...(masks.length === 4 ? { LOD_DITHER: (mask & 1) !== 0 } : {}),
-      })),
-    );
+    // The family is a set: the manifest orders its members by their define key.
+    const expected = masks.map((mask) => ({
+      ...(declares(2) ? { CLIPPING_PLANES: (mask & 2) !== 0 } : {}),
+      ...(declares(1) ? { LOD_DITHER: (mask & 1) !== 0 } : {}),
+      ...(declares(4) ? { FORWARD_INLINE_SSR: (mask & 4) !== 0 } : {}),
+    }));
+    const published = family?.variants.map((variant) => variant.defines) ?? [];
+    expect(published).toHaveLength(expected.length);
+    expect(published).toEqual(expect.arrayContaining(expected));
     expect(decode).not.toHaveBeenCalled();
     expect(shaders.materialShaderManifestEntry('Overlay')).toBeUndefined();
     for (const mask of masks)
@@ -698,4 +706,54 @@ it.each([
   } finally {
     decode.mockRestore();
   }
+});
+
+it('unions the sibling families one program serves under Forward and Deferred pipelines', async () => {
+  // A forward pass program also serves the Deferred pipeline's forward pass, where
+  // inline reflections are not published: its family is the union of both groups.
+  const { record } = fixture();
+  const base = record.programs[0];
+  if (base === undefined) throw Error('Missing base program');
+  const deferred = { ...context, pipeline: 'deferred' } as MaterialCookProgramContext;
+  const program = (key: string, selections: ReturnType<typeof pair>): MaterialCookProgram => {
+    const bytes = new TextEncoder().encode(`Forward ${key}`);
+    return {
+      ...base,
+      specializationKey: key,
+      artifact: {
+        ...base.artifact,
+        path: `${key}.wgsl`,
+        bytes,
+        digest: createMaterialArtifactDigest(bytes),
+      },
+      selections,
+    };
+  };
+  const lod = { lodCoverage: true as const };
+  const programs = [
+    program('Forward', [...pair('Forward', context), ...pair('Forward', deferred)]),
+    program('Forward.lod', [
+      ...pair('Forward', { ...context, ...lod }),
+      ...pair('Forward', { ...deferred, ...lod }),
+    ]),
+    program('Forward.ssr', pair('Forward', { ...context, inlineReflection: true })),
+    ...record.programs.slice(1),
+  ];
+  const { publication } = materialPublication(record, programs);
+  const ready = await load(publication);
+  if (ready.status !== 'Ready') throw Error(JSON.stringify(ready));
+  const shaders = new ShaderRegistry({ manifestUrl: undefined });
+  const projection = installMaterialReadyShaders(shaders, ready, new MaterialArtifactRegistry());
+  const published = shaders.materialShaderManifestEntry('Forward')?.variants.map((v) => v.defines);
+  expect(published).toHaveLength(3);
+  expect(published).toEqual(
+    expect.arrayContaining([
+      { LOD_DITHER: false, FORWARD_INLINE_SSR: false },
+      { LOD_DITHER: true, FORWARD_INLINE_SSR: false },
+      { LOD_DITHER: false, FORWARD_INLINE_SSR: true },
+    ]),
+  );
+  expect(
+    selectMaterialPassProgram(projection, 'Forward', { ...deferred, ...lod }).specializationKey,
+  ).toBe('Forward.lod');
 });

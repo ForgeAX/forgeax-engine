@@ -2,13 +2,30 @@ import { mat4, vec3 } from '@forgeax/engine-math';
 import { isStandardPbrMaterialShader } from '../pbr-pipeline';
 import type { CameraSnapshot } from '../render-contract';
 import { batchLodLevelCount } from './batch-layout';
-import type { GpuDrivenBatch, SubmissionPlan } from './batch-topology';
+import type { GpuDrivenBatch, GpuDrivenBatchLod, SubmissionPlan } from './batch-topology';
 
 /** Indirect raster commands of admitted batches: one per LOD level slot. */
 export function admittedRasterBatchCount(plan: SubmissionPlan): number {
   return plan.batches.reduce(
     (count, batch) => count + (batch.visibleCapacity > 0 ? batchLodLevelCount(batch) : 0),
     0,
+  );
+}
+
+/** Boundary band of a chain without an authored `lodHysteresis`. */
+export const DEFAULT_LOD_HYSTERESIS = 0.08;
+
+/**
+ * Whether a chain has a crossfade band at all. With `lodHysteresis: 0` the
+ * cull never pairs levels, so its batches keep the discard-free surface.
+ */
+export function lodHasFadeBand(
+  lod: Pick<GpuDrivenBatchLod, 'screenSizes' | 'hysteresis'> | undefined,
+): boolean {
+  return (
+    lod !== undefined &&
+    lod.screenSizes.length > 1 &&
+    (lod.hysteresis ?? DEFAULT_LOD_HYSTERESIS) > 0
   );
 }
 
@@ -22,16 +39,13 @@ export function lodCrossfadeCapable(batch: Pick<GpuDrivenBatch, 'prepared'>): bo
 
 /**
  * Whether the GPU cull may write a nonzero LOD fade into this batch's visible
- * items. A filtered batch keeps its source coverages and only upgrades
+ * items. A filtered batch keeps its source screenSizes and only upgrades
  * `crossfade` under this capability, so the source and every filtered view of
  * it give the same, conservative answer. False lets the Standard surface
  * compile out its dither discard.
  */
 export function lodCoverageMayFade(batch: Pick<GpuDrivenBatch, 'prepared' | 'lod'>): boolean {
-  return (
-    batch.lod?.crossfade === true ||
-    (lodCrossfadeCapable(batch) && (batch.lod?.coverages.length ?? 0) > 1)
-  );
+  return batch.lod?.crossfade === true || (lodCrossfadeCapable(batch) && lodHasFadeBand(batch.lod));
 }
 
 /**

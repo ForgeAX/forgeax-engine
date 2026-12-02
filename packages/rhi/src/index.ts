@@ -69,6 +69,7 @@ import type {
   TlasBuildEntry,
   TlasDescriptor,
 } from './ray-query';
+import type { DescriptorField } from './webgpu-dictionaries';
 
 // ============================================================================
 // 14 opaque handles (MVP-1.3)
@@ -392,48 +393,24 @@ type ExplicitUndefined<T> = { [K in keyof T]: T[K] | undefined };
 /** GPU buffer descriptor. Field set strictly matches GPUBufferDescriptor;
  *  optional fields use `?: T | undefined`. */
 export type BufferDescriptor = ExplicitUndefined<
-  Pick<GPUBufferDescriptor, 'label' | 'size' | 'usage' | 'mappedAtCreation'>
+  Pick<GPUBufferDescriptor, DescriptorField<'buffer'>>
 >;
 
 /** GPU texture descriptor. Field set strictly matches GPUTextureDescriptor
  *  (incl R8 Compatibility Mode field). */
 export type TextureDescriptor = ExplicitUndefined<
-  Pick<
-    GPUTextureDescriptor,
-    | 'label'
-    | 'size'
-    | 'mipLevelCount'
-    | 'sampleCount'
-    | 'dimension'
-    | 'format'
-    | 'usage'
-    | 'viewFormats'
-    | 'textureBindingViewDimension'
-  >
+  Pick<GPUTextureDescriptor, DescriptorField<'texture'>>
 >;
 
 /** GPU sampler descriptor. Field set strictly matches GPUSamplerDescriptor. */
 export type SamplerDescriptor = ExplicitUndefined<
-  Pick<
-    GPUSamplerDescriptor,
-    | 'label'
-    | 'addressModeU'
-    | 'addressModeV'
-    | 'addressModeW'
-    | 'magFilter'
-    | 'minFilter'
-    | 'mipmapFilter'
-    | 'lodMinClamp'
-    | 'lodMaxClamp'
-    | 'compare'
-    | 'maxAnisotropy'
-  >
+  Pick<GPUSamplerDescriptor, DescriptorField<'sampler'>>
 >;
 
 /** GPU bind group layout descriptor. Field set strictly matches
  *  GPUBindGroupLayoutDescriptor. */
 export type BindGroupLayoutDescriptor = ExplicitUndefined<
-  Pick<GPUBindGroupLayoutDescriptor, 'label'>
+  Omit<Pick<GPUBindGroupLayoutDescriptor, DescriptorField<'bindGroupLayout'>>, 'entries'>
 > & {
   entries: Iterable<BindGroupLayoutEntry>;
 };
@@ -469,18 +446,7 @@ export type BindGroupLayoutEntry = GPUBindGroupLayoutEntry & {
  *   }
  */
 export type TextureViewDescriptor = ExplicitUndefined<
-  Pick<
-    GPUTextureViewDescriptor,
-    | 'label'
-    | 'format'
-    | 'dimension'
-    | 'usage'
-    | 'aspect'
-    | 'baseMipLevel'
-    | 'mipLevelCount'
-    | 'baseArrayLayer'
-    | 'arrayLayerCount'
-  >
+  Pick<GPUTextureViewDescriptor, DescriptorField<'textureView'>>
 >;
 
 /**
@@ -514,7 +480,7 @@ export type TextureViewDescriptor = ExplicitUndefined<
  *   });
  */
 export type ComputePipelineDescriptor = ExplicitUndefined<
-  Omit<Pick<GPUComputePipelineDescriptor, 'label' | 'layout' | 'compute'>, 'layout' | 'compute'>
+  Omit<Pick<GPUComputePipelineDescriptor, DescriptorField<'computePipeline'>>, 'layout' | 'compute'>
 > & {
   /**
    * Either `'auto'` for user-agent BGL inference or a forgeax
@@ -558,7 +524,7 @@ export type ComputePipelineDescriptor = ExplicitUndefined<
  *   }
  */
 export type QuerySetDescriptor = ExplicitUndefined<
-  Pick<GPUQuerySetDescriptor, 'label' | 'type' | 'count'>
+  Pick<GPUQuerySetDescriptor, DescriptorField<'querySet'>>
 >;
 
 /**
@@ -670,7 +636,7 @@ export type BindGroupDescriptor = ExplicitUndefined<
  *   };
  */
 export type PipelineLayoutDescriptor = ExplicitUndefined<
-  Omit<Pick<GPUPipelineLayoutDescriptor, 'label' | 'bindGroupLayouts'>, 'bindGroupLayouts'>
+  Omit<Pick<GPUPipelineLayoutDescriptor, DescriptorField<'pipelineLayout'>>, 'bindGroupLayouts'>
 > & {
   /**
    * Iterable of BindGroupLayout opaque handles (forgeax tightening: the
@@ -743,7 +709,7 @@ export type RenderPipelineDescriptor = ExplicitUndefined<
  * const desc: CommandEncoderDescriptor = { label: 'frame-encoder' };
  */
 export type CommandEncoderDescriptor = ExplicitUndefined<
-  Pick<GPUCommandEncoderDescriptor, 'label'>
+  Pick<GPUCommandEncoderDescriptor, DescriptorField<'commandEncoder'>>
 >;
 
 /**
@@ -1336,7 +1302,21 @@ export interface RhiInstance {
  *     requiredFeatures: ['timestamp-query'],
  *   });
  */
+/**
+ * Read-only GPU adapter identity projected from WebGPU `GPUAdapter.info`
+ * (or equivalent native/WASM backend metadata).
+ */
+export interface RhiAdapterInfo {
+  readonly vendor: string;
+  readonly architecture: string;
+  readonly device: string;
+  readonly description: string;
+  readonly isFallbackAdapter: boolean;
+}
+
 export interface RhiAdapter {
+  /** Read-only adapter identity snapshot, when provided by the backend. */
+  readonly info?: RhiAdapterInfo | undefined;
   /**
    * Read-only feature-name set (K-5).
    *
@@ -1417,13 +1397,7 @@ export interface RhiAdapter {
  * `undefined` explicitly while the shim distinguishes via `'x' in src`.
  */
 export type CanvasConfiguration = ExplicitUndefined<
-  Omit<
-    Pick<
-      GPUCanvasConfiguration,
-      'device' | 'format' | 'usage' | 'viewFormats' | 'colorSpace' | 'toneMapping' | 'alphaMode'
-    >,
-    'device'
-  >
+  Omit<Pick<GPUCanvasConfiguration, DescriptorField<'canvas'>>, 'device'>
 > & {
   /**
    * The forgeax RhiDevice the configured context binds to (D-S5 pattern: spec
@@ -1584,6 +1558,8 @@ export type {
 } from './pipeline-library';
 
 export interface RhiDevice {
+  /** Read-only identity of the adapter that created this device, when provided by the backend. */
+  readonly adapterInfo?: RhiAdapterInfo | undefined;
   /** Backend-owned exact pipeline reuse and portable startup preparation, when supported. */
   readonly pipelineLibrary?: import('./pipeline-library').PipelineLibrary;
   /** Hardware-probe layer (charter proposition 5). */
@@ -2518,7 +2494,6 @@ export function cubeArrayDepthFaceView(
   };
 }
 
-export { projectAdapterCapabilities } from './adapter-capabilities';
 export { bufferWriteRange, readBufferWriteRange } from './buffer-write-range';
 export * from './capability/multisample-render-probe';
 export { probeR32FloatRenderCapability } from './capability/r32float-render-probe';
@@ -2529,3 +2504,8 @@ export { ownPipelineLibrary } from './pipeline-library-source';
 export { PipelineRecipeState, pipelineDescriptorState } from './pipeline-recipe-state';
 export { createQueueCompletionHold, type QueueCompletionHold } from './queue-completion-hold';
 export * from './texture-copy-layout';
+export {
+  projectAdapterCapabilities,
+  projectAdapterInfo,
+  type RawAdapterInfoSource,
+} from './webgpu-dictionaries';

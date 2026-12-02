@@ -7,10 +7,6 @@ const standardSource = readFileSync(
   new URL('../default-standard-pbr.wgsl', import.meta.url),
   'utf8',
 );
-const skinSource = readFileSync(
-  new URL('../default-standard-pbr-skin.wgsl', import.meta.url),
-  'utf8',
-);
 
 describe('Standard reflection probe sampling contract', () => {
   it('uses one selected reflection slot for fallback environments and local box projection', () => {
@@ -25,11 +21,10 @@ describe('Standard reflection probe sampling contract', () => {
     expect(lightingSource).toContain(
       'sampleIblRadiance(reflectionDirection, roughness, sky.rotation, prefilterMap, prefilterSampler)',
     );
-    for (const root of [standardSource, skinSource]) {
-      expect(root).toContain('evaluateStandardEnvironment(');
-      expect(root).toContain('evaluateStandardClearcoatReflection(');
-      expect(root).not.toContain('@binding(47) var');
-    }
+    expect(standardSource).toContain('#ifdef SKINNING_ENABLED');
+    expect(standardSource).toContain('evaluateStandardEnvironment(');
+    expect(standardSource).toContain('evaluateStandardClearcoatReflection(');
+    expect(standardSource).not.toContain('@binding(47) var');
   });
 
   it('projects only the environment specular lobe for c=1 without removing diffuse light', () => {

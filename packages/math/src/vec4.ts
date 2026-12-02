@@ -16,8 +16,13 @@
 //          wiki/typescript-branded-types §7.2 factory template;
 //          wiki/gl-matrix-overview Out-param four ironclad rules.
 
-import { EPS_NORMALIZE } from './_internal/epsilon';
-import { lengthSq4, normalize4, lerp as scalarLerp, smoothDecayFactor } from './_internal/scalar';
+import {
+  EPS_NORMALIZE,
+  lengthSq4,
+  normalize4,
+  lerp as scalarLerp,
+  smoothDecayFactor,
+} from './_internal/scalar';
 import type { Vec4, Vec4Like } from './types';
 
 /** Create a Vec4 (zero vector by default). */

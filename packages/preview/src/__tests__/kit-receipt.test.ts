@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { validateCanonicalKitReceipt } from '../kit/receipt.js';
-import { CANONICAL_KIT_RECEIPT } from '../kit/receipt.test-fixtures.js';
+import { CANONICAL_KIT_RECEIPT } from './receipt.test-fixtures.js';
 
 describe('canonical preview kit receipt', () => {
   it('requires producer-owned source, recipe, cooked payload, and transport lineage', () => {

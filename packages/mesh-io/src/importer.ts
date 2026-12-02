@@ -1,3 +1,5 @@
+import { readFile, writeFile } from 'node:fs/promises';
+import { basename, dirname, extname, resolve } from 'node:path';
 import { packMeshBin } from '@forgeax/engine-geometry';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import {
@@ -6,13 +8,14 @@ import {
   ImportError,
   type ImportedAsset,
   type ImportResult,
+  type ImportSubAsset,
   type MaterialTextureValue,
   ok,
   type Result,
 } from '@forgeax/engine-types';
-import type { ImportedMesh } from './geometry.js';
+import { formatFailure, type ImportedMesh } from './geometry.js';
 import { type MeshSourcePackage, materialSourceKey, parseObjPackage } from './obj-package';
-import { parseStl, parseSvg } from './parse.js';
+import { parseStl, parseSvg } from './svg.js';
 
 export type MeshSourceFormat = 'obj' | 'stl' | 'svg';
 
@@ -35,6 +38,10 @@ export async function parseMeshSource(
 
 export function meshSourceKey(mesh: ImportedMesh): string {
   return `mesh:${encodeURIComponent(mesh.name)}`;
+}
+
+function importFail(expected: string, reason: string, hint: string): ImportResult {
+  return { ok: false, error: ImportError.internal(expected, { reason }, hint) };
 }
 
 function createMeshImporter(format: MeshSourceFormat) {
@@ -60,27 +67,17 @@ function createMeshImporter(format: MeshSourceFormat) {
           : 24,
       );
       if (!parsed.ok)
-        return {
-          ok: false,
-          error: ImportError.internal(
-            parsed.error.expected,
-            { reason: JSON.stringify(parsed.error.detail) },
-            parsed.error.hint,
-          ),
-        };
+        return importFail(
+          parsed.error.expected,
+          JSON.stringify(parsed.error.detail),
+          parsed.error.hint,
+        );
       const { meshes, materials, textures, dependencies } = parsed.value;
       try {
         const assets: ImportedAsset[] = [];
         const declarations = new Map(ctx.subAssets.map((row) => [row.sourceKey, row]));
         if (declarations.size !== ctx.subAssets.length)
-          return {
-            ok: false,
-            error: ImportError.internal(
-              'unique sourceKeys',
-              { reason: 'duplicate sourceKeys' },
-              'Reimport source sidecar',
-            ),
-          };
+          return importFail('unique sourceKeys', 'duplicate sourceKeys', 'Reimport source sidecar');
         for (const texture of textures) {
           const declaration = declarations.get(texture.sourceKey);
           if (declaration?.kind !== 'texture')
@@ -147,14 +144,11 @@ function createMeshImporter(format: MeshSourceFormat) {
             sourceMesh === undefined ||
             meshesByKey.size !== meshes.length
           )
-            return {
-              ok: false,
-              error: ImportError.internal(
-                'one named mesh for every declared sourceKey',
-                { reason: `unresolved or ambiguous ${declaration.sourceKey}` },
-                'Repair object names and reimport the source sidecar.',
-              ),
-            };
+            return importFail(
+              'one named mesh for every declared sourceKey',
+              `unresolved or ambiguous ${declaration.sourceKey}`,
+              'Repair object names and reimport the source sidecar.',
+            );
           const refs: { guid: string; sourceField: { fieldName: string; arrayIndex: number } }[] =
             [];
           const mesh = {
@@ -178,14 +172,11 @@ function createMeshImporter(format: MeshSourceFormat) {
             refs.map((ref) => ref.guid),
           );
           if (!packed.ok)
-            return {
-              ok: false,
-              error: ImportError.internal(
-                'canonical mesh-bin output',
-                { reason: packed.error.actual },
-                'Repair mesh source and reimport.',
-              ),
-            };
+            return importFail(
+              'canonical mesh-bin output',
+              String(packed.error.actual),
+              'Repair mesh source and reimport.',
+            );
           assets.push({
             guid: declaration.guid,
             kind: 'mesh',
@@ -216,14 +207,11 @@ function createMeshImporter(format: MeshSourceFormat) {
           },
         };
       } catch (cause) {
-        return {
-          ok: false,
-          error: ImportError.internal(
-            'complete valid OBJ material and image closure',
-            { reason: cause instanceof Error ? cause.message : String(cause) },
-            'Reimport source sidecar and repair missing dependencies.',
-          ),
-        };
+        return importFail(
+          'complete valid OBJ material and image closure',
+          cause instanceof Error ? cause.message : String(cause),
+          'Reimport source sidecar and repair missing dependencies.',
+        );
       }
     },
   };
@@ -232,3 +220,103 @@ function createMeshImporter(format: MeshSourceFormat) {
 export const objImporter = createMeshImporter('obj');
 export const stlImporter = createMeshImporter('stl');
 export const svgImporter = createMeshImporter('svg');
+
+interface MeshSidecar {
+  importer?: string;
+  source?: string;
+  subAssets?: (ImportSubAsset & { readonly sourceKey: string })[];
+  importSettings?: Record<string, unknown>;
+}
+
+function validateSidecar(
+  existing: MeshSidecar | undefined,
+  format: string,
+  path: string,
+): Result<void, AssetError> {
+  if (
+    existing !== undefined &&
+    (existing.importer !== format ||
+      existing.source !== basename(path) ||
+      !Array.isArray(existing.subAssets))
+  )
+    return formatFailure('meta', 'existing sidecar belongs to a different source or importer');
+  const declarations = existing?.subAssets ?? [];
+  if (
+    declarations.some(
+      (entry) =>
+        !['mesh', 'material', 'texture'].includes(entry.kind) ||
+        typeof entry.sourceKey !== 'string' ||
+        !AssetGuid.parse(entry.guid).ok,
+    ) ||
+    new Set(declarations.map((entry) => entry.guid)).size !== declarations.length ||
+    new Set(declarations.map((entry) => entry.sourceKey)).size !== declarations.length
+  )
+    return formatFailure(
+      'meta',
+      'existing sidecar requires unique valid mesh GUIDs and sourceKeys',
+    );
+  return ok(undefined);
+}
+
+/** Source admission creates/reuses authored identities; the Importer only consumes them. */
+export async function importMeshFile(
+  path: string,
+  dryRun = false,
+): Promise<
+  Result<
+    {
+      source: string;
+      metaPath: string;
+      subAssets: readonly (ImportSubAsset & { readonly sourceKey: string })[];
+    },
+    AssetError
+  >
+> {
+  const format = extname(path).slice(1).toLowerCase();
+  if (format !== 'obj' && format !== 'stl' && format !== 'svg')
+    return formatFailure('source', 'expected OBJ, STL or SVG');
+  try {
+    const metaPath = `${path}.meta.json`;
+    let existing: MeshSidecar | undefined;
+    try {
+      existing = JSON.parse(await readFile(metaPath, 'utf8'));
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code !== 'ENOENT')
+        return formatFailure('meta', 'existing sidecar is unreadable');
+    }
+    const sidecarOk = validateSidecar(existing, format, path);
+    if (!sidecarOk.ok) return sidecarOk;
+    const parsed = await parseMeshSource(
+      format,
+      await readFile(path),
+      async (uri) => readFile(resolve(dirname(path), uri)),
+      typeof existing?.importSettings?.curveSegments === 'number'
+        ? existing.importSettings.curveSegments
+        : 24,
+    );
+    if (!parsed.ok) return parsed;
+    const { meshes, materials, textures } = parsed.value;
+    const rows = [
+      ...meshes.map((mesh) => ({ sourceKey: meshSourceKey(mesh), kind: 'mesh' })),
+      ...materials.map((material) => ({ sourceKey: material.sourceKey, kind: 'material' })),
+      ...textures.map((texture) => ({ sourceKey: texture.sourceKey, kind: 'texture' })),
+    ];
+    if (new Set(rows.map((row) => row.sourceKey)).size !== rows.length)
+      return formatFailure('sourceKey', 'duplicate object names; give each object a unique name');
+    const previous = new Map(existing?.subAssets?.map((entry) => [entry.sourceKey, entry]));
+    const subAssets = rows.map(({ sourceKey, kind }, sourceIndex) => ({
+      guid: previous.get(sourceKey)?.guid ?? AssetGuid.format(AssetGuid.random()),
+      kind,
+      sourceKey,
+      sourceIndex,
+    }));
+    if (!dryRun)
+      await writeFile(
+        metaPath,
+        `${JSON.stringify({ ...existing, schemaVersion: 1, kind: 'external-asset-package', importer: format, source: basename(path), subAssets, importSettings: existing?.importSettings ?? {} }, null, 2)}\n`,
+      );
+    return ok({ source: path, metaPath, subAssets });
+  } catch (cause) {
+    return formatFailure('source', cause instanceof Error ? cause.message : String(cause));
+  }
+}

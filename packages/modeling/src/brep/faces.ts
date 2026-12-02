@@ -1,8 +1,8 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import type { ModelingError } from '../errors';
 import { pcurvePoint, pcurveTangent } from './curves';
 import { tally } from './ops';
-import { brepError, type Coedge, type Edge, type Face, type Shape } from './types';
+import { brepFail, type Coedge, type Edge, type Face, type Shape } from './types';
 import type { P2 } from './vec';
 
 /** Tolerance for comparing parameters that come from different closed-form pcurves. */
@@ -63,13 +63,11 @@ export interface GridFace {
 }
 
 function unsupported(f: number, why: string, kind?: string): Result<GridFace, ModelingError> {
-  return err(
-    brepError('brep-face-unsupported', `a rectangular (u, v) outer loop (${why})`, {
-      face: f,
-      reason: why,
-      ...(kind === undefined ? {} : { surface: kind }),
-    }),
-  );
+  return brepFail('brep-face-unsupported', `a rectangular (u, v) outer loop (${why})`, {
+    face: f,
+    reason: why,
+    ...(kind === undefined ? {} : { surface: kind }),
+  });
 }
 
 interface Run {

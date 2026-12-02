@@ -77,8 +77,9 @@ export function toQuat(out: Quat, e: Euler): Quat {
  * euler.fromQuat(out, q, 'XYZ');
  * ```
  */
+const SCRATCH_M3 = new Float32Array(9);
+
 export function fromQuat(out: Euler, q: QuatLike, order: EulerOrder): Euler {
-  // Expand q into a 3x3 column-major rotation matrix (matching the index convention of quat.fromRotationMatrix)
   const x = q[0] as number;
   const y = q[1] as number;
   const z = q[2] as number;
@@ -92,139 +93,63 @@ export function fromQuat(out: Euler, q: QuatLike, order: EulerOrder): Euler {
   const wx = w * x;
   const wy = w * y;
   const wz = w * z;
-
-  // mat3 column-major: m[col*3+row] → m00=col0row0, m01=col0row1, m10=col1row0...
-  // R[row][col] maps to m[col*3+row]:
-  //   R[0][0]=m00,R[0][1]=m10,R[0][2]=m20
-  //   R[1][0]=m01,R[1][1]=m11,R[1][2]=m21
-  //   R[2][0]=m02,R[2][1]=m12,R[2][2]=m22
-  const m = new Float32Array(9);
-  m[0] = 1 - 2 * (yy + zz);
-  m[1] = 2 * (xy + wz);
-  m[2] = 2 * (xz - wy);
-  m[3] = 2 * (xy - wz);
-  m[4] = 1 - 2 * (xx + zz);
-  m[5] = 2 * (yz + wx);
-  m[6] = 2 * (xz + wy);
-  m[7] = 2 * (yz - wx);
-  m[8] = 1 - 2 * (xx + yy);
-
-  return fromRotationMatrix(out, m, order);
+  SCRATCH_M3[0] = 1 - 2 * (yy + zz);
+  SCRATCH_M3[1] = 2 * (xy + wz);
+  SCRATCH_M3[2] = 2 * (xz - wy);
+  SCRATCH_M3[3] = 2 * (xy - wz);
+  SCRATCH_M3[4] = 1 - 2 * (xx + zz);
+  SCRATCH_M3[5] = 2 * (yz + wx);
+  SCRATCH_M3[6] = 2 * (xz + wy);
+  SCRATCH_M3[7] = 2 * (yz - wx);
+  SCRATCH_M3[8] = 1 - 2 * (xx + yy);
+  return fromRotationMatrix(out, SCRATCH_M3, order);
 }
 
-/**
- * out (Euler) = euler from a 3x3 rotation matrix m (column-major, length 9) in `order`. Returns out.
- *
- * Uses the Three.js Euler.setFromRotationMatrix formulas (intrinsic rotation + Hamilton convention).
- * Each of the 6 orders has an analytic formula; near gimbal-lock (middle axis sin/cos near ±1)
- * an equivalent branch is selected.
- *
- * @degrade gimbal lock → middle axis is fixed at ±π/2; the remaining two axes degenerate
- * (one is set to 0; the other absorbs the rotation).
- *
- * @example
- * ```ts
- * euler.fromRotationMatrix(out, mat3InstanceColumnMajor, 'XYZ');
- * ```
- */
+type AxisKey = 'x' | 'y' | 'z';
+// Column-major index map: _11=0 _21=1 _31=2 _12=3 _22=4 _32=5 _13=6 _23=7 _33=8
+// [midAxis, midIdx, midSign, aAxis, aSign, aNum, aDen, bAxis, bSign, bNum, bDen, gAxis, gSign, gNum, gDen, zeroAxis]
+type EulerSpec = readonly [
+  AxisKey,
+  number,
+  1 | -1,
+  AxisKey,
+  1 | -1,
+  number,
+  number,
+  AxisKey,
+  1 | -1,
+  number,
+  number,
+  AxisKey,
+  1 | -1,
+  number,
+  number,
+  AxisKey,
+];
+
+const EULER_SPECS: Readonly<Record<EulerOrder, EulerSpec>> = {
+  XYZ: ['y', 6, 1, 'x', -1, 7, 8, 'z', -1, 3, 0, 'x', 1, 5, 4, 'z'],
+  YXZ: ['x', 7, -1, 'y', 1, 6, 8, 'z', 1, 1, 4, 'y', -1, 2, 0, 'z'],
+  ZXY: ['x', 5, 1, 'y', -1, 2, 8, 'z', -1, 3, 4, 'z', 1, 1, 0, 'y'],
+  ZYX: ['y', 2, -1, 'x', 1, 5, 8, 'z', 1, 1, 0, 'z', -1, 3, 4, 'x'],
+  YZX: ['z', 1, 1, 'x', -1, 7, 4, 'y', -1, 2, 0, 'y', 1, 6, 8, 'x'],
+  XZY: ['z', 3, -1, 'x', 1, 5, 4, 'y', 1, 6, 0, 'x', -1, 7, 8, 'y'],
+};
+
 export function fromRotationMatrix(out: Euler, m: Mat3Like, order: EulerOrder): Euler {
-  // Column-major indexing (matches quat.fromRotationMatrix):
-  //   m00 m01 m02 = column 0 (col=0)'s row=0/1/2
-  //   m10 m11 m12 = column 1 (col=1)'s row=0/1/2
-  //   m20 m21 m22 = column 2 (col=2)'s row=0/1/2
-  // Mathematically R[row][col] = m[c*3 + r].
-  // Thus, in the Three.js formulas, m11 (R[0][0]) corresponds to our m[0],
-  //                                m12 (R[0][1]) corresponds to m[3],
-  //                                m13 (R[0][2]) corresponds to m[6],
-  //                                m21 (R[1][0]) corresponds to m[1], etc.
-  // For readability and alignment with Three.js naming, alias (_ij denotes R[i-1][j-1]):
-  const _11 = m[0] as number;
-  const _21 = m[1] as number;
-  const _31 = m[2] as number;
-  const _12 = m[3] as number;
-  const _22 = m[4] as number;
-  const _32 = m[5] as number;
-  const _13 = m[6] as number;
-  const _23 = m[7] as number;
-  const _33 = m[8] as number;
-
-  out.order = order;
-  switch (order) {
-    case 'XYZ':
-      out.y = Math.asin(clamp11(_13));
-      if (Math.abs(_13) < 1 - 1e-7) {
-        out.x = Math.atan2(-_23, _33);
-        out.z = Math.atan2(-_12, _11);
-      } else {
-        // gimbal lock
-        out.x = Math.atan2(_32, _22);
-        out.z = 0;
-      }
-      break;
-    case 'YXZ':
-      out.x = Math.asin(-clamp11(_23));
-      if (Math.abs(_23) < 1 - 1e-7) {
-        out.y = Math.atan2(_13, _33);
-        out.z = Math.atan2(_21, _22);
-      } else {
-        out.y = Math.atan2(-_31, _11);
-        out.z = 0;
-      }
-      break;
-    case 'ZXY':
-      out.x = Math.asin(clamp11(_32));
-      if (Math.abs(_32) < 1 - 1e-7) {
-        out.y = Math.atan2(-_31, _33);
-        out.z = Math.atan2(-_12, _22);
-      } else {
-        out.y = 0;
-        out.z = Math.atan2(_21, _11);
-      }
-      break;
-    case 'ZYX':
-      out.y = Math.asin(-clamp11(_31));
-      if (Math.abs(_31) < 1 - 1e-7) {
-        out.x = Math.atan2(_32, _33);
-        out.z = Math.atan2(_21, _11);
-      } else {
-        out.x = 0;
-        out.z = Math.atan2(-_12, _22);
-      }
-      break;
-    case 'YZX':
-      out.z = Math.asin(clamp11(_21));
-      if (Math.abs(_21) < 1 - 1e-7) {
-        out.x = Math.atan2(-_23, _22);
-        out.y = Math.atan2(-_31, _11);
-      } else {
-        out.x = 0;
-        out.y = Math.atan2(_13, _33);
-      }
-      break;
-    case 'XZY':
-      out.z = Math.asin(-clamp11(_12));
-      if (Math.abs(_12) < 1 - 1e-7) {
-        out.x = Math.atan2(_32, _22);
-        out.y = Math.atan2(_13, _11);
-      } else {
-        out.x = Math.atan2(-_23, _33);
-        out.y = 0;
-      }
-      break;
-    default:
-      // Silent fallback to 'XYZ' (same convention as quat.fromEuler D-P2)
-      out.y = Math.asin(clamp11(_13));
-      if (Math.abs(_13) < 1 - 1e-7) {
-        out.x = Math.atan2(-_23, _33);
-        out.z = Math.atan2(-_12, _11);
-      } else {
-        out.x = Math.atan2(_32, _22);
-        out.z = 0;
-      }
-      out.order = 'XYZ';
-      break;
+  const resolved: EulerOrder = Object.hasOwn(EULER_SPECS, order) ? order : 'XYZ';
+  const [midA, midI, midS, aA, aS, aN, aD, bA, bS, bN, bD, gA, gS, gN, gD, zA] =
+    EULER_SPECS[resolved];
+  const midVal = m[midI] as number;
+  out.order = resolved;
+  out[midA] = Math.asin(midS * clamp11(midVal));
+  if (Math.abs(midVal) < 1 - 1e-7) {
+    out[aA] = Math.atan2(aS * (m[aN] as number), m[aD] as number);
+    out[bA] = Math.atan2(bS * (m[bN] as number), m[bD] as number);
+  } else {
+    out[gA] = Math.atan2(gS * (m[gN] as number), m[gD] as number);
+    out[zA] = 0;
   }
-
   return out;
 }
 

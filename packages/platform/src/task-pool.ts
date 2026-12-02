@@ -9,15 +9,84 @@ import {
   type TaskSubmitOptions,
   taskAbortError,
 } from '@forgeax/engine-types';
-import { nowMs } from './clock.js';
-import {
-  awaitSlices,
-  createSliceControl,
-  drainSlices,
-  SLICE_CALLER,
-  type SliceRegistry,
-  tallySlices,
-} from './slices.js';
+import { nowMs } from './lifecycle.js';
+
+export interface SliceModule<I = unknown, P = unknown> {
+  prepare?(value: P): Promise<void> | void;
+  ready?(input: I): boolean;
+  run(input: I, index: number): void;
+}
+
+// biome-ignore lint/suspicious/noExplicitAny: kinds are heterogeneous.
+export type SliceRegistry = Readonly<Record<string, SliceModule<any, any>>>;
+
+export const SLICE_NEXT = 0;
+export const SLICE_FINISHED = 1;
+export const SLICE_STATE = 2;
+export const SLICE_DONE = -1;
+export const SLICE_FAILED = -2;
+export const SLICE_CALLER = 1;
+
+export function createSliceControl(count: number): Int32Array {
+  return new Int32Array(
+    new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * (SLICE_STATE + count)),
+  );
+}
+
+export function drainSlices(
+  control: Int32Array,
+  owner: number,
+  run: (index: number) => void,
+): unknown {
+  const count = control.length - SLICE_STATE;
+  let failure: unknown;
+  for (;;) {
+    const index = Atomics.add(control, SLICE_NEXT, 1);
+    if (index >= count) return failure;
+    Atomics.store(control, SLICE_STATE + index, owner);
+    let state = SLICE_DONE;
+    try {
+      run(index);
+    } catch (cause) {
+      state = SLICE_FAILED;
+      failure ??= cause;
+    }
+    Atomics.store(control, SLICE_STATE + index, state);
+    if (Atomics.add(control, SLICE_FINISHED, 1) === count - 1)
+      Atomics.notify(control, SLICE_FINISHED);
+  }
+}
+
+export function awaitSlices(control: Int32Array, deadline: number, now: () => number): boolean {
+  const count = control.length - SLICE_STATE;
+  for (;;) {
+    const finished = Atomics.load(control, SLICE_FINISHED);
+    if (finished >= count) return true;
+    const left = deadline - now();
+    if (left <= 0) return false;
+    Atomics.wait(control, SLICE_FINISHED, finished, left);
+  }
+}
+
+export interface SliceTally {
+  readonly completed: number;
+  readonly failed: number;
+  readonly running: ReadonlySet<number>;
+}
+
+export function tallySlices(control: Int32Array): SliceTally {
+  const count = control.length - SLICE_STATE;
+  const running = new Set<number>();
+  let completed = 0;
+  let failed = 0;
+  for (let index = 0; index < count; index++) {
+    const state = Atomics.load(control, SLICE_STATE + index);
+    if (state === SLICE_DONE) completed++;
+    else if (state === SLICE_FAILED) failed++;
+    else if (state > 0) running.add(state);
+  }
+  return { completed, failed, running };
+}
 
 /** Pool to Worker messages. `shared` accompanies a kind's first run on a Worker. */
 export type TaskPoolToWorkerMessage =
@@ -135,9 +204,7 @@ export function defaultTaskWorkerCount(
   return Math.max(1, Math.min(hardwareConcurrency - 3, 4));
 }
 
-function defaultYield(resume: () => void): void {
-  setTimeout(resume, 0);
-}
+const defaultYield = (resume: () => void) => setTimeout(resume, 0);
 
 /** Errors cross realms as structured clones; fall back to their message. */
 export function cloneableTaskError(cause: unknown): unknown {
@@ -157,25 +224,76 @@ export function reviveTaskError(error: unknown): Error {
   return revived;
 }
 
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (cause: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function bindAbortSignal(
+  signal: AbortSignal | undefined,
+  result: Promise<unknown>,
+  onAbort: () => void,
+): void {
+  if (signal === undefined) return;
+  signal.addEventListener('abort', onAbort, { once: true });
+  const detach = () => signal.removeEventListener('abort', onAbort);
+  void result.then(detach, detach);
+}
+
+const createTaskContext = (
+  control: { aborted: boolean },
+  slicer: ReturnType<typeof createSlicer>,
+): TaskContext => ({
+  get aborted() {
+    return control.aborted;
+  },
+  yield: () => slicer.yield(),
+});
+
+function safePost<M>(target: { postMessage(message: M): void } | undefined, message: M): boolean {
+  try {
+    target?.postMessage(message);
+    return target !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+const deliverReply = (reply: MessagePort, out: TaskResult<unknown>) => {
+  reply.postMessage({ value: out.value }, [...(out.transfer ?? [])]);
+  reply.close();
+};
+
+const optionalTaskMeta = (opts: {
+  readonly priority?: TaskPriority;
+  readonly debugName?: string;
+}) => ({
+  ...(opts.priority === undefined ? {} : { priority: opts.priority }),
+  ...(opts.debugName === undefined ? {} : { debugName: opts.debugName }),
+});
+
 /** Time-sliced checkpoint shared by inline runs and Worker runs. */
 function createSlicer(now: () => number, sliceMs: number, yieldTask: (resume: () => void) => void) {
   let sliceStart = now();
   return {
-    restart(): void {
+    restart: () => {
       sliceStart = now();
     },
-    expired(): boolean {
-      return now() - sliceStart >= sliceMs;
-    },
-    yield(): Promise<void> {
-      if (now() - sliceStart < sliceMs) return Promise.resolve();
-      return new Promise((resolve) =>
-        yieldTask(() => {
-          sliceStart = now();
-          resolve();
-        }),
-      );
-    },
+    expired: () => now() - sliceStart >= sliceMs,
+    yield: (): Promise<void> =>
+      now() - sliceStart < sliceMs
+        ? Promise.resolve()
+        : new Promise((resolve) =>
+            yieldTask(() => {
+              sliceStart = now();
+              resolve();
+            }),
+          ),
   };
 }
 
@@ -274,13 +392,16 @@ export function createTaskPool(options: TaskPoolOptions): TaskPool {
       ? new Error(`task kind '${kind}' requires a Worker`)
       : state.failure;
 
+  const clearTaskPayload = (task: Task): void => {
+    task.input = undefined;
+    task.transfer = [];
+    task.reply = undefined;
+  };
   const settle = (task: Task): boolean => {
     if (task.settled) return false;
     task.settled = true;
-    task.input = undefined;
-    task.transfer = [];
     task.reply?.close();
-    task.reply = undefined;
+    clearTaskPayload(task);
     return true;
   };
   const fail = (task: Task, cause: unknown): void => {
@@ -386,14 +507,8 @@ export function createTaskPool(options: TaskPoolOptions): TaskPool {
   };
 
   /** A message whose loss only costs this Worker its share of slice work. */
-  const post = (slot: Slot, message: TaskPoolToWorkerMessage): boolean => {
-    try {
-      (slot.link as TaskWorkerLink).postMessage(message);
-      return true;
-    } catch {
-      return false;
-    }
-  };
+  const post = (slot: Slot, message: TaskPoolToWorkerMessage): boolean =>
+    safePost(slot.link, message);
 
   const started = (): Slot[] => [...slots].filter((slot) => slot.startup === undefined);
 
@@ -455,9 +570,7 @@ export function createTaskPool(options: TaskPoolOptions): TaskPool {
       ...(first && state.shared !== undefined ? { shared: state.shared } : {}),
       ...(task.reply === undefined ? {} : { reply: task.reply }),
     };
-    task.input = undefined;
-    task.transfer = [];
-    task.reply = undefined;
+    clearTaskPayload(task);
     try {
       (slot.link as TaskWorkerLink).postMessage(message, transfer);
     } catch (cause) {
@@ -472,17 +585,9 @@ export function createTaskPool(options: TaskPoolOptions): TaskPool {
     state.inFlight++;
     const control = { aborted: false };
     task.control = control;
-    const context: TaskContext = {
-      get aborted() {
-        return control.aborted;
-      },
-      yield: () => slicer.yield(),
-    };
-    const input = task.input;
-    const reply = task.reply;
-    task.input = undefined;
-    task.transfer = [];
-    task.reply = undefined;
+    const context = createTaskContext(control, slicer);
+    const { input, reply } = task;
+    clearTaskPayload(task);
     try {
       // biome-ignore lint/suspicious/noExplicitAny: kinds are heterogeneous.
       const module = state.module as TaskModule<any, any, any>;
@@ -497,8 +602,7 @@ export function createTaskPool(options: TaskPoolOptions): TaskPool {
       release(inline);
       if (control.aborted || task.settled) return;
       if (reply !== undefined) {
-        reply.postMessage({ value: out.value }, [...(out.transfer ?? [])]);
-        reply.close();
+        deliverReply(reply, out);
         succeed(task, undefined);
       } else succeed(task, out.value);
     } catch (cause) {
@@ -591,15 +695,7 @@ export function createTaskPool(options: TaskPoolOptions): TaskPool {
     fail(task, taskAbortError());
     if (queued) return true;
     if (task.control !== undefined) task.control.aborted = true;
-    for (const slot of slots) {
-      if (slot.task === task) {
-        try {
-          slot.link?.postMessage({ t: 'cancel', id: task.id });
-        } catch {
-          // The result is discarded regardless.
-        }
-      }
-    }
+    for (const slot of slots) if (slot.task === task) post(slot, { t: 'cancel', id: task.id });
     return false;
   };
 
@@ -662,12 +758,7 @@ export function createTaskPool(options: TaskPoolOptions): TaskPool {
     },
     parallelFor,
     submit<I, O>(kind: string, input: I, submitOptions: TaskSubmitOptions = {}): TaskHandle<O> {
-      let resolve!: (value: unknown) => void;
-      let reject!: (cause: unknown) => void;
-      const result = new Promise<O>((res, rej) => {
-        resolve = res as (value: unknown) => void;
-        reject = rej;
-      });
+      const { promise: result, resolve, reject } = createDeferred<O>();
       const task: Task = {
         id: nextId++,
         kind,
@@ -679,27 +770,16 @@ export function createTaskPool(options: TaskPoolOptions): TaskPool {
         settled: false,
         started: false,
         control: undefined,
-        resolve,
+        resolve: resolve as (value: unknown) => void,
         reject,
       };
       const handle: TaskHandle<O> = { result, cancel: () => cancel(task) };
       const signal = submitOptions.signal;
-      if (disposed) {
-        fail(task, new Error('task pool disposed'));
+      if (disposed || signal?.aborted) {
+        fail(task, disposed ? new Error('task pool disposed') : taskAbortError());
         return handle;
       }
-      if (signal?.aborted) {
-        fail(task, taskAbortError());
-        return handle;
-      }
-      if (signal !== undefined) {
-        const onAbort = () => cancel(task);
-        signal.addEventListener('abort', onAbort, { once: true });
-        void result.then(
-          () => signal.removeEventListener('abort', onAbort),
-          () => signal.removeEventListener('abort', onAbort),
-        );
-      }
+      bindAbortSignal(signal, result, () => cancel(task));
       const state = kindState(kind);
       const failure = taskFailure(kind, state);
       if (failure !== undefined) {
@@ -810,12 +890,7 @@ export function serveTaskWorker(
     }
     const control = { aborted: false };
     running.set(message.id, control);
-    const context: TaskContext = {
-      get aborted() {
-        return control.aborted;
-      },
-      yield: () => slicer.yield(),
-    };
+    const context = createTaskContext(control, slicer);
     void (async () => {
       try {
         const module = await moduleFor(message.kind, message.shared);
@@ -823,8 +898,7 @@ export function serveTaskWorker(
         const out: TaskResult<unknown> = await module.run(message.input, context);
         if (control.aborted) port.postMessage({ t: 'done', id: message.id });
         else if (message.reply !== undefined) {
-          message.reply.postMessage({ value: out.value }, [...(out.transfer ?? [])]);
-          message.reply.close();
+          deliverReply(message.reply, out);
           port.postMessage({ t: 'done', id: message.id, delivered: true });
         } else
           port.postMessage({ t: 'done', id: message.id, value: out.value }, [
@@ -890,31 +964,18 @@ export function createTaskClient(port: TaskPortLike): TaskClient {
   return {
     submit<I, O>(kind: string, input: I, options: TaskSubmitOptions = {}): TaskHandle<O> {
       const id = nextId++;
-      let resolve!: (value: O) => void;
-      let reject!: (cause: unknown) => void;
-      const result = new Promise<O>((res, rej) => {
-        resolve = res;
-        reject = rej;
-      });
+      const { promise: result, resolve, reject } = createDeferred<O>();
       const cancel = (): boolean => {
         const entry = pending.get(id);
         if (entry === undefined) return false;
         pending.delete(id);
         entry.reply.close();
-        try {
-          port.postMessage({ t: 'cancel', id } satisfies TaskClientMessage);
-        } catch {
-          // The dispatcher is gone; nothing remains to withdraw.
-        }
+        safePost<TaskClientMessage>(port, { t: 'cancel', id });
         entry.reject(taskAbortError());
         return true;
       };
-      if (disposed) {
-        reject(new Error('task client disposed'));
-        return { result, cancel };
-      }
-      if (options.signal?.aborted) {
-        reject(taskAbortError());
+      if (disposed || options.signal?.aborted) {
+        reject(disposed ? new Error('task client disposed') : taskAbortError());
         return { result, cancel };
       }
       const channel = new MessageChannel();
@@ -935,8 +996,7 @@ export function createTaskClient(port: TaskPortLike): TaskClient {
             input,
             transfer,
             reply: channel.port2,
-            ...(options.priority === undefined ? {} : { priority: options.priority }),
-            ...(options.debugName === undefined ? {} : { debugName: options.debugName }),
+            ...optionalTaskMeta(options),
           } satisfies TaskClientMessage,
           [...transfer, channel.port2],
         );
@@ -945,15 +1005,7 @@ export function createTaskClient(port: TaskPortLike): TaskClient {
         reply.close();
         reject(cause);
       }
-      if (options.signal !== undefined) {
-        const signal = options.signal;
-        const onAbort = () => cancel();
-        signal.addEventListener('abort', onAbort, { once: true });
-        void result.then(
-          () => signal.removeEventListener('abort', onAbort),
-          () => signal.removeEventListener('abort', onAbort),
-        );
-      }
+      bindAbortSignal(options.signal, result, cancel);
       return { result, cancel };
     },
     dispose(): void {
@@ -983,23 +1035,18 @@ export function serveTaskClient(port: TaskPortLike, executor: TaskExecutor): () 
     const handle = executor.submit<unknown, unknown>(message.kind, message.input, {
       transfer: message.transfer,
       replyTo: message.reply,
-      ...(message.priority === undefined ? {} : { priority: message.priority }),
-      ...(message.debugName === undefined ? {} : { debugName: message.debugName }),
+      ...optionalTaskMeta(message),
     });
     handles.set(message.id, handle);
     handle.result.then(
       () => handles.delete(message.id),
       (cause: unknown) => {
         handles.delete(message.id);
-        try {
-          port.postMessage({
-            t: 'fail',
-            id: message.id,
-            error: cloneableTaskError(cause),
-          } satisfies TaskServerMessage);
-        } catch {
-          // The client is gone.
-        }
+        safePost<TaskServerMessage>(port, {
+          t: 'fail',
+          id: message.id,
+          error: cloneableTaskError(cause),
+        });
       },
     );
   };

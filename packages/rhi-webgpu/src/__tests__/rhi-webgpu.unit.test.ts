@@ -814,6 +814,30 @@ import { createMockGpu, type MockCapture, makeShaderError } from './__mocks__/gp
   // Anchors: requirements §IN-1 / §AC-01 / §AC-07(b) / boundary case row 3;
   //          research §1.1 + §9 error code mapping; plan-strategy §4.2 + K-10.
   describe('w04 createTextureView - verbatim pass-through of 9 TextureViewDescriptor fields', () => {
+    it('retains view formats from a one-shot iterable after native texture creation consumes it', async () => {
+      const adapter = await createMockGpu().requestAdapter();
+      if (adapter === null) throw new Error('missing mock adapter');
+      const raw = await adapter.requestDevice();
+      const createTexture = raw.createTexture.bind(raw);
+      raw.createTexture = (descriptor) => {
+        const viewFormats = Array.from(descriptor.viewFormats ?? []);
+        return createTexture({ ...descriptor, viewFormats });
+      };
+      const { device } = makeRhiDevice(raw as unknown as GPUDevice);
+      const viewFormats: GPUTextureFormat[] = ['rgba8unorm-srgb'];
+      const iterator = viewFormats.values();
+      viewFormats[Symbol.iterator] = () => iterator;
+      const texture = device
+        .createTexture({
+          size: [1, 1],
+          format: 'rgba8unorm',
+          usage: TEXTURE_BINDING,
+          viewFormats,
+        })
+        .unwrap();
+      expect(device.createTextureView(texture, { format: 'rgba8unorm-srgb' }).ok).toBe(true);
+    });
+
     it('passes through label / format / dimension / usage / aspect / mip / array layer fields', async () => {
       const gpu = createMockGpu();
       const r = await (await requestAdapterFrom(gpu)).unwrap().requestDevice();
@@ -1346,7 +1370,7 @@ import { createMockGpu, type MockCapture, makeShaderError } from './__mocks__/gp
     const nodeUrl = await import('node:url');
     const here = nodePath.dirname(nodeUrl.fileURLToPath(import.meta.url));
     const srcDir = nodePath.resolve(here, '..');
-    return (['index.ts', 'device.ts', 'errors.ts'] as const).map((name): string =>
+    return (['index.ts', 'device.ts'] as const).map((name): string =>
       nodeFs.readFileSync(nodePath.join(srcDir, name), 'utf8'),
     );
   }

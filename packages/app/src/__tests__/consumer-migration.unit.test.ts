@@ -21,7 +21,7 @@ describe('callback consumer migration', () => {
 
   it('uses the receipt-bound renderer host contract', () => {
     const source = [
-      readFileSync(new URL('../create-app.ts', import.meta.url), 'utf8'),
+      readFileSync(new URL('../app-assembly.ts', import.meta.url), 'utf8'),
       readFileSync(new URL('../internal/frame-loop.ts', import.meta.url), 'utf8'),
     ].join('\n');
     expect(source).toContain('renderer.attach(');

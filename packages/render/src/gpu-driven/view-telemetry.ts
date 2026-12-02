@@ -29,17 +29,14 @@ export function decodeCullingCounts(
 } {
   let texelCulled = 0;
   let cameraCulled = 0;
-  for (let batchIndex = 0; batchIndex < copy.plan.batches.length; batchIndex += 1) {
-    const offset = batchIndex * COUNTER_STRIDE;
-    texelCulled += values.getUint32(offset + TEXEL_CULLED_COUNTER_OFFSET * 4, true);
-    cameraCulled += values.getUint32(offset + CAMERA_CULLED_COUNTER_OFFSET * 4, true);
-  }
   const producer = copy.submit?.cullingProducer;
-  if (producer === undefined) return { texelCulled, cameraCulled };
   let visible = 0;
   let overflow = false;
   for (let batchIndex = 0; batchIndex < copy.plan.batches.length; batchIndex += 1) {
     const offset = batchIndex * COUNTER_STRIDE;
+    texelCulled += values.getUint32(offset + TEXEL_CULLED_COUNTER_OFFSET * 4, true);
+    cameraCulled += values.getUint32(offset + CAMERA_CULLED_COUNTER_OFFSET * 4, true);
+    if (producer === undefined) continue;
     const batchOverflow = values.getUint32(offset + 4, true) !== 0;
     overflow ||= batchOverflow;
     if (!batchOverflow) {
@@ -49,6 +46,7 @@ export function decodeCullingCounts(
       );
     }
   }
+  if (producer === undefined) return { texelCulled, cameraCulled };
   return {
     texelCulled,
     cameraCulled,
@@ -83,35 +81,32 @@ export function decodeLodSelection(
   let frustumCulled = 0;
   let occlusionCulled = 0;
   let lateVisible = 0;
-  const actualMembers: Array<{
-    readonly batchId: number;
-    readonly primitiveIndex: number;
-    readonly generation: number;
-    readonly drawItemIndex: number;
-    readonly instanceOrdinal: number;
-  }> = [];
-  const histogram = new Map<number, number>();
-  let batchIndex = 0;
+  const actualMembers: GpuDrivenLodSelectionInspection['actualMembers'][number][] = [];
+  type HistogramEntry = GpuDrivenLodSelectionInspection['lodHistogram'][number];
+  const levelCounts: number[] = [];
   let firstCandidate = 0;
-  for (const batch of plan.batches) {
-    const offset = batchIndex++ * COUNTER_STRIDE;
+  const batches = plan.batches.map((batch, batchIndex) => {
+    const offset = batchIndex * COUNTER_STRIDE;
     const batchOverflow = values.getUint32(offset + 4, true) !== 0;
     const batchVisible = batchOverflow
       ? 0
-      : Math.min(values.getUint32(offset, true), batch?.visibleCapacity ?? 0);
+      : Math.min(values.getUint32(offset, true), batch.visibleCapacity);
     // Visible items carry their candidate row (z) in the submitted plan, so
     // each record names the (slot, generation) encoded with this copy and
     // never consults the current allocation; joins drop stale generations.
     const batchFirst = firstCandidate;
     firstCandidate += batch.candidates.length;
-    const levels = batch === undefined || batchOverflow ? 0 : batchLodLevelCount(batch);
+    const levels = batchOverflow ? 0 : batchLodLevelCount(batch);
     for (let level = 0; level < levels; level += 1) {
-      if (batch === undefined) break;
       const segmentBase = batch.visibleBase + level * batchLevelStride(batch);
       const segmentVisible = Math.min(
         values.getUint32(offset + (LEVEL_VISIBLE_COUNTER_OFFSET + level) * 4, true),
         batch.visibleCapacity,
       );
+      if (copy.occlusion) {
+        const early = values.getUint32(offset + (EARLY_VISIBLE_COUNTER_OFFSET + level) * 4, true);
+        lateVisible += Math.max(0, segmentVisible - early);
+      }
       for (let visibleIndex = 0; visibleIndex < segmentVisible; visibleIndex += 1) {
         const visibleOffset = batchCapacity * COUNTER_STRIDE + (segmentBase + visibleIndex) * 16;
         const ordinal = values.getUint32(visibleOffset + 8, true) - batchFirst;
@@ -137,21 +132,29 @@ export function decodeLodSelection(
     texelCulled += values.getUint32(offset + TEXEL_CULLED_COUNTER_OFFSET * 4, true);
     cameraCulled += values.getUint32(offset + CAMERA_CULLED_COUNTER_OFFSET * 4, true);
     frustumCulled += values.getUint32(offset + FRUSTUM_CULLED_COUNTER_OFFSET * 4, true);
-    if (copy.occlusion && !batchOverflow && batch !== undefined) {
+    if (copy.occlusion && !batchOverflow) {
       occlusionCulled += values.getUint32(offset + OCCLUSION_CULLED_COUNTER_OFFSET * 4, true);
-      for (let level = 0; level < batchLodLevelCount(batch); level += 1) {
-        const total = Math.min(
-          values.getUint32(offset + (LEVEL_VISIBLE_COUNTER_OFFSET + level) * 4, true),
-          batch.visibleCapacity,
-        );
-        const early = values.getUint32(offset + (EARLY_VISIBLE_COUNTER_OFFSET + level) * 4, true);
-        lateVisible += Math.max(0, total - early);
-      }
     }
+    const batchHistogram: HistogramEntry[] = [];
     for (let level = 0; level < LOD_ROW_CAPACITY; level += 1) {
       const count = values.getUint32(offset + (LOD_COUNTER_OFFSET + level) * 4, true);
-      if (count > 0) histogram.set(level, (histogram.get(level) ?? 0) + count);
+      if (count === 0) continue;
+      levelCounts[level] = (levelCounts[level] ?? 0) + count;
+      batchHistogram.push(Object.freeze({ level, count }));
     }
+    return Object.freeze({
+      batchId: batch.batchId,
+      candidateCount: batch.candidates.length,
+      visible: batchVisible,
+      occluded: Math.max(0, batch.candidates.length - batchVisible),
+      overflow: batchOverflow,
+      lodHistogram: Object.freeze(batchHistogram),
+    });
+  });
+  const lodHistogram: HistogramEntry[] = [];
+  for (let level = 0; level < levelCounts.length; level += 1) {
+    const count = levelCounts[level];
+    if (count !== undefined) lodHistogram.push(Object.freeze({ level, count }));
   }
   const candidateCount = plan.candidateCount;
   const surfaceReadback = copy.surfaceReadbackSnapshot?.();
@@ -182,37 +185,8 @@ export function decodeLodSelection(
     // indirect-capacity overflow as occluded.
     occluded: Math.max(0, candidateCount - visible),
     overflow,
-    lodHistogram: Object.freeze(
-      [...histogram.entries()]
-        .sort(([left], [right]) => left - right)
-        .map(([level, count]) => Object.freeze({ level, count })),
-    ),
-    batches: Object.freeze(
-      plan.batches.map((batch, batchIndex) => {
-        const offset = batchIndex * COUNTER_STRIDE;
-        const batchHistogram = new Map<number, number>();
-        for (let level = 0; level < LOD_ROW_CAPACITY; level += 1) {
-          const count = values.getUint32(offset + (LOD_COUNTER_OFFSET + level) * 4, true);
-          if (count > 0) batchHistogram.set(level, count);
-        }
-        const batchOverflow = values.getUint32(offset + 4, true) !== 0;
-        const batchVisible = batchOverflow
-          ? 0
-          : Math.min(values.getUint32(offset, true), batch.visibleCapacity);
-        return Object.freeze({
-          batchId: batch.batchId,
-          candidateCount: batch.candidates.length,
-          visible: batchVisible,
-          occluded: Math.max(0, batch.candidates.length - batchVisible),
-          overflow: batchOverflow,
-          lodHistogram: Object.freeze(
-            [...batchHistogram.entries()]
-              .sort(([left], [right]) => left - right)
-              .map(([level, count]) => Object.freeze({ level, count })),
-          ),
-        });
-      }),
-    ),
+    lodHistogram: Object.freeze(lodHistogram),
+    batches: Object.freeze(batches),
     geometryWork,
     rootGeometryWork,
     texelCulled,

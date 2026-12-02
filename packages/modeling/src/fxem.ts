@@ -1,5 +1,5 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { type ModelingError, modelingError } from './errors';
+import { ok, type Result } from '@forgeax/engine-types';
+import { failedPrecondition, type ModelingError } from './errors';
 import { CORNER_CHANNEL_DIMENSIONS, type CornerChannelName, EditMesh } from './mesh';
 
 /** Snapshots of poisoned sessions, by byte identity, with the session's first failure. */
@@ -19,13 +19,10 @@ export function notePoisonedSnapshot(bytes: Uint8Array, cause: ModelingError): v
 export function checkSnapshotOperand(bytes: Uint8Array): Result<void, ModelingError> {
   const cause = poisonedSnapshots.get(bytes);
   if (cause === undefined) return ok(undefined);
-  return err(
-    modelingError(
-      'model-precondition',
-      'the operand snapshot comes from a session that is not poisoned',
-      { cause: cause.code, expected: cause.expected },
-      'fix the operand session first; its first failure is in detail.cause',
-    ),
+  return failedPrecondition(
+    'the operand snapshot comes from a session that is not poisoned',
+    { cause: cause.code, expected: cause.expected },
+    'fix the operand session first; its first failure is in detail.cause',
   );
 }
 
@@ -86,7 +83,7 @@ function align(n: number): number {
  * bytes regardless of edit history; holes, free lists and generations never persist.
  */
 export function encodeSnapshot(source: EditMesh): Uint8Array {
-  return encodeSnapshotWithMaps(source).bytes;
+  return encodeCompactedSnapshot(source.compact());
 }
 
 /** Keep provenance remaps tied to the exact canonical bytes from one compaction. */
@@ -95,11 +92,50 @@ export function encodeSnapshotWithMaps(source: EditMesh): {
   vertexMap: Int32Array;
   faceMap: Int32Array;
 } {
-  const { mesh, vertexMap, faceMap } = source.compact();
-  return { bytes: encodeCanonical(mesh), vertexMap, faceMap };
+  const compacted = source.compact();
+  return {
+    bytes: encodeCompactedSnapshot(compacted),
+    vertexMap: compacted.vertexMap,
+    faceMap: compacted.faceMap,
+  };
 }
 
-function encodeCanonical(mesh: EditMesh): Uint8Array {
+/** Publish source-face IDs in the same canonical face order as the encoded surface. */
+export function encodeSnapshotWithFaceSources(
+  mesh: EditMesh,
+  source: ArrayLike<number>,
+  sourceCount = Infinity,
+) {
+  const { bytes, faceMap } = encodeSnapshotWithMaps(mesh);
+  const face = new Int32Array(mesh.faceCount).fill(-1);
+  for (let f = 0; f < faceMap.length; f++) {
+    const target = faceMap[f] as number;
+    const id = source[f] as number;
+    if (target >= 0 && id >= 0 && id < sourceCount) face[target] = id;
+  }
+  return { bytes, face };
+}
+
+/**
+ * Fast non-canonical snapshot encoding for read-only analysis jobs. When `source`
+ * already has dense vertex/edge/face slots (no free-list holes), serializes its
+ * SoA buffers directly in O(N) without cloning or sorting face loops; otherwise
+ * falls back to `encodeSnapshotWithMaps`.
+ */
+export function encodeDenseSnapshotWithMaps(source: EditMesh): {
+  bytes: Uint8Array;
+  faceMap?: Int32Array;
+} {
+  const { freeVertices, freeEdges, freeFaces } = source._bookkeeping();
+  if (freeVertices.length === 0 && freeEdges.length === 0 && freeFaces.length === 0) {
+    return { bytes: encodeCompactedSnapshot({ mesh: source } as ReturnType<EditMesh['compact']>) };
+  }
+  const { bytes, faceMap } = encodeSnapshotWithMaps(source);
+  return { bytes, faceMap };
+}
+
+/** The caller transfers ownership of the compacted mesh to its immutable snapshot. */
+export function encodeCompactedSnapshot({ mesh }: ReturnType<EditMesh['compact']>): Uint8Array {
   const v = mesh.vertexHighWater;
   const h = mesh.halfHighWater;
   const f = mesh.faceHighWater;
@@ -163,17 +199,15 @@ function invalid(
   reason: string,
   detail: Record<string, unknown> = {},
 ): Result<never, ModelingError> {
-  return err(
-    modelingError(
-      'model-precondition',
-      `a valid FXEM v${FXEM_VERSION} snapshot (${reason})`,
-      detail,
-    ),
-  );
+  return failedPrecondition(`a valid FXEM v${FXEM_VERSION} snapshot (${reason})`, detail);
 }
 
 /** Element type each numbered section must carry; the decoder never infers it from the bytes. */
-type PayloadType = (new (b: ArrayBuffer) => Payload) & { readonly BYTES_PER_ELEMENT: number };
+type PayloadType = (new (
+  buffer: ArrayBufferLike,
+  offset: number,
+  length: number,
+) => Payload) & { readonly BYTES_PER_ELEMENT: number };
 
 const SECTION_TYPES: Record<number, PayloadType> = {
   [SECTION.position]: Float64Array,
@@ -244,7 +278,8 @@ function decodeChecked(bytes: Uint8Array): Result<EditMesh, ModelingError> {
   const count = view.getUint32(20, true);
   if (HEADER_BYTES + count * ENTRY_BYTES > bytes.byteLength)
     return invalid('truncated section table');
-  const sections = new Map<number, Uint8Array>();
+  const sections = new Map<number, Payload>();
+  const owned = bytes.buffer instanceof ArrayBuffer;
   for (let i = 0; i < count; i++) {
     const entry = HEADER_BYTES + i * ENTRY_BYTES;
     const kind = view.getUint32(entry, true);
@@ -258,16 +293,20 @@ function decodeChecked(bytes: Uint8Array): Result<EditMesh, ModelingError> {
     const size = type.BYTES_PER_ELEMENT;
     if (elem !== size || length % size !== 0 || view.getUint32(entry + 8, true) * size !== length)
       return invalid('section shape', { kind });
-    sections.set(kind, bytes.slice(start, start + length));
+    const offset = bytes.byteOffset + start;
+    // Borrow aligned transport bytes for validation and replay. Snapshot each shared or unaligned section.
+    const data =
+      owned && offset % size === 0
+        ? new type(bytes.buffer, offset, length / size)
+        : new type(new Uint8Array(bytes.subarray(start, start + length)).buffer, 0, length / size);
+    sections.set(kind, data);
   }
   const read = <T extends Payload>(kind: number, length: number): T | undefined => {
-    const raw = sections.get(kind);
-    if (raw === undefined) return undefined;
-    const type = SECTION_TYPES[kind] as unknown as new (b: ArrayBuffer) => T;
-    const out = new type(raw.buffer as ArrayBuffer);
-    return out.length === length ? out : undefined;
+    const data = sections.get(kind);
+    return data?.length === length ? (data as T) : undefined;
   };
-  const strings = parseStrings(sections.get(SECTION.strings) ?? new Uint8Array(0));
+  const rawStrings = sections.get(SECTION.strings);
+  const strings = rawStrings instanceof Uint8Array ? parseStrings(rawStrings) : undefined;
   if (strings === undefined) return invalid('strings section');
   const tagWords = Math.max(1, Math.ceil(strings.tags.length / 32));
   if (strings.tagWords !== tagWords) return invalid('tag words', { tagWords: strings.tagWords });
@@ -333,25 +372,24 @@ function decodeChecked(bytes: Uint8Array): Result<EditMesh, ModelingError> {
   for (const name of strings.materials) mesh.materialNames.push(name);
   for (let i = 0; i < v; i++)
     mesh.addVertex(pos[i * 3] as number, pos[i * 3 + 1] as number, pos[i * 3 + 2] as number);
+  const loop: number[] = [];
   for (let face = 0; face < f; face++) {
-    const loop: number[] = [];
     let half = fHalf[face] as number;
     const length = fLen[face] as number;
+    loop.length = length;
     for (let i = 0; i < length; i++) {
       if (half < 0) return invalid('face loop', { face });
-      loop.push(hVert[half] as number);
+      loop[i] = hVert[half] as number;
       half = hNext[half] as number;
     }
     const added = mesh.addFace(loop, material[face] as number);
     if (!added.ok) return invalid('face replay', { face, cause: added.error.code });
     if (added.value !== face) return invalid('face order', { face });
-    mesh.fLabel[face] = label[face] as number;
-    mesh.fRole[face] = role[face] as number;
-    mesh.fFlags[face] = flags[face] as number;
-    for (let w = 0; w < tagWords; w++) {
-      mesh.fTags[face * mesh.tagWords + w] = tags[face * tagWords + w] as number;
-    }
   }
+  mesh.fLabel.set(label);
+  mesh.fRole.set(role);
+  mesh.fFlags.set(flags);
+  mesh.fTags.set(tags);
   if (mesh.halfHighWater !== h) return invalid('edge replay');
   for (let i = 0; i < h; i++) {
     if ((mesh.hVert[i] as number) !== (hVert[i] as number))

@@ -17,9 +17,10 @@ import { encodeTargetDepthResolve } from '../targets/depth-resolve';
 import { type RenderTargetPhysical, renderTargetMipPhysical } from '../targets/physical';
 import type { SharedShadowSource, TypedShadowTargets } from '../typed-shadow-passes';
 import type { ReflectionProbeGraphWork } from './frame-graph-history';
+import { encodeProbeFaceDraws } from './frame-graph-history';
 import type { ViewBindGroupTargets } from './frame-lighting';
 import type { RenderFrameState } from './frame-snapshot';
-import { encodeProbeFaceDraws } from './reflection-probe-face';
+import { unwrapRhi } from './helpers';
 import type { _InternalRenderPipelineContext, RenderSystemInternals } from './render-context';
 import {
   type CaptureScenePasses,
@@ -251,13 +252,7 @@ export class NativeTargetCapture extends NativeCaptureRecording {
             ],
           },
           encode: (pass) => {
-            const encoded = encodeMipmapLevel(
-              target.device,
-              pass,
-              source,
-              target.descriptor.format,
-            );
-            if (!encoded.ok) throw encoded.error;
+            unwrapRhi(encodeMipmapLevel(target.device, pass, source, target.descriptor.format));
           },
         },
         index++,
@@ -329,17 +324,16 @@ export function nativeTargetCapture(
     (shadow.directional !== 'disabled' || shadow.pointCount > 0 || shadow.spotCount > 0)
   )
     return undefined;
-  const target = renderTargetMipPhysical(face.physical, face.mipLevel ?? 0);
-  if (!target.ok) throw target.error;
+  const target = unwrapRhi(renderTargetMipPhysical(face.physical, face.mipLevel ?? 0));
   const levels = planarReflectionLevels(
     face.physical.device,
     captureFaceMipConfig(face),
-    target.value.descriptor,
+    target.descriptor,
   );
   if (levels > 1 && face.physical.device.caps.backendKind === 'wgpu-webgl2') return undefined;
   return new NativeTargetCapture(
     face,
-    target.value,
+    target,
     levels,
     clusterGrid(lighting),
     shadow,

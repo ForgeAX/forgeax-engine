@@ -1,6 +1,4 @@
 import type {
-  ComputeGraphPass,
-  GraphAccess,
   GraphBuffer,
   GraphTextureView,
   RenderGraphBuilder,
@@ -9,18 +7,22 @@ import type {
 import { RenderGraphError } from '@forgeax/engine-render-graph';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import {
-  computeBindGroup,
+  computePipelineError,
   createComputeStatePreparation,
-  resolvedGraphBuffer,
-  resolvedGraphView,
+  type GraphPassBinding,
+  GraphPassBindings,
 } from '../compute-graph-state';
 import type { DepthPyramid } from '../depth-pyramid/graph';
 import { GPU_SHADER_STAGE_COMPUTE } from '../gpu-stage';
+import {
+  addFullscreenRasterStage,
+  createRasterState,
+  type RasterState,
+} from '../raster-graph-state';
 import { registerScenePipelinePreparation } from '../record/scene-pipeline-preparation';
 import { VIEW_UNIFORM_BYTES } from '../record/view-ubo';
 import type { RenderPipelineFrame } from '../render-pipeline';
 import type { SsrSpatialAdmission } from './admission';
-import { addSsrFragmentStages } from './raster';
 import {
   createSsrSpatialResources,
   estimateSsrSpatialMemory,
@@ -79,7 +81,7 @@ export interface SsrSpatialGraphInputs extends SsrGBufferInput {
   readonly normal?: GraphTextureView;
   /** Current radiance is the fallback when temporal scene color is unavailable. */
   readonly scene?: GraphTextureView;
-  readonly sceneColorHistory?: GraphTextureView;
+  readonly sceneColorHistory?: GraphTextureView | undefined;
   readonly forwardSampleCount?: 1 | 4 | undefined;
   /** Standard temporal-v1 source metadata, needed by trace even without history. */
   readonly currentTemporal?: GraphTextureView;
@@ -106,19 +108,31 @@ export interface SsrSpatialGraphProjection {
     | undefined;
 }
 
+function ssrDescriptorError(
+  field: string,
+  expected: string,
+  hint: string,
+  detailExpected: string,
+  actual: string,
+  resourceLabel = 'forgeax::ssr',
+): RenderGraphError {
+  return new RenderGraphError({
+    code: 'resource-descriptor-invalid',
+    expected,
+    hint,
+    detail: { resourceLabel, field, expected: detailExpected, actual },
+  });
+}
+
 function missingInput(field: string, actual = 'missing'): Result<never, RenderGraphError> {
   return err(
-    new RenderGraphError({
-      code: 'resource-descriptor-invalid',
-      expected: `admitted SSR spatial graph input '${field}'`,
-      hint: `provide the Standard '${field}' graph view before building SSR`,
-      detail: {
-        resourceLabel: 'forgeax::ssr',
-        field,
-        expected: 'typed graph view',
-        actual,
-      },
-    }),
+    ssrDescriptorError(
+      field,
+      `admitted SSR spatial graph input '${field}'`,
+      `provide the Standard '${field}' graph view before building SSR`,
+      'typed graph view',
+      actual,
+    ),
   );
 }
 
@@ -129,26 +143,15 @@ function shaderSource(
   const sources = (frame as RenderPipelineFrame).ssrShaders;
   const mismatch = ssrShaderGBufferMismatch(sources, input);
   if (mismatch !== undefined)
-    throw new RenderGraphError({
-      code: 'resource-descriptor-invalid',
-      expected: `${mismatch.expected} SSR readers`,
-      hint: 'Rebuild the Engine shader manifest.',
-      detail: {
-        resourceLabel: 'ssr',
-        field: 'gbuffer',
-        ...mismatch,
-      },
-    });
+    throw ssrDescriptorError(
+      'gbuffer',
+      `${mismatch.expected} SSR readers`,
+      'Rebuild the Engine shader manifest.',
+      mismatch.expected,
+      mismatch.actual,
+      'ssr',
+    );
   return sources?.trace;
-}
-
-function addPass<FrameCtx extends RenderGraphFrame>(
-  graph: RenderGraphBuilder<FrameCtx>,
-  name: string,
-  accesses: readonly GraphAccess[],
-  encode: ComputeGraphPass<FrameCtx>['encode'] = () => undefined,
-): Result<void, RenderGraphError> {
-  return graph.addComputePass(name, { accesses, encode });
 }
 
 /**
@@ -159,22 +162,14 @@ function addPass<FrameCtx extends RenderGraphFrame>(
  * queue submission, public handle, or second renderer.
  */
 function requiredSsrInputs(input: SsrSpatialGraphInputs) {
-  const { depth, normal, scene, fallback, currentTemporal, depthPyramid, origin } = input;
+  const { depth, normal, scene, fallback, currentTemporal, depthPyramid } = input;
   if (scene === undefined) return missingInput('scene');
   if (depthPyramid === undefined) return missingInput('depthPyramid');
   if (depth === undefined) return missingInput('depth');
   if (normal === undefined) return missingInput('normal');
   if (fallback === undefined) return missingInput('fallback');
   if (currentTemporal === undefined) return missingInput('currentTemporal');
-  return ok({
-    scene,
-    depthPyramid,
-    opaque: { depth, normal, fallback, currentTemporal },
-    waterHistory:
-      origin?.sceneColorHistory === undefined
-        ? undefined
-        : { color: origin.sceneColorHistory, depth, currentTemporal },
-  });
+  return ok({ scene, depthPyramid, depth, normal, fallback, currentTemporal });
 }
 
 function admitSsrDescriptorCapacity(input: SsrSpatialGraphInputs) {
@@ -193,17 +188,13 @@ function admitSsrDescriptorCapacity(input: SsrSpatialGraphInputs) {
   });
   if (!memory.withinBudget)
     return err(
-      new RenderGraphError({
-        code: 'resource-descriptor-invalid',
-        expected: 'SSR descriptors fit the 320 MiB per-view budget',
-        hint: 'reduce the internal render extent before requesting SSR',
-        detail: {
-          resourceLabel: 'forgeax::ssr',
-          field: 'descriptorBytes',
-          expected: `<=${memory.budgetBytes}`,
-          actual: String(memory.ssrOwnedBytes),
-        },
-      }),
+      ssrDescriptorError(
+        'descriptorBytes',
+        'SSR descriptors fit the 320 MiB per-view budget',
+        'reduce the internal render extent before requesting SSR',
+        `<=${memory.budgetBytes}`,
+        String(memory.ssrOwnedBytes),
+      ),
     );
   return ok(undefined);
 }
@@ -223,6 +214,39 @@ function createTraceResources<FrameCtx extends RenderGraphFrame>(
   );
 }
 
+function traceInputs(
+  input: SsrSpatialGraphInputs,
+  required: Extract<ReturnType<typeof requiredSsrInputs>, { ok: true }>['value'],
+): GraphPassBinding[] {
+  const { origin, compactMaterial } = input;
+  const slots: GraphPassBinding[] = [
+    { binding: 0, view: required.depth, sampleType: 'depth' },
+    { binding: 1, view: required.normal, sampleType: 'uint' },
+    { binding: 2, view: required.scene, sampleType: 'unfilterable-float' },
+    { binding: 3, view: required.depthPyramid.pyramid, sampleType: 'unfilterable-float' },
+    { binding: 6, view: required.fallback, sampleType: 'unfilterable-float' },
+    { binding: 7, view: required.currentTemporal, sampleType: 'unfilterable-float' },
+  ];
+  if (compactMaterial !== undefined)
+    slots.push({ binding: 14, view: compactMaterial, sampleType: 'uint' });
+  if (origin !== undefined)
+    slots.push(
+      { binding: 9, view: origin.depth, sampleType: 'depth' },
+      { binding: 10, view: origin.normal, sampleType: 'uint' },
+      { binding: 11, view: origin.coverage, sampleType: 'unfilterable-float' },
+      { binding: 12, buffer: origin.inputParams },
+    );
+  slots.push(
+    {
+      binding: 13,
+      view: origin?.sceneColorHistory ?? input.sceneColorHistory ?? required.scene,
+      sampleType: 'unfilterable-float',
+    },
+    { binding: 5, buffer: input.view, size: VIEW_UNIFORM_BYTES },
+  );
+  return slots;
+}
+
 export function addSsrSpatialPasses<FrameCtx extends RenderGraphFrame>(
   graph: RenderGraphBuilder<FrameCtx>,
   input: SsrSpatialGraphInputs,
@@ -239,7 +263,7 @@ export function addSsrSpatialPasses<FrameCtx extends RenderGraphFrame>(
   }
   const required = requiredSsrInputs(input);
   if (!required.ok) return required;
-  const { scene, depthPyramid, opaque, waterHistory } = required.value;
+  const { depthPyramid } = required.value;
   const capacity = admitSsrDescriptorCapacity(input);
   if (!capacity.ok) return capacity;
   const label = input.label ?? 'ssr';
@@ -254,102 +278,57 @@ export function addSsrSpatialPasses<FrameCtx extends RenderGraphFrame>(
   const resources = createTraceResources(graph, input, label);
   if (!resources.ok) return resources;
   const { trace, hitReactivity } = resources.value;
-  const passNames: string[] = [];
-  if (input.execution === 'fragment') {
+  const fragment = input.execution === 'fragment';
+  const slots = traceInputs(input, required.value);
+  const name = fragment ? 'ssr-trace' : `${label}-trace`;
+  let added: Result<void, RenderGraphError>;
+  if (fragment) {
     if (hitReactivity === undefined) return missingInput('compute execution for Water SSR');
-    const added = addSsrFragmentStages(
+    const bindings = new GraphPassBindings(slots);
+    let state: RasterState | undefined;
+    added = addFullscreenRasterStage(
       graph,
-      { ...input, ...opaque, scene, depthPyramid },
-      { trace, hitReactivity },
+      name,
+      bindings,
+      [trace.view, hitReactivity],
+      (frame: RenderGraphFrame) => {
+        const sources = (frame as RenderPipelineFrame).ssrShaders;
+        const mismatch = ssrShaderGBufferMismatch(sources, input);
+        if (mismatch !== undefined)
+          throw computePipelineError(
+            `SSR ${mismatch.expected} source contract; rebuild the Engine shader manifest`,
+          );
+        if (sources?.traceFragment === undefined || input.view === undefined)
+          throw computePipelineError(`${name} published source and View`);
+        state ??= createRasterState(
+          frame,
+          sources.traceFragment,
+          'ssr_trace_fragment',
+          bindings.layout(2),
+          'ssr_fullscreen',
+          input.forwardSampleCount !== undefined && input.sceneColorHistory !== undefined
+            ? 'ssr_trace_fragment_history'
+            : compactMaterial === undefined
+              ? 'ssr_trace_fragment'
+              : 'ssr_trace_fragment_compact',
+          ['rgba16float', 'r32float'],
+          { ...ssrGBufferConstants(input) },
+        );
+        return state;
+      },
     );
-    if (!added.ok) return added;
-    return ok({
-      enabled: true,
-      passNames: added.value,
-      resources: resources.value,
-      trace: buildSsrTracePlan(input.quality),
-      reactivity: hitReactivity,
-      reactivitySurface: { width: trace.width, height: trace.height, format: 'r32float' },
-    });
-  }
-  const traceTextures: {
-    binding: number;
-    view: GraphTextureView;
-    sampleType: 'depth' | 'uint' | 'unfilterable-float';
-  }[] = [
-    { binding: 2, view: scene, sampleType: 'unfilterable-float' },
-    { binding: 3, view: depthPyramid.pyramid, sampleType: 'unfilterable-float' },
-  ];
-  if (opaque !== undefined)
-    traceTextures.push(
-      { binding: 0, view: opaque.depth, sampleType: 'depth' },
-      { binding: 1, view: opaque.normal, sampleType: 'uint' },
-      { binding: 6, view: opaque.fallback, sampleType: 'unfilterable-float' },
-      { binding: 7, view: opaque.currentTemporal, sampleType: 'unfilterable-float' },
-    );
-  if (compactMaterial !== undefined)
-    traceTextures.push({ binding: 14, view: compactMaterial, sampleType: 'uint' });
-  if (origin !== undefined)
-    traceTextures.push(
-      { binding: 9, view: origin.depth, sampleType: 'depth' },
-      { binding: 10, view: origin.normal, sampleType: 'uint' },
-      { binding: 11, view: origin.coverage, sampleType: 'unfilterable-float' },
-    );
-  traceTextures.push({
-    binding: 13,
-    view: waterHistory?.color ?? input.sceneColorHistory ?? scene,
-    sampleType: 'unfilterable-float',
-  });
-  const createSsrComputeEntries = () => {
-    const computeEntries = {
-      trace: [
-        ...traceTextures.map(({ binding, sampleType }) => ({
-          binding,
-          visibility: GPU_SHADER_STAGE_COMPUTE,
-          texture: { sampleType, viewDimension: '2d' as const },
-        })),
-        {
-          binding: 4,
-          visibility: GPU_SHADER_STAGE_COMPUTE,
-          storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' },
-        },
-        { binding: 5, visibility: GPU_SHADER_STAGE_COMPUTE, buffer: { type: 'uniform' } },
-        ...(hitReactivity === undefined
-          ? []
-          : [
-              {
-                binding: 8,
-                visibility: GPU_SHADER_STAGE_COMPUTE,
-                storageTexture: {
-                  access: 'write-only' as const,
-                  format: 'r32float' as const,
-                  viewDimension: '2d' as const,
-                },
-              },
-            ]),
-        ...(origin === undefined
-          ? []
-          : [
-              {
-                binding: 12,
-                visibility: GPU_SHADER_STAGE_COMPUTE,
-                buffer: { type: 'uniform' as const },
-              },
-            ]),
-      ],
-    } as const;
-
-    return computeEntries;
-  };
-  const computeEntries = createSsrComputeEntries();
-  const createSsrProgramPreparations = () => {
+  } else {
+    slots.push({ binding: 4, view: trace.view, storageFormat: 'rgba16float' });
+    if (hitReactivity !== undefined)
+      slots.push({ binding: 8, view: hitReactivity, storageFormat: 'r32float' });
+    const bindings = new GraphPassBindings(slots);
     const prepareTrace = createComputeStatePreparation(
       (frame) =>
         input.view === undefined || (origin !== undefined && origin.inputParams === undefined)
           ? undefined
           : shaderSource(frame, gbuffer),
       'ssr_trace',
-      computeEntries.trace,
+      bindings.layout(GPU_SHADER_STAGE_COMPUTE),
       origin === undefined
         ? compactMaterial === undefined
           ? 'ssr_trace'
@@ -357,7 +336,7 @@ export function addSsrSpatialPasses<FrameCtx extends RenderGraphFrame>(
         : origin.sceneColorHistory === undefined
           ? 'ssr_water_trace'
           : 'ssr_water_trace_history',
-      gbuffer === undefined ? undefined : ssrGBufferConstants(gbuffer),
+      ssrGBufferConstants(gbuffer),
     );
     registerScenePipelinePreparation(
       graph as unknown as RenderGraphBuilder<RenderPipelineFrame>,
@@ -367,92 +346,29 @@ export function addSsrSpatialPasses<FrameCtx extends RenderGraphFrame>(
       },
       'utility',
     );
-    return prepareTrace;
-  };
-  const prepareTrace = createSsrProgramPreparations();
-  const addSsrTraceProjection = () => {
-    const added = addPass(
-      graph,
-      `${label}-trace`,
-      [
-        ...traceTextures.map(({ view }) => ({ resource: view, usage: 'sampled-read' as const })),
-        { resource: trace.view, usage: 'storage-write' },
-        ...(hitReactivity === undefined
-          ? []
-          : [{ resource: hitReactivity, usage: 'storage-write' as const }]),
-        ...(origin?.inputParams === undefined
-          ? []
-          : [{ resource: origin.inputParams, usage: 'uniform-read' as const }]),
-        ...(input.view === undefined
-          ? []
-          : [{ resource: input.view, usage: 'uniform-read' as const }]),
-      ],
-      ({ pass, frame, resources: resolver }) => {
-        const source = shaderSource(frame, gbuffer);
-        // Structural callers may omit the shared View buffer when they only
-        // inspect topology. A real shader execution must bind it because the
-        // trace reconstructs world position and reads the validated SSR tail.
-        if (source === undefined || input.view === undefined) return;
-        if (origin !== undefined && origin.inputParams === undefined) return;
-        const traceState = prepareTrace(frame);
-        if (traceState === undefined) return;
-        pass.setPipeline(traceState.pipeline);
-        pass.setBindGroup(
-          0,
-          computeBindGroup(frame, traceState, [
-            ...traceTextures.map(({ binding, view }) => ({
-              binding,
-              resource: { kind: 'textureView' as const, value: resolvedGraphView(resolver, view) },
-            })),
-            ...(origin?.inputParams === undefined
-              ? []
-              : [
-                  {
-                    binding: 12,
-                    resource: {
-                      kind: 'buffer' as const,
-                      value: { buffer: resolvedGraphBuffer(resolver, origin.inputParams) },
-                    },
-                  },
-                ]),
-            ...(hitReactivity === undefined
-              ? []
-              : [
-                  {
-                    binding: 8,
-                    resource: {
-                      kind: 'textureView' as const,
-                      value: resolvedGraphView(resolver, hitReactivity),
-                    },
-                  },
-                ]),
-            {
-              binding: 4,
-              resource: { kind: 'textureView', value: resolvedGraphView(resolver, trace.view) },
-            },
-            {
-              binding: 5,
-              resource: {
-                kind: 'buffer',
-                value: {
-                  buffer: resolvedGraphBuffer(resolver, input.view),
-                  size: VIEW_UNIFORM_BYTES,
-                },
-              },
-            },
-          ]),
-        );
+    added = graph.addComputePass(name, {
+      accesses: bindings.accesses(),
+      encode({ pass, frame, resources: resolver }) {
+        // Structural inspection may omit the View; physical dispatch requires its current UBO.
+        if (
+          input.view === undefined ||
+          (origin !== undefined && origin.inputParams === undefined)
+        ) {
+          shaderSource(frame, gbuffer);
+          return;
+        }
+        const state = prepareTrace(frame);
+        if (state === undefined) return;
+        pass.setPipeline(state.pipeline);
+        pass.setBindGroup(0, bindings.bind(frame, resolver, state));
         pass.dispatchWorkgroups(Math.ceil(trace.width / 8), Math.ceil(trace.height / 8), 1);
       },
-    );
-    return added;
-  };
-  const added = addSsrTraceProjection();
+    });
+  }
   if (!added.ok) return added;
-  passNames.push(`${label}-trace`);
   return ok({
     enabled: true,
-    passNames: Object.freeze(passNames),
+    passNames: Object.freeze([name]),
     resources: resources.value,
     trace:
       origin === undefined

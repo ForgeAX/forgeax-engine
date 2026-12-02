@@ -84,45 +84,48 @@ export function standardTextureAvailabilityDefine(name: string): string {
   return `${name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUpperCase()}_AVAILABLE`;
 }
 
+const STANDARD_PARAM_DEFINES = [
+  ['alphaCutoff', 'ALPHA_CLIPPING_AVAILABLE'],
+  ['alphaToCoverage', 'ALPHA_TO_COVERAGE_AVAILABLE'],
+  ['alphaMode', 'ALPHA_MODE_AVAILABLE'],
+  ['flatShading', 'FLAT_SHADING_AVAILABLE'],
+  ['shadowAlphaMode', 'SHADOW_ALPHA_MODE_AVAILABLE'],
+  ['alphaHash', 'ALPHA_HASH_AVAILABLE'],
+  ['triplanarSpace', 'TRIPLANAR_PROJECTION_AVAILABLE'],
+  ['normalMapSpace', 'OBJECT_SPACE_NORMAL_AVAILABLE'],
+  ['directMultiscatteringLut', 'DIRECT_DFG_LUT_AVAILABLE'],
+  ['planarReflection', 'PLANAR_REFLECTION_AVAILABLE'],
+] as const;
+
+const STANDARD_LAYER_DEFINES = [
+  ['anisotropy', 'ANISOTROPY_AVAILABLE'],
+  ['sheen', 'SHEEN_AVAILABLE'],
+  ['iridescence', 'IRIDESCENCE_AVAILABLE'],
+  ['clearcoat', 'CLEARCOAT_AVAILABLE'],
+  ['diffuseTransmission', 'DIFFUSE_TRANSMISSION_AVAILABLE'],
+] as const;
+
 /** Shared by exact-root cooking and the engine's fixed-layout shader producer. */
 export function standardMaterialDefines(
   schema: readonly ParamSchemaEntry[],
 ): Record<string, boolean> {
   const defines: Record<string, boolean> = {};
-  if (schema.some((parameter) => parameter.type === 'texture2d'))
-    defines.MATERIAL_TEXTURE_COORDINATES_AVAILABLE = true;
-  if (
-    schema.some((parameter) => parameter.name === 'profileShapeMm') &&
-    schema.some((parameter) => parameter.name === 'scatterMask')
-  )
-    defines.SUBSURFACE_DIFFUSION_AVAILABLE = true;
-  if (schema.some((parameter) => parameter.name === 'alphaCutoff'))
-    defines.ALPHA_CLIPPING_AVAILABLE = true;
-  if (schema.some((parameter) => parameter.name === 'alphaToCoverage'))
-    defines.ALPHA_TO_COVERAGE_AVAILABLE = true;
-  if (schema.some((parameter) => parameter.name === 'alphaMode'))
-    defines.ALPHA_MODE_AVAILABLE = true;
-  if (schema.some((parameter) => parameter.name === 'flatShading'))
-    defines.FLAT_SHADING_AVAILABLE = true;
-  if (schema.some((parameter) => parameter.name === 'shadowAlphaMode'))
-    defines.SHADOW_ALPHA_MODE_AVAILABLE = true;
-  if (schema.some((parameter) => parameter.name === 'alphaHash'))
-    defines.ALPHA_HASH_AVAILABLE = true;
-  if (schema.some((parameter) => parameter.name === 'triplanarSpace'))
-    defines.TRIPLANAR_PROJECTION_AVAILABLE = true;
-  if (schema.some((parameter) => parameter.name === 'normalMapSpace'))
-    defines.OBJECT_SPACE_NORMAL_AVAILABLE = true;
-  if (schema.some((parameter) => parameter.name === 'directMultiscatteringLut'))
-    defines.DIRECT_DFG_LUT_AVAILABLE = true;
-  if (schema.some((parameter) => parameter.name === 'planarReflection'))
-    defines.PLANAR_REFLECTION_AVAILABLE = true;
-  if (standardParallaxSelectable((name) => schema.some((parameter) => parameter.name === name)))
-    defines[STANDARD_PARALLAX_HEIGHT_DEFINE] = true;
+  const names = new Set<string>();
   for (const parameter of schema) {
+    names.add(parameter.name);
     if (parameter.type === 'texture2d') {
+      defines.MATERIAL_TEXTURE_COORDINATES_AVAILABLE = true;
       defines[standardTextureAvailabilityDefine(parameter.name)] = true;
     }
   }
+  if (names.has('profileShapeMm') && names.has('scatterMask'))
+    defines.SUBSURFACE_DIFFUSION_AVAILABLE = true;
+  if (names.has('diffuseTransmission') && names.has('diffuseTransmissionColor'))
+    defines.DIFFUSE_TRANSMISSION_AVAILABLE = true;
+  for (const [param, define] of STANDARD_PARAM_DEFINES)
+    if (names.has(param)) defines[define] = true;
+  if (standardParallaxSelectable((name) => names.has(name)))
+    defines[STANDARD_PARALLAX_HEIGHT_DEFINE] = true;
   return defines;
 }
 
@@ -132,16 +135,34 @@ function defineStandardFeatures(
 ): Readonly<Record<string, boolean>> {
   const names = new Set(schema.map((entry) => entry.name));
   const defines = standardMaterialDefines(schema);
-  const hasLayer = (name: string): boolean => layerPlan.layers.some((layer) => layer.name === name);
-  if (hasLayer('anisotropy')) defines.ANISOTROPY_AVAILABLE = true;
-  if (hasLayer('sheen')) defines.SHEEN_AVAILABLE = true;
-  if (hasLayer('iridescence')) defines.IRIDESCENCE_AVAILABLE = true;
-  if (hasLayer('clearcoat')) defines.CLEARCOAT_AVAILABLE = true;
-  if (hasLayer('diffuseTransmission')) defines.DIFFUSE_TRANSMISSION_AVAILABLE = true;
-  if (hasTransmission(names)) {
-    defines.TRANSMISSION_AVAILABLE = true;
-  }
+  const layers = new Set(layerPlan.layers.map((layer) => layer.name));
+  for (const [layer, define] of STANDARD_LAYER_DEFINES)
+    if (layers.has(layer)) defines[define] = true;
+  if (hasTransmission(names)) defines.TRANSMISSION_AVAILABLE = true;
   return defines;
+}
+
+export function deriveStandardLayerPlanOrError(
+  parameters: readonly MaterialParameter[],
+  passes?: readonly MaterialPass[],
+  staticSwitches?: MaterialStaticSwitches,
+): Result<StandardLayerPlan, MaterialError> {
+  const standard = usesStandardTemplate(passes);
+  try {
+    return ok(
+      deriveStandardLayerPlan(
+        standard ? parameters : [],
+        standard ? passes : undefined,
+        staticSwitches,
+      ),
+    );
+  } catch (error) {
+    if (isMaterialPhysicalContractError(error))
+      return err(
+        createMaterialError('material-physical-contract-invalid', error.detail, error.message),
+      );
+    throw error;
+  }
 }
 
 /**
@@ -156,21 +177,9 @@ export function lowerStandardContract(
   staticSwitches?: MaterialStaticSwitches,
 ): Result<LoweredStandardContract, MaterialError> {
   const standard = usesStandardTemplate(passes);
-  let layerPlan: StandardLayerPlan;
-  try {
-    layerPlan = deriveStandardLayerPlan(
-      standard ? parameters : [],
-      standard ? passes : undefined,
-      staticSwitches,
-    );
-  } catch (error) {
-    if (isMaterialPhysicalContractError(error)) {
-      return err(
-        createMaterialError('material-physical-contract-invalid', error.detail, error.message),
-      );
-    }
-    throw error;
-  }
+  const layerPlanResult = deriveStandardLayerPlanOrError(parameters, passes, staticSwitches);
+  if (!layerPlanResult.ok) return layerPlanResult;
+  const layerPlan = layerPlanResult.value;
   const schema = projectMaterialParameterSchema(parameters, material, 'cook', staticSwitches);
   if (!schema.ok) return schema;
   const directDfg = standard
@@ -240,6 +249,12 @@ export function lowerStandardPhysicalBindings(
   schema: readonly ParamSchemaEntry[],
   specializeTextures = false,
   defines: Readonly<Record<string, boolean>> = {},
+  /**
+   * Projection bits (standardProjectionMask) of the cooked root's own values. A schema may
+   * declare a projection parameter the material leaves at its default, so its presence
+   * alone selects nothing.
+   */
+  cookedProjection = 0,
 ): string {
   const names = new Set(schema.map((entry) => entry.name));
   let lowered = source;
@@ -355,15 +370,19 @@ export function lowerStandardPhysicalBindings(
       }),
     )
     .join('\n');
-  // Projection selectors change which slots sample and how; an unspecialized
-  // entry keeps the UV/tangent path so no per-row value can alter control flow.
-  const projectionFunctions = [
-    ['TriplanarProjection', STANDARD_TRIPLANAR_PROJECTION_BIT],
-    ['ObjectSpaceNormal', STANDARD_OBJECT_SPACE_NORMAL_BIT],
-  ]
+  // Projection selectors change which slots sample and how. A specialized entry
+  // reads the pipeline constant. A cooked root has no override: the projection its own
+  // values select is a compile-time constant for the whole program, so no per-row value
+  // alters control flow. Any other unspecialized entry keeps the UV/tangent path.
+  const projectionFunctions = (
+    [
+      ['TriplanarProjection', STANDARD_TRIPLANAR_PROJECTION_BIT],
+      ['ObjectSpaceNormal', STANDARD_OBJECT_SPACE_NORMAL_BIT],
+    ] as const
+  )
     .map(
       ([name, bit]) =>
-        `fn standardUses${name}() -> bool { return ${specializeTextures ? `(standardTextureMask & ${bit}u) != 0u` : 'false'}; }`,
+        `fn standardUses${name}() -> bool { return ${specializeTextures ? `(standardTextureMask & ${bit}u) != 0u` : String((cookedProjection & bit) !== 0)}; }`,
     )
     .join('\n');
   // Parallax changes vertex and fragment control flow. Specialized entries read

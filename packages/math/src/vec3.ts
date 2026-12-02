@@ -24,8 +24,12 @@
 // Compatibility: this file still re-exports `Vec3Like` from ./types so mat4 / quat's existing imports
 // keep working (M2 does not force-update mat4 / quat import paths; that lands in M3).
 
-import { EPS_NORMALIZE } from './_internal/epsilon';
-import { catmullRomScalar, lerp as scalarLerp, smoothDecayFactor } from './_internal/scalar';
+import {
+  catmullRomScalar,
+  EPS_NORMALIZE,
+  lerp as scalarLerp,
+  smoothDecayFactor,
+} from './_internal/scalar';
 import type { Vec3, Vec3Like } from './types';
 
 export type { Vec3, Vec3Like };

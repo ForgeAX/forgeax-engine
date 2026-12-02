@@ -389,7 +389,7 @@ export function sameRenderFeatureNativeExecutionTopology(
     left.featureIdentity === right.featureIdentity &&
     left.order === right.order &&
     left.placement === right.placement &&
-    sameOrdered(left.materialTextureTargets, right.materialTextureTargets, sameTarget) &&
+    sameOrdered(left.retainedTextureTargets, right.retainedTextureTargets, sameTarget) &&
     sameOrdered(left.passes, right.passes, samePass)
   );
 }
@@ -420,6 +420,7 @@ function sameGraphTextureTarget(
 ): boolean {
   return (
     left.name === right.name &&
+    (left.materialSource === true) === (right.materialSource === true) &&
     left.allocationKey === right.allocationKey &&
     left.allocationScope === right.allocationScope &&
     JSON.stringify(left.descriptor) === JSON.stringify(right.descriptor) &&

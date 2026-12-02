@@ -36,35 +36,23 @@ const PACKET_KINDS = {
   rejection: true,
 } as const satisfies Record<ReplicationPacketKind, true>;
 
-const REPLICATION_ENTITY_KINDS = [
-  'upsert',
-  'despawn',
-] as const satisfies readonly ReplicationEntityRecord['kind'][];
-
-function isPacketKind(value: unknown): value is ReplicationPacketKind {
-  return typeof value === 'string' && Object.hasOwn(PACKET_KINDS, value);
-}
-
-function isReplicationEntityKind(value: unknown): value is ReplicationEntityRecord['kind'] {
-  return REPLICATION_ENTITY_KINDS.some((kind) => kind === value);
-}
-
-function isSafeNonNegativeInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
-}
-
-function isSessionId(value: unknown): boolean {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
-}
+const isPacketKind = (value: unknown): value is ReplicationPacketKind =>
+  typeof value === 'string' && Object.hasOwn(PACKET_KINDS, value);
+const isReplicationEntityKind = (value: unknown): value is ReplicationEntityRecord['kind'] =>
+  value === 'upsert' || value === 'despawn';
+const isSafeNonNegativeInteger = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+const isSessionId = (value: unknown): boolean => isSafeNonNegativeInteger(value) && value > 0;
+const validateSequence = (sequence: unknown): string | undefined =>
+  isSessionId(sequence) ? undefined : 'sequence must be a positive safe integer';
 
 function typedArrayName(value: unknown): TypedArrayName | undefined {
   if (!ArrayBuffer.isView(value)) return undefined;
-  for (const [name, typedArrayConstructor] of Object.entries(TYPED_ARRAYS) as [
+  for (const [name, ctor] of Object.entries(TYPED_ARRAYS) as [
     TypedArrayName,
     (typeof TYPED_ARRAYS)[TypedArrayName],
-  ][]) {
-    if (value instanceof typedArrayConstructor) return name;
-  }
+  ][])
+    if (value instanceof ctor) return name;
   return undefined;
 }
 
@@ -103,16 +91,12 @@ function reviveTypedArrays(
       !Array.isArray(record.values)
     )
       return { reason: 'typed-array tag must contain only an allowlisted name and values array' };
-    const typedArrayLabel = record.$typedArray;
-    const typedArrayConstructor = Object.hasOwn(TYPED_ARRAYS, typedArrayLabel)
-      ? TYPED_ARRAYS[typedArrayLabel as TypedArrayName]
+    const ctor = Object.hasOwn(TYPED_ARRAYS, record.$typedArray)
+      ? TYPED_ARRAYS[record.$typedArray as TypedArrayName]
       : undefined;
-    if (
-      typedArrayConstructor === undefined ||
-      record.values.some((item) => typeof item !== 'number')
-    )
+    if (ctor === undefined || record.values.some((item) => typeof item !== 'number'))
       return { reason: 'typed-array tag contains an unsupported type or non-numeric value' };
-    return { value: new typedArrayConstructor(record.values) };
+    return { value: new ctor(record.values) };
   }
   const revived: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(record)) {
@@ -123,23 +107,21 @@ function reviveTypedArrays(
   return { value: revived };
 }
 
-function limitError(limit: string, actual: number, maximum: number): NetError {
-  return new NetError({
+const limitError = (limit: string, actual: number, maximum: number) =>
+  new NetError({
     code: 'decode-limit-exceeded',
     expected: `${limit} must not exceed ${maximum}`,
     hint: 'reduce the replicated payload or configure matching declared limits',
     detail: { limit, actual, maximum },
   });
-}
 
-function invalid(reason: string): NetError {
-  return new NetError({
+const invalid = (reason: string) =>
+  new NetError({
     code: 'decode-invalid-payload',
     expected: `a version ${REPLICATION_PROTOCOL_VERSION} ${REPLICATION_PROTOCOL_PREFIX} packet`,
     hint: 'send bytes produced by the protocol-v2 replication codec',
     detail: { reason },
   });
-}
 
 function validateEntities(entities: readonly ReplicationEntityRecord[]): string | undefined {
   const ids = new Set<number>();
@@ -214,58 +196,48 @@ function validatePacket(packet: ReplicationPacket): string | undefined {
   }
 }
 
-function validateSequence(sequence: unknown): string | undefined {
-  return isSafeNonNegativeInteger(sequence) && sequence !== 0
-    ? undefined
-    : 'sequence must be a positive safe integer';
-}
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
 
-function validateMessageSize(bytes: Uint8Array, limits: ReplicationLimits): NetError | null {
-  return bytes.byteLength > limits.maxMessageBytes
-    ? limitError('maxMessageBytes', bytes.byteLength, limits.maxMessageBytes)
-    : null;
-}
+const checkLimit = (
+  limit: keyof ReplicationLimits,
+  actual: number,
+  limits: ReplicationLimits,
+): NetError | null => (actual > limits[limit] ? limitError(limit, actual, limits[limit]) : null);
 
 function validateLimits(packet: ReplicationPacket, limits: ReplicationLimits): NetError | null {
-  if (packet.kind === 'application') {
-    const payload = packet.payload;
-    if (payload.length > limits.maxBufferBytes)
-      return limitError('maxBufferBytes', payload.length, limits.maxBufferBytes);
-    if (payload.length > limits.maxArrayElements)
-      return limitError('maxArrayElements', payload.length, limits.maxArrayElements);
-    return null;
-  }
+  if (packet.kind === 'application')
+    return (
+      checkLimit('maxBufferBytes', packet.payload.length, limits) ??
+      checkLimit('maxArrayElements', packet.payload.length, limits)
+    );
   if (!isReplicationDataPacket(packet)) return null;
-  if (packet.entities.length > limits.maxEntities)
-    return limitError('maxEntities', packet.entities.length, limits.maxEntities);
+  const entityLimit = checkLimit('maxEntities', packet.entities.length, limits);
+  if (entityLimit) return entityLimit;
   let operations = 0;
   const visit = (value: unknown): NetError | null => {
-    if (typeof value === 'string') {
-      const size = new TextEncoder().encode(value).byteLength;
-      if (size > limits.maxStringBytes)
-        return limitError('maxStringBytes', size, limits.maxStringBytes);
-    }
-    const typedArray = typedArrayName(value);
-    if (typedArray !== undefined) {
+    if (typeof value === 'string')
+      return checkLimit('maxStringBytes', TEXT_ENCODER.encode(value).byteLength, limits);
+    if (typedArrayName(value) !== undefined) {
       const contents = value as PortableTypedArray;
-      if (contents.byteLength > limits.maxBufferBytes)
-        return limitError('maxBufferBytes', contents.byteLength, limits.maxBufferBytes);
-      if (contents.length > limits.maxArrayElements)
-        return limitError('maxArrayElements', contents.length, limits.maxArrayElements);
-      return null;
+      return (
+        checkLimit('maxBufferBytes', contents.byteLength, limits) ??
+        checkLimit('maxArrayElements', contents.length, limits)
+      );
     }
     if (Array.isArray(value)) {
-      if (value.length > limits.maxArrayElements)
-        return limitError('maxArrayElements', value.length, limits.maxArrayElements);
+      const arrayLimit = checkLimit('maxArrayElements', value.length, limits);
+      if (arrayLimit) return arrayLimit;
       for (const item of value) {
         const problem = visit(item);
         if (problem) return problem;
       }
-    } else if (value !== null && typeof value === 'object')
+    } else if (value !== null && typeof value === 'object') {
       for (const item of Object.values(value as Record<string, unknown>)) {
         const problem = visit(item);
         if (problem) return problem;
       }
+    }
     return null;
   };
   for (const entity of packet.entities) {
@@ -275,21 +247,18 @@ function validateLimits(packet: ReplicationPacket, limits: ReplicationLimits): N
       if (problem) return problem;
     }
   }
-  return operations > limits.maxComponentOperations
-    ? limitError('maxComponentOperations', operations, limits.maxComponentOperations)
-    : null;
+  return checkLimit('maxComponentOperations', operations, limits);
 }
 
 function parse(
   bytes: Uint8Array,
 ): { readonly packet: ReplicationPacket } | { readonly error: NetError } {
-  const text = new TextDecoder().decode(bytes);
+  const text = TEXT_DECODER.decode(bytes);
   const separator = text.indexOf('\n');
   if (separator < 0 || text.slice(0, separator) !== REPLICATION_PROTOCOL_PREFIX)
     return { error: invalid('packet prefix does not match protocol-v2') };
   try {
-    const decoded: unknown = JSON.parse(text.slice(separator + 1));
-    const revived = reviveTypedArrays(decoded);
+    const revived = reviveTypedArrays(JSON.parse(text.slice(separator + 1)));
     if ('reason' in revived) return { error: invalid(revived.reason) };
     if (revived.value === null || typeof revived.value !== 'object')
       return { error: invalid('packet must be an object') };
@@ -320,17 +289,7 @@ function parse(
 export function isReplicationDataPacket(
   packet: ReplicationPacket,
 ): packet is ReplicationDataPacket {
-  switch (packet.kind) {
-    case 'baseline':
-    case 'delta':
-      return true;
-    case 'session-open':
-    case 'session-resume':
-    case 'ack':
-    case 'application':
-    case 'rejection':
-      return false;
-  }
+  return packet.kind === 'baseline' || packet.kind === 'delta';
 }
 
 export function encodeReplicationPacket(
@@ -339,9 +298,11 @@ export function encodeReplicationPacket(
 ): Result<Uint8Array, NetError> {
   const reason = validatePacket(packet);
   if (reason !== undefined) return err(invalid(reason));
-  const body = JSON.stringify(canonicalize(packet));
-  const bytes = new TextEncoder().encode(`${REPLICATION_PROTOCOL_PREFIX}\n${body}`);
-  const failure = validateMessageSize(bytes, limits) ?? validateLimits(packet, limits);
+  const bytes = TEXT_ENCODER.encode(
+    `${REPLICATION_PROTOCOL_PREFIX}\n${JSON.stringify(canonicalize(packet))}`,
+  );
+  const failure =
+    checkLimit('maxMessageBytes', bytes.byteLength, limits) ?? validateLimits(packet, limits);
   return failure ? err(failure) : ok(bytes);
 }
 
@@ -349,7 +310,7 @@ export function decodeReplicationPacket(
   bytes: Uint8Array,
   limits: ReplicationLimits,
 ): Result<ReplicationPacket, NetError> {
-  const sizeFailure = validateMessageSize(bytes, limits);
+  const sizeFailure = checkLimit('maxMessageBytes', bytes.byteLength, limits);
   if (sizeFailure !== null) return err(sizeFailure);
   const parsed = parse(bytes);
   if ('error' in parsed) return err(parsed.error);

@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { GpuDrawSelection } from '../gpu-driven/draw-selection';
 import { getOrCreateFromChain } from '../record/mesh-ssbo';
 import {
-  encodeDirectionalShadowPass,
+  encodeShadowPass,
   encodeStaticShadowPass,
   type GpuDrivenShadowBatch,
   type GpuDrivenShadowSubmission,
@@ -302,25 +302,25 @@ it('retains native commands per projected batch through membership and local res
   const recorded = recorder();
   const record = vi.spyOn(fixture.shadowView, 'recordShadow');
   try {
-    encodeDirectionalShadowPass(fixture.context, recorded.pass, 0);
+    encodeShadowPass(fixture.context, recorded.pass, { kind: 'directional', index: 0 });
     const first = record.mock.calls[0]?.[1];
     expect(first).toHaveLength(64);
     expect(fixture.bundleRecording).toHaveBeenCalledTimes(64);
-    encodeDirectionalShadowPass(fixture.context, recorded.pass, 0);
+    encodeShadowPass(fixture.context, recorded.pass, { kind: 'directional', index: 0 });
     expect(record.mock.calls[1]?.[1]).toEqual(first);
     expect(fixture.bundleRecording).toHaveBeenCalledTimes(64);
     expect(recorded.draws).toHaveLength(128);
     expect(vi.mocked(recorded.pass.executeBundles)).toHaveBeenCalledTimes(2);
     fixture.batches.pop();
     recorded.draws.length = 0;
-    encodeDirectionalShadowPass(fixture.context, recorded.pass, 0);
+    encodeShadowPass(fixture.context, recorded.pass, { kind: 'directional', index: 0 });
     expect(fixture.bundleRecording).toHaveBeenCalledTimes(64);
     expect(recorded.draws).toHaveLength(63);
     const batch = fixture.batches.at(0);
     const projection = batch === undefined ? undefined : fixture.projections.get(batch.batchId);
     if (projection === undefined) throw Error('Missing first projected batch');
     projection.mesh = { ...projection.mesh, vertexBuffer: { handle: fixture.replacement } };
-    encodeDirectionalShadowPass(fixture.context, recorded.pass, 0);
+    encodeShadowPass(fixture.context, recorded.pass, { kind: 'directional', index: 0 });
     expect(fixture.bundleRecording).toHaveBeenCalledTimes(65);
     expect(fixture.shadowView.inspect().shadowBundles).toMatchObject({ hits: 189, builds: 65 });
   } finally {
@@ -333,7 +333,7 @@ it('records the same directional indirect draws without bundles on devices with 
   const fixture = await preparedFixture(true);
   try {
     const bundled = recorder();
-    encodeDirectionalShadowPass(fixture.context, bundled.pass, 0);
+    encodeShadowPass(fixture.context, bundled.pass, { kind: 'directional', index: 0 });
     expect(bundled.draws).toHaveLength(64);
     expect(fixture.bundleRecording).toHaveBeenCalledTimes(64);
 
@@ -341,7 +341,7 @@ it('records the same directional indirect draws without bundles on devices with 
     const caps = { ...device.caps, nativeVertexOnlyRenderBundles: false };
     vi.spyOn(device, 'caps', 'get').mockReturnValue(caps);
     const direct = recorder();
-    encodeDirectionalShadowPass(fixture.context, direct.pass, 0);
+    encodeShadowPass(fixture.context, direct.pass, { kind: 'directional', index: 0 });
     expect(direct.pass.executeBundles).not.toHaveBeenCalled();
     expect(fixture.bundleRecording).toHaveBeenCalledTimes(64);
     expect(direct.draws).toEqual(bundled.draws);
@@ -365,7 +365,7 @@ it('resolves shared opaque resources once per view and observes the next resourc
   const recorded = recorder();
   const lookups = vi.spyOn(shadowMaterialBindGroups, 'get');
   try {
-    encodeDirectionalShadowPass(context, recorded.pass, 0);
+    encodeShadowPass(context, recorded.pass, { kind: 'directional', index: 0 });
     // One outer pass binding and one prepared opaque binding, independent of batch count.
     expect(lookups).toHaveBeenCalledTimes(2);
     expect(recorded.draws).toHaveLength(64);
@@ -376,19 +376,21 @@ it('resolves shared opaque resources once per view and observes the next resourc
     seedMaterial(next);
     lookups.mockClear();
     recorded.draws.length = 0;
-    encodeDirectionalShadowPass(context, recorded.pass, 0);
+    encodeShadowPass(context, recorded.pass, { kind: 'directional', index: 0 });
     expect(lookups).toHaveBeenCalledTimes(2);
     expect(recorded.draws).toHaveLength(64);
     expect(recorded.draws.every(({ material }) => material === next)).toBe(true);
 
     projections.delete(batches.at(-1)?.batchId ?? -1);
     recorded.draws.length = 0;
-    expect(() => encodeDirectionalShadowPass(context, recorded.pass, 0)).toThrow();
+    expect(() =>
+      encodeShadowPass(context, recorded.pass, { kind: 'directional', index: 0 }),
+    ).toThrow();
     expect(recorded.draws).toHaveLength(0);
 
     batches.length = 0;
     lookups.mockClear();
-    encodeDirectionalShadowPass(context, recorded.pass, 0);
+    encodeShadowPass(context, recorded.pass, { kind: 'directional', index: 0 });
     expect(lookups).toHaveBeenCalledTimes(1);
     expect(recorded.draws).toHaveLength(0);
   } finally {
@@ -415,7 +417,13 @@ it.each([
           undefined,
           true,
         )
-      : encodeDirectionalShadowPass(context, recorded.pass, 0, undefined, undefined, true);
+      : encodeShadowPass(
+          context,
+          recorded.pass,
+          { kind: 'directional', index: 0 },
+          undefined,
+          true,
+        );
   try {
     encode();
     expect(recorded.draws).toHaveLength(64);
@@ -537,9 +545,9 @@ it('accepts a proved empty partial update before composing the retained static l
   }));
   const recorded = recorder();
   try {
-    expect(() => encodeDirectionalShadowPass(context, recorded.pass, 0)).toThrow(
-      'submitted static shadow depth',
-    );
+    expect(() =>
+      encodeShadowPass(context, recorded.pass, { kind: 'directional', index: 0 }),
+    ).toThrow('submitted static shadow depth');
     encodeStaticShadowPass(
       context,
       recorded.pass,
@@ -550,11 +558,13 @@ it('accepts a proved empty partial update before composing the retained static l
       },
     );
     expect(recorded.draws).toHaveLength(0);
-    expect(() => encodeDirectionalShadowPass({ ...context }, recorded.pass, 0)).not.toThrow();
+    expect(() =>
+      encodeShadowPass({ ...context }, recorded.pass, { kind: 'directional', index: 0 }),
+    ).not.toThrow();
     context.frameState.shadowRaster.begin();
-    expect(() => encodeDirectionalShadowPass({ ...context }, recorded.pass, 0)).toThrow(
-      'submitted static shadow depth',
-    );
+    expect(() =>
+      encodeShadowPass({ ...context }, recorded.pass, { kind: 'directional', index: 0 }),
+    ).toThrow('submitted static shadow depth');
   } finally {
     submission.mockRestore();
     fixture.dispose();
@@ -572,7 +582,7 @@ it('counts actual prepared shadow bundle commands on every successful execution,
       ledger.encode(
         slot,
         target.pass,
-        (pass) => encodeDirectionalShadowPass(fixture.context, pass, 0),
+        (pass) => encodeShadowPass(fixture.context, pass, { kind: 'directional', index: 0 }),
         'shadowCascade0',
       );
       ledger.commit();
@@ -591,7 +601,7 @@ it('counts actual prepared shadow bundle commands on every successful execution,
     ledger.encode(
       slot,
       target.pass,
-      (pass) => encodeDirectionalShadowPass(fixture.context, pass, 0),
+      (pass) => encodeShadowPass(fixture.context, pass, { kind: 'directional', index: 0 }),
       'shadowCascade0',
     );
     ledger.commit();

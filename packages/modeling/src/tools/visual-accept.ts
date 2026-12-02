@@ -6,7 +6,7 @@
  * built on an unproven mass is rework.
  */
 import type { Issue } from '../report';
-import { environmentOf, type ToolEnvironment } from './environment';
+import { environmentOf, type ToolEnvironment } from './report';
 
 /** Version tag of the `model.accept` report. */
 export const MODEL_ACCEPT_REPORT = 'forgeax.model.accept/1';

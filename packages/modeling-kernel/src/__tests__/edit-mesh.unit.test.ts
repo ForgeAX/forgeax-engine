@@ -2,7 +2,9 @@ import { readFileSync } from 'node:fs';
 import { beforeAll, describe, expect, it } from 'vitest';
 import {
   createRustEditMesh,
+  createRustImageBuffer,
   initModelingKernelWasmSync,
+  liveRustImageCount,
   liveRustMeshCount,
   modelingKernelWasmUrl,
 } from '../index';
@@ -38,6 +40,81 @@ beforeAll(() => {
 });
 
 describe('RustEditMesh zero-copy SoA, FXSL v1 VM, and ops', () => {
+  it('keeps both operands live through self operations and releases cached output on assignment', () => {
+    const mesh = createRustEditMesh().unwrap();
+    const copy = createRustEditMesh().unwrap();
+    try {
+      mesh.box({ size: [1, 1, 1] }).unwrap();
+      const layoutLength = () => mesh.wasm.mk_mesh_built_layout_len(mesh.rawHandle);
+      mesh.toRawMeshData().unwrap();
+      const before = mesh.views().pos.slice();
+      expect(layoutLength()).toBeGreaterThan(0);
+      expect(mesh.booleanOp(mesh, 'difference')).toMatchObject({
+        ok: false,
+        error: { code: 'kernel-degenerate' },
+      });
+      expect(layoutLength()).toBeGreaterThan(0);
+      expect(mesh.appendMesh(mesh)).toMatchObject({ ok: false, error: { field: 'source' } });
+      copy.assignFrom(mesh).unwrap();
+      mesh.assignFrom(mesh).unwrap();
+      expect(layoutLength()).toBe(-1);
+      expect(mesh.views().pos).toEqual(before);
+      const faces = mesh.booleanOp(mesh, 'union').unwrap();
+      expect(faces).toBe(mesh.counts().faceCount);
+      mesh.setPosition(0, 5, 6, 7);
+      expect(copy.views().pos).toEqual(before);
+    } finally {
+      mesh.dispose();
+      copy.dispose();
+    }
+    expect(liveRustMeshCount()).toBe(0);
+  });
+
+  it('snapshots mesh-owned topology selections before growing an extrusion', () => {
+    const extrude = (borrowHalfEdgeFaces: boolean) => {
+      const mesh = createRustEditMesh().unwrap();
+      try {
+        mesh.box({ size: [1, 1, 1] }).unwrap();
+        const { wasm } = mesh;
+        const scratch = wasm.mk_scratch_ensure(256);
+        const faces = mesh.views().hFace.subarray(2, 10);
+        const ptr = borrowHalfEdgeFaces ? faces.byteOffset : scratch;
+        if (!borrowHalfEdgeFaces) new Int32Array(wasm.memory.buffer, ptr, faces.length).set(faces);
+        const out = scratch + 240;
+        expect(wasm.mk_mesh_extrude(mesh.rawHandle, ptr, faces.length, 0.03, 1, -1, out)).toBe(0);
+        const added = new Uint32Array(wasm.memory.buffer, out, 2).slice();
+        const { hFace, hVert, fHalf, pos } = mesh.views();
+        return [added, hFace.slice(), hVert.slice(), fHalf.slice(), pos.slice()];
+      } finally {
+        mesh.dispose();
+      }
+    };
+    const reference = extrude(false);
+    expect(reference[0]?.[0]).toBeGreaterThan(0);
+    expect(extrude(true)).toEqual(reference);
+    expect(liveRustMeshCount()).toBe(0);
+  });
+
+  it('keeps the selection count when staging a borrowed view grows WASM memory', () => {
+    initModelingKernelWasmSync(readFileSync(modelingKernelWasmUrl()));
+    const mesh = createRustEditMesh().unwrap();
+    mesh.box({ size: [1, 1, 1] }).unwrap();
+    const image = createRustImageBuffer(256, 256, 1).unwrap();
+    try {
+      const selected = image.dataView().unwrap();
+      selected.fill(0);
+      const x = mesh.views().pos[0] as number;
+      mesh.translate(selected, [0.25, 0, 0]).unwrap();
+      expect(selected.byteLength).toBe(0);
+      expect(mesh.views().pos[0]).toBe(x + 0.25);
+    } finally {
+      image.dispose();
+      mesh.dispose();
+    }
+    expect(liveRustImageCount()).toBe(0);
+    expect(liveRustMeshCount()).toBe(0);
+  });
+
   it('runs box -> FXSL facing -> inset -> extrude -> subdivide -> RawMeshData with zero leaks', () => {
     const mesh = createRustEditMesh().unwrap();
     expect(liveRustMeshCount()).toBe(1);

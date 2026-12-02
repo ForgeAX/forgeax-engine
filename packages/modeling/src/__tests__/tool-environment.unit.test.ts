@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { TS_KERNEL_DIGEST } from '../compute/kernel-digest';
-import { environmentOf } from '../tools/environment';
+import { environmentOf } from '../tools/report';
 
 describe('tool environment', () => {
   it('names the kernel build the report ran on', () => {

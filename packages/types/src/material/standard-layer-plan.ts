@@ -185,9 +185,21 @@ export function deriveStandardLayerPlan(
     layers.length === 0 && !hasPhysicalTexture && !staticSwitches?.hair && !staticSwitches?.eye
       ? 'base-only'
       : 'physical';
-  const passFamily: readonly StandardPassFamily[] =
-    mode === 'base-only' ? ['forward', 'deferred', 'shadow'] : ['forward', 'shadow'];
-  if (mode === 'physical') {
+  // The scalar diffuse-transmission layer has a G-buffer encoding and stays
+  // Deferred-capable with its KHR lobe; every other layer, every physical
+  // texture, Hair, Eye and the authored Two-Sided Foliage BxDF (TwoSidedBxDF
+  // backscatter, which the Deferred resolve does not evaluate) still need the
+  // Forward evaluator.
+  const deferredCapable =
+    !hasPhysicalTexture &&
+    !staticSwitches?.hair &&
+    !staticSwitches?.eye &&
+    staticSwitches?.twoSidedFoliage !== true &&
+    layers.every((layer) => layer.name === 'diffuseTransmission');
+  const passFamily: readonly StandardPassFamily[] = deferredCapable
+    ? ['forward', 'deferred', 'shadow']
+    : ['forward', 'shadow'];
+  if (!deferredCapable) {
     const deferredPass = passes?.find((pass) => {
       const tags = pass.renderState?.tags;
       return (

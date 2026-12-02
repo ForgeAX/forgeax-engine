@@ -479,9 +479,10 @@ display-only. A capture face compiles one graph that includes the Feature passes
 
 Read [the CI compatibility contract](../../scripts/ci/README.md#pinned-webgpu-compatibility)
 when changing native calls, RHI input forms, descriptors/enums, optional behavior,
-WGSL or record/replay conversions. Run the surface diff before explicitly updating
-its baseline with the review decision. It is a review tripwire, not execution
-proof. Use owning red/green regressions and actual byte/pixel results. Preserve
+WGSL or record/replay conversions. Run `node scripts/ci/check-webgpu-compatibility.mjs`
+and record `WebGPU-Compatibility-Review: <decision>` in the PR description or
+commit message when compatibility inputs changed. It is a PR-diff review
+tripwire, not execution proof. Use owning red/green regressions and actual byte/pixel results. Preserve
 TypedArray element units, DataView/ArrayBuffer byte units, source subviews and
 explicit zero; reuse `bufferWriteRange` instead of repeating range arithmetic.
 The four Ubuntu lanes cover native Chrome and Linux WebKit fallback. Keep

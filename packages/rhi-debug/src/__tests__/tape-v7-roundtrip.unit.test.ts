@@ -37,6 +37,25 @@ function makeTape(compression: 'none' | 'gzip'): Tape {
 }
 
 describe('v7 tape container', () => {
+  it('encodes omitted WebGPU dictionary fields and empty attachment slots as JSON', () => {
+    const tape = makeTape('none');
+    const resource = tape.bootstrap[0];
+    if (!resource) throw Error('missing fixture resource');
+    const create = {
+      label: undefined,
+      attachments: Array.from({ length: 3 }),
+      nested: { count: 1 },
+    };
+    const wire = encodeTape({ ...tape, bootstrap: [{ ...resource, create }] }).unwrap();
+    const normalized = { attachments: [null, null, null], nested: { count: 1 } };
+    const expected = encodeTape({
+      ...tape,
+      bootstrap: [{ ...resource, create: normalized }],
+    }).unwrap();
+    expect(wire).toEqual(expected);
+    expect(decodeTape(wire).unwrap().bootstrap[0]?.create).toEqual(normalized);
+  });
+
   it('compresses useful payloads and preserves incompressible GPU bytes without expansion', () => {
     let seed = 12345;
     const noise = Uint8Array.from({ length: 4096 }, () => {

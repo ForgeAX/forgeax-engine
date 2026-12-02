@@ -1,7 +1,13 @@
 import { err, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
 import { measureUv } from './compute/uv-ts';
-import { type ModelingError, modelingError } from './errors';
-import { triangulateLoop } from './geom';
+import {
+  degenerateGeometry,
+  failedPrecondition,
+  invalidArgument,
+  type ModelingError,
+  modelingError,
+} from './errors';
+import { localFaceTriangles } from './face-triangles';
 import type { CornerChannelName, EditMesh } from './mesh';
 
 /** Largest side of a diagnostic texture; keeps a request inside memory a session can hold. */
@@ -66,9 +72,10 @@ export function uvCheckerTexture(
   const bad = checkSize(size);
   if (bad !== undefined) return err(bad);
   if (!Number.isInteger(cells) || cells < 1 || cells > size) {
-    return err(
-      modelingError('model-invalid-argument', 'cells is an integer in [1, size]', { cells, size }),
-    );
+    return invalidArgument('cells is an integer in [1, size]', {
+      cells,
+      size,
+    });
   }
   const data = new Uint8Array(size * size * 4);
   const cell = size / cells;
@@ -139,18 +146,14 @@ export function uvHeatmapTexture(
   const channel = options.channel ?? 'uv0';
   const limit = options.limit ?? DEFAULT_LIMIT;
   if (options.metric !== 'density' && options.metric !== 'stretch') {
-    return err(
-      modelingError('model-invalid-argument', "metric is 'density' or 'stretch'", {
-        metric: options.metric,
-      }),
-    );
+    return invalidArgument("metric is 'density' or 'stretch'", {
+      metric: options.metric,
+    });
   }
   const bad = checkSize(size);
   if (bad !== undefined) return err(bad);
   if (!Number.isFinite(limit) || limit <= 1) {
-    return err(
-      modelingError('model-invalid-argument', 'limit is a finite number above 1', { limit }),
-    );
+    return invalidArgument('limit is a finite number above 1', { limit });
   }
   const measured = measureUv(mesh, channel);
   if (!measured.ok) return measured;
@@ -191,29 +194,23 @@ export function faceOwners(
 ): Result<Int32Array, ModelingError> {
   for (const f of mesh.faces()) {
     if (mesh.faceHalves(f).some((h) => mesh.corner(channel, h) === undefined)) {
-      return err(
-        modelingError(
-          'model-precondition',
-          `face ${f} has no ${channel}; unwrap or project it first`,
-          { code: 'no-uv', face: f, channel },
-          'unwrap (m.uv.unwrap) or project (m.uv.project) the faces first',
-        ),
+      return failedPrecondition(
+        `face ${f} has no ${channel}; unwrap or project it first`,
+        { code: 'no-uv', face: f, channel },
+        'unwrap (m.uv.unwrap) or project (m.uv.project) the faces first',
       );
     }
   }
   const owner = new Int32Array(size * size).fill(-1);
   for (const f of mesh.faces()) {
     const halves = mesh.faceHalves(f);
-    const indices = triangulateLoop(halves.map((h) => mesh.position(mesh.hVert[h] as number)));
+    const indices = localFaceTriangles(mesh, halves, 'half-edge');
     if (indices === undefined) continue;
     const uv = halves.map((h) => mesh.corner(channel, h) as Float32Array);
     if (uv.some((c) => !Number.isFinite(c[0]) || !Number.isFinite(c[1]))) {
-      return err(
-        modelingError(
-          'model-degenerate',
-          `face ${f} has a non-finite ${channel} corner; unwrap or project it again`,
-          { face: f, channel },
-        ),
+      return degenerateGeometry(
+        `face ${f} has a non-finite ${channel} corner; unwrap or project it again`,
+        { face: f, channel },
       );
     }
     for (let i = 0; i < indices.length; i += 3) {
@@ -224,12 +221,9 @@ export function faceOwners(
     }
   }
   if (!owner.some((f) => f !== -1)) {
-    return err(
-      modelingError(
-        'model-degenerate',
-        `no texel is covered: every ${channel} triangle lies outside [0, 1] or has no area`,
-        { channel, size },
-      ),
+    return degenerateGeometry(
+      `no texel is covered: every ${channel} triangle lies outside [0, 1] or has no area`,
+      { channel, size },
     );
   }
   const grown = new Int32Array(owner);

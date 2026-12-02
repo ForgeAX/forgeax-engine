@@ -141,18 +141,11 @@ function preparationFailure(
 }
 
 function numericViewValues(value: ArrayBufferView): readonly number[] {
-  if (value instanceof Float32Array) return Array.from(value);
-  if (value instanceof Float64Array) return Array.from(value);
-  if (value instanceof Int8Array) return Array.from(value);
-  if (value instanceof Uint8Array) return Array.from(value);
-  if (value instanceof Uint8ClampedArray) return Array.from(value);
-  if (value instanceof Int16Array) return Array.from(value);
-  if (value instanceof Uint16Array) return Array.from(value);
-  if (value instanceof Int32Array) return Array.from(value);
-  if (value instanceof Uint32Array) return Array.from(value);
-  if (value instanceof BigInt64Array) return Array.from(value, Number);
-  if (value instanceof BigUint64Array) return Array.from(value, Number);
-  return Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+  if (value instanceof DataView)
+    return Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+  if (value instanceof BigInt64Array || value instanceof BigUint64Array)
+    return Array.from(value, Number);
+  return Array.from(value as unknown as ArrayLike<number>);
 }
 
 function ownedSceneDataTarget(value: unknown): value is SceneDataTarget {
@@ -191,14 +184,15 @@ function uploadBytes(
   data: ArrayBufferView | readonly number[],
   kind: PreparedGraphicsKind,
 ): readonly number[] {
-  if (ArrayBuffer.isView(data)) {
-    const bytes = new Uint8Array(
-      data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength),
-    );
-    return Object.freeze(Array.from(bytes));
-  }
-  const view = kind === 'index-data' ? new Uint16Array(data) : new Float32Array(data);
-  return Object.freeze(Array.from(new Uint8Array(view.buffer)));
+  const source = ArrayBuffer.isView(data)
+    ? data
+    : kind === 'index-data'
+      ? new Uint16Array(data)
+      : new Float32Array(data);
+  const view = new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+  const bytes = new Array<number>(view.length);
+  for (let index = 0; index < bytes.length; index++) bytes[index] = view[index] as number;
+  return Object.freeze(bytes);
 }
 
 function normalizeDescriptor(
@@ -255,40 +249,29 @@ function normalizeDescriptor(
       });
       break;
     }
-    case 'vertex-data': {
-      const vertexData = request as RenderFeatureVertexDataDescriptor;
-      descriptor = Object.freeze({
-        kind,
-        layout: vertexData.layout,
-        ...('buffer' in vertexData && vertexData.buffer !== undefined
-          ? {
-              buffer: vertexData.buffer,
-              ...(vertexData.offset === undefined ? {} : { offset: vertexData.offset }),
-              ...(vertexData.size === undefined ? {} : { size: vertexData.size }),
-            }
-          : { data: valuesOf(vertexData.data) }),
-      });
-      if ('data' in vertexData && vertexData.data !== undefined) {
-        bytes = uploadBytes(vertexData.data, kind);
-      }
-      break;
-    }
+    case 'vertex-data':
     case 'index-data': {
-      const indexData = request as RenderFeatureIndexDataDescriptor;
-      descriptor = Object.freeze({
-        kind,
-        format: indexData.format,
-        ...('buffer' in indexData && indexData.buffer !== undefined
-          ? {
-              buffer: indexData.buffer,
-              ...(indexData.offset === undefined ? {} : { offset: indexData.offset }),
-              ...(indexData.size === undefined ? {} : { size: indexData.size }),
-            }
-          : { data: valuesOf(indexData.data) }),
-      });
-      if ('data' in indexData && indexData.data !== undefined) {
-        bytes = uploadBytes(indexData.data, kind);
-      }
+      const geometry = request as
+        | RenderFeatureVertexDataDescriptor
+        | RenderFeatureIndexDataDescriptor;
+      const identity =
+        kind === 'vertex-data'
+          ? ({ kind, layout: (geometry as RenderFeatureVertexDataDescriptor).layout } as const)
+          : ({ kind, format: (geometry as RenderFeatureIndexDataDescriptor).format } as const);
+      descriptor = Object.freeze(
+        Object.assign(
+          identity,
+          'buffer' in geometry && geometry.buffer !== undefined
+            ? {
+                buffer: geometry.buffer,
+                ...(geometry.offset === undefined ? {} : { offset: geometry.offset }),
+                ...(geometry.size === undefined ? {} : { size: geometry.size }),
+              }
+            : { data: valuesOf(geometry.data) },
+        ),
+      );
+      if ('data' in geometry && geometry.data !== undefined)
+        bytes = uploadBytes(geometry.data, kind);
       break;
     }
   }
@@ -465,26 +448,19 @@ function matchesNativeRequestContent(
         sameNativeValue(previous.values, next.values)
       );
     }
-    case 'vertex-data': {
-      const next = request as RenderFeatureVertexDataDescriptor;
-      return (
-        previous?.kind === kind &&
-        'buffer' in next &&
-        next.buffer !== undefined &&
-        previous.buffer === next.buffer &&
-        previous.layout === next.layout &&
-        previous.offset === next.offset &&
-        previous.size === next.size
-      );
-    }
+    case 'vertex-data':
     case 'index-data': {
-      const next = request as RenderFeatureIndexDataDescriptor;
+      const next = request as RenderFeatureVertexDataDescriptor | RenderFeatureIndexDataDescriptor;
       return (
         previous?.kind === kind &&
         'buffer' in next &&
         next.buffer !== undefined &&
         previous.buffer === next.buffer &&
-        previous.format === next.format &&
+        (kind === 'vertex-data'
+          ? (previous as { layout: string }).layout ===
+            (next as RenderFeatureVertexDataDescriptor).layout
+          : (previous as { format: string }).format ===
+            (next as RenderFeatureIndexDataDescriptor).format) &&
         previous.offset === next.offset &&
         previous.size === next.size
       );
@@ -528,6 +504,10 @@ class PreparedGraphicsTransactionImpl implements PreparedGraphicsTransaction {
     private readonly committedSlot: Slot | undefined,
   ) {}
 
+  private fail(kind: PreparedGraphicsKind, name: string, reason: string) {
+    return err(preparationFailure(this.featureIdentity, this.generation, kind, name, reason));
+  }
+
   prepare<Kind extends PreparedGraphicsKind>(
     kind: Kind,
     name: string,
@@ -543,17 +523,12 @@ class PreparedGraphicsTransactionImpl implements PreparedGraphicsTransaction {
       if (
         (usesParticleMaterialInputs && !validLanes) ||
         (!usesParticleMaterialInputs && lanes !== undefined)
-      ) {
-        return err(
-          preparationFailure(
-            this.featureIdentity,
-            this.generation,
-            kind,
-            name,
-            'particle-input-lanes-require-material-input-layout-and-1-through-4-lanes',
-          ),
+      )
+        return this.fail(
+          kind,
+          name,
+          'particle-input-lanes-require-material-input-layout-and-1-through-4-lanes',
         );
-      }
     }
     if (native && !this.aborted && !this.committed && name.length > 0) {
       const key = itemKey(kind, name),
@@ -567,17 +542,8 @@ class PreparedGraphicsTransactionImpl implements PreparedGraphicsTransaction {
         return ok(existing.reference as RenderFeaturePreparedRef<Kind>);
     }
     const normalized = normalizeDescriptor(kind, request);
-    if (this.aborted || this.committed || name.length === 0 || normalized.signature.length === 0) {
-      return err(
-        preparationFailure(
-          this.featureIdentity,
-          this.generation,
-          kind,
-          name,
-          'transaction-is-not-preparable',
-        ),
-      );
-    }
+    if (this.aborted || this.committed || name.length === 0 || normalized.signature.length === 0)
+      return this.fail(kind, name, 'transaction-is-not-preparable');
     const key = itemKey(kind, name);
     const committed = this.committedSlot?.items.get(key);
     const sameReferences = (item: PreparedGraphicsItem): boolean => {
@@ -602,17 +568,8 @@ class PreparedGraphicsTransactionImpl implements PreparedGraphicsTransaction {
     }
     const existing = this.overlay?.get(key);
     if (existing !== undefined) {
-      if (existing.signature !== normalized.signature || !sameReferences(existing)) {
-        return err(
-          preparationFailure(
-            this.featureIdentity,
-            this.generation,
-            kind,
-            name,
-            'duplicate-prepared-signature',
-          ),
-        );
-      }
+      if (existing.signature !== normalized.signature || !sameReferences(existing))
+        return this.fail(kind, name, 'duplicate-prepared-signature');
       return ok(existing.reference as RenderFeaturePreparedRef<Kind>);
     }
     const reference = Object.freeze({
@@ -776,17 +733,8 @@ class PreparedGraphicsTransactionImpl implements PreparedGraphicsTransaction {
   }
 
   commit(): Result<PreparedGraphicsStoreSnapshot, RenderError> {
-    if (this.aborted || this.committed) {
-      return err(
-        preparationFailure(
-          this.featureIdentity,
-          this.generation,
-          'pipeline',
-          'transaction',
-          'transaction-already-closed',
-        ),
-      );
-    }
+    if (this.aborted || this.committed)
+      return this.fail('pipeline', 'transaction', 'transaction-already-closed');
     this.committed = true;
     return ok(
       this.store.commit(

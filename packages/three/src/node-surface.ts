@@ -68,14 +68,15 @@ export const SURFACE_ROOTS = [
   'emissiveNode',
   'opacityNode',
   'alphaTestNode',
-  // The local position r187 projects: the Surface's vertex function.
   'positionNode',
   'aoNode',
   'normalNode',
 ] as const;
 export type SurfaceRoot = (typeof SURFACE_ROOTS)[number];
-type ValueType = 'float' | 'vec2' | 'vec3' | 'vec4' | 'bool';
+const NUMERIC_TYPES = ['float', 'vec2', 'vec3', 'vec4'] as const;
+type ValueType = (typeof NUMERIC_TYPES)[number] | 'bool';
 const operatorNames = ['+', '-', '*', '/', '<', '<=', '>', '>=', '==', '!='] as const;
+const comparisonOps = new Set<string>(['<', '<=', '>', '>=', '==', '!=']);
 const unaryNames = [
   'abs',
   'floor',
@@ -96,6 +97,39 @@ const unaryNames = [
 ] as const;
 const binaryNames = ['min', 'max', 'pow', 'dot', 'step', 'mod'] as const;
 const ternaryNames = ['mix', 'clamp', 'smoothstep'] as const;
+const UNLIT_FORBIDDEN_ROOTS = new Set<SurfaceRoot>([
+  'roughnessNode',
+  'metalnessNode',
+  'emissiveNode',
+  'aoNode',
+  'normalNode',
+]);
+const FORBIDDEN_TEXTURE_FLAGS = [
+  'isCubeTexture',
+  'isData3DTexture',
+  'isDataArrayTexture',
+  'isDepthTexture',
+  'isFramebufferTexture',
+  'isRenderTargetTexture',
+  'isStorageTexture',
+  'isVideoTexture',
+];
+const FORBIDDEN_TEXTURE_NODES = [
+  'levelNode',
+  'biasNode',
+  'compareNode',
+  'depthNode',
+  'gradNode',
+  'gatherNode',
+  'offsetNode',
+  'referenceNode',
+];
+const LANE_KEYS = new Map<object, readonly string[]>([
+  [Color.prototype, ['r', 'g', 'b']],
+  [Vector2.prototype, ['x', 'y']],
+  [Vector3.prototype, ['x', 'y', 'z']],
+  [Vector4.prototype, ['x', 'y', 'z', 'w']],
+]);
 type Operation =
   | (typeof operatorNames)[number]
   | (typeof unaryNames)[number]
@@ -259,7 +293,7 @@ function numbers(value: unknown): readonly number[] | undefined {
   if (value instanceof Vector4) return [value.x, value.y, value.z, value.w];
   return undefined;
 }
-function originalMethods(initial: object): readonly (readonly [string, unknown])[] {
+export function originalMethods(initial: object): readonly (readonly [string, unknown])[] {
   const entries = new Map<string, unknown>();
   let prototype: object | null = initial;
   while (prototype !== null && prototype !== Object.prototype) {
@@ -385,16 +419,7 @@ function textureValid(texture: unknown): texture is Texture {
     texture.format === RGBAFormat &&
     texture.type === UnsignedByteType &&
     colorSpaces.has(texture.colorSpace) &&
-    ![
-      'isCubeTexture',
-      'isData3DTexture',
-      'isDataArrayTexture',
-      'isDepthTexture',
-      'isFramebufferTexture',
-      'isRenderTargetTexture',
-      'isStorageTexture',
-      'isVideoTexture',
-    ].some((name) => source(texture)[name] === true) &&
+    !FORBIDDEN_TEXTURE_FLAGS.some((name) => source(texture)[name] === true) &&
     Number.isInteger(texture.channel) &&
     texture.channel >= 0 &&
     texture.channel <= 3
@@ -548,16 +573,7 @@ export function normalizeThreeSurface(
           'only RGBA unsigned-byte 2D image/data textures in declared sRGB/linear space and texture channels 0..3 are supported',
         );
       if (
-        [
-          'levelNode',
-          'biasNode',
-          'compareNode',
-          'depthNode',
-          'gradNode',
-          'gatherNode',
-          'offsetNode',
-          'referenceNode',
-        ].some((name) => node[name] != null) ||
+        FORBIDDEN_TEXTURE_NODES.some((name) => node[name] != null) ||
         node.sampler !== true ||
         node.nodeType !== null
       )
@@ -602,7 +618,7 @@ export function normalizeThreeSurface(
       )
         return fail(path, 'type', 'invalid component selection');
       return {
-        type: (['float', 'vec2', 'vec3', 'vec4'] as const)[components.length - 1] ?? 'float',
+        type: NUMERIC_TYPES[components.length - 1] ?? 'float',
         op: 'split',
         args: [input],
         data: components,
@@ -623,18 +639,14 @@ export function normalizeThreeSurface(
       )
         return operand;
       const type =
-        declared == null
-          ? (['float', 'vec2', 'vec3', 'vec4'] as const)[count - 1]
-          : declared === 'color'
-            ? 'vec3'
-            : declared;
+        declared == null ? NUMERIC_TYPES[count - 1] : declared === 'color' ? 'vec3' : declared;
       const invalidJoin =
         ctor === JoinNode &&
         count !== widths[type as ValueType] &&
         !(args.length === 1 && count === 1);
       if (
         typeof type !== 'string' ||
-        !['float', 'vec2', 'vec3', 'vec4'].includes(type) ||
+        !(NUMERIC_TYPES as readonly string[]).includes(type) ||
         args.length === 0 ||
         args.some((i) => expressions[i]?.type === 'bool') ||
         invalidJoin
@@ -701,17 +713,17 @@ export function normalizeThreeSurface(
       if (types.includes('bool')) return fail(path, 'type', 'numeric operands required');
       const width = Math.max(...types.map((t) => widths[t]));
       if (
-        (['dot'].includes(op) && (types[0] !== types[1] || width === 1)) ||
-        (['normalize', 'length'].includes(op) && width === 1)
+        (op === 'dot' && (types[0] !== types[1] || width === 1)) ||
+        ((op === 'normalize' || op === 'length') && width === 1)
       )
         return fail(path, 'type', 'incompatible operand widths');
-      if (['<', '<=', '>', '>=', '==', '!='].includes(op) && width !== 1)
+      if (comparisonOps.has(op) && width !== 1)
         return fail(path, 'type', 'vector comparisons require explicit semantics');
-      const type = ['<', '<=', '>', '>=', '==', '!='].includes(op)
+      const type = comparisonOps.has(op)
         ? 'bool'
-        : ['dot', 'length'].includes(op)
+        : op === 'dot' || op === 'length'
           ? 'float'
-          : ((['float', 'vec2', 'vec3', 'vec4'] as const)[width - 1] ?? 'float');
+          : (NUMERIC_TYPES[width - 1] ?? 'float');
       return { type, op, args };
     };
     const validateDependencies = (
@@ -910,10 +922,7 @@ export function normalizeThreeSurface(
     for (const root of SURFACE_ROOTS) {
       const value = source(material)[root];
       if (value == null) continue;
-      if (
-        model === 'unlit' &&
-        ['roughnessNode', 'metalnessNode', 'emissiveNode', 'aoNode', 'normalNode'].includes(root)
-      )
+      if (model === 'unlit' && UNLIT_FORBIDDEN_ROOTS.has(root))
         fail(root, 'unsupported-node', 'Basic has no lit surface inputs');
       const index = visit(value, root, 0);
       validateSurfaceRoot(root, index);
@@ -1090,6 +1099,18 @@ export function readThreeSurfaceInput(
   return readLiveInput(material, input);
 }
 
+/** Reads current live input values for a normalized surface graph without requiring a cooked binding. */
+export function readNormalizedSurfaceInputs(
+  material: Material,
+  graph: NormalizedSurface,
+): readonly (number | readonly number[])[] {
+  const values: (number | readonly number[])[] = new Array(graph.inputs.length);
+  for (let i = 0; i < graph.inputs.length; i++) {
+    values[i] = readLiveInput(material, graph.inputs[i] as LiveInput);
+  }
+  return values;
+}
+
 /** Subscribe just to the live leaves accepted by the cooked binding. Structural edits re-admit. */
 export function watchThreeSurfaceInputs(
   material: Material,
@@ -1122,17 +1143,7 @@ export function watchThreeSurfaceInputs(
       continue;
     }
     const value = ownSourceValue(owner, key);
-    const prototype = value && Object.getPrototypeOf(value);
-    const lanes =
-      prototype === Color.prototype
-        ? ['r', 'g', 'b']
-        : prototype === Vector2.prototype
-          ? ['x', 'y']
-          : prototype === Vector3.prototype
-            ? ['x', 'y', 'z']
-            : prototype === Vector4.prototype
-              ? ['x', 'y', 'z', 'w']
-              : undefined;
+    const lanes = value ? LANE_KEYS.get(Object.getPrototypeOf(value) as object) : undefined;
     if (lanes === undefined || !watch(owner, key, layout)) return false;
     for (const lane of lanes) if (!watch(value as object, lane, dirty)) return false;
   }

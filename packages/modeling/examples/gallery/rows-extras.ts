@@ -1,7 +1,7 @@
 // Scope additions: (a) the blind-pocket block and the two slice-2 intersect solids, which were not re-rendered after the
 // coplanar merge, and (d) the qf-multi plate with a through hole in iso mode, all through the same per-solid row as
 // rows-modes.
-import { boxWithThroughHole } from '../../src/brep/boolean-hole.ts';
+import { boxWithThroughHole } from '../../src/brep/__tests__/boolean-hole-support.ts';
 import { finish, must } from './common.ts';
 import { type BestMode, solidRow } from './solid-row.ts';
 import { blindPocketBlock, steppedLIntersect, tIntersect } from './solids.ts';

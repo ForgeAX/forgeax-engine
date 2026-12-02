@@ -49,7 +49,6 @@ import { SourcePoseEdits } from './scene-walk';
 import { type ShadowLight, shadowCasterChannels } from './shadow';
 import { SkeletonChanges, type SkinCursor } from './skeleton-changes';
 import {
-  createdTracked,
   ownsCollection,
   publishWorldMatrix,
   sourceCollectionStorage,
@@ -67,18 +66,10 @@ import {
   releaseField,
   subscribe,
 } from './source-fields';
+import { setThreeSceneTracking, trackingSelected } from './source-tracking';
 import { bindSourceWorldPose, resolveSourceWorldPose } from './source-world-pose';
 
-const selected = new WeakMap<Scene, boolean>();
-
-/** Opt in at the integration boundary. See the tracked source mutation contract in the package README. */
-export function setThreeSceneTracking(scene: Scene, enabled: boolean): void {
-  selected.set(scene, enabled);
-}
-
-export function trackingSelected(root: Object3D): boolean {
-  return root instanceof Scene && (selected.get(root) ?? createdTracked(root));
-}
+export { setThreeSceneTracking, trackingSelected };
 
 /** Explicitly ordered transparent meshes can be sorted independently of scene projection. */
 export function localTransparentOrder(node: Object3D): node is Mesh {
@@ -136,6 +127,92 @@ const matrixMethods = ['updateMatrix', 'updateMatrixWorld'];
 const branchFields = ['matrixAutoUpdate', 'matrixWorldAutoUpdate', 'pivot'];
 const drawFields = ['geometry', 'material', 'castShadow', 'receiveShadow', 'frustumCulled'];
 const drawHooks = ['onBeforeRender', 'onAfterRender', 'morphTargetInfluences'];
+const RGB = ['r', 'g', 'b'];
+const XY = ['x', 'y'];
+const XYZ = ['x', 'y', 'z'];
+const IGNORED_MATERIAL_KEYS = new Set([
+  'id',
+  'uuid',
+  'type',
+  'userData',
+  'name',
+  '_listeners',
+  'defines',
+]);
+const IGNORED_TEXTURE_KEYS = new Set([
+  'id',
+  'uuid',
+  'name',
+  'userData',
+  '_listeners',
+  'pmremVersion',
+  'updateRanges',
+]);
+const TEXTURE_PROTOS = new Set<object>([
+  Texture.prototype,
+  DataTexture.prototype,
+  CanvasTexture.prototype,
+]);
+const PASSIVE_PARENT_PROTOS = new Set<object>([
+  Scene.prototype,
+  PerspectiveCamera.prototype,
+  OrthographicCamera.prototype,
+  Group.prototype,
+  Object3D.prototype,
+  Mesh.prototype,
+  Bone.prototype,
+  SkinnedMesh.prototype,
+  PointLight.prototype,
+  AmbientLight.prototype,
+  DirectionalLight.prototype,
+  RectAreaLight.prototype,
+  SpotLight.prototype,
+]);
+const GEOMETRY_FIELDS = [
+  'index',
+  'attributes',
+  'groups',
+  'drawRange',
+  'morphAttributes',
+  'morphTargetsRelative',
+];
+const ATTR_FIELDS = [
+  'version',
+  'array',
+  'count',
+  'stride',
+  'itemSize',
+  'normalized',
+  'offset',
+  'data',
+];
+const INSTANCE_ATTR_FIELDS = ['version', 'array', 'count', 'itemSize', 'normalized'];
+const SHADOW_PROPS = ['autoUpdate', 'bias', 'normalBias', 'radius', 'intensity', 'blurSamples'];
+const SHADOW_CAMERA_LAYOUT = [
+  'matrixAutoUpdate',
+  'matrixWorldAutoUpdate',
+  'pivot',
+  'layers',
+  'projectionMatrix',
+  'up',
+];
+const SHADOW_CAMERA_METHODS = [
+  'lookAt',
+  'updateMatrix',
+  'updateMatrixWorld',
+  'updateWorldMatrix',
+  'updateProjectionMatrix',
+];
+const SHADOW_CAMERA_PROPS = ['near', 'far', 'coordinateSystem', '_reversedDepth'];
+
+function getOrCreateSet<K, V>(map: Map<K, Set<V>>, key: K): Set<V> {
+  let set = map.get(key);
+  if (!set) {
+    set = new Set();
+    map.set(key, set);
+  }
+  return set;
+}
 
 function stockAutomaticPose(node: Object3D): boolean {
   return (
@@ -149,22 +226,7 @@ function stockAutomaticPose(node: Object3D): boolean {
 type SourceLight = AmbientLight | DirectionalLight | PointLight | RectAreaLight | SpotLight;
 
 function passiveParent(node: Object3D): boolean {
-  const proto = Object.getPrototypeOf(node);
-  return (
-    proto === Scene.prototype ||
-    proto === PerspectiveCamera.prototype ||
-    proto === OrthographicCamera.prototype ||
-    proto === Group.prototype ||
-    proto === Object3D.prototype ||
-    proto === Mesh.prototype ||
-    proto === Bone.prototype ||
-    proto === SkinnedMesh.prototype ||
-    proto === PointLight.prototype ||
-    proto === AmbientLight.prototype ||
-    proto === DirectionalLight.prototype ||
-    proto === RectAreaLight.prototype ||
-    proto === SpotLight.prototype
-  );
+  return PASSIVE_PARENT_PROTOS.has(Object.getPrototypeOf(node));
 }
 
 export enum NodeStateFields {
@@ -284,17 +346,15 @@ export class SceneChanges {
       parent;
       parent = this.parents.get(child)
     ) {
-      let edges = this.residualEdges.get(parent);
-      const hadChildren = edges !== undefined;
+      const hadChildren = this.residualEdges.has(parent);
       if (required) {
-        if (!edges) {
-          edges = new Set();
-          this.residualEdges.set(parent, edges);
+        getOrCreateSet(this.residualEdges, parent).add(child);
+      } else {
+        const edges = this.residualEdges.get(parent);
+        if (edges) {
+          edges.delete(child);
+          if (!edges.size) this.residualEdges.delete(parent);
         }
-        edges.add(child);
-      } else if (edges) {
-        edges.delete(child);
-        if (!edges.size) this.residualEdges.delete(parent);
       }
       this.dirtyResidualParents.add(parent);
       if (hadChildren === this.residualEdges.has(parent) || this.perView.has(parent)) break;
@@ -371,6 +431,17 @@ export class SceneChanges {
 
   hold(release: Notify | undefined): void {
     if (release) this.cleanups.push(release);
+  }
+
+  private watchDispose(
+    target: {
+      addEventListener(type: 'dispose', listener: Notify): void;
+      removeEventListener(type: 'dispose', listener: Notify): void;
+    },
+    notify: Notify,
+  ): void {
+    target.addEventListener('dispose', notify);
+    this.cleanups.push(() => target.removeEventListener('dispose', notify));
   }
 
   private release(owner: object): void {
@@ -518,14 +589,7 @@ export class SceneChanges {
     if (node instanceof ClippingGroup && !this.unclipped) this.invalid = true;
     const parent = node.parent;
     this.parents.set(node, parent);
-    if (parent) {
-      let children = this.enrolledChildren.get(parent);
-      if (!children) {
-        children = new Set();
-        this.enrolledChildren.set(parent, children);
-      }
-      children.add(node);
-    }
+    if (parent) getOrCreateSet(this.enrolledChildren, parent).add(node);
     const roster = () => {
       this.childOrder.delete(node);
       this.rosters.add(node);
@@ -1312,18 +1376,11 @@ export class SceneChanges {
         plainNode ||
         prototype === MeshBasicMaterial.prototype ||
         prototype === MeshStandardMaterial.prototype);
-    const edit = (parameter: number | StockMaterialEdit) => {
-      let dirty = this.materialEdits.get(material);
-      if (!dirty) {
-        dirty = new Set();
-        this.materialEdits.set(material, dirty);
-      }
-      dirty.add(parameter);
-    };
+    const edit = (p: number | StockMaterialEdit) =>
+      getOrCreateSet(this.materialEdits, material).add(p);
     if (!this.observeMaterialHooks(material, layout, edit, plainNode, cooked)) return false;
     for (const key of Object.keys(material)) {
-      if (['id', 'uuid', 'type', 'userData', 'name', '_listeners', 'defines'].includes(key))
-        continue;
+      if (IGNORED_MATERIAL_KEYS.has(key)) continue;
       if (plainNode && NODE_MATERIAL_INPUTS.some((field) => field === key)) continue;
       if (sprite && (key === 'rotation' || key === 'sizeAttenuation')) {
         if (
@@ -1353,7 +1410,7 @@ export class SceneChanges {
             return false;
           continue;
         }
-        if (!this.fields(value, layout, ['r', 'g', 'b'])) return false;
+        if (!this.fields(value, layout, RGB)) return false;
       } else if (value instanceof Texture) {
         if (!this.watchTexture(value, material)) return false;
       } else if (value instanceof Euler) {
@@ -1375,8 +1432,7 @@ export class SceneChanges {
         !cooked && valueField !== undefined ? (stock ? () => edit(valueField) : parameter) : layout;
       if (!this.watch(material, key, notify)) return false;
     }
-    material.addEventListener('dispose', layout);
-    this.cleanups.push(() => material.removeEventListener('dispose', layout));
+    this.watchDispose(material, layout);
     this.uses.set(material, new Map());
     return true;
   }
@@ -1384,9 +1440,7 @@ export class SceneChanges {
   private watchTexture(texture: Texture, material: Material): boolean {
     const layout = () => this.layouts.add(texture);
     if (
-      ![Texture.prototype, DataTexture.prototype, CanvasTexture.prototype].includes(
-        Object.getPrototypeOf(texture),
-      ) ||
+      !TEXTURE_PROTOS.has(Object.getPrototypeOf(texture)) ||
       texture.isRenderTargetTexture ||
       !texture.matrixAutoUpdate ||
       texture.mipmaps.length ||
@@ -1405,18 +1459,7 @@ export class SceneChanges {
       };
       const ok = this.scope(texture, () => {
         for (const key of Object.keys(texture)) {
-          if (
-            [
-              'id',
-              'uuid',
-              'name',
-              'userData',
-              '_listeners',
-              'pmremVersion',
-              'updateRanges',
-            ].includes(key)
-          )
-            continue;
+          if (IGNORED_TEXTURE_KEYS.has(key)) continue;
           if (!this.watch(texture, key, key === 'version' ? content : layout)) return false;
         }
         // The sampler contract consumes mip count even when the pixel version stays unchanged.
@@ -1426,10 +1469,9 @@ export class SceneChanges {
           });
         else this.hold(watchCollection(texture.mipmaps, layout));
         for (const vector of [texture.center, texture.repeat, texture.offset])
-          if (!this.fields(vector, layout, ['x', 'y'])) return false;
+          if (!this.fields(vector, layout, XY)) return false;
         if (!this.fields(texture.source, layout, ['data', 'dataReady'])) return false;
-        texture.addEventListener('dispose', layout);
-        this.cleanups.push(() => texture.removeEventListener('dispose', layout));
+        this.watchDispose(texture, layout);
         return true;
       });
       if (!ok) {
@@ -1542,15 +1584,7 @@ export class SceneChanges {
     if (!Object.isExtensible(geometry)) return false;
     for (const method of ['getAttribute', 'hasAttribute'])
       if (!this.watch(geometry, method, layout, true)) return false;
-    for (const key of [
-      'index',
-      'attributes',
-      'groups',
-      'drawRange',
-      'morphAttributes',
-      'morphTargetsRelative',
-    ])
-      if (!this.watch(geometry, key, layout)) return false;
+    for (const key of GEOMETRY_FIELDS) if (!this.watch(geometry, key, layout)) return false;
     if (!this.fields(geometry.drawRange, layout) || !this.watchBounds(geometry, layout))
       return false;
     for (const group of geometry.groups) if (!this.fields(group, layout)) return false;
@@ -1588,16 +1622,7 @@ export class SceneChanges {
             : PointContentChannels.All;
       const content = () =>
         this.changedGeometry.set(geometry, (this.changedGeometry.get(geometry) ?? 0) | channel);
-      for (const key of [
-        'version',
-        'array',
-        'count',
-        'stride',
-        'itemSize',
-        'normalized',
-        'offset',
-        'data',
-      ]) {
+      for (const key of ATTR_FIELDS) {
         if (
           Object.hasOwn(data, key) &&
           !this.watch(data, key, key === 'version' ? content : layout)
@@ -1607,8 +1632,7 @@ export class SceneChanges {
           return false;
       }
     }
-    geometry.addEventListener('dispose', layout);
-    this.cleanups.push(() => geometry.removeEventListener('dispose', layout));
+    this.watchDispose(geometry, layout);
     this.geometry.set(geometry, new Set());
     return true;
   }
@@ -1635,8 +1659,7 @@ export class SceneChanges {
     if (!this.fields(mesh, refresh, drawHooks, true)) return false;
     if (mesh instanceof Sprite) {
       const pose = () => this.spritePoses.add(mesh);
-      if (!this.watch(mesh, 'center', refresh) || !this.fields(mesh.center, pose, ['x', 'y']))
-        return false;
+      if (!this.watch(mesh, 'center', refresh) || !this.fields(mesh.center, pose, XY)) return false;
     }
     if (Array.isArray(mesh.material)) this.watchSequence(mesh.material, refresh);
     if ('morphTargetInfluences' in mesh && mesh.morphTargetInfluences)
@@ -1645,22 +1668,9 @@ export class SceneChanges {
       if (!this.watchBounds(mesh, refresh)) return false;
       if (
         (mesh.morphTexture && !this.watch(mesh.morphTexture, 'version', refresh)) ||
-        (mesh.instanceColor &&
-          !this.fields(mesh.instanceColor, refresh, [
-            'version',
-            'array',
-            'count',
-            'itemSize',
-            'normalized',
-          ])) ||
+        (mesh.instanceColor && !this.fields(mesh.instanceColor, refresh, INSTANCE_ATTR_FIELDS)) ||
         !this.fields(mesh, refresh, ['count', 'instanceMatrix', 'instanceColor', 'morphTexture']) ||
-        !this.fields(mesh.instanceMatrix, refresh, [
-          'version',
-          'array',
-          'count',
-          'itemSize',
-          'normalized',
-        ])
+        !this.fields(mesh.instanceMatrix, refresh, INSTANCE_ATTR_FIELDS)
       )
         return false;
     }
@@ -1777,7 +1787,7 @@ export class SceneChanges {
       !this.fields(light, layout, ['color', 'castShadow']) ||
       !this.fields(light, dirty, ['intensity', 'type']) ||
       Object.getPrototypeOf(light.color) !== Color.prototype ||
-      !this.fields(light.color, dirty, ['r', 'g', 'b'])
+      !this.fields(light.color, dirty, RGB)
     )
       return false;
     if (
@@ -1828,11 +1838,7 @@ export class SceneChanges {
         if (this.ecsPoses) {
           this.hold(watchPublishedWorldMatrix(elements, read));
         } else {
-          let uses = this.targets.get(target);
-          if (!uses) {
-            uses = new Set();
-            this.targets.set(target, uses);
-          }
+          const uses = getOrCreateSet(this.targets, target);
           uses.add(light);
           this.hold(() => {
             uses.delete(light);
@@ -1915,38 +1921,13 @@ export class SceneChanges {
       !this.watch(light, 'shadow', layout) ||
       !this.fields(shadow, layout, ['camera', 'mapSize', 'matrix']) ||
       !this.watch(shadow, 'updateMatrices', layout, true) ||
-      !this.fields(shadow, changed, [
-        'autoUpdate',
-        'bias',
-        'normalBias',
-        'radius',
-        'intensity',
-        'blurSamples',
-      ]) ||
+      !this.fields(shadow, changed, SHADOW_PROPS) ||
       !this.watch(shadow, 'needsUpdate', requested) ||
-      !this.fields(shadow.mapSize, changed, ['x', 'y']) ||
+      !this.fields(shadow.mapSize, changed, XY) ||
       !this.watch(camera, 'parent', layout) ||
-      !this.fields(camera, layout, [
-        'matrixAutoUpdate',
-        'matrixWorldAutoUpdate',
-        'pivot',
-        'layers',
-        'projectionMatrix',
-        'up',
-      ]) ||
-      !this.fields(
-        camera,
-        layout,
-        [
-          'lookAt',
-          'updateMatrix',
-          'updateMatrixWorld',
-          'updateWorldMatrix',
-          'updateProjectionMatrix',
-        ],
-        true,
-      ) ||
-      !this.fields(camera, changed, ['near', 'far', 'coordinateSystem', '_reversedDepth']) ||
+      !this.fields(camera, layout, SHADOW_CAMERA_LAYOUT) ||
+      !this.fields(camera, layout, SHADOW_CAMERA_METHODS, true) ||
+      !this.fields(camera, changed, SHADOW_CAMERA_PROPS) ||
       !this.watch(camera.layers, 'mask', () => {
         this.shadowCasters = undefined;
         changed();
@@ -1961,7 +1942,7 @@ export class SceneChanges {
       if (!this.watch(matrix, 'elements', layout)) return false;
     }
     if (
-      !this.fields(camera.up, changed, ['x', 'y', 'z']) ||
+      !this.fields(camera.up, changed, XYZ) ||
       !observePose(camera.position, camera.scale, camera.quaternion, changed, changed, (off) =>
         this.hold(off),
       )

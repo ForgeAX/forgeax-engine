@@ -1,4 +1,4 @@
-import { type WaterFluidStage, waterFluidShader } from '../fluid-shaders';
+import { type WaterFluidStage, waterFluidShader } from '../fluid-graph';
 
 export async function rasterProbe(
   stage: WaterFluidStage,

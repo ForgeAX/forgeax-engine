@@ -1,6 +1,7 @@
-import type {
-  KernelRenderFeature,
-  KernelStandardPipelineFrame,
+import {
+  type KernelRenderFeature,
+  type KernelStandardPipelineFrame,
+  kernelErr,
 } from '@forgeax/engine-render-kernel';
 import {
   createNativeRenderKernel,
@@ -17,6 +18,7 @@ import {
   DoubleSide,
   Float32BufferAttribute,
   Group,
+  InstancedBufferAttribute,
   InstancedMesh,
   Matrix4,
   Mesh,
@@ -33,7 +35,7 @@ import {
   Uint16BufferAttribute,
   UnsignedByteType,
 } from 'three/src/Three.Core.js';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   setThreeOutline,
   setThreePlanarReflection,
@@ -96,6 +98,154 @@ function createSimpleSkinnedQuad(): { readonly mesh: SkinnedMesh; readonly upper
 describe.skipIf(!isNativeRenderKernelAvailable())(
   'Three.js Direct-to-RenderKernel mode (Native GPU)',
   () => {
+    it('publishes fractional morph weights once and retries failed native writes', async () => {
+      const kernel = createNativeRenderKernel().unwrap();
+      const renderer = new WebGPURenderer({
+        forgeax: { mode: 'direct-kernel', kernel, headless: true },
+      });
+      try {
+        await renderer.init();
+        renderer.setSize(64, 64, false);
+        const geometry = new PlaneGeometry(0.9, 0.9);
+        const positions = geometry.getAttribute('position');
+        const shifted = new Float32BufferAttribute(positions.count * 3, 3);
+        for (let i = 0; i < positions.count; i++)
+          shifted.setXYZ(i, positions.getX(i) + 2.4, positions.getY(i), positions.getZ(i));
+        geometry.morphAttributes.position = [shifted];
+        const mesh = new Mesh(geometry, new MeshBasicMaterial({ color: 0xff2222 }));
+        mesh.position.x = -1.2;
+        const weights = mesh.morphTargetInfluences;
+        if (weights === undefined) throw new Error('missing position morph influences');
+        const scene = new Scene();
+        scene.background = new Color(0);
+        scene.add(mesh);
+        const camera = new PerspectiveCamera(50, 1, 0.1, 30);
+        camera.position.z = 5;
+        const sample = async (x: number) =>
+          sampleRgba((await renderer.renderAndReadbackDirect(scene, camera)).pixels, 64, x, 32)[0];
+        expect(await sample(16)).toBeGreaterThan(200);
+        if (kernel.assets?.updateMeshVertices === undefined)
+          throw new Error('native mesh vertex update unavailable');
+        const write = vi.spyOn(kernel.assets, 'updateMeshVertices');
+        weights[0] = 0.7;
+        expect(await sample(39)).toBeGreaterThan(200);
+        expect(await sample(16)).toBeLessThan(20);
+        expect(write).toHaveBeenCalledTimes(1);
+        write.mockImplementationOnce(() =>
+          kernelErr('kernel-capability-unsupported', 'morph fixture', 'vertex write', 'retry'),
+        );
+        vi.spyOn(kernel.assets, 'createMesh').mockImplementationOnce(() =>
+          kernelErr('kernel-capability-unsupported', 'morph fixture', 'replacement mesh', 'retry'),
+        );
+        weights[0] = 0;
+        expect(await sample(39)).toBeGreaterThan(200);
+        expect(await sample(16)).toBeGreaterThan(200);
+        expect(write).toHaveBeenCalledTimes(3);
+      } finally {
+        await renderer.dispose();
+        kernel.dispose();
+      }
+    });
+
+    it('releases removed source geometry, material and texture while the renderer stays live', async () => {
+      const { setFlagsFromString } = await import('node:v8');
+      const { runInNewContext } = await import('node:vm');
+      setFlagsFromString('--expose-gc');
+      const collect = runInNewContext('gc') as () => void;
+      const kernel = createNativeRenderKernel().unwrap();
+      const renderer = new WebGPURenderer({
+        forgeax: { mode: 'direct-kernel', kernel, headless: true },
+      });
+      try {
+        await renderer.init();
+        renderer.setSize(32, 32, false);
+        const scene = new Scene();
+        const camera = new PerspectiveCamera();
+        camera.position.z = 4;
+        scene.add(new Mesh(new BoxGeometry(), new MeshBasicMaterial()));
+        const released = (() => {
+          const texture = makeCheckerTexture();
+          const geometry = new BoxGeometry();
+          const material = new MeshBasicMaterial({ map: texture });
+          const mesh = new Mesh(geometry, material);
+          scene.add(mesh);
+          renderer.render(scene, camera);
+          scene.remove(mesh);
+          geometry.dispose();
+          material.dispose();
+          texture.dispose();
+          renderer.render(scene, camera);
+          return [geometry, material, texture].map((source) => new WeakRef(source));
+        })();
+        for (let attempt = 0; attempt < 5; attempt++) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          collect();
+        }
+        expect(released.map((source) => source.deref())).toEqual([undefined, undefined, undefined]);
+      } finally {
+        await renderer.dispose();
+        kernel.dispose();
+      }
+    });
+
+    it('publishes replaced and removed instance colors and retries rejected transforms before new edits', async () => {
+      const kernel = createNativeRenderKernel().unwrap();
+      const renderer = new WebGPURenderer({
+        forgeax: { mode: 'direct-kernel', kernel, headless: true },
+      });
+      const geo = new BoxGeometry(1, 1, 1);
+      const mat = new MeshBasicMaterial({ color: 0xffffff });
+      const inst = new InstancedMesh(geo, mat, 1);
+      const scene = new Scene();
+      const camera = new PerspectiveCamera(55, 1, 0.1, 100);
+      camera.position.z = 4;
+      camera.lookAt(0, 0, 0);
+      inst.setMatrixAt(0, new Matrix4());
+      inst.setColorAt(0, new Color(1, 0, 0));
+      scene.add(inst);
+      try {
+        await renderer.init();
+        renderer.setSize(32, 32, false);
+        const sample = async () => {
+          const frame = await renderer.renderAndReadbackDirect(scene, camera);
+          return sampleRgba(frame.pixels, frame.width, 16, 16);
+        };
+        expect(await sample()).toEqual([255, 0, 0, 255]);
+        inst.instanceColor = new InstancedBufferAttribute(Float32Array.of(0, 1, 0), 3);
+        expect(await sample()).toEqual([0, 255, 0, 255]);
+        inst.instanceColor = null;
+        expect(await sample()).toEqual([255, 255, 255, 255]);
+
+        const accepted = renderer.inspectDirectKernel().lastSync?.sceneRevision as number;
+        const original = kernel.commitSceneDelta.bind(kernel);
+        let rejected: Uint8Array | undefined;
+        const spy = vi
+          .spyOn(kernel, 'commitSceneDelta')
+          .mockImplementationOnce((writer) => {
+            rejected = writer.finish().slice();
+            return kernelErr('kernel-budget-exceeded', 'test', 'accepted scene', 'retry');
+          })
+          .mockImplementationOnce((writer) => {
+            expect(writer.finish()).toEqual(rejected);
+            return original(writer);
+          });
+        inst.setMatrixAt(0, new Matrix4().makeTranslation(0.14, 0, 0));
+        inst.instanceMatrix.needsUpdate = true;
+        expect(() => renderer.render(scene, camera)).toThrow('kernel-budget-exceeded');
+        kernel.beginSceneDelta().reset(5, 555, 0, 1);
+        inst.setMatrixAt(0, new Matrix4().makeTranslation(0.18, 0, 0));
+        inst.instanceMatrix.needsUpdate = true;
+        expect(await sample()).toEqual([255, 255, 255, 255]);
+        expect(renderer.inspectDirectKernel().lastSync?.sceneRevision).toBe(accepted + 2);
+        expect(spy).toHaveBeenCalledTimes(3);
+      } finally {
+        geo.dispose();
+        mat.dispose();
+        await renderer.dispose();
+        kernel.dispose();
+      }
+    });
+
     it('renders PBR + Shadow + PointLight + Unlit + Additive + DataTexture directly with zero ECS', async () => {
       const kernel = createNativeRenderKernel().unwrap();
       const renderer = new WebGPURenderer({
@@ -250,6 +400,72 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
 
       await renderer.dispose();
       kernel.dispose();
+    });
+
+    it('releases the borrowed renderer resources when feature registration rejects startup', async () => {
+      const kernel = createNativeRenderKernel().unwrap();
+      const duplicate: KernelRenderFeature<KernelStandardPipelineFrame> = {
+        name: 'duplicate',
+        stage: 'before-post',
+        install() {
+          throw new Error('unreachable');
+        },
+      };
+      const created = vi.spyOn(kernel.assets, 'registerShaderProgram');
+      const destroyed = vi.spyOn(kernel.assets, 'destroyShaderProgram');
+      const renderer = new WebGPURenderer({
+        forgeax: {
+          mode: 'direct-kernel',
+          kernel,
+          headless: true,
+          kernelFeatures: [duplicate, duplicate],
+        },
+      });
+      try {
+        await expect(renderer.init()).rejects.toMatchObject({ code: 'kernel-handle-invalid' });
+        const admitted = created.mock.results.map((r) => r.value.unwrap());
+        expect(admitted.length).toBeGreaterThan(0);
+        expect(new Set(destroyed.mock.calls.map(([id]) => id))).toEqual(new Set(admitted));
+      } finally {
+        await renderer.dispose();
+        kernel.dispose();
+      }
+    });
+
+    it('retires incomplete render target attachments and admits the resized target on retry', async () => {
+      const kernel = createNativeRenderKernel().unwrap();
+      const renderer = new WebGPURenderer({
+        forgeax: { mode: 'direct-kernel', kernel, headless: true },
+      });
+      try {
+        await renderer.init();
+        const target = new RenderTarget(16, 16);
+        renderer.setRenderTarget(target);
+        const scene = new Scene();
+        scene.background = new Color(0x00ff00);
+        const camera = new PerspectiveCamera();
+        await renderer.renderAsync(scene, camera);
+        target.setSize(32, 32);
+        const allocate = kernel.assets.createTexture.bind(kernel.assets);
+        const remove = vi.spyOn(kernel.assets, 'destroyTexture');
+        const created = vi
+          .spyOn(kernel.assets, 'createTexture')
+          .mockImplementationOnce(allocate)
+          .mockImplementationOnce(() =>
+            kernelErr('kernel-budget-exceeded', 'test', 'target depth', 'retry'),
+          );
+        await expect(renderer.renderAsync(scene, camera)).rejects.toMatchObject({
+          code: 'kernel-budget-exceeded',
+        });
+        const color = created.mock.results[0]?.value.unwrap();
+        expect(remove).toHaveBeenCalledWith(color);
+        await renderer.renderAsync(scene, camera);
+        const image = await renderer.readRenderTargetPixelsAsync(target, 0, 0, 32, 32);
+        expect(sampleRgba(image as Uint8Array, 32, 16, 16)[1]).toBeGreaterThan(220);
+      } finally {
+        await renderer.dispose();
+        kernel.dispose();
+      }
     });
 
     it('renders to offscreen RenderTarget, reads pixels back, and samples it in a second pass', async () => {
@@ -529,6 +745,15 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
       manual.matrixWorld.elements[13] = 4;
       renderer.render(scene, cam);
       expect(renderer.inspectDirectKernel().lastSync?.dirtyTransforms).toBe(1);
+
+      child.matrixAutoUpdate = false;
+      child.matrix.makeTranslation(12, 0, 0);
+      child.matrixWorldNeedsUpdate = true;
+      renderer.render(scene, cam);
+      expect(child.matrixWorld.elements[12]).toBe(17);
+      child.matrixAutoUpdate = true;
+      renderer.render(scene, cam);
+      expect(child.matrixWorld.elements[12]).toBe(7);
 
       await renderer.dispose();
       kernel.dispose();

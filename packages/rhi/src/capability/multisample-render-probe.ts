@@ -4,7 +4,7 @@ import type { Buffer, RhiDevice, ShaderModule, Texture } from '../index';
 /** The fixed Standard Forward attachment/resolve profile, qualified on this device. */
 export interface MultisampleRenderCapability {
   readonly sampleCount: 4;
-  readonly colorFormat: 'rgba16float';
+  readonly colorFormat: 'rgba16float' | 'rgba8unorm';
   readonly depthFormat: 'depth32float-stencil8';
   readonly deviceGeneration: number;
   readonly evidence: 'real';
@@ -61,9 +61,12 @@ async function executeProbe(
       textures.push(texture);
       return texture;
     };
-    const color = makeTexture('rgba16float', 4, 16);
+    const colorFormat: 'rgba16float' | 'rgba8unorm' = device.caps.rgba16floatRenderable
+      ? 'rgba16float'
+      : 'rgba8unorm';
+    const color = makeTexture(colorFormat, 4, 16);
     const depth = makeTexture('depth32float-stencil8', 4, 16);
-    const resolve = makeTexture('rgba16float', 1, 16 | 1);
+    const resolve = makeTexture(colorFormat, 1, 16 | 1);
     stage = 'pipeline-bind';
     const module = createModule({
       label: 'standard-msaa4-resolve-profile',
@@ -80,7 +83,7 @@ async function executeProbe(
       .createRenderPipeline({
         layout: device.createPipelineLayout({ bindGroupLayouts: [] }).unwrap(),
         vertex: { module, entryPoint: 'vs', buffers: [] },
-        fragment: { module, entryPoint: 'fs', targets: [{ format: 'rgba16float' }] },
+        fragment: { module, entryPoint: 'fs', targets: [{ format: colorFormat }] },
         primitive: { topology: 'triangle-list' },
         depthStencil: {
           format: 'depth32float-stencil8',
@@ -130,20 +133,33 @@ async function executeProbe(
     const bytes = new DataView(mapped.getMappedRange().unwrap().slice(0));
     mapped.unmap();
     const coverage: number[] = [];
-    for (let y = 0; y < 4; y++)
-      for (let x = 0; x < 4; x++) coverage.push(bytes.getUint16(y * 256 + x * 8, true));
-    // IEEE binary16: zero, one, and quarter/half/three-quarter coverage are exact.
-    if (
-      !coverage.includes(0) ||
-      !coverage.includes(0x3c00) ||
-      !coverage.some((value) => value === 0x3400 || value === 0x3800 || value === 0x3a00)
-    )
-      throw new Error(
-        `four-sample HDR resolve has no expected partial coverage: ${coverage.join(',')}`,
-      );
+    if (colorFormat === 'rgba16float') {
+      for (let y = 0; y < 4; y++)
+        for (let x = 0; x < 4; x++) coverage.push(bytes.getUint16(y * 256 + x * 8, true));
+      // IEEE binary16: zero, one, and quarter/half/three-quarter coverage are exact.
+      if (
+        !coverage.includes(0) ||
+        !coverage.includes(0x3c00) ||
+        !coverage.some((value) => value === 0x3400 || value === 0x3800 || value === 0x3a00)
+      )
+        throw new Error(
+          `four-sample HDR resolve has no expected partial coverage: ${coverage.join(',')}`,
+        );
+    } else {
+      for (let y = 0; y < 4; y++)
+        for (let x = 0; x < 4; x++) coverage.push(bytes.getUint8(y * 256 + x * 4));
+      if (
+        !coverage.includes(0) ||
+        !coverage.includes(255) ||
+        !coverage.some((value) => value > 0 && value < 255)
+      )
+        throw new Error(
+          `four-sample LDR resolve has no expected partial coverage: ${coverage.join(',')}`,
+        );
+    }
     return ok({
       sampleCount: 4,
-      colorFormat: 'rgba16float',
+      colorFormat,
       depthFormat: 'depth32float-stencil8',
       deviceGeneration,
       evidence: 'real',

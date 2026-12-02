@@ -1,5 +1,7 @@
 # forgeax-engine-debug 中文参考
 
+TSR 渲染器浏览器测试超时时，运行 `pnpm ci:focus --kind browser --select packages/runtime/src/__tests__/tsr-renderer.browser.test.ts`。在独立浏览器进程中核对 Forward、Deferred 两条路径各自的 60 帧回执和回放。 排查反馈运动方向超时时，在独占 GPU 时段运行 `packages/render/src/__tests__/tsr-feedback.browser.test.ts`。
+
 上传已完成但最终确认丢失时，先用提交的归档摘要和字节数核对当前运行中的产物，再决定是否覆盖。原生发布产物命中时执行本地验证，缓存恢复和源码构建位于嵌套的恢复动作中。
 
 完整 nightly 的 Radiance Cache 随 GI-2 在原生 Dawn 第二分片执行，沿用单光栅线程。Screen Probe 在原生第一分片执行，移动遮挡体的屏幕模式由 smoke 第零分片负责。排查超时时，对照各完整用例的实际耗时和原有 40 分钟时限。
@@ -157,7 +159,7 @@ PR 创建后，每次后续更新都必须采用此流程。初始 CI 运行建�
 | 推送前 | 保留 PR 正文，恰好设置一个 `CI-Repair-From:` 行，值为基线运行 ID 或 URL。将需要重新执行的检查列入 `CI-Repair-Rerun:`，读回正文后再推送。遵循[声明和产物契约](../../scripts/ci/README.md#explicit-pr-ci-repair-success-reuse)。 |
 | 观察 | 核对新运行对应最终 PR 提交，检查 `[ci-repair-reused]` 步骤和资格摘要。分别记录继承结果的原始运行、作业、源码 SHA，以及重新执行的结果。检查为绿色本身不能证明复用有效。 |
 | 无法复用 | 检查资格拒绝原因；在下次推送前修正声明或基线，并报告缺失的历史或产物。保留符合资格的成功结果，让其他检查按契约重新执行。 |
-| 资格验收 | 最终提交通过完整的新执行或合格继承，取得受保护审查后正常合并。下次更新前，将基线推进至本次已完成的运行。 |
+| 资格验收 | 最终提交通过完整的新执行或合格继承完成 CI 资格验证后合并。下次更新前，将基线推进至本次已完成的运行。 |
 
 初次运行也保留各独立分片的完成结果，首次修复可以直接核验并复用。
 
@@ -167,7 +169,7 @@ Coverage core 保留 Modeling 内核测试、标称 S6，以及代表性的运�
 
 View 能力的任务分配变化后，重新执行全部四个 `view-integration-N` 检查，保留完整命令集合、实时与冷启动链路、三十分钟 job 上限和历史准备预留。父任务超时后，只记录完整 owner 的测量；重新平衡时保留未完成 owner 及其历史预测。已取消父任务中的冷构建阶段完成，不代表父任务通过；新的有界 compiler 策略和剩余浏览器 owner 都需要新的运行时证据。共享 shader 只有在当前 inventory 与 payload 字节通过所属验证后，才能复用存活的不可变事实；release 不得保留进程全局图。
 
-最终提交允许继承合格证据，不要求所有检查重跑。文件类别或运行时改动本身不能成为删除声明的理由。失败、取消、缺失、新增检查以及必需产物依赖，按指南中的执行与历史恢复规则处理。必需的 `ci-repair-policy` 状态由现有 `ci-core` 执行发布，保留 GitHub Actions 身份和限定的状态写权限；缺少该状态的旧 workflow 成功不能取得合并资格。在昂贵准备前检查声明，缺失、无效、过期声明或无法取得历史都会使 Core 失败并阻止正常合并；只有 PR 初始版本可以省略。同提交重试和重新打开 PR 保留原基线，不新增 job 或矩阵 lane。策略检查失败仍通过本流程修复，不删除声明强制完整 CI。workflow 读取触发事件中的 PR 正文，启动后修改正文不会追溯影响该次运行。
+最终提交允许继承合格证据，不要求所有检查重跑。文件类别或运行时改动本身不能成为删除声明的理由。失败、取消、缺失、新增检查以及必需产物依赖，按指南中的执行与历史恢复规则处理。必需的 `ci-repair-policy` 状态由现有 `ci-core` 执行发布，保留 GitHub Actions 身份和限定的状态写权限；缺少该状态的旧 workflow 成功不能取得合并资格。在昂贵准备前检查声明，缺失、无效、过期声明或无法取得历史都会使 Core 失败并阻止合并资格；只有 PR 初始版本可以省略。同提交重试和重新打开 PR 保留原基线，不新增 job 或矩阵 lane。策略检查失败仍通过本流程修复，不删除声明强制完整 CI。workflow 读取触发事件中的 PR 正文，启动后修改正文不会追溯影响该次运行。
 
 no-View 源码验证器也消费配对 View CI 的普通 BASE 回执 `shared-build-inputs-release/base-ssao`。缺少 Core/shared transfer 不代表没有 BASE publication；先检查该 producer 位置，在投影前验证准确 revision、重建 compiler、profile 与 payload。
 
@@ -195,7 +197,7 @@ Modeling Show 准备失败时，读取现有 Dawn failure upload 的 `artifacts/
 
 添加复用后，workflow 契约断言要包含相应 guard，同时保留 lane、前置顺序与失败证据要求。跨仓库 Modeling candidate workflow 只对 Vitest suite 分片，命令为 `test:modeling -- --candidate --modeling-shard=<index>/4`；四个 job 各自保留 Engine/Modeling 构建、类型、消费者与准入检查。各 job 独立，复用按展开后的检查名和实际检出的 Modeling head SHA 验证。
 
-显式要求 coverage 或 smoke 合并任务重新执行时，即使基线全绿，也必须重新执行每个 producer。产物数量必须准确，不能在新合并中混入没有当前产物的继承 producer。coverage 历史在执行前被阻塞时，将当前产物恢复步骤纳入未运行步骤 guard：存在时须唯一且 skipped；保留没有该步骤的旧记录，拒绝已执行恢复的记录。按当前 workflow 派生步骤 roster 验证完整复用 owner。不得绕过合并保护或禁用 ruleset。独立 Linux 主机不是发布前提，必需 Linux 执行仍在 PR CI，取消和失败尝试保留在证据中。
+显式要求 coverage 或 smoke 合并任务重新执行时，即使基线全绿，也必须重新执行每个 producer。产物数量必须准确，不能在新合并中混入没有当前产物的继承 producer。coverage 历史在执行前被阻塞时，将当前产物恢复步骤纳入未运行步骤 guard：存在时须唯一且 skipped；保留没有该步骤的旧记录，拒绝已执行恢复的记录。按当前 workflow 派生步骤 roster 验证完整复用 owner。独立 Linux 主机不是发布前提，必需 Linux 执行仍在 PR CI，取消和失败尝试保留在证据中。
 
 artifact-runtime preflight 失败时，保留 upload/install 准入 guard 与标准带括号状态条件，例如 `steps.ci-repair.outputs.reused != 'true' && (failure())`。运行完整 `artifact-policy-runtime` Node 契约，不弱化运行时检查。
 

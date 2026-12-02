@@ -109,6 +109,79 @@ struct BvhNode {
     kind: BvhNodeKind,
 }
 
+/// Leaves intersecting a ray. Nearest-hit uses child entry distances; any-hit preserves left-first order.
+struct RayLeaves {
+    origin: Vec3,
+    inv_dir: Vec3,
+    t_min: f64,
+    stack: [usize; 64],
+    len: usize,
+}
+
+impl RayLeaves {
+    fn new(origin: Vec3, dir: Vec3, t_min: f64) -> Self {
+        let inv_dir = dir.map(|d| {
+            if d.abs() > 1e-30 {
+                1.0 / d
+            } else {
+                f64::copysign(1e30, d)
+            }
+        });
+        Self {
+            origin,
+            inv_dir,
+            t_min,
+            stack: [0; 64],
+            len: 1,
+        }
+    }
+
+    #[inline]
+    fn next<'a, const ORDERED: bool>(
+        &mut self,
+        limit: f64,
+        node: impl Fn(usize) -> (&'a Aabb, &'a BvhNodeKind),
+    ) -> Option<std::ops::Range<usize>> {
+        let intersect =
+            |bounds: &Aabb| bounds.intersect_ray(self.origin, self.inv_dir, self.t_min, limit);
+        while self.len != 0 {
+            self.len -= 1;
+            let (bounds, kind) = node(self.stack[self.len]);
+            if intersect(bounds).is_none() {
+                continue;
+            }
+            match *kind {
+                BvhNodeKind::Leaf { start, count } => return Some(start..start + count),
+                BvhNodeKind::Branch { left, right } => {
+                    let (near, far) = if ORDERED {
+                        match (intersect(node(left).0), intersect(node(right).0)) {
+                            (Some(l), Some(r)) if l <= r => (left, Some(right)),
+                            (Some(_), Some(_)) => (right, Some(left)),
+                            (Some(_), None) => (left, None),
+                            (None, Some(_)) => (right, None),
+                            (None, None) => continue,
+                        }
+                    } else {
+                        (left, Some(right))
+                    };
+                    if let Some(far) = far {
+                        if self.len + 2 > self.stack.len() {
+                            continue;
+                        }
+                        self.stack[self.len] = far;
+                        self.len += 1;
+                    }
+                    if self.len < self.stack.len() {
+                        self.stack[self.len] = near;
+                        self.len += 1;
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
 pub struct Bvh {
     pub tris: Vec<BvhTri>,
     nodes: Vec<BvhNode>,
@@ -224,94 +297,27 @@ impl Bvh {
         if self.nodes.is_empty() {
             return None;
         }
-        let inv_dir = [
-            if dir[0].abs() > 1e-30 {
-                1.0 / dir[0]
-            } else {
-                f64::copysign(1e30, dir[0])
-            },
-            if dir[1].abs() > 1e-30 {
-                1.0 / dir[1]
-            } else {
-                f64::copysign(1e30, dir[1])
-            },
-            if dir[2].abs() > 1e-30 {
-                1.0 / dir[2]
-            } else {
-                f64::copysign(1e30, dir[2])
-            },
-        ];
         let mut best: Option<RayHit> = None;
         let mut best_t = t_max;
-        let mut stack = [0usize; 64];
-        let mut sp = 1usize;
-        stack[0] = 0;
-
-        while sp > 0 {
-            sp -= 1;
-            let node_idx = stack[sp];
-            let node = &self.nodes[node_idx];
-            if node
-                .bounds
-                .intersect_ray(origin, inv_dir, t_min, best_t)
-                .is_none()
-            {
-                continue;
-            }
-            match node.kind {
-                BvhNodeKind::Leaf { start, count } => {
-                    for ti in start..(start + count) {
-                        let tri = &self.tris[ti];
-                        if skip(tri.face) {
-                            continue;
-                        }
-                        if let Some((t, u, v)) = hit_triangle(origin, dir, tri.a, tri.b, tri.c) {
-                            if t > t_min && t < best_t {
-                                best_t = t;
-                                best = Some(RayHit {
-                                    distance: t,
-                                    face: tri.face,
-                                    u,
-                                    v,
-                                    tri_index: ti,
-                                });
-                            }
-                        }
-                    }
+        let nodes = &self.nodes;
+        let mut leaves = RayLeaves::new(origin, dir, t_min);
+        while let Some(range) = leaves.next::<true>(best_t, |i| (&nodes[i].bounds, &nodes[i].kind))
+        {
+            for ti in range {
+                let tri = &self.tris[ti];
+                if skip(tri.face) {
+                    continue;
                 }
-                BvhNodeKind::Branch { left, right } => {
-                    let dl = self.nodes[left]
-                        .bounds
-                        .intersect_ray(origin, inv_dir, t_min, best_t);
-                    let dr = self.nodes[right]
-                        .bounds
-                        .intersect_ray(origin, inv_dir, t_min, best_t);
-                    match (dl, dr) {
-                        (Some(tl), Some(tr)) => {
-                            if sp + 2 <= stack.len() {
-                                if tl <= tr {
-                                    stack[sp] = right;
-                                    stack[sp + 1] = left;
-                                } else {
-                                    stack[sp] = left;
-                                    stack[sp + 1] = right;
-                                }
-                                sp += 2;
-                            }
-                        }
-                        (Some(_), None) => {
-                            if sp < stack.len() {
-                                stack[sp] = left;
-                                sp += 1;
-                            }
-                        }
-                        (None, Some(_)) => {
-                            if sp < stack.len() {
-                                stack[sp] = right;
-                                sp += 1;
-                            }
-                        }
-                        (None, None) => {}
+                if let Some((t, u, v)) = hit_triangle(origin, dir, tri.a, tri.b, tri.c) {
+                    if t > t_min && t < best_t {
+                        best_t = t;
+                        best = Some(RayHit {
+                            distance: t,
+                            face: tri.face,
+                            u,
+                            v,
+                            tri_index: ti,
+                        });
                     }
                 }
             }
@@ -331,55 +337,18 @@ impl Bvh {
         if self.nodes.is_empty() {
             return false;
         }
-        let inv_dir = [
-            if dir[0].abs() > 1e-30 {
-                1.0 / dir[0]
-            } else {
-                f64::copysign(1e30, dir[0])
-            },
-            if dir[1].abs() > 1e-30 {
-                1.0 / dir[1]
-            } else {
-                f64::copysign(1e30, dir[1])
-            },
-            if dir[2].abs() > 1e-30 {
-                1.0 / dir[2]
-            } else {
-                f64::copysign(1e30, dir[2])
-            },
-        ];
-        let mut stack = [0usize; 64];
-        let mut sp = 1usize;
-        stack[0] = 0;
-        while sp > 0 {
-            sp -= 1;
-            let node = &self.nodes[stack[sp]];
-            if node
-                .bounds
-                .intersect_ray(origin, inv_dir, t_min, t_max)
-                .is_none()
-            {
-                continue;
-            }
-            match node.kind {
-                BvhNodeKind::Leaf { start, count } => {
-                    for ti in start..(start + count) {
-                        let tri = &self.tris[ti];
-                        if skip(tri.face) {
-                            continue;
-                        }
-                        if let Some((t, _, _)) = hit_triangle(origin, dir, tri.a, tri.b, tri.c) {
-                            if t > t_min && t <= t_max {
-                                return true;
-                            }
-                        }
-                    }
+        let nodes = &self.nodes;
+        let mut leaves = RayLeaves::new(origin, dir, t_min);
+        while let Some(range) = leaves.next::<false>(t_max, |i| (&nodes[i].bounds, &nodes[i].kind))
+        {
+            for ti in range {
+                let tri = &self.tris[ti];
+                if skip(tri.face) {
+                    continue;
                 }
-                BvhNodeKind::Branch { left, right } => {
-                    if sp + 2 <= stack.len() {
-                        stack[sp] = right;
-                        stack[sp + 1] = left;
-                        sp += 2;
+                if let Some((t, _, _)) = hit_triangle(origin, dir, tri.a, tri.b, tri.c) {
+                    if t > t_min && t <= t_max {
+                        return true;
                     }
                 }
             }
@@ -390,6 +359,7 @@ impl Bvh {
 
 #[inline]
 fn hit_triangle(origin: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<(f64, f64, f64)> {
+    const EDGE_SLACK: f64 = 1e-9;
     let e1 = sub(b, a);
     let e2 = sub(c, a);
     let p = cross(dir, e2);
@@ -400,16 +370,18 @@ fn hit_triangle(origin: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<(f
     let inv_det = 1.0 / det;
     let s = sub(origin, a);
     let u = dot(s, p) * inv_det;
-    if !(0.0..=1.0).contains(&u) {
+    if u < -EDGE_SLACK || u > 1.0 + EDGE_SLACK {
         return None;
     }
     let q = cross(s, e1);
     let v = dot(dir, q) * inv_det;
-    if v < 0.0 || u + v > 1.0 {
+    if v < -EDGE_SLACK || u + v > 1.0 + EDGE_SLACK {
         return None;
     }
     let t = dot(e2, q) * inv_det;
-    Some((t, u, v))
+    let cu = u.clamp(0.0, 1.0);
+    let cv = v.clamp(0.0, 1.0 - cu);
+    Some((t, cu, cv))
 }
 
 fn solid_angle(a: Vec3, b: Vec3, c: Vec3) -> f64 {
@@ -910,64 +882,53 @@ pub fn closest_point_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (f64, f64, 
     let ap = sub(p, a);
     let d1 = dot(ab, ap);
     let d2 = dot(ac, ap);
+    let mut u = 0.0;
+    let mut v = 0.0;
     if d1 <= 0.0 && d2 <= 0.0 {
-        let d = sub(a, p);
-        return (0.0, 0.0, dot(d, d));
+        u = 0.0;
+        v = 0.0;
+    } else {
+        let bp = [p[0] - (a[0] + ab[0]), p[1] - (a[1] + ab[1]), p[2] - (a[2] + ab[2])];
+        let d3 = dot(ab, bp);
+        let d4 = dot(ac, bp);
+        if d3 >= 0.0 && d4 <= d3 {
+            u = 1.0;
+            v = 0.0;
+        } else {
+            let vc = d1 * d4 - d3 * d2;
+            if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+                u = d1 / (d1 - d3);
+                v = 0.0;
+            } else {
+                let cp = [p[0] - (a[0] + ac[0]), p[1] - (a[1] + ac[1]), p[2] - (a[2] + ac[2])];
+                let d5 = dot(ab, cp);
+                let d6 = dot(ac, cp);
+                if d6 >= 0.0 && d5 <= d6 {
+                    u = 0.0;
+                    v = 1.0;
+                } else {
+                    let vb = d5 * d2 - d1 * d6;
+                    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+                        u = 0.0;
+                        v = d2 / (d2 - d6);
+                    } else {
+                        let va = d3 * d6 - d5 * d4;
+                        if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+                            let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+                            u = 1.0 - w;
+                            v = w;
+                        } else {
+                            let denom = va + vb + vc;
+                            if denom > 0.0 {
+                                u = vb / denom;
+                                v = vc / denom;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
-
-    let bp = sub(p, b);
-    let d3 = dot(ab, bp);
-    let d4 = dot(ac, bp);
-    if d3 >= 0.0 && d4 <= d3 {
-        let d = sub(b, p);
-        return (1.0, 0.0, dot(d, d));
-    }
-
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let u = d1 / (d1 - d3);
-        let q = [
-            a[0] + u * ab[0] - p[0],
-            a[1] + u * ab[1] - p[1],
-            a[2] + u * ab[2] - p[2],
-        ];
-        return (u, 0.0, dot(q, q));
-    }
-
-    let cp = sub(p, c);
-    let d5 = dot(ab, cp);
-    let d6 = dot(ac, cp);
-    if d6 >= 0.0 && d5 <= d6 {
-        let d = sub(c, p);
-        return (0.0, 1.0, dot(d, d));
-    }
-
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let v = d2 / (d2 - d6);
-        let q = [
-            a[0] + v * ac[0] - p[0],
-            a[1] + v * ac[1] - p[1],
-            a[2] + v * ac[2] - p[2],
-        ];
-        return (0.0, v, dot(q, q));
-    }
-
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        let u = 1.0 - w;
-        let q = [
-            b[0] + w * (c[0] - b[0]) - p[0],
-            b[1] + w * (c[1] - b[1]) - p[1],
-            b[2] + w * (c[2] - b[2]) - p[2],
-        ];
-        return (u, w, dot(q, q));
-    }
-
-    let denom = 1.0 / (va + vb + vc);
-    let u = vb * denom;
-    let v = vc * denom;
     let q = [
         a[0] + u * ab[0] + v * ac[0] - p[0],
         a[1] + u * ab[1] + v * ac[1] - p[1],
@@ -1025,11 +986,23 @@ struct SoupNode {
 }
 
 /// Fast binned-SAH float64 BVH over indexed triangle soups or triangle index subsets.
-#[derive(Debug, Clone)]
-pub struct TriSoupBvh {
+#[derive(Clone)]
+pub struct TriSoupBvh(std::sync::Arc<SoupTree>);
+
+struct SoupTree {
     tris: Vec<SoupTri>,
     nodes: Vec<SoupNode>,
     pad: f64,
+}
+
+impl std::fmt::Debug for TriSoupBvh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TriSoupBvh")
+            .field("tris", &self.0.tris)
+            .field("nodes", &self.0.nodes)
+            .field("pad", &self.0.pad)
+            .finish()
+    }
 }
 
 impl TriSoupBvh {
@@ -1070,7 +1043,7 @@ impl TriSoupBvh {
             length(sub(root_bounds.max, root_bounds.min))
         };
         let pad = 1e-8 * (diag + 1.0);
-        let mut bvh = Self {
+        let mut bvh = SoupTree {
             tris,
             nodes: Vec::new(),
             pad,
@@ -1078,9 +1051,11 @@ impl TriSoupBvh {
         if count > 0 {
             bvh.build_node(0, count, 0);
         }
-        bvh
+        Self(std::sync::Arc::new(bvh))
     }
+}
 
+impl SoupTree {
     fn build_node(&mut self, start: usize, end: usize, depth: usize) -> usize {
         let mut bounds = Aabb::empty();
         let mut cent_bounds = Aabb::empty();
@@ -1214,7 +1189,9 @@ impl TriSoupBvh {
         self.nodes[idx].kind = BvhNodeKind::Branch { left, right };
         idx
     }
+}
 
+impl TriSoupBvh {
     pub fn raycast_filtered(
         &self,
         origin: Vec3,
@@ -1223,99 +1200,35 @@ impl TriSoupBvh {
         t_max: f64,
         mut filter: impl FnMut(usize) -> bool,
     ) -> Option<SoupRayHit> {
-        if self.nodes.is_empty() {
+        let tree = self.0.as_ref();
+        if tree.nodes.is_empty() {
             return None;
         }
-        let inv_dir = [
-            if dir[0].abs() > 1e-30 {
-                1.0 / dir[0]
-            } else {
-                f64::copysign(1e30, dir[0])
-            },
-            if dir[1].abs() > 1e-30 {
-                1.0 / dir[1]
-            } else {
-                f64::copysign(1e30, dir[1])
-            },
-            if dir[2].abs() > 1e-30 {
-                1.0 / dir[2]
-            } else {
-                f64::copysign(1e30, dir[2])
-            },
-        ];
         let mut best: Option<SoupRayHit> = None;
         let mut best_t = t_max;
-        let mut stack = [0usize; 64];
-        let mut sp = 1usize;
-        stack[0] = 0;
-
-        while sp > 0 {
-            sp -= 1;
-            let node = &self.nodes[stack[sp]];
-            if node
-                .bounds
-                .intersect_ray(origin, inv_dir, t_min, best_t)
-                .is_none()
-            {
-                continue;
-            }
-            match node.kind {
-                BvhNodeKind::Leaf { start, count } => {
-                    for ti in start..(start + count) {
-                        let tri = &self.tris[ti];
-                        if !filter(tri.id) {
-                            continue;
-                        }
-                        if let Some((t, u, v)) = hit_triangle(origin, dir, tri.a, tri.b, tri.c) {
-                            if t > t_min
-                                && (t < best_t
-                                    || ((t - best_t).abs() <= 1e-12
-                                        && best.map_or(true, |b| tri.id < b.triangle)))
-                            {
-                                best_t = t;
-                                best = Some(SoupRayHit {
-                                    triangle: tri.id,
-                                    t,
-                                    u,
-                                    v,
-                                });
-                            }
-                        }
-                    }
+        let nodes = &tree.nodes;
+        let mut leaves = RayLeaves::new(origin, dir, t_min);
+        while let Some(range) = leaves.next::<true>(best_t, |i| (&nodes[i].bounds, &nodes[i].kind))
+        {
+            for ti in range {
+                let tri = &tree.tris[ti];
+                if !filter(tri.id) {
+                    continue;
                 }
-                BvhNodeKind::Branch { left, right } => {
-                    let dl = self.nodes[left]
-                        .bounds
-                        .intersect_ray(origin, inv_dir, t_min, best_t);
-                    let dr = self.nodes[right]
-                        .bounds
-                        .intersect_ray(origin, inv_dir, t_min, best_t);
-                    match (dl, dr) {
-                        (Some(tl), Some(tr)) => {
-                            if sp + 2 <= stack.len() {
-                                if tl <= tr {
-                                    stack[sp] = right;
-                                    stack[sp + 1] = left;
-                                } else {
-                                    stack[sp] = left;
-                                    stack[sp + 1] = right;
-                                }
-                                sp += 2;
-                            }
-                        }
-                        (Some(_), None) => {
-                            if sp < stack.len() {
-                                stack[sp] = left;
-                                sp += 1;
-                            }
-                        }
-                        (None, Some(_)) => {
-                            if sp < stack.len() {
-                                stack[sp] = right;
-                                sp += 1;
-                            }
-                        }
-                        (None, None) => {}
+                if let Some((t, u, v)) = hit_triangle(origin, dir, tri.a, tri.b, tri.c) {
+                    let above_min = if t_min == 0.0 { t >= 0.0 } else { t > t_min };
+                    if above_min
+                        && (t < best_t
+                            || ((t - best_t).abs() <= 1e-12
+                                && best.map_or(true, |b| tri.id < b.triangle)))
+                    {
+                        best_t = t;
+                        best = Some(SoupRayHit {
+                            triangle: tri.id,
+                            t,
+                            u,
+                            v,
+                        });
                     }
                 }
             }
@@ -1331,58 +1244,22 @@ impl TriSoupBvh {
         t_max: f64,
         mut filter: impl FnMut(usize) -> bool,
     ) -> bool {
-        if self.nodes.is_empty() {
+        let tree = self.0.as_ref();
+        if tree.nodes.is_empty() {
             return false;
         }
-        let inv_dir = [
-            if dir[0].abs() > 1e-30 {
-                1.0 / dir[0]
-            } else {
-                f64::copysign(1e30, dir[0])
-            },
-            if dir[1].abs() > 1e-30 {
-                1.0 / dir[1]
-            } else {
-                f64::copysign(1e30, dir[1])
-            },
-            if dir[2].abs() > 1e-30 {
-                1.0 / dir[2]
-            } else {
-                f64::copysign(1e30, dir[2])
-            },
-        ];
-        let mut stack = [0usize; 64];
-        let mut sp = 1usize;
-        stack[0] = 0;
-        while sp > 0 {
-            sp -= 1;
-            let node = &self.nodes[stack[sp]];
-            if node
-                .bounds
-                .intersect_ray(origin, inv_dir, t_min, t_max)
-                .is_none()
-            {
-                continue;
-            }
-            match node.kind {
-                BvhNodeKind::Leaf { start, count } => {
-                    for ti in start..(start + count) {
-                        let tri = &self.tris[ti];
-                        if !filter(tri.id) {
-                            continue;
-                        }
-                        if let Some((t, _, _)) = hit_triangle(origin, dir, tri.a, tri.b, tri.c) {
-                            if t > t_min && t <= t_max {
-                                return true;
-                            }
-                        }
-                    }
+        let nodes = &tree.nodes;
+        let mut leaves = RayLeaves::new(origin, dir, t_min);
+        while let Some(range) = leaves.next::<false>(t_max, |i| (&nodes[i].bounds, &nodes[i].kind))
+        {
+            for ti in range {
+                let tri = &tree.tris[ti];
+                if !filter(tri.id) {
+                    continue;
                 }
-                BvhNodeKind::Branch { left, right } => {
-                    if sp + 2 <= stack.len() {
-                        stack[sp] = right;
-                        stack[sp + 1] = left;
-                        sp += 2;
+                if let Some((t, _, _)) = hit_triangle(origin, dir, tri.a, tri.b, tri.c) {
+                    if t > t_min && t <= t_max {
+                        return true;
                     }
                 }
             }
@@ -1396,9 +1273,11 @@ impl TriSoupBvh {
         max_dist_sq: f64,
         mut filter: impl FnMut(usize) -> bool,
     ) -> Option<SoupNearest> {
-        if self.nodes.is_empty() {
+        let tree = self.0.as_ref();
+        if tree.nodes.is_empty() {
             return None;
         }
+        const PRUNE_SLACK: f64 = 1e-9;
         let mut best: Option<SoupNearest> = None;
         let mut best_d2 = max_dist_sq;
         let mut stack = [0usize; 64];
@@ -1407,14 +1286,14 @@ impl TriSoupBvh {
 
         while sp > 0 {
             sp -= 1;
-            let node = &self.nodes[stack[sp]];
+            let node = &tree.nodes[stack[sp]];
             if aabb_dist_sq(&node.bounds, point) > best_d2 {
                 continue;
             }
             match node.kind {
                 BvhNodeKind::Leaf { start, count } => {
                     for ti in start..(start + count) {
-                        let tri = &self.tris[ti];
+                        let tri = &tree.tris[ti];
                         if !filter(tri.id) {
                             continue;
                         }
@@ -1434,23 +1313,28 @@ impl TriSoupBvh {
                     }
                 }
                 BvhNodeKind::Branch { left, right } => {
-                    let dl = aabb_dist_sq(&self.nodes[left].bounds, point);
-                    let dr = aabb_dist_sq(&self.nodes[right].bounds, point);
+                    let dl = aabb_dist_sq(&tree.nodes[left].bounds, point);
+                    let dr = aabb_dist_sq(&tree.nodes[right].bounds, point);
+                    let limit = if best.is_some() {
+                        best_d2 + best_d2 * PRUNE_SLACK + PRUNE_SLACK
+                    } else {
+                        f64::INFINITY
+                    };
                     if dl <= dr {
-                        if dr <= best_d2 && sp < stack.len() {
+                        if dr <= limit && sp < stack.len() {
                             stack[sp] = right;
                             sp += 1;
                         }
-                        if dl <= best_d2 && sp < stack.len() {
+                        if dl <= limit && sp < stack.len() {
                             stack[sp] = left;
                             sp += 1;
                         }
                     } else {
-                        if dl <= best_d2 && sp < stack.len() {
+                        if dl <= limit && sp < stack.len() {
                             stack[sp] = left;
                             sp += 1;
                         }
-                        if dr <= best_d2 && sp < stack.len() {
+                        if dr <= limit && sp < stack.len() {
                             stack[sp] = right;
                             sp += 1;
                         }
@@ -1459,5 +1343,259 @@ impl TriSoupBvh {
             }
         }
         best
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.0.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.tris.is_empty()
+    }
+
+    #[inline]
+    fn slab_bake(bounds: &Aabb, o: Vec3, inv: Vec3, limit: f64) -> f64 {
+        const PRUNE_SLACK: f64 = 1e-9;
+        let mut lo = 0.0f64;
+        let mut hi = limit;
+        for c in 0..3 {
+            let a = (bounds.min[c] - o[c]) * inv[c];
+            let b = (bounds.max[c] - o[c]) * inv[c];
+            let (near, far) = if a <= b { (a, b) } else { (b, a) };
+            if near > lo {
+                lo = near;
+            }
+            if far < hi {
+                hi = far;
+            }
+            if hi + PRUNE_SLACK * (1.0 + hi.abs() + lo.abs()) < lo {
+                return f64::INFINITY;
+            }
+        }
+        if lo.is_nan() || hi.is_nan() {
+            return f64::INFINITY;
+        }
+        lo
+    }
+
+    #[inline]
+    fn hit_tri_bake(&self, tri: &SoupTri, o: Vec3, d: Vec3, tmax: f64) -> Option<(f64, f64, f64)> {
+        const EDGE_SLACK: f64 = 1e-9;
+        let e1 = sub(tri.b, tri.a);
+        let e2 = sub(tri.c, tri.a);
+        let p = cross(d, e2);
+        let det = dot(e1, p);
+        if det == 0.0 {
+            return None;
+        }
+        let inv = 1.0 / det;
+        let s = sub(o, tri.a);
+        let u = dot(s, p) * inv;
+        if u < -EDGE_SLACK || u > 1.0 + EDGE_SLACK {
+            return None;
+        }
+        let q = cross(s, e1);
+        let v = dot(d, q) * inv;
+        if v < -EDGE_SLACK || u + v > 1.0 + EDGE_SLACK {
+            return None;
+        }
+        let hit = dot(e2, q) * inv;
+        if !(hit >= 0.0 && hit <= tmax) {
+            return None;
+        }
+        for c in 0..3 {
+            let x = o[c] + d[c] * hit;
+            let lo = tri.a[c].min(tri.b[c]).min(tri.c[c]);
+            let hi = tri.a[c].max(tri.b[c]).max(tri.c[c]);
+            if x < lo - self.0.pad || x > hi + self.0.pad {
+                return None;
+            }
+        }
+        let cu = u.clamp(0.0, 1.0);
+        let cv = v.clamp(0.0, 1.0 - cu);
+        Some((if hit == 0.0 { 0.0 } else { hit }, cu, cv))
+    }
+
+    /// Exact parity with TS `TriangleBvh.raycast(o, d, tmax, any, accept)` with visit metering.
+    pub fn raycast_bake(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        t_max: f64,
+        any: bool,
+        visits: &mut u64,
+        mut accept: impl FnMut(usize) -> bool,
+    ) -> Option<SoupRayHit> {
+        let tree = self.0.as_ref();
+        if tree.nodes.is_empty() {
+            return None;
+        }
+        let inv = [1.0 / dir[0], 1.0 / dir[1], 1.0 / dir[2]];
+        let mut best: Option<SoupRayHit> = None;
+        let mut limit = t_max;
+        let mut stack = [0usize; 64];
+        let mut sp = 1usize;
+        stack[0] = 0;
+
+        while sp > 0 {
+            sp -= 1;
+            let node_idx = stack[sp];
+            *visits += 1;
+            let node = &tree.nodes[node_idx];
+            if Self::slab_bake(&node.bounds, origin, inv, limit) == f64::INFINITY {
+                continue;
+            }
+            match node.kind {
+                BvhNodeKind::Leaf { start, count } => {
+                    for ti in start..(start + count) {
+                        let tri = &tree.tris[ti];
+                        if !accept(tri.id) {
+                            continue;
+                        }
+                        if let Some((t, u, v)) = self.hit_tri_bake(tri, origin, dir, limit) {
+                            if best.map_or(true, |b| t < b.t || (t == b.t && tri.id < b.triangle)) {
+                                best = Some(SoupRayHit {
+                                    triangle: tri.id,
+                                    t,
+                                    u,
+                                    v,
+                                });
+                                limit = t;
+                            }
+                            if any {
+                                return best;
+                            }
+                        }
+                    }
+                }
+                BvhNodeKind::Branch { left, right } => {
+                    let a = Self::slab_bake(&tree.nodes[left].bounds, origin, inv, limit);
+                    let b = Self::slab_bake(&tree.nodes[right].bounds, origin, inv, limit);
+                    if a <= b {
+                        if b != f64::INFINITY && sp < stack.len() {
+                            stack[sp] = right;
+                            sp += 1;
+                        }
+                        if a != f64::INFINITY && sp < stack.len() {
+                            stack[sp] = left;
+                            sp += 1;
+                        }
+                    } else {
+                        if a != f64::INFINITY && sp < stack.len() {
+                            stack[sp] = left;
+                            sp += 1;
+                        }
+                        if sp < stack.len() {
+                            stack[sp] = right;
+                            sp += 1;
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Exact parity with TS `TriangleBvh.nearest(p, accept)` with visit metering.
+    pub fn nearest_bake(
+        &self,
+        point: Vec3,
+        visits: &mut u64,
+        mut accept: impl FnMut(usize) -> bool,
+    ) -> Option<SoupNearest> {
+        let tree = self.0.as_ref();
+        if tree.nodes.is_empty() {
+            return None;
+        }
+        let mut best: Option<SoupNearest> = None;
+        let mut best_d2 = f64::INFINITY;
+        let mut stack = [0usize; 64];
+        let mut sp = 1usize;
+        stack[0] = 0;
+
+        const PRUNE_SLACK: f64 = 1e-9;
+        while sp > 0 {
+            sp -= 1;
+            let node = &tree.nodes[stack[sp]];
+            *visits += 1;
+            if best.is_some()
+                && aabb_dist_sq(&node.bounds, point) > best_d2 + best_d2 * PRUNE_SLACK + PRUNE_SLACK
+            {
+                continue;
+            }
+            match node.kind {
+                BvhNodeKind::Leaf { start, count } => {
+                    for ti in start..(start + count) {
+                        let tri = &tree.tris[ti];
+                        if !accept(tri.id) {
+                            continue;
+                        }
+                        let (u, v, d2) = closest_point_triangle(point, tri.a, tri.b, tri.c);
+                        if best.map_or(true, |b| {
+                            d2 < b.distance_squared
+                                || (d2 == b.distance_squared && tri.id < b.triangle)
+                        }) {
+                            best_d2 = d2;
+                            best = Some(SoupNearest {
+                                triangle: tri.id,
+                                u,
+                                v,
+                                distance_squared: d2,
+                            });
+                        }
+                    }
+                }
+                BvhNodeKind::Branch { left, right } => {
+                    let dl = aabb_dist_sq(&tree.nodes[left].bounds, point);
+                    let dr = aabb_dist_sq(&tree.nodes[right].bounds, point);
+                    let limit = if best.is_some() {
+                        best_d2 + best_d2 * PRUNE_SLACK + PRUNE_SLACK
+                    } else {
+                        f64::INFINITY
+                    };
+                    if dl <= dr {
+                        if dr <= limit && sp < stack.len() {
+                            stack[sp] = right;
+                            sp += 1;
+                        }
+                        if dl <= limit && sp < stack.len() {
+                            stack[sp] = left;
+                            sp += 1;
+                        }
+                    } else {
+                        if dl <= limit && sp < stack.len() {
+                            stack[sp] = left;
+                            sp += 1;
+                        }
+                        if dr <= limit && sp < stack.len() {
+                            stack[sp] = right;
+                            sp += 1;
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
+#[cfg(test)]
+mod soup_tree_tests {
+    use super::TriSoupBvh;
+    use std::sync::Arc;
+
+    #[test]
+    fn cloned_soup_keeps_one_completed_tree_until_its_last_reader() {
+        let tree = TriSoupBvh::build(&[0., 0., 0., 1., 0., 0., 0., 1., 0.], &[0, 1, 2], None);
+        let retained = Arc::downgrade(&tree.0);
+        let clone = tree.clone();
+        assert!(Arc::ptr_eq(&tree.0, &clone.0));
+        drop(tree);
+        let hit = clone
+            .raycast_filtered([0.25, 0.25, 1.], [0., 0., -1.], 0., 2., |_| true)
+            .unwrap();
+        assert_eq!((hit.triangle, hit.t), (0, 1.));
+        drop(clone);
+        assert!(retained.upgrade().is_none());
     }
 }

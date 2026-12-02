@@ -18,7 +18,8 @@ struct TsrParams {
   // Depth model for UE ComputePixelDeviceZError: (perspective tanHalfFovX / width, orthographic halfWidth / width, orthographic far, 0).
   depthModel: vec4<f32>,
   // UE flickering terms (TemporalSuperResolution.cpp): x = TotalVariationCountInvThreshold[0],
-  // y = InvFlickeringMaxParallaxVelocity, z = scene exposure of the HdrWeight, w reserved.
+  // y = InvFlickeringMaxParallaxVelocity, z = current analysis/HdrWeight exposure (UE PreExposure),
+  // w = previous guide/moire exposure (UE PrevHistory.PreExposure).
   flicker: vec4<f32>,
   // UE View.ClipToPrevClip and RotationalClipToPrevClip (TemporalSuperResolution.cpp:2140-2148),
   // both unjittered, column-vector convention.
@@ -27,7 +28,8 @@ struct TsrParams {
   // (P22, P32, P23, P33) of the projection: clip.z = P22 * viewZ + P32, clip.w = P23 * viewZ + P33.
   projectionZ: vec4<f32>,
   // UE ClipToResurrectionClip (TSRDecimateHistory.usf:230): the current unjittered clip to the clip
-  // of the snapshot frame the resurrection reads, and its availability in resurrection.x.
+  // of the snapshot frame the resurrection reads, availability in resurrection.x, and bitcast f32
+  // snapshot exposure in resurrection.y (UE Resurrection.PreExposure).
   clipToResurrectionClip: mat4x4<f32>,
   resurrection: vec4<u32>,
 };
@@ -39,6 +41,23 @@ fn tsrDecisionResurrected(a: f32) -> bool { return (u32(round(a * 255.0)) & 2u) 
 
 // Exposure scalar for shading/guide/luma spaces (default 1 when uninitialized).
 fn tsrExposure(exposure: f32) -> f32 { return select(exposure, 1.0, exposure <= 0.0); }
+
+// UE 5.8.1 TSRColorSpace.ush PreExposureCorrectGCS / TSRDecimateHistory.usf:90-121:
+// Rescale a GCS value g = (c * E_old) / (c * E_old + k) to E_new with ratio r = E_new / E_old.
+fn tsrExposureRatio(current: f32, stored: f32) -> f32 {
+  return tsrExposure(current) / tsrExposure(stored);
+}
+fn tsrCorrectGcsExposure(g: vec3<f32>, ratio: f32) -> vec3<f32> {
+  let safe = clamp(max(g, vec3<f32>(0.0)), vec3<f32>(0.0), vec3<f32>(1.0));
+  let scaled = safe * ratio;
+  return clamp(scaled / max(scaled + (vec3<f32>(1.0) - safe), vec3<f32>(1e-6)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+fn tsrCorrectMoireExposure(moire: vec4<f32>, ratio: f32) -> vec4<f32> {
+  let g = clamp(max(moire.x, 0.0), 0.0, 1.0);
+  let scaled = g * ratio;
+  let corrected = clamp(scaled / max(scaled + (1.0 - g), 1e-6), 0.0, 1.0);
+  return vec4<f32>(corrected, moire.yzw);
+}
 
 // UE 4-bit spatial anti-aliasing offset encoding inside rgba8unorm: exact 0 stays 0/255,
 // quantized offsets [-0.5, +0.5] in 1/14 steps map to integer codes [1..15] / 255.

@@ -94,7 +94,7 @@ function member(entityKey: number, asset: number, x: number): RenderableSnapshot
     material,
     materials: [material],
     transform: { world },
-    lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenCoverage: 0.5 }],
+    lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenSize: 0.5 }],
     gpuDrivenDraws: [
       {
         ...draw,
@@ -335,15 +335,7 @@ describe('GPU-driven native first-instance addressing', () => {
             ],
           })
           .unwrap();
-        material.ensureSceneTables(
-          scene.transformBuffer,
-          scene.transformByteLength,
-          scene.instanceBuffer,
-          tables.instance.bytes,
-          scene.primitiveBuffer,
-          tables.primitive.bytes,
-          surface,
-        );
+        material.ensureSceneTables(scene.tableBindings.geometry, surface);
         const plan = topology.query(topology.sourcePlan(), undefined).active;
         // Distinct managed material roots retain independent execution groups.
         expect(plan.batches).toHaveLength(frame < 2 ? 3 : 22);

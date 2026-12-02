@@ -1,7 +1,7 @@
 {
   "name": "@forgeax/engine-render-kernel",
   "version": "0.0.0",
-  "description": "Switchable TypeScript and Rust (WASM/native) rendering kernel with binary SceneDelta, fixed 4-BGL PSO table, FrameRecorder bytecode, transient RT pooling, and RHI/RHI-Debug execution.",
+  "description": "Unified Rust (WASM/native) rendering kernel with binary SceneDelta, fixed 4-BGL PSO table, FrameRecorder bytecode, transient RT pooling, and RHI/RHI-Debug execution.",
   "private": false,
   "type": "module",
   "license": "Apache-2.0",

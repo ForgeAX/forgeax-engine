@@ -14,7 +14,7 @@ import { GlyphText } from '@forgeax/engine-render/authoring';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { AssetHandle, FontAsset, GlyphMetric } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { pick } from '../pick';
+import { pick } from '../pick-core';
 import { pickTriangle } from '../pick-triangle';
 import { pickVertex } from '../pick-vertex';
 

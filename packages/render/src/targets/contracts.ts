@@ -4,6 +4,8 @@ import type { RenderError } from '../errors/render';
 import {
   RenderTargetCapabilityMissingError,
   RenderTargetDescriptorInvalidError,
+  RenderTargetOperationFailedError,
+  RenderTargetStateInvalidError,
 } from '../errors/render';
 import type { RenderResult } from '../render-contract';
 
@@ -246,141 +248,110 @@ export function renderTargetAllocationBytes(descriptor: RenderTargetDescriptor):
   );
 }
 
-function invalid(
+export const invalidTargetDescriptor = (
   field: string,
   value: unknown,
   expected: string,
-): RenderResult<never, RenderError> {
-  return {
-    ok: false,
-    error: new RenderTargetDescriptorInvalidError({ field, value, expected }),
-  };
-}
+): RenderResult<never, RenderError> => ({
+  ok: false,
+  error: new RenderTargetDescriptorInvalidError({ field, value, expected }),
+});
+
+export const invalidTargetState = (
+  detail: ConstructorParameters<typeof RenderTargetStateInvalidError>[0],
+): RenderResult<never, RenderError> => ({
+  ok: false,
+  error: new RenderTargetStateInvalidError(detail),
+});
+
+export const targetOperationFailed = (
+  detail: ConstructorParameters<typeof RenderTargetOperationFailedError>[0],
+): RenderResult<never, RenderError> => ({
+  ok: false,
+  error: new RenderTargetOperationFailedError(detail),
+});
+
+const missingCapability = (
+  requested: string,
+  capability: string,
+  actual: string,
+): RenderResult<never, RenderError> => ({
+  ok: false,
+  error: new RenderTargetCapabilityMissingError({
+    operation: 'create',
+    requested,
+    capability,
+    actual,
+  }),
+});
 
 /** The checks each target shape adds: square cubes and bounded layers or slices. */
 function admitRenderTargetShape(
-  descriptor: RenderTargetDescriptor,
+  d: RenderTargetDescriptor,
   limits: RenderTargetAdmissionLimits,
 ): RenderResult<never, RenderError> | undefined {
-  switch (descriptor.shape) {
-    case '2d':
-      break;
-    case 'cube':
-      if (descriptor.width !== descriptor.height) {
-        return invalid('shape', descriptor.shape, 'cube width === height');
-      }
-      break;
-    case '2d-array':
-      if (descriptor.depthOrArrayLayers > limits.maxTextureArrayLayers) {
-        return {
-          ok: false,
-          error: new RenderTargetCapabilityMissingError({
-            operation: 'create',
-            requested: String(descriptor.depthOrArrayLayers),
-            capability: 'maxTextureArrayLayers',
-            actual: String(limits.maxTextureArrayLayers),
-          }),
-        };
-      }
-      break;
-    case '3d':
-      if (descriptor.depthOrArrayLayers > limits.maxTextureDimension3D) {
-        return {
-          ok: false,
-          error: new RenderTargetCapabilityMissingError({
-            operation: 'create',
-            requested: String(descriptor.depthOrArrayLayers),
-            capability: 'maxTextureDimension3D',
-            actual: String(limits.maxTextureDimension3D),
-          }),
-        };
-      }
-      if (descriptor.sampleCount !== 1) {
-        return invalid('sampleCount', descriptor.sampleCount, '1 for a 3d target');
-      }
-      if (descriptor.mipLevels !== 1) {
-        return invalid('mipLevels', descriptor.mipLevels, '1 for a 3d target');
-      }
-      break;
+  if (d.shape === 'cube' && d.width !== d.height)
+    return invalidTargetDescriptor('shape', d.shape, 'cube width === height');
+  if (d.shape === '2d-array' && d.depthOrArrayLayers > limits.maxTextureArrayLayers)
+    return missingCapability(
+      String(d.depthOrArrayLayers),
+      'maxTextureArrayLayers',
+      String(limits.maxTextureArrayLayers),
+    );
+  if (d.shape === '3d') {
+    if (d.depthOrArrayLayers > limits.maxTextureDimension3D)
+      return missingCapability(
+        String(d.depthOrArrayLayers),
+        'maxTextureDimension3D',
+        String(limits.maxTextureDimension3D),
+      );
+    for (const field of ['sampleCount', 'mipLevels'] as const)
+      if (d[field] !== 1) return invalidTargetDescriptor(field, d[field], '1 for a 3d target');
   }
   return undefined;
 }
 
+const isPosInt = (v: unknown): v is number => Number.isInteger(v) && (v as number) >= 1;
+
 /** Validate descriptor facts before a renderer allocates a physical target. */
 export function admitRenderTargetDescriptor(
-  descriptor: RenderTargetDescriptor,
+  d: RenderTargetDescriptor,
   limits: RenderTargetAdmissionLimits,
 ): RenderResult<RenderTargetDescriptor, RenderError> {
-  if (!Number.isInteger(descriptor.width) || descriptor.width < 1) {
-    return invalid('width', descriptor.width, 'an integer >= 1');
-  }
-  if (!Number.isInteger(descriptor.height) || descriptor.height < 1) {
-    return invalid('height', descriptor.height, 'an integer >= 1');
-  }
-  const layered = descriptor.shape === '3d' || descriptor.shape === '2d-array';
-  if (!layered && descriptor.depthOrArrayLayers !== undefined) {
-    return invalid(
+  for (const field of ['width', 'height'] as const)
+    if (!isPosInt(d[field])) return invalidTargetDescriptor(field, d[field], 'an integer >= 1');
+  const layered = d.shape === '3d' || d.shape === '2d-array';
+  if (!layered && d.depthOrArrayLayers !== undefined)
+    return invalidTargetDescriptor(
       'depthOrArrayLayers',
-      descriptor.depthOrArrayLayers,
-      `omitted for a ${descriptor.shape} target`,
+      d.depthOrArrayLayers,
+      `omitted for a ${d.shape} target`,
     );
-  }
-  if (
-    layered &&
-    (!Number.isInteger(descriptor.depthOrArrayLayers) || descriptor.depthOrArrayLayers < 1)
-  ) {
-    return invalid('depthOrArrayLayers', descriptor.depthOrArrayLayers, 'an integer >= 1');
-  }
-  const maxExtent =
-    descriptor.shape === '3d' ? limits.maxTextureDimension3D : limits.maxTextureDimension2D;
-  if (descriptor.width > maxExtent || descriptor.height > maxExtent) {
-    return invalid(
+  if (layered && !isPosInt(d.depthOrArrayLayers))
+    return invalidTargetDescriptor('depthOrArrayLayers', d.depthOrArrayLayers, 'an integer >= 1');
+  const maxExtent = d.shape === '3d' ? limits.maxTextureDimension3D : limits.maxTextureDimension2D;
+  if (d.width > maxExtent || d.height > maxExtent)
+    return invalidTargetDescriptor(
       'extent',
-      { width: descriptor.width, height: descriptor.height },
+      { width: d.width, height: d.height },
       `width and height <= ${maxExtent}`,
     );
-  }
-  const shape = admitRenderTargetShape(descriptor, limits);
+  const shape = admitRenderTargetShape(d, limits);
   if (shape !== undefined) return shape;
-  if (!limits.renderableFormats.includes(descriptor.format)) {
-    return {
-      ok: false,
-      error: new RenderTargetCapabilityMissingError({
-        operation: 'create',
-        requested: descriptor.format,
-        capability: 'renderableFormats',
-        actual: limits.renderableFormats.join(', '),
-      }),
-    };
-  }
-  if (descriptor.sampleCount === 4 && isFloat32TargetFormat(descriptor.format)) {
-    return invalid('sampleCount', descriptor.sampleCount, `1 for a ${descriptor.format} target`);
-  }
-  if (!limits.sampleCounts.includes(descriptor.sampleCount)) {
-    return {
-      ok: false,
-      error: new RenderTargetCapabilityMissingError({
-        operation: 'create',
-        requested: String(descriptor.sampleCount),
-        capability: 'sampleCounts',
-        actual: limits.sampleCounts.join(', '),
-      }),
-    };
-  }
-  if (descriptor.depth !== undefined && !limits.depthFormats.includes(descriptor.depth)) {
-    return {
-      ok: false,
-      error: new RenderTargetCapabilityMissingError({
-        operation: 'create',
-        requested: descriptor.depth,
-        capability: 'depthFormats',
-        actual: limits.depthFormats.join(', '),
-      }),
-    };
-  }
-  const bytes = renderTargetAllocationBytes(descriptor);
-  if (bytes > limits.maxBytesPerTarget) {
-    return invalid('bytes', bytes, `estimated allocation <= ${limits.maxBytesPerTarget}`);
-  }
-  return { ok: true, value: descriptor };
+  if (!limits.renderableFormats.includes(d.format))
+    return missingCapability(d.format, 'renderableFormats', limits.renderableFormats.join(', '));
+  if (d.sampleCount === 4 && isFloat32TargetFormat(d.format))
+    return invalidTargetDescriptor('sampleCount', d.sampleCount, `1 for a ${d.format} target`);
+  if (!limits.sampleCounts.includes(d.sampleCount))
+    return missingCapability(String(d.sampleCount), 'sampleCounts', limits.sampleCounts.join(', '));
+  if (d.depth !== undefined && !limits.depthFormats.includes(d.depth))
+    return missingCapability(d.depth, 'depthFormats', limits.depthFormats.join(', '));
+  const bytes = renderTargetAllocationBytes(d);
+  if (bytes > limits.maxBytesPerTarget)
+    return invalidTargetDescriptor(
+      'bytes',
+      bytes,
+      `estimated allocation <= ${limits.maxBytesPerTarget}`,
+    );
+  return { ok: true, value: d };
 }

@@ -1,7 +1,7 @@
 import type { AudioState } from '@forgeax/engine-audio';
 import type { World } from '@forgeax/engine-ecs';
 import { err } from '@forgeax/engine-types';
-import { APP_ERROR_HINTS, APP_EXPECTED, AppError } from '../errors';
+import { makeAppError } from '../errors';
 import { createFramePacer, type FramePacer } from '../internal/frame-pacer';
 import { executionAudioReport, executionWorldReport } from './report';
 import type { ExecutionControl, ExecutionEngineHealth, ExecutionReport } from './types';
@@ -64,14 +64,9 @@ export function createLocalExecutionControl(
     },
     rebuild: async () =>
       err(
-        new AppError({
-          code: 'app-execution-rebuild-failed',
-          expected: APP_EXPECTED['app-execution-rebuild-failed'],
-          hint: APP_ERROR_HINTS['app-execution-rebuild-failed'],
-          detail: {
-            worldIdentity: current.world.identity,
-            cause: new Error('This local assembly has no bootstrap module.'),
-          },
+        makeAppError('app-execution-rebuild-failed', {
+          worldIdentity: current.world.identity,
+          cause: new Error('This local assembly has no bootstrap module.'),
         }),
       ),
   };

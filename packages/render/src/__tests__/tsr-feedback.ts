@@ -243,7 +243,8 @@ export function tsrFeedback(
     .createBuffer({ label: 'tsr-fixture-params', size: TSR_PARAMS_BYTES, usage: 64 | 8 })
     .unwrap();
   let readIndex = 0,
-    index = 0;
+    index = 0,
+    prevExposure = 1;
   function upload(target: Surface, pixels: readonly number[], _bytes = 2) {
     const bytes = target.format === 'r32float' ? 4 : target.format === 'rgba16float' ? 2 : 1;
     const channels = target.format === 'r32float' ? 1 : 4;
@@ -335,7 +336,10 @@ export function tsrFeedback(
     const flicker = flickerTerms(f[13] ?? 0, inputSize);
     f[20] = flicker.invThreshold;
     f[21] = flicker.invMaxParallax;
-    f[22] = options.exposure ?? 1;
+    const exposure = options.exposure ?? 1;
+    f[22] = exposure;
+    f[23] = index > 0 && !options.reset ? prevExposure : exposure;
+    prevExposure = exposure;
     // A static camera: identity clip-to-previous-clip matrices and clip.w = view depth.
     for (const base of [24, 40]) for (let i = 0; i < 4; i++) f[base + i * 5] = 1;
     f.set([0, 0.1, -1, 0], 56);

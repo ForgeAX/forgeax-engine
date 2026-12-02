@@ -5,13 +5,13 @@ import {
   finalizePackageTransportSource,
   type PackageFinalizePolicy,
   packageTransportRevision,
+  projectImportSource,
   type RuntimePackPublication,
-  resolveAssetSource,
 } from '@forgeax/engine-pack/build';
 import { AssetGuid, PackageId, type PackageId as PackageIdType } from '@forgeax/engine-pack/guid';
-import {
-  type NativeCookDraft,
-  type NativeCooker,
+import type {
+  NativeCookDraft,
+  NativeCooker,
   NativeCookerRegistry,
 } from '@forgeax/engine-pack/native-cooker';
 import {
@@ -43,12 +43,25 @@ import type {
   ResourceRevision,
   Result,
 } from '@forgeax/engine-types';
-import { AssetError, createAssetPublication, err, ok } from '@forgeax/engine-types';
-import type { ImportRunnerFs, RunImportMeta } from './import-runner.js';
+import {
+  AssetError,
+  createAssetPublication,
+  err,
+  hasErrorGuidance,
+  ok,
+} from '@forgeax/engine-types';
+import type { ImportRunnerFs } from './import-runner.js';
 import type { ImporterRegistry } from './importer-registry.js';
 import { projectMaterialPackTransport } from './material-pack-transport.js';
-import { orderedPackProduction } from './ordered-pack-preparation.js';
 import { projectImportProductForBuild } from './pack-projection.js';
+import {
+  defined,
+  guidKey,
+  isRecord,
+  lowerKindMap,
+  mergeUniqueRefs,
+  parseAssetGuid,
+} from './pack-value.js';
 import type {
   ScriptablePackAssetSnapshotSource,
   ScriptablePackDomainError,
@@ -56,16 +69,20 @@ import type {
 } from './scriptable-pack.js';
 import {
   buildScriptablePackWorklist,
+  createCookerRegistry,
   createStandardAssetOutputProducerRegistry,
   type ScriptablePackBuildProduct,
   type ScriptablePackBuildWorkItem,
   type ScriptablePackBuildWorklistOptions,
-  waterPackReferenceKindFailure,
 } from './scriptable-pack-build.js';
 import {
+  orderedPackProduction,
   type PackOutputPlan,
+  packError,
   planPackOutputMap,
+  referenceError,
   sealPackOutputPlan,
+  validateWaterReferenceKinds,
 } from './scriptable-pack-build-core.js';
 import { scriptablePackFingerprintAsync } from './scriptable-pack-fingerprint.js';
 import { createPreExternalizedSceneAssetOutputProducer } from './scriptable-pack-output-producers.js';
@@ -75,6 +92,7 @@ import {
 } from './scriptable-pack-product-cache.js';
 import {
   createScriptablePackStagedAssetSnapshotSource,
+  missingPackDependency,
   sourceWithPreparedPackOutputs,
 } from './scriptable-pack-staged-snapshot.js';
 import { createScriptablePackTransportCache } from './scriptable-pack-transport-cache.js';
@@ -130,10 +148,13 @@ export function planScriptablePackInputs(
         sourceClosure: root.sourceClosure,
         sourceSnapshot: options.sourceSnapshot,
         executors: options.executors,
-        ...(options.enginePackageRoot === undefined
-          ? {}
-          : { packageBinding: { name: '@forgeax/engine', root: options.enginePackageRoot } }),
-        ...(executionBudget === undefined ? {} : { executionBudget }),
+        ...defined({
+          packageBinding:
+            options.enginePackageRoot === undefined
+              ? undefined
+              : { name: '@forgeax/engine', root: options.enginePackageRoot },
+          executionBudget,
+        }),
       }),
       sourceClosure: root.sourceClosure,
       publicationGeneration: options.generationFor(displaySourcePath),
@@ -209,57 +230,37 @@ export function canonicalScriptableSourcePath(sourcePath: string): string {
 
 /** Stage materialized outputs owned by Meta or an already-cooked Pack v2 document. */
 export async function declaredPackExternalOutputs(
-  declarations: ReadonlyMap<string, ScanSourceDeclaration>,
+  declarations: ReadonlyMap<string, ScanSourceDeclaration> | readonly ScanSourceDeclaration[],
   cookers: readonly NativeCooker[] = [],
   requiredGuids: readonly AssetGuidType[] = [],
   externalImport?: ScriptablePackExternalImportOptions,
 ): Promise<readonly ScriptablePackStagedOutput[]> {
   if (requiredGuids.length === 0) return [];
-  const required = new Set(requiredGuids.map((guid) => AssetGuid.format(guid).toLowerCase()));
+  const required = new Set(requiredGuids.map((guid) => guidKey(guid)));
   const available = new Set(required);
   for (const declaration of declarations.values()) {
-    if (declaration.format !== 'meta.json') continue;
-    for (const asset of declaration.value.subAssets) {
-      const parsed = AssetGuid.parse(asset.guid);
-      if (!parsed.ok) throw parsed.error;
-      available.add(AssetGuid.format(parsed.value).toLowerCase());
-    }
+    if (declaration.format === 'meta.json')
+      for (const asset of declaration.value.subAssets)
+        available.add(guidKey(parseAssetGuid(asset.guid)));
   }
   const outputs: ScriptablePackStagedOutput[] = [];
   for (const declaration of declarations.values()) {
     if (declaration.format === 'meta.json') {
-      if (externalImport === undefined) continue;
-      if (!declaration.value.subAssets.some((asset) => required.has(asset.guid.toLowerCase()))) {
+      if (
+        externalImport === undefined ||
+        !declaration.value.subAssets.some((asset) => required.has(asset.guid.toLowerCase()))
+      )
         continue;
-      }
-      const resolved = resolveAssetSource(declaration.sourcePath, declaration.value.source);
-      const meta: RunImportMeta = {
-        importer: declaration.value.importer,
-        source: resolved,
-        sourceRevision: declaration.sourceRevision,
-        ...(declaration.value.packageId === undefined
-          ? {}
-          : { packageId: declaration.value.packageId }),
-        ...(declaration.value.provenance === undefined
-          ? {}
-          : { provenance: declaration.value.provenance }),
-        ...(declaration.value.revision === undefined
-          ? {}
-          : { revision: declaration.value.revision }),
-        ...(declaration.value.diagnostics === undefined
-          ? {}
-          : { diagnostics: declaration.value.diagnostics }),
-        importSettings: declaration.value.importSettings,
-        ...(declaration.value.sourceOverrides === undefined
-          ? {}
-          : { sourceOverrides: declaration.value.sourceOverrides }),
-        subAssets: declaration.value.subAssets.map(({ guid, sourceIndex, sourceKey, kind }) => ({
+      const meta = projectImportSource(
+        declaration,
+        declaration.sourcePath,
+        declaration.value.subAssets.map(({ guid, sourceIndex, sourceKey, kind }) => ({
           guid,
           sourceIndex,
-          ...(sourceKey === undefined ? {} : { sourceKey }),
+          ...defined({ sourceKey }),
           kind,
         })),
-      };
+      );
       const sourcePackage = await produceSourcePackage({
         meta,
         registry: externalImport.importerRegistry,
@@ -268,23 +269,19 @@ export async function declaredPackExternalOutputs(
       if (!sourcePackage.ok) throw sourcePackage.error;
       for (const asset of sourcePackage.value.product.assets) {
         if (!required.has(asset.guid.toLowerCase())) continue;
-        const parsed = AssetGuid.parse(asset.guid);
-        if (!parsed.ok) throw parsed.error;
         const declared = declaration.value.subAssets.find(
           (candidate) => candidate.guid.toLowerCase() === asset.guid.toLowerCase(),
         );
         outputs.push({
-          guid: parsed.value,
+          guid: parseAssetGuid(asset.guid),
           sourceKey: declared?.sourceKey ?? asset.guid,
           asset: { ...(asset.payload as Record<string, unknown>), kind: asset.kind } as Asset,
         });
       }
       continue;
     }
-    if (declaration.format !== 'pack.json') continue;
-    const parsed = declaration.value;
-    if (parsed.format !== 'direct') continue;
-    const full = projectDirectPackJson(parsed);
+    if (declaration.format !== 'pack.json' || declaration.value.format !== 'direct') continue;
+    const full = projectDirectPackJson(declaration.value);
     const projected = {
       ...full,
       assets: full.assets.filter((asset) => required.has(asset.guid.toLowerCase())),
@@ -307,26 +304,44 @@ export async function declaredPackExternalOutputs(
       prepared.value.product.assets.map((asset) => [asset.guid.toLowerCase(), asset]),
     );
     for (const asset of projected.assets) {
-      if (!required.has(asset.guid.toLowerCase())) continue;
-      const parsedGuid = AssetGuid.parse(asset.guid);
-      if (!parsedGuid.ok) throw parsedGuid.error;
       const cooked = cookedByGuid.get(asset.guid.toLowerCase());
-      if (cooked === undefined) {
+      if (cooked === undefined)
         throw new AssetError({
           code: 'asset-not-imported',
           expected: 'the direct Pack producer to retain every declared output',
           hint: 'repair the direct Pack output and rerun the Pack build',
           detail: { sourcePath: declaration.sourcePath },
         });
-      }
       outputs.push({
-        guid: parsedGuid.value,
+        guid: parseAssetGuid(asset.guid),
         sourceKey: asset.sourceKey,
         asset: { kind: cooked.kind, ...(cooked.payload as Record<string, unknown>) } as Asset,
       });
     }
   }
   return outputs;
+}
+
+function selectedDeclaration(
+  declaration: ScanSourceDeclaration,
+  sourceKey: string | undefined,
+): ScanSourceDeclaration {
+  if (
+    sourceKey === undefined ||
+    declaration.format !== 'pack.json' ||
+    declaration.value.format !== 'direct'
+  )
+    return declaration;
+  const { assets } = declaration.value;
+  return {
+    ...declaration,
+    value: {
+      ...declaration.value,
+      assets: Object.prototype.propertyIsEnumerable.call(assets, sourceKey)
+        ? { [sourceKey]: assets[sourceKey] as NonNullable<(typeof assets)[string]> }
+        : {},
+    },
+  };
 }
 
 /** Current-inventory content reads; identity-only references never invoke a producer. */
@@ -336,78 +351,63 @@ export function createDeclaredPackAssetSnapshotSource(
   availableGuids: readonly AssetGuidType[] = [],
   externalImport?: ScriptablePackExternalImportOptions,
 ): ScriptablePackAssetSnapshotSource {
-  const available = new Set(availableGuids.map((guid) => AssetGuid.format(guid).toLowerCase()));
+  const available = new Set(availableGuids.map((guid) => guidKey(guid)));
   const owners = [...declarations.values()].flatMap((declaration) => {
     if (declaration.format === 'meta.json' && externalImport === undefined) return [];
-    const owned = declaredSourceGuids(declaration)
-      .filter((guid) => available.has(guid.toLowerCase()))
-      .map(directGuid);
-    if (owned.length === 0) return [];
-    // Direct entries have independent producers. Meta sources retain
-    // whole-source ownership because their importers may produce a shared closure.
-    const direct = declaration.format === 'pack.json' && declaration.value.format === 'direct';
-    const groups = direct ? owned.map((guid) => [guid]) : [owned];
-    return groups.map((guids) => ({
-      id: direct
-        ? `${declaration.sourcePath}#${guids.map(AssetGuid.format).join(',')}`
-        : declaration.sourcePath,
-      guids,
-      async build() {
-        try {
-          const outputs = await declaredPackExternalOutputs(
-            new Map([[declaration.sourcePath, declaration]]),
-            cookers,
-            guids,
-            externalImport,
-          );
-          // Retain the existing external snapshot identity and normalized payload.
-          // The staged owner supplies concurrency, retry, and private result clones.
-          return ok(
-            await Promise.all(
-              outputs.map(async (output) => ({
-                ...output,
-                digest: output.digest ?? (await scriptablePackFingerprintAsync(output.asset)),
-              })),
-            ),
-          );
-        } catch (error) {
-          if (
-            error !== null &&
-            typeof error === 'object' &&
-            'code' in error &&
-            typeof error.code === 'string' &&
-            'expected' in error &&
-            typeof error.expected === 'string' &&
-            'hint' in error &&
-            typeof error.hint === 'string'
-          )
-            return err(error as ScriptablePackDomainError);
-          throw error;
-        }
-      },
-    }));
+    const entries =
+      declaration.format === 'pack.json' && declaration.value.format === 'direct'
+        ? projectDirectPackJson(declaration.value)
+            .assets.filter((asset) => available.has(asset.guid))
+            .map(({ guid, sourceKey }) => ({
+              id: `${declaration.sourcePath}#${guid}`,
+              guids: [parseAssetGuid(guid)],
+              sourceKey,
+            }))
+        : [
+            {
+              id: declaration.sourcePath,
+              guids: declaredSourceGuids(declaration)
+                .filter((guid) => available.has(guid.toLowerCase()))
+                .map(parseAssetGuid),
+              sourceKey: undefined,
+            },
+          ];
+    return entries
+      .filter((owner) => owner.guids.length > 0)
+      .map(({ id, guids, sourceKey }) => ({
+        id,
+        guids,
+        async build() {
+          try {
+            const outputs = await declaredPackExternalOutputs(
+              [selectedDeclaration(declaration, sourceKey)],
+              cookers,
+              guids,
+              externalImport,
+            );
+            // Retain the existing external snapshot identity and normalized payload.
+            // The staged owner supplies concurrency, retry, and private result clones.
+            return ok(
+              await Promise.all(
+                outputs.map(async (output) => ({
+                  ...output,
+                  digest: output.digest ?? (await scriptablePackFingerprintAsync(output.asset)),
+                })),
+              ),
+            );
+          } catch (error) {
+            if (hasErrorGuidance(error)) return err(error);
+            throw error;
+          }
+        },
+      }));
   });
-  const known = new Set(
-    owners.flatMap((owner) => owner.guids.map((guid) => AssetGuid.format(guid).toLowerCase())),
-  );
-  const staged = createScriptablePackStagedAssetSnapshotSource({ generation: 1, owners });
-  return {
-    readByGuid(guid) {
-      const key = AssetGuid.format(guid).toLowerCase();
-      // A forward read of another dynamic subject must reach the existing worklist.
-      if (!known.has(key))
-        return Promise.resolve(
-          err(
-            new AssetError({
-              code: 'asset-not-found',
-              expected: `an available Asset snapshot for ${key}`,
-              hint: 'publish the referenced Pack or repair the content dependency',
-            }),
-          ),
-        );
-      return staged.readByGuid(guid);
-    },
-  };
+  const source = createScriptablePackStagedAssetSnapshotSource({
+    generation: 1,
+    owners,
+    missingOwner: missingPackDependency,
+  });
+  return { readByGuid: (guid) => source.readByGuid(guid) };
 }
 
 export interface DirectPackTransport extends Omit<PreparedScriptablePack, 'publication'> {
@@ -431,65 +431,38 @@ export interface DirectPackTransportInput {
   readonly cookers?: readonly NativeCooker[];
 }
 
-function directReference(guid: string): AssetRef {
-  return { guid, sourceField: { fieldName: 'refs' } };
-}
-
-function mergeDirectReferences(
-  produced: readonly AssetRef[],
-  declared: readonly string[],
-): readonly AssetRef[] {
-  const merged = [...produced];
-  const seen = new Set(produced.map((reference) => reference.guid.toLowerCase()));
-  for (const guid of declared) {
-    const parsed = AssetGuid.parse(guid);
-    if (!parsed.ok) throw parsed.error;
-    const normalized = AssetGuid.format(parsed.value);
-    if (seen.has(normalized.toLowerCase())) continue;
-    seen.add(normalized.toLowerCase());
-    merged.push(directReference(normalized));
-  }
-  return merged;
-}
+const directReference = (guid: string): AssetRef => ({ guid, sourceField: { fieldName: 'refs' } });
 
 function validateDirectReferences(
   input: DirectPackProductionInput,
   assets: readonly ImportedAsset<unknown>[],
   known: ReadonlySet<string>,
-): Result<void, unknown> {
+) {
   if (input.deferReferenceValidation) return ok(undefined);
   const missing = new Set<string>();
-  for (const asset of assets) {
-    for (const reference of asset.refs) {
+  for (const asset of assets)
+    for (const reference of asset.refs)
       if (!known.has(reference.guid.toLowerCase())) missing.add(reference.guid.toLowerCase());
-    }
-  }
   return missing.size === 0
     ? ok(undefined)
-    : err({
-        code: 'pack-output-reference-missing',
-        expected: 'every direct Pack reference to resolve to a local or published AssetGuid',
-        hint: 'publish the referenced Pack or repair the direct refs before rebuilding the Pack',
-        detail: { sourcePath: input.sourcePath, guids: [...missing].sort() },
-      });
+    : err(referenceError('pack-output-reference-missing', input.sourcePath, [...missing]));
 }
 
 function directInputFingerprint(
   sourceRevision: string,
   nativeFingerprints: ReadonlyMap<string, string>,
 ): string {
-  if (nativeFingerprints.size === 0) return sourceRevision;
-  return `sha256:${packageTransportRevision({
-    sourceRevision,
-    nativeCookers: [...nativeFingerprints.entries()].sort(([left], [right]) =>
-      left.localeCompare(right),
-    ),
-  })}`;
+  return nativeFingerprints.size === 0
+    ? sourceRevision
+    : `sha256:${packageTransportRevision({
+        sourceRevision,
+        nativeCookers: [...nativeFingerprints.entries()].sort(([a], [b]) => a.localeCompare(b)),
+      })}`;
 }
 
 function directStagedOutputs(assets: readonly DirectPackAssetProjection[]) {
   return assets.map((asset) => ({
-    guid: directGuid(asset.guid),
+    guid: parseAssetGuid(asset.guid),
     sourceKey: asset.sourceKey,
     asset: directAssetForProducer(asset),
     digest: `sha256:${packageTransportRevision({ kind: asset.kind, payload: asset.payload })}`,
@@ -499,51 +472,29 @@ function directStagedOutputs(assets: readonly DirectPackAssetProjection[]) {
 function planRawDirectPack(
   input: DirectPackProductionInput,
 ): Omit<PackOutputPlan, 'stagedOutputs'> {
-  const inputFingerprint = `sha256:${packageTransportRevision({
-    packageId: input.projected.packageId,
-    sourceRevision: input.sourceRevision,
-    assets: input.projected.assets,
-  })}`;
-  const imported = input.projected.assets.map((asset) => ({
-    guid: asset.guid,
-    kind: asset.kind,
-    ...(asset.name === undefined ? {} : { name: asset.name }),
-    payload: directRuntimePayload(asset),
-    refs: asset.refs.map(directReference),
-    artifacts: {},
-  }));
   return {
-    imported,
+    imported: input.projected.assets.map((asset) => ({
+      guid: asset.guid,
+      kind: asset.kind,
+      ...defined({ name: asset.name }),
+      payload: directRuntimePayload(asset),
+      refs: asset.refs.map(directReference),
+      artifacts: {},
+    })),
     externalEvidence: [],
-    inputFingerprint,
+    inputFingerprint: `sha256:${packageTransportRevision({
+      packageId: input.projected.packageId,
+      sourceRevision: input.sourceRevision,
+      assets: input.projected.assets,
+    })}`,
     sourceDependencies: [input.sourcePath],
   };
 }
 
-function directGuid(value: string): AssetGuidType {
-  const parsed = AssetGuid.parse(value);
-  if (!parsed.ok) throw parsed.error;
-  return parsed.value;
-}
-
-function nativeRefs(refs: readonly string[]): AssetRef[] {
-  return refs.map((guid) => {
-    const parsed = AssetGuid.parse(guid);
-    if (!parsed.ok) throw parsed.error;
-    return { guid: AssetGuid.format(parsed.value) };
-  });
-}
-
 function nativeCookSource(asset: { readonly kind: string; readonly payload: unknown }): unknown {
-  if (
-    asset.kind !== 'material' ||
-    asset.payload === null ||
-    typeof asset.payload !== 'object' ||
-    Array.isArray(asset.payload)
-  ) {
-    return asset.payload;
-  }
-  return { ...(asset.payload as Record<string, unknown>), kind: asset.kind };
+  return asset.kind === 'material' && isRecord(asset.payload)
+    ? { ...asset.payload, kind: asset.kind }
+    : asset.payload;
 }
 
 /** Shared native cooker input for an output from a direct v3 declaration. */
@@ -558,15 +509,9 @@ export function directPackCookInput(asset: DirectPackAssetProjection, sourcePath
 }
 
 function directRuntimePayload(asset: DirectPackAssetProjection): unknown {
-  if (
-    asset.kind !== 'ui' ||
-    asset.payload === null ||
-    typeof asset.payload !== 'object' ||
-    Array.isArray(asset.payload)
-  ) {
-    return asset.payload;
-  }
-  return { ...(asset.payload as Record<string, unknown>), guid: asset.guid };
+  return asset.kind === 'ui' && isRecord(asset.payload)
+    ? { ...asset.payload, guid: asset.guid }
+    : asset.payload;
 }
 
 function directAssetForProducer(asset: DirectPackAssetProjection): Asset {
@@ -602,17 +547,19 @@ async function cookDirectPackDrafts(
     if (!draft.ok) return draft;
     const guid = asset.guid.toLowerCase();
     if (draft.value.guid.toLowerCase() !== guid)
-      return err({
-        code: 'pack-parameter-invalid',
-        expected: 'a direct Pack cooker to preserve the derived AssetGuid',
-        hint: 'repair the native cooker output GUID and rebuild the direct Pack',
-        detail: {
-          sourcePath: input.sourcePath,
-          sourceKey: asset.sourceKey,
-          expectedGuid: asset.guid,
-          actualGuid: draft.value.guid,
-        },
-      });
+      return err(
+        packError(
+          'pack-parameter-invalid',
+          'a direct Pack cooker to preserve the derived AssetGuid',
+          'repair the native cooker output GUID and rebuild the direct Pack',
+          {
+            sourcePath: input.sourcePath,
+            sourceKey: asset.sourceKey,
+            expectedGuid: asset.guid,
+            actualGuid: draft.value.guid,
+          },
+        ),
+      );
     return ok({ guid, draft: draft.value });
   };
   for await (const result of orderedPackProduction(
@@ -659,35 +606,35 @@ async function produceDirectPackProduct(
   const directArtifacts = input.projected.assets.find(
     (asset) => asset.artifacts !== undefined && Object.keys(asset.artifacts).length > 0,
   );
-  if (directArtifacts !== undefined) {
-    return err({
-      code: 'pack-parameter-invalid',
-      expected: 'direct v3 authoring entries to leave artifacts empty for the producer',
-      hint: 'remove authored artifact data and let the registered Asset producer create it',
-      detail: { sourcePath: input.sourcePath, sourceKey: directArtifacts.sourceKey },
-    });
-  }
+  if (directArtifacts !== undefined)
+    return err(
+      packError(
+        'pack-parameter-invalid',
+        'direct v3 authoring entries to leave artifacts empty for the producer',
+        'remove authored artifact data and let the registered Asset producer create it',
+        { sourcePath: input.sourcePath, sourceKey: directArtifacts.sourceKey },
+      ),
+    );
   const packageId = PackageId.parse(input.projected.packageId);
   if (!packageId.ok) return err(packageId.error);
-  const cookerRegistry = new NativeCookerRegistry();
-  for (const cooker of input.cookers ?? []) cookerRegistry.register(cooker);
-  const cookedDrafts = await cookDirectPackDrafts(input, cookerRegistry);
+  const cookedDrafts = await cookDirectPackDrafts(input, createCookerRegistry(input.cookers));
   if (!cookedDrafts.ok) return cookedDrafts;
   const nativeDrafts = cookedDrafts.value;
   const unsupported = input.projected.assets.filter(
     (asset) => !isScriptablePackAssetKind(asset.kind),
   );
-  if (unsupported.length > 0 && unsupported.length !== input.projected.assets.length) {
-    return err({
-      code: 'pack-parameter-invalid',
-      expected: 'a direct Pack to contain only producer-backed Engine Assets or only direct PODs',
-      hint: 'split custom direct PODs from producer-backed Assets into separate Packs',
-      detail: {
-        sourcePath: input.sourcePath,
-        unsupportedKinds: [...new Set(unsupported.map((asset) => asset.kind))].sort(),
-      },
-    });
-  }
+  if (unsupported.length > 0 && unsupported.length !== input.projected.assets.length)
+    return err(
+      packError(
+        'pack-parameter-invalid',
+        'a direct Pack to contain only producer-backed Engine Assets or only direct PODs',
+        'split custom direct PODs from producer-backed Assets into separate Packs',
+        {
+          sourcePath: input.sourcePath,
+          unsupportedKinds: [...new Set(unsupported.map((asset) => asset.kind))].sort(),
+        },
+      ),
+    );
   const known = new Set([...availableGuids, ...localGuids]);
   const plan =
     unsupported.length === input.projected.assets.length
@@ -743,25 +690,25 @@ async function planDirectPack(
     return {
       ...asset,
       ...(draft === undefined ? {} : { payload: draft.payload, artifacts: draft.artifacts }),
-      refs: mergeDirectReferences(
-        draft === undefined ? asset.refs : nativeRefs(draft.refs),
-        declared.get(guid) ?? [],
+      refs: mergeUniqueRefs(
+        draft === undefined
+          ? asset.refs
+          : draft.refs.map((g) => ({ guid: AssetGuid.format(parseAssetGuid(g)) })),
+        (declared.get(guid) ?? []).map((g) => directReference(AssetGuid.format(parseAssetGuid(g)))),
       ),
     };
   });
-  const knownKinds = new Map(
-    [...(input.availableKinds ?? [])].map(([guid, kind]) => [guid.toLowerCase(), kind]),
-  );
+  const knownKinds = lowerKindMap(input.availableKinds);
   for (const asset of input.projected.assets) knownKinds.set(asset.guid.toLowerCase(), asset.kind);
-  for (const asset of input.projected.assets) {
-    const kindFailure = waterPackReferenceKindFailure(
-      input.sourcePath,
-      asset.sourceKey,
-      { ...(asset.payload as Record<string, unknown>), kind: asset.kind } as Asset,
-      knownKinds,
-    );
-    if (kindFailure !== undefined) return err(kindFailure);
-  }
+  const kindFailure = validateWaterReferenceKinds(
+    input.sourcePath,
+    input.projected.assets.map(({ sourceKey, kind, payload }) => ({
+      sourceKey,
+      asset: { ...(payload as Record<string, unknown>), kind },
+    })),
+    knownKinds,
+  );
+  if (kindFailure !== undefined) return err(kindFailure);
   const fingerprints = new Map<string, string>();
   for (const asset of input.projected.assets) {
     const draft = nativeDrafts.get(asset.guid.toLowerCase());
@@ -846,12 +793,11 @@ async function createProductionCaches(
   outputVersions: Readonly<Record<string, string>>,
 ) {
   if (options.buildCacheRoot === undefined) return { product: undefined, transport: undefined };
-  const identity =
-    options.cacheIdentityRoot === undefined ? {} : { identityRoot: options.cacheIdentityRoot };
+  const identity = defined({ identityRoot: options.cacheIdentityRoot });
   const product = await createScriptablePackProductCache({
     root: options.buildCacheRoot,
     ...identity,
-    ...(options.buildCacheSeedRoot === undefined ? {} : { seedRoot: options.buildCacheSeedRoot }),
+    ...defined({ seedRoot: options.buildCacheSeedRoot }),
     outputVersions,
     cookers: options.cookers ?? [],
   });
@@ -876,21 +822,21 @@ export async function produceScriptablePackProducts(
   const assetSource = sourceWithPreparedPackOutputs(external, options.assetSource);
   const availableGuids = new Set([
     ...(options.availableGuids ?? []),
-    ...external.map((output) => AssetGuid.format(output.guid).toLowerCase()),
+    ...external.map((output) => guidKey(output.guid)),
   ]);
-  const availableKinds = new Map(
-    [...(options.availableKinds ?? [])].map(([guid, kind]) => [guid.toLowerCase(), kind]),
-  );
+  const availableKinds = lowerKindMap(options.availableKinds);
   for (const output of external)
-    availableKinds.set(AssetGuid.format(output.guid).toLowerCase(), String(output.asset.kind));
+    availableKinds.set(guidKey(output.guid), String(output.asset.kind));
   const workItems: ScriptablePackBuildWorkItem[] = options.sources.map((source) => ({
     definition: source.definition,
     sourcePath: source.sourcePath,
-    ...(source.subjectPackageId === undefined ? {} : { subjectPackageId: source.subjectPackageId }),
-    ...(source.values === undefined ? {} : { values: source.values }),
-    ...(source.inheritedValues === undefined ? {} : { inheritedValues: source.inheritedValues }),
     sourceClosure: source.sourceClosure,
     publicationGeneration: source.publicationGeneration,
+    ...defined({
+      subjectPackageId: source.subjectPackageId,
+      values: source.values,
+      inheritedValues: source.inheritedValues,
+    }),
   }));
   const outputs = createStandardAssetOutputProducerRegistry(
     options.sources.flatMap((source) =>
@@ -904,15 +850,17 @@ export async function produceScriptablePackProducts(
   const worklist = await buildScriptablePackWorklist({
     subjects: workItems,
     outputs,
-    ...(options.onProgress === undefined ? {} : { onProgress: options.onProgress }),
-    ...(cache === undefined ? {} : { cache }),
-    ...(options.cookers === undefined ? {} : { cookers: options.cookers }),
-    ...(assetSource === undefined ? {} : { assetSource }),
     availableGuids,
     availableKinds,
-    ...(options.incomingRefs === undefined ? {} : { incomingRefs: options.incomingRefs }),
-    ...(options.maxPasses === undefined ? {} : { maxPasses: options.maxPasses }),
-    ...(options.maxConcurrency === undefined ? {} : { maxConcurrency: options.maxConcurrency }),
+    ...defined({
+      onProgress: options.onProgress,
+      cache,
+      cookers: options.cookers,
+      assetSource,
+      incomingRefs: options.incomingRefs,
+      maxPasses: options.maxPasses,
+      maxConcurrency: options.maxConcurrency,
+    }),
   });
   if (!worklist.ok) return worklist;
 
@@ -954,20 +902,16 @@ async function scriptablePackResourceRevision(
         // and sourceText rather than a file-backed module. The digest remains
         // the authoritative revision in that case; preserve filesystem errors
         // other than a missing path so real source failures stay visible.
-        if (
-          error !== null &&
-          typeof error === 'object' &&
-          'code' in error &&
-          (error.code === 'ENOENT' || error.code === 'ENOTDIR')
-        ) {
-          return 0;
-        }
+        if (isRecord(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return 0;
         throw error;
       }
     }),
   );
-  const observedAt = mtimes.length === 0 ? 0 : Math.trunc(Math.max(...mtimes));
-  return { digest, observedAt, rootId: displaySourcePath };
+  return {
+    digest,
+    observedAt: mtimes.length === 0 ? 0 : Math.trunc(Math.max(...mtimes)),
+    rootId: displaySourcePath,
+  };
 }
 
 async function finalizeScriptablePackProduct(

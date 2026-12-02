@@ -1,8 +1,22 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { maxOf } from './arrays';
 import { atan2, cos, sin } from './dmath';
-import { type ModelingError, modelingError } from './errors';
-import type { Tuple3 } from './geom';
+import {
+  degenerateGeometry,
+  failedPrecondition,
+  type ModelingError,
+  modelingError,
+} from './errors';
+import {
+  add,
+  cross,
+  dot,
+  length as norm,
+  scale,
+  sub,
+  type Tuple3,
+  normalize as unit,
+} from './geom';
 import {
   basisDerivatives,
   basisFunctions,
@@ -18,6 +32,7 @@ import {
   solve,
   surfaceCurvature,
   surfaceDerivatives,
+  surfacePoint,
 } from './nurbs';
 import { forEachFairing } from './nurbs-fit';
 import type { PatchSide } from './nurbs-surface';
@@ -80,20 +95,6 @@ const FAIR = { stretch: 1e-2, bend: 1, rate: 0 };
 const PULL = 1e-5;
 const PENALTY = 1e6;
 
-const add = (a: Tuple3, b: Tuple3): Tuple3 => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
-const sub = (a: Tuple3, b: Tuple3): Tuple3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-const scale = (a: Tuple3, s: number): Tuple3 => [a[0] * s, a[1] * s, a[2] * s];
-const dot = (a: Tuple3, b: Tuple3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const cross = (a: Tuple3, b: Tuple3): Tuple3 => [
-  a[1] * b[2] - a[2] * b[1],
-  a[2] * b[0] - a[0] * b[2],
-  a[0] * b[1] - a[1] * b[0],
-];
-const norm = (a: Tuple3) => Math.sqrt(dot(a, a));
-const unit = (a: Tuple3): Tuple3 => {
-  const l = norm(a);
-  return l > 0 ? [a[0] / l, a[1] / l, a[2] / l] : [0, 0, 0];
-};
 const flat = (a: Tuple3, n: Tuple3): Tuple3 => sub(a, scale(n, dot(a, n)));
 const angle = (a: Tuple3, b: Tuple3) => atan2(norm(cross(a, b)), dot(a, b)) * DEGREES;
 
@@ -124,7 +125,7 @@ function evalPiece(piece: Piece, t: number): Sample {
   const [u, v] = sideParameters(b.surface, b.side, a0 + (a1 - a0) * x);
   const c = surfaceCurvature(b.surface, u, v);
   if (c === undefined) {
-    const point = (surfaceDerivatives(b.surface, u, v, 0)[0] as Tuple3[])[0] as Tuple3;
+    const point = surfacePoint(b.surface, u, v);
     return { point };
   }
   const along = b.side === 'u0' || b.side === 'u1' ? c.sv : c.su;
@@ -299,30 +300,24 @@ function orient(
       tail = s;
     } else {
       const at = flatList[k] as { side: number; piece: number };
-      return err(
-        modelingError(
-          'model-precondition',
-          'each boundary piece starts where the previous one ends',
-          {
-            side: at.side,
-            piece: at.piece,
-            gap: Math.min(norm(sub(s, tail)), norm(sub(e, tail))),
-            tolerance,
-          },
-          'list the boundaries in loop order around the hole, or raise tolerance',
-        ),
+      return failedPrecondition(
+        'each boundary piece starts where the previous one ends',
+        {
+          side: at.side,
+          piece: at.piece,
+          gap: Math.min(norm(sub(s, tail)), norm(sub(e, tail))),
+          tolerance,
+        },
+        'list the boundaries in loop order around the hole, or raise tolerance',
       );
     }
   }
   const head = firstReversed ? e0 : s0;
   if (!near(tail, head))
-    return err(
-      modelingError(
-        'model-precondition',
-        'the boundary loop closes',
-        { gap: norm(sub(tail, head)), tolerance },
-        'the last boundary piece must end where the first one begins',
-      ),
+    return failedPrecondition(
+      'the boundary loop closes',
+      { gap: norm(sub(tail, head)), tolerance },
+      'the last boundary piece must end where the first one begins',
     );
   let k = 0;
   return ok(
@@ -760,7 +755,7 @@ function gapTo(q: NurbsSurface, side: PatchSide, polyline: readonly Tuple3[]): E
   const samples = 32;
   for (let k = 0; k < samples; k++) {
     const [u, v] = sideParameters(q, side, (k + 0.5) / samples);
-    const p = (surfaceDerivatives(q, u, v, 0)[0] as Tuple3[])[0] as Tuple3;
+    const p = surfacePoint(q, u, v);
     let best = Infinity;
     for (let i = 1; i < polyline.length; i++) {
       const a = polyline[i - 1] as Tuple3;
@@ -914,13 +909,10 @@ function makeHole(sides: readonly Side[]): Result<Hole, ModelingError> {
     newell = add(newell, cross(a, loop[(i + 1) % loop.length] as Tuple3));
   const perimeter = sides.reduce((s, side) => s + side.length, 0);
   if (!(norm(newell) > 1e-9 * perimeter * perimeter))
-    return err(
-      modelingError(
-        'model-degenerate',
-        'the boundary loop encloses an area',
-        { area: norm(newell) / 2 },
-        'the hole sides must not fold back onto each other',
-      ),
+    return degenerateGeometry(
+      'the boundary loop encloses an area',
+      { area: norm(newell) / 2 },
+      'the hole sides must not fold back onto each other',
     );
   const N = unit(newell);
   const mids = sides.map((s) => sideAt(s, s.mid).point);
@@ -992,13 +984,10 @@ export function fillQuads(
   let sides = oriented.value.map((pieces, i) => makeSide(pieces, i));
   for (const s of sides)
     if (!(s.length > tolerance))
-      return err(
-        modelingError(
-          'model-degenerate',
-          'every hole side has a length above tolerance',
-          { side: s.index, length: s.length, tolerance },
-          'merge a zero-length side into its neighbour',
-        ),
+      return degenerateGeometry(
+        'every hole side has a length above tolerance',
+        { side: s.index, length: s.length, tolerance },
+        'merge a zero-length side into its neighbour',
       );
   // Orient the loop so the quads face the way the neighbour surfaces do.
   let vote = 0;
@@ -1046,20 +1035,17 @@ export function fillQuads(
     if (fold === undefined && (continuity === 'G0' || worst <= G1_TARGET)) break;
   }
   if (fold !== undefined)
-    return err(
-      modelingError(
-        'model-degenerate',
-        'the fill quads keep the orientation of the boundary (no fold)',
-        {
-          quad: fold.quad,
-          angle: fold.angle,
-          point: fold.point,
-          u: fold.u,
-          v: fold.v,
-          sides: hole.value.sides.map((s) => s.length),
-        },
-        'the hole is too thin for the midpoint quads: split it into better-proportioned holes or widen its short side',
-      ),
+    return degenerateGeometry(
+      'the fill quads keep the orientation of the boundary (no fold)',
+      {
+        quad: fold.quad,
+        angle: fold.angle,
+        point: fold.point,
+        u: fold.u,
+        v: fold.v,
+        sides: hole.value.sides.map((s) => s.length),
+      },
+      'the hole is too thin for the midpoint quads: split it into better-proportioned holes or widen its short side',
     );
   const result = best as FillResult;
   if (spokes && continuity !== 'G0' && worst > G1_TARGET) {
@@ -1067,20 +1053,17 @@ export function fillQuads(
     const inconsistent = corners.some((a) => a > G1_TARGET);
     const worstOf = (edge: 'side' | 'spoke') =>
       Math.max(0, maxOf(result.residual.filter((r) => r.edge === edge).map((r) => r.angle)));
-    return err(
-      modelingError(
-        'model-precondition',
-        `the fill meets its neighbours and itself G1 within ${G1_TARGET} degree`,
-        {
-          sideAngle: worstOf('side'),
-          spokeAngle: worstOf('spoke'),
-          target: G1_TARGET,
-          cornerMismatch: corners,
-        },
-        inconsistent
-          ? 'the neighbour normals are inconsistent at the hole corners (cornerMismatch, degrees): make neighbouring boundaries meet G1 at each corner'
-          : 'the solve did not reach the G1 budget: request G1 instead of G2, or split the hole',
-      ),
+    return failedPrecondition(
+      `the fill meets its neighbours and itself G1 within ${G1_TARGET} degree`,
+      {
+        sideAngle: worstOf('side'),
+        spokeAngle: worstOf('spoke'),
+        target: G1_TARGET,
+        cornerMismatch: corners,
+      },
+      inconsistent
+        ? 'the neighbour normals are inconsistent at the hole corners (cornerMismatch, degrees): make neighbouring boundaries meet G1 at each corner'
+        : 'the solve did not reach the G1 budget: request G1 instead of G2, or split the hole',
     );
   }
   return ok(result);

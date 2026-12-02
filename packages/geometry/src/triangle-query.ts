@@ -1,4 +1,5 @@
 import type { FieldVec3 } from '@forgeax/engine-types';
+import { checkedItem, includeTriangleBounds } from './deformation-math';
 import {
   pointBoxDistanceInterval,
   type TriangleDistanceInterval,
@@ -114,14 +115,8 @@ export function createTriangleQuery(triangles: readonly QueryTriangle[]) {
       escape: 0,
     };
     nodes.push(node);
-    for (let i = first; i < first + count; i++) {
-      for (const p of item(triangles, item(order, i))) {
-        for (const axis of [0, 1, 2] as const) {
-          node.min[axis] = Math.min(node.min[axis], p[axis]);
-          node.max[axis] = Math.max(node.max[axis], p[axis]);
-        }
-      }
-    }
+    for (let i = first; i < first + count; i++)
+      includeTriangleBounds(node.min, node.max, item(triangles, item(order, i)));
     // Keep sign-ray and closest-point budgets focused on nearby primitives.
     if (count <= 2) node.count = count;
     else {
@@ -150,11 +145,7 @@ export function createTriangleQuery(triangles: readonly QueryTriangle[]) {
             Math.min(binCount - 1, Math.floor((item(centers, primitive * 3 + axis) - min) * scale)),
           );
           bin.count++;
-          for (const point of item(triangles, primitive))
-            for (const component of [0, 1, 2] as const) {
-              bin.min[component] = Math.min(bin.min[component], point[component]);
-              bin.max[component] = Math.max(bin.max[component], point[component]);
-            }
+          includeTriangleBounds(bin.min, bin.max, item(triangles, primitive));
         }
         const rightAreas = new Float64Array(binCount);
         const rightCounts = new Uint32Array(binCount);
@@ -509,8 +500,5 @@ function pointBoundSquared(p: FieldVec3, node: Node): number {
   return bound;
 }
 
-function item<T>(values: ArrayLike<T>, index: number): T {
-  const value = values[index];
-  if (value === undefined) throw new RangeError('Triangle query index outside validated input');
-  return value;
-}
+const item = <T>(values: ArrayLike<T>, index: number): T =>
+  checkedItem(values, index, 'Triangle query index outside validated input');

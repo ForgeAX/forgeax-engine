@@ -11,16 +11,15 @@ import type { RenderFeaturePlanExecution } from '../features/host';
 import type { createRenderFeatureProjectionState } from '../features/render-graph-contribution';
 import { isRenderFeatureTargetHandle, POST_PROCESS_OUTPUT_DEPTH } from '../features/targets';
 import { projectTransientViewPlans } from '../features/transient-view-graph';
-import type { PostProcessShaderEntry } from '../fullscreen-post-process-pass';
 import type {
   RenderPipelineBuildContext,
   RenderPipelineFrame,
   RenderPipelineTarget,
 } from '../render-pipeline';
-import { recordContext } from '../world/view-record-context';
 import type { RenderFrameState } from './frame-snapshot';
 import type { RenderSystemInternals } from './render-context';
 import {
+  type FeatureBindingSources,
   projectSceneDataSampledViews,
   resolveTargetBindings,
   targetResolver,
@@ -37,12 +36,10 @@ type FeatureSceneInputs = NonNullable<
 >;
 type ProjectionState = ReturnType<typeof createRenderFeatureProjectionState>;
 
-interface StandardFeatureContributionContext {
-  readonly internals: RenderSystemInternals;
+interface StandardFeatureContributionContext extends FeatureBindingSources {
   readonly frameState: RenderFrameState;
   readonly builder: RenderGraphBuilder<RenderPipelineFrame>;
   readonly projectedFeaturePlans: readonly RenderFeaturePlanExecution[];
-  readonly featurePostProcessEntries: ReadonlyMap<string, PostProcessShaderEntry>;
   readonly fullscreenFeatureIds: ReadonlySet<string>;
   readonly featureProjection: ProjectionState;
   readonly sceneDataDepthViews: Map<RenderPipelineTarget['texture'], RenderPipelineTarget['view']>;
@@ -217,12 +214,8 @@ function projectSelectedExecutions(
       viewAccesses: targets.viewAccesses,
       resolveBindings: (input) =>
         resolveTargetBindings(
-          {
-            ...input,
-            resolveCloudBlueNoise: recordContext(context.internals).featureSceneInputs
-              ?.cloudBlueNoise,
-          },
-          context.featurePostProcessEntries,
+          input,
+          context,
           request.atmosphere,
           request.waterInfoTargets,
           request.unjitteredDepth,

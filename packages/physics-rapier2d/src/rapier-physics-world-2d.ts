@@ -1,56 +1,49 @@
-import { componentDefinition, FixedTime, FixedUpdate } from '@forgeax/engine-ecs';
-import { worldRead } from '@forgeax/engine-ecs/world-read';
-import {
-  PhysicsSimulation,
-  PhysicsSync,
-  PhysicsWorld2DResource,
-  PhysicsWritebackPhase,
-} from '@forgeax/engine-physics';
-import { PropagateTransformsFixed } from '@forgeax/engine-scene';
-// @forgeax/engine-physics-rapier2d — RapierPhysicsWorld2D class and three-phase
-// tick systems (syncBackend / stepSimulation / writeback).
-//
-// Mirrors packages/physics-rapier3d/ with 2D adaptations (research Finding 12):
-//   - Vec2 instead of Vec3 for translations
-//   - scalar angle instead of Quat for rotation
-//   - Rapier2D world.step() (no z-axis)
-//
-// Three-phase pipeline (plan-strategy D-1):
-//   1. syncBackend: reconcile authored bodies and kinematic positions.
-//   2. stepSimulation: call rapierWorld.step(eventQueue).
-//   3. writeback: read Rapier body positions (dynamic only).
-
 import type { Component, EntityHandle, System, World } from '@forgeax/engine-ecs';
 import { defineSystem } from '@forgeax/engine-ecs';
+import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { mat4, quat, type Vec2, type Vec3Like, vec2, vec3 } from '@forgeax/engine-math';
-import type {
-  ColliderData,
-  ColliderSnapshot,
-  PhysicsOptions,
-  PhysicsWorld2D,
-  RaycastHit2D,
-  RigidBodyType,
-} from '@forgeax/engine-physics';
 import {
   addCollisionPair,
   CharacterController,
-  type CharacterControllerData,
   Collider,
+  type ColliderData,
+  type ColliderSnapshot,
   CollidingEntities,
   colliderShapeFromF32,
   PhysicsError,
+  type PhysicsOptions,
   PhysicsSet,
+  PhysicsSimulation,
+  PhysicsSync,
+  type PhysicsWorld2D,
+  PhysicsWorld2DResource,
+  PhysicsWritebackPhase,
   physicsSimulationRunning,
+  type RaycastHit2D,
   RigidBody,
-  RigidBodyTypeValue,
+  readCharacterController,
   registerPhysicsComponents,
+  removeCollisionPair,
   rigidBodyTypeFromF32,
   snapshotCollisionPairs,
   validateAdditionalSolverIterations,
   validateSolverIterations,
   writebackCollisionPairs,
 } from '@forgeax/engine-physics';
-import { ChildOf, GlobalTransform, type Transform } from '@forgeax/engine-scene';
+import {
+  definePhysicsStepSystem,
+  type PhysicsRigidBodyConfig,
+  RapierCharacterControllers,
+  registerRapierSystems,
+  requireCharacterBody,
+  STATIC_RIGID_BODY_DEFAULTS,
+} from '@forgeax/engine-physics/rapier';
+import {
+  ChildOf,
+  GlobalTransform,
+  PropagateTransformsFixed,
+  type Transform,
+} from '@forgeax/engine-scene';
 import type { Rapier2DModule } from './wasm-loader';
 
 interface Rapier2DKinematicControllerState {
@@ -83,18 +76,21 @@ type RapierEventQueue = any;
 // biome-ignore lint/suspicious/noExplicitAny: Rapier types from dynamically loaded module
 type RapierRigidBody2D = any;
 
-const DEG_TO_RAD = Math.PI / 180;
-
-function localPositionForWorld2D(
+function localPoseForWorld2D(
   world: World,
   entity: EntityHandle,
   transform: Component,
   target: { readonly x: number; readonly y: number },
-): ReturnType<typeof vec3.create> {
+  rotation?: number,
+): { pos: ReturnType<typeof vec3.create>; quat: ReturnType<typeof quat.create> | undefined } {
   const read = world.get(entity, transform);
   const current = read.ok ? (read.value as unknown as { pos: ArrayLike<number> }) : undefined;
   const local = vec3.create(target.x, target.y, current?.pos[2] ?? 0);
-  if (!world.hasComponent(entity, ChildOf)) return local;
+  const localRotation =
+    rotation === undefined
+      ? undefined
+      : quat.fromAxisAngle(quat.create(), vec3.create(0, 0, 1), rotation);
+  if (!world.hasComponent(entity, ChildOf)) return { pos: local, quat: localRotation };
   const child = world.get(entity, ChildOf).unwrap();
   const parent = world.get(child.parent as EntityHandle, GlobalTransform).unwrap().world;
   const currentWorld = vec3.create();
@@ -107,43 +103,21 @@ function localPositionForWorld2D(
   const inverse = mat4.create();
   mat4.invert(inverse, parent);
   mat4.transformPoint(local, inverse, local);
-  return local;
+  if (localRotation !== undefined) {
+    const parentRotation = quat.create();
+    mat4.decompose(vec3.create(), parentRotation, vec3.create(), parent);
+    quat.invert(parentRotation, parentRotation);
+    quat.multiply(localRotation, parentRotation, localRotation);
+  }
+  return { pos: local, quat: localRotation };
 }
 
-/**
- * Re-apply all KCC setters from the component tuning every call (plan-strategy
- * D-7: full reset, no dirty tracking). Mirrors the 3D applyKccTuning; the KCC
- * API is dimension-agnostic. Degrees -> radians for the two slope setters;
- * offset / autostep / snap pass through as world units. A zero value for
- * auto-step / snap calls `disable*()` rather than `enable*(0)`.
- */
-// biome-ignore lint/suspicious/noExplicitAny: Rapier KinematicCharacterController from dynamic module
-function applyKccTuning(ctrl: any, cc: CharacterControllerData): void {
-  ctrl.setMaxSlopeClimbAngle(cc.maxSlopeClimbDeg * DEG_TO_RAD);
-  ctrl.setMinSlopeSlideAngle(cc.minSlopeSlideDeg * DEG_TO_RAD);
-  ctrl.setSlideEnabled(true);
-  ctrl.setApplyImpulsesToDynamicBodies(true);
-  if (cc.autoStepMaxHeight === 0) {
-    ctrl.disableAutostep();
-  } else {
-    ctrl.enableAutostep(cc.autoStepMaxHeight, cc.autoStepMinWidth, false); // D-7: includeDynamicBodies=false
-  }
-  if (cc.snapToGroundDist === 0) {
-    ctrl.disableSnapToGround();
-  } else {
-    ctrl.enableSnapToGround(cc.snapToGroundDist);
-  }
-}
-
-/**
- * Map a Rapier 2D RigidBodyType enum value to the engine's string union for the
- * `controller-requires-kinematic` error detail.
- */
-// biome-ignore lint/suspicious/noExplicitAny: Rapier module enum from dynamic module
-function rapierBodyTypeToString(rapier: any, bodyType: number): RigidBodyType {
-  if (bodyType === rapier.RigidBodyType.Dynamic) return 'dynamic';
-  if (bodyType === rapier.RigidBodyType.Fixed) return 'static';
-  return 'kinematic';
+function rejectUnsupported2DShape(shape: number): never {
+  throw PhysicsError.fromDetail(
+    'Rapier2D Collider uses cuboid, sphere or capsule',
+    { code: 'invalid-body-config', field: 'shape', value: shape },
+    'Use rapier-3d for 3D collision shapes.',
+  );
 }
 
 function colliderDescription2D(
@@ -153,18 +127,8 @@ function colliderDescription2D(
 ): import('../pkg/rapier.mjs').ColliderDesc {
   const scaleX = Math.abs(transform.scale.x);
   const scaleY = Math.abs(transform.scale.y);
-  const cShape = colliderShapeFromF32(collider.shape);
   let colliderDesc: import('../pkg/rapier.mjs').ColliderDesc;
-  switch (cShape) {
-    case 'cylinder':
-    case 'cone':
-    case 'convexHull':
-    case 'trimesh':
-      throw PhysicsError.fromDetail(
-        'Rapier2D Collider uses cuboid, sphere or capsule',
-        { code: 'invalid-body-config', field: 'shape', value: collider.shape },
-        'Use rapier-3d for 3D collision shapes.',
-      );
+  switch (colliderShapeFromF32(collider.shape)) {
     case 'cuboid':
       colliderDesc = RAPIER.ColliderDesc.cuboid(
         collider.halfExtents[0] * scaleX,
@@ -180,6 +144,8 @@ function colliderDescription2D(
         collider.radius * scaleX,
       );
       break;
+    default:
+      rejectUnsupported2DShape(collider.shape);
   }
   colliderDesc
     .setFriction(collider.friction)
@@ -221,16 +187,9 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
 
   private currentGravity: { x: number; y: number };
 
-  /**
-   * Lazily-built Rapier KinematicCharacterController per character entity
-   * (plan-strategy D-1/D-3, 2D variant). `moveAndSlide` creates one on first
-   * call; the `Collider.onRemove` hook clears it on despawn. Public so AC-12
-   * despawn tests can assert `kccCache.size === 0`.
-   */
-  // biome-ignore lint/suspicious/noExplicitAny: Rapier KinematicCharacterController from dynamic module
-  readonly kccCache = new Map<number, any>();
-
-  private readonly kccOffsets = new Map<number, number>();
+  readonly kccCache = new RapierCharacterControllers<
+    import('../pkg/rapier.mjs').KinematicCharacterController
+  >();
 
   /**
    * ECS World + components wired in by `registerPhysicsSystems2D`, so
@@ -272,54 +231,35 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
     maxDist: number,
     filterMask?: number,
   ): RaycastHit2D | undefined {
-    const RAPIER = this.rapierModule;
-    // biome-ignore lint/suspicious/noExplicitAny: Rapier Ray constructor comes from a namespace module
-    const RayCtor = (RAPIER as any).Ray as new (
-      origin: { x: number; y: number },
-      dir: { x: number; y: number },
-    ) => { pointAt(t: number): { x: number; y: number } };
-    const ray = new RayCtor(
+    const ray = new this.rapierModule.Ray(
       { x: origin[0] ?? 0, y: origin[1] ?? 0 },
       { x: direction[0] ?? 0, y: direction[1] ?? 0 },
     );
-    // biome-ignore lint/suspicious/noExplicitAny: Rapier World castRayAndGetNormal (2D)
-    const hit = (this.raw as any).castRayAndGetNormal(
-      ray,
-      maxDist,
-      true,
-      undefined,
-      filterMask,
-    ) as {
-      collider: { parent(): { userData: number } | null };
-      timeOfImpact: number;
-      normal: { x: number; y: number };
-    } | null;
-
+    const hit = this.raw.castRayAndGetNormal(ray, maxDist, true, undefined, filterMask);
     if (hit === null) return undefined;
-
     const point = ray.pointAt(hit.timeOfImpact);
     // `hit.collider.parent()` already returns the owning RigidBody OBJECT (compat
     // build), whose userData holds the ECS entity — read it directly. The prior
     // code treated the object as a body HANDLE and re-resolved it via
     // `bodies.get(...)`, which returned a DIFFERENT body → the wrong entity
     // (identical bug + fix as the 3D backend, solo round-22).
-    const colliderParentBody = hit.collider.parent();
-    const entity = colliderParentBody !== null ? colliderParentBody.userData : 0;
-
     return {
-      entity,
+      entity: hit.collider.parent()?.userData ?? 0,
       point: vec2.create(point.x, point.y),
       normal: vec2.create(hit.normal.x, hit.normal.y),
       timeOfImpact: hit.timeOfImpact,
     };
   }
 
-  teleport(entity: number, position: Vec2, rotation: number): void {
+  private bodyForEntity(entity: number): RapierRigidBody2D | undefined {
     const record = this.entityMap.get(entity);
-    const body =
-      record === undefined
-        ? null
-        : (this.raw.bodies.get(record.bodyHandle) as RapierRigidBody2D | null);
+    return record === undefined
+      ? undefined
+      : ((this.raw.bodies.get(record.bodyHandle) as RapierRigidBody2D | null) ?? undefined);
+  }
+
+  teleport(entity: number, position: Vec2, rotation: number): void {
+    const body = this.bodyForEntity(entity);
     if (!body) {
       throw PhysicsError.fromDetail('a registered Rapier body for this entity', {
         code: 'body-not-found',
@@ -340,20 +280,9 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
     const target = { x: position[0] ?? 0, y: position[1] ?? 0 };
     // Compute the ECS local pose before mutating native state.
     const ctx = this.moveContext;
-    const local = ctx
-      ? localPositionForWorld2D(ctx.world, entity as EntityHandle, ctx.transform, target)
-      : vec3.create(target.x, target.y, 0);
-    const localRotation = quat.fromAxisAngle(quat.create(), vec3.create(0, 0, 1), rotation);
-    if (ctx?.world.hasComponent(entity as EntityHandle, ChildOf)) {
-      const child = ctx.world.get(entity as EntityHandle, ChildOf).unwrap();
-      const parent = ctx.world.get(child.parent as EntityHandle, GlobalTransform).unwrap().world;
-      const parentPosition = vec3.create();
-      const parentRotation = quat.create();
-      const parentScale = vec3.create();
-      mat4.decompose(parentPosition, parentRotation, parentScale, parent);
-      quat.invert(parentRotation, parentRotation);
-      quat.multiply(localRotation, parentRotation, localRotation);
-    }
+    const localPose = ctx
+      ? localPoseForWorld2D(ctx.world, entity as EntityHandle, ctx.transform, target, rotation)
+      : undefined;
 
     if (body.bodyType() === this.rapierModule.RigidBodyType.KinematicPositionBased) {
       body.setNextKinematicTranslation(target);
@@ -380,9 +309,9 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
       });
       attached.setRotation(rotation + relativeRotation);
     }
-    if (ctx)
+    if (ctx && localPose)
       ctx.world
-        .set(entity as EntityHandle, ctx.transform, { pos: local, quat: localRotation })
+        .set(entity as EntityHandle, ctx.transform, { pos: localPose.pos, quat: localPose.quat })
         .unwrap();
     if (body.isDynamic()) this.poseWritebackEntities.add(entity);
   }
@@ -401,7 +330,7 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
       if (entityA === undefined || entityB === undefined) return;
       const changed = started
         ? addCollisionPair(this.collisionPairs, entityA, entityB)
-        : this.removeCollisionPair(entityA, entityB);
+        : removeCollisionPair(this.collisionPairs, entityA, entityB, true);
       if (!changed) return;
       this.pushCollisionEvent({
         type: started ? 'started' : 'stopped',
@@ -416,18 +345,7 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
     const collider = (this.raw as any).getCollider(colliderHandle) as {
       parent(): { userData: number } | null;
     } | null;
-    const body = collider?.parent();
-    return body?.userData;
-  }
-
-  private removeCollisionPair(entityA: number, entityB: number): boolean {
-    const first = this.collisionPairs.get(entityA);
-    const second = this.collisionPairs.get(entityB);
-    const firstChanged = first?.delete(entityB) === true;
-    const secondChanged = second?.delete(entityA) === true;
-    if (!first) this.collisionPairs.set(entityA, new Set());
-    if (!second) this.collisionPairs.set(entityB, new Set());
-    return firstChanged || secondChanged;
+    return collider?.parent()?.userData;
   }
 
   private pushCollisionEvent(event: Rapier2DCollisionEvent): void {
@@ -448,16 +366,13 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
   }
 
   getKinematicControllerStates(): readonly Rapier2DKinematicControllerState[] {
-    return [...this.kccOffsets]
-      .sort(([first], [second]) => first - second)
-      .map(([entity, offset]) => ({ entity, offset }));
+    return this.kccCache.states();
   }
 
   dispose(): void {
     if (typeof this.raw.free === 'function') this.raw.free();
     if (typeof this.eventQueue.free === 'function') this.eventQueue.free();
     this.kccCache.clear();
-    this.kccOffsets.clear();
   }
 
   writebackCollidingEntities(world: World, component: Component = CollidingEntities): void {
@@ -494,44 +409,17 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
    * call this without registered systems.
    */
   private computeMove(entity: number, desiredDelta: Vec3Like): Vec2 {
-    // ── Fail-Fast entry checks (charter P3) ──
-    const record = this.entityMap.get(entity);
-    if (!record) {
-      throw PhysicsError.fromDetail('a registered Rapier body for this entity', {
-        code: 'body-not-found',
-        entity,
-      });
-    }
-    // biome-ignore lint/suspicious/noExplicitAny: Rapier bodies API needs any-cast
-    const body = (this.raw as any).bodies.get(record.bodyHandle) as RapierRigidBody2D | null;
-    if (!body) {
-      throw PhysicsError.fromDetail('a registered Rapier body for this entity', {
-        code: 'body-not-found',
-        entity,
-      });
-    }
-    if (body.numColliders() === 0) {
-      // D-2: body exists but carries no collider — more precise than body-not-found.
-      throw PhysicsError.fromDetail('a Collider attached to this entity body', {
-        code: 'collider-not-found',
-        entity,
-      });
-    }
     const RAPIER = this.rapierModule;
-    if (body.bodyType() !== RAPIER.RigidBodyType.KinematicPositionBased) {
-      throw PhysicsError.fromDetail("RigidBody.type === 'kinematic'", {
-        code: 'controller-requires-kinematic',
-        entity,
-        bodyType: rapierBodyTypeToString(RAPIER, body.bodyType()),
-      });
-    }
-
+    const body = requireCharacterBody<import('../pkg/rapier.mjs').RigidBody>(
+      entity,
+      this.bodyForEntity(entity),
+      RAPIER,
+    );
     const collider = body.collider(0); // D-4: zero-schema reverse lookup
 
     // ── Read CharacterController tuning + lazily build/configure the KCC ──
-    const cc = this.readCharacterController(entity);
-    const ctrl = this.ensureKcc(entity, cc.offset);
-    applyKccTuning(ctrl, cc);
+    const cc = readCharacterController(this.moveContext?.world, entity);
+    const ctrl = this.kccCache.configure(this.raw, entity, cc);
 
     // ── Step 1: solve collisions (D-1 self-exclude predicate) ──
     // Rapier's filter predicate returns true to INCLUDE a collider as a
@@ -543,13 +431,12 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
       delta,
       RAPIER.QueryFilterFlags.EXCLUDE_SENSORS,
       undefined,
-      // biome-ignore lint/suspicious/noExplicitAny: Rapier Collider in filter predicate
-      (other: any) => other.handle !== collider.handle,
+      (other) => other.handle !== collider.handle,
     );
 
     // ── Step 2/3: read corrected movement + grounded ──
-    const movement = ctrl.computedMovement() as { x: number; y: number };
-    const grounded = ctrl.computedGrounded() as boolean;
+    const movement = ctrl.computedMovement();
+    const grounded = ctrl.computedGrounded();
 
     // ── Write back: push the kinematic body + ECS Transform + grounded ──
     const t = body.translation();
@@ -570,39 +457,13 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
     if (ctx) {
       // D-6: writeback Result ignored — entry checks already guard liveness.
       ctx.world.set(entity as EntityHandle, ctx.transform, {
-        pos: localPositionForWorld2D(ctx.world, entity as EntityHandle, ctx.transform, next),
+        pos: localPoseForWorld2D(ctx.world, entity as EntityHandle, ctx.transform, next).pos,
       });
-      ctx.world.set(entity as EntityHandle, CharacterController, { grounded });
+      if (cc.grounded !== grounded)
+        ctx.world.set(entity as EntityHandle, CharacterController, { grounded });
     }
 
     return vec2.create(movement.x, movement.y);
-  }
-
-  /**
-   * Read CharacterController tuning fields for an entity from the ECS World,
-   * falling back to schema defaults when the World is not wired (defensive;
-   * the kinematic check upstream means a valid character always has the World).
-   */
-  private readCharacterController(entity: number): CharacterControllerData {
-    const r = this.moveContext?.world.get(entity as EntityHandle, CharacterController);
-    if (r?.ok) return r.value;
-    // The ECS token owns the defaults; keep the defensive no-context path on
-    // that projection so 2D cannot drift from the shared CharacterController schema.
-    return componentDefinition(CharacterController).defaults as unknown as CharacterControllerData;
-  }
-
-  /**
-   * Lazily build a Rapier 2D KinematicCharacterController for `entity` (cached).
-   */
-  // biome-ignore lint/suspicious/noExplicitAny: Rapier KinematicCharacterController from dynamic module
-  private ensureKcc(entity: number, offset: number): any {
-    const cached = this.kccCache.get(entity);
-    if (cached) return cached;
-    // biome-ignore lint/suspicious/noExplicitAny: Rapier World.createCharacterController
-    const ctrl = (this.raw as any).createCharacterController(offset);
-    this.kccCache.set(entity, ctrl);
-    this.kccOffsets.set(entity, offset);
-    return ctrl;
   }
 
   /**
@@ -610,12 +471,7 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
    * (plan-strategy D-3). Idempotent — safe for entities that never moved.
    */
   removeKccController(entity: number): void {
-    const ctrl = this.kccCache.get(entity);
-    this.kccOffsets.delete(entity);
-    if (!ctrl) return;
-    // biome-ignore lint/suspicious/noExplicitAny: Rapier World.removeCharacterController
-    (this.raw as any).removeCharacterController(ctrl);
-    this.kccCache.delete(entity);
+    this.kccCache.removeFrom(this.raw, entity);
   }
 
   // ─── ECS->Rapier bridge (D-2, 2D variant) ────────────────────────────
@@ -632,17 +488,7 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
   ensureBody(
     entity: number,
     transform: PhysicsTransform2D,
-    rigidBody: {
-      type: number;
-      mass: number;
-      linearDamping: number;
-      angularDamping: number;
-      gravityScale: number;
-      ccdEnabled: number;
-      canSleep?: boolean;
-      lockRotation?: boolean;
-      additionalSolverIterations?: number;
-    },
+    rigidBody: PhysicsRigidBodyConfig,
     collider: ColliderSnapshot,
   ): void {
     const solverIterations = validateAdditionalSolverIterations(
@@ -660,40 +506,26 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
       this.syncRotationLock(existing, body, Boolean(rigidBody.lockRotation));
       return;
     }
-    if (collider.shape > 2)
-      throw PhysicsError.fromDetail(
-        'a 2D collider shape',
-        { code: 'invalid-body-config', field: 'shape', value: collider.shape },
-        'Use rapier-3d for 3D collision shapes.',
-      );
-
+    if (collider.shape > 2) rejectUnsupported2DShape(collider.shape);
     const RAPIER = this.rapierModule;
-
-    // ── Create RigidBodyDesc (2D) ──
     const rbType = rigidBodyTypeFromF32(rigidBody.type);
-    let bodyDesc: import('../pkg/rapier.mjs').RigidBodyDesc;
-    switch (rbType) {
-      case 'static':
-        bodyDesc = RAPIER.RigidBodyDesc.fixed();
-        break;
-      case 'dynamic':
-        bodyDesc = RAPIER.RigidBodyDesc.dynamic();
-        break;
-      case 'kinematic':
-        bodyDesc = RAPIER.RigidBodyDesc.kinematicPositionBased();
-        break;
-    }
-    bodyDesc
+    const bodyDesc = (
+      rbType === 'static'
+        ? RAPIER.RigidBodyDesc.fixed()
+        : rbType === 'dynamic'
+          ? RAPIER.RigidBodyDesc.dynamic()
+          : RAPIER.RigidBodyDesc.kinematicPositionBased()
+    )
       .setTranslation(transform.position.x, transform.position.y)
-      .setRotation(transform.rotation);
+      .setRotation(transform.rotation)
+      .setCanSleep(rigidBody.canSleep ?? true);
     if (rbType === 'dynamic') {
       bodyDesc
         .setLinearDamping(rigidBody.linearDamping)
         .setAngularDamping(rigidBody.angularDamping)
         .setGravityScale(rigidBody.gravityScale);
+      if (rigidBody.mass > 0) bodyDesc.setAdditionalMass(rigidBody.mass);
     }
-    bodyDesc.setCanSleep(rigidBody.canSleep ?? true);
-    if (rbType === 'dynamic' && rigidBody.mass > 0) bodyDesc.setAdditionalMass(rigidBody.mass);
     if (rbType !== 'static' && rigidBody.ccdEnabled) bodyDesc.setCcdEnabled(true);
     const body = this.raw.createRigidBody(bodyDesc);
     body.setAdditionalSolverIterations(solverIterations);
@@ -704,7 +536,6 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
       record.canSleep = rigidBody.canSleep ?? true;
       this.syncRotationLock(record, body, Boolean(rigidBody.lockRotation));
     }
-
     this.raw.createCollider(colliderDescription2D(RAPIER, collider, transform), body);
   }
 
@@ -715,12 +546,8 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
     collider: ColliderSnapshot,
     bodyType: 'static' | 'kinematic',
   ): void {
-    const record = this.entityMap.get(entity);
-    if (!record) return;
-    // biome-ignore lint/suspicious/noExplicitAny: Rapier bodies API needs any-cast
-    const body = (this.raw as any).bodies.get(record.bodyHandle) as RapierRigidBody2D | null;
+    const body = this.bodyForEntity(entity);
     if (!body) return;
-
     if (bodyType === 'static') {
       body.setTranslation(transform.position, true);
       body.setRotation(transform.rotation, true);
@@ -728,21 +555,11 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
       body.setNextKinematicTranslation(transform.position);
       body.setNextKinematicRotation(transform.rotation);
     }
-
     const rapierCollider = body.collider(0);
     if (!rapierCollider) return;
     const scaleX = Math.abs(transform.scale.x);
     const scaleY = Math.abs(transform.scale.y);
     switch (colliderShapeFromF32(collider.shape)) {
-      case 'cylinder':
-      case 'cone':
-      case 'convexHull':
-      case 'trimesh':
-        throw PhysicsError.fromDetail(
-          'Rapier2D Collider uses cuboid, sphere or capsule',
-          { code: 'invalid-body-config', field: 'shape', value: collider.shape },
-          'Use rapier-3d for 3D collision shapes.',
-        );
       case 'cuboid':
         rapierCollider.setHalfExtents({
           x: collider.halfExtents[0] * scaleX,
@@ -756,6 +573,8 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
         rapierCollider.setHalfHeight(collider.halfHeight * scaleY);
         rapierCollider.setRadius(collider.radius * scaleX);
         break;
+      default:
+        rejectUnsupported2DShape(collider.shape);
     }
   }
 
@@ -796,15 +615,10 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
   }
 
   setKinematicPosition(entity: number, pos: { x: number; y: number }, rotation?: number): void {
-    const record = this.entityMap.get(entity);
-    if (!record) return;
-    // biome-ignore lint/suspicious/noExplicitAny: Rapier bodies API needs any-cast
-    const body = (this.raw as any).bodies.get(record.bodyHandle) as RapierRigidBody2D | null;
+    const body = this.bodyForEntity(entity);
     if (!body) return;
     body.setNextKinematicTranslation({ x: pos.x, y: pos.y });
-    if (rotation !== undefined) {
-      body.setNextKinematicRotation(rotation);
-    }
+    if (rotation !== undefined) body.setNextKinematicRotation(rotation);
   }
 
   writebackDynamicBodies(): Array<{
@@ -812,11 +626,7 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
     pos: { x: number; y: number };
     rotation: number;
   }> {
-    const results: Array<{
-      entity: number;
-      pos: { x: number; y: number };
-      rotation: number;
-    }> = [];
+    const results: ReturnType<RapierPhysicsWorld2D['writebackDynamicBodies']> = [];
     const pending = this.poseWritebackEntities;
     const active = this.activeWritebackEntities;
     this.raw.forEachActiveRigidBody((body: { userData: unknown; handle: number }) => {
@@ -826,18 +636,13 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
       pending.add(entity);
     });
     for (const entity of pending) {
-      const record = this.entityMap.get(entity);
-      if (record === undefined) continue;
-      // biome-ignore lint/suspicious/noExplicitAny: Rapier bodies API needs any-cast
-      const body = (this.raw as any).bodies.get(record.bodyHandle) as RapierRigidBody2D | null;
-      if (!body) continue;
-      if (body.bodyType() !== this.rapierModule.RigidBodyType.Dynamic) continue;
+      const body = this.bodyForEntity(entity);
+      if (!body || body.bodyType() !== this.rapierModule.RigidBodyType.Dynamic) continue;
       const translation = body.translation();
-      const rotation = body.rotation();
       results.push({
         entity,
         pos: { x: translation.x, y: translation.y },
-        rotation,
+        rotation: body.rotation(),
       });
     }
     pending.clear();
@@ -856,17 +661,12 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
   removeEntity(entity: number): void {
     const record = this.entityMap.get(entity);
     if (!record) return;
-    const ownPairs = [...(this.collisionPairs.get(entity) ?? [])];
-    for (const other of ownPairs) {
-      if (this.removeCollisionPair(entity, other)) {
+    for (const other of [...(this.collisionPairs.get(entity) ?? [])]) {
+      if (removeCollisionPair(this.collisionPairs, entity, other, true))
         this.pushCollisionEvent({ type: 'stopped', entityA: entity, entityB: other });
-      }
     }
     this.removeKccController(entity); // D-3: clear cached KCC before body removal
-    // biome-ignore lint/suspicious/noExplicitAny: Rapier World.removeRigidBody
-    (this.raw as any).removeRigidBody({
-      handle: record.bodyHandle,
-    } as RapierRigidBody2D);
+    this.raw.removeRigidBody({ handle: record.bodyHandle } as RapierRigidBody2D);
     this.entityMap.delete(entity);
     this.collisionPairs.delete(entity);
   }
@@ -881,63 +681,31 @@ export function createRapier2DPhysicsWorld(
 
 function hasResolvedWorldPose(world: ArrayLike<number> | undefined, base: number): boolean {
   if (!world) return false;
-  return (
-    world[base] !== 1 ||
-    world[base + 5] !== 1 ||
-    world[base + 10] !== 1 ||
-    world[base + 15] !== 1 ||
-    world[base + 1] !== 0 ||
-    world[base + 2] !== 0 ||
-    world[base + 4] !== 0 ||
-    world[base + 6] !== 0 ||
-    world[base + 8] !== 0 ||
-    world[base + 9] !== 0 ||
-    world[base + 12] !== 0 ||
-    world[base + 13] !== 0 ||
-    world[base + 14] !== 0
-  );
+  for (let i = 0; i < 16; i++) {
+    if (i === 3 || i === 7 || i === 11) continue;
+    if (world[base + i] !== (i % 5 === 0 ? 1 : 0)) return true;
+  }
+  return false;
 }
 
-/** dt upper bound (plan-strategy D-4): skip step if dt exceeds this. */
-const PHYSICS_DT_MAX = 0.1;
 const poseScratchPosition2D = vec3.create();
 const poseScratchRotation2D = quat.create();
 const poseScratchScale2D = vec3.create();
 const poseScratchWorld2D = new Float32Array(16);
 
-/**
- * Register three-phase physics tick systems into an ECS World (2D variant).
- *
- * Mirrors registerPhysicsSystems from physics-rapier3d with 2D adaptations
- * (plan-strategy C-3 symmetry):
- *   - physicsSyncBackend2D:  after propagateTransforms — query (Transform,
- *     RigidBody, Collider) and call RapierPhysicsWorld2D.ensureBody for each.
- *   - physicsStepSimulation2D: after physicsSyncBackend2D — read FixedTime.delta and
- *     call pw.step() with dt-gating.
- *   - physicsWriteback2D: after physicsStepSimulation2D — call
- *     pw.writebackDynamicBodies() and write positions + rotation back to ECS
- *     Transform (2D scalar angle -> quat via quat.fromAxisAngle z-axis).
- *
- * @param world              ECS World instance.
- * @param transformComponent The Transform component schema (from
- *                           @forgeax/engine-runtime, passed by caller to
- *                           avoid adding a runtime dependency to this package).
- */
-// ── System name constants (2D suffix keeps diagnostics distinct from 3D) ──
 const PHYSICS_SYNC_BACKEND_2D = 'physicsSyncBackend2D' as const;
 const PHYSICS_STEP_SIMULATION_2D = 'physicsStepSimulation2D' as const;
 const PHYSICS_WRITEBACK_2D = 'physicsWriteback2D' as const;
 const PHYSICS_COLLISION_SYNC_2D = 'physicsCollisionSync2D' as const;
 
-/**
- * Resolve the runtime `Transform` component token from the ECS component
- * vocabulary (M2 — full resource-ification, D-3). Mirrors the 3D variant:
- * physics already depends on `@forgeax/engine-ecs`, so the token lookup
- * introduces no new dependency and replaces the closure-captured
- * `transformComponent` second parameter.
- */
 function resolveTransform(world: World): typeof Transform | undefined {
   return world.components.resolve('Transform') as typeof Transform | undefined;
+}
+
+function getRapierPhysicsWorld2D(world: World): RapierPhysicsWorld2D | undefined {
+  if (!world.hasResource(PhysicsWorld2DResource)) return undefined;
+  const physics = world.getResource(PhysicsWorld2DResource);
+  return physics instanceof RapierPhysicsWorld2D ? physics : undefined;
 }
 
 /**
@@ -960,13 +728,8 @@ export const PhysicsSyncBackend2D: System<readonly []> = defineSystem({
     const globalTransformComponent = world.components.resolve('GlobalTransform') as
       | typeof GlobalTransform
       | undefined;
-    if (transformComponent === undefined || globalTransformComponent === undefined) return;
-    let pw: RapierPhysicsWorld2D;
-    try {
-      pw = requireRapierPhysicsWorld2D(world);
-    } catch {
-      return; // C-2: PhysicsWorld resource not yet ready — safe early out
-    }
+    const pw = getRapierPhysicsWorld2D(world);
+    if (transformComponent === undefined || globalTransformComponent === undefined || !pw) return;
 
     const queryResult = world.query({
       read: [Collider, transformComponent, globalTransformComponent],
@@ -1011,43 +774,38 @@ export const PhysicsSyncBackend2D: System<readonly []> = defineSystem({
         const localBase = row * 3;
         const quatBase = row * 4;
         const worldBase = row * 16;
-        const useWorldPose = hasResolvedWorldPose(tfWorld, worldBase);
-        if (useWorldPose && tfWorld) {
-          for (let lane = 0; lane < 16; lane++) {
+        let transform: PhysicsTransform2D;
+        if (hasResolvedWorldPose(tfWorld, worldBase) && tfWorld) {
+          for (let lane = 0; lane < 16; lane++)
             poseScratchWorld2D[lane] = tfWorld[worldBase + lane] as number;
-          }
           mat4.decompose(
             poseScratchPosition2D,
             poseScratchRotation2D,
             poseScratchScale2D,
             poseScratchWorld2D,
           );
+          transform = {
+            position: {
+              x: poseScratchPosition2D[0] as number,
+              y: poseScratchPosition2D[1] as number,
+            },
+            rotation:
+              2 *
+              Math.atan2(poseScratchRotation2D[2] as number, poseScratchRotation2D[3] as number),
+            scale: { x: poseScratchScale2D[0] as number, y: poseScratchScale2D[1] as number },
+          };
         } else {
-          poseScratchPosition2D[0] = tfPos[localBase] as number;
-          poseScratchPosition2D[1] = tfPos[localBase + 1] as number;
-          poseScratchPosition2D[2] = tfPos[localBase + 2] as number;
-          poseScratchRotation2D[0] = tfQuat[quatBase] as number;
-          poseScratchRotation2D[1] = tfQuat[quatBase + 1] as number;
-          poseScratchRotation2D[2] = tfQuat[quatBase + 2] as number;
-          poseScratchRotation2D[3] = tfQuat[quatBase + 3] as number;
-          poseScratchScale2D[0] = tfScale[localBase] as number;
-          poseScratchScale2D[1] = tfScale[localBase + 1] as number;
-          poseScratchScale2D[2] = tfScale[localBase + 2] as number;
+          transform = {
+            position: { x: tfPos[localBase] as number, y: tfPos[localBase + 1] as number },
+            rotation:
+              2 * Math.atan2(tfQuat[quatBase + 2] as number, tfQuat[quatBase + 3] as number),
+            scale: { x: tfScale[localBase] as number, y: tfScale[localBase + 1] as number },
+          };
         }
-        const transform: PhysicsTransform2D = {
-          position: { x: poseScratchPosition2D[0] ?? 0, y: poseScratchPosition2D[1] ?? 0 },
-          rotation: 2 * Math.atan2(poseScratchRotation2D[2] ?? 0, poseScratchRotation2D[3] ?? 1),
-          scale: { x: poseScratchScale2D[0] ?? 1, y: poseScratchScale2D[1] ?? 1 },
-        };
-
-        // Bare-Collider (no RigidBody) → synthesize a STATIC body. The `static`
-        // ensureBody arm reads only `type`, so mass/damping/gravity/ccd defaults
-        // are inert; this matches Rapier's "collider without a parent body is
-        // fixed" semantics and the Collider component docstring.
-        const rigidBody =
+        const rigidBody: PhysicsRigidBodyConfig =
           rbType !== undefined
             ? {
-                type: rbType?.[row] as number,
+                type: rbType[row] as number,
                 mass: rbMass?.[row] as number,
                 linearDamping: rbLinearDamping?.[row] as number,
                 angularDamping: rbAngularDamping?.[row] as number,
@@ -1057,16 +815,7 @@ export const PhysicsSyncBackend2D: System<readonly []> = defineSystem({
                 lockRotation: rbLockRotation?.[row] === 1,
                 additionalSolverIterations: rbAdditionalSolverIterations?.[row] as number,
               }
-            : {
-                type: RigidBodyTypeValue.static,
-                mass: 0,
-                linearDamping: 0,
-                angularDamping: 0,
-                gravityScale: 1,
-                ccdEnabled: 0,
-                lockRotation: false,
-              };
-
+            : STATIC_RIGID_BODY_DEFAULTS;
         const collider: ColliderSnapshot = {
           mesh: read.getFieldValue(entity, Collider, 'mesh') as ColliderData['mesh'],
           halfExtents: [
@@ -1084,15 +833,11 @@ export const PhysicsSyncBackend2D: System<readonly []> = defineSystem({
           collisionGroups: colliderCollisionGroups[row] as number,
           solverGroups: colliderSolverGroups[row] as number,
         };
-
         pw.ensureBody(entity, transform, rigidBody, collider);
-
         const rbTypeVal = rigidBodyTypeFromF32(rigidBody.type);
-        if (rbTypeVal === 'static') {
-          pw.syncAuthoredPose(entity, transform, collider, 'static');
-        } else if (rbTypeVal === 'kinematic' && !hasCharacterController) {
+        if (rbTypeVal === 'static') pw.syncAuthoredPose(entity, transform, collider, 'static');
+        else if (rbTypeVal === 'kinematic' && !hasCharacterController)
           pw.syncAuthoredPose(entity, transform, collider, 'kinematic');
-        }
       }
     }
     pw.pruneMissingEntities(activeEntities);
@@ -1105,26 +850,13 @@ export const PhysicsSyncBackend2D: System<readonly []> = defineSystem({
  *
  * After physicsSyncBackend2D — read FixedTime.delta and call pw.step() with dt-gating.
  */
-export const PhysicsStepSimulation2D: System<readonly []> = defineSystem({
-  sets: [PhysicsSimulation],
-  name: PHYSICS_STEP_SIMULATION_2D,
-  queries: [],
-  after: [PhysicsSyncBackend2D],
-  runIf: physicsSimulationRunning,
-  fn: (world) => {
-    let pw: RapierPhysicsWorld2D;
-    try {
-      pw = requireRapierPhysicsWorld2D(world);
-    } catch {
-      return; // C-2: safe early out
-    }
-
-    const dt = world.getResource(FixedTime).delta;
-    if (dt <= 0 || dt > PHYSICS_DT_MAX) return; // D-4: skip abnormal delta
-
-    pw.step(dt);
-  },
-});
+export const PhysicsStepSimulation2D: System<readonly []> = definePhysicsStepSystem(
+  PHYSICS_STEP_SIMULATION_2D,
+  PhysicsSyncBackend2D,
+  PhysicsSimulation,
+  physicsSimulationRunning,
+  getRapierPhysicsWorld2D,
+);
 
 /**
  * `physicsWriteback2D` system token (M2 — full resource-ification, D-4).
@@ -1140,41 +872,30 @@ export const PhysicsWriteback2D: System<readonly []> = defineSystem({
   after: [PhysicsStepSimulation2D],
   fn: (world) => {
     const transformComponent = resolveTransform(world);
-    if (transformComponent === undefined) return;
-    let pw: RapierPhysicsWorld2D;
-    try {
-      pw = requireRapierPhysicsWorld2D(world);
-    } catch {
-      return; // C-2: safe early out
-    }
-
-    const results = pw.writebackDynamicBodies();
-    for (const r of results) {
+    const pw = getRapierPhysicsWorld2D(world);
+    if (transformComponent === undefined || !pw) return;
+    for (const r of pw.writebackDynamicBodies()) {
       const entity = r.entity as EntityHandle;
-      // D-5 2D variant: pos from {x,y}, rotation from scalar angle -> quat
-      const outQuat = quat.create();
-      // biome-ignore lint/suspicious/noExplicitAny: quat accepts Vec3 array
-      quat.fromAxisAngle(outQuat, [0, 0, 1] as any as Vec3Like, r.rotation);
+      const half = r.rotation * 0.5;
+      const qz = Math.fround(Math.sin(half));
+      const qw = Math.fround(Math.cos(half));
       const current = world.get(entity, transformComponent);
       const stored = current.ok
         ? (current.value as unknown as { pos?: ArrayLike<number>; quat?: ArrayLike<number> })
         : undefined;
-      // Component order [x, y, z, w] (E6). `?? 0/1` narrows the
-      // noUncheckedIndexedAccess undefined out of the quat elements.
-      const nextQuat = [outQuat[0] ?? 0, outQuat[1] ?? 0, outQuat[2] ?? 0, outQuat[3] ?? 1];
-      // Skipping a bit-identical write keeps an unchanged pose out of `changed`
-      // filters, so downstream transform propagation stays O(moving bodies).
       if (
         stored?.pos?.[0] === Math.fround(r.pos.x) &&
         stored.pos[1] === Math.fround(r.pos.y) &&
         stored.quat !== undefined &&
-        nextQuat.every((value, index) => stored.quat?.[index] === value)
-      ) {
+        stored.quat[0] === 0 &&
+        stored.quat[1] === 0 &&
+        stored.quat[2] === qz &&
+        stored.quat[3] === qw
+      )
         continue;
-      }
       world.set(entity, transformComponent, {
         pos: [r.pos.x, r.pos.y, stored?.pos?.[2] ?? 0],
-        quat: nextQuat,
+        quat: [0, 0, qz, qw],
       });
     }
   },
@@ -1185,13 +906,7 @@ export const PhysicsCollisionSync2D: System<readonly []> = defineSystem({
   queries: [],
   after: [PhysicsWriteback2D],
   fn: (world) => {
-    let pw: RapierPhysicsWorld2D;
-    try {
-      pw = requireRapierPhysicsWorld2D(world);
-    } catch {
-      return;
-    }
-    pw.writebackCollidingEntities(world);
+    getRapierPhysicsWorld2D(world)?.writebackCollidingEntities(world);
   },
 });
 
@@ -1211,42 +926,17 @@ export const PhysicsCollisionSync2D: System<readonly []> = defineSystem({
  * @param world ECS World instance.
  */
 export function registerPhysicsSystems2D(world: World): () => void {
-  const releaseComponents = registerPhysicsComponents(world);
-  // ── moveAndSlide context + despawn cleanup wiring (D-1/D-3) ──
-  // Wire the World + Transform/CharacterController components into the backend
-  // so moveAndSlide can read tuning and write pose/grounded back, and register
-  // the backend for the global Collider.onRemove dispatch (despawn cleanup).
-  const transformComponent = resolveTransform(world);
-  try {
-    const pw = requireRapierPhysicsWorld2D(world);
-    if (transformComponent !== undefined) {
-      pw.setMoveContext(world, transformComponent);
-    }
-  } catch {
-    // PhysicsWorld resource not yet inserted — moveAndSlide falls back to
-    // CharacterController schema defaults until a later registration wires it.
-  }
-
-  world
-    .addSystems(FixedUpdate, PhysicsSet, [
-      PhysicsSyncBackend2D,
-      PhysicsStepSimulation2D,
-      PhysicsWriteback2D,
-      PhysicsCollisionSync2D,
-    ])
-    .unwrap();
-  return () => {
-    world.removeSystem(FixedUpdate, PhysicsCollisionSync2D);
-    world.removeSystem(FixedUpdate, PhysicsWriteback2D);
-    world.removeSystem(FixedUpdate, PhysicsStepSimulation2D);
-    world.removeSystem(FixedUpdate, PhysicsSyncBackend2D);
-    releaseComponents();
-  };
+  return registerRapierSystems(
+    world,
+    PhysicsSet,
+    registerPhysicsComponents,
+    [PhysicsSyncBackend2D, PhysicsStepSimulation2D, PhysicsWriteback2D, PhysicsCollisionSync2D],
+    getRapierPhysicsWorld2D,
+  );
 }
 
 export function requireRapierPhysicsWorld2D(world: World): RapierPhysicsWorld2D {
-  const physics = world.getResource(PhysicsWorld2DResource);
-  if (!(physics instanceof RapierPhysicsWorld2D))
-    throw new TypeError('The World uses a different physics backend');
+  const physics = getRapierPhysicsWorld2D(world);
+  if (physics === undefined) throw new TypeError('The World uses a different physics backend');
   return physics;
 }

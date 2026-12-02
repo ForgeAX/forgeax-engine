@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildFrameModel } from '../frame-model';
-import { summarizeFrame } from '../frame-summary';
+import { summarizeFrame } from '../pass-summary';
 import type { Tape } from '../protocol/types';
 
 function makeTape(): Tape {

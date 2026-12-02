@@ -15,7 +15,7 @@ import type { RenderBundleCounters } from '../geometry-recording';
 import { requestVisibleForwardPipelines } from '../main-pass';
 import { recordGeometryDraws } from '../main-pass-geometry';
 import { flushMeshDrawUploads, MESH_PER_ENTITY_STRIDE, MeshDrawUploads } from '../mesh-ssbo';
-import { ShadowDirectCommands } from '../shadow-direct-commands';
+import { ShadowDirectCommands } from '../shadow-pass';
 import {
   CPU_SETUP_SHADER,
   cpuSetupFixture,

@@ -131,9 +131,7 @@ export function encodeResetSceneTransform(
   sourceOffset: number,
   stamp: number,
 ): void {
-  const current = byteOffset + CURRENT;
-  for (let word = 0; word < 16; word++)
-    target.setFloat32(current + word * 4, matrix[sourceOffset + word] ?? 0, true);
+  writeMat4(target, byteOffset + CURRENT, matrix, sourceOffset);
   target.setUint32(byteOffset + PREVIOUS, index, true);
   target.setUint32(byteOffset + STAMP, stamp, true);
 }
@@ -163,7 +161,7 @@ export function encodeSceneInstance(
 export function writeMat4(
   view: DataView,
   byteOffset: number,
-  value: Float32Array,
+  value: ArrayLike<number>,
   sourceOffset = 0,
 ): void {
   for (let lane = 0; lane < 16; lane += 1) {

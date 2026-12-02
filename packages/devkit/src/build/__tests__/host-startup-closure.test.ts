@@ -73,7 +73,6 @@ it.each([
         '<!doctype html><script type="module">await new Promise(resolve => requestAnimationFrame(resolve));await import("./main.js");</script>',
       );
     const archive = new BrowserPluginProgramArchive();
-    archive.entries.set('game', resolve(root, 'game.js'));
     const workers = executionWorkerEntries([], 'browser', host);
     const facades = (workers.api as ExecutionWorkerEntriesApi).facadeModules;
     const result = await build({
@@ -84,8 +83,8 @@ it.each([
         workers,
         {
           name: 'host-closure-probe',
-          moduleParsed() {
-            archive.preserveModules(this);
+          buildStart() {
+            archive.select(this, 'game', resolve(root, 'game.js'));
           },
           buildEnd() {
             archive.prepareGroups(this, facades);

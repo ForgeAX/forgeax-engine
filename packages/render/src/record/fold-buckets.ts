@@ -1,5 +1,6 @@
 import { RhiError } from '@forgeax/engine-rhi';
 import type { AssetHandle, MeshAsset } from '@forgeax/engine-types';
+import { getOrInit } from '../assembly/bgl-helpers';
 import type { MeshSsboCapacity } from '../assembly/mesh-ssbo-grow';
 import type { MeshGpuHandles } from '../device/gpu-residency';
 import { directMorphGeometry } from '../device/morph-geometry';
@@ -46,6 +47,7 @@ import {
   FOLD_UNIFORM_INSTANCE_CAP,
   type FoldBucket,
   type FoldDispatchPlan,
+  type FoldRowReader,
   foldDispatchBuckets,
   incrementFoldedDrawsMetric,
 } from './mesh-ssbo';
@@ -63,11 +65,10 @@ function unacceptedGeometryMaterial(
   materials: MaterialFrame | undefined,
   meshes: MeshFrame | undefined,
 ): RhiError {
-  return new RhiError({
-    code: 'webgpu-runtime-error',
-    expected: 'geometry preparation uses a material from the captured MaterialFrame',
-    hint: 'inspect detail.error.detail to identify the source binding and accepted frame; retain preparation materials until every visible or hidden preparation owner retires',
-    detail: {
+  return RhiError.runtimeFailure(
+    'geometry preparation uses a material from the captured MaterialFrame',
+    'inspect detail.error.detail to identify the source binding and accepted frame; retain preparation materials until every visible or hidden preparation owner retires',
+    {
       error: {
         code: 'geometry-material-not-accepted',
         message: 'Geometry preparation has no accepted material',
@@ -86,7 +87,7 @@ function unacceptedGeometryMaterial(
         },
       },
     },
-  });
+  );
 }
 
 /**
@@ -141,11 +142,7 @@ export function buildMaterialSlotPlan<T extends object>(
     let materialClasses: Map<string, number> | undefined;
     if (first !== undefined) {
       if (resourceClasses[first] === resourceClass) return first;
-      materialClasses = splitClasses.get(material);
-      if (materialClasses === undefined) {
-        materialClasses = new Map();
-        splitClasses.set(material, materialClasses);
-      }
+      materialClasses = getOrInit(splitClasses, material, () => new Map());
       const cached = materialClasses.get(resourceClass);
       if (cached !== undefined) return cached;
     }
@@ -247,6 +244,22 @@ function prepareMeshResidency(
   return meshHandles;
 }
 
+function fireAssetNotRegistered(
+  internals: RenderSystemInternals,
+  expected: string,
+  hint: string,
+  assetHandle: number | undefined,
+): void {
+  internals.errorRegistry.fire(
+    new RhiError({
+      code: 'asset-not-registered',
+      expected,
+      hint,
+      detail: { assetHandle: assetHandle ?? 0 },
+    }),
+  );
+}
+
 /**
  * feat-20260704 M3/w18: validate renderable handles + collect the render plan,
  * extracted verbatim from `recordFrame`. Empty `renderables` input or all-
@@ -269,7 +282,7 @@ export function validateRenderables(
   excludedEntityKeys: ReadonlySet<number> = new Set<number>(),
   profilePhase?: RecordProfileRunner,
   retainedOverlays?: DispatchOverlays,
-  materials?: import('../scene/material-dispatch').MaterialFrame,
+  materials?: MaterialFrame,
   meshes?: MeshFrame,
   rows?: Pick<import('../scene/scene-slots').SceneSlotFrame, 'lookup'>,
 ): ValidatedRenderable[] {
@@ -297,13 +310,11 @@ export function validateRenderables(
         : { ok: true as const, value: r.generatedMesh },
     );
     if (!assetRes.ok) {
-      internals.errorRegistry.fire(
-        new RhiError({
-          code: 'asset-not-registered',
-          expected: 'MeshFilter.assetHandle in AssetRegistry',
-          hint: 'bind a live mesh created or loaded by the World asset service',
-          detail: { assetHandle: r.assetHandle ?? 0 },
-        }),
+      fireAssetNotRegistered(
+        internals,
+        'MeshFilter.assetHandle in AssetRegistry',
+        'bind a live mesh created or loaded by the World asset service',
+        r.assetHandle,
       );
       continue;
     }
@@ -315,13 +326,11 @@ export function validateRenderables(
       profilePhase,
     );
     if (meshHandles === undefined) {
-      internals.errorRegistry.fire(
-        new RhiError({
-          code: 'asset-not-registered',
-          expected: 'GPU mesh buffers uploaded for assetHandle',
-          hint: 'await renderer.initialization before draw({ source: lease }); ensure AssetRegistry.configureGpuDevice ran so user meshes are uploaded',
-          detail: { assetHandle: r.assetHandle ?? 0 },
-        }),
+      fireAssetNotRegistered(
+        internals,
+        'GPU mesh buffers uploaded for assetHandle',
+        'await renderer.initialization before draw({ source: lease }); ensure AssetRegistry.configureGpuDevice ran so user meshes are uploaded',
+        r.assetHandle,
       );
       continue;
     }
@@ -538,11 +547,10 @@ export interface MaterialTable {
 }
 
 function physicalDrawCapacityError(): RhiError {
-  return new RhiError({
-    code: 'rhi-not-available',
-    expected: 'capacity for every physical draw address in the submission',
-    hint: 'increase the draw buffer budget before submitting independent pass rosters',
-  });
+  return RhiError.unavailable(
+    'capacity for every physical draw address in the submission',
+    'increase the draw buffer budget before submitting independent pass rosters',
+  );
 }
 
 /**
@@ -716,13 +724,8 @@ export function materialSlotsByClass(
   const slots = new Map<MaterialResource, Map<string, number>>();
   for (let index = 0; index < bindings.length; index++) {
     const binding = bindings[index];
-    if (binding === undefined) continue;
-    let classes = slots.get(binding.material);
-    if (classes === undefined) {
-      classes = new Map();
-      slots.set(binding.material, classes);
-    }
-    classes.set(binding.resourceClass, index);
+    if (binding !== undefined)
+      getOrInit(slots, binding.material, () => new Map()).set(binding.resourceClass, index);
   }
   return slots;
 }
@@ -795,11 +798,10 @@ function appendSharedMaterialValue(
 ): void {
   const world = sharedMaterials.sourceScope;
   if (world === undefined)
-    throw new RhiError({
-      code: 'rhi-descriptor-invalid',
-      expected: 'the asset scope for every shared material',
-      hint: 'keep prepared World indices aligned with the frame resource scopes',
-    });
+    throw RhiError.invalidDescriptor(
+      'the asset scope for every shared material',
+      'keep prepared World indices aligned with the frame resource scopes',
+    );
   // An owned CPU publication can still be read by earlier submissions.
   if (Object.isFrozen(table.slots)) table.slots = table.slots.slice();
   if (Object.isFrozen(table.bindings)) table.bindings = table.bindings.slice();
@@ -822,11 +824,10 @@ function assertCapacityDegradable(
 ): void {
   if (meshDraws !== undefined) throw physicalDrawCapacityError();
   if (sharedBindingCount > 0 && degradedTo.materialSlotCount < uniformSlotCount)
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'capacity for the complete GPU material binding table',
-      hint: 'increase the material budget or reduce distinct bindings before submitting the scene',
-    });
+    throw RhiError.unavailable(
+      'capacity for the complete GPU material binding table',
+      'increase the material budget or reduce distinct bindings before submitting the scene',
+    );
 }
 
 /**
@@ -1029,42 +1030,22 @@ export function computeFoldBuckets(
   world: RenderResourceScope,
   frameState: RenderFrameState,
   transparentDispatch: DispatchList,
-  read: import('./mesh-ssbo').FoldRowReader,
+  read: FoldRowReader,
   materials?: MaterialFrame,
 ): readonly FoldBucket[] {
-  if (transparentDispatch.length === 0) {
-    frameState.lastFoldBucketCount = 0;
-    return [];
-  }
-  const transparentSortCfg = world.transparentSort;
-
-  // Only layer-Z / layer-Y modes can produce non-singleton fold buckets.
-  // The other modes have no fold work and need no source projection.
-  if (
-    transparentSortCfg.mode !== TRANSPARENT_SORT_MODE_LAYER_Z &&
-    transparentSortCfg.mode !== TRANSPARENT_SORT_MODE_LAYER_Y
-  ) {
-    frameState.lastFoldBucketCount = 0;
-    return [];
-  }
-
+  frameState.lastFoldBucketCount = 0;
+  if (transparentDispatch.length === 0) return [];
+  const { mode } = world.transparentSort;
+  if (mode !== TRANSPARENT_SORT_MODE_LAYER_Z && mode !== TRANSPARENT_SORT_MODE_LAYER_Y) return [];
   // One row-level skip flag cannot represent multiple authored passes.
   // Preserve that conservative admission before asking the fold owner for
   // actual multi-draw runs. It leaves incompatible entries as ordering barriers.
   const drawn = new Set<number>();
   for (const entry of transparentDispatch) {
-    if (drawn.has(entry.renderableIndex)) {
-      frameState.lastFoldBucketCount = 0;
-      return [];
-    }
+    if (drawn.has(entry.renderableIndex)) return [];
     drawn.add(entry.renderableIndex);
   }
-  const foldBuckets = foldDispatchBuckets(
-    transparentDispatch,
-    transparentSortCfg.mode,
-    read,
-    materials,
-  );
+  const foldBuckets = foldDispatchBuckets(transparentDispatch, mode, read, materials);
   frameState.lastFoldBucketCount = foldBuckets.length;
   return foldBuckets;
 }

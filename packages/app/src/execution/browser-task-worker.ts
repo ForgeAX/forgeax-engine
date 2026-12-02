@@ -1,4 +1,11 @@
+import { runtimePackTaskKinds } from '@forgeax/engine-import';
 import { claimBrowserPackProgramClients } from '@forgeax/engine-pack/runtime-browser';
+import { createTaskPool, type TaskWorkerToPoolMessage } from '@forgeax/engine-platform';
+import { runtimeTaskKinds } from '@forgeax/engine-runtime/internal/tasks';
+import type { TaskRegistry } from '@forgeax/engine-types';
+
+/** Dispatcher and worker use the same registration and resource budget. */
+export const executionTaskKinds: TaskRegistry = { ...runtimeTaskKinds, ...runtimePackTaskKinds };
 
 function readServiceWorkerContainer(): ServiceWorkerContainer | undefined {
   try {
@@ -17,7 +24,7 @@ export function browserTaskWorker(): Worker {
     type: 'module',
     name: 'forgeax-task',
   });
-  if (serviceWorkers !== undefined && typeof worker.addEventListener === 'function') {
+  if (serviceWorkers !== undefined && typeof worker.addEventListener === 'function')
     worker.addEventListener('message', ({ data, ports }) => {
       const port = ports[0];
       if (data?.kind !== 'task-claim-pack-scope' || !port || typeof data.scope !== 'string') return;
@@ -38,6 +45,37 @@ export function browserTaskWorker(): Worker {
         port.close();
       });
     });
-  }
   return worker;
+}
+
+/** Main-thread Apps can submit the same worker-only task kinds as an Engine Worker. */
+export function createBrowserTaskPool() {
+  return createTaskPool({
+    kinds: executionTaskKinds,
+    workerFactory(listener) {
+      const worker = browserTaskWorker();
+      const { port1, port2 } = new MessageChannel();
+      const terminate = () => {
+        port1.close();
+        worker.terminate();
+      };
+      port1.onmessage = (event: MessageEvent<TaskWorkerToPoolMessage>) =>
+        listener.message(event.data);
+      worker.onerror = (event) => {
+        event.preventDefault();
+        listener.error(new Error(event.message));
+      };
+      try {
+        worker.postMessage({ kind: 'task-connect', port: port2 }, [port2]);
+      } catch (cause) {
+        port2.close();
+        terminate();
+        throw cause;
+      }
+      return {
+        postMessage: (message, transfer) => port1.postMessage(message, transfer ?? []),
+        terminate,
+      };
+    },
+  });
 }

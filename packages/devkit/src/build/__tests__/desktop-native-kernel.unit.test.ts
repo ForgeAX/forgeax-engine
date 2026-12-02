@@ -4,6 +4,12 @@
 import { createApp } from '@forgeax/engine-app';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
+import {
+  decodeTangentFrame32,
+  encodeTangentFrame32,
+  meshAttributeLayout,
+  packVertexAttributes,
+} from '@forgeax/engine-geometry';
 import { createPlatformClock, createPlatformLifecycle } from '@forgeax/engine-platform';
 import {
   Camera,
@@ -19,7 +25,11 @@ import {
   Visibility,
   VisibilityStateValue,
 } from '@forgeax/engine-render';
-import { isNativeRenderKernelAvailable } from '@forgeax/engine-render-kernel/native';
+import {
+  isNativeRenderKernelAvailable,
+  type KernelStandardMeshInput,
+  type KernelStandardSceneRenderer,
+} from '@forgeax/engine-render-kernel/native';
 import {
   propagateTransforms,
   scenePlugin,
@@ -32,7 +42,10 @@ import { describe, expect, it } from 'vitest';
 import { resolveDesktopRendererChoice } from '../desktop.js';
 import { desktopRenderKernelAddon } from '../desktop-addon.js';
 import { createNativeKernelDesktopHost } from '../desktop-native-host.js';
-import { createForgeaxDesktopNativeRenderer } from '../desktop-native-kernel.js';
+import {
+  createForgeaxDesktopNativeRenderer,
+  ForgeaxDesktopNativeRenderer,
+} from '../desktop-native-kernel.js';
 
 function makeCubeMeshAsset(): MeshAsset {
   const faces = [
@@ -156,6 +169,113 @@ function makeCubeMeshAsset(): MeshAsset {
   };
 }
 
+describe('desktop native mesh upload', () => {
+  it.each([
+    'interleaved',
+    'static-streams',
+    'native-layout',
+  ] as const)('preserves vertex channels and owned recovery bytes for %s assets', (layout) => {
+    const native = layout === 'native-layout';
+    const storage = native ? 'interleaved' : layout;
+    const world = new World();
+    const assets = new AssetRegistry();
+    world.bindAssets(assets).unwrap();
+    const word = encodeTangentFrame32(0, 0, 1, 1, 0, 0, -1);
+    const source = makeCubeMeshAsset();
+    const channels = {
+      position: new Float32Array([1, 0, 0, 0, 2, 0, 0, 0, 3]),
+      ...(native
+        ? {
+            normal: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+            tangent: new Float32Array([1, 0, 0, -1, 1, 0, 0, -1, 1, 0, 0, -1]),
+          }
+        : { tangentFrame: new Uint32Array([word, word, word]) }),
+      uv: new Float32Array([0, 1, 1, 0, 0.5, 0.25]),
+      ...(layout === 'interleaved'
+        ? {
+            skinIndex: new Uint16Array([0, 3, 1, 2, 1, 2, 3, 0, 2, 1, 0, 3]),
+            skinWeight: new Uint8Array([255, 0, 0, 0, 64, 191, 0, 0, 0, 0, 0, 255]),
+          }
+        : {}),
+    };
+    const vertices = packVertexAttributes(channels, 3, storage).unwrap().vertices;
+    const asset = assets
+      .create({
+        ...source,
+        vertices,
+        attributeStorage: storage,
+        attributes: meshAttributeLayout(channels),
+        indices: new Uint16Array([0, 1, 2]),
+        aabb: new Float32Array([0, 0, 0, 1, 2, 3]),
+        submeshes: [
+          {
+            topology: 'triangle-list',
+            indexOffset: 0,
+            indexCount: 3,
+            vertexOffset: 0,
+            vertexCount: 3,
+            materialSlot: 0,
+          },
+        ],
+      })
+      .unwrap();
+    const entity = world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: MeshFilter, data: { assetHandle: asset } },
+        { component: MeshRenderer, data: {} },
+      )
+      .unwrap();
+    propagateTransforms(world);
+    let upload: KernelStandardMeshInput | undefined;
+    // Observe the native upload boundary before device-specific work.
+    const sink = {
+      ensureMesh(input: KernelStandardMeshInput) {
+        upload = input;
+        return ok(1);
+      },
+      ensureMaterial() {
+        return ok(1);
+      },
+      submitFrameAsync() {
+        return ok(1);
+      },
+    } as unknown as KernelStandardSceneRenderer;
+    try {
+      new ForgeaxDesktopNativeRenderer(world, assets, sink).submitFrameAsync(8, 8).unwrap();
+      const skinned = layout === 'interleaved';
+      const base = skinned ? 20 : 12;
+      expect(upload?.skinned).toBe(skinned);
+      expect(upload?.vertices).toHaveLength(3 * base);
+      // Recovery inputs outlive the upload and remain independent of later registry edits.
+      assets
+        .writeRange(asset, [
+          { first: 0, indices: new Uint16Array([2, 1, 0]) },
+          { attribute: 'position', first: 1, values: new Float32Array([7, 8, 9]) },
+        ])
+        .unwrap();
+      expect(Array.from(upload?.indices ?? [])).toEqual([0, 1, 2]);
+      const frame = new Float32Array(7);
+      if (native) frame.set([0, 0, 1, 1, 0, 0, -1]);
+      else decodeTangentFrame32(word, frame);
+      expect(upload?.vertices.slice(base, base + 3)).toEqual(channels.position.slice(3, 6));
+      expect(upload?.vertices.slice(base + 3, base + 6)).toEqual(frame.slice(0, 3));
+      expect(upload?.vertices.slice(base + 6, base + 8)).toEqual(channels.uv.slice(2, 4));
+      expect(upload?.vertices.slice(base + 8, base + 12)).toEqual(frame.slice(3));
+      if (skinned) {
+        expect(Array.from(upload?.vertices.slice(base + 12, base + 16) ?? [])).toEqual([
+          1, 2, 3, 0,
+        ]);
+        expect(upload?.vertices[base + 16]).toBeCloseTo(64 / 255);
+        expect(upload?.vertices[base + 17]).toBeCloseTo(191 / 255);
+      }
+    } finally {
+      world.despawn(entity);
+      assets.dispose();
+    }
+  });
+});
+
 describe('desktopRenderKernelAddon resolution', () => {
   it('returns undefined cleanly for unavailable targets and throws when required', async () => {
     const missing = await desktopRenderKernelAddon('freebsd', 'x64');
@@ -195,10 +315,12 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
   () => {
     it('renders a live ForgeAX ECS World with multi-light shadows and incremental partial transforms', () => {
       const world = new World();
-      const assets = new AssetRegistry();
+      // A desktop upload reads one detached asset and leaves the snapshot budget to other consumers.
+      const assets = new AssetRegistry({ limits: { maxSnapshots: 1 } });
       world.bindAssets(assets).unwrap();
 
       const cubeHandle = assets.create(makeCubeMeshAsset()).unwrap();
+      const held = assets.snapshot(cubeHandle).unwrap();
 
       // Ground plane
       world
@@ -363,6 +485,7 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
         // Incremental dirty sync proof: 64 * 10 dirty moves + baseline << 66 * 201 (13,266)
         expect(stats.thread.dirtyRowsUploaded).toBeLessThan(2000);
       } finally {
+        held.dispose();
         desktop.dispose();
         assets.release(cubeHandle).unwrap();
       }

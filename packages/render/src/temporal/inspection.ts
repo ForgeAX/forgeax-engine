@@ -1,5 +1,6 @@
 import { cloudHistoryExtent } from '../cloud/reconstruction/history';
 import { type Antialias, isTemporalAntialias } from '../components/camera';
+import type { DeviceScope, ResourceRef } from '../device/device-scope';
 import { ssrColorExtent } from '../ssr/scene-color-input';
 import { TSR_ANALYSIS_HISTORY_BYTES_PER_PIXEL } from '../tsr/layout';
 import {
@@ -7,11 +8,16 @@ import {
   TSR_RESURRECTION_OUTPUT_BYTES,
   TSR_RESURRECTION_SLOTS,
 } from '../tsr/resurrection';
-import { createTemporalCoverage } from './coverage';
+import { createTemporalCoverage, type TemporalCoverage } from './coverage';
 import type { TemporalGpuState } from './gpu';
-import type { TemporalHistory } from './history';
 import type { TemporalAttemptState } from './taa-history-store';
 import type { TemporalView } from './view';
+
+export type TemporalInspectionStatus =
+  | 'authored-off'
+  | 'available'
+  | 'capability-unavailable'
+  | 'temporal-degraded';
 
 export interface TemporalResourceInspection {
   readonly active: number;
@@ -164,4 +170,99 @@ export function inspectTemporal(
       retiringBytes,
     }),
   });
+}
+
+type TemporalProducer = 'rigid' | 'instance' | 'skin' | 'morph' | 'transparent' | 'vfx';
+type TemporalProducerState = Partial<Record<TemporalProducer, string>>;
+
+interface TemporalHistorySnapshot {
+  readonly historyValid: boolean;
+  readonly frameIndex: number;
+  readonly previous: TemporalProducerState;
+  readonly coverage: TemporalCoverage;
+  readonly resetReason: string | undefined;
+}
+
+export class TemporalHistory {
+  readonly childScope: DeviceScope | undefined;
+  readonly coverage: TemporalCoverage;
+  readonly historyCount: number;
+  readonly historyBytes: number;
+  private readonly resources: readonly ResourceRef<object>[];
+  private current: TemporalProducerState = {};
+  private pending: TemporalProducerState | undefined;
+  private valid = false;
+  private index = 0;
+  private resetReason: string | undefined;
+
+  constructor(
+    scope: DeviceScope,
+    options: {
+      readonly width: number;
+      readonly height: number;
+      readonly mode: 'off' | 'taa' | 'tsr';
+    },
+  ) {
+    const taa = options.mode !== 'off';
+    this.coverage = taa
+      ? createTemporalCoverage(options.width, options.height, options.mode === 'taa')
+      : Object.freeze({
+          width: options.width,
+          height: options.height,
+          bytes: 0,
+          fullScreen: true as const,
+        });
+    this.historyCount = options.mode === 'taa' ? 8 : taa ? 6 : 0;
+    this.historyBytes = this.coverage.bytes;
+    if (!taa) {
+      this.resources = [];
+      return;
+    }
+    const child = scope.createChild(`${scope.owner}:temporal-history`);
+    this.childScope = child;
+    const families = [
+      'color',
+      'temporal',
+      'stability',
+      ...(options.mode === 'taa' ? ['flicker'] : []),
+    ];
+    this.resources = Object.freeze(
+      families.flatMap((name) =>
+        ['a', 'b'].map((side) => child.ref('texture', Object.freeze({ slot: `${name}-${side}` }))),
+      ),
+    );
+  }
+
+  stage(view: TemporalView, producers: TemporalProducerState): void {
+    if (view.mode === 'off' || this.historyCount === 0) return;
+    this.pending = { ...producers };
+    this.resetReason = undefined;
+  }
+
+  commit(): void {
+    if (this.pending === undefined) return;
+    this.current = Object.freeze({ ...this.pending });
+    this.pending = undefined;
+    this.valid = true;
+    this.index += 1;
+  }
+
+  abort(reason: string = 'submit-failure'): void {
+    this.pending = undefined;
+    this.resetReason = reason;
+  }
+
+  snapshot(): TemporalHistorySnapshot {
+    return Object.freeze({
+      historyValid: this.valid,
+      frameIndex: this.index,
+      previous: Object.freeze({ ...this.current }),
+      coverage: this.coverage,
+      resetReason: this.resetReason,
+    });
+  }
+
+  get resourceRefs(): readonly ResourceRef<object>[] {
+    return this.resources;
+  }
 }

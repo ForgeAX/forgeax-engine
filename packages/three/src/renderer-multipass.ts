@@ -1,5 +1,5 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import type { EntityHandle, World } from '@forgeax/engine-ecs';
+import type { Component, EntityHandle, World } from '@forgeax/engine-ecs';
 import {
   BLOOM_ENABLED,
   Layer,
@@ -146,94 +146,40 @@ function createOverlayQueries(world: World) {
   };
 }
 
-function detachFog(
+function detachComponent<C extends Component>(
   world: World,
-  query: ReturnType<typeof createOverlayQueries>['fog'],
+  query: { forEach(fn: (row: { readonly entity: EntityHandle }) => void): void },
+  component: C,
+  predicate?: (data: Record<string, unknown>) => boolean,
 ): () => void {
-  const restores: (() => void)[] = [];
-  const entities: EntityHandle[] = [];
+  const saved: { entity: EntityHandle; data: Record<string, unknown> }[] = [];
   query.forEach((row) => {
-    const cur = world.get(row.entity, NativeFog);
-    if (cur.ok) {
-      const entity = row.entity;
-      const data = cur.value;
-      entities.push(entity);
-      restores.push(() => world.addComponent(entity, { component: NativeFog, data }).unwrap());
-    }
+    const cur = world.get(row.entity, component);
+    if (cur.ok && (!predicate || predicate(cur.value as Record<string, unknown>)))
+      saved.push({ entity: row.entity, data: cur.value as Record<string, unknown> });
   });
-  for (const entity of entities) world.removeComponent(entity, NativeFog).unwrap();
+  for (const { entity } of saved) world.removeComponent(entity, component as never).unwrap();
   return () => {
-    for (const restore of restores) restore();
+    for (const { entity, data } of saved)
+      world.addComponent(entity, { component, data } as never).unwrap();
   };
 }
 
-function detachSkybox(
+function suppressLightShadows<C extends Component>(
   world: World,
-  query: ReturnType<typeof createOverlayQueries>['skybox'],
+  query: { forEach(fn: (row: { readonly entity: EntityHandle }) => void): void },
+  component: C,
 ): () => void {
-  const restores: (() => void)[] = [];
   const entities: EntityHandle[] = [];
   query.forEach((row) => {
-    const cur = world.get(row.entity, SkyboxBackground);
-    if (cur.ok) {
-      const entity = row.entity;
-      const data = cur.value;
-      entities.push(entity);
-      restores.push(() =>
-        world.addComponent(entity, { component: SkyboxBackground, data }).unwrap(),
-      );
-    }
+    const cur = world.get(row.entity, component);
+    if (cur.ok && (cur.value as { castShadow?: boolean }).castShadow) entities.push(row.entity);
   });
-  for (const entity of entities) world.removeComponent(entity, SkyboxBackground).unwrap();
+  for (const entity of entities)
+    world.set(entity, component as never, { castShadow: false } as never).unwrap();
   return () => {
-    for (const restore of restores) restore();
-  };
-}
-
-function detachStaleTargetEnv(
-  world: World,
-  query: ReturnType<typeof createOverlayQueries>['targetEnv'],
-  targets: RenderTargets,
-): () => void {
-  const restores: (() => void)[] = [];
-  const entities: EntityHandle[] = [];
-  query.forEach((row) => {
-    const cur = world.get(row.entity, RenderTargetEnvironment);
-    if (cur.ok && !targets.isLiveEnvironment(cur.value.source)) {
-      const entity = row.entity;
-      const data = cur.value;
-      entities.push(entity);
-      restores.push(() =>
-        world.addComponent(entity, { component: RenderTargetEnvironment, data }).unwrap(),
-      );
-    }
-  });
-  for (const entity of entities) world.removeComponent(entity, RenderTargetEnvironment).unwrap();
-  return () => {
-    for (const restore of restores) restore();
-  };
-}
-
-function detachPointShadows(
-  world: World,
-  query: ReturnType<typeof createOverlayQueries>['pointShadows'],
-): () => void {
-  const restores: (() => void)[] = [];
-  const entities: EntityHandle[] = [];
-  query.forEach((row) => {
-    const cur = world.get(row.entity, NativePointLightShadow);
-    if (cur.ok) {
-      const entity = row.entity;
-      const data = cur.value;
-      entities.push(entity);
-      restores.push(() =>
-        world.addComponent(entity, { component: NativePointLightShadow, data }).unwrap(),
-      );
-    }
-  });
-  for (const entity of entities) world.removeComponent(entity, NativePointLightShadow).unwrap();
-  return () => {
-    for (const restore of restores) restore();
+    for (const entity of entities)
+      world.set(entity, component as never, { castShadow: true } as never).unwrap();
   };
 }
 
@@ -647,32 +593,21 @@ export class MultipassProjections {
 
   private suppressPrimarySceneState(suppressFog: boolean, suppressSkybox: boolean): () => void {
     const world = this.projection.world;
-    const restoreFog = suppressFog ? detachFog(world, this.queries.fog) : undefined;
-    const restoreSkybox = suppressSkybox ? detachSkybox(world, this.queries.skybox) : undefined;
-    const restoreTargetEnv = detachStaleTargetEnv(world, this.queries.targetEnv, this.targets);
-    const restorePointShadows = detachPointShadows(world, this.queries.pointShadows);
-    const savedDirLights: EntityHandle[] = [];
-    const savedSpotLights: EntityHandle[] = [];
-    this.queries.dirLights.forEach((row) => {
-      if (row.get(NativeDirectionalLight).castShadow) savedDirLights.push(row.entity);
-    });
-    this.queries.spotLights.forEach((row) => {
-      if (row.get(NativeSpotLight).castShadow) savedSpotLights.push(row.entity);
-    });
-    for (const entity of savedDirLights)
-      world.set(entity, NativeDirectionalLight, { castShadow: false }).unwrap();
-    for (const entity of savedSpotLights)
-      world.set(entity, NativeSpotLight, { castShadow: false }).unwrap();
-
+    const restores: (() => void)[] = [
+      ...(suppressFog ? [detachComponent(world, this.queries.fog, NativeFog)] : []),
+      ...(suppressSkybox ? [detachComponent(world, this.queries.skybox, SkyboxBackground)] : []),
+      detachComponent(
+        world,
+        this.queries.targetEnv,
+        RenderTargetEnvironment,
+        (data) => !this.targets.isLiveEnvironment(data.source as number),
+      ),
+      detachComponent(world, this.queries.pointShadows, NativePointLightShadow),
+      suppressLightShadows(world, this.queries.dirLights, NativeDirectionalLight),
+      suppressLightShadows(world, this.queries.spotLights, NativeSpotLight),
+    ];
     return () => {
-      restoreFog?.();
-      restoreSkybox?.();
-      restoreTargetEnv();
-      restorePointShadows();
-      for (const entity of savedDirLights)
-        world.set(entity, NativeDirectionalLight, { castShadow: true }).unwrap();
-      for (const entity of savedSpotLights)
-        world.set(entity, NativeSpotLight, { castShadow: true }).unwrap();
+      for (const restore of restores) restore();
       this.hideOverlayQuad();
     };
   }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { rowFrontInner } from '../quad-row';
+import { rowFrontInner } from '../quad-trimmed';
 import type { TrimRing } from '../tessellate-trimmed';
 import type { P2 } from '../vec';
 

@@ -103,9 +103,7 @@ export class LocalMeshSource implements MeshSourceStageInput {
 
   dispose(): void {
     this.stopGuard?.dispose();
-    this.stopGuard = undefined;
-    this.stopMembers = undefined;
-    this.stopCandidate = undefined;
+    this.stopGuard = this.stopMembers = this.stopCandidate = undefined;
   }
 }
 

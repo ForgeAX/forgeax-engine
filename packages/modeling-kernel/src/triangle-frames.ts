@@ -2,6 +2,8 @@
 export function areaWeightedNormals(
   positions: Float32Array,
   triangles: Uint16Array | Uint32Array,
+  /** Set to 1 for each vertex some triangle with area gives a normal. */
+  surfaced?: Uint8Array,
 ): Float32Array {
   const normals = new Float32Array(positions.length);
   for (let k = 0; k + 2 < triangles.length; k += 3) {
@@ -27,6 +29,7 @@ export function areaWeightedNormals(
   }
   for (let offset = 0; offset < normals.length; offset += 3) {
     if (!normalizeFrameNormal(normals, offset)) normals.set(Z_AXIS, offset);
+    else if (surfaced !== undefined) surfaced[offset / 3] = 1;
   }
   return normals;
 }

@@ -213,7 +213,8 @@ test('actual Browser optimizers resolve runtime, guide, Parity and native Worker
   `;
   const result = spawnSync(process.execPath, ['--input-type=module', '-e', program], {
     encoding: 'utf8',
-    timeout: 60_000,
+    // Six sequential cold Vite optimizer runs exceed 60s under shared CI CPU contention.
+    timeout: 120_000,
   });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(result.stdout).length, 6);

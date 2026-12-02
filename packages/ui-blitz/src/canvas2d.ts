@@ -133,33 +133,18 @@ export interface NativeCanvas2DConstructor {
 export const NATIVE_CANVAS_HANDLE = Symbol('forgeaxNativeCanvas2D');
 
 export class NativeCanvasGradient {
-  readonly kind: 'linear' | 'radial';
-  readonly x0: number;
-  readonly y0: number;
-  readonly r0: number;
-  readonly x1: number;
-  readonly y1: number;
-  readonly r1: number;
   readonly offsets: number[] = [];
   readonly colors: string[] = [];
 
   constructor(
-    kind: 'linear' | 'radial',
-    x0: number,
-    y0: number,
-    r0: number,
-    x1: number,
-    y1: number,
-    r1: number,
-  ) {
-    this.kind = kind;
-    this.x0 = x0;
-    this.y0 = y0;
-    this.r0 = r0;
-    this.x1 = x1;
-    this.y1 = y1;
-    this.r1 = r1;
-  }
+    readonly kind: 'linear' | 'radial',
+    readonly x0: number,
+    readonly y0: number,
+    readonly r0: number,
+    readonly x1: number,
+    readonly y1: number,
+    readonly r1: number,
+  ) {}
 
   addColorStop(offset: number, color: string): void {
     this.offsets.push(Number(offset));
@@ -200,54 +185,30 @@ function applyPaintToNative(
   style: string | NativeCanvasGradient,
 ): void {
   if (typeof style === 'string') {
-    if (isStroke) native.setStrokeColor(style);
-    else native.setFillColor(style);
+    native[isStroke ? 'setStrokeColor' : 'setFillColor'](style);
     return;
   }
-  if (style instanceof NativeCanvasGradient) {
-    if (style.kind === 'linear') {
-      if (isStroke) {
-        native.setStrokeLinearGradient(
-          style.x0,
-          style.y0,
-          style.x1,
-          style.y1,
-          style.offsets,
-          style.colors,
-        );
-      } else {
-        native.setFillLinearGradient(
-          style.x0,
-          style.y0,
-          style.x1,
-          style.y1,
-          style.offsets,
-          style.colors,
-        );
-      }
-    } else if (isStroke) {
-      native.setStrokeRadialGradient(
-        style.x0,
-        style.y0,
-        style.r0,
-        style.x1,
-        style.y1,
-        style.r1,
-        style.offsets,
-        style.colors,
-      );
-    } else {
-      native.setFillRadialGradient(
-        style.x0,
-        style.y0,
-        style.r0,
-        style.x1,
-        style.y1,
-        style.r1,
-        style.offsets,
-        style.colors,
-      );
-    }
+  if (!(style instanceof NativeCanvasGradient)) return;
+  if (style.kind === 'linear') {
+    native[isStroke ? 'setStrokeLinearGradient' : 'setFillLinearGradient'](
+      style.x0,
+      style.y0,
+      style.x1,
+      style.y1,
+      style.offsets,
+      style.colors,
+    );
+  } else {
+    native[isStroke ? 'setStrokeRadialGradient' : 'setFillRadialGradient'](
+      style.x0,
+      style.y0,
+      style.r0,
+      style.x1,
+      style.y1,
+      style.r1,
+      style.offsets,
+      style.colors,
+    );
   }
 }
 

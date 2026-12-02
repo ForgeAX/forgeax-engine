@@ -9,8 +9,7 @@ import type {
 } from '../assembly/host-contract';
 import { exposeRenderer } from '../assembly/renderer-facade';
 import { RendererContractFailureError } from '../errors/render';
-import { runtimeFailureDetails } from '../errors/runtime-failure-details';
-import { recordFailureError } from '../render-system-record-attempt';
+import { recordFailureDetail, recordFailureError } from '../render-system-record-attempt';
 
 describe('renderer failure details', () => {
   it.each([
@@ -96,7 +95,7 @@ describe('renderer failure details', () => {
       },
     });
 
-    expect(runtimeFailureDetails(failure)).toEqual({
+    expect(recordFailureDetail(failure)).toEqual({
       code: 'pass-encode-failed',
       message: failure.message,
       name: 'RenderGraphError',
@@ -104,6 +103,6 @@ describe('renderer failure details', () => {
       hint: failure.hint,
       detail: failure.detail,
     });
-    expect(recordFailureError(failure).detail).toEqual({ error: runtimeFailureDetails(failure) });
+    expect(recordFailureError(failure).detail).toEqual({ error: recordFailureDetail(failure) });
   });
 });

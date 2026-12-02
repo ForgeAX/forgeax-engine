@@ -1,10 +1,8 @@
-import type { DecodedImage, ImageColorSpace, ImageError } from '@forgeax/engine-types';
+import type { DecodedImage, ImageColorSpace, ImageError, Result } from '@forgeax/engine-types';
+import { err, ok } from '@forgeax/engine-types';
 import jpeg from 'jpeg-js';
 import UPNG from 'upng-js';
 import { imageError } from './errors.js';
-import { downscaleRgba } from './resize-image.js';
-import type { Result } from './result.js';
-import { err, ok } from './result.js';
 
 export interface ParseImageOptions {
   /**
@@ -40,35 +38,60 @@ export interface ParseImageOptions {
 
 const DEFAULT_MAX_DIMENSION = 16384;
 
+/** Deterministically downscale tight-packed RGBA pixels with bilinear sampling. */
+function downscaleRgba(
+  bytes: Uint8Array,
+  width: number,
+  height: number,
+  maxDimension: number,
+): { readonly bytes: Uint8Array; readonly width: number; readonly height: number } {
+  if (width <= maxDimension && height <= maxDimension) return { bytes, width, height };
+  const scale = maxDimension / Math.max(width, height);
+  const targetWidth = Math.max(1, Math.round(width * scale));
+  const targetHeight = Math.max(1, Math.round(height * scale));
+  const output = new Uint8Array(targetWidth * targetHeight * 4);
+  for (let y = 0; y < targetHeight; y += 1) {
+    const sourceY = ((y + 0.5) * height) / targetHeight - 0.5;
+    const y0 = Math.max(0, Math.floor(sourceY));
+    const y1 = Math.min(height - 1, y0 + 1);
+    const wy = Math.max(0, Math.min(1, sourceY - y0));
+    const row0 = y0 * width;
+    const row1 = y1 * width;
+    for (let x = 0; x < targetWidth; x += 1) {
+      const sourceX = ((x + 0.5) * width) / targetWidth - 0.5;
+      const x0 = Math.max(0, Math.floor(sourceX));
+      const x1 = Math.min(width - 1, x0 + 1);
+      const wx = Math.max(0, Math.min(1, sourceX - x0));
+      const p00 = (row0 + x0) * 4;
+      const p10 = (row0 + x1) * 4;
+      const p01 = (row1 + x0) * 4;
+      const p11 = (row1 + x1) * 4;
+      const out = (y * targetWidth + x) * 4;
+      for (let c = 0; c < 4; c += 1) {
+        const top = (bytes[p00 + c] ?? 0) * (1 - wx) + (bytes[p10 + c] ?? 0) * wx;
+        const bottom = (bytes[p01 + c] ?? 0) * (1 - wx) + (bytes[p11 + c] ?? 0) * wx;
+        output[out + c] = Math.round(top * (1 - wy) + bottom * wy);
+      }
+    }
+  }
+  return { bytes: output, width: targetWidth, height: targetHeight };
+}
+
 /**
  * Pure synchronous image decoder. Translates raw byte stream + mime hint
- * into a tight-packed RGBA `DecodedImage` POD. Surfaces all four
- * ImageErrorCode members through the structured `Result<DecodedImage,
- * ImageError>` return (charter P3 explicit failure; AGENTS.md "Return
- * Result, never throw").
- *
- * Decoder selection follows the mime hint:
- * - `image/png` -> upng-js `UPNG.decode` + `UPNG.toRGBA8`
- * - `image/jpeg` -> jpeg-js `decode` with `formatAsRGBA: true`
- * - other -> `image-format-unsupported`
- *
- * Decoded bytes are always tight-packed RGBA (`bytes.length === width *
- * height * 4`). `colorSpace` and `mipmap` are carried from the supplied
- * `ParseImageOptions` (decodeImageFromFile passes the sidecar settings).
+ * into a tight-packed RGBA `DecodedImage` POD.
  */
 export function parseImage(
   bytes: Uint8Array,
   mime: string,
   opts: ParseImageOptions = {},
 ): Result<DecodedImage, ImageError> {
+  const pathField = opts.path !== undefined ? { path: opts.path } : {};
+  const decodeFail = (reason: string) =>
+    err(imageError({ code: 'image-decode-failed', reason, ...pathField }));
+
   if (mime !== 'image/png' && mime !== 'image/jpeg') {
-    return err(
-      imageError({
-        code: 'image-format-unsupported',
-        actualMime: mime,
-        ...(opts.path !== undefined ? { path: opts.path } : {}),
-      }),
-    );
+    return err(imageError({ code: 'image-format-unsupported', actualMime: mime, ...pathField }));
   }
 
   let width = 0;
@@ -80,17 +103,8 @@ export function parseImage(
       const decoded = UPNG.decode(bytes);
       width = decoded.width;
       height = decoded.height;
-      const frames = UPNG.toRGBA8(decoded);
-      const first = frames[0];
-      if (first === undefined) {
-        return err(
-          imageError({
-            code: 'image-decode-failed',
-            reason: 'UPNG.toRGBA8 returned no frames',
-            ...(opts.path !== undefined ? { path: opts.path } : {}),
-          }),
-        );
-      }
+      const first = UPNG.toRGBA8(decoded)[0];
+      if (first === undefined) return decodeFail('UPNG.toRGBA8 returned no frames');
       rgba = new Uint8Array(first);
     } else {
       const decoded = jpeg.decode(bytes, { useTArray: true, formatAsRGBA: true });
@@ -99,21 +113,12 @@ export function parseImage(
       rgba = decoded.data;
     }
   } catch (e) {
-    return err(
-      imageError({
-        code: 'image-decode-failed',
-        reason: e instanceof Error ? e.message : String(e),
-        ...(opts.path !== undefined ? { path: opts.path } : {}),
-      }),
-    );
+    return decodeFail(e instanceof Error ? e.message : String(e));
   }
 
   const downscaleLimit = opts.downscaleMaxDimension;
   if (downscaleLimit !== undefined && Number.isInteger(downscaleLimit) && downscaleLimit > 0) {
-    const downscaled = downscaleRgba(rgba, width, height, downscaleLimit);
-    rgba = downscaled.bytes;
-    width = downscaled.width;
-    height = downscaled.height;
+    ({ bytes: rgba, width, height } = downscaleRgba(rgba, width, height, downscaleLimit));
   }
 
   const limit = opts.maxDimension ?? DEFAULT_MAX_DIMENSION;

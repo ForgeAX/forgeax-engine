@@ -25,9 +25,9 @@ import type { BindGroupLayoutDescriptor } from '@forgeax/engine-types';
 import { checkBindGroupOverflow } from '../src/compare-param-schema.js';
 import { compileShader, generateParameterModule } from '../src/index.js';
 import { DEFAULT_STANDARD_PBR_PARAM_SCHEMA } from '../../shader/src/material-schemas.js';
-import { detectCycle } from '../src/cycle-detect.js';
-import { scanDefineConflicts } from '../src/define-scan.js';
-import { mapWasmError } from '../src/error-mapper.js';
+import { detectCycle } from '../src/module-path.js';
+import { scanDefineConflicts } from '../src/conditionals.js';
+import { mapWasmError } from '../src/compile.js';
 import * as compilerModule from '../src/index.js';
 import { REFLECTION_FIXTURES } from '../src/__tests__/reflection.fixtures.js';
 import {
@@ -1245,6 +1245,7 @@ beforeAll(async () => {
     'forgeax_material::surface_sampling': readSrc('surface-sampling.wgsl'),
     'forgeax_material::default_standard_surface': readSrc('default_standard_surface.wgsl'),
     'forgeax_material::standard_physical_inputs': readSrc('material/standard-physical-inputs.wgsl'),
+    'forgeax_material::standard_raster_surface': readSrc('material/standard-raster-surface.wgsl'),
     'forgeax_material::standard_surface_maps': readSrc('material/standard-surface-maps.wgsl'),
     'forgeax_material::slot::surface': readSrc('default_standard_surface.wgsl').replace(
       /^\s*#define_import_path\s+[^\n]+/m,
@@ -1363,7 +1364,12 @@ describe('w4 AC-08 -- three entry shaders uniform variant (STORAGE_BUFFER_AVAILA
   });
 
   it('forgeax::pbr-skin uniform variant compose succeeds', async () => {
-    const entry = stripPragmas(readSrc('default-standard-pbr-skin.wgsl'));
+    const { stockShaderVariants } = await import('../src/stock-shader-families.js');
+    const skinSource = stockShaderVariants('default-standard-pbr.wgsl', readSrc('default-standard-pbr.wgsl'))?.find(
+      (variant) => variant.fileName === 'default-standard-pbr-skin.wgsl',
+    )?.source;
+    if (skinSource === undefined) throw new Error('Missing stock default-standard-pbr-skin.wgsl variant');
+    const entry = stripPragmas(skinSource);
     const r = await compileShader(entry, {
       id: 'forgeax::pbr-skin',
       imports: PBR_ENTRY_IMPORTS,

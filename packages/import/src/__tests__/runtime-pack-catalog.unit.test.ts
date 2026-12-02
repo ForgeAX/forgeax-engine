@@ -6,8 +6,13 @@ import {
   type SamplerAsset,
 } from '@forgeax/engine-types';
 import { expect, it, onTestFinished } from 'vitest';
-import { prepareRuntimePackContent, RuntimePackProducer } from '../runtime-pack';
+import {
+  prepareRuntimePackContent,
+  RuntimePackProducer,
+  type RuntimePackSnapshot,
+} from '../runtime-pack';
 import { parseRuntimePackContent, runtimeGeneratorDefinition } from '../runtime-pack-content';
+import { scriptablePackFingerprint } from '../scriptable-pack-fingerprint';
 
 it('reads saved generator metadata with the retired build option', () => {
   const artifact = preparePackProgram({
@@ -109,3 +114,53 @@ it.each([
   producer.withdraw(content.source.packageId);
   expect(producer.catalogRow(entry.guid)).toBeUndefined();
 });
+
+it('restores the selected output through a deeply nested verified recipe closure', async () => {
+  const packageId = '019ffa97-0000-7000-8000-000000000005';
+  const sampler: SamplerAsset = { kind: 'sampler', minFilter: 'nearest' };
+  const createProducer = () =>
+    new RuntimePackProducer({
+      scopeId: 'deep-recipes',
+      validate: async (state) => ok(new Map(state.rows.map((row) => [row.guid, sampler]))),
+    });
+  const seed = createProducer();
+  const target = createProducer();
+  onTestFinished(() => {
+    seed.dispose();
+    target.dispose();
+  });
+  const leaf = (await prepareRuntimePackContent(packageId, { sampler })).unwrap();
+  const { publication } = (await seed.admit(leaf)).unwrap();
+  const output = publication?.outputs[0];
+  if (!output || !publication) throw new Error('expected a published sampler');
+  const dependent = { ...leaf, dependencies: { [output.guid]: output.digest } };
+  const leafId = scriptablePackFingerprint(leaf);
+  const dependentId = scriptablePackFingerprint(dependent);
+  type Recipes = NonNullable<RuntimePackSnapshot['closure']>['recipes'];
+  const recipes: [string, Recipes[string]][] = [];
+  let previous: string | undefined;
+  for (let i = 0; i < 4096; i++) {
+    const recipe = {
+      content: previous === undefined ? leafId : dependentId,
+      outputs: publication.outputs,
+      dependencies: previous === undefined ? {} : { [output.guid]: previous },
+    };
+    previous = scriptablePackFingerprint(recipe);
+    recipes.push([previous, recipe]);
+  }
+  if (previous === undefined) throw new Error('expected a root recipe');
+  const snapshot: RuntimePackSnapshot = {
+    schemaVersion: 'runtime-pack-source/3',
+    packs: [],
+    instances: [],
+    closure: {
+      contents: { [leafId]: leaf, [dependentId]: dependent },
+      recipes: Object.fromEntries(recipes.reverse()),
+      bindings: {},
+    },
+  };
+  (await target.restore(snapshot)).unwrap();
+  expect(target.rows()).toEqual([]);
+  (await target.restore({ ...snapshot, recipeRoots: [previous] })).unwrap();
+  expect(target.rows().map((row) => row.guid)).toEqual([output.guid]);
+}, 30_000);

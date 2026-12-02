@@ -1,8 +1,15 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { maxOf, minOf, pushAll } from './arrays';
 import { atan2, cos, sin } from './dmath';
-import { type ModelingError, modelingError } from './errors';
-import type { Tuple3 } from './geom';
+import {
+  failedPrecondition,
+  invalidArgument,
+  type ModelingError,
+  modelingError,
+  modelingFailure,
+} from './errors';
+import { add, cross, dot, length as norm, scale, sub, type Tuple3 } from './geom';
+import { pointSegmentDistance3 as segmentDistance } from './model-helpers';
 import {
   approximate,
   checkSurface,
@@ -14,9 +21,16 @@ import {
   surfaceCurvature,
   surfaceDerivatives,
   surfaceDomain,
-  transpose,
+  surfacePoint,
 } from './nurbs';
-import { type PatchSide, surfaceReverse, surfaceSplit } from './nurbs-surface';
+import {
+  frameSurface,
+  PATCH_SIDES,
+  type PatchSide,
+  sidePoint,
+  surfaceReverse,
+  surfaceSplit,
+} from './nurbs-surface';
 import type { OpDiagnostic } from './ops';
 import type { Point2 } from './primitives';
 import type { SurfacePatch } from './surface';
@@ -82,16 +96,6 @@ export interface BlendResult {
   readonly sides: readonly [PatchSide, PatchSide];
 }
 
-const sub = (a: Tuple3, b: Tuple3): Tuple3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-const add = (a: Tuple3, b: Tuple3): Tuple3 => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
-const scale = (a: Tuple3, s: number): Tuple3 => [a[0] * s, a[1] * s, a[2] * s];
-const dot = (a: Tuple3, b: Tuple3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const cross = (a: Tuple3, b: Tuple3): Tuple3 => [
-  a[1] * b[2] - a[2] * b[1],
-  a[2] * b[0] - a[0] * b[2],
-  a[0] * b[1] - a[1] * b[0],
-];
-const norm = (a: Tuple3) => Math.sqrt(dot(a, a));
 const unit = (a: Tuple3): Tuple3 => {
   const l = norm(a);
   return l > 0 ? scale(a, 1 / l) : [0, 0, 0];
@@ -103,40 +107,6 @@ function invalid(expected: string, detail: Record<string, unknown>): ModelingErr
   return modelingError('model-invalid-argument', expected, detail);
 }
 
-/** Reorient so `side` becomes v = v-min. */
-function canonical(s: NurbsSurface, side: PatchSide): NurbsSurface {
-  switch (side) {
-    case 'v0':
-      return s;
-    case 'v1':
-      return surfaceReverse(s, 'v');
-    case 'u0':
-      return transpose(s);
-    case 'u1':
-      return surfaceReverse(transpose(s), 'v');
-  }
-}
-
-function point(s: NurbsSurface, u: number, v: number): Tuple3 {
-  return (surfaceDerivatives(s, u, v, 0)[0] as Tuple3[])[0] as Tuple3;
-}
-
-function sidePoint(s: NurbsSurface, side: PatchSide, f: number): Tuple3 {
-  const [[u0, u1], [v0, v1]] = surfaceDomain(s);
-  switch (side) {
-    case 'u0':
-      return point(s, u0, lerp(v0, v1, f));
-    case 'u1':
-      return point(s, u1, lerp(v0, v1, f));
-    case 'v0':
-      return point(s, lerp(u0, u1, f), v0);
-    case 'v1':
-      return point(s, lerp(u0, u1, f), v1);
-  }
-}
-
-const SIDES: readonly PatchSide[] = ['u0', 'u1', 'v0', 'v1'];
-
 /** Side pairs whose ends and middles coincide (either direction). */
 function sharedSides(
   a: NurbsSurface,
@@ -144,8 +114,8 @@ function sharedSides(
   tolerance: number,
 ): [PatchSide, PatchSide][] {
   const out: [PatchSide, PatchSide][] = [];
-  for (const sa of SIDES)
-    for (const sb of SIDES) {
+  for (const sa of PATCH_SIDES)
+    for (const sb of PATCH_SIDES) {
       const fs = [0, 0.25, 0.5, 0.75, 1];
       const same = fs.every(
         (f) => norm(sub(sidePoint(a, sa, f), sidePoint(b, sb, f))) <= tolerance,
@@ -332,7 +302,7 @@ function solveContact(
   let best = Infinity;
   for (let k = 0; k <= 64; k++) {
     const u = lerp(b0, b1, k / 64);
-    const d = norm(sub(point(B, u, bv0), E));
+    const d = norm(sub(surfacePoint(B, u, bv0), E));
     if (d < best) {
       best = d;
       ubStart = u;
@@ -368,13 +338,10 @@ function solveContact(
   const dB = across(fb.sv, T);
   const opening = angle(dA, dB);
   if (!(opening < (179 * Math.PI) / 180))
-    return err(
-      modelingError(
-        'model-precondition',
-        'the patches meet at a crease (a fillet needs a kink across the shared side)',
-        { station, angle: (opening * 180) / Math.PI },
-        'blend only designed breaks: tangent joints need no fillet',
-      ),
+    return failedPrecondition(
+      'the patches meet at a crease (a fillet needs a kink across the shared side)',
+      { station, angle: (opening * 180) / Math.PI },
+      'blend only designed breaks: tangent joints need no fillet',
     );
   const half = opening / 2;
   const setback = (r * cos(half)) / sin(half);
@@ -453,13 +420,10 @@ function solveContact(
     if (size(held.fx) < size(fx)) ({ x, fx } = held);
   }
   if (!(size(fx) <= 1e-9 * (1 + r)) || x[1] === av1 || x[3] === bv1)
-    return err(
-      modelingError(
-        'model-precondition',
-        'the rolling ball touches both patches inside them',
-        { station, radius: r, residual: size(fx) },
-        'use a smaller radius or wider patches',
-      ),
+    return failedPrecondition(
+      'the rolling ball touches both patches inside them',
+      { station, radius: r, residual: size(fx) },
+      'use a smaller radius or wider patches',
     );
   return ok({
     ua: x[0] as number,
@@ -470,7 +434,7 @@ function solveContact(
     sa,
     sb,
     tangent: T,
-    setback: norm(sub(point(A, x[0] as number, x[1] as number), E)),
+    setback: norm(sub(surfacePoint(A, x[0] as number, x[1] as number), E)),
   });
 }
 
@@ -689,23 +653,21 @@ export function blendSurfaces(
   if (sides === undefined) {
     const found = sharedSides(a, b, tolerance);
     if (found.length !== 1)
-      return err(
-        modelingError(
-          'model-precondition',
-          'the patches share exactly one whole side',
-          { shared: found },
-          'build both patches from one curve network so they share the side, or pass sides',
-        ),
+      return failedPrecondition(
+        'the patches share exactly one whole side',
+        { shared: found },
+        'build both patches from one curve network so they share the side, or pass sides',
       );
     sides = found[0] as [PatchSide, PatchSide];
   } else if (!sharedSides(a, b, tolerance).some(([x, y]) => x === sides?.[0] && y === sides?.[1]))
-    return err(modelingError('model-precondition', 'the given sides coincide', { sides }));
-  const A = canonical(a, sides[0]);
-  let B = canonical(b, sides[1]);
+    return failedPrecondition('the given sides coincide', { sides });
+  const A = frameSurface(a, sides[0], 'v');
+  let B = frameSurface(b, sides[1], 'v');
   const [[a0]] = surfaceDomain(A);
   const [[b0, b1], [bv0]] = surfaceDomain(B);
-  const startA = point(A, a0, surfaceDomain(A)[1][0]);
-  const reversedB = norm(sub(point(B, b0, bv0), startA)) > norm(sub(point(B, b1, bv0), startA));
+  const startA = surfacePoint(A, a0, surfaceDomain(A)[1][0]);
+  const reversedB =
+    norm(sub(surfacePoint(B, b0, bv0), startA)) > norm(sub(surfacePoint(B, b1, bv0), startA));
   if (reversedB) B = surfaceReverse(B, 'u');
   // The trim outlines follow the exact contacts; only the blend is fit, until its contact
   // sides lie within the gap of them.
@@ -804,7 +766,7 @@ function solveBlend(
 function canonicalPoint(S: NurbsSurface, [s, w]: Point2): Tuple3 {
   const [[u0, u1], [v0, v1]] = surfaceDomain(S);
   const c = (x: number) => Math.min(1, Math.max(0, x));
-  return point(S, lerp(u0, u1, c(s)), lerp(v0, v1, c(w)));
+  return surfacePoint(S, lerp(u0, u1, c(s)), lerp(v0, v1, c(w)));
 }
 
 /**
@@ -961,13 +923,6 @@ function seamGap(
   return worst;
 }
 
-function segmentDistance(p: Tuple3, a: Tuple3, b: Tuple3): number {
-  const ab = sub(b, a);
-  const len2 = dot(ab, ab);
-  const t = len2 === 0 ? 0 : Math.max(0, Math.min(1, dot(sub(p, a), ab) / len2));
-  return norm(sub(p, add(a, scale(ab, t))));
-}
-
 /** A fillet between two named patches of one `m.surface` call. */
 export interface SurfaceBlend extends BlendOptions {
   /** Patch names (`SurfacePatch.name`) of the two patches; each name unique in the call. */
@@ -1038,13 +993,11 @@ export function resolveBlends(
     const pb = out[ib] as SurfacePatch;
     const result = blendSurfaces(pa.surface, pb.surface, blend);
     if (!result.ok)
-      return err(
-        modelingError(
-          result.error.code,
-          result.error.expected,
-          { ...result.error.detail, blend: index },
-          result.error.hint,
-        ),
+      return modelingFailure(
+        result.error.code,
+        result.error.expected,
+        { ...result.error.detail, blend: index },
+        result.error.hint,
       );
     out[ia] = withTrims(pa, [result.value.trimA]);
     out[ib] = withTrims(pb, [result.value.trimB]);
@@ -1142,7 +1095,7 @@ function sideJoining(
   b: Tuple3,
   tolerance: number,
 ): { side: PatchSide; at: 0 | 1 } | undefined {
-  for (const side of SIDES)
+  for (const side of PATCH_SIDES)
     for (const at of [0, 1] as const)
       if (
         norm(sub(sidePoint(s, side, at), a)) <= tolerance &&
@@ -1171,7 +1124,7 @@ function carrier(
   c: Tuple3,
   tolerance: number,
 ): { surface: NurbsSurface; side: PatchSide; at: 0 | 1 } | undefined {
-  for (const side of SIDES)
+  for (const side of PATCH_SIDES)
     for (const end of [0, 1] as const) {
       if (norm(sub(sidePoint(s, side, end), c)) > tolerance) continue;
       const f = closestAlong(s, side, p);
@@ -1219,13 +1172,10 @@ function resolveCorner(
   const continuity = corner?.continuity ?? 'G1';
   const setback = corner?.setback;
   if (!(typeof setback === 'number' && Number.isFinite(setback) && setback > 0))
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'a corner setback is a positive number of meters',
-        { corner: index, setback },
-        'setback > 0 (a zero setback leaves a degenerate three-sided corner)',
-      ),
+    return invalidArgument(
+      'a corner setback is a positive number of meters',
+      { corner: index, setback },
+      'setback > 0 (a zero setback leaves a degenerate three-sided corner)',
     );
   if (continuity !== 'G1' && continuity !== 'G2')
     return err(invalid("corner continuity is 'G1' or 'G2'", { corner: index, continuity }));
@@ -1279,13 +1229,10 @@ function resolveCorner(
     return found.length === 1 ? found[0] : undefined;
   };
   if (order.length !== n || faces.length !== n || new Set(faces).size !== n)
-    return err(
-      modelingError(
-        'model-precondition',
-        "the corner's blends run between n faces in one cycle around a vertex",
-        { corner: index, blends: names, faces },
-        'list the blends whose faces meet at one vertex, each face in exactly two of them',
-      ),
+    return failedPrecondition(
+      "the corner's blends run between n faces in one cycle around a vertex",
+      { corner: index, blends: names, faces },
+      'list the blends whose faces meet at one vertex, each face in exactly two of them',
     );
   const at: number[] = [];
   for (const face of faces) {
@@ -1309,13 +1256,10 @@ function resolveCorner(
     const shared = sharedSides(specOf(i).surface, specOf(i + 1).surface, tolerance);
     const pair = shared[0];
     if (shared.length !== 1 || pair === undefined)
-      return err(
-        modelingError(
-          'model-precondition',
-          'neighbouring corner faces share exactly one whole side',
-          { corner: index, faces: [faces[i], faces[(i + 1) % n]], shared },
-          'build the faces from one curve network so each pair shares a side',
-        ),
+      return failedPrecondition(
+        'neighbouring corner faces share exactly one whole side',
+        { corner: index, faces: [faces[i], faces[(i + 1) % n]], shared },
+        'build the faces from one curve network so each pair shares a side',
       );
     nextSide.push(pair[0]);
     prevSide[(i + 1) % n] = pair[1];
@@ -1334,13 +1278,10 @@ function resolveCorner(
       ),
     );
   if (vertex === undefined)
-    return err(
-      modelingError(
-        'model-precondition',
-        "the corner's blends meet at one vertex",
-        { corner: index, faces },
-        'name the blends of the edges that end at one common vertex',
-      ),
+    return failedPrecondition(
+      "the corner's blends meet at one vertex",
+      { corner: index, faces },
+      'name the blends of the edges that end at one common vertex',
     );
   const endAt = (s: NurbsSurface, side: PatchSide): 0 | 1 =>
     norm(sub(sidePoint(s, side, 0), vertex)) <= norm(sub(sidePoint(s, side, 1), vertex)) ? 0 : 1;
@@ -1351,13 +1292,10 @@ function resolveCorner(
     const G = specOf(i + 1).surface;
     const sF = nextSide[i] as PatchSide;
     if (isUSide(sF) === isUSide(prevSide[i] as PatchSide))
-      return err(
-        modelingError(
-          'model-precondition',
-          'the two sides of a corner face at the vertex run along different directions',
-          { corner: index, face: faces[i], sides: [prevSide[i], sF] },
-          'each corner face meets the vertex with one u side and one v side',
-        ),
+      return failedPrecondition(
+        'the two sides of a corner face at the vertex run along different directions',
+        { corner: index, face: faces[i], sides: [prevSide[i], sF] },
+        'each corner face meets the vertex with one u side and one v side',
       );
     const T = leaving(F, sF, endAt(F, sF));
     const intoF = leaving(F, prevSide[i] as PatchSide, endAt(F, prevSide[i] as PatchSide));
@@ -1365,13 +1303,10 @@ function resolveCorner(
     const intoG = leaving(G, otherG, endAt(G, otherG));
     const opening = angle(across(intoF, T), across(intoG, T));
     if (!(opening < (179 * Math.PI) / 180))
-      return err(
-        modelingError(
-          'model-precondition',
-          'the corner faces meet at a crease',
-          { corner: index, blend: blendOf(i).name, angle: opening * DEGREES },
-          'a corner joins blended creases',
-        ),
+      return failedPrecondition(
+        'the corner faces meet at a crease',
+        { corner: index, blend: blendOf(i).name, angle: opening * DEGREES },
+        'a corner joins blended creases',
       );
     const r = blendOf(i).radius as number;
     widths.push((r * cos(opening / 2)) / sin(opening / 2));
@@ -1382,13 +1317,10 @@ function resolveCorner(
     for (const side of [prevSide[i], nextSide[i]] as PatchSide[]) {
       const width = sideLength(specOf(i).surface, side);
       if (!(split < width))
-        return err(
-          modelingError(
-            'model-precondition',
-            'the setback corner fits inside each face (contact width + setback < face extent)',
-            { corner: index, face: faces[i], radius, setback, width, contact: maxOf(widths) },
-            'use a smaller radius or setback, or larger faces',
-          ),
+        return failedPrecondition(
+          'the setback corner fits inside each face (contact width + setback < face extent)',
+          { corner: index, face: faces[i], radius, setback, width, contact: maxOf(widths) },
+          'use a smaller radius or setback, or larger faces',
         );
     }
   // Split each face at the isoparms `split` from the vertex along both of its sides there. The
@@ -1439,7 +1371,7 @@ function resolveCorner(
     strips.push({
       next: isUSide(sN) ? stripAlongV : stripAlongU,
       prev: isUSide(sN) ? stripAlongU : stripAlongV,
-      c: point(F, us, vs),
+      c: surfacePoint(F, us, vs),
     });
     const cu = eu === 0 ? -e : 1 + e;
     const cv = ev === 0 ? -e : 1 + e;
@@ -1462,13 +1394,11 @@ function resolveCorner(
     const b = (strips[(i + 1) % n] as { prev: Strip }).prev;
     const result = blendSurfaces(a.surface, b.surface, options);
     if (!result.ok)
-      return err(
-        modelingError(
-          result.error.code,
-          result.error.expected,
-          { ...result.error.detail, corner: index, blend: blend.name },
-          result.error.hint,
-        ),
+      return modelingFailure(
+        result.error.code,
+        result.error.expected,
+        { ...result.error.detail, corner: index, blend: blend.name },
+        result.error.hint,
       );
     results.push(result.value);
     (trims[i] as Point2[][]).push(result.value.trimA.map(a.map));
@@ -1508,13 +1438,10 @@ function resolveCorner(
           minOf(([0, 1] as const).map((e) => norm(sub(sidePoint(on.surface, on.side, e), p)))),
         );
     if (onA === undefined || onB === undefined)
-      return err(
-        modelingError(
-          'model-precondition',
-          'the face strips end on the blend end section',
-          { corner: index, blend: blendOf(i).name },
-          'parametrize the faces orthogonally to the blended edges',
-        ),
+      return failedPrecondition(
+        'the face strips end on the blend end section',
+        { corner: index, blend: blendOf(i).name },
+        'parametrize the faces orthogonally to the blended edges',
       );
     const atA: 0 | 1 = norm(sub(p0, pa)) <= join ? 0 : 1;
     const turn = (x: Tuple3, y: Tuple3) => 180 - angle(x, y) * DEGREES;
@@ -1530,7 +1457,7 @@ function resolveCorner(
     const tiltOf = (strip: NurbsSurface, c: Tuple3, at: 0 | 1) => {
       const rail = leaving(blend, at === 0 ? 'v0' : 'v1', into);
       let best = 90;
-      for (const side of SIDES)
+      for (const side of PATCH_SIDES)
         for (const e of [0, 1] as const)
           if (norm(sub(sidePoint(strip, side, e), c)) <= join)
             best = Math.min(best, Math.abs(90 - angle(leaving(strip, side, e), rail) * DEGREES));
@@ -1539,13 +1466,10 @@ function resolveCorner(
     const tilt = Math.max(tiltOf(SA, cA, atA), tiltOf(SB, cB, atB));
     const worst = maxOf(kinks);
     if (tilt > 1)
-      return err(
-        modelingError(
-          'model-precondition',
-          'each face isoparm at the corner is orthogonal to the blended edge within 1 degree',
-          { corner: index, blend: blendOf(i).name, tilt, kink: worst },
-          'parametrize the faces orthogonally to the blended edges',
-        ),
+      return failedPrecondition(
+        'each face isoparm at the corner is orthogonal to the blended edge within 1 degree',
+        { corner: index, blend: blendOf(i).name, tilt, kink: worst },
+        'parametrize the faces orthogonally to the blended edges',
       );
     kink = Math.max(kink, worst);
     sides.push([
@@ -1560,13 +1484,11 @@ function resolveCorner(
     ...(meet > 1e-6 ? { tolerance: 2 * meet } : {}),
   });
   if (!fill.ok)
-    return err(
-      modelingError(
-        fill.error.code,
-        fill.error.expected,
-        { ...fill.error.detail, corner: index },
-        fill.error.hint,
-      ),
+    return modelingFailure(
+      fill.error.code,
+      fill.error.expected,
+      { ...fill.error.detail, corner: index },
+      fill.error.hint,
     );
   for (let i = 0; i < n; i++) {
     const spec = specOf(i);

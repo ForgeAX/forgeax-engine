@@ -1,5 +1,5 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { APP_ERROR_HINTS, APP_EXPECTED, AppError } from '../errors';
+import { type AppError, makeAppError } from '../errors';
 
 /** Normal shutdown waits for realm cleanup. Termination is always the final step. */
 export function shutdownWorker(
@@ -22,14 +22,7 @@ export function shutdownWorker(
       resolve(result);
     };
     const failed = (cause: unknown): Result<void, AppError> =>
-      err(
-        new AppError({
-          code: 'app-system-update-failed',
-          expected: APP_EXPECTED['app-system-update-failed'],
-          hint: APP_ERROR_HINTS['app-system-update-failed'],
-          detail: { cause },
-        }),
-      );
+      err(makeAppError('app-system-update-failed', { cause }));
     const receive = (event: MessageEvent<{ kind: string; error?: unknown }>) => {
       if (event.data.kind !== 'disposed') return;
       const error = event.data.error as
@@ -42,11 +35,9 @@ export function shutdownWorker(
       ) {
         finish(
           err(
-            new AppError({
-              code: 'app-execution-deadline-exceeded',
-              expected: APP_EXPECTED['app-execution-deadline-exceeded'],
-              hint: APP_ERROR_HINTS['app-execution-deadline-exceeded'],
-              detail: { phase: 'dispose', timeoutMs: error.detail.timeoutMs },
+            makeAppError('app-execution-deadline-exceeded', {
+              phase: 'dispose',
+              timeoutMs: error.detail.timeoutMs,
             }),
           ),
         );
@@ -55,14 +46,7 @@ export function shutdownWorker(
     const deadline = setTimeout(
       () =>
         finish(
-          err(
-            new AppError({
-              code: 'app-execution-deadline-exceeded',
-              expected: APP_EXPECTED['app-execution-deadline-exceeded'],
-              hint: APP_ERROR_HINTS['app-execution-deadline-exceeded'],
-              detail: { phase: 'dispose', timeoutMs },
-            }),
-          ),
+          err(makeAppError('app-execution-deadline-exceeded', { phase: 'dispose', timeoutMs })),
         ),
       timeoutMs,
     );

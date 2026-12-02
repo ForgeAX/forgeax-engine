@@ -84,126 +84,198 @@ export function rayReferenceFailure(
 
 const uint = (value: number, max = 0xffffffff) =>
   Number.isInteger(value) && value >= 0 && value <= max;
-const finite32 = (value: number) => Number.isFinite(value) && Number.isFinite(Math.fround(value));
+export const finite32 = (value: number) =>
+  Number.isFinite(value) && Number.isFinite(Math.fround(value));
 
-function rayTriangleRows(
-  instances: readonly RayMeshInstance[],
-): Result<number[][], RayReferenceError> {
-  if (instances.length > 1024) return rayReferenceFailure('instance limit exceeded', true);
-  const rows: number[][] = [];
-  const ids = new Set<number>();
-  for (const instance of instances) {
-    const {
-      instanceId,
-      geometryId,
-      materialId,
-      mask,
-      positions: p,
-      indices,
-      transform: m,
-    } = instance;
-    if (
-      !uint(instanceId, 0xfffffffe) ||
-      ids.has(instanceId) ||
-      !uint(geometryId) ||
-      !uint(materialId) ||
-      !uint(mask, 255)
-    )
-      return rayReferenceFailure(
-        'instance identities must be unique; IDs are u32 and masks are u8',
-      );
-    ids.add(instanceId);
-    if (
-      p.length === 0 ||
-      p.length % 3 !== 0 ||
-      indices.length === 0 ||
-      indices.length % 3 !== 0 ||
-      m.length !== 16
-    )
-      return rayReferenceFailure('expected nonempty xyz positions, triangle indices, and a mat4');
-    if (rows.length + indices.length / 3 > RAY_REFERENCE_TRIANGLE_LIMIT)
-      return rayReferenceFailure('triangle limit exceeded', true);
-    if (
-      !Array.from(p).every(finite32) ||
-      !Array.from(m).every(finite32) ||
-      m[3] !== 0 ||
-      m[7] !== 0 ||
-      m[11] !== 0 ||
-      m[15] !== 1
-    )
-      return rayReferenceFailure('positions and affine transforms must be finite f32');
-    const det =
-      item(m, 0) * (item(m, 5) * item(m, 10) - item(m, 9) * item(m, 6)) -
-      item(m, 4) * (item(m, 1) * item(m, 10) - item(m, 9) * item(m, 2)) +
-      item(m, 8) * (item(m, 1) * item(m, 6) - item(m, 5) * item(m, 2));
-    if (!Number.isFinite(det) || det === 0) return rayReferenceFailure('singular transform');
-    for (let primitive = 0; primitive < indices.length / 3; primitive++) {
-      const row: number[] = [];
-      for (let vertex = 0; vertex < 3; vertex++) {
-        const index = item(indices, primitive * 3 + vertex);
-        if (!uint(index) || index * 3 + 2 >= p.length)
-          return rayReferenceFailure('index outside positions');
-        const x = item(p, index * 3),
-          y = item(p, index * 3 + 1),
-          z = item(p, index * 3 + 2);
-        for (let axis = 0; axis < 3; axis++)
-          row.push(
-            Math.fround(
-              item(m, axis) * x +
-                item(m, 4 + axis) * y +
-                item(m, 8 + axis) * z +
-                item(m, 12 + axis),
-            ),
-          );
-        row.push(0);
-      }
-      if (!row.every(finite32)) return rayReferenceFailure('world position overflow');
-      const ab = [
-        item(row, 4) - item(row, 0),
-        item(row, 5) - item(row, 1),
-        item(row, 6) - item(row, 2),
-      ];
-      const ac = [
-        item(row, 8) - item(row, 0),
-        item(row, 9) - item(row, 1),
-        item(row, 10) - item(row, 2),
-      ];
-      // Zero-area source primitives have no coverage. Preserve IDs and counts, but
-      // mark them inactive just as a hardware triangle AS does.
-      const activeMask = cross(ab, ac).every((v) => v === 0) ? 0 : mask;
-      rows.push([...row, instanceId, geometryId, primitive, materialId, activeMask, 0, 0, 0]);
-    }
-  }
-  return ok(rows);
+export function finiteF32Array(values: ArrayLike<number>): boolean {
+  for (let i = 0; i < values.length; i++) if (!finite32(values[i] ?? NaN)) return false;
+  return true;
 }
 
-function packRayTriangles(rows: readonly number[][], order?: Uint32Array): RayRasterTriangles {
-  // One unreachable dummy element keeps WebGPU runtime arrays bindable for an empty scene.
-  const triangles = new Uint8Array(Math.max(1, rows.length) * RAY_TRIANGLE_STRIDE);
-  const tv = new DataView(triangles.buffer);
-  for (let i = 0; i < rows.length; i++) {
-    const row = item(rows, order === undefined ? i : item(order, i));
-    row.forEach((v, j) => {
-      if (j < 12) tv.setFloat32(i * 80 + j * 4, v, true);
-      else tv.setUint32(i * 80 + j * 4, v, true);
-    });
+function finiteAffine(matrix: ArrayLike<number>): boolean {
+  return (
+    finiteF32Array(matrix) &&
+    matrix[3] === 0 &&
+    matrix[7] === 0 &&
+    matrix[11] === 0 &&
+    matrix[15] === 1
+  );
+}
+
+export interface RayRasterSection {
+  readonly indexOffset: number;
+  readonly indexCount: number;
+}
+
+function triangleRangeValid(first: number, count: number, length: number): boolean {
+  return (
+    Number.isSafeInteger(first) &&
+    first >= 0 &&
+    first % 3 === 0 &&
+    Number.isSafeInteger(count) &&
+    count > 0 &&
+    count % 3 === 0 &&
+    first + count <= length
+  );
+}
+
+function buildTriangleBuffer(
+  instances: readonly RayMeshInstance[],
+): Result<RayRasterTriangles, RayReferenceError> {
+  if (instances.length > 1024) return rayReferenceFailure('instance limit exceeded', true);
+  const parts: Uint8Array[] = [];
+  const ids = new Set<number>();
+  let triangleCount = 0;
+  for (const instance of instances) {
+    if (ids.has(instance.instanceId)) return invalidInstanceIdentity();
+    ids.add(instance.instanceId);
+    const part = checkedTriangleBuffer(
+      instance,
+      undefined,
+      RAY_REFERENCE_TRIANGLE_LIMIT - triangleCount,
+    );
+    if (!part.ok) return part;
+    parts.push(part.value);
+    triangleCount += part.value.byteLength / RAY_TRIANGLE_STRIDE;
   }
-  return { triangles, triangleCount: rows.length };
+  if (parts.length === 1) return ok({ triangles: item(parts, 0), triangleCount });
+  // One unreachable dummy row keeps an empty snapshot bindable by WebGPU.
+  const triangles = new Uint8Array(Math.max(1, triangleCount) * RAY_TRIANGLE_STRIDE);
+  let offset = 0;
+  for (const part of parts) {
+    triangles.set(part, offset);
+    offset += part.byteLength;
+  }
+  return ok({ triangles, triangleCount });
+}
+
+function checkedTriangleBuffer(
+  instance: RayMeshInstance,
+  section: RayRasterSection | undefined,
+  remainingTriangles: number,
+) {
+  const {
+    instanceId,
+    geometryId,
+    materialId,
+    mask,
+    positions: p,
+    indices,
+    transform: m,
+  } = instance;
+  if (!uint(instanceId, 0xfffffffe) || !uint(geometryId) || !uint(materialId) || !uint(mask, 255))
+    return invalidInstanceIdentity();
+  const first = section?.indexOffset ?? 0,
+    count = section?.indexCount ?? indices.length;
+  if (
+    p.length === 0 ||
+    p.length % 3 !== 0 ||
+    !triangleRangeValid(first, count, indices.length) ||
+    m.length !== 16
+  )
+    return rayReferenceFailure('expected nonempty xyz positions, triangle indices, and a mat4');
+  if (count / 3 > remainingTriangles) return rayReferenceFailure('triangle limit exceeded', true);
+  if (!finiteF32Array(p) || !finiteAffine(m))
+    return rayReferenceFailure('positions and affine transforms must be finite f32');
+  const det =
+    item(m, 0) * (item(m, 5) * item(m, 10) - item(m, 9) * item(m, 6)) -
+    item(m, 4) * (item(m, 1) * item(m, 10) - item(m, 9) * item(m, 2)) +
+    item(m, 8) * (item(m, 1) * item(m, 6) - item(m, 5) * item(m, 2));
+  if (!Number.isFinite(det) || det === 0) return rayReferenceFailure('singular transform');
+  return writeTriangleBuffer(instance, first, count);
+}
+
+function invalidInstanceIdentity() {
+  return rayReferenceFailure('instance identities must be unique; IDs are u32 and masks are u8');
+}
+
+function writeTriangleBuffer(instance: RayMeshInstance, first: number, count: number) {
+  const { positions, indices, transform } = instance;
+  const bytes = new Uint8Array((count / 3) * RAY_TRIANGLE_STRIDE);
+  const out = new DataView(bytes.buffer);
+  for (
+    let index = first, base = 0;
+    index < first + count;
+    index += 3, base += RAY_TRIANGLE_STRIDE
+  ) {
+    let valid = true;
+    for (let vertex = 0; vertex < 3; vertex++) {
+      const id = item(indices, index + vertex);
+      if (!uint(id) || id * 3 + 2 >= positions.length)
+        return rayReferenceFailure('index outside positions');
+      const x = item(positions, id * 3),
+        y = item(positions, id * 3 + 1),
+        z = item(positions, id * 3 + 2);
+      for (let axis = 0; axis < 3; axis++) {
+        const world = Math.fround(
+          item(transform, axis) * x +
+            item(transform, 4 + axis) * y +
+            item(transform, 8 + axis) * z +
+            item(transform, 12 + axis),
+        );
+        if (!Number.isFinite(world)) valid = false;
+        out.setFloat32(base + vertex * 16 + axis * 4, world, true);
+      }
+    }
+    if (!valid) return rayReferenceFailure('world position overflow');
+    const x = out.getFloat32(base, true),
+      y = out.getFloat32(base + 4, true),
+      z = out.getFloat32(base + 8, true);
+    const abx = out.getFloat32(base + 16, true) - x,
+      aby = out.getFloat32(base + 20, true) - y,
+      abz = out.getFloat32(base + 24, true) - z;
+    const acx = out.getFloat32(base + 32, true) - x,
+      acy = out.getFloat32(base + 36, true) - y,
+      acz = out.getFloat32(base + 40, true) - z;
+    // Degenerate primitives keep their source identities with zero traversal coverage.
+    const degenerate =
+      aby * acz === abz * acy && abz * acx === abx * acz && abx * acy === aby * acx;
+    out.setUint32(base + 48, instance.instanceId, true);
+    out.setUint32(base + 52, instance.geometryId, true);
+    out.setUint32(base + 56, index / 3, true);
+    out.setUint32(base + 60, instance.materialId, true);
+    out.setUint32(base + 64, degenerate ? 0 : instance.mask, true);
+  }
+  return ok(bytes);
+}
+
+/** Reorder complete GPU rows in place; the BVH no longer needs its permutation. */
+function orderTriangleBuffer(triangles: Uint8Array, order: Uint32Array) {
+  const words = new Uint32Array(triangles.buffer, triangles.byteOffset, triangles.byteLength / 4);
+  const stride = RAY_TRIANGLE_STRIDE / 4;
+  const saved = new Uint32Array(stride);
+  for (let first = 0; first < order.length; first++) {
+    let source = item(order, first);
+    if (source === first) continue;
+    for (let word = 0; word < stride; word++) saved[word] = item(words, first * stride + word);
+    let target = first;
+    while (source !== first) {
+      words.copyWithin(target * stride, source * stride, (source + 1) * stride);
+      order[target] = target;
+      target = source;
+      source = item(order, target);
+    }
+    words.set(saved, target * stride);
+    order[target] = target;
+  }
 }
 
 /** Raster submissions keep author primitive order, including the first winner at equal depth. */
 export function buildRayRasterTriangles(
   instance: RayMeshInstance,
+  section?: RayRasterSection,
 ): Result<RayRasterTriangles, RayReferenceError> {
-  const rows = rayTriangleRows([instance]);
-  return rows.ok ? ok(packRayTriangles(rows.value)) : rows;
+  const part = checkedTriangleBuffer(instance, section, RAY_REFERENCE_TRIANGLE_LIMIT);
+  return part.ok
+    ? ok({ triangles: part.value, triangleCount: part.value.byteLength / RAY_TRIANGLE_STRIDE })
+    : part;
 }
 
 /** Builds a deterministic binned-SAH BVH in depth-first order. Never borrows caller arrays. */
 export function buildRayReferenceScene(
   instances: readonly RayMeshInstance[],
 ): Result<RayReferenceScene, RayReferenceError> {
-  const result = rayTriangleRows(instances);
+  const result = buildTriangleBuffer(instances);
   if (!result.ok) return result;
   const { nodes, order } = buildBinnedBvh(result.value);
   const nodeBytes = new Uint8Array(Math.max(1, nodes.length) * RAY_NODE_STRIDE);
@@ -219,8 +291,12 @@ export function buildRayReferenceScene(
     nv.setUint32(i * 48 + 36, n.right, true);
     nv.setUint32(i * 48 + 40, n.axis, true);
   });
-  return ok({ ...packRayTriangles(result.value, order), nodes: nodeBytes });
+  orderTriangleBuffer(result.value.triangles, order);
+  return ok({ ...result.value, nodes: nodeBytes });
 }
+
+const finiteVector = (v: ReferenceRay['origin']) =>
+  v.length === 3 && finite32(v[0]) && finite32(v[1]) && finite32(v[2]);
 
 export function packReferenceRays(
   rays: readonly ReferenceRay[],
@@ -230,21 +306,26 @@ export function packReferenceRays(
   const bytes = new Uint8Array(rays.length * RAY_INPUT_STRIDE),
     view = new DataView(bytes.buffer);
   for (let i = 0; i < rays.length; i++) {
-    const r = item(rays, i);
+    const { origin, direction, tMin, tMax, mask } = item(rays, i);
     if (
-      r.origin.length !== 3 ||
-      r.direction.length !== 3 ||
-      ![...r.origin, ...r.direction, r.tMin, r.tMax].every(finite32) ||
-      r.direction.every((v) => Math.fround(v) === 0) ||
-      r.tMin < 0 ||
-      Math.fround(r.tMax) <= Math.fround(r.tMin) ||
-      !uint(r.mask, 255)
+      !finiteVector(origin) ||
+      !finiteVector(direction) ||
+      direction.every((v) => Math.fround(v) === 0) ||
+      !finite32(tMin) ||
+      !finite32(tMax) ||
+      tMin < 0 ||
+      Math.fround(tMax) <= Math.fround(tMin) ||
+      !uint(mask, 255)
     )
       return rayReferenceFailure(`invalid ray ${i}`);
-    [...r.origin, r.tMin, ...r.direction, r.tMax].forEach((v, j) => {
-      view.setFloat32(i * 48 + j * 4, v, true);
-    });
-    view.setUint32(i * 48 + 32, r.mask, true);
+    const offset = i * RAY_INPUT_STRIDE;
+    for (let axis = 0; axis < 3; axis++) {
+      view.setFloat32(offset + axis * 4, item(origin, axis), true);
+      view.setFloat32(offset + 16 + axis * 4, item(direction, axis), true);
+    }
+    view.setFloat32(offset + 12, tMin, true);
+    view.setFloat32(offset + 28, tMax, true);
+    view.setUint32(offset + 32, mask, true);
   }
   return ok(bytes);
 }
@@ -338,17 +419,22 @@ const BVH_BINS = 16;
 const BVH_SAH_DEPTH = 40;
 
 /** Binned surface-area-heuristic split by centroid; median split when SAH has no choice. */
-function buildBinnedBvh(rows: readonly number[][]): { nodes: BvhNode[]; order: Uint32Array } {
-  const count = rows.length;
+function buildBinnedBvh(packed: RayRasterTriangles): { nodes: BvhNode[]; order: Uint32Array } {
+  const count = packed.triangleCount;
+  const data = new DataView(
+    packed.triangles.buffer,
+    packed.triangles.byteOffset,
+    packed.triangles.byteLength,
+  );
   const lo = new Float64Array(count * 3);
   const hi = new Float64Array(count * 3);
   const center = new Float64Array(count * 3);
   for (let t = 0; t < count; t++) {
-    const row = item(rows, t);
     for (let axis = 0; axis < 3; axis++) {
-      const a = item(row, axis),
-        b = item(row, 4 + axis),
-        c = item(row, 8 + axis);
+      const offset = t * RAY_TRIANGLE_STRIDE + axis * 4;
+      const a = data.getFloat32(offset, true),
+        b = data.getFloat32(offset + 16, true),
+        c = data.getFloat32(offset + 32, true);
       lo[t * 3 + axis] = Math.min(a, b, c);
       hi[t * 3 + axis] = Math.max(a, b, c);
       center[t * 3 + axis] = (a + b + c) / 3;

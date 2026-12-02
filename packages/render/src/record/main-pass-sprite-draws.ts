@@ -1,4 +1,5 @@
 import type { VertexLayoutProjection } from '@forgeax/engine-geometry';
+import { getOrInit } from '../assembly/bgl-helpers';
 import { meshSsboBufferBinding } from '../assembly/mesh-ssbo-grow';
 import { PassMeshVertexBindings } from '../device/mesh-vertex-streams';
 import { viewForPipeline } from '../environment/bindings';
@@ -29,6 +30,7 @@ import { ok } from '@forgeax/engine-types';
 import type { GpuBuffer } from '../gpu-resource';
 import { SPRITE_PREMULTIPLIED_ALPHA_BLEND } from '../materials';
 import { SPRITE_PASS_PER_INSTANCE_REGION_VARIANT_SET } from '../pbr-pipeline';
+import { forwardDirectOutputActive } from '../pipeline/standard-profile';
 import { standardTopologyVariantSet } from '../pipeline-spec';
 import type { DispatchList } from '../render-system-extract';
 import { renderWorldFor } from '../world/render-world';
@@ -38,7 +40,7 @@ import {
   resolveGeometryInstanceBuffer,
   resolveGeometryInstancesBindGroup,
 } from './main-pass-geometry';
-import { MESH_PER_ENTITY_STRIDE, MeshDrawUploads } from './mesh-ssbo';
+import { type FoldDraw, MESH_PER_ENTITY_STRIDE, MeshDrawUploads } from './mesh-ssbo';
 import type { _InternalRenderPipelineContext } from './render-context';
 
 /**
@@ -123,104 +125,89 @@ export function recordSpritePass(
     viewBindGroupDynamicOffset = 0,
     splitLdrSprite,
   } = c;
+  if (!splitLdrSprite) return;
   const clusteredLighting = c.standardLighting?.kind === 'clustered';
   const packedSprite = clusteredLighting && !runtime.device.caps.storageBuffer;
-  // The split pass is also used by the no-tone linear-LDR route. That route
-  // keeps transparent draws in the graph-owned rgba16float attachment, so
-  // sprite shaders must use their linear/HDR fragment entry point even though
-  // the camera itself has no tone map enabled.
+  // The linear-LDR route can also draw sprites into a floating-point scene target.
+  const target = transparentPassColorFormat(c, pipelineState);
   const spriteIsHdr =
-    c.tonemapActive || transparentPassColorFormat(c, pipelineState) === 'rgba16float';
-  if (splitLdrSprite) {
-    pass.setBindGroup(0, viewBindGroup as BindGroup, [viewBindGroupDynamicOffset]);
+    c.tonemapActive ||
+    forwardDirectOutputActive(c.frameState.cameraStandardProfile) ||
+    target === 'rgba16float' ||
+    target === 'rg11b10ufloat';
+  pass.setBindGroup(0, viewBindGroup as BindGroup, [viewBindGroupDynamicOffset]);
 
-    const spritePremulBlend: MaterialRenderState = {
-      depthWriteEnabled: false,
-      depthCompare: 'less-equal',
-      cullMode: 'none',
-      blend: SPRITE_PREMULTIPLIED_ALPHA_BLEND,
-    };
-    const resolveSpritePipeline = (
-      lit: boolean,
-      perInstanceRegion: boolean,
-      layout?: VertexLayoutProjection,
-    ): RenderPipeline | null => {
-      const topologyVariant = standardTopologyVariantSet(
-        c.standardLighting,
-        lit && runtime.device.caps.storageBuffer,
-        false,
-      );
-      const variant = lit
-        ? topologyVariant
-        : packedSprite
-          ? `${topologyVariant}+PER_INSTANCE_REGION=${perInstanceRegion}`
-          : perInstanceRegion
-            ? SPRITE_PASS_PER_INSTANCE_REGION_VARIANT_SET
-            : undefined;
-      return (
-        runtime.getMaterialShaderPipeline?.(
-          lit ? 'forgeax::sprite-lit' : 'forgeax::sprite',
-          spriteIsHdr,
-          spritePremulBlend,
-          'triangle-list',
-          undefined,
-          variant,
-          'forward',
-          undefined,
-          msaaActive ? 4 : 1,
-          transparentPassColorFormat(
-            c,
-            lit || perInstanceRegion ? undefined : pipelineState,
-          ) as GPUTextureFormat,
-          undefined,
-          undefined,
-          undefined,
-          layout,
-        ) ?? null
-      );
-    };
-    const spritePH = resolveSpritePipeline(false, false);
-    const spritePHWithRegion = resolveSpritePipeline(false, true);
-    const spriteLitPH = resolveSpritePipeline(true, false);
-
-    let spriteUnavailableReported = false;
-    const reportSpriteUnavailable = (): void => {
-      if (spriteUnavailableReported) return;
-      spriteUnavailableReported = true;
-      runtime.errorRegistry.fire(
-        new RhiError({
-          code: 'shader-compile-failed',
-          expected:
-            'manifest entries include sprite.wgsl + the engine triple (pbr + unlit + tonemap)',
-          hint: 'publish a shader manifest containing sprite.wgsl, pbr.wgsl, unlit.wgsl, and tonemap.wgsl',
-        }),
-      );
-    };
-
-    recordSpriteEntityDraws(
-      c,
-      pass,
-      matchedIndices,
-      resolveMaterialBinding,
-      spritePH,
-      spritePHWithRegion,
-      spriteLitPH,
-      resolveSpritePipeline,
-      reportSpriteUnavailable,
+  const spritePremulBlend: MaterialRenderState = {
+    depthWriteEnabled: false,
+    depthCompare: 'less-equal',
+    cullMode: 'none',
+    blend: SPRITE_PREMULTIPLIED_ALPHA_BLEND,
+  };
+  const resolveSpritePipeline = (
+    lit: boolean,
+    perInstanceRegion: boolean,
+    layout?: VertexLayoutProjection,
+  ): RenderPipeline | null => {
+    const topologyVariant = standardTopologyVariantSet(
+      c.standardLighting,
+      lit && runtime.device.caps.storageBuffer,
+      false,
     );
-
-    // Keep program, geometry, bindings and dynamic offsets on the common draw path.
-    recordSpriteTransparentPbrDraws(
-      c,
-      pass,
-      matchedIndices,
-      materialSlotIndices,
-      sampleCount,
-      resolveMaterialBinding,
-      meshGroup2,
-      selectedDispatch,
+    const variant = lit
+      ? topologyVariant
+      : packedSprite
+        ? `${topologyVariant}+PER_INSTANCE_REGION=${perInstanceRegion}`
+        : perInstanceRegion
+          ? SPRITE_PASS_PER_INSTANCE_REGION_VARIANT_SET
+          : undefined;
+    return (
+      runtime.getMaterialShaderPipeline?.(
+        lit ? 'forgeax::sprite-lit' : 'forgeax::sprite',
+        spriteIsHdr,
+        spritePremulBlend,
+        'triangle-list',
+        undefined,
+        variant,
+        'forward',
+        undefined,
+        msaaActive ? 4 : 1,
+        transparentPassColorFormat(
+          c,
+          lit || perInstanceRegion ? undefined : pipelineState,
+        ) as GPUTextureFormat,
+        undefined,
+        undefined,
+        undefined,
+        layout,
+      ) ?? null
     );
-  }
+  };
+  const spritePH = resolveSpritePipeline(false, false);
+  const spritePHWithRegion = resolveSpritePipeline(false, true);
+  const spriteLitPH = resolveSpritePipeline(true, false);
+
+  recordSpriteEntityDraws(
+    c,
+    pass,
+    matchedIndices,
+    resolveMaterialBinding,
+    spritePH,
+    spritePHWithRegion,
+    spriteLitPH,
+    resolveSpritePipeline,
+  );
+
+  // Keep program, geometry, bindings and dynamic offsets on the common draw path.
+  recordSpriteTransparentPbrDraws(
+    c,
+    pass,
+    matchedIndices,
+    materialSlotIndices,
+    sampleCount,
+    resolveMaterialBinding,
+    meshGroup2,
+    selectedDispatch,
+  );
 }
 
 /** Non-sprite transparent Passes use the same geometry and binding owner as opaque draws. */
@@ -243,14 +230,8 @@ function recordSpriteTransparentPbrDraws(
       (matchedIndices === null || matchedIndices.has(entry.renderableIndex)),
   );
   const matched = new Map<number, Set<number>>();
-  const add = (index: number, handle: number) => {
-    let handles = matched.get(index);
-    if (handles === undefined) {
-      handles = new Set();
-      matched.set(index, handles);
-    }
-    handles.add(handle);
-  };
+  const add = (index: number, handle: number) =>
+    getOrInit(matched, index, () => new Set()).add(handle);
   if (passes !== undefined) {
     for (const entry of passes) add(entry.renderableIndex, entry.materialHandle);
   } else {
@@ -310,6 +291,23 @@ function bindSpriteView(
     ]);
 }
 
+function fireSpriteShaderUnavailable(
+  runtime: _InternalRenderPipelineContext['runtime'],
+  isSpriteLit: boolean,
+): void {
+  runtime.errorRegistry.fire(
+    new RhiError({
+      code: 'shader-compile-failed',
+      expected: isSpriteLit
+        ? 'manifest entries include sprite.wgsl + sprite-lit.wgsl (when sprite-lit materials are used) + the engine triple (pbr + unlit + tonemap)'
+        : 'manifest entries include sprite.wgsl + the engine triple (pbr + unlit + tonemap)',
+      hint: isSpriteLit
+        ? 'publish a shader manifest containing sprite.wgsl, sprite-lit.wgsl when used, pbr.wgsl, unlit.wgsl, and tonemap.wgsl'
+        : 'publish a shader manifest containing sprite.wgsl, pbr.wgsl, unlit.wgsl, and tonemap.wgsl',
+    }),
+  );
+}
+
 function recordSpriteEntityDraws(
   c: _InternalRenderPipelineContext,
   pass: RhiRenderPassEncoder,
@@ -323,10 +321,15 @@ function recordSpriteEntityDraws(
     perInstanceRegion: boolean,
     layout?: VertexLayoutProjection,
   ) => RenderPipeline | null,
-  reportSpriteUnavailable: () => void,
 ): void {
   const { runtime, world, pipelineState, validatedOrdered, foldDispatchPlan, materialSlotIndices } =
     c;
+  let spriteUnavailableReported = false;
+  const reportUnavailable = (lit: boolean): void => {
+    if (!lit && spriteUnavailableReported) return;
+    if (!lit) spriteUnavailableReported = true;
+    fireSpriteShaderUnavailable(runtime, lit);
+  };
   const materialAddress: MaterialBindingAddress = {
     byteOffset: 0,
     dynamicOffsetCount: 1,
@@ -406,26 +409,7 @@ function recordSpriteEntityDraws(
     const mesh = spriteEntry.mesh;
     const activeSpritePH = pipelineForMesh(mesh, isSpriteLit, perInstanceRegion);
     if (activeSpritePH === null) {
-      // Variant not yet compiled — for PER_INSTANCE_REGION=true the
-      // variant cache fill is async on first use (mirrors the
-      // spritePH===null guard above); falling back to the non-region
-      // variant would render black quads (region read returns 0).
-      // For sprite-lit the manifest may lack sprite-lit.wgsl; either
-      // way fail-safe-skip is the closest the renderer can get to
-      // "show nothing visibly wrong" without ending the sprite pass
-      // (which would drop remaining sprite entities for the frame).
-      if (!isSpriteLit) {
-        reportSpriteUnavailable();
-      } else {
-        runtime.errorRegistry.fire(
-          new RhiError({
-            code: 'shader-compile-failed',
-            expected:
-              'manifest entries include sprite.wgsl + sprite-lit.wgsl (when sprite-lit materials are used) + the engine triple (pbr + unlit + tonemap)',
-            hint: 'publish a shader manifest containing sprite.wgsl, sprite-lit.wgsl when used, pbr.wgsl, unlit.wgsl, and tonemap.wgsl',
-          }),
-        );
-      }
+      reportUnavailable(isSpriteLit);
       continue;
     }
     if (lastSpritePipelineHandle !== activeSpritePH) {
@@ -500,36 +484,35 @@ function recordSpriteEntityDraws(
 function spriteEntityInstanceDraws(
   c: _InternalRenderPipelineContext,
   spriteEntry: ValidatedRenderable,
-  foldHeadBucket: import('./mesh-ssbo').FoldDraw | undefined,
+  foldHeadBucket: FoldDraw | undefined,
 ): ReturnType<typeof resolveGeometryInstanceBuffer> {
-  const { pipelineState } = c;
-  const spriteInst = spriteEntry.source.instances;
-  const identity = pipelineState.identityInstanceBuffer;
-  const identityDraws = [
-    {
-      instanceBuffer: identity,
-      instanceBindGroup: resolveGeometryInstancesBindGroup(c, identity, undefined),
-      probeOffset: -1,
-      instanceCount: 1,
-    },
-  ];
-  const folded = foldHeadBucket !== undefined && spriteInst === undefined;
-  const foldBuffer = folded
-    ? resolveFoldInstanceBuffer(c, foldHeadBucket, spriteEntry.renderableIndex)
-    : undefined;
-  if (folded && foldBuffer === null) return null;
-  const instanceDraws: ReturnType<typeof resolveGeometryInstanceBuffer> =
-    foldBuffer === undefined || foldBuffer === null
-      ? resolveGeometryInstanceBuffer(c, spriteEntry, identityDraws, false)
+  if (foldHeadBucket !== undefined && spriteEntry.source.instances === undefined) {
+    const foldBuffer = resolveFoldInstanceBuffer(c, foldHeadBucket, spriteEntry.renderableIndex);
+    return foldBuffer === null
+      ? null
       : [
           {
             instanceBuffer: foldBuffer,
             instanceBindGroup: resolveGeometryInstancesBindGroup(c, foldBuffer, undefined),
             probeOffset: -1,
-            instanceCount: foldHeadBucket?.bucketSize ?? 0,
+            instanceCount: foldHeadBucket.bucketSize,
           },
         ];
-  return instanceDraws;
+  }
+  const identity = c.pipelineState.identityInstanceBuffer;
+  return resolveGeometryInstanceBuffer(
+    c,
+    spriteEntry,
+    [
+      {
+        instanceBuffer: identity,
+        instanceBindGroup: resolveGeometryInstancesBindGroup(c, identity, undefined),
+        probeOffset: -1,
+        instanceCount: 1,
+      },
+    ],
+    false,
+  );
 }
 
 function transparentPassColorFormat(

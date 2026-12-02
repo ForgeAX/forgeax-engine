@@ -11,7 +11,7 @@ import {
 import type { RenderFrameState } from '../record/frame-snapshot';
 import type { _InternalRenderPipelineContext } from '../record/render-context';
 import type { CameraSnapshot } from '../render-contract';
-import type { RenderPipelineTarget } from '../render-pipeline';
+import { importHistorySurface, type RenderPipelineTarget } from '../render-pipeline';
 import {
   type AmbientOcclusionSettings,
   GTAO_HISTORY_PARAMETER_COUNT,
@@ -234,20 +234,7 @@ export function importGtaoHistory(
   ): Result<RenderPipelineTarget, RenderGraphError> {
     const slot = (frame: import('../render-pipeline').RenderPipelineFrame) =>
       resolve(frame as _InternalRenderPipelineContext).slot(write);
-    const texture = graph.importTexture(
-      name,
-      { format: 'r8unorm', size, usage: USAGE },
-      (frame) => slot(frame).texture,
-    );
-    if (!texture.ok) return texture;
-    const view = graph.importView(
-      texture.value,
-      { label: `${name}.view`, dimension: '2d' },
-      (frame) => slot(frame).view,
-    );
-    return view.ok
-      ? ok({ texture: texture.value, view: view.value, format: 'r8unorm', sampleCount: 1 })
-      : view;
+    return importHistorySurface(graph, name, { format: 'r8unorm', size, usage: USAGE }, slot);
   }
   const previous = importSlot('gtao-history-previous', false);
   if (!previous.ok) return previous;

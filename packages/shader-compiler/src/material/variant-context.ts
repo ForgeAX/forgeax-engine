@@ -46,6 +46,7 @@ export function lowerMaterialVariantContext(
     VISIBLE_SURFACE_AVAILABLE: context.visibleSurface === true,
     CLIPPING_PLANES: context.viewClipping === true,
     LOD_DITHER: context.lodCoverage === true,
+    FORWARD_INLINE_SSR: context.inlineReflection === true,
   });
 }
 

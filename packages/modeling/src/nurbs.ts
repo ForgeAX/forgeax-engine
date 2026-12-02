@@ -1,6 +1,11 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { maxOf } from './arrays';
-import { type ModelingError, modelingError } from './errors';
+import {
+  degenerateGeometry,
+  failedPrecondition,
+  type ModelingError,
+  modelingError,
+} from './errors';
 import type { Tuple3 } from './geom';
 import { fairSurface, fitSurface } from './nurbs-fit';
 import { matchSurfaces } from './nurbs-match';
@@ -113,6 +118,13 @@ function checkPoint(name: string, p: Tuple3, w: number): Result<void, ModelingEr
 const curveCache = new WeakMap<NurbsCurve, H>();
 const surfaceCache = new WeakMap<NurbsSurface, H>();
 
+function writeControl(h: H, offset: number, p: Tuple3, w: number): void {
+  h[offset] = p[0] * w;
+  h[offset + 1] = p[1] * w;
+  h[offset + 2] = p[2] * w;
+  h[offset + 3] = w;
+}
+
 function curveH(curve: NurbsCurve): H {
   const cached = curveCache.get(curve);
   if (cached !== undefined) return cached;
@@ -121,32 +133,32 @@ function curveH(curve: NurbsCurve): H {
   for (let i = 0; i < n; i++) {
     const p = curve.points[i] as Tuple3;
     const w = curve.weights?.[i] ?? 1;
-    h.set([p[0] * w, p[1] * w, p[2] * w, w], 4 * i);
+    writeControl(h, 4 * i, p, w);
   }
   curveCache.set(curve, h);
   return h;
 }
 
-function fromH(h: H, count: number): { points: Tuple3[]; weights: number[]; rational: boolean } {
-  const points: Tuple3[] = [];
-  const weights: number[] = [];
-  let rational = false;
+function hasWeights(h: H, count: number): boolean {
+  for (let offset = 3; offset < 4 * count; offset += 4) if (h[offset] !== 1) return true;
+  return false;
+}
+
+function controlRow(h: H, start: number, count: number, weights?: number[]): Tuple3[] {
+  const points = new Array<Tuple3>(count);
   for (let i = 0; i < count; i++) {
-    const w = h[4 * i + 3] as number;
-    points.push([
-      (h[4 * i] as number) / w,
-      (h[4 * i + 1] as number) / w,
-      (h[4 * i + 2] as number) / w,
-    ]);
-    weights.push(w);
-    if (w !== 1) rational = true;
+    const offset = 4 * (start + i);
+    points[i] = rationalPoint(h, offset);
+    if (weights !== undefined) weights[i] = h[offset + 3] as number;
   }
-  return { points, weights, rational };
+  return points;
 }
 
 function curveFromH(degree: number, knots: readonly number[], h: H): NurbsCurve {
-  const { points, weights, rational } = fromH(h, h.length / 4);
-  return rational
+  const count = h.length / 4;
+  const weights = hasWeights(h, count) ? new Array<number>(count) : undefined;
+  const points = controlRow(h, 0, count, weights);
+  return weights
     ? { degree, points, weights, knots: [...knots] }
     : { degree, points, knots: [...knots] };
 }
@@ -161,7 +173,7 @@ export function surfaceH(s: NurbsSurface): H {
     for (let j = 0; j < nv; j++) {
       const p = (s.points[i] as readonly Tuple3[])[j] as Tuple3;
       const w = s.weights?.[i]?.[j] ?? 1;
-      h.set([p[0] * w, p[1] * w, p[2] * w, w], 4 * (i * nv + j));
+      writeControl(h, 4 * (i * nv + j), p, w);
     }
   }
   surfaceCache.set(s, h);
@@ -173,21 +185,34 @@ export function surfaceFromH(
   degreeV: number,
   knotsU: readonly number[],
   knotsV: readonly number[],
-  h: H,
+  h: H | readonly H[],
   nu: number,
   nv: number,
+  columns = false,
 ): NurbsSurface {
-  const { points, weights, rational } = fromH(h, nu * nv);
-  const rows = (values: readonly Tuple3[] | readonly number[]) =>
-    Array.from({ length: nu }, (_, i) => values.slice(i * nv, (i + 1) * nv));
-  const base = {
-    degreeU,
-    degreeV,
-    points: rows(points) as Tuple3[][],
-    knotsU: [...knotsU],
-    knotsV: [...knotsV],
-  };
-  return rational ? { ...base, weights: rows(weights) as number[][] } : base;
+  const packed = h instanceof Float64Array;
+  const rational = packed
+    ? hasWeights(h, nu * nv)
+    : h.some((line) => hasWeights(line, line.length / 4));
+  const weights = rational ? new Array<number[]>(nu) : undefined;
+  const points = new Array<Tuple3[]>(nu);
+  for (let u = 0; u < nu; u++) {
+    const rowWeights = weights ? new Array<number>(nv) : undefined;
+    if (weights && rowWeights) weights[u] = rowWeights;
+    if (packed) points[u] = controlRow(h, u * nv, nv, rowWeights);
+    else if (!columns) points[u] = controlRow(h[u] as H, 0, nv, rowWeights);
+    else {
+      const row = new Array<Tuple3>(nv);
+      for (let v = 0; v < nv; v++) {
+        const line = h[v] as H;
+        row[v] = rationalPoint(line, 4 * u);
+        if (rowWeights) rowWeights[v] = line[4 * u + 3] as number;
+      }
+      points[u] = row;
+    }
+  }
+  const base = { degreeU, degreeV, points, knotsU: [...knotsU], knotsV: [...knotsV] };
+  return weights ? { ...base, weights } : base;
 }
 
 // ---- validation -------------------------------------------------------------------
@@ -289,6 +314,7 @@ export function basisDerivatives(
   n: number,
   knots: readonly number[],
 ): number[][] {
+  if (n === 0) return [basisFunctions(span, u, p, knots)];
   const ndu = Array.from({ length: p + 1 }, () => new Array<number>(p + 1).fill(0));
   const left = new Array<number>(p + 1).fill(0);
   const right = new Array<number>(p + 1).fill(0);
@@ -370,53 +396,93 @@ export function surfaceDomain(
   ];
 }
 
-/** Rational derivatives from homogeneous ones (A4.2 / Eq. 4.8). */
-function rationalCurve(Aw: Float64Array[], n: number): Tuple3[] {
-  const out: Tuple3[] = [];
-  const w0 = (Aw[0] as Float64Array)[3] as number;
-  for (let k = 0; k <= n; k++) {
-    const v = [
-      (Aw[k] as Float64Array)[0] as number,
-      (Aw[k] as Float64Array)[1] as number,
-      (Aw[k] as Float64Array)[2] as number,
-    ];
+/** Weighted control points in one parametric direction, in increasing basis order. */
+function combineH(
+  net: H,
+  source: number,
+  stride: number,
+  basis: readonly number[],
+  out: H,
+  dest: number,
+): void {
+  let x = 0,
+    y = 0,
+    z = 0,
+    w = 0;
+  for (const b of basis) {
+    x += b * (net[source] as number);
+    y += b * (net[source + 1] as number);
+    z += b * (net[source + 2] as number);
+    w += b * (net[source + 3] as number);
+    source += stride;
+  }
+  out[dest] = x;
+  out[dest + 1] = y;
+  out[dest + 2] = z;
+  out[dest + 3] = w;
+}
+
+function rationalPoint(h: H, offset = 0): Tuple3 {
+  const w = h[offset + 3] as number;
+  return [(h[offset] as number) / w, (h[offset + 1] as number) / w, (h[offset + 2] as number) / w];
+}
+
+function curveHomogeneous(curve: NurbsCurve, t: number, n: number): H {
+  const p = curve.degree;
+  const h = curveH(curve);
+  const span = findSpan(curve.points.length, p, t, curve.knots);
+  const ders = basisDerivatives(span, t, p, Math.min(n, p), curve.knots);
+  const out = new Float64Array(4 * (n + 1));
+  for (let k = 0; k < ders.length; k++)
+    combineH(h, 4 * (span - p), 4, ders[k] as number[], out, 4 * k);
+  return out;
+}
+
+/** Point and derivatives up to order n (A4.2). */
+export function curveDerivatives(curve: NurbsCurve, t: number, n = 1): Tuple3[] {
+  const h = curveHomogeneous(curve, t, n);
+  const out = [rationalPoint(h)];
+  for (let k = 1; k <= n; k++) {
+    const offset = 4 * k;
+    const v: Tuple3 = [h[offset] as number, h[offset + 1] as number, h[offset + 2] as number];
     for (let i = 1; i <= k; i++) {
-      const b = binomial(k, i) * ((Aw[i] as Float64Array)[3] as number);
+      const b = binomial(k, i) * (h[4 * i + 3] as number);
       const c = out[k - i] as Tuple3;
-      v[0] = (v[0] as number) - b * c[0];
-      v[1] = (v[1] as number) - b * c[1];
-      v[2] = (v[2] as number) - b * c[2];
+      v[0] -= b * c[0];
+      v[1] -= b * c[1];
+      v[2] -= b * c[2];
     }
-    out.push([(v[0] as number) / w0, (v[1] as number) / w0, (v[2] as number) / w0]);
+    for (let axis = 0; axis < 3; axis++) v[axis] = (v[axis] as number) / (h[3] as number);
+    out.push(v);
   }
   return out;
 }
 
-/** Point and derivatives up to order `n` at `t`: [C, C', C'', ...]. */
-export function curveDerivatives(curve: NurbsCurve, t: number, n = 1): Tuple3[] {
-  const p = curve.degree;
-  const count = curve.points.length;
-  const h = curveH(curve);
-  const span = findSpan(count, p, t, curve.knots);
-  const du = Math.min(n, p);
-  const ders = basisDerivatives(span, t, p, du, curve.knots);
-  const Aw: Float64Array[] = [];
-  for (let k = 0; k <= n; k++) {
-    const a = new Float64Array(4);
-    if (k <= du) {
-      for (let j = 0; j <= p; j++) {
-        const b = (ders[k] as number[])[j] as number;
-        const o = 4 * (span - p + j);
-        for (let c = 0; c < 4; c++) a[c] = (a[c] as number) + b * (h[o + c] as number);
-      }
-    }
-    Aw.push(a);
-  }
-  return rationalCurve(Aw, n);
+export function curvePoint(curve: NurbsCurve, t: number): Tuple3 {
+  return rationalPoint(curveHomogeneous(curve, t, 0));
 }
 
-export function curvePoint(curve: NurbsCurve, t: number): Tuple3 {
-  return curveDerivatives(curve, t, 0)[0] as Tuple3;
+/** Tensor-product homogeneous derivatives, reusing the intermediate row for each u order. */
+function surfaceHomogeneous(s: NurbsSurface, u: number, v: number, n: number): H {
+  const p = s.degreeU,
+    q = s.degreeV;
+  const h = surfaceH(s);
+  const nv = (s.points[0] as readonly Tuple3[]).length;
+  const su = findSpan(s.points.length, p, u, s.knotsU);
+  const sv = findSpan(nv, q, v, s.knotsV);
+  const Nu = basisDerivatives(su, u, p, Math.min(n, p), s.knotsU);
+  const Nv = basisDerivatives(sv, v, q, Math.min(n, q), s.knotsV);
+  const row = new Float64Array(4 * (q + 1));
+  const orders = Math.floor(n) + 1;
+  const out = new Float64Array(4 * orders * orders);
+  const start = 4 * ((su - p) * nv + sv - q);
+  for (let k = 0; k < Nu.length; k++) {
+    const basis = Nu[k] as number[];
+    for (let j = 0; j <= q; j++) combineH(h, start + 4 * j, 4 * nv, basis, row, 4 * j);
+    for (let l = 0; l <= Math.min(n - k, q); l++)
+      combineH(row, 0, 4, Nv[l] as number[], out, 4 * (k * orders + l));
+  }
+  return out;
 }
 
 /**
@@ -424,76 +490,39 @@ export function curvePoint(curve: NurbsCurve, t: number): Tuple3 {
  * and l times in v, for k + l <= n (A3.6 with Eq. 4.20).
  */
 export function surfaceDerivatives(s: NurbsSurface, u: number, v: number, n = 1): Tuple3[][] {
-  const nu = s.points.length;
-  const nv = (s.points[0] as readonly Tuple3[]).length;
-  const p = s.degreeU;
-  const q = s.degreeV;
-  const h = surfaceH(s);
-  const du = Math.min(n, p);
-  const dv = Math.min(n, q);
-  const su = findSpan(nu, p, u, s.knotsU);
-  const sv = findSpan(nv, q, v, s.knotsV);
-  const Nu = basisDerivatives(su, u, p, du, s.knotsU);
-  const Nv = basisDerivatives(sv, v, q, dv, s.knotsV);
-  const SKLw = Array.from({ length: n + 1 }, () =>
-    Array.from({ length: n + 1 }, () => new Float64Array(4)),
-  );
-  for (let k = 0; k <= du; k++) {
-    const temp = Array.from({ length: q + 1 }, () => new Float64Array(4));
-    for (let sIdx = 0; sIdx <= q; sIdx++) {
-      const t = temp[sIdx] as Float64Array;
-      for (let r = 0; r <= p; r++) {
-        const b = (Nu[k] as number[])[r] as number;
-        const o = 4 * ((su - p + r) * nv + (sv - q + sIdx));
-        for (let c = 0; c < 4; c++) t[c] = (t[c] as number) + b * (h[o + c] as number);
-      }
-    }
-    const dd = Math.min(n - k, dv);
-    for (let l = 0; l <= dd; l++) {
-      const out = (SKLw[k] as Float64Array[])[l] as Float64Array;
-      for (let sIdx = 0; sIdx <= q; sIdx++) {
-        const b = (Nv[l] as number[])[sIdx] as number;
-        const t = temp[sIdx] as Float64Array;
-        for (let c = 0; c < 4; c++) out[c] = (out[c] as number) + b * (t[c] as number);
-      }
-    }
-  }
-  const SKL: Tuple3[][] = Array.from({ length: n + 1 }, () => [] as Tuple3[]);
-  const w00 = ((SKLw[0] as Float64Array[])[0] as Float64Array)[3] as number;
-  const wOf = (k: number, l: number) =>
-    ((SKLw[k] as Float64Array[])[l] as Float64Array)[3] as number;
+  const h = surfaceHomogeneous(s, u, v, n);
+  const SKL: Tuple3[][] = Array.from({ length: n + 1 }, () => []);
+  const orders = SKL.length;
+  const w00 = h[3] as number;
+  const wOf = (k: number, l: number) => h[4 * (k * orders + l) + 3] as number;
   for (let k = 0; k <= n; k++) {
     for (let l = 0; l <= n - k; l++) {
-      const a = (SKLw[k] as Float64Array[])[l] as Float64Array;
-      const v3 = [a[0] as number, a[1] as number, a[2] as number];
+      const offset = 4 * (k * orders + l);
+      const v3: Tuple3 = [h[offset] as number, h[offset + 1] as number, h[offset + 2] as number];
       const sub = (scale: number, p3: Tuple3) => {
-        v3[0] = (v3[0] as number) - scale * p3[0];
-        v3[1] = (v3[1] as number) - scale * p3[1];
-        v3[2] = (v3[2] as number) - scale * p3[2];
+        v3[0] -= scale * p3[0];
+        v3[1] -= scale * p3[1];
+        v3[2] -= scale * p3[2];
       };
       for (let j = 1; j <= l; j++)
         sub(binomial(l, j) * wOf(0, j), (SKL[k] as Tuple3[])[l - j] as Tuple3);
       for (let i = 1; i <= k; i++) {
         sub(binomial(k, i) * wOf(i, 0), (SKL[k - i] as Tuple3[])[l] as Tuple3);
-        for (let j = 1; j <= l; j++) {
+        for (let j = 1; j <= l; j++)
           sub(
             binomial(k, i) * binomial(l, j) * wOf(i, j),
             (SKL[k - i] as Tuple3[])[l - j] as Tuple3,
           );
-        }
       }
-      (SKL[k] as Tuple3[])[l] = [
-        (v3[0] as number) / w00,
-        (v3[1] as number) / w00,
-        (v3[2] as number) / w00,
-      ];
+      for (let axis = 0; axis < 3; axis++) v3[axis] = (v3[axis] as number) / w00;
+      (SKL[k] as Tuple3[])[l] = v3;
     }
   }
   return SKL;
 }
 
 export function surfacePoint(s: NurbsSurface, u: number, v: number): Tuple3 {
-  return (surfaceDerivatives(s, u, v, 0)[0] as Tuple3[])[0] as Tuple3;
+  return rationalPoint(surfaceHomogeneous(s, u, v, 0));
 }
 
 // ---- knot insertion, refinement, elevation (A5.1, A5.9 via Bezier) ---------------------
@@ -517,25 +546,23 @@ export function insertH(
   if (r <= 0) return { knots: [...knots], h: Float64Array.from(h) };
   const UQ = [...knots.slice(0, k + 1), ...new Array<number>(r).fill(t), ...knots.slice(k + 1)];
   const Q = new Float64Array(4 * (np + r));
-  for (let i = 0; i <= k - p; i++) Q.set(h.subarray(4 * i, 4 * i + 4), 4 * i);
-  for (let i = k - s; i < np; i++) Q.set(h.subarray(4 * i, 4 * i + 4), 4 * (i + r));
-  const Rw: Float64Array[] = [];
-  for (let i = 0; i <= p - s; i++)
-    Rw.push(Float64Array.from(h.subarray(4 * (k - p + i), 4 * (k - p + i) + 4)));
+  Q.set(h.subarray(0, 4 * (k - p + 1)));
+  Q.set(h.subarray(4 * (k - s)), 4 * (k - s + r));
+  const work = h.slice(4 * (k - p), 4 * (k - s + 1));
   let L = 0;
   for (let j = 1; j <= r; j++) {
     L = k - p + j;
     for (let i = 0; i <= p - j - s; i++) {
       const alpha =
         (t - (knots[L + i] as number)) / ((knots[i + k + 1] as number) - (knots[L + i] as number));
-      const a = Rw[i + 1] as Float64Array;
-      const b = Rw[i] as Float64Array;
-      for (let c = 0; c < 4; c++) b[c] = alpha * (a[c] as number) + (1 - alpha) * (b[c] as number);
+      for (let c = 4 * i; c < 4 * i + 4; c++)
+        work[c] = alpha * (work[c + 4] as number) + (1 - alpha) * (work[c] as number);
     }
-    Q.set(Rw[0] as Float64Array, 4 * L);
-    Q.set(Rw[p - j - s] as Float64Array, 4 * (k + r - j - s));
+    Q.set(work.subarray(0, 4), 4 * L);
+    const last = 4 * (p - j - s);
+    Q.set(work.subarray(last, last + 4), 4 * (k + r - j - s));
   }
-  for (let i = L + 1; i < k - s; i++) Q.set(Rw[i - L] as Float64Array, 4 * i);
+  if (k - s > L + 1) Q.set(work.subarray(4, 4 * (k - s - L)), 4 * (L + 1));
   return { knots: UQ, h: Q };
 }
 
@@ -785,6 +812,14 @@ export function clampH(p: number, knots: readonly number[], h: H): { knots: numb
   const np = h.length / 4;
   const a = knots[p] as number;
   const b = knots[np] as number;
+  if (
+    knots[0] === a &&
+    knots.at(-1) === b &&
+    knots.lastIndexOf(a) === p &&
+    knots.indexOf(b) === np
+  ) {
+    return { knots: [...knots].fill(a, 0, p + 1).fill(b, np), h: h.slice() };
+  }
   let out = insertH(p, knots, h, a, p);
   out = insertH(p, out.knots, out.h, b, p);
   const start = out.knots.lastIndexOf(a) - p;
@@ -832,13 +867,10 @@ export function solve(
       if (Math.abs(a[r * n + col] as number) > Math.abs(a[pivot * n + col] as number)) pivot = r;
     }
     if (Math.abs(a[pivot * n + col] as number) < 1e-14) {
-      return err(
-        modelingError(
-          'model-degenerate',
-          'the fitting system is non-singular',
-          { column: col },
-          'remove duplicate points or lower the degree',
-        ),
+      return degenerateGeometry(
+        'the fitting system is non-singular',
+        { column: col },
+        'remove duplicate points or lower the degree',
       );
     }
     if (pivot !== col) {
@@ -895,14 +927,11 @@ export function parametersOf(
     steps.push(kind === 'chord' ? d : Math.sqrt(d));
   }
   const total = steps.reduce((x, y) => x + y, 0);
-  if (!(total > 0))
-    return err(modelingError('model-degenerate', 'the points are not all coincident', {}));
+  if (!(total > 0)) return degenerateGeometry('the points are not all coincident', {});
   if (steps.some((d) => d === 0)) {
-    return err(
-      modelingError('model-degenerate', 'consecutive points are distinct', {
-        at: steps.indexOf(0) + 1,
-      }),
-    );
+    return degenerateGeometry('consecutive points are distinct', {
+      at: steps.indexOf(0) + 1,
+    });
   }
   const out = [0];
   let acc = 0;
@@ -1174,8 +1203,7 @@ export function loftSurface(
       for (let k = 0; k < sums.length; k++)
         sums[k] = (sums[k] as number) + (local.value[k] as number);
     }
-    if (columns === 0)
-      return err(modelingError('model-degenerate', 'the sections are distinct', {}));
+    if (columns === 0) return degenerateGeometry('the sections are distinct', {});
     params = sums.map((s) => s / columns);
     params[0] = 0;
     params[params.length - 1] = 1;
@@ -1345,13 +1373,10 @@ export function networkSurface(
     for (const [l, cv] of vs.entries()) {
       const hit = intersectCurves(cu, cv);
       if (hit.distance > tol) {
-        return err(
-          modelingError(
-            'model-precondition',
-            'every u-curve meets every v-curve',
-            { u: k, v: l, distance: hit.distance },
-            'adjust the curves so they cross, or raise tolerance',
-          ),
+        return failedPrecondition(
+          'every u-curve meets every v-curve',
+          { u: k, v: l, distance: hit.distance },
+          'adjust the curves so they cross, or raise tolerance',
         );
       }
       const snap = (t: number) => (t < 1e-7 ? 0 : t > 1 - 1e-7 ? 1 : t);
@@ -1363,13 +1388,10 @@ export function networkSurface(
   const sortedCheck = (rows: number[][]) =>
     rows.every((r) => r.every((t, i) => i === 0 || t > (r[i - 1] as number) + 1e-6));
   if (!sortedCheck(onU) || !sortedCheck(onV)) {
-    return err(
-      modelingError(
-        'model-precondition',
-        'network curves cross in a consistent order',
-        {},
-        'order uCurves and vCurves along the directions they span',
-      ),
+    return failedPrecondition(
+      'network curves cross in a consistent order',
+      {},
+      'order uCurves and vCurves along the directions they span',
     );
   }
   const average = (rows: readonly number[][]) => {

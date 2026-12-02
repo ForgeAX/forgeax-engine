@@ -9,7 +9,7 @@
 #import forgeax_pbr::anisotropy::{AnisotropicLobe}
 #endif
 #import forgeax_pbr::gbuffer::{projectDeferredReceiverChannels}
-#import forgeax_pbr::brdf::{subsurfaceMaterial, subsurfaceTransmission, DirectLobes, directLobesRadiance, scaleDirectLobes}
+#import forgeax_pbr::brdf::{f_schlick, subsurfaceMaterial, subsurfaceTransmission, DirectLobes, directLobesRadiance, scaleDirectLobes}
 #import forgeax_pbr::ibl_shared::{fresnelSchlickRoughness, standardDiffuseWeight}
 #import forgeax_pbr::ibl_sampling::{box_project, projectSpecularRadiance, sampleIblRadiance, environmentScatteringFromDfg, environmentDfg, environmentReflectionDirection}
 #import forgeax_view::atmosphere::{view_apply_direct_solar}
@@ -19,6 +19,66 @@
 #endif
 
 #import forgeax_pbr::pmrem::{samplePmrem}
+
+#ifdef TRANSMISSION_AVAILABLE
+struct StandardRefraction {
+  direction : vec3<f32>,
+  lengthSquared : f32,
+  energy : f32,
+}
+
+fn standardRefraction(n : vec3<f32>, v : vec3<f32>, viewDot : f32, ior : f32,
+    dielectricF0 : f32, factor : f32, metallic : f32) -> StandardRefraction {
+  let inside = viewDot < 0.0;
+  let direction = refract(-v, select(n, -n, inside), select(1.0 / ior, ior, inside));
+  let lengthSquared = dot(direction, direction);
+  let fresnel = clamp(f_schlick(clamp(abs(viewDot), 0.0, 1.0), vec3<f32>(dielectricF0)).x, 0.0, 1.0);
+  // Total internal reflection has no transmitted energy.
+  let energy = select(0.0, factor * (1.0 - metallic) * (1.0 - fresnel), lengthSquared > 1e-6);
+  return StandardRefraction(direction, lengthSquared, energy);
+}
+
+// Transform the world-space ray into the object's metric before applying authored thickness.
+fn standardTransmissionThickness(objectToWorld : mat3x3<f32>, refracted : vec3<f32>, thickness : f32, thicknessSample : f32) -> f32 {
+  let cofactors = mat3x3<f32>(
+    cross(objectToWorld[1], objectToWorld[2]),
+    cross(objectToWorld[2], objectToWorld[0]),
+    cross(objectToWorld[0], objectToWorld[1]),
+  );
+  let determinant = dot(objectToWorld[0], cofactors[0]);
+  let divisor = select(1.0, determinant, abs(determinant) >= 1e-6);
+  let adjugate = transpose(cofactors);
+  let refractedLocal = normalize(
+    (adjugate[0] / divisor) * refracted.x +
+      (adjugate[1] / divisor) * refracted.y +
+      (adjugate[2] / divisor) * refracted.z,
+  );
+  let worldRefractedDirection =
+    objectToWorld[0] * refractedLocal.x +
+      objectToWorld[1] * refractedLocal.y +
+      objectToWorld[2] * refractedLocal.z;
+  return max(thickness * length(worldRefractedDirection) * thicknessSample, 0.0);
+}
+
+fn standardBeerAttenuation(color : vec3<f32>, distance : f32, worldThickness : f32) -> vec3<f32> {
+  let exponent = worldThickness / max(distance, 1e-6);
+  return select(vec3<f32>(1.0), pow(color, vec3<f32>(exponent)), distance > 1e-6 && worldThickness > 0.0);
+}
+
+fn sampleStandardTransmissionBackdrop(backdrop : texture_2d<f32>, backdropSampler : sampler,
+    screenUv : vec2<f32>, worldPosition : vec3<f32>, worldViewProj : mat4x4<f32>,
+    ray : StandardRefraction, worldThickness : f32, roughness : f32, maxLod : f32) -> vec3<f32> {
+  let exitClip = worldViewProj * vec4<f32>(
+    worldPosition + ray.direction * inverseSqrt(max(ray.lengthSquared, 1e-12)) * worldThickness, 1.0);
+  let exitUv = exitClip.xy / max(exitClip.w, 1e-6) * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
+  let guardBand = 0.02;
+  let inside = exitClip.w > 1e-6 && all(exitUv >= vec2<f32>(guardBand)) &&
+    all(exitUv <= vec2<f32>(1.0 - guardBand));
+  let uv = select(screenUv, exitUv, ray.lengthSquared > 1e-6 && inside);
+  let lod = clamp(roughness * roughness * maxLod, 0.0, maxLod);
+  return textureSampleLevel(backdrop, backdropSampler, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), lod).rgb;
+}
+#endif
 
 struct SkylightUniforms {
   intensity : f32,

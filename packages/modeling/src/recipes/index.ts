@@ -83,13 +83,7 @@ export {
   juzhePurlins,
   juzheRoof,
 } from './juzhe-roof';
-export {
-  LATTICE_PATTERN_RANGES,
-  LATTICE_PATTERNS,
-  type LatticePattern,
-  type LatticePatternOptions,
-  latticePattern,
-} from './lattice';
+export * from './lattice';
 export {
   type ClevisOptions,
   fitSegments,
@@ -106,15 +100,7 @@ export {
 } from './plain';
 export { RACK_RANGES, type RackOptions } from './rack';
 export { SLIDE_RAIL_RANGES, type SlideRailOptions } from './rail';
-export {
-  PAWL_RANGES,
-  type PawlOptions,
-  pawl,
-  RATCHET_RANGES,
-  type RatchetOptions,
-  ratchet,
-  ratchetPawlAngle,
-} from './ratchet';
+export * from './ratchet';
 export { COIL_SPRING_RANGES, type CoilSpringOptions } from './spring';
 export {
   CHAIN_LINK_RANGES,

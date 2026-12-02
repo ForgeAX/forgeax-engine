@@ -30,6 +30,15 @@ export interface NavigationPath {
 /** Immutable topology with private, synchronously reused search storage. */
 type DistanceMetric = 'euclidean' | 'manhattan' | 'octile';
 
+function invalidNodeError(node: number, nodeCount: number): NavigationError {
+  return {
+    code: 'navigation-invalid-node',
+    detail: { node, nodeCount },
+    expected: 'Existing integer node index',
+    hint: 'Use an index from this graph.',
+  };
+}
+
 class NavigationGraph {
   readonly nodeCount: number;
   readonly edgeCount: number;
@@ -117,12 +126,7 @@ class NavigationGraph {
       const edge = source.edges[i] as NavigationEdge;
       for (const node of [edge.from, edge.to]) {
         if (!Number.isInteger(node) || node < 0 || node >= count)
-          return err({
-            code: 'navigation-invalid-node',
-            detail: { node, nodeCount: count },
-            expected: 'Existing integer node index',
-            hint: 'Use an index from this graph.',
-          });
+          return err(invalidNodeError(node, count));
       }
       const distance = pointDistance(positions, edge.from, edge.to, metric);
       const cost =
@@ -162,12 +166,7 @@ class NavigationGraph {
   ): Result<NavigationPath, NavigationError> {
     for (const node of [start, goal]) {
       if (!Number.isInteger(node) || node < 0 || node >= this.nodeCount)
-        return err({
-          code: 'navigation-invalid-node',
-          detail: { node, nodeCount: this.nodeCount },
-          expected: 'Existing integer node index',
-          hint: 'Use an index from this graph.',
-        });
+        return err(invalidNodeError(node, this.nodeCount));
     }
     const maxVisited = options.maxVisited ?? this.nodeCount;
     if (!Number.isInteger(maxVisited) || maxVisited < 1 || maxVisited > this.nodeCount)
@@ -300,21 +299,14 @@ function pointDistance(
   b: number,
   metric: DistanceMetric,
 ): number {
-  if (metric !== 'euclidean') {
-    const dx = Math.abs((positions[a * 3] as number) - (positions[b * 3] as number));
-    const dy = Math.abs((positions[a * 3 + 1] as number) - (positions[b * 3 + 1] as number));
-    const dz = Math.abs((positions[a * 3 + 2] as number) - (positions[b * 3 + 2] as number));
-    if (metric === 'manhattan') return dx + dy + dz;
-    // Grid octile distance; one axis is constant in either XY or XZ.
-    const sum = dx + dy + dz;
-    const maximum = Math.max(dx, dy, dz);
-    return maximum + (Math.SQRT2 - 1) * (sum - maximum);
-  }
-  return Math.hypot(
-    (positions[a * 3] as number) - (positions[b * 3] as number),
-    (positions[a * 3 + 1] as number) - (positions[b * 3 + 1] as number),
-    (positions[a * 3 + 2] as number) - (positions[b * 3 + 2] as number),
-  );
+  const dx = Math.abs((positions[a * 3] as number) - (positions[b * 3] as number));
+  const dy = Math.abs((positions[a * 3 + 1] as number) - (positions[b * 3 + 1] as number));
+  const dz = Math.abs((positions[a * 3 + 2] as number) - (positions[b * 3 + 2] as number));
+  if (metric === 'euclidean') return Math.hypot(dx, dy, dz);
+  const sum = dx + dy + dz;
+  if (metric === 'manhattan') return sum;
+  const maximum = Math.max(dx, dy, dz);
+  return maximum + (Math.SQRT2 - 1) * (sum - maximum);
 }
 export function createNavigationGraph(
   source: NavigationGraphSource,

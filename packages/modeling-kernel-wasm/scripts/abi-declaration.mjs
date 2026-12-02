@@ -11,7 +11,7 @@ function jsType(type) {
 
 export function abiDeclaration(module) {
   const functions = new Map();
-  for (const file of ['lib.rs', 'ops_ext.rs']) {
+  for (const file of ['lib.rs', 'ops_ext.rs', 'ops_ext_jobs.rs', 'mesh_ops.rs', 'uv_jobs.rs', 'bake_jobs.rs']) {
     const rust = readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8')
       .replace(/\/\/[^\n]*/g, '');
     for (const match of rust.matchAll(/pub extern "C" fn (mk_\w+)\s*\(([^()]*)\)\s*(?:->\s*(\w+)\s*)?\{/g)) {

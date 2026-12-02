@@ -43,27 +43,30 @@ export function createPassTimingInstrumentation<Frame extends RenderGraphFrame>(
     }
     descriptor.timestampWrites = activeWrites;
   };
-  const rasterScope: RenderGraphPassInstrumentationScope = {
-    renderPassDescriptor: (descriptor) => {
-      applyTimestampWrites(descriptor);
-      return descriptor;
-    },
-  };
-  const computeScope: RenderGraphPassInstrumentationScope = {
-    computePassDescriptor: (descriptor) => {
-      applyTimestampWrites(descriptor);
-      return descriptor;
-    },
-  };
-  const copyScope: RenderGraphPassInstrumentationScope = {
-    beforeCopy: (encoder) => {
-      capture?.copyBoundaryBefore(activeIdentity, encoder);
-    },
-    afterCopy: (encoder) => {
-      capture?.copyBoundaryAfter(activeIdentity, encoder);
-    },
-  };
-  const instrumentation: RenderGraphPassInstrumentation<Frame> = {
+  const scopes: Record<GpuPassTimingPassIdentity['passKind'], RenderGraphPassInstrumentationScope> =
+    {
+      raster: {
+        renderPassDescriptor: (descriptor) => {
+          applyTimestampWrites(descriptor);
+          return descriptor;
+        },
+      },
+      compute: {
+        computePassDescriptor: (descriptor) => {
+          applyTimestampWrites(descriptor);
+          return descriptor;
+        },
+      },
+      copy: {
+        beforeCopy: (encoder) => {
+          capture?.copyBoundaryBefore(activeIdentity, encoder);
+        },
+        afterCopy: (encoder) => {
+          capture?.copyBoundaryAfter(activeIdentity, encoder);
+        },
+      },
+    };
+  return {
     begin: (pass) => {
       if (pass.kind === 'subgraph') return undefined;
       let gpuIdentityStatus: 'available' | 'not-captured' | 'not-recorded' =
@@ -76,20 +79,11 @@ export function createPassTimingInstrumentation<Frame extends RenderGraphFrame>(
         activeWrites = capture.recordPass(activeIdentity);
         if (activeWrites !== undefined) gpuIdentityStatus = 'available';
       }
-      if (beginCpuScope === undefined) {
-        if (activeWrites === undefined) return undefined;
-        switch (pass.kind) {
-          case 'raster':
-            return rasterScope;
-          case 'compute':
-            return computeScope;
-          case 'copy':
-            return copyScope;
-        }
-      }
+      const nativeScope = activeWrites === undefined ? undefined : scopes[pass.kind];
+      if (beginCpuScope === undefined) return nativeScope;
       let endCpuScope: (() => void) | undefined;
       try {
-        endCpuScope = beginCpuScope?.(
+        endCpuScope = beginCpuScope(
           pass,
           activeWrites === undefined ? undefined : activeIdentity,
           gpuIdentityStatus,
@@ -97,21 +91,6 @@ export function createPassTimingInstrumentation<Frame extends RenderGraphFrame>(
       } catch {
         // Render profiling is diagnostic; it cannot change pass execution.
       }
-      let nativeScope: RenderGraphPassInstrumentationScope | undefined;
-      if (activeWrites !== undefined) {
-        switch (pass.kind) {
-          case 'raster':
-            nativeScope = rasterScope;
-            break;
-          case 'compute':
-            nativeScope = computeScope;
-            break;
-          case 'copy':
-            nativeScope = copyScope;
-            break;
-        }
-      }
-      if (nativeScope === undefined && endCpuScope === undefined) return undefined;
       if (endCpuScope === undefined) return nativeScope;
       return {
         ...nativeScope,
@@ -125,5 +104,4 @@ export function createPassTimingInstrumentation<Frame extends RenderGraphFrame>(
       };
     },
   };
-  return instrumentation;
 }

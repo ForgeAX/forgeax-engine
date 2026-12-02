@@ -7,6 +7,7 @@ import type {
 } from '@forgeax/engine-rhi';
 import { ok, type Result } from '@forgeax/engine-types';
 import { CARD_OWNER_LOOKUP_WGSL, rebuildCardOwnerIndex } from './card-owner-index';
+import { createRayBuffers } from './global-sdf-buffers';
 import { type RayReferenceError, rayReferenceFailure } from './scene';
 import { type SdfQuery, SdfQueryStatus } from './sdf-query';
 import {
@@ -26,13 +27,23 @@ fn decodeCardNormal(p: vec2f) -> vec3f {
  if(n.z<0.0){n=vec3f((vec2f(1)-abs(n.yx))*select(vec2f(-1),vec2f(1),n.xy>=vec2f(0)),n.z);}
  return normalize(n);
 }
+fn cardGeoAligned(frame: vec4f, hitNormal: vec3f) -> bool {
+ return dot(decodeCardNormal(frame.zw),hitNormal)>=0.5;
+}
 struct Card { origin: vec4f, u: vec4f, v: vec4f, n: vec4f, ids: vec4u }
 struct Lookup { state: vec4u, albedoRoughness: vec4f, normalDepth: vec4f, emissionMetallic: vec4f, f0: vec4f, texels: vec4u, weights: vec4f }
+struct CardTexelLookup { state: vec4u, texels: vec4u, weights: vec4f }
 ${CARD_OWNER_LOOKUP_WGSL}
-fn lookupCardPoint(position: vec3f, hitNormal: vec3f, instanceId: u32, projectionMargin: f32, queryStatus: u32, cardCount: u32, resolution: u32) -> Lookup {
- var out=Lookup(vec4u(${CardLookupStatus.unmapped}u,queryStatus,0xffffffffu,instanceId),vec4f(0),vec4f(0),vec4f(0),vec4f(0),vec4u(0xffffffffu),vec4f(0));
+// Radiance-only card lookup: single owner-index walk & bilinear tap selection,
+// skipping albedo + emission textureLoads when callers only need atlas texels.
+fn lookupCardTexels(position: vec3f, hitNormal: vec3f, instanceId: u32, projectionMargin: f32, queryStatus: u32, cardCount: u32, resolution: u32) -> CardTexelLookup {
+ var out=CardTexelLookup(vec4u(${CardLookupStatus.unmapped}u,queryStatus,0xffffffffu,instanceId),vec4u(0xffffffffu),vec4f(0));
  var best=-1.0;
  let count=min(cardCount,arrayLength(&cards));
+ let atlasWidth=textureDimensions(f0).x;
+ if((atlasWidth|textureDimensions(albedo).x|textureDimensions(emission).x)==0u){return out;}
+ let tilesPerRow=atlasWidth/resolution;
+ let maxLocal=vec2u(resolution-1u);
  var cursor=firstOwnerCard(instanceId,count);var previous=0u;
  while(cursor!=0u){
   let i=cursor-1u;if(i>=count||cursor<=previous){break;}previous=cursor;
@@ -52,29 +63,63 @@ fn lookupCardPoint(position: vec3f, hitNormal: vec3f, instanceId: u32, projectio
   let pixelRadius=0.5*length(vec2f(card.u.w,card.v.w))/f32(resolution);
   let tolerance=projectionMargin+pixelRadius+card.n.w/1024.0;
   let xy=clamp(uv*f32(resolution)-vec2f(0.5),vec2f(0),vec2f(f32(resolution-1u)));
-  let base=vec2u(floor(xy));let fraction=fract(xy);
-  let tile=vec2u(i%(textureDimensions(f0).x/resolution),i/(textureDimensions(f0).x/resolution))*resolution;
-  var texels=vec4u(0xffffffffu);var weights=vec4f(0);
-  var a=vec4f(0);var e=vec4f(0);var specular=vec3f(0);var n=vec3f(0);var z=0.0;var error=0.0;var materialFlags=0u;var materialWeight=-1.0;
-  for(var tap=0u;tap<4u;tap++){
-   let offset=vec2u(tap&1u,tap>>1u);
-   let axisWeight=select(vec2f(1)-fraction,fraction,offset>vec2u(0));let weight=axisWeight.x*axisWeight.y;
-   if(weight<=0.0){continue;}
-   let pixel=vec2i(tile+min(base+offset,vec2u(resolution-1u)));
-   let material=textureLoad(f0,pixel,0);if((u32(material.w)&3u)!=1u){continue;}
-   let frame=textureLoad(normal,pixel,0);if(dot(decodeCardNormal(frame.zw),hitNormal)<0.5){continue;}
-   let sampleDepth=textureLoad(cardDepth,pixel,0);let delta=abs(depth-sampleDepth)*card.n.w;
-   if(delta>tolerance){continue;}
-   // Discrete material metadata follows the strongest accepted sample.
-   if(weight>materialWeight){materialFlags=u32(material.w);materialWeight=weight;}
-   texels[tap]=u32(pixel.y)*textureDimensions(f0).x+u32(pixel.x);weights[tap]=weight;
-   a+=textureLoad(albedo,pixel,0)*weight;e+=textureLoad(emission,pixel,0)*weight;specular+=material.xyz*weight;
-   n+=decodeCardNormal(frame.xy)*weight;z+=sampleDepth*weight;error+=delta*weight;
-  }
-  let support=dot(weights,vec4f(1));if(support<=0.0||length(n)<1e-10){continue;}
+  let base=vec2u(floor(xy));let fraction=fract(xy);let invFrac=vec2f(1)-fraction;
+  let tile=vec2u(i%tilesPerRow,i/tilesPerRow)*resolution;
+  var tx0=0xffffffffu;var tx1=0xffffffffu;var tx2=0xffffffffu;var tx3=0xffffffffu;
+  var tw0=0.0;var tw1=0.0;var tw2=0.0;var tw3=0.0;
+  var n=vec3f(0);var error=0.0;
+${(
+  [
+    ['0', 'invFrac.x*invFrac.y', 'base'],
+    ['1', 'fraction.x*invFrac.y', 'base+vec2u(1u,0u)'],
+    ['2', 'invFrac.x*fraction.y', 'base+vec2u(0u,1u)'],
+    ['3', 'fraction.x*fraction.y', 'base+vec2u(1u,1u)'],
+  ] as const
+)
+  .map(
+    ([idx, weight, coord]) => `  {
+   let weight=${weight};
+   if(weight>0.0){
+    let pixel=vec2i(tile+min(${coord},maxLocal));
+    let material=textureLoad(f0,pixel,0);
+    if((u32(material.w)&3u)==1u){
+     let frame=textureLoad(normal,pixel,0);
+     if(cardGeoAligned(frame,hitNormal)){
+      let sampleDepth=textureLoad(cardDepth,pixel,0);let delta=abs(depth-sampleDepth)*card.n.w;
+      if(delta<=tolerance){
+       tx${idx}=u32(pixel.y)*atlasWidth+u32(pixel.x);tw${idx}=weight;
+       n+=decodeCardNormal(frame.xy)*weight;error+=delta*weight;
+      }
+     }
+    }
+   }
+  }`,
+  )
+  .join('\n')}
+  let support=tw0+tw1+tw2+tw3;if(support<=0.0||length(n)<1e-10){continue;}
   let score=alignment-error/support/max(tolerance,1e-8)*0.1;
-  if(score>best){best=score;out=Lookup(vec4u(${CardLookupStatus.mapped}u,queryStatus,i,instanceId),a/support,vec4f(normalize(n),z/support),e/support,vec4f(specular/support,f32(materialFlags)),texels,weights/support);}
+  if(score>best){best=score;out=CardTexelLookup(vec4u(${CardLookupStatus.mapped}u,queryStatus,i,instanceId),vec4u(tx0,tx1,tx2,tx3),vec4f(tw0,tw1,tw2,tw3)/support);}
  }
+ return out;
+}
+fn lookupCardPoint(position: vec3f, hitNormal: vec3f, instanceId: u32, projectionMargin: f32, queryStatus: u32, cardCount: u32, resolution: u32) -> Lookup {
+ let tex=lookupCardTexels(position,hitNormal,instanceId,projectionMargin,queryStatus,cardCount,resolution);
+ var out=Lookup(tex.state,vec4f(0),vec4f(0),vec4f(0),vec4f(0),tex.texels,tex.weights);
+ if(tex.state.x!=${CardLookupStatus.mapped}u){return out;}
+ let atlasWidth=textureDimensions(f0).x;
+ var a=vec4f(0);var e=vec4f(0);var specular=vec3f(0);var n=vec3f(0);var z=0.0;var materialFlags=0u;var materialWeight=-1.0;
+${(['x', 'y', 'z', 'w'] as const)
+  .map(
+    (c) => ` if(tex.weights.${c}>0.0&&tex.texels.${c}!=0xffffffffu){
+  let pixel=vec2i(i32(tex.texels.${c}%atlasWidth),i32(tex.texels.${c}/atlasWidth));
+  let w=tex.weights.${c};let material=textureLoad(f0,pixel,0);let frame=textureLoad(normal,pixel,0);
+  if(w>materialWeight){materialFlags=u32(material.w);materialWeight=w;}
+  a+=textureLoad(albedo,pixel,0)*w;e+=textureLoad(emission,pixel,0)*w;specular+=material.xyz*w;
+  n+=decodeCardNormal(frame.xy)*w;z+=textureLoad(cardDepth,pixel,0)*w;
+ }`,
+  )
+  .join('\n')}
+ out.albedoRoughness=a;out.normalDepth=vec4f(normalize(n),z);out.emissionMetallic=e;out.f0=vec4f(specular,f32(materialFlags));
  return out;
 }
 `;
@@ -172,40 +217,27 @@ export async function createSdfCardLookup(
     query.sources,
     expected,
   );
-  const owned: Buffer[] = [];
-  const dispose = () => {
-    for (const b of owned) device.destroyBuffer(b);
-    owned.length = 0;
-  };
-  const fail = <E>(r: Result<never, E>) => {
-    dispose();
-    return r;
-  };
-  const make = (name: string, bytes: Uint8Array, uniform = false) => {
-    const b = device.createBuffer({
-      label: `cards.${name}`,
-      size: bytes.byteLength,
-      usage: (uniform ? 64 : 128) | 12,
-    });
-    if (!b.ok) return b;
-    owned.push(b.value);
-    const w = device.queue.writeBuffer(b.value, 0, bytes);
-    return w.ok ? b : w;
-  };
-  const projections = make('lookup-projections', projectionBytes),
-    output = make('lookup', new Uint8Array(query.rayCount * CARD_LOOKUP_STRIDE)),
-    settings = make(
-      'lookup-settings',
-      new Uint8Array(new Uint32Array([count, cache.resolution, 0, 0]).buffer),
-      true,
-    );
-  if (!projections.ok) return fail(projections);
-  if (!output.ok) return fail(output);
-  if (!settings.ok) return fail(settings);
+  const allocation = createRayBuffers(
+    device,
+    'cards',
+    {
+      'lookup-projections': projectionBytes,
+      lookup: query.rayCount * CARD_LOOKUP_STRIDE,
+      'lookup-settings': new Uint8Array(new Uint32Array([count, cache.resolution, 0, 0]).buffer),
+    },
+    'lookup-settings',
+  );
+  if (!allocation.ok) return allocation;
+  const owner = allocation.value;
+  const {
+    'lookup-projections': projections,
+    lookup: output,
+    'lookup-settings': settings,
+  } = owner.buffers;
   const views = [];
   for (const name of CARD_TEXTURES) {
     const v = device.createTextureView(cache.textures[name], {});
-    if (!v.ok) return fail(v);
+    if (!v.ok) return owner.fail(v);
     views.push(v.value);
   }
   const layout = device.createBindGroupLayout({
@@ -228,11 +260,11 @@ export async function createSdfCardLookup(
             }),
     })),
   });
-  if (!layout.ok) return fail(layout);
+  if (!layout.ok) return owner.fail(layout);
   const group = device.createBindGroup({
     layout: layout.value,
     entries: [
-      ...[query.buffers.hits, projections.value, output.value].map((buffer, binding) => ({
+      ...[query.buffers.hits, projections, output].map((buffer, binding) => ({
         binding,
         resource: { kind: 'buffer' as const, value: { buffer } },
       })),
@@ -240,24 +272,23 @@ export async function createSdfCardLookup(
         binding: 3 + i,
         resource: { kind: 'textureView' as const, value },
       })),
-      { binding: 8, resource: { kind: 'buffer', value: { buffer: settings.value } } },
+      { binding: 8, resource: { kind: 'buffer', value: { buffer: settings } } },
     ],
   });
-  if (!group.ok) return fail(group);
+  if (!group.ok) return owner.fail(group);
   const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout.value] });
-  if (!pipelineLayout.ok) return fail(pipelineLayout);
+  if (!pipelineLayout.ok) return owner.fail(pipelineLayout);
   const shader = await compile(device, { code: WGSL, label: 'cards.lookup' });
-  if (!shader.ok) return fail(shader);
+  if (!shader.ok) return owner.fail(shader);
   const pipeline = device.createComputePipeline({
     layout: pipelineLayout.value,
     compute: { module: shader.value, entryPoint: 'main' },
   });
-  if (!pipeline.ok) return fail(pipeline);
-  let disposed = false;
+  if (!pipeline.ok) return owner.fail(pipeline);
   return ok({
-    buffer: output.value,
+    buffer: output,
     record(encoder) {
-      if (disposed) return rayReferenceFailure('card lookup is disposed');
+      if (owner.disposed) return rayReferenceFailure('card lookup is disposed');
       const p = encoder.beginComputePass({ label: 'cards.lookup' });
       p.setPipeline(pipeline.value);
       p.setBindGroup(0, group.value);
@@ -265,11 +296,6 @@ export async function createSdfCardLookup(
       p.end();
       return ok(undefined);
     },
-    dispose() {
-      if (!disposed) {
-        disposed = true;
-        dispose();
-      }
-    },
+    dispose: owner.dispose,
   });
 }

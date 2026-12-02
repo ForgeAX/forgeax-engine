@@ -12,7 +12,7 @@ import {
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { extractSource } from '../../../render/src/render-system-extract-tail';
-import { pick } from '../pick';
+import { pick } from '../pick-core';
 
 const VIEWPORT = 600;
 

@@ -1,13 +1,10 @@
 import type { Buffer, RhiDevice } from '@forgeax/engine-rhi';
-import { emptyBloomInspection } from '../inspection-types';
 import type { DeviceScope } from '../lifecycle';
-import { inspectStandardBloomGraph } from '../pipeline/standard-post';
 import { COOKIE_MATRIX_BYTES } from '../prepare/extended-lighting/resources';
-import type { BloomFrameReceipts } from '../record/frame-snapshot';
 import { MESH_PER_ENTITY_STRIDE, MESH_UBO_FULL_ARRAY_BYTES } from '../record/mesh-ssbo';
 import { createPointsLinesViewBuffer } from '../record/points-lines-view-buffer';
 import {
-  type BloomPersistentBundle,
+  INITIAL_VIEW_PASS_RESOURCES,
   MATERIAL_PER_ENTITY_STRIDE,
   MATERIAL_UNIFORM_BYTES,
   type PipelineState,
@@ -20,12 +17,12 @@ import {
 import { ShadowViewResources } from '../record/shadow-view-resources';
 import { SHADOW_PARAMS_BYTES, VIEW_UNIFORM_BUFFER_SIZE } from '../record/view-ubo';
 import { createMeshSsboGrowController, INITIAL_MESH_SSBO_SLOT_COUNT } from './mesh-ssbo-grow';
+import { ownBloomGenerations } from './webgpu-ready-bloom';
 import {
   BLOOM_COMPOSITE_PARAMS_BYTES,
   BLOOM_HORIZONTAL_PARAMS_BYTES,
   BLOOM_VERTICAL_PARAMS_BYTES,
 } from './webgpu-ready-contract';
-import { createReadyPerPassResources } from './webgpu-ready-per-pass';
 
 /** The view shares immutable skybox resources and writes its own rotation UBO. */
 function viewSkyboxResources(
@@ -50,14 +47,22 @@ export function createViewPipelineState(
   scope: DeviceScope,
 ) {
   const device: RhiDevice = internals.device;
-  const allocate = (label: string, size: number, usage = 0x40 | 0x08): Buffer => {
-    const result = device.createBuffer({ label: `view:${scope.owner}:${label}`, size, usage });
+  const releaseBuffer = (buffer: Buffer) => {
+    device.destroyBuffer(buffer);
+  };
+  const ownedBuffer = (
+    owner: DeviceScope,
+    label: string,
+    size: number,
+    usage = 0x40 | 0x08,
+  ): Buffer => {
+    const result = device.createBuffer({ label, size, usage });
     if (!result.ok) throw result.error;
-    scope._adopt('buffer', result.value, (value) => {
-      device.destroyBuffer(value);
-    });
+    owner._adopt('buffer', result.value, releaseBuffer);
     return result.value;
   };
+  const allocate = (label: string, size: number, usage?: number) =>
+    ownedBuffer(scope, `view:${scope.owner}:${label}`, size, usage);
   const mesh = createMeshSsboGrowController({
     device: {
       limits: device.limits,
@@ -66,9 +71,7 @@ export function createViewPipelineState(
         if (!result.ok) throw result.error;
         return result.value;
       },
-      destroyBuffer: (buffer) => {
-        device.destroyBuffer(buffer);
-      },
+      destroyBuffer: releaseBuffer,
     },
     scope,
     meshStride: MESH_PER_ENTITY_STRIDE,
@@ -82,98 +85,46 @@ export function createViewPipelineState(
     materialUsage: 0x40 | 0x08,
   });
   mesh.initialBuild();
-  let bloom: BloomPersistentBundle | undefined;
-  let candidate: BloomPersistentBundle | undefined;
-  let bloomGeneration = 0;
-  let receipts: BloomFrameReceipts = { uploadCount: 0, bindGroupCount: 0, encodeCount: 0 };
-  const retiring = new Set<BloomPersistentBundle>();
-  const ensureBloomResources = () => {
-    if (bloom !== undefined || candidate !== undefined) return;
-    base.perPassResources.ensureBloomResources?.();
-    const shared = base.perPassResources.getBloomResources?.();
-    if (shared === undefined || shared === null) return;
-    base.perPassResources.commitBloomResources?.();
-    const child = scope.createChild('bloom');
-    const params = (label: string, size: number) => {
-      const result = device.createBuffer({ label, size, usage: 0x40 | 0x08 });
-      if (!result.ok) throw result.error;
-      child._adopt('buffer', result.value, (buffer) => {
-        device.destroyBuffer(buffer);
-      });
-      return result.value;
-    };
-    candidate = {
-      ...shared,
-      scope: child,
-      generation: ++bloomGeneration,
-      bloomHorizontalParamsBuffer: params('bloom-horizontal', BLOOM_HORIZONTAL_PARAMS_BYTES),
-      bloomVerticalParamsBuffer: params('bloom-vertical', BLOOM_VERTICAL_PARAMS_BYTES),
-      bloomCompositeParamsBuffer: params('bloom-composite', BLOOM_COMPOSITE_PARAMS_BYTES),
-    };
-  };
-  const perPassResources = createReadyPerPassResources({
+  const bloom = ownBloomGenerations(
+    scope,
+    'bloom',
+    internals.errorRegistry,
+    () => {
+      base.perPassResources.ensureBloomResources?.();
+      const shared = base.perPassResources.getBloomResources?.();
+      if (shared == null) return undefined;
+      base.perPassResources.commitBloomResources?.();
+      return shared;
+    },
+    (child, generation, shared) => {
+      return {
+        ...shared,
+        scope: child,
+        generation,
+        bloomHorizontalParamsBuffer: ownedBuffer(
+          child,
+          'bloom-horizontal',
+          BLOOM_HORIZONTAL_PARAMS_BYTES,
+        ),
+        bloomVerticalParamsBuffer: ownedBuffer(
+          child,
+          'bloom-vertical',
+          BLOOM_VERTICAL_PARAMS_BYTES,
+        ),
+        bloomCompositeParamsBuffer: ownedBuffer(
+          child,
+          'bloom-composite',
+          BLOOM_COMPOSITE_PARAMS_BYTES,
+        ),
+      };
+    },
+  );
+  const perPassResources = {
     ...base.perPassResources,
     getSkyboxResources: viewSkyboxResources(base.perPassResources.getSkyboxResources, allocate),
-    skyboxRotationBuffer:
-      base.perPassResources.skyboxRotationBuffer === null ? null : allocate('skybox-rotation', 16),
-    ensureBloomResources,
-    getBloomResources: () => candidate ?? bloom ?? null,
-    commitBloomResources: () => {
-      if (candidate !== undefined) {
-        bloom = candidate;
-        candidate = undefined;
-      }
-    },
-    commitBloomFrameReceipts: (value) => {
-      receipts = value;
-    },
-    discardBloomResources: () => {
-      candidate?.scope.abandon();
-      candidate = undefined;
-    },
-    retireBloomResources: (completion) => {
-      const previous = bloom;
-      if (previous === undefined) return;
-      bloom = undefined;
-      retiring.add(previous);
-      previous.scope.beginRetire();
-      const release = () => {
-        previous.scope.retire();
-        retiring.delete(previous);
-      };
-      void completion.then(release, release);
-    },
-    drainBloomResources: () => {
-      candidate?.scope.abandon();
-      bloom?.scope.retire();
-      candidate = bloom = undefined;
-      for (const previous of retiring) previous.scope.retire();
-      retiring.clear();
-    },
-    inspectBloomResources: (graph) => {
-      const current = inspectStandardBloomGraph(graph);
-      const count = [...retiring].reduce(
-        (n, b) => n + b.scope.resourceDelta(),
-        bloom?.scope.resourceDelta() ?? 0,
-      );
-      if (bloom === undefined)
-        return {
-          ...emptyBloomInspection(),
-          resourceCount: count,
-          state: retiring.size > 0 ? 'retiring' : 'off',
-        };
-      return {
-        ...current,
-        ...receipts,
-        graphStatus: current.status,
-        enabled: true,
-        resourceCount: count,
-        residentChildBytes: current.targetBytes,
-        generation: bloom.generation,
-        state: 'active',
-      };
-    },
-  });
+    ...bloom,
+    ...INITIAL_VIEW_PASS_RESOURCES,
+  };
   const pointsLinesView = createPointsLinesViewBuffer(device, scope);
   const state: PipelineState = {
     ...base,

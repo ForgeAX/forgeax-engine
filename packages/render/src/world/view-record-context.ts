@@ -55,7 +55,9 @@ export class ViewRecordContextState {
     this.featureHost = capture === undefined ? root.featureHost : undefined;
     this.featureSceneInputs = capture === undefined ? root.featureSceneInputs : undefined;
     this.outputColorSpace =
-      target === undefined ? root.outputColorSpace : createOutputColorSpaceState('srgb');
+      target === undefined
+        ? root.outputColorSpace
+        : createOutputColorSpaceState('srgb', 'premultiplied');
     this.gpuPassTimingViewId = camera;
   }
   get sharedFeatureGpuWork(): RenderSystemInternals['sharedFeatureGpuWork'] {

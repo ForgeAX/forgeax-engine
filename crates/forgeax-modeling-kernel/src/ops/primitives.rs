@@ -3,8 +3,11 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::error::KernelError;
-use crate::mesh::geom::{face_centroid, scale as vec_scale, sub, Vec3};
-use crate::mesh::{EditMesh, NONE};
+use crate::mesh::geom::{
+    face_centroid, faces_volume_about, scale as vec_scale, sub, Vec3,
+};
+use crate::mesh::rewrite::merge_flags;
+use crate::mesh::{CornerChannelKind, EditMesh, EDGE_SEAM, EDGE_SHARP, MAX_VERTICES, NONE};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Attribution {
@@ -58,6 +61,16 @@ pub fn mark_role(mesh: &mut EditMesh, faces: &[i32], label: i32, role: &str) {
     }
 }
 
+pub(crate) fn check_primitive_size(mesh: &EditMesh, vertices: u128) -> Result<(), KernelError> {
+    if vertices > (MAX_VERTICES as usize - mesh.vertex_count()) as u128 {
+        return Err(KernelError::work_budget(
+            "segments",
+            "the requested primitive exceeds the mesh vertex capacity",
+        ));
+    }
+    Ok(())
+}
+
 /// Append a segmented axis-aligned box matching `@forgeax/engine-modeling`'s `appendBox`
 /// vertex ordering, face winding, and topology 100%.
 pub fn append_box(
@@ -95,6 +108,10 @@ pub fn append_box(
     let [sx, sy, sz] = size;
     let [cx, cy, cz] = center;
     let [nx, ny, nz] = segments;
+    let [x, y, z] = segments.map(u128::from);
+    let quads = 2 * (x * y + x * z + y * z);
+    // A closed quadrangulated box has one edge per two corners and Euler characteristic 2.
+    check_primitive_size(mesh, quads + 2)?;
 
     let mut grid: HashMap<(u32, u32, u32), i32> = HashMap::new();
     let mut vertex = |mesh: &mut EditMesh, i: u32, j: u32, k: u32| -> Result<i32, KernelError> {
@@ -110,7 +127,7 @@ pub fn append_box(
         Ok(v)
     };
 
-    let mut loops: Vec<Vec<i32>> = Vec::with_capacity(((ny * nz + nx * nz + nx * ny) * 2) as usize);
+    let mut loops: Vec<Vec<i32>> = Vec::with_capacity(quads as usize);
 
     for j in 0..ny {
         for k in 0..nz {
@@ -183,7 +200,15 @@ pub fn append_plane(
     if nx < 1 || ny < 1 {
         return Err(KernelError::invalid_value("plane", "segments must be >= 1"));
     }
-    let mut ids = Vec::with_capacity(((nx + 1) * (ny + 1)) as usize);
+    if center.iter().any(|c| !c.is_finite()) {
+        return Err(KernelError::invalid_value(
+            "center",
+            "must contain finite numbers",
+        ));
+    }
+    let vertices = (u128::from(nx) + 1) * (u128::from(ny) + 1);
+    check_primitive_size(mesh, vertices)?;
+    let mut ids = Vec::with_capacity(vertices as usize);
     for j in 0..=ny {
         for i in 0..=nx {
             ids.push(mesh.add_vertex(
@@ -358,30 +383,94 @@ pub fn set_edge_flags_between(mesh: &mut EditMesh, a: i32, b: i32, flags: u8) {
     }
 }
 
+pub fn planar_cap_uv(loop_2d: &[[f64; 2]]) -> Vec<[f32; 2]> {
+    let mut area = 0.0;
+    for i in 0..loop_2d.len() {
+        let a = loop_2d[i];
+        let b = loop_2d[(i + 1) % loop_2d.len()];
+        area += a[0] * b[1] - b[0] * a[1];
+    }
+    let sign = if area < 0.0 { -1.0 } else { 1.0 };
+    loop_2d
+        .iter()
+        .map(|&[x, y]| [(sign * x) as f32, y as f32])
+        .collect()
+}
+
+pub struct RevolveReport {
+    pub faces: Vec<i32>,
+    pub side: usize,
+    pub start_cap: usize,
+    pub end_cap: usize,
+}
+
 /// Core revolved surface matching `@forgeax/engine-modeling`'s `revolveSurface`
-/// (shared by `revolve`, `cylinder`, `sphere`, and `torus`).
-fn revolve_surface(
+/// (shared by `revolve`, `cylinder`, `cone`, `sphere`, and `torus`).
+#[allow(clippy::too_many_arguments)]
+pub fn revolve_surface_full(
     mesh: &mut EditMesh,
     raw_points: &[[f64; 2]],
     segments: u32,
     angle_deg: f64,
     start_angle_deg: f64,
+    metric_uv: bool,
     side_role: &str,
     start_role: &str,
     end_role: &str,
     attr: Attribution,
     place: impl Fn(f64, f64, f64) -> Vec3,
-) -> Result<Vec<i32>, KernelError> {
-    if raw_points.len() < 2 {
+) -> Result<RevolveReport, KernelError> {
+    if raw_points.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
         return Err(KernelError::invalid_value(
             "points",
-            "revolve profile needs at least 2 points",
+            "profile points must be finite",
         ));
     }
-    if !(angle_deg > 0.0 && angle_deg <= 360.0) {
+    if !(angle_deg.is_finite() && angle_deg > 0.0 && angle_deg <= 360.0) {
         return Err(KernelError::invalid_value(
             "angle",
-            "revolve angle must be in (0, 360]",
+            "angle is in degrees, within (0, 360]",
+        ));
+    }
+    let first = raw_points.first().copied();
+    let last = raw_points.last().copied();
+    let is_loop = raw_points.len() > 2
+        && first.is_some()
+        && first == last;
+    let profile: &[[f64; 2]] = if is_loop {
+        &raw_points[..raw_points.len() - 1]
+    } else {
+        raw_points
+    };
+    let m = profile.len();
+    if m < 2 {
+        return Err(KernelError::invalid_value(
+            "points",
+            "points has at least 2 distinct points",
+        ));
+    }
+    let wraps = if is_loop { m } else { m - 1 };
+    for i in 0..wraps {
+        if profile[i] == profile[(i + 1) % m] {
+            return Err(KernelError::degenerate(
+                "points",
+                "consecutive points differ",
+            ));
+        }
+    }
+    for (j, &[r, _]) in profile.iter().enumerate() {
+        let on_axis = r == 0.0;
+        if r < 0.0 || (on_axis && (is_loop || (j > 0 && j < m - 1))) {
+            return Err(KernelError::invalid_value(
+                "points",
+                "profile radii are >= 0 and only the first and last points of an open profile lie on the axis",
+            ));
+        }
+    }
+    if !is_loop && m == 2 && profile.iter().all(|p| p[0] == 0.0) {
+        return Err(KernelError::degenerate(
+            "points",
+            "the profile has a point off the axis",
         ));
     }
     let full = (angle_deg - 360.0).abs() < 1e-12;
@@ -393,28 +482,35 @@ fn revolve_surface(
         ));
     }
 
-    let first = raw_points[0];
-    let last = *raw_points.last().unwrap();
-    let is_loop = raw_points.len() >= 4
-        && (first[0] - last[0]).abs() < 1e-12
-        && (first[1] - last[1]).abs() < 1e-12;
-    let profile: &[[f64; 2]] = if is_loop {
-        &raw_points[..raw_points.len() - 1]
-    } else {
-        raw_points
-    };
-    let m = profile.len();
     let n = segments as usize;
     let cols = if full { n } else { n + 1 };
+    let est_verts: u128 = profile
+        .iter()
+        .map(|&[r, _]| if r == 0.0 { 1u128 } else { cols as u128 })
+        .sum();
+    check_primitive_size(mesh, est_verts)?;
 
     let mut ids: Vec<Vec<i32>> = Vec::with_capacity(m);
+    let mut local_xy: HashMap<i32, [f64; 2]> = if metric_uv {
+        HashMap::with_capacity(est_verts as usize)
+    } else {
+        HashMap::new()
+    };
     for &[r, y] in profile {
-        let count = if r.abs() <= 1e-15 { 1 } else { cols };
+        let count = if r == 0.0 { 1 } else { cols };
         let mut ring = Vec::with_capacity(count);
         for i in 0..count {
-            let phi = (start_angle_deg + (i as f64) * angle_deg / (n as f64)).to_radians();
-            let p = place(r * phi.sin(), y, r * phi.cos());
-            ring.push(mesh.add_vertex(p[0], p[1], p[2])?);
+            let phi = ((start_angle_deg + ((i as f64) * angle_deg) / (n as f64))
+                * std::f64::consts::PI)
+                / 180.0;
+            let lx = r * crate::dmath::sin(phi);
+            let lz = r * crate::dmath::cos(phi);
+            let p = place(lx, y, lz);
+            let v = mesh.add_vertex(p[0], p[1], p[2])?;
+            if metric_uv {
+                local_xy.insert(v, [lx, lz]);
+            }
+            ring.push(v);
         }
         ids.push(ring);
     }
@@ -429,41 +525,68 @@ fn revolve_surface(
     };
     let is_cap = |j: usize, k: usize, axis_end: usize| -> bool {
         !is_loop
-            && profile[axis_end][0].abs() <= 1e-15
-            && (profile[j][1] - profile[k][1]).abs() <= 1e-12
+            && profile[axis_end][0] == 0.0
+            && profile[j][1] == profile[k][1]
+    };
+    let spans = if is_loop { m } else { m - 1 };
+    let cap_of = |j: usize| -> Option<u8> {
+        if j == 0 && is_cap(j, 1, 0) {
+            Some(0)
+        } else if j + 1 == m - 1 && !is_loop && is_cap(j, j + 1, j + 1) {
+            Some(1)
+        } else {
+            None
+        }
     };
 
+    let mut profile_v = Vec::with_capacity(spans + 1);
+    profile_v.push(0.0f64);
+    for j in 0..spans {
+        let a = profile[j];
+        let b = profile[(j + 1) % m];
+        let step = if cap_of(j).is_none() {
+            (b[0] - a[0]).hypot(b[1] - a[1])
+        } else {
+            0.0
+        };
+        profile_v.push(profile_v[j] + step);
+    }
+    let d_phi = angle_deg.to_radians() / (n as f64);
+    let u_at = |j: usize, i: usize| -> f64 { profile[j][0] * (i as f64) * d_phi };
+
     let mut side_loops: Vec<Vec<i32>> = Vec::new();
-    let mut cap_defs: Vec<(&str, Vec<i32>, usize)> = Vec::new();
-    let spans = if is_loop { m } else { m - 1 };
+    let mut side_uvs: Vec<Vec<[f32; 2]>> = Vec::new();
+    let mut cap_defs: Vec<(u8, &str, Vec<i32>, usize)> = Vec::new();
 
     for j in 0..spans {
         let k = (j + 1) % m;
-        if j == 0 && is_cap(j, k, 0) {
-            let mut rim: Vec<i32> = (0..cols).map(|i| at(k, cols - 1 - i)).collect();
-            if full {
-                mesh.remove_vertex(at(j, 0));
+        if let Some(cap_kind) = cap_of(j) {
+            if cap_kind == 0 {
+                let mut rim: Vec<i32> = (0..cols).map(|i| at(k, cols - 1 - i)).collect();
+                if full {
+                    mesh.remove_vertex(at(j, 0));
+                } else {
+                    let mut lp = Vec::with_capacity(cols + 1);
+                    lp.push(at(j, 0));
+                    lp.append(&mut rim);
+                    rim = lp;
+                }
+                cap_defs.push((0, start_role, rim, k));
             } else {
-                let mut lp = Vec::with_capacity(cols + 1);
-                lp.push(at(j, 0));
-                lp.append(&mut rim);
-                rim = lp;
+                let mut rim: Vec<i32> = (0..cols).map(|i| at(j, i)).collect();
+                if full {
+                    mesh.remove_vertex(at(k, 0));
+                } else {
+                    rim.push(at(k, 0));
+                }
+                cap_defs.push((1, end_role, rim, j));
             }
-            cap_defs.push((start_role, rim, k));
             continue;
         }
-        if k == m - 1 && is_cap(j, k, k) {
-            let mut rim: Vec<i32> = (0..cols).map(|i| at(j, i)).collect();
-            if full {
-                mesh.remove_vertex(at(k, 0));
-            } else {
-                rim.push(at(k, 0));
-            }
-            cap_defs.push((end_role, rim, j));
-            continue;
-        }
-        let j_axis = profile[j][0].abs() <= 1e-15;
-        let k_axis = profile[k][0].abs() <= 1e-15;
+        let j_axis = profile[j][0] == 0.0;
+        let k_axis = profile[k][0] == 0.0;
+        let vj = profile_v[j];
+        let vk = profile_v[j + 1];
         for i in 0..n {
             let a = at(j, i);
             let b = at(j, i + 1);
@@ -476,24 +599,149 @@ fn revolve_surface(
             } else {
                 side_loops.push(vec![a, b, c, d]);
             }
+            if metric_uv {
+                let ua0 = u_at(j, i);
+                let ua1 = u_at(j, i + 1);
+                let uk0 = u_at(k, i);
+                let uk1 = u_at(k, i + 1);
+                let uvs = if j_axis {
+                    vec![
+                        [((uk0 + uk1) * 0.5) as f32, vj as f32],
+                        [uk1 as f32, vk as f32],
+                        [uk0 as f32, vk as f32],
+                    ]
+                } else if k_axis {
+                    vec![
+                        [ua0 as f32, vj as f32],
+                        [ua1 as f32, vj as f32],
+                        [((ua0 + ua1) * 0.5) as f32, vk as f32],
+                    ]
+                } else {
+                    vec![
+                        [ua0 as f32, vj as f32],
+                        [ua1 as f32, vj as f32],
+                        [uk1 as f32, vk as f32],
+                        [uk0 as f32, vk as f32],
+                    ]
+                };
+                side_uvs.push(uvs);
+            }
         }
     }
 
-    let mut all_faces = add_attributed_faces(mesh, &side_loops, attr, side_role)?;
-    let mut sharp_edges = Vec::new();
-    for (role, lp, rim_row) in cap_defs {
+    let side_faces = add_attributed_faces(mesh, &side_loops, attr, side_role)?;
+    let side_count = side_faces.len();
+    let mut all_faces = side_faces.clone();
+    let mut uv_faces = side_faces;
+    let mut start_cap = 0usize;
+    let mut end_cap = 0usize;
+
+    for (cap_kind, role, lp, rim_row) in cap_defs {
+        let cap_uv = if metric_uv {
+            let pts: Vec<[f64; 2]> = lp
+                .iter()
+                .map(|v| local_xy.get(v).copied().unwrap_or([0.0, 0.0]))
+                .collect();
+            Some(planar_cap_uv(&pts))
+        } else {
+            None
+        };
         let cf = add_attributed_faces(mesh, &[lp], attr, role)?;
-        all_faces.extend(cf);
+        if cap_kind == 0 {
+            start_cap += cf.len();
+        } else {
+            end_cap += cf.len();
+        }
+        all_faces.extend(&cf);
+        if let Some(uvs) = cap_uv {
+            uv_faces.extend(&cf);
+            side_uvs.push(uvs);
+        }
         let rim_count = if full { cols } else { cols - 1 };
         for i in 0..rim_count {
             let h = mesh.find_half(at(rim_row, i), at(rim_row, i + 1));
             if h != NONE {
-                sharp_edges.push(h >> 1);
+                let e = (h >> 1) as usize;
+                mesh.e_flags[e] = merge_flags(mesh.e_flags[e], EDGE_SHARP);
             }
         }
     }
-    mark_edge_flags(mesh, &sharp_edges, crate::mesh::EDGE_SHARP, true);
-    Ok(all_faces)
+
+    if metric_uv {
+        for (f, uvs) in uv_faces.iter().zip(side_uvs.iter()) {
+            for (h, uv) in mesh.face_halves(*f).into_iter().zip(uvs.iter()) {
+                mesh.set_corner(CornerChannelKind::Uv0, h, uv);
+            }
+        }
+        if full {
+            for j in 0..spans {
+                if cap_of(j).is_none() {
+                    let h = mesh.find_half(at(j, 0), at((j + 1) % m, 0));
+                    if h != NONE {
+                        let e = (h >> 1) as usize;
+                        mesh.e_flags[e] = merge_flags(mesh.e_flags[e], EDGE_SEAM);
+                    }
+                }
+            }
+            if is_loop {
+                for i in 0..n {
+                    let h = mesh.find_half(at(0, i), at(0, i + 1));
+                    if h != NONE {
+                        let e = (h >> 1) as usize;
+                        mesh.e_flags[e] = merge_flags(mesh.e_flags[e], EDGE_SEAM);
+                    }
+                }
+            }
+        }
+    }
+
+    let closed = full && (is_loop || (profile[0][0] == 0.0 && profile[m - 1][0] == 0.0));
+    if closed && !all_faces.is_empty() {
+        let anchor = mesh.f_half[all_faces[0] as usize];
+        let pivot = mesh.position(mesh.h_vert[anchor as usize]);
+        let volume = faces_volume_about(mesh, all_faces.iter().copied(), pivot);
+        if !(volume > 0.0) {
+            return Err(KernelError::degenerate(
+                "volume",
+                "the closed surface faces outward (positive volume)",
+            ));
+        }
+    }
+
+    Ok(RevolveReport {
+        faces: all_faces,
+        side: side_count,
+        start_cap,
+        end_cap,
+    })
+}
+
+fn revolve_surface(
+    mesh: &mut EditMesh,
+    raw_points: &[[f64; 2]],
+    segments: u32,
+    angle_deg: f64,
+    start_angle_deg: f64,
+    side_role: &str,
+    start_role: &str,
+    end_role: &str,
+    attr: Attribution,
+    place: impl Fn(f64, f64, f64) -> Vec3,
+) -> Result<Vec<i32>, KernelError> {
+    Ok(revolve_surface_full(
+        mesh,
+        raw_points,
+        segments,
+        angle_deg,
+        start_angle_deg,
+        false,
+        side_role,
+        start_role,
+        end_role,
+        attr,
+        place,
+    )?
+    .faces)
 }
 
 pub fn append_revolve(

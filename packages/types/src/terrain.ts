@@ -3,15 +3,23 @@ import type { AssetHandle } from './asset-handle.js';
 /** Source GUIDs are linked to owned handles when admitted to the runtime. */
 type TerrainReference<K extends string> = string | AssetHandle<K>;
 
+interface TerrainLayerSurface {
+  readonly material: TerrainReference<'material'>;
+  /**
+   * Texture repeat period in Terrain-local metres. Omitted, the layer repeats once
+   * per subsection. Layers of an ID-encoded Terrain share one period.
+   */
+  readonly period?: number;
+}
+
 /** Ordered Landscape layer semantics; alpha layers composite after the weight group. */
 export type TerrainLayer =
-  | { readonly material: TerrainReference<'material'>; readonly blend: 'weight' | 'alpha' }
-  | {
-      readonly material: TerrainReference<'material'>;
+  | (TerrainLayerSurface & { readonly blend: 'weight' | 'alpha' })
+  | (TerrainLayerSurface & {
       readonly blend: 'height';
       readonly height: TerrainReference<'texture'>;
       readonly heightRange: readonly [number, number];
-    };
+    });
 
 /** Author input. Samples are metres, X-fast row-major on the local XZ plane. */
 export interface TerrainSource {

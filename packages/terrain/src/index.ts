@@ -7,7 +7,7 @@ export type {
   TerrainSection,
   TerrainSource,
 } from '@forgeax/engine-types';
-export { terrainDerivedClosureValid } from './closure.js';
+export { terrainDerivedClosureFailure, terrainDerivedClosureValid } from './closure.js';
 export { Terrain } from './component.js';
 export * from './height-atlas.js';
 export {

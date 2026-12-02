@@ -34,18 +34,15 @@ export interface GamepadFeedbackResult {
 }
 export const GAMEPAD_FEEDBACK_CAPACITY = 32;
 export const GAMEPAD_FEEDBACK_MAX_DURATION_MS = 10_000;
+const inRange = (n: number, min: number, max: number, openMin = false) =>
+  Number.isFinite(n) && (openMin ? n > min : n >= min) && n <= max;
+const safeIntAtLeast = (n: number, min: number) => Number.isSafeInteger(n) && n >= min;
 export function validGamepadRumble(effect: GamepadRumble): boolean {
   return (
     effect != null &&
-    Number.isFinite(effect.durationMs) &&
-    effect.durationMs > 0 &&
-    effect.durationMs <= GAMEPAD_FEEDBACK_MAX_DURATION_MS &&
-    Number.isFinite(effect.strongMagnitude) &&
-    effect.strongMagnitude >= 0 &&
-    effect.strongMagnitude <= 1 &&
-    Number.isFinite(effect.weakMagnitude) &&
-    effect.weakMagnitude >= 0 &&
-    effect.weakMagnitude <= 1
+    inRange(effect.durationMs, 0, GAMEPAD_FEEDBACK_MAX_DURATION_MS, true) &&
+    inRange(effect.strongMagnitude, 0, 1) &&
+    inRange(effect.weakMagnitude, 0, 1)
   );
 }
 export type GamepadFeedbackAdmission =
@@ -80,12 +77,9 @@ export function createGamepadFeedback(): GamepadFeedback {
       generation: target.generation,
     });
     if (
-      !Number.isSafeInteger(ownedTarget.attachment) ||
-      ownedTarget.attachment <= 0 ||
-      !Number.isSafeInteger(ownedTarget.index) ||
-      ownedTarget.index < 0 ||
-      !Number.isSafeInteger(ownedTarget.generation) ||
-      ownedTarget.generation <= 0
+      !safeIntAtLeast(ownedTarget.attachment, 1) ||
+      !safeIntAtLeast(ownedTarget.index, 0) ||
+      !safeIntAtLeast(ownedTarget.generation, 1)
     )
       return { ok: false, reason: 'invalid' };
     if (pending.size + results.length >= GAMEPAD_FEEDBACK_CAPACITY)

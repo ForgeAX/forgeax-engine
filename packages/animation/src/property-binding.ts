@@ -15,14 +15,31 @@ import { isAnimationTargetId } from './target-id';
 
 type Value = number | boolean | string | number[];
 type ValueKind = 'number' | 'vector' | 'quaternion' | 'boolean' | 'string';
+type PropertyErrorCode =
+  | 'animation-property-binding-invalid'
+  | 'animation-property-binding-conflict'
+  | 'animation-property-binding-missing'
+  | 'animation-property-target-stale'
+  | 'animation-property-sampler-invalid';
+
 interface Binding {
   readonly kind: ValueKind;
   readonly width: number;
   readonly write: (value: Value) => void;
 }
+
 const bindings = new WeakMap<World, Map<EntityHandle, Map<string, Binding>>>();
 const validatedSamplers = new WeakSet<object>();
+const FORBIDDEN_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const key = (target: string, name: string) => `${target}:${name}`;
+
+const propErr = (
+  code: PropertyErrorCode,
+  player: number,
+  target: string,
+  name: string,
+  extra?: { readonly entity?: number; readonly field?: string; readonly cause?: string },
+) => new AnimationBindingError(code, { player, target, name, ...extra });
 
 function kindOf(value: unknown): ValueKind | undefined {
   if (typeof value === 'number' || typeof value === 'string' || typeof value === 'boolean')
@@ -41,6 +58,7 @@ function bind(
   write: Binding['write'],
   quaternion = false,
 ): Result<() => void, AnimationError> {
+  const invalid = () => err(propErr('animation-property-binding-invalid', player, target, name));
   const kind = quaternion ? 'quaternion' : kindOf(value);
   if (
     !world.get(player, AnimationPlayer).ok ||
@@ -48,26 +66,20 @@ function bind(
     name.length === 0 ||
     kind === undefined ||
     (kind === 'number' && !Number.isFinite(value))
-  ) {
-    return err(
-      new AnimationBindingError('animation-property-binding-invalid', { player, target, name }),
-    );
-  }
-  const width =
-    kind === 'vector' || kind === 'quaternion' ? (value as ArrayLike<number>).length : 1;
-  if (
-    (kind === 'vector' || kind === 'quaternion') &&
-    Array.from(value as ArrayLike<unknown>).some(
-      (entry) => typeof entry !== 'number' || !Number.isFinite(entry),
-    )
   )
-    return err(
-      new AnimationBindingError('animation-property-binding-invalid', { player, target, name }),
-    );
-  if (!Number.isSafeInteger(width) || width < 1 || (kind === 'quaternion' && width !== 4))
-    return err(
-      new AnimationBindingError('animation-property-binding-invalid', { player, target, name }),
-    );
+    return invalid();
+  const isVec = kind === 'vector' || kind === 'quaternion';
+  const width = isVec ? (value as ArrayLike<number>).length : 1;
+  if (
+    (isVec &&
+      Array.from(value as ArrayLike<unknown>).some(
+        (entry) => typeof entry !== 'number' || !Number.isFinite(entry),
+      )) ||
+    !Number.isSafeInteger(width) ||
+    width < 1 ||
+    (kind === 'quaternion' && width !== 4)
+  )
+    return invalid();
   let players = bindings.get(world);
   if (players === undefined) {
     players = new Map();
@@ -80,9 +92,7 @@ function bind(
   }
   const bindingKey = key(target, name);
   if (properties.has(bindingKey))
-    return err(
-      new AnimationBindingError('animation-property-binding-conflict', { player, target, name }),
-    );
+    return err(propErr('animation-property-binding-conflict', player, target, name));
   const binding = { kind, width, write };
   properties.set(bindingKey, binding);
   return ok(() => {
@@ -103,30 +113,19 @@ export function bindObjectProperty(
     readonly quaternion?: boolean;
   },
 ): Result<() => void, AnimationError> {
+  const invalid = () => err(propErr('animation-property-binding-invalid', player, target, name));
   let owner = options.object as Record<string | number, unknown>;
-  const forbidden = new Set(['__proto__', 'prototype', 'constructor']);
-  if (options.path.length === 0 || options.path.some((part) => forbidden.has(String(part))))
-    return err(
-      new AnimationBindingError('animation-property-binding-invalid', { player, target, name }),
-    );
+  if (options.path.length === 0 || options.path.some((part) => FORBIDDEN_KEYS.has(String(part))))
+    return invalid();
   for (let i = 0; i < options.path.length - 1; i++) {
     const part = options.path[i] as string | number;
-    if (!Object.hasOwn(owner, part))
-      return err(
-        new AnimationBindingError('animation-property-binding-invalid', { player, target, name }),
-      );
+    if (!Object.hasOwn(owner, part)) return invalid();
     const next = owner[part];
-    if (next === null || typeof next !== 'object')
-      return err(
-        new AnimationBindingError('animation-property-binding-invalid', { player, target, name }),
-      );
+    if (next === null || typeof next !== 'object') return invalid();
     owner = next as typeof owner;
   }
   const field = options.path[options.path.length - 1] as string | number;
-  if (!Object.hasOwn(owner, field))
-    return err(
-      new AnimationBindingError('animation-property-binding-invalid', { player, target, name }),
-    );
+  if (!Object.hasOwn(owner, field)) return invalid();
   const value = owner[field];
   const vector = kindOf(value) === 'vector';
   const length = vector ? (value as ArrayLike<number>).length : 0;
@@ -135,9 +134,7 @@ export function bindObjectProperty(
     (vector && Object.isFrozen(value)) ||
     (descriptor?.writable === false && descriptor.set === undefined)
   )
-    return err(
-      new AnimationBindingError('animation-property-binding-invalid', { player, target, name }),
-    );
+    return invalid();
   return bind(
     world,
     player,
@@ -148,20 +145,13 @@ export function bindObjectProperty(
       try {
         if (vector) {
           if (owner[field] !== value || (value as ArrayLike<number>).length !== length)
-            throw new AnimationBindingError('animation-property-target-stale', {
-              player,
-              target,
-              name,
-            });
+            throw propErr('animation-property-target-stale', player, target, name);
           const array = value as { [index: number]: number; length: number };
           for (let i = 0; i < length; i++) array[i] = (next as ArrayLike<number>)[i] as number;
         } else owner[field] = next;
       } catch (failure) {
         if (failure instanceof AnimationBindingError) throw failure;
-        throw new AnimationBindingError('animation-property-target-stale', {
-          player,
-          target,
-          name,
+        throw propErr('animation-property-target-stale', player, target, name, {
           cause: failure instanceof Error ? failure.message : String(failure),
         });
       }
@@ -197,13 +187,7 @@ export function bindComponentProperty(
     )
   )
     return err(
-      new AnimationBindingError('animation-property-binding-invalid', {
-        player,
-        target,
-        name,
-        entity,
-        field,
-      }),
+      propErr('animation-property-binding-invalid', player, target, name, { entity, field }),
     );
   const length = world[worldRead].getArrayLength(entity, component, field);
   return bind(
@@ -217,19 +201,10 @@ export function bindComponentProperty(
         length !== undefined &&
         world[worldRead].getArrayLength(entity, component, field) !== length
       )
-        throw new AnimationBindingError('animation-property-target-stale', {
-          player,
-          target,
-          name,
-          entity,
-          field,
-        });
+        throw propErr('animation-property-target-stale', player, target, name, { entity, field });
       const written = world.set(entity, component, { [field]: value });
       if (!written.ok)
-        throw new AnimationBindingError('animation-property-target-stale', {
-          player,
-          target,
-          name,
+        throw propErr('animation-property-target-stale', player, target, name, {
           entity,
           cause: written.error.code,
         });
@@ -248,6 +223,38 @@ export interface PropertyAccumulator {
   discrete: Value;
   strongest: number;
 }
+
+function validatePropertySampler(
+  player: EntityHandle,
+  channel: AnimationPropertyChannel,
+  binding: Binding,
+): void {
+  const { input, output, interpolation } = channel.sampler;
+  const fail = () =>
+    propErr('animation-property-sampler-invalid', player, channel.targetId, channel.binding);
+  if (!validatedSamplers.has(channel.sampler)) {
+    if (
+      input.some((v, i) => !Number.isFinite(v) || (i > 0 && v <= (input[i - 1] as number))) ||
+      (output instanceof Float32Array
+        ? output.some((v) => !Number.isFinite(v))
+        : output.some((v) => typeof v !== typeof output[0]))
+    )
+      throw fail();
+    validatedSamplers.add(channel.sampler);
+  }
+  const discrete = binding.kind === 'string' || binding.kind === 'boolean';
+  const isFloat = output instanceof Float32Array;
+  if (
+    (binding.kind === 'string' && typeof output[0] !== 'string') ||
+    (binding.kind === 'boolean' && typeof output[0] !== 'boolean') ||
+    (!isFloat && interpolation !== 'STEP') ||
+    input.length === 0 ||
+    output.length !== input.length * binding.width * (interpolation === 'CUBICSPLINE' ? 3 : 1) ||
+    discrete !== !isFloat
+  )
+    throw fail();
+}
+
 export function accumulateProperty(
   world: World,
   player: EntityHandle,
@@ -266,54 +273,9 @@ export function accumulateProperty(
   const bindingKey = key(channel.targetId, channel.binding);
   const binding = bindings.get(world)?.get(player)?.get(bindingKey);
   if (binding === undefined)
-    throw new AnimationBindingError('animation-property-binding-missing', {
-      player,
-      target: channel.targetId,
-      name: channel.binding,
-    });
+    throw propErr('animation-property-binding-missing', player, channel.targetId, channel.binding);
+  validatePropertySampler(player, channel, binding);
   const { input, output, interpolation } = channel.sampler;
-  if (!validatedSamplers.has(channel.sampler)) {
-    if (
-      input.some(
-        (value, index) =>
-          !Number.isFinite(value) || (index > 0 && value <= (input[index - 1] as number)),
-      ) ||
-      (output instanceof Float32Array
-        ? output.some((value) => !Number.isFinite(value))
-        : output.some((value) => typeof value !== typeof output[0]))
-    )
-      throw new AnimationBindingError('animation-property-sampler-invalid', {
-        player,
-        target: channel.targetId,
-        name: channel.binding,
-      });
-    validatedSamplers.add(channel.sampler);
-  }
-  if (
-    (binding.kind === 'string' && typeof output[0] !== 'string') ||
-    (binding.kind === 'boolean' && typeof output[0] !== 'boolean')
-  )
-    throw new AnimationBindingError('animation-property-sampler-invalid', {
-      player,
-      target: channel.targetId,
-      name: channel.binding,
-    });
-  if (!(output instanceof Float32Array) && interpolation !== 'STEP')
-    throw new AnimationBindingError('animation-property-sampler-invalid', {
-      player,
-      target: channel.targetId,
-      name: channel.binding,
-    });
-  if (
-    input.length === 0 ||
-    output.length !== input.length * binding.width * (interpolation === 'CUBICSPLINE' ? 3 : 1) ||
-    (binding.kind === 'string' || binding.kind === 'boolean') !== !(output instanceof Float32Array)
-  )
-    throw new AnimationBindingError('animation-property-sampler-invalid', {
-      player,
-      target: channel.targetId,
-      name: channel.binding,
-    });
   let acc = accumulators.get(bindingKey);
   if (acc === undefined) {
     acc = {
@@ -348,11 +310,7 @@ export function accumulateProperty(
     binding.kind === 'quaternion' ? 'rotation' : 'weights',
   );
   if (values === undefined || values.some((value) => !Number.isFinite(value)))
-    throw new AnimationBindingError('animation-property-sampler-invalid', {
-      player,
-      target: channel.targetId,
-      name: channel.binding,
-    });
+    throw propErr('animation-property-sampler-invalid', player, channel.targetId, channel.binding);
   const sign =
     binding.kind === 'quaternion' &&
     acc.weight > 0 &&

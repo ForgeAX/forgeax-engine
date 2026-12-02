@@ -6,7 +6,7 @@
 # forgeax-engine-rhi-debug
 
 > [!IMPORTANT]
-> 复杂或不明渲染问题先从这里开始，在猜测性 shader/material 编辑或广泛埋点之前，捕获真实失败帧，用 GPU work/resource 证据选择修复 owner。明确 startup/asset/schema 错误可直接交给指名 owner。
+> 渲染排查可结合读代码、对照参考实现、截图与截帧；RHI Debug 是引擎内置的轻量、AI 友好 GPU 截帧与读回工具。只要出现视觉异常（反射/折射断裂、噪点白点、黑屏/缺物体、光照或后处理错误、深度/分辨率失配）或需要多 pass 归因，在修改着色器之前先捕获真实失败帧并核对逐 pass 绑定和中间输出，不要因“看代码觉得已经猜出原因”就跳过抓帧。明确 startup/asset/schema 错误可直接交给指名 owner。
 >
 > 用于已观察到的渲染失败，或优化 GPU-bound 帧，见[从捕获分析 GPU 性能](#gpu-performance-from-a-capture)。它不是交付验收步骤：截图和 dev verify 通过时无需录 tape。
 >
@@ -65,6 +65,10 @@ pnpm exec forgeax rhi inspect --artifact <path> --work-index <workIndex> --json
 pnpm exec forgeax rhi read --artifact <path> --reads '[{"binding":{"group":0,"binding":2},"workIndex":<workIndex>,"image":{"format":"rgba16float","width":256,"height":256,"tile":{"tileWidth":8,"tileHeight":8,"index":0,"border":1},"png":"probe0.png"}}]' --json
 pnpm exec forgeax rhi timing <path>
 ```
+
+### 引擎仓 Vite dev 演示直抓
+
+`vite.config.ts` 已挂载 `vitePluginRhiDebug` 的仓内演示（如 `apps/water/*`）在 `vite dev` 下会自动附着 recorder。用 `FORGEAX_RHI_CAPTURE_ROOT=<dir>`（位于源码树之外）启动演示，在页面或 Playwright 中调用 `await globalThis.__forgeax.captureFrame()`，将原始 `captured.value.bytes` 以 `content-type: application/x-forgeax-rhitape` `POST` 到 `/__forgeax-debug/tape?runId=<label>`，即可直接用上面的 `pnpm exec forgeax rhi summary|inspect|read|timing` 检查生成的 `.rhitape`。
 
 rhi timing 默认 warmup 3 次（丢弃）再 repeat 20 次，连续 replay 并以 GPU copy 恢复状态。表格包含 whole-frame union p50/95% interval、drift、top passes、无 timestamp passes、preflight；--json 单位 ns。tile GPU pass interval 可能重叠，应报告 union。--ci-ms X 延长 repeat 直至 interval <= X ms。--skip '<regex>'、--skip-passes '[i]'、--skip-works '[w]' 增加交错 variant、paired delta、significant verdict；跳过 pass 留下旧 target，后续仍读取，因此只是成本估计，不是正确图像。--isolate 在每 pass 前后 submit/wait，isolated sum >= real frame。INVALID（GPU busy/量化 timestamp）不是有效测量；在 host perf slot 内运行。见 [replay GPU benchmark](../../packages/rhi-debug/README.md#replay-gpu-benchmark)。
 

@@ -21,14 +21,13 @@ export function parsePackV2(value: unknown): Result<PackV2, PackV2Error> {
   const decoded = decodeMaterialProgramWire(value);
   if (!decoded.ok) return decoded;
   value = decoded.value;
-  if (!validatePackV2(value)) {
+  if (!validatePackV2(value))
     return err({
       code: 'pack-v2-envelope-invalid',
       expected: 'a Pack v2 envelope with unique asset GUIDs and valid descriptors',
       hint: 'validate the pack against packages/pack/schema/pack.schema.json and re-cook it',
       detail: { observed: 'invalid pack', expected: 'schemaVersion 2.0.0' },
     });
-  }
 
   return ok(value);
 }

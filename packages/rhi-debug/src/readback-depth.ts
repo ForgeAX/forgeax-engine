@@ -1,7 +1,7 @@
 import type { BindGroup, RenderPipeline, RhiDevice, Texture } from '@forgeax/engine-rhi';
 import { ok, type Result } from '@forgeax/engine-types';
 import { debugFailure, type RhiDebugError } from './errors';
-import { readbackTexturePixelsBatch } from './readback';
+import { readbackSingleTextureSlice } from './readback';
 import type { CreateShaderModuleFn } from './recorder/core';
 
 function readbackFailure(cause: string): Result<never, RhiDebugError> {
@@ -104,47 +104,6 @@ async function depthBlitBindings(
   return ok({ pipeline: pipeline.value, bindGroup: bindGroup.value });
 }
 
-async function copyNativeDepth(
-  device: RhiDevice,
-  source: Texture,
-  width: number,
-  height: number,
-  mipLevel: number,
-  arrayLayer: number,
-  isCancelled?: () => boolean,
-): Promise<Result<Uint8Array, RhiDebugError>> {
-  const read = await readbackTexturePixelsBatch(
-    device,
-    [
-      {
-        handleId: 'depth-source',
-        texture: source,
-        aspect: 'depth-only',
-        bytesPerBlock: 4,
-        blockWidth: 1,
-        blockHeight: 1,
-        totalBytes: width * height * 4,
-        slices: [
-          {
-            layer: arrayLayer,
-            mip: mipLevel,
-            width,
-            height,
-            byteOffset: 0,
-            byteLength: width * height * 4,
-          },
-        ],
-      },
-    ],
-    isCancelled === undefined ? {} : { isCancelled },
-  );
-  if (!read.ok) return read;
-  const bytes = read.value.get('depth-source');
-  return bytes === undefined
-    ? readbackFailure('depth readback returned no bytes')
-    : ok(new Uint8Array(bytes));
-}
-
 export async function readbackDepthTexture(
   device: RhiDevice,
   source: Texture,
@@ -165,15 +124,13 @@ export async function readbackDepthTexture(
       copySource &&
       (device.caps.backendKind === 'webgpu' || device.caps.backendKind === 'wgpu-native')
     ) {
-      return await copyNativeDepth(
-        device,
-        source,
-        width,
-        height,
+      return await readbackSingleTextureSlice(device, 'depth-source', source, width, height, {
+        aspect: 'depth-only',
+        bytesPerBlock: 4,
         mipLevel,
-        arrayLayer,
+        baseArrayLayer: arrayLayer,
         isCancelled,
-      );
+      });
     }
     const bindings = await depthBlitBindings(
       device,
@@ -227,27 +184,12 @@ export async function readbackDepthTexture(
       return readbackFailure(
         `depth readback submit failed: ${submitted.error.code}: ${submitted.error.hint}`,
       );
-    const read = await readbackTexturePixelsBatch(
-      device,
-      [
-        {
-          handleId: 'depth-output',
-          texture: output,
-          bytesPerBlock: 16,
-          blockWidth: 1,
-          blockHeight: 1,
-          totalBytes: width * height * 16,
-          slices: [
-            { layer: 0, mip: 0, width, height, byteOffset: 0, byteLength: width * height * 16 },
-          ],
-        },
-      ],
-      isCancelled === undefined ? {} : { isCancelled },
-    );
+    const read = await readbackSingleTextureSlice(device, 'depth-output', output, width, height, {
+      bytesPerBlock: 16,
+      isCancelled,
+    });
     if (!read.ok) return read;
-    const rgba = read.value.get('depth-output');
-    if (rgba === undefined) return readbackFailure('depth readback returned no bytes');
-    const pixels = new Uint8Array(rgba);
+    const pixels = read.value;
     const bytes = new Uint8Array(width * height * 4);
     for (let pixel = 0; pixel < width * height; pixel++) {
       bytes.set(pixels.subarray(pixel * 16, pixel * 16 + 4), pixel * 4);

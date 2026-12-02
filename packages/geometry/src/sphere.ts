@@ -11,8 +11,8 @@
 import type { AssetError, MeshAsset } from '@forgeax/engine-types';
 import { err, type Result } from '@forgeax/engine-types';
 import { degenerate } from './box';
-import { poleGridIndices } from './pole-grid-indices';
-import { createPrimitiveAttributes, finishPrimitiveMesh } from './primitive-attributes';
+import { poleGridIndices } from './grid-indices';
+import { createPrimitiveAttributes, finishPrimitiveMesh, set2, set3 } from './primitive-attributes';
 
 export function createSphereGeometry(
   radius: number,
@@ -25,8 +25,7 @@ export function createSphereGeometry(
   if (ws < 3) return err(degenerate(`widthSegments=${ws}; minimum 3`));
   if (hs < 2) return err(degenerate(`heightSegments=${hs}; minimum 2`));
 
-  const vertexCount = (ws + 1) * (hs + 1);
-  const attributes = createPrimitiveAttributes(vertexCount);
+  const attributes = createPrimitiveAttributes((ws + 1) * (hs + 1));
 
   let vIdx = 0;
   for (let iy = 0; iy <= hs; iy++) {
@@ -39,18 +38,9 @@ export function createSphereGeometry(
       const x = -radius * Math.cos(theta) * sinPhi;
       const y = radius * Math.cos(phi);
       const z = radius * Math.sin(theta) * sinPhi;
-      const nx = x / radius;
-      const ny = y / radius;
-      const nz = z / radius;
-      attributes.position[vIdx * 3 + 0] = x;
-      attributes.position[vIdx * 3 + 1] = y;
-      attributes.position[vIdx * 3 + 2] = z;
-      attributes.normal[vIdx * 3 + 0] = nx;
-      attributes.normal[vIdx * 3 + 1] = ny;
-      attributes.normal[vIdx * 3 + 2] = nz;
-      attributes.uv[vIdx * 2 + 0] = u;
-      // UV.v uses the WebGPU top-left convention (V=0 = image top).
-      attributes.uv[vIdx * 2 + 1] = v;
+      set3(attributes.position, vIdx, x, y, z);
+      set3(attributes.normal, vIdx, x / radius, y / radius, z / radius);
+      set2(attributes.uv, vIdx, u, v);
       vIdx++;
     }
   }

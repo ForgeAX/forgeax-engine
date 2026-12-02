@@ -1,6 +1,10 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import type { PhysicsVector } from './derived-physics.js';
-import { finitePhysicsVector } from './managed-joints.js';
+import {
+  type PhysicsQuaternion,
+  type PhysicsVector,
+  validPrimitiveDimensions,
+} from './derived-physics.js';
+import { finitePhysicsVector, unitPhysicsQuaternion } from './managed-joints.js';
 
 /** Shared read-only 3D volume query policy. Motion is a finite displacement. */
 export interface PhysicsSweepQuery {
@@ -52,36 +56,81 @@ export class PhysicsQueryError<
     super(`[${code}] ${detail.reason}`);
   }
 }
+function invalidQuery(field: PhysicsQueryField, reason: string) {
+  return err(new PhysicsQueryError('physics-query-invalid', { field, reason }));
+}
+
+function validExcludedEntities(entities: readonly number[]): boolean {
+  if (!Array.isArray(entities)) return false;
+  for (const entity of entities) if (!Number.isSafeInteger(entity) || entity < 0) return false;
+  return true;
+}
+
 export function validatePhysicsSweepQuery(
   input: PhysicsSweepQuery,
 ): Result<void, PhysicsQueryFailure> {
-  const invalid = (field: PhysicsQueryField, reason: string) =>
-    err(new PhysicsQueryError('physics-query-invalid', { field, reason }));
-  if (!input || typeof input !== 'object') return invalid('query', 'query object required');
+  if (!input || typeof input !== 'object') return invalidQuery('query', 'query object required');
   if (!finitePhysicsVector(input.origin, 3))
-    return invalid('origin', 'finite float32 origin required');
+    return invalidQuery('origin', 'finite float32 origin required');
   if (!finitePhysicsVector(input.motion, 3))
-    return invalid('motion', 'finite float32 displacement required');
+    return invalidQuery('motion', 'finite float32 displacement required');
   if (!Number.isSafeInteger(input.maxHits) || input.maxHits < 1)
-    return invalid('maxHits', 'positive safe integer contact budget required');
+    return invalidQuery('maxHits', 'positive safe integer contact budget required');
   if (
     input.filterMask !== undefined &&
     (!Number.isInteger(input.filterMask) || input.filterMask < 0 || input.filterMask > 0xffffffff)
   )
-    return invalid('filterMask', 'unsigned packed 32-bit interaction groups required');
-  if (
-    input.excludeEntities !== undefined &&
-    (!Array.isArray(input.excludeEntities) ||
-      input.excludeEntities.some((entity) => !Number.isSafeInteger(entity) || entity < 0))
-  )
-    return invalid('excludeEntities', 'finite non-negative entity identities required');
+    return invalidQuery('filterMask', 'unsigned packed 32-bit interaction groups required');
+  if (input.excludeEntities !== undefined && !validExcludedEntities(input.excludeEntities))
+    return invalidQuery('excludeEntities', 'finite non-negative entity identities required');
   if (input.includeSensors !== undefined && typeof input.includeSensors !== 'boolean')
-    return invalid('includeSensors', 'boolean sensor policy required');
+    return invalidQuery('includeSensors', 'boolean sensor policy required');
   if (
     input.initialOverlap !== undefined &&
     input.initialOverlap !== 'report' &&
     input.initialOverlap !== 'ignore'
   )
-    return invalid('initialOverlap', 'report or ignore initial-overlap policy required');
+    return invalidQuery('initialOverlap', 'report or ignore initial-overlap policy required');
   return ok(undefined);
+}
+
+/** Convex primitive geometry in local axes; capsule/cylinder use the local Y axis. */
+export type SweepShape =
+  | { readonly kind: 'sphere'; readonly radius: number }
+  | { readonly kind: 'cuboid'; readonly halfExtents: PhysicsVector }
+  | { readonly kind: 'capsule'; readonly radius: number; readonly halfHeight: number }
+  | { readonly kind: 'cylinder'; readonly radius: number; readonly halfHeight: number };
+export interface ShapeSweepQuery extends PhysicsSweepQuery {
+  readonly shape: SweepShape;
+  /** Unit world-space orientation; omitted means identity. */
+  readonly rotation?: PhysicsQuaternion;
+}
+
+/** A sphere sweep uses the same first-impact batch and detached contact witnesses. */
+export interface SphereSweepQuery extends PhysicsSweepQuery {
+  readonly radius: number;
+}
+export interface SphereSweepContact extends ShapeSweepContact {}
+export interface SphereSweepResult extends ShapeSweepResult {
+  readonly hits: readonly SphereSweepContact[];
+}
+
+export function validateSphereSweepQuery(
+  input: SphereSweepQuery,
+): Result<void, PhysicsQueryFailure> {
+  const common = validatePhysicsSweepQuery(input);
+  if (!common.ok) return common;
+  return validPrimitiveDimensions({ kind: 'sphere', radius: input.radius })
+    ? common
+    : invalidQuery('radius', 'positive finite float32 radius required');
+}
+
+export function validateShapeSweepQuery(input: ShapeSweepQuery): Result<void, PhysicsQueryFailure> {
+  const common = validatePhysicsSweepQuery(input);
+  if (!common.ok) return common;
+  if (input.rotation !== undefined && !unitPhysicsQuaternion(input.rotation))
+    return invalidQuery('rotation', 'finite unit world-space quaternion required');
+  return validPrimitiveDimensions(input.shape)
+    ? common
+    : invalidQuery('shape', 'supported convex primitive with finite float32 dimensions required');
 }

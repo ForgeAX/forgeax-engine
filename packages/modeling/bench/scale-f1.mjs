@@ -24,8 +24,8 @@ export const F1_TARGET_TRIANGLES = 750_000;
 const LODS = {
   maxError: 0.004,
   levels: [
-    { triangleRatio: 0.5, screenCoverage: 0.5 },
-    { triangleRatio: 0.25, screenCoverage: 0.2, maxError: 0.015 },
+    { triangleRatio: 0.5, screenSize: 0.25 },
+    { triangleRatio: 0.25, screenSize: 0.1, maxError: 0.015 },
   ],
 };
 

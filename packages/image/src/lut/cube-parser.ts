@@ -16,131 +16,81 @@ export type CubeLutResult =
 
 const ALLOWED_SIZES = new Set([16, 32, 64]);
 
-function finite(value: number): boolean {
-  return Number.isFinite(value);
-}
-
 function parseTriple(tokens: readonly string[]): readonly [number, number, number] | undefined {
   if (tokens.length !== 3) return undefined;
-  const values = tokens.map(Number);
-  if (!values.every(finite)) return undefined;
-  const [red, green, blue] = values;
-  if (red === undefined || green === undefined || blue === undefined) return undefined;
-  return [red, green, blue];
+  const r = Number(tokens[0]);
+  const g = Number(tokens[1]);
+  const b = Number(tokens[2]);
+  return Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) ? [r, g, b] : undefined;
 }
 
 export function parseCubeLut(source: string, sourceKey = '<inline .cube>'): CubeLutResult {
+  const fail = (
+    code: CubeParserError['code'],
+    field: string,
+    actual: unknown,
+    lineNumber?: number,
+  ): CubeLutResult => ({
+    ok: false,
+    error: cubeParserError(code, sourceKey, field, actual, lineNumber),
+  });
+
   let size: number | undefined;
   let domainMin: readonly [number, number, number] | undefined;
   let domainMax: readonly [number, number, number] | undefined;
   const values: number[] = [];
-  const lines = source.split(/\r?\n/);
 
-  for (const [index, rawLine] of lines.entries()) {
+  for (const [index, rawLine] of source.split(/\r?\n/).entries()) {
     const line = rawLine.replace(/#.*/, '').trim();
-    const lineNumber = index + 1;
     if (line.length === 0) continue;
+    const lineNumber = index + 1;
     const tokens = line.split(/\s+/);
     const directive = tokens.shift();
-    if (directive === undefined) continue;
-    if (directive === 'TITLE') continue;
+    if (directive === undefined || directive === 'TITLE') continue;
     if (directive === 'LUT_3D_SIZE') {
       const sizeToken = tokens[0];
-      if (
-        size !== undefined ||
-        tokens.length !== 1 ||
-        sizeToken === undefined ||
-        !/^\d+$/.test(sizeToken)
-      ) {
-        return {
-          ok: false,
-          error: cubeParserError('cube-size-invalid', sourceKey, 'LUT_3D_SIZE', line, lineNumber),
-        };
+      if (size !== undefined || tokens.length !== 1 || !sizeToken || !/^\d+$/.test(sizeToken)) {
+        return fail('cube-size-invalid', 'LUT_3D_SIZE', line, lineNumber);
       }
       size = Number(sizeToken);
       if (!ALLOWED_SIZES.has(size)) {
-        return {
-          ok: false,
-          error: cubeParserError('cube-size-invalid', sourceKey, 'LUT_3D_SIZE', size, lineNumber),
-        };
+        return fail('cube-size-invalid', 'LUT_3D_SIZE', size, lineNumber);
       }
       continue;
     }
     if (directive === 'DOMAIN_MIN' || directive === 'DOMAIN_MAX') {
       const triple = parseTriple(tokens);
-      if (triple === undefined) {
-        return {
-          ok: false,
-          error: cubeParserError('cube-domain-invalid', sourceKey, directive, line, lineNumber),
-        };
+      const isMin = directive === 'DOMAIN_MIN';
+      if (triple === undefined || (isMin ? domainMin : domainMax) !== undefined) {
+        return fail('cube-domain-invalid', directive, line, lineNumber);
       }
-      if (directive === 'DOMAIN_MIN') {
-        if (domainMin !== undefined)
-          return {
-            ok: false,
-            error: cubeParserError('cube-domain-invalid', sourceKey, directive, line, lineNumber),
-          };
-        domainMin = triple;
-      } else {
-        if (domainMax !== undefined)
-          return {
-            ok: false,
-            error: cubeParserError('cube-domain-invalid', sourceKey, directive, line, lineNumber),
-          };
-        domainMax = triple;
-      }
+      if (isMin) domainMin = triple;
+      else domainMax = triple;
       continue;
     }
     if (directive === 'LUT_1D_SIZE') {
-      return {
-        ok: false,
-        error: cubeParserError('cube-header-invalid', sourceKey, directive, line, lineNumber),
-      };
+      return fail('cube-header-invalid', directive, line, lineNumber);
     }
     const row = parseTriple([directive, ...tokens]);
     if (row === undefined || row.some((value) => value < 0 || value > 1)) {
-      return {
-        ok: false,
-        error: cubeParserError('cube-row-invalid', sourceKey, 'RGB row', line, lineNumber),
-      };
+      return fail('cube-row-invalid', 'RGB row', line, lineNumber);
     }
-    values.push(...row);
+    values.push(row[0], row[1], row[2]);
   }
 
-  if (size === undefined)
-    return {
-      ok: false,
-      error: cubeParserError('cube-header-invalid', sourceKey, 'LUT_3D_SIZE', 'missing'),
-    };
+  if (size === undefined) return fail('cube-header-invalid', 'LUT_3D_SIZE', 'missing');
   if (domainMin === undefined || domainMax === undefined) {
-    return {
-      ok: false,
-      error: cubeParserError('cube-domain-invalid', sourceKey, 'DOMAIN_MIN/MAX', 'missing'),
-    };
+    return fail('cube-domain-invalid', 'DOMAIN_MIN/MAX', 'missing');
   }
-  if (
-    domainMin.some((value, index) => {
-      const maxValue = domainMax[index];
-      return maxValue !== undefined && value >= maxValue;
-    })
-  ) {
-    return {
-      ok: false,
-      error: cubeParserError('cube-domain-invalid', sourceKey, 'DOMAIN_MIN/MAX', {
-        domainMin,
-        domainMax,
-      }),
-    };
+  if (domainMin.some((value, i) => value >= (domainMax?.[i] ?? Infinity))) {
+    return fail('cube-domain-invalid', 'DOMAIN_MIN/MAX', { domainMin, domainMax });
   }
   const expectedValues = size ** 3 * 3;
   if (values.length !== expectedValues) {
-    return {
-      ok: false,
-      error: cubeParserError('cube-data-count-invalid', sourceKey, 'RGB rows', {
-        expected: expectedValues / 3,
-        actual: values.length / 3,
-      }),
-    };
+    return fail('cube-data-count-invalid', 'RGB rows', {
+      expected: expectedValues / 3,
+      actual: values.length / 3,
+    });
   }
   return {
     ok: true,
@@ -155,9 +105,10 @@ export function parseCubeLut(source: string, sourceKey = '<inline .cube>'): Cube
 }
 
 export function cubeLutBytes(lut: CubeLut): Uint8Array {
-  const bytes = new Uint8Array(lut.size ** 3 * 4 * 2);
+  const texels = lut.size ** 3;
+  const bytes = new Uint8Array(texels * 8);
   const view = new DataView(bytes.buffer);
-  for (let index = 0; index < lut.size ** 3; index += 1) {
+  for (let index = 0; index < texels; index += 1) {
     const valueOffset = index * 3;
     const byteOffset = index * 8;
     view.setUint16(byteOffset, halfFloat.f32ToF16(lut.values[valueOffset] ?? 0), true);

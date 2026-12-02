@@ -5,6 +5,7 @@
 import type {
   BindGroup,
   BindGroupEntry,
+  BindGroupLayout,
   Buffer,
   ComputePipeline,
   RenderPassColorAttachment,
@@ -28,6 +29,7 @@ import {
   BINDING_KIND_TEMP_TEXTURE,
   BINDING_KIND_TEXTURE,
   BINDING_KIND_UNIFORM_SLICE,
+  BINDING_TEX_CUBE_VIEW_FLAG,
   BINDING_TEX_SUBRESOURCE_FLAG,
   bitsToF32,
   LOAD_OP_LOAD,
@@ -131,6 +133,7 @@ interface RhiMaterialRecord {
 interface RhiPoolTexRecord {
   texture: Texture;
   view: TextureView;
+  depthView?: TextureView | undefined;
   width: number;
   height: number;
   format: GPUTextureFormat;
@@ -195,7 +198,7 @@ function toGpuBlendState(mode?: KernelBlendMode): GPUBlendState | undefined {
   }
   if (mode === 'additive') {
     return {
-      color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+      color: { srcFactor: 'src-alpha', dstFactor: 'one', operation: 'add' },
       alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
     };
   }
@@ -361,7 +364,7 @@ const HANDLE_SLOT_MASK = 0xfffff;
 
 /**
  * Owns physical `@forgeax/engine-rhi` handles indexed by kernel `u32` IDs and executes
- * resolved `PHYS_*` streams from either `TsRenderKernel` or `WasmRenderKernel`.
+ * resolved `PHYS_*` streams from `WasmRenderKernel`.
  */
 export class RhiPhysicalExecutor {
   readonly device: RhiDevice;
@@ -400,11 +403,9 @@ export class RhiPhysicalExecutor {
     { readonly pipeline: RenderPipeline; readonly is4Bgl: boolean }
   >();
   private readonly frameBgCache = new FrameBindGroupCache();
+  private readonly bgKeyScratch = new Int32Array(128);
   private readonly viewOffsetScratch = [0];
-  private readonly frameBindingSets = new Map<
-    number,
-    readonly { slot: number; kind: number; handle: number; offset: number }[]
-  >();
+  private readonly frameBindingOffsets = new Map<number, number>();
   private readonly scene4Bgl: RhiScene4BglState | undefined;
   private frameUniformBuffer: Buffer | undefined;
   private frameUniformCapacity = 0;
@@ -1082,6 +1083,7 @@ export class RhiPhysicalExecutor {
     | {
         texture: Texture;
         view: TextureView;
+        depthView?: TextureView | undefined;
         width: number;
         height: number;
         format: GPUTextureFormat;
@@ -1141,6 +1143,9 @@ export class RhiPhysicalExecutor {
   ): TextureView | undefined {
     const meta = this.resolveTextureMeta(handle);
     if (meta === undefined) return undefined;
+    if ((packedSubresource & BINDING_TEX_CUBE_VIEW_FLAG) !== 0) {
+      return this.resolveEnvCubeTextureView(handle) ?? meta.view;
+    }
     if ((packedSubresource & BINDING_TEX_SUBRESOURCE_FLAG) === 0) return meta.view;
     const baseMipLevel = Math.min(packedSubresource & 0xff, Math.max(0, meta.mipLevelCount - 1));
     const rawMipCount = (packedSubresource >>> 8) & 0xff;
@@ -1154,14 +1159,11 @@ export class RhiPhysicalExecutor {
     );
     const aspectCode = (packedSubresource >>> 28) & 0x3;
     if (aspectCode === 1 && baseMipLevel === 0 && rawMipCount === 0 && baseArrayLayer === 0) {
-      const texRec = this.textures.get(handle);
-      if (texRec !== undefined) {
-        if (texRec.depthView !== undefined) return texRec.depthView;
-        const dRes = this.device.createTextureView(texRec.texture, { aspect: 'depth-only' });
-        if (dRes.ok) {
-          texRec.depthView = dRes.value;
-          return dRes.value;
-        }
+      if (meta.depthView !== undefined) return meta.depthView;
+      const dRes = this.device.createTextureView(meta.texture, { aspect: 'depth-only' });
+      if (dRes.ok) {
+        meta.depthView = dRes.value;
+        return dRes.value;
       }
     }
     const aspect: GPUTextureAspect =
@@ -1202,45 +1204,40 @@ export class RhiPhysicalExecutor {
     if (ext !== undefined) return { pipeline: ext, is4Bgl: false };
     const baseKey = psoKeyBigInt(w0, w1, w2, w3);
     const key = useMsaa ? baseKey | (4n << 128n) : baseKey;
-    const cached = this.psoByKey.get(key);
-    if (cached !== undefined) {
-      if (useMsaa) {
-        this.psoBySlotMsaa.set(slotId, cached);
-      } else {
-        this.psoBySlot.set(slotId, cached);
-        if (slotId < 65536) this.psoBySlotArr[slotId] = cached;
-      }
-      return cached;
+    let entry = this.psoByKey.get(key);
+    if (entry === undefined) {
+      const shaderId = (w1 >>> 8) & 0x00ff_ffff;
+      const shader = this.shaders.get(shaderId);
+      if (shader === undefined) return undefined;
+      const passTag = w0 & 0xff;
+      const renderStateBits = (((w3 & 0xffff) << 16) | ((w2 >>> 16) & 0xffff)) >>> 0;
+      const layoutFamilyId = (w3 >>> 16) & 0xffff;
+      const is4Bgl =
+        layoutFamilyId === LAYOUT_FAMILY_SCENE_4BGL ||
+        shader.desc.layoutFamilyId === LAYOUT_FAMILY_SCENE_4BGL;
+      if (is4Bgl && this.scene4Bgl === undefined) return undefined;
+      const layout =
+        is4Bgl && this.scene4Bgl !== undefined ? this.scene4Bgl.pipelineLayout : 'auto';
+      const psoRes = this.device.createRenderPipeline(
+        buildRhiRenderPipelineDesc(
+          shader,
+          slotId,
+          passTag,
+          renderStateBits,
+          layout,
+          this.activePassSampleCount,
+        ),
+      );
+      if (!psoRes.ok) return undefined;
+      entry = { pipeline: psoRes.value, is4Bgl };
+      this.psoByKey.set(key, entry);
     }
-    const shaderId = (w1 >>> 8) & 0x00ff_ffff;
-    const shader = this.shaders.get(shaderId);
-    if (shader === undefined) return undefined;
-    const passTag = w0 & 0xff;
-    const renderStateBits = (((w3 & 0xffff) << 16) | ((w2 >>> 16) & 0xffff)) >>> 0;
-    const layoutFamilyId = (w3 >>> 16) & 0xffff;
-    const is4Bgl =
-      layoutFamilyId === LAYOUT_FAMILY_SCENE_4BGL ||
-      shader.desc.layoutFamilyId === LAYOUT_FAMILY_SCENE_4BGL;
-    if (is4Bgl && this.scene4Bgl === undefined) return undefined;
-    const layout = is4Bgl && this.scene4Bgl !== undefined ? this.scene4Bgl.pipelineLayout : 'auto';
-    const psoRes = this.device.createRenderPipeline(
-      buildRhiRenderPipelineDesc(
-        shader,
-        slotId,
-        passTag,
-        renderStateBits,
-        layout,
-        this.activePassSampleCount,
-      ),
-    );
-    if (!psoRes.ok) return undefined;
-    const entry = { pipeline: psoRes.value, is4Bgl };
-    this.psoByKey.set(key, entry);
     if (useMsaa) {
       this.psoBySlotMsaa.set(slotId, entry);
+    } else if (slotId < 65536) {
+      this.psoBySlotArr[slotId] = entry;
     } else {
       this.psoBySlot.set(slotId, entry);
-      if (slotId < 65536) this.psoBySlotArr[slotId] = entry;
     }
     return entry;
   }
@@ -1405,39 +1402,6 @@ export class RhiPhysicalExecutor {
     return undefined;
   }
 
-  private execResourceAndBindingOp(opcode: number, physCmds: Uint32Array, cursor: number): boolean {
-    switch (opcode) {
-      case PHYS_RETIRE_POOL_TEX: {
-        const slotId = physCmds[cursor + 1] as number;
-        const existing = this.poolTextures.get(slotId);
-        if (existing !== undefined) {
-          this.device.destroyTexture(existing.texture);
-          this.poolTextures.delete(slotId);
-        }
-        return true;
-      }
-      case PHYS_DEF_BINDING_SET: {
-        const setId = physCmds[cursor + 1] as number;
-        const count = physCmds[cursor + 2] as number;
-        const entries: { slot: number; kind: number; handle: number; offset: number }[] = [];
-        for (let i = 0; i < count; i++) {
-          const b = cursor + 3 + i * 3;
-          const sk = physCmds[b] as number;
-          entries.push({
-            slot: sk & 0xffff,
-            kind: sk >>> 16,
-            handle: physCmds[b + 1] as number,
-            offset: physCmds[b + 2] as number,
-          });
-        }
-        this.frameBindingSets.set(setId, entries);
-        return true;
-      }
-      default:
-        return false;
-    }
-  }
-
   private beginRenderPass(
     encoder: RhiCommandEncoder,
     physCmds: Uint32Array,
@@ -1573,7 +1537,7 @@ export class RhiPhysicalExecutor {
           this.activeRenderPipeline = entry.pipeline;
           this.activePsoIs4Bgl = entry.is4Bgl;
           if (entry.is4Bgl && !this.boundScene4BglGroups) {
-            this.bindScene4BglPassGroups(pass);
+            this.bindScene4BglPassGroups(pass, physCmds);
           }
         }
         return true;
@@ -1582,38 +1546,8 @@ export class RhiPhysicalExecutor {
         this.execRenderBindGroup(pass, physCmds, cursor);
         return true;
       }
-      case PHYS_SET_VB: {
-        const slot = physCmds[cursor + 1] as number;
-        const meshOrBuf = physCmds[cursor + 2] as number;
-        const offset = physCmds[cursor + 3] as number;
-        const mesh = this.meshes.get(meshOrBuf);
-        const buf = mesh?.vb ?? this.buffers.get(meshOrBuf);
-        if (buf !== undefined) pass.setVertexBuffer(slot, buf, offset);
-        return true;
-      }
-      case PHYS_SET_IB: {
-        const meshOrBuf = physCmds[cursor + 1] as number;
-        const isU32 = (physCmds[cursor + 2] as number) !== 0;
-        const offset = physCmds[cursor + 3] as number;
-        const mesh = this.meshes.get(meshOrBuf);
-        const buf = mesh?.ib ?? this.buffers.get(meshOrBuf);
-        if (buf !== undefined) {
-          pass.setIndexBuffer(buf, isU32 ? 'uint32' : 'uint16', offset);
-        }
-        return true;
-      }
       case PHYS_SET_VIEWPORT: {
-        const rp = pass as RhiRenderPassEncoder & {
-          setViewport?: (
-            x: number,
-            y: number,
-            w: number,
-            h: number,
-            minD: number,
-            maxD: number,
-          ) => void;
-        };
-        rp.setViewport?.(
+        pass.setViewport?.(
           bitsToF32(physCmds[cursor + 1] as number),
           bitsToF32(physCmds[cursor + 2] as number),
           bitsToF32(physCmds[cursor + 3] as number),
@@ -1624,10 +1558,7 @@ export class RhiPhysicalExecutor {
         return true;
       }
       case PHYS_SET_SCISSOR: {
-        const rp = pass as RhiRenderPassEncoder & {
-          setScissorRect?: (x: number, y: number, w: number, h: number) => void;
-        };
-        rp.setScissorRect?.(
+        pass.setScissorRect?.(
           physCmds[cursor + 1] as number,
           physCmds[cursor + 2] as number,
           physCmds[cursor + 3] as number,
@@ -1656,16 +1587,6 @@ export class RhiPhysicalExecutor {
         );
         return true;
       }
-      case PHYS_DRAW_INDEXED: {
-        pass.drawIndexed(
-          physCmds[cursor + 1] as number,
-          physCmds[cursor + 2] as number,
-          physCmds[cursor + 3] as number,
-          (physCmds[cursor + 4] as number) | 0,
-          physCmds[cursor + 5] as number,
-        );
-        return true;
-      }
       case PHYS_DRAW_INDIRECT: {
         const buf = this.buffers.get(physCmds[cursor + 1] as number);
         if (buf !== undefined) pass.drawIndirect(buf, physCmds[cursor + 2] as number);
@@ -1680,7 +1601,7 @@ export class RhiPhysicalExecutor {
           this.boundScene4BglGroups = false;
           this.activeRenderPipeline = pso;
           pass.setPipeline(pso);
-          this.bindFrameSetToRenderPass(pass, pso, bindingSetId);
+          this.bindFrameSet(pass, pso, physCmds, bindingSetId);
           pass.draw(3, 1, 0, 0);
         }
         return true;
@@ -1704,7 +1625,7 @@ export class RhiPhysicalExecutor {
           const pso = this.getOrCreateComputePipeline(shaderId);
           if (pso !== undefined) {
             this.activeComputePass.setPipeline(pso);
-            this.bindFrameSetToComputePass(this.activeComputePass, pso, bindingSetId);
+            this.bindFrameSet(this.activeComputePass, pso, physCmds, bindingSetId);
             this.activeComputePass.dispatchWorkgroups(
               physCmds[cursor + 5] as number,
               physCmds[cursor + 6] as number,
@@ -1722,7 +1643,7 @@ export class RhiPhysicalExecutor {
           const pso = this.getOrCreateComputePipeline(shaderId);
           if (pso !== undefined && buf !== undefined) {
             this.activeComputePass.setPipeline(pso);
-            this.bindFrameSetToComputePass(this.activeComputePass, pso, bindingSetId);
+            this.bindFrameSet(this.activeComputePass, pso, physCmds, bindingSetId);
             this.activeComputePass.dispatchWorkgroupsIndirect(buf, physCmds[cursor + 4] as number);
           }
         }
@@ -1841,7 +1762,11 @@ export class RhiPhysicalExecutor {
     if (pso === undefined || this.mipgenSampler === undefined) return;
     const ops = pso as RenderPipeline & Partial<RhiRenderPipelineOps>;
     if (typeof ops.getBindGroupLayout !== 'function') return;
-    const layout = ops.getBindGroupLayout(0);
+    const layout = this.frameBgCache.getOrCreateLayout(
+      pso as unknown as object,
+      0,
+      ops as { getBindGroupLayout(index: number): BindGroupLayout },
+    );
     for (let layer = 0; layer < meta.arrayLayerCount; layer++) {
       for (let mip = 1; mip < meta.mipLevelCount; mip++) {
         const srcViewRes = this.device.createTextureView(meta.texture, {
@@ -1992,10 +1917,32 @@ export class RhiPhysicalExecutor {
     physCmds: Uint32Array,
     cursor: number,
   ): Result<void, KernelError> | undefined {
-    if (opcode === PHYS_ENSURE_POOL_TEX) {
-      return this.execEnsurePoolTexture(physCmds, cursor);
+    switch (opcode) {
+      case PHYS_ENSURE_POOL_TEX:
+        return this.execEnsurePoolTexture(physCmds, cursor);
+      case PHYS_RETIRE_POOL_TEX: {
+        const slotId = physCmds[cursor + 1] as number;
+        const existing = this.poolTextures.get(slotId);
+        if (existing !== undefined) {
+          this.device.destroyTexture(existing.texture);
+          this.poolTextures.delete(slotId);
+        }
+        return undefined;
+      }
+      case PHYS_DEF_BINDING_SET: {
+        const setId = physCmds[cursor + 1] as number;
+        const wordLen = (physCmds[cursor] as number) >>> 16;
+        if (wordLen !== 3 + 3 * (physCmds[cursor + 2] as number))
+          return kernelErr(
+            'kernel-command-stream-malformed',
+            'RhiPhysicalExecutor',
+            'complete binding set',
+            'entry count does not match its command length',
+          );
+        this.frameBindingOffsets.set(setId, cursor);
+        return undefined;
+      }
     }
-    if (this.execResourceAndBindingOp(opcode, physCmds, cursor)) return undefined;
     if (this.execPassLifecycleOp(encoder, opcode, physCmds, cursor)) return undefined;
     if (this.activeRenderPass !== undefined) {
       if (this.execRenderStateOp(this.activeRenderPass, opcode, physCmds, cursor)) return undefined;
@@ -2145,7 +2092,14 @@ export class RhiPhysicalExecutor {
     return res.value;
   }
 
-  private resolveDirectTexView(texId: number, depthAspect: boolean): TextureView | undefined {
+  private resolveDirectTexView(
+    texId: number,
+    depthAspect: boolean,
+    cubeView: boolean,
+  ): TextureView | undefined {
+    if (cubeView) {
+      return this.resolveEnvCubeTextureView(texId);
+    }
     const rec = this.textures.get(texId) ?? this.dynamicTextures.get(texId);
     if (rec === undefined) return undefined;
     if (!depthAspect) return rec.view;
@@ -2154,6 +2108,47 @@ export class RhiPhysicalExecutor {
     if (!viewRes.ok) return rec.view;
     rec.depthView = viewRes.value;
     return viewRes.value;
+  }
+
+  private fillDirectCustomKey(
+    pso: object,
+    desc: KernelDirectCustomDrawDesc,
+    uniformSlice:
+      | { readonly buffer: Buffer; readonly offset: number; readonly size: number }
+      | undefined,
+  ): number {
+    const key = this.bgKeyScratch;
+    const cache = this.frameBgCache;
+    key[0] = cache.idOf(pso);
+    key[1] = 0;
+    let k = 2;
+    if (uniformSlice !== undefined && desc.uniformSlot !== undefined) {
+      key[k++] = (BINDING_KIND_UNIFORM_SLICE << 16) | desc.uniformSlot;
+      key[k++] = cache.idOf(uniformSlice.buffer as unknown as object);
+      key[k++] = uniformSlice.offset;
+      key[k++] = uniformSlice.size;
+    }
+    for (let i = 0; i < desc.textures.length; i++) {
+      if (k + 4 > key.length) return -1;
+      const t = desc.textures[i] as KernelDirectCustomDrawDesc['textures'][number];
+      const view = this.resolveDirectTexView(
+        t.textureId,
+        t.depthAspect === true,
+        t.cubeView === true,
+      );
+      if (view !== undefined) {
+        key[k++] = (BINDING_KIND_TEXTURE << 16) | t.slot;
+        key[k++] = cache.idOf(view as unknown as object);
+      }
+      if (t.samplerSlot !== undefined && t.samplerId !== undefined) {
+        const smp = this.samplers.get(t.samplerId);
+        if (smp !== undefined) {
+          key[k++] = (BINDING_KIND_SAMPLER << 16) | t.samplerSlot;
+          key[k++] = cache.idOf(smp as unknown as object);
+        }
+      }
+    }
+    return k;
   }
 
   private buildDirectCustomBindGroup(
@@ -2165,6 +2160,13 @@ export class RhiPhysicalExecutor {
   ): BindGroup | undefined {
     const ops = pso as RenderPipeline & Partial<RhiRenderPipelineOps>;
     if (typeof ops.getBindGroupLayout !== 'function') return undefined;
+    const cache = this.frameBgCache;
+    const k = this.fillDirectCustomKey(pso as unknown as object, desc, uniformSlice);
+    if (k === 2) return undefined;
+    if (k > 2) {
+      const hit = cache.lookupFlat(this.bgKeyScratch, k);
+      if (hit !== undefined) return hit;
+    }
     const entries: BindGroupEntry[] = [];
     if (uniformSlice !== undefined && desc.uniformSlot !== undefined) {
       entries.push({
@@ -2181,7 +2183,11 @@ export class RhiPhysicalExecutor {
     }
     for (let i = 0; i < desc.textures.length; i++) {
       const t = desc.textures[i] as KernelDirectCustomDrawDesc['textures'][number];
-      const view = this.resolveDirectTexView(t.textureId, t.depthAspect === true);
+      const view = this.resolveDirectTexView(
+        t.textureId,
+        t.depthAspect === true,
+        t.cubeView === true,
+      );
       if (view !== undefined) {
         entries.push({ binding: t.slot, resource: { kind: 'textureView', value: view } });
       }
@@ -2193,13 +2199,15 @@ export class RhiPhysicalExecutor {
       }
     }
     if (entries.length === 0) return undefined;
-    return this.frameBgCache.getOrCreate(
-      this.device,
+    const layout = cache.getOrCreateLayout(
       pso as unknown as object,
       0,
-      ops.getBindGroupLayout(0),
-      entries,
+      ops as { getBindGroupLayout(index: number): BindGroupLayout },
     );
+    const bgRes = this.device.createBindGroup({ layout, entries });
+    if (!bgRes.ok) return undefined;
+    if (k > 2) cache.storeFlat(this.bgKeyScratch, k, bgRes.value);
+    return bgRes.value;
   }
 
   /** Flushes any deferred batched direct commands to the GPU queue in a single submit. */
@@ -2349,6 +2357,11 @@ export class RhiPhysicalExecutor {
       pass.draw(desc.vertexCount, 1, desc.firstVertex, 0);
     }
     pass.end();
+    if (desc.generateMips === true) {
+      for (let i = 0; i < desc.colorTargets.length; i++) {
+        this.execGenerateMips(encRes.value, desc.colorTargets[i] as number);
+      }
+    }
     return desc.flush === true ? this.flushDeferredCommands() : ok(undefined);
   }
 
@@ -2361,7 +2374,7 @@ export class RhiPhysicalExecutor {
     if (uniformErr !== undefined) return uniformErr;
     this.scene4Bgl?.uploadViewUniforms(uniformData);
 
-    this.frameBindingSets.clear();
+    this.frameBindingOffsets.clear();
     let encoder = this.batchEncoder;
     if (encoder !== undefined) {
       this.batchEncoder = undefined;
@@ -2431,46 +2444,51 @@ export class RhiPhysicalExecutor {
     return ok(undefined);
   }
 
-  private buildBindGroupEntries(setId: number): BindGroupEntry[] | undefined {
+  private buildBindGroupEntries(words: Uint32Array, setId: number): BindGroupEntry[] | undefined {
     if (setId === INVALID_HANDLE) return undefined;
-    const raw = this.frameBindingSets.get(setId);
-    if (raw === undefined || raw.length === 0) return undefined;
+    const start = this.frameBindingOffsets.get(setId);
+    if (start === undefined) return undefined;
     const entries: BindGroupEntry[] = [];
-    for (let i = 0; i < raw.length; i++) {
-      const e = raw[i] as { slot: number; kind: number; handle: number; offset: number };
-      if (e.kind === BINDING_KIND_DYNAMIC_TEXTURE) {
-        const dyn = this.dynamicTextures.get(e.handle);
+    const end = start + ((words[start] as number) >>> 16);
+    for (let cursor = start + 3; cursor < end; cursor += 3) {
+      const binding = words[cursor] as number;
+      const slot = binding & 0xffff;
+      const kind = binding >>> 16;
+      const handle = words[cursor + 1] as number;
+      const offset = words[cursor + 2] as number;
+      if (kind === BINDING_KIND_DYNAMIC_TEXTURE) {
+        const dyn = this.dynamicTextures.get(handle);
         if (dyn !== undefined)
-          entries.push({ binding: e.slot, resource: { kind: 'textureView', value: dyn.view } });
-      } else if (e.kind === BINDING_KIND_TEXTURE || e.kind === BINDING_KIND_TEMP_TEXTURE) {
-        const view = this.resolveBindingTextureView(e.handle, e.offset);
+          entries.push({ binding: slot, resource: { kind: 'textureView', value: dyn.view } });
+      } else if (kind === BINDING_KIND_TEXTURE || kind === BINDING_KIND_TEMP_TEXTURE) {
+        const view = this.resolveBindingTextureView(handle, offset);
         if (view !== undefined)
-          entries.push({ binding: e.slot, resource: { kind: 'textureView', value: view } });
-      } else if (e.kind === BINDING_KIND_BUFFER) {
-        const buf = this.buffers.get(e.handle);
+          entries.push({ binding: slot, resource: { kind: 'textureView', value: view } });
+      } else if (kind === BINDING_KIND_BUFFER) {
+        const buf = this.buffers.get(handle);
         if (buf !== undefined)
           entries.push({
-            binding: e.slot,
-            resource: { kind: 'buffer', value: { buffer: buf, offset: e.offset } },
+            binding: slot,
+            resource: { kind: 'buffer', value: { buffer: buf, offset } },
           });
-      } else if (e.kind === BINDING_KIND_UNIFORM_SLICE) {
+      } else if (kind === BINDING_KIND_UNIFORM_SLICE) {
         if (this.frameUniformBuffer !== undefined) {
           entries.push({
-            binding: e.slot,
+            binding: slot,
             resource: {
               kind: 'buffer',
               value: {
                 buffer: this.frameUniformBuffer,
-                offset: e.handle,
-                ...(e.offset > 0 ? { size: e.offset } : {}),
+                offset: handle,
+                ...(offset > 0 ? { size: offset } : {}),
               },
             },
           });
         }
-      } else if (e.kind === BINDING_KIND_SAMPLER) {
-        const s = this.samplers.get(e.handle);
+      } else if (kind === BINDING_KIND_SAMPLER) {
+        const s = this.samplers.get(handle);
         if (s !== undefined)
-          entries.push({ binding: e.slot, resource: { kind: 'sampler', value: s } });
+          entries.push({ binding: slot, resource: { kind: 'sampler', value: s } });
       }
     }
     return entries.length > 0 ? entries : undefined;
@@ -2492,32 +2510,27 @@ export class RhiPhysicalExecutor {
     return viewRes.value;
   }
 
-  private resolveExtraSceneViews(setId: number): {
-    readonly shadowView: TextureView | undefined;
-    readonly envCubeView: TextureView | undefined;
-  } {
-    if (setId === INVALID_HANDLE) return { shadowView: undefined, envCubeView: undefined };
-    const raw = this.frameBindingSets.get(setId);
-    if (raw === undefined) return { shadowView: undefined, envCubeView: undefined };
-    let shadowView: TextureView | undefined;
-    let envCubeView: TextureView | undefined;
-    for (const e of raw) {
-      if (e.kind !== BINDING_KIND_TEXTURE && e.kind !== BINDING_KIND_TEMP_TEXTURE) continue;
-      if (e.slot === 0) {
-        shadowView = this.resolveBindingTextureView(e.handle, e.offset);
-      } else if (e.slot === 1) {
-        envCubeView = this.resolveEnvCubeTextureView(e.handle);
-      }
-    }
-    return { shadowView, envCubeView };
-  }
-
-  private bindScene4BglPassGroups(pass: RhiRenderPassEncoder): void {
+  private bindScene4BglPassGroups(pass: RhiRenderPassEncoder, words: Uint32Array): void {
     const s4 = this.scene4Bgl;
     if (s4 === undefined) return;
     this.viewOffsetScratch[0] = this.currentViewOffset;
     pass.setBindGroup(BGL_SLOT_VIEW, s4.viewBindGroup, this.viewOffsetScratch);
-    const { shadowView, envCubeView } = this.resolveExtraSceneViews(this.currentExtraBindings);
+    let shadowView: TextureView | undefined;
+    let envCubeView: TextureView | undefined;
+    const start = this.frameBindingOffsets.get(this.currentExtraBindings);
+    if (start !== undefined && this.currentExtraBindings !== INVALID_HANDLE) {
+      const end = start + ((words[start] as number) >>> 16);
+      for (let cursor = start + 3; cursor < end; cursor += 3) {
+        const binding = words[cursor] as number;
+        const kind = binding >>> 16;
+        if (kind !== BINDING_KIND_TEXTURE && kind !== BINDING_KIND_TEMP_TEXTURE) continue;
+        const slot = binding & 0xffff;
+        const handle = words[cursor + 1] as number;
+        if (slot === 0)
+          shadowView = this.resolveBindingTextureView(handle, words[cursor + 2] as number);
+        else if (slot === 1) envCubeView = this.resolveEnvCubeTextureView(handle);
+      }
+    }
     const sceneBg = s4.createMeshSceneBindGroup(shadowView, envCubeView);
     if (sceneBg !== undefined) pass.setBindGroup(BGL_SLOT_MESH_SCENE, sceneBg);
     pass.setBindGroup(BGL_SLOT_INSTANCES, s4.instancesBindGroup);
@@ -2573,12 +2586,13 @@ export class RhiPhysicalExecutor {
     const dynCount = physCmds[cursor + 3] as number;
     if (
       slot === BGL_SLOT_VIEW &&
-      (this.activeRenderPipeline === undefined || this.activePsoIs4Bgl)
+      (dynCount > 0 || this.activeRenderPipeline === undefined || this.activePsoIs4Bgl)
     ) {
       this.currentExtraBindings = setId;
       this.currentViewOffset = dynCount > 0 ? (physCmds[cursor + 4] as number) : 0;
+      this.boundScene4BglGroups = false;
       if (this.activePsoIs4Bgl) {
-        this.bindScene4BglPassGroups(pass);
+        this.bindScene4BglPassGroups(pass, physCmds);
       }
       return;
     }
@@ -2588,47 +2602,95 @@ export class RhiPhysicalExecutor {
       return;
     }
     if (this.activeRenderPipeline !== undefined && setId !== INVALID_HANDLE) {
-      this.bindFrameSetToRenderPass(pass, this.activeRenderPipeline, setId, slot);
+      this.bindFrameSet(pass, this.activeRenderPipeline, physCmds, setId, slot);
     }
   }
 
-  private bindFrameSetToRenderPass(
-    pass: RhiRenderPassEncoder,
-    pso: RenderPipeline,
+  private fillFrameSetKey(
+    pso: object,
+    groupIndex: number,
+    words: Uint32Array,
+    start: number,
+  ): number {
+    const key = this.bgKeyScratch;
+    const cache = this.frameBgCache;
+    key[0] = cache.idOf(pso);
+    key[1] = groupIndex;
+    let k = 2;
+    const end = start + ((words[start] as number) >>> 16);
+    for (let cursor = start + 3; cursor < end; cursor += 3) {
+      if (k + 4 > key.length) return -1;
+      const binding = words[cursor] as number;
+      const kind = binding >>> 16;
+      const handle = words[cursor + 1] as number;
+      const offset = words[cursor + 2] as number;
+      if (kind === BINDING_KIND_UNIFORM_SLICE) {
+        const buf = this.frameUniformBuffer;
+        if (buf === undefined) continue;
+        key[k++] = binding;
+        key[k++] = cache.idOf(buf as unknown as object);
+        key[k++] = handle;
+        key[k++] = offset > 0 ? offset : -1;
+      } else if (kind === BINDING_KIND_TEXTURE || kind === BINDING_KIND_TEMP_TEXTURE) {
+        const view = this.resolveBindingTextureView(handle, offset);
+        if (view === undefined) continue;
+        key[k++] = binding;
+        key[k++] = cache.idOf(view as unknown as object);
+      } else if (kind === BINDING_KIND_SAMPLER) {
+        const s = this.samplers.get(handle);
+        if (s === undefined) continue;
+        key[k++] = binding;
+        key[k++] = cache.idOf(s as unknown as object);
+      } else if (kind === BINDING_KIND_DYNAMIC_TEXTURE) {
+        const dyn = this.dynamicTextures.get(handle);
+        if (dyn === undefined) continue;
+        key[k++] = binding;
+        key[k++] = cache.idOf(dyn.view as unknown as object);
+      } else if (kind === BINDING_KIND_BUFFER) {
+        const buf = this.buffers.get(handle);
+        if (buf === undefined) continue;
+        key[k++] = binding;
+        key[k++] = cache.idOf(buf as unknown as object);
+        key[k++] = offset;
+        key[k++] = -1;
+      }
+    }
+    return k;
+  }
+
+  private bindFrameSet(
+    pass: RhiRenderPassEncoder | RhiComputePassEncoder,
+    pso: RenderPipeline | ComputePipeline,
+    words: Uint32Array,
     setId: number,
     groupIndex = 0,
   ): void {
-    const entries = this.buildBindGroupEntries(setId);
+    const ops = pso as typeof pso & Partial<RhiRenderPipelineOps | RhiComputePipelineOps>;
+    if (typeof ops.getBindGroupLayout !== 'function' || setId === INVALID_HANDLE) return;
+    const start = this.frameBindingOffsets.get(setId);
+    if (start === undefined) return;
+    const kLen = this.fillFrameSetKey(pso as unknown as object, groupIndex, words, start);
+    if (kLen === 2) return;
+    if (kLen > 2) {
+      const hit = this.frameBgCache.lookupFlat(this.bgKeyScratch, kLen);
+      if (hit !== undefined) {
+        pass.setBindGroup(groupIndex, hit);
+        return;
+      }
+    }
+    const entries = this.buildBindGroupEntries(words, setId);
     if (entries === undefined) return;
-    const ops = pso as RenderPipeline & Partial<RhiRenderPipelineOps>;
-    if (typeof ops.getBindGroupLayout !== 'function') return;
-    const bg = this.frameBgCache.getOrCreate(
-      this.device,
+    const layout = this.frameBgCache.getOrCreateLayout(
       pso as unknown as object,
       groupIndex,
-      ops.getBindGroupLayout(groupIndex),
-      entries,
+      ops as { getBindGroupLayout(index: number): BindGroupLayout },
     );
-    if (bg !== undefined) pass.setBindGroup(groupIndex, bg);
-  }
-
-  private bindFrameSetToComputePass(
-    pass: RhiComputePassEncoder,
-    pso: ComputePipeline,
-    setId: number,
-  ): void {
-    const entries = this.buildBindGroupEntries(setId);
-    if (entries === undefined) return;
-    const ops = pso as ComputePipeline & Partial<RhiComputePipelineOps>;
-    if (typeof ops.getBindGroupLayout !== 'function') return;
-    const bg = this.frameBgCache.getOrCreate(
-      this.device,
-      pso as unknown as object,
-      0,
-      ops.getBindGroupLayout(0),
-      entries,
-    );
-    if (bg !== undefined) pass.setBindGroup(0, bg);
+    const bgRes = this.device.createBindGroup({ layout, entries });
+    if (!bgRes.ok) return;
+    if (kLen > 2) {
+      this.frameBgCache.storeFlat(this.bgKeyScratch, kLen, bgRes.value);
+    }
+    pass.setBindGroup(groupIndex, bgRes.value);
   }
 
   dispose(): void {
@@ -2675,5 +2737,9 @@ export class RhiPhysicalExecutor {
     this.psoBySlotArr.length = 0;
     this.psoBySlotMsaa.clear();
     this.frameBgCache.clear();
+    this.frameBindingOffsets.clear();
+    this.externalSurfaces.clear();
+    this.externalPipelines.clear();
+    this.activeRenderPipeline = undefined;
   }
 }

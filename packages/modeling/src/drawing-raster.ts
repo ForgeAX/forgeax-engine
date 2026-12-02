@@ -9,8 +9,7 @@ import { err, ok, type Result } from '@forgeax/engine-types';
 import { pushAll } from './arrays';
 import type { ResolvedDrawing } from './drawing';
 import { drawingSvg, type SheetOptions } from './drawing-export';
-import { STROKE_ADVANCE, strokeGlyph } from './drawing-raster-glyphs';
-import { type ModelingError, modelingError } from './errors';
+import { invalidArgument, type ModelingError, modelingFailure } from './errors';
 import type { TrueTypeFont } from './font';
 import {
   attributes,
@@ -30,6 +29,7 @@ import {
   strokeRing,
   unescapeXml,
 } from './raster2d';
+import { rasterGlyph, STROKE_ADVANCE } from './text';
 
 export interface RasterOptions extends SheetOptions {
   /** Output pixels per sheet millimeter. Exclusive with `width`. */
@@ -328,19 +328,16 @@ function textGeometry(
         continue;
       }
     }
-    const glyph = strokeGlyph(ch);
-    if (glyph === null) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'every character of a drawing text has a font outline or a raster stroke glyph',
-          { codePoint: cp, character: ch, text: p.text },
-        ),
+    const lines = rasterGlyph(ch, unit);
+    if (lines === null) {
+      return invalidArgument(
+        'every character of a drawing text has a font outline or a raster stroke glyph',
+        { codePoint: cp, character: ch, text: p.text },
       );
     }
     placed.push({
       rings: [],
-      lines: glyph.map((line) => line.map(([x, y]): [number, number] => [x * unit, y * unit])),
+      lines,
       advance: STROKE_ADVANCE * unit,
     });
   }
@@ -531,19 +528,17 @@ export function drawingRaster(
   const height = Math.max(1, Math.round(frame.h * perMm));
   const needed = width * height * supersample * supersample;
   if (needed > RASTER_PIXEL_LIMIT) {
-    return err(
-      modelingError(
-        'model-work-budget',
-        `the raster stays within ${RASTER_PIXEL_LIMIT} supersampled pixels`,
-        {
-          limit: RASTER_PIXEL_LIMIT,
-          needed,
-          allowed: RASTER_PIXEL_LIMIT,
-          width,
-          height,
-          supersample,
-        },
-      ),
+    return modelingFailure(
+      'model-work-budget',
+      `the raster stays within ${RASTER_PIXEL_LIMIT} supersampled pixels`,
+      {
+        limit: RASTER_PIXEL_LIMIT,
+        needed,
+        allowed: RASTER_PIXEL_LIMIT,
+        width,
+        height,
+        supersample,
+      },
     );
   }
 

@@ -2,7 +2,7 @@
 // markers (boundary / junction / gap-over-tol / open). Every branch comes from `intersectFaces` (the SSI marcher) and
 // is joined by `joinBranches` with the marcher's stop reasons, so a branch that leaves its face reads as `boundary`.
 import { loft } from '../../src/brep/loft.ts';
-import { fromSsiBranch, type JoinBranch, joinBranches } from '../../src/brep/query/stitch.ts';
+import { type JoinBranch, joinBranches } from '../../src/brep/query/stitch.ts';
 import { intersectFaces } from '../../src/brep/ssi/intersect-faces.ts';
 import type { SsiBranch, SsiFace } from '../../src/brep/ssi/types.ts';
 import { makeFrame, surfacePoint } from '../../src/brep/surfaces.ts';
@@ -156,7 +156,12 @@ function section(
     });
     branches.push(...r.branches);
   }
-  return { branches, faces: runs, chains: joinBranches(branches.map(fromSsiBranch), eps), partial };
+  const toJoin = (b: SsiBranch): JoinBranch => ({
+    closed: b.closed,
+    ends: [b.points[0] as P3, b.points[b.points.length - 1] as P3],
+    stops: [b.ends[0], b.ends[1]],
+  });
+  return { branches, faces: runs, chains: joinBranches(branches.map(toJoin), eps), partial };
 }
 
 function branchScene(s: Section): Scene {

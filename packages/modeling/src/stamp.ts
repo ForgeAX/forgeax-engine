@@ -1,7 +1,7 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { sha256 } from './compute/sha256';
 import { cos, sin } from './dmath';
-import { type ModelingError, modelingError } from './errors';
+import { invalidArgument, type ModelingError } from './errors';
 import { type Region2, region2d } from './region2d';
 import { textRegion } from './text';
 import { coverage } from './texture';
@@ -163,11 +163,9 @@ function grooveProfile(depth: number, halfWidth: number, shape: 'v' | 'u'): Prof
 
 function positive(name: string, v: unknown): Result<number, ModelingError> {
   if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) {
-    return err(
-      modelingError('model-invalid-argument', `${name} is a positive length in meters`, {
-        [name]: v,
-      }),
-    );
+    return invalidArgument(`${name} is a positive length in meters`, {
+      [name]: v,
+    });
   }
   return ok(v);
 }
@@ -215,9 +213,9 @@ export function boltHex(options: BoltHexOptions): Result<Stamp, ModelingError> {
   const c = check({ across: options.across, height: options.height });
   if (!c.ok) return c;
   if (!(Number.isFinite(chamfer) && chamfer >= 0 && chamfer < options.height)) {
-    return err(
-      modelingError('model-invalid-argument', 'chamfer is a length in [0, height)', { chamfer }),
-    );
+    return invalidArgument('chamfer is a length in [0, height)', {
+      chamfer,
+    });
   }
   const corner = options.across / Math.sqrt(3);
   const outer = Math.max(corner, (options.washer?.diameter ?? 0) / 2);
@@ -358,12 +356,10 @@ export function slot(options: SlotOptions): Result<Stamp, ModelingError> {
   const c = check({ length: options.length, width: options.width, depth: options.depth });
   if (!c.ok) return c;
   if (options.width > options.length) {
-    return err(
-      modelingError('model-invalid-argument', 'a slot is at least as long as it is wide', {
-        length: options.length,
-        width: options.width,
-      }),
-    );
+    return invalidArgument('a slot is at least as long as it is wide', {
+      length: options.length,
+      width: options.width,
+    });
   }
   const chamfer = options.chamfer ?? 0;
   const margin = options.margin ?? 0.15;
@@ -425,7 +421,7 @@ export function groove(options: GrooveOptions): Result<Stamp, ModelingError> {
   if (!c.ok) return c;
   const profile = options.profile ?? 'v';
   if (profile !== 'v' && profile !== 'u') {
-    return err(modelingError('model-invalid-argument', "profile is 'v' or 'u'", { profile }));
+    return invalidArgument("profile is 'v' or 'u'", { profile });
   }
   const band0 = options.band ?? 3 * options.width;
   const period = options.width;
@@ -477,23 +473,18 @@ export function perforation(options: PerforationOptions): Result<Stamp, Modeling
   const c = check({ diameter: options.diameter, pitch: options.pitch, depth: options.depth });
   if (!c.ok) return c;
   if (options.diameter >= options.pitch) {
-    return err(
-      modelingError('model-invalid-argument', 'holes are narrower than their pitch', {
-        diameter: options.diameter,
-        pitch: options.pitch,
-      }),
-    );
+    return invalidArgument('holes are narrower than their pitch', {
+      diameter: options.diameter,
+      pitch: options.pitch,
+    });
   }
   const pattern = options.pattern ?? 'square';
   const rows = options.rows ?? 4;
   if (!(Number.isInteger(rows) && rows >= 1) || (pattern !== 'square' && pattern !== 'staggered')) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        "rows is a whole count and pattern 'square' or 'staggered'",
-        { rows, pattern },
-      ),
-    );
+    return invalidArgument("rows is a whole count and pattern 'square' or 'staggered'", {
+      rows,
+      pattern,
+    });
   }
   const p = options.pitch;
   const length = stripLength(options, p);
@@ -558,7 +549,7 @@ export function treadPlate(options: TreadPlateOptions): Result<Stamp, ModelingEr
   if (!c.ok) return c;
   const rows = options.rows ?? 4;
   if (!(Number.isInteger(rows) && rows >= 1)) {
-    return err(modelingError('model-invalid-argument', 'rows is a whole count', { rows }));
+    return invalidArgument('rows is a whole count', { rows });
   }
   const length = stripLength(options, p);
   if (!length.ok) return length;
@@ -634,16 +625,10 @@ export function knurl(options: KnurlOptions): Result<Stamp, ModelingError> {
     !(Number.isFinite(angle) && angle >= 15 && angle <= 75) ||
     !(Number.isInteger(rows) && rows >= 1)
   ) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'angle is in [15, 75] degrees and rows a whole count',
-        {
-          angle,
-          rows,
-        },
-      ),
-    );
+    return invalidArgument('angle is in [15, 75] degrees and rows a whole count', {
+      angle,
+      rows,
+    });
   }
   const a = (angle * Math.PI) / 180;
   const [sa, ca] = [sin(a), cos(a)];
@@ -709,11 +694,9 @@ export function weldBead(options: WeldBeadOptions): Result<Stamp, ModelingError>
   const c = check({ width: options.width, height, ripplePitch: ripple.pitch });
   if (!c.ok) return c;
   if (!(Number.isFinite(ripple.depth) && ripple.depth >= 0 && ripple.depth < 1)) {
-    return err(
-      modelingError('model-invalid-argument', 'ripple depth is a fraction in [0, 1)', {
-        depth: ripple.depth,
-      }),
-    );
+    return invalidArgument('ripple depth is a fraction in [0, 1)', {
+      depth: ripple.depth,
+    });
   }
   const length = stripLength(options, ripple.pitch);
   if (!length.ok) return length;
@@ -869,11 +852,9 @@ export function text(options: TextStampOptions): Result<Stamp, ModelingError> {
   const c = check({ height: options.height });
   if (!c.ok) return c;
   if (!(Number.isFinite(options.depth) && options.depth !== 0)) {
-    return err(
-      modelingError('model-invalid-argument', 'depth is a nonzero length (negative engraves)', {
-        depth: options.depth,
-      }),
-    );
+    return invalidArgument('depth is a nonzero length (negative engraves)', {
+      depth: options.depth,
+    });
   }
   const region = textRegion(options.text, {
     height: options.height,
@@ -946,7 +927,7 @@ function regionDigest(region: Region2): string {
 export function outline(options: OutlineStampOptions): Result<Stamp, ModelingError> {
   const { region } = options;
   const bad = (message: string, detail: Record<string, unknown>) =>
-    err(modelingError('model-invalid-argument', message, detail));
+    invalidArgument(message, detail);
   if (!Array.isArray(region) || region.length === 0) {
     return bad('region has at least one filled shape', { shapes: 0 });
   }

@@ -1,7 +1,5 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
-
 import { defineAssetKind } from '@forgeax/engine-assets-runtime';
-
 import {
   type AssetSnapshot,
   runtimeAssetReference,
@@ -9,8 +7,8 @@ import {
   runtimeAssets,
 } from '@forgeax/engine-assets-runtime/internal';
 import type { EntityHandle, ScheduleToken, SystemToken, World } from '@forgeax/engine-ecs';
-
 import type { StateProjection } from '@forgeax/engine-ecs/projection';
+import type { DerivedPhysicsCandidate } from '@forgeax/engine-physics';
 
 import {
   type Asset,
@@ -212,12 +210,15 @@ export function resolveWaterSceneDependencyHandle(
   );
 }
 
-type LiveZone = {
+type ZoneVersion = {
   readonly handle: AssetHandle<'water-zone'>;
   readonly generation: number;
   readonly version: number;
   readonly worldMatrixM: readonly number[];
 };
+
+type SceneWaterZone = ZoneVersion & { readonly guid: string; readonly asset?: WaterZoneAsset };
+type LiveZone = ZoneVersion & { source?: SceneWaterZone };
 
 export type BodyMount = {
   readonly entity: number;
@@ -229,7 +230,30 @@ export type BodyMount = {
   readonly retiring?: true;
 };
 
+export type PendingWaterCollision = {
+  readonly revision: number;
+  readonly digest: string;
+  candidate?: DerivedPhysicsCandidate;
+  failed?: true;
+} & (
+  | {
+      readonly retiring: true;
+      readonly sourceKey: string;
+      readonly bodyGeneration?: never;
+      readonly pairedBake?: never;
+      readonly stagedScene?: never;
+    }
+  | {
+      readonly retiring?: never;
+      readonly sourceKey?: never;
+      readonly bodyGeneration: number;
+      readonly pairedBake: boolean;
+      readonly stagedScene: boolean;
+    }
+);
+
 export type Lifecycle = {
+  readonly pendingCollision: Map<number, PendingWaterCollision>;
   systems?: readonly (readonly [ScheduleToken, SystemToken])[];
   readonly bodies: Map<string, BodyMount>;
   readonly queryPrismParts: Map<
@@ -242,27 +266,9 @@ export type Lifecycle = {
   >;
   geometryConsumerGeneration: number;
   queryConsumerGeneration: number;
-  readonly zones: Map<string, LiveZone>;
-  readonly zoneEntities: Map<
-    string,
-    {
-      readonly handle: AssetHandle<'water-zone'>;
-      readonly guid: string;
-      readonly version: number;
-      readonly generation: number;
-      readonly worldMatrixM: readonly number[];
-      readonly asset?: WaterZoneAsset;
-    }
-  >;
-  readonly zoneVersions: Map<
-    string,
-    {
-      handle: AssetHandle<'water-zone'>;
-      version: number;
-      generation: number;
-      worldMatrixM: readonly number[];
-    }
-  >;
+  zones: Map<string, LiveZone>;
+  zoneEntities: Map<string, SceneWaterZone>;
+  readonly zoneVersions: Map<string, ZoneVersion>;
   readonly assetSnapshots: Map<number, WaterSceneAssetSnapshot>;
   readonly terrainProviderProjection: StateProjection;
   readonly terrainProviderHandles: Map<
@@ -293,33 +299,130 @@ type RiverBakeNormalAssetLeases = {
 
 export const states = new WeakMap<World, Lifecycle>();
 
+interface FailureEntry<F> {
+  readonly failure: F;
+  readonly publication: string;
+  readonly retryFrame: number;
+}
+
+function structuredAssetLoadFailure(
+  guid: string,
+  kind: string,
+  cause: unknown,
+  fallbackExpected: string,
+  fallbackHint: string,
+) {
+  const value =
+    typeof cause === 'object' && cause !== null
+      ? (cause as { code?: unknown; expected?: unknown; hint?: unknown; detail?: unknown })
+      : undefined;
+  return Object.freeze({
+    guid,
+    kind,
+    code: typeof value?.code === 'string' ? value.code : 'asset-load-failed',
+    expected: typeof value?.expected === 'string' ? value.expected : fallbackExpected,
+    hint: typeof value?.hint === 'string' ? value.hint : fallbackHint,
+    ...(value?.detail === undefined ? {} : { detail: value.detail }),
+  });
+}
+
+function createAssetSubscriptionTracker<Item, Failure>(options: {
+  readonly assets: AssetRegistry;
+  readonly catalogPublication: (guid: string) => string;
+  readonly keyOf: (item: Item) => string;
+  readonly guidOf: (item: Item) => string;
+  readonly kindOf: (item: Item) => string;
+  readonly load: (
+    item: Item,
+  ) => Promise<ReturnType<AssetRegistry['load']> extends Promise<infer R> ? R : never>;
+  readonly makeFailure: (item: Item, cause: unknown) => Failure;
+  readonly publishFailures: (failures: readonly Failure[]) => void;
+  readonly onActiveChanged: () => void;
+}) {
+  const handles = new Map<string, AssetHandle>();
+  const loads = new Map<string, Promise<void>>();
+  const failures = new Map<string, FailureEntry<Failure>>();
+  let active = new Set<string>();
+  let frame = 0;
+  let disposed = false;
+
+  const publish = () => {
+    options.publishFailures([...failures.values()].map(({ failure }) => failure));
+  };
+
+  const recordFailure = (key: string, item: Item, cause: unknown, publication: string) => {
+    if (disposed || !active.has(key)) return;
+    failures.set(key, {
+      failure: options.makeFailure(item, cause),
+      publication,
+      retryFrame: frame + 60,
+    });
+    publish();
+  };
+
+  const sync = (items: readonly Item[]) => {
+    if (disposed) return;
+    frame += 1;
+    const next = new Map<string, Item>();
+    for (const item of items) {
+      const key = options.keyOf(item);
+      if (!next.has(key)) next.set(key, item);
+    }
+    active = new Set(next.keys());
+    options.onActiveChanged();
+    for (const [key, handle] of handles) {
+      if (active.has(key)) continue;
+      handles.delete(key);
+      options.assets.release(handle);
+    }
+    for (const key of failures.keys()) if (!active.has(key)) failures.delete(key);
+    publish();
+    for (const [key, item] of next) {
+      if (handles.has(key) || loads.has(key)) continue;
+      const publication = options.catalogPublication(options.guidOf(item));
+      const prior = failures.get(key);
+      if (prior && prior.publication === publication && frame < prior.retryFrame) continue;
+      failures.delete(key);
+      publish();
+      const request = options
+        .load(item)
+        .then((result) => {
+          loads.delete(key);
+          if (!result.ok) {
+            recordFailure(key, item, result.error, publication);
+            return;
+          }
+          failures.delete(key);
+          if (disposed || !active.has(key)) options.assets.release(result.value);
+          else handles.set(key, result.value);
+          publish();
+        })
+        .catch((cause: unknown) => {
+          loads.delete(key);
+          recordFailure(key, item, cause, publication);
+        });
+      loads.set(key, request);
+    }
+  };
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    active.clear();
+    options.onActiveChanged();
+    for (const handle of handles.values()) options.assets.release(handle);
+    handles.clear();
+    failures.clear();
+    publish();
+  };
+
+  return { handles, loads, failures, hasActive: (key: string) => active.has(key), sync, dispose };
+}
+
 export function registryAccess(
   assets: AssetRegistry,
   status: Pick<WaterSceneStatus, 'waterGeometryMeshFailures' | 'waterDependencyFailures'>,
 ): WaterSceneAssetAccess {
-  const geometryMeshHandles = new Map<string, AssetHandle<'mesh'>>();
-  const geometryMeshLoads = new Map<string, Promise<void>>();
-  const geometryMeshFailures = new Map<
-    string,
-    {
-      readonly failure: WaterSceneGeometryMeshFailure;
-      readonly publication: string;
-      readonly retryFrame: number;
-    }
-  >();
-  let activeGeometryMeshes = new Set<string>();
-  let geometryMeshFrame = 0;
-  const bodyDependencyHandles = new Map<string, AssetHandle>();
-  const bodyDependencyLoads = new Map<string, Promise<void>>();
-  const bodyDependencyFailures = new Map<
-    string,
-    {
-      readonly failure: WaterSceneDependencyFailure;
-      readonly publication: string;
-      readonly retryFrame: number;
-    }
-  >();
-  let activeBodyDependencies = new Map<string, { readonly guid: string; readonly kind: string }>();
   const dependencyFacts = new Map<
     string,
     {
@@ -329,57 +432,6 @@ export function registryAccess(
       readonly snapshot: RegistryVersionedWaterDependency;
     }
   >();
-  const pruneDependencyFacts = () => {
-    for (const [key, { snapshot }] of dependencyFacts) {
-      if (activeBodyDependencies.has(key)) continue;
-      if (snapshot.kind === 'mesh' && activeGeometryMeshes.has(snapshot.guid.toLowerCase()))
-        continue;
-      dependencyFacts.delete(key);
-    }
-  };
-  let bodyDependencyFrame = 0;
-  let bodyDependenciesDisposed = false;
-  let disposed = false;
-  const publishGeometryMeshFailures = () => {
-    status.waterGeometryMeshFailures = Object.freeze(
-      [...geometryMeshFailures.values()]
-        .map(({ failure }) => failure)
-        .sort((left, right) => left.guid.localeCompare(right.guid)),
-    );
-  };
-  const publishBodyDependencyFailures = () => {
-    status.waterDependencyFailures = Object.freeze(
-      [...bodyDependencyFailures.values()]
-        .map(({ failure }) => failure)
-        .sort((left, right) =>
-          `${left.kind}:${left.guid}`.localeCompare(`${right.kind}:${right.guid}`),
-        ),
-    );
-  };
-  const structuredAssetLoadFailure = (
-    guid: string,
-    kind: string,
-    cause: unknown,
-    fallbackExpected: string,
-    fallbackHint: string,
-  ) => {
-    const value =
-      typeof cause === 'object' && cause !== null
-        ? (cause as { code?: unknown; expected?: unknown; hint?: unknown; detail?: unknown })
-        : undefined;
-    return Object.freeze({
-      guid,
-      kind,
-      code: typeof value?.code === 'string' ? value.code : 'asset-load-failed',
-      expected: typeof value?.expected === 'string' ? value.expected : fallbackExpected,
-      hint: typeof value?.hint === 'string' ? value.hint : fallbackHint,
-      ...(value?.detail === undefined ? {} : { detail: value.detail }),
-    });
-  };
-  const releaseGeometryMesh = (handle: AssetHandle<'mesh'>) => {
-    const released = assets.release(handle);
-    if (!released.ok) return;
-  };
   const catalogPublication = (guid: string) => {
     const entry = assets.catalogEntry(guid);
     return entry === undefined
@@ -390,164 +442,63 @@ export function registryAccess(
           publication: entry.publication,
         });
   };
-  const recordGeometryMeshFailure = (guid: string, cause: unknown) => {
-    const key = guid.toLowerCase();
-    geometryMeshFailures.set(key, {
-      failure: structuredAssetLoadFailure(
+  const pruneDependencyFacts = () => {
+    for (const [key, { snapshot }] of dependencyFacts) {
+      if (bodyDeps.hasActive(key)) continue;
+      if (snapshot.kind === 'mesh' && geometryMeshes.hasActive(snapshot.guid.toLowerCase()))
+        continue;
+      dependencyFacts.delete(key);
+    }
+  };
+  const geometryMeshes = createAssetSubscriptionTracker<string, WaterSceneGeometryMeshFailure>({
+    assets,
+    catalogPublication,
+    keyOf: (guid) => guid.toLowerCase(),
+    guidOf: (guid) => guid,
+    kindOf: () => 'mesh',
+    load: (guid) => assets.load(guid, 'mesh'),
+    makeFailure: (guid, cause) =>
+      structuredAssetLoadFailure(
         guid,
         'mesh',
         cause,
         'the referenced Water geometry MeshAsset loads',
         'repair the WaterBody Pack mesh reference and retry',
       ),
-      publication: catalogPublication(guid),
-      retryFrame: geometryMeshFrame + 60,
-    });
-    publishGeometryMeshFailures();
-  };
-  const syncWaterGeometryMeshes = (guids: readonly string[]) => {
-    if (disposed) return;
-    geometryMeshFrame += 1;
-    const next = new Map<string, string>();
-    for (const guid of guids) if (!next.has(guid.toLowerCase())) next.set(guid.toLowerCase(), guid);
-    activeGeometryMeshes = new Set(next.keys());
-    pruneDependencyFacts();
-    for (const [key, handle] of geometryMeshHandles) {
-      if (activeGeometryMeshes.has(key)) continue;
-      geometryMeshHandles.delete(key);
-      releaseGeometryMesh(handle);
-    }
-    for (const key of geometryMeshFailures.keys()) {
-      if (activeGeometryMeshes.has(key)) continue;
-      geometryMeshFailures.delete(key);
-    }
-    publishGeometryMeshFailures();
-    for (const [key, guid] of next) {
-      if (geometryMeshHandles.has(key) || geometryMeshLoads.has(key)) continue;
-      const failure = geometryMeshFailures.get(key);
-      const publication = catalogPublication(guid);
-      if (failure && failure.publication === publication && geometryMeshFrame < failure.retryFrame)
-        continue;
-      geometryMeshFailures.delete(key);
-      const request = assets
-        .load(guid, 'mesh')
-        .then((result) => {
-          geometryMeshLoads.delete(key);
-          if (!result.ok) {
-            if (!disposed && activeGeometryMeshes.has(key))
-              recordGeometryMeshFailure(guid, result.error);
-            return;
-          }
-          geometryMeshFailures.delete(key);
-          if (disposed || !activeGeometryMeshes.has(key)) releaseGeometryMesh(result.value);
-          else geometryMeshHandles.set(key, result.value);
-          publishGeometryMeshFailures();
-        })
-        .catch((cause: unknown) => {
-          geometryMeshLoads.delete(key);
-          if (!disposed && activeGeometryMeshes.has(key)) recordGeometryMeshFailure(guid, cause);
-        });
-      geometryMeshLoads.set(key, request);
-    }
-  };
-  const disposeWaterGeometryMeshes = () => {
-    if (disposed) return;
-    disposed = true;
-    activeGeometryMeshes.clear();
-    pruneDependencyFacts();
-    for (const handle of geometryMeshHandles.values()) releaseGeometryMesh(handle);
-    geometryMeshHandles.clear();
-    geometryMeshFailures.clear();
-    publishGeometryMeshFailures();
-  };
-  const syncBodyDependencies = (
-    dependencies: readonly Pick<WaterDependencySnapshot, 'guid' | 'kind'>[],
-  ) => {
-    if (bodyDependenciesDisposed) return;
-    bodyDependencyFrame += 1;
-    const next = new Map<string, { readonly guid: string; readonly kind: string }>();
-    for (const dependency of dependencies) {
-      const key = bodyDependencyKey(dependency.kind, dependency.guid);
-      if (!next.has(key)) next.set(key, dependency);
-    }
-    activeBodyDependencies = next;
-    pruneDependencyFacts();
-    for (const [key, handle] of bodyDependencyHandles) {
-      if (activeBodyDependencies.has(key)) continue;
-      bodyDependencyHandles.delete(key);
-      assets.release(handle);
-    }
-    for (const key of bodyDependencyFailures.keys())
-      if (!activeBodyDependencies.has(key)) bodyDependencyFailures.delete(key);
-    publishBodyDependencyFailures();
-    for (const [key, dependency] of next) {
-      if (bodyDependencyHandles.has(key) || bodyDependencyLoads.has(key)) continue;
-      const publication = catalogPublication(dependency.guid);
-      const failure = bodyDependencyFailures.get(key);
-      if (
-        failure &&
-        failure.publication === publication &&
-        bodyDependencyFrame < failure.retryFrame
-      )
-        continue;
-      bodyDependencyFailures.delete(key);
-      publishBodyDependencyFailures();
-      const request = assets
-        .load(dependency.guid, defineAssetKind(dependency.kind))
-        .then((result) => {
-          bodyDependencyLoads.delete(key);
-          if (!result.ok) {
-            if (!bodyDependenciesDisposed && activeBodyDependencies.has(key))
-              bodyDependencyFailures.set(key, {
-                failure: structuredAssetLoadFailure(
-                  dependency.guid,
-                  dependency.kind,
-                  result.error,
-                  `the Body ${dependency.kind} dependency ${dependency.guid} loads`,
-                  `repair the Body reference to ${dependency.guid} and retry`,
-                ),
-                publication,
-                retryFrame: bodyDependencyFrame + 60,
-              });
-            publishBodyDependencyFailures();
-            return;
-          }
-          bodyDependencyFailures.delete(key);
-          publishBodyDependencyFailures();
-          if (bodyDependenciesDisposed || !activeBodyDependencies.has(key))
-            assets.release(result.value);
-          else bodyDependencyHandles.set(key, result.value);
-        })
-        .catch((cause: unknown) => {
-          bodyDependencyLoads.delete(key);
-          if (!bodyDependenciesDisposed && activeBodyDependencies.has(key)) {
-            bodyDependencyFailures.set(key, {
-              failure: structuredAssetLoadFailure(
-                dependency.guid,
-                dependency.kind,
-                cause,
-                `the Body ${dependency.kind} dependency ${dependency.guid} loads`,
-                `repair the Body reference to ${dependency.guid} and retry`,
-              ),
-              publication,
-              retryFrame: bodyDependencyFrame + 60,
-            });
-            publishBodyDependencyFailures();
-          }
-        });
-      bodyDependencyLoads.set(key, request);
-    }
-  };
-  const disposeBodyDependencies = () => {
-    if (bodyDependenciesDisposed) return;
-    bodyDependenciesDisposed = true;
-    activeBodyDependencies.clear();
-    pruneDependencyFacts();
-    for (const handle of bodyDependencyHandles.values()) assets.release(handle);
-    bodyDependencyHandles.clear();
-    bodyDependencyFailures.clear();
-    publishBodyDependencyFailures();
-  };
+    publishFailures: (list) => {
+      status.waterGeometryMeshFailures = Object.freeze(
+        [...list].sort((left, right) => left.guid.localeCompare(right.guid)),
+      );
+    },
+    onActiveChanged: pruneDependencyFacts,
+  });
+  const bodyDeps = createAssetSubscriptionTracker<
+    Pick<WaterDependencySnapshot, 'guid' | 'kind'>,
+    WaterSceneDependencyFailure
+  >({
+    assets,
+    catalogPublication,
+    keyOf: (dep) => bodyDependencyKey(dep.kind, dep.guid),
+    guidOf: (dep) => dep.guid,
+    kindOf: (dep) => dep.kind,
+    load: (dep) => assets.load(dep.guid, defineAssetKind(dep.kind)),
+    makeFailure: (dep, cause) =>
+      structuredAssetLoadFailure(
+        dep.guid,
+        dep.kind,
+        cause,
+        `the Body ${dep.kind} dependency ${dep.guid} loads`,
+        `repair the Body reference to ${dep.guid} and retry`,
+      ),
+    publishFailures: (list) => {
+      status.waterDependencyFailures = Object.freeze(
+        [...list].sort((left, right) =>
+          `${left.kind}:${left.guid}`.localeCompare(`${right.kind}:${right.guid}`),
+        ),
+      );
+    },
+    onActiveChanged: pruneDependencyFacts,
+  });
   const access: RegistryWaterSceneAssetAccess = {
     [waterSceneCurrentAssetMetadata]: (handle) => {
       try {
@@ -605,17 +556,16 @@ export function registryAccess(
       const handle = resolveWaterSceneDependencyHandle(
         kind,
         guid,
-        geometryMeshHandles,
-        bodyDependencyHandles,
+        geometryMeshes.handles as Map<string, AssetHandle<'mesh'>>,
+        bodyDeps.handles,
         runtimeAssetReference(assets, guid),
       );
       if (handle === undefined) {
         dependencyFacts.delete(factKey);
         const key = kind === 'mesh' ? guid.toLowerCase() : bodyDependencyKey(kind, guid);
-        const loads = kind === 'mesh' ? geometryMeshLoads : bodyDependencyLoads;
-        const failures = kind === 'mesh' ? geometryMeshFailures : bodyDependencyFailures;
-        if (loads.has(key)) return { guid, kind, status: 'pending' };
-        const failed = failures.get(key);
+        const tracker = kind === 'mesh' ? geometryMeshes : bodyDeps;
+        if (tracker.loads.has(key)) return { guid, kind, status: 'pending' };
+        const failed = tracker.failures.get(key);
         if (failed !== undefined) return { guid, kind, status: 'failed', failure: failed.failure };
         return { guid, kind, status: 'unavailable' };
       }
@@ -631,55 +581,44 @@ export function registryAccess(
           dependencyFacts.delete(factKey);
           return { guid, kind, status: 'invalid-kind', actualKind: current.value.kind };
         }
-        const completeWaterDependencySnapshot: () => NonNullable<
-          ReturnType<NonNullable<WaterSceneAssetAccess['dependency']>>
-        > = () => {
-          const projection =
-            current.value.kind === 'material'
-              ? assets.getMaterialProjectionForPayload(current.value)
-              : undefined;
-          const previous = dependencyFacts.get(factKey);
-          if (
-            previous?.handle === handle &&
-            previous.revision === version.value &&
-            previous.projection === projection
-          ) {
-            return previous.snapshot.guid === guid && previous.snapshot.kind === kind
-              ? previous.snapshot
-              : { ...previous.snapshot, guid, kind };
-          }
-          // Registry borrows can be mutated in place; only retain a detached read.
-          const payload = assets.read(handle as AssetHandle);
-          if (!payload.ok) {
-            dependencyFacts.delete(factKey);
-            return { guid, kind, status: 'unavailable' };
-          }
-          const asset = payload.value as Asset;
-          const readMaterialBakedSourceRequirement = () => {
-            const materialRequiresBakedSource = projection?.passes.some((pass) =>
-              pass.programs.some(
-                (program) =>
-                  program.abi?.systemInputs?.water === 'water-frame/3' &&
-                  program.abi.entryPoints?.some((point) =>
-                    point.bindings.some((read) => read.group === 2 && read.binding === 24),
-                  ),
+        const projection =
+          current.value.kind === 'material'
+            ? assets.getMaterialProjectionForPayload(current.value)
+            : undefined;
+        const previous = dependencyFacts.get(factKey);
+        if (
+          previous?.handle === handle &&
+          previous.revision === version.value &&
+          previous.projection === projection
+        )
+          return previous.snapshot.guid === guid && previous.snapshot.kind === kind
+            ? previous.snapshot
+            : { ...previous.snapshot, guid, kind };
+        // Registry borrows can be mutated in place; only retain a detached read.
+        const payload = assets.read(handle as AssetHandle);
+        if (!payload.ok) {
+          dependencyFacts.delete(factKey);
+          return { guid, kind, status: 'unavailable' };
+        }
+        const materialRequiresBakedSource = projection?.passes.some((pass) =>
+          pass.programs.some(
+            (program) =>
+              program.abi?.systemInputs?.water === 'water-frame/3' &&
+              program.abi.entryPoints?.some((point) =>
+                point.bindings.some((read) => read.group === 2 && read.binding === 24),
               ),
-            );
-            return materialRequiresBakedSource;
-          };
-          const materialRequiresBakedSource = readMaterialBakedSourceRequirement();
-          const snapshot: RegistryVersionedWaterDependency = {
-            guid,
-            kind,
-            status: 'valid',
-            version: String(version.value),
-            payload: asset,
-            ...(materialRequiresBakedSource === undefined ? {} : { materialRequiresBakedSource }),
-          };
-          dependencyFacts.set(factKey, { handle, revision: version.value, projection, snapshot });
-          return snapshot;
+          ),
+        );
+        const snapshot: RegistryVersionedWaterDependency = {
+          guid,
+          kind,
+          status: 'valid',
+          version: String(version.value),
+          payload: payload.value as Asset,
+          ...(materialRequiresBakedSource === undefined ? {} : { materialRequiresBakedSource }),
         };
-        return completeWaterDependencySnapshot();
+        dependencyFacts.set(factKey, { handle, revision: version.value, projection, snapshot });
+        return snapshot;
       } catch {
         dependencyFacts.delete(factKey);
         return { guid, kind, status: 'unavailable' };
@@ -692,10 +631,10 @@ export function registryAccess(
             ?.refs?.filter((reference) => assets.catalogEntry(reference)?.kind === 'material') ??
           [])
         : [],
-    syncWaterGeometryMeshes,
-    disposeWaterGeometryMeshes,
-    syncBodyDependencies,
-    disposeBodyDependencies,
+    syncWaterGeometryMeshes: geometryMeshes.sync,
+    disposeWaterGeometryMeshes: geometryMeshes.dispose,
+    syncBodyDependencies: bodyDeps.sync,
+    disposeBodyDependencies: bodyDeps.dispose,
   };
   versionedRegistryAccesses.add(access);
   return access;

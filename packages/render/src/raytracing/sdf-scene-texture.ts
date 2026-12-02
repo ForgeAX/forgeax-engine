@@ -10,7 +10,7 @@ import type {
 import { SDF_SCENE_TEXTURE_LAYOUT, SDF_SURFACE_POOL_LAYOUT } from '@forgeax/engine-shader';
 import { ok, type Result } from '@forgeax/engine-types';
 import type { GlobalSdfCompositionInputs } from './global-sdf';
-import { prepareComputePipeline } from './prepare-pipeline';
+import { prepareRayKernel } from './prepare-pipeline';
 import { type RayReferenceError, rayReferenceFailure } from './scene';
 import { SDF_INSTANCE_STRIDE } from './sdf-query';
 
@@ -165,13 +165,13 @@ export async function createSdfSceneTextureKernel(device: RhiDevice, module: Sha
     ],
   });
   if (!layout.ok) return layout;
-  const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout.value] });
-  if (!pipelineLayout.ok) return pipelineLayout;
-  const pipeline = await prepareComputePipeline(device, {
-    label: 'sdf-scene.project-raw-words',
-    layout: pipelineLayout.value,
-    compute: { module, entryPoint: 'projectSdfScene' },
-  });
+  const pipeline = await prepareRayKernel(
+    device,
+    module,
+    layout.value,
+    'sdf-scene.project-raw-words',
+    'projectSdfScene',
+  );
   if (!pipeline.ok) return pipeline;
   return ok({
     record(

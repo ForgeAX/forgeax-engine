@@ -1,7 +1,7 @@
 import { testPlatform } from '../src/__tests__/platform-fixture';
 // thin-wrapper.browser.test.ts -- M4 (w8) acceptanceCheck: 4-path coverage
 // for the (A) canvas-form thin wrapper landing in
-// packages/app/src/create-app.ts (w9).
+// packages/app/src/app-assembly.ts (w9).
 //
 // Anchors:
 //   - AC-01 thin wrapper: createApp(canvas, opts?) is a 4-step function

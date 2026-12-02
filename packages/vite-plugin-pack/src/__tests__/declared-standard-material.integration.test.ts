@@ -143,7 +143,6 @@ it('publishes the Bevy clearcoat template before selecting its WebGPU programs',
     sheen: false,
     anisotropy: false,
     iridescence: false,
-    diffuseTransmission: false,
   });
   const passes = template.resolved.passes ?? [];
   expect(passes.map((pass) => pass.renderState?.tags)).toEqual([

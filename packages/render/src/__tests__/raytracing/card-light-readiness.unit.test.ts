@@ -192,8 +192,8 @@ it('stores self-contained GPU regression inputs and exact metadata expectations'
   const programs = cardLightingGpuPrograms();
   expect(programs.map((p) => [p.name, p.cases.length])).toEqual([
     ['auditCardLighting', 11],
-    ['prepareCardRadiosityBounce', 15],
-    ['resolveCardRadiosity', 15],
+    ['prepareCardRadiosityBounce', 17],
+    ['resolveCardRadiosity', 17],
   ]);
   for (const program of programs) {
     expect(new Set(program.bindings.map((b) => b.binding)).size).toBe(program.bindings.length);

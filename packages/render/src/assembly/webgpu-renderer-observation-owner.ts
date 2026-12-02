@@ -17,8 +17,24 @@ import type {
   RenderPipelineObservationCaptureOwner,
   RenderResult,
 } from '../render-contract';
+import { getOrInit } from './bgl-helpers';
 import type { WebGPURendererInternals } from './webgpu-renderer-contract';
 import { disposeObservationCaptureSet } from './webgpu-renderer-observation';
+
+function sameReadbackDeclaration(
+  a: FeatureTextureReadbackDeclaration,
+  b: FeatureTextureReadbackDeclaration,
+): boolean {
+  return (
+    a.targetName === b.targetName &&
+    a.viewIdentity === b.viewIdentity &&
+    a.format === b.format &&
+    a.width === b.width &&
+    a.height === b.height &&
+    a.bytesPerRow === b.bytesPerRow &&
+    a.byteLength === b.byteLength
+  );
+}
 
 export function beginObservationFrame(
   internals: WebGPURendererInternals,
@@ -149,10 +165,9 @@ export function createRendererObservationCaptureOwner(
     }
   >();
   let reservedFeatureTextureBytes = 0;
-  const featureTextureReadbackBudgetExceeded = (
+  const budgetErr = (
     frameNumber: number,
     requestedBytes: number,
-    reservedBytes: number,
     budgetBytes: number,
     reason: string,
   ) =>
@@ -165,7 +180,13 @@ export function createRendererObservationCaptureOwner(
           expected:
             'the complete source-frame feature-texture readback roster fits the explicit profile budget',
           hint: 'increase the host profile budget or reduce the authored capture workload; Render does not omit or downsample declared stages',
-          detail: { frameNumber, requestedBytes, reservedBytes, budgetBytes, reason },
+          detail: {
+            frameNumber,
+            requestedBytes,
+            reservedBytes: reservedFeatureTextureBytes,
+            budgetBytes,
+            reason,
+          },
         },
       }),
     );
@@ -183,14 +204,11 @@ export function createRendererObservationCaptureOwner(
     >,
   ) =>
     `${declaration.featureIdentity}\u0000${declaration.viewIdentity ?? 'frame'}\u0000${declaration.name}`;
-  const frameCaptures = (frameNumber: number) => {
-    const frame = capturesByFrame.get(frameNumber) ?? {
+  const frameCaptures = (frameNumber: number) =>
+    getOrInit(capturesByFrame, frameNumber, () => ({
       captures: [],
       graphGenerations: new Set<number>(),
-    };
-    capturesByFrame.set(frameNumber, frame);
-    return frame;
-  };
+    }));
   const observationCaptureOwner = {
     register(capture: RenderPipelineObservationCapture): void {
       frameCaptures(capture.frameNumber).captures.push(capture);
@@ -203,42 +221,23 @@ export function createRendererObservationCaptureOwner(
       frameNumber: number,
       declarations: readonly FeatureTextureReadbackDeclaration[],
     ) {
-      // Empty rosters are free and remain valid for basic renderer startup. A
-      // non-empty roster must reserve its complete allocation before the
-      // graph creates any readback buffers; silently skipping the cap here
-      // turns concurrent captures into an unbounded allocation path.
-      if (featureTextureReadbackBudgetBytes === undefined) {
+      const budget = featureTextureReadbackBudgetBytes;
+      if (budget === undefined) {
         if (declarations.length === 0) return ok(undefined);
-        return featureTextureReadbackBudgetExceeded(
+        return budgetErr(
           frameNumber,
           declarations.reduce((sum, row) => sum + row.byteLength, 0),
-          reservedFeatureTextureBytes,
           0,
           'missing-profile-budget',
         );
       }
-      if (
-        !Number.isSafeInteger(featureTextureReadbackBudgetBytes) ||
-        featureTextureReadbackBudgetBytes < 0
-      )
-        return featureTextureReadbackBudgetExceeded(
-          frameNumber,
-          0,
-          reservedFeatureTextureBytes,
-          0,
-          'invalid-profile-budget',
-        );
+      if (!Number.isSafeInteger(budget) || budget < 0)
+        return budgetErr(frameNumber, 0, 0, 'invalid-profile-budget');
       if (!Number.isSafeInteger(frameNumber) || frameNumber < 0)
-        return featureTextureReadbackBudgetExceeded(
-          frameNumber,
-          0,
-          reservedFeatureTextureBytes,
-          featureTextureReadbackBudgetBytes,
-          'invalid-frame-identity',
-        );
+        return budgetErr(frameNumber, 0, budget, 'invalid-frame-identity');
       const normalized = new Map<string, FeatureTextureReadbackDeclaration>();
       let requestedBytes = 0;
-      const normalizeReadbackDeclarations = (featureTextureReadbackBudgetBytes: number) => {
+      const normalizeReadbackDeclarations = () => {
         for (const declaration of declarations) {
           const key = declarationKey(declaration);
           const layout = textureReadbackLayout(
@@ -258,56 +257,31 @@ export function createRendererObservationCaptureOwner(
             declaration.bytesPerRow !== layout.bytesPerRow ||
             declaration.byteLength !== layout.byteLength
           )
-            return featureTextureReadbackBudgetExceeded(
+            return budgetErr(
               frameNumber,
               declaration.byteLength,
-              reservedFeatureTextureBytes,
-              featureTextureReadbackBudgetBytes,
+              budget,
               'invalid-declaration-layout',
             );
-          const admitReadbackDeclaration = (
-            declaration: FeatureTextureReadbackDeclaration,
-            key: string,
-          ) => {
-            const previous = normalized.get(key);
-            if (
-              previous !== undefined &&
-              (previous.targetName !== declaration.targetName ||
-                previous.viewIdentity !== declaration.viewIdentity ||
-                previous.format !== declaration.format ||
-                previous.width !== declaration.width ||
-                previous.height !== declaration.height ||
-                previous.bytesPerRow !== declaration.bytesPerRow ||
-                previous.byteLength !== declaration.byteLength)
-            )
-              return featureTextureReadbackBudgetExceeded(
-                frameNumber,
-                declaration.byteLength,
-                reservedFeatureTextureBytes,
-                featureTextureReadbackBudgetBytes,
-                'conflicting-declarations',
-              );
-            if (previous === undefined) {
-              requestedBytes += declaration.byteLength;
-              normalized.set(key, declaration);
-            }
-            return undefined;
-          };
-          const failure = admitReadbackDeclaration(declaration, key);
-          if (failure !== undefined) return failure;
+          const previous = normalized.get(key);
+          if (previous !== undefined && !sameReadbackDeclaration(previous, declaration))
+            return budgetErr(
+              frameNumber,
+              declaration.byteLength,
+              budget,
+              'conflicting-declarations',
+            );
+          if (previous === undefined) {
+            requestedBytes += declaration.byteLength;
+            normalized.set(key, declaration);
+          }
         }
         return undefined;
       };
-      const declarationFailure = normalizeReadbackDeclarations(featureTextureReadbackBudgetBytes);
+      const declarationFailure = normalizeReadbackDeclarations();
       if (declarationFailure !== undefined) return declarationFailure;
       if (!Number.isSafeInteger(requestedBytes))
-        return featureTextureReadbackBudgetExceeded(
-          frameNumber,
-          requestedBytes,
-          reservedFeatureTextureBytes,
-          featureTextureReadbackBudgetBytes,
-          'byte-count-overflow',
-        );
+        return budgetErr(frameNumber, requestedBytes, budget, 'byte-count-overflow');
       const existing = featureTextureReservations.get(frameNumber);
       if (existing !== undefined) {
         const same =
@@ -315,35 +289,19 @@ export function createRendererObservationCaptureOwner(
           existing.declarations.size === normalized.size &&
           [...normalized].every(([key, row]) => {
             const old = existing.declarations.get(key);
-            return (
-              old !== undefined &&
-              old.targetName === row.targetName &&
-              old.viewIdentity === row.viewIdentity &&
-              old.format === row.format &&
-              old.width === row.width &&
-              old.height === row.height &&
-              old.bytesPerRow === row.bytesPerRow &&
-              old.byteLength === row.byteLength
-            );
+            return old !== undefined && sameReadbackDeclaration(old, row);
           });
         return same
           ? ok(undefined)
-          : featureTextureReadbackBudgetExceeded(
+          : budgetErr(
               frameNumber,
               requestedBytes,
-              reservedFeatureTextureBytes,
-              featureTextureReadbackBudgetBytes,
+              budget,
               'source-frame-roster-changed-after-reservation',
             );
       }
-      if (requestedBytes > featureTextureReadbackBudgetBytes - reservedFeatureTextureBytes)
-        return featureTextureReadbackBudgetExceeded(
-          frameNumber,
-          requestedBytes,
-          reservedFeatureTextureBytes,
-          featureTextureReadbackBudgetBytes,
-          'aggregate-profile-cap',
-        );
+      if (requestedBytes > budget - reservedFeatureTextureBytes)
+        return budgetErr(frameNumber, requestedBytes, budget, 'aggregate-profile-cap');
       featureTextureReservations.set(frameNumber, {
         byteLength: requestedBytes,
         declarations: normalized,
@@ -366,19 +324,12 @@ export function createRendererObservationCaptureOwner(
       if (
         reservation === undefined ||
         expected === undefined ||
-        expected.targetName !== declaration.targetName ||
-        expected.viewIdentity !== declaration.viewIdentity ||
-        expected.format !== declaration.format ||
-        expected.width !== declaration.width ||
-        expected.height !== declaration.height ||
-        expected.bytesPerRow !== declaration.bytesPerRow ||
-        expected.byteLength !== declaration.byteLength ||
+        !sameReadbackDeclaration(expected, declaration) ||
         reservation.claimed.has(key)
       )
-        return featureTextureReadbackBudgetExceeded(
+        return budgetErr(
           frameNumber,
           declaration.byteLength,
-          reservedFeatureTextureBytes,
           featureTextureReadbackBudgetBytes,
           reservation === undefined
             ? 'allocation-without-preflight'
@@ -473,21 +424,20 @@ export function createRendererObservationCaptureOwner(
     }
     return failure;
   };
+  const failObserve = (capture: RenderPipelineObservationCapture, message: string) =>
+    err(
+      disposeObservationCaptures([capture]) ?? new RendererContractFailureError('observe', message),
+    );
   const readObservationCapture = async (
     capture: RenderPipelineObservationCapture,
     retired?: () => FrameReceiptStaleError | undefined,
   ): Promise<RenderResult<Uint8Array, RenderError>> => {
     try {
-      if (typeof capture.buffer.mapAsync !== 'function') {
-        const cleanupFailure = disposeObservationCaptures([capture]);
-        return err(
-          cleanupFailure ??
-            new RendererContractFailureError(
-              'observe',
-              `the ${capture.domain} receipt-bound readback backend has no mapAsync capability`,
-            ),
+      if (typeof capture.buffer.mapAsync !== 'function')
+        return failObserve(
+          capture,
+          `the ${capture.domain} receipt-bound readback backend has no mapAsync capability`,
         );
-      }
       stats.mapCount += 1;
       const mapped = await capture.buffer.mapAsync(1);
       const stale = retired?.();
@@ -495,46 +445,32 @@ export function createRendererObservationCaptureOwner(
         if (mapped.ok && mapped.value.mapState === 'mapped') mapped.value.unmap();
         return err(stale);
       }
-      if (!mapped.ok) {
-        const cleanupFailure = disposeObservationCaptures([capture]);
-        return err(
-          cleanupFailure ??
-            new RendererContractFailureError(
-              'observe',
-              `mapping ${capture.domain} receipt-bound readback failed: ${mapped.error.code}`,
-            ),
+      if (!mapped.ok)
+        return failObserve(
+          capture,
+          `mapping ${capture.domain} receipt-bound readback failed: ${mapped.error.code}`,
         );
-      }
       const range = mapped.value.getMappedRange();
       if (!range.ok) {
         mapped.value.unmap();
-        const cleanupFailure = disposeObservationCaptures([capture]);
-        return err(
-          cleanupFailure ??
-            new RendererContractFailureError(
-              'observe',
-              `reading ${capture.domain} receipt-bound readback failed: ${range.error.code}`,
-            ),
+        return failObserve(
+          capture,
+          `reading ${capture.domain} receipt-bound readback failed: ${range.error.code}`,
         );
       }
       const bytes = new Uint8Array(range.value.slice(0));
       mapped.value.unmap();
       stats.readbackCount += 1;
       const cleanupFailure = disposeObservationCaptures([capture]);
-      if (cleanupFailure !== undefined) return err(cleanupFailure);
-      return ok(bytes);
+      return cleanupFailure !== undefined ? err(cleanupFailure) : ok(bytes);
     } catch (cause) {
       const stale = retired?.();
       if (stale !== undefined) return err(stale);
-      const cleanupFailure = disposeObservationCaptures([capture]);
-      return err(
-        cleanupFailure ??
-          new RendererContractFailureError(
-            'observe',
-            `reading ${capture.domain} receipt-bound readback threw: ${
-              cause instanceof Error ? cause.message : String(cause)
-            }`,
-          ),
+      return failObserve(
+        capture,
+        `reading ${capture.domain} receipt-bound readback threw: ${
+          cause instanceof Error ? cause.message : String(cause)
+        }`,
       );
     }
   };

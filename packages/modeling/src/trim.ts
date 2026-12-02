@@ -17,11 +17,12 @@ import {
 } from './compute/job';
 import { sha256 } from './compute/sha256';
 import { cos, sin } from './dmath';
-import { type ModelingError, modelingError } from './errors';
+import { failedPrecondition, type ModelingError, modelingError, modelingFailure } from './errors';
 import type { NormalMode } from './finish';
 import { decodeSnapshot } from './fxem';
 import { triangulateLoop } from './geom';
 import type { TextureReference, TextureSink } from './materials';
+import { edgeConnectedFaces, joinedCornerEdge } from './mesh-topology';
 import { type Model, model } from './model';
 import type { OpDiagnostic } from './ops';
 import type { Issue } from './report';
@@ -685,13 +686,10 @@ export function trimSheet(options: TrimSheetOptions): Result<TrimSheet, Modeling
   const scales = d.map(() => 1);
   const base = layout(d, size, padding, block, scales, inset);
   if (base === undefined) {
-    return err(
-      modelingError(
-        'model-precondition',
-        `the ${d.length} region(s) fit a ${size} texel sheet at their densities with ${padding} texel padding`,
-        { size, padding, regions: d.length },
-        'lower the density, raise the size or split the sheet',
-      ),
+    return failedPrecondition(
+      `the ${d.length} region(s) fit a ${size} texel sheet at their densities with ${padding} texel padding`,
+      { size, padding, regions: d.length },
+      'lower the density, raise the size or split the sheet',
     );
   }
   if (!base.ok) return base;
@@ -936,13 +934,11 @@ function snapshotBytes(detail: Model | Uint8Array, id: string): Result<Uint8Arra
   if (detail instanceof Uint8Array) return ok(detail);
   const failure = detail.poisoned;
   if (failure !== undefined) {
-    return err(
-      modelingError(
-        failure.code,
-        failure.expected,
-        { ...failure.detail, module: id },
-        failure.hint,
-      ),
+    return modelingFailure(
+      failure.code,
+      failure.expected,
+      { ...failure.detail, module: id },
+      failure.hint,
     );
   }
   return ok(detail.snapshot());
@@ -1623,42 +1619,11 @@ function uvIslands(bytes: Uint8Array, channel: 'uv0' | 'uv1'): Result<Island[], 
   const decoded = decodeSnapshot(bytes);
   if (!decoded.ok) return decoded;
   const mesh = decoded.value;
-  const faces = mesh
-    .faces()
-    .filter((f) => mesh.faceHalves(f).every((h) => mesh.corner(channel, h) !== undefined));
-  const local = new Map<number, number>();
-  for (const f of faces) local.set(f, local.size);
-  const same = (a: number, b: number) => {
-    const x = mesh.corner(channel, a) as Float32Array;
-    const y = mesh.corner(channel, b) as Float32Array;
-    return x[0] === y[0] && x[1] === y[1];
-  };
-  const parent = faces.map((_, i) => i);
-  const find = (i: number): number => {
-    while (parent[i] !== i) {
-      parent[i] = parent[parent[i] as number] as number;
-      i = parent[i] as number;
-    }
-    return i;
-  };
-  for (const f of faces) {
-    for (const h of mesh.faceHalves(f)) {
-      const g = local.get(mesh.hFace[h ^ 1] as number);
-      if (g === undefined) continue;
-      if (same(h, mesh.hNext[h ^ 1] as number) && same(mesh.hNext[h] as number, h ^ 1)) {
-        parent[find(local.get(f) as number)] = find(g);
-      }
-    }
-  }
-  const groups = new Map<number, number[]>();
-  for (const f of faces) {
-    const root = find(local.get(f) as number);
-    const list = groups.get(root);
-    if (list === undefined) groups.set(root, [f]);
-    else list.push(f);
-  }
+  const data = mesh.channels.get(channel);
+  const faces = mesh.faces().filter((f) => mesh.faceHalves(f).every((h) => data?.set[h]));
+  const groups = edgeConnectedFaces(mesh, faces, joinedCornerEdge(mesh, channel));
   const out: Island[] = [];
-  for (const group of groups.values()) {
+  for (const group of groups) {
     const triangles: [number, number][][] = [];
     let area3d = 0;
     let areaUv = 0;
@@ -1703,7 +1668,7 @@ function uvIslands(bytes: Uint8Array, channel: 'uv0' | 'uv1'): Result<Island[], 
           2
       );
     }, 0);
-    const first = mesh.faceHalves(group[0] as number)[0] as number;
+    const first = mesh.fHalf[group[0] as number] as number;
     out.push({
       faces: group.length,
       triangles,

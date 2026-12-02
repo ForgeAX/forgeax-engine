@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest';
-import { shareArtifactBodies } from '../dev/artifact-bodies.js';
 import type { HttpArtifact } from '../http-artifact.js';
+import { shareArtifactBodies } from '../http-artifact.js';
 
 vi.mock('node:crypto', () => ({
   createHash: () => ({

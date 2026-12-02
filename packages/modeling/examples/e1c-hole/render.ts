@@ -1,5 +1,5 @@
 import { mkdirSync } from 'node:fs';
-import { boxWithThroughHole } from '../../src/brep/boolean-hole.ts';
+import { boxWithThroughHole } from '../../src/brep/__tests__/boolean-hole-support.ts';
 import { renderShape, STANDARD_VIEWS } from '../brep-kit/index.ts';
 
 const outDir = new URL('./out/', import.meta.url).pathname;

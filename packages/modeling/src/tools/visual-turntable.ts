@@ -4,8 +4,8 @@
  * view may show a through-hole the declaration does not allow.
  */
 import type { Issue } from '../report';
-import { environmentOf, type ToolEnvironment } from './environment';
 import type { ColorImage } from './image-metrics';
+import { environmentOf, type ToolEnvironment } from './report';
 import { enclosedHoles, type Foreground, foregroundMask } from './visual-mask';
 
 /** Version tag of the `model.turntable` report. */

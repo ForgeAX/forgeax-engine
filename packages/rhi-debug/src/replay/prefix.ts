@@ -103,22 +103,12 @@ async function finalizeWorkPass(
     'submit',
     begin.cmdHandleId,
   );
-  // Queue uploads are ordered against submission, not command recording.
-  // Include later uploads to retained resources before this submission while
-  // leaving later GPU work and resources outside the selected prefix alone.
-  for (
-    let eventIndex = work.eventIndex + 1;
-    eventIndex < (submitEventIndex ?? work.eventIndex + 1);
-    eventIndex++
-  ) {
-    const event = context.tape.events[eventIndex];
-    if (event?.kind !== 'writeBuffer' && event?.kind !== 'writeTexture') continue;
-    const resourceId =
-      event.kind === 'writeBuffer' ? event.handleId : event.destination.textureHandleId;
-    if (context.table.get(resourceId) === undefined) continue;
-    const uploaded = await executeEvent(context, event, eventIndex);
-    if (!uploaded.ok) return uploaded;
-  }
+  const uploads = await replayPendingUploads(
+    context,
+    work.eventIndex + 1,
+    submitEventIndex ?? work.eventIndex + 1,
+  );
+  if (!uploads.ok) return uploads;
   const preceding = await finishPrecedingSubmission(
     context,
     begin.cmdHandleId,
@@ -359,6 +349,15 @@ export function activeOcclusionQuery(
   return ok(active);
 }
 
+const COMMAND_CLOSURE_KINDS = new Set<RhiCallEvent['kind']>([
+  'resolveQuerySet',
+  'copyBufferToBuffer',
+  'copyBufferToTexture',
+  'copyTextureToBuffer',
+  'copyTextureToTexture',
+  'clearBuffer',
+]);
+
 export function isCommandClosureEvent(event: RhiCallEvent): event is Extract<
   RhiCallEvent,
   {
@@ -371,17 +370,28 @@ export function isCommandClosureEvent(event: RhiCallEvent): event is Extract<
       | 'clearBuffer';
   }
 > {
-  switch (event.kind) {
-    case 'resolveQuerySet':
-    case 'copyBufferToBuffer':
-    case 'copyBufferToTexture':
-    case 'copyTextureToBuffer':
-    case 'copyTextureToTexture':
-    case 'clearBuffer':
-      return true;
-    default:
-      return false;
+  return COMMAND_CLOSURE_KINDS.has(event.kind);
+}
+
+export async function replayPendingUploads(
+  context: ReplayExecutionContext,
+  start: number,
+  end: number,
+  executed?: Set<number>,
+): Promise<Result<void, RhiDebugError>> {
+  // Queue uploads are ordered against submission, not command recording.
+  for (let index = start; index < end; index++) {
+    const event = context.tape.events[index];
+    if (event?.kind !== 'writeBuffer' && event?.kind !== 'writeTexture') continue;
+    if (executed?.has(index)) continue;
+    const target =
+      event.kind === 'writeBuffer' ? event.handleId : event.destination.textureHandleId;
+    if (context.table.get(target) === undefined) continue;
+    const uploaded = await executeEvent(context, event, index);
+    if (!uploaded.ok) return uploaded;
+    executed?.add(index);
   }
+  return ok(undefined);
 }
 
 export function findNextEvent(

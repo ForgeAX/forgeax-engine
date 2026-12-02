@@ -6,7 +6,6 @@ import { fileURLToPath } from 'node:url';
 import type { NativeCooker } from '@forgeax/engine-pack/native-cooker';
 import type { ToolRunOptions, ToolTerminal } from '@forgeax/engine-tool-runtime';
 import type { ImportContext, Importer } from '@forgeax/engine-types';
-import type { InlineConfig } from 'vite';
 import type { DevKitAppOptions, DevKitDeliveryOptions } from '../plugin-build.js';
 import type { ProjectFacts } from '../types.js';
 import type {
@@ -21,7 +20,11 @@ import {
   type PluginSourceInventory,
   pluginAssetClosure,
 } from './plugin-assets.js';
-import { compileNodePluginPrograms, openNodePluginStage } from './plugin-programs-node.js';
+import {
+  compileNodePluginPrograms,
+  type NodePluginResolution,
+  openNodePluginStage,
+} from './plugin-programs-node.js';
 
 export interface ProjectCookers {
   readonly appOptions: DevKitAppOptions;
@@ -44,7 +47,7 @@ export interface BuildSessionDeadlines {
 export async function loadProjectCookers(
   facts: ProjectFacts,
   builtins: readonly NativeCooker[],
-  resolution: Pick<InlineConfig, 'resolve' | 'plugins'> = {},
+  resolution: NodePluginResolution = {},
   options: BuildSessionDeadlines & {
     readonly inventory?: PluginSourceInventory;
     /** Build DDC root backing the native cookers' `context.cache`; absent, cooks have no store. */
@@ -148,9 +151,8 @@ export async function loadProjectCookers(
     } finally {
       disposed = true;
       abort(new Error('build session disposed'));
-      if (child && child.exitCode === null && child.signalCode === null) {
+      if (child && child.exitCode === null && child.signalCode === null)
         await new Promise<void>((resolve) => child?.once('exit', () => resolve()));
-      }
       await disposeStage();
     }
   }

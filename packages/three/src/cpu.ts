@@ -144,21 +144,36 @@ export { default as ReadbackBuffer } from 'three/src/renderers/common/ReadbackBu
 export { UniformsUtils } from 'three/src/renderers/shaders/UniformsUtils.js';
 export * from 'three/src/Three.Core.js';
 export { AnimationClip } from './animation-clip';
-export { JoinNode, MemberNode, NodeFrame, SetNode } from './node-authoring';
+export {
+  EventNode,
+  type EventNodeType,
+  JoinNode,
+  MemberNode,
+  NodeFrame,
+  SetNode,
+} from './node-authoring';
 export {
   AssignNode,
   AttributeNode,
   CodeNode,
   FunctionNode,
   FunctionOverloadingNode,
+  GLSLNodeParser,
   MaterialReferenceNode,
+  NodeFunctionInput,
+  StackTrace,
   StructNode,
 } from './node-code';
 export { ComputeNode, StorageArrayElementNode, StorageBufferNode } from './node-compute';
-export { NodeFunctionInput, StackTrace } from './node-descriptors';
-export { EventNode, type EventNodeType } from './node-events';
-export { BasicNodeLibrary, StandardNodeLibrary } from './node-library';
-export { Lighting } from './node-lighting';
+
+export {
+  BasicNodeLibrary,
+  Lighting,
+  NodeMaterialObserver,
+  type NodeMaterialObserverContext,
+  StandardNodeLibrary,
+} from './node-library';
+
 export { NodeLoader, NodeMaterialLoader, NodeObjectLoader } from './node-loaders';
 export { NodeMaterialInstance, Sprite } from './node-material-instance';
 export {
@@ -174,8 +189,7 @@ export {
   PointsNodeMaterial,
   SpriteNodeMaterial,
 } from './node-materials';
-export { NodeMaterialObserver, type NodeMaterialObserverContext } from './node-observer';
-export { GLSLNodeParser } from './node-parser';
+
 export { RTTNode } from './node-rtt';
 export { PointShadowNode, ShadowNode } from './node-shadow';
 export { ReferenceBaseNode, ReferenceNode, UserDataNode } from './reference-nodes';

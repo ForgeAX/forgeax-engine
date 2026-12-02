@@ -4,11 +4,7 @@ import { composeShader } from '../../../naga/src/index';
 import { brdfShaderImports } from './shader-library.fixture';
 
 const source = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
-const files = [
-  'default-standard-pbr.wgsl',
-  'default-standard-pbr-skin.wgsl',
-  'standard-surface.wgsl',
-] as const;
+const files = ['default-standard-pbr.wgsl', 'standard-surface.wgsl'] as const;
 
 const profiles = [
   { name: 'receiver opt-out', backfaces: false, defines: {}, clearcoat: 0 },
@@ -142,6 +138,10 @@ fn countedShadow(n: vec3<f32>, p: vec3<f32>, z: f32, base: u32, pixel: vec2<f32>
 }
 struct Input { worldPos: vec3<f32>, viewZ: f32, clip: vec4<f32> }
 struct Factors { receiveShadows: bool, clearcoat: f32 }
+// The Standard roots skip the back-face receiver for a non-transmitting row.
+struct TransmittingMaterial { diffuseTransmission: f32 }
+const material = TransmittingMaterial(0.5);
+fn finiteScalar(value: f32, fallback: f32) -> f32 { return select(fallback, value, value == value); }
 struct Output { @location(0) actual: vec4<f32>, @location(1) reference: vec4<f32> }
 fn standardViewZ(input: Input) -> f32 { return input.viewZ; }
 ${fullscreen}

@@ -37,17 +37,18 @@ function deferredPack(
     second: descriptor('second.bin'),
   },
   beforeConsume?: (registry: AssetRegistry) => void,
+  packageUrl = PACKAGE,
 ) {
   const publication = catalogPack(
     [{ guid: GUID, kind: kind.kind, payload: {}, refs: [], artifacts }],
-    { packageUrl: PACKAGE, sourcePath: 'bundle.pack' },
+    { packageUrl, sourcePath: 'bundle.pack' },
   );
   const pack = publication.pack;
   const originalPack = JSON.stringify(pack);
   const requests: { url: string; release: (response: Response) => void; released: boolean }[] = [];
   const fetcher = vi.fn<typeof fetch>(async (input) => {
     const url = String(input);
-    if (url === PACKAGE) return new Response(JSON.stringify(pack));
+    if (url === packageUrl) return new Response(JSON.stringify(pack));
     return new Promise<Response>((release) => requests.push({ url, release, released: false }));
   });
   const registry = new AssetRegistry();
@@ -271,6 +272,21 @@ it('rejects publication when the source changes during stream-only preparation',
     expect(await f.load()).toMatchObject({ ok: false });
     expect(f.requests).toHaveLength(0);
     expect(runtimeAssetReference(f.registry, GUID)).toBeUndefined();
+  } finally {
+    await f.drain();
+  }
+});
+
+it('locates a stream relative to the package path when its query contains slashes', async () => {
+  const f = deferredPack(
+    { media: { ...descriptor('video.webm'), delivery: 'stream' } },
+    undefined,
+    'relative/pack.json?owner=/nested/item',
+  );
+  try {
+    const result = await f.load();
+    expect(f.registry.read(result.unwrap()).unwrap().streams.media).toBe('relative/video.webm');
+    expect(f.requests).toHaveLength(0);
   } finally {
     await f.drain();
   }

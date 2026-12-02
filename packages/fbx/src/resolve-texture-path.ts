@@ -33,26 +33,10 @@ function normalizeSourceRelativePath(raw: string): string | undefined {
   const parts: string[] = [];
   for (const part of value.split('/')) {
     if (part === '' || part === '.') continue;
-    if (part === '..') {
-      if (parts.at(-1) !== undefined && parts.at(-1) !== '..') parts.pop();
-      else parts.push('..');
-    } else {
-      parts.push(part);
-    }
+    if (part === '..' && parts.at(-1) !== undefined && parts.at(-1) !== '..') parts.pop();
+    else parts.push(part);
   }
   return parts.join('/');
-}
-
-function requestSegments(raw: string): string[] {
-  const value = raw
-    .replaceAll('\\', '/')
-    .replace(/^[A-Za-z]:\//, '')
-    .replace(/^\/+/, '');
-  return value.split('/').filter((part) => part !== '' && part !== '.');
-}
-
-function uniqueMatches(paths: readonly string[], predicate: (path: string) => boolean): string[] {
-  return [...new Set(paths.filter(predicate))];
 }
 
 function longestSuffixLength(request: readonly string[], candidate: readonly string[]): number {
@@ -73,9 +57,9 @@ export function resolveFbxTexturePath(
   request: FbxTexturePathRequest,
   candidates: readonly FbxTextureCandidate[],
 ): FbxTextureResolution {
-  const candidatePaths = candidates.flatMap((candidate) => {
-    const normalized = normalizeSourceRelativePath(candidate.relativePath);
-    return normalized === undefined || normalized.length === 0 ? [] : [normalized];
+  const candidatePaths = candidates.flatMap((c) => {
+    const normalized = normalizeSourceRelativePath(c.relativePath);
+    return normalized ? [normalized] : [];
   });
   const requestedPath =
     request.declaredRelativePath ?? request.declaredFilename ?? request.declaredAbsolutePath ?? '';
@@ -85,58 +69,52 @@ export function resolveFbxTexturePath(
     strategy: FbxTextureResolutionStrategy,
   ): FbxTextureResolution | undefined => {
     const unique = [...new Set(matches)];
-    if (unique.length === 1) {
-      const relativePath = unique[0];
-      if (relativePath === undefined) return undefined;
-      return {
-        ok: true,
-        relativePath,
-        readUri: relativePath,
-        strategy,
-      };
+    if (unique.length === 1 && unique[0] !== undefined) {
+      return { ok: true, relativePath: unique[0], readUri: unique[0], strategy };
     }
-    if (unique.length > 1) {
-      return {
-        ok: false,
-        code: 'fbx-external-texture-ambiguous',
-        requestedPath,
-        candidates: unique,
-      };
-    }
-    return undefined;
+    return unique.length > 1
+      ? { ok: false, code: 'fbx-external-texture-ambiguous', requestedPath, candidates: unique }
+      : undefined;
   };
 
   const relativeRequest = request.declaredRelativePath ?? request.declaredFilename;
   if (relativeRequest !== undefined && !/^(?:[A-Za-z]:[\\/]|[\\/])/.test(relativeRequest)) {
-    const normalizedRequest = normalizeSourceRelativePath(relativeRequest);
-    if (normalizedRequest !== undefined) {
-      const scopeExact = choose(
-        uniqueMatches(candidatePaths, (path) => path === normalizedRequest),
-        'exact',
-      );
-      if (scopeExact !== undefined) return scopeExact;
-      const scopeFolded = choose(
-        uniqueMatches(
-          candidatePaths,
-          (path) => path.toLowerCase() === normalizedRequest.toLowerCase(),
-        ),
-        'case-folded',
-      );
-      if (scopeFolded !== undefined) return scopeFolded;
+    const norm = normalizeSourceRelativePath(relativeRequest);
+    if (norm !== undefined) {
+      const lower = norm.toLowerCase();
+      const matched =
+        choose(
+          candidatePaths.filter((p) => p === norm),
+          'exact',
+        ) ??
+        choose(
+          candidatePaths.filter((p) => p.toLowerCase() === lower),
+          'case-folded',
+        );
+      if (matched !== undefined) return matched;
     }
   }
 
-  const requestedSegments = requestSegments(requestedPath);
-  if (requestedSegments.length > 0) {
-    const scored = candidatePaths.map((path) => ({
-      path,
-      score: longestSuffixLength(requestedSegments, path.split('/')),
-    }));
-    const bestScore = Math.max(0, ...scored.map((entry) => entry.score));
+  const segments = requestedPath
+    .replaceAll('\\', '/')
+    .replace(/^[A-Za-z]:\//, '')
+    .replace(/^\/+/, '')
+    .split('/')
+    .filter((p) => p !== '' && p !== '.');
+  if (segments.length > 0) {
+    let bestScore = 0;
+    let best: string[] = [];
+    for (const path of candidatePaths) {
+      const score = longestSuffixLength(segments, path.split('/'));
+      if (score > bestScore) {
+        bestScore = score;
+        best = [path];
+      } else if (score === bestScore && score > 0) {
+        best.push(path);
+      }
+    }
     if (bestScore > 0) {
-      const best = scored.filter((entry) => entry.score === bestScore).map((entry) => entry.path);
-      const strategy: FbxTextureResolutionStrategy = bestScore === 1 ? 'basename' : 'suffix';
-      const suffix = choose(best, strategy);
+      const suffix = choose(best, bestScore === 1 ? 'basename' : 'suffix');
       if (suffix !== undefined) return suffix;
     }
   }

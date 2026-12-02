@@ -6,6 +6,7 @@ import {
   Material,
   type MeshBasicMaterial,
   type MeshLambertMaterial,
+  type MeshPhysicalMaterial,
   type MeshStandardMaterial,
   NormalBlending,
   ObjectSpaceNormalMap,
@@ -13,6 +14,7 @@ import {
 } from 'three/src/Three.Core.js';
 import { invalidError, unsupportedError } from './compatibility-error';
 import {
+  collectUniformSamplers,
   glslSampler,
   glslSamplerBindings,
   ROW_PREFIX,
@@ -26,17 +28,6 @@ import {
   MESH_MODEL_MATRIX,
 } from './glsl-program';
 
-/**
- * A Standard, Lambert or Basic material with an `onBeforeCompile` hook, as a
- * native Standard Surface. The hook receives r187's own program source and uniforms
- * and edits them as it does under WebGL. The edited program then runs as the
- * Surface of the native Standard material: its vertex stage is the Surface's
- * `deform_vertex`, its fragment stage up to lighting is `evaluate_surface`,
- * and the whole fragment stage, lit with what the engine computed, is
- * `finish_surface`. Lights, shadows, environment and fog stay native.
- */
-
-/** The r187 program object an `onBeforeCompile` hook edits. */
 export interface ThreeStockShader {
   name: string;
   uniforms: Record<string, { value: unknown }>;
@@ -45,14 +36,20 @@ export interface ThreeStockShader {
   defines?: Record<string, unknown>;
 }
 
-export type HookedMaterial = MeshStandardMaterial | MeshLambertMaterial | MeshBasicMaterial;
+export type HookedMaterial =
+  | MeshPhysicalMaterial
+  | MeshStandardMaterial
+  | MeshLambertMaterial
+  | MeshBasicMaterial;
 
-/**
- * Each model's r187 program, what the native draw lights it as, and the facts
- * its fragment stage hands that lighting. A lit model is summed by the engine
- * at `lights_fragment_end`; Basic is never lit and reports its color as emission.
- */
 const MODELS = {
+  MeshPhysicalMaterial: {
+    library: 'physical',
+    lit: true,
+    defines: { STANDARD: '', PHYSICAL: '' },
+    normal: 'objectNormal',
+    facts: 'vec4( roughnessFactor, metalnessFactor, 0.0, 0.0 )',
+  },
   MeshStandardMaterial: {
     library: 'physical',
     lit: true,
@@ -71,7 +68,6 @@ const MODELS = {
     library: 'basic',
     lit: false,
     defines: {},
-    // Basic derives no normal unless an environment or skin needs one.
     normal: 'normal',
     facts: 'vec4( 1.0, 0.0, 0.0, 0.0 )',
   },
@@ -83,10 +79,14 @@ const model = (material: HookedMaterial): HookedModel =>
 export function hasCompileHook(material: Material): material is HookedMaterial {
   return (
     material.type in MODELS &&
-    // r187 reports a Physical material as Standard's subclass; its layers are not covered.
     !('isMeshPhysicalMaterial' in material && material.isMeshPhysicalMaterial === true) &&
     material.onBeforeCompile !== Material.prototype.onBeforeCompile
   );
+}
+
+/** Direct-kernel compile hook check, also admitting `MeshPhysicalMaterial` (clearcoat/specular). */
+export function hasDirectCompileHook(material: Material): material is HookedMaterial {
+  return material.type in MODELS && material.onBeforeCompile !== Material.prototype.onBeforeCompile;
 }
 
 let table: DataTexture | undefined;
@@ -100,37 +100,24 @@ function lightlessTable(): DataTexture {
 
 const hooked = new WeakMap<Material, ThreeStockShader>();
 
-/** The program a material's hook last produced, once it has run. */
 export function hookedShader(material: Material): ThreeStockShader | undefined {
   return hooked.get(material);
 }
 
 const VERTEX_FUNCTION = 'three_vertex';
 const FRAGMENT_FUNCTION = 'three_fragment';
-/** What the engine lit the surface with, as inputs of the fragment stage. */
+const WGSL_IDENTITY_MAT4 =
+  'mat4x4<f32>(vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0))';
 const LIGHTING = [
   'three_directDiffuse',
   'three_directSpecular',
   'three_indirectDiffuse',
   'three_indirectSpecular',
 ] as const;
-/** r187 counts the lights of a program; native lighting leaves it none. */
 const NO_LIGHTS = Object.fromEntries(
-  [
-    'NUM_DIR_LIGHTS',
-    'NUM_SPOT_LIGHTS',
-    'NUM_RECT_AREA_LIGHTS',
-    'NUM_POINT_LIGHTS',
-    'NUM_HEMI_LIGHTS',
-    'NUM_DIR_LIGHT_SHADOWS',
-    'NUM_SPOT_LIGHT_COORDS',
-    'NUM_SPOT_LIGHT_SHADOWS',
-    'NUM_SPOT_LIGHT_MAPS',
-    'NUM_SPOT_LIGHT_SHADOWS_WITH_MAPS',
-    'NUM_POINT_LIGHT_SHADOWS',
-    'NUM_CLIPPING_PLANES',
-    'UNION_CLIPPING_PLANES',
-  ].map((name) => [name, 0]),
+  'NUM_DIR_LIGHTS NUM_SPOT_LIGHTS NUM_RECT_AREA_LIGHTS NUM_POINT_LIGHTS NUM_HEMI_LIGHTS NUM_DIR_LIGHT_SHADOWS NUM_SPOT_LIGHT_COORDS NUM_SPOT_LIGHT_SHADOWS NUM_SPOT_LIGHT_MAPS NUM_SPOT_LIGHT_SHADOWS_WITH_MAPS NUM_POINT_LIGHT_SHADOWS NUM_CLIPPING_PLANES UNION_CLIPPING_PLANES'
+    .split(' ')
+    .map((name) => [name, 0]),
 );
 const MAPS = [
   ['map', 'USE_MAP', 'MAP_UV'],
@@ -148,8 +135,33 @@ const MAPS = [
 const mapOf = (material: HookedMaterial, field: string): Texture | null =>
   (material as unknown as Record<string, Texture | null | undefined>)[field] ?? null;
 
+/** Reject material states not supported by hooked stock compilation. */
+function validateHookedMaterialState(
+  material: HookedMaterial,
+  allowVertexColors: boolean,
+  allowEnvMap: boolean,
+): void {
+  for (const unsupported of ['lightMap', 'displacementMap', 'envMap'] as const) {
+    if (unsupported === 'envMap' && allowEnvMap) continue;
+    if (mapOf(material, unsupported) !== null)
+      throw unsupportedError(`${material.type}.${unsupported} with onBeforeCompile`);
+  }
+  if (material.alphaHash || material.wireframe)
+    throw unsupportedError(`${material.type} alphaHash or wireframe with onBeforeCompile`);
+  if (material.vertexColors && !allowVertexColors)
+    throw unsupportedError(`${material.type} vertexColors with onBeforeCompile`);
+}
+
 /** The defines r187 `WebGLProgram` derives from a material's own state. */
-export function stockDefines(material: HookedMaterial): Record<string, unknown> {
+export function stockDefines(
+  material: HookedMaterial,
+  options?: { readonly allowVertexColors?: boolean; readonly allowEnvMap?: boolean },
+): Record<string, unknown> {
+  validateHookedMaterialState(
+    material,
+    options?.allowVertexColors === true,
+    options?.allowEnvMap === true,
+  );
   const defines: Record<string, unknown> = { ...model(material).defines, ...NO_LIGHTS };
   for (const [field, use, uv] of MAPS) {
     const texture = mapOf(material, field);
@@ -164,13 +176,15 @@ export function stockDefines(material: HookedMaterial): Record<string, unknown> 
         ? 'USE_NORMALMAP_OBJECTSPACE'
         : 'USE_NORMALMAP_TANGENTSPACE'
     ] = '';
-  for (const unsupported of ['lightMap', 'displacementMap', 'envMap'] as const)
-    if (mapOf(material, unsupported) !== null)
-      throw unsupportedError(`${material.type}.${unsupported} with onBeforeCompile`);
-  if (material.vertexColors || material.alphaHash || material.wireframe)
-    throw unsupportedError(
-      `${material.type} vertexColors, alphaHash or wireframe with onBeforeCompile`,
-    );
+  if (
+    'isMeshPhysicalMaterial' in material &&
+    material.isMeshPhysicalMaterial === true &&
+    typeof material.clearcoat === 'number' &&
+    material.clearcoat > 0
+  ) {
+    defines.USE_CLEARCOAT = '';
+  }
+  if (material.vertexColors) defines.USE_COLOR = '';
   if (material.alphaTest > 0) defines.USE_ALPHATEST = '';
   if ('flatShading' in material && material.flatShading) defines.FLAT_SHADED = '';
   if (material.side === DoubleSide) defines.DOUBLE_SIDED = '';
@@ -180,22 +194,14 @@ export function stockDefines(material: HookedMaterial): Record<string, unknown> 
   return { ...defines, ...material.defines };
 }
 
-/** The sampler uniforms of a hooked program: every uniform holding a texture, by name. */
 export function stockSamplers(shader: ThreeStockShader): [string, Texture][] {
-  const samplers: [string, Texture][] = [];
-  for (const name of Object.keys(shader.uniforms).sort()) {
-    const value: unknown = shader.uniforms[name]?.value;
-    if (value !== null && typeof value === 'object' && 'isTexture' in value)
-      samplers.push([name, value as Texture]);
-  }
-  return samplers;
+  return collectUniformSamplers(shader.uniforms);
 }
 
-/** Run the material's hook on r187's standard program, and give its uniforms their current values. */
-export async function compileHookedShader(
-  material: HookedMaterial,
-): Promise<{ readonly shader: ThreeStockShader; readonly refresh: () => void }> {
-  const [{ ShaderLib }, { cloneUniforms }, { WebGLMaterials }] = await Promise.all([
+export type ThreeUniforms = Record<string, { value: unknown }>;
+
+export function loadThreeShaderTools() {
+  return Promise.all([
     import('three/src/renderers/shaders/ShaderLib.js'),
     import('three/src/renderers/shaders/UniformsUtils.js'),
     // @ts-expect-error r187 ships no type declaration for this internal module.
@@ -205,7 +211,7 @@ export async function compileHookedShader(
         properties: { get(material: Material): object },
       ) => {
         refreshMaterialUniforms(
-          uniforms: ThreeStockShader['uniforms'],
+          uniforms: ThreeUniforms,
           material: Material,
           pixelRatio: number,
           height: number,
@@ -213,11 +219,26 @@ export async function compileHookedShader(
         ): void;
       };
     }>,
-  ]);
+  ]).then(([{ ShaderLib }, { cloneUniforms }, { WebGLMaterials }]) => {
+    const materials = WebGLMaterials({}, { get: () => ({}) });
+    return {
+      ShaderLib,
+      cloneUniforms: cloneUniforms as (uniforms: ThreeUniforms) => ThreeUniforms,
+      refresh: (uniforms: ThreeUniforms, material: Material) =>
+        materials.refreshMaterialUniforms(uniforms, material, 1, 1, null),
+    };
+  });
+}
+
+/** Run the material's hook on r187's standard program, and give its uniforms their current values. */
+export async function compileHookedShader(
+  material: HookedMaterial,
+): Promise<{ readonly shader: ThreeStockShader; readonly refresh: () => void }> {
+  const { ShaderLib, cloneUniforms, refresh: refreshUniforms } = await loadThreeShaderTools();
   const library = ShaderLib[model(material).library];
   const shader: ThreeStockShader = {
     name: material.type,
-    uniforms: cloneUniforms(library.uniforms) as ThreeStockShader['uniforms'],
+    uniforms: cloneUniforms(library.uniforms as ThreeUniforms),
     vertexShader: library.vertexShader,
     fragmentShader: library.fragmentShader,
   };
@@ -228,8 +249,7 @@ export async function compileHookedShader(
   // The hook's renderer argument is r187's WebGLRenderer; no hook state lives on it here.
   material.onBeforeCompile(shader as never, {} as never);
   // r187's own code writes its material uniforms; it reads no renderer state for this material.
-  const materials = WebGLMaterials({}, { get: () => ({}) });
-  const refresh = () => materials.refreshMaterialUniforms(shader.uniforms, material, 1, 1, null);
+  const refresh = () => refreshUniforms(shader.uniforms, material);
   refresh();
   hooked.set(material, shader);
   return { shader, refresh };
@@ -365,9 +385,7 @@ layout(location = 4) out highp vec4 three_out_emissive;`,
     uv2: 'uv[2]',
     uv3: 'uv[3]',
     [MESH_MODEL_MATRIX]: 'model',
-    // The clip position r187 writes is not what the native draw uses.
-    [MESH_CLIP_FROM_WORLD]:
-      'mat4x4<f32>(vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0))',
+    [MESH_CLIP_FROM_WORLD]: WGSL_IDENTITY_MAT4,
   };
   const vertexCall = vertexArguments.map(({ name }) => {
     const input = vertexInputs[name];
@@ -402,10 +420,8 @@ fn three_vertex_at(position : vec3<f32>, normal : vec3<f32>, uv : array<vec2<f32
 ${
   deforms
     ? `
-// r187 moves the vertex in object space; the authored vertex rides three UV
-// sets so the fragment stage can replay the varyings from it.
 fn deform_vertex(input : SurfaceVertexInput) -> SurfaceVertex {
-  let identity = mat4x4<f32>(vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));
+  let identity = ${WGSL_IDENTITY_MAT4};
   let moved = three_vertex_at(input.positionOS, input.normalOS,
     array<vec2<f32>, 4>(input.uv0, input.uv1, input.uv2, input.uv3), identity);
   var vertex = surfaceVertex(input);

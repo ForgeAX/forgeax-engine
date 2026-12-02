@@ -14,28 +14,21 @@ const MAX_CAPTURE_PASSES = 64;
 const QUERY_COUNT = MAX_CAPTURE_PASSES * 2;
 const QUERY_RESULT_BYTES = 8;
 const READBACK_BYTES = QUERY_COUNT * QUERY_RESULT_BYTES;
-const PASS_NAMES = [
+const CLOUD_PASS_NAMES: ReadonlySet<string> = new Set([
+  'cloud-layer-shadow',
+  'cloud-analytic-trace',
+  'cloud-sampled-trace',
+  'cloud-mode0-probe',
+  'cloud-mode0-history-clear',
+  'cloud-layer-transport',
+  'cloud-layer-resolve',
+]);
+const VOLUME_ONLY_PASS_NAMES: ReadonlySet<string> = new Set([
   'volume-inject',
   'volume-integrate',
   'volume-temporal',
   'volume-composite',
-  'cloud-layer-shadow',
-  'cloud-analytic-trace',
-  'cloud-sampled-trace',
-  'cloud-mode0-probe',
-  'cloud-mode0-history-clear',
-  'cloud-layer-transport',
-  'cloud-layer-resolve',
-] as const;
-const CLOUD_PASS_NAMES = [
-  'cloud-layer-shadow',
-  'cloud-analytic-trace',
-  'cloud-sampled-trace',
-  'cloud-mode0-probe',
-  'cloud-mode0-history-clear',
-  'cloud-layer-transport',
-  'cloud-layer-resolve',
-] as const;
+]);
 
 type TimedPassKind = 'raster' | 'compute';
 
@@ -164,24 +157,20 @@ export class GpuTimingCapture {
   ): GpuTimingPassTimestampWrites | undefined {
     if (this.#unavailableReason !== undefined || this.#resolved || this.#discarded) return;
     const existing = this.#passes.find((pass) => pass.executionIndex === executionIndex);
-    if (existing !== undefined) {
-      return {
-        querySet: this.#querySet,
-        beginningOfPassWriteIndex: existing.queryIndex * 2,
-        endOfPassWriteIndex: existing.queryIndex * 2 + 1,
-      };
+    let queryIndex = existing?.queryIndex;
+    if (queryIndex === undefined) {
+      if (this.#passes.length >= MAX_CAPTURE_PASSES) {
+        this.#unavailableReason = `timestamp capture exceeded ${MAX_CAPTURE_PASSES} pass pairs`;
+        return;
+      }
+      queryIndex = this.#passes.length;
+      this.#passes.push({ name, kind, executionIndex, queryIndex });
+      this.#frameStarted = true;
     }
-    if (this.#passes.length >= MAX_CAPTURE_PASSES) {
-      this.#unavailableReason = `timestamp capture exceeded ${MAX_CAPTURE_PASSES} pass pairs`;
-      return;
-    }
-    const index = this.#passes.length;
-    this.#passes.push({ name, kind, executionIndex, queryIndex: index });
-    this.#frameStarted = true;
     return {
       querySet: this.#querySet,
-      beginningOfPassWriteIndex: index * 2,
-      endOfPassWriteIndex: index * 2 + 1,
+      beginningOfPassWriteIndex: queryIndex * 2,
+      endOfPassWriteIndex: queryIndex * 2 + 1,
     };
   }
 
@@ -262,55 +251,40 @@ export class GpuTimingCapture {
           begin: values.getBigUint64(index * 2 * QUERY_RESULT_BYTES, true),
           end: values.getBigUint64((index * 2 + 1) * QUERY_RESULT_BYTES, true),
         }));
+        const toMs = (begin: bigint, end: bigint) =>
+          (Number(end - begin) * this.#periodNanoseconds) / 1_000_000;
         const envelope = (entries: typeof decoded): { begin: bigint; end: bigint } | undefined => {
           const first = entries[0];
           if (first === undefined) return;
-          let begin = first.begin;
-          let end = first.end;
+          let { begin, end } = first;
           for (const entry of entries) {
             if (entry.begin < begin) begin = entry.begin;
             if (entry.end > end) end = entry.end;
           }
           return { begin, end };
         };
+        const envelopeMs = (entries: typeof decoded): number => {
+          const span = envelope(entries);
+          return span === undefined ? 0 : toMs(span.begin, span.end);
+        };
         const frame = envelope(decoded);
-        const frameBegin = frame?.begin;
-        const frameEnd = frame?.end;
         if (
-          frameBegin === undefined ||
-          frameEnd === undefined ||
-          frameEnd <= frameBegin ||
+          frame === undefined ||
+          frame.end <= frame.begin ||
           decoded.some(({ end, begin }) => end < begin)
         ) {
           mapped.value.unmap();
           this.#dispose();
           return unavailable('timestamp query returned a non-positive frame interval');
         }
-        const volumeDecoded = decoded.filter(({ name }) =>
-          PASS_NAMES.includes(name as (typeof PASS_NAMES)[number]),
-        );
-        const cloudDecoded = volumeDecoded.filter(({ name }) =>
-          CLOUD_PASS_NAMES.includes(name as (typeof CLOUD_PASS_NAMES)[number]),
-        );
-        const volumeOnlyDecoded = volumeDecoded.filter(
-          ({ name }) => !CLOUD_PASS_NAMES.includes(name as (typeof CLOUD_PASS_NAMES)[number]),
-        );
-        const passes = volumeOnlyDecoded.map(({ name, begin, end }) => ({
-          name,
-          milliseconds: (Number(end - begin) * this.#periodNanoseconds) / 1_000_000,
-        }));
-        const cloudPasses = cloudDecoded.map(({ name, begin, end }) => ({
-          name,
-          milliseconds: (Number(end - begin) * this.#periodNanoseconds) / 1_000_000,
-        }));
-        const frameMs = (Number(frameEnd - frameBegin) * this.#periodNanoseconds) / 1_000_000;
-        const volume = envelope(volumeOnlyDecoded);
-        const firstBegin = volume?.begin;
-        const lastEnd = volume?.end;
-        const totalMs =
-          firstBegin === undefined || lastEnd === undefined
-            ? 0
-            : (Number(lastEnd - firstBegin) * this.#periodNanoseconds) / 1_000_000;
+        const volumeOnlyDecoded = decoded.filter(({ name }) => VOLUME_ONLY_PASS_NAMES.has(name));
+        const cloudDecoded = decoded.filter(({ name }) => CLOUD_PASS_NAMES.has(name));
+        const mapPasses = (entries: typeof decoded) =>
+          entries.map(({ name, begin, end }) => ({ name, milliseconds: toMs(begin, end) }));
+        const passes = mapPasses(volumeOnlyDecoded);
+        const cloudPasses = mapPasses(cloudDecoded);
+        const frameMs = toMs(frame.begin, frame.end);
+        const totalMs = envelopeMs(volumeOnlyDecoded);
         mapped.value.unmap();
         this.#dispose();
         if (
@@ -321,13 +295,6 @@ export class GpuTimingCapture {
         ) {
           return unavailable('timestamp query returned a non-finite duration');
         }
-        const cloud = envelope(cloudDecoded);
-        const cloudFirstBegin = cloud?.begin;
-        const cloudLastEnd = cloud?.end;
-        const cloudTotalMs =
-          cloudFirstBegin === undefined || cloudLastEnd === undefined
-            ? 0
-            : (Number(cloudLastEnd - cloudFirstBegin) * this.#periodNanoseconds) / 1_000_000;
         return Object.freeze({
           status: 'ready',
           unit: 'ms',
@@ -336,7 +303,7 @@ export class GpuTimingCapture {
           passes,
           ...(cloudPasses.length === 0
             ? {}
-            : { cloud: Object.freeze({ totalMs: cloudTotalMs, passes: cloudPasses }) }),
+            : { cloud: Object.freeze({ totalMs: envelopeMs(cloudDecoded), passes: cloudPasses }) }),
         });
       })
       .catch((cause: unknown) => {

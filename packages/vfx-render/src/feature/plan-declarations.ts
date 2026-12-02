@@ -106,8 +106,6 @@ export function sharedDataInterfaceResource(
   kind: RendererOwnedDataInterface,
 ): PlanResource | undefined {
   switch (kind) {
-    case 'structured-input':
-      return undefined;
     case 'gpu-events': {
       if (!entry.eventOutput) return undefined;
       const size = VFX_GPU_OUTPUT_HEADER_BYTES + entry.eventOutput.capacity * 32,
@@ -145,15 +143,15 @@ export function sharedDataInterfaceResource(
       };
     case 'noise':
       return { kind: 'scene-noise', name };
+    case 'scene-sdf':
+      return entry.sceneSdf === undefined
+        ? undefined
+        : { kind: 'scene-sdf', name, descriptor: entry.sceneSdf };
+    case 'structured-input':
     case 'water-displacement':
     case 'water-hull':
     case 'water-config':
       return undefined;
-    case 'scene-sdf': {
-      const descriptor = entry.sceneSdf;
-      if (descriptor === undefined) return undefined;
-      return { kind: 'scene-sdf', name, descriptor };
-    }
   }
 }
 
@@ -162,30 +160,28 @@ export function preparedDataInterfaceResource(
   name: string,
   prepared: NonNullable<VfxDataInterfaceResource['resource']>,
 ): PlanResource | undefined {
-  if (prepared.kind === 'feature-texture-reference') {
-    if (!isRenderFeatureTextureSource(prepared.value)) return undefined;
-    return { kind: 'feature-texture-reference', name, source: prepared.value };
-  }
-  if (prepared.kind === 'storage-data') {
-    if (!isVfxStructuredInputData(prepared.value)) return undefined;
-    return {
-      kind: 'buffer',
-      name,
-      size: prepared.value.byteLength,
-      usage: ['storage'],
-      data: prepared.value,
-    };
-  }
-  if (prepared.kind === 'uniform-data') {
-    if (!(prepared.value instanceof Float32Array) || prepared.value.byteLength === 0)
-      return undefined;
-    return {
-      kind: 'buffer',
-      name,
-      size: prepared.value.byteLength,
-      usage: ['uniform'],
-      data: prepared.value,
-    };
+  if (prepared.kind === 'feature-texture-reference')
+    return isRenderFeatureTextureSource(prepared.value)
+      ? { kind: 'feature-texture-reference', name, source: prepared.value }
+      : undefined;
+  if (prepared.kind === 'storage-data' || prepared.kind === 'uniform-data') {
+    const data =
+      prepared.kind === 'storage-data'
+        ? isVfxStructuredInputData(prepared.value)
+          ? prepared.value
+          : undefined
+        : prepared.value instanceof Float32Array && prepared.value.byteLength > 0
+          ? prepared.value
+          : undefined;
+    return data === undefined
+      ? undefined
+      : {
+          kind: 'buffer',
+          name,
+          size: data.byteLength,
+          usage: [prepared.kind === 'storage-data' ? 'storage' : 'uniform'],
+          data,
+        };
   }
   if (prepared.kind === 'buffer') {
     if (prepared.size === undefined || prepared.size <= 0) return undefined;

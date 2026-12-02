@@ -3,12 +3,14 @@ import {
   dot,
   faceCentroid,
   faceNormal,
+  facePoints,
   sub,
   type Tuple3,
   triangulateLoop,
   windingNumber,
 } from './geom';
-import { type EditMesh, NONE } from './mesh';
+import type { EditMesh } from './mesh';
+import { meshShells } from './mesh-topology';
 
 interface Triangle {
   readonly face: number;
@@ -55,7 +57,7 @@ export interface RayGrid {
 export function rayGrid(mesh: EditMesh, reach: number, faces = mesh.faces()): RayGrid {
   const triangles: Triangle[] = [];
   for (const f of faces) {
-    const points = mesh.faceVertices(f).map((v) => mesh.position(v));
+    const points = facePoints(mesh, f);
     const indices = triangulateLoop(points);
     if (indices === undefined) continue;
     for (let i = 0; i < indices.length; i += 3) {
@@ -151,7 +153,7 @@ export function faceThickness(
   if (!(maxWidth > 0)) return out;
   const grid = rayGrid(mesh, maxWidth);
   const normals = new Map(mesh.faces().map((f) => [f, faceNormal(mesh, f)] as const));
-  const part = components(mesh);
+  const part = meshShells(mesh);
   for (const f of mesh.faces()) {
     const n = normals.get(f) as Tuple3;
     const back: Tuple3 = [-n[0], -n[1], -n[2]];
@@ -181,29 +183,4 @@ export function faceThickness(
     if (found !== undefined) out.set(f, found.distance);
   }
   return out;
-}
-
-/** Edge-connected face components. */
-function components(mesh: EditMesh): { of: Map<number, number>; faces: number[][] } {
-  const of = new Map<number, number>();
-  const faces: number[][] = [];
-  for (const seed of mesh.faces()) {
-    if (of.has(seed)) continue;
-    const list: number[] = [];
-    const stack = [seed];
-    of.set(seed, faces.length);
-    while (stack.length > 0) {
-      const f = stack.pop() as number;
-      list.push(f);
-      for (const h of mesh.faceHalves(f)) {
-        const g = mesh.hFace[h ^ 1] as number;
-        if (g !== NONE && !of.has(g)) {
-          of.set(g, faces.length);
-          stack.push(g);
-        }
-      }
-    }
-    faces.push(list);
-  }
-  return { of, faces };
 }

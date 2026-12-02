@@ -68,12 +68,11 @@ async function libraryPackageRoot(
   specifier: string,
   readBinding: () => ReturnType<typeof readEngineBinding>,
 ): Promise<CommandResult<{ readonly name: string; readonly root: string | undefined }>> {
-  if (!specifier.startsWith(ENGINE_FACADE_PREFIX)) {
+  if (!specifier.startsWith(ENGINE_FACADE_PREFIX))
     return {
       ok: true,
       value: { name: specifier, root: await installedPackageRoot(projectRoot, specifier) },
     };
-  }
   const directory = specifier.slice(ENGINE_FACADE_PREFIX.length);
   const name = `@forgeax/engine-${directory}`;
   const binding = await readBinding();
@@ -111,7 +110,7 @@ export async function resolveAssetLibraries(
     const located = await libraryPackageRoot(projectRoot, specifier, readBinding);
     if (!located.ok) return located;
     const { name, root: packageRoot } = located.value;
-    if (packageRoot === undefined) {
+    if (packageRoot === undefined)
       return libraryError(
         'project-asset-library-unresolved',
         `forge.json assetLibraries entry ${specifier} to resolve to an installed package`,
@@ -120,7 +119,6 @@ export async function resolveAssetLibraries(
           : `Add ${name} to the project dependencies and install it, or remove the entry.`,
         { root: projectRoot, specifier, package: name },
       );
-    }
     let assetRoot: unknown;
     try {
       const manifest = JSON.parse(await readFile(resolve(packageRoot, 'package.json'), 'utf8'));

@@ -3,7 +3,7 @@ import {
   type WaterAdvancedDebugWriter,
   type WaterAdvancedStageProfile,
 } from '@forgeax/engine-types';
-import { ADVANCED_GRID_VERTEX_WGSL } from './advanced-grid-mesh';
+import { ADVANCED_GRID_VERTEX_WGSL } from './advanced-graph';
 import { ADVANCED_RIGID_COLLISION_WGSL } from './advanced-rigid-collision-shader';
 
 const DEBUG_WRITER_VALUES: Record<WaterAdvancedDebugWriter['kind'], string> = {

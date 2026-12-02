@@ -4,6 +4,7 @@
 //! `mesh`, `selector`, `ops`, `bake`, `surface`) sharing a single linear memory domain.
 
 pub mod arena;
+pub mod dmath;
 pub mod error;
 
 #[cfg(feature = "geometry")]
@@ -323,6 +324,125 @@ mod tests {
         }
     }
 
+    /// A bake scoped to one slot leaves the other slot's texels uncovered, skips faces laid out
+    /// outside the unit square, and its position map feeds a noise that ignores UV seams.
+    #[test]
+    fn bake_scopes_to_slots_and_publishes_object_space_maps() {
+        use crate::bake::mesh_maps::{
+            bake_mesh_maps, bake_mesh_maps_for_slots, BakeOptions, BAKE_AO, BAKE_POSITION,
+            BAKE_WORLD_NORMAL,
+        };
+        use crate::mesh::{CornerChannelKind, EditMesh, EDGE_SEAM};
+        use crate::ops::primitives::{append_box, mark_edge_flags, set_material_faces, Attribution};
+        use crate::selector::{eval_node, SelectorNode};
+        use crate::surface::{gen_fbm_at, project_axis};
+        use crate::uv::{pack_uv_skyline, unwrap_uv_lscm, SeamSource};
+
+        let mut m = EditMesh::new();
+        append_box(&mut m, [2.0, 1.0, 2.0], [1, 1, 1], [0.0, 0.5, 0.0], Attribution::default()).unwrap();
+        let top = eval_node(&m, &SelectorNode::Facing { axis: 2, degrees: 15.0 }).unwrap();
+        set_material_faces(&mut m, &top, "lid").unwrap();
+        let lid = m.name_index_material("lid");
+        let seams = eval_node(&m, &SelectorNode::Dihedral { greater: true, degrees: 45.0 }).unwrap();
+        mark_edge_flags(&mut m, &seams, EDGE_SEAM, true);
+        let all_f = m.faces();
+        unwrap_uv_lscm(&mut m, &all_f, SeamSource::Marked, CornerChannelKind::Uv0).unwrap();
+        pack_uv_skyline(&mut m, &all_f, 64, 2.0, true, true, CornerChannelKind::Uv0).unwrap();
+
+        let opts = BakeOptions {
+            width: 64,
+            height: 64,
+            maps: BAKE_AO | BAKE_POSITION | BAKE_WORLD_NORMAL,
+            gutter_padding: 0,
+            ..BakeOptions::default()
+        };
+        let whole = bake_mesh_maps(&m, opts).unwrap();
+        let scoped = bake_mesh_maps_for_slots(&m, opts, &[lid]).unwrap();
+        assert!(scoped.covered_texels > 0);
+        assert!(
+            scoped.covered_texels * 3 < whole.covered_texels,
+            "one face of six covers {} of {} texels",
+            scoped.covered_texels,
+            whole.covered_texels
+        );
+
+        // Every covered texel of the lid lies on the top plane and faces up.
+        let position = scoped.position.as_ref().unwrap();
+        let normal = scoped.world_normal.as_ref().unwrap();
+        let facing = project_axis(normal, [0.0, 1.0, 0.0], 0.0).unwrap();
+        let mut seen = 0;
+        for i in 0..position.pixel_count() {
+            let p = [position.data[i * 3], position.data[i * 3 + 1], position.data[i * 3 + 2]];
+            if p == [0.0, 0.0, 0.0] {
+                continue;
+            }
+            seen += 1;
+            assert!((p[1] - 1.0).abs() < 1e-5, "lid texel at height {}", p[1]);
+            assert!(p[0].abs() <= 1.0 + 1e-5 && p[2].abs() <= 1.0 + 1e-5);
+            assert!(facing.data[i] > 0.5, "lid texel faces {}", facing.data[i]);
+        }
+        assert!(seen > 0);
+
+        // The noise depends on the point, not on where its texel sits in the atlas.
+        let whole_position = whole.position.as_ref().unwrap();
+        let a = gen_fbm_at(position, [3.0; 3], [0.0; 3], 4, 0.5, 9).unwrap();
+        let b = gen_fbm_at(whole_position, [3.0; 3], [0.0; 3], 4, 0.5, 9).unwrap();
+        let mut compared = 0;
+        let mut spread = (f32::INFINITY, f32::NEG_INFINITY);
+        for i in 0..position.pixel_count() {
+            let p = [position.data[i * 3], position.data[i * 3 + 1], position.data[i * 3 + 2]];
+            let q = [
+                whole_position.data[i * 3],
+                whole_position.data[i * 3 + 1],
+                whole_position.data[i * 3 + 2],
+            ];
+            if p == [0.0, 0.0, 0.0] || p != q {
+                continue;
+            }
+            compared += 1;
+            assert_eq!(a.data[i], b.data[i]);
+            spread = (spread.0.min(a.data[i]), spread.1.max(a.data[i]));
+        }
+        assert!(compared > 0);
+        assert!(spread.1 - spread.0 > 0.2, "noise spans {:?}", spread);
+        assert!(gen_fbm_at(&facing, [1.0; 3], [0.0; 3], 4, 0.5, 1).is_err());
+
+        // Curvature is flat in the middle of a face and convex only near its edges, however
+        // coarse the face is: a 2 m lid with a 0.1 m band reads flat over most of its area.
+        let curved = bake_mesh_maps_for_slots(
+            &m,
+            BakeOptions { maps: crate::bake::mesh_maps::BAKE_CURVATURE | BAKE_POSITION, curvature_width: 0.1, ..opts },
+            &[lid],
+        )
+        .unwrap();
+        let curvature = curved.curvature.as_ref().unwrap();
+        let at = curved.position.as_ref().unwrap();
+        let (mut flat, mut edge) = (0, 0);
+        for i in 0..curvature.pixel_count() {
+            let p = [at.data[i * 3], at.data[i * 3 + 1], at.data[i * 3 + 2]];
+            if p == [0.0, 0.0, 0.0] {
+                continue;
+            }
+            let inset = 1.0 - p[0].abs().max(p[2].abs());
+            if inset > 0.11 {
+                assert_eq!(curvature.data[i], 0.5, "flat interior at inset {inset}");
+                flat += 1;
+            } else if inset < 0.05 {
+                assert!(curvature.data[i] > 0.7, "arris reads {} at inset {inset}", curvature.data[i]);
+                edge += 1;
+            }
+        }
+        assert!(flat > edge && edge > 0, "flat {flat}, edge {edge}");
+
+        // A face laid out outside the unit square belongs to another texture.
+        let uv = m.channels[CornerChannelKind::Uv0 as usize].as_mut().unwrap();
+        for v in uv.values.iter_mut() {
+            *v += 4.0;
+        }
+        let outside = bake_mesh_maps(&m, opts).unwrap();
+        assert_eq!(outside.covered_texels, 0);
+    }
+
     #[test]
     fn phase4_surface_generators_mesh_bake_and_standard_pbr_export() {
         use crate::bake::cage::{build_base_averaged_normals, BakeDirection};
@@ -569,7 +689,7 @@ mod tests {
         let noise = gen_perlin_fbm(64, 64, 4, 4, 4, 0.5, 42).unwrap();
         let _worley = gen_worley(64, 64, 4, 4, 1.0, WorleyMode::EdgeF2MinusF1, 7).unwrap();
         let brushed = gen_brushed(64, 64, 32, 4, 99).unwrap();
-        let edge_mask = levels(curv_map, 0.55, 0.85, 1.0, 0.0, 1.0);
+        let edge_mask = levels(curv_map, 0.55, 0.85, 1.0, 0.0, 1.0).unwrap();
 
         let mut surface = PbrSurfaceStack::new(64, 64).unwrap();
         // Base painted metal
@@ -731,8 +851,14 @@ mod tests {
         )
         .unwrap();
         let all_e = plate.edges();
-        let (bev_f, cor_f) =
-            bevel_edges(&mut plate, &all_e, 0.06, 3, None, Attribution::default()).unwrap();
+        let bevel = crate::ops::bevel::BevelParams {
+            width: 0.06,
+            segments: 3,
+            material: None,
+            attribution: Attribution::default(),
+            tolerance: 1e-5,
+        };
+        let (bev_f, cor_f) = bevel_edges(&mut plate, &all_e, &bevel).unwrap();
         assert!(bev_f > 0 && cor_f > 0);
         assert!(is_closed(&plate));
 
@@ -891,6 +1017,7 @@ mod tests {
         use crate::query::{hausdorff_distance, mesh_quality_metrics};
         use crate::skin::{bind_skin_geodesic, SkinBone};
         use crate::uv::ops::{lightmap_uv, plan_seams, straighten_uv, uv_overlap_pairs};
+        use crate::uv::{unwrap_uv_lscm, SeamSource};
         use std::collections::{HashMap, HashSet};
 
         // 1. Triangulate + cleanup_quads + cleanup_planar
@@ -1220,6 +1347,8 @@ mod tests {
         .unwrap();
         let uvf1 = uv_m.faces();
         plan_seams(&mut uv_m, &uvf1, 45.0, true).unwrap();
+        assert!(lightmap_uv(&mut uv_m, 256, 2.0, CornerChannelKind::Uv1).is_err());
+        unwrap_uv_lscm(&mut uv_m, &uvf1, SeamSource::Marked, CornerChannelKind::Uv0).unwrap();
         lightmap_uv(&mut uv_m, 256, 2.0, CornerChannelKind::Uv1).unwrap();
         let uvf2 = uv_m.faces();
         straighten_uv(&mut uv_m, &uvf2, CornerChannelKind::Uv1, 45.0).unwrap();

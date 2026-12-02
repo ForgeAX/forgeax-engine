@@ -144,7 +144,7 @@ it('leaves deformed and LOD pixels uncovered through the actual projection API',
   try {
     const controls: Partial<RenderableSnapshot>[] = [
       { morph: { weights: new Float32Array([1]), targetCount: 1 } },
-      { lods: [{ mesh: f.meshHandle, screenCoverage: 0.5 }] },
+      { lods: [{ mesh: f.meshHandle, screenSize: 0.5 }] },
     ];
     for (const control of controls) {
       f.scene.apply([{ kind: 'update', entityKey: 41, snapshot: { ...f.renderable, ...control } }]);

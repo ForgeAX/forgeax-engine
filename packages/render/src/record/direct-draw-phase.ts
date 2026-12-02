@@ -1,6 +1,7 @@
 import { mat4 } from '@forgeax/engine-math';
 import { RhiError } from '@forgeax/engine-rhi';
 import { type PassSelector, RenderQueue } from '@forgeax/engine-types';
+import { getOrInit } from '../assembly/bgl-helpers';
 import type { MeshGpuHandles } from '../device/gpu-residency';
 import type { MeshChanges } from '../device/mesh-changes';
 import { BatchSources, MemberCandidates } from '../gpu-driven/batch-members';
@@ -62,11 +63,10 @@ import {
 import type { ScenePassPreparationMemo } from './scene-pass-work';
 
 function invalid(expected: string): never {
-  throw new RhiError({
-    code: 'rhi-descriptor-invalid',
+  throw RhiError.invalidDescriptor(
     expected,
-    hint: 'prepare direct geometry from the same Scene and material publication as GPU batches',
-  });
+    'prepare direct geometry from the same Scene and material publication as GPU batches',
+  );
 }
 
 export type DirectDrawScene = Pick<
@@ -247,57 +247,45 @@ class BatchReaders<Key> extends Map<Key, number | Set<number>> {
   }
 }
 
-interface Member {
-  /** The change queue can outlive a slot replacement during the same sync. */
-  live: boolean;
-  changeAddress: number;
-  moveAddress: number;
-  sortVisit: number;
-  readonly key: number;
-  /** Scene row address (the entity's GPU row); undefined for a view-owned draw. */
+class Member {
+  live = true;
+  changeAddress = -1;
+  moveAddress = -1;
+  sortVisit = -1;
   readonly slot: number | undefined;
-  /** The first selected batch in admission order; most geometry has just one. */
   firstBatch: Contribution | undefined;
   additionalBatches: AdditionalDrawBatches | undefined;
-  unbatched: boolean;
-  /** Current layer and visibility decision, including for rows awaiting geometry. */
-  admitted: boolean;
-  /** View-owned source of a member without a Scene row. */
+  unbatched = false;
+  admitted = false;
   view: RenderableSnapshot | undefined;
-  /** This queue visit has received only Scene slot evidence. */
-  slotOnly: boolean;
-  /** Scene row version the current row was built from. */
-  version: number;
-  /** Scene row read by the latest rebuild. */
+  slotOnly = false;
+  version = -1;
   record: RenderSceneSlot | undefined;
   row: MutableRow | undefined;
-  /** Phase-owned input for successive poses. Publication copies or packs its values. */
   poseDraft: MutableRow | undefined;
-  /** The row after camera-dependent projection. */
   drawn: ValidatedRenderable | undefined;
-  /** Addressed publication, retained until projection, overlay or compact address changes. */
   published: ValidatedRenderable | undefined;
-  /** A native batched row may start at the last issued address and pass state. */
-  preaddressed: boolean;
+  preaddressed = false;
   overlay: DispatchEntry | undefined;
   primaryMaterial: MaterialResource | undefined;
-  materialSlots: readonly MaterialResource[];
+  materialSlots: readonly MaterialResource[] = NO_MATERIALS;
   meshKey: number | undefined;
-  items: readonly DrawItem[];
+  items: readonly DrawItem[] = NO_ITEMS;
   materialPasses: MemberMaterialPasses | undefined;
-  /** The latest projected row with the geometry and bindings used by the placed items. */
   placed: ValidatedRenderable | undefined;
-  placedMaterialEpoch: number;
+  placedMaterialEpoch = -1;
   placedSelector: PassSelector | undefined;
-  /** Compact index in the most recently emitted roster, before the pass offset. */
-  outputIndex: number;
-  emitted: number;
+  outputIndex = -1;
+  emitted = -1;
+  constructor(readonly key: number) {
+    this.slot = key < TAIL ? key : undefined;
+  }
 }
 
 interface DrawItem extends BinnedItem {
   readonly owner: Member;
   readonly entry: DispatchEntry | undefined;
-  publishedEntry?: DispatchEntry;
+  publishedEntry?: DispatchEntry | undefined;
   /** Sorted phase id, or -1 when the entry keeps its bin position. */
   sortId: number;
 }
@@ -372,7 +360,6 @@ const VIEW_BIN = -2;
 const ROW_ENTRIES = 64;
 const BULK_QUEUE = 256;
 const EMPTY_SLOTS: ReadonlySet<number> = new FrameSet();
-const meshKeyOf = (handle: number) => handle;
 
 function sortedEntry(entry: DispatchEntry, all: boolean): boolean {
   return all || entry.queue === RenderQueue.Transparent || entry.renderState?.blend !== undefined;
@@ -734,14 +721,21 @@ export class DirectDrawPhase {
     const live = new Set<number>();
     batches.forEach((batch) => {
       live.add(batch.batchId);
-      this.know(batch.batchId, batch);
-      this.judge(batch.batchId, batch, input, dirty);
+      this.updateBatch(batch.batchId, batch, input, dirty);
     });
     this.known.forEach((_batch, id) => {
-      if (live.has(id)) return;
-      this.know(id, undefined);
-      this.judge(id, undefined, input, dirty);
+      if (!live.has(id)) this.updateBatch(id, undefined, input, dirty);
     });
+  }
+
+  private updateBatch(
+    batchId: number,
+    batch: GpuDrivenBatch | undefined,
+    input: DirectDrawInput,
+    dirty: MemberChanges,
+  ): void {
+    this.know(batchId, batch);
+    this.judge(batchId, batch, input, dirty);
   }
 
   private applyBatchDiff(
@@ -751,18 +745,13 @@ export class DirectDrawPhase {
     dirty: MemberChanges,
   ): boolean {
     if (BatchSources.isFixed(previous) && BatchSources.isFixed(batches)) {
-      // The native roster diffs by stable batch id. Its before/after pair is
-      // already the complete edit for that id, even when the tree rebalances.
       batches.changesSince(previous, (before, after) => {
         const batchId = (after ?? before)?.batchId;
-        if (batchId === undefined) return;
-        this.know(batchId, after);
-        this.judge(batchId, after, input, dirty);
+        if (batchId !== undefined) this.updateBatch(batchId, after, input, dirty);
       });
       return true;
     }
     if (!(previous instanceof TreeFrame) || !(batches instanceof TreeFrame)) return false;
-    // A batch can move between positions: retire only ids absent after the diff.
     const gone = new Set<number>();
     const next = new Map<number, GpuDrivenBatch>();
     batches.changesSince(previous, (before, after) => {
@@ -770,14 +759,8 @@ export class DirectDrawPhase {
       if (after !== undefined) next.set(after.batchId, after);
     });
     for (const batchId of gone)
-      if (!next.has(batchId)) {
-        this.know(batchId, undefined);
-        this.judge(batchId, undefined, input, dirty);
-      }
-    for (const [batchId, batch] of next) {
-      this.know(batchId, batch);
-      this.judge(batchId, batch, input, dirty);
-    }
+      if (!next.has(batchId)) this.updateBatch(batchId, undefined, input, dirty);
+    for (const [batchId, batch] of next) this.updateBatch(batchId, batch, input, dirty);
     return true;
   }
 
@@ -854,6 +837,26 @@ export class DirectDrawPhase {
     }
   }
 
+  private attachBatchMember(
+    port: DirectBatchPort,
+    slot: number,
+    generation: number,
+    entityKey: number,
+    instanceCount: number,
+    dirty: MemberChanges,
+  ): void {
+    const owner = this.member(slot);
+    setContribution(owner, port, generation, entityKey, instanceCount);
+    dirty.add(owner);
+  }
+
+  private detachBatchMember(batchId: number, slot: number, dirty: MemberChanges): void {
+    const owner = this.members.get(slot);
+    if (owner === undefined) return;
+    removeContribution(owner, batchId);
+    dirty.add(owner);
+  }
+
   /** Replace one batch's contributions, visiting only differing members while it stays selected. */
   private judge(
     batchId: number,
@@ -871,18 +874,11 @@ export class DirectDrawPhase {
     if (before !== undefined && port !== undefined && this.updateLinkedMembers(before, port, dirty))
       return;
     if (before?.batch.members !== undefined)
-      forEachBatchMember(before.batch, (slot) => {
-        const owner = this.members.get(slot);
-        if (owner === undefined) return;
-        removeContribution(owner, batchId);
-        dirty.add(owner);
-      });
+      forEachBatchMember(before.batch, (slot) => this.detachBatchMember(batchId, slot, dirty));
     if (port !== undefined)
-      forEachBatchMember(port.current.batch, (slot, generation, entityKey, instanceCount) => {
-        const owner = this.member(slot);
-        setContribution(owner, port, generation, entityKey, instanceCount);
-        dirty.add(owner);
-      });
+      forEachBatchMember(port.current.batch, (slot, generation, entityKey, instanceCount) =>
+        this.attachBatchMember(port, slot, generation, entityKey, instanceCount, dirty),
+      );
   }
 
   /** Native candidate pages name changed members directly. A resident mesh or scope
@@ -903,16 +899,9 @@ export class DirectDrawPhase {
       return false;
     right.visitMemberEdits(
       left,
-      (slot, generation, entityKey, instanceCount) => {
-        const member = this.member(slot);
-        setContribution(member, port, generation, entityKey, instanceCount);
-        dirty.add(member);
-      },
-      (slot) => {
-        const member = this.member(slot);
-        removeContribution(member, port.id);
-        dirty.add(member);
-      },
+      (slot, generation, entityKey, instanceCount) =>
+        this.attachBatchMember(port, slot, generation, entityKey, instanceCount, dirty),
+      (slot) => this.detachBatchMember(port.id, slot, dirty),
     );
     // Material versions reach their readers through the MaterialFrame diff;
     // other geometry or scope answers re-read every member of the batch.
@@ -1029,12 +1018,8 @@ export class DirectDrawPhase {
         });
       else {
         this.materialEpoch++;
-        this.members.forEach((member) => {
-          dirty.add(member);
-        });
-        this.known.forEach((batch, batchId) => {
-          this.judge(batchId, batch, input, dirty);
-        });
+        for (const member of this.members.values()) dirty.add(member);
+        for (const [batchId, batch] of this.known) this.judge(batchId, batch, input, dirty);
       }
     }
     const previous = this.draws;
@@ -1053,16 +1038,13 @@ export class DirectDrawPhase {
         if (member !== undefined) dirty.add(member);
       },
       mesh: (handle) => {
-        this.meshReaders.get(meshKeyOf(handle))?.forEach((member) => {
-          dirty.add(member);
-        });
+        const readers = this.meshReaders.get(handle);
+        if (readers !== undefined) for (const member of readers) dirty.add(member);
       },
     });
     if (!linked) {
       this.work.cold += 1;
-      this.members.forEach((member) => {
-        dirty.add(member);
-      });
+      for (const member of this.members.values()) dirty.add(member);
     }
   }
 
@@ -1169,44 +1151,7 @@ export class DirectDrawPhase {
 
   /** The member of a Scene slot, or of a view-owned draw key beyond every slot. */
   private member(key: number): Member {
-    const slot = key < TAIL ? key : undefined;
-    let member = this.members.get(key);
-    if (member === undefined) {
-      member = {
-        live: true,
-        changeAddress: -1,
-        moveAddress: -1,
-        sortVisit: -1,
-        key,
-        slot,
-        firstBatch: undefined,
-        additionalBatches: undefined,
-        unbatched: false,
-        admitted: false,
-        view: undefined,
-        slotOnly: false,
-        version: -1,
-        record: undefined,
-        row: undefined,
-        poseDraft: undefined,
-        drawn: undefined,
-        published: undefined,
-        preaddressed: false,
-        overlay: undefined,
-        primaryMaterial: undefined,
-        materialSlots: NO_MATERIALS,
-        meshKey: undefined,
-        items: NO_ITEMS,
-        materialPasses: undefined,
-        placed: undefined,
-        placedMaterialEpoch: -1,
-        placedSelector: undefined,
-        outputIndex: -1,
-        emitted: -1,
-      };
-      this.members.set(key, member);
-    }
-    return member;
+    return getOrInit(this.members, key, () => new Member(key));
   }
 
   private retire(member: Member): void {
@@ -1681,19 +1626,31 @@ export class DirectDrawPhase {
     world: RenderResourceScope,
     mesh: MeshGpuHandles,
     indices: readonly number[],
+    target?: MutableRow,
   ): MutableRow {
     const sceneSlot = member.record;
-    // A moved member has a new detached source but often the same pass address.
-    // Issue can use this one new row directly. A re-sort or changed overlay still
-    // produces the current address without mutating previously submitted rows.
     const previous = typeof input.lod === 'function' ? undefined : member.published;
     member.preaddressed = previous !== undefined;
+    const meshSlot = sourceAddress(input.scene, sceneSlot, source, 0);
+    if (target !== undefined) {
+      target.source = source;
+      target.world = world;
+      target.mesh = mesh;
+      target.submeshIndices = indices;
+      target.meshSlot = meshSlot;
+      target.renderableIndex = previous?.renderableIndex ?? 0;
+      target.renderState = previous?.renderState;
+      target.stencilReference = previous?.stencilReference;
+      target.variantSet = previous?.variantSet;
+      if (sceneSlot !== undefined) target.sceneSlot = sceneSlot;
+      return target;
+    }
     const row: MutableRow = {
       source,
       world,
       mesh,
       renderableIndex: previous?.renderableIndex ?? 0,
-      meshSlot: sourceAddress(input.scene, sceneSlot, source, 0),
+      meshSlot,
       submeshIndices: indices,
       renderState: previous?.renderState,
       stencilReference: previous?.stencilReference,
@@ -1710,33 +1667,19 @@ export class DirectDrawPhase {
     source: RenderableSnapshot,
     slot: SceneDrawSlot,
   ): MutableRow {
-    if (typeof input.lod === 'function' || !slot.ownsSnapshot(source)) {
-      if (previous.world === undefined || previous.submeshIndices === undefined)
-        invalid('an issued direct batch to move');
-      return this.issueBatchedRow(
-        member,
-        input,
-        source,
-        previous.world,
-        previous.mesh,
-        previous.submeshIndices,
-      );
-    }
-    const issued = member.published;
-    member.poseDraft ??= { ...previous };
-    const row = member.poseDraft;
-    row.source = source;
-    row.sceneSlot = slot;
-    row.mesh = previous.mesh;
-    row.world = previous.world;
-    row.submeshIndices = previous.submeshIndices;
-    row.meshSlot = sourceAddress(input.scene, slot, source, 0);
-    row.renderableIndex = issued?.renderableIndex ?? 0;
-    row.renderState = issued?.renderState;
-    row.stencilReference = issued?.stencilReference;
-    row.variantSet = issued?.variantSet;
-    member.preaddressed = issued !== undefined;
-    return row;
+    if (previous.world === undefined || previous.submeshIndices === undefined)
+      invalid('an issued direct batch to move');
+    const reuse = typeof input.lod !== 'function' && slot.ownsSnapshot(source);
+    if (reuse) member.poseDraft ??= { ...previous };
+    return this.issueBatchedRow(
+      member,
+      input,
+      source,
+      previous.world,
+      previous.mesh,
+      previous.submeshIndices,
+      reuse ? member.poseDraft : undefined,
+    );
   }
 
   /** Each reverse index tracks the accepted source, even while its draw is pending. */
@@ -1829,7 +1772,7 @@ export class DirectDrawPhase {
       // Rows-only consumers keep batch order, then unbatched and view-owned rows.
       const key =
         member.firstBatch?.port.id ?? (member.slot === undefined ? VIEW_BIN : UNBATCHED_BIN);
-      const item: DrawItem = {
+      items.push({
         rank: member.key,
         member: member.key,
         owner: member,
@@ -1837,14 +1780,13 @@ export class DirectDrawPhase {
         binMajor: key < 0 ? -key : 0,
         entry: undefined,
         sortId: -1,
-      };
-      items.push(item);
+      });
     } else {
       const source = row.source;
       const identity = source.entityKey;
       materials.drawEntries(source, 0, row, (entry, pass) => {
         if (entries.selector !== undefined && !matchPass(entry.tags, entries.selector)) return;
-        const item: DrawItem = {
+        items.push({
           rank: identity,
           member: member.key,
           owner: member,
@@ -1852,8 +1794,7 @@ export class DirectDrawPhase {
           binMajor: entry.queue,
           entry,
           sortId: -1,
-        };
-        items.push(item);
+        });
       });
     }
     member.items = items;
@@ -2007,6 +1948,10 @@ export class DirectDrawPhase {
     return fallback;
   }
 
+  private updateSortEntry(id: number, value: number, tie: number): void {
+    this.sort.update(id, this.sort.layerOf(id), value, this.sort.materialOf(id), tie);
+  }
+
   /** Adopt this sync's sort inputs: a changed formula re-evaluates every sorted value. */
   private syncSort(previous: DirectDrawSort | undefined): void {
     const inputs = this.sortInputs;
@@ -2046,11 +1991,9 @@ export class DirectDrawPhase {
       this.sort.invalidate();
       for (const item of this.sortItems)
         if (item !== undefined)
-          this.sort.update(
+          this.updateSortEntry(
             item.sortId,
-            this.sort.layerOf(item.sortId),
             this.sortValue(item.owner, inputs),
-            this.sort.materialOf(item.sortId),
             this.sort.tieOf(item.sortId),
           );
       this.sort.commit();
@@ -2077,13 +2020,7 @@ export class DirectDrawPhase {
         if (item !== undefined) {
           const tie = this.bins.ordinalOf(item.bin);
           if (this.sort.tieOf(item.sortId) !== tie)
-            this.sort.update(
-              item.sortId,
-              this.sort.layerOf(item.sortId),
-              this.sort.valueOf(item.sortId),
-              this.sort.materialOf(item.sortId),
-              tie,
-            );
+            this.updateSortEntry(item.sortId, this.sort.valueOf(item.sortId), tie);
         }
     }
   }
@@ -2180,6 +2117,35 @@ export class DirectDrawPhase {
 
   // ── Output ────────────────────────────────────────────────────────────
 
+  private writeMemberRow(
+    member: Member,
+    index: number,
+    offset: number,
+    previousRows: DrawRows,
+    write: Parameters<Parameters<typeof issueDrawRows>[2]>[0],
+  ): ValidatedRenderable {
+    const row = this.publishRow(member, offset + index);
+    this.observeIssuedMesh(previousRows, index, row);
+    write(index, row, row === member.poseDraft, linkedPose(member));
+    return row;
+  }
+
+  private finishMovedMaterialRows(rowCount: number) {
+    if (!this.retainBindings) return undefined;
+    this.materialRows.begin(this.materials as MaterialFrame);
+    this.movedRows.forEach((member) => {
+      this.materialRows.move(member.outputIndex, member.published as ValidatedRenderable);
+    });
+    return this.materialRows.finish(rowCount);
+  }
+
+  private finishEmit(emitted = true): DirectDrawOutput {
+    this.posesMoved = false;
+    this.movedRows.release(this.members.size);
+    if (emitted) this.work.emitted++;
+    return this.output;
+  }
+
   /**
    * Emit step: the queued bins and order as ordered rows and dispatch, with
    * `offset` the first `renderableIndex` of this consumer's rows in a combined
@@ -2198,17 +2164,12 @@ export class DirectDrawPhase {
       if (offset !== this.emittedOffset) return this.relocate(offset);
       if (this.movedRows.size > 0) {
         const previous = this.output.rows;
-        if (this.retainBindings) this.materialRows.begin(this.materials as MaterialFrame);
         const rows = issueDrawRows(
           previous.length,
           previous,
           (write) => {
             this.movedRows.forEach((member) => {
-              const index = member.outputIndex;
-              const row = this.publishRow(member, offset + index);
-              this.observeIssuedMesh(previous, index, row);
-              write(index, row, row === member.poseDraft, linkedPose(member));
-              if (this.retainBindings) this.materialRows.move(index, row);
+              this.writeMemberRow(member, member.outputIndex, offset, previous, write);
             });
           },
           this.poseScene,
@@ -2216,19 +2177,21 @@ export class DirectDrawPhase {
         this.output = {
           ...this.output,
           rows,
-          materialRows: this.retainBindings ? this.materialRows.finish(rows.length) : undefined,
+          materialRows: this.finishMovedMaterialRows(rows.length),
         };
-        this.movedRows.release(this.members.size);
-        this.work.emitted++;
-      } else if (this.posesMoved) this.publishMovedPoses();
-      this.posesMoved = false;
-      return this.output;
+        return this.finishEmit();
+      }
+      if (this.posesMoved) {
+        const rows = rebindDrawPoses(this.output.rows, this.poseScene);
+        if (rows !== this.output.rows) {
+          this.output = { ...this.output, rows };
+          return this.finishEmit();
+        }
+      }
+      return this.finishEmit(false);
     }
     const retainedOrderRows = this.retainedOrderRows(revision, offset);
-    // A failed full placement may have written candidate compact addresses.
-    // Force the next emission to rebuild those addresses before publishing them.
     this.emittedRevision = -1;
-    this.work.emitted += 1;
     const epoch = ++this.epoch;
     const items: DrawItem[] = [];
     const rows: Member[] = [];
@@ -2246,12 +2209,10 @@ export class DirectDrawPhase {
       }
     this.order(items);
     this.output = this.emitOrdered(items, rows, epoch, offset, retainedOrderRows);
-    this.posesMoved = false;
-    this.movedRows.release(this.members.size);
     this.emittedRevision = revision;
     this.emittedSort = sort;
     this.emittedOffset = offset;
-    return this.output;
+    return this.finishEmit();
   }
 
   /** The sorted order may cross a page without replacing the rest of its fixed roster. */
@@ -2267,13 +2228,6 @@ export class DirectDrawPhase {
       : undefined;
   }
 
-  private publishMovedPoses(): void {
-    const rows = rebindDrawPoses(this.output.rows, this.poseScene);
-    if (rows === this.output.rows) return;
-    this.output = { ...this.output, rows };
-    this.work.emitted++;
-  }
-
   /** A preceding pass changed width. The admitted membership, local indices
    * and order still belong to this phase, including concurrent pose writes. */
   private relocate(offset: number): DirectDrawOutput {
@@ -2285,38 +2239,24 @@ export class DirectDrawPhase {
       (write) => {
         for (const member of this.members.values()) {
           if (member.emitted !== this.epoch) continue;
-          const index = member.outputIndex;
-          const row = this.publishRow(member, offset + index);
-          this.observeIssuedMesh(previous.rows, index, row);
-          write(index, row, row === member.poseDraft, linkedPose(member));
+          this.writeMemberRow(member, member.outputIndex, offset, previous.rows, write);
         }
       },
       this.poseScene,
     );
-    let materialRows = previous.materialRows;
-    if (this.retainBindings && this.movedRows.size > 0) {
-      this.materialRows.begin(this.materials as MaterialFrame);
-      this.movedRows.forEach((member) => {
-        this.materialRows.move(member.outputIndex, member.published as ValidatedRenderable);
-      });
-      materialRows = this.materialRows.finish(rows.length);
-    }
-    const dispatch = previous.dispatch.map((entry) => ({
-      ...entry,
-      renderableIndex: entry.renderableIndex + delta,
-    }));
     this.output = {
       ...previous,
       rows,
-      dispatch,
-      materialRows,
+      dispatch: previous.dispatch.map((entry) => ({
+        ...entry,
+        renderableIndex: entry.renderableIndex + delta,
+      })),
+      materialRows:
+        this.movedRows.size > 0 ? this.finishMovedMaterialRows(rows.length) : previous.materialRows,
       materialPasses: previous.materialPasses?.atOffset(offset),
     };
     this.emittedOffset = offset;
-    this.posesMoved = false;
-    this.movedRows.release(this.members.size);
-    this.work.emitted++;
-    return this.output;
+    return this.finishEmit();
   }
 
   /** Publish ordered items and their rows, retaining only an equal fixed dispatch key. */
@@ -2365,9 +2305,7 @@ export class DirectDrawPhase {
         for (let index = 0; index < members.length; index++) {
           const member = members[index] as Member;
           member.outputIndex = index;
-          const row = this.publishRow(member, offset + index);
-          this.observeIssuedMesh(previousRows, index, row);
-          write(index, row, row === member.poseDraft, linkedPose(member));
+          const row = this.writeMemberRow(member, index, offset, previousRows, write);
           if (keyedDraw(row)) {
             if (nativeEnd === 0) nativeStart = index;
             nativeEnd = index + 1;
@@ -2431,11 +2369,6 @@ export class DirectDrawPhase {
     return member.published;
   }
 
-  private appendMaterialPass(owner: Member, entry: DispatchEntry, epoch: number): void {
-    owner.materialPasses ??= new MemberMaterialPasses();
-    owner.materialPasses.append(entry, epoch);
-  }
-
   /** Equal emitted dispatch already proves every row/material Pass grouping. */
   private projectMaterialPasses(
     items: readonly DrawItem[],
@@ -2447,8 +2380,10 @@ export class DirectDrawPhase {
     const previous = this.output.materialPasses;
     if (dispatch === this.output.dispatch && previous?.temporal === this.temporalMaterialPasses)
       return previous;
-    for (const item of items)
-      this.appendMaterialPass(item.owner, item.entry as DispatchEntry, epoch);
+    for (const item of items) {
+      item.owner.materialPasses ??= new MemberMaterialPasses();
+      item.owner.materialPasses.append(item.entry as DispatchEntry, epoch);
+    }
     const groups: (MaterialPasses | undefined)[] = [];
     let size = 0;
     for (const item of items) {
@@ -2546,12 +2481,7 @@ export class DirectDrawPhase {
 }
 
 function index<K, V>(map: Map<K, Set<V>>, key: K, id: V): void {
-  let ids = map.get(key);
-  if (ids === undefined) {
-    ids = new Set();
-    map.set(key, ids);
-  }
-  ids.add(id);
+  getOrInit(map, key, () => new Set()).add(id);
 }
 
 function unindex<K, V>(map: Map<K, Set<V>>, key: K, id: V): void {
@@ -2710,11 +2640,6 @@ export class ViewDrawPhases {
   private readonly phases = new WeakMap<object, DirectDrawPhase>();
 
   of(consumer: object): DirectDrawPhase {
-    let phase = this.phases.get(consumer);
-    if (phase === undefined) {
-      phase = new DirectDrawPhase();
-      this.phases.set(consumer, phase);
-    }
-    return phase;
+    return getOrInit(this.phases, consumer, () => new DirectDrawPhase());
   }
 }

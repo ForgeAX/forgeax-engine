@@ -274,13 +274,8 @@ export function rigidVertexEdits(
     )
       return;
     const start = edits.length;
-    const readers =
-      'data' in attribute ? InterleavedBufferAttribute.prototype : BufferAttribute.prototype;
     if (
-      attribute.getX !== readers.getX ||
-      attribute.getY !== readers.getY ||
-      attribute.getZ !== readers.getZ ||
-      attribute.getW !== readers.getW ||
+      !hasStockReaders(attribute) ||
       !captureVertexChannel(payload, key, attribute, lanes, edits, maxRanges, geometry.uuid)
     )
       return;
@@ -441,10 +436,7 @@ function copyCompactSkinWeights(
     !attribute.normalized ||
     (attribute.array.constructor !== Uint8Array && attribute.array.constructor !== Uint16Array) ||
     attribute.array.length !== layout.sourceCount * width ||
-    attribute.getX !== BufferAttribute.prototype.getX ||
-    attribute.getY !== BufferAttribute.prototype.getY ||
-    attribute.getZ !== BufferAttribute.prototype.getZ ||
-    attribute.getW !== BufferAttribute.prototype.getW
+    !hasStockReaders(attribute)
   )
     return;
   const ArrayType = attribute.array.constructor as typeof Uint8Array | typeof Uint16Array;
@@ -510,12 +502,16 @@ interface PointContent {
   readonly count: number;
 }
 
-const stockAttributeReaders = [
-  BufferAttribute.prototype.getX,
-  BufferAttribute.prototype.getY,
-  BufferAttribute.prototype.getZ,
-  BufferAttribute.prototype.getW,
-] as const;
+function hasStockReaders(attribute: SourceAttribute): boolean {
+  const proto =
+    'data' in attribute ? InterleavedBufferAttribute.prototype : BufferAttribute.prototype;
+  return (
+    attribute.getX === proto.getX &&
+    attribute.getY === proto.getY &&
+    attribute.getZ === proto.getZ &&
+    attribute.getW === proto.getW
+  );
+}
 const stockGetAttribute = BufferGeometry.prototype.getAttribute;
 const stockHasAttribute = BufferGeometry.prototype.hasAttribute;
 
@@ -524,10 +520,7 @@ function stockPointArray(source: unknown, width: number): Float32Array | undefin
   const prototype = Object.getPrototypeOf(source);
   if (
     (prototype !== BufferAttribute.prototype && prototype !== Float32BufferAttribute.prototype) ||
-    source.getX !== stockAttributeReaders[0] ||
-    source.getY !== stockAttributeReaders[1] ||
-    source.getZ !== stockAttributeReaders[2] ||
-    source.getW !== stockAttributeReaders[3] ||
+    !hasStockReaders(source) ||
     ownSourceValue(source, 'normalized') !== false ||
     ownSourceValue(source, 'itemSize') !== width
   )
@@ -698,13 +691,12 @@ const stockIndexPrototypes = new Set([
   Uint16BufferAttribute.prototype,
   Uint32BufferAttribute.prototype,
 ]);
-const stockIndexRead = BufferAttribute.prototype.getX;
 function contiguousIndices(index: BufferAttribute | null): Uint16Array | Uint32Array | undefined {
   if (
     !index ||
     Object.hasOwn(index, 'getX') ||
     !stockIndexPrototypes.has(Object.getPrototypeOf(index)) ||
-    index.getX !== stockIndexRead ||
+    index.getX !== BufferAttribute.prototype.getX ||
     ownSourceValue(index, 'itemSize') !== 1 ||
     ownSourceValue(index, 'normalized') !== false
   )
@@ -720,6 +712,9 @@ function contiguousIndices(index: BufferAttribute | null): Uint16Array | Uint32A
     return source;
   return undefined;
 }
+
+// A validation page ends on a triangle or line boundary, including custom index reads.
+const INDEX_PAGE_CORNERS = 4092;
 
 /** Preserve the source index order when intersecting groups and drawRange. */
 function projectIndices(
@@ -742,8 +737,10 @@ function projectIndices(
   const IndexArray = layout.count > 65535 ? Uint32Array : Uint16Array;
   const source =
     !grouped && !wireframe && !layout.mixedColor ? contiguousIndices(geometry.index) : undefined;
-  let direct: Uint16Array | Uint32Array | undefined;
-  const indices: number[] = [];
+  let indices: Uint16Array | Uint32Array | undefined;
+  const pages: (Uint16Array | Uint32Array)[] = [];
+  let used = 0;
+  let written = 0;
   const submeshes: MeshAsset['submeshes'][number][] = [];
   let slotCount = 1;
   for (const range of ranges) {
@@ -751,38 +748,76 @@ function projectIndices(
     const first = Math.max(start, range.start);
     const endOfRange = Math.min(end, range.start + range.count);
     const last = first + Math.floor((endOfRange - first) / primitiveSize) * primitiveSize;
-    const slot = selectedSlot(materials, range.materialIndex);
+    const sourceSlot = range.materialIndex ?? 0;
+    const slot = materials?.findIndex((material) => material.slot === sourceSlot) ?? sourceSlot;
     if (slot === -1 || last <= first) continue;
     if (!Number.isSafeInteger(slot) || slot < 0 || slot > 255)
       return invalid('BufferGeometry.groups.materialIndex', geometry.uuid);
-    const offset = indices.length;
+    const offset = written;
     const colorOffset =
       layout.mixedColor && !materials?.[slot]?.vertexColors ? layout.sourceCount : 0;
-    if (source) {
-      if (last > source.length) return invalid('BufferGeometry.index', geometry.uuid);
-      for (let i = first; i < last; i++)
-        if ((source[i] as number) >= layout.sourceCount)
-          return invalid('BufferGeometry.index', geometry.uuid);
-      // Borrow for this synchronous read. The asset keeps an independent revision.
-      direct = new IndexArray(
-        first === 0 && last === source.length ? source : source.subarray(first, last),
-      );
-    } else {
-      if (!appendSourceIndices(indices, geometry, first, last, colorOffset, layout.sourceCount))
-        return invalid('BufferGeometry.index', geometry.uuid);
-      if (wireframe) expandWireframe(indices, offset);
-    }
+    if (!appendRange(first, last, colorOffset))
+      return invalid('BufferGeometry.index', geometry.uuid);
     submeshes.push({
       indexOffset: offset,
-      indexCount: direct?.length ?? indices.length - offset,
+      indexCount: written - offset,
       vertexCount: layout.count,
       topology,
       materialSlot: slot,
     });
     slotCount = Math.max(slotCount, slot + 1);
   }
-  if (submeshes.length === 0) return ok(undefined);
-  return ok({ indices: direct ?? new IndexArray(indices), submeshes, slotCount });
+  if (!indices) return ok(undefined);
+  if (pages.length > 0) {
+    pages.push(indices.subarray(0, used));
+    const result = new IndexArray(written);
+    let offset = 0;
+    for (const page of pages) {
+      result.set(page, offset);
+      offset += page.length;
+    }
+    indices = result;
+  }
+  return ok({ indices, submeshes, slotCount });
+
+  function appendRange(first: number, last: number, colorOffset: number): boolean {
+    if (source) {
+      if (last > source.length) return false;
+      for (let i = first; i < last; i++)
+        if ((source[i] as number) >= layout.sourceCount) return false;
+      // Borrow for this synchronous read. The asset keeps an independent revision.
+      indices = new IndexArray(
+        first === 0 && last === source.length ? source : source.subarray(first, last),
+      );
+      written = indices.length;
+      return true;
+    }
+
+    const index = geometry.index;
+    // Bound speculative storage when a malformed count or custom reader fails midway.
+    for (let begin = first; begin < last; begin += INDEX_PAGE_CORNERS) {
+      const limit = Math.min(last, begin + INDEX_PAGE_CORNERS);
+      const added = (limit - begin) * (wireframe ? 2 : 1);
+      if (!indices || used + added > indices.length) {
+        if (indices) pages.push(indices.subarray(0, used));
+        indices = new IndexArray(Math.max(added, Math.min(written, INDEX_PAGE_CORNERS)));
+        used = 0;
+      }
+      for (let i = begin; i < limit; i++) {
+        const vertex = index?.getX(i) ?? i;
+        if (!Number.isInteger(vertex) || vertex < 0 || vertex >= layout.sourceCount) return false;
+        const value = vertex + colorOffset;
+        if (wireframe) {
+          const edge = used + (i - begin) * 2;
+          indices[edge] = value;
+          indices[(i - begin) % 3 === 0 ? edge + 5 : edge - 1] = value;
+        } else indices[used + i - begin] = value;
+      }
+      used += added;
+      written += added;
+    }
+    return true;
+  }
 }
 
 function isSafeRange(range: { readonly start: number; readonly count: number }): boolean {
@@ -790,44 +825,6 @@ function isSafeRange(range: { readonly start: number; readonly count: number }):
     Number.isSafeInteger(range.start) &&
     (Number.isSafeInteger(range.count) || range.count === Infinity)
   );
-}
-
-/** Native slot of a source material index: its position among the selected materials, or -1. */
-function selectedSlot(
-  materials: readonly GeometryMaterial[] | undefined,
-  materialIndex: number | undefined,
-): number {
-  const sourceSlot = materialIndex ?? 0;
-  return materials === undefined ? sourceSlot : materials.findIndex((m) => m.slot === sourceSlot);
-}
-
-/** Append source indices [first, last) shifted into the selected color copy; false on an out-of-range index. */
-function appendSourceIndices(
-  indices: number[],
-  geometry: BufferGeometry,
-  first: number,
-  last: number,
-  colorOffset: number,
-  sourceCount: number,
-): boolean {
-  const originalIndex = geometry.index;
-  for (let i = first; i < last; i++) {
-    const index = originalIndex?.getX(i) ?? i;
-    if (!Number.isInteger(index) || index < 0 || index >= sourceCount) return false;
-    indices.push(index + colorOffset);
-  }
-  return true;
-}
-
-/** Replace the triangles appended after offset by their three edges. */
-function expandWireframe(indices: number[], offset: number): void {
-  const triangles = indices.splice(offset);
-  for (let i = 0; i < triangles.length; i += 3) {
-    const a = triangles[i] ?? 0,
-      b = triangles[i + 1] ?? 0,
-      c = triangles[i + 2] ?? 0;
-    indices.push(a, b, b, c, c, a);
-  }
 }
 
 function completeNormals(
@@ -977,14 +974,7 @@ function readComponent(
   vertex: number,
   lane: number,
 ): number {
-  switch (lane) {
-    case 0:
-      return attribute.getX(vertex);
-    case 1:
-      return attribute.getY(vertex);
-    case 2:
-      return attribute.getZ(vertex);
-    default:
-      return attribute.getW(vertex);
-  }
+  if (lane === 0) return attribute.getX(vertex);
+  if (lane === 1) return attribute.getY(vertex);
+  return lane === 2 ? attribute.getZ(vertex) : attribute.getW(vertex);
 }

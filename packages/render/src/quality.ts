@@ -17,6 +17,8 @@ export const RENDERING_REQUIREMENT_KEYS = [
   'diffuseGi',
   'probePlacement',
   'gpuOcclusion',
+  'forwardPrepass',
+  'directOutput',
   'featureReadOnlyDepthBatching',
   'roughRefraction',
 ] as const;
@@ -94,7 +96,10 @@ export type RenderQualityLimits = Partial<
   readonly textureMipSkip?: number;
 };
 
-const levelIndex = (level: RenderQualityLevel) => ['low', 'medium', 'high'].indexOf(level);
+const QUALITY_LEVELS = ['low', 'medium', 'high'] as const;
+const levelIndex = (level: RenderQualityLevel) => QUALITY_LEVELS.indexOf(level);
+const minLevel = (a: RenderQualityLevel, b: RenderQualityLevel | undefined) =>
+  b !== undefined && levelIndex(b) < levelIndex(a) ? b : a;
 
 export function resolveRenderQualityBudgets(
   groups: RenderQualityGroups,
@@ -134,21 +139,14 @@ export function resolveRenderQualityBudgets(
     shadowMapSize: shadowBound(budget.shadowMapSize, limits.shadowMapSize),
     shadowCascades: bound(budget.shadowCascades, limits.shadowCascades),
     ambientOcclusion: Object.freeze({
-      quality:
-        limits.ambientOcclusion?.quality !== undefined &&
-        levelIndex(limits.ambientOcclusion.quality) < levelIndex(budget.ambientOcclusion.quality)
-          ? limits.ambientOcclusion.quality
-          : budget.ambientOcclusion.quality,
+      quality: minLevel(budget.ambientOcclusion.quality, limits.ambientOcclusion?.quality),
       resolutionScale: bound(
         budget.ambientOcclusion.resolutionScale,
         limits.ambientOcclusion?.resolutionScale,
       ),
     }),
     ssr: Object.freeze({
-      quality:
-        limits.ssr?.quality !== undefined && levelIndex(limits.ssr.quality) < reflection
-          ? limits.ssr.quality
-          : groups.reflections,
+      quality: minLevel(groups.reflections, limits.ssr?.quality),
       resolutionScale: bound(budget.ssr.resolutionScale, limits.ssr?.resolutionScale) as 0.5 | 1,
       hizIterations: bound(budget.ssr.hizIterations, limits.ssr?.hizIterations),
       linearIterations: bound(budget.ssr.linearIterations, limits.ssr?.linearIterations),
@@ -304,6 +302,31 @@ export function cloudForQuality(
   };
 }
 
+const BUDGET_KEYS = [
+  'resolutionScale',
+  'shadowMapSize',
+  'shadowCascades',
+  'ambientOcclusion',
+  'ssr',
+  'cloudSampleScale',
+  'cloudShadowSamples',
+];
+const AO_LIMIT_KEYS = ['quality', 'resolutionScale'];
+const SSR_LIMIT_KEYS = [
+  'quality',
+  'resolutionScale',
+  'hizIterations',
+  'linearIterations',
+  'refineSteps',
+];
+const isUnitFraction = (n: number) => Number.isFinite(n) && n > 0 && n <= 1;
+const isIntIn = (n: number, min: number, max: number) =>
+  Number.isInteger(n) && n >= min && n <= max;
+const hasOnlyKeys = (value: unknown, allowed: readonly string[]) =>
+  typeof value === 'object' &&
+  value !== null &&
+  Object.keys(value).every((key) => allowed.includes(key));
+
 /** Reject malformed native budget data before any graph or resource consumes it. */
 export function validateRenderQualityBudgets(
   value: RenderQualityBudgets | undefined,
@@ -311,56 +334,45 @@ export function validateRenderQualityBudgets(
   if (value === undefined) return undefined;
   if (typeof value !== 'object' || value === null || !value.ambientOcclusion || !value.ssr)
     return 'Render quality requires complete typed budgets';
-  const keys = [
-    'resolutionScale',
-    'shadowMapSize',
-    'shadowCascades',
-    'ambientOcclusion',
-    'ssr',
-    'cloudSampleScale',
-    'cloudShadowSamples',
-  ];
-  if (Object.keys(value).some((key) => !keys.includes(key)))
-    return 'Render quality contains an unknown budget';
-  const positive = (n: number) => Number.isFinite(n) && n > 0;
-  const integer = (n: number, min: number, max: number) =>
-    Number.isInteger(n) && n >= min && n <= max;
+  if (!hasOnlyKeys(value, BUDGET_KEYS)) return 'Render quality contains an unknown budget';
   if (
-    !positive(value.resolutionScale) ||
-    value.resolutionScale > 1 ||
-    !integer(value.shadowMapSize, 0, 16384) ||
-    !integer(value.shadowCascades, 1, 4)
+    !isUnitFraction(value.resolutionScale) ||
+    !isIntIn(value.shadowMapSize, 0, 16384) ||
+    !isIntIn(value.shadowCascades, 1, 4)
   )
     return 'Render quality has invalid resolution or shadow budgets';
   return validateSamplingBudgets(value);
 }
 
 function validateSamplingBudgets(value: RenderQualityBudgets): string | undefined {
-  const positive = (n: number) => Number.isFinite(n) && n > 0;
-  const integer = (n: number, min: number, max: number) =>
-    Number.isInteger(n) && n >= min && n <= max;
   if (
-    !['low', 'medium', 'high'].includes(value.ambientOcclusion.quality) ||
-    !positive(value.ambientOcclusion.resolutionScale) ||
-    value.ambientOcclusion.resolutionScale > 1
+    !QUALITY_LEVELS.includes(value.ambientOcclusion.quality) ||
+    !isUnitFraction(value.ambientOcclusion.resolutionScale)
   )
     return 'Render quality has invalid AO budgets';
   if (
-    (value.ssr.quality !== undefined && !['low', 'medium', 'high'].includes(value.ssr.quality)) ||
+    (value.ssr.quality !== undefined && !QUALITY_LEVELS.includes(value.ssr.quality)) ||
     ![0.5, 1].includes(value.ssr.resolutionScale) ||
-    !integer(value.ssr.hizIterations, 1, 64) ||
-    !integer(value.ssr.linearIterations, 1, 1024) ||
-    !integer(value.ssr.refineSteps, 1, 5)
+    !isIntIn(value.ssr.hizIterations, 1, 64) ||
+    !isIntIn(value.ssr.linearIterations, 1, 1024) ||
+    !isIntIn(value.ssr.refineSteps, 1, 5)
   )
     return 'Render quality has invalid SSR budgets';
-  if (
-    !positive(value.cloudSampleScale) ||
-    value.cloudSampleScale > 1 ||
-    !integer(value.cloudShadowSamples, 0, 64)
-  )
+  if (!isUnitFraction(value.cloudSampleScale) || !isIntIn(value.cloudShadowSamples, 0, 64))
     return 'Render quality has invalid cloud budgets';
   return undefined;
 }
+
+const HIGH_GROUPS: RenderQualityGroups = {
+  resolution: 'high',
+  shadows: 'high',
+  ambientOcclusion: 'high',
+  reflections: 'high',
+  globalIllumination: 'high',
+  volumetrics: 'high',
+  textures: 'high',
+  shading: 'high',
+};
 
 export function validateRenderQualityLimits(limits: RenderQualityLimits): string | undefined {
   if (typeof limits !== 'object' || limits === null || Array.isArray(limits))
@@ -373,40 +385,10 @@ export function validateRenderQualityLimits(limits: RenderQualityLimits): string
       return 'Render quality textureMipSkip is invalid';
     }
   }
-  const defaults = resolveRenderQualityBudgets({
-    resolution: 'high',
-    shadows: 'high',
-    ambientOcclusion: 'high',
-    reflections: 'high',
-    globalIllumination: 'high',
-    volumetrics: 'high',
-    textures: 'high',
-    shading: 'high',
-  });
-  if (
-    limits.ambientOcclusion !== undefined &&
-    (typeof limits.ambientOcclusion !== 'object' ||
-      limits.ambientOcclusion === null ||
-      Object.keys(limits.ambientOcclusion).some(
-        (key) => !['quality', 'resolutionScale'].includes(key),
-      ))
-  )
+  const defaults = resolveRenderQualityBudgets(HIGH_GROUPS);
+  if (limits.ambientOcclusion !== undefined && !hasOnlyKeys(limits.ambientOcclusion, AO_LIMIT_KEYS))
     return 'Render quality AO limits contain unsupported fields';
-  if (
-    limits.ssr !== undefined &&
-    (typeof limits.ssr !== 'object' ||
-      limits.ssr === null ||
-      Object.keys(limits.ssr).some(
-        (key) =>
-          ![
-            'quality',
-            'resolutionScale',
-            'hizIterations',
-            'linearIterations',
-            'refineSteps',
-          ].includes(key),
-      ))
-  )
+  if (limits.ssr !== undefined && !hasOnlyKeys(limits.ssr, SSR_LIMIT_KEYS))
     return 'Render quality SSR limits contain unsupported fields';
   return validateRenderQualityBudgets({
     ...defaults,

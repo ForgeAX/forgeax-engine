@@ -5,6 +5,7 @@ import {
 } from '@forgeax/engine-shader';
 import { expect, it } from 'vitest';
 import { type PrepareGpuDrivenDrawInput, prepareGpuDrivenDraw } from '../gpu-driven/prepared-draw';
+import { gpuTemporalEligible } from '../gpu-driven/raster-selection';
 
 function input(skinned = false): PrepareGpuDrivenDrawInput {
   const receipt = createStandardPbrArtifactReceipt(skinned);
@@ -43,6 +44,45 @@ it('carries both addressing entries and the producer material ABI into preparati
     materialRow: value.artifact.receipt?.materialRow,
     resourceSlots: value.artifact.receipt?.resourceSlots,
   });
+});
+
+it('carries the stock temporal raster proof for a content-addressed program', () => {
+  const value = input();
+  const receipt = value.artifact.receipt;
+  if (receipt === undefined) throw new Error('fixture receipt missing');
+  const entry = (stage: 'vertex' | 'fragment', name: string) => ({ stage, name, bindings: [] });
+  const prepare = (extra: object) =>
+    prepareGpuDrivenDraw({
+      ...value,
+      artifact: {
+        ...value.artifact,
+        // A Standard material cooked in a game Pack has no recognisable name.
+        material: 'sha256:96f5db0c2b5d9f6388758ca138fed3223c724f64ffc960e55a9e5470782e7706',
+        receipt: { ...receipt, ...extra },
+      },
+    });
+  const certified = prepare({
+    positionBounds: 'standard-input',
+    entryPoints: [entry('vertex', 'vs_temporal'), entry('fragment', 'fs_scene_velocity')],
+  });
+  if (!certified.ok) throw certified.error;
+  expect(certified.value.stockTemporal).toEqual({ depthVelocity: true, sceneData: false });
+  expect(
+    gpuTemporalEligible(
+      certified.value.identity.material,
+      certified.value.identity.deformation,
+      3,
+      'opaque-depth-velocity',
+      certified.value.stockTemporal,
+    ),
+  ).toBe(true);
+  // Entries without the certified template position are not proof.
+  const unbounded = prepare({
+    positionBounds: undefined,
+    entryPoints: [entry('vertex', 'vs_temporal'), entry('fragment', 'fs_scene_velocity')],
+  });
+  if (!unbounded.ok) throw unbounded.error;
+  expect(unbounded.value.stockTemporal).toEqual({ depthVelocity: false, sceneData: false });
 });
 
 it('uses the published receipt independently of the logical shader name', () => {

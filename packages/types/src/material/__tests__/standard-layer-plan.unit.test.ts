@@ -39,7 +39,7 @@ describe('Standard layer plan contract', () => {
     ]);
     expect(plan.layers.map((layer) => layer.name)).toEqual(['sheen', 'clearcoat']);
   });
-  it('admits thin-surface diffuse transmission as a Forward-only physical layer', () => {
+  it('keeps scalar diffuse transmission Deferred-capable (Two-Sided Foliage G-buffer)', () => {
     const plan = deriveStandardLayerPlan([
       ...baseParameters,
       { name: 'diffuseTransmission', type: 'f32', default: 0 },
@@ -52,10 +52,36 @@ describe('Standard layer plan contract', () => {
         parameters: ['diffuseTransmission', 'diffuseTransmissionColor'],
       },
     ]);
-    expect(plan.passFamily).toEqual(['forward', 'shadow']);
+    expect(plan.passFamily).toEqual(['forward', 'deferred', 'shadow']);
   });
 
-  it('names the incomplete diffuse-transmission layer and rejects a Deferred pass', () => {
+  it('moves diffuse transmission Forward when a texture or another layer joins it', () => {
+    const scalar = [
+      ...baseParameters,
+      { name: 'diffuseTransmission', type: 'f32' },
+      { name: 'diffuseTransmissionColor', type: 'vec3' },
+    ] as const satisfies readonly MaterialParameter[];
+    expect(
+      deriveStandardLayerPlan([...scalar, { name: 'diffuseTransmissionTexture', type: 'texture' }])
+        .passFamily,
+    ).toEqual(['forward', 'shadow']);
+    expect(
+      deriveStandardLayerPlan([
+        ...scalar,
+        { name: 'clearcoat', type: 'f32' },
+        { name: 'clearcoatRoughness', type: 'f32' },
+      ]).passFamily,
+    ).toEqual(['forward', 'shadow']);
+    // The authored Two-Sided Foliage BxDF is evaluated by the Forward program only.
+    expect(
+      deriveStandardLayerPlan(scalar, undefined, {
+        diffuseTransmission: true,
+        twoSidedFoliage: true,
+      }).passFamily,
+    ).toEqual(['forward', 'shadow']);
+  });
+
+  it('names the incomplete diffuse-transmission layer and rejects a Deferred textured layer', () => {
     let incomplete: unknown;
     try {
       deriveStandardLayerPlan([...baseParameters, { name: 'diffuseTransmission', type: 'f32' }]);
@@ -75,6 +101,7 @@ describe('Standard layer plan contract', () => {
           ...baseParameters,
           { name: 'diffuseTransmission', type: 'f32' },
           { name: 'diffuseTransmissionColor', type: 'vec3' },
+          { name: 'diffuseTransmissionTexture', type: 'texture' },
         ],
         [{ name: 'deferred' } as never],
       );

@@ -1,7 +1,6 @@
 import type { ImportContext } from '@forgeax/engine-types';
 import { expect, it, vi } from 'vitest';
-import type { BakeAtlas } from '../atlas-font-data.js';
-import { generateFontAtlas, resolveFontAtlasOptions } from '../atlas-generator.js';
+import { type BakeAtlas, generateFontAtlas, resolveFontAtlasOptions } from '../atlas-generator.js';
 import { fontImporter } from '../font-importer.js';
 
 const atlas: BakeAtlas = {

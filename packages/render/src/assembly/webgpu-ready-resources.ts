@@ -1,15 +1,11 @@
-// Generation-owned boot resources for one ready device: pipeline layouts,
-// shared uniform/storage buffers, default samplers and neutral fallback
-// textures. Callers pass scope-adopting factories so the renderer generation
-// retires every persistent allocation.
-
 import type {
-  BindGroupLayout,
   Buffer,
   PipelineLayout,
+  Result,
   RhiDevice,
   RhiQueue,
   Sampler,
+  Texture,
   TextureView,
 } from '@forgeax/engine-rhi';
 import { ok, RhiError } from '@forgeax/engine-rhi';
@@ -49,7 +45,17 @@ import type { ReadyDeviceCapabilities } from './webgpu-ready-shaders';
 type CreatePersistentBuffer = RhiDevice['createBuffer'];
 type CreatePersistentTexture = RhiDevice['createTexture'];
 
-/** Neutral 3D volume read when atmosphere is admitted but no medium is published. */
+function shimOrThrow<T>(
+  fn: () => Result<T, RhiError>,
+  expected: string,
+  hint: string,
+  code: Parameters<typeof runShimSyncStep>[1] = 'webgpu-runtime-error',
+): T {
+  const res = runShimSyncStep(fn, code, expected, hint);
+  if (!res.ok) throw res.error;
+  return res.value;
+}
+
 export function createAtmosphereFallbackView(
   device: RhiDevice,
   createPersistentTexture: CreatePersistentTexture,
@@ -60,12 +66,11 @@ export function createAtmosphereFallbackView(
   return device.createTextureView(texture, { dimension: '3d' }).unwrap();
 }
 
-/** The four Standard BGLs and their shared four-slot pipeline layout. */
 export function buildReadyPbrLayouts(
   device: RhiDevice,
   caps: ReadyDeviceCapabilities,
 ): PbrPipelineLayoutBundle {
-  const layouts = runShimSyncStep(
+  return shimOrThrow(
     () =>
       ok(
         buildPbrPipelineLayouts(device, {
@@ -78,15 +83,11 @@ export function buildReadyPbrLayouts(
           ),
         }),
       ),
-    'webgpu-runtime-error',
     'buildPbrPipelineLayouts succeeded',
     'check device.limits.maxBindingsPerBindGroup (need >=14) and maxBindGroupsPerPipelineLayout',
   );
-  if (!layouts.ok) throw layouts.error;
-  return layouts.value;
 }
 
-/** Unlit swaps the merged PBR material slot for its own default-schema layout. */
 export function buildUnlitPipelineLayout(
   device: RhiDevice,
   registry: ShaderCatalog,
@@ -129,82 +130,14 @@ export function buildUnlitPipelineLayout(
     .unwrap();
 }
 
-export interface HdrpPipelineLayouts {
-  /** Shared rigid mesh layout for clustered raster draws. */
-  readonly unifiedBgl: BindGroupLayout | null;
-  readonly pbrPipelineLayout: PipelineLayout | null;
-  readonly probePbrPipelineLayout: PipelineLayout | null;
-}
-
-/**
- * Clustered raster programs specialize the View later, when the selected
- * fragment entry is known. They share the ordinary mesh window.
- */
-export function buildHdrpPipelineLayouts(
-  device: RhiDevice,
-  storageBuffer: boolean,
-  pbrLayouts: PbrPipelineLayoutBundle,
-): HdrpPipelineLayouts {
-  const meshLayout = pbrLayouts.meshArrayBgl;
-  const pipelineLayout = device.createPipelineLayout({
-    label: 'hdrp-pbr-pl',
-    bindGroupLayouts: [
-      pbrLayouts.viewBgl,
-      pbrLayouts.materialBgl,
-      meshLayout,
-      pbrLayouts.instancesBgl,
-    ],
-  });
-  const probePipelineLayout = storageBuffer
-    ? device.createPipelineLayout({
-        label: 'hdrp-probe-pbr-pl',
-        bindGroupLayouts: [
-          pbrLayouts.viewBgl,
-          pbrLayouts.materialBgl,
-          meshLayout,
-          pbrLayouts.probeInstancesBgl,
-        ],
-      })
-    : undefined;
-  return {
-    unifiedBgl: meshLayout,
-    pbrPipelineLayout: pipelineLayout.ok ? pipelineLayout.value : null,
-    probePbrPipelineLayout: probePipelineLayout?.ok === true ? probePipelineLayout.value : null,
-  };
-}
-
-/**
- * GPU-driven Standard batches use the compact scene-index slot(3) and
- * the shared geometry slot(2).
- */
-export function createGpuDrivenClusterPipelineLayout(
-  device: RhiDevice,
-  label: string,
-  pbrLayouts: PbrPipelineLayoutBundle,
-  meshBindGroupLayout: BindGroupLayout | null,
-  instancesBindGroupLayout: BindGroupLayout | null,
-): PipelineLayout | null {
-  if (meshBindGroupLayout === null || instancesBindGroupLayout === null) return null;
-  const result = device.createPipelineLayout({
-    label,
-    bindGroupLayouts: [
-      pbrLayouts.viewBgl,
-      pbrLayouts.materialBgl,
-      meshBindGroupLayout,
-      instancesBindGroupLayout,
-    ],
-  });
-  return result.ok ? result.value : null;
-}
-
-function createUniformBuffer(
+const createUniformBuffer = (
   createPersistentBuffer: CreatePersistentBuffer,
   label: string,
   size: number,
   expected: string,
-  hint: string,
-): Buffer {
-  const result = runShimSyncStep(
+  hint = 'check device.limits.maxUniformBufferBindingSize',
+): Buffer =>
+  shimOrThrow(
     () =>
       createPersistentBuffer({
         label,
@@ -212,48 +145,32 @@ function createUniformBuffer(
         usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
         mappedAtCreation: false,
       }),
-    'webgpu-runtime-error',
     expected,
     hint,
   );
-  if (!result.ok) throw result.error;
-  return result.value;
-}
 
-/** Pipeline-scoped View UBO, rewritten by queue.writeBuffer each frame. */
-export function createViewUniformBuffer(createPersistentBuffer: CreatePersistentBuffer): Buffer {
-  return createUniformBuffer(
-    createPersistentBuffer,
+export const createViewUniformBuffer = (buf: CreatePersistentBuffer): Buffer =>
+  createUniformBuffer(
+    buf,
     'pbr-view-ubo',
     VIEW_UNIFORM_BUFFER_SIZE,
     'createBuffer (view ubo) succeeded',
-    'check device.limits.maxUniformBufferBindingSize',
   );
-}
 
-/**
- * Per-pass cascade/spot UBO read by shadow_caster.wgsl. Its fixed headers are
- * prepared here; recording updates only the dynamic spot matrices.
- */
-export function createShadowCasterCascadeBuffer(
-  createPersistentBuffer: CreatePersistentBuffer,
+export const createShadowCasterCascadeBuffer = (
+  buf: CreatePersistentBuffer,
   queue: RhiQueue,
-): Buffer {
-  const buffer = createUniformBuffer(
-    createPersistentBuffer,
-    'shadow-caster-cascade-ubo',
-    SHADOW_CASTER_BUFFER_SIZE,
-    'createBuffer (shadow-caster cascade ubo) succeeded',
-    'check device.limits.maxUniformBufferBindingSize',
+): Buffer =>
+  initializeShadowCasterUniforms(
+    queue,
+    createUniformBuffer(
+      buf,
+      'shadow-caster-cascade-ubo',
+      SHADOW_CASTER_BUFFER_SIZE,
+      'createBuffer (shadow-caster cascade ubo) succeeded',
+    ),
   );
-  return initializeShadowCasterUniforms(queue, buffer);
-}
 
-/**
- * Mesh and material arenas. Storage-capable draws share one growable arena;
- * WebGL2 binds bounded uniform pages matching its `array<Mesh, 128>` variant.
- * The candidate scope owns allocation rollback and generation retirement.
- */
 export function createReadyMeshSsboController(
   device: RhiDevice,
   scope: DeviceScope,
@@ -262,11 +179,7 @@ export function createReadyMeshSsboController(
 ): ReturnType<typeof createMeshSsboGrowController> {
   const growDevice: MeshSsboGrowDevice = {
     limits: device.limits,
-    createBuffer: (descriptor) => {
-      const result = device.createBuffer(descriptor);
-      if (!result.ok) throw result.error;
-      return result.value;
-    },
+    createBuffer: (descriptor) => device.createBuffer(descriptor).unwrap(),
     destroyBuffer: (buffer) => {
       const result = device.destroyBuffer(buffer);
       if (!result.ok) errorRegistry.fire(result.error);
@@ -282,51 +195,40 @@ export function createReadyMeshSsboController(
     errorRegistry,
     initialSlotCount: INITIAL_MESH_SSBO_SLOT_COUNT,
     materialStride: MATERIAL_PER_ENTITY_STRIDE,
-    meshUsage: storageBuffer
-      ? GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST
-      : GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
+    meshUsage:
+      (storageBuffer ? GPU_BUFFER_USAGE_STORAGE : GPU_BUFFER_USAGE_UNIFORM) |
+      GPU_BUFFER_USAGE_COPY_DST,
     materialUsage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
   });
-  const initialBuild = runShimSyncStep<true>(
+  shimOrThrow(
     () => {
       controller.initialBuild();
       return ok(true as const);
     },
-    'webgpu-runtime-error',
     'createBuffer (mesh ssbo + material ubo initial build) succeeded',
     'check device.limits.maxStorageBufferBindingSize / maxUniformBufferBindingSize',
   );
-  if (!initialBuild.ok) throw initialBuild.error;
   return controller;
 }
 
-/**
- * Identity InstanceData bound at @group(3) by every draw without Instances.
- * It is sized for the largest variant (sprite region: mat4 + vec4 = 80 B) so
- * both the 64 B PBR and 80 B region layouts pass min-binding-size validation.
- * Storage InstanceData carries current + previous transforms, so the identity
- * mat4 fills both slots; uniform variants read only the first.
- */
 export function createIdentityInstanceBuffer(
   createPersistentBuffer: CreatePersistentBuffer,
   queue: RhiDevice['queue'],
   storageBuffer: boolean,
 ): Buffer {
-  const buffer = runShimSyncStep(
+  const buffer = shimOrThrow(
     () =>
       createPersistentBuffer({
         label: 'pbr-identity-instance-ssbo',
         size: storageBuffer ? 128 : 80 * 128,
-        usage: storageBuffer
-          ? GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST
-          : GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
+        usage:
+          (storageBuffer ? GPU_BUFFER_USAGE_STORAGE : GPU_BUFFER_USAGE_UNIFORM) |
+          GPU_BUFFER_USAGE_COPY_DST,
         mappedAtCreation: false,
       }),
-    'webgpu-runtime-error',
     'createBuffer (identity instance ssbo) succeeded',
     'check device.limits.maxStorageBufferBindingSize',
   );
-  if (!buffer.ok) throw buffer.error;
   const payload = new Float32Array(storageBuffer ? 32 : 16);
   for (const base of storageBuffer ? [0, 16] : [0]) {
     payload[base] = 1;
@@ -334,44 +236,30 @@ export function createIdentityInstanceBuffer(
     payload[base + 10] = 1;
     payload[base + 15] = 1;
   }
-  const write = runShimSyncStep(
-    () => queue.writeBuffer(buffer.value, 0, payload),
-    'queue-write-buffer-out-of-bounds',
+  shimOrThrow(
+    () => queue.writeBuffer(buffer, 0, payload),
     'queue.writeBuffer (identity instance ssbo) succeeded',
     'verify offset alignment and bounds against buffer.size',
+    'queue-write-buffer-out-of-bounds',
   );
-  if (!write.ok) throw write.error;
-  return buffer.value;
-}
-
-function createReadySampler(
-  device: RhiDevice,
-  descriptor: Parameters<RhiDevice['createSampler']>[0],
-  expected: string,
-): Sampler {
-  const result = runShimSyncStep(
-    () => device.createSampler(descriptor),
-    'webgpu-runtime-error',
-    expected,
-    'check device.limits.maxSamplersPerShaderStage',
-  );
-  if (!result.ok) throw result.error;
-  return result.value;
+  return buffer;
 }
 
 export interface ReadySamplers {
-  /** Filtering material sampler (linear, repeat) for absent texture slots. */
   readonly defaultSampler: Sampler;
-  /** r32float Surface raw-depth views are unfilterable and need a distinct sampler. */
   readonly surfaceMediumDepthSampler: Sampler;
-  /** Comparison sampler behind textureSampleCompareLevel shadow reads. */
   readonly shadowSampler: Sampler;
 }
 
 export function createReadySamplers(device: RhiDevice): ReadySamplers {
+  const sampler = (descriptor: Parameters<RhiDevice['createSampler']>[0], expected: string) =>
+    shimOrThrow(
+      () => device.createSampler(descriptor),
+      expected,
+      'check device.limits.maxSamplersPerShaderStage',
+    );
   return {
-    defaultSampler: createReadySampler(
-      device,
+    defaultSampler: sampler(
       {
         label: 'default-sampler',
         magFilter: 'linear',
@@ -382,8 +270,7 @@ export function createReadySamplers(device: RhiDevice): ReadySamplers {
       },
       'createSampler (default) succeeded',
     ),
-    surfaceMediumDepthSampler: createReadySampler(
-      device,
+    surfaceMediumDepthSampler: sampler(
       {
         label: 'surface-medium-depth-sampler',
         magFilter: 'nearest',
@@ -393,8 +280,7 @@ export function createReadySamplers(device: RhiDevice): ReadySamplers {
       },
       'createSampler (single-layer medium raw depth) succeeded',
     ),
-    shadowSampler: createReadySampler(
-      device,
+    shadowSampler: sampler(
       {
         label: 'shadow-sampler',
         magFilter: 'linear',
@@ -409,180 +295,153 @@ export function createReadySamplers(device: RhiDevice): ReadySamplers {
   };
 }
 
-/**
- * 1x1 neutral material texel. `white` multiplies by one for absent baseColor /
- * metallicRoughness maps; `normal` is half float because RGBA8 cannot encode
- * 0.5 exactly and (1, 1) tangent XY would make the reconstructed Z NaN.
- */
-export function createTexelFallbackView(
+export function createTexelFallback(
   device: RhiDevice,
-  createPersistentTexture: CreatePersistentTexture,
+  createTexture: CreatePersistentTexture,
   kind: 'white' | 'normal',
   format: Parameters<typeof texelFallbackDescriptor>[1],
   texel: Uint8Array | Uint16Array,
-): TextureView {
-  const descriptor = texelFallbackDescriptor(`fallback-${kind}-1x1`, format);
-  const texture = runShimSyncStep(
-    () => createPersistentTexture(descriptor),
-    'webgpu-runtime-error',
-    `createTexture (fallback ${kind}) succeeded`,
-    'check device.limits.maxTextureDimension2D',
+  dimension: '2d' | '2d-array' | '3d' = '2d',
+): { texture: Texture; view: TextureView } {
+  const layered = dimension !== '2d';
+  const layers = dimension === '2d-array' ? 2 : 1;
+  const label = layered ? `fallback-${kind}-${dimension}` : `fallback-${kind}`;
+  const diagnostic = layered ? label : `fallback ${kind}`;
+  const descriptor = texelFallbackDescriptor(
+    layered ? label : `${label}-1x1`,
+    format,
+    dimension,
+    layers,
   );
-  if (!texture.ok) throw texture.error;
-  const write = runShimSyncStep(
-    () => writeTexelFallback(device.queue, texture.value, descriptor, texel),
-    'queue-write-buffer-out-of-bounds',
-    `queue.writeTexture (fallback ${kind} pixel) succeeded`,
+  const texture = shimOrThrow(
+    () => createTexture(descriptor),
+    `createTexture (${diagnostic}) succeeded`,
+    layered
+      ? 'check device.limits.maxTextureDimension3D / maxTextureArrayLayers'
+      : 'check device.limits.maxTextureDimension2D',
+  );
+  shimOrThrow(
+    () => writeTexelFallback(device.queue, texture, descriptor, texel),
+    `queue.writeTexture (${diagnostic}${layered ? '' : ' pixel'}) succeeded`,
     'verify bytesPerRow / rowsPerImage alignment',
+    'queue-write-buffer-out-of-bounds',
   );
-  if (!write.ok) throw write.error;
-  const view = runShimSyncStep(
+  const view = shimOrThrow(
     () =>
-      device.createTextureView(texture.value, {
-        label: `fallback-${kind}-view`,
-        dimension: '2d',
+      device.createTextureView(texture, {
+        label: `${label}-view`,
+        dimension,
+        ...(dimension === '2d-array' ? { baseArrayLayer: 0, arrayLayerCount: layers } : {}),
       }),
-    'webgpu-runtime-error',
-    `createTextureView (fallback ${kind}) succeeded`,
-    kind === 'white'
-      ? 'check fallback texture format / usage'
-      : 'check fallback normal texture format / usage',
+    `createTextureView (${diagnostic}) succeeded`,
+    kind === 'normal'
+      ? 'check fallback normal texture format / usage'
+      : 'check fallback texture format / usage',
   );
-  if (!view.ok) throw view.error;
-  return view.value;
+  return { texture, view };
 }
 
-/** Clear one depth attachment so compare sampling reads it as unoccluded. */
-function clearDepthAttachment(device: RhiDevice, view: TextureView, encoderLabel: string): void {
-  const encoder = device.createCommandEncoder({ label: encoderLabel });
-  if (!encoder.ok) throw encoder.error;
-  const pass = encoder.value.beginRenderPass({
-    colorAttachments: [],
-    depthStencilAttachment: {
-      view,
-      depthClearValue: 0,
-      depthLoadOp: 'clear',
-      depthStoreOp: 'store',
-    },
-  } as never);
-  pass.end();
-  const finished = encoder.value.finish();
-  if (!finished.ok) throw finished.error;
-  const submitted = device.queue.submit([finished.value]);
-  if (!submitted.ok) throw submitted.error;
-}
+const SHADOW_FALLBACKS = {
+  '2d': {
+    prefix: 'shadow-fallback',
+    resource: 'depth',
+    layers: 1,
+    limit: 'device.limits.maxTextureDimension2D',
+  },
+  '2d-array': {
+    prefix: 'shadow-array-fallback',
+    resource: 'depth',
+    layers: 2,
+    limit: 'device.limits.maxTextureArrayLayers',
+  },
+  'cube-array': {
+    prefix: 'shadow-atlas-fallback',
+    resource: 'cube',
+    layers: 6,
+    limit: 'device.limits.maxTextureDimension2D and cube-array support',
+  },
+} as const;
 
-/** 1x1 depth32float 2D fallback for scene-depth consumers, cleared before use. */
-export function createShadowFallbackDepthView(
+export function createShadowFallbackView(
   device: RhiDevice,
-  createPersistentTexture: CreatePersistentTexture,
+  createTexture: CreatePersistentTexture,
+  dimension: keyof typeof SHADOW_FALLBACKS,
 ): TextureView {
-  const texture = runShimSyncStep(
+  const { prefix, resource, layers, limit } = SHADOW_FALLBACKS[dimension];
+  const diagnostic = prefix.replaceAll('-', ' ');
+  const texture = shimOrThrow(
     () =>
-      createPersistentTexture({
-        label: 'shadow-fallback-depth-1x1',
-        size: { width: 1, height: 1, depthOrArrayLayers: 1 },
+      createTexture({
+        label: `${prefix}-${resource}-1x1`,
+        size: { width: 1, height: 1, depthOrArrayLayers: layers },
         mipLevelCount: 1,
         sampleCount: 1,
         dimension: '2d',
         format: 'depth32float',
         usage: GPU_TEXTURE_USAGE_RENDER_ATTACHMENT_AND_TEXTURE_BINDING,
         viewFormats: [],
-        textureBindingViewDimension: undefined,
+        textureBindingViewDimension:
+          dimension === '2d' ? undefined : dimension === '2d-array' ? dimension : 'cube',
       }),
-    'webgpu-runtime-error',
-    'createTexture (shadow fallback depth) succeeded',
-    'check device.limits.maxTextureDimension2D',
+    `createTexture (${diagnostic} ${resource}) succeeded`,
+    `check ${limit}`,
   );
-  if (!texture.ok) throw texture.error;
-  const view = runShimSyncStep(
+  const cube = dimension === 'cube-array';
+  const viewSuffix = cube ? dimension : resource;
+  const view = shimOrThrow(
     () =>
-      device.createTextureView(texture.value, {
-        label: 'shadow-fallback-depth-view',
-        dimension: '2d',
+      device.createTextureView(texture, {
+        label: `${prefix}-${viewSuffix}-view`,
+        dimension,
+        ...(layers === 1
+          ? {}
+          : {
+              aspect: 'depth-only',
+              baseArrayLayer: 0,
+              arrayLayerCount: layers,
+              baseMipLevel: 0,
+              mipLevelCount: 1,
+            }),
       }),
-    'webgpu-runtime-error',
-    'createTextureView (shadow fallback depth) succeeded',
-    'check shadow fallback texture format / usage',
+    `createTextureView (${diagnostic} ${viewSuffix}) succeeded`,
+    `check ${diagnostic} texture format / usage${cube ? ' / dimension' : ''}`,
   );
-  if (!view.ok) throw view.error;
-  clearDepthAttachment(device, view.value, 'shadow-fallback-clear-encoder');
-  return view.value;
-}
-
-/**
- * 1x1x6 depth cube-array fallback for the point-shadow binding when no point
- * shadow is active. Cube views cannot be attachments, so each face is cleared
- * through its own 2D view.
- */
-export function createShadowAtlasFallbackView(
-  device: RhiDevice,
-  createPersistentTexture: CreatePersistentTexture,
-): TextureView {
-  const texture = runShimSyncStep(
-    () =>
-      createPersistentTexture({
-        label: 'shadow-atlas-fallback-cube-1x1',
-        size: { width: 1, height: 1, depthOrArrayLayers: 6 },
-        mipLevelCount: 1,
-        sampleCount: 1,
-        dimension: '2d',
-        format: 'depth32float',
-        usage: GPU_TEXTURE_USAGE_RENDER_ATTACHMENT_AND_TEXTURE_BINDING,
-        viewFormats: [],
-        textureBindingViewDimension: 'cube',
-      }),
-    'webgpu-runtime-error',
-    'createTexture (shadow atlas fallback cube) succeeded',
-    'check device.limits.maxTextureDimension2D and cube-array support',
-  );
-  if (!texture.ok) throw texture.error;
-  const view = runShimSyncStep(
-    () =>
-      device.createTextureView(texture.value, {
-        label: 'shadow-atlas-fallback-cube-array-view',
-        dimension: 'cube-array',
-        aspect: 'depth-only',
-        baseArrayLayer: 0,
-        arrayLayerCount: 6,
-        baseMipLevel: 0,
-        mipLevelCount: 1,
-      }),
-    'webgpu-runtime-error',
-    'createTextureView (shadow atlas fallback cube-array) succeeded',
-    'check shadow atlas fallback texture format / usage / dimension',
-  );
-  if (!view.ok) throw view.error;
-  for (let face = 0; face < 6; face++) {
-    const faceView = runShimSyncStep(
-      () =>
-        device.createTextureView(texture.value, {
-          label: `shadow-atlas-fallback-face-${face}`,
-          dimension: '2d',
-          aspect: 'depth-only',
-          baseArrayLayer: face,
-          arrayLayerCount: 1,
-          baseMipLevel: 0,
-          mipLevelCount: 1,
-        }),
-      'webgpu-runtime-error',
-      `createTextureView (shadow atlas fallback face ${face}) succeeded`,
-      'check shadow atlas fallback texture format / usage',
-    );
-    if (!faceView.ok) throw faceView.error;
-    clearDepthAttachment(
-      device,
-      faceView.value,
-      `shadow-atlas-fallback-clear-encoder-face-${face}`,
-    );
+  const encoder = device.createCommandEncoder({ label: `${prefix}-clear-encoder` }).unwrap();
+  for (let layer = 0; layer < layers; layer++) {
+    const layerName = cube ? 'face' : 'layer';
+    const attachment =
+      layers === 1
+        ? view
+        : shimOrThrow(
+            () =>
+              device.createTextureView(texture, {
+                label: `${prefix}-${layerName}-${layer}`,
+                dimension: '2d',
+                aspect: 'depth-only',
+                baseArrayLayer: layer,
+                arrayLayerCount: 1,
+                baseMipLevel: 0,
+                mipLevelCount: 1,
+              }),
+            `createTextureView (${diagnostic} ${layerName} ${layer}) succeeded`,
+            `check ${diagnostic} texture format / usage`,
+          );
+    encoder
+      .beginRenderPass({
+        colorAttachments: [],
+        depthStencilAttachment: {
+          view: attachment,
+          depthClearValue: 0,
+          depthLoadOp: 'clear',
+          depthStoreOp: 'store',
+        },
+      })
+      .end();
   }
-  return view.value;
+  device.queue.submit([encoder.finish().unwrap()]).unwrap();
+  return view;
 }
 
-/**
- * Point/spot shadow control lanes. Zero lanes are safe because shaders gate
- * reads on a non-negative shadow layer, so the no-shadow path is deterministic.
- */
 export function createShadowParamsBuffer(
   createPersistentBuffer: CreatePersistentBuffer,
   queue: RhiDevice['queue'],
@@ -594,16 +453,10 @@ export function createShadowParamsBuffer(
     'createBuffer (shadow params UBO) succeeded',
     'check device.limits.maxUniformBufferBindingSize (need >= 256)',
   );
-  const zeroWrite = queue.writeBuffer(buffer, 0, new Uint8Array(SHADOW_PARAMS_BYTES));
-  if (!zeroWrite.ok) throw zeroWrite.error;
+  queue.writeBuffer(buffer, 0, new Uint8Array(SHADOW_PARAMS_BYTES)).unwrap();
   return buffer;
 }
 
-/**
- * Identity Skylight bundle (zero cubes, approximate BRDF LUT, zero intensity)
- * so materials need no "is there a skylight?" branch. The helper's narrow
- * device/queue contracts forward concrete methods without a structural cast.
- */
 export function createReadySkylightFallback(
   device: RhiDevice,
   createPersistentBuffer: CreatePersistentBuffer,
@@ -613,25 +466,21 @@ export function createReadySkylightFallback(
   try {
     return createSkylightFallback(
       {
-        createSampler: (descriptor) => device.createSampler(descriptor),
-        createTexture: (descriptor) => createPersistentTexture(descriptor),
-        createTextureView: (texture, descriptor) => device.createTextureView(texture, descriptor),
-        createBuffer: (descriptor) => createPersistentBuffer(descriptor),
+        createSampler: (d) => device.createSampler(d),
+        createTexture: (d) => createPersistentTexture(d),
+        createTextureView: (t, d) => device.createTextureView(t, d),
+        createBuffer: (d) => createPersistentBuffer(d),
       },
       {
-        writeTexture: (destination, data, layout, size) =>
-          queue.writeTexture(destination, data, layout, size),
+        writeTexture: (dst, data, layout, size) => queue.writeTexture(dst, data, layout, size),
         writeBuffer: (buffer, offset, data) => queue.writeBuffer(buffer, offset, data),
       },
     );
   } catch (caught) {
     if (caught instanceof RhiError) throw caught;
-    throw new RhiError({
-      code: 'webgpu-runtime-error',
-      expected: 'createSkylightFallback succeeded',
-      hint: `verify texture_cube + uniform allocation (cause: ${
-        caught instanceof Error ? caught.message : String(caught)
-      })`,
-    });
+    throw RhiError.runtimeFailure(
+      'createSkylightFallback succeeded',
+      `verify texture_cube + uniform allocation (cause: ${caught instanceof Error ? caught.message : String(caught)})`,
+    );
   }
 }

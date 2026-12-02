@@ -378,7 +378,7 @@ export function materialSceneIndexProgramsForProjection(
   return Object.keys(entries).length === 0 ? undefined : entries;
 }
 
-function isMissingMaterialProgram(error: unknown): boolean {
+export function isMissingMaterialProgram(error: unknown): boolean {
   return (
     error !== null &&
     typeof error === 'object' &&

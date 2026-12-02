@@ -10,11 +10,11 @@ import {
 } from '@forgeax/engine-physics';
 import { captureSceneSourceGuard, type SceneSourceGuard } from '@forgeax/engine-scene/internal';
 import { err, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
-import { validAuthoredColliderDimensions } from './authored-collider-description.js';
 import {
   type PhysicsSyncDescriptor,
   readResidentPhysicsDescriptor,
   samePhysicsValue,
+  validAuthoredColliderDimensions,
 } from './physics-sync-descriptor.js';
 
 export type StaticResidencyErrorCode =
@@ -110,6 +110,19 @@ function failure(code: StaticResidencyErrorCode, reason: string, entity?: number
     cause,
   );
 }
+const failErr = (
+  code: StaticResidencyErrorCode,
+  reason: string,
+  entity?: number,
+  cause?: unknown,
+) => err(failure(code, reason, entity, cause));
+
+const STATIC_RESIDENT_SHAPES = new Set<number>([
+  ColliderShapeValue.cuboid,
+  ColliderShapeValue.sphere,
+  ColliderShapeValue.capsule,
+  ColliderShapeValue.trimesh,
+]);
 
 function staticMemberRejection(
   world: World,
@@ -125,12 +138,7 @@ function staticMemberRejection(
     descriptor.hasCharacterController ||
     collider === undefined ||
     collider.isSensor ||
-    ![
-      ColliderShapeValue.cuboid,
-      ColliderShapeValue.sphere,
-      ColliderShapeValue.capsule,
-      ColliderShapeValue.trimesh,
-    ].some((shape) => shape === collider.shape) ||
+    !STATIC_RESIDENT_SHAPES.has(collider.shape) ||
     !validAuthoredColliderDimensions(descriptor.transform, collider)
   )
     return 'unsupported or invalid static solid';
@@ -165,9 +173,9 @@ export class StaticPhysicsResidency {
     sourceParticipants?: number,
   ): Result<StaticPhysicsGroup, StaticResidencyError> {
     this.host.check();
-    if (this.closed) return err(failure('static-residency-closed', 'native owner is closed'));
+    if (this.closed) return failErr('static-residency-closed', 'native owner is closed');
     if (world.execution.health !== 'healthy')
-      return err(failure('static-residency-invalid', 'World must be healthy'));
+      return failErr('static-residency-invalid', 'World must be healthy');
     const preparedRoster = this.captureRoster(world, roster);
     if (!preparedRoster.ok) return preparedRoster;
     const members = preparedRoster.value;
@@ -177,11 +185,11 @@ export class StaticPhysicsResidency {
     );
     const expectedParticipants = sourceParticipants ?? physicalParticipants;
     if (!Number.isSafeInteger(expectedParticipants) || expectedParticipants < physicalParticipants)
-      return err(failure('static-residency-invalid', 'invalid full Scene participation count'));
+      return failErr('static-residency-invalid', 'invalid full Scene participation count');
 
     const current = guard();
     if (!current.ok)
-      return err(failure('static-residency-stale', 'source guard rejected the initial roster'));
+      return failErr('static-residency-stale', 'source guard rejected the initial roster');
     const sourceComponents = [
       'Transform',
       'GlobalTransform',
@@ -197,7 +205,7 @@ export class StaticPhysicsResidency {
       members.map((member) => member.entity),
       sourceComponents,
     );
-    if (!source.ok) return err(failure('static-residency-stale', 'cannot guard static members'));
+    if (!source.ok) return failErr('static-residency-stale', 'cannot guard static members');
     const meshVersions = new Map<number, number>();
     for (const member of members) {
       if (member.descriptor.collider?.shape !== ColliderShapeValue.trimesh) continue;
@@ -209,15 +217,16 @@ export class StaticPhysicsResidency {
         this.host.prepareMeshService();
       } catch {
         source.value.dispose();
-        return err(
-          failure('static-residency-invalid', 'native Mesh observation capacity is unavailable'),
+        return failErr(
+          'static-residency-invalid',
+          'native Mesh observation capacity is unavailable',
         );
       }
     }
     const observed = meshVersions.size === 0 ? undefined : runtimeAssets(world.assets).observe();
     if (observed !== undefined && !observed.ok) {
       source.value.dispose();
-      return err(failure('static-residency-invalid', 'cannot observe captured Mesh identities'));
+      return failErr('static-residency-invalid', 'cannot observe captured Mesh identities');
     }
     const group: Group = {
       world,
@@ -263,12 +272,10 @@ export class StaticPhysicsResidency {
         descriptor === undefined ||
         staticMemberRejection(world, descriptor) !== undefined
       )
-        return err(
-          failure(
-            'static-residency-invalid',
-            'member must be a fresh valid Disabled static solid',
-            input.entity,
-          ),
+        return failErr(
+          'static-residency-invalid',
+          'member must be a fresh valid Disabled static solid',
+          input.entity,
         );
       identities.add(input.entity);
       members.push({ entity: input.entity, participates: input.participates, descriptor });
@@ -276,6 +283,23 @@ export class StaticPhysicsResidency {
     return ok(members);
   }
 
+  private closedError(group?: Group): Result<never, StaticResidencyError> | undefined {
+    return this.closed || group?.phase === 'closed' || group?.phase === 'retired'
+      ? failErr('static-residency-closed', 'group is retired or native owner is closed')
+      : undefined;
+  }
+  private participationMask(group: Group, active: boolean): Uint8Array {
+    return active ? group.enabled : group.disabled;
+  }
+  private removeMember(group: Group, member: Member, context: string) {
+    try {
+      if (member.handle !== undefined) this.host.remove(member.entity, member.handle);
+    } catch (cause) {
+      return this.fault(group, `${context}: ${String(cause)}`, member.entity);
+    }
+    this.members.delete(member.entity);
+    return undefined;
+  }
   private current(group: Group): boolean {
     try {
       this.host.check();
@@ -283,7 +307,7 @@ export class StaticPhysicsResidency {
         (group.phase === 'prepared' || group.phase === 'active') &&
         this.validate(group).ok &&
         this.resourcesReady(group) &&
-        this.host.preflight(group.handles, group.active ? group.enabled : group.disabled)
+        this.host.preflight(group.handles, this.participationMask(group, group.active))
       );
     } catch {
       return false;
@@ -313,6 +337,21 @@ export class StaticPhysicsResidency {
     group.phase = 'failed';
     return err(group.failure);
   }
+  private fault(
+    group: Group,
+    reason: string,
+    entity?: number,
+    cause?: unknown,
+  ): Result<never, StaticResidencyError> {
+    this.nativeFault = true;
+    group.requiresDisposal = true;
+    return this.fail(group, failure('static-residency-fault', reason, entity, cause));
+  }
+  private disposeGroup(group: Group, phase: 'retired' | 'closed'): void {
+    group.source.dispose();
+    group.meshChanges?.dispose();
+    group.phase = phase;
+  }
   private meshInputsCurrent(group: Group): boolean {
     if (group.meshChanges === undefined) return true;
     const batch = group.meshChanges.read();
@@ -328,8 +367,8 @@ export class StaticPhysicsResidency {
     return true;
   }
   private validate(group: Group, roster = group.members): Result<void, StaticResidencyError> {
-    if (this.closed || group.phase === 'closed' || group.phase === 'retired')
-      return err(failure('static-residency-closed', 'group is retired or native owner is closed'));
+    const closed = this.closedError(group);
+    if (closed) return closed;
     if (group.failure !== undefined) return err(group.failure);
     if (
       group.world.execution.health !== 'healthy' ||
@@ -352,10 +391,15 @@ export class StaticPhysicsResidency {
     }
     return ok(undefined);
   }
-  private prepareStep(group: Group): Result<StaticResidencyStatus, StaticResidencyError> {
+  private guardOpen(group: Group): Result<never, StaticResidencyError> | undefined {
     if (this.closed || group.phase === 'closed')
-      return err(failure('static-residency-closed', 'native owner is closed'));
+      return failErr('static-residency-closed', 'native owner is closed');
     this.host.check();
+    return undefined;
+  }
+  private prepareStep(group: Group): Result<StaticResidencyStatus, StaticResidencyError> {
+    const blocked = this.guardOpen(group);
+    if (blocked) return blocked;
     const member = group.members[group.prepared];
     const current = this.validate(
       group,
@@ -375,26 +419,23 @@ export class StaticPhysicsResidency {
         group.handles[group.prepared] = member.handle;
         group.prepared++;
       } catch (cause) {
-        this.nativeFault = true;
-        group.requiresDisposal = true;
-        return this.fail(group, failure('static-residency-fault', String(cause), member.entity));
+        return this.fault(group, String(cause), member.entity);
       }
-    }
-    if (
-      member !== undefined &&
-      !this.host.preflight(
-        group.handles.subarray(group.prepared - 1, group.prepared),
-        group.enabled.subarray(group.prepared - 1, group.prepared),
+      if (
+        !this.host.preflight(
+          group.handles.subarray(group.prepared - 1, group.prepared),
+          group.enabled.subarray(group.prepared - 1, group.prepared),
+        )
       )
-    )
-      return this.fail(
-        group,
-        failure(
-          'static-residency-invalid',
-          'native bounds or static binding cannot participate',
-          member.entity,
-        ),
-      );
+        return this.fail(
+          group,
+          failure(
+            'static-residency-invalid',
+            'native bounds or static binding cannot participate',
+            member.entity,
+          ),
+        );
+    }
     const after = this.validate(group, member === undefined ? [] : [member]);
     if (!after.ok) return after;
     if (group.prepared === group.members.length && this.resourcesReady(group)) {
@@ -412,26 +453,19 @@ export class StaticPhysicsResidency {
     active: boolean,
     acceptSource: () => Result<void, unknown>,
   ): Result<void, StaticResidencyError> {
-    if (this.closed || group.phase === 'closed')
-      return err(failure('static-residency-closed', 'native owner is closed'));
-    this.host.check();
+    const blocked = this.guardOpen(group);
+    if (blocked) return blocked;
     if (group.requiresDisposal)
-      return err(
-        failure(
-          'static-residency-fault',
-          'native creation could not confirm ownership; dispose the native owner',
-        ),
+      return failErr(
+        'static-residency-fault',
+        'native creation could not confirm ownership; dispose the native owner',
       );
     const current = this.validate(group);
     if (!current.ok) return current;
     if (group.phase !== 'prepared' && group.phase !== 'active')
-      return err(
-        failure('static-residency-invalid', 'prepare the complete roster before acceptance'),
-      );
-    if (
-      !this.resourcesReady(group) ||
-      !this.host.preflight(group.handles, active ? group.enabled : group.disabled)
-    )
+      return failErr('static-residency-invalid', 'prepare the complete roster before acceptance');
+    const mask = this.participationMask(group, active);
+    if (!this.resourcesReady(group) || !this.host.preflight(group.handles, mask))
       return this.fail(
         group,
         failure('static-residency-stale', 'prepared native roster is no longer ready'),
@@ -451,95 +485,75 @@ export class StaticPhysicsResidency {
               [accepted.error],
               'rejected source acceptance changed the roster',
             );
-          return err(
-            failure('static-residency-invalid', 'source acceptance rejected without mutation'),
-          );
+          return failErr('static-residency-invalid', 'source acceptance rejected without mutation');
         }
-        if (
-          !group.guard().ok ||
-          !this.meshInputsCurrent(group) ||
-          !this.resourcesReady(group) ||
-          group.sourceComponents.some(
-            (component, index) =>
-              readComponentMutationEpoch(group.world, component) !== epochs[index],
-          )
-        )
-          throw new Error('fixed source changed during acceptance');
+        const requireOk = (okCond: boolean, msg: string) => {
+          if (!okCond) throw new Error(msg);
+        };
+        requireOk(
+          group.guard().ok &&
+            this.meshInputsCurrent(group) &&
+            this.resourcesReady(group) &&
+            group.sourceComponents.every(
+              (component, index) =>
+                readComponentMutationEpoch(group.world, component) === epochs[index],
+            ),
+          'fixed source changed during acceptance',
+        );
         for (const member of group.members) {
-          if (group.world.hasComponent(member.entity, Disabled) === (active && member.participates))
-            throw new Error('source acceptance did not switch the complete effective roster');
-          if (
-            !samePhysicsValue(
+          requireOk(
+            group.world.hasComponent(member.entity, Disabled) !== (active && member.participates),
+            'source acceptance did not switch the complete effective roster',
+          );
+          requireOk(
+            samePhysicsValue(
               readResidentPhysicsDescriptor(group.world, member.entity),
               member.descriptor,
-            ) ||
-            this.host.body(member.entity)?.handle !== member.handle
-          )
-            throw new Error('source acceptance changed a prepared member or native body');
+            ) && this.host.body(member.entity)?.handle === member.handle,
+            'source acceptance changed a prepared member or native body',
+          );
         }
-        // Reuse the initial ECS observation. The callback changed only the
-        // known Disabled membership; numerical/structural evidence stays live.
-        if (!group.source.acceptDisabledTransition(expectedStructure))
-          throw new Error('source acceptance changed structure outside the prepared transition');
-        if (!this.host.participate(group.handles, active ? group.enabled : group.disabled))
-          throw new Error('native participation roster changed after preflight');
+        requireOk(
+          group.source.acceptDisabledTransition(expectedStructure),
+          'source acceptance changed structure outside the prepared transition',
+        );
+        requireOk(
+          this.host.participate(group.handles, mask),
+          'native participation roster changed after preflight',
+        );
         if (!active) for (const member of group.members) this.host.stopContacts(member.entity);
         group.active = active;
         group.phase = active ? 'active' : 'prepared';
         return ok(undefined);
       });
     } catch (cause) {
-      this.nativeFault = true;
-      group.requiresDisposal = true;
-      return this.fail(
-        group,
-        failure(
-          'static-residency-fault',
-          `acceptance requires rebuild: ${String(cause)}`,
-          undefined,
-          cause,
-        ),
-      );
+      return this.fault(group, `acceptance requires rebuild: ${String(cause)}`, undefined, cause);
     }
   }
   private retireStep(group: Group): Result<StaticResidencyStatus, StaticResidencyError> {
-    if (this.closed || group.phase === 'closed' || group.phase === 'retired')
-      return ok(this.status(group));
+    if (this.closedError(group)) return ok(this.status(group));
     this.host.check();
     if (group.requiresDisposal)
-      return err(
-        failure('static-residency-fault', 'dispose native owner after unconfirmed creation'),
-      );
-    // Actual participation survives a failed phase; active invalidation must stop/rebuild first.
+      return failErr('static-residency-fault', 'dispose native owner after unconfirmed creation');
     if (group.active)
-      return err(failure('static-residency-invalid', 'stop participation before retirement'));
+      return failErr('static-residency-invalid', 'stop participation before retirement');
     group.phase = 'retiring';
     const member = group.members[group.retired];
     if (member !== undefined) {
-      try {
-        if (member.handle !== undefined) this.host.remove(member.entity, member.handle);
-      } catch (cause) {
-        this.nativeFault = true;
-        group.requiresDisposal = true;
-        return this.fail(
-          group,
-          failure(
-            'static-residency-fault',
-            `native retirement requires owner disposal: ${String(cause)}`,
-            member.entity,
-          ),
-        );
-      }
-      this.members.delete(member.entity);
+      const faulted = this.removeMember(group, member, 'native retirement requires owner disposal');
+      if (faulted) return faulted;
       group.retired++;
     }
     if (group.retired === group.members.length) {
       this.groups.delete(group);
-      group.source.dispose();
-      group.meshChanges?.dispose();
-      group.phase = 'retired';
+      this.disposeGroup(group, 'retired');
     }
     return ok(this.status(group));
+  }
+  private failStale(group: Group, reasonText: string, entity?: number, rethrow = true): void {
+    const reason = failure('static-residency-stale', reasonText, entity);
+    this.fail(group, reason);
+    if (rethrow) throw reason;
   }
   /** Query absence is not native retirement for a registered resident member. */
   reconcile(world: World, entity: number): PhysicsSyncDescriptor | undefined {
@@ -554,23 +568,17 @@ export class StaticPhysicsResidency {
     if (
       !group.source.isCurrent() ||
       (member.handle !== undefined && this.host.body(entity)?.handle !== member.handle)
-    ) {
-      const reason = failure('static-residency-stale', 'resident member changed', entity);
-      this.fail(group, reason);
-      throw reason;
-    }
-    return entry.member.descriptor;
+    )
+      this.failStale(group, 'resident member changed', entity);
+    return member.descriptor;
   }
   /** One source guard per group before shared native asset adoption, without rescanning inactive ECS rows. */
   validateSources(world: World): void {
     for (const group of this.groups) {
       if (group.phase === 'retiring' || group.phase === 'failed') continue;
       if (group.world !== world) throw failure('static-residency-stale', 'resident World changed');
-      if (!group.guard().ok || !group.source.isCurrent() || !this.meshInputsCurrent(group)) {
-        const reason = failure('static-residency-stale', 'resident source or World changed');
-        this.fail(group, reason);
-        if (group.active) throw reason;
-      }
+      if (!group.guard().ok || !group.source.isCurrent() || !this.meshInputsCurrent(group))
+        this.failStale(group, 'resident source or World changed', undefined, group.active);
     }
   }
   owns(entity: number): boolean {
@@ -583,24 +591,10 @@ export class StaticPhysicsResidency {
       if (group.requiresDisposal)
         throw failure('static-residency-fault', 'owner disposal is required');
       for (const member of group.members) {
-        try {
-          if (member.handle !== undefined) this.host.remove(member.entity, member.handle);
-        } catch (cause) {
-          this.nativeFault = true;
-          group.requiresDisposal = true;
-          const reason = failure(
-            'static-residency-fault',
-            `native detach requires owner disposal: ${String(cause)}`,
-            member.entity,
-          );
-          this.fail(group, reason);
-          throw reason;
-        }
-        this.members.delete(member.entity);
+        const faulted = this.removeMember(group, member, 'native detach requires owner disposal');
+        if (faulted && !faulted.ok) throw faulted.error;
       }
-      group.source.dispose();
-      group.meshChanges?.dispose();
-      group.phase = 'closed';
+      this.disposeGroup(group, 'closed');
       this.groups.delete(group);
     }
   }
@@ -609,11 +603,7 @@ export class StaticPhysicsResidency {
   }
   close(): void {
     this.closed = true;
-    for (const group of this.groups) {
-      group.source.dispose();
-      group.meshChanges?.dispose();
-      group.phase = 'closed';
-    }
+    for (const group of this.groups) this.disposeGroup(group, 'closed');
     this.groups.clear();
     this.members.clear();
   }

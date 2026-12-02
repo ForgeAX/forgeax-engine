@@ -1,5 +1,5 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { type ModelingError, modelingError } from './errors';
+import { ok, type Result } from '@forgeax/engine-types';
+import { invalidArgument, type ModelingError } from './errors';
 
 /*
  * Standards facts as exact millimetre literals: [major diameter, pitch, tap drill].
@@ -183,17 +183,14 @@ export const threads = {
   lookup(designation: ThreadDesignation): Result<ThreadSpec, ModelingError> {
     const found = find(designation);
     if (found === undefined) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'thread is a catalogue designation',
-          {
-            option: 'thread',
-            value: designation,
-            expected: 'a ThreadDesignation, see threads.all()',
-          },
-          'use threads.all() to list the designations',
-        ),
+      return invalidArgument(
+        'thread is a catalogue designation',
+        {
+          option: 'thread',
+          value: designation,
+          expected: 'a ThreadDesignation, see threads.all()',
+        },
+        'use threads.all() to list the designations',
       );
     }
     return ok(found);

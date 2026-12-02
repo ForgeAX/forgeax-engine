@@ -31,60 +31,19 @@ export {
 };
 
 // Fixed r187 source inputs; admission reads these fields without enumerating every frame.
-export const NODE_MATERIAL_INPUTS = [
-  'lightsNode',
-  'envNode',
-  'aoNode',
-  'colorNode',
-  'normalNode',
-  'opacityNode',
-  'backdropNode',
-  'backdropAlphaNode',
-  'alphaTestNode',
-  'maskNode',
-  'maskShadowNode',
-  'positionNode',
-  'geometryNode',
-  'depthNode',
-  'receivedShadowPositionNode',
-  'castShadowPositionNode',
-  'receivedShadowNode',
-  'castShadowNode',
-  'outputNode',
-  'mrtNode',
-  'fragmentNode',
-  'vertexNode',
-  'contextNode',
-  'emissiveNode',
-  'metalnessNode',
-  'roughnessNode',
-  'clearcoatNode',
-  'clearcoatRoughnessNode',
-  'diffuseRoughnessNode',
-  'clearcoatNormalNode',
-  'sheenNode',
-  'sheenRoughnessNode',
-  'iridescenceNode',
-  'iridescenceIORNode',
-  'iridescenceThicknessNode',
-  'specularIntensityNode',
-  'specularColorNode',
-  'iorNode',
-  'transmissionNode',
-  'thicknessNode',
-  'attenuationDistanceNode',
-  'attenuationColorNode',
-  'dispersionNode',
-  'retroreflectivityNode',
-  'anisotropyNode',
-  'offsetNode',
-  'dashScaleNode',
-  'dashSizeNode',
-  'gapSizeNode',
-  'rotationNode',
-  'scaleNode',
-  'sizeNode',
-] as const;
+export const NODE_MATERIAL_INPUTS: readonly string[] = `
+  lightsNode envNode aoNode colorNode normalNode opacityNode backdropNode backdropAlphaNode
+  alphaTestNode maskNode maskShadowNode positionNode geometryNode depthNode
+  receivedShadowPositionNode castShadowPositionNode receivedShadowNode castShadowNode
+  outputNode mrtNode fragmentNode vertexNode contextNode emissiveNode metalnessNode
+  roughnessNode clearcoatNode clearcoatRoughnessNode diffuseRoughnessNode clearcoatNormalNode
+  sheenNode sheenRoughnessNode iridescenceNode iridescenceIORNode iridescenceThicknessNode
+  specularIntensityNode specularColorNode iorNode transmissionNode thicknessNode
+  attenuationDistanceNode attenuationColorNode dispersionNode retroreflectivityNode
+  anisotropyNode offsetNode dashScaleNode dashSizeNode gapSizeNode rotationNode scaleNode sizeNode
+`
+  .trim()
+  .split(/\s+/);
 
 type Hook = readonly [string, unknown];
 function sourceHooks(prototype: object): readonly Hook[] {

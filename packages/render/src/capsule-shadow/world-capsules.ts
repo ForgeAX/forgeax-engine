@@ -8,6 +8,8 @@ export const WORLD_CAPSULE_STRIDE = 8;
  */
 export type CapsuleShadowFallbackReason =
   | 'forward-path'
+  | 'forward-direct-output'
+  | 'forward-prepass-disabled'
   | 'pose-unavailable'
   | 'not-skinned'
   | 'no-shadow-capsules'

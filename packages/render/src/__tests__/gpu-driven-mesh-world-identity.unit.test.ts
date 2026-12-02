@@ -254,8 +254,8 @@ describe('GPU-driven mesh world identity', () => {
     const root: MeshAsset = {
       ...makeMeshAsset(0),
       lods: [
-        { mesh: middleGuid as never, screenCoverage: 0.5 },
-        { mesh: lowestGuid as never, screenCoverage: 0.2 },
+        { mesh: middleGuid as never, screenSize: 0.5 },
+        { mesh: lowestGuid as never, screenSize: 0.2 },
       ],
     };
     const middle = makeMeshAsset(1);

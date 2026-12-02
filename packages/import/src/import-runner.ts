@@ -21,6 +21,8 @@
 // import. `runImport` returns `{ ok: true, value: { skipped: 'shader' } }`
 // for them so the caller can account for the sidecar without writing a DDC.
 
+import { checkMaterialProgramSetDigest, validateCookedMaterialRecord } from '@forgeax/engine-pack';
+import { AssetGuid } from '@forgeax/engine-pack/guid';
 import type { NativeCookerRegistry } from '@forgeax/engine-pack/native-cooker';
 import type {
   AssetRelation,
@@ -30,25 +32,33 @@ import type {
   ImportDiagnostic,
   ImportError as ImportErrorType,
   ImportedArtifactBody,
+  ImportedAsset,
   ImportProduct,
   ImportSubAsset,
+  MaterialAsset,
+  MaterialValue,
   ProviderProvenance,
   ResourceRevision,
   SourceOverrideMap,
 } from '@forgeax/engine-types';
 import {
   canonicalizeSourceOverrides,
+  err,
   ImportError,
+  isMaterialTextureParameterType,
+  MATERIAL_TEXTURE_SLOTS,
   validateSourceOverrideMap,
 } from '@forgeax/engine-types';
 import {
   createImportProduct,
   finalizeImportProducts,
+  flattenAssetArtifacts,
   type TerminalImportProduct,
 } from './import-product.js';
-import { cookImportedMaterials } from './imported-material-cook.js';
 import type { ImporterRegistry } from './importer-registry.js';
 import { validateMeshLodContract } from './mesh-lod.js';
+import { defined, errorMessage, isRecord } from './pack-value.js';
+import { projectNativeMaterial } from './scriptable-pack-output-producers.js';
 
 export { normaliseForPack } from './pack-value.js';
 
@@ -71,24 +81,14 @@ export const SHADER_RESERVED_IMPORTER_KEY = 'shader';
 function isModuleLoadFailure(e: unknown): boolean {
   if (!(e instanceof Error)) return false;
   const code = (e as { code?: unknown }).code;
-  if (
+  return (
     code === 'MODULE_NOT_FOUND' ||
     code === 'ERR_MODULE_NOT_FOUND' ||
-    code === 'ERR_DLOPEN_FAILED'
-  ) {
-    return true;
-  }
-  const msg = e.message;
-  return (
-    msg.includes('Cannot find module') || msg.includes('native addon') || msg.includes('.node')
+    code === 'ERR_DLOPEN_FAILED' ||
+    e.message.includes('Cannot find module') ||
+    e.message.includes('native addon') ||
+    e.message.includes('.node')
   );
-}
-
-function declarationsSourceKey(
-  declarations: readonly { readonly guid: string; readonly sourceKey?: string }[],
-  guid: string,
-): string | undefined {
-  return declarations.find((declaration) => declaration.guid === guid)?.sourceKey;
 }
 
 /** Result envelope returned by {@link runImport} (mirrors the engine `Result<T,E>` shape). */
@@ -196,89 +196,59 @@ function joinSiblingPath(sourcePath: string, uri: string): string {
 }
 
 function normalizeDependencyPath(path: string): string {
-  const slash = path.replaceAll('\\', '/');
   const parts: string[] = [];
-  for (const part of slash.split('/')) {
+  for (const part of path.replaceAll('\\', '/').split('/')) {
     if (part === '' || part === '.') continue;
-    if (part === '..') {
-      parts.pop();
-    } else {
-      parts.push(part);
-    }
+    if (part === '..') parts.pop();
+    else parts.push(part);
   }
   return parts.join('/');
 }
 
-function dependencyIdentity(fs: ImportRunnerFs, sourcePath: string): string {
-  return normalizeDependencyPath(fs.sourceIdentityFor?.(sourcePath) ?? sourcePath);
-}
+const dependencyIdentity = (fs: ImportRunnerFs, sourcePath: string) =>
+  normalizeDependencyPath(fs.sourceIdentityFor?.(sourcePath) ?? sourcePath);
 
-function errResult(error: ImportErrorType): {
-  readonly ok: false;
-  readonly error: ImportErrorType;
-} {
-  return { ok: false, error };
-}
-
-function sourceKeyActual(value: unknown): string {
-  if (typeof value === 'string') return JSON.stringify(value);
-  if (value === undefined) return 'missing';
-  return typeof value;
-}
-
-type SourceReaderErrorMetadata = {
-  readonly code?: unknown;
-  readonly name?: unknown;
-  readonly message?: unknown;
-  readonly detail?: unknown;
-};
+const NOT_FOUND_TOKENS = new Set(['ENOENT', 'NotFoundError']);
+const PERMISSION_TOKENS = new Set([
+  'EACCES',
+  'EPERM',
+  'PermissionDeniedError',
+  'NotAllowedError',
+  'SecurityError',
+]);
+const TRANSIENT_TOKENS = new Set([
+  'EAGAIN',
+  'EBUSY',
+  'EINTR',
+  'ECONNABORTED',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'EHOSTUNREACH',
+  'ENETDOWN',
+  'ENETUNREACH',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ABORT_ERR',
+  'AbortError',
+  'TimeoutError',
+]);
 
 function sourceReadFailureReason(error: unknown): string {
-  if (typeof error !== 'object' || error === null) {
-    return typeof error === 'string' ? error : 'unknown';
-  }
-  const metadata = error as SourceReaderErrorMetadata;
+  if (!isRecord(error)) return typeof error === 'string' ? error : 'unknown';
   const token =
-    typeof metadata.code === 'string'
-      ? metadata.code
-      : typeof metadata.name === 'string'
-        ? metadata.name
+    typeof error.code === 'string'
+      ? error.code
+      : typeof error.name === 'string'
+        ? error.name
         : undefined;
-  switch (token) {
-    case 'ENOENT':
-    case 'NotFoundError':
-      return 'not-found';
-    case 'EACCES':
-    case 'EPERM':
-    case 'PermissionDeniedError':
-    case 'NotAllowedError':
-    case 'SecurityError':
-      return 'permission-denied';
-    case 'EAGAIN':
-    case 'EBUSY':
-    case 'EINTR':
-    case 'ECONNABORTED':
-    case 'ECONNREFUSED':
-    case 'ECONNRESET':
-    case 'EHOSTUNREACH':
-    case 'ENETDOWN':
-    case 'ENETUNREACH':
-    case 'ETIMEDOUT':
-    case 'EPIPE':
-    case 'ABORT_ERR':
-    case 'AbortError':
-    case 'TimeoutError':
-      return 'transient';
-    default:
-      if (typeof metadata.detail === 'object' && metadata.detail !== null) {
-        const reason = (metadata.detail as { readonly reason?: unknown }).reason;
-        if (typeof reason === 'string' && reason.length > 0) return reason;
-      }
-      if (typeof metadata.message === 'string' && metadata.message.length > 0) {
-        return metadata.message;
-      }
-      return 'unknown';
+  if (token !== undefined) {
+    if (NOT_FOUND_TOKENS.has(token)) return 'not-found';
+    if (PERMISSION_TOKENS.has(token)) return 'permission-denied';
+    if (TRANSIENT_TOKENS.has(token)) return 'transient';
   }
+  const detail = isRecord(error.detail) ? error.detail.reason : undefined;
+  if (typeof detail === 'string' && detail.length > 0) return detail;
+  return typeof error.message === 'string' && error.message.length > 0 ? error.message : 'unknown';
 }
 
 /**
@@ -291,22 +261,27 @@ function sourceReadFailureReason(error: unknown): string {
  */
 function validateOutputSourceKeys(meta: RunImportMeta): ImportErrorType | undefined {
   if (meta.subAssets.length <= 1) return undefined;
-
   const diagnostics: ImportDiagnostic[] = [];
   const seen = new Map<string, number>();
-  for (const [index, declaration] of meta.subAssets.entries()) {
-    const sourcePath = `${meta.source}#subAssets[${index}]`;
-    const sourceRange = { start: 0, end: 0, line: 1, column: 1 };
-    const sourceKey = declaration.sourceKey;
+  const sourceRange = { start: 0, end: 0, line: 1, column: 1 };
+  for (const [index, { sourceKey }] of meta.subAssets.entries()) {
+    const base = {
+      severity: 'error' as const,
+      sourcePath: `${meta.source}#subAssets[${index}]`,
+      sourceRange,
+    };
     if (typeof sourceKey !== 'string' || sourceKey.trim().length === 0) {
       diagnostics.push({
+        ...base,
         code: 'source-key-required',
-        severity: 'error',
-        sourcePath,
-        sourceRange,
         rule: 'import-output-source-key',
         expected: 'a non-empty producer-owned sourceKey',
-        actual: sourceKeyActual(sourceKey),
+        actual:
+          typeof sourceKey === 'string'
+            ? JSON.stringify(sourceKey)
+            : sourceKey === undefined
+              ? 'missing'
+              : typeof sourceKey,
         hint: 'publish a stable semantic sourceKey; sourceIndex is only a locator',
       });
       continue;
@@ -314,10 +289,8 @@ function validateOutputSourceKeys(meta: RunImportMeta): ImportErrorType | undefi
     const prior = seen.get(sourceKey);
     if (prior !== undefined) {
       diagnostics.push({
+        ...base,
         code: 'duplicate-source-key',
-        severity: 'error',
-        sourcePath,
-        sourceRange,
         rule: 'import-output-source-key-unique',
         expected: 'sourceKey to be unique within one imported package',
         actual: `${JSON.stringify(sourceKey)} duplicates subAssets[${prior}]`,
@@ -327,36 +300,18 @@ function validateOutputSourceKeys(meta: RunImportMeta): ImportErrorType | undefi
     }
     seen.set(sourceKey, index);
   }
-  if (diagnostics.length === 0) return undefined;
-  return new ImportError({
-    code: 'source-validation-failed',
-    expected: 'every writable imported output to declare a unique non-empty sourceKey',
-    detail: { diagnostics },
-  });
+  return diagnostics.length === 0
+    ? undefined
+    : new ImportError({
+        code: 'source-validation-failed',
+        expected: 'every writable imported output to declare a unique non-empty sourceKey',
+        detail: { diagnostics },
+      });
 }
 
-function declaredOutputSourceKeys(meta: RunImportMeta): string[] {
-  return meta.subAssets.flatMap((subAsset) =>
-    subAsset.sourceKey === undefined ? [] : [subAsset.sourceKey],
-  );
-}
-
-function importInputFingerprint(
-  dependencies: ReadonlySet<string>,
-  materialCookFingerprints: readonly string[],
-): string {
-  return `source:${[...dependencies].sort().join('|')}${materialCookFingerprints.length === 0 ? '' : `|native:${materialCookFingerprints.join('|')}`}`;
-}
-
-function finalizationFailure(e: unknown, meta: RunImportMeta): ImportErrorType {
-  const reason = e instanceof Error ? e.message : String(e);
-  return ImportError.internal(
-    `importer "${meta.importer}" finalization to produce complete CookProduct digests`,
-    { reason: `finalization/digest: ${reason}` },
-  );
-}
-
-type ImportStep<T> = { readonly ok: true; readonly value: T } | ReturnType<typeof errResult>;
+type ImportStep<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly error: ImportErrorType };
 
 function sourceOverrideFailure(
   error: Extract<ReturnType<typeof validateSourceOverrideMap>, { ok: false }>['error'],
@@ -365,139 +320,102 @@ function sourceOverrideFailure(
   const failure = new ImportError({
     code: error.code,
     expected: error.expected,
-    detail: {
-      sourceKey: error.actual,
-      declaredSourceKeys,
-      reason: error.hint,
-    },
+    detail: { sourceKey: error.actual, declaredSourceKeys, reason: error.hint },
   });
-  if (error.actual !== undefined) {
-    Object.assign(failure, { actual: error.actual });
-  }
+  if (error.actual !== undefined) Object.assign(failure, { actual: error.actual });
   return failure;
-}
-
-function hostImageDecoder(fs: ImportRunnerFs): ImportContext['decodeImage'] {
-  return (
-    fs.decodeImage ??
-    (async () => {
-      throw new Error(
-        'ImportRunnerFs.decodeImage was not provided; gltfImporter texture extraction requires the host (vite-plugin-pack / cli-gltf / test) to bind decodeImage when constructing the ImportRunnerFs',
-      );
-    })
-  );
-}
-
-function importContextSubAssets(meta: RunImportMeta): ImportContext['subAssets'] {
-  return meta.subAssets.map(({ guid, sourceIndex, sourceKey, kind }) => ({
-    guid,
-    sourceIndex,
-    ...(sourceKey === undefined ? {} : { sourceKey }),
-    kind,
-  }));
 }
 
 /** Admit the importer's untyped return as a structured ImportProduct; malformed shapes throw. */
 function admitImporterResult(imported: unknown, meta: RunImportMeta): ImportStep<ImportProduct> {
-  const result = imported as
-    | { readonly ok: boolean; readonly value?: ImportProduct; readonly error?: ImportErrorType }
-    | undefined;
-  if (result === undefined || result === null || typeof result !== 'object' || !('ok' in result)) {
+  if (!isRecord(imported) || !('ok' in imported))
     throw new Error(
       'importer returned a legacy or malformed result; expected ImportResult<ImportProduct>',
     );
-  }
-  if (!result.ok) {
-    if (result.error === undefined) throw new Error('importer returned an invalid failure result');
-    if (result.error instanceof ImportError) return errResult(result.error);
-    return errResult(
-      ImportError.internal(`importer "${meta.importer}" to return a structured ImportError`, {
-        reason: String(result.error),
-      }),
+  const {
+    ok: succeeded,
+    value,
+    error,
+  } = imported as {
+    readonly ok: boolean;
+    readonly value?: ImportProduct;
+    readonly error?: ImportErrorType;
+  };
+  if (!succeeded) {
+    if (error === undefined) throw new Error('importer returned an invalid failure result');
+    return err(
+      error instanceof ImportError
+        ? error
+        : ImportError.internal(`importer "${meta.importer}" to return a structured ImportError`, {
+            reason: String(error),
+          }),
     );
   }
-  if (result.value === undefined) throw new Error('importer returned an invalid success result');
-  assertImportProductShape(result.value);
-  return { ok: true, value: result.value };
-}
-
-function assertImportProductShape(value: ImportProduct): void {
   if (
     value === undefined ||
     !Array.isArray(value.assets) ||
     !Array.isArray(value.sourceDependencies) ||
     'artifacts' in value
-  ) {
-    throw new Error('importer returned an invalid ImportProduct');
-  }
-  for (const asset of value.assets) {
-    if (
-      asset === null ||
-      typeof asset !== 'object' ||
-      !('artifacts' in asset) ||
-      asset.artifacts === null ||
-      typeof asset.artifacts !== 'object' ||
-      Array.isArray(asset.artifacts)
-    ) {
+  )
+    throw new Error(
+      value === undefined
+        ? 'importer returned an invalid success result'
+        : 'importer returned an invalid ImportProduct',
+    );
+  for (const asset of value.assets)
+    if (!isRecord(asset) || !isRecord(asset.artifacts))
       throw new Error('importer returned an asset without local artifacts');
-    }
-  }
+  return { ok: true, value };
 }
 
 function importerThrowFailure(e: unknown, meta: RunImportMeta): ImportErrorType {
   if (e instanceof ImportError) return e;
-  const message = e instanceof Error ? e.message : String(e);
+  const message = errorMessage(e);
   // D-5: a module-LOAD failure rides `.detail.loadError`; a conversion THROW
   // rides `.detail.reason`. Same `import-internal-error` code (no new closed
   // union member); AI users branch on the `.detail` shape.
-  if (isModuleLoadFailure(e)) {
-    return ImportError.internal(
-      `importer module "${meta.importer}" to load (module + native addon present)`,
-      { loadError: message },
-    );
-  }
-  return ImportError.internal(
-    `importer "${meta.importer}" to convert the source without throwing`,
-    { reason: message },
-  );
+  return isModuleLoadFailure(e)
+    ? ImportError.internal(
+        `importer module "${meta.importer}" to load (module + native addon present)`,
+        { loadError: message },
+      )
+    : ImportError.internal(`importer "${meta.importer}" to convert the source without throwing`, {
+        reason: message,
+      });
 }
 
 type ProducedAsset = ImportProduct['assets'][number];
 
-/** The authored LOD level identity, whichever field the producer used. */
-function lodLevelMeshGuid(level: { readonly mesh?: unknown; readonly meshGuid?: unknown }): string {
-  if (typeof level.meshGuid === 'string') return level.meshGuid;
-  return typeof level.mesh === 'string' ? level.mesh : JSON.stringify(level.mesh);
-}
-
 function meshLodFailure(asset: ProducedAsset, meta: RunImportMeta): ImportErrorType | undefined {
-  if (asset.kind !== 'mesh' || asset.payload === null || typeof asset.payload !== 'object')
-    return undefined;
-  const payload = asset.payload as {
-    readonly lods?: readonly {
+  const raw: unknown = asset.payload;
+  if (asset.kind !== 'mesh' || !isRecord(raw) || raw.lods === undefined) return undefined;
+  const payload = raw as {
+    readonly lods: readonly {
       readonly mesh?: unknown;
       readonly meshGuid?: unknown;
-      readonly screenCoverage?: unknown;
+      readonly screenSize?: unknown;
     }[];
     readonly lodHysteresis?: unknown;
   };
-  if (payload.lods === undefined) return undefined;
   const lods = payload.lods.map((level) => ({
-    meshGuid: lodLevelMeshGuid(level),
-    screenCoverage: level.screenCoverage,
+    meshGuid:
+      typeof level.meshGuid === 'string'
+        ? level.meshGuid
+        : typeof level.mesh === 'string'
+          ? level.mesh
+          : JSON.stringify(level.mesh),
+    screenSize: level.screenSize,
   }));
   const validated = validateMeshLodContract({
-    lods: lods as readonly { meshGuid: string; screenCoverage: number }[],
-    ...(payload.lodHysteresis === undefined
-      ? {}
-      : { lodHysteresis: payload.lodHysteresis as number }),
+    lods: lods as readonly { meshGuid: string; screenSize: number }[],
+    ...defined({ lodHysteresis: payload.lodHysteresis as number | undefined }),
   });
   if (validated.ok) return undefined;
   return new ImportError({
     code: validated.error.code,
     expected: 'MeshAsset LOD facts to satisfy the shared contract',
     detail: {
-      meshLodSourceKey: declarationsSourceKey(meta.subAssets, asset.guid),
+      meshLodSourceKey: meta.subAssets.find((d) => d.guid === asset.guid)?.sourceKey,
       reason: validated.error.reason,
       ...(validated.error.code === 'mesh-lod-topology-change'
         ? {
@@ -517,16 +435,13 @@ function producedGuidFailure(
 ): ImportErrorType | undefined {
   const declared = new Set(meta.subAssets.map((s) => s.guid));
   const producedGuids = new Set(produced.map((a) => a.guid));
-
   const unexpectedGuids = [...producedGuids].filter((g) => !declared.has(g));
-  if (unexpectedGuids.length > 0) {
+  if (unexpectedGuids.length > 0)
     return new ImportError({
       code: 'guid-mismatch',
       expected: 'every produced GUID to be declared in meta.subAssets[]',
       detail: { unexpectedGuids },
     });
-  }
-
   const missingGuids = [...declared].filter((g) => !producedGuids.has(g));
   if (produced.length > 0 && missingGuids.length === 0) return undefined;
   return new ImportError({
@@ -539,13 +454,190 @@ function producedGuidFailure(
   });
 }
 
-function materialCookFailure(error: unknown): ImportErrorType {
-  if (error instanceof ImportError) return error;
-  return ImportError.internal(
-    'the registered material cooker to finish before source publication',
-    { reason: error instanceof Error ? error.message : String(error) },
-    'repair the imported material or its cooker and rebuild the source package',
+function materialCookError(guid: string, reason: string): never {
+  throw ImportError.internal(
+    `the material cooker to publish a complete imported material ${guid}`,
+    { reason },
+    'repair the material source or registered cooker and rebuild the source package',
   );
+}
+
+/** Importer values use refs indices; the shared material cooker consumes GUIDs. */
+function materialSourceForCook(asset: ImportedAsset<unknown>): MaterialAsset {
+  if (!isRecord(asset.payload))
+    return materialCookError(asset.guid, 'material payload is not an object');
+  const source = asset.payload as unknown as MaterialAsset;
+  if (source.kind !== 'material')
+    return materialCookError(asset.guid, 'material payload kind disagrees with its output');
+  const resolveRef = (input: unknown): string => {
+    const guid =
+      typeof input === 'number'
+        ? Number.isInteger(input) && input >= 0
+          ? asset.refs[input]?.guid
+          : undefined
+        : input instanceof Uint8Array && input.byteLength === 16
+          ? AssetGuid.format(input as import('@forgeax/engine-types').AssetGuid)
+          : input;
+    if (typeof guid !== 'string' || !AssetGuid.parse(guid).ok)
+      return materialCookError(
+        asset.guid,
+        'material reference does not resolve through its own refs',
+      );
+    return guid;
+  };
+  const textures = new Set(
+    source.parameters === undefined
+      ? MATERIAL_TEXTURE_SLOTS
+      : source.parameters.filter((p) => isMaterialTextureParameterType(p.type)).map((p) => p.name),
+  );
+  const mapValue = (input: unknown, textureField: boolean): MaterialValue | null => {
+    if (isRecord(input) && 'texture' in input) {
+      return {
+        ...input,
+        texture: resolveRef(input.texture),
+        ...(input.sampler === undefined ? {} : { sampler: resolveRef(input.sampler) }),
+      } as MaterialValue;
+    }
+    return textureField && input !== null && input !== undefined
+      ? (resolveRef(input) as unknown as MaterialValue)
+      : (input as MaterialValue | null);
+  };
+  const parent =
+    source.parent === undefined ? undefined : AssetGuid.parse(resolveRef(source.parent));
+  if (parent !== undefined && !parent.ok)
+    return materialCookError(asset.guid, 'invalid material parent GUID');
+  return {
+    ...source,
+    kind: 'material',
+    ...defined({
+      parent: parent?.value,
+      values:
+        source.values &&
+        Object.fromEntries(
+          Object.entries(source.values).map(([name, input]) => [
+            name,
+            mapValue(input, textures.has(name)),
+          ]),
+        ),
+      parameters: source.parameters?.map((parameter) =>
+        parameter.default === undefined || !isMaterialTextureParameterType(parameter.type)
+          ? parameter
+          : { ...parameter, default: mapValue(parameter.default, true) },
+      ) as NonNullable<MaterialAsset['parameters']> | undefined,
+    }),
+  } as MaterialAsset;
+}
+
+function checkExistingMaterialCook(guid: string, cooked: unknown): void {
+  const checked = validateCookedMaterialRecord(cooked);
+  if (!checked.ok || !checkMaterialProgramSetDigest(checked.value).ok)
+    materialCookError(guid, 'invalid existing material cook record');
+  if (checked.value.guid.toLowerCase() !== guid.toLowerCase())
+    materialCookError(guid, 'existing material cook record belongs to another GUID');
+}
+
+function startMaterialDrafts(
+  materialAssets: readonly ImportedAsset[],
+  table: Readonly<Record<string, MaterialAsset>>,
+  declarations: ReadonlyMap<string, { readonly sourceKey?: string }>,
+  meta: RunImportMeta,
+  registry: Pick<NativeCookerRegistry, 'get' | 'runDraft'>,
+) {
+  const drafts = new Map<string, ReturnType<NativeCookerRegistry['runDraft']>>();
+  for (const asset of materialAssets) {
+    const source = table[asset.guid];
+    const sourceKey = declarations.get(asset.guid)?.sourceKey;
+    if (source === undefined || 'cooked' in source || sourceKey === undefined) continue;
+    drafts.set(
+      asset.guid,
+      registry.runDraft('material', {
+        guid: asset.guid,
+        source,
+        table,
+        sourcePath: meta.source,
+        sourceKey,
+        refs: asset.refs.map((ref) => ref.guid),
+      }),
+    );
+  }
+  return drafts;
+}
+
+async function cookImportedMaterials(
+  product: ImportProduct,
+  meta: RunImportMeta,
+  registry: Pick<NativeCookerRegistry, 'get' | 'runDraft'> | undefined,
+): Promise<{ product: ImportProduct; fingerprints: readonly string[] }> {
+  if (registry?.get('material') === undefined) return { product, fingerprints: [] };
+  const materialAssets = product.assets.filter((asset) => asset.kind === 'material');
+  const table = Object.fromEntries(
+    materialAssets.map((asset) => [asset.guid, materialSourceForCook(asset)]),
+  );
+  const declarations = new Map(meta.subAssets.map((asset) => [asset.guid, asset]));
+  const drafts = startMaterialDrafts(materialAssets, table, declarations, meta, registry);
+  const assets: ImportedAsset[] = [];
+  const dependencies = new Set(product.sourceDependencies);
+  const fingerprints: string[] = [];
+  for (const asset of product.assets) {
+    if (asset.kind !== 'material') {
+      assets.push(asset);
+      continue;
+    }
+    const source = table[asset.guid];
+    if (source === undefined) return materialCookError(asset.guid, 'missing material source');
+    if ('cooked' in source) {
+      checkExistingMaterialCook(asset.guid, source.cooked);
+      assets.push(asset);
+      continue;
+    }
+    const sourceKey = declarations.get(asset.guid)?.sourceKey;
+    if (sourceKey === undefined)
+      return materialCookError(asset.guid, 'declare the material sourceKey in Meta before cooking');
+    const draft = await drafts.get(asset.guid);
+    if (draft === undefined) return materialCookError(asset.guid, 'material cook was not started');
+    if (!draft.ok) return materialCookError(asset.guid, JSON.stringify(draft.error));
+    const projected = await projectNativeMaterial(asset.guid, sourceKey, draft.value, asset.refs);
+    if (!projected.ok) return materialCookError(asset.guid, JSON.stringify(projected.error));
+    const record = validateCookedMaterialRecord(
+      (projected.value.payload as { cooked?: unknown }).cooked,
+    );
+    if (!record.ok || record.value.guid.toLowerCase() !== asset.guid.toLowerCase())
+      return materialCookError(
+        asset.guid,
+        'material cooker did not publish a valid record for this GUID',
+      );
+    const artifacts = { ...asset.artifacts };
+    for (const [path, artifact] of Object.entries(draft.value.artifacts)) {
+      if (path in artifacts)
+        return materialCookError(
+          asset.guid,
+          `material cooker collided with importer artifact ${path}`,
+        );
+      artifacts[path] = artifact;
+    }
+    assets.push({
+      ...asset,
+      payload: projected.value.payload as MaterialAsset,
+      refs: projected.value.refs,
+      artifacts,
+    });
+    for (const path of draft.value.sourceDependencies ?? []) dependencies.add(path);
+    fingerprints.push(`${asset.guid}=${draft.value.inputFingerprint}`);
+  }
+  return {
+    product: { ...product, assets, sourceDependencies: [...dependencies] },
+    fingerprints: fingerprints.sort(),
+  };
+}
+
+function materialCookFailure(error: unknown): ImportErrorType {
+  return error instanceof ImportError
+    ? error
+    : ImportError.internal(
+        'the registered material cooker to finish before source publication',
+        { reason: errorMessage(error) },
+        'repair the imported material or its cooker and rebuild the source package',
+      );
 }
 
 /**
@@ -563,32 +655,28 @@ export async function runImport(
   cookers?: Pick<NativeCookerRegistry, 'get' | 'runDraft'>,
 ): Promise<RunImportResult> {
   // Reserved shader key: orthogonal vite-plugin-shader pipeline owns these.
-  if (meta.importer === SHADER_RESERVED_IMPORTER_KEY) {
+  if (meta.importer === SHADER_RESERVED_IMPORTER_KEY)
     return { ok: true, value: { skipped: 'shader' } };
-  }
 
   const sourceKeyError = validateOutputSourceKeys(meta);
-  if (sourceKeyError !== undefined) return errResult(sourceKeyError);
+  if (sourceKeyError !== undefined) return err(sourceKeyError);
 
-  const declaredSourceKeys = declaredOutputSourceKeys(meta);
+  const declaredSourceKeys = meta.subAssets.flatMap((s) =>
+    s.sourceKey === undefined ? [] : [s.sourceKey],
+  );
   const sourceOverridesResult = validateSourceOverrideMap(meta.sourceOverrides, declaredSourceKeys);
-  if (!sourceOverridesResult.ok) {
-    return errResult(sourceOverrideFailure(sourceOverridesResult.error, declaredSourceKeys));
-  }
+  if (!sourceOverridesResult.ok)
+    return err(sourceOverrideFailure(sourceOverridesResult.error, declaredSourceKeys));
 
   const importer = registry.get(meta.importer);
-  if (importer === undefined) {
-    return errResult(
+  if (importer === undefined)
+    return err(
       new ImportError({
         code: 'importer-not-registered',
         expected: `an importer registered for meta.importer "${meta.importer}"`,
-        detail: {
-          importer: meta.importer,
-          registeredImporters: registry.registeredImporters(),
-        },
+        detail: { importer: meta.importer, registeredImporters: registry.registeredImporters() },
       }),
     );
-  }
 
   const dependencies = new Set<string>();
   const readSource = async (sourcePath: string) => {
@@ -599,67 +687,62 @@ export async function runImport(
       return { ok: false as const, error };
     }
   };
-
-  const readSibling = async (
-    uri: string,
-  ): Promise<
-    | { readonly ok: true; readonly value: Uint8Array }
-    | { readonly ok: false; readonly error: ImportErrorType }
-  > => {
-    let inner:
-      | { readonly ok: true; readonly value: Uint8Array }
-      | { readonly ok: false; readonly error: unknown }
-      | { readonly ok: false; readonly error: ImportErrorType };
+  const readSibling = async (uri: string): Promise<ImportStep<Uint8Array>> => {
+    const siblingPath = joinSiblingPath(meta.source, uri);
+    let inner: Awaited<ReturnType<ImportRunnerFs['readSource']>>;
     try {
       if (fs.readSibling) {
-        dependencies.add(dependencyIdentity(fs, joinSiblingPath(meta.source, uri)));
+        dependencies.add(dependencyIdentity(fs, siblingPath));
         inner = await fs.readSibling(meta.source, uri);
-      } else {
-        inner = await readSource(joinSiblingPath(meta.source, uri));
-      }
+      } else inner = await readSource(siblingPath);
     } catch (error) {
       inner = { ok: false, error };
     }
-    if (inner.ok) {
-      return { ok: true, value: inner.value };
-    }
-    return {
-      ok: false,
-      error: ImportError.readFailed(
-        `readable sibling file "${uri}" co-located with meta.source "${meta.source}"`,
-        uri,
-        sourceReadFailureReason(inner.error),
-      ),
-    };
+    return inner.ok
+      ? { ok: true, value: inner.value }
+      : err(
+          ImportError.readFailed(
+            `readable sibling file "${uri}" co-located with meta.source "${meta.source}"`,
+            uri,
+            sourceReadFailureReason(inner.error),
+          ),
+        );
   };
 
-  const decodeImage: ImportContext['decodeImage'] = hostImageDecoder(fs);
-  const canonicalSourceOverrides = canonicalizeSourceOverrides(sourceOverridesResult.value);
+  const decodeImage: ImportContext['decodeImage'] =
+    fs.decodeImage ??
+    (async () => {
+      throw new Error(
+        'ImportRunnerFs.decodeImage was not provided; gltfImporter texture extraction requires the host (vite-plugin-pack / cli-gltf / test) to bind decodeImage when constructing the ImportRunnerFs',
+      );
+    });
   const ctx: ImportContext = {
     source: meta.source,
     readSource: () => readSource(meta.source),
     readSibling,
     decodeImage,
-    subAssets: importContextSubAssets(meta),
+    subAssets: meta.subAssets.map(({ guid, sourceIndex, sourceKey, kind }) => ({
+      guid,
+      sourceIndex,
+      kind,
+      ...defined({ sourceKey }),
+    })),
     importSettings: meta.importSettings ?? {},
-    ...(canonicalSourceOverrides === undefined
-      ? {}
-      : { sourceOverrides: canonicalSourceOverrides }),
+    ...defined({ sourceOverrides: canonicalizeSourceOverrides(sourceOverridesResult.value) }),
   };
 
   // Probe the source once up-front so a missing/unreadable source surfaces as
   // source-read-failed rather than as an opaque import-internal-error inside
   // the importer (charter P3 precise attribution).
   const sourceProbe = await readSource(meta.source);
-  if (!sourceProbe.ok) {
-    return errResult(
+  if (!sourceProbe.ok)
+    return err(
       ImportError.readFailed(
         `readable source file at meta.source "${meta.source}"`,
         meta.source,
         sourceReadFailureReason(sourceProbe.error),
       ),
     );
-  }
 
   let product: ImportProduct;
   try {
@@ -667,17 +750,17 @@ export async function runImport(
     if (!admitted.ok) return admitted;
     product = admitted.value;
   } catch (e) {
-    return errResult(importerThrowFailure(e, meta));
+    return err(importerThrowFailure(e, meta));
   }
 
   // LOD is a producer-authored MeshAsset fact. Validate it once at the
   // import boundary so malformed coverage never reaches DDC or runtime.
   for (const asset of product.assets) {
     const lodError = meshLodFailure(asset, meta);
-    if (lodError !== undefined) return errResult(lodError);
+    if (lodError !== undefined) return err(lodError);
   }
   const guidError = producedGuidFailure(product.assets, meta);
-  if (guidError !== undefined) return errResult(guidError);
+  if (guidError !== undefined) return err(guidError);
 
   let materialCookFingerprints: readonly string[];
   try {
@@ -687,43 +770,37 @@ export async function runImport(
     if (materialCookFingerprints.length > 0)
       for (const path of product.sourceDependencies) dependencies.add(dependencyIdentity(fs, path));
   } catch (error) {
-    return errResult(materialCookFailure(error));
+    return err(materialCookFailure(error));
   }
 
-  const productWithDependencies = {
-    ...product,
-    sourceDependencies: [...dependencies],
-  };
-  const inputFingerprint = importInputFingerprint(dependencies, materialCookFingerprints);
+  const productWithDependencies = { ...product, sourceDependencies: [...dependencies] };
+  const inputFingerprint = `source:${[...dependencies].sort().join('|')}${materialCookFingerprints.length === 0 ? '' : `|native:${materialCookFingerprints.join('|')}`}`;
   let cookProducts: readonly CookProduct[];
   try {
     cookProducts = await finalizeImportProducts(productWithDependencies, inputFingerprint);
   } catch (e) {
-    return errResult(finalizationFailure(e, meta));
+    return err(
+      ImportError.internal(
+        `importer "${meta.importer}" finalization to produce complete CookProduct digests`,
+        { reason: `finalization/digest: ${errorMessage(e)}` },
+      ),
+    );
   }
   const terminalProduct = createImportProduct({
     ...productWithDependencies,
     refs: productWithDependencies.assets.flatMap((asset) => asset.refs),
-    artifacts: Object.fromEntries(
-      productWithDependencies.assets.flatMap((asset) =>
-        Object.entries(asset.artifacts).map(([key, artifact]) => [
-          `${asset.guid}/${key}`,
-          artifact,
-        ]),
-      ),
-    ),
-    receipts: cookProducts.map((product) => product.receipt),
+    artifacts: flattenAssetArtifacts(productWithDependencies.assets),
+    receipts: cookProducts.map((p) => p.receipt),
     diagnostics: meta.diagnostics ?? [],
     sourceRevision: inputFingerprint,
   });
-  if (!terminalProduct.ok) {
-    return errResult(
+  if (!terminalProduct.ok)
+    return err(
       ImportError.internal(
         'the import product to retain complete terminal producer facts',
         { reason: terminalProduct.error.detail.field },
         'preserve source identity and producer evidence when returning the import product',
       ),
     );
-  }
   return { ok: true, value: { product: terminalProduct.value, cookProducts } };
 }

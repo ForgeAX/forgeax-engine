@@ -3,13 +3,24 @@
 //! All data transfers happen directly via raw pointers into WASM linear memory
 //! (`exports.memory.buffer`) without serde or JS wrapper allocations.
 
-use std::cell::RefCell;
+use std::borrow::Cow;
+use std::cell::UnsafeCell;
+use std::ops::{Deref, DerefMut};
 
 mod ops_ext;
 pub use ops_ext::*;
+mod ops_ext_jobs;
+pub use ops_ext_jobs::*;
+mod mesh_ops;
+pub use mesh_ops::*;
+mod uv_jobs;
+pub use uv_jobs::*;
+mod bake_jobs;
+pub use bake_jobs::*;
 
 use forgeax_modeling_kernel::arena::{Arena, Handle};
 use forgeax_modeling_kernel::bake::correspond::BakeCorrespondenceData;
+use forgeax_modeling_kernel::bake::mesh_maps::{bake_mesh_maps_for_slots, BakeOptions};
 use forgeax_modeling_kernel::error::{KernelError, KernelErrorCode};
 use forgeax_modeling_kernel::geometry::{
     decode_tangent_frame32, encode_tangent_frame32, AttributeFormat, AttributeKind, BuiltMesh,
@@ -20,8 +31,8 @@ use forgeax_modeling_kernel::mesh::{CornerChannelKind, EditMesh};
 use forgeax_modeling_kernel::ops::assembly::{
     append_mesh, array_faces, fill_holes, taper_faces, ArrayMode,
 };
-use forgeax_modeling_kernel::ops::bevel::bevel_edges;
-use forgeax_modeling_kernel::ops::boolean::{boolean_op, BooleanOp};
+use forgeax_modeling_kernel::ops::bevel::{bevel_edges, bevel_in_domain, BevelParams};
+use forgeax_modeling_kernel::ops::boolean::{boolean_mesh, BooleanOp};
 use forgeax_modeling_kernel::ops::primitives::{
     append_box, append_cylinder, append_plane, append_revolve, append_sphere, append_torus,
     mark_edge_flags, rotate_faces, scale_faces, set_material_faces, tag_faces, translate_faces,
@@ -33,8 +44,9 @@ use forgeax_modeling_kernel::ops::sweep::{panel_line_plane, sweep_polyline};
 use forgeax_modeling_kernel::ops::wave2::{delete_faces, flip_faces, mirror, offset, weld};
 use forgeax_modeling_kernel::selector::{decode_fxsl, eval_node, resolve_fxsl};
 use forgeax_modeling_kernel::surface::{
-    blend, blur_gaussian, gen_brick, gen_brushed, gen_perlin_fbm, gen_wood, gen_worley,
-    height_to_normal, invert, levels, BlendMode, ImageBuffer, PbrSurfaceStack, WorleyMode,
+    blend, blur_gaussian, gen_brick, gen_brushed, gen_fbm_at, gen_perlin_fbm, gen_wood,
+    gen_worley, height_to_normal, invert, levels, project_axis, resize_bilinear, BlendMode,
+    ImageBuffer, PbrSurfaceStack, WorleyMode,
 };
 use forgeax_modeling_kernel::uv::{
     auto_uv, pack_uv_skyline, project_uv, unwrap_uv_lscm, ProjectionMode, SeamSource,
@@ -51,6 +63,8 @@ struct KernelRuntime {
     last_error_field: Vec<u8>,
     last_error_reason: Vec<u8>,
     last_bake_bvh: Option<GpuBakeBvhPack>,
+    last_blob: Vec<u8>,
+    last_i32s: Vec<i32>,
 }
 
 // Convert fallible operations to the C ABI once. Each operation retains its own
@@ -71,9 +85,8 @@ fn with_mesh_selection(
     operation: impl FnOnce(&mut EditMesh, &[i32]) -> Result<i32, KernelError>,
 ) -> i32 {
     kernel_status(|rt| {
-        // Copy the caller's index span before the edit can invalidate its storage.
-        let selection = unsafe { read_i32_slice(ptr, count) }.to_vec();
-        operation(rt.mesh_mut(handle)?, &selection)
+        let (mesh, selection) = rt.mesh_selection(handle, ptr, count)?;
+        operation(mesh, &selection)
     })
 }
 
@@ -134,6 +147,27 @@ impl KernelRuntime {
             .ok_or_else(KernelError::invalid_handle)
     }
 
+    fn mesh_selection(
+        &mut self,
+        handle: u64,
+        ptr: u32,
+        count: u32,
+    ) -> Result<(&mut EditMesh, Cow<'_, [i32]>), KernelError> {
+        let source = unsafe { read_i32_slice(ptr, count) };
+        let scratch = self.scratch.as_ptr_range();
+        let span = source.as_ptr_range();
+        // The returned mesh cannot resize the runtime scratch. Other ABI callers can pass the
+        // mesh's own topology, which must survive reallocations and edits during the operation.
+        let selection = if source.is_empty()
+            || (span.start.addr() >= scratch.start.addr() && span.end.addr() <= scratch.end.addr())
+        {
+            Cow::Borrowed(source)
+        } else {
+            Cow::Owned(source.to_vec())
+        };
+        Ok((self.mesh_mut(handle)?, selection))
+    }
+
     fn builder_mut(&mut self, handle: u64) -> Result<&mut MeshBuilderState, KernelError> {
         self.builders
             .get_mut(Handle(handle))
@@ -152,6 +186,8 @@ impl KernelRuntime {
             last_error_field: Vec::new(),
             last_error_reason: Vec::new(),
             last_bake_bvh: None,
+            last_blob: Vec::new(),
+            last_i32s: Vec::new(),
         }
     }
 
@@ -174,8 +210,42 @@ impl KernelRuntime {
     }
 }
 
+/// The kernel runtime behind a cell without a borrow flag. A trap (an abort inside an export)
+/// unwinds no Rust frame, so a `RefCell` would stay borrowed and every later call, `dispose`
+/// included, would trap as well: one failed operation would lock every handle for the life of the
+/// instance. The flag guards nothing here: the module imports no host functions, so an export
+/// never runs inside another and at most one runtime borrow is ever live.
+struct RuntimeCell(UnsafeCell<KernelRuntime>);
+
+struct RuntimeMut<'a>(&'a mut KernelRuntime);
+
+impl Deref for RuntimeMut<'_> {
+    type Target = KernelRuntime;
+    fn deref(&self) -> &KernelRuntime {
+        self.0
+    }
+}
+
+impl DerefMut for RuntimeMut<'_> {
+    fn deref_mut(&mut self) -> &mut KernelRuntime {
+        self.0
+    }
+}
+
+impl RuntimeCell {
+    fn borrow(&self) -> &KernelRuntime {
+        // SAFETY: exports do not re-enter (see the type), so no mutable borrow is live.
+        unsafe { &*self.0.get() }
+    }
+
+    fn borrow_mut(&self) -> RuntimeMut<'_> {
+        // SAFETY: exports do not re-enter (see the type), so this is the only live borrow.
+        RuntimeMut(unsafe { &mut *self.0.get() })
+    }
+}
+
 thread_local! {
-    static RT: RefCell<KernelRuntime> = RefCell::new(KernelRuntime::new());
+    static RT: RuntimeCell = RuntimeCell(UnsafeCell::new(KernelRuntime::new()));
 }
 
 #[no_mangle]
@@ -213,6 +283,26 @@ pub extern "C" fn mk_last_error_reason_ptr() -> u32 {
 #[no_mangle]
 pub extern "C" fn mk_last_error_reason_len() -> u32 {
     RT.with(|rt| rt.borrow().last_error_reason.len() as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn mk_last_blob_ptr() -> u32 {
+    RT.with(|rt| rt.borrow().last_blob.as_ptr() as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn mk_last_blob_len() -> u32 {
+    RT.with(|rt| rt.borrow().last_blob.len() as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn mk_last_i32s_ptr() -> u32 {
+    RT.with(|rt| rt.borrow().last_i32s.as_ptr() as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn mk_last_i32s_len() -> u32 {
+    RT.with(|rt| rt.borrow().last_i32s.len() as u32)
 }
 
 #[no_mangle]
@@ -740,6 +830,16 @@ pub extern "C" fn mk_mesh_set_position(handle: u64, v: i32, x: f64, y: f64, z: f
 }
 
 #[no_mangle]
+pub extern "C" fn mk_mesh_reserve_edges(handle: u64, pairs_ptr: u32, edge_count: u32) -> i32 {
+    kernel_status(|rt| {
+        rt.clear_error();
+        let pairs = unsafe { read_i32_slice(pairs_ptr, edge_count.saturating_mul(2)) }.to_vec();
+        let m = rt.mesh_mut(handle)?;
+        m.reserve_edges(&pairs)
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn mk_mesh_add_face(
     handle: u64,
     verts_ptr: u32,
@@ -748,8 +848,7 @@ pub extern "C" fn mk_mesh_add_face(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let verts = unsafe { read_i32_slice(verts_ptr, vert_count) }.to_vec();
-        let m = rt.mesh_mut(handle)?;
+        let (m, verts) = rt.mesh_selection(handle, verts_ptr, vert_count)?;
         m.add_face(&verts, material)
     })
 }
@@ -984,8 +1083,7 @@ pub extern "C" fn mk_mesh_translate(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let m = rt.mesh_mut(handle)?;
+        let (m, faces) = rt.mesh_selection(handle, faces_ptr, face_count)?;
         translate_faces(m, &faces, [dx, dy, dz]).map(|_| 0)
     })
 }
@@ -1005,8 +1103,7 @@ pub extern "C" fn mk_mesh_scale(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let m = rt.mesh_mut(handle)?;
+        let (m, faces) = rt.mesh_selection(handle, faces_ptr, face_count)?;
         let pivot = if has_pivot != 0 {
             Some([px, py, pz])
         } else {
@@ -1030,8 +1127,7 @@ pub extern "C" fn mk_mesh_rotate(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let m = rt.mesh_mut(handle)?;
+        let (m, faces) = rt.mesh_selection(handle, faces_ptr, face_count)?;
         let pivot = if has_pivot != 0 {
             Some([px, py, pz])
         } else {
@@ -1049,28 +1145,11 @@ pub extern "C" fn mk_mesh_tag_faces(
     name_ptr: u32,
     name_len: u32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
-        let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let name = match unsafe { read_utf8(name_ptr, name_len) } {
-            Ok(s) => s,
-            Err(e) => {
-                rt.set_error(e);
-                return -1;
-            }
-        };
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match tag_faces(m, &faces, &name) {
-            Ok(()) => 0,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        let name = unsafe { read_utf8(name_ptr, name_len) }?;
+        let (mesh, faces) = rt.mesh_selection(handle, faces_ptr, face_count)?;
+        tag_faces(mesh, &faces, &name).map(|_| 0)
     })
 }
 
@@ -1082,28 +1161,11 @@ pub extern "C" fn mk_mesh_set_material(
     slot_ptr: u32,
     slot_len: u32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
-        let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let slot = match unsafe { read_utf8(slot_ptr, slot_len) } {
-            Ok(s) => s,
-            Err(e) => {
-                rt.set_error(e);
-                return -1;
-            }
-        };
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match set_material_faces(m, &faces, &slot) {
-            Ok(()) => 0,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        let slot = unsafe { read_utf8(slot_ptr, slot_len) }?;
+        let (mesh, faces) = rt.mesh_selection(handle, faces_ptr, face_count)?;
+        set_material_faces(mesh, &faces, &slot).map(|_| 0)
     })
 }
 
@@ -1134,8 +1196,7 @@ pub extern "C" fn mk_mesh_extrude(
     kernel_status(|rt| {
         rt.clear_error();
         let mode = region_mode_from_id(region_mode)?;
-        let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let m = rt.mesh_mut(handle)?;
+        let (m, faces) = rt.mesh_selection(handle, faces_ptr, face_count)?;
         let (top, side) = extrude(m, &faces, distance, mode, label)?;
         let out = unsafe { std::slice::from_raw_parts_mut(out_counts_ptr as *mut u32, 2) };
         out[0] = top as u32;
@@ -1157,8 +1218,7 @@ pub extern "C" fn mk_mesh_inset(
     kernel_status(|rt| {
         rt.clear_error();
         let mode = region_mode_from_id(region_mode)?;
-        let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let m = rt.mesh_mut(handle)?;
+        let (m, faces) = rt.mesh_selection(handle, faces_ptr, face_count)?;
         let (inner, rim) = inset(m, &faces, thickness, mode, label)?;
         let out = unsafe { std::slice::from_raw_parts_mut(out_counts_ptr as *mut u32, 2) };
         out[0] = inner as u32;
@@ -1192,8 +1252,7 @@ pub extern "C" fn mk_mesh_subdivide(
                 "invalid subdivision boundary",
             ));
         };
-        let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let m = rt.mesh_mut(handle)?;
+        let (m, faces) = rt.mesh_selection(handle, faces_ptr, face_count)?;
         Ok(subdivide(
             m,
             &faces,
@@ -1261,8 +1320,7 @@ pub extern "C" fn mk_mesh_offset(
     kernel_status(|rt| {
         rt.clear_error();
         let mode = region_mode_from_id(region_mode)?;
-        let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let m = rt.mesh_mut(handle)?;
+        let (m, faces) = rt.mesh_selection(handle, faces_ptr, face_count)?;
         let (top, side) = offset(m, &faces, distance, mode, label)?;
         let out = unsafe { std::slice::from_raw_parts_mut(out_counts_ptr as *mut u32, 2) };
         out[0] = top as u32;
@@ -1297,8 +1355,7 @@ pub extern "C" fn mk_mesh_weld(handle: u64, distance: f64, out_counts_ptr: u32) 
 pub extern "C" fn mk_mesh_flip(handle: u64, faces_ptr: u32, face_count: u32) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let m = rt.mesh_mut(handle)?;
+        let (m, faces) = rt.mesh_selection(handle, faces_ptr, face_count)?;
         Ok(flip_faces(m, &faces)? as i32)
     })
 }
@@ -1307,8 +1364,7 @@ pub extern "C" fn mk_mesh_flip(handle: u64, faces_ptr: u32, face_count: u32) -> 
 pub extern "C" fn mk_mesh_delete(handle: u64, faces_ptr: u32, face_count: u32) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let m = rt.mesh_mut(handle)?;
+        let (m, faces) = rt.mesh_selection(handle, faces_ptr, face_count)?;
         Ok(delete_faces(m, &faces)? as i32)
     })
 }
@@ -1332,8 +1388,7 @@ pub extern "C" fn mk_mesh_uv_project(
             ));
         };
         let ch = corner_channel(channel_id)?;
-        let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let m = rt.mesh_mut(handle)?;
+        let (m, faces) = rt.mesh_selection(handle, faces_ptr, face_count)?;
         Ok(project_uv(m, &faces, proj_mode, axis, scale, ch)? as i32)
     })
 }
@@ -1352,8 +1407,7 @@ pub extern "C" fn mk_mesh_uv_unwrap(
             return Err(KernelError::invalid_value("seams", "invalid seam mode"));
         };
         let ch = corner_channel(channel_id)?;
-        let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let m = rt.mesh_mut(handle)?;
+        let (m, faces) = rt.mesh_selection(handle, faces_ptr, face_count)?;
         Ok(unwrap_uv_lscm(m, &faces, seams, ch)? as i32)
     })
 }
@@ -1372,8 +1426,7 @@ pub extern "C" fn mk_mesh_uv_pack(
     kernel_status(|rt| {
         rt.clear_error();
         let ch = corner_channel(channel_id)?;
-        let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let m = rt.mesh_mut(handle)?;
+        let (m, faces) = rt.mesh_selection(handle, faces_ptr, face_count)?;
         Ok(pack_uv_skyline(
             m,
             &faces,
@@ -1507,7 +1560,59 @@ pub extern "C" fn mk_img_levels(
 ) -> u64 {
     create_image(|rt| {
         let src = rt.image(src_handle)?;
-        Ok(levels(src, in_min, in_max, gamma, out_min, out_max))
+        levels(src, in_min, in_max, gamma, out_min, out_max)
+    })
+}
+
+/// fBm sampled at the object-space point each texel of a baked position map holds.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn mk_img_fbm_at(
+    position_handle: u64,
+    frequency_x: f32,
+    frequency_y: f32,
+    frequency_z: f32,
+    offset_x: f32,
+    offset_y: f32,
+    offset_z: f32,
+    octaves: u32,
+    persistence: f32,
+    seed: u32,
+) -> u64 {
+    create_image(|rt| {
+        let position = rt.image(position_handle)?;
+        gen_fbm_at(
+            position,
+            [frequency_x, frequency_y, frequency_z],
+            [offset_x, offset_y, offset_z],
+            octaves,
+            persistence,
+            seed,
+        )
+    })
+}
+
+/// Dot product of a 3-channel map with an axis, plus a bias, as one channel.
+#[no_mangle]
+pub extern "C" fn mk_img_project(
+    src_handle: u64,
+    axis_x: f32,
+    axis_y: f32,
+    axis_z: f32,
+    bias: f32,
+) -> u64 {
+    create_image(|rt| {
+        let src = rt.image(src_handle)?;
+        project_axis(src, [axis_x, axis_y, axis_z], bias)
+    })
+}
+
+/// Bilinear resample of an image to a new size.
+#[no_mangle]
+pub extern "C" fn mk_img_resize(src_handle: u64, width: u32, height: u32) -> u64 {
+    create_image(|rt| {
+        let src = rt.image(src_handle)?;
+        resize_bilinear(src, width, height)
     })
 }
 
@@ -1515,7 +1620,7 @@ pub extern "C" fn mk_img_levels(
 pub extern "C" fn mk_img_invert(src_handle: u64) -> u64 {
     create_image(|rt| {
         let src = rt.image(src_handle)?;
-        Ok(invert(src))
+        invert(src)
     })
 }
 
@@ -1523,7 +1628,7 @@ pub extern "C" fn mk_img_invert(src_handle: u64) -> u64 {
 pub extern "C" fn mk_img_blur(src_handle: u64, radius: u32) -> u64 {
     create_image(|rt| {
         let src = rt.image(src_handle)?;
-        Ok(blur_gaussian(src, radius))
+        blur_gaussian(src, radius)
     })
 }
 
@@ -1555,6 +1660,72 @@ pub extern "C" fn mk_img_blend(
             Some(rt.image(mask_handle)?)
         };
         blend(base, top, mask, bm, opacity)
+    })
+}
+
+/// Bake a mesh onto its own `uv0` layout (AO, curvature, tangent normal, material mask,
+/// object-space position and smooth normal) directly from an EditMesh handle.
+/// Rasterizes the faces of the `slots_len` material slot ids at `slots_ptr` (every face when
+/// `slots_len` is 0); the whole mesh occludes.
+/// Writes 6 u64 handles at `out_handles_ptr`: [ao, curvature, normal, materialMask, position,
+/// worldNormal] (0 if not requested).
+/// Returns covered texel count (>= 0) or -1 on error.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn mk_mesh_bake_maps(
+    mesh_handle: u64,
+    width: u32,
+    height: u32,
+    maps: u32,
+    ao_samples: u32,
+    ao_max_distance: f64,
+    ao_bias: f64,
+    curvature_gain: f32,
+    curvature_width: f64,
+    gutter_padding: u32,
+    material_slot: i32,
+    smooth_angle_deg: f32,
+    slots_ptr: u32,
+    slots_len: u32,
+    out_handles_ptr: u32,
+) -> i32 {
+    kernel_status(|rt| {
+        rt.clear_error();
+        let slots: &[i32] = if slots_len == 0 {
+            &[]
+        } else {
+            unsafe { read_i32_slice(slots_ptr, slots_len) }
+        };
+        let res = bake_mesh_maps_for_slots(
+            rt.mesh(mesh_handle)?,
+            BakeOptions {
+                width,
+                height,
+                maps,
+                ao_samples,
+                ao_max_distance,
+                ao_bias,
+                curvature_gain,
+                curvature_width,
+                gutter_padding,
+                material_slot,
+                smooth_angle_deg,
+            },
+            slots,
+        )?;
+        let maps = [
+            res.ao,
+            res.curvature,
+            res.normal,
+            res.material_mask,
+            res.position,
+            res.world_normal,
+        ];
+        let out = unsafe { std::slice::from_raw_parts_mut(out_handles_ptr as *mut u64, 6) };
+        for (slot, map) in out.iter_mut().zip(maps) {
+            *slot = map.map(|b| rt.images.insert(b).0).unwrap_or(0);
+        }
+        Ok(res.covered_texels as i32)
     })
 }
 
@@ -1882,15 +2053,13 @@ pub extern "C" fn mk_mesh_append(
                 "cannot append mesh onto itself",
             ));
         }
-        let Some(src_clone) = rt.meshes.get(Handle(src_handle)).cloned() else {
-            return Err(KernelError::invalid_handle());
-        };
-        let Some(dst) = rt.meshes.get_mut(Handle(dst_handle)) else {
-            return Err(KernelError::invalid_handle());
-        };
+        let (dst, source) = rt
+            .meshes
+            .get_mut_and_ref(Handle(dst_handle), Handle(src_handle))
+            .ok_or_else(KernelError::invalid_handle)?;
         Ok(append_mesh(
             dst,
-            &src_clone,
+            source,
             [tx, ty, tz],
             Attribution {
                 label,
@@ -1980,8 +2149,7 @@ pub extern "C" fn mk_mesh_fill_holes(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let edges = unsafe { read_i32_slice(edges_ptr, edge_count) }.to_vec();
-        let m = rt.mesh_mut(handle)?;
+        let (m, edges) = rt.mesh_selection(handle, edges_ptr, edge_count)?;
         let mat_opt = if material < 0 { None } else { Some(material) };
         Ok(fill_holes(
             m,
@@ -2015,8 +2183,7 @@ pub extern "C" fn mk_mesh_taper(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let m = rt.mesh_mut(handle)?;
+        let (m, faces) = rt.mesh_selection(handle, faces_ptr, face_count)?;
         let range = if has_range != 0 { Some([r0, r1]) } else { None };
         let origin = if has_origin != 0 {
             Some([ox, oy, oz])
@@ -2091,8 +2258,7 @@ pub extern "C" fn mk_mesh_panel_line_plane(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let m = rt.mesh_mut(handle)?;
+        let (m, faces) = rt.mesh_selection(handle, faces_ptr, face_count)?;
         let mat_opt = if material < 0 { None } else { Some(material) };
         Ok(panel_line_plane(
             m,
@@ -2123,29 +2289,55 @@ pub extern "C" fn mk_mesh_bevel(
     material: i32,
     label: i32,
     tag: i32,
+    tolerance: f64,
     out_counts_ptr: u32,
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let edges = unsafe { read_i32_slice(edges_ptr, edge_count) }.to_vec();
-        let m = rt.mesh_mut(handle)?;
-        let mat_opt = if material < 0 { None } else { Some(material) };
-        let (bevels, corners) = bevel_edges(
-            m,
-            &edges,
+        let (m, edges) = rt.mesh_selection(handle, edges_ptr, edge_count)?;
+        let params = BevelParams {
             width,
             segments,
-            mat_opt,
-            Attribution {
+            material: if material < 0 { None } else { Some(material) },
+            attribution: Attribution {
                 label,
                 material: 0,
                 tag,
             },
-        )?;
+            tolerance,
+        };
+        let (bevels, corners) = bevel_edges(m, &edges, &params)?;
         let out = unsafe { std::slice::from_raw_parts_mut(out_counts_ptr as *mut u32, 2) };
         out[0] = bevels as u32;
         out[1] = corners as u32;
         Ok(0)
+    })
+}
+
+/// 1 when `mk_mesh_bevel` reproduces the reference operator for this input, 0 when the input is
+/// outside the kernel's bevel domain, -1 on an invalid handle. The mesh is not changed.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn mk_mesh_bevel_in_domain(
+    handle: u64,
+    edges_ptr: u32,
+    edge_count: u32,
+    width: f64,
+    segments: u32,
+    material: i32,
+    tolerance: f64,
+) -> i32 {
+    kernel_status(|rt| {
+        rt.clear_error();
+        let edges = unsafe { read_i32_slice(edges_ptr, edge_count) }.to_vec();
+        let params = BevelParams {
+            width,
+            segments,
+            material: if material < 0 { None } else { Some(material) },
+            attribution: Attribution::default(),
+            tolerance,
+        };
+        Ok(i32::from(bevel_in_domain(rt.mesh(handle)?, &edges, &params)))
     })
 }
 
@@ -2161,13 +2353,11 @@ pub extern "C" fn mk_mesh_boolean(
         let Some(op) = BooleanOp::from_u8(op_id) else {
             return Err(KernelError::invalid_value("op", "invalid boolean op id"));
         };
-        let Some(tool_clone) = rt.meshes.get(Handle(tool_handle)).cloned() else {
-            return Err(KernelError::invalid_handle());
-        };
-        let Some(target) = rt.meshes.get_mut(Handle(target_handle)) else {
-            return Err(KernelError::invalid_handle());
-        };
-        Ok(boolean_op(target, &tool_clone, op, eps)? as i32)
+        let tool = rt.mesh(tool_handle)?;
+        let result = boolean_mesh(rt.mesh(target_handle)?, tool, op, eps)?;
+        let count = result.face_count();
+        *rt.mesh_mut(target_handle)? = result;
+        Ok(count as i32)
     })
 }
 
@@ -2187,8 +2377,7 @@ pub extern "C" fn mk_mesh_uv_auto(
     kernel_status(|rt| {
         rt.clear_error();
         let ch = corner_channel(channel_id)?;
-        let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let m = rt.mesh_mut(handle)?;
+        let (m, faces) = rt.mesh_selection(handle, faces_ptr, face_count)?;
         Ok(auto_uv(
             m,
             &faces,

@@ -394,7 +394,8 @@ export const MESH_ROWS: readonly FalsifierRow[] = [
     expect: 'mesh-inverted',
   },
   {
-    check: 'Model.validateEdgeFlow',
+    check: 'Model.validate',
+    variant: 'edgeFlow',
     pass: () => {
       const m = model();
       m.plane({ width: 1, height: 1, widthSegments: 8, heightSegments: 8 });
@@ -466,7 +467,8 @@ export const MESH_ROWS: readonly FalsifierRow[] = [
     expect: 'feature-loop',
   },
   {
-    check: 'Model.validateShellClearance',
+    check: 'Model.validate',
+    variant: 'shellClearance',
     pass: () => {
       const m = nose(0.05);
       if (m.shell(SHELL_BOTH, { thickness: SHELL_T }).status !== 'ok') throw new Error('shell');
@@ -482,7 +484,8 @@ export const MESH_ROWS: readonly FalsifierRow[] = [
     expect: 'shell-clearance',
   },
   {
-    check: 'Model.validateDrawings',
+    check: 'Model.validate',
+    variant: 'drawings',
     pass: () => {
       const r = boxWithSheet(0.5).validate({ drawing: true, strict: ['drawing'] });
       return { pass: r.pass, codes: checkCodes(r, 'drawing') };

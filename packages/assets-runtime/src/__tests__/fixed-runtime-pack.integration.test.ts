@@ -99,13 +99,13 @@ async function material(
   return { row, fixed, fetcher };
 }
 
-it('decodes retained artifacts from a relative Pack locator in an opaque document', async () => {
+it('decodes retained artifacts from a relative locator after its Catalog view retires', async () => {
   vi.stubGlobal('location', { href: 'about:srcdoc' });
   const registry = new AssetRegistry({ scopeId: 'restored' });
   registry.installDecoder(materialContribution.kind, materialContribution.decoder);
   try {
     const original = await material(root, undefined, undefined, [], '/retained/pack.json');
-    const entries = [original.row];
+    const { proxy: entries, revoke } = Proxy.revocable([original.row], {});
     const source = createCatalogSource({ entries });
     registry.setCatalogSource(source, original.fetcher);
     const output = defined(original.row.publication?.outputs[0]);
@@ -116,6 +116,7 @@ it('decodes retained artifacts from a relative Pack locator in an opaque documen
       source,
       original.fetcher,
     );
+    revoke();
     const { asset } = defined(pins.get(root));
     expect(typeof asset).toBe('function');
     expect((typeof asset === 'function' ? await asset() : asset).kind).toBe('material');

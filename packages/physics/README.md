@@ -584,7 +584,7 @@ do not rely on catching `body-not-found` as control flow.
 
 ## Error Codes
 
-`PhysicsErrorCode` (8 members, closed union). Exhaustive `switch` without `default`. The public re-export is `packages/physics/src/errors.ts`; the union SSOT is `packages/types/src/index.ts`.
+`PhysicsErrorCode` (8 members, closed union). Exhaustive `switch` without `default`. The Physics package re-exports the union defined in `@forgeax/engine-types`.
 
 `moveAndSlide` throws `PhysicsError` with `controller-requires-kinematic` (body is
 not kinematic), `body-not-found` (no Rapier body for the entity), or

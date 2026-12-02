@@ -1,6 +1,6 @@
 import type { Materials } from '@forgeax/engine-render';
 import { err, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
-import { getModelingKernelWasm } from '@forgeax/modeling-kernel';
+import { isModelingKernelExplicitlyInitialized } from '@forgeax/modeling-kernel';
 import { sin } from './dmath';
 import type { ModelingError } from './errors';
 import { kernelErrorToModelingError } from './mesh-store-rust';
@@ -320,7 +320,7 @@ function metal(o: MetalOptions): Result<StandardMaterialOptions, ModelingError> 
     return ok({ baseColor: base, metallic: 1, roughness: brushed ? 0.3 : 0.45 });
   }
   let packedNormal: Result<TextureAsset, ModelingError>;
-  if (getModelingKernelWasm() !== undefined) {
+  if (isModelingKernelExplicitlyInitialized()) {
     const heightBuf = brushed
       ? generateBrushed({ width: SIZE, height: SIZE, scaleU: 4, scaleV: 96, seed: 11 })
       : generatePerlinFbm({ width: SIZE, height: SIZE, scaleX: 16, octaves: 4, seed: 17 });

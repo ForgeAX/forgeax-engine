@@ -39,9 +39,9 @@ export interface TurretParams {
 export const TURRET_LODS = {
   maxError: 0.004,
   levels: [
-    { triangleRatio: 0.5, screenCoverage: 0.5 },
-    { triangleRatio: 0.25, screenCoverage: 0.2, maxError: 0.015 },
-    { triangleRatio: 0.1, screenCoverage: 0.08, maxError: 0.04 },
+    { triangleRatio: 0.5, screenSize: 0.25 },
+    { triangleRatio: 0.25, screenSize: 0.1, maxError: 0.015 },
+    { triangleRatio: 0.1, screenSize: 0.04, maxError: 0.04 },
   ],
 } as const;
 

@@ -11,75 +11,33 @@ import { FrameRecorder } from '../command-stream.js';
 import type {
   FrameSubmitReceipt,
   KernelBackendKind,
-  KernelBufferDesc,
   KernelCullParams,
   KernelCullSummary,
-  KernelMaterialDesc,
-  KernelMeshDesc,
-  KernelSamplerDesc,
-  KernelShaderProgramDesc,
-  KernelTextureDesc,
-  KernelVisibleLightSummary,
+  KernelOwnedAssetApi,
 } from '../contract.js';
-import {
-  type DynamicTextureDesc,
-  type DynamicTextureUploadSource,
-  isByteDynamicSource,
-} from '../dynamic-texture.js';
+import { isByteDynamicSource } from '../dynamic-texture.js';
 import { type KernelError, kernelErr, ok, type Result } from '../errors.js';
 import type {
   BufferId,
-  CullId,
   DynamicTextureId,
-  LightId,
   MaterialId,
   MeshId,
-  RenderObjectId,
   SamplerId,
   ShaderProgramId,
   TextureId,
 } from '../handles.js';
+import {
+  kernelMat4Invert,
+  kernelMat4LookAt,
+  kernelMat4Multiply,
+  kernelMat4Ortho,
+  kernelMat4Perspective,
+  packKernelMeshChannels,
+  packKernelSkinnedMeshChannels,
+} from '../pipeline/math.js';
+import { KernelStandardSceneRenderer } from '../pipeline/standard-renderer.js';
+import type { KernelStandardRendererOptions } from '../pipeline/types.js';
 import { SceneDeltaWriter } from '../scene-delta.js';
-
-interface NativeVisibleLightJs {
-  readonly lightId: number;
-  readonly kind: number;
-  readonly castShadow: boolean;
-  readonly cascadeCount: number;
-  readonly screenCoverage: number;
-}
-
-interface NativeCullSummaryJs {
-  readonly cullId: number;
-  readonly candidateCount: number;
-  readonly visibleOpaqueCount: number;
-  readonly visibleMaskedCount: number;
-  readonly visibleTransparentCount: number;
-  readonly visibleShadowCasterCount: number;
-  readonly visibleBoundsMin: readonly number[];
-  readonly visibleBoundsMax: readonly number[];
-  readonly visibleLights: readonly NativeVisibleLightJs[];
-}
-
-interface NativeFrameReceiptJs {
-  readonly frameId: number;
-  readonly sceneRevision: number;
-  readonly submittedPassCount: number;
-  readonly mergedPassCount: number;
-  readonly submittedDrawCount: number;
-  readonly submittedIndirectCount: number;
-  readonly pendingPipelineCount: number;
-  readonly firstMissingObjectId: number;
-  readonly firstMissingSubmesh: number;
-  readonly poolTextureCount: number;
-  readonly poolAllocations: number;
-  readonly poolReuses: number;
-  readonly executedPasses: number;
-  readonly planUs: number;
-  readonly encodeSubmitUs: number;
-  readonly resolvedPhysicalCommands: Uint32Array;
-  readonly submittedBitmap: Uint32Array;
-}
 
 export interface NativeReadbackTexture {
   readonly width: number;
@@ -179,6 +137,7 @@ interface NativeAddonHandle {
   setPointerLock(locked: boolean): boolean;
   setImeArea(area?: number[] | null): number;
   createMesh(descJson: string, vertexBytes: Uint8Array, indexBytes?: Uint8Array): number;
+  updateMeshVertices?(id: number, vertexBytes: Uint8Array): void;
   destroyMesh(id: number): void;
   createTexture(descJson: string, initialBytes?: Uint8Array): number;
   destroyTexture(id: number): void;
@@ -199,7 +158,10 @@ interface NativeAddonHandle {
   registerShaderProgram(descJson: string): number;
   destroyShaderProgram(id: number): void;
   createMaterial(descJson: string, initialParamBytes: Uint8Array): number;
+  updateMaterialParams?(id: number, paramBytes: Uint8Array): void;
   destroyMaterial(id: number): void;
+  setSkinJoints?(slotOffset: number, jointMatrices: Float32Array): void;
+  supportsScene4Bgl?(): boolean;
   commitSceneDelta(bytes: Uint8Array): number;
   beginFrame(frameId: number, width: number, height: number): void;
   cull(
@@ -208,8 +170,11 @@ interface NativeAddonHandle {
     layerMask: number,
     flags: number,
     lodBias: number,
-  ): NativeCullSummaryJs;
-  submitFrameSync(inputCmds: Uint32Array, uniformBytes: Uint8Array): NativeFrameReceiptJs;
+  ): KernelCullSummary;
+  submitFrameSync(
+    inputCmds: Uint32Array,
+    uniformBytes: Uint8Array,
+  ): Omit<NativeFrameReceipt, 'status'>;
   submitPipelinedFrameAsync(
     frameId: number,
     width: number,
@@ -486,37 +451,7 @@ export interface NativeFrameReceipt extends FrameSubmitReceipt {
   readonly encodeSubmitUs: number;
 }
 
-export interface NativeKernelAssetApi {
-  createMesh(
-    desc: KernelMeshDesc,
-    vertexBytes: Uint8Array,
-    indexBytes?: Uint8Array,
-  ): Result<MeshId, KernelError>;
-  destroyMesh(id: MeshId): Result<void, KernelError>;
-  createTexture(desc: KernelTextureDesc, initialBytes?: Uint8Array): Result<TextureId, KernelError>;
-  destroyTexture(id: TextureId): Result<void, KernelError>;
-  createDynamicTexture(desc: DynamicTextureDesc): Result<DynamicTextureId, KernelError>;
-  uploadDynamicTexture(
-    id: DynamicTextureId,
-    revision: number,
-    width: number,
-    height: number,
-    source: DynamicTextureUploadSource,
-  ): Result<boolean, KernelError>;
-  destroyDynamicTexture(id: DynamicTextureId): Result<void, KernelError>;
-  createBuffer(desc: KernelBufferDesc, initialBytes?: Uint8Array): Result<BufferId, KernelError>;
-  writeBuffer(id: BufferId, offset: number, bytes: Uint8Array): Result<void, KernelError>;
-  destroyBuffer(id: BufferId): Result<void, KernelError>;
-  createSampler(desc: KernelSamplerDesc): Result<SamplerId, KernelError>;
-  destroySampler(id: SamplerId): Result<void, KernelError>;
-  registerShaderProgram(desc: KernelShaderProgramDesc): Result<ShaderProgramId, KernelError>;
-  destroyShaderProgram(id: ShaderProgramId): Result<void, KernelError>;
-  createMaterial(
-    desc: KernelMaterialDesc,
-    initialParamBytes: Uint8Array,
-  ): Result<MaterialId, KernelError>;
-  destroyMaterial(id: MaterialId): Result<void, KernelError>;
-}
+export interface NativeKernelAssetApi extends KernelOwnedAssetApi {}
 
 /**
  * Native Rust wgpu 30 RenderKernel running on a dedicated OS render thread via napi-rs.
@@ -526,7 +461,7 @@ export interface NativeKernelAssetApi {
 export class NativeRenderKernel {
   readonly backendKind: KernelBackendKind = 'rust-wgpu-native';
   readonly mode = 'native' as const;
-  readonly supportsScene4Bgl = true;
+  readonly supportsScene4Bgl: boolean;
   readonly version: string;
   readonly assets: NativeKernelAssetApi;
 
@@ -544,12 +479,22 @@ export class NativeRenderKernel {
       maxInFlight,
       window !== undefined ? JSON.stringify(window) : null,
     );
+    this.supportsScene4Bgl = this.handle.supportsScene4Bgl?.() ?? true;
+    const updateMeshVertices = this.handle.updateMeshVertices?.bind(this.handle);
+    const updateMaterialParams = this.handle.updateMaterialParams?.bind(this.handle);
+    const setSkinJoints = this.handle.setSkinJoints?.bind(this.handle);
     this.assets = {
       createMesh: (desc, vertexBytes, indexBytes) =>
         this.wrap(
           'createMesh',
           () => this.handle.createMesh(JSON.stringify(desc), vertexBytes, indexBytes) as MeshId,
         ),
+      ...(updateMeshVertices === undefined
+        ? {}
+        : {
+            updateMeshVertices: (id: MeshId, bytes: Uint8Array) =>
+              this.wrap('updateMeshVertices', () => updateMeshVertices(id, bytes)),
+          }),
       destroyMesh: (id) => this.wrap('destroyMesh', () => this.handle.destroyMesh(id)),
       createTexture: (desc, initialBytes) =>
         this.wrap(
@@ -609,7 +554,19 @@ export class NativeRenderKernel {
           'createMaterial',
           () => this.handle.createMaterial(JSON.stringify(desc), initialParamBytes) as MaterialId,
         ),
+      ...(updateMaterialParams === undefined
+        ? {}
+        : {
+            updateMaterialParams: (id: MaterialId, paramBytes: Uint8Array) =>
+              this.wrap('updateMaterialParams', () => updateMaterialParams(id, paramBytes)),
+          }),
       destroyMaterial: (id) => this.wrap('destroyMaterial', () => this.handle.destroyMaterial(id)),
+      ...(setSkinJoints === undefined
+        ? {}
+        : {
+            setSkinJoints: (slotOffset: number, jointMatrices: Float32Array) =>
+              this.wrap('setSkinJoints', () => setSkinJoints(slotOffset, jointMatrices)),
+          }),
     };
   }
 
@@ -657,41 +614,16 @@ export class NativeRenderKernel {
     this.camScratch[0] = params.cameraPos[0];
     this.camScratch[1] = params.cameraPos[1];
     this.camScratch[2] = params.cameraPos[2];
-    return this.wrap('cull', () => {
-      const s = this.handle.cull(
+    // N-API already transfers detached JS arrays, including both three-component bounds.
+    return this.wrap('cull', () =>
+      this.handle.cull(
         params.viewProj,
         this.camScratch,
         params.layerMask ?? 0xffff_ffff,
         params.flags ?? 0,
         params.lodBias ?? 0,
-      );
-      const visibleLights: KernelVisibleLightSummary[] = s.visibleLights.map((l) => ({
-        lightId: l.lightId as LightId,
-        kind: l.kind as 0 | 1 | 2,
-        castShadow: l.castShadow,
-        cascadeCount: l.cascadeCount,
-        screenCoverage: l.screenCoverage,
-      }));
-      return {
-        cullId: s.cullId as CullId,
-        candidateCount: s.candidateCount,
-        visibleOpaqueCount: s.visibleOpaqueCount,
-        visibleMaskedCount: s.visibleMaskedCount,
-        visibleTransparentCount: s.visibleTransparentCount,
-        visibleShadowCasterCount: s.visibleShadowCasterCount,
-        visibleBoundsMin: [
-          s.visibleBoundsMin[0] ?? 0,
-          s.visibleBoundsMin[1] ?? 0,
-          s.visibleBoundsMin[2] ?? 0,
-        ],
-        visibleBoundsMax: [
-          s.visibleBoundsMax[0] ?? 0,
-          s.visibleBoundsMax[1] ?? 0,
-          s.visibleBoundsMax[2] ?? 0,
-        ],
-        visibleLights,
-      };
-    });
+      ),
+    );
   }
 
   submitFrame(recorder: FrameRecorder): Result<NativeFrameReceipt, KernelError> {
@@ -706,7 +638,7 @@ export class NativeRenderKernel {
         submittedDrawCount: r.submittedDrawCount,
         submittedIndirectCount: r.submittedIndirectCount,
         pendingPipelineCount: r.pendingPipelineCount,
-        firstMissingObjectId: r.firstMissingObjectId as RenderObjectId | 0,
+        firstMissingObjectId: r.firstMissingObjectId,
         firstMissingSubmesh: r.firstMissingSubmesh,
         poolTextureCount: r.poolTextureCount,
         poolAllocations: r.poolAllocations,
@@ -887,34 +819,105 @@ export function createNativeRenderKernel(
   }
 }
 
+export interface NativeStandardSceneRendererOptions
+  extends CreateNativeRenderKernelOptions,
+    Omit<
+      KernelStandardRendererOptions,
+      'outputFormat' | 'uiOverlayAlphaMode' | 'retainForRecovery'
+    > {
+  readonly headless?: boolean | undefined;
+  readonly uiOverlayAlphaMode?: 'premultiplied' | 'straight' | undefined;
+  readonly retainForRecovery?: boolean | undefined;
+}
+
+export interface NativeStandardSceneSession {
+  readonly kernel: NativeRenderKernel;
+  readonly renderer: KernelStandardSceneRenderer;
+  readonly headless: boolean;
+  dispose(): void;
+}
+
+/**
+ * Creates a `NativeRenderKernel` (dedicated Rust wgpu 30 OS render thread) paired with the unified
+ * `KernelStandardSceneRenderer` configured for desktop native rendering, straight-alpha UI overlay,
+ * and lossless GPU device-loss recovery.
+ */
+export function createNativeStandardSceneRenderer(
+  options?: NativeStandardSceneRendererOptions,
+): Result<NativeStandardSceneSession, KernelError> {
+  const headless = options?.headless ?? options?.window === undefined;
+  const kernelRes = createNativeRenderKernel({
+    maxInFlight: options?.maxInFlight ?? 2,
+    ...(options?.addonPath !== undefined ? { addonPath: options.addonPath } : {}),
+    ...(!headless && options?.window !== undefined ? { window: options.window } : {}),
+  });
+  if (!kernelRes.ok) return kernelRes;
+  const kernel = kernelRes.value;
+
+  const initStatsRes = kernel.getThreadStats();
+  if (!initStatsRes.ok) {
+    kernel.dispose();
+    return initStatsRes;
+  }
+  const surfaceFormat = (initStatsRes.value.surfaceFormat ?? 'bgra8unorm') as GPUTextureFormat;
+  const rendererRes = KernelStandardSceneRenderer.create(kernel, {
+    headless,
+    outputFormat: headless ? 'rgba8unorm' : surfaceFormat,
+    shadowMapSize: options?.shadowMapSize ?? 1024,
+    defaultClearColor: options?.defaultClearColor ?? [0.05, 0.08, 0.14, 1],
+    defaultAmbientColor: options?.defaultAmbientColor ?? [0.14, 0.17, 0.22],
+    uiOverlayAlphaMode: options?.uiOverlayAlphaMode ?? 'straight',
+    retainForRecovery: options?.retainForRecovery ?? true,
+    ...(options?.hdrFormat !== undefined ? { hdrFormat: options.hdrFormat } : {}),
+  });
+  if (!rendererRes.ok) {
+    kernel.dispose();
+    return rendererRes;
+  }
+  const renderer = rendererRes.value;
+  let disposed = false;
+  return ok({
+    kernel,
+    renderer,
+    headless,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      renderer.dispose();
+      kernel.dispose();
+    },
+  });
+}
+
 export type { KernelError } from '../errors.js';
+export type {
+  KernelResourceKey,
+  KernelStandardBloomInput,
+  KernelStandardCameraInput,
+  KernelStandardCustomShaderOptions,
+  KernelStandardFogInput,
+  KernelStandardFrameInput,
+  KernelStandardIncrementalFrameInput,
+  KernelStandardLightInput,
+  KernelStandardMaterialInput,
+  KernelStandardMeshInput,
+  KernelStandardPipelineFrame,
+  KernelStandardRendererOptions,
+  KernelStandardRenderObjectInput,
+  KernelStandardSceneStats,
+  KernelStandardSkyboxInput,
+  KernelStandardSkylightInput,
+  KernelStandardSubmeshInput,
+  KernelStandardTextureInput,
+  KernelStandardWitnessFrameResult,
+} from '../pipeline/types.js';
 export {
-  createDesktopNativeSceneRenderer,
-  type DesktopBloomInput,
-  type DesktopCameraInput,
-  type DesktopCustomShaderOptions,
-  type DesktopFogInput,
-  type DesktopFrameInput,
-  type DesktopIncrementalFrameInput,
-  type DesktopLightInput,
-  type DesktopMaterialInput,
-  type DesktopMeshInput,
-  DesktopNativeSceneRenderer,
-  type DesktopNativeSceneRendererOptions,
-  type DesktopRenderObjectInput,
-  type DesktopResourceKey,
-  type DesktopSceneStats,
-  type DesktopSkyboxInput,
-  type DesktopSkylightInput,
-  type DesktopSubmeshInput,
-  type DesktopTextureInput,
-  type DesktopWitnessFrameResult,
-  desktopMat4Invert,
-  desktopMat4LookAt,
-  desktopMat4Multiply,
-  desktopMat4Ortho,
-  desktopMat4Perspective,
-  packDesktopMeshVertices,
-  packDesktopSkinnedMeshVertices,
-} from './desktop-scene-renderer.js';
-export type { DesktopFeatureFrameContext } from './feature-host.js';
+  KernelStandardSceneRenderer,
+  kernelMat4Invert,
+  kernelMat4LookAt,
+  kernelMat4Multiply,
+  kernelMat4Ortho,
+  kernelMat4Perspective,
+  packKernelMeshChannels,
+  packKernelSkinnedMeshChannels,
+};

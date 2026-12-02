@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,13 +10,14 @@ import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 import { expect, it } from 'vitest';
 import { discoverPluginAssets } from '../plugin-assets.js';
 import { compileNodePluginPrograms } from '../plugin-programs-node.js';
+import { staticPackProgramsSource } from '../static-pack-programs.js';
 
 it('archives existing static plugins and tools, then mounts them in a fresh process without the source or compiler output', async () => {
   const largeText = 'compiled-program-data-\ud800\u0000'.repeat(16384);
   const largeTextSha256 = createHash('sha256')
     .update(Buffer.from(largeText, 'utf16le'))
     .digest('hex');
-  const directory = await mkdtemp(resolve(tmpdir(), 'forgeax-static-archive-'));
+  const directory = await realpath(await mkdtemp(resolve(tmpdir(), 'forgeax-static-archive-')));
   try {
     const project = resolve(directory, 'original');
     const restored = resolve(directory, 'restored');
@@ -34,6 +35,9 @@ it('archives existing static plugins and tools, then mounts them in a fresh proc
       );
     }
     await mkdir(resolve(project, 'assets'));
+    const taskProgram = resolve(project, 'assets/revision.program.mjs');
+    const capturedTask = "export default 'captured-task-revision';";
+    await writeFile(taskProgram, capturedTask);
     await writeFile(
       resolve(project, 'assets/shared.js'),
       `
@@ -47,6 +51,7 @@ it('archives existing static plugins and tools, then mounts them in a fresh proc
       `
       import { registerAssetTools } from '@forgeax/engine/plugin';
       import { Transform } from '@forgeax/engine/scene';
+      import './revision.program.mjs';
       import { Tag, state } from './shared.js';
       globalThis.archiveEvaluations = (globalThis.archiveEvaluations ?? 0) + 1;
       export default { inject: ['world', 'toolApi', 'probe'], apply(ctx) {
@@ -114,21 +119,24 @@ it('archives existing static plugins and tools, then mounts them in a fresh proc
     const records = [...inventory.assets.values()];
     const root = records.find((item) => item.sourceKey === 'behavior');
     if (!root) throw new Error('missing root plugin');
-    const compiled = await compileNodePluginPrograms(
-      {
-        root: project,
-        id: 'archive-test',
-        name: 'Archive test',
-        roots: { host: root.definition.guid },
-        assetRoots: ['assets'],
-        assetLibraries: [],
-        packageJson: {},
-      },
-      'host',
-      inventory,
-      temporary,
-    );
+    const facts = {
+      root: project,
+      id: 'archive-test',
+      name: 'Archive test',
+      roots: { host: root.definition.guid },
+      assetRoots: ['assets'],
+      assetLibraries: [],
+      packageJson: {},
+    };
+    const compiled = await compileNodePluginPrograms(facts, 'host', inventory, temporary);
     expect(Buffer.byteLength(await readFile(compiled.entry, 'utf8'))).toBeLessThan(16 * 1024);
+    await writeFile(taskProgram, "export default 'next-task-revision';");
+    const hostSource = await staticPackProgramsSource(
+      { ...facts, roots: { engine: root.definition.guid, frontend: root.definition.guid } },
+      inventory,
+    );
+    expect(hostSource).toContain(capturedTask);
+    expect(hostSource).not.toContain('next-task-revision');
     const packageUrl = 'https://original.invalid/behavior.pack.json';
     const publication = createRuntimePackPublication({
       scopeId: 'original',

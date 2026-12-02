@@ -1,3 +1,4 @@
+import { isStandardPbrMaterialShader } from '../pbr-pipeline';
 import type { CameraSnapshot } from '../render-contract';
 /**
  * Consumer-only SSR M0 admission.
@@ -10,22 +11,23 @@ import type { CameraSnapshot } from '../render-contract';
 import {
   R32FLOAT_MIP_SAMPLED_RENDER_PROFILE,
   R32FLOAT_RENDER_PROBE_STAGES,
-  type RhiDevice,
   type RhiTextureFormatCapabilityReceipt,
   validateR32FloatReceipt,
 } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import type { ScreenSpaceReflectionData } from '../components/screen-space-reflection';
+import { definedProps } from '../gpu-resource';
 import type { ReflectionFallbackReceipt } from '../inspection-types';
 import type {
   SsrConfigField,
   SsrConfigInvalidError,
   SsrConfigRange,
   SsrOwnerRecoveryAction,
+  SsrSceneInputWithheld,
+  SsrSceneInputWithheldReason,
   SsrSpatialUnavailableReason,
   SsrUnavailableError,
 } from './errors';
-import type { SsrAdmissionIdentity } from './identity';
 
 export const SSR_FORMAT_PROFILE = 'r32float-mip-sampled-storage' as const;
 
@@ -40,7 +42,13 @@ export const SSR_FORMAT_STAGES = Object.freeze([
   'readback',
 ] as const);
 
-export type { SsrAdmissionIdentity } from './identity';
+/** Exact build identity shared by the producer, RHI and SSR consumer. */
+export type SsrAdmissionIdentity = Readonly<{
+  readonly sourceHead: string;
+  readonly sourceTree: string;
+  readonly lockSha256: string;
+  readonly buildSha256: string;
+}>;
 
 /**
  * The admission input is the real renderer owner receipt plus the one
@@ -96,23 +104,15 @@ export interface SsrAdmissionFailure {
   }>;
 }
 
-export type SsrAdmissionResult =
-  | {
-      readonly status: 'admitted';
-      readonly identity: SsrAdmissionIdentity | undefined;
-      readonly generation: number;
-      readonly work: SsrAdmissionWork;
-      readonly budget: SsrAdmissionBudget;
-      readonly failure?: undefined;
-    }
-  | {
-      readonly status: 'fallback-only';
-      readonly identity: SsrAdmissionIdentity | undefined;
-      readonly generation: number;
-      readonly work: SsrAdmissionWork;
-      readonly budget: SsrAdmissionBudget;
-      readonly failure: SsrAdmissionFailure;
-    };
+export type SsrAdmissionResult = {
+  readonly identity: SsrAdmissionIdentity | undefined;
+  readonly generation: number;
+  readonly work: SsrAdmissionWork;
+  readonly budget: SsrAdmissionBudget;
+} & (
+  | { readonly status: 'admitted'; readonly failure?: undefined }
+  | { readonly status: 'fallback-only'; readonly failure: SsrAdmissionFailure }
+);
 
 export interface SsrAdmissionInput {
   readonly requested: boolean;
@@ -209,16 +209,9 @@ function failure(
 }
 
 function recoveryActionFor(code: SsrAdmissionFailure['code']): SsrOwnerRecoveryAction {
-  switch (code) {
-    case 'ssr-reflection-fallback-unavailable':
-    case 'ssr-receipt-identity-mismatch':
-      return 'rebuild';
-    case 'ssr-not-requested':
-    case 'ssr-format-unavailable':
-    case 'ssr-temporal-unavailable':
-    case 'ssr-receipt-stale':
-      return 'retry';
-  }
+  return code === 'ssr-reflection-fallback-unavailable' || code === 'ssr-receipt-identity-mismatch'
+    ? 'rebuild'
+    : 'retry';
 }
 
 function receiptFailure(
@@ -236,6 +229,8 @@ function receiptFailure(
   );
 }
 
+const isNonNegInt = (n: number): boolean => Number.isInteger(n) && n >= 0;
+
 function validFallback(receipt: SsrReflectionFallbackReceipt | undefined): boolean {
   return (
     receipt !== undefined &&
@@ -247,15 +242,12 @@ function validFallback(receipt: SsrReflectionFallbackReceipt | undefined): boole
     (receipt.extent === undefined ||
       (receipt.extent.length === 3 &&
         receipt.extent.every((value) => Number.isFinite(value) && value > 0))) &&
-    Number.isInteger(receipt.sourceGeneration) &&
-    receipt.sourceGeneration >= 0 &&
-    Number.isInteger(receipt.projectionGeneration) &&
-    receipt.projectionGeneration >= 0 &&
-    Number.isInteger(receipt.deviceGeneration) &&
-    receipt.deviceGeneration >= 0 &&
+    isNonNegInt(receipt.sourceGeneration) &&
+    isNonNegInt(receipt.projectionGeneration) &&
+    isNonNegInt(receipt.deviceGeneration) &&
     receipt.brdfSignature === 'standard-pbr-ibl-v1' &&
-    ((receipt.source === 'probe' && (receipt.state === 'active' || receipt.state === 'lkg')) ||
-      (receipt.source === 'skylight' && (receipt.state === 'active' || receipt.state === 'lkg')) ||
+    (((receipt.source === 'probe' || receipt.source === 'skylight') &&
+      (receipt.state === 'active' || receipt.state === 'lkg')) ||
       (receipt.source === 'neutral' && receipt.state === 'neutral'))
   );
 }
@@ -266,17 +258,16 @@ function validFormat(receipt: SsrFormatReceipt | undefined): boolean {
       receipt?.profile !== R32FLOAT_MIP_SAMPLED_RENDER_PROFILE) ||
     receipt.verdict !== 'admitted' ||
     receipt.evidence !== 'real' ||
-    !Number.isInteger(receipt.deviceGeneration) ||
-    receipt.deviceGeneration < 0
+    !isNonNegInt(receipt.deviceGeneration)
   ) {
     return false;
   }
+  const stages =
+    receipt.profile === R32FLOAT_MIP_SAMPLED_RENDER_PROFILE
+      ? R32FLOAT_RENDER_PROBE_STAGES
+      : SSR_FORMAT_STAGES;
   if (
-    !(
-      receipt.profile === R32FLOAT_MIP_SAMPLED_RENDER_PROFILE
-        ? R32FLOAT_RENDER_PROBE_STAGES
-        : SSR_FORMAT_STAGES
-    ).every((stage) =>
+    !stages.every((stage) =>
       receipt.stages.some((entry) => entry.stage === stage && entry.verdict === 'admitted'),
     )
   ) {
@@ -286,88 +277,88 @@ function validFormat(receipt: SsrFormatReceipt | undefined): boolean {
 }
 
 function validTemporal(receipt: SsrTemporalReceipt | undefined): boolean {
-  return (
-    receipt?.successfulSubmit === true &&
-    Number.isInteger(receipt.generation) &&
-    receipt.generation >= 0
-  );
+  return receipt?.successfulSubmit === true && isNonNegInt(receipt.generation);
 }
 
 export function admitSsrM0(input: SsrAdmissionInput): SsrAdmissionResult {
-  if (!input.requested) {
-    return blocked(
-      input.identity,
-      failure('ssr-not-requested', 'consumer', 'request SSR before evaluating M0 admission'),
+  const block = (
+    code: SsrAdmissionFailure['code'],
+    owner: SsrAdmissionFailure['detail']['owner'],
+    hint: string,
+    generation = 0,
+    detail?: Omit<SsrAdmissionFailure['detail'], 'owner' | 'action'>,
+  ) => blocked(input.identity, failure(code, owner, hint, detail), generation);
+  const checkReceipt = <R extends { readonly identity: SsrAdmissionIdentity }>(
+    receipt: R | undefined,
+    owner: SsrAdmissionFailure['detail']['owner'],
+    code: SsrAdmissionFailure['code'],
+    invalidHint: string,
+    valid: (value: R) => boolean,
+    generation: number,
+  ): SsrAdmissionResult | undefined =>
+    receipt === undefined
+      ? undefined
+      : (receiptFailure(input, receipt, owner) ??
+        (valid(receipt) ? undefined : block(code, owner, invalidHint, generation)));
+
+  if (!input.requested)
+    return block('ssr-not-requested', 'consumer', 'request SSR before evaluating M0 admission');
+  const fallback = input.reflectionFallback;
+  if (fallback === undefined)
+    return block(
+      'ssr-reflection-fallback-unavailable',
+      'producer',
+      'use LKG, Skylight, or neutral',
     );
-  }
-  if (input.reflectionFallback === undefined) {
-    return blocked(
-      input.identity,
-      failure('ssr-reflection-fallback-unavailable', 'producer', 'use LKG, Skylight, or neutral'),
+  const gen = fallback.projectionGeneration;
+  const fallbackErr = checkReceipt(
+    fallback,
+    'producer',
+    'ssr-reflection-fallback-unavailable',
+    'inspect and rebuild the producer receipt',
+    validFallback,
+    gen,
+  );
+  if (fallbackErr !== undefined) return fallbackErr;
+  if (input.format === undefined)
+    return block(
+      'ssr-format-unavailable',
+      'format',
+      'probe the exact format profile for this device',
+      gen,
     );
-  }
-  const fallbackIdentityFailure = receiptFailure(input, input.reflectionFallback, 'producer');
-  if (fallbackIdentityFailure !== undefined) return fallbackIdentityFailure;
-  if (!validFallback(input.reflectionFallback)) {
-    return blocked(
-      input.identity,
-      failure(
-        'ssr-reflection-fallback-unavailable',
-        'producer',
-        'inspect and rebuild the producer receipt',
-      ),
-      input.reflectionFallback.projectionGeneration,
-    );
-  }
-  if (input.format === undefined) {
-    return blocked(
-      input.identity,
-      failure('ssr-format-unavailable', 'format', 'probe the exact format profile for this device'),
-      input.reflectionFallback.projectionGeneration,
-    );
-  }
-  const formatIdentityFailure = receiptFailure(input, input.format, 'format');
-  if (formatIdentityFailure !== undefined) return formatIdentityFailure;
-  if (!validFormat(input.format)) {
-    return blocked(
-      input.identity,
-      failure('ssr-format-unavailable', 'format', 'complete the full r32float profile probe'),
-      input.reflectionFallback.projectionGeneration,
-    );
-  }
+  const formatErr = checkReceipt(
+    input.format,
+    'format',
+    'ssr-format-unavailable',
+    'complete the full r32float profile probe',
+    validFormat,
+    gen,
+  );
+  if (formatErr !== undefined) return formatErr;
   // Prior submitted history is optional for fresh spatial SSR. If supplied,
   // its identity and validity still obey the temporal owner's contract.
-  const temporalIdentityFailure =
-    input.temporal === undefined ? undefined : receiptFailure(input, input.temporal, 'temporal');
-  if (temporalIdentityFailure !== undefined) return temporalIdentityFailure;
-  if (input.temporal !== undefined && !validTemporal(input.temporal)) {
-    return blocked(
-      input.identity,
-      failure('ssr-temporal-unavailable', 'temporal', 'inspect and rebuild the temporal receipt'),
-      input.reflectionFallback.projectionGeneration,
+  const temporalErr = checkReceipt(
+    input.temporal,
+    'temporal',
+    'ssr-temporal-unavailable',
+    'inspect and rebuild the temporal receipt',
+    validTemporal,
+    gen,
+  );
+  if (temporalErr !== undefined) return temporalErr;
+  if (input.previousGeneration !== undefined && input.previousGeneration !== gen)
+    return block(
+      'ssr-receipt-stale',
+      'consumer',
+      'discard stale completion and reinspect the owners',
+      gen,
+      { generation: gen },
     );
-  }
-  if (
-    input.previousGeneration !== undefined &&
-    input.previousGeneration !== input.reflectionFallback.projectionGeneration
-  ) {
-    return blocked(
-      input.identity,
-      failure(
-        'ssr-receipt-stale',
-        'consumer',
-        'discard stale completion and reinspect the owners',
-        {
-          generation: input.reflectionFallback.projectionGeneration,
-        },
-      ),
-      input.reflectionFallback.projectionGeneration,
-    );
-  }
   return Object.freeze({
     status: 'admitted',
     identity: input.identity,
-    generation: input.reflectionFallback.projectionGeneration,
+    generation: gen,
     work: ADMITTED_WORK,
     budget: ADMITTED_BUDGET,
   });
@@ -412,16 +403,16 @@ export function projectSsrDependencies(input: {
             input.requested ? { identityField: 'sourceHead' } : {},
           ),
         )
-      : admitSsrM0({
-          requested: input.requested,
-          identity,
-          ...(reflectionFallback === undefined ? {} : { reflectionFallback }),
-          ...(format === undefined ? {} : { format }),
-          ...(temporal === undefined ? {} : { temporal }),
-          ...(input.previousGeneration === undefined
-            ? {}
-            : { previousGeneration: input.previousGeneration }),
-        });
+      : admitSsrM0(
+          definedProps({
+            requested: input.requested,
+            identity,
+            reflectionFallback,
+            format,
+            temporal,
+            previousGeneration: input.previousGeneration,
+          }),
+        );
   return Object.freeze({
     status: admission.status,
     identity,
@@ -474,10 +465,14 @@ export interface SsrSpatialCapabilities {
 
 /** Detached owner facts consumed by spatial admission. */
 export interface SsrSpatialEnvironment {
+  readonly forwardPrepass?: boolean | undefined;
+  readonly directOutput?: boolean | undefined;
   readonly lane: SsrSpatialLane;
   readonly inline?: boolean;
   readonly m0: Pick<SsrAdmissionResult, 'status'>;
   readonly sceneInputs: boolean;
+  /** The renderable that withholds `sceneInputs`, reported in the failure detail. */
+  readonly sceneInputWithheld?: SsrSceneInputWithheld;
   /** Forward Water supplies real 4x surface facts and a matched 1x handoff. */
   readonly pairedMsaaSurface?: boolean;
   /** Current-frame motion/coverage producer, not reusable previous-frame history. */
@@ -516,6 +511,7 @@ export type SsrSpatialAdmission =
     })
   | (SsrSpatialAdmissionBase & {
       readonly status: 'admitted';
+      readonly inline?: true;
       readonly config: ScreenSpaceReflectionData;
       readonly failure?: undefined;
     })
@@ -524,13 +520,11 @@ export type SsrSpatialAdmission =
       readonly failure: SsrConfigInvalidError | SsrUnavailableError;
     });
 
-const ZERO_SPATIAL_WORK: SsrAdmissionWork = Object.freeze({
-  attachmentCount: 0,
-  passCount: 0,
-  bindingCount: 0,
-  resourceCount: 0,
-  historyCount: 0,
-  temporalDemand: 0,
+// The material borrows the shared Hi-Z and color history. It owns no raster
+// attachment or separate trace/composition pass; shared producers have their own roster.
+const INLINE_SPATIAL_WORK: SsrAdmissionWork = Object.freeze({
+  ...ZERO_WORK,
+  bindingCount: 2,
 });
 
 const ADMITTED_SPATIAL_WORK: SsrAdmissionWork = Object.freeze({
@@ -541,21 +535,6 @@ const ADMITTED_SPATIAL_WORK: SsrAdmissionWork = Object.freeze({
   historyCount: 0,
   temporalDemand: 0,
 });
-
-function configRange(
-  field: SsrConfigField,
-  viewRange: number,
-  maxDistance: number,
-): SsrConfigRange {
-  switch (field) {
-    case 'maxDistance':
-      return { min: 0, minInclusive: false, max: viewRange, maxInclusive: true };
-    case 'thickness':
-      return { min: 0, minInclusive: false, max: maxDistance, maxInclusive: true };
-    case 'maxRoughness':
-      return { min: 0, minInclusive: true, max: 1, maxInclusive: true };
-  }
-}
 
 function configError(
   field: SsrConfigField,
@@ -572,52 +551,46 @@ function configError(
   });
 }
 
+function checkRange(
+  field: SsrConfigField,
+  value: number,
+  range: SsrConfigRange,
+): SsrConfigInvalidError | undefined {
+  const below = range.minInclusive ? value < range.min : value <= range.min;
+  const above = range.maxInclusive ? value > range.max : value >= range.max;
+  return !Number.isFinite(value) || below || above ? configError(field, value, range) : undefined;
+}
+
 /** Validate one schema-derived component value against the active view. */
 export function validateScreenSpaceReflection(
   config: ScreenSpaceReflectionData,
   input: { readonly viewRange: number },
 ): Result<ScreenSpaceReflectionData, SsrConfigInvalidError> {
   const viewRange = input.viewRange;
+  const maxDistRange: SsrConfigRange = {
+    min: 0,
+    minInclusive: false,
+    max: viewRange,
+    maxInclusive: true,
+  };
   if (!Number.isFinite(viewRange) || viewRange <= 0) {
-    return err(
-      configError('maxDistance', config.maxDistance, configRange('maxDistance', viewRange, 0)),
-    );
+    return err(configError('maxDistance', config.maxDistance, maxDistRange));
   }
-  if (
-    !Number.isFinite(config.maxDistance) ||
-    config.maxDistance <= 0 ||
-    config.maxDistance > viewRange
-  ) {
-    return err(
-      configError(
-        'maxDistance',
-        config.maxDistance,
-        configRange('maxDistance', viewRange, config.maxDistance),
-      ),
-    );
-  }
-  if (
-    !Number.isFinite(config.thickness) ||
-    config.thickness <= 0 ||
-    config.thickness > config.maxDistance
-  ) {
-    return err(
-      configError(
-        'thickness',
-        config.thickness,
-        configRange('thickness', viewRange, config.maxDistance),
-      ),
-    );
-  }
-  if (!Number.isFinite(config.maxRoughness) || config.maxRoughness < 0 || config.maxRoughness > 1) {
-    return err(
-      configError(
-        'maxRoughness',
-        config.maxRoughness,
-        configRange('maxRoughness', viewRange, config.maxDistance),
-      ),
-    );
-  }
+  const failure =
+    checkRange('maxDistance', config.maxDistance, maxDistRange) ??
+    checkRange('thickness', config.thickness, {
+      min: 0,
+      minInclusive: false,
+      max: config.maxDistance,
+      maxInclusive: true,
+    }) ??
+    checkRange('maxRoughness', config.maxRoughness, {
+      min: 0,
+      minInclusive: true,
+      max: 1,
+      maxInclusive: true,
+    });
+  if (failure !== undefined) return err(failure);
   return ok(
     Object.freeze({
       maxDistance: config.maxDistance,
@@ -627,23 +600,56 @@ export function validateScreenSpaceReflection(
   );
 }
 
-function unavailable(
+const SPATIAL_RECOVERY: Partial<Record<SsrSpatialUnavailableReason, string>> = {
+  'forward-direct-output': 'disable directOutput on the Standard profile',
+  'forward-prepass-disabled': 'enable forwardPrepass on the Standard profile',
+  'lane-unsupported': 'select a perspective clustered or deferred Standard lane',
+  'projection-unsupported': 'select a perspective clustered or deferred Standard lane',
+  'reflection-fallback-unavailable': 'repair the submitted reflection fallback owner receipt',
+  'temporal-unavailable': 'submit the matching temporal-v1 producer receipt',
+  'recovery-unavailable': 'complete device and producer recovery before retrying',
+};
+
+const SCENE_INPUT_REQUIREMENT: Readonly<
+  Record<SsrSceneInputWithheldReason | 'unreported', string>
+> = Object.freeze({
+  'no-renderable': 'at least one drawn renderable',
+  'no-receiver': 'at least one opaque Standard receiver in the view',
+  'writer-without-reflection-outputs':
+    'every Forward material writes the reflection surface, response and fallback attachments (Standard surface), or a device that admits the inline Forward trace',
+  'writer-not-gbuffer': 'every selected opaque Deferred writer has a G-buffer pass',
+  unreported: 'complete Standard scene/material/fallback inputs',
+});
+
+/** Bounded actual facts of a scene-input failure: what withheld the inputs, if reported. */
+function withheldFacts(
+  withheld: SsrSceneInputWithheld | undefined,
+): Readonly<Record<string, boolean | number | string>> {
+  if (withheld === undefined) return { sceneInputs: false };
+  const { reason, renderableIndex, entityKey, materialShader, surfaceModel } = withheld;
+  return Object.fromEntries(
+    Object.entries({
+      sceneInputs: false,
+      withheld: reason,
+      renderableIndex,
+      entityKey,
+      materialShader,
+      surfaceModel,
+    }).filter((entry): entry is [string, boolean | number | string] => entry[1] !== undefined),
+  );
+}
+
+function rejectSpatial(
   lane: SsrSpatialLane,
+  viewRange: number,
   reason: SsrSpatialUnavailableReason,
   required: readonly string[],
   actual: Readonly<Record<string, boolean | number | string>>,
-): SsrUnavailableError {
+): SsrSpatialAdmission {
   const recovery =
-    reason === 'lane-unsupported' || reason === 'projection-unsupported'
-      ? 'select a perspective clustered or deferred Standard lane'
-      : reason === 'reflection-fallback-unavailable'
-        ? 'repair the submitted reflection fallback owner receipt'
-        : reason === 'temporal-unavailable'
-          ? 'submit the matching temporal-v1 producer receipt'
-          : reason === 'recovery-unavailable'
-            ? 'complete device and producer recovery before retrying'
-            : 'restore the required scene, capability, or format input before retrying';
-  return Object.freeze({
+    SPATIAL_RECOVERY[reason] ??
+    'restore the required scene, capability, or format input before retrying';
+  const failure: SsrUnavailableError = Object.freeze({
     code: 'ssr-unavailable',
     expected: 'SSR spatial admission has a complete Standard input and capability set',
     hint: recovery,
@@ -655,19 +661,12 @@ function unavailable(
       recovery,
     }),
   });
-}
-
-function unavailableResult(
-  lane: SsrSpatialLane,
-  viewRange: number,
-  failure: SsrUnavailableError,
-): SsrSpatialAdmission {
   return Object.freeze({
     status: 'fallback-only',
     lane,
     config: undefined,
     viewRange,
-    work: ZERO_SPATIAL_WORK,
+    work: ZERO_WORK,
     failure,
   });
 }
@@ -682,7 +681,7 @@ export function notRequestedSsrAdmission(
     lane,
     config: undefined,
     viewRange,
-    work: ZERO_SPATIAL_WORK,
+    work: ZERO_WORK,
   });
 }
 
@@ -694,57 +693,99 @@ function admitSsrCapabilities(
   environment: SsrSpatialEnvironment,
   viewRange: number,
 ): SsrSpatialAdmission | undefined {
-  const capabilities = environment.capabilities;
+  const cap = environment.capabilities;
   const rasterAttachments = environment.lane === 'deferred' ? 3 : 4;
   const raster =
-    capabilities.r32floatSampledRender === true &&
-    (capabilities.maxColorAttachments ?? 0) >= rasterAttachments &&
-    (capabilities.maxSampledTexturesPerShaderStage ?? 0) >= 7;
-  if (
-    ((!capabilities.compute || !capabilities.storageTexture) && !raster) ||
-    !capabilities.rgba16floatRenderable
-  ) {
-    return unavailableResult(
+    cap.r32floatSampledRender === true &&
+    (cap.maxColorAttachments ?? 0) >= rasterAttachments &&
+    (cap.maxSampledTexturesPerShaderStage ?? 0) >= 7;
+  if (((!cap.compute || !cap.storageTexture) && !raster) || !cap.rgba16floatRenderable) {
+    return rejectSpatial(
       environment.lane,
       viewRange,
-      unavailable(
-        environment.lane,
-        'capability-unavailable',
-        [
-          `compute+storageTexture or qualified raster (MRT>=${rasterAttachments}, sampled textures>=7)`,
-          'rgba16floatRenderable',
-        ],
-        {
-          compute: capabilities.compute,
-          storageTexture: capabilities.storageTexture,
-          rgba16floatRenderable: capabilities.rgba16floatRenderable,
-          maxColorAttachments: capabilities.maxColorAttachments ?? 0,
-          maxSampledTexturesPerShaderStage: capabilities.maxSampledTexturesPerShaderStage ?? 0,
-        },
-      ),
+      'capability-unavailable',
+      [
+        `compute+storageTexture or qualified raster (MRT>=${rasterAttachments}, sampled textures>=7)`,
+        'rgba16floatRenderable',
+      ],
+      {
+        compute: cap.compute,
+        storageTexture: cap.storageTexture,
+        rgba16floatRenderable: cap.rgba16floatRenderable,
+        maxColorAttachments: cap.maxColorAttachments ?? 0,
+        maxSampledTexturesPerShaderStage: cap.maxSampledTexturesPerShaderStage ?? 0,
+      },
     );
   }
-  if (!capabilities.r32floatSampledStorage && !raster) {
-    return unavailableResult(
+  if (!cap.r32floatSampledStorage && !raster) {
+    return rejectSpatial(
       environment.lane,
       viewRange,
-      unavailable(
-        environment.lane,
-        'format-unavailable',
-        ['r32float sampled and storage mip chain'],
-        { r32floatSampledStorage: false },
-      ),
+      'format-unavailable',
+      ['r32float sampled and storage mip chain'],
+      { r32floatSampledStorage: false },
     );
   }
   return undefined;
+}
+
+const SUPPORTED_SSR_LANES: ReadonlySet<SsrSpatialLane> = new Set([
+  'clustered',
+  'deferred',
+  'forward',
+  'cpu-webgl2',
+]);
+
+function checkSpatialPreconditions(
+  camera: SsrSpatialCamera,
+  env: SsrSpatialEnvironment,
+  viewRange: number,
+): SsrSpatialAdmission | undefined {
+  const reject = (
+    reason: SsrSpatialUnavailableReason,
+    required: readonly string[],
+    actual: Readonly<Record<string, boolean | number | string>>,
+  ) => rejectSpatial(env.lane, viewRange, reason, required, actual);
+  if (env.lane === 'forward' && env.directOutput === true)
+    return reject('forward-direct-output', ['HDR Forward scene color'], { directOutput: true });
+  if (env.lane === 'forward' && env.forwardPrepass === false)
+    return reject('forward-prepass-disabled', ['Forward depth prepass'], { forwardPrepass: false });
+  if (!env.inline && env.m0.status !== 'admitted')
+    return reject('reflection-fallback-unavailable', ['admitted M0 dependency receipt'], {
+      m0: false,
+    });
+  if (!SUPPORTED_SSR_LANES.has(env.lane))
+    return reject('lane-unsupported', ['Forward, clustered or Deferred Standard lane'], {
+      lane: env.lane,
+    });
+  if (camera.projection !== 'perspective')
+    return reject('projection-unsupported', ['perspective camera'], {
+      projection: camera.projection,
+    });
+  if (!env.sceneInputs) {
+    const withheld = env.sceneInputWithheld;
+    return reject(
+      'scene-input-unavailable',
+      [SCENE_INPUT_REQUIREMENT[withheld?.reason ?? 'unreported']],
+      withheldFacts(withheld),
+    );
+  }
+  if (!env.inline && !env.temporal)
+    return reject('temporal-unavailable', ['temporal-v1'], { temporal: false });
+  if (!env.inline && !env.reflectionFallback)
+    return reject('reflection-fallback-unavailable', ['submitted BRDF-projected fallback'], {
+      reflectionFallback: false,
+    });
+  if (env.recovery === false)
+    return reject('recovery-unavailable', ['ready device and owners'], { recovery: false });
+  return env.inline ? undefined : admitSsrCapabilities(env, viewRange);
 }
 
 export function admitSsrSpatial(input: {
   readonly camera: SsrSpatialCamera;
   readonly environment: SsrSpatialEnvironment;
 }): SsrSpatialAdmission {
-  const camera = input.camera;
-  const environment = input.environment;
+  const { camera, environment } = input;
   const viewRange = camera.far - camera.near;
   const config = camera.screenSpaceReflection;
   if (config === undefined) return notRequestedSsrAdmission(environment.lane, viewRange);
@@ -756,116 +797,38 @@ export function admitSsrSpatial(input: {
       lane: environment.lane,
       config,
       viewRange,
-      work: ZERO_SPATIAL_WORK,
+      work: ZERO_WORK,
       failure: valid.error,
     });
   }
 
-  if (!environment.inline && environment.m0.status !== 'admitted') {
-    return unavailableResult(
-      environment.lane,
-      viewRange,
-      unavailable(
-        environment.lane,
-        'reflection-fallback-unavailable',
-        ['admitted M0 dependency receipt'],
-        { m0: false },
-      ),
-    );
-  }
-  if (
-    environment.lane !== 'clustered' &&
-    environment.lane !== 'deferred' &&
-    environment.lane !== 'forward' &&
-    environment.lane !== 'cpu-webgl2'
-  ) {
-    return unavailableResult(
-      environment.lane,
-      viewRange,
-      unavailable(
-        environment.lane,
-        'lane-unsupported',
-        ['Forward, clustered or Deferred Standard lane'],
-        {
-          lane: environment.lane,
-        },
-      ),
-    );
-  }
-  if (camera.projection !== 'perspective') {
-    return unavailableResult(
-      environment.lane,
-      viewRange,
-      unavailable(environment.lane, 'projection-unsupported', ['perspective camera'], {
-        projection: camera.projection,
-      }),
-    );
-  }
-  if (!environment.sceneInputs) {
-    return unavailableResult(
-      environment.lane,
-      viewRange,
-      unavailable(
-        environment.lane,
-        'scene-input-unavailable',
-        ['complete Standard scene/material/fallback inputs'],
-        { sceneInputs: false },
-      ),
-    );
-  }
-  if (!environment.inline && !environment.temporal) {
-    return unavailableResult(
-      environment.lane,
-      viewRange,
-      unavailable(environment.lane, 'temporal-unavailable', ['temporal-v1'], { temporal: false }),
-    );
-  }
-  if (!environment.inline && !environment.reflectionFallback) {
-    return unavailableResult(
-      environment.lane,
-      viewRange,
-      unavailable(
-        environment.lane,
-        'reflection-fallback-unavailable',
-        ['submitted BRDF-projected fallback'],
-        { reflectionFallback: false },
-      ),
-    );
-  }
-  if (environment.recovery === false) {
-    return unavailableResult(
-      environment.lane,
-      viewRange,
-      unavailable(environment.lane, 'recovery-unavailable', ['ready device and owners'], {
-        recovery: false,
-      }),
-    );
-  }
-  const capabilityFailure = environment.inline
-    ? undefined
-    : admitSsrCapabilities(environment, viewRange);
-  if (capabilityFailure !== undefined) return capabilityFailure;
+  const precondition = checkSpatialPreconditions(camera, environment, viewRange);
+  if (precondition !== undefined) return precondition;
   return Object.freeze({
     status: 'admitted',
     lane: environment.lane,
     config: valid.value,
     viewRange,
-    work: ADMITTED_SPATIAL_WORK,
+    work: environment.inline ? INLINE_SPATIAL_WORK : ADMITTED_SPATIAL_WORK,
+    ...(environment.inline ? { inline: true as const } : {}),
   });
 }
 
 /** Shared producer admission for the Forward shader resource pair. */
-export function admitsInlineSsr(
-  device: Pick<RhiDevice, 'caps'>,
-  extendedLighting: boolean | undefined,
-  ssr: SsrSpatialAdmission | undefined,
-): boolean {
+export function admitsInlineSsr(ssr: SsrSpatialAdmission | undefined): boolean {
+  return ssr?.status === 'admitted' && ssr.inline === true;
+}
+
+/**
+ * Shaders whose forward colour program may have an inline-reflection sibling:
+ * the stock Standard and terrain programs, and content-addressed Pack programs.
+ * A family that publishes no sibling drops the request at resolution.
+ */
+export function mayPublishInlineReflection(shader: string): boolean {
   return (
-    ssr?.status === 'admitted' &&
-    ssr.lane === 'forward' &&
-    extendedLighting === true &&
-    device.caps.compute &&
-    device.caps.storageTexture
+    isStandardPbrMaterialShader(shader) ||
+    shader.startsWith('forgeax::standard-terrain') ||
+    !shader.startsWith('forgeax::')
   );
 }
 
@@ -874,4 +837,21 @@ export function withInlineSsrVariant(variant: string | undefined): string {
   return variant.includes('FORWARD_INLINE_SSR=')
     ? variant.replace(/FORWARD_INLINE_SSR=(true|false)/, 'FORWARD_INLINE_SSR=true')
     : `${variant}+FORWARD_INLINE_SSR=true`;
+}
+
+/**
+ * One line that names why a camera's requested reflections are not drawn and, when a
+ * renderable withholds the scene inputs, which one. Undefined for any other admission.
+ */
+export function describeSsrFallback(admission: SsrSpatialAdmission): string | undefined {
+  if (admission.status !== 'fallback-only' || admission.failure === undefined) return undefined;
+  const failure = admission.failure;
+  if (failure.code === 'ssr-config-invalid')
+    return `ScreenSpaceReflection is not drawn (${failure.code}): ${failure.expected}; ${failure.hint}.`;
+  const { lane, reason, required, actual } = failure.detail;
+  const withheld =
+    typeof actual.withheld === 'string'
+      ? ` Withheld by renderable ${actual.renderableIndex ?? '?'} (entity ${actual.entityKey ?? '?'}), material ${actual.materialShader ?? 'unknown'}${typeof actual.surfaceModel === 'string' ? ` (surface model ${actual.surfaceModel})` : ''}: ${actual.withheld}.`
+      : '';
+  return `ScreenSpaceReflection is not drawn on the ${lane} view (${failure.code}: ${reason}); requires ${required.join(', ')}.${withheld} ${failure.hint}; renderer.inspect().ssr.failure carries the same detail.`;
 }

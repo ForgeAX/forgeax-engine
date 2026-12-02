@@ -44,13 +44,12 @@ function resolveMacosSigning(
   if (
     (signIdentity !== undefined && (!signIdentity || signIdentity === '-')) ||
     (notaryProfile !== undefined && (!notaryProfile || !signIdentity))
-  ) {
+  )
     return fail(
       'native-package-signing-invalid',
       'a Developer ID Application identity for distribution signing',
       'Pass --sign-identity and optionally --notary-keychain-profile. Omit both for a local ad hoc DMG.',
     );
-  }
   return { ok: true, value: { signIdentity, notaryProfile } };
 }
 
@@ -70,13 +69,12 @@ export function planMacosNativePackage(
       options.signStore,
       options.timestampUrl,
     ].some((value) => value !== undefined)
-  ) {
+  )
     return fail(
       'native-package-target-invalid',
       'a macOS arm64 native DMG destination',
       'Use --platform macos --arch arm64 with the macOS signing options.',
     );
-  }
   const version = options.version ?? facts.packageJson.version;
   const bundleId = options.bundleId?.trim();
   if (
@@ -84,20 +82,18 @@ export function planMacosNativePackage(
     !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version) ||
     !bundleId ||
     !/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(bundleId)
-  ) {
+  )
     return fail(
       'native-package-identity-invalid',
       'a reverse-DNS bundle ID and three-part version',
       'Pass --bundle-id com.example.game and use a version such as --version 1.0.0.',
     );
-  }
-  if (!options.nodeDist?.trim()) {
+  if (!options.nodeDist?.trim())
     return fail(
       'native-package-runtime-missing',
       'an extracted macOS arm64 Node distribution',
       'Pass --node-dist with its bin/node and LICENSE.',
     );
-  }
   const signing = resolveMacosSigning(options);
   if (!signing.ok) return signing;
   const output = planNativeInstallerOutput(
@@ -150,9 +146,8 @@ async function admitMachO(file: string): Promise<string> {
   const { stdout: architectures } = await run('/usr/bin/lipo', ['-archs', file], {
     timeout: 15_000,
   });
-  if (architectures.trim() !== 'arm64') {
+  if (architectures.trim() !== 'arm64')
     throw new Error(`${basename(file)} must be a macOS arm64 binary`);
-  }
   const { stdout } = await run('/usr/bin/otool', ['-arch', 'arm64', '-l', file], {
     timeout: 15_000,
   });
@@ -160,9 +155,8 @@ async function admitMachO(file: string): Promise<string> {
     /cmd LC_(?:LOAD|LOAD_WEAK|LOAD_UPWARD|REEXPORT|LAZY_LOAD)_DYLIB\s+cmdsize \d+\s+name (.*?) \(offset/g,
   );
   for (const [, dependency] of imports) {
-    if (!dependency?.startsWith('/System/Library/') && !dependency?.startsWith('/usr/lib/')) {
+    if (!dependency?.startsWith('/System/Library/') && !dependency?.startsWith('/usr/lib/'))
       throw new Error(`${basename(file)} requires an unbundled Mach-O dependency: ${dependency}`);
-    }
   }
   const minimum = /^\s*minos\s+(\d+(?:\.\d+){1,2})\s*$/m.exec(stdout)?.[1];
   if (!minimum) throw new Error(`Missing macOS deployment version for ${basename(file)}`);
@@ -186,11 +180,10 @@ async function signCode(
     ],
     { timeout: 120_000 },
   );
-  if (identity !== undefined) {
+  if (identity !== undefined)
     await run('/usr/bin/codesign', ['--verify', '--strict', '-R', developerIdRequirement, path], {
       timeout: 30_000,
     });
-  }
 }
 
 async function notarize(dmg: string, profile: string): Promise<string> {
@@ -211,11 +204,10 @@ async function notarize(dmg: string, profile: string): Promise<string> {
     { timeout: 1_260_000 },
   );
   const reply = JSON.parse(result.stdout) as { readonly id?: string; readonly status?: string };
-  if (reply.status !== 'Accepted' || !reply.id) {
+  if (reply.status !== 'Accepted' || !reply.id)
     throw new Error(
       `Apple notarization returned ${reply.status ?? 'unknown'} for submission ${reply.id ?? 'unknown'}`,
     );
-  }
   await run('/usr/bin/xcrun', ['stapler', 'staple', dmg], { timeout: 120_000 });
   await run('/usr/bin/xcrun', ['stapler', 'validate', dmg], { timeout: 120_000 });
   await run(
@@ -269,12 +261,11 @@ async function sealMacosApp(
     ],
     { timeout: 30_000 },
   );
-  if (entitlements) {
+  if (entitlements)
     await writeFile(
       entitlements,
       '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>\n',
     );
-  }
   for (const addon of addons) await signCode(addon, job.signIdentity);
   await signCode(node, job.signIdentity, entitlements);
   await run(
@@ -298,13 +289,12 @@ export async function packageMacosNativeProject(
   const plan = planMacosNativePackage(facts, options);
   if (!plan.ok) return plan;
   const job = plan.value;
-  if (process.platform !== 'darwin' || process.arch !== 'arm64') {
+  if (process.platform !== 'darwin' || process.arch !== 'arm64')
     return fail(
       'native-package-host-unsupported',
       'a macOS arm64 package producer',
       'Run on Apple Silicon with the Apple command line tools.',
     );
-  }
   return buildNativeInstaller(job.output, 'dmg', async (stage, progress) => {
     const imageRoot = join(stage, 'image');
     const app = join(imageRoot, `${Array.from(job.name).slice(0, 48).join('')}.app`);
@@ -417,58 +407,27 @@ export function nativeMacosLauncherSource(bundleId: string): string {
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-static int join_path(char *out, const char *directory, const char *suffix) {
-    int length = snprintf(out, PATH_MAX, "%s/%s", directory, suffix);
-    return length >= 0 && (size_t)length < PATH_MAX;
-}
-
+static int join_path(char *out, const char *dir, const char *suf) { int n = snprintf(out, PATH_MAX, "%s/%s", dir, suf); return n >= 0 && (size_t)n < PATH_MAX; }
 static void open_log(void) {
-    const char *home = getenv("HOME");
-    if (!home || home[0] != '/') return;
+    const char *home = getenv("HOME"); if (!home || home[0] != '/') return;
     char path[PATH_MAX];
-    if (!join_path(path, home, "Library")) return;
-    mkdir(path, 0700);
-    if (!join_path(path, home, "Library/Logs")) return;
-    mkdir(path, 0700);
-    if (!join_path(path, home, "Library/Logs/ForgeaX")) return;
-    mkdir(path, 0700);
-    if (!join_path(path, home, "Library/Logs/ForgeaX/${bundleId}")) return;
-    mkdir(path, 0700);
+    const char *dirs[] = {"Library", "Library/Logs", "Library/Logs/ForgeaX", "Library/Logs/ForgeaX/${bundleId}"};
+    for (int i = 0; i < 4; i++) { if (!join_path(path, home, dirs[i])) return; mkdir(path, 0700); }
     if (!join_path(path, home, "Library/Logs/ForgeaX/${bundleId}/launcher.log")) return;
     int log = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
     if (log < 0) return;
-    dup2(log, STDOUT_FILENO);
-    dup2(log, STDERR_FILENO);
-    if (log > STDERR_FILENO) close(log);
+    dup2(log, STDOUT_FILENO); dup2(log, STDERR_FILENO); if (log > STDERR_FILENO) close(log);
 }
-
 int main(void) {
     open_log();
-    char executable[PATH_MAX];
-    char directory[PATH_MAX];
-    char node[PATH_MAX];
-    char entry[PATH_MAX];
-    uint32_t size = sizeof executable;
-    if (_NSGetExecutablePath(executable, &size) || !realpath(executable, directory)) {
-        fputs("Could not resolve the app launcher\n", stderr);
-        return 1;
-    }
-    char *slash = strrchr(directory, '/');
-    if (!slash) return 1;
-    *slash = '\0';
-    if (!join_path(node, directory, "../Helpers/node") ||
-        !join_path(entry, directory, "../Resources/game/game.mjs")) {
-        fputs("The app path is too long\n", stderr);
-        return 1;
-    }
-    unsetenv("NODE_OPTIONS");
-    unsetenv("NODE_PATH");
+    char executable[PATH_MAX], directory[PATH_MAX], node[PATH_MAX], entry[PATH_MAX]; uint32_t size = sizeof executable;
+    if (_NSGetExecutablePath(executable, &size) || !realpath(executable, directory)) { fputs("Could not resolve the app launcher\n", stderr); return 1; }
+    char *slash = strrchr(directory, '/'); if (!slash) return 1; *slash = '\0';
+    if (!join_path(node, directory, "../Helpers/node") || !join_path(entry, directory, "../Resources/game/game.mjs")) { fputs("The app path is too long\n", stderr); return 1; }
+    unsetenv("NODE_OPTIONS"); unsetenv("NODE_PATH");
     if (getenv("FORGEAX_DESKTOP_TRACE")) fprintf(stderr, "[app-launcher] exec pid=%d\n", getpid());
-    char *const args[] = {node, entry, NULL};
-    execv(node, args);
-    fprintf(stderr, "Could not start the bundled runtime: %s\n", strerror(errno));
-    return 1;
+    char *const args[] = {node, entry, NULL}; execv(node, args);
+    fprintf(stderr, "Could not start the bundled runtime: %s\n", strerror(errno)); return 1;
 }
 `;
 }

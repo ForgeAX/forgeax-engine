@@ -18,9 +18,9 @@ import { CLOUD_ATMOSPHERE_TARGETS } from './lighting/environment';
 import { type CloudShadowFormat, isCloudShadowFormat } from './lighting/shadow-format';
 import {
   CLOUD_SHADOW_FINAL_TARGET,
+  type CloudShadowSpatialPass,
   cloudShadowSpatialLayout,
 } from './lighting/shadow-spatial-layout';
-import { cloudShadowFilterWork } from './shadow-filter';
 import { CLOUD_SAMPLED_MAX_STEPS, cookedCloudViewSampleBudget } from './tracing/policy';
 
 export const ANALYTIC_CLOUD_PASS = SkyPass.cloudAnalyticTrace;
@@ -65,6 +65,32 @@ function encodeSampledShadowMap(map: ExtractedSampledCloudLayer['shadowMap']): n
   ];
 }
 
+function encodeCloudLightingTail(
+  lighting: ExtractedSampledCloudLayer['lighting'],
+  lightEnv: ExtractedSampledCloudLayer['lightEnvironment'],
+): number[] {
+  return [
+    ...(lightEnv?.skyLuminance ?? [0, 0, 0]),
+    Number(lightEnv?.atmosphereAvailable ?? false),
+    lighting?.atmosphereTransmittanceMode ?? 0,
+    Number(lighting?.enableDistantSkyLightSampling ?? true),
+    0,
+    0,
+    ...(lightEnv?.groundSolarTransmittance ?? [1, 1, 1]),
+    0,
+  ];
+}
+
+function encodeCloudLightingCore(lighting: ExtractedSampledCloudLayer['lighting']): number[] {
+  return [
+    ...(lighting?.phase ?? [0.15, -0.2, 0]),
+    0,
+    ...(lighting?.multipleScattering ?? [0.5, 0.5, 0.5, 2]),
+    ...(lighting?.shadow ?? [1, 10, 15000]),
+    0,
+  ];
+}
+
 export function encodeSampled(layer: ExtractedSampledCloudLayer): Uint8Array {
   return new Uint8Array(
     new Float32Array([
@@ -86,24 +112,13 @@ export function encodeSampled(layer: ExtractedSampledCloudLayer): Uint8Array {
       CLOUD_SAMPLED_MAX_STEPS,
       layer.stopTransmittance,
       0,
-      ...(layer.lighting?.phase ?? [0.15, -0.2, 0]),
-      0,
-      ...(layer.lighting?.multipleScattering ?? [0.5, 0.5, 0.5, 2]),
-      ...(layer.lighting?.shadow ?? [1, 10, 15000]),
-      0,
+      ...encodeCloudLightingCore(layer.lighting),
       0,
       0,
       1,
       1,
       ...encodeSampledShadowMap(layer.shadowMap),
-      ...(layer.lightEnvironment?.skyLuminance ?? [0, 0, 0]),
-      Number(layer.lightEnvironment?.atmosphereAvailable ?? false),
-      layer.lighting?.atmosphereTransmittanceMode ?? 0,
-      Number(layer.lighting?.enableDistantSkyLightSampling ?? true),
-      0,
-      0,
-      ...(layer.lightEnvironment?.groundSolarTransmittance ?? [1, 1, 1]),
-      0,
+      ...encodeCloudLightingTail(layer.lighting, layer.lightEnvironment),
     ]).buffer,
   );
 }
@@ -119,125 +134,142 @@ export function encodeProgram(layer: ExtractedProgramCloudLayer): Uint8Array {
     layer.thicknessMeters,
     layer.entryLimitMeters,
     layer.traceLimitMeters,
+    ...layer.windOffsetMeters,
+    0,
+    cookedCloudViewSampleBudget(layer.viewSampleCountScale),
+    768,
+    layer.stopTransmittance,
+    layer.extinctionOverridePerMeter ?? -1,
+    ...encodeCloudLightingCore(layer.lighting),
   ]);
-  data.set([...layer.windOffsetMeters, 0], 4);
-  data.set(
-    [
-      cookedCloudViewSampleBudget(layer.viewSampleCountScale),
-      768,
-      layer.stopTransmittance,
-      layer.extinctionOverridePerMeter ?? -1,
-    ],
-    8,
-  );
-  data.set([...(layer.lighting?.phase ?? [0.15, -0.2, 0]), 0], 12);
-  data.set(layer.lighting?.multipleScattering ?? [0.5, 0.5, 0.5, 2], 16);
-  data.set([...(layer.lighting?.shadow ?? [1, 10, 15000]), 0], 20);
   if (map) {
-    data.set([...map.origin, map.extentMeters], 24);
-    data.set([...map.right.map((value) => value * map.extentMeters * 0.5), 0], 28);
-    data.set([...map.up.map((value) => value * map.extentMeters * 0.5), 0], 32);
-    data.set([...map.directionToLight.map((value) => -value), map.depthMeters], 36);
-    data.set([map.traceSamples ?? map.mapSamples, map.strength, map.biasMeters, map.mode], 40);
+    data.set(
+      [
+        ...map.origin,
+        map.extentMeters,
+        ...map.right.map((value) => value * map.extentMeters * 0.5),
+        0,
+        ...map.up.map((value) => value * map.extentMeters * 0.5),
+        0,
+        ...map.directionToLight.map((value) => -value),
+        map.depthMeters,
+        map.traceSamples ?? map.mapSamples,
+        map.strength,
+        map.biasMeters,
+        map.mode,
+      ],
+      24,
+    );
   }
-  data.set([0, 0, 1, 1], 44);
-  data.set(
-    [
-      ...(layer.lightEnvironment?.skyLuminance ?? [0, 0, 0]),
-      Number(layer.lightEnvironment?.atmosphereAvailable ?? false),
-    ],
-    48,
-  );
-  data.set(
-    [
-      layer.lighting?.atmosphereTransmittanceMode ?? 0,
-      Number(layer.lighting?.enableDistantSkyLightSampling ?? true),
-      0,
-      0,
-    ],
-    52,
-  );
-  data.set([...(layer.lightEnvironment?.groundSolarTransmittance ?? [1, 1, 1]), 0], 56);
+  data.set([0, 0, 1, 1, ...encodeCloudLightingTail(layer.lighting, layer.lightEnvironment)], 44);
   data.set(material, 60);
   return new Uint8Array(data.buffer);
 }
 
-function cloudShadowWork(
-  viewId: string,
-  target: string,
-  programName: string,
-  shader: string,
-  params: Uint8Array,
-  sampled: ExtractedSampledCloudLayer | undefined,
-  format: CloudShadowFormat,
-): RenderFeatureWork {
-  const shadowShader = `${programName}-shadow`;
-  const shadowResources: RenderFeatureResourceDeclaration[] = [
+type CloudFullscreenPassConfig = {
+  readonly view: string;
+  readonly passName: string;
+  readonly shaderName: string;
+  readonly pipelineName: string;
+  readonly viewBindingName?: string;
+  readonly inputsBindingName: string;
+  readonly source: string;
+  readonly usesView: boolean;
+  readonly fragmentEntryPoint?: string;
+  readonly reads: NonNullable<
+    Extract<RenderFeatureResourceDeclaration, { kind: 'fullscreen-program' }>['reads']
+  >;
+  readonly params?: Uint8Array<ArrayBuffer>;
+  readonly colorFormats: readonly ('rgba16float' | 'rgba32float' | CloudShadowFormat)[];
+  readonly blend?: {
+    readonly color: {
+      readonly operation: 'add';
+      readonly srcFactor: 'one';
+      readonly dstFactor: 'src-alpha';
+    };
+    readonly alpha: {
+      readonly operation: 'add';
+      readonly srcFactor: 'zero';
+      readonly dstFactor: 'one';
+    };
+  };
+  readonly inputValues: Readonly<Record<string, unknown>>;
+  readonly logicalTargets?: Readonly<Record<string, string>>;
+  readonly colorAttachments: Extract<
+    RenderFeatureWork['passes'][number],
+    { kind: 'raster' }
+  >['colorAttachments'];
+  readonly sampledTargets?: readonly string[];
+};
+
+export function cloudFullscreenWork(cfg: CloudFullscreenPassConfig): RenderFeatureWork {
+  const resources: RenderFeatureResourceDeclaration[] = [
     {
       kind: 'fullscreen-program',
-      name: shadowShader,
-      source: shader,
-      usesView: true,
-      fragmentEntryPoint: 'fs_shadow',
-      reads: [
-        'unused-color',
-        { key: 'unused-depth', sampleType: 'depth' },
-        ...(sampled?.textures ?? []).map(({ role, dimension }) =>
-          dimension === '3d' ? { key: role, sampleType: 'float-3d-repeat' as const } : role,
-        ),
-      ],
-      params: { byteSize: params.byteLength, defaultValue: params },
-      paramsSource: 'current-view',
-      frameParams: params,
+      name: cfg.shaderName,
+      source: cfg.source,
+      usesView: cfg.usesView,
+      ...(cfg.fragmentEntryPoint === undefined
+        ? {}
+        : { fragmentEntryPoint: cfg.fragmentEntryPoint }),
+      reads: cfg.reads,
+      ...(cfg.params === undefined
+        ? {}
+        : {
+            params: { byteSize: cfg.params.byteLength, defaultValue: cfg.params },
+            paramsSource: 'current-view' as const,
+            frameParams: cfg.params,
+          }),
     },
     {
       kind: 'graphics-program',
-      name: 'cloud-bsm-pipeline',
+      name: cfg.pipelineName,
       program: {
-        shader: shadowShader,
+        shader: cfg.shaderName,
         vertexLayout: 'none',
         sampleCount: 1,
-        colorFormats: [format],
-        renderState: { depthWriteEnabled: false, depthCompare: 'always' },
+        colorFormats: cfg.colorFormats,
+        renderState: {
+          depthWriteEnabled: false,
+          depthCompare: 'always',
+          ...(cfg.blend === undefined ? {} : { blend: cfg.blend }),
+        },
       },
     },
+    ...(cfg.viewBindingName === undefined
+      ? []
+      : [
+          {
+            kind: 'graphics-bindings' as const,
+            name: cfg.viewBindingName,
+            program: cfg.pipelineName,
+            values: { group: 0, view: true },
+          },
+        ]),
     {
       kind: 'graphics-bindings',
-      name: 'cloud-bsm-view',
-      program: 'cloud-bsm-pipeline',
-      values: { group: 0, view: true },
-    },
-    {
-      kind: 'graphics-bindings',
-      name: 'cloud-bsm-inputs',
-      program: 'cloud-bsm-pipeline',
-      values: {
-        group: 1,
-        fullscreen: true,
-        shader: shadowShader,
-        input: false,
-        depthFallback: true,
-        assetTextures: (sampled?.textures ?? []).map(({ handle, guid, revision, dimension }) => ({
-          handle,
-          guid,
-          revision,
-          dimension,
-        })),
-      },
+      name: cfg.inputsBindingName,
+      program: cfg.pipelineName,
+      values: { group: 1, fullscreen: true, shader: cfg.shaderName, ...cfg.inputValues },
+      ...(cfg.logicalTargets === undefined ? {} : { logicalTargets: cfg.logicalTargets }),
     },
   ];
   return {
-    scope: { view: viewId },
-    resources: shadowResources,
+    scope: { view: cfg.view },
+    resources,
     passes: [
       {
         kind: 'raster',
-        name: SkyPass.cloudShadow,
-        colorAttachments: [{ target, loadOp: 'clear', storeOp: 'store' }],
+        name: cfg.passName,
+        colorAttachments: cfg.colorAttachments,
+        ...(cfg.sampledTargets === undefined ? {} : { sampledTargets: cfg.sampledTargets }),
         draws: [
           {
-            program: 'cloud-bsm-pipeline',
-            bindings: ['cloud-bsm-view', 'cloud-bsm-inputs'],
+            program: cfg.pipelineName,
+            bindings:
+              cfg.viewBindingName === undefined
+                ? [cfg.inputsBindingName]
+                : [cfg.viewBindingName, cfg.inputsBindingName],
             vertexData: [],
             vertexLayout: 'none',
             draw: { kind: 'draw', vertexCount: 3, instanceCount: 1 },
@@ -248,6 +280,81 @@ function cloudShadowWork(
   };
 }
 
+function cloudShadowFilterWork(
+  view: string,
+  source: string,
+  format: CloudShadowFormat,
+  { name, input, output }: CloudShadowSpatialPass,
+): RenderFeatureWork {
+  return cloudFullscreenWork({
+    view,
+    passName: name,
+    shaderName: name,
+    pipelineName: `${name}.pipeline`,
+    inputsBindingName: `${name}.inputs`,
+    source,
+    usesView: false,
+    reads: [{ key: input, sampleType: 'unfilterable-float' }],
+    colorFormats: [format],
+    inputValues: { input },
+    colorAttachments: [{ target: output, loadOp: 'clear', storeOp: 'store' }],
+    sampledTargets: [input],
+  });
+}
+
+function sampledTextureReads(sampled: ExtractedSampledCloudLayer | undefined) {
+  return (sampled?.textures ?? []).map(({ role, dimension }) =>
+    dimension === '3d' ? { key: role, sampleType: 'float-3d-repeat' as const } : role,
+  );
+}
+
+function sampledAssetTextures(sampled: ExtractedSampledCloudLayer) {
+  return sampled.textures.map(({ handle, guid, revision, dimension }) => ({
+    handle,
+    guid,
+    revision,
+    dimension,
+  }));
+}
+
+function cloudShadowWork(
+  viewId: string,
+  target: string,
+  programName: string,
+  shader: string,
+  params: Uint8Array<ArrayBuffer>,
+  sampled: ExtractedSampledCloudLayer | undefined,
+  format: CloudShadowFormat,
+): RenderFeatureWork {
+  return cloudFullscreenWork({
+    view: viewId,
+    passName: SkyPass.cloudShadow,
+    shaderName: `${programName}-shadow`,
+    pipelineName: 'cloud-bsm-pipeline',
+    viewBindingName: 'cloud-bsm-view',
+    inputsBindingName: 'cloud-bsm-inputs',
+    source: shader,
+    usesView: true,
+    fragmentEntryPoint: 'fs_shadow',
+    reads: [
+      'unused-color',
+      { key: 'unused-depth', sampleType: 'depth' },
+      ...sampledTextureReads(sampled),
+    ],
+    params,
+    colorFormats: [format],
+    inputValues: {
+      input: false,
+      depthFallback: true,
+      assetTextures: sampled === undefined ? [] : sampledAssetTextures(sampled),
+    },
+    colorAttachments: [{ target, loadOp: 'clear', storeOp: 'store' }],
+  });
+}
+
+const cloudViewFailure = (generation: number, cause: string) =>
+  new CloudLayerResourceFailureError({ stage: 'view', generation, cause });
+
 function invalidCloudTraceLayer(
   layer: ExtractedCookedCloudLayer,
   sampled: ExtractedSampledCloudLayer | undefined,
@@ -257,12 +364,10 @@ function invalidCloudTraceLayer(
     layer.lightEnvironment?.skySource === 'unavailable-image' &&
     layer.lighting?.enableDistantSkyLightSampling !== false
   )
-    return new CloudLayerResourceFailureError({
-      stage: 'view',
-      generation: generation,
-      cause:
-        'Image Skylight spherical-average source is unavailable to the cloud consumer; publish the actual SH projection or disable distant sky sampling.',
-    });
+    return cloudViewFailure(
+      generation,
+      'Image Skylight spherical-average source is unavailable to the cloud consumer; publish the actual SH projection or disable distant sky sampling.',
+    );
   if (
     sampled !== undefined &&
     (sampled.textures.length !== CLOUD_REFERENCE_TEXTURE_ROLES.length ||
@@ -271,13 +376,11 @@ function invalidCloudTraceLayer(
           CLOUD_REFERENCE_TEXTURE_ROLES[index]?.[0] !== role ||
           CLOUD_REFERENCE_TEXTURE_ROLES[index]?.[1] !== dimension,
       ))
-  ) {
-    return new CloudLayerResourceFailureError({
-      stage: 'view',
-      generation: generation,
-      cause: 'The sampled frame must publish its exact four cooked texture roles.',
-    });
-  }
+  )
+    return cloudViewFailure(
+      generation,
+      'The sampled frame must publish its exact four cooked texture roles.',
+    );
   return undefined;
 }
 
@@ -309,7 +412,7 @@ function cloudTraceWork(
   passName: string,
   programName: string,
   shader: string,
-  params: Uint8Array,
+  params: Uint8Array<ArrayBuffer>,
   sampled: ExtractedSampledCloudLayer | undefined,
   materialLayer: ExtractedSampledCloudLayer | ExtractedProgramCloudLayer | undefined,
   cloudShadowTarget: 'cloud-shadow' | false,
@@ -320,105 +423,52 @@ function cloudTraceWork(
     ? [...atmosphereNames]
     : ['unused-atmosphere-transmittance', 'unused-atmosphere-distant-sky'];
   const atmosphereBindings = activeAtmosphere ? [...atmosphereNames] : [false, false];
-  return {
-    scope: { view: viewId },
-    resources: [
-      {
-        kind: 'fullscreen-program',
-        name: programName,
-        source: shader,
-        usesView: true,
-        reads: [
-          'motion-input',
-          { key: 'depth', sampleType: 'depth' },
-          ...(sampled === undefined
-            ? []
-            : sampled.textures.map(({ role, dimension }) =>
-                dimension === '3d' ? { key: role, sampleType: 'float-3d-repeat' as const } : role,
-              )),
-          ...(materialLayer === undefined
-            ? []
-            : [
-                {
-                  key: cloudShadowTarget === false ? 'unused-cloud-shadow' : cloudShadowTarget,
-                  sampleType: 'unfilterable-float' as const,
-                },
-              ]),
-          ...(materialLayer === undefined ? [] : atmosphereReads),
-        ],
-        params: { byteSize: params.byteLength, defaultValue: params },
-        paramsSource: 'current-view',
-        frameParams: params,
-      },
-      {
-        kind: 'graphics-program',
-        name: 'analytic-cloud-pipeline',
-        program: {
-          shader: programName,
-          vertexLayout: 'none',
-          sampleCount: 1,
-          colorFormats: [outputFormat, 'rgba16float', 'rgba32float'],
-          renderState: { depthWriteEnabled: false, depthCompare: 'always' },
-        },
-      },
-      {
-        kind: 'graphics-bindings',
-        name: 'analytic-cloud-view',
-        program: 'analytic-cloud-pipeline',
-        values: { group: 0, view: true },
-      },
-      {
-        kind: 'graphics-bindings',
-        name: 'analytic-cloud-inputs',
-        program: 'analytic-cloud-pipeline',
-        values: {
-          group: 1,
-          fullscreen: true,
-          shader: programName,
-          input: 'motion-input',
-          depth: 'depth',
-          ...(materialLayer === undefined
-            ? {}
-            : { additionalTextures: [cloudShadowTarget, ...atmosphereBindings] }),
-          ...(sampled === undefined
-            ? {}
-            : {
-                assetTextures: sampled.textures.map(({ handle, guid, revision, dimension }) => ({
-                  handle,
-                  guid,
-                  revision,
-                  dimension,
-                })),
-              }),
-        },
-        logicalTargets: { input: 'motion-input' },
-      },
+  return cloudFullscreenWork({
+    view: viewId,
+    passName,
+    shaderName: programName,
+    pipelineName: 'analytic-cloud-pipeline',
+    viewBindingName: 'analytic-cloud-view',
+    inputsBindingName: 'analytic-cloud-inputs',
+    source: shader,
+    usesView: true,
+    reads: [
+      'motion-input',
+      { key: 'depth', sampleType: 'depth' },
+      ...sampledTextureReads(sampled),
+      ...(materialLayer === undefined
+        ? []
+        : [
+            {
+              key: cloudShadowTarget === false ? 'unused-cloud-shadow' : cloudShadowTarget,
+              sampleType: 'unfilterable-float' as const,
+            },
+            ...atmosphereReads,
+          ]),
     ],
-    passes: [
-      {
-        kind: 'raster',
-        name: passName,
-        colorAttachments: ['motion-output', ANALYTIC_CLOUD_LT, ANALYTIC_CLOUD_DEPTH].map(
-          (target) => ({ target, loadOp: 'clear' as const, storeOp: 'store' as const }),
-        ),
-        sampledTargets: [
-          'motion-input',
-          'depth',
-          ...(cloudShadowTarget === false ? [] : [cloudShadowTarget]),
-          ...(materialLayer !== undefined && activeAtmosphere ? atmosphereNames : []),
-        ],
-        draws: [
-          {
-            program: 'analytic-cloud-pipeline',
-            bindings: ['analytic-cloud-view', 'analytic-cloud-inputs'],
-            vertexData: [],
-            vertexLayout: 'none',
-            draw: { kind: 'draw', vertexCount: 3, instanceCount: 1 },
-          },
-        ],
-      },
+    params,
+    colorFormats: [outputFormat, 'rgba16float', 'rgba32float'],
+    inputValues: {
+      input: 'motion-input',
+      depth: 'depth',
+      ...(materialLayer === undefined
+        ? {}
+        : { additionalTextures: [cloudShadowTarget, ...atmosphereBindings] }),
+      ...(sampled === undefined ? {} : { assetTextures: sampledAssetTextures(sampled) }),
+    },
+    logicalTargets: { input: 'motion-input' },
+    colorAttachments: ['motion-output', ANALYTIC_CLOUD_LT, ANALYTIC_CLOUD_DEPTH].map((target) => ({
+      target,
+      loadOp: 'clear' as const,
+      storeOp: 'store' as const,
+    })),
+    sampledTargets: [
+      'motion-input',
+      'depth',
+      ...(cloudShadowTarget === false ? [] : [cloudShadowTarget]),
+      ...(materialLayer !== undefined && activeAtmosphere ? atmosphereNames : []),
     ],
-  };
+  });
 }
 
 function cloudTraceOutputFormat(
@@ -485,21 +535,20 @@ export function createAnalyticCloudFeature() {
         if (invalid !== undefined) return err(invalid);
         const { identifier, passName, programName } = cloudTraceProgram(sampled, custom);
         const shader = custom?.rendererSource ?? context.getFeatureShaderSource?.(identifier);
-        if (shader === undefined) {
+        if (shader === undefined)
           return err(
-            new CloudLayerResourceFailureError({
-              stage: 'view',
-              generation: context.generation,
-              cause: `Missing cooked shader '${identifier}'; rebuild the shader manifest`,
-            }),
+            cloudViewFailure(
+              context.generation,
+              `Missing cooked shader '${identifier}'; rebuild the shader manifest`,
+            ),
           );
-        }
-        const params =
+        const params = (
           layer.status === 'analytic'
             ? encode(layer)
             : layer.status === 'program'
               ? encodeProgram(layer)
-              : encodeSampled(layer);
+              : encodeSampled(layer)
+        ) as Uint8Array<ArrayBuffer>;
         if (materialLayer?.shadowMap !== undefined) {
           const map = materialLayer.shadowMap;
           const layout = cloudShadowSpatialLayout(
@@ -516,16 +565,13 @@ export function createAnalyticCloudFeature() {
             attachmentNames.some(
               (name) => view.targets.find((target) => target.name === name)?.format !== format,
             )
-          ) {
+          )
             return err(
-              new CloudLayerResourceFailureError({
-                stage: 'view',
-                generation: context.generation,
-                cause:
-                  'Cloud shadow trace and spatial filters require matching color attachment formats',
-              }),
+              cloudViewFailure(
+                context.generation,
+                'Cloud shadow trace and spatial filters require matching color attachment formats',
+              ),
             );
-          }
           works.push(
             cloudShadowWork(
               view.identity,
@@ -539,15 +585,13 @@ export function createAnalyticCloudFeature() {
           );
           if (layout.passes.length > 0) {
             const filterSource = context.getFeatureShaderSource?.('forgeax::cloud-shadow-filter');
-            if (filterSource === undefined) {
+            if (filterSource === undefined)
               return err(
-                new CloudLayerResourceFailureError({
-                  stage: 'view',
-                  generation: context.generation,
-                  cause: 'Missing cloud shadow filter shader; rebuild the shader manifest',
-                }),
+                cloudViewFailure(
+                  context.generation,
+                  'Missing cloud shadow filter shader; rebuild the shader manifest',
+                ),
               );
-            }
             for (const pass of layout.passes) {
               works.push(cloudShadowFilterWork(view.identity, filterSource, format, pass));
             }

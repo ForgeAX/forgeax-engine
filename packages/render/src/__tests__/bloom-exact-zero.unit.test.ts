@@ -186,7 +186,7 @@ describe('Standard Bloom exact-zero topology', () => {
       'if (topology.clearOnly || topology.camera.postProcessing === false) return 0;',
     );
     const gate = postSource.indexOf('bloom: (stages & stage.bloom) !== 0');
-    const declaration = postSource.indexOf('const bloomSpecs = standardBloomTargetSpecs(');
+    const declaration = postSource.indexOf('const levels = deriveStandardBloomLevels(', gate);
     expect(postSource).toContain(
       'const stages = context.outputStages ?? standardOutputStages(topology)',
     );
@@ -256,6 +256,26 @@ describe('Standard Bloom exact-zero topology', () => {
         'bloom-composite',
       ]);
     }
+  });
+
+  it('bounds unrelated resource visits while checking all five Bloom levels', () => {
+    const info = inspect('on');
+    const template = info.resources[0];
+    if (template === undefined) throw new Error('compiled graph has no resources');
+    let visits = 0;
+    const unrelated = Array.from({ length: 128 }, (_, index) => ({
+      ...template,
+      get label() {
+        visits++;
+        return `unrelated-${index}`;
+      },
+    }));
+    const inspection = inspectStandardBloomGraph({
+      ...info,
+      resources: [...unrelated, ...info.resources],
+    });
+    expect(inspection).toMatchObject({ status: 'valid', targetBytes: 3_224_640, levelCount: 5 });
+    expect(visits).toBeLessThanOrEqual(3 * unrelated.length);
   });
 
   it('fails closed when a canonical Bloom descriptor drifts', () => {

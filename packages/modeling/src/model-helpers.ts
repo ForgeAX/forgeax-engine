@@ -1,15 +1,21 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { type ByteCache, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
 import type * as exact from './brep';
 import type { SourceSite } from './capture';
-import type { ComputeBackend, ComputePolicy } from './compute/job';
+import type { ComputeBackend, ComputeOptions, ComputePolicy } from './compute/job';
 import type { SmoothOptions } from './deform';
 import type { ImplicitSmoothOptions } from './deform-solve';
 import type { Contour, Drawing, ResolvedDrawing } from './drawing';
 import { resolveCurveSpec } from './drawing';
-import { type ModelingError, type ModelingSite, modelingError } from './errors';
+import {
+  invalidArgument,
+  type ModelingError,
+  type ModelingSite,
+  modelingError,
+  modelingFailure,
+} from './errors';
 import type { ExportOptions, ExportSidecar, NormalMode } from './finish';
 import { checkSnapshotOperand, decodeSnapshot } from './fxem';
-import type { InvariantViolation } from './invariants';
+import type { Tuple3 } from './geom';
 import type { EditMesh, PartRole } from './mesh';
 import type { KernelPolicy } from './mesh-store';
 import { surfaceDomain, surfacePoint } from './nurbs';
@@ -91,10 +97,8 @@ export interface ModelOptions {
    * `fromShape` fail with `model-capability-unavailable`.
    */
   readonly exact?: ExactStage;
-  /** Session kernel execution policy ('auto' | 'rust' | 'ts', default 'auto'). */
+  /** Deprecated: CPU modeling runs unconditionally on the Rust kernel. */
   readonly backend?: KernelPolicy;
-  /** Optional per-operation backend overrides for differential verification or fallback. */
-  readonly opBackends?: Readonly<Record<string, 'rust' | 'ts'>>;
   /**
    * Snapshot the mesh before every operation so an unexpected kernel throw (`model-internal`)
    * restores the pre-operation state. Defaults to active only under diagnostic capture or
@@ -250,6 +254,26 @@ export const PRODUCING_OPS = new Set([
 ]);
 
 /** Where a surface-quality issue is worst: the failing measure's point, or a patch center. */
+/**
+ * The error of an operation that reads a poisoned operand session. `cause` is the operand's
+ * failure code; `origin` is the first failure where it happened (its code, expectation and
+ * site, with the selector or other detail), followed through operands of operands, so the step
+ * to fix is named however deep the assembly nests.
+ */
+export function poisonedOperand(failure: ModelingError): ModelingError {
+  const origin = failure.detail?.origin ?? {
+    code: failure.code,
+    expected: failure.expected,
+    ...failure.detail,
+  };
+  return modelingError(
+    'model-precondition',
+    'the operand session is not poisoned',
+    { cause: failure.code, origin },
+    'fix the operand session first; its first failure and the step it failed in are detail.origin',
+  );
+}
+
 export function qualityPoint(
   issue: Issue<SurfaceQualityCode>,
   surfaces: readonly NamedSurface[],
@@ -336,13 +360,11 @@ export function checkedStage(stage: unknown): ExactStage | ModelingError {
 }
 
 export function noExactStage(op: string): Result<never, ModelingError> {
-  return err(
-    modelingError(
-      'model-capability-unavailable',
-      'the exact stage injected as model({ exact })',
-      { op },
-      "pass exact: await import('@forgeax/engine-modeling/brep') to model()",
-    ),
+  return modelingFailure(
+    'model-capability-unavailable',
+    'the exact stage injected as model({ exact })',
+    { op },
+    "pass exact: await import('@forgeax/engine-modeling/brep') to model()",
   );
 }
 
@@ -360,37 +382,114 @@ export function internalError(site: ModelingSite, cause: unknown): ModelingError
   });
 }
 
-/** Thrown only while `checkInvariants(true)`: an operation broke a kernel invariant. */
-export class InvariantError extends Error {
-  readonly violations: readonly InvariantViolation[];
-  constructor(op: string, violations: readonly InvariantViolation[]) {
-    super(
-      `[InvariantError] ${op} broke ${violations.map((v) => v.code).join(', ')}: ${JSON.stringify(violations)}`,
-    );
-    this.name = 'InvariantError';
-    this.violations = violations;
-  }
-}
+export { InvariantError } from './invariants';
 
 /** A drawing's closed curve item in an ortho view, resolved as a contour. */
 export function contourItem(d: Drawing, id: string): Result<Contour, ModelingError> {
   const item = d?.items?.find((i) => i.id === id);
   const view = d?.views?.find((v) => v.id === item?.view);
   if (item?.kind !== 'curve' || item.closed !== true || view === undefined || !('ortho' in view)) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'a closed curve item of the drawing in an ortho view',
-        {
-          drawing: d?.name,
-          item: id,
-        },
-      ),
-    );
+    return invalidArgument('a closed curve item of the drawing in an ortho view', {
+      drawing: d?.name,
+      item: id,
+    });
   }
   const curve = resolveCurveSpec(item.curve, {
     closed: true,
     ...(item.tolerance === undefined ? {} : { tolerance: item.tolerance }),
   });
   return curve.ok ? ok({ ...curve.value, id, view: view.ortho }) : curve;
+}
+
+type DefinedValues<T> = {
+  [K in keyof T as unknown extends T[K] ? K : undefined extends T[K] ? never : K]: T[K];
+} & {
+  [K in keyof T as unknown extends T[K] ? never : undefined extends T[K] ? K : never]?: Exclude<
+    T[K],
+    undefined
+  >;
+};
+
+/** Shallow copy omitting keys whose value is `undefined` (`exactOptionalPropertyTypes` helper). */
+export function definedProps<T extends object>(obj: T): DefinedValues<T> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) if (v !== undefined) out[k] = v;
+  return out as DefinedValues<T>;
+}
+
+/** Pick keys with defined values from `src`. */
+export function pickDefined<T extends object, const K extends keyof T>(
+  src: T,
+  keys: readonly K[],
+): { [P in K]?: Exclude<T[P], undefined> } {
+  const out: Record<string, unknown> = {};
+  for (const k of keys) {
+    const v = src[k];
+    if (v !== undefined) out[k as string] = v;
+  }
+  return out as { [P in K]?: Exclude<T[P], undefined> };
+}
+
+/** Build `ComputeOptions` for `runComputeJob` from a context and per-call overrides. */
+export function jobRunOptions(
+  context: {
+    readonly policy: ComputePolicy;
+    readonly native?: ComputeBackend;
+    readonly signal?: { readonly aborted: boolean };
+    readonly budget?: number;
+    readonly cache?: ByteCache;
+  },
+  overrides: {
+    readonly compute?: ComputePolicy;
+    readonly budget?: number;
+    readonly cache?: ByteCache;
+  } = {},
+): ComputeOptions {
+  const budget = overrides.budget ?? context.budget;
+  const cache = overrides.cache ?? context.cache;
+  return {
+    policy: overrides.compute ?? context.policy,
+    ...(context.native === undefined ? {} : { native: context.native }),
+    ...(context.signal === undefined ? {} : { signal: context.signal }),
+    ...(budget === undefined ? {} : { budget }),
+    ...(cache === undefined ? {} : { cache }),
+  };
+}
+
+/** Euclidean distance from point `p` to the closed segment `[a, b]`. */
+export function pointSegmentDistance3(p: Tuple3, a: Tuple3, b: Tuple3): number {
+  const abx = b[0] - a[0];
+  const aby = b[1] - a[1];
+  const abz = b[2] - a[2];
+  const l2 = abx * abx + aby * aby + abz * abz;
+  const t =
+    l2 === 0
+      ? 0
+      : Math.max(
+          0,
+          Math.min(1, ((p[0] - a[0]) * abx + (p[1] - a[1]) * aby + (p[2] - a[2]) * abz) / l2),
+        );
+  const dx = p[0] - (a[0] + abx * t);
+  const dy = p[1] - (a[1] + aby * t);
+  const dz = p[2] - (a[2] + abz * t);
+  return Math.sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+/** Unpack `r16unorm` or RGBA8 `TextureAsset` level-0 texels into a float RGBA buffer. */
+export function unpackAtlasBuffer<T extends Float32Array | Float64Array>(
+  tex: TextureAsset,
+  texels: number,
+  Ctor: new (length: number) => T,
+): T {
+  const out = new Ctor(texels * 4);
+  if (tex.format === 'r16unorm') {
+    const view = new Uint16Array(tex.data.buffer, tex.data.byteOffset, texels);
+    for (let i = 0; i < texels; i++) {
+      out[i * 4] = (view[i] ?? 0) / 65535;
+      out[i * 4 + 3] = 1;
+    }
+  } else {
+    for (let i = 0; i < texels * 4; i++) out[i] = (tex.data[i] ?? 0) / 255;
+  }
+  return out;
 }

@@ -5,6 +5,10 @@ import type {
 } from '../features/plan';
 import type { RenderFeatureGpuBufferInitialization } from '../features/types';
 
+export const ADVANCED_GRID_VERTEX_STRIDE = 80;
+export const ADVANCED_GRID_VERTEX_WGSL =
+  'struct GridVertex { position:vec4<f32>, normal:vec4<f32>, tangent:vec4<f32>, uv:vec4<f32>, color:vec4<f32> };';
+
 export const read = (
   binding: number,
   dimension: '2d' | '2d-array' = '2d',
@@ -32,7 +36,7 @@ export function texture(
   height: number,
   format: 'r32float' | 'rgba8unorm' | 'rgba16float' | 'rgba32float',
   allocationKey: string,
-  persistent = false,
+  persistent: boolean | 'retain' = false,
   materialSource = false,
 ): RenderFeatureResourceDeclaration {
   return {
@@ -40,6 +44,7 @@ export function texture(
     name,
     allocationKey,
     materialSource,
+    ...(persistent === 'retain' ? { retainWhileUnused: true as const } : {}),
     descriptor: {
       format,
       size: { width, height, depthOrArrayLayers: 1 },
@@ -76,6 +81,34 @@ export function view(name: string, target: string): RenderFeatureResourceDeclara
     resource: { kind: 'texture-view', value: undefined },
     logicalTarget: target,
   };
+}
+export function textureWithView(
+  name: string,
+  width: number,
+  height: number,
+  format: 'r32float' | 'rgba8unorm' | 'rgba16float' | 'rgba32float',
+  allocationKey: string,
+  persistent: boolean | 'retain' = false,
+  materialSource = false,
+): readonly [RenderFeatureResourceDeclaration, RenderFeatureResourceDeclaration] {
+  return [
+    texture(name, width, height, format, allocationKey, persistent, materialSource),
+    view(`${name}-view`, name),
+  ];
+}
+export function neutralClearPass(target: string): RenderFeaturePassDeclaration {
+  return {
+    kind: 'raster',
+    name: `${target}-neutral`,
+    colorAttachments: [{ target, loadOp: 'clear', storeOp: 'store' }],
+    draws: [],
+  };
+}
+export function readbackPass(
+  name: string,
+  textureReadbacks: readonly { readonly name: string; readonly target: string }[],
+): RenderFeaturePassDeclaration {
+  return { kind: 'copy', name, copies: [], textureReadbacks };
 }
 export function program(
   name: string,

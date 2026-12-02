@@ -1,7 +1,7 @@
 #define_import_path forgeax_material::standard_surface_maps
 #import forgeax_material::surface_v1::{SurfaceInput, SurfaceData}
 #import forgeax_material::surface_sampling::{sampleSurfaceTexture, surfaceTextureFootprint}
-#import forgeax_material::texture_coordinates::{materialUvLinear}
+#import forgeax_material::texture_coordinates::{materialUvLinear, materialUvOffset}
 #import forgeax_material::alpha_hash::{alphaCoverageValue, alphaCoverageClipThreshold, applyAlphaHash}
 
 // Raster coverage and the full Surface share slot sampling, UV transforms,
@@ -15,7 +15,19 @@ struct SurfaceProjection {
   positionDy : vec3<f32>,
   normal : vec3<f32>,
   weights : vec3<f32>,
+  // Render elapsed seconds for scrolling slot transforms on the planes.
+  seconds : f32,
 };
+
+// Texture-slot scroll follows the View clock. A Surface Cache card is a cached
+// capture with no clock, so it records the unscrolled texture.
+fn surfaceScrollTime(input : SurfaceInput) -> f32 {
+#ifdef CARD_SURFACE_CONTEXT
+  return 0.0;
+#else
+  return input.frameTime;
+#endif
+}
 
 #ifdef MATERIAL_TEXTURE_COORDINATES_AVAILABLE
 fn surfaceUv(input : SurfaceInput, transform : vec4<f32>, metadata : vec4<f32>, rotation : vec4<f32>) -> vec2<f32> {
@@ -27,7 +39,7 @@ fn surfaceUv(input : SurfaceInput, transform : vec4<f32>, metadata : vec4<f32>, 
   if (metadata.x >= 5.0) { source = input.uv5; }
   if (metadata.x >= 6.0) { source = input.uv6; }
   if (metadata.x >= 7.0) { source = input.uv7; }
-  return materialUvLinear(source, transform, rotation) + transform.xy;
+  return materialUvLinear(source, transform, rotation) + materialUvOffset(transform, rotation, surfaceScrollTime(input));
 }
 
 const SURFACE_TRIPLANAR_OBJECT : f32 = 2.0;
@@ -57,7 +69,7 @@ fn surfaceProjection(input : SurfaceInput, materialValue : MaterialParameters) -
 #endif
   return SurfaceProjection(
     position, dx, dy, normal,
-    blend / max(blend.x + blend.y + blend.z, 1e-6),
+    blend / max(blend.x + blend.y + blend.z, 1e-6), surfaceScrollTime(input),
   );
 }
 
@@ -66,7 +78,7 @@ fn surfaceTriplanarObjectSpace(materialValue : MaterialParameters) -> bool {
 }
 #else
 fn surfaceProjection(input : SurfaceInput, materialValue : MaterialParameters) -> SurfaceProjection {
-  return SurfaceProjection(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+  return SurfaceProjection(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
 }
 
 fn surfaceTriplanarObjectSpace(materialValue : MaterialParameters) -> bool {
@@ -75,9 +87,9 @@ fn surfaceTriplanarObjectSpace(materialValue : MaterialParameters) -> bool {
 #endif
 
 fn surfacePlaneSample(tex : texture_2d<f32>, smp : sampler, uv : vec2<f32>, dx : vec2<f32>, dy : vec2<f32>,
-    transform : vec4<f32>, metadata : vec4<f32>, rotation : vec4<f32>) -> vec4<f32> {
+    transform : vec4<f32>, metadata : vec4<f32>, rotation : vec4<f32>, seconds : f32) -> vec4<f32> {
   let scale = metadata.zw;
-  return textureSampleGrad(tex, smp, (materialUvLinear(uv, transform, rotation) + transform.xy) * scale,
+  return textureSampleGrad(tex, smp, (materialUvLinear(uv, transform, rotation) + materialUvOffset(transform, rotation, seconds)) * scale,
     materialUvLinear(dx, transform, rotation) * scale, materialUvLinear(dy, transform, rotation) * scale);
 }
 
@@ -92,10 +104,12 @@ fn surfaceTriplanarSamples(tex : texture_2d<f32>, smp : sampler, projection : Su
   let p = projection.position;
   let dx = projection.positionDx;
   let dy = projection.positionDy;
+  // Side planes share the vertical axis as their second coordinate (X plane: zy, Z plane:
+  // xy), so a directional texture keeps its "down" on every wall.
   return SurfaceTriplanarSamples(
-    surfacePlaneSample(tex, smp, p.yz, dx.yz, dy.yz, transform, metadata, rotation),
-    surfacePlaneSample(tex, smp, p.zx, dx.zx, dy.zx, transform, metadata, rotation),
-    surfacePlaneSample(tex, smp, p.xy, dx.xy, dy.xy, transform, metadata, rotation),
+    surfacePlaneSample(tex, smp, p.zy, dx.zy, dy.zy, transform, metadata, rotation, projection.seconds),
+    surfacePlaneSample(tex, smp, p.zx, dx.zx, dy.zx, transform, metadata, rotation, projection.seconds),
+    surfacePlaneSample(tex, smp, p.xy, dx.xy, dy.xy, transform, metadata, rotation, projection.seconds),
   );
 }
 

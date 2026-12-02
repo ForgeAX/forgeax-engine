@@ -5,11 +5,14 @@ import {
   type PhysicsContactManifold,
   type PhysicsContactNeighborsSnapshot,
   type PhysicsContactNormalFilter,
+  type PhysicsContactObservation,
   type PhysicsContactPointVelocities,
   type PhysicsVector,
 } from '@forgeax/engine-physics';
 import { err, ok, type Result } from '@forgeax/engine-types';
-import type { RigidBody, World } from '../pkg/rapier.mjs';
+import type { RigidBody, TempContactManifold, World } from '../pkg/rapier.mjs';
+import { isFiniteVec3, rotateVecByQuat, toRapierVec3 } from './physics-entity-records.js';
+import type { Rapier3DModule } from './wasm-loader.js';
 
 const limit = 4096;
 type ContactOwner = { readonly entity: number; readonly shape?: string; readonly body: RigidBody };
@@ -17,6 +20,13 @@ type ContactOwner = { readonly entity: number; readonly shape?: string; readonly
 type ResolveOwner = (collider: number, parent: RigidBody | null) => ContactOwner | undefined;
 type VisitKind = 'colliders' | 'pairs' | 'manifolds' | 'points';
 type PhysicsVectorLike = { readonly x: number; readonly y: number; readonly z: number };
+
+const unavailable = (reason: string) =>
+  new ManagedPhysicsError('managed-physics-unavailable', { reason });
+const UNAVAILABLE_STEP =
+  'current contacts require a healthy completed physics step after all mutations';
+const catchContactError = (cause: unknown, label: string) =>
+  err(cause instanceof ManagedPhysicsError ? cause : unavailable(`${label}: ${String(cause)}`));
 
 export function currentContactOwner(
   collider: number,
@@ -47,24 +57,13 @@ export function readContactQuery<T>(
   resolveBody: () => RigidBody | undefined,
   read: (body: RigidBody) => T,
 ): Result<T, ManagedPhysicsFailure> {
-  if (!available)
-    return err(
-      new ManagedPhysicsError('managed-physics-unavailable', {
-        reason: 'current contacts require a healthy completed physics step after all mutations',
-      }),
-    );
+  if (!available) return err(unavailable(UNAVAILABLE_STEP));
   const body = resolveBody();
   if (!body) return err(new ManagedPhysicsError('managed-body-missing', { entity }));
   try {
     return ok(read(body));
   } catch (cause) {
-    return err(
-      cause instanceof ManagedPhysicsError
-        ? cause
-        : new ManagedPhysicsError('managed-physics-unavailable', {
-            reason: `current contact query failed: ${String(cause)}`,
-          }),
-    );
+    return catchContactError(cause, 'current contact query failed');
   }
 }
 
@@ -79,12 +78,11 @@ class ContactQueryBudget {
     this.visited += count;
     this.counts[kind] += count;
     if (!Number.isSafeInteger(count) || count < 0 || this.visited > limit)
-      throw new ManagedPhysicsError('managed-physics-unavailable', {
-        reason:
-          `current contact query exceeds ${limit} native visits for entity ${this.entity}: ` +
+      throw unavailable(
+        `current contact query exceeds ${limit} native visits for entity ${this.entity}: ` +
           `colliders=${this.counts.colliders}, pairs=${this.counts.pairs}, ` +
           `manifolds=${this.counts.manifolds}, points=${this.counts.points}; exhausted at ${kind}`,
-      });
+      );
   }
 }
 
@@ -169,9 +167,9 @@ export function queryContactManifolds(
       !Number.isFinite(value.y) ||
       !Number.isFinite(value.z)
     )
-      throw new ManagedPhysicsError('managed-physics-unavailable', {
-        reason: 'current contact query requires finite native world-space points and normals',
-      });
+      throw unavailable(
+        'current contact query requires finite native world-space points and normals',
+      );
     return [value.x, value.y, value.z];
   };
   visitContactPairs(
@@ -212,9 +210,7 @@ export function queryContactManifolds(
             const second = manifold.solverContactVelocity(point, false);
             const secondVelocity = second === null ? null : vector(second);
             if ((firstVelocity === null) !== (secondVelocity === null))
-              throw new ManagedPhysicsError('managed-physics-unavailable', {
-                reason: 'native contact point velocities must publish both sides together',
-              });
+              throw unavailable('native contact point velocities must publish both sides together');
             preSolveVelocities[point] =
               firstVelocity === null || secondVelocity === null
                 ? null
@@ -230,16 +226,14 @@ export function queryContactManifolds(
             for (let contact = 0; contact < pointCount; contact += 1) {
               const impulse = manifold.solverContactImpulse(contact);
               if (!Number.isFinite(impulse) || impulse < 0)
-                throw new ManagedPhysicsError('managed-physics-unavailable', {
-                  reason: 'current contact query requires finite nonnegative native impulses',
-                });
+                throw unavailable(
+                  'current contact query requires finite nonnegative native impulses',
+                );
               normalImpulses[contact] = impulse;
               normalImpulse += impulse;
             }
             if (!Number.isFinite(normalImpulse))
-              throw new ManagedPhysicsError('managed-physics-unavailable', {
-                reason: 'current contact impulse sum exceeds finite numeric range',
-              });
+              throw unavailable('current contact impulse sum exceeds finite numeric range');
           }
           result.push({
             other: otherOwner.entity,
@@ -271,21 +265,13 @@ export function queryContactNeighbors(
   if (
     normalFilter !== undefined &&
     (!Array.isArray(normalFilter.direction) ||
-      normalFilter.direction.length !== 3 ||
-      !normalFilter.direction.every(Number.isFinite) ||
+      !isFiniteVec3(normalFilter.direction) ||
       !Number.isFinite(normalFilter.minimumDot))
   )
-    throw new ManagedPhysicsError('managed-physics-unavailable', {
-      reason: 'current contact normal filter requires a finite direction and minimum dot product',
-    });
-  const direction =
-    normalFilter === undefined
-      ? undefined
-      : {
-          x: normalFilter.direction[0],
-          y: normalFilter.direction[1],
-          z: normalFilter.direction[2],
-        };
+    throw unavailable(
+      'current contact normal filter requires a finite direction and minimum dot product',
+    );
+  const direction = normalFilter === undefined ? undefined : toRapierVec3(normalFilter.direction);
   const result = new Set<number>();
   const budget = new ContactQueryBudget(entity);
   visitContactPairs(
@@ -301,109 +287,157 @@ export function queryContactNeighbors(
       // Charge the complete roster, including native any()'s unvisited tail.
       budget.add('manifolds', row.manifolds);
       if (row.touching < 0)
-        throw new ManagedPhysicsError('managed-physics-unavailable', {
-          reason: 'current contact query failed: current contacts require a finite solver normal',
-        });
+        throw unavailable(
+          'current contact query failed: current contacts require a finite solver normal',
+        );
       if (row.touching > 0) result.add(otherOwner.entity);
     },
   );
   return [...result];
 }
 
+export interface ContactQueryHost {
+  readonly raw: World;
+  readonly owner: ResolveOwner;
+  readonly body: (entity: number) => RigidBody | undefined;
+  readonly available: () => boolean;
+  readonly fixedStep: number;
+  readonly deltaTime: number;
+}
+
 /** One synchronous completed-step batch shares owner validation, never across mutations. */
 export function readContactNeighborsBatch(
+  host: ContactQueryHost,
   requests: readonly {
     readonly entity: number;
     readonly filterMask?: number;
     readonly normalFilter?: PhysicsContactNormalFilter;
   }[],
-  world: World,
-  resolveOwner: ResolveOwner,
-  resolveBody: (entity: number) => RigidBody | undefined,
-  available: () => boolean,
-  fixedStep: number,
-  deltaTime: number,
 ): Result<readonly PhysicsContactNeighborsSnapshot[], ManagedPhysicsFailure> {
   if (requests.length > 4096)
-    return err(
-      new ManagedPhysicsError('managed-physics-unavailable', {
-        reason: 'current contact batch exceeds 4096 requests',
-      }),
-    );
-  if (!available())
-    return err(
-      new ManagedPhysicsError('managed-physics-unavailable', {
-        reason: 'current contacts require a healthy completed physics step after all mutations',
-      }),
-    );
+    return err(unavailable('current contact batch exceeds 4096 requests'));
+  if (!host.available()) return err(unavailable(UNAVAILABLE_STEP));
   try {
     // Consume caller-owned configuration before retaining any owner evidence.
-    const inputs = requests.map((request) => ({
-      entity: request.entity,
-      filterMask: request.filterMask,
+    const inputs = requests.map((r) => ({
+      entity: r.entity,
+      filterMask: r.filterMask,
       normalFilter:
-        request.normalFilter === undefined
+        r.normalFilter === undefined
           ? undefined
           : {
-              direction: [...request.normalFilter.direction] as [number, number, number],
-              minimumDot: request.normalFilter.minimumDot,
+              direction: [...r.normalFilter.direction] as [number, number, number],
+              minimumDot: r.normalFilter.minimumDot,
             },
     }));
-    const owners = new Map<number, ReturnType<typeof resolveOwner>>();
-    const owner: typeof resolveOwner = (collider, parent) => {
-      if (owners.has(collider)) return owners.get(collider);
-      const value = resolveOwner(collider, parent);
-      owners.set(collider, value);
-      return value;
+    const owners = new Map<number, ReturnType<ResolveOwner>>();
+    const cachedHost: ContactQueryHost = {
+      ...host,
+      owner: (collider, parent) => {
+        if (owners.has(collider)) return owners.get(collider);
+        const value = host.owner(collider, parent);
+        owners.set(collider, value);
+        return value;
+      },
     };
     const snapshots: PhysicsContactNeighborsSnapshot[] = [];
     for (const input of inputs) {
-      const result = readContactQuery(
-        available(),
+      const result = readContactNeighborSnapshot(
+        cachedHost,
         input.entity,
-        () => resolveBody(input.entity),
-        (body) => ({
-          fixedStep: fixedStep,
-          deltaTime: deltaTime,
-          entities: queryContactNeighbors(
-            world,
-            body,
-            owner,
-            input.entity,
-            input.filterMask,
-            input.normalFilter,
-          ),
-        }),
+        input.filterMask,
+        input.normalFilter,
       );
       if (!result.ok) return result;
       snapshots.push(result.value);
     }
     return ok(snapshots);
   } catch (cause) {
-    return err(
-      cause instanceof ManagedPhysicsError
-        ? cause
-        : new ManagedPhysicsError('managed-physics-unavailable', {
-            reason: `current contact batch failed: ${String(cause)}`,
-          }),
-    );
+    return catchContactError(cause, 'current contact batch failed');
   }
 }
 
 export function readContactNeighborSnapshot(
-  available: boolean,
+  host: ContactQueryHost,
   entity: number,
-  resolveBody: () => RigidBody | undefined,
-  world: World,
-  owner: ResolveOwner,
-  fixedStep: number,
-  deltaTime: number,
   filterMask?: number,
   normalFilter?: PhysicsContactNormalFilter,
 ): Result<PhysicsContactNeighborsSnapshot, ManagedPhysicsFailure> {
-  return readContactQuery(available, entity, resolveBody, (body) => ({
-    fixedStep,
-    deltaTime,
-    entities: queryContactNeighbors(world, body, owner, entity, filterMask, normalFilter),
-  }));
+  return readContactQuery(
+    host.available(),
+    entity,
+    () => host.body(entity),
+    (body) => ({
+      fixedStep: host.fixedStep,
+      deltaTime: host.deltaTime,
+      entities: queryContactNeighbors(host.raw, body, host.owner, entity, filterMask, normalFilter),
+    }),
+  );
+}
+
+/** Detached representative contact data. A retired native handle may have no sample. */
+export function readContactObservation(
+  world: World,
+  RAPIER: Rapier3DModule,
+  observation: PhysicsContactObservation,
+  handleA: number,
+  handleB: number,
+): PhysicsContactObservation {
+  let point: PhysicsVector | undefined;
+  let normal: PhysicsVector | undefined;
+  let geometricPoint: PhysicsVector | undefined;
+  let geometricNormal: PhysicsVector | undefined;
+  try {
+    const colliderA = world.getCollider(handleA);
+    const colliderB = world.getCollider(handleB);
+    if (colliderA?.handle === handleA && colliderB?.handle === handleB) {
+      const types = RAPIER.ShapeType;
+      const rotated: [number, number, number] = [0, 0, 0];
+      world.contactPair(colliderA, colliderB, (manifold: TempContactManifold, flipped: boolean) => {
+        const dir = flipped ? -1 : 1;
+        if (
+          manifold.numSolverContacts() === 0 &&
+          geometricPoint === undefined &&
+          manifold.numContacts() > 0
+        ) {
+          const first = flipped ? colliderB : colliderA;
+          const second = flipped ? colliderA : colliderB;
+          for (const [collider, local] of [
+            [first, manifold.localContactPoint1(0)],
+            [second, manifold.localContactPoint2(0)],
+          ] as const) {
+            if (
+              local == null ||
+              ![types.Ball, types.Cuboid, types.Capsule].includes(collider.shapeType())
+            )
+              continue;
+            const q = collider.rotation();
+            rotateVecByQuat(rotated, q.x, q.y, q.z, q.w, local.x, local.y, local.z);
+            const p = collider.translation();
+            geometricPoint = [rotated[0] + p.x, rotated[1] + p.y, rotated[2] + p.z];
+            const n = manifold.normal();
+            geometricNormal = [n.x * dir, n.y * dir, n.z * dir];
+            break;
+          }
+        }
+        if (manifold.numSolverContacts?.() > 0) {
+          const c = manifold.solverContactPoint(0);
+          const n = manifold.normal();
+          if (c != null) point = [c.x, c.y, c.z];
+          if (n != null) normal = [n.x * dir, n.y * dir, n.z * dir];
+        }
+      });
+    }
+  } catch {
+    // Contact events remain useful without optional manifold sampling.
+  }
+  if (point === undefined && geometricPoint !== undefined) {
+    point = geometricPoint;
+    normal = geometricNormal;
+  }
+  return Object.freeze({
+    ...observation,
+    ...(point === undefined ? {} : { point: Object.freeze(point) }),
+    ...(normal === undefined ? {} : { normal: Object.freeze(normal) }),
+  });
 }

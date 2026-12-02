@@ -197,6 +197,24 @@ pub struct PlanResultStats {
     pub pool_reuses: u32,
 }
 
+impl PlanResultStats {
+    #[inline]
+    pub fn receipt_words(self) -> [u32; 10] {
+        [
+            self.submitted_pass_count,
+            self.merged_pass_count,
+            self.submitted_draw_count,
+            self.submitted_indirect_count,
+            self.pending_pipeline_count,
+            self.first_missing_object_id,
+            self.first_missing_submesh,
+            self.pool_texture_count,
+            self.pool_allocations,
+            self.pool_reuses,
+        ]
+    }
+}
+
 fn find_temp_idx(temps: &[TempTexEntry], handle: u32) -> Option<usize> {
     if (handle & TEMP_TEXTURE_TAG_BIT) == 0 {
         return None;

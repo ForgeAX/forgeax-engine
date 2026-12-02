@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { EntityMaterialLists } from '../material-lists';
+import { EntityMaterialLists } from '../publisher';
 
 it('shares one interned list between entities with equal materials', () => {
   const lists = new EntityMaterialLists();

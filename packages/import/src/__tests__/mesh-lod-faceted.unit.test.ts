@@ -128,8 +128,8 @@ const edges = (mesh: MeshAsset) => {
 
 describe('Mesh LOD generation on attribute-split surfaces', () => {
   const levels = [
-    { mesh: guid(1), screenCoverage: 0.5, triangleRatio: 0.5 },
-    { mesh: guid(2), screenCoverage: 0.2, triangleRatio: 0.25 },
+    { mesh: guid(1), screenSize: 0.5, triangleRatio: 0.5 },
+    { mesh: guid(2), screenSize: 0.2, triangleRatio: 0.25 },
   ];
 
   for (const faceted of [true, false])

@@ -13,8 +13,15 @@ import {
   bakeSources,
   createBakeCooker,
 } from '../bake';
-import { type BakeSurface, bakePhases, bakeSurface, MATERIAL_ID_PALETTE } from '../compute/bake-ts';
-import { WorkMeter } from '../compute/job';
+import {
+  type BakeSurface,
+  bakePhases,
+  bakeSurface,
+  ensureGroupBvhs,
+  MATERIAL_ID_PALETTE,
+  prepareBake,
+} from '../compute/bake-ts';
+import { type BakeJobParams, WorkMeter } from '../compute/job';
 import { decodeSnapshot } from '../fxem';
 import { type Model, model } from '../model';
 import { sel } from '../selectors';
@@ -464,6 +471,83 @@ describe('bake evaluators', () => {
 });
 
 describe('bake job contract', () => {
+  it('shares a solid group tree and keeps marked floaters out of the occluder tree', () => {
+    const base = flatBase();
+    const detail = bumped();
+    const check = (mixed: boolean) => {
+      const source = bakeSources({
+        base,
+        detail,
+        maps: ['normal'],
+        resolution: 8,
+        key: 'shape',
+        tags: { floater: 'float' },
+      }).unwrap();
+      const { params } = source['texture/shape-normal']?.source as { params: BakeJobParams };
+      const request = {
+        kind: 'bake' as const,
+        inputs: [base.snapshot(), detail.snapshot()],
+        params,
+      };
+      for (const deferDetailBvh of [false, true]) {
+        const bake = prepareBake(request, new WorkMeter(1e8), { deferDetailBvh }).unwrap();
+        ensureGroupBvhs(bake);
+        const [group] = bake.groups;
+        expect(group?.map === group?.solidMap).toBe(!mixed);
+        expect(group?.bvh === group?.solid).toBe(!mixed);
+        if (mixed) expect(group?.solidMap.length).toBeLessThan(group?.map.length as number);
+      }
+    };
+    check(false);
+    detail.box({ size: [0.1, 0.1, 0.05], tag: 'float' });
+    check(true);
+  });
+
+  it('a triangle that joins three touching UV fans gives them one chart and four shading frames', () => {
+    const m = model();
+    const mesh = m.editMesh;
+    const points = [
+      [0, 0],
+      [0.5, 0],
+      [0.25, 0.5],
+      [-1, -0.1],
+      [-0.1, -0.2],
+      [-3, -2],
+      [0.9, -0.3],
+      [-2, 0.9],
+      [-0.2, 0.8],
+    ] as const;
+    for (const [x, y] of points) mesh.addVertex(x, y, 0);
+    for (const ids of [
+      [0, 3, 4],
+      [1, 5, 6],
+      [2, 7, 8],
+      [0, 1, 2],
+    ]) {
+      const face = mesh.addFace(ids);
+      if (!face.ok) throw face.error;
+      for (const h of mesh.faceHalves(face.value)) {
+        const [x, y] = points[mesh.hVert[h] as number] as readonly [number, number];
+        mesh.setCorner('uv0', h, [0.6 + x * 0.09, 0.6 + y * 0.09]);
+      }
+    }
+    const source = bakeSources({
+      base: m,
+      detail: m,
+      maps: ['normal'],
+      resolution: 8,
+      key: 'joined',
+      normals: { mode: 'smooth' },
+    });
+    if (!source.ok) throw source.error;
+    const { params } = source.value['texture/joined-normal']?.source as { params: BakeJobParams };
+    const bytes = m.snapshot();
+    const bake = prepareBake({ kind: 'bake', inputs: [bytes, bytes], params }, new WorkMeter(1e8));
+    if (!bake.ok) throw bake.error;
+    expect(new Set(bake.value.atlas?.islands).size).toBe(4);
+    expect(new Set(bake.value.atlas?.charts)).toEqual(new Set([0]));
+  });
+
   it('is byte deterministic with a stable cache key', () => {
     const base = flatBase();
     const detail = bumped();

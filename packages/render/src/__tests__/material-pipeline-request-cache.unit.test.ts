@@ -4,50 +4,52 @@ import {
   MaterialPipelineRequestCache,
   materialPipelineRequestFacts,
 } from '../assembly/material/pipeline-request-cache';
-import { runGetMaterialShaderPipelineFor } from '../assembly/material-pipeline-requests';
+import { createMaterialPipelineLookup } from '../assembly/material-pipeline-requests';
 import { materialPipelineAttachments } from '../assembly/material-shader-policy';
 import type { RendererPipelineCacheState } from '../assembly/recovery/renderer-recover';
 
 describe('material pipeline requests', () => {
   it('keeps an outer device request intact when an attachment getter issues a second one', () => {
-    type Inputs = Parameters<typeof runGetMaterialShaderPipelineFor>;
-    const owner = {} as ReturnType<Inputs[4]>;
-    const device = { caps: { backendKind: 'webgpu' } } as ReturnType<Inputs[9]>;
+    type Inputs = Parameters<typeof createMaterialPipelineLookup>;
+    type Owner = Inputs[0];
+    type Request = Parameters<ReturnType<typeof createMaterialPipelineLookup>>[0];
+    const owner = {} as ReturnType<Owner['currentPipelineCacheState']>;
+    const device = { caps: { backendKind: 'webgpu' } } as ReturnType<Owner['currentBuildDevice']>;
     const artifact = { ok: true, value: {} };
     const registry = {
       isSourceBackedMaterialArtifact: () => false,
       findMaterialArtifact: () => artifact,
       materialShaderManifestEntry: () => undefined,
-    } as unknown as ReturnType<Inputs[1]>;
-    const assets = { getMaterialArtifact: () => undefined } as unknown as Inputs[2];
-    const requests: Inputs[5] = new WeakMap();
-    const scratch: Inputs[6] = { idle: [] };
+    } as unknown as ReturnType<Owner['getShader']>;
+    const assets = { getMaterialArtifact: () => undefined } as unknown as Owner['assets'];
+    const requests: Owner['pipelineRequests'] = new WeakMap();
+    const scratch: NonNullable<Inputs[4]> = { idle: [] };
     const counts = new Map<string, number>();
-    const prepared: Inputs[10] = new WeakMap();
+    const prepared: Owner['preparedPipelineOwners'] = new WeakMap();
     const builds: string[] = [];
-    const build: Inputs[0] = (shader) => {
+    const build: Inputs[1] = (shader) => {
       builds.push(shader);
-      return {} as NonNullable<ReturnType<Inputs[0]>>;
+      return {} as NonNullable<ReturnType<Inputs[1]>>;
     };
-    const request = (args: Inputs[11]) =>
-      runGetMaterialShaderPipelineFor(
-        build,
-        () => registry,
+    const request = createMaterialPipelineLookup(
+      {
+        getShader: () => registry,
         assets,
-        { device } as Inputs[3],
-        () => owner,
-        requests,
-        scratch,
-        () => counts,
-        () => null,
-        () => device,
-        prepared,
-        args,
-        false,
-        () => undefined,
-      );
-    const inner: Inputs[11] = ['inner', false];
-    const outer: Inputs[11] = ['outer', true];
+        internals: { device } as Owner['internals'],
+        currentPipelineCacheState: () => owner,
+        pipelineRequests: requests,
+        currentMaterialShaderUvSetCounts: () => counts,
+        currentPipelineState: () => null,
+        currentBuildDevice: () => device,
+        preparedPipelineOwners: prepared,
+      },
+      build,
+      () => undefined,
+      () => false,
+      scratch,
+    );
+    const inner: Request = ['inner', false];
+    const outer: Request = ['outer', true];
     const attachments: GPUTextureFormat[] = ['rgba16float'];
     let nested = false;
     Object.defineProperty(attachments, 0, {

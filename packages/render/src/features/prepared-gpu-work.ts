@@ -25,7 +25,11 @@ import {
   shaderSourceDescriptor,
 } from '@forgeax/engine-types';
 import { DeviceScope } from '../device/device-scope';
-import { type RenderError, RenderFeaturePreparationFailedError } from '../errors/render';
+import {
+  type RenderError,
+  type RenderFeaturePreparationFailedDetail,
+  RenderFeaturePreparationFailedError,
+} from '../errors/render';
 import { GPU_SHADER_STAGE_COMPUTE } from '../gpu-stage';
 import type { PipelineBuilderShaderModuleFactory } from '../pipeline-builder';
 import { sameValue } from '../same-value';
@@ -35,11 +39,12 @@ import {
   sceneDataTargetOwner,
 } from '../temporal/scene-data';
 import {
+  allocateFeatureTexture,
+  featureTextureUsage,
+  type OwnedFeatureTexture,
   type RenderFeatureSamplerDescriptor,
   type RenderFeatureTextureDescriptor,
-  validFeatureTexture,
 } from './feature-texture';
-import { allocateFeatureTexture, type OwnedFeatureTexture } from './feature-texture-resources';
 import {
   isRenderFeatureTextureSource,
   type RenderFeatureTextureSource,
@@ -101,14 +106,7 @@ export interface RenderFeatureGpuBindingsRef {
   readonly generation: number;
 }
 
-export type RenderFeatureGpuBufferUsage =
-  | 'storage'
-  | 'uniform'
-  | 'indirect'
-  | 'vertex'
-  | 'index'
-  | 'copy-src'
-  | 'map-read';
+export type RenderFeatureGpuBufferUsage = keyof typeof BUFFER_USAGE;
 
 export interface RenderFeatureGpuProgramDescriptor {
   readonly wgsl: string | ShaderSource;
@@ -119,11 +117,13 @@ export interface RenderFeatureGpuProgramDescriptor {
 }
 
 export interface RenderFeatureGpuBufferDescriptor {
+  /** Replace storage transactionally when its committed content identity changes. */
   readonly allocationKey?: string;
   readonly size: number;
   readonly usage: readonly RenderFeatureGpuBufferUsage[];
   readonly data?: ArrayBufferView;
   readonly initialization?: RenderFeatureGpuBufferInitialization;
+  /** Ordered writes to disjoint or deliberately overlapping buffer ranges. */
   readonly uploads?: readonly { readonly offset: number; readonly data: ArrayBufferView }[];
 }
 
@@ -366,9 +366,21 @@ export interface PreparedGraphicsResourceLease {
 
 const NO_RESOURCE_LEASES: readonly PreparedGraphicsResourceLease[] = Object.freeze([]);
 
-interface ProgramItem {
+interface ProgramLayouts {
+  readonly reflected: BindGroupLayoutDescriptor | undefined;
+  readonly bindGroupLayout?: BindGroupLayout | undefined;
+  readonly pipelineLayout: 'auto' | PipelineLayout;
+}
+
+interface PreparingProgram extends Pick<ProgramLayouts, 'reflected' | 'bindGroupLayout'> {
+  readonly module: ShaderModule;
+  readonly pipelines: Map<string, ComputePipeline>;
+  pending: number;
+  error?: RenderError;
+}
+
+interface ProgramItem extends FrameResource {
   readonly completionQualified: boolean;
-  readonly name: string;
   /** Detached descriptor used for exact warm-frame equality checks. */
   readonly descriptor: RenderFeatureGpuProgramDescriptor;
   readonly reference: RenderFeatureGpuProgramRef;
@@ -385,8 +397,7 @@ interface ProgramItem {
   >;
 }
 
-interface BufferItem {
-  readonly name: string;
+interface BufferItem extends FrameResource {
   readonly allocationKey?: string;
   /** Unaligned size the owned buffer was declared with. */
   readonly requestedSize: number;
@@ -398,21 +409,19 @@ interface BufferItem {
   initializedContent?: Readonly<{ readonly version: string; readonly byteLength: number }>;
 }
 
-interface TextureViewItem {
+interface TextureViewItem extends FrameResource {
   readonly owned?: OwnedFeatureTexture;
   readonly borrowed?: OwnedFeatureTexture;
   readonly source?: RenderFeatureTextureSource;
   readonly aliasOf?: TextureViewItem;
   readonly logicalTarget?: RenderFeatureComputeTarget;
-  readonly name: string;
   readonly resource: TextureView | undefined;
   readonly reference: RenderFeatureGpuTextureViewRef;
   readonly residencyLease?: PreparedGraphicsResourceLease;
 }
 
-interface SamplerItem {
-  readonly descriptor?: RenderFeatureSamplerDescriptor;
-  readonly name: string;
+interface SamplerItem extends FrameResource {
+  readonly descriptorKey?: string;
   readonly resource: Sampler;
   readonly reference: RenderFeatureGpuSamplerRef;
 }
@@ -427,8 +436,7 @@ interface BindingResourceItem {
   readonly sampler?: SamplerItem;
 }
 
-interface BindingsItem {
-  readonly name: string;
+interface BindingsItem extends FrameResource {
   readonly reference: RenderFeatureGpuBindingsRef;
   readonly program: ProgramItem;
   readonly entries: readonly BindingResourceItem[];
@@ -463,6 +471,19 @@ function alignedSize(size: number): number {
   return Math.max(4, Math.ceil(size / 4) * 4);
 }
 
+function invalidBufferDescriptor(
+  descriptor: Pick<RenderFeatureGpuBufferDescriptor, 'size' | 'usage'>,
+): boolean {
+  return (
+    !Number.isSafeInteger(descriptor.size) ||
+    descriptor.size <= 0 ||
+    !Number.isSafeInteger(alignedSize(descriptor.size)) ||
+    descriptor.usage.length === 0 ||
+    descriptor.usage.some((role) => !Object.hasOwn(BUFFER_USAGE, role)) ||
+    (descriptor.usage.includes('map-read') && descriptor.usage.length !== 1)
+  );
+}
+
 function graphAccess(type: GPUBufferBindingType): GraphBufferAccess {
   switch (type) {
     case 'uniform':
@@ -481,7 +502,7 @@ function bytes(value: ArrayBufferView): Uint8Array {
 function failure(
   featureIdentity: string,
   operation: string,
-  kind: string,
+  kind: RenderFeaturePreparationFailedDetail['resourceKind'],
   name: string,
   reason: string,
   recovery: 'next-frame' | 'renderer-recover' = 'renderer-recover',
@@ -490,7 +511,7 @@ function failure(
     featureIdentity,
     -1,
     operation,
-    kind as never,
+    kind,
     name,
     reason,
     recovery,
@@ -1083,6 +1104,92 @@ function rhiReason(error: unknown): string {
   return `${code}:${hint}${detail}`;
 }
 
+interface FrameResource {
+  readonly name: string;
+  readonly reference: { readonly generation: number };
+  touchedAt?: number;
+  retiringAt?: number | undefined;
+}
+
+const NO_NEW_RESOURCES: readonly never[] = [];
+
+type ParkedResource<T> = { readonly item: T; readonly frame: number };
+
+/** Opaque refs live until their last graph retires. Active names change transactionally. */
+class FrameResourceIndex<T extends FrameResource> {
+  readonly named = new Map<string, T>();
+  readonly refs = new Map<object, T>();
+  private added: T[] = [];
+  private readonly previous = new Map<string, T | undefined>();
+
+  constructor(readonly parked?: Map<string, ParkedResource<T>>) {}
+
+  current(name: string): T | undefined {
+    return this.named.get(name) ?? this.parked?.get(name)?.item;
+  }
+
+  isCurrent(item: T, generation: number): boolean {
+    return (
+      item.reference.generation === generation &&
+      this.refs.get(item.reference) === item &&
+      this.current(item.name) === item
+    );
+  }
+
+  private setName(item: T, candidate: boolean): void {
+    const name = item.name;
+    if (candidate) {
+      if (!this.previous.has(name)) this.previous.set(name, this.named.get(name));
+    } else {
+      this.parked?.delete(name);
+    }
+    this.named.set(name, item);
+  }
+
+  activate(item: T, candidate: boolean): void {
+    if (!this.named.has(item.name)) this.setName(item, candidate);
+  }
+
+  admit(item: T, candidate: boolean, changed: Set<string>): void {
+    this.setName(item, candidate);
+    this.refs.set(item.reference, item);
+    if (candidate) this.added.push(item);
+    changed.add(item.name);
+  }
+
+  rollback(): readonly T[] {
+    for (const [name, old] of this.previous) {
+      if (old === undefined) this.named.delete(name);
+      else this.named.set(name, old);
+    }
+    if (this.previous.size) this.previous.clear();
+    if (this.added.length === 0) return NO_NEW_RESOURCES;
+    const added = this.added;
+    for (const item of added) this.refs.delete(item.reference);
+    this.added = [];
+    return added;
+  }
+
+  commit(): void {
+    // Candidate names shadow parked entries. Deferring eviction until acceptance
+    // preserves both their contents and their age order across a rejected frame.
+    if (this.parked?.size) for (const name of this.previous.keys()) this.parked.delete(name);
+    this.clearJournal();
+  }
+
+  private clearJournal(): void {
+    if (this.previous.size) this.previous.clear();
+    if (this.added.length) this.added.length = 0;
+  }
+
+  dispose(): void {
+    this.named.clear();
+    this.refs.clear();
+    this.parked?.clear();
+    this.clearJournal();
+  }
+}
+
 function createRenderFeatureGpuWorkSession(input: {
   readonly resolveFeatureTexture?: (
     source: RenderFeatureTextureSource,
@@ -1093,33 +1200,20 @@ function createRenderFeatureGpuWorkSession(input: {
   readonly featureIdentity: string;
 }): RenderFeatureGpuPrepareSession {
   const deviceScope = DeviceScope.create(input.generation, `feature/${input.featureIdentity}`);
-  const programs = new Map<string, ProgramItem>();
+  const parkedPrograms = new Map<string, ParkedResource<ProgramItem>>();
+  const programs = new FrameResourceIndex(parkedPrograms);
   // Program code/layout belongs to the device session; playback names own
   // separate references and buffers. Bound retention across idle generations.
   const compiledPrograms = new Map<string, ProgramItem>();
   let disposed = false;
-  interface PreparingProgram {
-    readonly module: ShaderModule;
-    readonly reflected: BindGroupLayoutDescriptor | undefined;
-    readonly bindGroupLayout?: BindGroupLayout;
-    readonly pipelines: Map<string, ComputePipeline>;
-    pending: number;
-    error?: RenderError;
-  }
   const preparingPrograms = new Map<string, PreparingProgram>();
-  const parkedPrograms = new Map<string, { readonly item: ProgramItem; readonly frame: number }>();
-  const programRefs = new Map<object, ProgramItem>();
-  const buffers = new Map<string, BufferItem>();
-  const parkedBuffers = new Map<string, { readonly item: BufferItem; readonly frame: number }>();
-  const bufferRefs = new Map<object, BufferItem>();
-  const textureViews = new Map<string, TextureViewItem>();
-  const textureViewRefs = new Map<object, TextureViewItem>();
-  const samplers = new Map<string, SamplerItem>();
-  const samplerRefs = new Map<object, SamplerItem>();
-  const bindings = new Map<string, BindingsItem>();
-  const parkedBindings = new Map<string, { readonly item: BindingsItem; readonly frame: number }>();
-  const bindingRefs = new Map<object, BindingsItem>();
-  const resourceDomains = new WeakMap<
+  const parkedBuffers = new Map<string, ParkedResource<BufferItem>>();
+  const buffers = new FrameResourceIndex(parkedBuffers);
+  const textureViews = new FrameResourceIndex<TextureViewItem>();
+  const samplers = new FrameResourceIndex<SamplerItem>();
+  const parkedBindings = new Map<string, ParkedResource<BindingsItem>>();
+  const bindings = new FrameResourceIndex(parkedBindings);
+  let resourceDomains = new WeakMap<
     RenderFeatureGpuResourceDomain,
     {
       readonly programs: readonly ProgramItem[];
@@ -1130,92 +1224,45 @@ function createRenderFeatureGpuWorkSession(input: {
     }
   >();
   const cubeViews = new WeakMap<OwnedFeatureTexture, TextureView>();
-  const touchedPrograms = new Set<ProgramItem>();
-  const touchedBuffers = new Set<BufferItem>();
-  const touchedTextureViews = new Set<TextureViewItem>();
-  const touchedSamplers = new Set<SamplerItem>();
-  const touchedBindings = new Set<BindingsItem>();
   const parksUntouched = input.featureIdentity === 'forgeax.vfx-render.gpu-particles';
   let frameSerial = 0;
+  let touchEpoch = 0;
+  let candidate = false;
+  const indexes = [programs, buffers, bindings, textureViews, samplers];
 
-  const retiring = new Map<object, object>();
   const changedResourceNames = new Set<string>();
   const destroyedBuffers = new WeakSet<Buffer>();
-  // Active, parked and queue-retired resources all remain in these indexes.
-  const hasResourceReferences = (): boolean =>
-    programRefs.size !== 0 ||
-    bufferRefs.size !== 0 ||
-    bindingRefs.size !== 0 ||
-    textureViewRefs.size !== 0 ||
-    samplerRefs.size !== 0;
-  // Resource refs are freshly allocated opaque objects. Rollback needs only
-  // this frame's additions; accepted index keys never need copying. One
-  // rollback record is retained and reset per frame instead of reallocated.
-  const candidateState = {
-    // Candidate preparation only inserts or overwrites active names. Keep
-    // each name's first old value; accepted keys never move before commit.
-    programs: new Map<string, ProgramItem | undefined>(),
-    buffers: new Map<string, BufferItem | undefined>(),
-    bindings: new Map<string, BindingsItem | undefined>(),
-    textureViews: new Map<string, TextureViewItem | undefined>(),
-    samplers: new Map<string, SamplerItem | undefined>(),
-    parkedPrograms: new Map<string, { readonly item: ProgramItem; readonly frame: number }>(),
-    parkedBuffers: new Map<string, { readonly item: BufferItem; readonly frame: number }>(),
-    parkedBindings: new Map<string, { readonly item: BindingsItem; readonly frame: number }>(),
-    addedProgramRefs: [] as object[],
-    addedBufferRefs: [] as object[],
-    addedBindingRefs: [] as object[],
-    addedTextureViewRefs: [] as object[],
-    addedSamplerRefs: [] as object[],
-  };
-  // Clearing an empty collection still reallocates its table; skip it.
-  const clearCollection = (collection: { readonly size: number; clear(): void }): void => {
-    if (collection.size > 0) collection.clear();
-  };
-  const copyInto = <K, V>(target: Map<K, V>, source: ReadonlyMap<K, V>): void => {
-    clearCollection(target);
-    if (source.size > 0) for (const [key, value] of source) target.set(key, value);
-  };
-  const snapshotIndexes = (): typeof candidateState => {
-    const state = candidateState;
-    clearCollection(state.programs);
-    clearCollection(state.buffers);
-    clearCollection(state.bindings);
-    clearCollection(state.textureViews);
-    clearCollection(state.samplers);
-    copyInto(state.parkedPrograms, parkedPrograms);
-    copyInto(state.parkedBuffers, parkedBuffers);
-    copyInto(state.parkedBindings, parkedBindings);
-    state.addedProgramRefs.length = 0;
-    state.addedBufferRefs.length = 0;
-    state.addedBindingRefs.length = 0;
-    state.addedTextureViewRefs.length = 0;
-    state.addedSamplerRefs.length = 0;
-    return state;
-  };
-  let candidate: ReturnType<typeof snapshotIndexes> | undefined;
-  const setCandidateName = <T>(
-    target: Map<string, T>,
-    previous: Map<string, T | undefined> | undefined,
+  const fail = (
+    stage: string,
+    kind: Parameters<typeof failure>[2],
     name: string,
+    reason: string,
+    recovery?: 'next-frame' | 'renderer-recover',
+  ) => err(failure(input.featureIdentity, stage, kind, name, reason, recovery));
+  const namedRef = <T>(name: string) => Object.freeze({ name, generation: input.generation }) as T;
+  const admitNamed = <T extends FrameResource>(
+    index: FrameResourceIndex<T>,
     item: T,
-  ): void => {
-    const current = target.get(name);
-    if (current === item) return;
-    if (previous !== undefined && !previous.has(name)) previous.set(name, current);
-    target.set(name, item);
+    touchItem: (value: T) => void = touch,
+  ) => {
+    index.admit(item, candidate, changedResourceNames);
+    touchItem(item);
+    return ok(item.reference);
   };
-  const restoreCandidateNames = <T>(
-    target: Map<string, T>,
-    previous: ReadonlyMap<string, T | undefined>,
-  ): void => {
-    // Active names are never deleted during a candidate: restoring a value
-    // preserves accepted insertion order, while new names can be removed.
-    for (const [name, item] of previous) {
-      if (item === undefined) target.delete(name);
-      else target.set(name, item);
-    }
+  const reuseTextureView = (prior: TextureViewItem) => {
+    touchTextureView(prior);
+    return ok(prior.reference) as Result<RenderFeatureGpuTextureViewRef, RenderError>;
   };
+  const admitTextureView = (
+    name: string,
+    fields: Omit<TextureViewItem, 'name' | 'reference' | 'touchedAt' | 'retiringAt'>,
+  ) =>
+    admitNamed(
+      textureViews,
+      { name, reference: namedRef<RenderFeatureGpuTextureViewRef>(name), ...fields },
+      touchTextureView,
+    ) as Result<RenderFeatureGpuTextureViewRef, RenderError>;
+  const hasResourceReferences = (): boolean => indexes.some((index) => index.refs.size !== 0);
   const mapping = new Map<Buffer, Promise<void>>();
   const destroyBuffers = (items: Iterable<BufferItem>): Result<void, RenderError> => {
     let first: RenderError | undefined;
@@ -1256,45 +1303,22 @@ function createRenderFeatureGpuWorkSession(input: {
     return first === undefined ? ok(undefined) : err(first);
   };
   const abortFrame = (): Result<void, RenderError> => {
-    const previous = candidate;
-    if (previous === undefined) return ok(undefined);
-    candidate = undefined;
-    let firstError: RenderError | undefined;
+    if (!candidate) return ok(undefined);
+    candidate = false;
     if (!hasResourceReferences()) return ok(undefined);
-    const createdBuffers: BufferItem[] = [];
-    const createdTextures: TextureViewItem[] = [];
-    for (const reference of previous.addedTextureViewRefs) {
-      const item = textureViewRefs.get(reference);
-      if (item) createdTextures.push(item);
-    }
-    for (const reference of previous.addedBufferRefs) {
-      const item = bufferRefs.get(reference);
-      if (item !== undefined) createdBuffers.push(item);
-    }
-    const discard = <T>(index: Map<object, T>, references: readonly object[]): void => {
-      for (const reference of references) index.delete(reference);
-    };
-    restoreCandidateNames(programs, previous.programs);
-    restoreCandidateNames(buffers, previous.buffers);
-    restoreCandidateNames(bindings, previous.bindings);
-    restoreCandidateNames(textureViews, previous.textureViews);
-    restoreCandidateNames(samplers, previous.samplers);
-    copyInto(parkedPrograms, previous.parkedPrograms);
-    copyInto(parkedBuffers, previous.parkedBuffers);
-    copyInto(parkedBindings, previous.parkedBindings);
-    discard(programRefs, previous.addedProgramRefs);
-    discard(bufferRefs, previous.addedBufferRefs);
-    discard(bindingRefs, previous.addedBindingRefs);
-    const createdTextureViews = previous.addedTextureViewRefs
-      .map((reference) => textureViewRefs.get(reference))
-      .filter((item): item is TextureViewItem => item !== undefined);
-    discard(textureViewRefs, previous.addedTextureViewRefs);
-    discard(samplerRefs, previous.addedSamplerRefs);
-    const texturesDestroyed = destroyTextures(createdTextures);
-    if (!texturesDestroyed.ok) firstError ??= texturesDestroyed.error;
-    const destroyed = destroyBuffers(createdBuffers);
-    if (!destroyed.ok) firstError ??= destroyed.error;
-    for (const item of createdTextureViews) {
+    programs.rollback();
+    const createdBuffers = buffers.rollback();
+    bindings.rollback();
+    const createdViews = textureViews.rollback();
+    samplers.rollback();
+    const texturesDestroyed = destroyTextures(createdViews);
+    const buffersDestroyed = destroyBuffers(createdBuffers);
+    let firstError = !texturesDestroyed.ok
+      ? texturesDestroyed.error
+      : !buffersDestroyed.ok
+        ? buffersDestroyed.error
+        : undefined;
+    for (const item of createdViews) {
       const result = item.residencyLease?.release(false);
       if (result !== undefined && !result.ok) firstError ??= result.error;
     }
@@ -1312,81 +1336,36 @@ function createRenderFeatureGpuWorkSession(input: {
         (entry.buffer === undefined || entry.buffer.owned),
     );
 
-  const activateProgram = (item: ProgramItem): void => {
-    const current = programs.get(item.name);
-    if (current === undefined) {
-      parkedPrograms.delete(item.name);
-      setCandidateName(programs, candidate?.programs, item.name, item);
-    }
-  };
-  const activateBuffer = (item: BufferItem): void => {
-    const current = buffers.get(item.name);
-    if (current === undefined) {
-      parkedBuffers.delete(item.name);
-      setCandidateName(buffers, candidate?.buffers, item.name, item);
-    }
-  };
-  const activateBindingName = (item: BindingsItem): void => {
-    const current = bindings.get(item.name);
-    if (current === undefined) {
-      parkedBindings.delete(item.name);
-      setCandidateName(bindings, candidate?.bindings, item.name, item);
-    }
-  };
   const activateBindings = (item: BindingsItem): void => {
-    activateBindingName(item);
-    activateProgram(item.program);
-    for (const entry of item.buffers) activateBuffer(entry.item);
+    bindings.activate(item, candidate);
+    programs.activate(item.program, candidate);
+    for (const entry of item.buffers) buffers.activate(entry.item, candidate);
   };
 
-  const touchProgram = (item: ProgramItem): void => {
-    retiring.delete(item.reference);
-    touchedPrograms.add(item);
-  };
-  const touchBuffer = (item: BufferItem): void => {
-    retiring.delete(item.reference);
-    touchedBuffers.add(item);
+  const touch = (item: FrameResource): void => {
+    if (item.retiringAt !== undefined) item.retiringAt = undefined;
+    item.touchedAt = touchEpoch;
   };
   const touchTextureView = (item: TextureViewItem): void => {
     if (item.aliasOf) touchTextureView(item.aliasOf);
-    retiring.delete(item.reference);
-    touchedTextureViews.add(item);
-  };
-  const touchSampler = (item: SamplerItem): void => {
-    retiring.delete(item.reference);
-    touchedSamplers.add(item);
-  };
-  const touchBindingName = (item: BindingsItem): void => {
-    retiring.delete(item.reference);
-    touchedBindings.add(item);
+    touch(item);
   };
   const touchBindings = (item: BindingsItem): void => {
     // A binding's immutable closure is touched together, including domains.
-    if (touchedBindings.has(item)) return;
-    touchBindingName(item);
-    touchProgram(item.program);
+    if (item.touchedAt === touchEpoch) return;
+    touch(item);
+    touch(item.program);
     for (const entry of item.entries) {
-      if (entry.buffer !== undefined) touchBuffer(entry.buffer);
+      if (entry.buffer !== undefined) touch(entry.buffer);
       if (entry.textureView !== undefined) touchTextureView(entry.textureView);
-      if (entry.sampler !== undefined) touchSampler(entry.sampler);
+      if (entry.sampler !== undefined) touch(entry.sampler);
     }
   };
 
-  const currentProgram = (item: ProgramItem): boolean =>
-    programRefs.get(item.reference) === item &&
-    item.reference.generation === input.generation &&
-    (programs.get(item.name) ?? parkedPrograms.get(item.name)?.item) === item;
-  const currentBuffer = (item: BufferItem): boolean =>
-    bufferRefs.get(item.reference) === item &&
-    item.reference.generation === input.generation &&
-    (buffers.get(item.name) ?? parkedBuffers.get(item.name)?.item) === item;
+  const currentProgram = (item: ProgramItem) => programs.isCurrent(item, input.generation);
+  const currentBuffer = (item: BufferItem) => buffers.isCurrent(item, input.generation);
   const currentTexture = (item: TextureViewItem): boolean => {
-    if (
-      textureViewRefs.get(item.reference) !== item ||
-      item.reference.generation !== input.generation ||
-      textureViews.get(item.name) !== item
-    )
-      return false;
+    if (!textureViews.isCurrent(item, input.generation)) return false;
     if (item.source) {
       const target = input.resolveFeatureTexture?.(item.source);
       return target?.owned === item.borrowed && target?.view === item.resource;
@@ -1394,29 +1373,23 @@ function createRenderFeatureGpuWorkSession(input: {
     return !!item.owned || !!item.aliasOf?.owned;
   };
   const currentSampler = (item: SamplerItem) =>
-    !!item.descriptor &&
-    samplerRefs.get(item.reference) === item &&
-    item.reference.generation === input.generation &&
-    samplers.get(item.name) === item;
-  const currentBindings = (item: BindingsItem): boolean =>
-    bindingRefs.get(item.reference) === item &&
-    item.reference.generation === input.generation &&
-    (bindings.get(item.name) ?? parkedBindings.get(item.name)?.item) === item;
+    item.descriptorKey !== undefined && samplers.isCurrent(item, input.generation);
+  const currentBindings = (item: BindingsItem) => bindings.isCurrent(item, input.generation);
 
   function reuseActiveProgram(
     name: string,
     descriptor: RenderFeatureGpuProgramDescriptor,
     complete: (item: ProgramItem) => boolean,
   ): RenderFeatureGpuProgramRef | undefined {
-    const prior = programs.get(name) ?? parkedPrograms.get(name)?.item;
+    const prior = programs.current(name);
     if (
       prior === undefined ||
       !complete(prior) ||
       !sameProgramDescriptor(prior.descriptor, descriptor)
     )
       return undefined;
-    activateProgram(prior);
-    touchProgram(prior);
+    programs.activate(prior, candidate);
+    touch(prior);
     return prior.reference;
   }
 
@@ -1431,6 +1404,129 @@ function createRenderFeatureGpuWorkSession(input: {
     return preparingPrograms.size < COMPILED_PROGRAM_CACHE_LIMIT;
   }
 
+  const admitProgram = (item: ProgramItem) =>
+    admitNamed(programs, item) as Result<RenderFeatureGpuProgramRef, RenderError>;
+
+  const compileProgramEntries = (
+    name: string,
+    descriptor: RenderFeatureGpuProgramDescriptor,
+    programKey: string,
+    preparing: PreparingProgram | undefined,
+    createAsync: RhiDevice['createComputePipelineAsync'],
+    module: ShaderModule,
+    { reflected, bindGroupLayout, pipelineLayout }: ProgramLayouts,
+    preparationFailure: (
+      reason: string,
+      recovery?: 'next-frame' | 'renderer-recover',
+    ) => RenderError,
+  ): Result<Map<string, ComputePipeline>, RenderError> => {
+    const pipelineMap = preparing?.pipelines ?? new Map<string, ComputePipeline>();
+    if (preparing === undefined && createAsync !== undefined) {
+      const state: PreparingProgram = {
+        module,
+        reflected,
+        ...(bindGroupLayout === undefined ? {} : { bindGroupLayout }),
+        pipelines: pipelineMap,
+        pending: descriptor.entryPoints.length,
+      };
+      preparingPrograms.set(programKey, state);
+      const settle = (entryPoint: string, result: Result<ComputePipeline, unknown>) => {
+        if (disposed || preparingPrograms.get(programKey) !== state) return;
+        if (result.ok) state.pipelines.set(entryPoint, result.value);
+        else state.error ??= preparationFailure(rhiReason(result.error));
+        state.pending--;
+      };
+      for (const entryPoint of descriptor.entryPoints) {
+        try {
+          const selected = selectProgramPipeline(
+            input.device,
+            descriptor,
+            entryPoint,
+            pipelineLayout,
+            module,
+            true,
+          );
+          const create = () =>
+            createAsync.call(input.device, {
+              label: `${name}.${entryPoint}`,
+              layout: pipelineLayout,
+              compute: { module: module, entryPoint },
+            });
+          const completion = completeProgramSelection(selected, create);
+          // forgeax-async-whitelist: dom-native - observe actual backend compute compilation completion.
+          if ('ok' in completion) settle(entryPoint, completion);
+          else
+            void completion.then(
+              (result) => settle(entryPoint, result),
+              (cause) => settle(entryPoint, err(cause)),
+            );
+        } catch (cause) {
+          settle(entryPoint, err(cause));
+        }
+      }
+      if (state.pending > 0)
+        return err(preparationFailure('rhi-not-available:pipeline-pending', 'next-frame'));
+      if (state.error !== undefined) return err(state.error);
+    }
+    if (preparing === undefined && createAsync === undefined)
+      for (const entryPoint of descriptor.entryPoints) {
+        const selected = selectProgramPipeline(
+          input.device,
+          descriptor,
+          entryPoint,
+          pipelineLayout,
+          module,
+          false,
+        );
+        const pipeline = immediateProgramSelection(selected, () =>
+          input.device.createComputePipeline({
+            label: `${name}.${entryPoint}`,
+            layout: pipelineLayout,
+            compute: { module: module, entryPoint },
+          }),
+        );
+        if (!pipeline.ok) return err(preparationFailure(rhiReason(pipeline.error)));
+        pipelineMap.set(entryPoint, pipeline.value);
+      }
+    return ok(pipelineMap);
+  };
+
+  const reuseCompiledProgram = (
+    name: string,
+    descriptor: RenderFeatureGpuProgramDescriptor,
+    programKey: string,
+    complete: (item: ProgramItem) => boolean,
+  ): Result<RenderFeatureGpuProgramRef, RenderError> | undefined => {
+    const compiled = compiledPrograms.get(programKey);
+    if (compiled !== undefined && complete(compiled)) {
+      compiledPrograms.delete(programKey);
+      compiledPrograms.set(programKey, compiled);
+      const item = {
+        ...compiled,
+        name,
+        // Equivalent recipes share native programs, but an admitted immutable
+        // alias keeps its own detached descriptor for the existing identity check.
+        descriptor: isOwnedRenderFeatureProgramData(descriptor) ? descriptor : compiled.descriptor,
+        reference: Object.freeze({ generation: input.generation }) as RenderFeatureGpuProgramRef,
+      };
+      return admitProgram(item);
+    }
+    return undefined;
+  };
+
+  const unavailableProgram = (
+    preparing: PreparingProgram | undefined,
+    asyncAvailable: boolean,
+    preparationFailure: (reason: string, recovery: 'next-frame') => RenderError,
+  ): RenderError | undefined => {
+    if (preparing?.error !== undefined) return preparing.error;
+    if (preparing !== undefined && preparing.pending > 0)
+      return preparationFailure('rhi-not-available:pipeline-pending', 'next-frame');
+    if (preparing === undefined && asyncAvailable && !hasPendingProgramCapacity())
+      return preparationFailure('rhi-not-available:pipeline-pending', 'next-frame');
+    return undefined;
+  };
+
   const prepareProgram: RenderFeatureGpuPrepare['prepareProgram'] = (
     name,
     descriptor,
@@ -1441,64 +1537,22 @@ function createRenderFeatureGpuWorkSession(input: {
     const complete = (item: ProgramItem) => createAsync === undefined || item.completionQualified;
     const active = reuseActiveProgram(name, descriptor, complete);
     if (active !== undefined) return ok(active);
-    const validatePreparedProgramDescriptor = () => {
-      if (
-        name.length === 0 ||
-        (source?.length ?? descriptor.wgsl.length) === 0 ||
-        descriptor.entryPoints.length === 0
-      ) {
-        return err(
-          failure(
-            input.featureIdentity,
-            'prepare-gpu-program',
-            'pipeline',
-            name,
-            'descriptor-invalid',
-          ),
-        );
-      }
-      return undefined;
-    };
-    const programDescriptorFailure = validatePreparedProgramDescriptor();
-    if (programDescriptorFailure !== undefined) return programDescriptorFailure;
+    if (
+      name.length === 0 ||
+      (source?.length ?? descriptor.wgsl.length) === 0 ||
+      descriptor.entryPoints.length === 0
+    )
+      return fail('prepare-gpu-program', 'pipeline', name, 'descriptor-invalid');
     const programKey = programDescriptorKey(descriptor);
-    const compiled = compiledPrograms.get(programKey);
-    const reuseCompiledProgramAlias = () => {
-      if (compiled !== undefined && complete(compiled)) {
-        compiledPrograms.delete(programKey);
-        compiledPrograms.set(programKey, compiled);
-        const item = {
-          ...compiled,
-          name,
-          // Equivalent recipes share native programs, but an admitted immutable
-          // alias keeps its own detached descriptor for the existing identity check.
-          descriptor: isOwnedRenderFeatureProgramData(descriptor)
-            ? descriptor
-            : compiled.descriptor,
-          reference: Object.freeze({ generation: input.generation }) as RenderFeatureGpuProgramRef,
-        };
-        parkedPrograms.delete(name);
-        setCandidateName(programs, candidate?.programs, name, item);
-        changedResourceNames.add(name);
-        programRefs.set(item.reference, item);
-        candidate?.addedProgramRefs.push(item.reference);
-        touchProgram(item);
-        return ok(item.reference);
-      }
-      return undefined;
-    };
-    const compiledAliasResult = reuseCompiledProgramAlias();
-    if (compiledAliasResult !== undefined) return compiledAliasResult;
+    const alias = reuseCompiledProgram(name, descriptor, programKey, complete);
+    if (alias !== undefined) return alias;
     const preparing = preparingPrograms.get(programKey);
     const preparationFailure = (
       reason: string,
       recovery: 'next-frame' | 'renderer-recover' = 'renderer-recover',
     ) => failure(input.featureIdentity, 'prepare-gpu-program', 'pipeline', name, reason, recovery);
-    if (preparing?.error !== undefined) return err(preparing.error);
-    if (preparing !== undefined && preparing.pending > 0)
-      return err(preparationFailure('rhi-not-available:pipeline-pending', 'next-frame'));
-    if (preparing === undefined && createAsync !== undefined && !hasPendingProgramCapacity())
-      return err(preparationFailure('rhi-not-available:pipeline-pending', 'next-frame'));
+    const blocked = unavailableProgram(preparing, createAsync !== undefined, preparationFailure);
+    if (blocked !== undefined) return err(blocked);
     const module =
       preparing === undefined
         ? input.shaderModuleFactory.createShaderModule(
@@ -1507,11 +1561,7 @@ function createRenderFeatureGpuWorkSession(input: {
         : ok(preparing.module);
     if (!module.ok) {
       return err(
-        failure(
-          input.featureIdentity,
-          'prepare-gpu-program',
-          'pipeline',
-          name,
+        preparationFailure(
           rhiReason(module.error),
           input.shaderModuleFactory.isPending?.(module.error) === true
             ? 'next-frame'
@@ -1519,418 +1569,89 @@ function createRenderFeatureGpuWorkSession(input: {
         ),
       );
     }
-    let reflected = preparing?.reflected;
-    let bindGroupLayout = preparing?.bindGroupLayout;
-    let pipelineLayout: 'auto' | PipelineLayout = 'auto';
-    const prepareProgramExplicitBindingLayout = () => {
-      if (preparing !== undefined) return undefined;
-      const selectedLayout = preparedComputeLayout(descriptor);
-      if (!selectedLayout.ok) return err(preparationFailure(selectedLayout.error));
-      reflected = selectedLayout.value;
-      if (reflected !== undefined) {
-        const storageCount = reflected.entries.filter(
-          (entry) =>
-            (entry.visibility & 4) !== 0 &&
-            (entry.buffer?.type === 'storage' || entry.buffer?.type === 'read-only-storage'),
-        ).length;
-        const storageLimit = input.device.limits.maxStorageBuffersPerShaderStage;
-        if (storageCount > storageLimit) {
-          return err(
-            failure(
-              input.featureIdentity,
-              'prepare-gpu-program',
-              'pipeline',
-              name,
-              `storage-buffer-binding-limit:${storageCount}>${storageLimit}`,
-            ),
-          );
-        }
-        const createdLayout = input.device.createBindGroupLayout({
-          ...(reflected.label === undefined ? {} : { label: reflected.label }),
-          entries: reflected.entries.map((entry) => ({
-            binding: entry.binding,
-            visibility: entry.visibility,
-            ...(entry.buffer === undefined ? {} : { buffer: entry.buffer }),
-            ...(entry.sampler === undefined ? {} : { sampler: entry.sampler }),
-            ...(entry.texture === undefined ? {} : { texture: entry.texture }),
-            ...(entry.storageTexture === undefined ? {} : { storageTexture: entry.storageTexture }),
-          })),
-        });
-        if (!createdLayout.ok) {
-          return err(
-            failure(
-              input.featureIdentity,
-              'prepare-gpu-program',
-              'pipeline',
-              name,
-              createdLayout.error.code,
-            ),
-          );
-        }
-        bindGroupLayout = createdLayout.value;
-        const createdPipelineLayout = input.device.createPipelineLayout({
-          label: `${name}.layout`,
-          bindGroupLayouts: [bindGroupLayout],
-        });
-        if (!createdPipelineLayout.ok) {
-          return err(
-            failure(
-              input.featureIdentity,
-              'prepare-gpu-program',
-              'pipeline',
-              name,
-              createdPipelineLayout.error.code,
-            ),
-          );
-        }
-        pipelineLayout = createdPipelineLayout.value;
-      }
-      return undefined;
-    };
-    const explicitLayoutFailure = prepareProgramExplicitBindingLayout();
-    if (explicitLayoutFailure !== undefined) return explicitLayoutFailure;
-    const pipelineMap = preparing?.pipelines ?? new Map<string, ComputePipeline>();
-    const startPreparedProgramAsyncPipelines = () => {
-      if (preparing === undefined && createAsync !== undefined) {
-        const state: PreparingProgram = {
-          module: module.value,
-          reflected,
-          ...(bindGroupLayout === undefined ? {} : { bindGroupLayout }),
-          pipelines: pipelineMap,
-          pending: descriptor.entryPoints.length,
-        };
-        preparingPrograms.set(programKey, state);
-        const settle = (entryPoint: string, result: Result<ComputePipeline, unknown>) => {
-          if (disposed || preparingPrograms.get(programKey) !== state) return;
-          if (result.ok) state.pipelines.set(entryPoint, result.value);
-          else state.error ??= preparationFailure(rhiReason(result.error));
-          state.pending--;
-        };
-        for (const entryPoint of descriptor.entryPoints) {
-          try {
-            const selected = selectProgramPipeline(
-              input.device,
-              descriptor,
-              entryPoint,
-              pipelineLayout,
-              module.value,
-              true,
-            );
-            const create = () =>
-              createAsync.call(input.device, {
-                label: `${name}.${entryPoint}`,
-                layout: pipelineLayout,
-                compute: { module: module.value, entryPoint },
-              });
-            const completion = completeProgramSelection(selected, create);
-            // forgeax-async-whitelist: dom-native - observe actual backend compute compilation completion.
-            if ('ok' in completion) settle(entryPoint, completion);
-            else
-              void completion.then(
-                (result) => settle(entryPoint, result),
-                (cause) => settle(entryPoint, err(cause)),
-              );
-          } catch (cause) {
-            settle(entryPoint, err(cause));
-          }
-        }
-        if (state.pending > 0)
-          return err(preparationFailure('rhi-not-available:pipeline-pending', 'next-frame'));
-        if (state.error !== undefined) return err(state.error);
-      }
-      return undefined;
-    };
-    const asyncPreparationFailure = startPreparedProgramAsyncPipelines();
-    if (asyncPreparationFailure !== undefined) return asyncPreparationFailure;
-    const createPreparedProgramImmediatePipelines = () => {
-      if (preparing === undefined && createAsync === undefined)
-        for (const entryPoint of descriptor.entryPoints) {
-          const selected = selectProgramPipeline(
-            input.device,
-            descriptor,
-            entryPoint,
-            pipelineLayout,
-            module.value,
-            false,
-          );
-          const pipeline = immediateProgramSelection(selected, () =>
-            input.device.createComputePipeline({
-              label: `${name}.${entryPoint}`,
-              layout: pipelineLayout,
-              compute: { module: module.value, entryPoint },
-            }),
-          );
-          if (!pipeline.ok) return err(preparationFailure(rhiReason(pipeline.error)));
-          pipelineMap.set(entryPoint, pipeline.value);
-        }
-      return undefined;
-    };
-    const immediatePreparationFailure = createPreparedProgramImmediatePipelines();
-    if (immediatePreparationFailure !== undefined) return immediatePreparationFailure;
+    const layouts = computeProgramLayouts(
+      input.device,
+      descriptor,
+      name,
+      preparing,
+      preparationFailure,
+    );
+    if (!layouts.ok) return layouts;
+    const { reflected, bindGroupLayout } = layouts.value;
+    const compiledEntries = compileProgramEntries(
+      name,
+      descriptor,
+      programKey,
+      preparing,
+      createAsync,
+      module.value,
+      layouts.value,
+      preparationFailure,
+    );
+    if (!compiledEntries.ok) return compiledEntries;
+    const pipelineMap = compiledEntries.value;
     preparingPrograms.delete(programKey);
     const reference = Object.freeze({ generation: input.generation }) as RenderFeatureGpuProgramRef;
-    const capturePreparedProgramTextureBindings = () => {
-      const textureBindings = new Map<
-        number,
-        'sampled' | 'storage-write' | 'storage-read' | 'storage-read-write'
-      >();
-      for (const entry of reflected?.entries ?? []) {
-        if (entry.texture !== undefined) {
-          textureBindings.set(entry.binding, 'sampled');
-        } else if (entry.storageTexture !== undefined) {
-          textureBindings.set(
-            entry.binding,
-            entry.storageTexture.access === 'write-only'
-              ? 'storage-write'
-              : entry.storageTexture.access === 'read-only'
-                ? 'storage-read'
-                : 'storage-read-write',
-          );
-        }
-      }
-      return textureBindings;
+    const { bindingLayouts, textureBindings } = programBindingTypes(reflected);
+    const item = {
+      name,
+      completionQualified: preparing !== undefined || createAsync !== undefined,
+      descriptor: cloneProgramDescriptor(descriptor),
+      reference,
+      module: module.value,
+      pipelines: pipelineMap,
+      bindingLayouts,
+      textureBindings,
+      ...(bindGroupLayout === undefined ? {} : { bindGroupLayout }),
     };
-    const textureBindings = capturePreparedProgramTextureBindings();
-    const retainPreparedProgramReference = () => {
-      const item = {
-        name,
-        completionQualified: preparing !== undefined || createAsync !== undefined,
-        descriptor: cloneProgramDescriptor(descriptor),
-        reference,
-        module: module.value,
-        pipelines: pipelineMap,
-        bindingLayouts: new Map(
-          (reflected?.entries ?? []).flatMap((entry) =>
-            entry.buffer === undefined
-              ? []
-              : [
-                  [
-                    entry.binding,
-                    {
-                      type: entry.buffer.type ?? 'uniform',
-                      minBindingSize: entry.buffer.minBindingSize ?? 0,
-                    },
-                  ] as const,
-                ],
-          ),
-        ),
-        textureBindings,
-        ...(bindGroupLayout === undefined ? {} : { bindGroupLayout }),
-      };
-      parkedPrograms.delete(name);
-      setCandidateName(programs, candidate?.programs, name, item);
-      changedResourceNames.add(name);
-      programRefs.set(reference, item);
-      candidate?.addedProgramRefs.push(reference);
-      compiledPrograms.set(programKey, item);
-      if (compiledPrograms.size > COMPILED_PROGRAM_CACHE_LIMIT) {
-        const oldest = compiledPrograms.keys().next().value;
-        if (oldest !== undefined) compiledPrograms.delete(oldest);
-      }
-      touchProgram(item);
-      return ok(reference);
-    };
-    return retainPreparedProgramReference();
+
+    compiledPrograms.set(programKey, item);
+    if (compiledPrograms.size > COMPILED_PROGRAM_CACHE_LIMIT) {
+      const oldest = compiledPrograms.keys().next().value;
+      if (oldest !== undefined) compiledPrograms.delete(oldest);
+    }
+    return admitProgram(item);
   };
 
   const prepareBuffer: RenderFeatureGpuPrepare['prepareBuffer'] = (name, descriptor) => {
-    const validateOwnedBufferDescriptor = () => {
-      if (
-        !Number.isSafeInteger(descriptor.size) ||
-        descriptor.size <= 0 ||
-        !Number.isSafeInteger(alignedSize(descriptor.size)) ||
-        descriptor.usage.length === 0 ||
-        descriptor.usage.some((role) => !Object.hasOwn(BUFFER_USAGE, role)) ||
-        (descriptor.usage.includes('map-read') && descriptor.usage.length !== 1)
-      ) {
-        return err(
-          failure(
-            input.featureIdentity,
-            'prepare-gpu-buffer',
-            'vertex-data',
-            name,
-            'descriptor-invalid',
-          ),
-        );
-      }
-
-      return undefined;
-    };
-    const descriptorFailure = validateOwnedBufferDescriptor();
-    if (descriptorFailure !== undefined) return descriptorFailure;
-    const uploadFailure = (reason: string) =>
-      err(failure(input.featureIdentity, 'write-gpu-buffer', 'vertex-data', name, reason));
+    if (invalidBufferDescriptor(descriptor))
+      return fail('prepare-gpu-buffer', 'vertex-data', name, 'descriptor-invalid');
+    const uploadFailure = (reason: string) => fail('write-gpu-buffer', 'vertex-data', name, reason);
     const rawInitialization: unknown = descriptor.initialization;
-    if (
-      rawInitialization !== undefined &&
-      (rawInitialization === null ||
-        typeof rawInitialization !== 'object' ||
-        Array.isArray(rawInitialization))
-    )
+    if (!validBufferInitialization(rawInitialization, descriptor))
       return uploadFailure('initialization-invalid');
-    const initialization = rawInitialization as RenderFeatureGpuBufferInitialization | undefined;
-    const validateOwnedBufferInitialization = () => {
-      if (
-        initialization !== undefined &&
-        (typeof initialization.version !== 'string' ||
-          initialization.version.length === 0 ||
-          !Number.isSafeInteger(initialization.byteLength) ||
-          initialization.byteLength <= 0 ||
-          initialization.byteLength > descriptor.size ||
-          initialization.byteLength % 4 !== 0 ||
-          typeof initialization.copyInto !== 'function' ||
-          descriptor.allocationKey !== initialization.version)
-      )
-        return uploadFailure('initialization-invalid');
-      return undefined;
-    };
-    const initializationValidationFailure = validateOwnedBufferInitialization();
-    if (initializationValidationFailure !== undefined) return initializationValidationFailure;
-    const validateBufferData = () => {
-      if (descriptor.data !== undefined && descriptor.data.byteLength > descriptor.size)
-        return uploadFailure('data-exceeds-size');
-
-      return undefined;
-    };
-    const dataFailure = validateBufferData();
-    if (dataFailure !== undefined) return dataFailure;
-    const validateBufferUploadRanges = () => {
-      if (descriptor.uploads !== undefined) {
-        if (!Array.isArray(descriptor.uploads)) return uploadFailure('uploads-invalid');
-        for (const upload of descriptor.uploads) {
-          if (
-            upload === null ||
-            typeof upload !== 'object' ||
-            !ArrayBuffer.isView(upload.data) ||
-            !Number.isSafeInteger(upload.offset) ||
-            upload.offset < 0 ||
-            upload.offset % 4 !== 0 ||
-            upload.data.byteLength % 4 !== 0 ||
-            upload.offset > descriptor.size ||
-            upload.data.byteLength > descriptor.size - upload.offset
-          )
-            return uploadFailure('upload-range-invalid');
-        }
-      }
-      return undefined;
-    };
-    const validateBufferUploadRangesFailure = validateBufferUploadRanges();
-    if (validateBufferUploadRangesFailure !== undefined) return validateBufferUploadRangesFailure;
-    // Size and the usage bit set identify an owned buffer: equal bits are the
-    // same usage set in any order, so no per-frame signature text is built.
+    const initialization = rawInitialization;
+    const invalidUpload = bufferUploadFailure(descriptor);
+    if (invalidUpload !== undefined) return uploadFailure(invalidUpload);
     const usage = descriptor.usage.reduce((bits, key) => bits | BUFFER_USAGE[key], COPY_DST);
     let item = ownedBufferMatching(
-      buffers.get(name) ?? parkedBuffers.get(name)?.item,
+      buffers.current(name),
       descriptor.size,
       usage,
       descriptor.allocationKey,
     );
     if (item === undefined) {
-      const created = input.device.createBuffer({
-        label: name,
-        size: alignedSize(descriptor.size),
-        usage,
-      });
-      if (!created.ok) {
-        return err(
-          failure(
-            input.featureIdentity,
-            'prepare-gpu-buffer',
-            'vertex-data',
-            name,
-            created.error.code,
-          ),
-        );
-      }
-      const reference = Object.freeze({
-        name,
-        generation: input.generation,
-      }) as RenderFeatureGpuBufferRef;
+      const size = alignedSize(descriptor.size);
+      const created = input.device.createBuffer({ label: name, size, usage });
+      if (!created.ok) return fail('prepare-gpu-buffer', 'vertex-data', name, created.error.code);
       item = {
         name,
         ...(descriptor.allocationKey === undefined
           ? {}
           : { allocationKey: descriptor.allocationKey }),
         requestedSize: descriptor.size,
-        reference,
+        reference: namedRef<RenderFeatureGpuBufferRef>(name),
         buffer: created.value,
-        size: alignedSize(descriptor.size),
+        size,
         physicalUsage: usage,
         owned: true,
       };
-      parkedBuffers.delete(name);
-      setCandidateName(buffers, candidate?.buffers, name, item);
-      changedResourceNames.add(name);
-      bufferRefs.set(reference, item);
-      candidate?.addedBufferRefs.push(reference);
+      buffers.admit(item, candidate, changedResourceNames);
     }
-    activateBuffer(item);
-    touchBuffer(item);
-    const initializedBytes = initialization?.byteLength ?? item.initializedContent?.byteLength ?? 0;
-    const dynamicWritesOverlapInitialization =
-      (descriptor.data?.byteLength ?? 0) > 0 ||
-      (descriptor.uploads?.some(
-        (upload) => upload.offset < initializedBytes && upload.offset + upload.data.byteLength > 0,
-      ) ??
-        false);
-    const initializeOwnedBufferContent = (item: BufferItem) => {
-      if (
-        initialization !== undefined &&
-        (dynamicWritesOverlapInitialization ||
-          item.initializedContent?.version !== initialization.version ||
-          item.initializedContent?.byteLength !== initialization.byteLength)
-      ) {
-        delete item.initializedContent;
-        let copied = false;
-        const data = new Uint8Array(initialization.byteLength);
-        try {
-          copied = initialization.copyInto(data) === true;
-        } catch {
-          copied = false;
-        }
-        if (!copied) return uploadFailure('initial-data-copy-failed');
-        const written = input.device.queue.writeBuffer(item.buffer, 0, data);
-        if (!written.ok) return uploadFailure(written.error.code);
-        if (!dynamicWritesOverlapInitialization)
-          item.initializedContent = {
-            version: initialization.version,
-            byteLength: initialization.byteLength,
-          };
-      } else if (dynamicWritesOverlapInitialization) {
-        delete item.initializedContent;
-      }
-      return undefined;
-    };
-    const initializeOwnedBufferContentFailure = initializeOwnedBufferContent(item);
-    if (initializeOwnedBufferContentFailure !== undefined)
-      return initializeOwnedBufferContentFailure;
-    const writeOwnedBufferContent = (item: BufferItem) => {
-      if (descriptor.data !== undefined) {
-        const written = input.device.queue.writeBuffer(item.buffer, 0, bytes(descriptor.data));
-        if (!written.ok) {
-          return err(
-            failure(
-              input.featureIdentity,
-              'write-gpu-buffer',
-              'vertex-data',
-              name,
-              written.error.code,
-            ),
-          );
-        }
-      }
-      for (const upload of descriptor.uploads ?? []) {
-        const written = input.device.queue.writeBuffer(
-          item.buffer,
-          upload.offset,
-          bytes(upload.data),
-        );
-        if (!written.ok) return uploadFailure(written.error.code);
-      }
-      return undefined;
-    };
-    const writeOwnedBufferContentFailure = writeOwnedBufferContent(item);
-    if (writeOwnedBufferContentFailure !== undefined) return writeOwnedBufferContentFailure;
+    buffers.activate(item, candidate);
+    touch(item);
+    const writeFailure = writeBufferContent(input.device, item, descriptor, initialization);
+    if (writeFailure !== undefined) return uploadFailure(writeFailure);
     return ok(item.reference);
   };
 
@@ -1939,28 +1660,11 @@ function createRenderFeatureGpuWorkSession(input: {
     resource,
     descriptor,
   ) => {
-    if (
-      name.length === 0 ||
-      !Number.isSafeInteger(descriptor.size) ||
-      descriptor.size <= 0 ||
-      !Number.isSafeInteger(alignedSize(descriptor.size)) ||
-      descriptor.usage.length === 0 ||
-      descriptor.usage.some((role) => !Object.hasOwn(BUFFER_USAGE, role)) ||
-      (descriptor.usage.includes('map-read') && descriptor.usage.length !== 1)
-    ) {
-      return err(
-        failure(
-          input.featureIdentity,
-          'prepare-gpu-buffer-resource',
-          'uniform-data',
-          name,
-          'descriptor-invalid',
-        ),
-      );
-    }
+    if (name.length === 0 || invalidBufferDescriptor(descriptor))
+      return fail('prepare-gpu-buffer-resource', 'uniform-data', name, 'descriptor-invalid');
     const size = alignedSize(descriptor.size);
     const usage = descriptor.usage.reduce((bits, key) => bits | BUFFER_USAGE[key], COPY_DST);
-    const prior = buffers.get(name);
+    const prior = buffers.named.get(name);
     if (
       prior !== undefined &&
       prior.buffer === resource &&
@@ -1968,29 +1672,18 @@ function createRenderFeatureGpuWorkSession(input: {
       prior.physicalUsage === usage &&
       !prior.owned
     ) {
-      touchBuffer(prior);
+      touch(prior);
       return ok(prior.reference);
     }
-    const reference = Object.freeze({
-      name,
-      generation: input.generation,
-    }) as RenderFeatureGpuBufferRef;
-    const item: BufferItem = {
+    return admitNamed(buffers, {
       name,
       requestedSize: descriptor.size,
-      reference,
+      reference: namedRef<RenderFeatureGpuBufferRef>(name),
       buffer: resource,
       size,
       physicalUsage: usage,
       owned: false,
-    };
-    parkedBuffers.delete(name);
-    setCandidateName(buffers, candidate?.buffers, name, item);
-    changedResourceNames.add(name);
-    bufferRefs.set(reference, item);
-    candidate?.addedBufferRefs.push(reference);
-    touchBuffer(item);
-    return ok(reference);
+    }) as Result<RenderFeatureGpuBufferRef, RenderError>;
   };
 
   const prepareTextureView: RenderFeatureGpuPrepare['prepareTextureView'] = (
@@ -1999,193 +1692,97 @@ function createRenderFeatureGpuWorkSession(input: {
     logicalTarget,
     acquireResidencyLease,
   ) => {
-    if (name.length === 0) {
-      return err(
-        failure(
-          input.featureIdentity,
-          'prepare-gpu-texture-view',
-          'texture-view',
-          name,
-          'descriptor-invalid',
-        ),
-      );
-    }
-    const prior = textureViews.get(name);
+    if (name.length === 0)
+      return fail('prepare-gpu-texture-view', 'texture-view', name, 'descriptor-invalid');
+    const prior = textureViews.named.get(name);
     if (
       prior !== undefined &&
       prior.resource === resource &&
       stableTarget(prior.logicalTarget) === stableTarget(logicalTarget)
-    ) {
-      touchTextureView(prior);
-      return ok(prior.reference);
-    }
-    const reference = Object.freeze({
-      name,
-      generation: input.generation,
-    }) as RenderFeatureGpuTextureViewRef;
+    )
+      return reuseTextureView(prior);
     const residencyLease = acquireResidencyLease?.();
-    const item = {
-      name,
+    return admitTextureView(name, {
       resource,
-      reference,
       ...(residencyLease === undefined ? {} : { residencyLease }),
       ...(logicalTarget === undefined ? {} : { logicalTarget }),
-    };
-    setCandidateName(textureViews, candidate?.textureViews, name, item);
-    changedResourceNames.add(name);
-    textureViewRefs.set(reference, item);
-    candidate?.addedTextureViewRefs.push(reference);
-    touchTextureView(item);
-    return ok(reference);
+    });
   };
 
   const prepareSampler: RenderFeatureGpuPrepare['prepareSampler'] = (name, resource) => {
-    if (name.length === 0) {
-      return err(
-        failure(
-          input.featureIdentity,
-          'prepare-gpu-sampler',
-          'sampler',
-          name,
-          'descriptor-invalid',
-        ),
-      );
-    }
-    const prior = samplers.get(name);
+    if (name.length === 0)
+      return fail('prepare-gpu-sampler', 'sampler', name, 'descriptor-invalid');
+    const prior = samplers.named.get(name);
     if (prior !== undefined && prior.resource === resource) {
-      touchSampler(prior);
+      touch(prior);
       return ok(prior.reference);
     }
-    const reference = Object.freeze({
+    return admitNamed(samplers, {
       name,
-      generation: input.generation,
-    }) as RenderFeatureGpuSamplerRef;
-    const item = { name, resource, reference };
-    setCandidateName(samplers, candidate?.samplers, name, item);
-    changedResourceNames.add(name);
-    samplerRefs.set(reference, item);
-    candidate?.addedSamplerRefs.push(reference);
-    touchSampler(item);
-    return ok(reference);
+      resource,
+      reference: namedRef<RenderFeatureGpuSamplerRef>(name),
+    }) as Result<RenderFeatureGpuSamplerRef, RenderError>;
   };
   const prepareOwnedTexture: RenderFeatureGpuPrepare['prepareOwnedTexture'] = (
     name,
     descriptor,
   ) => {
-    if (!validFeatureTexture(descriptor))
-      return err(
-        failure(
-          input.featureIdentity,
-          'prepare-gpu-texture',
-          'texture-view',
-          name,
-          'descriptor-invalid',
-        ),
-      );
-    const prior = textureViews.get(name);
-    if (prior?.owned && stable(prior.owned.source) === stable(descriptor)) {
-      touchTextureView(prior);
-      return ok(prior.reference);
-    }
-    const created = allocateFeatureTexture(deviceScope, input.device, name, descriptor);
+    const usage = featureTextureUsage(descriptor);
+    if (usage === 0) return fail('prepare-gpu-texture', 'texture-view', name, 'descriptor-invalid');
+    const prior = textureViews.named.get(name);
+    const owned = prior?.owned;
+    if (
+      prior &&
+      owned &&
+      owned.graph.format === descriptor.format &&
+      owned.graph.usage === usage &&
+      owned.graph.size.width === descriptor.width &&
+      owned.graph.size.height === descriptor.height &&
+      owned.graph.size.depthOrArrayLayers === (descriptor.layers ?? 1) &&
+      owned.dimension === (descriptor.dimension ?? '2d') &&
+      owned.consumer === descriptor.consumer
+    )
+      return reuseTextureView(prior);
+    const created = allocateFeatureTexture(deviceScope, input.device, name, descriptor, usage);
     if (!created.ok)
-      return err(
-        failure(
-          input.featureIdentity,
-          'prepare-gpu-texture',
-          'texture-view',
-          name,
-          rhiReason(created.error),
-        ),
-      );
-    const reference = Object.freeze({
-      name,
-      generation: input.generation,
-    }) as RenderFeatureGpuTextureViewRef;
-    const item: TextureViewItem = {
-      name,
-      reference,
-      resource: created.value.view,
-      owned: created.value,
-    };
-    setCandidateName(textureViews, candidate?.textureViews, name, item);
-    changedResourceNames.add(name);
-    textureViewRefs.set(reference, item);
-    candidate?.addedTextureViewRefs.push(reference);
-    touchTextureView(item);
-    return ok(reference);
+      return fail('prepare-gpu-texture', 'texture-view', name, rhiReason(created.error));
+    return admitTextureView(name, { resource: created.value.view, owned: created.value });
   };
   const prepareOwnedSampler: RenderFeatureGpuPrepare['prepareOwnedSampler'] = (
     name,
     descriptor,
   ) => {
-    const prior = samplers.get(name);
-    if (prior?.descriptor && stable(prior.descriptor) === stable(descriptor)) {
-      touchSampler(prior);
+    const prior = samplers.named.get(name);
+    const descriptorKey = stable(descriptor);
+    if (prior?.descriptorKey === descriptorKey) {
+      touch(prior);
       return ok(prior.reference);
     }
     const created = input.device.createSampler({ ...descriptor, label: name });
-    if (!created.ok)
-      return err(
-        failure(
-          input.featureIdentity,
-          'prepare-gpu-sampler',
-          'sampler',
-          name,
-          rhiReason(created.error),
-        ),
-      );
-    const reference = Object.freeze({
+    if (!created.ok) return fail('prepare-gpu-sampler', 'sampler', name, rhiReason(created.error));
+    return admitNamed(samplers, {
       name,
-      generation: input.generation,
-    }) as RenderFeatureGpuSamplerRef;
-    const item: SamplerItem = { name, reference, resource: created.value, descriptor };
-    setCandidateName(samplers, candidate?.samplers, name, item);
-    changedResourceNames.add(name);
-    samplerRefs.set(reference, item);
-    candidate?.addedSamplerRefs.push(reference);
-    touchSampler(item);
-    return ok(reference);
+      reference: namedRef<RenderFeatureGpuSamplerRef>(name),
+      resource: created.value,
+      descriptorKey,
+    }) as Result<RenderFeatureGpuSamplerRef, RenderError>;
   };
   const prepareTextureAlias: RenderFeatureGpuPrepare['prepareTextureAlias'] = (name, source) => {
-    const original = textureViewRefs.get(source as object);
+    const original = textureViews.refs.get(source as object);
     if (
       !original ||
       source.generation !== input.generation ||
       original.aliasOf ||
       name === original.name
     )
-      return err(
-        failure(
-          input.featureIdentity,
-          'prepare-gpu-texture-alias',
-          'texture-view',
-          name,
-          'source-invalid',
-        ),
-      );
-    const prior = textureViews.get(name);
-    if (prior?.aliasOf === original) {
-      touchTextureView(prior);
-      return ok(prior.reference);
-    }
-    const reference = Object.freeze({
-      name,
-      generation: input.generation,
-    }) as RenderFeatureGpuTextureViewRef;
-    const item: TextureViewItem = {
-      name,
-      reference,
-      resource: original.resource,
-      aliasOf: original,
-    };
-    setCandidateName(textureViews, candidate?.textureViews, name, item);
-    changedResourceNames.add(name);
-    textureViewRefs.set(reference, item);
-    candidate?.addedTextureViewRefs.push(reference);
-    touchTextureView(item);
-    return ok(reference);
+      return fail('prepare-gpu-texture-alias', 'texture-view', name, 'source-invalid');
+    const prior = textureViews.named.get(name);
+    if (prior?.aliasOf === original) return reuseTextureView(prior);
+    return admitTextureView(name, { resource: original.resource, aliasOf: original });
   };
+
+  const bindingFailure = (name: string, reason: string) =>
+    fail('prepare-gpu-bindings', 'bindings', name, reason);
 
   const prepareBindings = (
     name: string,
@@ -2197,19 +1794,11 @@ function createRenderFeatureGpuWorkSession(input: {
         },
     named?: NamedBindingResources,
   ): Result<RenderFeatureGpuBindingsRef, RenderError> => {
-    const program = programRefs.get(descriptor.program as object);
+    const program = programs.refs.get(descriptor.program as object);
     if (program === undefined || descriptor.program.generation !== input.generation) {
-      return err(
-        failure(
-          input.featureIdentity,
-          'prepare-gpu-bindings',
-          'bindings',
-          name,
-          'program-unavailable',
-        ),
-      );
+      return bindingFailure(name, 'program-unavailable');
     }
-    const prior = bindings.get(name) ?? parkedBindings.get(name)?.item;
+    const prior = bindings.current(name);
     const entryItems: BindingResourceItem[] = [];
     const previousEntry = (binding: number): BindingResourceItem | undefined => {
       const entry = prior?.program === program ? prior.entries[entryItems.length] : undefined;
@@ -2225,16 +1814,7 @@ function createRenderFeatureGpuWorkSession(input: {
       const offset = entry.offset ?? 0;
       const size = entry.size ?? item.size - offset;
       const layout = program.bindingLayouts.get(entry.binding);
-      const reject = (reason: string) =>
-        err(
-          failure(
-            input.featureIdentity,
-            'prepare-gpu-bindings',
-            'bindings',
-            name,
-            `${reason}:${entry.binding}`,
-          ),
-        );
+      const reject = (reason: string) => bindingFailure(name, `${reason}:${entry.binding}`);
       if (
         !Number.isSafeInteger(offset) ||
         offset < 0 ||
@@ -2282,21 +1862,13 @@ function createRenderFeatureGpuWorkSession(input: {
           RenderFeatureGpuBindingsDescriptor['entries'][number],
           { readonly buffer: RenderFeatureGpuBufferRef }
         >;
-        const item = bufferRefs.get((named === undefined ? raw.buffer : namedBuffer) as object);
+        const item = buffers.refs.get((named === undefined ? raw.buffer : namedBuffer) as object);
         if (
           item === undefined ||
           (named === undefined ? raw.buffer : (namedBuffer as RenderFeatureGpuBufferRef))
             .generation !== input.generation
         ) {
-          return err(
-            failure(
-              input.featureIdentity,
-              'prepare-gpu-bindings',
-              'bindings',
-              name,
-              'buffer-unavailable',
-            ),
-          );
+          return bindingFailure(name, 'buffer-unavailable');
         }
         const ranged = bufferEntry(entry, item);
         if (!ranged.ok) return ranged;
@@ -2314,39 +1886,15 @@ function createRenderFeatureGpuWorkSession(input: {
           : named.resources.get((entry as NamedBindingEntries[number]).resource)
       ) as RenderFeatureGpuPreparedResourceRef;
       if (named !== undefined && prepared === undefined) {
-        return err(
-          failure(
-            input.featureIdentity,
-            'prepare-gpu-bindings',
-            'bindings',
-            name,
-            `resource-unavailable:${entry.binding}`,
-          ),
-        );
+        return bindingFailure(name, `resource-unavailable:${entry.binding}`);
       }
       if (prepared.reference.generation !== input.generation) {
-        return err(
-          failure(
-            input.featureIdentity,
-            'prepare-gpu-bindings',
-            'bindings',
-            name,
-            'resource-generation-mismatch',
-          ),
-        );
+        return bindingFailure(name, 'resource-generation-mismatch');
       }
       if (prepared.kind === 'buffer') {
-        const item = bufferRefs.get(prepared.reference as object);
+        const item = buffers.refs.get(prepared.reference as object);
         if (item === undefined) {
-          return err(
-            failure(
-              input.featureIdentity,
-              'prepare-gpu-bindings',
-              'bindings',
-              name,
-              'buffer-unavailable',
-            ),
-          );
+          return bindingFailure(name, 'buffer-unavailable');
         }
         const ranged = bufferEntry(entry, item);
         if (!ranged.ok) return ranged;
@@ -2354,27 +1902,11 @@ function createRenderFeatureGpuWorkSession(input: {
         continue;
       }
       if (entry.offset !== undefined || entry.size !== undefined)
-        return err(
-          failure(
-            input.featureIdentity,
-            'prepare-gpu-bindings',
-            'bindings',
-            name,
-            `buffer-range-on-non-buffer:${entry.binding}`,
-          ),
-        );
+        return bindingFailure(name, `buffer-range-on-non-buffer:${entry.binding}`);
       if (prepared.kind === 'texture-view') {
-        const item = textureViewRefs.get(prepared.reference as object);
+        const item = textureViews.refs.get(prepared.reference as object);
         if (item === undefined) {
-          return err(
-            failure(
-              input.featureIdentity,
-              'prepare-gpu-bindings',
-              'bindings',
-              name,
-              'texture-view-unavailable',
-            ),
-          );
+          return bindingFailure(name, 'texture-view-unavailable');
         }
         const previous = previousEntry(entry.binding);
         if (previous?.textureView === item) {
@@ -2390,17 +1922,9 @@ function createRenderFeatureGpuWorkSession(input: {
         });
         continue;
       }
-      const item = samplerRefs.get(prepared.reference as object);
+      const item = samplers.refs.get(prepared.reference as object);
       if (item === undefined) {
-        return err(
-          failure(
-            input.featureIdentity,
-            'prepare-gpu-bindings',
-            'bindings',
-            name,
-            'sampler-unavailable',
-          ),
-        );
+        return bindingFailure(name, 'sampler-unavailable');
       }
       const previous = previousEntry(entry.binding);
       if (previous?.sampler === item) {
@@ -2439,30 +1963,14 @@ function createRenderFeatureGpuWorkSession(input: {
       | undefined;
     const layout = program.bindGroupLayout ?? firstPipeline?.getBindGroupLayout(0);
     if (layout === undefined) {
-      return err(
-        failure(
-          input.featureIdentity,
-          'prepare-gpu-bindings',
-          'bindings',
-          name,
-          'layout-unavailable',
-        ),
-      );
+      return bindingFailure(name, 'layout-unavailable');
     }
     const hasLateTextures = entryItems.some(
       (entry) => entry.textureView?.logicalTarget !== undefined,
     );
     const hasMissingResource = entryItems.some((entry) => entry.resource === undefined);
     if (hasMissingResource && !hasLateTextures) {
-      return err(
-        failure(
-          input.featureIdentity,
-          'prepare-gpu-bindings',
-          'bindings',
-          name,
-          'texture-view-unavailable',
-        ),
-      );
+      return bindingFailure(name, 'texture-view-unavailable');
     }
     const created = hasLateTextures
       ? undefined
@@ -2475,15 +1983,7 @@ function createRenderFeatureGpuWorkSession(input: {
           })),
         });
     if (created !== undefined && !created.ok) {
-      return err(
-        failure(
-          input.featureIdentity,
-          'prepare-gpu-bindings',
-          'bindings',
-          name,
-          created.error.code,
-        ),
-      );
+      return bindingFailure(name, created.error.code);
     }
     const reference = Object.freeze({
       generation: input.generation,
@@ -2501,72 +2001,54 @@ function createRenderFeatureGpuWorkSession(input: {
       // encoded because resolveComputePass installs resolveBindGroup.
       bindGroup: created?.value as BindGroup,
     };
-    parkedBindings.delete(name);
-    setCandidateName(bindings, candidate?.bindings, name, item);
-    changedResourceNames.add(name);
-    bindingRefs.set(reference, item);
-    candidate?.addedBindingRefs.push(reference);
+    bindings.admit(item, candidate, changedResourceNames);
     touchBindings(item);
     return ok(reference);
   };
 
+  const currentOwnedBuffer = (item: BufferItem | undefined): item is BufferItem =>
+    item?.owned === true && currentBuffer(item);
   const captureResourceDomain: RenderFeatureGpuPrepareSession['captureResourceDomain'] = (
     source,
   ) => {
     const reject = (reason: string) =>
-      err(
-        failure(
-          input.featureIdentity,
-          'capture-gpu-resources',
-          'bindings',
-          'resource-domain',
-          reason,
-        ),
-      );
-    if (disposed || candidate === undefined) return reject('frame-unavailable');
+      fail('capture-gpu-resources', 'bindings', 'resource-domain', reason);
+    if (disposed || !candidate) return reject('frame-unavailable');
     const domainPrograms = new Set<ProgramItem>();
     const domainBuffers = new Set<BufferItem>();
     const domainBindings = new Set<BindingsItem>();
     const domainTextures = new Set<TextureViewItem>(),
       domainSamplers = new Set<SamplerItem>();
     for (const reference of source.programs) {
-      const item = programRefs.get(reference);
+      const item = programs.refs.get(reference);
       if (item === undefined || !currentProgram(item)) return reject('program-unavailable');
       domainPrograms.add(item);
     }
     for (const reference of source.buffers) {
-      const item = bufferRefs.get(reference);
-      if (item === undefined || !item.owned || !currentBuffer(item))
-        return reject('buffer-unavailable');
+      const item = buffers.refs.get(reference);
+      if (!currentOwnedBuffer(item)) return reject('buffer-unavailable');
       domainBuffers.add(item);
     }
-    const captureBindings = () => {
-      for (const reference of source.bindings) {
-        const item = bindingRefs.get(reference);
-        if (item === undefined || !currentBindings(item) || !currentProgram(item.program))
-          return reject('bindings-unavailable');
-        domainBindings.add(item);
-        domainPrograms.add(item.program);
-        for (const entry of item.entries) {
-          if (entry.textureView) {
-            if (!currentTexture(entry.textureView)) return reject('texture-owner-unavailable');
-            domainTextures.add(entry.textureView);
-          }
-          if (entry.sampler) {
-            if (!currentSampler(entry.sampler)) return reject('sampler-owner-unavailable');
-            domainSamplers.add(entry.sampler);
-          }
-          if (entry.buffer === undefined) continue;
-          if (!entry.buffer.owned || !currentBuffer(entry.buffer))
-            return reject('buffer-unavailable');
-          domainBuffers.add(entry.buffer);
+    for (const reference of source.bindings) {
+      const item = bindings.refs.get(reference);
+      if (item === undefined || !currentBindings(item) || !currentProgram(item.program))
+        return reject('bindings-unavailable');
+      domainBindings.add(item);
+      domainPrograms.add(item.program);
+      for (const entry of item.entries) {
+        if (entry.textureView) {
+          if (!currentTexture(entry.textureView)) return reject('texture-owner-unavailable');
+          domainTextures.add(entry.textureView);
         }
+        if (entry.sampler) {
+          if (!currentSampler(entry.sampler)) return reject('sampler-owner-unavailable');
+          domainSamplers.add(entry.sampler);
+        }
+        if (entry.buffer === undefined) continue;
+        if (!currentOwnedBuffer(entry.buffer)) return reject('buffer-unavailable');
+        domainBuffers.add(entry.buffer);
       }
-
-      return undefined;
-    };
-    const captured = captureBindings();
-    if (captured !== undefined) return captured;
+    }
     const domain = Object.freeze({}) as RenderFeatureGpuResourceDomain;
     resourceDomains.set(domain, {
       programs: [...domainPrograms],
@@ -2581,7 +2063,7 @@ function createRenderFeatureGpuWorkSession(input: {
     const retained = resourceDomains.get(domain);
     if (
       disposed ||
-      candidate === undefined ||
+      !candidate ||
       retained === undefined ||
       !retained.programs.every(currentProgram) ||
       !retained.buffers.every(currentBuffer) ||
@@ -2592,34 +2074,26 @@ function createRenderFeatureGpuWorkSession(input: {
       return ok(false);
     // Validate the complete closure before publishing any revived names.
     for (const item of retained.programs) {
-      activateProgram(item);
-      touchProgram(item);
+      programs.activate(item, candidate);
+      touch(item);
     }
     for (const item of retained.buffers) {
-      activateBuffer(item);
-      touchBuffer(item);
+      buffers.activate(item, candidate);
+      touch(item);
     }
     for (const item of retained.textures) touchTextureView(item);
-    for (const item of retained.samplers) touchSampler(item);
+    for (const item of retained.samplers) touch(item);
     for (const item of retained.bindings) {
-      activateBindingName(item);
-      touchBindingName(item);
+      bindings.activate(item, candidate);
+      touch(item);
     }
     return ok(true);
   };
   const writeBuffer: RenderFeatureGpuPrepareSession['writeBuffer'] = (reference, offset, data) => {
-    const item = bufferRefs.get(reference);
+    const item = buffers.refs.get(reference);
     const reject = (reason: string) =>
-      err(
-        failure(
-          input.featureIdentity,
-          'write-gpu-buffer',
-          'vertex-data',
-          item?.name ?? 'buffer',
-          reason,
-        ),
-      );
-    if (disposed || candidate === undefined || item === undefined || !currentBuffer(item))
+      fail('write-gpu-buffer', 'vertex-data', item?.name ?? 'buffer', reason);
+    if (disposed || !candidate || item === undefined || !currentBuffer(item))
       return reject('buffer-unavailable');
     if (
       !ArrayBuffer.isView(data) ||
@@ -2632,8 +2106,8 @@ function createRenderFeatureGpuWorkSession(input: {
       (item.physicalUsage & COPY_DST) === 0
     )
       return reject('upload-range-invalid');
-    activateBuffer(item);
-    touchBuffer(item);
+    buffers.activate(item, candidate);
+    touch(item);
     const written = input.device.queue.writeBuffer(item.buffer, offset, bytes(data));
     return written.ok ? ok(undefined) : reject(written.error.code);
   };
@@ -2644,38 +2118,31 @@ function createRenderFeatureGpuWorkSession(input: {
     retainResourceDomain,
     writeBuffer,
     beginFrame: () => {
-      if (candidate !== undefined)
+      if (candidate)
         throw new Error('Feature GPU frame must commit or abort before beginning another frame');
-      candidate = snapshotIndexes();
-      clearCollection(changedResourceNames);
-      clearCollection(touchedPrograms);
-      clearCollection(touchedBuffers);
-      clearCollection(touchedTextureViews);
-      clearCollection(touchedSamplers);
-      clearCollection(touchedBindings);
+      candidate = true;
+      touchEpoch++;
+      if (changedResourceNames.size) changedResourceNames.clear();
     },
     retainResources: (matches) => {
       if (!hasResourceReferences()) return;
-      for (const item of programs.values()) if (matches(item.name)) touchProgram(item);
-      for (const item of buffers.values()) if (matches(item.name)) touchBuffer(item);
-      for (const item of textureViews.values()) if (matches(item.name)) touchTextureView(item);
-      for (const item of samplers.values()) if (matches(item.name)) touchSampler(item);
-      for (const item of bindings.values()) if (matches(item.name)) touchBindings(item);
+      for (const item of programs.named.values()) if (matches(item.name)) touch(item);
+      for (const item of buffers.named.values()) if (matches(item.name)) touch(item);
+      for (const item of textureViews.named.values())
+        if (matches(item.name)) touchTextureView(item);
+      for (const item of samplers.named.values()) if (matches(item.name)) touch(item);
+      for (const item of bindings.named.values()) if (matches(item.name)) touchBindings(item);
     },
     retainBindings: (references) => {
       for (const reference of references) {
-        const item = bindingRefs.get(reference as object);
-        if (item === undefined || reference.generation !== input.generation) {
-          return err(
-            failure(
-              input.featureIdentity,
-              'retain-gpu-bindings',
-              'bindings',
-              'persistent-bindings',
-              'bindings-unavailable',
-            ),
+        const item = bindings.refs.get(reference as object);
+        if (item === undefined || reference.generation !== input.generation)
+          return fail(
+            'retain-gpu-bindings',
+            'bindings',
+            'persistent-bindings',
+            'bindings-unavailable',
           );
-        }
         activateBindings(item);
         touchBindings(item);
       }
@@ -2690,53 +2157,26 @@ function createRenderFeatureGpuWorkSession(input: {
         ? input.resolveFeatureTexture?.(source)
         : undefined;
       if (!target)
-        return err(
-          failure(
-            input.featureIdentity,
-            'prepare-feature-texture',
-            'texture-view',
-            name,
-            'producer-unavailable',
-          ),
-        );
-      const prior = textureViews.get(name);
-      if (prior?.borrowed === target.owned) {
-        touchTextureView(prior);
-        return ok(prior.reference);
-      }
-      const reference = Object.freeze({
-        name,
-        generation: input.generation,
-      }) as RenderFeatureGpuTextureViewRef;
-      const item: TextureViewItem = {
-        name,
-        reference,
-        resource: target.view,
-        borrowed: target.owned,
-        source,
-      };
-      setCandidateName(textureViews, candidate?.textureViews, name, item);
-      changedResourceNames.add(name);
-      textureViewRefs.set(reference, item);
-      candidate?.addedTextureViewRefs.push(reference);
-      touchTextureView(item);
-      return ok(reference);
+        return fail('prepare-feature-texture', 'texture-view', name, 'producer-unavailable');
+      const prior = textureViews.named.get(name);
+      if (prior?.borrowed === target.owned) return reuseTextureView(prior);
+      return admitTextureView(name, { resource: target.view, borrowed: target.owned, source });
     },
     prepareOwnedTexture,
     prepareOwnedSampler,
     prepareTextureAlias,
     resolveOwnedTexture: (name) => {
-      const item = textureViews.get(name),
+      const item = textureViews.named.get(name),
         root = item?.aliasOf ?? item;
-      if (!item || !root?.owned || !item.resource || !touchedTextureViews.has(item))
+      if (!item || !root?.owned || !item.resource || item.touchedAt !== touchEpoch)
         return undefined;
       touchTextureView(item);
       return { view: item.resource, owned: root.owned };
     },
     resolveTextureCube: (name) => {
-      const item = textureViews.get(name),
+      const item = textureViews.named.get(name),
         owned = item?.owned ?? item?.aliasOf?.owned;
-      if (!item || !owned || owned.source.layers !== 6) return undefined;
+      if (!item || !owned || owned.graph.size.depthOrArrayLayers !== 6) return undefined;
       touchTextureView(item);
       const prior = cubeViews.get(owned);
       if (prior) return prior;
@@ -2750,14 +2190,15 @@ function createRenderFeatureGpuWorkSession(input: {
       return created.value;
     },
     resolveTexture: (name) => {
-      const item = textureViews.get(name);
+      const item = textureViews.named.get(name);
       if (item) touchTextureView(item);
       return item?.resource;
     },
     readMappedBuffer: async (name) => {
-      const item = buffers.get(name);
+      const item = buffers.named.get(name);
+      const readbackFail = (reason: string) => fail('readback', 'vertex-data', name, reason);
       if (!item || !(item.physicalUsage & 1) || mapping.has(item.buffer))
-        return err(failure(input.featureIdentity, 'readback', 'vertex-data', name, 'not-readable'));
+        return readbackFail('not-readable');
       let release!: () => void;
       const pending = new Promise<void>((resolve) => {
         release = resolve;
@@ -2765,31 +2206,26 @@ function createRenderFeatureGpuWorkSession(input: {
       mapping.set(item.buffer, pending);
       try {
         const mapped = await item.buffer.mapAsync(1, 0, item.size);
-        if (!mapped.ok)
-          return err(
-            failure(input.featureIdentity, 'readback', 'vertex-data', name, mapped.error.code),
-          );
+        if (!mapped.ok) return readbackFail(mapped.error.code);
         try {
           const range = mapped.value.getMappedRange(0, item.size);
           return range.ok
             ? ok(new Uint8Array(range.value).slice())
-            : err(
-                failure(input.featureIdentity, 'readback', 'vertex-data', name, range.error.code),
-              );
+            : readbackFail(range.error.code);
         } finally {
           mapped.value.unmap();
         }
       } catch {
-        return err(failure(input.featureIdentity, 'readback', 'vertex-data', name, 'map-failed'));
+        return readbackFail('map-failed');
       } finally {
         mapping.delete(item.buffer);
         release();
       }
     },
     resolveNamedBuffer: (name) => {
-      const item = buffers.get(name);
+      const item = buffers.named.get(name);
       if (!item) return undefined;
-      touchBuffer(item);
+      touch(item);
       return { buffer: item.buffer, size: item.size, physicalUsage: item.physicalUsage };
     },
     prepareSampler,
@@ -2797,10 +2233,10 @@ function createRenderFeatureGpuWorkSession(input: {
     prepareNamedBindings: (name, descriptor, resources) =>
       prepareBindings(name, descriptor, resources),
     resolveComputePass: (featureIdentity, descriptor) => {
-      const program = programRefs.get(descriptor.program as object);
-      const binding = bindingRefs.get(descriptor.bindings as object);
+      const program = programs.refs.get(descriptor.program as object);
+      const binding = bindings.refs.get(descriptor.bindings as object);
       const dispatchBindings = descriptor.dispatches.map((dispatch) =>
-        dispatch.bindings === undefined ? binding : bindingRefs.get(dispatch.bindings as object),
+        dispatch.bindings === undefined ? binding : bindings.refs.get(dispatch.bindings as object),
       );
       if (
         program === undefined ||
@@ -2833,7 +2269,7 @@ function createRenderFeatureGpuWorkSession(input: {
           ),
         );
       }
-      touchProgram(program);
+      touch(program);
       touchBindings(binding);
       for (const dispatchBinding of dispatchBindings) {
         if (dispatchBinding !== undefined) touchBindings(dispatchBinding);
@@ -2841,7 +2277,7 @@ function createRenderFeatureGpuWorkSession(input: {
       const indirectItems = descriptor.dispatches.map((dispatch) =>
         dispatch.indirect === undefined
           ? undefined
-          : bufferRefs.get(dispatch.indirect.buffer as object),
+          : buffers.refs.get(dispatch.indirect.buffer as object),
       );
       for (let index = 0; index < descriptor.dispatches.length; index++) {
         const dispatch = descriptor.dispatches[index] as (typeof descriptor.dispatches)[number];
@@ -2880,7 +2316,7 @@ function createRenderFeatureGpuWorkSession(input: {
             ),
           );
         }
-        if (indirectItem !== undefined) touchBuffer(indirectItem);
+        if (indirectItem !== undefined) touch(indirectItem);
       }
       const resolvedDispatches: RenderFeatureResolvedGpuComputePass['dispatches'][number][] = [];
       let emptyDispatches = 0;
@@ -2968,10 +2404,10 @@ function createRenderFeatureGpuWorkSession(input: {
       return ok({ ...access.value, dispatches: resolvedDispatches });
     },
     resolveBuffer: (reference) => {
-      const item = bufferRefs.get(reference as object);
+      const item = buffers.refs.get(reference as object);
       if (item !== undefined) {
-        activateBuffer(item);
-        touchBuffer(item);
+        buffers.activate(item, candidate);
+        touch(item);
       }
       return item === undefined
         ? undefined
@@ -2979,32 +2415,31 @@ function createRenderFeatureGpuWorkSession(input: {
     },
     abortFrame,
     commitFrame: () => {
-      if (candidate === undefined) return NO_RESOURCE_LEASES;
-      candidate = undefined;
+      if (!candidate) return NO_RESOURCE_LEASES;
+      candidate = false;
       frameSerial += 1;
       // No prepared references means there are no active, parked or pending
       // retirement resources to visit. In-flight retirement retains its refs.
       if (!hasResourceReferences()) return NO_RESOURCE_LEASES;
-      const park = <T extends { readonly name: string }>(
-        active: Map<string, T>,
-        parked: Map<string, { readonly item: T; readonly frame: number }>,
-        touched: ReadonlySet<T>,
-        canPark: (item: T) => boolean,
+      for (const index of indexes) index.commit();
+      const prune = <T extends FrameResource>(
+        index: FrameResourceIndex<T>,
+        canPark?: (item: T) => boolean,
       ): void => {
-        for (const [name, item] of active) {
-          if (touched.has(item)) continue;
-          active.delete(name);
-          if (parksUntouched && canPark(item)) parked.set(name, { item, frame: frameSerial });
+        for (const [name, item] of index.named) {
+          if (item.touchedAt === touchEpoch) continue;
+          index.named.delete(name);
+          if (parksUntouched && canPark?.(item))
+            index.parked?.set(name, { item, frame: frameSerial });
         }
       };
-      park(bindings, parkedBindings, touchedBindings, canParkBinding);
-      park(programs, parkedPrograms, touchedPrograms, () => true);
-      park(buffers, parkedBuffers, touchedBuffers, (item) => item.owned);
-      for (const [name, item] of textureViews)
-        if (!touchedTextureViews.has(item)) textureViews.delete(name);
-      for (const [name, item] of samplers) if (!touchedSamplers.has(item)) samplers.delete(name);
+      prune(bindings, canParkBinding);
+      prune(programs, () => true);
+      prune(buffers, (item) => item.owned);
+      prune(textureViews);
+      prune(samplers);
       const evict = <T>(
-        parked: Map<string, { readonly item: T; readonly frame: number }>,
+        parked: Map<string, ParkedResource<T>>,
         removeDependencies: (item: T) => void,
       ): void => {
         for (const [name, entry] of parked) {
@@ -3027,61 +2462,61 @@ function createRenderFeatureGpuWorkSession(input: {
           if (entry.item.program === item) parkedBindings.delete(name);
       });
       evict(parkedBindings, () => {});
-      // References used by a retained graph remain resolvable until its queue fence.
-      // Touching an old dependency preserves it without replacing a newer named descriptor.
-      const releases: (() => BufferItem | TextureViewItem | undefined)[] = [];
-      const retire = <T extends { readonly name: string; readonly reference: object }>(
-        index: Map<object, T>,
-        named: ReadonlyMap<string, T>,
-        parked: ReadonlyMap<string, { readonly item: T }> | undefined,
-        touched: ReadonlySet<T>,
-        buffer?: (item: T) => BufferItem | TextureViewItem | undefined,
+      // Every resource in one submission is protected by the same queue fence.
+      // A later touch cancels its retirement without changing the active name.
+      const fence = frameSerial;
+      const releases: ((buffers: BufferItem[], views: TextureViewItem[]) => void)[] = [];
+      const retire = <T extends FrameResource>(
+        index: FrameResourceIndex<T>,
+        collect?: (item: T, buffers: BufferItem[], views: TextureViewItem[]) => void,
       ): void => {
-        for (const [reference, item] of index) {
+        let pending: T[] | undefined;
+        for (const item of index.refs.values()) {
           if (
-            touched.has(item) ||
-            named.get(item.name) === item ||
-            parked?.get(item.name)?.item === item ||
-            retiring.has(reference)
+            item.touchedAt === touchEpoch ||
+            item.retiringAt !== undefined ||
+            index.current(item.name) === item
           )
             continue;
-          const ticket = {};
-          retiring.set(reference, ticket);
-          releases.push(() => {
-            if (retiring.get(reference) !== ticket) return undefined;
-            index.delete(reference);
-            retiring.delete(reference);
-            return buffer?.(item);
-          });
+          item.retiringAt = fence;
+          pending ??= [];
+          pending.push(item);
         }
+        if (!pending) return;
+        const items = pending;
+        releases.push((buffers, views) => {
+          for (const item of items) {
+            if (item.retiringAt !== fence || disposed) continue;
+            index.refs.delete(item.reference);
+            collect?.(item, buffers, views);
+          }
+        });
       };
-      retire(programRefs, programs, parkedPrograms, touchedPrograms);
-      retire(bufferRefs, buffers, parkedBuffers, touchedBuffers, (item) => item);
-      retire(bindingRefs, bindings, parkedBindings, touchedBindings);
-      retire(textureViewRefs, textureViews, undefined, touchedTextureViews, (item) => {
+      retire(programs);
+      retire(buffers, (item, owned) => owned.push(item));
+      retire(bindings);
+      retire(textureViews, (item, _buffers, views) => {
         const result = item.residencyLease?.release(true);
         if (result !== undefined && !result.ok) throw result.error;
-        return item;
+        views.push(item);
       });
-      retire(samplerRefs, samplers, undefined, touchedSamplers);
-      if (releases.length === 0) return NO_RESOURCE_LEASES;
+      retire(samplers);
+      if (!releases.length) return NO_RESOURCE_LEASES;
       let released = false;
       return [
         {
           release: () => {
             if (released) return ok(undefined);
             released = true;
-            const retiredBuffers: BufferItem[] = [];
-            const retiredTextures: TextureViewItem[] = [];
-            for (const release of releases) {
-              const item = release();
-              if (item !== undefined) {
-                if ('buffer' in item) retiredBuffers.push(item);
-                else retiredTextures.push(item);
-              }
+            const buffers: BufferItem[] = [];
+            const views: TextureViewItem[] = [];
+            try {
+              for (const release of releases) release(buffers, views);
+            } finally {
+              releases.length = 0;
             }
-            const texturesDestroyed = destroyTextures(retiredTextures),
-              buffersDestroyed = destroyBuffers(retiredBuffers);
+            const texturesDestroyed = destroyTextures(views);
+            const buffersDestroyed = destroyBuffers(buffers);
             return !texturesDestroyed.ok ? texturesDestroyed : buffersDestroyed;
           },
         },
@@ -3090,26 +2525,15 @@ function createRenderFeatureGpuWorkSession(input: {
     dispose: () => {
       disposed = true;
       preparingPrograms.clear();
-      candidate = undefined;
-      for (const item of textureViewRefs.values()) item.residencyLease?.release(true);
-      const destroyed = destroyBuffers(bufferRefs.values());
-      const texturesDestroyed = destroyTextures(textureViewRefs.values());
+      candidate = false;
+      for (const item of textureViews.refs.values()) item.residencyLease?.release(true);
+      const destroyed = destroyBuffers(buffers.refs.values());
+      const texturesDestroyed = destroyTextures(textureViews.refs.values());
       deviceScope.dispose();
-      programs.clear();
-      parkedPrograms.clear();
+      for (const index of indexes) index.dispose();
+      resourceDomains = new WeakMap();
+      changedResourceNames.clear();
       compiledPrograms.clear();
-      buffers.clear();
-      parkedBuffers.clear();
-      bindings.clear();
-      parkedBindings.clear();
-      textureViews.clear();
-      textureViewRefs.clear();
-      samplers.clear();
-      samplerRefs.clear();
-      bufferRefs.clear();
-      programRefs.clear();
-      bindingRefs.clear();
-      retiring.clear();
       return !texturesDestroyed.ok ? texturesDestroyed : destroyed;
     },
   };
@@ -3217,6 +2641,190 @@ export function createRenderFeatureGpuWorkOwner(input: {
  * shares a bind group across compatible entries. A different ABI is prepared
  * as a separate program recipe against the same shader module.
  */
+function programBindingTypes(
+  reflected: BindGroupLayoutDescriptor | undefined,
+): Pick<ProgramItem, 'bindingLayouts' | 'textureBindings'> {
+  const bindingLayouts = new Map<number, { type: GPUBufferBindingType; minBindingSize: number }>();
+  const textureBindings = new Map<
+    number,
+    'sampled' | 'storage-write' | 'storage-read' | 'storage-read-write'
+  >();
+  for (const entry of reflected?.entries ?? []) {
+    if (entry.buffer !== undefined) {
+      bindingLayouts.set(entry.binding, {
+        type: entry.buffer.type ?? 'uniform',
+        minBindingSize: entry.buffer.minBindingSize ?? 0,
+      });
+    }
+    if (entry.texture !== undefined) {
+      textureBindings.set(entry.binding, 'sampled');
+    } else if (entry.storageTexture !== undefined) {
+      textureBindings.set(
+        entry.binding,
+        entry.storageTexture.access === 'write-only'
+          ? 'storage-write'
+          : entry.storageTexture.access === 'read-only'
+            ? 'storage-read'
+            : 'storage-read-write',
+      );
+    }
+  }
+  return { bindingLayouts, textureBindings };
+}
+
+function computeProgramLayouts(
+  device: RhiDevice,
+  descriptor: RenderFeatureGpuProgramDescriptor,
+  name: string,
+  preparing: PreparingProgram | undefined,
+  preparationFailure: (reason: string) => RenderError,
+): Result<ProgramLayouts, RenderError> {
+  let reflected = preparing?.reflected;
+  let bindGroupLayout = preparing?.bindGroupLayout;
+  let pipelineLayout: 'auto' | PipelineLayout = 'auto';
+  if (preparing === undefined) {
+    const selectedLayout = preparedComputeLayout(descriptor);
+    if (!selectedLayout.ok) return err(preparationFailure(selectedLayout.error));
+    reflected = selectedLayout.value;
+    if (reflected !== undefined) {
+      const storageCount = reflected.entries.filter(
+        (entry) =>
+          (entry.visibility & 4) !== 0 &&
+          (entry.buffer?.type === 'storage' || entry.buffer?.type === 'read-only-storage'),
+      ).length;
+      const storageLimit = device.limits.maxStorageBuffersPerShaderStage;
+      if (storageCount > storageLimit) {
+        return err(
+          preparationFailure(`storage-buffer-binding-limit:${storageCount}>${storageLimit}`),
+        );
+      }
+      const createdLayout = device.createBindGroupLayout({
+        ...(reflected.label === undefined ? {} : { label: reflected.label }),
+        entries: reflected.entries.map((entry) => ({
+          binding: entry.binding,
+          visibility: entry.visibility,
+          ...(entry.buffer === undefined ? {} : { buffer: entry.buffer }),
+          ...(entry.sampler === undefined ? {} : { sampler: entry.sampler }),
+          ...(entry.texture === undefined ? {} : { texture: entry.texture }),
+          ...(entry.storageTexture === undefined ? {} : { storageTexture: entry.storageTexture }),
+        })),
+      });
+      if (!createdLayout.ok) {
+        return err(preparationFailure(createdLayout.error.code));
+      }
+      bindGroupLayout = createdLayout.value;
+      const createdPipelineLayout = device.createPipelineLayout({
+        label: `${name}.layout`,
+        bindGroupLayouts: [bindGroupLayout],
+      });
+      if (!createdPipelineLayout.ok) {
+        return err(preparationFailure(createdPipelineLayout.error.code));
+      }
+      pipelineLayout = createdPipelineLayout.value;
+    }
+  }
+  return ok({ reflected, bindGroupLayout, pipelineLayout });
+}
+
+function validBufferInitialization(
+  rawInitialization: unknown,
+  descriptor: RenderFeatureGpuBufferDescriptor,
+): rawInitialization is RenderFeatureGpuBufferInitialization | undefined {
+  if (
+    rawInitialization !== undefined &&
+    (rawInitialization === null ||
+      typeof rawInitialization !== 'object' ||
+      Array.isArray(rawInitialization))
+  )
+    return false;
+  const initialization = rawInitialization as RenderFeatureGpuBufferInitialization | undefined;
+  if (
+    initialization !== undefined &&
+    (typeof initialization.version !== 'string' ||
+      initialization.version.length === 0 ||
+      !Number.isSafeInteger(initialization.byteLength) ||
+      initialization.byteLength <= 0 ||
+      initialization.byteLength > descriptor.size ||
+      initialization.byteLength % 4 !== 0 ||
+      typeof initialization.copyInto !== 'function' ||
+      descriptor.allocationKey !== initialization.version)
+  )
+    return false;
+  return true;
+}
+
+function bufferUploadFailure(descriptor: RenderFeatureGpuBufferDescriptor): string | undefined {
+  if (descriptor.data !== undefined && descriptor.data.byteLength > descriptor.size)
+    return 'data-exceeds-size';
+  if (descriptor.uploads !== undefined) {
+    if (!Array.isArray(descriptor.uploads)) return 'uploads-invalid';
+    for (const upload of descriptor.uploads) {
+      if (
+        upload === null ||
+        typeof upload !== 'object' ||
+        !ArrayBuffer.isView(upload.data) ||
+        !Number.isSafeInteger(upload.offset) ||
+        upload.offset < 0 ||
+        upload.offset % 4 !== 0 ||
+        upload.data.byteLength % 4 !== 0 ||
+        upload.offset > descriptor.size ||
+        upload.data.byteLength > descriptor.size - upload.offset
+      )
+        return 'upload-range-invalid';
+    }
+  }
+  return undefined;
+}
+
+function writeBufferContent(
+  device: RhiDevice,
+  item: BufferItem,
+  descriptor: RenderFeatureGpuBufferDescriptor,
+  initialization: RenderFeatureGpuBufferInitialization | undefined,
+): string | undefined {
+  const initializedBytes = initialization?.byteLength ?? item.initializedContent?.byteLength ?? 0;
+  const dynamicWritesOverlapInitialization =
+    (descriptor.data?.byteLength ?? 0) > 0 ||
+    (descriptor.uploads?.some(
+      (upload) => upload.offset < initializedBytes && upload.offset + upload.data.byteLength > 0,
+    ) ??
+      false);
+  if (
+    initialization !== undefined &&
+    (dynamicWritesOverlapInitialization ||
+      item.initializedContent?.version !== initialization.version ||
+      item.initializedContent?.byteLength !== initialization.byteLength)
+  ) {
+    delete item.initializedContent;
+    let copied = false;
+    const data = new Uint8Array(initialization.byteLength);
+    try {
+      copied = initialization.copyInto(data) === true;
+    } catch {
+      copied = false;
+    }
+    if (!copied) return 'initial-data-copy-failed';
+    const written = device.queue.writeBuffer(item.buffer, 0, data);
+    if (!written.ok) return written.error.code;
+    if (!dynamicWritesOverlapInitialization)
+      item.initializedContent = {
+        version: initialization.version,
+        byteLength: initialization.byteLength,
+      };
+  } else if (dynamicWritesOverlapInitialization) {
+    delete item.initializedContent;
+  }
+  if (descriptor.data !== undefined) {
+    const written = device.queue.writeBuffer(item.buffer, 0, bytes(descriptor.data));
+    if (!written.ok) return written.error.code;
+  }
+  for (const upload of descriptor.uploads ?? []) {
+    const written = device.queue.writeBuffer(item.buffer, upload.offset, bytes(upload.data));
+    if (!written.ok) return written.error.code;
+  }
+  return undefined;
+}
+
 function preparedComputeLayout(
   descriptor: RenderFeatureGpuProgramDescriptor,
 ): Result<BindGroupLayoutDescriptor | undefined, string> {

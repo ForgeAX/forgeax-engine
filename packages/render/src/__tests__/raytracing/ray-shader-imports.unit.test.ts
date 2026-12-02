@@ -13,7 +13,7 @@ it('uses the production import authority at every historical missing-import call
   for (const [owner, expected] of [
     ['history', 1],
     ['interpolation', 2],
-    ['order', 4],
+    ['order', 6],
     ['radiance-history', 1],
     ['ray-sequence', 1],
     ['reconstruction', 1],
@@ -50,7 +50,7 @@ it('uses the production import authority at every historical missing-import call
       count++;
     }
   }
-  expect(count).toBe(13);
+  expect(count).toBe(15);
 });
 
 it('matches the entire actual World receiver and hint prefix without accepting the obsolete seam', () => {

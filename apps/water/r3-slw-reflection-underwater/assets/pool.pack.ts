@@ -1,3 +1,4 @@
+import { Materials } from '@forgeax/engine/render';
 import { AssetGuid, definePack } from '@forgeax/engine/pack/source';
 import { type MaterialRootAsset, ok, type TextureAsset } from '@forgeax/engine/types';
 import { POOL_GRID, POOL_PACKAGE, POOL_SIM_SIZE } from '../src/pool/identity';
@@ -63,8 +64,11 @@ export default definePack({
           },
         ],
       } satisfies MaterialRootAsset,
-      'material/scene': {
-        kind: 'material',
+      'material/scene': Materials.postProcess({
+        module: 'water_pool::scene',
+        reads: ['color', 'depth'],
+        name: 'Forward',
+        fragmentEntry: 'fs_main',
         parameters: [
           ...parameters,
           { name: 'tiles', type: 'texture' },
@@ -75,25 +79,7 @@ export default definePack({
           heightField: guid('texture/height'),
           tiles: guid('texture/tiles'),
         },
-        passes: [
-          {
-            name: 'Forward',
-            program: {
-              module: 'water_pool::scene',
-              bindings: 'post-process',
-              sceneDepth: 'before-pass',
-              fragmentEntry: 'fs_main',
-              postProcess: {
-                placement: 'after-tonemap',
-                input: 'current-output',
-                output: 'current-output',
-              },
-            },
-            outputs: [{ name: 'color', format: 'rgba16float' }],
-            renderState: { tags: { LightMode: 'PostProcess' } },
-          },
-        ],
-      } satisfies MaterialRootAsset,
+      }),
     });
   },
 });

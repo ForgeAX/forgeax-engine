@@ -22,6 +22,23 @@ describe('mat4.view', () => {
     expect(backing[40]).toBe(0);
   });
 
+  it('multiplies overlapping double-precision windows without rounding the translation', () => {
+    const storage = new Float64Array(48);
+    const identity = mat4.create();
+    mat4.identity(identity);
+    storage.set(identity, 0);
+    storage.set(identity, 16);
+    const translation = 1 + 2 ** -40;
+    storage[12] = translation;
+    storage[28] = translation;
+    const result = mat4.multiply(storage, storage, storage, 16, 0, 8);
+    expectTypeOf(result).toEqualTypeOf<typeof storage>();
+    expect(result).toBe(storage);
+    expect(result[20]).toBe(2 * translation);
+    expect(result[8]).toBe(1);
+    expect(result[23]).toBe(1);
+  });
+
   it('preserves raw signed-zero and NaN bytes through shared-buffer native cloning', () => {
     const storage = new Float32Array(32);
     const bytes = new Uint32Array(storage.buffer);

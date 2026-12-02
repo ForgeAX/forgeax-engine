@@ -119,7 +119,7 @@ export function cpuPhysicalRangesFixture(device: RhiDevice, shader: ShaderModule
       localAabb: Float32Array.of(-1, -1, -1, 1, 1, 1),
     });
   Object.assign(second.source, {
-    lods: [{ mesh: '00000000-0000-7000-8000-000000000001', screenCoverage: 0.5 }],
+    lods: [{ mesh: '00000000-0000-7000-8000-000000000001', screenSize: 0.5 }],
     lodHysteresis: 0,
   });
   const sourceSubmeshes = secondMesh.submeshes;

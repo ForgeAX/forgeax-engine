@@ -1,11 +1,13 @@
 import { createViewportHitCapture } from '../assembly/viewport-hit-proxy';
 import { viewFeaturesOf } from '../features/view-feature-work';
+import { directOutputViewControl, encodeDirectOutputColor } from '../pipeline/direct-output';
 import {
   currentForwardShadowReceiver,
   inspectForwardShadow,
 } from '../pipeline/forward-shadow-admission';
 import { recordedGtaoHistoryLength } from '../pipeline/gtao-history';
 import { standardViewRecording } from '../pipeline/standard-forward-output';
+import { forwardDirectOutputActive, forwardPrepassDisabled } from '../pipeline/standard-profile';
 import { cameraAdmitsLayers } from '../render-layers';
 import { type DrawRows, viewGraphDeviceIsCurrent } from './frame-snapshot';
 import { capturePresentation } from './target-capture-graph';
@@ -156,7 +158,6 @@ import {
 import { prepareScenePasses, scenePassWaterDraws } from './scene-pass-work';
 import { shadowViewPlanesByView } from './shadow-culling';
 import { createShadowPipelineSelectionOwner, prepareShadowMaterialPipelines } from './shadow-pass';
-import { createShadowUpdatePolicy } from './shadow-update-policy';
 import { disposeTargetCaptureLighting } from './target-capture-lighting';
 import { type FrameVolumetricFog, planViewTopology } from './view-topology';
 import { PLANAR_REFLECTION_UNIFORM_OFFSET } from './view-ubo';
@@ -169,6 +170,94 @@ export {
   validateRenderables,
 } from './fold-buckets';
 export type { FrameObservationSource } from './frame-snapshot';
+
+import type { Texture } from '@forgeax/engine-rhi';
+import type { ShadowViewIdentity } from '../gpu-driven/shadow-views';
+import type { PointShadowSnapshot } from '../render-system-extract';
+
+export function shadowUpdatePolicy(
+  identity: ShadowViewIdentity,
+  lights: ViewLights,
+  sourceScope: RenderResourceScope,
+  effectiveShadowMapSize: number | undefined,
+  effectiveSpotShadowMapSize: number | undefined,
+  pointShadowTarget: Texture | undefined,
+): ReturnType<NonNullable<_InternalRenderPipelineContext['shadowUpdatePolicy']>> {
+  const light =
+    identity.kind === 'directional'
+      ? lights.directional
+      : identity.kind === 'point'
+        ? lights.pointShadow.find((l) => l.shadowAtlasLayer === identity.index)
+        : lights.spot.find((l) => l.shadowAtlasTile === identity.index);
+  const policy =
+    identity.kind === 'directional'
+      ? lights.directionalCsmConfig
+      : (light as PointShadowSnapshot | undefined);
+  if (policy === undefined || sourceScope === undefined) return undefined;
+  const aspect = 'shadowMapAspect' in policy ? (policy.shadowMapAspect ?? 1) : 1;
+  const size =
+    (identity.kind === 'directional' ? effectiveShadowMapSize : effectiveSpotShadowMapSize) ?? 1;
+  return {
+    constantBias: policy.shadowBiasMode === 1,
+    channels: policy.shadowCasterChannels ?? 0xffffffff,
+    auto: policy.shadowAutoUpdate !== false,
+    revision: {
+      source: sourceScope,
+      entity: Number(light?.entity ?? 0),
+      revision: policy.shadowRevision ?? 0,
+      ...(identity.kind === 'point' ? { target: pointShadowTarget } : {}),
+    },
+    ...(identity.kind === 'point'
+      ? {}
+      : {
+          viewport: [
+            Math.round(size * Math.min(1, aspect)),
+            Math.round(size * Math.min(1, 1 / aspect)),
+          ] as const,
+        }),
+  };
+}
+
+/** One recording's light facts are shared by every cascade, face and layer. */
+export function createShadowUpdatePolicy(
+  lights: ViewLights,
+  sourceScope: RenderResourceScope,
+  effectiveShadowMapSize: number | undefined,
+  effectiveSpotShadowMapSize: number | undefined,
+  pointShadowTarget: () => Texture | undefined,
+): NonNullable<_InternalRenderPipelineContext['shadowUpdatePolicy']> {
+  type Policy = ReturnType<typeof shadowUpdatePolicy>;
+  let directional: Policy;
+  let directionalRead = false;
+  let point: Map<number, Policy> | undefined;
+  let spot: Map<number, Policy> | undefined;
+  const read = (identity: ShadowViewIdentity): Policy =>
+    shadowUpdatePolicy(
+      identity,
+      lights,
+      sourceScope,
+      effectiveShadowMapSize,
+      effectiveSpotShadowMapSize,
+      pointShadowTarget(),
+    );
+  return (identity) => {
+    if (identity.kind === 'directional') {
+      if (!directionalRead) {
+        directional = read(identity);
+        directionalRead = true;
+      }
+      return directional;
+    }
+    let cache = identity.kind === 'point' ? point : spot;
+    if (cache === undefined) {
+      cache = new Map();
+      if (identity.kind === 'point') point = cache;
+      else spot = cache;
+    }
+    if (!cache.has(identity.index)) cache.set(identity.index, read(identity));
+    return cache.get(identity.index);
+  };
+}
 
 export type FrameObservationReadback = (
   lease: CurrentFrameObservationLease,
@@ -195,75 +284,67 @@ export interface FrameObservation {
   readonly metadata: FrameObservationMetadata;
 }
 
-function unavailable(
-  reason: ObservationUnavailableReason,
-  hint: string,
-): Result<never, ObservationUnavailableError> {
-  return err(new ObservationUnavailableError(reason, hint));
-}
+const LEASE_FAILURE_REASONS: Record<string, ObservationUnavailableReason> = {
+  'observation-stale': 'stale',
+  'observation-invalid-format': 'format',
+  'observation-missing-copy-src': 'copy-src',
+};
 
-function mapLeaseFailure(code: string, hint: string): Result<never, ObservationUnavailableError> {
-  let reason: ObservationUnavailableReason = 'resource';
-  if (code === 'observation-stale') reason = 'stale';
-  else if (code === 'observation-invalid-format') reason = 'format';
-  else if (code === 'observation-missing-copy-src') reason = 'copy-src';
-  return unavailable(reason, hint);
-}
+const unavailable = (reason: ObservationUnavailableReason, hint: string) =>
+  err(new ObservationUnavailableError(reason, hint));
 
 export async function observeCurrentFrame(
   options: FrameObservationOptions,
   source: FrameObservationSource | undefined,
   currentFrameId: number,
 ): Promise<Result<FrameObservation, ObservationUnavailableError>> {
-  if (options.semantic !== 'linear-hdr') {
+  if (options.semantic !== 'linear-hdr')
     return unavailable('identity', 'request the producer-owned linear-hdr semantic');
-  }
-  if (source === undefined) {
+  if (source === undefined)
     return unavailable(
       'no-frame',
       'draw a frame through the Standard producer before requesting observation',
     );
-  }
-  if (source.pipelineId !== 'forgeax::standard' || source.backendId.length === 0) {
+  if (source.pipelineId !== 'forgeax::standard' || source.backendId.length === 0)
     return unavailable(
       'identity',
       'observe a producer with explicit pipeline and backend identity',
     );
-  }
-
   const leaseResult = createCurrentFrameObservationLease(
     { ...source.descriptor, texture: source.texture, frameId: source.frameId },
     currentFrameId,
   );
-  if (!leaseResult.ok) {
-    return mapLeaseFailure(leaseResult.error.code, leaseResult.error.hint);
-  }
-
+  if (!leaseResult.ok)
+    return unavailable(
+      LEASE_FAILURE_REASONS[leaseResult.error.code] ?? 'resource',
+      leaseResult.error.hint,
+    );
   let bytesResult: Result<Uint8Array, Error>;
   try {
     bytesResult = await options.readback(leaseResult.value);
   } catch (cause) {
-    const message = cause instanceof Error ? cause.message : String(cause);
-    return unavailable('readback-failed', `retry the current-frame readback after: ${message}`);
+    return unavailable(
+      'readback-failed',
+      `retry the current-frame readback after: ${cause instanceof Error ? cause.message : String(cause)}`,
+    );
   }
-  if (!bytesResult.ok) {
-    return unavailable('readback-failed', bytesResult.error.message);
-  }
-
+  if (!bytesResult.ok) return unavailable('readback-failed', bytesResult.error.message);
   const activeResult = leaseResult.value.beginReadback();
-  if (!activeResult.ok) {
-    return mapLeaseFailure(activeResult.error.code, activeResult.error.hint);
-  }
-
+  if (!activeResult.ok)
+    return unavailable(
+      LEASE_FAILURE_REASONS[activeResult.error.code] ?? 'resource',
+      activeResult.error.hint,
+    );
+  const { descriptor, lifetime } = leaseResult.value;
   return ok({
     bytes: bytesResult.value,
     metadata: {
-      format: leaseResult.value.descriptor.format,
-      size: leaseResult.value.descriptor.size,
-      usage: leaseResult.value.descriptor.usage,
+      format: descriptor.format,
+      size: descriptor.size,
+      usage: descriptor.usage,
       sample: source.descriptor.sample,
       frameId: source.frameId,
-      lifetime: leaseResult.value.lifetime,
+      lifetime,
       pipelineId: source.pipelineId,
       backendId: source.backendId,
     },
@@ -272,6 +353,7 @@ export async function observeCurrentFrame(
 
 import type { RenderExtent } from '../pipeline/render-extent';
 import type { StandardTopologyInputValue } from '../pipeline/standard-lighting/topology';
+import { admitsInlineSsr } from '../ssr/admission';
 import { finalizeWaterMaterialAdmissionDraws } from '../water/mesh-source-admission';
 import {
   markCaptureGraphsEncoded,
@@ -313,6 +395,7 @@ import {
   shouldDeferImageDisplay,
 } from './frame-admission';
 import {
+  type CaptureExecutionInput,
   type CaptureGraphBatch,
   type CaptureGraphCompileInput,
   type CaptureGraphOutcome,
@@ -362,7 +445,7 @@ import {
   type OrderedDisplayOutcome,
   type ViewGraphCompileOutcome,
 } from './graph-adoption';
-import { computeViewProjectionMatrix } from './helpers';
+import { computeViewProjectionMatrix, unwrapRhi, warnSsrFallbackOnly } from './helpers';
 import { createMainPassMaterialSelectionOwner } from './main-pass';
 import { computeSplitLdrSprite } from './main-pass-sprite-draws';
 import { writeShadowCasterUniforms } from './shadow-caster-uniforms';
@@ -580,12 +663,9 @@ async function mapReflectionFallbackReadback(
 }> {
   try {
     if (!request.encoded) throw new Error('reflection fallback copy was not encoded');
-    const mapped = await request.buffer.mapAsync(GPU_BUFFER_USAGE_MAP_READ);
-    if (!mapped.ok) throw mapped.error;
-    const range = mapped.value.getMappedRange();
-    if (!range.ok) throw range.error;
-    const bytes = new Uint8Array(range.value.slice(0));
-    mapped.value.unmap();
+    const mapped = unwrapRhi(await request.buffer.mapAsync(GPU_BUFFER_USAGE_MAP_READ));
+    const bytes = new Uint8Array(unwrapRhi(mapped.getMappedRange()).slice(0));
+    mapped.unmap();
     const validation = validateGraphTargetCaptureReadback({
       format: 'rgba16float',
       bytes,
@@ -795,24 +875,6 @@ export function createFrameRecordingAttempt(
   };
 }
 
-function stagedVolumeInspection(attempt: FrameRecordingAttempt, lights: ViewLights) {
-  if (!attempt.volumeInspectionReady) return undefined;
-  return {
-    fog: attempt.viewVolumetricFog,
-    lights,
-    prepared: attempt.preparedVolumetricFog,
-    capability: attempt.volumeCapability,
-    attempted: attempt.volumeSubmissionAttempted,
-  };
-}
-
-/** The prepared GPU-driven frame is settled by the Render World scene-row systems. */
-function stageGpuDrivenFrame(frameState: RenderFrameState, attempt: FrameRecordingAttempt): void {
-  const prepared = attempt.preparedGpuDriven;
-  if (prepared === undefined || frameState.gpuDrivenFrame?.prepared === prepared) return;
-  frameState.gpuDrivenFrame = { prepared };
-}
-
 /** Probe tickets belong to this recording attempt, including preparation barriers. */
 function completeReflectionProbeSubmission(
   _internals: RenderSystemInternals,
@@ -883,7 +945,13 @@ export function stageFrameRecordingResources(
 ): void {
   stageShadowMeshLease(frameState, attempt.shadowMeshLease);
   attempt.shadowMeshLease = undefined;
-  if (internals.viewEntity === undefined) stageGpuDrivenFrame(frameState, attempt);
+  const prepared = attempt.preparedGpuDriven;
+  if (
+    internals.viewEntity === undefined &&
+    prepared !== undefined &&
+    frameState.gpuDrivenFrame?.prepared !== prepared
+  )
+    frameState.gpuDrivenFrame = { prepared };
 }
 
 /** Stage physical capture completion once; history acceptance remains the World's authority. */
@@ -993,16 +1061,6 @@ function prepareGpuDrivenRecordingShadows(
   );
 }
 
-function observePreparedResourceGeneration(
-  frameState: RenderFrameState,
-  prepared: PreparedGpuDrivenFrame | undefined,
-): void {
-  if (prepared === undefined) return;
-  frameState.surfaceSubmissionObservation?.setResourceGeneration(
-    prepared.standardPbrFrameResources.resourceGeneration,
-  );
-}
-
 function publishSubmittedDrawEvidence(
   renderables: FrameList<RenderableSnapshot>,
   selection: PreparedGpuDrivenFrame['selection'],
@@ -1044,15 +1102,13 @@ function canObserveDirectionalShadowAtlas(
   );
 }
 
-/** The lease still has to collect mesh reads unless the accepted cache already holds them. */
-function collectsShadowMeshReads(
+const collectsShadowMeshReads = (
   frameState: RenderFrameState,
   lease: ShadowMeshInput | undefined,
-): ShadowMeshInput | undefined {
-  return lease !== undefined && lease.reads !== frameState.directionalShadowCache?.meshReads
+) =>
+  lease !== undefined && lease.reads !== frameState.directionalShadowCache?.meshReads
     ? lease
     : undefined;
-}
 
 function selectDirectionalShadowLod(
   internals: RenderSystemInternals,
@@ -1193,19 +1249,6 @@ function uploadAcceptedStandardLighting(
   return true;
 }
 
-function captureSwapTarget(
-  cubeCaptureWork: readonly import('./typed-frame-graph').CubeCaptureGraphWork[],
-) {
-  const capture = cubeCaptureWork[0];
-  if (capture === undefined) return null;
-  return {
-    texture: capture.physical.texture,
-    view: capture.physical.view,
-    targetW: capture.physical.descriptor.width,
-    targetH: capture.physical.descriptor.height,
-  };
-}
-
 /**
  * Only the installed stock graph's capable Shadow lane can release its unused
  * legacy mesh slots. Every material row is kept: alpha/custom Shadow groups
@@ -1263,6 +1306,7 @@ function pipelinePreparationSources(
 
 function forwardViewShadowReception(
   internals: RenderSystemInternals,
+  frameState: RenderFrameState,
   lights: ViewLights,
   renderPath: 'forward' | 'deferred',
   contactShadow: boolean,
@@ -1271,7 +1315,13 @@ function forwardViewShadowReception(
 ): boolean | undefined {
   if (internals.device.caps.backendKind !== 'wgpu-webgl2' || renderPath !== 'forward')
     return undefined;
-  return lights.shadowViews.length > 0 || contactShadow || cloudShadow || capsuleShadow;
+  const profile = frameState.cameraStandardProfile ?? internals.standardProfile;
+  return (
+    lights.shadowViews.length > 0 ||
+    (contactShadow && !forwardPrepassDisabled(profile)) ||
+    cloudShadow ||
+    capsuleShadow
+  );
 }
 
 function capsuleShadowLightFor(
@@ -1318,6 +1368,9 @@ function frameNeedsViewUploads(
   );
 }
 
+const currentShadowMeshInput = (fixed: boolean, lease: ShadowMeshInput | undefined) =>
+  fixed && lease !== undefined && shadowMeshInputCurrent(lease) ? lease : undefined;
+
 function sealPreparedResourceReads(
   internals: RenderSystemInternals,
   attempt: FrameRecordingAttempt,
@@ -1326,15 +1379,6 @@ function sealPreparedResourceReads(
   if (sealedReads === undefined || sealedReads.ok) return true;
   internals.errorRegistry.fire(sealedReads.error);
   return false;
-}
-
-function currentShadowMeshInput(
-  shadowGeometryFixed: boolean,
-  lease: ShadowMeshInput | undefined,
-): ShadowMeshInput | undefined {
-  return shadowGeometryFixed && lease !== undefined && shadowMeshInputCurrent(lease)
-    ? lease
-    : undefined;
 }
 
 /** Staggered cascades without a GPU shadow pool publish one cascade cadence. */
@@ -1383,27 +1427,16 @@ function writePlanarReflectionUniform(
           planarCapture.physical.descriptor,
         ),
   );
-  const planarUpload = internals.device.queue.writeBuffer(
-    pipelineState.viewUniformBuffer,
-    PLANAR_REFLECTION_UNIFORM_OFFSET,
-    planarUniform,
+  unwrapRhi(
+    internals.device.queue.writeBuffer(
+      pipelineState.viewUniformBuffer,
+      PLANAR_REFLECTION_UNIFORM_OFFSET,
+      planarUniform,
+    ),
   );
-  if (!planarUpload.ok) throw planarUpload.error;
 }
 
 /** Prepare the compiled graph's scene and shadow pipelines; pending work defers the picture. */
-function prepareFramePipelineSources(
-  frameState: RenderFrameState,
-  display: InstalledFrameGraph | undefined,
-  runtime: RenderSystemInternals,
-  validatedOrdered: DrawRows,
-): void {
-  if (display === undefined) return;
-  for (const prepare of display.scenePipelinePreparations ?? []) {
-    prepare.prepareSource?.({ frameState, runtime, validatedOrdered });
-  }
-}
-
 function prepareFramePipelines(
   frameState: RenderFrameState,
   display: InstalledFrameGraph | undefined,
@@ -1461,33 +1494,7 @@ function prepareFramePipelines(
     );
 }
 
-function stageReflectionFallbackReadback(
-  internals: RenderSystemInternals,
-  frameState: RenderFrameState,
-): ReflectionFallbackReadbackRequest | undefined {
-  if (internals.captureReflectionFallbackReadback !== true) return undefined;
-  const request = createReflectionFallbackReadbackRequest(internals, frameState);
-  if (request !== undefined) frameState.reflectionFallbackReadback = request;
-  return request;
-}
-
-/**
- * Preparation precedes graph compilation. Accept the submitted stock graph's
- * generation with its depth, rather than invalidating it again next frame.
- */
-function submittedShadowGraphGenerationFor(
-  rendererRecording: boolean,
-  frameState: RenderFrameState,
-): number | undefined {
-  return rendererRecording && standardViewRecording(frameState.activePipeline)
-    ? frameState.graphGeneration
-    : undefined;
-}
-
-/**
- * Reuse an existing timing owner. Otherwise allocate only for this ready
- * frame, with at most one DRS readback outstanding across view changes.
- */
+/** Reuse an existing timing owner, or allocate one for this ready frame. */
 function allocateResolutionTiming(
   internals: RenderSystemInternals,
   sampleResolution: boolean,
@@ -1498,26 +1505,10 @@ function allocateResolutionTiming(
     timingCapture !== undefined ||
     (internals.gpuPassTimingSession !== undefined &&
       internals.gpuPassTimingDeviceGeneration !== undefined)
-  ) {
+  )
     return undefined;
-  }
   const created = GpuTimingCapture.create(internals.device);
   return created.ok ? created.value : undefined;
-}
-
-function beginShadowRasterTelemetry(
-  internals: RenderSystemInternals,
-  frameState: RenderFrameState,
-  raster: PreparedGpuDrivenFrame | undefined,
-): void {
-  if (internals.shadowWorkload === true && internals.observationFrameId !== undefined) {
-    raster?.shadowViewPool?._setTelemetrySubmit({
-      frameId: internals.observationFrameId,
-      deviceGeneration: recordContext(internals).deviceScope.generation,
-      graphGeneration: frameState.graphGeneration,
-    });
-  }
-  frameState.shadowRaster.begin(internals.shadowWorkload === true, internals.observationFrameId);
 }
 
 function submittedFrameInspection(
@@ -1539,8 +1530,15 @@ function submittedFrameInspection(
     graph: submittedBinding?.ambientOcclusion,
     installedGraphGeneration: submittedBinding?.targets.graphGeneration,
     deviceGeneration: recordContext(internals).deviceScope.generation,
+    forwardPrepass: profile?.forwardPrepass,
+    directOutput: profile?.directOutput,
     gtaoHistoryFrames: recordedGtaoHistoryLength(frameState),
   });
+  const effectiveAntialias = forwardDirectOutputActive(profile)
+    ? isMultisampleAntialias(camera.antialias)
+      ? ('msaa' as const)
+      : ('none' as const)
+    : camera.antialias;
   return {
     ...(receiver === undefined ? {} : { forwardShadow: inspectForwardShadow(receiver, standard) }),
     ...(profile === undefined
@@ -1553,7 +1551,7 @@ function submittedFrameInspection(
             },
             effective: {
               renderPath: profile.renderPath,
-              antialias: camera.antialias,
+              antialias: effectiveAntialias,
               geometrySampleCount:
                 frameState.compiledFrameGraph?.targets.getColorTargetTexture('scene-color-msaa') ===
                 undefined
@@ -1570,19 +1568,16 @@ function submittedFrameInspection(
     capsuleShadow: inspectCapsuleShadow(
       renderables,
       materials,
-      capsuleShadowDirectional,
+      forwardDirectOutputActive(profile)
+        ? 'forward-direct-output'
+        : forwardPrepassDisabled(profile)
+          ? 'forward-prepass-disabled'
+          : capsuleShadowDirectional,
       lights.cascades?.directionalShadowQuality !== undefined,
       frameState.capsuleShadowSubmission,
       internals.demandCapsuleShadow ?? (() => undefined),
     ),
   };
-}
-
-function discardReflectionFallbackReadback(
-  internals: RenderSystemInternals,
-  request: ReflectionFallbackReadbackRequest | undefined,
-): void {
-  if (request !== undefined) internals.device.destroyBuffer(request.buffer);
 }
 
 /** Publish the reflection-fallback readback once its submission completes. */
@@ -1659,38 +1654,26 @@ function prepareFrameMaterialReads(input: {
   readonly camera: CameraSnapshot;
   readonly captureOnly: boolean | undefined;
 }) {
-  const {
-    internals,
-    world,
-    sourceScope,
-    pipelineState,
-    frameState,
-    renderables,
-    transparentDispatch,
-    nativeScene,
-    shadowCasterProjection,
-    profilePhase,
-    camera,
-  } = input;
-  const sourceRenderables = shadowCasterProjection?.renderables ?? renderables;
+  const { internals, sourceScope, shadowCasterProjection, camera } = input;
+  const sourceRenderables = shadowCasterProjection?.renderables ?? input.renderables;
   const { materials: fixedMaterials, manualSubsurface } = resolveFrameMaterials(
     shadowCasterProjection,
     sourceRenderables,
   );
   if (!input.captureOnly && shadowCasterProjection !== undefined)
-    frameState.materialBgAssemblyCache.adoptMaterials(fixedMaterials);
+    input.frameState.materialBgAssemblyCache.adoptMaterials(fixedMaterials);
   const prepareSources = (sources: FrameList<RenderableSnapshot>, dispatch: DispatchList = []) =>
-    runRecordProfilePhase(profilePhase, 'record/validation', () =>
+    runRecordProfilePhase(input.profilePhase, 'record/validation', () =>
       validateRenderables(
         internals,
-        world,
+        input.world,
         sourceScope,
-        pipelineState,
-        frameState,
+        input.pipelineState,
+        input.frameState,
         sources,
         dispatch,
         EMPTY_ENTITY_KEYS,
-        profilePhase,
+        input.profilePhase,
         undefined,
         fixedMaterials,
         shadowCasterProjection?.content.meshes,
@@ -1714,8 +1697,8 @@ function prepareFrameMaterialReads(input: {
   // Only the manual recorder path lacks native source bindings. Here these
   // rows are actual Direct draw inputs, not a GPU-side validation mirror.
   const manualDraws =
-    nativeScene === undefined
-      ? lodRows(prepareSources(renderables, transparentDispatch)).filter((row) =>
+    input.nativeScene === undefined
+      ? lodRows(prepareSources(input.renderables, input.transparentDispatch)).filter((row) =>
           cameraAdmitsLayers(camera, row.source),
         )
       : [];
@@ -1732,6 +1715,7 @@ function prepareFrameMaterialReads(input: {
 /** Caster suppression and Forward topology derive from the same cooked consumer. */
 function capsuleShadowPolicy(
   internals: RenderSystemInternals,
+  frameState: RenderFrameState,
   standard: StandardTopologyInputValue,
   lights: ViewLights,
   renderables: FrameList<RenderableSnapshot>,
@@ -1739,7 +1723,10 @@ function capsuleShadowPolicy(
   const shaders = internals.standardSceneShaders;
   const capsuleShadowDirectional =
     standard.prepared.renderPath === 'deferred' ||
-    (shaders !== undefined && 'forwardContact' in shaders && 'forwardScreenCompose' in shaders);
+    (!forwardPrepassDisabled(frameState.cameraStandardProfile ?? internals.standardProfile) &&
+      shaders !== undefined &&
+      'forwardContact' in shaders &&
+      'forwardScreenCompose' in shaders);
   const capsuleShadows =
     capsuleShadowDirectional &&
     lights.cascades?.directionalShadowQuality !== undefined &&
@@ -1783,12 +1770,8 @@ export function prepareFrameGraphInputs(
     renderables,
     transparentDispatch,
     frameState,
-    dispatchCounts,
-    bindGroupCounts,
     skylight,
-    skylightCount,
     skybox,
-    postProcessParams,
     sourceScope = world,
     profilePhase,
     gpuDriven,
@@ -1798,11 +1781,8 @@ export function prepareFrameGraphInputs(
     fogSignature = '',
     environmentReady = true,
     volumetricFog,
-    timingCapture,
     shadowCasterProjection,
-    onRenderableDraw,
     analyticFog,
-    sampleTimeSeconds,
     temporalReset = false,
     cloudLayer,
     directionalShadowCascadeCount,
@@ -1902,6 +1882,7 @@ export function prepareFrameGraphInputs(
 
   const { capsuleShadowDirectional, capsuleShadows } = capsuleShadowPolicy(
     internals,
+    frameState,
     standard,
     lights,
     shadowRenderables,
@@ -1962,6 +1943,7 @@ export function prepareFrameGraphInputs(
   if (captureViewWork === undefined) return { kind: 'rejected' as const };
   // `render-ssr-admission` admitted this view's SSR in RenderQueue.
   const ssr = consumeViewSsrAdmission(internals, camera);
+  warnSsrFallbackOnly(frameState, internals, ssr.admission);
   // `render-history-admission` admitted this view's fog and SSR history in RenderQueue.
   const history = consumeViewHistoryAdmission(internals);
   // `render-gpu-driven-prepare` queried this view's GPU Scene and selected its lane in RenderQueue.
@@ -2184,23 +2166,27 @@ export function prepareFrameGraphInputs(
   const pointsLines = consumeViewPointsLines(internals);
 
   return {
+    ...input,
     kind: 'prepared' as const,
-    internals,
-    frameState,
+    sourceScope,
+    environmentSignature,
+    fogSignature,
+    environmentReady,
+    temporalReset,
+    rendererRecording,
+    renderables,
+    transparentDispatch,
+    gpuDriven,
     pipelineState,
-    cubeCapture,
     cubeCaptureWork,
     captureGraph,
     graphShadowMapSize,
     terrainReceivers,
-    profilePhase,
     captureOnly,
     attempt,
     camera,
-    lights,
     rasterGpuDriven,
     featurePlan,
-    cameras,
     passPlan,
     volume,
     standard,
@@ -2209,28 +2195,16 @@ export function prepareFrameGraphInputs(
     analyticFogActive,
     cloudShadowProjection,
     subsurface,
-    rendererRecording,
     resolution,
-    world,
-    sourceScope,
-    sampleTimeSeconds,
     visibleSurface,
-    environmentSignature,
-    fogSignature,
-    environmentReady,
-    temporalReset,
     gi,
     history,
-    skybox,
     nativeScene,
-    shadowCasterProjection,
     gpuSelection,
     gpuDrivenMeshes,
     prepareSources,
     prepareGeometry,
-    gpuDriven,
     drawPhases,
-    transparentDispatch,
     manualDraws,
     foldBuckets,
     directShadowValidated,
@@ -2241,31 +2215,20 @@ export function prepareFrameGraphInputs(
     capsuleShadowDirectional,
     capsuleShadows,
     light,
-    analyticFog,
     shadowGeometryFixed,
     shadowLodSelection,
-    renderReadLease,
     effectiveShadowMapSize,
     shadowAtlasMaterials,
-    bindGroupCounts,
-    postProcessParams,
-    dispatchCounts,
-    skylight,
-    skylightCount,
     ssr,
     frameGpuDriven,
     acceptedShadowMaterialArtifacts,
     directionalPreparationLimit,
     pointsLines,
-    onRenderableDraw,
     effectiveSpotShadowMapSize,
     hasShadowViews,
     acceptedMaterialArtifacts,
     featureGraphCandidate,
     captureViewWork,
-    timingCapture,
-    renderables,
-    volumetricFog,
   };
 }
 
@@ -2277,53 +2240,40 @@ export type PreparedFrameGraph = Extract<
 /** Stage this graph's temporal resources against its accepted history and fitted extent. */
 /** Queue resolves temporal resources and writes their parameters before any encoder opens. */
 export function resolveQueuedFrameTemporal(prepared: PreparedFrameGraph) {
-  const {
-    internals,
-    frameState,
-    sourceScope,
-    camera,
-    sampleTimeSeconds,
-    cameras,
-    renderExtent,
-    visibleSurface,
-    environmentSignature,
-    fogSignature,
-    environmentReady,
-    temporalReset,
-    gi,
-  } = prepared;
+  const { internals, camera } = prepared;
   const { targetW, targetH } = frameTargetExtent(
     internals,
     prepared.captureOnly,
     prepared.cubeCaptureWork[0]?.physical.descriptor,
   );
   const staged = viewTemporalStageOf(renderWorldFor(internals), internals.viewEntity);
-  const display = prepared.rendererRecording && !prepared.captureOnly && cameras.length > 0;
+  const display =
+    prepared.rendererRecording && !prepared.captureOnly && prepared.cameras.length > 0;
   if (display && staged?.kind !== 'staged') return { kind: 'rejected' as const };
   const currentViewProjection =
     display && staged?.kind === 'staged'
       ? staged.currentViewProjection
       : computeViewProjectionMatrix(camera, mat4.create());
-  const clock = frameClockSample(sourceScope, sampleTimeSeconds);
+  const clock = frameClockSample(prepared.sourceScope, prepared.sampleTimeSeconds);
   const temporal = resolveFrameTemporal(
     internals,
-    frameState,
+    prepared.frameState,
     camera,
-    cameras.length,
+    prepared.cameras.length,
     targetW,
     targetH,
-    renderExtent,
-    visibleSurface !== undefined,
+    prepared.renderExtent,
+    prepared.visibleSurface !== undefined,
     clock,
-    environmentSignature,
-    fogSignature,
-    environmentReady,
-    temporalReset,
+    prepared.environmentSignature,
+    prepared.fogSignature,
+    prepared.environmentReady,
+    prepared.temporalReset,
     currentViewProjection,
   );
   const temporalView = temporal.view;
   reprojectDiffuseGiHistory(
-    gi,
+    prepared.gi,
     camera,
     temporalView,
     temporal.previous,
@@ -2335,11 +2285,6 @@ export type QueuedFrameTemporalOutcome =
   | ReturnType<typeof resolveQueuedFrameTemporal>
   | { readonly kind: 'failed'; readonly cause: unknown };
 type ResolvedFrameTemporal = Extract<QueuedFrameTemporalOutcome, { kind: 'resolved' }>;
-
-function forwardProjectsSun(frameState: RenderFrameState): boolean {
-  const receiver = currentForwardShadowReceiver(frameState);
-  return receiver?.mode === 'screen' && receiver.directional !== false;
-}
 
 /** Seal selected graph resources, upload its view, resolve bindings and prepare native pipelines. */
 function standardClusterTextureExtentForGraph(
@@ -2400,12 +2345,6 @@ function viewportHitCaptureFields(
     : {};
 }
 
-function forwardShadowProjectionInputs(frameState: RenderFrameState, lights: ViewLights) {
-  return currentForwardShadowReceiver(frameState)?.mode === 'screen'
-    ? { forwardShadowCascades: lights.cascades }
-    : undefined;
-}
-
 export function usesUe5Atmosphere(
   frame: RenderFrameState,
   defaultProfile: RenderSystemInternals['standardProfile'],
@@ -2420,6 +2359,23 @@ export function usesUe5Atmosphere(
     source?.kind === 'atmosphere' &&
     !source.atmosphere.backgroundOnly
   );
+}
+
+function resolveDirectOutputFrame(
+  internals: RenderSystemInternals,
+  frameState: RenderFrameState,
+  camera: CameraSnapshot,
+  captureOnly: boolean,
+) {
+  const activeProfile = frameState.cameraStandardProfile ?? internals.standardProfile;
+  if (captureOnly || !forwardDirectOutputActive(activeProfile)) {
+    return { control: undefined, clear: camera.clearColor };
+  }
+  const control = directOutputViewControl(
+    camera,
+    recordContext(internals).outputColorSpace?.report.effective,
+  );
+  return { control, clear: encodeDirectOutputColor(camera.clearColor, control) };
 }
 
 function prepareViewCommands(
@@ -2440,53 +2396,13 @@ function prepareViewCommands(
     captureOnly,
     world,
     sourceScope,
-    renderExtent,
-    visibleSurface,
-    gi,
-    skybox,
-    rendererRecording,
     attempt,
-    cubeCapture,
     rasterGpuDriven,
     nativeScene,
     shadowCasterProjection,
-    gpuSelection,
-    gpuDrivenMeshes,
-    prepareSources,
-    prepareGeometry,
-    gpuDriven,
-    drawPhases,
-    transparentDispatch,
-    manualDraws,
-    foldBuckets,
-    directShadowValidated,
-    directShadowMaterials,
-    materialBindingClasses,
     fixedMaterials,
-    sourceRenderables,
-    capsuleShadowDirectional,
-    light,
-    cloudShadowProjection,
-    analyticFog,
-    shadowGeometryFixed,
-    shadowLodSelection,
-    renderReadLease,
     effectiveShadowMapSize,
-    shadowAtlasMaterials,
-    bindGroupCounts,
-    postProcessParams,
-    dispatchCounts,
-    skylight,
-    skylightCount,
-    ssr,
-    frameGpuDriven,
-    acceptedShadowMaterialArtifacts,
-    directionalPreparationLimit,
-    pointsLines,
-    onRenderableDraw,
-    effectiveSpotShadowMapSize,
     hasShadowViews,
-    acceptedMaterialArtifacts,
   } = prepared;
   frameState.standardClusterTextureExtent = standardClusterTextureExtentForGraph(
     internals,
@@ -2530,92 +2446,71 @@ function prepareViewCommands(
   const volumeHistory = prepareVolumetricFogHistory(prepared, queued, display, captureRecording);
   if (volumeHistory === false) return { kind: 'rejected' as const };
   const activeVolumetricFogContext = volumeHistory?.context;
-
-  // The clear color is read from the active CameraSnapshot's single
-  // `clearColor` field; the zero-camera fallback carries [0, 0, 0, 1]. A
-  // GradientSky owns the background and clears transparent instead.
-  const clear = camera.clearColor;
-
-  // Tonemap + skybox-active resolution (skybox requires tonemap HDR target +
-  // a resident cubemap view).
+  const { control: directOutputControl, clear } = resolveDirectOutputFrame(
+    internals,
+    frameState,
+    camera,
+    captureOnly,
+  );
   const { tonemapActive, skyboxActive } = resolveSkyboxActive(
     internals,
     frameState,
     temporal.recordCamera,
-    skybox,
+    prepared.skybox,
     world,
   );
-
-  // MSAA is a per-Camera switch derived from `camera.antialias`. When active
-  // the geometry pass writes a count=4 multisample colour target and
-  // resolves to a single-sample output with the `*Msaa` pipeline variants.
-  const resolveFrameMultisampling = () => {
-    const msaaActive =
-      isMultisampleAntialias(camera.antialias) &&
-      internals.device.caps.backendKind !== 'wgpu-webgl2';
-    return msaaActive;
-  };
-  const msaaActive = resolveFrameMultisampling();
-  const geometryDepthKey: string | null = null;
+  const msaaActive =
+    isMultisampleAntialias(camera.antialias) && internals.device.caps.backendKind !== 'wgpu-webgl2';
   const gpuOwnsShadowGeometry = gpuOwnsShadowGeometryFor(
-    rendererRecording,
+    prepared.rendererRecording,
     attempt,
-    cubeCapture,
+    prepared.cubeCapture,
     display,
     rasterGpuDriven,
   );
-
   const capture = capturePresentation(
     captureOnly ? prepared.cubeCaptureWork : prepared.captureViewWork,
   );
   if (capture) attempt.captureAdmits = capture.admits;
-  const prepareOwnedSceneWork = () => {
-    const sceneWork =
-      nativeScene === undefined || shadowCasterProjection === undefined
-        ? undefined
-        : prepareScenePasses(
-            frameScenePassRequests(captureRecording, display, attempt.captureBatch),
-            {
-              scene: nativeScene,
-              currentTransparency: prepared.passPlan.transparent.topology,
-              currentTransmissionDemand: prepared.passPlan.transmission.demand,
-              retainMaterialBindings: canRetainMaterialBindings(materialBindingClasses),
-              materials: shadowCasterProjection.content.materials,
-              gpu: gpuSelection,
-              meshes: gpuDrivenMeshes,
-              sourceScope,
-              prepareUnbatched: prepareSources,
-              viewDraws: shadowCasterProjection.content.viewDraws ?? [],
-              prepareGeometry,
-              fold: (dispatch, read, materials) =>
-                computeFoldBuckets(world, frameState, dispatch, read, materials),
-              lod: selectGpuLodLane(internals.device.caps),
-              world,
-              camera,
-              boundsOf: shadowCasterProjection.worldBoundsOf,
-              captureVisibility: capture?.observe,
-              cameraVisible: gpuDriven?.cameraVisible,
-              cameraAdmission: gpuDriven?.cameraAdmission,
-              meshResidency: internals.gpuStore.meshChanges,
-              phases: drawPhases,
-            },
-          );
-    return sceneWork;
-  };
-  const sceneWork = prepareOwnedSceneWork();
-  const sceneDispatch = sceneWork?.dispatch ?? transparentDispatch;
-
-  // Dispatch-ordered render plan: reorder validated renderables to dispatch
-  // order, run the mesh-SSBO capacity gate (graceful truncation), and build
-  // the fold dispatch plan.
+  const sceneWork = (() =>
+    nativeScene === undefined || shadowCasterProjection === undefined
+      ? undefined
+      : prepareScenePasses(
+          frameScenePassRequests(captureRecording, display, attempt.captureBatch),
+          {
+            scene: nativeScene,
+            currentTransparency: prepared.passPlan.transparent.topology,
+            currentTransmissionDemand: prepared.passPlan.transmission.demand,
+            retainMaterialBindings: canRetainMaterialBindings(prepared.materialBindingClasses),
+            materials: shadowCasterProjection.content.materials,
+            gpu: prepared.gpuSelection,
+            meshes: prepared.gpuDrivenMeshes,
+            sourceScope,
+            prepareUnbatched: prepared.prepareSources,
+            viewDraws: shadowCasterProjection.content.viewDraws ?? [],
+            prepareGeometry: prepared.prepareGeometry,
+            fold: (dispatch, read, materials) =>
+              computeFoldBuckets(world, frameState, dispatch, read, materials),
+            lod: selectGpuLodLane(internals.device.caps),
+            world,
+            camera,
+            boundsOf: shadowCasterProjection.worldBoundsOf,
+            captureVisibility: capture?.observe,
+            cameraVisible: prepared.gpuDriven?.cameraVisible,
+            cameraAdmission: prepared.gpuDriven?.cameraAdmission,
+            meshResidency: internals.gpuStore.meshChanges,
+            phases: prepared.drawPhases,
+          },
+        ))();
+  const sceneDispatch = sceneWork?.dispatch ?? prepared.transparentDispatch;
   const dispatchPlan = runRecordProfilePhase(profilePhase, 'record/dispatch-plan', () =>
     buildDispatchPlan(
       internals,
-      sceneWork?.rows ?? manualDraws,
+      sceneWork?.rows ?? prepared.manualDraws,
       sceneDispatch,
-      sceneWork?.buckets ?? foldBuckets,
-      directShadowValidated ?? [],
-      materialBindingClasses,
+      sceneWork?.buckets ?? prepared.foldBuckets,
+      prepared.directShadowValidated ?? [],
+      prepared.materialBindingClasses,
       gpuOwnsShadowGeometry,
       { bindings: rasterGpuDriven?.materialBindings ?? [], sourceScope, frame: fixedMaterials },
       shadowCasterProjection?.meshDraws,
@@ -2624,25 +2519,31 @@ function prepareViewCommands(
       sceneWork === undefined
         ? undefined
         : {
-            owner: drawPhases.materialBindings,
+            owner: prepared.drawPhases.materialBindings,
             renderables: sceneWork.rows,
             rows: sceneWork.materialRows,
-            shadow: directShadowMaterials,
+            shadow: prepared.directShadowMaterials,
           },
       sceneWork,
     ),
   );
-  const validatedOrdered = dispatchPlan.validatedOrdered;
-  prepareFramePipelineSources(frameState, display, internals, validatedOrdered);
+  const {
+    validatedOrdered,
+    shadowValidatedOrdered,
+    materialSlotIndices,
+    materialSlots,
+    materialSlotCount,
+  } = dispatchPlan;
+  for (const prepare of display?.scenePipelinePreparations ?? [])
+    prepare.prepareSource?.({ frameState, runtime: internals, validatedOrdered });
   const waterMaterialDrawClosure = finalizeWaterMaterialAdmissionDraws(
     validatedOrdered,
     sceneWork === undefined ? undefined : nativeScene?.drawSnapshotAt,
     shadowCasterProjection?.content.viewDraws?.length ?? 0,
   );
-  const shadowValidatedOrdered = dispatchPlan.shadowValidatedOrdered;
   const scenePassWork = sceneWork?.finish(dispatchPlan);
-  const pipelinePreparationEntries = prepareSources(
-    pipelinePreparationSources(nativeScene, sourceRenderables),
+  const pipelinePreparationEntries = prepared.prepareSources(
+    pipelinePreparationSources(nativeScene, prepared.sourceRenderables),
   );
   cleanPerFrameCaches(
     internals,
@@ -2653,23 +2554,15 @@ function prepareViewCommands(
   );
 
   const capsuleShadowLight = capsuleShadowLightFor(
-    capsuleShadowDirectional,
+    prepared.capsuleShadowDirectional,
     lights,
-    sourceRenderables,
+    prepared.sourceRenderables,
   );
   frameState.capsuleShadowSubmission = undefined;
-  const shadowMaterialRowBase = validatedOrdered.length;
-  const materialSlotIndices = dispatchPlan.materialSlotIndices;
-  const materialSlots = dispatchPlan.materialSlots;
-  const materialSlotCount = dispatchPlan.materialSlotCount;
-
-  // When the LDR path (tonemapActive=false) has transparent entities in the
-  // validated draw list, the render is split into two serial passes sharing
-  // one color attachment; see computeSplitLdrSprite for the format contract.
   const splitLdrSprite = computeSplitLdrSprite(validatedOrdered, tonemapActive, sceneDispatch);
-
   const meshRows = validatedOrdered.length + shadowValidatedOrdered.length > 0;
   const vertexHeightFog = frameUsesVertexHeightFog(prepared);
+  const forwardReceiver = currentForwardShadowReceiver(frameState);
   if (
     frameNeedsViewUploads(
       frameState,
@@ -2682,31 +2575,27 @@ function prepareViewCommands(
     )
   ) {
     runRecordProfilePhase(profilePhase, 'record/uploads', () => {
-      // View UBO + CSM/spot-shadow matrix pack: assembled + uploaded in one
-      // queue.writeBuffer round-trip. The stable projection is carried in
-      // the View UBO; direct-sun shader consumers sample the renderer-owned
-      // map at each receiver position.
       writeViewUbo(
         internals.device.queue,
         pipelineState.viewUniformBuffer,
         camera,
-        light,
+        prepared.light,
         lights,
         frameState.spotShadowSnapshots,
         temporalView,
         volume.spotLightProjector?.spotIndex,
-        cloudShadowProjection,
-        vertexHeightFog && analyticFog !== undefined
-          ? { ...analyticFog, vertexHeight: true }
-          : analyticFog,
+        prepared.cloudShadowProjection,
+        vertexHeightFog && prepared.analyticFog !== undefined
+          ? { ...prepared.analyticFog, vertexHeight: true }
+          : prepared.analyticFog,
         frameState.environmentFrame?.source.kind === 'atmosphere'
           ? frameState.environmentFrame.source.atmosphere
           : undefined,
         recordContext(internals).captureView !== undefined,
         clock.elapsedSeconds,
         {
-          width: captureOnly ? targetW : (renderExtent?.internalWidth ?? targetW),
-          height: captureOnly ? targetH : (renderExtent?.internalHeight ?? targetH),
+          width: captureOnly ? targetW : (prepared.renderExtent?.internalWidth ?? targetW),
+          height: captureOnly ? targetH : (prepared.renderExtent?.internalHeight ?? targetH),
           outputWidth: targetW,
           outputHeight: targetH,
         },
@@ -2718,8 +2607,8 @@ function prepareViewCommands(
           camera.screenSpaceReflection !== undefined,
         ),
         (frameState.cameraStandardProfile ?? internals.standardProfile)?.atmosphere,
-        forwardProjectsSun(frameState),
-        prepared.ssrAdmission.status === 'admitted' && prepared.ssrAdmission.lane === 'forward',
+        forwardReceiver?.mode === 'screen' && forwardReceiver.directional !== false,
+        admitsInlineSsr(prepared.ssrAdmission),
         !captureOnly &&
           temporalView.resetReason === undefined &&
           frameState.activeTemporalGpuState?.valid === true &&
@@ -2727,6 +2616,7 @@ function prepareViewCommands(
           frameState.activeTemporalGpuState.height === targetH,
         usesUe5Atmosphere(frameState, internals.standardProfile, captureOnly),
         temporal.currentUnjitteredViewProjection,
+        directOutputControl,
       );
       writeShadowCasterUniforms(
         internals.device.queue,
@@ -2737,8 +2627,11 @@ function prepareViewCommands(
   }
 
   if (!sealPreparedResourceReads(internals, attempt)) return { kind: 'rejected' as const };
-  const shadowMeshInput = currentShadowMeshInput(shadowGeometryFixed, attempt.shadowMeshLease);
-  const shadowLodToken = shadowLodSelection?.token;
+  const shadowMeshInput = currentShadowMeshInput(
+    prepared.shadowGeometryFixed,
+    attempt.shadowMeshLease,
+  );
+  const shadowLodToken = prepared.shadowLodSelection?.token;
   const directionalShadowCache = runRecordProfilePhase(
     profilePhase,
     'record/scene-state/directional-shadow-cache',
@@ -2746,12 +2639,12 @@ function prepareViewCommands(
       prepareDirectionalShadowCache(
         frameState,
         sourceScope,
-        renderReadLease,
+        prepared.renderReadLease,
         lights,
         effectiveShadowMapSize,
         shadowMeshInput,
         shadowCasterProjection,
-        shadowAtlasMaterials,
+        prepared.shadowAtlasMaterials,
         shadowLodToken,
       ),
   );
@@ -2764,12 +2657,7 @@ function prepareViewCommands(
     rasterGpuDriven,
     directionalShadowCache,
   );
-
-  // RenderRecord opened the submission's one encoder before any view records.
   const encoder = frameEncoder(renderWorldFor(internals));
-
-  // Per-frame bind group cache resolution (view / mesh / HDRP-cluster);
-  // returns null groups on the clear-pass-only path.
   const { viewBindGroup, meshBindGroup, clusterViewReady, hdrpClusterMembershipBindGroup } =
     runRecordProfilePhase(profilePhase, 'record/bind-groups', () =>
       buildPerFrameBindGroups(
@@ -2777,24 +2665,19 @@ function prepareViewCommands(
         frameState,
         pipelineState,
         meshRows || rasterGpuDriven !== undefined,
-        bindGroupCounts,
+        prepared.bindGroupCounts,
         undefined,
         true,
         standard,
       ),
     );
-
-  const planarCapture = cubeCapture?.state.planar?.current();
+  const planarCapture = prepared.cubeCapture?.state.planar?.current();
   writePlanarReflectionUniform(internals, pipelineState, planarCapture);
-
-  // The compiled typed graph is the sole per-frame pass owner. Every pass
-  // records into the shared encoder; the graph owns ordering and the
-  // renderer finishes and submits exactly once after graph execution.
   const framePostProcessParams = buildFramePostProcessParams(
     internals,
     frameState,
     camera,
-    postProcessParams,
+    prepared.postProcessParams,
     temporal.motionBlurDemand,
     temporal.deltaSeconds,
     temporalView,
@@ -2802,19 +2685,22 @@ function prepareViewCommands(
     submittedBarrelMapping,
     viewFeaturesOf(frameState).fullscreenEffects,
     display?.displayPorts?.standardPost?.nativeGrade === true,
+    prepared.light,
+    temporal.currentUnjitteredViewProjection,
   );
-
-  observePreparedResourceGeneration(frameState, attempt.preparedGpuDriven);
+  if (attempt.preparedGpuDriven !== undefined)
+    frameState.surfaceSubmissionObservation?.setResourceGeneration(
+      attempt.preparedGpuDriven.standardPbrFrameResources.resourceGeneration,
+    );
   const publishShadowRows =
     shadowValidatedOrdered.length > 0 ||
     gpuOwnsShadowGeometry ||
-    directShadowValidated !== undefined;
+    prepared.directShadowValidated !== undefined;
   const shadowDispatch = shadowCasterProjection?.dispatch;
-  const passCtx: _InternalRenderPipelineContext = {
+  const passCtx = ((): _InternalRenderPipelineContext => ({
     currentTransparency: prepared.passPlan.transparent.topology,
     currentTransmissionDemand: prepared.passPlan.transmission.demand,
     currentMaterialDepthDemand: prepared.passPlan.materialSceneDepth === true,
-    forwardColorWritesDepth: prepared.passPlan.forwardColorWritesDepth === true,
     ...viewportHitCaptureFields(
       internals.viewportHits,
       camera,
@@ -2825,8 +2711,8 @@ function prepareViewCommands(
     ),
     // A fixed first field avoids growing this frame's object storage.
     pipelinePreparationEntries,
-    ...scenePassInputs(scenePassWork, visibleSurface, gi.probePlacement),
-    bakedField: gi.bakedField,
+    ...scenePassInputs(scenePassWork, prepared.visibleSurface, prepared.gi.probePlacement),
+    bakedField: prepared.gi.bakedField,
     mainPassMaterialSelection: createMainPassMaterialSelectionOwner({
       dispatch: sceneDispatch,
       validatedOrdered,
@@ -2847,30 +2733,31 @@ function prepareViewCommands(
     clear,
     targetW,
     targetH,
-    ...(renderExtent === undefined ? {} : { extent: renderExtent }),
+    ...(prepared.renderExtent === undefined ? {} : { extent: prepared.renderExtent }),
     camera: temporal.recordCamera,
-    ...forwardShadowProjectionInputs(frameState, lights),
+    ...(forwardReceiver?.mode === 'screen' ? { forwardShadowCascades: lights.cascades } : {}),
     tonemapActive,
-    geometryDepthKey,
+    geometryDepthKey: null,
     validatedOrdered,
     viewBindGroup,
     meshBindGroup,
     frameState,
-    dispatchCounts,
-    bindGroupCounts,
-    skylight,
-    skylightCount,
+    dispatchCounts: prepared.dispatchCounts,
+    bindGroupCounts: prepared.bindGroupCounts,
+    skylight: prepared.skylight,
+    skylightCount: prepared.skylightCount,
     skyboxActive,
-    skybox,
+    skybox: prepared.skybox,
     splitLdrSprite,
-    viewFog: viewFogIsActive(analyticFog, frameState.environmentFrame),
+    viewFog: viewFogIsActive(prepared.analyticFog, frameState.environmentFrame),
     vertexHeightFog,
     viewShadows: forwardViewShadowReception(
       internals,
+      frameState,
       lights,
       standard.prepared.renderPath,
-      light.contactShadowLength > 0,
-      cloudShadowProjection !== undefined,
+      prepared.light.contactShadowLength > 0,
+      prepared.cloudShadowProjection !== undefined,
       capsuleShadowLight !== undefined,
     ),
     msaaActive,
@@ -2893,9 +2780,9 @@ function prepareViewCommands(
     leanLighting: leanLightingFrame(
       lights,
       frameState.environmentFrame?.source.kind,
-      cloudShadowProjection,
+      prepared.cloudShadowProjection,
     ),
-    reflectionFallbackDemand: ssr.reflectionFallbackDemand,
+    reflectionFallbackDemand: prepared.ssr.reflectionFallbackDemand,
     foldDispatchPlan: dispatchPlan.foldDispatchPlan,
     materialSlotIndices,
     materialSlots,
@@ -2904,13 +2791,16 @@ function prepareViewCommands(
     materialSlotCount,
     ...gpuDrivenPassContext(
       frameState,
-      frameGpuDriven,
+      prepared.frameGpuDriven,
       attempt.preparedGpuDriven,
       rasterGpuDriven,
-      gpuSelection,
-      acceptedShadowMaterialArtifacts,
+      prepared.gpuSelection,
+      prepared.acceptedShadowMaterialArtifacts,
     ),
-    shadowViewPlanesByView: shadowViewPlanesByView(lights.shadowViews, directionalPreparationLimit),
+    shadowViewPlanesByView: shadowViewPlanesByView(
+      lights.shadowViews,
+      prepared.directionalPreparationLimit,
+    ),
     materialFrame: fixedMaterials,
     waterMaterialRecordCache: {
       validatedOrdered,
@@ -2920,7 +2810,7 @@ function prepareViewCommands(
       waterByPass: scenePassWaterDraws(scenePassWork, waterMaterialDrawClosure),
       candidate: undefined,
     },
-    ...(rendererRecording && hasShadowViews && publishShadowRows
+    ...(prepared.rendererRecording && hasShadowViews && publishShadowRows
       ? {
           shadowPipelineSelectionOwner: createShadowPipelineSelectionOwner({
             runtime: internals,
@@ -2931,40 +2821,42 @@ function prepareViewCommands(
           }),
         }
       : {}),
-    ...capturePassContext(cubeCapture, planarCapture),
-    probeFilterWork: (recordContext(internals).captureView?.state ?? cubeCapture?.state)
+    ...capturePassContext(prepared.cubeCapture, planarCapture),
+    probeFilterWork: (recordContext(internals).captureView?.state ?? prepared.cubeCapture?.state)
       ?.reflectionProbes,
-    pointsLines,
+    pointsLines: prepared.pointsLines,
     materialBgAssemblyCache: frameState.materialBgAssemblyCache,
-    ...(onRenderableDraw === undefined ? {} : { onRenderableDraw }),
+    ...(prepared.onRenderableDraw === undefined
+      ? {}
+      : { onRenderableDraw: prepared.onRenderableDraw }),
     shadowUpdatePolicy: createShadowUpdatePolicy(
       lights,
       sourceScope,
       effectiveShadowMapSize,
-      effectiveSpotShadowMapSize,
+      prepared.effectiveSpotShadowMapSize,
       () => frameState.pointShadowAtlas?.getTexture() ?? undefined,
     ),
     directionalShadowCacheMiss: directionalShadowCache.miss,
     directionalDepthSize: effectiveShadowMapSize ?? 0,
     directionalDepthViews: lights.cascades?.cascadeCount ?? 0,
-    capsuleShadowDirectional,
+    capsuleShadowDirectional: prepared.capsuleShadowDirectional,
     ...shadowPassContext(
       shadowCasterProjection,
       cascadeCadence,
       capsuleShadowLight,
       publishShadowRows,
       shadowValidatedOrdered,
-      shadowMaterialRowBase,
+      validatedOrdered.length,
     ),
     ...(profilePhase !== undefined ? { profilePhase } : {}),
-  };
+  }))();
   prepareFramePipelines(
     frameState,
     display,
     passCtx,
     hasShadowViews,
-    rendererRecording,
-    acceptedMaterialArtifacts,
+    prepared.rendererRecording,
+    prepared.acceptedMaterialArtifacts,
     fixedMaterials,
   );
   return {
@@ -2989,59 +2881,41 @@ type PreparedViewCommands = Extract<ReturnType<typeof prepareViewCommands>, { ki
 
 /** Plan the passes from the exact inputs already admitted by this record attempt. */
 export function compilePreparedViewGraph(prepared: PreparedFrameGraph): ViewGraphCompileOutcome {
-  const {
-    internals,
-    frameState,
-    pipelineState,
-    camera,
-    lights,
-    graphShadowMapSize,
-    rasterGpuDriven,
-    featurePlan,
-    fixedMaterials,
-    cubeCapture,
-    cameras,
-    passPlan,
-    volume,
-    standard,
-    ssrAdmission,
-    renderExtent,
-    analyticFogActive,
-    cloudShadowProjection,
-    terrainReceivers,
-    subsurface,
-    rendererRecording,
-  } = prepared;
+  const { internals, frameState, passPlan, volume } = prepared;
   return compileViewGraph({
     internals,
     frameState,
-    pipelineState,
-    camera,
-    lights,
+    pipelineState: prepared.pipelineState,
+    camera: prepared.camera,
+    lights: prepared.lights,
     surface: recordContext(internals).canvas,
-    shadowMapSize: graphShadowMapSize,
-    gpuDriven: rasterGpuDriven,
+    shadowMapSize: prepared.graphShadowMapSize,
+    gpuDriven: prepared.rasterGpuDriven,
     currentGpuCamera:
       prepared.gpuDriven !== undefined && prepared.gpuDriven.geometryLane !== 'direct',
-    featurePlan,
-    cubeCaptureState: recordContext(internals).captureView?.state ?? cubeCapture?.state,
-    clearOnly: cameras.length === 0,
+    featurePlan: prepared.featurePlan,
+    cubeCaptureState: recordContext(internals).captureView?.state ?? prepared.cubeCapture?.state,
+    clearOnly: prepared.cameras.length === 0,
     passPlan,
     unfoggedOpaque:
       internals.viewEntity === undefined
-        ? fixedMaterials.hasUnfoggedOpaque
+        ? prepared.fixedMaterials.hasUnfoggedOpaque
         : passPlan.unfoggedOpaque,
+    deferredDiffuseTransmission:
+      internals.viewEntity === undefined
+        ? prepared.fixedMaterials.hasDeferredDiffuseTransmission
+        : passPlan.deferredDiffuseTransmission === true,
     capsuleShadows: prepared.capsuleShadows,
     volumetricFog: volume.graphFog,
     volumeTopologyCandidate: volume.topologyCandidate,
-    standardLighting: standard,
-    ssr: ssrAdmission,
-    renderExtent,
-    analyticFog: analyticFogActive,
-    cloudShadowLayout: cloudShadowProjection?.spatialLayout,
-    terrainReceivers,
-    subsurface: subsurface.value,
-    rendererRecording,
+    standardLighting: prepared.standard,
+    ssr: prepared.ssrAdmission,
+    renderExtent: prepared.renderExtent,
+    analyticFog: prepared.analyticFogActive,
+    cloudShadowLayout: prepared.cloudShadowProjection?.spatialLayout,
+    terrainReceivers: prepared.terrainReceivers,
+    subsurface: prepared.subsurface.value,
+    rendererRecording: prepared.rendererRecording,
     shadowDepthLayers: ensureShadowDepthLayers(frameState, internals.device),
   });
 }
@@ -3110,12 +2984,9 @@ export function prepareOrderedDisplayRecording(
 ): ViewGraphSealOutcome {
   const { internals, frameState, profilePhase, attempt } = prepared;
   if (captures !== undefined) attempt.captureBatch = captureBatchForRecording(captures);
-  const binding =
-    profilePhase === undefined
-      ? adoptOrderedDisplay(internals, frameState, ordered)
-      : runRecordProfilePhase(profilePhase, 'record/render-graph', () =>
-          adoptOrderedDisplay(internals, frameState, ordered),
-        );
+  const binding = runRecordProfilePhase(profilePhase, 'record/render-graph', () =>
+    adoptOrderedDisplay(internals, frameState, ordered),
+  );
   return prepareViewCommandOutcome(prepared, binding, temporal, ordered.configurationRevision);
 }
 
@@ -3201,41 +3072,27 @@ export function encodePreparedFrameCaptures(
   const { internals, volume, cloudShadowProjection, light, bindGroupCounts } = prepared;
   const { passCtx, clock, meshRows } = sealed;
   const { cube, probes, planar } = batch;
+  const captureExec: CaptureExecutionInput = {
+    internals,
+    frameState,
+    passCtx,
+    light,
+    projectorSpotIndex: volume.spotLightProjector?.spotIndex,
+    cloudShadowProjection,
+    elapsedSeconds: clock.elapsedSeconds,
+    hasValidated: meshRows,
+    bindGroupCounts,
+    lightTextureResamples: attempt.lightTextureResamples,
+  };
   markCaptureGraphsEncoded(internals);
   try {
-    executeCaptureFrames(
-      internals,
-      frameState,
-      passCtx,
-      captureGraphFrames({ cube, probes }),
-      light,
-      volume.spotLightProjector?.spotIndex,
-      cloudShadowProjection,
-      clock.elapsedSeconds,
-      meshRows,
-      bindGroupCounts,
-      attempt.lightTextureResamples,
-    );
+    executeCaptureFrames(captureExec, captureGraphFrames({ cube, probes }));
   } catch (cause) {
     markCaptureGraphsIncomplete(internals);
     throw cause;
   }
   passCtx.planarReflectionCapture =
-    planar === undefined
-      ? undefined
-      : planarCaptureRecorder(
-          internals,
-          frameState,
-          passCtx,
-          planar,
-          light,
-          volume.spotLightProjector?.spotIndex,
-          cloudShadowProjection,
-          clock.elapsedSeconds,
-          meshRows,
-          bindGroupCounts,
-          attempt.lightTextureResamples,
-        );
+    planar === undefined ? undefined : planarCaptureRecorder(captureExec, planar);
 
   return frameState.pipelinePreparationPending ? { kind: 'pending' } : FRAME_CAPTURE_READY;
 }
@@ -3263,32 +3120,8 @@ export function encodePreparedViewGraph(
   const { display } = seal;
   const captureOnly = display === undefined;
   const sealed = seal.value;
-  const {
-    frameState,
-    pipelineState,
-    captureViewWork,
-    cubeCapture,
-    cubeCaptureWork,
-    profilePhase,
-    rasterGpuDriven,
-    volume,
-    rendererRecording,
-    resolution,
-    gi,
-    nativeScene,
-    timingCapture,
-  } = prepared;
-  const {
-    target,
-    passCtx,
-    encoder,
-    activeVolumetricFogContext,
-    shadowPublication,
-    shadowMeshInput,
-    shadowLodToken,
-  } = sealed;
-
-  const { internals, attempt } = prepared;
+  const { internals, frameState, attempt, profilePhase, timingCapture } = prepared;
+  const { target, passCtx, encoder, activeVolumetricFogContext } = sealed;
   if (frameState.pipelinePreparationPending) return { kind: 'pending' };
   if (
     display !== undefined &&
@@ -3304,30 +3137,43 @@ export function encodePreparedViewGraph(
     );
     return { kind: 'rejected' };
   }
-  target.current = runRecordProfilePhase(profilePhase, 'record/swapchain', () =>
-    captureOnly || captureViewWork.length > 0
-      ? captureSwapTarget(captureOnly ? cubeCaptureWork : captureViewWork)
-      : acquireSwapChainTarget(internals, pipelineState),
-  );
-  if (target.current === null) {
-    return { kind: 'rejected' };
-  }
+  target.current = runRecordProfilePhase(profilePhase, 'record/swapchain', () => {
+    if (!captureOnly && prepared.captureViewWork.length === 0)
+      return acquireSwapChainTarget(internals, prepared.pipelineState);
+    const capture = (captureOnly ? prepared.cubeCaptureWork : prepared.captureViewWork)[0];
+    return capture === undefined
+      ? null
+      : {
+          texture: capture.physical.texture,
+          view: capture.physical.view,
+          targetW: capture.physical.descriptor.width,
+          targetH: capture.physical.descriptor.height,
+        };
+  });
+  if (target.current === null) return { kind: 'rejected' };
 
   if (captureOnly)
     return {
       kind: 'encoded',
       value: {
         kind: 'capture',
-        work: encodeCaptureOnlyFrame(internals, attempt, encoder, nativeScene),
+        work: encodeCaptureOnlyFrame(internals, attempt, encoder, prepared.nativeScene),
       },
     };
-  const fallbackReadbackRequest = stageReflectionFallbackReadback(internals, frameState);
+  const fallbackReadbackRequest =
+    internals.captureReflectionFallbackReadback === true
+      ? createReflectionFallbackReadbackRequest(internals, frameState)
+      : undefined;
+  if (fallbackReadbackRequest !== undefined)
+    frameState.reflectionFallbackReadback = fallbackReadbackRequest;
   attempt.volumeSubmissionAttempted =
-    volume.topologyCandidate || activeVolumetricFogContext !== undefined;
+    prepared.volume.topologyCandidate || activeVolumetricFogContext !== undefined;
   stageGpuDrivenCommit(
     frameState,
     attempt,
-    submittedShadowGraphGenerationFor(rendererRecording, frameState),
+    prepared.rendererRecording && standardViewRecording(frameState.activePipeline)
+      ? frameState.graphGeneration
+      : undefined,
   );
   for (const pending of attempt.lightTextureResamples) {
     const encoded = pending.work.execute(encoder, recordContext(internals).framePassNames);
@@ -3340,16 +3186,23 @@ export function encodePreparedViewGraph(
     internals,
     frameState,
     attempt,
-    gi,
-    shadowPublication,
-    nativeScene,
-    shadowMeshInput,
-    shadowLodToken,
+    prepared.gi,
+    sealed.shadowPublication,
+    prepared.nativeScene,
+    sealed.shadowMeshInput,
+    sealed.shadowLodToken,
   );
-  const sampleResolution = resolution.needsSample;
+  const sampleResolution = prepared.resolution.needsSample;
   attempt.resolutionTiming = allocateResolutionTiming(internals, sampleResolution, timingCapture);
   const frameTiming = timingCapture ?? attempt.resolutionTiming;
-  beginShadowRasterTelemetry(internals, frameState, rasterGpuDriven);
+  if (internals.shadowWorkload === true && internals.observationFrameId !== undefined) {
+    prepared.rasterGpuDriven?.shadowViewPool?._setTelemetrySubmit({
+      frameId: internals.observationFrameId,
+      deviceGeneration: recordContext(internals).deviceScope.generation,
+      graphGeneration: frameState.graphGeneration,
+    });
+  }
+  frameState.shadowRaster.begin(internals.shadowWorkload === true, internals.observationFrameId);
   const encoded = runRecordProfilePhase(profilePhase, 'record/graph-execute', () =>
     recordCompiledFrameGraph(
       internals,
@@ -3366,7 +3219,7 @@ export function encodePreparedViewGraph(
           internals,
           attempt,
           fallbackReadbackRequest,
-          cubeCapture,
+          prepared.cubeCapture,
           done,
         );
       },
@@ -3374,7 +3227,8 @@ export function encodePreparedViewGraph(
     ),
   );
   if (encoded.kind === 'rejected') {
-    discardReflectionFallbackReadback(internals, fallbackReadbackRequest);
+    if (fallbackReadbackRequest !== undefined)
+      internals.device.destroyBuffer(fallbackReadbackRequest.buffer);
     return { kind: 'rejected' };
   }
 
@@ -3405,35 +3259,13 @@ export function settlePreparedViewGraph(
   if (displayRecording === undefined)
     throw new Error('Display submission requires its selected display recording');
   const sealed = seal.value;
-  const {
-    frameState,
-    lights,
-    passPlan,
-    volume,
-    standard,
-    renderExtent,
-    resolution,
-    gpuSelection,
-    gpuDriven,
-    fixedMaterials,
-    sourceRenderables,
-    capsuleShadowDirectional,
-    frameGpuDriven,
-    onRenderableDraw,
-    renderables,
-    volumetricFog,
-  } = prepared;
-  const {
-    activeVolumetricFogContext,
-    submittedBarrelMapping,
-    cascadeCadence,
-    directionalShadowCache,
-    volumeHistory,
-  } = sealed;
+  const { frameState, lights, renderExtent, gpuSelection, renderables } = prepared;
+  const { submittedBarrelMapping } = sealed;
 
   attempt.submitted = settleEncodedFrameGraph(encoding.encoded, result);
   if (!attempt.submitted) {
-    discardReflectionFallbackReadback(internals, fallbackReadbackRequest);
+    if (fallbackReadbackRequest !== undefined)
+      internals.device.destroyBuffer(fallbackReadbackRequest.buffer);
     return false;
   }
   // Queue acceptance alone commits no history: a Feature scene input that was
@@ -3442,9 +3274,9 @@ export function settlePreparedViewGraph(
   const display: DisplaySubmission = {
     frame: renderSubmission(renderWorldFor(internals)).frame,
     attempt,
-    resolution,
+    resolution: prepared.resolution,
     extent: renderExtent,
-    rasterRows: gpuDriven?.visibleRasterRows,
+    rasterRows: prepared.gpuDriven?.visibleRasterRows,
     renderableCount: renderables.length,
     sampleResolution,
     timing: frameTiming,
@@ -3471,26 +3303,39 @@ export function settlePreparedViewGraph(
         isTemporalAntialias(prepared.camera.antialias),
     });
   }
-  publishSubmittedDrawEvidence(renderables, gpuSelection, onRenderableDraw, frameGpuDriven);
-  stageSubmittedShadows(frameState, cascadeCadence, directionalShadowCache);
+  publishSubmittedDrawEvidence(
+    renderables,
+    gpuSelection,
+    prepared.onRenderableDraw,
+    prepared.frameGpuDriven,
+  );
+  stageSubmittedShadows(frameState, sealed.cascadeCadence, sealed.directionalShadowCache);
   frameState.volumetricFogCandidate = {
-    volumetricFog,
-    volume,
-    context: activeVolumetricFogContext,
-    signature: volumeHistory?.signature,
+    volumetricFog: prepared.volumetricFog,
+    volume: prepared.volume,
+    context: sealed.activeVolumetricFogContext,
+    signature: sealed.volumeHistory?.signature,
     graph: displayRecording.graph,
-    inspection: stagedVolumeInspection(attempt, lights),
+    inspection: attempt.volumeInspectionReady
+      ? {
+          fog: attempt.viewVolumetricFog,
+          lights,
+          prepared: attempt.preparedVolumetricFog,
+          capability: attempt.volumeCapability,
+          attempted: attempt.volumeSubmissionAttempted,
+        }
+      : undefined,
   };
   frameState.submittedInspection = submittedFrameInspection(
     internals,
     frameState,
     prepared.camera,
-    standard,
+    prepared.standard,
     lights,
-    passPlan.transparent.inspection,
-    sourceRenderables,
-    fixedMaterials,
-    capsuleShadowDirectional,
+    prepared.passPlan.transparent.inspection,
+    prepared.sourceRenderables,
+    prepared.fixedMaterials,
+    prepared.capsuleShadowDirectional,
   );
   return true;
 }

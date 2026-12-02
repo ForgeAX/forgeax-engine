@@ -32,18 +32,10 @@ export function admittedShadowWindings(
 ): readonly boolean[] {
   if (planes instanceof ShadowPlaneTable) return planes.windings;
   let first: boolean | undefined;
-  if (planes !== undefined) {
-    for (const key of planes.keys()) {
-      const point = key.startsWith('point:');
-      if (first === undefined) first = point;
-      else if (first !== point) return shadowWindings(true, true, first);
-    }
-  } else {
-    for (const view of views) {
-      const point = view.kind === 'point';
-      if (first === undefined) first = point;
-      else if (first !== point) return shadowWindings(true, true, first);
-    }
+  for (const item of planes !== undefined ? planes.keys() : views) {
+    const point = typeof item === 'string' ? item.startsWith('point:') : item.kind === 'point';
+    if (first === undefined) first = point;
+    else if (first !== point) return shadowWindings(true, true, first);
   }
   return shadowWindings(first === true, first === false);
 }

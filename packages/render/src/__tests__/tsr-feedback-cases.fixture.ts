@@ -1,5 +1,6 @@
+import type { RhiDevice } from '@forgeax/engine-rhi';
 import * as webgpu from '@forgeax/engine-rhi-webgpu';
-import { expect, it } from 'vitest';
+import { afterAll, beforeAll, expect, it } from 'vitest';
 import { tsrFeedback as createFeedback } from './tsr-feedback';
 import { verifyTsrFlickerLuma } from './tsr-flicker-luma.fixture';
 import { verifyTsrGeometry } from './tsr-geometry.fixture';
@@ -11,14 +12,20 @@ import { verifyTsrSpatial } from './tsr-spatial.fixture';
 const REJECTED_VALIDITY = 17 / 255 + 1e-3;
 
 export function registerTsrFeedbackCases(
-  backend: Pick<typeof webgpu, 'rhi' | 'createShaderModuleImmediate'> = webgpu,
+  backend: Pick<typeof webgpu, 'rhi' | 'createShaderModuleImmediate' | 'disposeDevice'> = webgpu,
   execution: 'compute' | 'raster' = 'compute',
 ) {
   const { rhi, createShaderModuleImmediate } = backend;
+  let device: RhiDevice;
+  beforeAll(async () => {
+    device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
+  });
+  afterAll(() => {
+    if (device !== undefined) backend.disposeDevice(device);
+  });
   const tsrFeedback = (...args: Parameters<typeof createFeedback>) =>
     createFeedback(args[0], args[1], args[2], args[3], args[4], execution, args[6]);
   it('preserves coverage halos at f32 phase boundaries in non-power-of-two extents', async () => {
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     await verifyTsrGeometry(
       device,
       (d) => createShaderModuleImmediate(device, d),
@@ -28,7 +35,6 @@ export function registerTsrFeedbackCases(
   });
 
   it('preserves two-dimensional geometry identity, rejection and edge support in partial groups', async () => {
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     await verifyTsrGeometry(
       device,
       (d) => createShaderModuleImmediate(device, d),
@@ -38,7 +44,6 @@ export function registerTsrFeedbackCases(
   });
 
   it('reprojects the persistent snapshot guide through ClipToResurrectionClip (UE DecimateHistory resurrection)', async () => {
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const rig = tsrFeedback(device, (d) => createShaderModuleImmediate(device, d));
     try {
       rig.uploadResurrectionGuide([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]);
@@ -69,7 +74,6 @@ export function registerTsrFeedbackCases(
 
   it('resurrects the snapshot guide only where it explains the input better than the history (UE RejectShading resurrection)', async () => {
     // TSRRejectShading.usf:263-281 closeness, :762-790 measure and decide, :880-882 bit mask.
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
     const bright = [4, 4, 4, 1, 4, 4, 4, 1];
     const gray = [0.5, 0.5, 0.5, 1, 0.5, 0.5, 0.5, 1];
@@ -98,7 +102,6 @@ export function registerTsrFeedbackCases(
   it('reconstructs a resurrected pixel from the snapshot color and stability (UE UpdateHistory resurrected slice)', async () => {
     // TSRUpdateHistory.usf:849 reads the resurrect bit, :982-983 fetch the resurrected slice,
     // :1093 and :1160 exempt a resurrection from the disocclusion handling.
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
     const bright = [4, 4, 4, 1, 4, 4, 4, 1];
     const gray = [0.5, 0.5, 0.5, 1, 0.5, 0.5, 0.5, 1];
@@ -141,7 +144,6 @@ export function registerTsrFeedbackCases(
   it('rebuilds history confidence faster on a returning scene when the snapshot is resurrected (UE resurrection purpose)', async () => {
     // Converge on bright (A), settle on gray (B), return to A. The ordinary history rejects the jump
     // and restarts its sample count; the resurrected snapshot of A carries its converged validity.
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
     const bright = [4, 4, 4, 1, 4, 4, 4, 1];
     const gray = [0.5, 0.5, 0.5, 1, 0.5, 0.5, 0.5, 1];
@@ -177,7 +179,6 @@ export function registerTsrFeedbackCases(
   it('extrudes the history behind a moving occluder into its disocclusion (UE hole filling)', async () => {
     // TSRClosestOccluder.ush:300-327 and TSRDecimateHistory.usf:435-472: a parallax disoccluded pixel is
     // reprojected with the velocity of the closest surface that covered its previous position.
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const colors = (pixel: (x: number) => number[]) =>
       Array.from({ length: 16 }, (_, x) => pixel(x)).flat();
     const bright = colors((x) => (x >= 4 && x < 8 ? [4, 4, 4, 1] : [0.5, 0.5, 0.5, 1]));
@@ -211,7 +212,6 @@ export function registerTsrFeedbackCases(
     // (TSRDepthVelocityAnalysis.ush:550-557) and its 3x3 form (:560-607, TSRDecimateHistory.usf:316-333)
     // turn a one pixel velocity step into VelocityEdge 0; TSRRejectShading.usf:899-901 limits
     // DisableHistoryClamp by that uncertainty.
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const rig = tsrFeedback(device, (d) => createShaderModuleImmediate(device, d), 8, 16);
     try {
       const gray = Array.from({ length: 8 }, () => [0.5, 0.5, 0.5, 1]).flat();
@@ -239,7 +239,6 @@ export function registerTsrFeedbackCases(
     // TSRDecimateHistory.usf:498-501 writes ReprojectedHistoryGuideUncertainty for every pixel; only
     // the disoccluded pixel's own clamp relief is dropped (TSRRejectShading.usf:863). A zeroed value
     // would reach its neighbours through Min3x3(HistoryUncertainty) and keep their clamp.
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const rig = tsrFeedback(device, (d) => createShaderModuleImmediate(device, d), 16, 32);
     try {
       const gray = Array.from({ length: 16 }, () => [0.5, 0.5, 0.5, 1]).flat();
@@ -270,22 +269,18 @@ export function registerTsrFeedbackCases(
   });
 
   it('moves the end of a one pixel staircase toward its edge and reports noise (UE SpatialAntiAliasing)', async () => {
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     await verifyTsrSpatial(device, (d) => createShaderModuleImmediate(device, d), execution);
   });
 
   it('measures flickering luma as UE SMCS-to-GCS of the mean channel (UE MeasureFlickeringLuma)', async () => {
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     await verifyTsrFlickerLuma(device, (d) => createShaderModuleImmediate(device, d), execution);
   });
 
   it('downsamples a 2x history with the UE Mitchell-Netravali kernel (UE ResolveHistory)', async () => {
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     await verifyTsrResolve(device, (d) => createShaderModuleImmediate(device, d), execution);
   });
 
   it('reconstructs rejected input below output resolution instead of nearest-texel blocks', async () => {
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const rig = tsrFeedback(device, (d) => createShaderModuleImmediate(device, d));
     try {
       const frame = rig.draw([1, 0, 0, 1, 0, 0, 1, 1]);
@@ -303,7 +298,6 @@ export function registerTsrFeedbackCases(
   it('filters the current frame with the five-tap kernel, its UE sample weights and the exposed HdrWeight', async () => {
     // UE 5.8.1 TSRUpdateHistory.usf:301-348 PLUS_MOVE_FAR taps, TSRKernels.ush:438-446 weights,
     // usf:1216 ToneWeight = HdrWeight4 (TSRColorSpace.ush:166-219) of the exposed tap.
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const input = [
       [1, 0.5, 0.25],
       [3, 2, 1],
@@ -359,7 +353,6 @@ export function registerTsrFeedbackCases(
 
   it('accumulates history validity as 1/(n+1) blend weights up to the 16 sample UE history', async () => {
     // UE 5.8.1 TSRUpdateHistory.usf:1164-1168, 1282-1300; r.TSR.History.SampleCount 16.
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const rig = tsrFeedback(device, (d) => createShaderModuleImmediate(device, d));
     const white = [4, 2, 1, 0.5, 4, 2, 1, 0.5];
     try {
@@ -388,27 +381,48 @@ export function registerTsrFeedbackCases(
   });
 
   it('clamps history to the min and max of the five kernel taps, not the full 3x3 neighborhood', async () => {
-    // UE 5.8.1 TSRUpdateHistory.usf:1206-1258. Output pixel 0 sits left of input pixel 0, so all of
-    // its taps are input pixel 0; input pixel 1 lies outside its clamp box. The clamp is blended out by
-    // DisableHistoryClamp (ShadingAnalysis.ush:630-643), so a 100 -> 1 step keeps a small residue.
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
+    // UE 5.8.1 TSRUpdateHistory.usf:1206-1258. History = 100 steps to [1, 20], which lies outside
+    // the 3x3 neighborhood so UE 5.8.1 MeasureRejection lowers DisableHistoryClamp. Output pixel 0
+    // sits left of input pixel 0 so all five kernel taps are 1 (clamping history to 1), while output
+    // pixel 1 reaches input pixel 1 = 20 so its five-tap box admits a substantially higher residue.
     const rig = tsrFeedback(device, (d) => createShaderModuleImmediate(device, d));
     try {
       for (let i = 0; i < 40; i++) rig.draw([100, 100, 100, 1, 100, 100, 100, 1]);
-      const frame = rig.draw([1, 1, 1, 1, 100, 100, 100, 1]);
+      const frame = rig.draw([1, 1, 1, 1, 20, 20, 20, 1]);
       const pixels = await rig.read(frame.color);
-      expect(pixels[0]).toBeLessThan(20);
+      expect(pixels[0]).toBeLessThan(5);
       // Output pixel 1 reaches input pixel 1, so its box still admits the history and it stays above
-      // pixel 0, whose box excludes it. The Karis HdrWeight (usf:1284-1312) trusts the dark input
-      // over a bright history, so the residue is small in absolute terms.
+      // pixel 0, whose box excludes it.
       expect(pixels[4]).toBeGreaterThan((pixels[0] ?? 0) * 1.5);
     } finally {
       rig.dispose();
     }
   });
 
+  it('preserves static high-contrast edge validity under high exposure without 3x3 pre-blur rejection', async () => {
+    // Regression gate for UE 5.8.1 1x1 raw jittered InputC0 (TSRRejectShading.usf:178) and
+    // jittered inputPixel (TemporalSuperResolution.cpp:3214): a static alternating contrast edge
+    // under high auto-exposure (e.g. 8.5x in Sponza) must retain full temporal validity instead
+    // of suffering false shading rejection from an unjittered 3x3 box pre-blur.
+    const rig = tsrFeedback(device, (d) => createShaderModuleImmediate(device, d), 8, 8);
+    const edge = [
+      0.01, 0.01, 0.01, 1, 0.25, 0.25, 0.25, 1, 0.01, 0.01, 0.01, 1, 0.25, 0.25, 0.25, 1, 0.01,
+      0.01, 0.01, 1, 0.25, 0.25, 0.25, 1, 0.01, 0.01, 0.01, 1, 0.25, 0.25, 0.25, 1,
+    ];
+    try {
+      let frame = rig.draw(edge, { exposure: 8.5 });
+      for (let i = 1; i < 32; i++) frame = rig.draw(edge, { exposure: 8.5 });
+      const meta = await rig.read(frame.metadata, 1);
+      for (let x = 1; x < 7; x++) {
+        expect(meta[x * 4], `validity at x=${x}`).toBeGreaterThan(0.85);
+        expect(meta[x * 4 + 1], `lfr at x=${x}`).toBeGreaterThan(0.95);
+      }
+    } finally {
+      rig.dispose();
+    }
+  });
+
   it('retains linear HDR and alpha, grows support, and rejects depth, material and secondary changes', async () => {
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const rig = tsrFeedback(device, (d) => createShaderModuleImmediate(device, d));
     const white = [4, 2, 1, 0.5, 4, 2, 1, 0.5],
       black = [0, 0, 0, 0.5, 0, 0, 0, 0.5];
@@ -464,7 +478,6 @@ export function registerTsrFeedbackCases(
   });
 
   it('settles a persistent unmarked HDR shading change within one jitter cycle', async () => {
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const rig = tsrFeedback(device, (d) => createShaderModuleImmediate(device, d));
     try {
       // A display-visible change is rejected by MeasureRejection (UE 5.8.1 TSRShadingAnalysis.ush:622-643)
@@ -485,7 +498,6 @@ export function registerTsrFeedbackCases(
   });
 
   it('reduces bounded stationary oscillation with the UE moire error and ignores post-opaque changes', async () => {
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const normal = tsrFeedback(device, (d) => createShaderModuleImmediate(device, d));
     // UE r.TSR.ShadingRejection.Flickering=0: the moire error never widens the clamp box.
     const disabled = tsrFeedback(device, (d) =>
@@ -532,7 +544,6 @@ export function registerTsrFeedbackCases(
   });
 
   it('keeps a constant input free of moire error and stores its flicker luma as history', async () => {
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const rig = tsrFeedback(device, (d) => createShaderModuleImmediate(device, d));
     const pixels = (v: number) => [v, v, v, 1, v, v, v, 1];
     try {
@@ -547,7 +558,6 @@ export function registerTsrFeedbackCases(
   });
 
   it('bounds compact-history error against the same GPU algorithm with FP16 analysis and support', async () => {
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const compile = (d: Parameters<typeof createShaderModuleImmediate>[1]) =>
       createShaderModuleImmediate(device, d);
     const compact = tsrFeedback(device, compile),
@@ -580,7 +590,6 @@ export function registerTsrFeedbackCases(
   });
 
   it('lets the moire error fade after the oscillation stops, including low frame rates', async () => {
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const rig = tsrFeedback(device, (d) => createShaderModuleImmediate(device, d));
     const pixels = (v: number) => [v, v, v, 1, v, v, v, 1];
     try {
@@ -606,7 +615,6 @@ export function registerTsrFeedbackCases(
   });
 
   it('pulls moving history with the Engine motion sign and falsifies the opposite sign', async () => {
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const normal = tsrFeedback(device, (d) => createShaderModuleImmediate(device, d), 8, 8);
     const wrong = tsrFeedback(
       device,
@@ -645,7 +653,6 @@ export function registerTsrFeedbackCases(
     }
   });
   it('flags moving and animated pixels in the UE IsMovingMask and leaves a static camera at zero', async () => {
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const rig = tsrFeedback(device, (d) => createShaderModuleImmediate(device, d), 8, 8);
     const pixels = Array.from({ length: 8 }, () => [1, 1, 1, 1]).flat();
     try {
@@ -664,7 +671,6 @@ export function registerTsrFeedbackCases(
     }
   });
   it('covers partial workgroups and the uncached tiny-DRS coverage footprint without losing validity', async () => {
-    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const rig = tsrFeedback(device, (d) => createShaderModuleImmediate(device, d), 9, 31);
     const pixels = Array.from({ length: 9 }, () => [4, 2, 1, 0.5]).flat();
     try {

@@ -17,9 +17,8 @@ import {
   type VfxGpuEmitterProgram,
 } from './gpu-program.js';
 
-function record(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
+import { isRecord, isSafeNonNegInt } from './validation.js';
+
 function invalid(path: string, expected = 'a complete, consistent Program v3 GPU effect') {
   return err(
     new AssetError({
@@ -31,7 +30,7 @@ function invalid(path: string, expected = 'a complete, consistent Program v3 GPU
 }
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
-  if (record(value))
+  if (isRecord(value))
     return `{${Object.keys(value)
       .sort()
       .filter((key) => value[key] !== undefined)
@@ -79,13 +78,13 @@ function program(source: string) {
 function validInstanceCompute(value: unknown): boolean {
   if (value === undefined) return true;
   if (
-    record(value) &&
+    isRecord(value) &&
     typeof value.format === 'string' &&
     value.format !== 'forgeax-vfx-instance-compute-1'
   )
     return true;
   if (
-    !record(value) ||
+    !isRecord(value) ||
     value.format !== 'forgeax-vfx-instance-compute-1' ||
     value.jobBytes !== 352 ||
     typeof value.wgsl !== 'string' ||
@@ -95,14 +94,14 @@ function validInstanceCompute(value: unknown): boolean {
   )
     return false;
   const group = value.bindings[0];
-  if (!record(group) || !Array.isArray(group.entries) || group.entries.length !== 9) return false;
+  if (!isRecord(group) || !Array.isArray(group.entries) || group.entries.length !== 9) return false;
   const slots = [0, 1, 2, 3, 4, 5, 6, 11, 12];
   return group.entries.every(
     (entry: unknown, index: number) =>
-      record(entry) &&
+      isRecord(entry) &&
       entry.binding === slots[index] &&
       entry.visibility === 4 &&
-      record(entry.buffer) &&
+      isRecord(entry.buffer) &&
       entry.buffer.type ===
         (slots[index] === 1 ? 'read-only-storage' : slots[index] === 12 ? 'uniform' : 'storage') &&
       entry.buffer.hasDynamicOffset !== true,
@@ -120,7 +119,14 @@ const REQUIRED_ENTRY_POINTS = [
   'forgeax_vfx_beam_main',
 ];
 
-/** The cooked reflection tables a runtime emitter is admitted against. */
+const WATER_ENTRY_POINTS = [
+  'forgeax_vfx_water_emission_cells_main',
+  'forgeax_vfx_water_emission_scan_blocks_main',
+  'forgeax_vfx_water_emission_scan_block_offsets_main',
+  'forgeax_vfx_water_emission_add_offsets_main',
+  'forgeax_vfx_water_emission_append_main',
+];
+
 interface ReflectionTables extends Record<string, unknown> {
   readonly entryPoints: unknown[];
   readonly bindings: unknown[];
@@ -130,7 +136,6 @@ interface ReflectionTables extends Record<string, unknown> {
   readonly stages: unknown[];
 }
 
-/** The reflected entry points exist in the executable WGSL and every reflection table is present. */
 function reflectionShapeValid(
   reflection: Record<string, unknown>,
   rendererCount: number,
@@ -138,19 +143,10 @@ function reflectionShapeValid(
   waterGridEmission: boolean,
 ): reflection is ReflectionTables {
   const entryPoints = reflection.entryPoints;
-  const waterEntryPoints = [
-    'forgeax_vfx_water_emission_cells_main',
-    'forgeax_vfx_water_emission_scan_blocks_main',
-    'forgeax_vfx_water_emission_scan_block_offsets_main',
-    'forgeax_vfx_water_emission_add_offsets_main',
-    'forgeax_vfx_water_emission_append_main',
-  ];
   return (
     Array.isArray(entryPoints) &&
     REQUIRED_ENTRY_POINTS.every((name) => entryPoints.includes(name)) &&
-    (waterGridEmission
-      ? waterEntryPoints.every((name) => entryPoints.includes(name))
-      : waterEntryPoints.every((name) => !entryPoints.includes(name))) &&
+    WATER_ENTRY_POINTS.every((name) => entryPoints.includes(name) === waterGridEmission) &&
     entryPoints.every((name) => typeof name === 'string' && executable.entries.has(name)) &&
     Array.isArray(reflection.bindings) &&
     Array.isArray(reflection.resources) &&
@@ -161,7 +157,6 @@ function reflectionShapeValid(
   );
 }
 
-/** Reflected bindings cover the executable WGSL bindings exactly once. */
 function reflectedBindingKeys(
   bindings: readonly unknown[],
   executable: ReturnType<typeof program>,
@@ -169,13 +164,12 @@ function reflectedBindingKeys(
 ): Result<Set<string>, AssetError> {
   const bindingKeys = new Set<string>();
   for (const group of bindings) {
-    if (!record(group) || typeof group.label !== 'string' || !Array.isArray(group.entries))
+    if (!isRecord(group) || typeof group.label !== 'string' || !Array.isArray(group.entries))
       return invalid(`${path}.bindings`);
     const groupIndex = /^@group\((\d+)\)$/.exec(group.label)?.[1];
     if (groupIndex === undefined) return invalid(`${path}.bindings`);
     for (const entry of group.entries) {
-      if (!record(entry) || !Number.isSafeInteger(entry.binding) || (entry.binding as number) < 0)
-        return invalid(`${path}.bindings`);
+      if (!isRecord(entry) || !isSafeNonNegInt(entry.binding)) return invalid(`${path}.bindings`);
       const key = `${groupIndex}:${entry.binding}`;
       if (bindingKeys.has(key) || !executable.bindings.has(key))
         return invalid(
@@ -193,7 +187,6 @@ function reflectedBindingKeys(
   return ok(bindingKeys);
 }
 
-/** Entry-local layouts may only name reflected executable bindings, once each. */
 function entryPointBindingReadsValid(
   reflection: ReflectionTables,
   bindingKeys: ReadonlySet<string>,
@@ -201,13 +194,13 @@ function entryPointBindingReadsValid(
   const reads = reflection.entryPointBindings;
   if (reads === undefined)
     return !reflection.dataInterfaces.some(
-      (entry) => record(entry) && entry.kind === 'structured-input',
+      (entry) => isRecord(entry) && entry.kind === 'structured-input',
     );
   if (!Array.isArray(reads)) return false;
   const names = new Set<string>();
   for (const entry of reads) {
     if (
-      !record(entry) ||
+      !isRecord(entry) ||
       typeof entry.name !== 'string' ||
       entry.stage !== 'compute' ||
       !reflection.entryPoints.includes(entry.name) ||
@@ -227,7 +220,7 @@ function entryResourceReadsValid(
 ): boolean {
   const used = new Set<string>();
   for (const read of reads) {
-    if (!record(read) || !Number.isSafeInteger(read.group) || !Number.isSafeInteger(read.binding))
+    if (!isRecord(read) || !Number.isSafeInteger(read.group) || !Number.isSafeInteger(read.binding))
       return false;
     const key = `${read.group}:${read.binding}`;
     if (!bindingKeys.has(key) || used.has(key)) return false;
@@ -241,7 +234,6 @@ function entryResourceReadsValid(
   return true;
 }
 
-/** Force fields are valid and declared exactly when the reflection requires the force-field binding. */
 function forceFieldsMatchReflection(
   fields: unknown,
   dataInterfaces: readonly unknown[],
@@ -251,12 +243,12 @@ function forceFieldsMatchReflection(
   if (fields !== undefined && !validateVfxForceFields(fields, `${path}.forceFields`, true).ok)
     return false;
   const requirements = dataInterfaces.filter(
-    (entry) => record(entry) && entry.kind === 'force-fields',
+    (entry) => isRecord(entry) && entry.kind === 'force-fields',
   );
   return !(fields === undefined
     ? requirements.length !== 0
     : requirements.length !== 1 ||
-      !record(requirements[0]) ||
+      !isRecord(requirements[0]) ||
       requirements[0].token !== 'vfx:force-fields' ||
       requirements[0].binding !== 17 ||
       requirements[0].bindingType !== 'read-only-storage' ||
@@ -307,24 +299,22 @@ function dataInterfacesMatchBindings(
   const slots = new Set<number>();
   for (const value of dataInterfaces) {
     if (
-      !record(value) ||
+      !isRecord(value) ||
       typeof value.token !== 'string' ||
       typeof value.kind !== 'string' ||
-      !Number.isSafeInteger(value.binding) ||
-      (value.binding as number) < 0 ||
+      !isSafeNonNegInt(value.binding) ||
       tokens.has(value.token) ||
-      slots.has(value.binding as number) ||
+      slots.has(value.binding) ||
       !bindingKeys.has(`0:${value.binding}`)
     )
       return false;
     tokens.add(value.token);
-    slots.add(value.binding as number);
-    const valid = validateWaterInterfaceBindings(value, bindingKeys, slots, waterGridEmission);
-    if (!valid) return false;
+    slots.add(value.binding);
+    if (!validateWaterInterfaceBindings(value, bindingKeys, slots, waterGridEmission)) return false;
   }
   return (
     !waterGridEmission ||
-    dataInterfaces.some((entry) => record(entry) && entry.kind === 'water-surface')
+    dataInterfaces.some((entry) => isRecord(entry) && entry.kind === 'water-surface')
   );
 }
 
@@ -340,7 +330,6 @@ function linkReference(
     : context.reference(value as string | AssetHandle, kind);
 }
 
-/** Renderers matching the cooked topology, with material and mesh references linked. */
 function linkRenderers(
   renderers: readonly unknown[],
   reflected: readonly unknown[],
@@ -349,9 +338,9 @@ function linkRenderers(
 ): Result<Record<string, unknown>[], AssetError> {
   const linked = [];
   for (const [rendererIndex, renderer] of renderers.entries()) {
-    if (!record(renderer)) return invalid(`${path}.renderers`);
+    if (!isRecord(renderer)) return invalid(`${path}.renderers`);
     const projection = reflected[rendererIndex];
-    if (!record(projection) || projection.topology !== renderer.kind)
+    if (!isRecord(projection) || projection.topology !== renderer.kind)
       return invalid(
         `${path}.renderers[${rendererIndex}]`,
         'renderer topology matching the cooked projection',
@@ -361,7 +350,7 @@ function linkRenderers(
     let mesh: string | AssetHandle | { readonly source: 'player' } | undefined;
     if (renderer.kind === 'mesh') {
       if (
-        record(renderer.mesh) &&
+        isRecord(renderer.mesh) &&
         renderer.mesh.source === 'player' &&
         Object.keys(renderer.mesh).length === 1
       )
@@ -381,7 +370,6 @@ function linkRenderers(
   return ok(linked);
 }
 
-/** Force fields with their vector-field texture references linked. */
 function linkForceFields(
   fields: unknown,
   context: AssetPreparationContext | undefined,
@@ -399,9 +387,7 @@ function linkForceFields(
   return ok(linkedFields);
 }
 
-/** The author-source projection the Program v3 validator re-checks. */
 function authorEmitterSource(normalized: Record<string, unknown>): Record<string, unknown> {
-  // Reuse the author validator for schedules, bounds, renderer controls, channels and cross-emitter references.
   const {
     wgsl: _wgsl,
     instanceCompute: _instanceCompute,
@@ -419,7 +405,6 @@ function authorEmitterSource(normalized: Record<string, unknown>): Record<string
   };
 }
 
-/** The fingerprint identity: executable WGSL is replaced by its digest. */
 function emitterIdentity(
   normalized: Record<string, unknown>,
   instanceCompute: unknown,
@@ -428,7 +413,7 @@ function emitterIdentity(
   return {
     ...normalized,
     wgsl: digest,
-    ...(record(instanceCompute) && typeof instanceCompute.wgsl === 'string'
+    ...(isRecord(instanceCompute) && typeof instanceCompute.wgsl === 'string'
       ? {
           instanceCompute: {
             ...instanceCompute,
@@ -446,7 +431,6 @@ interface PreparedRuntimeEmitter {
   readonly identity: unknown;
 }
 
-/** Validate one cooked emitter against its executable WGSL and link its references. */
 function prepareRuntimeEmitter(
   value: unknown,
   path: string,
@@ -454,11 +438,11 @@ function prepareRuntimeEmitter(
   context: AssetPreparationContext | undefined,
 ): Result<PreparedRuntimeEmitter, AssetError> {
   if (
-    !record(value) ||
+    !isRecord(value) ||
     typeof value.wgsl !== 'string' ||
     value.wgsl.length === 0 ||
     value.wgsl.length > 8 * 1024 * 1024 ||
-    !record(value.reflection) ||
+    !isRecord(value.reflection) ||
     !Array.isArray(value.renderers)
   )
     return invalid(path);
@@ -508,16 +492,15 @@ function prepareRuntimeEmitter(
   });
 }
 
-/** Synchronous runtime owner admission, also used after source artifact verification. */
 export function prepareRuntimeParticleEffect(
   input: unknown,
   context?: AssetPreparationContext,
 ): Result<VfxGpuEffectAsset, AssetError> {
   if (
-    !record(input) ||
+    !isRecord(input) ||
     input.kind !== 'particle-effect' ||
     input.schemaVersion !== 3 ||
-    !record(input.program) ||
+    !isRecord(input.program) ||
     input.program.format !== VFX_GPU_PROGRAM_FORMAT ||
     !Array.isArray(input.program.emitters) ||
     input.program.emitters.length === 0

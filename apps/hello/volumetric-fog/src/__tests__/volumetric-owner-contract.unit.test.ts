@@ -132,7 +132,7 @@ function createWorldFixture() {
 }
 
 describe('public volumetric fog owner CPU contract', () => {
-  it('accepts the owner limit, rejects overflow, and reuses capacity after despawn', () => {
+  it('accepts the owner limit, degrades overflow, and reuses capacity after despawn', () => {
     const { world, assets, densityHandle, light } = createWorldFixture();
     const ownerEntities: EntityHandle[] = [];
     for (let index = 0; index < MAX_VOLUMETRIC_FOG_OWNERS; index += 1) {
@@ -153,16 +153,15 @@ describe('public volumetric fog owner CPU contract', () => {
     const overflowOwners = authorings(world);
     expect(overflowOwners).toHaveLength(MAX_VOLUMETRIC_FOG_OWNERS + 1);
     const stateBeforeRejection = worldOwnerSnapshot(world, densityHandle);
-    const rejected = extractVolumetricFog(overflowOwners);
-    expect(rejected.ok).toBe(false);
-    if (!rejected.ok) {
-      expect(rejected.error).toMatchObject({
-        code: 'volume-owner-conflict',
-        expected: expect.any(String),
-        hint: expect.any(String),
-        detail: { ownerCount: MAX_VOLUMETRIC_FOG_OWNERS + 1 },
-      });
-    }
+    const degraded = extractVolumetricFog(overflowOwners).unwrap();
+    if (degraded.status !== 'available') throw new Error('overflow must keep the budgeted owners');
+    expect(degraded.fogs).toHaveLength(MAX_VOLUMETRIC_FOG_OWNERS);
+    expect(degraded.budget).toMatchObject({
+      code: 'volume-owner-budget-exceeded',
+      expected: expect.any(String),
+      hint: expect.any(String),
+      detail: { ownerCount: MAX_VOLUMETRIC_FOG_OWNERS + 1, budget: MAX_VOLUMETRIC_FOG_OWNERS },
+    });
     expect(worldOwnerSnapshot(world, densityHandle)).toEqual(stateBeforeRejection);
 
     world.despawn(overflowEntity).unwrap();

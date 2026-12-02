@@ -1,5 +1,6 @@
 import { AssetError, err, ok, type Result } from '@forgeax/engine-types';
 import type { Vec2 } from './contracts.js';
+import { orientXZ as cross } from './polygon.js';
 import { requireWaterValue } from './required-value.js';
 import type { WaterMeshBodyInput, WaterMeshTileInstance } from './water-mesh.js';
 import { WATER_WAVE_LWC_TILE_LENGTH_M } from './waves.js';
@@ -11,8 +12,6 @@ export type WaterMeshContinuitySupport = Readonly<{
 }>;
 type Segment = readonly [Vec2, Vec2];
 const at = <T>(values: readonly T[], index: number): T => requireWaterValue(values[index]);
-const cross = (a: Vec2, b: Vec2, c: Vec2) =>
-  (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
 const distance = (a: Vec2, b: Vec2) => Math.hypot(a[0] - b[0], a[1] - b[1]);
 function pointSegment(p: Vec2, [a, b]: Segment): number {
   const dx = b[0] - a[0],

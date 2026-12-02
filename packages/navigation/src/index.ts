@@ -1,5 +1,4 @@
 export * from './agent';
-export { navigationMeshContribution } from './asset-decoder';
 export * from './avoidance';
 export * from './character';
 export type { NavigationError, NavigationErrorCode } from './errors';
@@ -19,4 +18,5 @@ export {
   type NavigationMeshPath,
   type NavigationPoint,
   type NavigationProjection,
+  navigationMeshContribution,
 } from './navmesh';

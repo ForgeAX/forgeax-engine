@@ -50,7 +50,7 @@ describe('Surface adjacent regressions', () => {
   });
 
   it('keeps skinning and GPU-driven siblings on their own shader owners', () => {
-    const skinned = shaderSource('default-standard-pbr-skin.wgsl');
+    const skinned = shaderSource('default-standard-pbr.wgsl');
     expect(skinned).toContain('skinIndex');
     expect(skinned).toContain('skinWeight');
     expect(STANDARD_PBR_ARTIFACT_RECEIPT.directEntry).toBe('vs_main');

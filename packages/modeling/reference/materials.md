@@ -88,6 +88,96 @@ outlines through `region2d.stroke`. A text region becomes a decal sheet layer, o
 geometric decal through `m.surface` imprints after `region2d.transform` places it in a
 patch's normalized domain.
 
+### Car paint and glass
+
+Car paint has two routes. `Materials.surface({ shadingModel: 'clear-coat', baseColor, ... })` uses the
+renderer's own lacquer layer and generates no texture. `proceduralMaterials.carPaint` adds flake normals
+(uv0, 5 cm tile) through Standard static switches, so it renders only from a cooked Pack
+(`material-specialization-not-cooked` otherwise). Take the first when tint and gloss are the look and the
+second when visible metallic flake is. Body panels using `carPaint` are in
+[body-panels](../examples/body-panels/). Glass is `proceduralMaterials.glass` (transmission, no texture);
+tyres and rims use `tire` and `metal`. Give glass, paint, tyre rubber, chrome and trim their own slots so each
+keeps one finish.
+
+## Surface composition: baked maps, masks and layers
+
+`composeSurface` builds a weathered texture set for an atlas from the mesh itself. It bakes
+the mesh-driven maps, lets the author combine them into masks, stacks material layers under
+those masks and exports the standard set (`baseColor` sRGB, `normal`, `orm` with occlusion,
+roughness and metallic). The work runs in the modeling kernel payload.
+
+```ts
+const textures = composeSurface((s) => {
+  const baked = s.bake(m, { size: 2048, slots: ['paint'], ao: { size: 1024, distance: 0.3 } });
+  const patches = baked.position.fbm({ frequency: 5.5, octaves: 4, seed: 2 });
+  const arris = baked.curvature.range(0.56, 0.74);
+  const chipped = arris.blend(patches, 'add', { opacity: 0.5 }).range(0.6, 0.64);
+  const dust = baked.worldNormal.along([0, 1, 0]).range(0, 1);
+  return s
+    .stack(2048)
+    .layer({ color: [0.03, 0.09, 0.24], roughness: 0.36, height: 0.5 })
+    .layer({ color: [0.13, 0.06, 0.02], roughness: 0.85, height: 0.2, mask: chipped })
+    .layer({ color: [0.2, 0.19, 0.17], roughness: 0.6, height: 0.5, mask: dust, opacity: 0.15 })
+    .occlusion(baked.ao, 0.7)
+    .textures({ relief: 3 });
+});
+```
+
+**Scope and failure.** Inside the callback every step returns its value directly. The first
+step that fails ends the composition and becomes the `Result` error of `composeSurface`, with
+the step in its detail (`operation`, and the stack `layer` or material `slot`); an exception
+that is not a composition failure passes through. Bakes run where they are called. Every other
+image is a recipe: `stack.textures()` and `image.values()` compute it, in layer order, and
+release it after the last layer that reads it, so naming an image costs nothing and the
+kernel holds only the images a later step still reads. Everything is released when the call
+returns, so the callback returns finished assets, never images. Calls nest; compose each atlas
+in its own call. A 2048 map is 16 MB per channel: when the baked maps, the stack and the
+images alive at once would exceed 3072 MB, the composition fails with `model-work-budget`
+before the kernel allocates them (`liveImages`, `liveMegabytes`, `budgetMegabytes` and the
+step in its detail). Image storage the kernel cannot reserve is the same structured error,
+never an abort.
+
+**Bake** (`s.bake(source, options)`). It rasterizes the faces of `slots` (default: every face)
+that are laid out inside the unit square of `uv0`; the whole mesh still occludes, so several
+atlases packed over the same `uv0` bake independently and a part baked alone keeps its
+neighbours' contact shadows.
+
+| Map | Channels | Meaning |
+|:--|:--|:--|
+| `ao` | 1 | 1 open, 0 occluded. `ao.size` bakes it smaller and resamples it (it is the costliest map and low-frequency); `samples`, `distance`, `bias` |
+| `curvature` | 1 | 0.5 flat, toward 1 within `curvatureWidth` (mesh units, default 0.02) of a convex edge, toward 0 near a concave one. A function of distance to the edge, scaled by how sharply the surface turns there, so it does not depend on tessellation |
+| `position` | 3 | object-space position |
+| `worldNormal` | 3 | object-space shading normal; edges sharper than `smoothAngle` (default 60 degrees) stay hard |
+| `normal` | 3 | tangent-space shading normal relative to the face |
+
+`s.slotMask(source, { size, slot })` is 1 on one slot's faces.
+
+**Images.** `range(from, to, gamma?)` remaps to `[0, 1]` (`from > to` inverts),
+`remap(inMin, inMax, outMin, outMax)`, `invert`, `blur(texels)`, `resize(size)`,
+`blend(top, mode, { opacity, mask })` with `times`, `plus`, `max`, `min` shorthands.
+On a position map, `fbm({ frequency, octaves, seed })` samples fractal noise at each texel's
+3D point, so the pattern is continuous across UV seams; a frequency triple stretches it along
+its low-frequency axis (runs, streaks). On a 3-channel map, `along(axis, bias)` is the dot
+product with `axis`: how far a normal faces a direction, or a position's coordinate along it.
+`s.fbm`, `s.worley` and `s.brushed` are tileable UV-space generators for tiling materials.
+
+**Layers.** `stack.layer({ color, roughness, metallic?, height?, emissive?, mask?, heightMap?,
+roughnessMap?, opacity? })` covers what is below where its mask is set. `height` is relief
+around the neutral 0.5 and becomes normal detail at export (`textures({ relief })`).
+`occlusion(ao, strength)` multiplies a baked map into the occlusion channel; `baseNormal`
+adds a tangent-space map under the relief. Do not pass the bake's own `normal` to
+`baseNormal` when the render mesh already carries the same smooth normals.
+
+**Where the kernel comes from.** A cook host loads the payload once with
+`initModelingKernel()` from `@forgeax/engine/modeling/tools` (a build plugin, a script, a
+test). Sessions created afterwards run their supported operators in the kernel too. Without it
+`composeSurface` fails with `model-capability-unavailable`.
+
+Gates: `surface-compose.unit.test.ts` (slot scope, object-space masks, mip layout, leak
+counts on success and on each failure path, a 2048 stack naming more than 4 GB completing, the
+budget refused before allocation, the failing step and slot named) and the kernel crate's
+`bake_scopes_to_slots_and_publishes_object_space_maps`.
+
 ## Delivery mips and KTX2 encoding
 
 Every packed TextureAsset mip chain (`textureFrom`, `normalTexture`, `normalFromHeight`,

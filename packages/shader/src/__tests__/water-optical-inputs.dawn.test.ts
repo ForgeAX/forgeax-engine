@@ -4,6 +4,7 @@ import { expect, it } from 'vitest';
 const root = new URL('../', import.meta.url);
 const water = readFileSync(new URL('single-layer-water.wgsl', root), 'utf8');
 const standard = readFileSync(new URL('standard-lighting.wgsl', root), 'utf8');
+const underwater = readFileSync(new URL('water-underwater.wgsl', root), 'utf8');
 const color = water.slice(water.indexOf('fn waterColor('));
 const imports = Object.fromEntries(
   [
@@ -53,6 +54,42 @@ function functionSource(source: string, name: string): string {
   if (start < 0 || depth !== 0) throw new Error(`Missing production function ${name}`);
   return source.slice(start, end);
 }
+
+it('keeps authored waterline opacity while bounding its projected coverage', async () => {
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) throw new Error('Waterline coverage requires a Dawn adapter');
+  const device = await adapter.requestDevice();
+  try {
+    const samples = await dispatch(
+      device,
+      `
+${functionSource(underwater, 'waterlineRampIntegral')}
+${functionSource(underwater, 'waterlineBandCoverage')}
+@group(0) @binding(100) var<storage, read_write> output: array<vec4f>;
+@compute @workgroup_size(1) fn main() {
+  output[0] = vec4f(
+    waterlineBandCoverage(0.003, 0.01, 0.25, 0.0001),
+    waterlineBandCoverage(0.0, 0.01, 0.25, 0.0001),
+    waterlineBandCoverage(0.0, 0.0, 0.25, 0.0001),
+    waterlineBandCoverage(0.0, 0.001, 0.0, 0.004));
+}`,
+      [],
+      1,
+      1,
+    );
+    expect(samples[0]).toBe(0);
+    expect(samples[1]).toBeGreaterThan(0.95);
+    expect(samples[2]).toBe(0);
+    expect(samples[3]).toBeCloseTo(0.25, 6);
+  } finally {
+    device.destroy();
+  }
+});
+
+it('keeps Deferred waterColor free of inline forwardSsrWater and confines it to waterForwardColor', () => {
+  expect(functionSource(water, 'waterColor')).not.toContain('forwardSsrWater');
+  expect(functionSource(water, 'waterForwardColor')).toContain('forwardSsrWater');
+});
 
 async function compose(source: string, atmosphere = false): Promise<string> {
   const compiler = await import(

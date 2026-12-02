@@ -146,7 +146,7 @@ function sameCommandInputs(previous: LiveRasterBatch, prepared: PreparedBatch): 
     left.binding?.material === right.binding?.material &&
     left.indirectOffset === right.indirectOffset &&
     (left.visibleCapacity === 0) === (right.visibleCapacity === 0) &&
-    (left.lod?.coverages.length ?? 0) === (right.lod?.coverages.length ?? 0)
+    (left.lod?.screenSizes.length ?? 0) === (right.lod?.screenSizes.length ?? 0)
   );
 }
 

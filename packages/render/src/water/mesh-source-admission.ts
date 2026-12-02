@@ -356,3 +356,21 @@ export function isOwnedWaterMeshAdmissionUploadClosure(
 ): boolean {
   return (uploads as { readonly [OWNED_UPLOAD_CLOSURE]?: true })[OWNED_UPLOAD_CLOSURE] === true;
 }
+
+export function offsetWaterMeshSource(source: WaterMeshSource, offset: number): WaterMeshSource {
+  if (offset === 0) return source;
+  return Object.freeze({
+    ...source,
+    materialStartIndex: source.materialStartIndex + offset,
+    views: Object.freeze(
+      source.views.map((view) =>
+        Object.freeze({
+          ...view,
+          draws: Object.freeze(
+            view.draws.map((draw) => offsetWaterMeshAdmissionDraw(draw, offset)),
+          ),
+        }),
+      ),
+    ),
+  });
+}

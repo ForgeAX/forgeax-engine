@@ -109,3 +109,19 @@ export function defineReplication(
   });
   return ok(immutableProfile(options, limits, hash(signature)));
 }
+
+export function validateHandshake(
+  local: ReplicationProfile,
+  remote: ReplicationProfile,
+): Result<void, NetError> {
+  if (local.fingerprint !== remote.fingerprint)
+    return err(
+      new NetError({
+        code: 'handshake-profile-mismatch',
+        expected: 'matching protocol, profile, and declared limits',
+        hint: 'use identical ordered replication components and limits on both peers',
+        detail: { localFingerprint: local.fingerprint, remoteFingerprint: remote.fingerprint },
+      }),
+    );
+  return ok(undefined);
+}

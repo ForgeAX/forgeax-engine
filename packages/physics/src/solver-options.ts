@@ -1,4 +1,4 @@
-import { PhysicsError } from './errors.js';
+import { PhysicsError } from '@forgeax/engine-types';
 
 /** Startup configuration shared by the 2D and 3D physics plugins. */
 export interface PhysicsOptions {
@@ -10,24 +10,34 @@ export interface PhysicsOptions {
   readonly profileNativeStepTimings?: boolean;
 }
 
-export function validateAsyncResultsInterpolation(value = true): boolean {
+function validateBooleanOption(
+  field: 'asyncResultsInterpolation' | 'profileNativeStepTimings',
+  value: boolean,
+  hint: string,
+): boolean {
   if (typeof value !== 'boolean')
     throw PhysicsError.fromDetail(
-      'asyncResultsInterpolation is a boolean',
-      { code: 'invalid-body-config', field: 'asyncResultsInterpolation', value },
-      'set the physics results interpolation policy to true or false',
+      `${field} is a boolean`,
+      { code: 'invalid-body-config', field, value },
+      hint,
     );
   return value;
 }
 
+export function validateAsyncResultsInterpolation(value = true): boolean {
+  return validateBooleanOption(
+    'asyncResultsInterpolation',
+    value,
+    'set the physics results interpolation policy to true or false',
+  );
+}
+
 export function validateProfileNativeStepTimings(value = false): boolean {
-  if (typeof value !== 'boolean')
-    throw PhysicsError.fromDetail(
-      'profileNativeStepTimings is a boolean',
-      { code: 'invalid-body-config', field: 'profileNativeStepTimings', value },
-      'set profileNativeStepTimings to true or false',
-    );
-  return value;
+  return validateBooleanOption(
+    'profileNativeStepTimings',
+    value,
+    'set profileNativeStepTimings to true or false',
+  );
 }
 
 /** Validate before allocating a native World; never silently clamp authored precision. */

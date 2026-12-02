@@ -2,14 +2,13 @@ import {
   Disabled,
   type EcsError,
   ENTITY_NULL_RAW,
-  Entity,
   type EntityHandle,
   type World,
 } from '@forgeax/engine-ecs';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { ChildOf } from '../components/child-of';
-import { Children } from '../components/children';
+import { ChildOf, Children } from '../components/children';
+import { isLiveEntity } from './state.js';
 
 export type SceneRetirementReason =
   | 'invalid-budget'
@@ -61,9 +60,7 @@ function invalid(
 ): RetirementResult<never> {
   return err(new SceneRetirementError({ reason, entity }));
 }
-function alive(world: World, entity: EntityHandle): boolean {
-  return world[worldRead].getFieldValue(entity, Entity, 'self') !== undefined;
-}
+const alive = isLiveEntity;
 
 function* validateMembers(
   world: World,

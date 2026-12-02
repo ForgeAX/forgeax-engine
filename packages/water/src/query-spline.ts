@@ -22,67 +22,94 @@ export function closingWaterSplinePoint(points: readonly WaterSplinePoint[], ste
   };
 }
 
-/** Retained only with an admitted Body; borrowed snapshots use their live spline path. */
+const ZERO: Vec3 = Object.freeze([0, 0, 0]);
+const NO_DERIVATIVE: readonly number[] = Object.freeze([]);
+
+function segmentOf(a: WaterSplinePoint, b: WaterSplinePoint, probe?: Vec3): SplineQuerySegment {
+  const keyDelta = b.inputKey - a.inputKey;
+  const start = a.positionM;
+  const origin: Vec3 = probe
+    ? [start[0] - probe[0], start[1] - probe[1], start[2] - probe[2]]
+    : start;
+  const end = b.positionM;
+  if (a.interpolationMode === 'linear') {
+    const direction: Vec3 = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+    return {
+      inputKey: a.inputKey,
+      keyDelta,
+      linear: true,
+      vectors: [origin, direction, ZERO, ZERO],
+      distanceDerivative: NO_DERIVATIVE,
+    };
+  }
+  const first: [number, number, number] = [0, 0, 0];
+  const second: [number, number, number] = [0, 0, 0];
+  const third: [number, number, number] = [0, 0, 0];
+  for (let axis = 0; axis < 3; axis++) {
+    const delta = requireWaterValue(end[axis]) - requireWaterValue(start[axis]);
+    const leave = requireWaterValue(a.leaveTangentM[axis]) * keyDelta;
+    const arrive = requireWaterValue(b.arriveTangentM[axis]) * keyDelta;
+    first[axis] = leave;
+    if (probe) {
+      // Borrowed queries evaluate relative endpoints directly. Keep the same
+      // rounding for coincident closed endpoints and their distinct public keys.
+      const p = requireWaterValue(origin[axis]);
+      const q = requireWaterValue(end[axis]) - requireWaterValue(probe[axis]);
+      second[axis] =
+        -3 * p - 2 * requireWaterValue(a.leaveTangentM[axis]) * keyDelta - arrive + 3 * q;
+      third[axis] = 2 * p + leave + arrive - 2 * q;
+    } else {
+      second[axis] = 3 * delta - 2 * requireWaterValue(a.leaveTangentM[axis]) * keyDelta - arrive;
+      third[axis] = -2 * delta + leave + arrive;
+    }
+  }
+  const vectors = [origin, first, second, third] as const;
+  return {
+    inputKey: a.inputKey,
+    keyDelta,
+    linear: false,
+    vectors,
+    distanceDerivative: derivativeTerms(vectors, probe ? 0 : 1),
+  };
+}
+/** Terms independent of the query position in dot(curve - point, curve'). */
+function derivativeTerms(vectors: SplineQuerySegment['vectors'], firstTerm: 0 | 1): number[] {
+  const terms = [0, 0, 0, 0, 0, 0];
+  for (let axis = 0; axis < 3; axis++)
+    for (let left: number = firstTerm; left < 4; left++)
+      for (let right = 1; right < 4; right++) {
+        const degree = left + right - 1;
+        terms[degree] =
+          requireWaterValue(terms[degree]) +
+          requireWaterValue(requireWaterValue(vectors[left])[axis]) *
+            right *
+            requireWaterValue(requireWaterValue(vectors[right])[axis]);
+      }
+  return terms;
+}
+function segmentCount(points: readonly WaterSplinePoint[], closed: boolean): number {
+  return points.length < 2 ? 0 : closed ? points.length : points.length - 1;
+}
+function segmentAt(
+  points: readonly WaterSplinePoint[],
+  index: number,
+  probe?: Vec3,
+): SplineQuerySegment {
+  let next = points[index + 1];
+  if (!next) {
+    const step = requireWaterValue(points[1]).inputKey - requireWaterValue(points[0]).inputKey || 1;
+    next = closingWaterSplinePoint(points, step);
+  }
+  return segmentOf(requireWaterValue(points[index]), next, probe);
+}
+/** Admitted bodies retain coefficients; borrowed splines build one live segment at a time. */
 export function prepareWaterQuerySpline(
   spline: WaterBodyAsset['spline'],
 ): WaterQuerySplinePreparation {
   const points = resolveWaterSplinePoints(spline);
+  const count = segmentCount(points, spline.closed);
   const segments: SplineQuerySegment[] = [];
-  const step =
-    points.length < 2
-      ? 1
-      : requireWaterValue(points[1]).inputKey - requireWaterValue(points[0]).inputKey || 1;
-  const count = points.length < 2 ? 0 : spline.closed ? points.length : points.length - 1;
-  for (let index = 0; index < count; index++) {
-    const a = requireWaterValue(points[index]);
-    const b =
-      index + 1 < points.length
-        ? requireWaterValue(points[index + 1])
-        : closingWaterSplinePoint(points, step);
-    const keyDelta = b.inputKey - a.inputKey;
-    const linear = a.interpolationMode === 'linear';
-    const vectors = [
-      a.positionM,
-      [0, 1, 2].map((axis) =>
-        linear
-          ? requireWaterValue(b.positionM[axis]) - requireWaterValue(a.positionM[axis])
-          : requireWaterValue(a.leaveTangentM[axis]) * keyDelta,
-      ),
-      [0, 1, 2].map((axis) =>
-        linear
-          ? 0
-          : 3 * (requireWaterValue(b.positionM[axis]) - requireWaterValue(a.positionM[axis])) -
-            2 * requireWaterValue(a.leaveTangentM[axis]) * keyDelta -
-            requireWaterValue(b.arriveTangentM[axis]) * keyDelta,
-      ),
-      [0, 1, 2].map((axis) =>
-        linear
-          ? 0
-          : -2 * (requireWaterValue(b.positionM[axis]) - requireWaterValue(a.positionM[axis])) +
-            requireWaterValue(a.leaveTangentM[axis]) * keyDelta +
-            requireWaterValue(b.arriveTangentM[axis]) * keyDelta,
-      ),
-    ] as unknown as readonly [Vec3, Vec3, Vec3, Vec3];
-    const distanceDerivative = Array.from({ length: 6 }, (_, degree) => {
-      let value = 0;
-      for (let axis = 0; axis < 3; axis++)
-        for (let left = 1; left < 4; left++)
-          for (let right = 1; right < 4; right++)
-            if (left + right - 1 === degree)
-              value +=
-                requireWaterValue(requireWaterValue(vectors[left])[axis]) *
-                right *
-                requireWaterValue(requireWaterValue(vectors[right])[axis]);
-      return value;
-    });
-    segments.push({
-      inputKey: a.inputKey,
-      keyDelta,
-      linear,
-      vectors,
-      distanceDerivative,
-    });
-  }
+  for (let i = 0; i < count; i++) segments.push(segmentAt(points, i));
   return { points, segments };
 }
 
@@ -146,43 +173,73 @@ export function nearestPreparedWaterSplineKey(
   preparation: WaterQuerySplinePreparation,
   positionM: Vec3,
 ): number {
-  let bestKey = preparation.points[0]?.inputKey ?? 0;
+  return nearestKey(
+    preparation.points,
+    positionM,
+    preparation.segments.length,
+    preparation.segments,
+  );
+}
+export function nearestLiveWaterSplineKey(
+  points: readonly WaterSplinePoint[],
+  closed: boolean,
+  positionM: Vec3,
+): number {
+  return nearestKey(points, positionM, segmentCount(points, closed));
+}
+function cubicCandidates(
+  segment: SplineQuerySegment,
+  position: Vec3,
+  relative: boolean,
+): readonly number[] {
+  if (relative) return waterSplinePolynomialRoots(segment.distanceDerivative);
+  const coefficients = Array.from(segment.distanceDerivative);
+  const origin = segment.vectors[0];
+  for (let degree = 0; degree < 3; degree++) {
+    const vector = requireWaterValue(segment.vectors[degree + 1]);
+    const offset =
+      (origin[0] - position[0]) * vector[0] +
+      (origin[1] - position[1]) * vector[1] +
+      (origin[2] - position[2]) * vector[2];
+    coefficients[degree] = requireWaterValue(coefficients[degree]) + (degree + 1) * offset;
+  }
+  return waterSplinePolynomialRoots(coefficients);
+}
+function zeroTerms(v: Vec3): boolean {
+  return v === ZERO || (v[0] === 0 && v[1] === 0 && v[2] === 0);
+}
+function nearestKey(
+  points: readonly WaterSplinePoint[],
+  probe: Vec3,
+  count: number,
+  prepared?: readonly SplineQuerySegment[],
+): number {
+  let bestKey = points[0]?.inputKey ?? 0;
   let bestDistance = Number.POSITIVE_INFINITY;
-  for (const segment of preparation.segments) {
+  const position = prepared ? probe : ZERO;
+  for (let i = 0; i < count; i++) {
+    const segment = prepared ? requireWaterValue(prepared[i]) : segmentAt(points, i, probe);
     const [origin, first, second, third] = segment.vectors;
+    const x0 = origin[0] - position[0],
+      y0 = origin[1] - position[1],
+      z0 = origin[2] - position[2];
+    const dx = first[0],
+      dy = first[1],
+      dz = first[2];
+    let interior: readonly number[];
     if (segment.linear) {
-      // Prepared linear segments own literal zero higher-order terms. Preserve the
-      // general evaluation below for borrowed or synthetic preparations that only
-      // carry the linear flag but contain other coefficients.
-      const hasLiteralLinearTerms = (): boolean =>
-        second[0] === 0 &&
-        second[1] === 0 &&
-        second[2] === 0 &&
-        third[0] === 0 &&
-        third[1] === 0 &&
-        third[2] === 0;
-      if (hasLiteralLinearTerms()) {
-        const denominator = first[0] ** 2 + first[1] ** 2 + first[2] ** 2;
-        const numerator =
-          (origin[0] - positionM[0]) * first[0] +
-          (origin[1] - positionM[1]) * first[1] +
-          (origin[2] - positionM[2]) * first[2];
-        const projected = denominator > 0 ? Math.max(0, Math.min(1, -numerator / denominator)) : 0;
-        const offsetX = requireWaterValue(origin[0]) - requireWaterValue(positionM[0]);
-        const offsetY = requireWaterValue(origin[1]) - requireWaterValue(positionM[1]);
-        const offsetZ = requireWaterValue(origin[2]) - requireWaterValue(positionM[2]);
-        const directionX = requireWaterValue(first[0]);
-        const directionY = requireWaterValue(first[1]);
-        const directionZ = requireWaterValue(first[2]);
-        for (let candidateIndex = 0; candidateIndex < 3; candidateIndex++) {
-          const t = candidateIndex === 0 ? 0 : candidateIndex === 1 ? 1 : projected;
-          const x = offsetX + directionX * t;
-          const y = offsetY + directionY * t;
-          const z = offsetZ + directionZ * t;
-          let distance = 0;
-          distance += x * x;
-          distance += y * y;
-          distance += z * z;
+      const lengthSquared = dx * dx + dy * dy + dz * dz;
+      const projected =
+        lengthSquared > 0
+          ? Math.max(0, Math.min(1, -(x0 * dx + y0 * dy + z0 * dz) / lengthSquared))
+          : 0;
+      if (zeroTerms(second) && zeroTerms(third)) {
+        for (let n = 0; n < 3; n++) {
+          const t = n === 0 ? 0 : n === 1 ? 1 : projected;
+          const x = x0 + dx * t,
+            y = y0 + dy * t,
+            z = z0 + dz * t;
+          const distance = x * x + y * y + z * z;
           if (distance < bestDistance) {
             bestDistance = distance;
             bestKey = segment.inputKey + segment.keyDelta * t;
@@ -190,54 +247,17 @@ export function nearestPreparedWaterSplineKey(
         }
         continue;
       }
-      const denominator = first[0] ** 2 + first[1] ** 2 + first[2] ** 2;
-      const numerator =
-        (origin[0] - positionM[0]) * first[0] +
-        (origin[1] - positionM[1]) * first[1] +
-        (origin[2] - positionM[2]) * first[2];
-      const projected = denominator > 0 ? Math.max(0, Math.min(1, -numerator / denominator)) : 0;
-      for (let candidateIndex = 0; candidateIndex < 3; candidateIndex++) {
-        const t = candidateIndex === 0 ? 0 : candidateIndex === 1 ? 1 : projected;
-        let distance = 0;
-        for (let axis = 0; axis < 3; axis++) {
-          const coordinate =
-            requireWaterValue(origin[axis]) -
-            requireWaterValue(positionM[axis]) +
-            requireWaterValue(first[axis]) * t +
-            requireWaterValue(second[axis]) * t ** 2 +
-            requireWaterValue(third[axis]) * t ** 3;
-          distance += coordinate * coordinate;
-        }
-        if (distance < bestDistance) {
-          bestDistance = distance;
-          bestKey = segment.inputKey + segment.keyDelta * t;
-        }
-      }
-      continue;
-    }
-
-    const candidates = [0, 1];
-    const coefficients = Array.from(segment.distanceDerivative);
-    for (let degree = 0; degree < 3; degree++) {
-      const vector = requireWaterValue(segment.vectors[degree + 1]);
-      const relative =
-        (origin[0] - positionM[0]) * vector[0] +
-        (origin[1] - positionM[1]) * vector[1] +
-        (origin[2] - positionM[2]) * vector[2];
-      coefficients[degree] = requireWaterValue(coefficients[degree]) + (degree + 1) * relative;
-    }
-    candidates.push(...waterSplinePolynomialRoots(coefficients));
-    for (const t of candidates) {
-      let distance = 0;
-      for (let axis = 0; axis < 3; axis++) {
-        const coordinate =
-          requireWaterValue(origin[axis]) -
-          requireWaterValue(positionM[axis]) +
-          requireWaterValue(first[axis]) * t +
-          requireWaterValue(second[axis]) * t ** 2 +
-          requireWaterValue(third[axis]) * t ** 3;
-        distance += coordinate * coordinate;
-      }
+      // Borrowed preparations can mark a segment linear while supplying cubic terms.
+      interior = [projected];
+    } else interior = cubicCandidates(segment, position, prepared === undefined);
+    for (let n = 0; n < 2 + interior.length; n++) {
+      const t = n < 2 ? n : requireWaterValue(interior[n - 2]);
+      const t2 = t ** 2,
+        t3 = t ** 3;
+      const x = x0 + dx * t + second[0] * t2 + third[0] * t3;
+      const y = y0 + dy * t + second[1] * t2 + third[1] * t3;
+      const z = z0 + dz * t + second[2] * t2 + third[2] * t3;
+      const distance = x * x + y * y + z * z;
       if (distance < bestDistance) {
         bestDistance = distance;
         bestKey = segment.inputKey + segment.keyDelta * t;

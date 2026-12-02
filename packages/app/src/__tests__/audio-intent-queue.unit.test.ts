@@ -8,7 +8,7 @@ import {
 } from '@forgeax/engine-audio';
 import { World } from '@forgeax/engine-ecs';
 import { expect, it } from 'vitest';
-import { AudioIntentQueue } from '../execution/audio-intent-queue';
+import { AudioIntentQueue } from '../execution/engine-worker-runtime';
 
 it('charges every queued fixed version and allows rejected versions to be retried after drain', () => {
   const assets = new AssetRegistry();

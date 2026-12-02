@@ -2,6 +2,7 @@ import type { RenderableSnapshot } from '../render-system-extract';
 import {
   EMPTY_FRAME_ROWS,
   FrameListBase,
+  hasNativeMember,
   ProjectionIterator,
   type SparseRowKind,
 } from './frame-list';
@@ -99,12 +100,7 @@ export class SelectedSceneDrawRows extends FrameListBase<RenderableSnapshot> {
   /** Both sets address the same captured slots. Walk the smaller one in source
    * order and project only actual members of the view carrying this fact. */
   override sparseRows(kind: SparseRowKind): Iterable<RenderableSnapshot> {
-    if (
-      Object.getPrototypeOf(this) !== SelectedSceneDrawRows.prototype ||
-      Object.hasOwn(this, Symbol.iterator) ||
-      Object.getOwnPropertyDescriptor(SelectedSceneDrawRows.prototype, Symbol.iterator)?.value !==
-        selectedIterator
-    )
+    if (!hasNativeMember(this, SelectedSceneDrawRows.prototype, Symbol.iterator, selectedIterator))
       return this;
     const indexed = this.source.indexedSlots(kind);
     if (indexed === undefined) return this;

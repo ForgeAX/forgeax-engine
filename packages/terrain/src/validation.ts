@@ -26,6 +26,54 @@ export function terrainFailure(
   });
 }
 
+function terrainLayerPeriodValid(period: unknown): boolean {
+  if (typeof period !== 'number' || !Number.isFinite(period) || period <= 0) return false;
+  const frequency = Math.fround(1 / period);
+  return Number.isFinite(frequency) && frequency > 0;
+}
+
+/** ID controls choose among every author layer per fragment, so the layers share one period. */
+export function terrainLayerPeriodsShared(layers: TerrainSource['layers']): boolean {
+  return layers.every((layer) => layer.period === layers[0]?.period);
+}
+
+/** The first invalid field of one author layer, or undefined when the layer is valid. */
+function terrainLayerFailure(
+  layer: TerrainSource['layers'][number],
+): ReturnType<typeof terrainFailure> | undefined {
+  if (
+    !layer ||
+    !terrainReferenceValid(layer.material) ||
+    !['weight', 'height', 'alpha'].includes(layer.blend)
+  )
+    return terrainFailure(
+      'terrain-layer-invalid',
+      'layers',
+      'material GUID and closed weight/height/alpha blend',
+    );
+  if (
+    layer.blend === 'height' &&
+    (!terrainReferenceValid(layer.height) ||
+      !layer.heightRange ||
+      layer.heightRange.length !== 2 ||
+      !layer.heightRange.every(Number.isFinite) ||
+      layer.heightRange[0] >= layer.heightRange[1])
+  )
+    return terrainFailure(
+      'terrain-layer-invalid',
+      'heightRange',
+      'height texture GUID and ordered finite linear range',
+    );
+  if (layer.period !== undefined && !terrainLayerPeriodValid(layer.period))
+    return terrainFailure(
+      'terrain-layer-invalid',
+      'period',
+      'a positive finite repeat period in metres whose reciprocal is a finite f32',
+      layer.period,
+    );
+  return undefined;
+}
+
 function terrainReferenceValid(value: unknown): boolean {
   return (
     (typeof value === 'string' && value.length > 0) ||
@@ -131,29 +179,8 @@ export function validateTerrain(source: TerrainSource): Result<TerrainSource, Te
   if (!Array.isArray(source.layers) || source.layers.length < 1 || source.layers.length > 32)
     return terrainFailure('terrain-layer-invalid', 'layers', '1..32 ordered Standard layers');
   for (const layer of source.layers) {
-    if (
-      !layer ||
-      !terrainReferenceValid(layer.material) ||
-      !['weight', 'height', 'alpha'].includes(layer.blend)
-    )
-      return terrainFailure(
-        'terrain-layer-invalid',
-        'layers',
-        'material GUID and closed weight/height/alpha blend',
-      );
-    if (
-      layer.blend === 'height' &&
-      (!terrainReferenceValid(layer.height) ||
-        !layer.heightRange ||
-        layer.heightRange.length !== 2 ||
-        !layer.heightRange.every(Number.isFinite) ||
-        layer.heightRange[0] >= layer.heightRange[1])
-    )
-      return terrainFailure(
-        'terrain-layer-invalid',
-        'heightRange',
-        'height texture GUID and ordered finite linear range',
-      );
+    const failure = terrainLayerFailure(layer);
+    if (failure !== undefined) return failure;
   }
   if (!terrainWeightDetailValid(source))
     return terrainFailure(
@@ -194,7 +221,8 @@ export function terrainDerivedLayoutValid(terrain: TerrainAsset): boolean {
         terrain.materialEncoding.maxWeightError < 0 ||
         terrain.materialEncoding.maxWeightError > 1 ||
         terrain.weightDetail !== undefined ||
-        terrain.layers.some((layer) => layer.blend !== 'weight'))) ||
+        terrain.layers.some((layer) => layer.blend !== 'weight') ||
+        !terrainLayerPeriodsShared(terrain.layers))) ||
     !Array.isArray(terrain.heightRange) ||
     terrain.heightRange.length !== 2 ||
     !terrain.heightRange.every(Number.isFinite) ||

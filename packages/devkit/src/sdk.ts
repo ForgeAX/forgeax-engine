@@ -242,9 +242,8 @@ function parseVersion(version: string): ParsedVersion | undefined {
       (identifier) =>
         identifier.length === 0 || (/^\d+$/.test(identifier) && /^0\d+/.test(identifier)),
     )
-  ) {
+  )
     return undefined;
-  }
   return {
     core: [major, minor, patch],
     ...(prerelease === undefined ? {} : { prerelease }),
@@ -267,9 +266,8 @@ function comparePrerelease(current: readonly string[], latest: readonly string[]
     if (currentIdentifier === latestIdentifier) continue;
     const currentNumeric = /^\d+$/.test(currentIdentifier);
     const latestNumeric = /^\d+$/.test(latestIdentifier);
-    if (currentNumeric && latestNumeric) {
+    if (currentNumeric && latestNumeric)
       return compareNumericIdentifier(currentIdentifier, latestIdentifier);
-    }
     if (currentNumeric !== latestNumeric) return latestNumeric ? -1 : 1;
     return latestIdentifier > currentIdentifier ? 1 : -1;
   }
@@ -300,9 +298,8 @@ export async function checkSdkUpdate(
   currentVersion: string,
   embedded = false,
 ): Promise<SdkUpdateStatus> {
-  if (process.env.FORGEAX_DISABLE_UPDATE_CHECK === '1') {
+  if (process.env.FORGEAX_DISABLE_UPDATE_CHECK === '1')
     return { status: 'skipped', currentVersion, reason: 'disabled' };
-  }
   if (offline()) return { status: 'skipped', currentVersion, reason: 'offline' };
   try {
     const registry = process.env.npm_config_registry ?? 'https://registry.npmjs.org/';

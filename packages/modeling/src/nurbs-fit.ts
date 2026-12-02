@@ -2,7 +2,7 @@ import { err, ok, type Result } from '@forgeax/engine-types';
 import { WorkMeter } from './compute/job';
 import { solveSparse, TripletList } from './compute/sparse';
 import { cos } from './dmath';
-import { type ModelingError, modelingError } from './errors';
+import { failedPrecondition, type ModelingError, modelingError } from './errors';
 import type { Tuple3 } from './geom';
 import {
   basisDerivatives,
@@ -242,13 +242,10 @@ function fixedRows(
     const target = alongV ? V : U;
     const degree = alongV ? problem.q : problem.p;
     if (!contains(target, curve.knots, degree))
-      return err(
-        modelingError(
-          'model-precondition',
-          'the fit knots contain the boundary curve knots',
-          { side },
-          "use net: 'auto' (it starts from the boundary knots) or a single-span boundary curve",
-        ),
+      return failedPrecondition(
+        'the fit knots contain the boundary curve knots',
+        { side },
+        "use net: 'auto' (it starts from the boundary knots) or a single-span boundary curve",
       );
     const refined = refine(curve, target);
     for (const [k, point] of refined.points.entries()) {
@@ -261,13 +258,10 @@ function fixedRows(
         len3(previous[0] - point[0], previous[1] - point[1], previous[2] - point[2]) >
           1e-9 * (1 + len3(...point))
       )
-        return err(
-          modelingError(
-            'model-precondition',
-            'boundary curves meet at the shared corner',
-            { side, corner: [i, j] },
-            'make the end points of the boundary curves coincide',
-          ),
+        return failedPrecondition(
+          'boundary curves meet at the shared corner',
+          { side, corner: [i, j] },
+          'make the end points of the boundary curves coincide',
         );
       fixed.set(key, point);
     }
@@ -453,23 +447,17 @@ export function fitSurface(
     const checked = checkCurve(curve);
     if (!checked.ok) return checked;
     if (curve.weights !== undefined)
-      return err(
-        modelingError(
-          'model-precondition',
-          'boundary curves are non-rational',
-          { side },
-          'refit the curve with nurbs.approximate',
-        ),
+      return failedPrecondition(
+        'boundary curves are non-rational',
+        { side },
+        'refit the curve with nurbs.approximate',
       );
     const degree = side === 'u0' || side === 'u1' ? q : p;
     if (curve.degree > degree)
-      return err(
-        modelingError(
-          'model-precondition',
-          'a boundary curve degree is at most the fit degree along it',
-          { side, curve: curve.degree, fit: degree },
-          'raise the fit degree',
-        ),
+      return failedPrecondition(
+        'a boundary curve degree is at most the fit degree along it',
+        { side, curve: curve.degree, fit: degree },
+        'raise the fit degree',
       );
     const n = normalizeCurve(curve);
     sides[side] = n.degree < degree ? elevate(n, degree - n.degree) : n;
@@ -577,13 +565,10 @@ export function fitSurface(
   const U = knotsFor(0);
   const V = knotsFor(1);
   if (U.length - p - 1 !== net[0] || V.length - q - 1 !== net[1])
-    return err(
-      modelingError(
-        'model-precondition',
-        'the boundary curves fit in the requested net',
-        { net, boundary: [U.length - p - 1, V.length - q - 1] },
-        "raise net or use net: 'auto'",
-      ),
+    return failedPrecondition(
+      'the boundary curves fit in the requested net',
+      { net, boundary: [U.length - p - 1, V.length - q - 1] },
+      "raise net or use net: 'auto'",
     );
   const fit = solveFit(problem, U, V);
   if (!fit.ok) return fit;
@@ -611,13 +596,10 @@ export function fairSurface(
   if (!checked.ok) return checked;
   const w0 = s.weights?.[0]?.[0] ?? 1;
   if (s.weights?.some((row) => row.some((w) => Math.abs(w - w0) > Math.abs(w0) * 1e-12)) === true)
-    return err(
-      modelingError(
-        'model-precondition',
-        'a faired surface is non-rational',
-        {},
-        'refit the surface with nurbs.fitSurface first',
-      ),
+    return failedPrecondition(
+      'a faired surface is non-rational',
+      {},
+      'refit the surface with nurbs.fitSurface first',
     );
   const fair = {
     stretch: options.fair.stretch ?? 0,

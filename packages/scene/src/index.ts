@@ -1,15 +1,13 @@
 export { sceneAssetContribution } from './assets/scene-decoder';
 export { collectSubtree } from './collect-subtree';
-export { ChildOf } from './components/child-of';
-export { Children } from './components/children';
+export { ChildOf, Children } from './components/children';
 export {
   Mobility,
   type MobilityKind,
   MobilityKindValue,
   mobilityKindFromU32,
 } from './components/mobility';
-export { MorphWeights } from './components/morph-weights';
-export { Name } from './components/name';
+export { MorphWeights, Name } from './components/name';
 export { GlobalTransform, Transform, TransformTreeChanged } from './components/transform';
 export {
   WaterBodyInstance,
@@ -42,7 +40,6 @@ export {
   sceneEntityAddressKey,
   validateSceneEntityKeys,
 } from './instances/binding';
-export { SCENE_COLLECT_PROFILE, type SceneCollectProfile } from './instances/collect-profile';
 export * from './instances/externalization';
 export * from './instances/field-write';
 export {

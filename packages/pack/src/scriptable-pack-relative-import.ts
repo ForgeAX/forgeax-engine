@@ -32,9 +32,8 @@ export function relativeScriptableImportCandidates(
     SCRIPTABLE_SOURCE_EXTENSIONS.includes(
       extension as (typeof SCRIPTABLE_SOURCE_EXTENSIONS)[number],
     )
-  ) {
+  )
     return [...substitutions, raw];
-  }
   return [
     raw,
     ...SCRIPTABLE_SOURCE_EXTENSIONS.map((suffix) => `${raw}${suffix}`),

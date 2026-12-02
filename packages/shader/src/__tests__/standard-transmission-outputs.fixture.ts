@@ -212,7 +212,7 @@ export async function testStandardTransmissionOutputs(
     }));
   expect(rows.filter(({ defines }) => !defines.FORWARD_INLINE_SSR)).toHaveLength(expectedRows);
   expect(rows.filter(({ defines }) => defines.FORWARD_INLINE_SSR)).toHaveLength(
-    !waves && rgba16 ? 96 : 544,
+    !waves ? (rgba16 ? 96 : 608) : 544,
   );
   const dry = !waves && !rgba16;
   const coreDry = dry && process.env.FORGEAX_CI_CORE_VALIDATION === '1';
@@ -250,8 +250,9 @@ export async function testStandardTransmissionOutputs(
       expect(compiled.size).toBe(witnesses.length);
       if (!waves && !rgba16) {
         if (coreDry) {
-          expect(compiled.size).toBe(147);
-          expect(choices.size).toBe(122);
+          // Portable inline SSR adds thirteen witnesses and twelve distinct programs.
+          expect(compiled.size).toBe(160);
+          expect(choices.size).toBe(134);
           return;
         }
         // The complete identity oracle skips the full-shadow lean rows and

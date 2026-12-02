@@ -1,8 +1,8 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { pushAll } from '../../arrays';
 import type { ModelingError } from '../../errors';
 import { surfacePoint } from '../surfaces';
-import { brepError, type Shape, type Surface } from '../types';
+import { brepFail, type Shape, type Surface } from '../types';
 import { len3, type P3, scale3 } from '../vec';
 import { contourFace, type FaceCurve } from './contour';
 import { type JoinedCurve, stitch } from './stitch';
@@ -35,11 +35,9 @@ export interface PlaneSection {
 export function unitPlane(plane: Plane): Result<Plane, ModelingError> {
   const n = len3(plane.normal);
   if (!(n > 1e-12) || !plane.origin.every(Number.isFinite) || !plane.normal.every(Number.isFinite))
-    return err(
-      brepError('brep-bad-argument', 'a plane with a finite origin and a non-zero normal', {
-        reason: 'section-plane',
-      }),
-    );
+    return brepFail('brep-bad-argument', 'a plane with a finite origin and a non-zero normal', {
+      reason: 'section-plane',
+    });
   return ok({ origin: plane.origin, normal: scale3(plane.normal, 1 / n) });
 }
 
@@ -53,11 +51,9 @@ export function sectionByPlane(
   if (!pl.ok) return pl;
   const res = options.resolution ?? 64;
   if (!Number.isInteger(res) || res < 2 || res > 1024)
-    return err(
-      brepError('brep-bad-argument', 'an integer resolution in [2, 1024]', {
-        reason: 'section-resolution',
-      }),
-    );
+    return brepFail('brep-bad-argument', 'an integer resolution in [2, 1024]', {
+      reason: 'section-resolution',
+    });
   const flatTol = options.flatTol ?? shape.tol;
   const { origin, normal } = pl.value;
   const curves: FaceCurve[] = [];

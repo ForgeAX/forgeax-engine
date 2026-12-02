@@ -1,3 +1,5 @@
+export { signedArea } from './polygon2d';
+
 import { hypot2 } from './dmath';
 import type { Point2 } from './primitives';
 
@@ -160,17 +162,6 @@ export function compareLines(
     back: spanDeviation(counterpart, line, options.reach),
     coverage: total > 0 ? covered / total : 0,
   };
-}
-
-/** Signed area of a closed polygon (positive counter-clockwise). @internal */
-export function signedArea(points: readonly Point2[]): number {
-  let area = 0;
-  for (let i = 0; i < points.length; i++) {
-    const a = points[i] as Point2;
-    const b = points[(i + 1) % points.length] as Point2;
-    area += a[0] * b[1] - b[0] * a[1];
-  }
-  return area / 2;
 }
 
 /** Point of the centripetal Catmull-Rom span p1 -> p2 at `s` in [0, 1] (Barry-Goldman). */

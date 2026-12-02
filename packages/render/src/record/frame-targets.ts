@@ -14,6 +14,8 @@ import {
   type Texture,
   type TextureView,
 } from '@forgeax/engine-rhi';
+import { getOrInit } from '../assembly/bgl-helpers';
+import { forwardDirectOutputActive } from '../pipeline/standard-profile';
 import type { RenderGraphExecutionPhase, RenderGraphPassProfilePhase } from '../render-contract';
 import type { ViewLights } from '../world/render-lights';
 import { RenderSubmission, renderSubmission } from '../world/render-world';
@@ -77,13 +79,11 @@ export function finalizeRenderPassCpuIdentityCapture(input: {
     identityCapture.complete = false;
 }
 
-function recordProfileContext(internals: RenderSystemInternals): {
-  readonly world: RenderSystemInternals['renderWorld'];
-  readonly identityCapture: RenderSystemInternals['renderPassCpuIdentityCapture'];
-} {
+function recordProfileContext(internals: RenderSystemInternals) {
   const record = recordContext(internals) as RecordProfileContext;
   const root = record.root ?? internals.viewContext?.root ?? internals;
   return {
+    root,
     world: record.renderWorld ?? root.renderWorld ?? internals.renderWorld,
     identityCapture:
       root.renderPassCpuIdentityCapture ??
@@ -103,12 +103,7 @@ function pinnedRenderProfileSession(
 
 /** Avoid even constructing an instrumentation object on the ordinary graph path. */
 export function renderGraphPassInstrumentationActive(internals: RenderSystemInternals): boolean {
-  const record = recordContext(internals) as RecordProfileContext;
-  const root = record.root ?? internals.viewContext?.root ?? internals;
-  const identityCapture =
-    root.renderPassCpuIdentityCapture ??
-    record.renderPassCpuIdentityCapture ??
-    internals.renderPassCpuIdentityCapture;
+  const { root, identityCapture } = recordProfileContext(internals);
   return (
     internals.gpuPassTimingCapture !== undefined ||
     root.gpuPassTimingCapture !== undefined ||
@@ -171,22 +166,9 @@ function cachedGraphPassPhase(
     owners = new Map();
     graphPassPhaseNames.set(graph, owners);
   }
-  let byKind = owners.get(owner);
-  if (byKind === undefined) {
-    byKind = new Map();
-    owners.set(owner, byKind);
-  }
-  let byName = byKind.get(pass.kind);
-  if (byName === undefined) {
-    byName = new Map();
-    byKind.set(pass.kind, byName);
-  }
-  let phase = byName.get(pass.name);
-  if (phase === undefined) {
-    phase = graphExecutionProfilePhase({ owner, pass });
-    byName.set(pass.name, phase);
-  }
-  return phase;
+  const byKind = getOrInit(owners, owner, () => new Map());
+  const byName = getOrInit(byKind, pass.kind, () => new Map());
+  return getOrInit(byName, pass.name, () => graphExecutionProfilePhase({ owner, pass }));
 }
 
 /** One graph pass boundary binds the CPU profile phase to its actual GPU timing identity. */
@@ -311,76 +293,67 @@ export function createRenderGraphPassInstrumentation<Frame extends RenderGraphFr
   return createPassTimingInstrumentation(capture, viewId, cpuScope);
 }
 
-function reflectionExecutionPhase(passName: string): RenderGraphExecutionPhase | undefined {
-  if (passName === 'ssr-trace') return 'record/graph-execute/ssr-trace';
-  if (passName.startsWith('ssr-reflection-mip-')) {
-    return 'record/graph-execute/ssr-reflection-mip';
-  }
-  if (passName === 'ssr-compose') return 'record/graph-execute/ssr-compose';
-  return undefined;
-}
+const PREFIX_EXECUTION_PHASES: readonly (readonly [string, RenderGraphExecutionPhase])[] = [
+  ['shadowCascade', 'record/graph-execute/shadow'],
+  ['point-shadow', 'record/graph-execute/point-shadow'],
+  ['spot-shadow', 'record/graph-execute/spot-shadow'],
+  ['hzb-reduce-', 'record/graph-execute/depth-pyramid'],
+  ['ssr-reflection-mip-', 'record/graph-execute/ssr-reflection-mip'],
+  ['bloom-horizontal-', 'record/graph-execute/bloom-horizontal'],
+  ['bloom-vertical-', 'record/graph-execute/bloom-vertical'],
+];
+
+const EXACT_EXECUTION_PHASES: Record<string, RenderGraphExecutionPhase> = {
+  'hzb-seed': 'record/graph-execute/depth-pyramid',
+  'ssr-trace': 'record/graph-execute/ssr-trace',
+  'ssr-compose': 'record/graph-execute/ssr-compose',
+  'cluster-binner-upload': 'record/graph-execute/cluster-binner-upload',
+  'cluster-membership-producer': 'record/graph-execute/cluster-binner-upload',
+  'g-buffer': 'record/graph-execute/g-buffer',
+  'ssao-calc': 'record/graph-execute/ssao-calc',
+  'ssao-blur-horizontal': 'record/graph-execute/ssao-blur',
+  'ssao-blur': 'record/graph-execute/ssao-blur',
+  lighting: 'record/graph-execute/lighting',
+  forward: 'record/graph-execute/forward',
+  'transmission-forward': 'record/graph-execute/forward',
+  'output-transform': 'record/graph-execute/output-transform',
+  present: 'record/graph-execute/present',
+  'debug-overlay': 'record/graph-execute/debug-overlay',
+  shadow: 'record/graph-execute/shadow',
+  skybox: 'record/graph-execute/skybox',
+  main: 'record/graph-execute/main',
+  fxaa: 'record/graph-execute/fxaa',
+  'bloom-horizontal': 'record/graph-execute/bloom-horizontal',
+  'bloom-vertical': 'record/graph-execute/bloom-vertical',
+  'bloom-composite': 'record/graph-execute/bloom-composite',
+};
 
 export function graphExecutionPhase(passName: string): RenderGraphExecutionPhase {
-  if (passName.startsWith('shadowCascade')) return 'record/graph-execute/shadow';
-  if (passName.startsWith('point-shadow')) return 'record/graph-execute/point-shadow';
-  if (passName.startsWith('spot-shadow')) return 'record/graph-execute/spot-shadow';
-  if (passName === 'hzb-seed' || passName.startsWith('hzb-reduce-')) {
-    return 'record/graph-execute/depth-pyramid';
+  const exact = EXACT_EXECUTION_PHASES[passName];
+  if (exact !== undefined) return exact;
+  for (const [prefix, phase] of PREFIX_EXECUTION_PHASES) {
+    if (passName.startsWith(prefix)) return phase;
   }
-  const reflection = reflectionExecutionPhase(passName);
-  if (reflection !== undefined) return reflection;
-  if (passName.startsWith('bloom-horizontal-')) {
-    return 'record/graph-execute/bloom-horizontal';
-  }
-  if (passName.startsWith('bloom-vertical-')) {
-    return 'record/graph-execute/bloom-vertical';
-  }
-  switch (passName) {
-    case 'cluster-binner-upload':
-    case 'cluster-membership-producer':
-      return 'record/graph-execute/cluster-binner-upload';
-    case 'g-buffer':
-      return 'record/graph-execute/g-buffer';
-    case 'ssao-calc':
-      return 'record/graph-execute/ssao-calc';
-    case 'ssao-blur-horizontal':
-    case 'ssao-blur':
-      return 'record/graph-execute/ssao-blur';
-    case 'lighting':
-      return 'record/graph-execute/lighting';
-    case 'forward':
-    case 'transmission-forward':
-      return 'record/graph-execute/forward';
-    case 'output-transform':
-      return 'record/graph-execute/output-transform';
-    case 'present':
-      return 'record/graph-execute/present';
-    case 'debug-overlay':
-      return 'record/graph-execute/debug-overlay';
-    case 'shadow':
-      return 'record/graph-execute/shadow';
-    case 'skybox':
-      return 'record/graph-execute/skybox';
-    case 'main':
-      return 'record/graph-execute/main';
-    case 'fxaa':
-      return 'record/graph-execute/fxaa';
-    case 'bloom-horizontal':
-      return 'record/graph-execute/bloom-horizontal';
-    case 'bloom-vertical':
-      return 'record/graph-execute/bloom-vertical';
-    case 'bloom-composite':
-      return 'record/graph-execute/bloom-composite';
-    default:
-      return 'record/graph-execute/other';
-  }
+  return 'record/graph-execute/other';
+}
+
+function failSurfaceAcquire(
+  internals: RenderSystemInternals,
+  error: Parameters<RenderSystemInternals['errorRegistry']['fire']>[0],
+  message: string,
+  recoverable: boolean,
+): null {
+  internals.errorRegistry.fire(error);
+  internals.healthRegistry.fire({ reason: 'internal-fault', detail: { message }, recoverable });
+  return null;
 }
 
 export function acquireSwapChainTarget(
   internals: RenderSystemInternals,
   pipelineState: PipelineState,
 ): { texture: Texture; view: TextureView; targetW: number; targetH: number } | null {
-  const output = recordContext(internals).viewOutput?.texture ?? internals.presentationOutput;
+  const ctx = recordContext(internals);
+  const output = ctx.viewOutput?.texture ?? internals.presentationOutput;
   if (output !== undefined) {
     const view = internals.device.createTextureView(output, {
       format: pipelineState.colorAttachmentFormat,
@@ -392,9 +365,8 @@ export function acquireSwapChainTarget(
     return {
       texture: output,
       view: view.value,
-      targetW: recordContext(internals).viewOutput?.width ?? recordContext(internals).canvas.width,
-      targetH:
-        recordContext(internals).viewOutput?.height ?? recordContext(internals).canvas.height,
+      targetW: ctx.viewOutput?.width ?? ctx.canvas.width,
+      targetH: ctx.viewOutput?.height ?? ctx.canvas.height,
     };
   }
   const canvasContext: RhiCanvasContext | null = internals.context;
@@ -404,41 +376,36 @@ export function acquireSwapChainTarget(
   if (!currentTextureResult.ok) {
     const configuredDevice = internals.resolveSurfaceDevice?.(internals.device);
     if (configuredDevice !== undefined && !configuredDevice.ok) {
-      internals.errorRegistry.fire(configuredDevice.error);
-      internals.healthRegistry.fire({
-        reason: 'internal-fault',
-        detail: { message: 'surface device resolution failed; current frame skipped' },
-        recoverable: true,
-      });
-      return null;
+      return failSurfaceAcquire(
+        internals,
+        configuredDevice.error,
+        'surface device resolution failed; current frame skipped',
+        true,
+      );
     }
     const configured = configurePipelineSurface(
       canvasContext,
       configuredDevice?.value ?? internals.device,
       pipelineState,
-      recordContext(internals).outputColorSpace,
+      ctx.outputColorSpace,
+      forwardDirectOutputActive(internals.standardProfile),
     );
     if (!configured.ok) {
-      internals.errorRegistry.fire(configured.error);
-      internals.healthRegistry.fire({
-        reason: 'internal-fault',
-        detail: { message: 'surface configure candidate failed; current frame skipped' },
-        recoverable: true,
-      });
-      return null;
+      return failSurfaceAcquire(
+        internals,
+        configured.error,
+        'surface configure candidate failed; current frame skipped',
+        true,
+      );
     }
     const retry = canvasContext.getCurrentTexture();
     if (!retry.ok) {
-      internals.errorRegistry.fire(retry.error);
-      internals.healthRegistry.fire({
-        reason: 'internal-fault',
-        detail: {
-          message:
-            'surface-configure-failed after retry: getCurrentTexture failed twice consecutively',
-        },
-        recoverable: false,
-      });
-      return null;
+      return failSurfaceAcquire(
+        internals,
+        retry.error,
+        'surface-configure-failed after retry: getCurrentTexture failed twice consecutively',
+        false,
+      );
     }
     currentTextureResult = retry;
   }
@@ -446,27 +413,17 @@ export function acquireSwapChainTarget(
     pipelineState.colorAttachmentFormat === pipelineState.format
       ? undefined
       : (pipelineState.colorAttachmentFormat as GPUTextureFormat);
-  const view = swapChainView(internals, currentTextureResult.value, format);
-  if (view === null) return null;
-  return {
-    texture: currentTextureResult.value,
-    view,
-    targetW: recordContext(internals).canvas.width | 0,
-    targetH: recordContext(internals).canvas.height | 0,
-  };
-}
-
-function swapChainView(
-  internals: RenderSystemInternals,
-  texture: Texture,
-  format: GPUTextureFormat | undefined,
-): TextureView | null {
-  const result = surfaceTextureView(internals, texture, format);
-  if (!result.ok) {
-    internals.errorRegistry.fire(result.error);
+  const view = surfaceTextureView(internals, currentTextureResult.value, format);
+  if (!view.ok) {
+    internals.errorRegistry.fire(view.error);
     return null;
   }
-  return result.value;
+  return {
+    texture: currentTextureResult.value,
+    view: view.value,
+    targetW: ctx.canvas.width | 0,
+    targetH: ctx.canvas.height | 0,
+  };
 }
 
 /** Preparation reads dimensions without acquiring the canvas's next texture. */
@@ -476,25 +433,19 @@ export function frameTargetExtent(
   captureTarget?: { readonly width: number; readonly height: number },
 ): { targetW: number; targetH: number } {
   const capture = captureOnly ? captureTarget : undefined;
+  const ctx = recordContext(internals);
   return {
-    targetW:
-      (capture?.width ??
-        recordContext(internals).viewOutput?.width ??
-        recordContext(internals).canvas.width) | 0,
-    targetH:
-      (capture?.height ??
-        recordContext(internals).viewOutput?.height ??
-        recordContext(internals).canvas.height) | 0,
+    targetW: (capture?.width ?? ctx.viewOutput?.width ?? ctx.canvas.width) | 0,
+    targetH: (capture?.height ?? ctx.viewOutput?.height ?? ctx.canvas.height) | 0,
   };
 }
 
 export function requireFrameTarget(target: ReturnType<typeof acquireSwapChainTarget> | undefined) {
   if (target == null)
-    throw new RhiError({
-      code: 'webgpu-runtime-error',
-      expected: 'the presentation target is acquired after pipeline preparation',
-      hint: 'resolve surface resources only while executing ready frame passes',
-    });
+    throw RhiError.runtimeFailure(
+      'the presentation target is acquired after pipeline preparation',
+      'resolve surface resources only while executing ready frame passes',
+    );
   return target;
 }
 
@@ -503,20 +454,27 @@ export function hasShadowViewDemand(lights: ViewLights): boolean {
   return hasShadowPipelineDemand(lights, lights.cascades?.lightViewProj?.length ?? 0);
 }
 
+function clampShadowMapSize(
+  internals: RenderSystemInternals,
+  requested: number | undefined,
+  halfWebgl2: boolean,
+): number | undefined {
+  if (!(requested !== undefined && requested > 0)) return requested;
+  const maxDimension = internals.device.limits.maxTextureDimension2D;
+  if (!(maxDimension > 0)) return Math.floor(requested);
+  const limit =
+    halfWebgl2 && internals.device.caps?.backendKind === 'wgpu-webgl2'
+      ? Math.max(1, Math.floor(maxDimension / 2))
+      : Math.floor(maxDimension);
+  return Math.max(1, Math.min(Math.floor(requested), limit));
+}
+
 export function resolveShadowMapSize(
   internals: RenderSystemInternals,
   lights: ViewLights,
 ): number | undefined {
   if (lights.cascades?.cascadeCount === undefined) return undefined;
-  const requested = lights.cascades?.shadowMapSize;
-  if (!(requested !== undefined && requested > 0)) return requested;
-  const maxDimension = internals.device.limits.maxTextureDimension2D;
-  if (!(maxDimension > 0)) return Math.floor(requested);
-  const depthTextureDimension =
-    internals.device.caps?.backendKind === 'wgpu-webgl2'
-      ? Math.max(1, Math.floor(maxDimension / 2))
-      : maxDimension;
-  return Math.max(1, Math.min(Math.floor(requested), depthTextureDimension));
+  return clampShadowMapSize(internals, lights.cascades.shadowMapSize, true);
 }
 
 /**
@@ -531,8 +489,5 @@ export function resolveSpotShadowMapSize(
   const requested = lights.spot.find(
     (spot) => spot.shadowAtlasTile >= 0 && spot.lightViewProj !== undefined,
   )?.mapSize;
-  if (!(requested !== undefined && requested > 0)) return requested;
-  const maxDimension = internals.device.limits.maxTextureDimension2D;
-  if (!(maxDimension > 0)) return Math.floor(requested);
-  return Math.max(1, Math.min(Math.floor(requested), Math.floor(maxDimension)));
+  return clampShadowMapSize(internals, requested, false);
 }

@@ -482,6 +482,8 @@ export class WasmWgpuRenderKernel {
     resolved_cmds_len(): number;
     resolved_cmds_ptr(): number;
     set_capture_resolved(enabled: boolean): void;
+    set_mesh_submeshes(id: number, packed: Uint32Array): void;
+    set_skin_joints(slot_offset: number, joint_matrices: Float32Array): void;
     /**
      * Executes `RenderKernelCore::submit_frame` + `WgpuKernelExecutor::sync_scene_gpu_buffers`
      * + `WgpuKernelExecutor::execute_physical_stream_with_target` in a single WASM call.
@@ -490,6 +492,8 @@ export class WasmWgpuRenderKernel {
     submitted_bitmap_len(): number;
     submitted_bitmap_ptr(): number;
     supports_scene_4bgl(): boolean;
+    update_material_params(id: number, param_bytes: Uint8Array): void;
+    update_mesh_vertices(id: number, vertex_data: Uint8Array): void;
     upload_dynamic_texture(id: number, revision: number, width: number, height: number, data: Uint8Array): boolean;
     write_buffer(id: number, offset: number, data: Uint8Array): void;
 }
@@ -736,16 +740,20 @@ export interface InitOutput {
     readonly wasmwgpurenderkernel_resolved_cmds_len: (a: number) => number;
     readonly wasmwgpurenderkernel_resolved_cmds_ptr: (a: number) => number;
     readonly wasmwgpurenderkernel_set_capture_resolved: (a: number, b: number) => void;
+    readonly wasmwgpurenderkernel_set_mesh_submeshes: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly wasmwgpurenderkernel_set_skin_joints: (a: number, b: number, c: number, d: number) => [number, number];
     readonly wasmwgpurenderkernel_submit_frame_words: (a: number, b: number, c: number, d: number, e: any) => [number, number, number];
     readonly wasmwgpurenderkernel_submitted_bitmap_len: (a: number) => number;
     readonly wasmwgpurenderkernel_submitted_bitmap_ptr: (a: number) => number;
     readonly wasmwgpurenderkernel_supports_scene_4bgl: (a: number) => number;
+    readonly wasmwgpurenderkernel_update_material_params: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly wasmwgpurenderkernel_update_mesh_vertices: (a: number, b: number, c: number, d: number) => [number, number];
     readonly wasmwgpurenderkernel_upload_dynamic_texture: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly wasmwgpurenderkernel_write_buffer: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly wasm_bindgen__convert__closures_____invoke__h1312d179d1d9248b: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__h9a8e4b1067196a8b: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen__convert__closures_____invoke__h97ed1a418acbcee5: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__heb711a0de9369028: (a: number, b: number) => number;
+    readonly wasm_bindgen__convert__closures_____invoke__h276de89138c7726e: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__h19faafb3552a4800: (a: number, b: number) => number;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;

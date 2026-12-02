@@ -10,6 +10,7 @@ import {
   type PackParameterValue,
   resolvePackParameterValues,
 } from './pack-authoring.js';
+import { isDynamicImportCall, parseSourceAst, walkSourceAst } from './pack-authoring-literals.js';
 import { executePackBuild } from './pack-parameter-bindings.js';
 import { declarationPackageId, type ScanSourceDeclaration, scanInventory } from './scanner.js';
 import { type LoadScriptablePackOptions, loadScriptablePack } from './scriptable-pack-node.js';
@@ -146,7 +147,7 @@ export async function collectAuthorPackClosure(
   }
   // Each isolated build consumes its executor. Instances reuse the captured
   // module inputs and resolved values, and acquire their own executor.
-  for (const [sourcePath, instance] of scanned.value.instances) {
+  for (const [sourcePath, instance] of scanned.value.instances)
     await evaluate(
       sourcePath,
       instance.root.sourcePath,
@@ -156,7 +157,6 @@ export async function collectAuthorPackClosure(
       instance.packageId,
       instance.values,
     );
-  }
   const manifestBytes = await readFile(resolve(root, 'package.json'));
   const manifest = JSON.parse(manifestBytes.toString('utf8')) as {
     dependencies?: Record<string, string>;
@@ -283,14 +283,13 @@ export async function collectAuthorPackClosure(
     const strings: string[] = [];
     const edges: string[] = [];
     if (isCode) {
-      const ast = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
+      const ast = parseSourceAst(path, source);
       edges.push(...(await snapshot.imports(path, { includeTypeOnly: true })));
       if ((await snapshot.digest(path)) !== digest) invalid(path, 'source changed during transfer');
-      function visit(node: ts.Node): void {
+      walkSourceAst(ast, (node) => {
         if (ts.isStringLiteralLike(node)) strings.push(node.text);
         if (
-          ts.isCallExpression(node) &&
-          node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+          isDynamicImportCall(node) &&
           (node.arguments[0] === undefined || !ts.isStringLiteralLike(node.arguments[0]))
         )
           invalid(path, 'dynamic module imports require literal specifiers');
@@ -311,9 +310,7 @@ export async function collectAuthorPackClosure(
           ts.isStringLiteralLike(node.initializer)
         )
           edges.push(node.initializer.text);
-        ts.forEachChild(node, visit);
-      }
-      visit(ast);
+      });
     } else if (/\.(?:json|gltf)$/.test(path)) {
       function visit(value: unknown, key = ''): void {
         if (typeof value === 'string') {

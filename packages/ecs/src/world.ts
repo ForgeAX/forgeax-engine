@@ -297,6 +297,12 @@ function sameStoredValue(a: number, b: number): boolean {
   return a === b ? a !== 0 || 1 / a === 1 / b : Number.isNaN(a) && Number.isNaN(b);
 }
 
+function writeScalarCell(view: FieldView, row: number, kind: string, raw: unknown): void {
+  if (kind === 'bool') view[row] = raw ? 1 : 0;
+  else if (kind === 'entity') view[row] = raw == null ? ENTITY_NULL_RAW : (raw as number);
+  else view[row] = raw as number;
+}
+
 const NO_LINKED_CHILDREN: readonly EntityHandle[] = Object.freeze([]);
 
 /**
@@ -522,10 +528,18 @@ export class World {
     return this.records.isLive(slot, entityGeneration(entity)) ? slot : -1;
   }
 
+  private liveArchetype(slot: number): Archetype | undefined {
+    return slot < 0 ? undefined : this.graph.archetypes[this.records.archetypeId[slot] as number];
+  }
+
+  private poisonedResult(): Result<never, EcsError> | undefined {
+    const poisoned = worldPoisonedError(this.executionState);
+    return poisoned === undefined ? undefined : err(poisoned);
+  }
+
   /** Resolve current logical identity for a packed entity handle. */
   private internalgetEntityArchetype(entity: EntityHandle): Archetype | undefined {
-    const slot = this.liveSlot(entity);
-    return slot < 0 ? undefined : this.graph.archetypes[this.records.archetypeId[slot] as number];
+    return this.liveArchetype(this.liveSlot(entity));
   }
 
   /** Component change state for query filters. */
@@ -841,27 +855,14 @@ export class World {
       const result = run();
       if (isSuspendedMemoryResult(result)) {
         const error = new MemoryError({ kind: 'scope', reason: 'asynchronous' });
-        this[worldInternal].poisonExecution({
-          code: 'shared-kernel-failed',
-          kernelName: 'memory-scope',
-          cause: error,
-          partialWrite: true,
-          retryable: false,
-        });
+        this.poisonAfterEntityMutation('memory-scope', error);
         return err(error);
       }
       return result;
     } catch (cause) {
       if (cause instanceof MemoryError) return err(cause);
-      const error = new MemoryError({ kind: 'scope', reason: 'callback-failed', cause });
-      this[worldInternal].poisonExecution({
-        code: 'shared-kernel-failed',
-        kernelName: 'memory-scope',
-        cause,
-        partialWrite: true,
-        retryable: false,
-      });
-      return err(error);
+      this.poisonAfterEntityMutation('memory-scope', cause);
+      return err(new MemoryError({ kind: 'scope', reason: 'callback-failed', cause }));
     } finally {
       this.closeArena();
     }
@@ -1474,14 +1475,9 @@ export class World {
     entity: EntityHandle,
     component: Component<string, S>,
   ): Result<ShapeOf<S>, EcsError> {
-    const componentName = component.name;
     const rec = this.liveSlot(entity);
-    if (rec < 0) return this.staleEntityFailure(entity, 'get', componentName);
-    const arch = this.graph.archetypes[this.records.archetypeId[rec] as number];
-    /* istanbul ignore next -- defensive: alive record always has valid archetypeId */
-    if (!arch) {
-      return this.staleEntityFailure(entity, 'get', component.name);
-    }
+    const arch = this.liveArchetype(rec);
+    if (arch === undefined) return this.staleEntityFailure(entity, 'get', component.name);
 
     // Check if this archetype has the component (using World-local ID).
     const localId = componentId(component);
@@ -1517,14 +1513,14 @@ export class World {
     offset: number,
     values: ArrayLike<number>,
   ): Result<void, EcsError> {
-    const poisoned = worldPoisonedError(this.executionState);
-    if (poisoned !== undefined) return err(poisoned);
+    const poisoned = this.poisonedResult();
+    if (poisoned !== undefined) return poisoned;
     if (isRelationshipTarget(component)) {
       return this.relationshipTargetWriteError(component, 'setArrayRange');
     }
     const record = this.liveSlot(entity);
     if (record < 0) return this.staleEntityFailure(entity, 'setArrayRange', component.name);
-    const arch = this.graph.archetypes[this.records.archetypeId[record] as number];
+    const arch = this.liveArchetype(record);
     const localId = componentId(component);
     if (arch === undefined || !archetypeHasComponent(arch, localId)) {
       return err(new ComponentNotPresentError(entity as number, component.name));
@@ -1607,18 +1603,13 @@ export class World {
     value: NoInfer<Partial<InputShapeOf<SchemaOf<C>>>>,
     markChanged = true,
   ): Result<void, EcsError> {
-    const poisoned = worldPoisonedError(this.executionState);
-    if (poisoned !== undefined) return err(poisoned);
+    const poisoned = this.poisonedResult();
+    if (poisoned !== undefined) return poisoned;
     if (isRelationshipTarget(component)) return this.relationshipTargetWriteError(component, 'set');
     // Per-frame writes: resolve the live record without an intermediate Result.
     const rec = this.liveSlot(entity);
-    if (rec < 0) return this.staleEntityFailure(entity, 'set', component.name);
-
-    const arch = this.graph.archetypes[this.records.archetypeId[rec] as number];
-    /* istanbul ignore next -- defensive: alive record always has valid archetypeId */
-    if (!arch) {
-      return this.staleEntityFailure(entity, 'set', component.name);
-    }
+    const arch = this.liveArchetype(rec);
+    if (arch === undefined) return this.staleEntityFailure(entity, 'set', component.name);
     const row = this.tableRow(rec);
     const definition = componentDefinition(component);
     const localId = definition.id;
@@ -1695,9 +1686,7 @@ export class World {
         const scalar = kind === 'number' || kind === 'bool' || kind === 'entity';
         changed ||= !scalar;
         const raw = captured?.[fieldName] ?? data[fieldName];
-        if (kind === 'number') col.view[row] = raw as number;
-        else if (kind === 'bool') col.view[row] = raw ? 1 : 0;
-        else if (kind === 'entity') col.view[row] = raw == null ? ENTITY_NULL_RAW : (raw as number);
+        if (scalar) writeScalarCell(col.view, row, kind, raw);
         else {
           if (plan.releases)
             this.releaseManagedFieldOnRow(arch, component, localId, row, fieldName);
@@ -1744,10 +1733,7 @@ export class World {
       const raw = data[fieldName];
       const view = col.view;
       const previous = view[row];
-      if (plan?.kind === 'bool') view[row] = raw ? 1 : 0;
-      else if (plan?.kind === 'entity')
-        view[row] = raw === null || raw === undefined ? ENTITY_NULL_RAW : (raw as number);
-      else view[row] = raw as number;
+      writeScalarCell(view, row, plan?.kind ?? 'number', raw);
       if (!changed) changed = !sameStoredValue(previous as number, view[row] as number);
     }
     if (markChanged && changed) this.markComponentChanged(entity, component);
@@ -1863,9 +1849,7 @@ export class World {
     entity: EntityHandle,
     componentData: ComponentData<S> & { component: C & WritableComponent<C> },
   ): Result<void, EcsError> {
-    const poisoned = worldPoisonedError(this.executionState);
-    if (poisoned !== undefined) return err(poisoned);
-    return this.addComponentCore(entity, componentData, false);
+    return this.poisonedResult() ?? this.addComponentCore(entity, componentData, false);
   }
 
   /**
@@ -1881,13 +1865,9 @@ export class World {
     resolveRequirements = true,
   ): Result<void, EcsError> {
     const rec = this.liveSlot(entity);
-    if (rec < 0)
+    let srcArch = this.liveArchetype(rec);
+    if (srcArch === undefined)
       return this.staleEntityFailure(entity, 'addComponent', componentData.component.name);
-    let srcArch = this.graph.archetypes[this.records.archetypeId[rec] as number];
-    /* istanbul ignore next -- defensive: alive record always has valid archetypeId */
-    if (!srcArch) {
-      return this.staleEntityFailure(entity, 'addComponent', componentData.component.name);
-    }
 
     const preflight = this.preflightComponentData('addComponent', entity, componentData);
     if (!preflight.ok) return preflight;
@@ -1916,15 +1896,14 @@ export class World {
       // captured above is no longer authoritative. Refresh it before the
       // requested component migration instead of removing a row from the
       // stale, already-empty table.
-      srcArch = this.graph.archetypes[this.records.archetypeId[rec] as number];
-      if (srcArch === undefined) {
+      srcArch = this.liveArchetype(rec);
+      if (srcArch === undefined)
         return this.staleEntityFailure(
           entity,
           'addComponent',
           component.name,
           this.records.generationOf(rec),
         );
-      }
     }
 
     // Generic component requirements are resolved once at the structural
@@ -1941,15 +1920,14 @@ export class World {
         // structural work still happens in one deterministic sequence.
         const added = this.addComponentCore(entity, requirement, internal, false);
         if (!added.ok) return added;
-        srcArch = this.graph.archetypes[this.records.archetypeId[rec] as number];
-        if (!srcArch) {
+        srcArch = this.liveArchetype(rec);
+        if (srcArch === undefined)
           return this.staleEntityFailure(
             entity,
             'addComponent',
             component.name,
             this.records.generationOf(rec),
           );
-        }
       }
     }
 
@@ -1967,7 +1945,7 @@ export class World {
       const removed = this.removeComponentCore(entity, component, false);
       if (!removed.ok) return removed;
       relationshipMirrorAdded = prepared.value;
-      srcArch = this.graph.archetypes[this.records.archetypeId[rec] as number];
+      srcArch = this.liveArchetype(rec);
       if (srcArch === undefined)
         return this.staleEntityFailure(entity, 'addComponent', component.name);
     }
@@ -2020,9 +1998,7 @@ export class World {
     entity: EntityHandle,
     component: C & WritableComponent<C>,
   ): Result<void, EcsError> {
-    const poisoned = worldPoisonedError(this.executionState);
-    if (poisoned !== undefined) return err(poisoned);
-    return this.removeComponentCore(entity, component, false);
+    return this.poisonedResult() ?? this.removeComponentCore(entity, component, false);
   }
 
   /**
@@ -2042,12 +2018,9 @@ export class World {
     if (protectedComponent !== undefined) return err(protectedComponent);
 
     const rec = this.liveSlot(entity);
-    if (rec < 0) return this.staleEntityFailure(entity, 'removeComponent', component.name);
-    const srcArch = this.graph.archetypes[this.records.archetypeId[rec] as number];
-    /* istanbul ignore next -- defensive: alive record always has valid archetypeId */
-    if (!srcArch) {
+    const srcArch = this.liveArchetype(rec);
+    if (srcArch === undefined)
       return this.staleEntityFailure(entity, 'removeComponent', component.name);
-    }
 
     // Check if entity has this component (using World-local ID).
     const localId = componentId(component);
@@ -2135,8 +2108,8 @@ export class World {
     entity: EntityHandle,
     componentDatas: ComponentData[],
   ): Result<void, EcsError> {
-    const poisoned = worldPoisonedError(this.executionState);
-    if (poisoned !== undefined) return err(poisoned);
+    const poisoned = this.poisonedResult();
+    if (poisoned !== undefined) return poisoned;
     const slot = entityIndex(entity);
     if (slot >= this.records.length || this.records.archetypeId[slot] !== -1) return ok(undefined);
 
@@ -2432,7 +2405,7 @@ export class World {
       if (plan.reference === 'asset' && raw != null && raw !== 0)
         this.assets?.retain(raw as number, plan.target).unwrap();
       if (plan.reference === 'shared' && raw !== 0)
-        this.retainSharedScalarHandle(raw as number, component.name, fieldName);
+        this.applyRefOp('shared-retain', raw as number, component.name, fieldName);
     }
   }
 
@@ -2461,14 +2434,8 @@ export class World {
       const plan = col.layout;
       const kind = plan.kind;
       const raw = value[fieldName];
-      if (kind === 'number') {
-        col.view[row] = raw as number;
-      } else if (kind === 'bool') {
-        col.view[row] = raw ? 1 : 0;
-      } else if (kind === 'entity') {
-        // M3 entity field: encode (slot, gen) into u32 column. `null`
-        // / undefined map to ENTITY_NULL_RAW sentinel.
-        col.view[row] = raw === null || raw === undefined ? ENTITY_NULL_RAW : (raw as number);
+      if (kind === 'number' || kind === 'bool' || kind === 'entity') {
+        writeScalarCell(col.view, row, kind, raw);
       } else {
         this.writeManagedField(col, component, row, fieldName, plan, raw);
       }
@@ -2505,12 +2472,13 @@ export class World {
       releaseAssetReference(this.assets, raw);
       return;
     }
-    if (kind === 'shared') {
-      this.releaseSharedRefHandle(raw, component.name, fieldName);
-      return;
-    }
-    if (kind === 'unique' || kind === 'string') {
-      this.releaseManagedRefHandle(raw, component.name, fieldName);
+    if (kind === 'shared' || kind === 'unique' || kind === 'string') {
+      this.applyRefOp(
+        kind === 'shared' ? 'shared-release' : 'unique-release',
+        raw,
+        component.name,
+        fieldName,
+      );
       return;
     }
     if (plan.array !== undefined) {
@@ -2519,8 +2487,7 @@ export class World {
         if (count > 0) {
           // Release handles while their inline row or variable cell is still live.
           const elements = borrowColumnArray(this.arrayStore, col, row, plan);
-          if (plan.reference === 'asset') this.releaseAssetArrayElements(elements);
-          else this.releaseSharedArrayElements(elements);
+          this.updateArrayRefElements(elements, plan.reference, false);
           if (plan.array.length !== undefined) elements.fill(0);
         }
       }
@@ -2528,53 +2495,27 @@ export class World {
     }
   }
 
-  /** Release one unique-ref handle; sentinel 0 is ignored. */
-  private releaseManagedRefHandle(
-    handleU32: number,
-    componentName: string,
-    fieldName: string,
-  ): void {
-    if (handleU32 === 0) return; // sentinel: skip silently.
-    const r = this.uniqueRefs.release(handleU32 as Handle<string, 'unique'>);
-    if (r.ok) return;
-    // Layer 3 routing: surface double-release as a structured error so AI
-    // users see {code, hint, expected, detail} on their handler. Severity
-    // defaults to Error so the chain continues; matchSeverity prints to
-    // console.error rather than throw.
-    const ctx: ErrorContext = {
-      systemName: `World.release (${componentName}.${fieldName})`,
-    };
-    this.routeError(r.error, ctx);
-  }
-
-  /** Release one shared-ref handle; only the empty sentinel is ignored. */
-  private releaseSharedRefHandle(
+  private applyRefOp(
+    op: 'unique-release' | 'shared-release' | 'shared-retain',
     handleU32: number,
     componentName: string,
     fieldName: string,
   ): void {
     if (handleU32 === 0) return;
-    const r = this.sharedRefs.release(toShared<string>(handleU32));
-    if (r.ok) return;
-    const ctx: ErrorContext = {
-      systemName: `World.release (${componentName}.${fieldName})`,
-    };
-    this.routeError(r.error, ctx);
-  }
-
-  /** Retain one shared-ref scalar handle for a World-owned field. */
-  private retainSharedScalarHandle(
-    handleU32: number,
-    componentName: string,
-    fieldName: string,
-  ): void {
-    if (handleU32 === 0) return;
-    const r = this.sharedRefs.retain(toShared<string>(handleU32));
-    if (r.ok) return;
-    const ctx: ErrorContext = {
-      systemName: `World.write (${componentName}.${fieldName} shared scalar retain)`,
-    };
-    this.routeError(r.error, ctx);
+    const result =
+      op === 'unique-release'
+        ? this.uniqueRefs.release(handleU32 as Handle<string, 'unique'>)
+        : op === 'shared-release'
+          ? this.sharedRefs.release(toShared<string>(handleU32))
+          : this.sharedRefs.retain(toShared<string>(handleU32));
+    if (!result.ok) {
+      this.routeError(result.error, {
+        systemName:
+          op === 'shared-retain'
+            ? `World.write (${componentName}.${fieldName} shared scalar retain)`
+            : `World.release (${componentName}.${fieldName})`,
+      });
+    }
   }
 
   /** Release a variable array / buffer cell and reset its location to empty. */
@@ -2687,31 +2628,29 @@ export class World {
     else destination.fill(0, start + copyCount, start + count);
 
     if ((metaKey === 'asset' || metaKey === 'shared') && copyCount > 0) {
-      const elements = destination.subarray(start, start + copyCount);
-      if (metaKey === 'asset') this.retainAssetArrayElements(elements);
-      else this.retainSharedArrayElements(elements);
+      this.updateArrayRefElements(destination.subarray(start, start + copyCount), metaKey, true);
     }
   }
 
-  private retainAssetArrayElements(elements: FieldView): void {
-    for (const handle of elements) if (handle !== 0) this.assets?.retain(handle).unwrap();
-  }
-
-  private releaseAssetArrayElements(elements: FieldView): void {
-    for (const handle of elements) releaseAssetReference(this.assets, handle);
-  }
-
-  private retainSharedArrayElements(elements: FieldView): void {
+  private updateArrayRefElements(
+    elements: FieldView,
+    reference: 'asset' | 'shared',
+    retain: boolean,
+  ): void {
     for (let i = 0; i < elements.length; i++) {
-      const raw = elements[i];
-      if (raw !== undefined) this.retainSharedScalarHandle(raw, 'array<shared<T>>', 'element');
-    }
-  }
-
-  private releaseSharedArrayElements(elements: FieldView): void {
-    for (let i = 0; i < elements.length; i++) {
-      const raw = elements[i];
-      if (raw !== undefined) this.releaseSharedRefHandle(raw, 'array<shared<T>>', 'element');
+      const handle = elements[i] as number;
+      if (handle === 0) continue;
+      if (reference === 'asset') {
+        if (retain) this.assets?.retain(handle).unwrap();
+        else releaseAssetReference(this.assets, handle);
+      } else {
+        this.applyRefOp(
+          retain ? 'shared-retain' : 'shared-release',
+          handle,
+          'array<shared<T>>',
+          'element',
+        );
+      }
     }
   }
 
@@ -2752,14 +2691,13 @@ export class World {
     entities: ReadonlySet<EntityHandle>,
     disabled: boolean,
   ): Result<void, EcsError> {
-    const poisoned = worldPoisonedError(this.executionState);
-    if (poisoned !== undefined) return err(poisoned);
+    const poisoned = this.poisonedResult();
+    if (poisoned !== undefined) return poisoned;
     const id = componentId(Disabled);
     const edges = new Map<Archetype, Archetype>();
     for (const entity of entities) {
-      const slot = this.liveSlot(entity);
-      const source = this.graph.archetypes[this.records.archetypeId[slot] as number];
-      if (slot < 0 || source === undefined)
+      const source = this.liveArchetype(this.liveSlot(entity));
+      if (source === undefined)
         return this.staleEntityFailure(entity, 'setDisabledBatch', Disabled.name);
       const hasDisabled = archetypeHasComponent(source, id);
       if (hasDisabled === disabled)
@@ -2936,8 +2874,8 @@ export class World {
     }
   ): Result<EntityHandle, EcsError>;
   spawn(...componentDatas: ComponentData[]): Result<EntityHandle, EcsError> {
-    const poisoned = worldPoisonedError(this.executionState);
-    if (poisoned !== undefined) return err(poisoned);
+    const poisoned = this.poisonedResult();
+    if (poisoned !== undefined) return poisoned;
     componentDatas = expandComponentRequirements(componentDatas);
     for (let index = 0; index < componentDatas.length; index++) {
       const data = componentDatas[index] as ComponentData;
@@ -2954,15 +2892,13 @@ export class World {
   /** Despawn a live entity and release owned fields. Stale handles are harmless.
    * Linked relationship children are removed as part of the same lifecycle operation. */
   despawn(entity: EntityHandle): Result<void, EcsError> {
-    const poisoned = worldPoisonedError(this.executionState);
-    if (poisoned !== undefined) return err(poisoned);
-    return this.despawnEntity(entity, false);
+    return this.poisonedResult() ?? this.despawnEntity(entity, false);
   }
 
   /** Despawn every live entity through the normal lifecycle and ref cleanup path. */
   despawnAll(): Result<void, EcsError> {
-    const poisoned = worldPoisonedError(this.executionState);
-    if (poisoned !== undefined) return err(poisoned);
+    const poisoned = this.poisonedResult();
+    if (poisoned !== undefined) return poisoned;
     const entities: EntityHandle[] = [];
     for (let index = 0; index < this.records.length; index += 1) {
       if ((this.records.archetypeId[index] as number) >= 0) {
@@ -3001,8 +2937,8 @@ export class World {
     child: EntityHandle,
     component: Component<string, S>,
   ): Result<void, EcsError> {
-    const poisoned = worldPoisonedError(this.executionState);
-    if (poisoned !== undefined) return err(poisoned);
+    const poisoned = this.poisonedResult();
+    if (poisoned !== undefined) return poisoned;
     const childResult = this.lookupAlive(child, 'removeChild', component.name);
     if (!childResult.ok) return childResult;
 
@@ -3042,8 +2978,8 @@ export class World {
     component: Component<string, S>,
     data: Partial<InputShapeOf<S>>,
   ): Result<void, EcsError> {
-    const poisoned = worldPoisonedError(this.executionState);
-    if (poisoned !== undefined) return err(poisoned);
+    const poisoned = this.poisonedResult();
+    if (poisoned !== undefined) return poisoned;
     const role = relationshipRole(component);
     if (role?.kind !== 'source')
       return err(new ComponentNotPresentError(child as number, component.name));

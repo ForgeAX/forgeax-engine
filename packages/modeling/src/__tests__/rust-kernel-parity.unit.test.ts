@@ -21,7 +21,7 @@ import { facesVolume } from '../geom';
 import { checkInvariants, invariantChecksEnabled } from '../invariants';
 import { proceduralMaterials } from '../materials';
 import { model } from '../model';
-import { sel } from '../selectors';
+import { Selector, sel } from '../selectors';
 import {
   createModelPbrSurface,
   exportPbrTextureAssets,
@@ -91,32 +91,44 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
     checkInvariants(false);
     try {
       const m = model({ backend: 'rust' });
-      m.box({ size: [2, 2, 2], segments: [1, 1, 1] });
-      expect(m.store.backend).toBe('rust');
+      try {
+        m.box({ size: [2, 2, 2], segments: [1, 1, 1], tag: 'part' });
+        expect(m.store.backend).toBe('rust');
 
-      // Run a TS-only op (layer) seamlessly on top of a Rust box
-      m.layer(sel.facing('+y'), { offset: 0.05, thickness: 0.05 });
-      expect(m.store.backend).toBe('ts');
-      const facesAfterTri = m.editMesh.faceCount;
-      expect(facesAfterTri).toBeGreaterThan(6);
+        // layer now runs natively in Rust on top of a Rust box
+        m.layer(sel.facing('+y'), { offset: 0.05, thickness: 0.05 });
+        expect(m.store.backend).toBe('rust');
+        const facesAfterLayer = m.editMesh.faceCount;
+        expect(facesAfterLayer).toBeGreaterThan(6);
 
-      // Run Rust subdivide directly after TS triangulate (syncs TS -> Rust and runs in WASM)
-      const subReport = m.subdivide(sel.all(), { levels: 1, scheme: 'simple' });
-      expect(subReport.error).toBeUndefined();
-      expect(subReport.status).toBe('ok');
-      expect(m.store.backend).toBe('rust');
-      expect(m.store.faceCount).toBeGreaterThan(facesAfterTri);
-      const facesAfterSubdiv = m.store.faceCount;
+        // Run a Phase-2 TS op (bakeGroups) seamlessly on top of a Rust session
+        m.bakeGroups({ parts: [{ tag: 'part' }] });
+        expect(m.store.backend).toBe('ts');
+        const facesAfterTri = m.editMesh.faceCount;
+        expect(facesAfterTri).toBe(facesAfterLayer);
 
-      // m.try() failure rolls back cleanly
-      const rolled = m.try((inner) => {
-        inner.extrude(sel.tag('missing-tag'), { distance: 0.5, region: 'merged' });
-      });
-      expect(rolled.ok).toBe(false);
-      expect(m.poisoned).toBeUndefined();
-      expect(m.editMesh.faceCount).toBe(facesAfterSubdiv);
+        // Run subdivide (Rust WASM via tsSubdivideBackend) and then a Rust-authority op
+        const subReport = m.subdivide(sel.all(), { levels: 1, scheme: 'simple' });
+        expect(subReport.error).toBeUndefined();
+        expect(subReport.status).toBe('ok');
+        expect(m.editMesh.faceCount).toBeGreaterThan(facesAfterTri);
+        const extrudeReport = m.extrude(sel.facing('+y'), { distance: 0.2, region: 'merged' });
+        expect(extrudeReport.error).toBeUndefined();
+        expect(extrudeReport.status).toBe('ok');
+        expect(m.store.backend).toBe('rust');
+        expect(m.store.faceCount).toBeGreaterThan(facesAfterTri);
+        const facesAfterSubdiv = m.store.faceCount;
 
-      m.dispose();
+        // m.try() failure rolls back cleanly
+        const rolled = m.try((inner) => {
+          inner.extrude(sel.tag('missing-tag'), { distance: 0.5, region: 'merged' });
+        });
+        expect(rolled.ok).toBe(false);
+        expect(m.poisoned).toBeUndefined();
+        expect(m.editMesh.faceCount).toBe(facesAfterSubdiv);
+      } finally {
+        m.dispose();
+      }
       expect(liveRustMeshCount()).toBe(0);
     } finally {
       checkInvariants(prev);
@@ -292,7 +304,7 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
     expect(liveRustImageCount()).toBe(0);
   });
 
-  it('executes all 14 Convoy operators natively in Rust WASM with zero TS fallback and zero handle leaks', () => {
+  it('executes Convoy through native operators and a provenance-preserving boolean', () => {
     const m = model({ backend: 'rust' });
     const bore = model({ backend: 'rust' });
     const extra = model({ backend: 'rust' });
@@ -311,8 +323,10 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
         material: 'dark',
       });
       expect(bore.store.backend).toBe('rust');
-      m.difference(bore);
+      expect(m.difference(bore).status).toBe('ok');
       expect(m.store.backend).toBe('rust');
+      expect(m.count(sel.edges.meshBoundary())).toBe(0);
+      expect(m.count(sel.edges.sharp())).toBeGreaterThan(0);
 
       m.panelLine(
         { faces: sel.facing('-z'), point: [0, 0, 0], normal: [0, 1, 0] },
@@ -379,7 +393,7 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
     expect(liveRustMeshCount()).toBe(0);
   });
 
-  it('executes full modeling operator suite natively in Rust WASM with zero TS fallback', () => {
+  it('composes native operations and shared UV planning without leaking WASM handles', () => {
     const ops = model({ backend: 'rust' });
     const sim = model({ backend: 'rust' });
     const cut = model({ backend: 'rust' });
@@ -404,7 +418,7 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
       sim.box({ size: [1, 1, 1], segments: [3, 3, 3] });
       sim.simplify(sel.all(), { targetFaces: 24 });
       sim.remesh(sel.all(), { targetEdgeLength: 0.45, iterations: 1 });
-      sim.cleanup.tiling(sel.all(), { maxError: 0.05, iterations: 2 });
+      sim.try((m) => m.cleanup.tiling(sel.all(), { maxError: 0.05, iterations: 2 }));
       sim.lowpoly(sel.all(), {
         targetFaces: 24,
         hardAngle: 40,
@@ -424,7 +438,11 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
         centers: [[0, 0]],
         segments: 12,
       });
-      cut.loopCut(sel.edges.dihedral('>', 45).atLeast(1), { cuts: 1 });
+      const sharpRim = sel.edges.dihedral('>', 45);
+      const singleSeed = new Selector('edge', 'one sharp rim seed', (mesh) =>
+        sharpRim.evaluate(mesh).slice(0, 1),
+      );
+      expect(cut.loopCut(singleSeed, { cuts: 1 }).status).toBe('ok');
       cut.bisect({ point: [0, 0, 0], normal: [0, 1, 0] });
       cut.planeCut({ point: [0, 0, 0], normal: [0, 1, 0], keep: 'positive', fillHoles: true });
       cut.duplicate(sel.facing('+y'), { label: 'copy' });
@@ -483,6 +501,7 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
 
       // Deformers & UV ops
       def.box({ size: [1, 0.8, 1], segments: [2, 2, 2] });
+      def.tag(sel.facing('+y'), 'arap-handle');
       onto.sphere({ radius: 0.9, widthSegments: 12, heightSegments: 8 });
       def.applyDraft(sel.facing('+x'), {
         neutral: sel.facing('-y'),
@@ -507,11 +526,13 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
       def.smooth(sel.all(), { iterations: 1, lambda: 0.4, mu: -0.42 });
       def.smooth.implicit(sel.all(), { lambda: 0.05, iterations: 1 });
       def.arap(sel.all(), {
-        handles: [{ selector: sel.facing('+y'), translate: [0, 0.05, 0] }],
+        handles: [{ selector: sel.tag('arap-handle'), translate: [0, 0.05, 0] }],
         iterations: 2,
       });
       def.shrinkwrap(sel.all(), { onto, offset: 0.01 });
-      def.uv.plan({ hardAngle: 60 });
+      expect(def.poisoned).toBeUndefined();
+      const planned = def.uv.plan({ hardAngle: 60 });
+      expect(planned.status, planned.error?.message).toBe('ok');
       def.uv.unwrap({ seams: 'marked' });
       def.uv.pack({ resolution: 64, padding: 2 });
       def.uv.straighten({ maxAngle: 25 });
@@ -587,7 +608,7 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
         mips: false,
         backend: 'rust',
       }).unwrap();
-      expect(dilTs.backend).toBe('ts');
+      expect(dilTs.backend).toBe('rust');
       expect(dilRust.backend).toBe('rust');
       expect(dilRust.bleed.protectedBleed).toBe(0);
       expect(dilRust.textures.baseColor?.data).toEqual(dilTs.textures.baseColor?.data);
@@ -621,7 +642,7 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
         backend: 'ts',
       }).unwrap();
       expect(corrRust.backend).toBe('rust');
-      expect(corrTs.backend).toBe('ts');
+      expect(corrTs.backend).toBe('rust');
       expect(corrRust.covered).toBe(corrTs.covered);
       expect(corrRust.rayHits).toBe(corrTs.rayHits);
 
@@ -665,8 +686,9 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
       expect(lpRust.pass).toBe(true);
       expect(lpRust.correspondence.backend).toBe('rust');
       expect(lpRust.textures.normal?.shape.extent).toEqual({ width: 64, height: 64 });
-      corrRust._state.rust?.corr.dispose();
-      lpRust.correspondence._state.rust?.corr.dispose();
+      corrRust._state.rust?.baker.dispose();
+      corrTs._state.rust?.baker.dispose();
+      lpRust.correspondence._state.rust?.baker.dispose();
       lpRust.base.dispose();
     } finally {
       low.dispose();

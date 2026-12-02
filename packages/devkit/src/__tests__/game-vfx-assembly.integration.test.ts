@@ -8,7 +8,7 @@ import { AssetRegistry, assetsPlugin } from '@forgeax/engine-assets-runtime';
 import { createWorldContext, World } from '@forgeax/engine-ecs';
 import type { Plugin } from '@forgeax/engine-plugin';
 import { ShaderRegistry } from '@forgeax/engine-shader';
-import { VFX_GPU_RUNTIME_RESOURCE_KEY } from '@forgeax/engine-vfx';
+import { ParticleEffectPlayer, VFX_GPU_RUNTIME_RESOURCE_KEY } from '@forgeax/engine-vfx';
 import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
 import { transformWithOxc } from 'vite';
 import { expect, it } from 'vitest';
@@ -177,7 +177,7 @@ it.each([
     const assemblySource = await readFile(resolve(generated, 'game-vfx.ts'), 'utf8');
     const code = (
       await transformWithOxc(
-        assemblySource.replace(/^import .*;\n/, '').replace('export function', 'function'),
+        assemblySource.replace(/^import .*;\n/gm, '').replace('export function', 'function'),
         'game-vfx.ts',
         { lang: 'ts' },
       )
@@ -189,6 +189,7 @@ it.each([
     };
     const createGameVfx = runInNewContext(`${code}\ncreateGameVfx`, {
       createVfxRuntimeHost: captureRuntimeHost,
+      ParticleEffectPlayer,
     });
     expect(createGameVfx().feature.viewGraph).toBe('transient');
     expect(capturedOptions.at(-1)?.instanceArenas).toBe(true);
@@ -370,6 +371,8 @@ it.each([
     const context = await createWorldContext(world, [assetsPlugin(assets), plugin]);
     try {
       expect(world.hasResource(VFX_GPU_RUNTIME_RESOURCE_KEY)).toBe(true);
+      // A scene that authors a player must find its schema: the plugin owns the vocabulary.
+      expect(world.components.resolve('ParticleEffectPlayer')).toBe(ParticleEffectPlayer);
       const selectedView = {
         position: new Float32Array([3, 4, 5]),
         right: new Float32Array([1, 0, 0]),

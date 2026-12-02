@@ -1,15 +1,14 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { type ModelingError, modelingError } from '../errors';
+import { ok, type Result } from '@forgeax/engine-types';
+import { invalidArgument, type ModelingError } from '../errors';
 import type { Tuple3 } from '../geom';
 import { model } from '../model';
 import type { Point2 } from '../primitives';
 import { sel } from '../selectors';
 import {
-  checkAll,
+  checkRanges,
   circle,
   degrees,
   finishPart,
-  inRange,
   type Range,
   type RecipeNaming,
   type RecipePart,
@@ -53,11 +52,11 @@ export function pawl(options: PawlOptions): Result<RecipePart, ModelingError> {
   const name = options.name ?? 'pawl';
   const { length, width, thickness } = options;
   const pivotRadius = options.pivotRadius ?? 0.6 * width;
-  const checked = checkAll([
-    () => inRange('width', width, PAWL_RANGES.width),
-    () => inRange('length', length, scaled(width, PAWL_RANGES.lengthWidths)),
-    () => inRange('thickness', thickness, scaled(width, PAWL_RANGES.thicknessWidths)),
-    () => inRange('pivotRadius', pivotRadius, scaled(width, PAWL_RANGES.pivotWidths)),
+  const checked = checkRanges([
+    ['width', width, PAWL_RANGES.width],
+    ['length', length, scaled(width, PAWL_RANGES.lengthWidths)],
+    ['thickness', thickness, scaled(width, PAWL_RANGES.thicknessWidths)],
+    ['pivotRadius', pivotRadius, scaled(width, PAWL_RANGES.pivotWidths)],
   ]);
   if (!checked.ok) return checked;
   const half = width / 2;
@@ -105,13 +104,10 @@ export function ratchetPawlAngle(
   if (!l.ok) return l;
   const beta = restingAngle(l.value, (wheelAngle * Math.PI) / 180);
   if (beta === undefined) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'the pawl finds no resting contact on the wheel at this angle',
-        { wheelAngle, teeth: options.teeth, toothDepth: options.toothDepth },
-        'use fewer teeth, a shallower tooth or a smaller land',
-      ),
+    return invalidArgument(
+      'the pawl finds no resting contact on the wheel at this angle',
+      { wheelAngle, teeth: options.teeth, toothDepth: options.toothDepth },
+      'use fewer teeth, a shallower tooth or a smaller land',
     );
   }
   return ok(degrees(beta));

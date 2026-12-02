@@ -2,6 +2,7 @@
 // field and extraction) and M5 (QuadriFlow rounding). Producers fill these records; consumers read
 // only the arrays below and the matching helpers in this file, never solver internals.
 
+import { dot } from '../geom';
 import type { TriMesh } from './trimesh';
 
 /** Where a field stores its samples: one per triangle or one per mesh vertex. */
@@ -119,10 +120,6 @@ export function matchExtrinsic(
 }
 
 type Vec3 = readonly [number, number, number];
-
-function dot(a: Vec3, b: Vec3): number {
-  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
 
 function axpy(o: Vec3, a: Vec3, sa: number, b: Vec3, sb: number): [number, number, number] {
   return [o[0] + a[0] * sa + b[0] * sb, o[1] + a[1] * sa + b[1] * sb, o[2] + a[2] * sa + b[2] * sb];

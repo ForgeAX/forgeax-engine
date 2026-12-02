@@ -1,8 +1,8 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { cos, hypot2, sin } from '../dmath';
 import type { ModelingError } from '../errors';
 import { basisFunctions, curvePoint, findSpan, type NurbsCurve, solve } from '../nurbs';
-import { brepError } from './types';
+import { brepFail } from './types';
 
 const TWO_PI = 2 * Math.PI;
 const QUARTER = Math.PI / 2;
@@ -204,12 +204,10 @@ export function ringTrimCurve(
       });
     }
   }
-  return err(
-    brepError('brep-tol-exceeded', 'a ring trim fit within tol * RING_FIT_SAFETY', {
-      measured: last,
-      tol,
-      radius,
-      subdivisions: lastRung,
-    }),
-  );
+  return brepFail('brep-tol-exceeded', 'a ring trim fit within tol * RING_FIT_SAFETY', {
+    measured: last,
+    tol,
+    radius,
+    subdivisions: lastRung,
+  });
 }

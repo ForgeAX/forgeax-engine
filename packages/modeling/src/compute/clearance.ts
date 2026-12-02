@@ -3,59 +3,74 @@ import { pointTriangleDistance, triangleContact } from '../intersect';
 
 type P = readonly [number, number, number];
 
-/** Closest distance between segments pq and rs. */
-function segmentDistance(p: P, q: P, r: P, s: P): number {
-  const d1: Tuple3 = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
-  const d2: Tuple3 = [s[0] - r[0], s[1] - r[1], s[2] - r[2]];
-  const w: Tuple3 = [p[0] - r[0], p[1] - r[1], p[2] - r[2]];
-  const a = d1[0] * d1[0] + d1[1] * d1[1] + d1[2] * d1[2];
-  const e = d2[0] * d2[0] + d2[1] * d2[1] + d2[2] * d2[2];
-  const f = d2[0] * w[0] + d2[1] * w[1] + d2[2] * w[2];
-  let sc = 0;
-  let tc = 0;
+/** Squared distance between segments pq and rs (closest points clamped to both). */
+function segmentSeparation2(p: P, q: P, r: P, s: P): number {
+  const d1x = q[0] - p[0];
+  const d1y = q[1] - p[1];
+  const d1z = q[2] - p[2];
+  const d2x = s[0] - r[0];
+  const d2y = s[1] - r[1];
+  const d2z = s[2] - r[2];
+  const wx = p[0] - r[0];
+  const wy = p[1] - r[1];
+  const wz = p[2] - r[2];
+  const a = d1x * d1x + d1y * d1y + d1z * d1z;
+  const e = d2x * d2x + d2y * d2y + d2z * d2z;
+  const f = d2x * wx + d2y * wy + d2z * wz;
+  let t1 = 0;
+  let t2 = 0;
   if (a <= 0 && e <= 0) {
-    sc = 0;
-    tc = 0;
+    t1 = 0;
+    t2 = 0;
   } else if (a <= 0) {
-    tc = Math.min(1, Math.max(0, f / e));
+    t2 = Math.min(1, Math.max(0, f / e));
   } else {
-    const c = d1[0] * w[0] + d1[1] * w[1] + d1[2] * w[2];
+    const c = d1x * wx + d1y * wy + d1z * wz;
     if (e <= 0) {
-      sc = Math.min(1, Math.max(0, -c / a));
+      t1 = Math.min(1, Math.max(0, -c / a));
     } else {
-      const b = d1[0] * d2[0] + d1[1] * d2[1] + d1[2] * d2[2];
+      const b = d1x * d2x + d1y * d2y + d1z * d2z;
       const denom = a * e - b * b;
-      sc = denom > 0 ? Math.min(1, Math.max(0, (b * f - c * e) / denom)) : 0;
-      tc = (b * sc + f) / e;
-      if (tc < 0) {
-        tc = 0;
-        sc = Math.min(1, Math.max(0, -c / a));
-      } else if (tc > 1) {
-        tc = 1;
-        sc = Math.min(1, Math.max(0, (b - c) / a));
+      t1 = denom > 0 ? Math.min(1, Math.max(0, (b * f - c * e) / denom)) : 0;
+      t2 = (b * t1 + f) / e;
+      if (t2 < 0) {
+        t2 = 0;
+        t1 = Math.min(1, Math.max(0, -c / a));
+      } else if (t2 > 1) {
+        t2 = 1;
+        t1 = Math.min(1, Math.max(0, (b - c) / a));
       }
     }
   }
-  const x = w[0] + d1[0] * sc - d2[0] * tc;
-  const y = w[1] + d1[1] * sc - d2[1] * tc;
-  const z = w[2] + d1[2] * sc - d2[2] * tc;
-  return Math.sqrt(x * x + y * y + z * z);
+  const x = wx + d1x * t1 - d2x * t2;
+  const y = wy + d1y * t1 - d2y * t2;
+  const z = wz + d1z * t1 - d2z * t2;
+  return x * x + y * y + z * z;
 }
 
-/** Distance between two triangles that share no vertex (0 when they touch or cross). */
+/** Minimum squared edge-to-edge separation. The caller owns contact classification and vertex projection. */
+export function closestTriangleEdges2(t1: readonly P[], t2: readonly P[]): number {
+  let best = Infinity;
+  for (let i = 0; i < 3; i++) {
+    const a = t1[i] as P,
+      b = t1[(i + 1) % 3] as P;
+    for (let j = 0; j < 3; j++)
+      best = Math.min(best, segmentSeparation2(a, b, t2[j] as P, t2[(j + 1) % 3] as P));
+  }
+  return best;
+}
+
+/** Clearance of unconnected triangles; the projected plane distance keeps coplanar shell constraints exact. */
 export function triangleDistance(t1: readonly P[], t2: readonly P[]): number {
   if (triangleContact(t1, t2) !== 'none') return 0;
-  let d = Infinity;
-  for (let i = 0; i < 3; i++) {
-    d = Math.min(d, pointTriangleDistance(t1[i] as P, t2), pointTriangleDistance(t2[i] as P, t1));
-    for (let j = 0; j < 3; j++) {
-      d = Math.min(
-        d,
-        segmentDistance(t1[i] as P, t1[(i + 1) % 3] as P, t2[j] as P, t2[(j + 1) % 3] as P),
-      );
-    }
-  }
-  return d;
+  let distance = Math.sqrt(closestTriangleEdges2(t1, t2));
+  for (let i = 0; i < 3; i++)
+    distance = Math.min(
+      distance,
+      pointTriangleDistance(t1[i] as P, t2),
+      pointTriangleDistance(t2[i] as P, t1),
+    );
+  return distance;
 }
 
 /**
@@ -66,8 +81,8 @@ export function triangleDistance(t1: readonly P[], t2: readonly P[]): number {
  */
 export class ClearanceGrid {
   private readonly cells = new Map<number, Set<number>>();
-  private readonly at = new Map<number, number[]>();
-  private readonly box = new Map<number, [Tuple3, Tuple3]>();
+  private readonly entries = new Map<number, { keys: number[]; lo: Tuple3; hi: Tuple3 }>();
+  blocked = 0;
 
   private readonly position: (v: number) => Tuple3;
   /** Corners of triangle id, or undefined once it is gone. */
@@ -119,19 +134,38 @@ export class ClearanceGrid {
       0,
     );
     const keys = this.keys(lo, hi);
-    this.box.set(id, [lo, hi]);
+    this.entries.set(id, { keys, lo, hi });
     for (const key of keys) {
       const set = this.cells.get(key);
       if (set === undefined) this.cells.set(key, new Set([id]));
       else set.add(id);
     }
-    this.at.set(id, keys);
   }
 
   remove(id: number): void {
-    for (const key of this.at.get(id) ?? []) this.cells.get(key)?.delete(id);
-    this.at.delete(id);
-    this.box.delete(id);
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    for (const key of entry.keys) {
+      const members = this.cells.get(key);
+      if (members?.delete(id) && members.size === 0) this.cells.delete(key);
+    }
+    this.entries.delete(id);
+  }
+
+  refresh(before: readonly number[], after: Iterable<number>): void {
+    for (const id of before) this.remove(id);
+    for (const id of after) this.insert(id);
+  }
+
+  rejects(
+    before: readonly number[],
+    after: readonly (readonly number[])[],
+    position: (id: number) => Tuple3,
+  ): boolean {
+    return !this.allows(
+      before,
+      after.map((corners) => ({ corners, points: corners.map(position) })),
+    );
   }
 
   /**
@@ -156,13 +190,13 @@ export class ClearanceGrid {
       for (const id of this.cells.get(key) ?? []) {
         if (own.has(id) || seen.has(id)) continue;
         seen.add(id);
-        const box = this.box.get(id);
+        const box = this.entries.get(id);
         if (
           box === undefined ||
           [0, 1, 2].some(
             (d) =>
-              (box[0][d] as number) > (hi[d] as number) ||
-              (box[1][d] as number) < (lo[d] as number),
+              (box.lo[d] as number) > (hi[d] as number) ||
+              (box.hi[d] as number) < (lo[d] as number),
           )
         )
           continue;
@@ -178,7 +212,10 @@ export class ClearanceGrid {
         let prev = Infinity;
         for (const t of old)
           if (apart(t)) prev = Math.min(prev, triangleDistance(t.points, points));
-        if (next < prev) return false;
+        if (next < prev) {
+          this.blocked++;
+          return false;
+        }
       }
     }
     return true;

@@ -1,7 +1,10 @@
 import type { VideoAsset } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
-import { videoContribution } from '../video-loader';
-import { probeVideoHighPerfUpload, type VideoCapabilityDevice } from '../video-player-system';
+import {
+  probeVideoHighPerfUpload,
+  type VideoCapabilityDevice,
+  videoContribution,
+} from '../video-source-provider';
 
 function decode(url: unknown) {
   return videoContribution.decoder.decode({

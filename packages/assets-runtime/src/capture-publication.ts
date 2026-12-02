@@ -18,6 +18,7 @@ import {
   type PluginAssetDefinition,
   type PluginBuildTarget,
   type Result,
+  sha256Async,
 } from '@forgeax/engine-types';
 import type { AssetRegistry } from './asset-registry.js';
 import type { CatalogSource } from './catalog-source.js';
@@ -29,6 +30,26 @@ import { resolveCatalogAssetUrl } from './registry/catalog.js';
 
 // Matches the AssetGraph read bound so one capture cannot monopolize the host connection pool.
 const CAPTURE_READ_CONCURRENCY = 8;
+
+function captureCatalogRows(
+  selected: CatalogEntry,
+  entries: readonly CatalogEntry[],
+  source: CatalogSource,
+) {
+  const { row, rows } = structuredClone({
+    row: selected,
+    rows: entries.filter((entry) => entry.packageUrl === selected.packageUrl),
+  });
+  // Siblings share their publication proof. Normalize each privately owned locator once.
+  const locators = new Set(rows.map((entry) => entry.publication?.current));
+  locators.add(row.publication?.current);
+  for (const locator of locators)
+    if (locator)
+      Object.assign(locator, {
+        packageUrl: resolveCatalogAssetUrl({ packIndexUrl: source.url }, locator.packageUrl),
+      });
+  return { row, rows };
+}
 
 /** Capture one complete publication; replay must still pass the normal domain loaders. */
 export async function captureAssetPublication(
@@ -53,26 +74,7 @@ export async function captureAssetPublication(
   try {
     options.signal?.throwIfAborted();
     // Freeze metadata and the source-owned byte lease before the first asynchronous boundary.
-    const normalize = (entry: CatalogEntry): CatalogEntry => {
-      const row = structuredClone(entry);
-      const publication = row.publication;
-      if (!publication?.current) return row;
-      return {
-        ...row,
-        publication: {
-          ...publication,
-          current: {
-            ...publication.current,
-            packageUrl: resolveCatalogAssetUrl(
-              { packIndexUrl: source.url },
-              publication.current.packageUrl,
-            ),
-          },
-        },
-      };
-    };
-    const row = normalize(selected);
-    const rows = entries.filter((entry) => entry.packageUrl === row.packageUrl).map(normalize);
+    const { row, rows } = captureCatalogRows(selected, entries, source);
     const bound = source.openPackage?.(row.packageUrl) ?? fetcher;
     const scopeId = source.expectedScope?.scopeId;
     const projections = (options.executions ?? []).map((projection) => ({
@@ -150,13 +152,8 @@ export async function captureAssetPublication(
             )
               throw new TypeError(`plugin program publication differs ${asset.guid}`);
           } else {
-            const bytes = new Uint8Array(
-              await crypto.subtle.digest(
-                'SHA-256',
-                new TextEncoder().encode(JSON.stringify(asset.payload)),
-              ),
-            );
-            const digest = `sha256:${Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
+            const bytes = new TextEncoder().encode(JSON.stringify(asset.payload));
+            const digest = `sha256:${await sha256Async(bytes)}`;
             if (evidence.revision !== publication.sourceRevision || evidence.digest !== digest)
               throw new TypeError(`plugin program source differs ${asset.guid}`);
           }

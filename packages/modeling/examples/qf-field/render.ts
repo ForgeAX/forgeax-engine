@@ -3,7 +3,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { filletBox } from '../../src/brep/fillet-box.ts';
+import { filletBox } from '../../src/brep/fillet.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import { constrainedFaceField } from '../../src/quad/constrained-field.ts';
 import {

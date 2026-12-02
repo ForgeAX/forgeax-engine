@@ -75,6 +75,25 @@ const normals = (m: Model) => {
   return Array.from(out.value.mesh.attributes.normal as Float32Array);
 };
 
+describe('Rust UV projection', () => {
+  it('reports flat planar UVs on both mesh storage paths and keeps an existing mesh reference live', () => {
+    for (const keepEditableView of [true, false]) {
+      const m = model({ backend: 'ts' });
+      try {
+        m.plane({ width: 1, height: 1 });
+        const view = keepEditableView ? m.editMesh : undefined;
+        const r = m.uv.project({ mode: 'planar', axis: 'x', scale: 1 });
+        expect(r.roles).toEqual({ projected: 1 });
+        expect(r.diagnostics?.[0]?.detail).toEqual({ faces: 1 });
+        if (view === undefined) expect(m.store.backend).toBe('rust');
+        else expect(view.channels.has('uv0')).toBe(true);
+      } finally {
+        m.dispose();
+      }
+    }
+  });
+});
+
 describe('uv.lightmap', () => {
   it('packs a unique unit-square uv1 from overlapping uv0 islands and leaves uv0 alone', () => {
     const m = tiled();

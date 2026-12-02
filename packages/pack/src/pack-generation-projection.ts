@@ -1,8 +1,13 @@
 import ts from 'typescript';
 import {
+  isDynamicImportCall,
   type PackAuthoringDeclaration,
   packSourceFailure,
+  parseSourceAst,
   readPackAuthoringDeclaration,
+  staticModuleSpecifier,
+  transformSourceAst,
+  walkSourceAst,
 } from './pack-authoring-literals.js';
 
 // These entry points contain pure authoring vocabulary/factories, with no filesystem or module loader.
@@ -126,7 +131,7 @@ export function projectPackGenerationModules(
     const parsed = readPackAuthoringDeclaration(path, source);
     const metadata = path === entry ? declaration : parsed.ok ? parsed.value : undefined;
     const executable = metadata?.generationSource ?? source;
-    const file = ts.createSourceFile(path, executable, ts.ScriptTarget.Latest, true);
+    const file = parseSourceAst(path, executable);
     // The reason leads the hint, so a clipped one-line summary still names it.
     const reject = (reason: string): never => {
       throw {
@@ -135,25 +140,26 @@ export function projectPackGenerationModules(
         hint: reason,
       };
     };
-    const visit = (node: ts.Node): void => {
-      if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
-        const specifier = node.moduleSpecifier;
-        if (specifier && ts.isStringLiteral(specifier)) {
-          const packageName = /^@forgeax\/engine(?:\/|-)([^/]+)$/.exec(specifier.text)?.[1];
-          const allowed = packageName ? namedImports[packageName] : undefined;
-          if (allowed) {
-            const reason = namedImportRejection(node, specifier.text, allowed);
-            if (reason) reject(reason);
-          } else if (
-            specifier.text.includes('?') ||
-            (!specifier.text.startsWith('.') && !imports.has(specifier.text))
-          )
-            reject(`import ${specifier.text} is not a pure generation dependency`);
-        }
+    walkSourceAst(file, (node) => {
+      const specifier = staticModuleSpecifier(node);
+      if (
+        specifier !== undefined &&
+        (ts.isImportDeclaration(node) || ts.isExportDeclaration(node))
+      ) {
+        const packageName = /^@forgeax\/engine(?:\/|-)([^/]+)$/.exec(specifier)?.[1];
+        const allowed = packageName ? namedImports[packageName] : undefined;
+        if (allowed) {
+          const reason = namedImportRejection(node, specifier, allowed);
+          if (reason) reject(reason);
+        } else if (
+          specifier.includes('?') ||
+          (!specifier.startsWith('.') && !imports.has(specifier))
+        )
+          reject(`import ${specifier} is not a pure generation dependency`);
       }
       if (ts.isImportEqualsDeclaration(node) || ts.isMetaProperty(node))
         reject('module self-reading is unavailable');
-      if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword)
+      if (isDynamicImportCall(node))
         reject('declare dependencies with static imports or readByGuid');
       if (ts.isIdentifier(node) && ambient.has(node.text))
         reject(`ambient ${node.text} is unavailable`);
@@ -161,14 +167,13 @@ export function projectPackGenerationModules(
         reject('reflection and reserved generation helpers are unavailable');
       if (ts.isStringLiteral(node) && reflection.has(node.text))
         reject('dynamic code construction is unavailable');
-      ts.forEachChild(node, visit);
-    };
-    visit(file);
+    });
     // Dynamic indexing remains useful for generated arrays. A runtime number
     // guard closes computed-property escapes without attempting JS type inference.
     // Named object fields use explicit static keys in the opt-in generation surface.
     let guarded = false;
-    const transformed = ts.transform(file, [
+    const printed = transformSourceAst(
+      file,
       (context) => (root) => {
         const rewrite: ts.Visitor = (node) => {
           const child = ts.visitEachChild(node, rewrite, context);
@@ -191,16 +196,12 @@ export function projectPackGenerationModules(
         };
         return ts.visitNode(root, rewrite) as ts.SourceFile;
       },
-    ]);
-    try {
-      const transformedFile = transformed.transformed[0];
-      if (!transformedFile) throw new TypeError('Missing generation source projection');
-      projected[path] = guarded
-        ? `function ${indexGuard}(value) { if (typeof value !== 'number') throw new TypeError('Live Pack generation permits numeric dynamic indices only; use static keys for objects'); return value; }\n${ts.createPrinter().printFile(transformedFile)}`
-        : executable;
-    } finally {
-      transformed.dispose();
-    }
+      undefined,
+      'Missing generation source projection',
+    );
+    projected[path] = guarded
+      ? `function ${indexGuard}(value) { if (typeof value !== 'number') throw new TypeError('Live Pack generation permits numeric dynamic indices only; use static keys for objects'); return value; }\n${printed}`
+      : executable;
   }
   return projected;
 }

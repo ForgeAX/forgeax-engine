@@ -105,6 +105,7 @@ export function readSourceViewGraphInput(
     clearOnly: request.clearOnly,
     passPlan: pass,
     unfoggedOpaque: pass.unfoggedOpaque,
+    deferredDiffuseTransmission: pass.deferredDiffuseTransmission === true,
     capsuleShadows: request.capsuleShadows,
     volumetricFog: inputs.volume.graphFog,
     volumeTopologyCandidate: inputs.volume.topologyCandidate,

@@ -2,7 +2,7 @@
 import type { BakeResult } from './bake';
 import { cos, sin } from './dmath';
 import { type NormalMode, smoothAcross, uvContinuous } from './finish';
-import { faceArea } from './geom';
+import { faceArea, facePoints } from './geom';
 import { type EditMesh, NONE } from './mesh';
 import type { Issue } from './report';
 import type { ValidationCode } from './validate';
@@ -127,7 +127,7 @@ function subpixelBevel(
   let narrowest = Number.POSITIVE_INFINITY;
   for (const f of mesh.faces()) {
     if ((mesh.fRole[f] as number) !== bevel) continue;
-    const loop = mesh.faceVertices(f).map((v) => mesh.position(v));
+    const loop = facePoints(mesh, f);
     let longest = 0;
     for (let i = 0; i < loop.length; i++) {
       const a = loop[i] as readonly number[];

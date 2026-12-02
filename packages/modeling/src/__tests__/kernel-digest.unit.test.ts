@@ -64,7 +64,6 @@ describe('TS backend identity tracks the kernel source (design R3)', () => {
     expect([...files.keys()].map(rel)).toEqual(
       expect.arrayContaining([
         'compute/boolean-ts.ts',
-        'compute/bsp.ts',
         'compute/job.ts',
         'geom.ts',
         'compute/bake-ts.ts',
@@ -91,8 +90,8 @@ describe('TS backend identity tracks the kernel source (design R3)', () => {
   it('a kernel source change changes the identity and so the DDC cache key', () => {
     const files = kernelClosure();
     const edited = new Map(files);
-    const bsp = join(SRC, 'compute/bsp.ts');
-    edited.set(bsp, `${files.get(bsp) as string}\n`);
+    const booleanTs = join(SRC, 'compute/boolean-ts.ts');
+    edited.set(booleanTs, `${files.get(booleanTs) as string}\n`);
     const changed = digest(edited);
     expect(changed).not.toBe(digest(files));
 
@@ -118,12 +117,12 @@ describe('TS backend identity tracks the kernel source (design R3)', () => {
     const files = kernelClosure();
     const recorded = manifest(files);
     const edited = new Map(files);
-    const bsp = join(SRC, 'compute/bsp.ts');
-    edited.set(bsp, `${files.get(bsp) as string}\n`);
+    const booleanTs = join(SRC, 'compute/boolean-ts.ts');
+    edited.set(booleanTs, `${files.get(booleanTs) as string}\n`);
     edited.delete(join(SRC, 'geom.ts'));
     edited.set(join(SRC, 'compute/new-kernel.ts'), 'export {};\n');
     const report = staleReport(recorded, manifest(edited));
-    expect(report).toContain('  changed: compute/bsp.ts');
+    expect(report).toContain('  changed: compute/boolean-ts.ts');
     expect(report).toContain('  added: compute/new-kernel.ts');
     expect(report).toContain('  removed: geom.ts');
     expect(report).toContain('FORGEAX_UPDATE_GOLDEN=1');

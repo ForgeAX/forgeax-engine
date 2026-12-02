@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { MaterialResource } from '../../material-resource';
 import { defaultMaterialSnapshot, type MaterialSnapshot } from '../../render-system-extract';
-import { retainedMaterialProgramFacts } from '../material-program-facts';
+import { retainedMaterialProgramFacts } from '../standard-scene-data-admission';
 
 function snapshot(entry: string): MaterialSnapshot {
   const snapshot: MaterialSnapshot = {

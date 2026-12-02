@@ -259,8 +259,9 @@ it.each([
       },
     },
   });
+  const canvas = { width: 64, height: 64, getContext: () => null };
   const renderer = await createRenderer(
-    { width: 64, height: 64, getContext: () => null },
+    canvas,
     {
       features: [feature],
       rhi: {
@@ -518,7 +519,18 @@ it.each([
       expect(pipeline?.vertex.buffers).toEqual([]);
     };
     assertFullscreenMaterialInputLayouts();
-    for (let frame = 0; frame < 3; frame++) {
+    const materialDepth = () => {
+      const handle = materialGroups().find(([group]) => group === 0)?.[1];
+      const bound =
+        handle &&
+        Array.from(createdBindGroups.get(handle)?.entries ?? []).find(
+          ({ binding }) => binding === 2,
+        )?.resource;
+      expect(bound?.kind).toBe('textureView');
+      return bound?.value;
+    };
+    const initialDepth = materialDepth();
+    const drawMaterial = async () => {
       recorded.mockClear();
       draws.mockClear();
       bindings.mockClear();
@@ -527,7 +539,13 @@ it.each([
       expect(featureDraws()).toHaveLength(2);
       expectWaterGroups();
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    }
+      return materialDepth();
+    };
+    for (let frame = 0; frame < 3; frame++) expect(await drawMaterial()).toBe(initialDepth);
+    canvas.width += 16;
+    const resizedDepth = await drawMaterial();
+    expect(resizedDepth).not.toBe(initialDepth);
+    expect(await drawMaterial()).toBe(resizedDepth);
   } finally {
     await renderer.dispose();
     recorded.mockRestore();

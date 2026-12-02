@@ -1,13 +1,17 @@
 import { numMipLevels } from '@forgeax/engine-types';
 import { evaluateTextureOracle, type TextureOracleInput } from '../evidence/oracle.js';
-import { canonicalPresentation, createCanonicalPreviewRecipe } from '../kit/canonical.js';
-import { isRecord } from '../request-schema.js';
+import { isRecord } from '../host.js';
 import {
+  finishPreviewResult,
   invalidSubjectField,
+  nonEmptyString,
+  obsStrings,
   type ResourcePreviewArgs,
   type ResourcePreviewInput,
   type ResourceSubject,
   readResourceSubject,
+  requireReadyRenderer,
+  resolveOwnerFacts,
   subjectFailure,
   subjectKindMismatch,
 } from './subject.js';
@@ -28,11 +32,6 @@ export interface TextureSubjectInspection {
 type InspectionResult =
   | { readonly ok: true; readonly value: TextureSubjectInspection }
   | ReturnType<typeof subjectFailure>;
-
-function requiredString(asset: Record<string, unknown>, field: string): string | undefined {
-  const value = asset[field];
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
-}
 
 function requiredNumber(asset: Record<string, unknown>, field: string): number | undefined {
   const value = asset[field];
@@ -93,11 +92,6 @@ function classifyPayload(
 
 type Observation = Readonly<Record<string, string | number | boolean | readonly number[]>>;
 
-function observationString(observation: Observation, field: string): string | undefined {
-  const value = observation[field];
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
-}
-
 function observationDimensions(observation: Observation): readonly [number, number] | undefined {
   const value = observation.dimensions;
   if (
@@ -109,38 +103,30 @@ function observationDimensions(observation: Observation): readonly [number, numb
   return [value[0] as number, value[1] as number];
 }
 
-function observationPayloadClass(
-  observation: Observation,
-): TextureSubjectInspection['payloadClass'] | undefined {
-  const value = observation.payloadClass;
-  return isTexturePayloadClass(value) ? value : undefined;
-}
-
 export function inspectTextureSubject(input: ResourceSubject): InspectionResult {
-  if (!isRecord(input.asset) || input.asset.kind !== 'texture') {
+  if (!isRecord(input.asset) || input.asset.kind !== 'texture')
     return subjectKindMismatch(input, 'a TextureAsset with kind texture');
-  }
   const asset = input.asset;
-  const inlineOwner = asset.ownerFacts;
-  const ownerFacts = isRecord(inlineOwner) ? inlineOwner : input.ownerFacts;
+  const ownerFacts = resolveOwnerFacts(asset, input.ownerFacts);
   const readString = (field: string): string | undefined =>
-    requiredString(asset, field) ?? requiredString(ownerFacts ?? {}, field);
+    nonEmptyString(asset[field]) ?? nonEmptyString(ownerFacts?.[field]);
   const subjectDigest = readString('digest') ?? input.digest ?? readString('subjectDigest');
-  const boundDigest = readString('boundDigest');
-  const uvDigest = readString('uvDigest');
-  const bindingDigest = readString('bindingDigest');
-  const format = readString('format');
-  const colorSpace = readString('colorSpace');
-  const filter = readString('filter');
+  const [boundDigest, uvDigest, bindingDigest, format, colorSpace, filter] = [
+    'boundDigest',
+    'uvDigest',
+    'bindingDigest',
+    'format',
+    'colorSpace',
+    'filter',
+  ].map(readString);
   const shape = isRecord(asset.shape) ? asset.shape : undefined;
   const extent = shape !== undefined && isRecord(shape.extent) ? shape.extent : undefined;
   const shapeDimensions =
     extent !== undefined
       ? [requiredNumber(extent, 'width'), requiredNumber(extent, 'height')]
       : undefined;
-  const dimensionsValue = asset.dimensions;
-  const dimensions = Array.isArray(dimensionsValue)
-    ? dimensionsValue
+  const dimensions = Array.isArray(asset.dimensions)
+    ? asset.dimensions
     : shapeDimensions?.[0] !== undefined && shapeDimensions[1] !== undefined
       ? shapeDimensions
       : [requiredNumber(asset, 'width'), requiredNumber(asset, 'height')];
@@ -150,9 +136,8 @@ export function inspectTextureSubject(input: ResourceSubject): InspectionResult 
   if (
     authoredMips?.kind === 'packed' &&
     (packedLevelCount === undefined || !Number.isInteger(packedLevelCount) || packedLevelCount <= 0)
-  ) {
+  )
     return invalidSubjectField(input.guid, 'mips.levelCount', 'TextureAsset packed mip metadata');
-  }
   const mipCount =
     authoredMipCount(asset, shapeDimensions) ??
     requiredNumber(asset, 'mipCount') ??
@@ -160,37 +145,32 @@ export function inspectTextureSubject(input: ResourceSubject): InspectionResult 
     requiredNumber(ownerFacts ?? {}, 'mipCount') ??
     requiredNumber(ownerFacts ?? {}, 'mipLevelCount') ??
     1;
-  const payloadClass =
-    readString('payloadClass') ?? classifyPayload(asset.data, format) ?? undefined;
+  const payloadClass = readString('payloadClass') ?? classifyPayload(asset.data, format);
   if (
-    subjectDigest === undefined ||
-    boundDigest === undefined ||
-    uvDigest === undefined ||
-    bindingDigest === undefined ||
-    format === undefined ||
-    colorSpace === undefined ||
-    filter === undefined ||
+    !subjectDigest ||
+    !boundDigest ||
+    !uvDigest ||
+    !bindingDigest ||
+    !format ||
+    !colorSpace ||
+    !filter ||
     dimensions.length !== 2 ||
-    dimensions.some(
-      (value) => typeof value !== 'number' || !Number.isInteger(value) || value <= 0,
-    ) ||
+    dimensions.some((v) => typeof v !== 'number' || !Number.isInteger(v) || v <= 0) ||
     !Number.isInteger(mipCount) ||
     mipCount <= 0 ||
     !isTexturePayloadClass(payloadClass)
-  ) {
+  )
     return invalidSubjectField(
       input.guid,
       'digest/dimensions/format/colorSpace/mipCount/uv/filter/binding',
       'TextureAsset dimensions and owner binding facts',
     );
-  }
-  const [width = 0, height = 0] = dimensions;
   return {
     ok: true,
     value: {
       subjectDigest,
       boundDigest,
-      dimensions: [width, height],
+      dimensions: [dimensions[0] as number, dimensions[1] as number],
       format,
       colorSpace,
       mipCount,
@@ -210,25 +190,25 @@ export async function executeTexturePreview(
   if (!loaded.ok) return loaded;
   const inspected = inspectTextureSubject(loaded.value);
   if (!inspected.ok) return inspected;
-  const renderer = input.renderer;
-  const drawCalls = renderer?.texture?.drawCalls ?? renderer?.drawCalls ?? 0;
-  if (
-    renderer?.rendererReady !== true ||
-    renderer.worldReady !== true ||
-    drawCalls <= 0 ||
-    renderer.observation === undefined
-  ) {
-    return subjectFailure(
-      'resource-preview-oracle-failed',
-      'shared World and Renderer texture stage to produce an observed output',
-      {
-        phase: 'renderer',
-        runId: input.runId,
-      },
-    );
+  const ready = requireReadyRenderer(
+    input,
+    'shared World and Renderer texture stage to produce an observed output',
+    false,
+  );
+  const drawCalls = input.renderer?.texture?.drawCalls ?? input.renderer?.drawCalls ?? 0;
+  if (!ready.ok || drawCalls <= 0) {
+    return ready.ok
+      ? subjectFailure(
+          'resource-preview-oracle-failed',
+          'shared World and Renderer texture stage to produce an observed output',
+          { phase: 'renderer', runId: input.runId },
+        )
+      : ready;
   }
-  const observation = renderer.observation;
-  const observedPayloadClass = observationPayloadClass(observation);
+  const { renderer, observation } = ready;
+  const observedPayloadClass = isTexturePayloadClass(observation.payloadClass)
+    ? observation.payloadClass
+    : undefined;
   if (observedPayloadClass === undefined) {
     return subjectFailure(
       'resource-preview-oracle-failed',
@@ -244,39 +224,32 @@ export async function executeTexturePreview(
     );
   }
   const observed: TextureOracleInput['observed'] = {
-    subjectDigest: observationString(observation, 'subjectDigest') ?? '',
-    boundDigest: observationString(observation, 'boundDigest') ?? '',
+    ...obsStrings(observation, [
+      'subjectDigest',
+      'boundDigest',
+      'format',
+      'colorSpace',
+      'uvDigest',
+      'filter',
+      'bindingDigest',
+    ]),
     dimensions: observationDimensions(observation) ?? [0, 0],
-    format: observationString(observation, 'format') ?? '',
-    colorSpace: observationString(observation, 'colorSpace') ?? '',
     mipCount: typeof observation.mipCount === 'number' ? observation.mipCount : 0,
-    uvDigest: observationString(observation, 'uvDigest') ?? '',
-    filter: observationString(observation, 'filter') ?? '',
-    bindingDigest: observationString(observation, 'bindingDigest') ?? '',
     rendererHealthy: renderer.rendererReady && renderer.worldReady,
     drawCalls,
     nonBlackPixels: renderer.nonBlackPixels,
     payloadClass: observedPayloadClass,
   };
-  const oracle = evaluateTextureOracle({ requested: inspected.value, observed });
-  if (oracle.status !== 'passed') {
-    return subjectFailure(
-      'resource-preview-oracle-failed',
-      'the rendered texture binding observation to match the loaded owner facts',
-      { phase: 'oracle', runId: input.runId, ...oracle.detail },
-    );
-  }
-  return {
-    ok: true as const,
-    value: {
-      subject: { kind: 'texture' as const, guid: args.guid, digest: inspected.value.subjectDigest },
-      presentation: canonicalPresentation('texture'),
-      recipe: createCanonicalPreviewRecipe('texture'),
+  return finishPreviewResult(
+    'texture',
+    args.guid,
+    inspected.value.subjectDigest,
+    input,
+    evaluateTextureOracle({ requested: inspected.value, observed }),
+    'the rendered texture binding observation to match the loaded owner facts',
+    {
       quad: { projection: 'orthographic', aspect: 'preserving', stage: 'unlit-checker' },
       binding: { filter: inspected.value.filter, digest: inspected.value.bindingDigest },
-      oracle,
-      artifacts: input.artifacts ?? [],
     },
-    artifacts: input.artifacts ?? [],
-  };
+  );
 }

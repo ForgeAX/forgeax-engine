@@ -1,15 +1,11 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { type Affine, applyPoint, IDENTITY, invertRigid, multiply } from './affine';
+import { ok, type Result } from '@forgeax/engine-types';
 import { maxOf, minOf } from './arrays';
-import { bisectMesh } from './cut';
-import { cos, hypot3, sin } from './dmath';
+import { hypot3 } from './dmath';
 import { type Drawing, type DrawingItem, resolveDrawing } from './drawing';
 import { drawingDxf } from './drawing-export';
-import { type ModelingError, modelingError } from './errors';
-import { faceArea, faceCentroid, faceNormal, type Tuple3 } from './geom';
-import { type EditMesh, NONE } from './mesh';
-import { type Attribution, type RoleCounts, requireFinite, requirePositive } from './ops';
-import { appendExtrudePolygon, type Point2, requireOutwardShell } from './primitives';
+import { failedPrecondition, invalidArgument as invalid, type ModelingError } from './errors';
+import { requireFinite, requirePositive } from './ops';
+import type { Point2 } from './primitives';
 import { type Region2, type RegionInput, region2d, type Shape2, toRegion } from './region2d';
 
 /** One straight bend across the flat pattern. */
@@ -41,7 +37,6 @@ export interface SheetMetalSpec {
 }
 
 const DEFAULT_K = 0.44;
-const FACET_DEGREES = 5;
 const AREA_EPS = 1e-12;
 const LENGTH_EPS = 1e-9;
 
@@ -67,17 +62,11 @@ interface ReadSheet {
   readonly bends: readonly ReadBend[];
 }
 
-const invalid = (expected: string, detail: Record<string, unknown>) =>
-  err(modelingError('model-invalid-argument', expected, detail));
-
 const notSheet = (cause: string, detail: Record<string, unknown>, hint: string) =>
-  err(
-    modelingError(
-      'model-precondition',
-      'the flat pattern folds into a developable sheet',
-      { reason: 'not-sheet', cause, ...detail },
-      hint,
-    ),
+  failedPrecondition(
+    'the flat pattern folds into a developable sheet',
+    { reason: 'not-sheet', cause, ...detail },
+    hint,
   );
 
 /** The neutral-axis arc length of a bend: BA = angle (rad) * (radius + kFactor * thickness). */
@@ -113,7 +102,9 @@ function readSheet(spec: SheetMetalSpec): Result<ReadSheet, ModelingError> {
   const shape = region[0] as Shape2;
   for (const loop of loopsOf(shape)) {
     if (loop.length < 3 || !loop.every(isPoint)) {
-      return invalid('outline loops have at least 3 finite [x, y] points', { points: loop.length });
+      return invalid('outline loops have at least 3 finite [x, y] points', {
+        points: loop.length,
+      });
     }
   }
   const bends: ReadBend[] = [];
@@ -252,313 +243,6 @@ function checkDevelopable(read: ReadSheet): Result<void, ModelingError> {
     }
   }
   return ok(undefined);
-}
-
-/** Flat -> bend frame (`a` across the zone, `b` along the line, `z`): a rigid map. */
-function frameAffine(bend: ReadBend): Affine {
-  const [nx, ny] = bend.n;
-  const [dx, dy] = bend.d;
-  return [
-    nx,
-    ny,
-    0,
-    bend.half - (nx * bend.a[0] + ny * bend.a[1]),
-    dx,
-    dy,
-    0,
-    -(dx * bend.a[0] + dy * bend.a[1]),
-    0,
-    0,
-    1,
-    0,
-  ];
-}
-
-/** Where the fold puts the neutral-arc angle `phi` at height `z`, in the bend frame's (a, z) plane. */
-function arcPoint(
-  thickness: number,
-  bend: ReadBend,
-  phi: number,
-  z: number,
-): readonly [number, number] {
-  if (bend.sign > 0) {
-    const rho = thickness + bend.radius - z;
-    return [rho * sin(phi), thickness + bend.radius - rho * cos(phi)];
-  }
-  const rho = z + bend.radius;
-  return [rho * sin(phi), -bend.radius + rho * cos(phi)];
-}
-
-/** The rigid motion of everything beyond the zone, in the bend frame. */
-function endAffine(thickness: number, bend: ReadBend): Affine {
-  const c = cos(bend.theta);
-  const s = sin(bend.theta);
-  const r = bend.radius;
-  const ba = bend.allowance;
-  if (bend.sign > 0) {
-    const u = thickness + r;
-    return [c, 0, -s, u * s - ba * c, 0, 1, 0, 0, s, 0, c, u - u * c - ba * s];
-  }
-  return [c, 0, s, r * s - ba * c, 0, 1, 0, 0, -s, 0, c, -r + r * c + ba * s];
-}
-
-/** Cut positions across a zone: its edges, the outline vertices inside it, then even facets. */
-function zoneCuts(read: ReadSheet, bend: ReadBend, tolerance: number): number[] {
-  const gap = 4 * tolerance;
-  const kept = [0, bend.allowance];
-  const far = (a: number) => kept.every((x) => Math.abs(x - a) >= gap);
-  const inside = loopsOf(read.shape)
-    .flat()
-    .map((p) => bendFrame(bend, p).a)
-    .filter((a) => a > 0 && a < bend.allowance)
-    .sort((x, y) => x - y);
-  for (const a of inside) if (far(a)) kept.push(a);
-  const facets = Math.max(
-    1,
-    Math.min(
-      Math.ceil(Math.abs(bend.degrees) / FACET_DEGREES),
-      Math.floor(bend.allowance / (8 * tolerance)),
-    ),
-  );
-  for (let i = 1; i < facets; i++) {
-    const a = (bend.allowance * i) / facets;
-    if (far(a)) kept.push(a);
-  }
-  return kept.sort((x, y) => x - y);
-}
-
-interface Component {
-  readonly kind: 'piece' | 'strip';
-  readonly bend: number;
-  readonly faces: number[];
-  readonly low: Set<Component>;
-  readonly high: Set<Component>;
-  readonly strips: Set<Component>;
-  placed: Affine | undefined;
-}
-
-function sameTransform(a: Affine, b: Affine, scale: number): boolean {
-  return a.every((x, i) => Math.abs(x - (b[i] as number)) <= 1e-9 * scale);
-}
-
-/**
- * Fold a flat pattern into a solid: extrude the outline, slice it parallel to each bend line
- * across the bend zone, then move rigid pieces as a whole and bend each zone facet by facet.
- * Every face stays planar because slices run along the bend line and zone side walls stand
- * perpendicular to it.
- */
-export function appendSheet(
-  mesh: EditMesh,
-  spec: SheetMetalSpec,
-  attribution: Attribution,
-  tolerance: number,
-): Result<RoleCounts, ModelingError> {
-  const read = readSheet(spec);
-  if (!read.ok) return read;
-  const sheet = read.value;
-  const developable = checkDevelopable(sheet);
-  if (!developable.ok) return developable;
-  const before = new Set(mesh.faces());
-  const holes = sheet.shape.holes;
-  const extruded = appendExtrudePolygon(
-    mesh,
-    {
-      points: sheet.shape.outer,
-      ...(holes === undefined ? {} : { holes }),
-      depth: sheet.thickness,
-    },
-    { ...attribution, label: 0 },
-  );
-  if (!extruded.ok) return extruded;
-  const faces = new Set(mesh.faces().filter((f) => !before.has(f)));
-  for (const bend of sheet.bends) {
-    for (const a of zoneCuts(sheet, bend, tolerance)) {
-      const plane = {
-        point: [
-          bend.a[0] + (a - bend.half) * bend.n[0],
-          bend.a[1] + (a - bend.half) * bend.n[1],
-          0,
-        ] as Tuple3,
-        normal: [bend.n[0], bend.n[1], 0] as Tuple3,
-      };
-      const cut = bisectMesh(mesh, plane, tolerance, faces);
-      if (!cut.ok) return cut;
-      const mine = cut.value.rewritten.filter((r) => faces.has(r.face));
-      for (const r of mine) faces.delete(r.face);
-      for (const r of mine) for (const f of r.faces) faces.add(f);
-    }
-  }
-  const order = [...faces].sort((x, y) => x - y);
-  const wall = new Set(order.filter((f) => Math.abs(faceNormal(mesh, f)[2]) <= 0.5));
-  const bendOf = (face: number): number => {
-    const normal = faceNormal(mesh, face);
-    const c = faceCentroid(mesh, face);
-    const probe: Tuple3 = wall.has(face)
-      ? [c[0] - 2 * tolerance * normal[0], c[1] - 2 * tolerance * normal[1], c[2]]
-      : c;
-    for (const bend of sheet.bends) {
-      const { a } = bendFrame(bend, probe);
-      if (a > 0 && a < bend.allowance) return bend.index;
-    }
-    return -1;
-  };
-  const bendIndex = new Map(order.map((f) => [f, bendOf(f)]));
-  const classOf = new Map<number, Component>();
-  const components: Component[] = [];
-  for (const f of order) {
-    if (classOf.has(f)) continue;
-    const bend = bendIndex.get(f) as number;
-    const component: Component = {
-      kind: bend < 0 ? 'piece' : 'strip',
-      bend,
-      faces: [],
-      low: new Set(),
-      high: new Set(),
-      strips: new Set(),
-      placed: undefined,
-    };
-    components.push(component);
-    classOf.set(f, component);
-    const stack = [f];
-    while (stack.length > 0) {
-      const g = stack.pop() as number;
-      component.faces.push(g);
-      for (const h of mesh.faceHalves(g)) {
-        const other = mesh.hFace[h ^ 1] as number;
-        if (other === NONE || !faces.has(other) || classOf.has(other)) continue;
-        if (bendIndex.get(other) !== bend) continue;
-        classOf.set(other, component);
-        stack.push(other);
-      }
-    }
-  }
-  const stripList = components.filter((c) => c.kind === 'strip');
-  const pieces = components.filter((c) => c.kind === 'piece');
-  for (const strip of stripList) {
-    const bend = sheet.bends[strip.bend] as ReadBend;
-    for (const f of strip.faces) {
-      for (const h of mesh.faceHalves(f)) {
-        const other = mesh.hFace[h ^ 1] as number;
-        if (other === NONE || !faces.has(other)) continue;
-        const piece = classOf.get(other) as Component;
-        if (piece.kind !== 'piece') continue;
-        const from = mesh.position(mesh.hVert[h] as number);
-        const to = mesh.position(mesh.hVert[mesh.hNext[h] as number] as number);
-        const mid = bendFrame(bend, [(from[0] + to[0]) / 2, (from[1] + to[1]) / 2]).a;
-        (mid < bend.half ? strip.low : strip.high).add(piece);
-        piece.strips.add(strip);
-      }
-    }
-    if (strip.low.size === 0 || strip.high.size === 0) {
-      return notSheet(
-        'bend-dangling',
-        { bend: bend.index },
-        'material on both sides of a bend zone must connect to it',
-      );
-    }
-  }
-  const upArea = (c: Component) =>
-    c.faces.reduce((sum, f) => (faceNormal(mesh, f)[2] > 0.5 ? sum + faceArea(mesh, f) : sum), 0);
-  const root = pieces.reduce((best, c) => (upArea(c) > upArea(best) ? c : best));
-  const rigid = new Map<Component, Affine>([[root, IDENTITY]]);
-  const extent = Math.max(
-    1,
-    maxOf(
-      loopsOf(sheet.shape)
-        .flat()
-        .map((p) => hypot3(p[0], p[1], 0)),
-    ),
-  );
-  const steps = sheet.bends.map((bend) => {
-    const frame = frameAffine(bend);
-    return multiply(invertRigid(frame), multiply(endAffine(sheet.thickness, bend), frame));
-  });
-  const queue = [root];
-  while (queue.length > 0) {
-    const piece = queue.shift() as Component;
-    for (const strip of piece.strips) {
-      if (strip.placed !== undefined) continue;
-      if (strip.low.has(piece) && strip.high.has(piece)) {
-        return notSheet(
-          'closed-loop',
-          { bend: strip.bend },
-          'a piece cannot lie on both sides of one bend',
-        );
-      }
-      const step = steps[strip.bend] as Affine;
-      const here = rigid.get(piece) as Affine;
-      const placed = strip.low.has(piece) ? here : multiply(here, invertRigid(step));
-      strip.placed = placed;
-      const sides: [Set<Component>, Affine][] = [
-        [strip.low, placed],
-        [strip.high, multiply(placed, step)],
-      ];
-      for (const [group, transform] of sides) {
-        for (const other of group) {
-          const known = rigid.get(other);
-          if (known === undefined) {
-            rigid.set(other, transform);
-            queue.push(other);
-          } else if (!sameTransform(known, transform, extent)) {
-            return notSheet(
-              'closed-loop',
-              { bend: strip.bend },
-              'bends that form a closed loop cannot fold from a flat sheet',
-            );
-          }
-        }
-      }
-    }
-  }
-  if (rigid.size !== pieces.length) {
-    return notSheet(
-      'disconnected',
-      {},
-      'every flat piece must connect to the largest piece through bends',
-    );
-  }
-  const frames = sheet.bends.map((bend) => {
-    const frame = frameAffine(bend);
-    return { frame, back: invertRigid(frame) };
-  });
-  const moved = new Set<number>();
-  for (const f of order) {
-    const comp = classOf.get(f) as Component;
-    for (const v of mesh.faceVertices(f)) {
-      if (moved.has(v)) continue;
-      moved.add(v);
-      const p = mesh.position(v);
-      let q: Tuple3;
-      if (comp.kind === 'piece') {
-        q = applyPoint(rigid.get(comp) as Affine, p);
-      } else {
-        const bend = sheet.bends[comp.bend] as ReadBend;
-        const { frame, back } = frames[comp.bend] as { frame: Affine; back: Affine };
-        const local = applyPoint(frame, p);
-        const a = Math.min(Math.max(local[0], 0), bend.allowance);
-        const [across, up] = arcPoint(sheet.thickness, bend, a / bend.neutral, local[2]);
-        q = applyPoint(comp.placed as Affine, applyPoint(back, [across, local[1], up]));
-      }
-      mesh.setPosition(v, q[0], q[1], q[2]);
-    }
-  }
-  const shell = requireOutwardShell(
-    mesh,
-    order,
-    'the folded sheet turns inside out: keep flanges from overlapping and bends clear of each other',
-  );
-  if (!shell.ok) return shell;
-  const counts: RoleCounts = {};
-  for (const f of order) {
-    const strip = (classOf.get(f) as Component).kind === 'strip';
-    const role = wall.has(f) ? 'sheet-edge' : strip ? 'bend' : 'sheet';
-    if (attribution.label !== 0) {
-      mesh.fLabel[f] = attribution.label;
-      mesh.fRole[f] = mesh.nameIndex(mesh.roleNames, role);
-    }
-    counts[role] = (counts[role] ?? 0) + 1;
-  }
-  return ok(counts);
 }
 
 /** The flat pattern as a drawing: outline and holes as visible lines, bend lines as guides, a bend table. */

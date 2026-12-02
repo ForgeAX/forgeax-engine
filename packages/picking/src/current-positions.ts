@@ -1,15 +1,132 @@
+import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import type { EntityHandle, FrameArena, World } from '@forgeax/engine-ecs';
 import { copyMeshAttribute, meshAttributeWindow } from '@forgeax/engine-geometry';
+import { mat4 } from '@forgeax/engine-math';
 import { Instances } from '@forgeax/engine-render';
-import { MorphWeights } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
-import type { MeshAsset } from '@forgeax/engine-types';
-import { deformationStorage, skinnedPositions } from './skinned-positions';
+import { GlobalTransform, MorphWeights, readPresentationWorldMatrix } from '@forgeax/engine-scene';
+import { Skin, skinVertexPosition } from '@forgeax/engine-skinning';
+import type { MeshAsset, SkeletonAsset } from '@forgeax/engine-types';
 
 export type PoseUnavailableReason =
   | 'cpu-geometry-unavailable'
   | 'skinned-pose-unavailable'
   | 'morph-pose-unavailable';
+
+function expandAabb(bounds: Float32Array, x: number, y: number, z: number): boolean {
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return false;
+  if (x < (bounds[0] as number)) bounds[0] = x;
+  if (y < (bounds[1] as number)) bounds[1] = y;
+  if (z < (bounds[2] as number)) bounds[2] = z;
+  if (x > (bounds[3] as number)) bounds[3] = x;
+  if (y > (bounds[4] as number)) bounds[4] = y;
+  if (z > (bounds[5] as number)) bounds[5] = z;
+  return true;
+}
+
+const emptyAabb = () =>
+  new Float32Array([Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity]);
+
+function deformationStorage(count: number, arena?: FrameArena): Float32Array {
+  return arena ? arena.alloc(Float32Array, count).unwrap() : new Float32Array(count);
+}
+
+function buildSkinPalette(
+  world: World,
+  joints: ArrayLike<number>,
+  inverseBindMatrices: Float32Array,
+  arena?: FrameArena,
+): Float32Array | undefined {
+  const palette = deformationStorage(joints.length * 16, arena);
+  const matrix = mat4.create();
+  for (let joint = 0; joint < joints.length; joint++) {
+    const jointWorld = world.get(joints[joint] as unknown as EntityHandle, GlobalTransform);
+    if (!jointWorld.ok) return undefined;
+    mat4.multiply(
+      matrix,
+      jointWorld.value.world,
+      inverseBindMatrices.subarray(joint * 16, joint * 16 + 16),
+    );
+    if (!matrix.every(Number.isFinite)) return undefined;
+    palette.set(matrix, joint * 16);
+  }
+  return palette;
+}
+
+function readSkinAttributes(mesh: MeshAsset, count: number) {
+  const { skinIndex: indices, skinWeight: weights } =
+    mesh.attributeStorage === undefined && mesh.attributes.skinWeight instanceof Float32Array
+      ? mesh.attributes
+      : {
+          skinIndex: copyMeshAttribute(mesh, 'skinIndex'),
+          skinWeight: copyMeshAttribute(mesh, 'skinWeight'),
+        };
+  return indices instanceof Uint16Array &&
+    weights instanceof Float32Array &&
+    indices.length === count * 4 &&
+    weights.length === count * 4
+    ? { indices, weights }
+    : undefined;
+}
+
+export function skinnedPositions(
+  world: World,
+  entity: EntityHandle,
+  mesh: MeshAsset,
+  positions: Float32Array,
+  out: Float32Array,
+  arena?: FrameArena,
+): { positions: Float32Array; bounds: Float32Array } | undefined {
+  const skin = world.get(entity, Skin);
+  if (!skin.ok) return undefined;
+  const resolved = runtimeAssets(world.assets).resolveAsset<SkeletonAsset>(skin.value.skeleton);
+  if (!resolved.ok || resolved.value.kind !== 'skeleton') return undefined;
+  const { jointCount, inverseBindMatrices } = resolved.value;
+  const joints = skin.value.joints;
+  const count = positions.length / 3;
+  const attrs = Number.isInteger(count) ? readSkinAttributes(mesh, count) : undefined;
+  if (
+    !attrs ||
+    !Number.isInteger(jointCount) ||
+    jointCount <= 0 ||
+    joints.length !== jointCount ||
+    inverseBindMatrices.length !== jointCount * 16
+  )
+    return undefined;
+  const palette = buildSkinPalette(world, joints, inverseBindMatrices, arena);
+  if (!palette) return undefined;
+  const meshWorld = skin.value.affinePoint ? readPresentationWorldMatrix(world, entity) : undefined;
+  if (skin.value.affinePoint && meshWorld === undefined) return undefined;
+  const bounds = emptyAabb();
+  const point = new Float64Array(4);
+  for (let vertex = 0; vertex < count; vertex++) {
+    const offset = vertex * 3;
+    if (
+      !skinVertexPosition(
+        point,
+        positions,
+        attrs.indices,
+        attrs.weights,
+        palette,
+        vertex,
+        meshWorld,
+      )
+    )
+      return undefined;
+    out[offset] = point[0] as number;
+    out[offset + 1] = point[1] as number;
+    out[offset + 2] = point[2] as number;
+    if (
+      !expandAabb(
+        bounds,
+        out[offset] as number,
+        out[offset + 1] as number,
+        out[offset + 2] as number,
+      )
+    )
+      return undefined;
+  }
+  return { positions: out, bounds };
+}
 
 /** Morph only private query storage; preserve lazy copies and authored neutral weights. */
 function morphMeshPositions(
@@ -46,14 +163,17 @@ function morphMeshPositions(
     }
   }
   if (morphed && computeBounds) {
-    bounds = new Float32Array([Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity]);
-    for (let i = 0; i < positions.length; i++) {
-      const value = positions[i] as number;
-      if (!Number.isFinite(value)) return undefined;
-      const axis = i % 3;
-      bounds[axis] = Math.min(bounds[axis] as number, value);
-      bounds[axis + 3] = Math.max(bounds[axis + 3] as number, value);
-    }
+    bounds = emptyAabb();
+    for (let i = 0; i < positions.length; i += 3)
+      if (
+        !expandAabb(
+          bounds,
+          positions[i] as number,
+          positions[i + 1] as number,
+          positions[i + 2] as number,
+        )
+      )
+        return undefined;
   }
 
   return { positions, bounds, morphed };

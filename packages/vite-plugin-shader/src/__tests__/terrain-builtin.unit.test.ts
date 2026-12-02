@@ -1,5 +1,6 @@
 import {
   createShaderProgramCompiler,
+  engineMaterialParamSchema,
   materialVertexInputs,
   prepareEngineShaderSource,
   standardMaterialDefines,
@@ -7,7 +8,6 @@ import {
 } from '@forgeax/engine-shader-compiler';
 import { expect, it } from 'vitest';
 import { loadEngineShaderEntries } from '../engine-inputs/load-engine-shader-entries';
-import { engineMaterialParamSchema } from '../engine-inputs/prepare-engine-shader-source';
 import { publishedVariantDefines } from '../index';
 
 it('publishes fixed Terrain programs without Water variants from the shared Pack composition', async () => {

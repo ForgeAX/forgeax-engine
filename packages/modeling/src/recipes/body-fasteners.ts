@@ -1,10 +1,10 @@
 import { err, type Result } from '@forgeax/engine-types';
-import { type ModelingError, modelingError } from '../errors';
+import { invalidArgument, type ModelingError, modelingFailure } from '../errors';
 import { model } from '../model';
 import type { Point2 } from '../primitives';
 import { sel } from '../selectors';
 import {
-  checkAll,
+  checkRanges,
   circle,
   finishPart,
   inRange,
@@ -12,6 +12,8 @@ import {
   type RecipeNaming,
   type RecipePart,
   revolveCircle,
+  revolvedPart,
+  scaled,
 } from './common';
 import { clearanceRadius, METRIC_SIZES, type MetricSize, metric } from './fasteners';
 
@@ -48,26 +50,26 @@ export interface PushClipOptions extends RecipeNaming {
 export function pushClip(options: PushClipOptions): Result<RecipePart, ModelingError> {
   const name = options.name ?? 'push-clip';
   const segments = options.segments ?? 24;
-  const checked = checkAll([
-    () => inRange('headDiameter', options.headDiameter, PUSH_CLIP_RANGES.headDiameter),
-    () => inRange('headThickness', options.headThickness, PUSH_CLIP_RANGES.headThickness),
-    () => inRange('stemDiameter', options.stemDiameter, PUSH_CLIP_RANGES.stemDiameter),
-    () => inRange('stemLength', options.stemLength, PUSH_CLIP_RANGES.stemLength),
-    () => inRange('barbs', options.barbs, PUSH_CLIP_RANGES.barbs, true),
-    () => inRange('barbDiameter', options.barbDiameter, PUSH_CLIP_RANGES.barbDiameter),
-    () => inRange('segments', segments, PUSH_CLIP_RANGES.segments, true),
+  const checked = checkRanges([
+    ['headDiameter', options.headDiameter, PUSH_CLIP_RANGES.headDiameter],
+    ['headThickness', options.headThickness, PUSH_CLIP_RANGES.headThickness],
+    ['stemDiameter', options.stemDiameter, PUSH_CLIP_RANGES.stemDiameter],
+    ['stemLength', options.stemLength, PUSH_CLIP_RANGES.stemLength],
+    ['barbs', options.barbs, PUSH_CLIP_RANGES.barbs, true],
+    ['barbDiameter', options.barbDiameter, PUSH_CLIP_RANGES.barbDiameter],
+    ['segments', segments, PUSH_CLIP_RANGES.segments, true],
   ]);
   if (!checked.ok) return checked;
   const { headDiameter, headThickness, stemDiameter, stemLength, barbs, barbDiameter } = options;
-  const relations = checkAll([
-    () => inRange('headDiameter', headDiameter, [1.4 * stemDiameter, 8 * stemDiameter]),
-    () => inRange('stemLength', stemLength, [3 * stemDiameter, 20 * stemDiameter]),
-    () => inRange('headThickness', headThickness, [0.04 * headDiameter, 0.5 * headDiameter]),
-    () =>
-      inRange('barbDiameter', barbDiameter, [
-        1.05 * stemDiameter,
-        Math.min(2.2 * stemDiameter, headDiameter),
-      ]),
+  const relations = checkRanges([
+    ['headDiameter', headDiameter, [1.4 * stemDiameter, 8 * stemDiameter]],
+    ['stemLength', stemLength, [3 * stemDiameter, 20 * stemDiameter]],
+    ['headThickness', headThickness, [0.04 * headDiameter, 0.5 * headDiameter]],
+    [
+      'barbDiameter',
+      barbDiameter,
+      [1.05 * stemDiameter, Math.min(2.2 * stemDiameter, headDiameter)],
+    ],
   ]);
   if (!relations.ok) return relations;
 
@@ -97,12 +99,11 @@ export function pushClip(options: PushClipOptions): Result<RecipePart, ModelingE
     [headDiameter / 2, headThickness],
     [0, headThickness],
   );
-  const m = model();
-  m.revolve({ points, segments, label: name });
-  m.assign(sel.all(), 'nylon');
-  return finishPart(
-    m,
+  return revolvedPart(
     name,
+    points,
+    segments,
+    'nylon',
     { seat: [0, 0, 0], tip: [0, -stemLength, 0], axis: [0, -1, 0] },
     {
       holeDiameter: stemDiameter,
@@ -157,12 +158,10 @@ export function weldNut(options: WeldNutOptions): Result<RecipePart, ModelingErr
   const size = metricSize(options.size);
   const segments = options.segments ?? 24;
   if (options.shape !== 'hex' && options.shape !== 'square') {
-    return err(
-      modelingError('model-invalid-argument', "shape is 'hex' or 'square'", {
-        shape: options.shape,
-        allowed: ['hex', 'square'],
-      }),
-    );
+    return invalidArgument("shape is 'hex' or 'square'", {
+      shape: options.shape,
+      allowed: ['hex', 'square'],
+    });
   }
   const height = options.height ?? size?.m ?? Number.NaN;
   const acrossFlats = size?.s ?? Number.NaN;
@@ -170,50 +169,49 @@ export function weldNut(options: WeldNutOptions): Result<RecipePart, ModelingErr
   const projections = options.projections ?? (options.shape === 'square' ? 4 : 3);
   const projectionHeight = 0.06 * acrossFlats;
   const pilot = options.pilot;
-  const checked = checkAll([
-    () => inRange('size', size?.d ?? Number.NaN, WELD_NUT_RANGES.size),
-    () => inRange('acrossFlats', acrossFlats, WELD_NUT_RANGES.acrossFlats),
-    () => inRange('height', height, WELD_NUT_RANGES.height),
-    () => inRange('projections', projections, WELD_NUT_RANGES.projections, true),
-    () => inRange('segments', segments, WELD_NUT_RANGES.segments, true),
+  const checked = checkRanges([
+    ['size', size?.d ?? Number.NaN, WELD_NUT_RANGES.size],
+    ['acrossFlats', acrossFlats, WELD_NUT_RANGES.acrossFlats],
+    ['height', height, WELD_NUT_RANGES.height],
+    ['projections', projections, WELD_NUT_RANGES.projections, true],
+    ['segments', segments, WELD_NUT_RANGES.segments, true],
   ]);
   if (!checked.ok) return checked;
   if (size === undefined) {
-    return err(
-      modelingError('model-invalid-argument', 'size is a supported metric size', {
-        size: options.size,
-        allowed: Object.keys(METRIC_SIZES),
-      }),
-    );
+    return invalidArgument('size is a supported metric size', {
+      size: options.size,
+      allowed: Object.keys(METRIC_SIZES),
+    });
   }
   const boreRadius = clearanceRadius(size.d / 2, segments, 0.01);
-  const projectionHeightCheck = inRange('projectionHeight', projectionHeight, [
-    WELD_NUT_RANGES.projectionHeightRatio[0] * acrossFlats,
-    WELD_NUT_RANGES.projectionHeightRatio[1] * acrossFlats,
-  ]);
-  if (!projectionHeightCheck.ok) return projectionHeightCheck;
   const projectionRadius = 0.07 * acrossFlats;
-  const projectionRadiusCheck = inRange('projectionRadius', projectionRadius, [
-    WELD_NUT_RANGES.projectionRadiusRatio[0] * acrossFlats,
-    WELD_NUT_RANGES.projectionRadiusRatio[1] * acrossFlats,
+  const bodyChecks = checkRanges([
+    [
+      'projectionHeight',
+      projectionHeight,
+      scaled(acrossFlats, WELD_NUT_RANGES.projectionHeightRatio),
+    ],
+    [
+      'projectionRadius',
+      projectionRadius,
+      scaled(acrossFlats, WELD_NUT_RANGES.projectionRadiusRatio),
+    ],
+    ['projections', projections, [3, vertexCount], true],
+    ['height', height, [0.4 * acrossFlats, 0.8 * acrossFlats]],
+    ...(pilot === undefined
+      ? []
+      : ([
+          ['pilotDiameter', pilot.diameter, WELD_NUT_RANGES.pilotDiameter],
+          ['pilotHeight', pilot.height, WELD_NUT_RANGES.pilotHeight],
+          [
+            'pilotDiameter',
+            pilot.diameter,
+            [boreRadius * 2 * 1.01, Math.min(acrossFlats * 0.95, WELD_NUT_RANGES.pilotDiameter[1])],
+          ],
+          ['pilotHeight', pilot.height, [0.03 * acrossFlats, height - projectionHeight * 1.01]],
+        ] as const)),
   ]);
-  if (!projectionRadiusCheck.ok) return projectionRadiusCheck;
-  const projectionCount = inRange('projections', projections, [3, vertexCount], true);
-  if (!projectionCount.ok) return projectionCount;
-  const heightCheck = inRange('height', height, [0.4 * acrossFlats, 0.8 * acrossFlats]);
-  if (!heightCheck.ok) return heightCheck;
-  if (pilot !== undefined) {
-    const pilotLower = boreRadius * 2 * 1.01;
-    const pilotUpper = Math.min(acrossFlats * 0.95, WELD_NUT_RANGES.pilotDiameter[1]);
-    const pilotHeightUpper = height - projectionHeight * 1.01;
-    const pilotError = checkAll([
-      () => inRange('pilotDiameter', pilot.diameter, WELD_NUT_RANGES.pilotDiameter),
-      () => inRange('pilotHeight', pilot.height, WELD_NUT_RANGES.pilotHeight),
-      () => inRange('pilotDiameter', pilot.diameter, [pilotLower, pilotUpper]),
-      () => inRange('pilotHeight', pilot.height, [0.03 * acrossFlats, pilotHeightUpper]),
-    ]);
-    if (!pilotError.ok) return pilotError;
-  }
+  if (!bodyChecks.ok) return bodyChecks;
   const sides = options.shape === 'hex' ? 6 : 4;
   const outerRadius =
     options.shape === 'hex' ? acrossFlats / Math.sqrt(3) : acrossFlats / Math.sqrt(2);
@@ -269,7 +267,7 @@ export function weldNut(options: WeldNutOptions): Result<RecipePart, ModelingErr
     });
     const after = features.editMesh.faceCount;
     if (after === before)
-      return err(modelingError('model-internal', 'a weld projection profile was added'));
+      return modelingFailure('model-internal', 'a weld projection profile was added');
     features.translate(sel.createdBy(label), [x, 0, z]);
   }
   if (features.poisoned !== undefined) return err(features.poisoned);
@@ -330,28 +328,12 @@ export function blindRivet(options: BlindRivetOptions): Result<RecipePart, Model
   const headHeight = options.headHeight ?? 0.5 * diameter;
   const bulbDiameter = options.bulbDiameter ?? 1.5 * diameter;
   const segments = options.segments ?? 24;
-  const checked = checkAll([
-    () =>
-      inRange('grip', options.grip, [
-        BLIND_RIVET_RANGES.gripDiameters[0] * diameter,
-        BLIND_RIVET_RANGES.gripDiameters[1] * diameter,
-      ]),
-    () =>
-      inRange('headDiameter', headDiameter, [
-        BLIND_RIVET_RANGES.headDiameterRatios[0] * diameter,
-        BLIND_RIVET_RANGES.headDiameterRatios[1] * diameter,
-      ]),
-    () =>
-      inRange('headHeight', headHeight, [
-        BLIND_RIVET_RANGES.headHeightRatios[0] * diameter,
-        BLIND_RIVET_RANGES.headHeightRatios[1] * diameter,
-      ]),
-    () =>
-      inRange('bulbDiameter', bulbDiameter, [
-        BLIND_RIVET_RANGES.bulbDiameterRatios[0] * diameter,
-        BLIND_RIVET_RANGES.bulbDiameterRatios[1] * diameter,
-      ]),
-    () => inRange('segments', segments, BLIND_RIVET_RANGES.segments, true),
+  const checked = checkRanges([
+    ['grip', options.grip, scaled(diameter, BLIND_RIVET_RANGES.gripDiameters)],
+    ['headDiameter', headDiameter, scaled(diameter, BLIND_RIVET_RANGES.headDiameterRatios)],
+    ['headHeight', headHeight, scaled(diameter, BLIND_RIVET_RANGES.headHeightRatios)],
+    ['bulbDiameter', bulbDiameter, scaled(diameter, BLIND_RIVET_RANGES.bulbDiameterRatios)],
+    ['segments', segments, BLIND_RIVET_RANGES.segments, true],
   ]);
   if (!checked.ok) return checked;
 
@@ -378,12 +360,11 @@ export function blindRivet(options: BlindRivetOptions): Result<RecipePart, Model
     points.push([Math.sqrt(r2), y]);
   }
   points.push([mandrelRadius, crown - recessDepth], [0, crown - recessDepth]);
-  const m = model();
-  m.revolve({ points, segments, label: name });
-  m.assign(sel.all(), 'steel');
-  return finishPart(
-    m,
+  return revolvedPart(
     name,
+    points,
+    segments,
+    'steel',
     { seat: [0, 0, 0], blind: [0, -options.grip, 0] },
     {
       holeDiameter: diameter + 0.0001,
@@ -424,33 +405,29 @@ export function grommet(options: GrommetOptions): Result<RecipePart, ModelingErr
   const flangeDiameter = options.flangeDiameter ?? 1.8 * options.holeDiameter;
   const flangeThickness = options.flangeThickness ?? 0.5 * options.panelThickness;
   const segments = options.segments ?? 24;
-  const checked = checkAll([
-    () => inRange('holeDiameter', options.holeDiameter, GROMMET_RANGES.holeDiameter),
-    () => inRange('panelThickness', options.panelThickness, GROMMET_RANGES.panelThickness),
-    () =>
-      inRange('bore', options.bore, [0, GROMMET_RANGES.boreHoleRatios[1] * options.holeDiameter]),
-    () =>
-      inRange('flangeDiameter', flangeDiameter, [
-        GROMMET_RANGES.flangeDiameterRatios[0] * options.holeDiameter,
-        GROMMET_RANGES.flangeDiameterRatios[1] * options.holeDiameter,
-      ]),
-    () =>
-      inRange('flangeThickness', flangeThickness, [
-        GROMMET_RANGES.flangeThicknessPanelRatios[0] * options.panelThickness,
-        GROMMET_RANGES.flangeThicknessPanelRatios[1] * options.panelThickness,
-      ]),
-    () => inRange('segments', segments, GROMMET_RANGES.segments, true),
+  const checked = checkRanges([
+    ['holeDiameter', options.holeDiameter, GROMMET_RANGES.holeDiameter],
+    ['panelThickness', options.panelThickness, GROMMET_RANGES.panelThickness],
+    ['bore', options.bore, [0, GROMMET_RANGES.boreHoleRatios[1] * options.holeDiameter]],
+    [
+      'flangeDiameter',
+      flangeDiameter,
+      scaled(options.holeDiameter, GROMMET_RANGES.flangeDiameterRatios),
+    ],
+    [
+      'flangeThickness',
+      flangeThickness,
+      scaled(options.panelThickness, GROMMET_RANGES.flangeThicknessPanelRatios),
+    ],
+    ['segments', segments, GROMMET_RANGES.segments, true],
+    ['bore', options.bore, [0, options.holeDiameter * (1 - 1e-9)]],
+    [
+      'flangeDiameter',
+      flangeDiameter,
+      [1.01 * options.holeDiameter, GROMMET_RANGES.flangeDiameterRatios[1] * options.holeDiameter],
+    ],
   ]);
   if (!checked.ok) return checked;
-  const relations = checkAll([
-    () => inRange('bore', options.bore, [0, options.holeDiameter * (1 - 1e-9)]),
-    () =>
-      inRange('flangeDiameter', flangeDiameter, [
-        1.01 * options.holeDiameter,
-        GROMMET_RANGES.flangeDiameterRatios[1] * options.holeDiameter,
-      ]),
-  ]);
-  if (!relations.ok) return relations;
 
   const rootRadius = options.holeDiameter / 2;
   const boreRadius = options.bore / 2;
@@ -481,12 +458,11 @@ export function grommet(options: GrommetOptions): Result<RecipePart, ModelingErr
           [boreRadius, upper],
           [boreRadius, lower],
         ];
-  const m = model();
-  m.revolve({ points, segments, label: name });
-  m.assign(sel.all(), 'rubber');
-  return finishPart(
-    m,
+  return revolvedPart(
     name,
+    points,
+    segments,
+    'rubber',
     { panel: [0, 0, 0], entry: [0, lower, 0], exit: [0, upper, 0] },
     {
       grooveWidth: options.panelThickness,

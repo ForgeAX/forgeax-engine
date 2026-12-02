@@ -3,7 +3,7 @@ import { pipelineDescriptorState } from '@forgeax/engine-rhi';
 import { expect, it, vi } from 'vitest';
 import { makeRhiDevice } from '../device';
 import { createShaderModuleImmediate } from '../index';
-import { PipelineResourceIndex } from '../pipeline-resource-index';
+import { PipelineResourceIndex } from '../pipeline-library';
 import { createMockGpu } from './__mocks__/gpu-device';
 
 async function fixture() {

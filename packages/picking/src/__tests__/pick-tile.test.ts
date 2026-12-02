@@ -5,7 +5,7 @@ import { tilemapGeometry } from '@forgeax/engine-render';
 import { Tilemap } from '@forgeax/engine-render/authoring';
 import { ChildOf, propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { assert, expect, it } from 'vitest';
-import { pickTile } from '../pick-tile';
+import { pickTile } from '../pick-core';
 
 function fixture() {
   const assets = new AssetRegistry(),

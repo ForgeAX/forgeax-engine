@@ -24,6 +24,11 @@ enum ThreadCmd {
         index_bytes: Option<Vec<u8>>,
         reply: mpsc::Sender<Result<u32, NativeKernelError>>,
     },
+    UpdateMeshVertices {
+        id: u32,
+        bytes: Vec<u8>,
+        reply: mpsc::Sender<Result<(), NativeKernelError>>,
+    },
     DestroyMesh {
         id: u32,
         reply: mpsc::Sender<Result<(), NativeKernelError>>,
@@ -111,9 +116,22 @@ enum ThreadCmd {
         initial_param_bytes: Vec<u8>,
         reply: mpsc::Sender<Result<u32, NativeKernelError>>,
     },
+    UpdateMaterialParams {
+        id: u32,
+        param_bytes: Vec<u8>,
+        reply: mpsc::Sender<Result<(), NativeKernelError>>,
+    },
     DestroyMaterial {
         id: u32,
         reply: mpsc::Sender<Result<(), NativeKernelError>>,
+    },
+    SetSkinJoints {
+        slot_offset: u32,
+        joint_matrices: Vec<f32>,
+        reply: mpsc::Sender<Result<(), NativeKernelError>>,
+    },
+    SupportsScene4Bgl {
+        reply: mpsc::Sender<Result<bool, NativeKernelError>>,
     },
     CommitSceneDelta {
         bytes: Vec<u8>,
@@ -309,6 +327,9 @@ impl DedicatedNativeRenderThread {
                                 });
                             let _ = reply.send(res);
                         }
+                        ThreadCmd::UpdateMeshVertices { id, bytes, reply } => {
+                            let _ = reply.send(executor.update_mesh_vertices(id, &bytes));
+                        }
                         ThreadCmd::DestroyMesh { id, reply } => {
                             let res = core
                                 .destroy_mesh(id)
@@ -361,17 +382,25 @@ impl DedicatedNativeRenderThread {
                             reply,
                         } => {
                             let res = core
-                                .update_dynamic_texture(id, revision, width, height)
+                                .update_dynamic_texture_outcome(id, revision, width, height)
                                 .map_err(|e| NativeKernelError::CoreError(format!("{e:?}")))
-                                .and_then(|reallocated| {
-                                    executor.upload_dynamic_texture(
-                                        id,
-                                        width,
-                                        height,
-                                        reallocated,
-                                        &bytes,
-                                    )?;
-                                    Ok(reallocated)
+                                .and_then(|outcome| {
+                                    use forgeax_render_kernel_core::scene::DynamicTextureUpdateOutcome;
+                                    match outcome {
+                                        DynamicTextureUpdateOutcome::Unchanged => Ok(false),
+                                        DynamicTextureUpdateOutcome::UpdatedInPlace => {
+                                            executor.upload_dynamic_texture(
+                                                id, width, height, false, &bytes,
+                                            )?;
+                                            Ok(false)
+                                        }
+                                        DynamicTextureUpdateOutcome::Reallocated => {
+                                            executor.upload_dynamic_texture(
+                                                id, width, height, true, &bytes,
+                                            )?;
+                                            Ok(true)
+                                        }
+                                    }
                                 });
                             let _ = reply.send(res);
                         }
@@ -495,6 +524,19 @@ impl DedicatedNativeRenderThread {
                             initial_param_bytes,
                             reply,
                         } => {
+                            let dynamic_tex_refs = desc
+                                .dynamic_texture_ids
+                                .iter()
+                                .map(|&dt_id| {
+                                    let gen = core
+                                        .scene
+                                        .dynamic_textures
+                                        .get(dt_id)
+                                        .map(|m| m.view_generation)
+                                        .unwrap_or(0);
+                                    (dt_id, gen)
+                                })
+                                .collect();
                             let res = core
                                 .register_material(MaterialMeta {
                                     shader_program_id: desc.shader_program_id,
@@ -504,7 +546,7 @@ impl DedicatedNativeRenderThread {
                                     queue: desc.queue,
                                     param_bytes: initial_param_bytes.clone(),
                                     param_dirty: false,
-                                    dynamic_tex_refs: Vec::new(),
+                                    dynamic_tex_refs,
                                     bind_group_generation: 1,
                                 })
                                 .map_err(|e| NativeKernelError::CoreError(format!("{e:?}")))
@@ -514,12 +556,43 @@ impl DedicatedNativeRenderThread {
                                 });
                             let _ = reply.send(res);
                         }
+                        ThreadCmd::UpdateMaterialParams {
+                            id,
+                            param_bytes,
+                            reply,
+                        } => {
+                            let res = core
+                                .scene
+                                .materials
+                                .get_mut(id)
+                                .map_err(|e| NativeKernelError::CoreError(format!("{e:?}")))
+                                .and_then(|meta| {
+                                    meta.param_bytes = param_bytes.clone();
+                                    meta.param_dirty = false;
+                                    executor.update_material_params(id, &param_bytes)
+                                });
+                            if res.is_ok() {
+                                tel.material_uploads.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let _ = reply.send(res);
+                        }
                         ThreadCmd::DestroyMaterial { id, reply } => {
                             let res = core
                                 .destroy_material(id)
                                 .map_err(|e| NativeKernelError::CoreError(format!("{e:?}")))
                                 .map(|_| executor.destroy_material(id));
                             let _ = reply.send(res);
+                        }
+                        ThreadCmd::SetSkinJoints {
+                            slot_offset,
+                            joint_matrices,
+                            reply,
+                        } => {
+                            let res = executor.upload_skin_joints(slot_offset, &joint_matrices);
+                            let _ = reply.send(res);
+                        }
+                        ThreadCmd::SupportsScene4Bgl { reply } => {
+                            let _ = reply.send(Ok(executor.supports_scene_4bgl()));
                         }
                         ThreadCmd::CommitSceneDelta { bytes, reply } => {
                             let res = core
@@ -859,6 +932,10 @@ impl DedicatedNativeRenderThread {
         })
     }
 
+    pub fn update_mesh_vertices(&self, id: u32, bytes: Vec<u8>) -> Result<(), NativeKernelError> {
+        self.call(|reply| ThreadCmd::UpdateMeshVertices { id, bytes, reply })
+    }
+
     pub fn destroy_mesh(&self, id: u32) -> Result<(), NativeKernelError> {
         self.call(|reply| ThreadCmd::DestroyMesh { id, reply })
     }
@@ -1013,8 +1090,36 @@ impl DedicatedNativeRenderThread {
         })
     }
 
+    pub fn update_material_params(
+        &self,
+        id: u32,
+        param_bytes: Vec<u8>,
+    ) -> Result<(), NativeKernelError> {
+        self.call(|reply| ThreadCmd::UpdateMaterialParams {
+            id,
+            param_bytes,
+            reply,
+        })
+    }
+
     pub fn destroy_material(&self, id: u32) -> Result<(), NativeKernelError> {
         self.call(|reply| ThreadCmd::DestroyMaterial { id, reply })
+    }
+
+    pub fn set_skin_joints(
+        &self,
+        slot_offset: u32,
+        joint_matrices: Vec<f32>,
+    ) -> Result<(), NativeKernelError> {
+        self.call(|reply| ThreadCmd::SetSkinJoints {
+            slot_offset,
+            joint_matrices,
+            reply,
+        })
+    }
+
+    pub fn supports_scene_4bgl(&self) -> Result<bool, NativeKernelError> {
+        self.call(|reply| ThreadCmd::SupportsScene4Bgl { reply })
     }
 
     pub fn commit_scene_delta(&self, bytes: Vec<u8>) -> Result<u32, NativeKernelError> {

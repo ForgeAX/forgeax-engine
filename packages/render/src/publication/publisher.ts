@@ -1,17 +1,28 @@
-﻿import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
+﻿import type { AssetRegistry, MaterialRenderProjection } from '@forgeax/engine-assets-runtime';
 import {
+  type AssetChange,
+  AssetClosure,
   runtimeAssetReference,
   runtimeAssetSource,
   runtimeAssets,
 } from '@forgeax/engine-assets-runtime/internal';
 import { type EntityHandle, Time, type World } from '@forgeax/engine-ecs';
+import { VIDEO_SOURCE_PROVIDER_KEY, videoSourceExtent } from '@forgeax/engine-graphics-extras';
+import type { MaterialCookRasterContext } from '@forgeax/engine-pack/material-cook';
 import type { RhiCaps } from '@forgeax/engine-rhi';
 import { readPresentationWorldMatrix } from '@forgeax/engine-scene';
 import {
   collectPresentationTransformSpans,
   type PresentationSpan,
 } from '@forgeax/engine-scene/internal';
-import { type Asset, err, ok, type Result } from '@forgeax/engine-types';
+import {
+  type Asset,
+  type AssetHandle,
+  type AssetReferenceOwner,
+  err,
+  ok,
+  type Result,
+} from '@forgeax/engine-types';
 import { planarCaptureDemanded } from '../capture/planar-material';
 import { MeshFilter } from '../components/mesh-filter';
 import { Visibility, VisibilityStateValue } from '../components/visibility';
@@ -53,6 +64,7 @@ import {
 } from '../render-system-extract';
 import { extractSource } from '../render-system-extract-tail';
 import { CapturedSceneTransform, copyScenePose } from '../scene/captured-transform';
+import type { FrameList } from '../scene/frame-list';
 import {
   createGlobalTransformChangeQuery,
   createRenderSourceState,
@@ -67,8 +79,9 @@ import { renderTargetMaterialSourceIdentity } from '../targets/material-source';
 import { type CanvasTextureSource, isCanvasTextureSource } from '../textures/canvas-texture';
 import { isExternalTextureSource } from '../textures/external-texture';
 import { renderTextureSourceKey } from '../textures/source-token';
-import { PublishedAssetClosure } from './asset-closure';
+import { type PublishedAssetPatch, publishAssetPatch } from './asset-patch';
 import { CanvasFramePublisher, type PublishedCanvasFrame } from './canvas';
+import { renderableTemplateSnapshot } from './closed-level-rows';
 import {
   type RenderPublication,
   RenderPublicationError,
@@ -82,10 +95,6 @@ import {
   renderableAssetRoots,
 } from './dependencies';
 import { DrawParameterPublisher, drawParameterComponent } from './draw-parameters';
-import { MAX_RENDER_FRAMES_IN_FLIGHT } from './frame-limits';
-import { EntityMaterialLists } from './material-lists';
-import { PublishedMaterialProjections, ReceivingMaterialProjections } from './material-projections';
-import { beginSourcePreparation, type SourcePreparationObservation } from './observation';
 import { capturePublicationProgram, publicationMaterialProgramKeys } from './programs';
 import {
   encodeRenderPublication,
@@ -93,12 +102,141 @@ import {
   renderPublicationRecordBytes,
   renderPublicationRecordColumns,
 } from './record';
-import { renderableTemplateSnapshot } from './renderable-template';
 import { worldRenderResources } from './resource-scope';
 import { SkinJointReferences } from './skin-joints';
 import { publicationTargetSources, type RenderPublicationTargetOwner } from './targets';
-import { projectTextureConsumers, TextureConsumerEdits } from './texture-consumers';
-import { publicationVideoFrames } from './video';
+
+type TextureConsumerMembers<T> = Map<number, readonly T[]>;
+export interface TextureConsumerRoster<T> {
+  readonly size: number;
+  forEach(visit: (sources: readonly T[], entity: number) => void): void;
+}
+
+/** The candidate exclusively stages edits. Removals followed by reinsertion
+ * append in publication order, just as they do in the accepted Map. */
+export class TextureConsumerEdits<T> implements TextureConsumerRoster<T> {
+  private readonly updated = new Map<number, readonly T[] | undefined>();
+  private readonly appended: TextureConsumerMembers<T> = new Map();
+  size: number;
+
+  constructor(private readonly accepted: TextureConsumerMembers<T>) {
+    this.size = accepted.size;
+  }
+
+  get(entity: number): readonly T[] | undefined {
+    return (
+      this.appended.get(entity) ??
+      (this.updated.has(entity) ? this.updated.get(entity) : this.accepted.get(entity))
+    );
+  }
+
+  set(entity: number, before: readonly T[] | undefined, after: readonly T[] | undefined): void {
+    if (before === undefined) this.size++;
+    if (after === undefined) this.size--;
+    if (this.appended.has(entity) || before === undefined) {
+      if (after === undefined) this.appended.delete(entity);
+      else this.appended.set(entity, after);
+    } else this.updated.set(entity, after);
+  }
+
+  forEach(visit: (sources: readonly T[], entity: number) => void): void {
+    this.accepted.forEach((sources, entity) => {
+      const value = this.updated.has(entity) ? this.updated.get(entity) : sources;
+      if (value !== undefined) visit(value, entity);
+    });
+    this.appended.forEach(visit);
+  }
+
+  accept(): void {
+    for (const [entity, sources] of this.updated) {
+      if (sources === undefined) this.accepted.delete(entity);
+      else this.accepted.set(entity, sources);
+    }
+    for (const [entity, sources] of this.appended) this.accepted.set(entity, sources);
+  }
+}
+
+type TextureConsumerCandidate<T> = TextureConsumerMembers<T> | TextureConsumerEdits<T>;
+
+function stageTextureConsumerMembers<T>(
+  next: TextureConsumerCandidate<T>,
+  entity: number,
+  values?: ReadonlySet<T>,
+): TextureConsumerCandidate<T> {
+  const before = next.get(entity);
+  let same = before === undefined ? !values?.size : values?.size === before.length;
+  if (same && before !== undefined && values !== undefined) {
+    let index = 0;
+    for (const value of values)
+      if (value !== before[index++]) {
+        same = false;
+        break;
+      }
+  }
+  if (same) return next;
+  const edits = next instanceof TextureConsumerEdits ? next : new TextureConsumerEdits(next);
+  edits.set(entity, before, values?.size ? [...values] : undefined);
+  return edits;
+}
+
+/** Read each material once for both media kinds. Only changed membership
+ * lists survive the row; video and Canvas retain their own publication order. */
+export function projectTextureConsumers(
+  acceptedVideos: TextureConsumerMembers<number>,
+  acceptedCanvases: TextureConsumerMembers<CanvasTextureSource>,
+  removed: ReadonlySet<number>,
+  rows: FrameList<RenderableSnapshot>,
+) {
+  let videos: TextureConsumerCandidate<number> = acceptedVideos;
+  let canvases: TextureConsumerCandidate<CanvasTextureSource> = acceptedCanvases;
+  for (const entity of removed) {
+    videos = stageTextureConsumerMembers(videos, entity);
+    canvases = stageTextureConsumerMembers(canvases, entity);
+  }
+  let clips: Set<number> | undefined;
+  let sources: Set<CanvasTextureSource> | undefined;
+  for (const row of rows) {
+    clips?.clear();
+    sources?.clear();
+    for (const resource of row.materials) {
+      const { videoTextureFields, textureSources } = resource.snapshot;
+      if (videoTextureFields !== undefined) {
+        clips ??= new Set();
+        for (const clip of videoTextureFields.values()) clips.add(clip);
+      }
+      if (textureSources !== undefined) {
+        sources ??= new Set();
+        for (const source of textureSources.values())
+          if (isCanvasTextureSource(source)) sources.add(source);
+      }
+    }
+    videos = stageTextureConsumerMembers(videos, row.entityKey, clips);
+    canvases = stageTextureConsumerMembers(canvases, row.entityKey, sources);
+  }
+  return { videos, canvases };
+}
+
+function publicationVideoFrames(
+  world: World,
+  consumers: TextureConsumerRoster<number>,
+): RenderPublication['videoFrames'] {
+  if (consumers.size === 0 || !world.hasResource(VIDEO_SOURCE_PROVIDER_KEY)) return [];
+  const provider = world.getResource(VIDEO_SOURCE_PROVIDER_KEY);
+  const frames: RenderPublication['videoFrames'][number][] = [];
+  try {
+    consumers.forEach((clips, entity) => {
+      for (const clip of clips) {
+        const source = provider.getSource(entity as EntityHandle, clip as AssetHandle<'video'>);
+        if (source === undefined || videoSourceExtent(source) === undefined) continue;
+        frames.push({ entity, clip, frame: new VideoFrame(source) });
+      }
+    });
+    return frames;
+  } catch (cause) {
+    for (const row of frames) row.frame.close();
+    throw cause;
+  }
+}
 
 const EMPTY_ASSET_ROWS: readonly (readonly [number, Asset, number])[] = Object.freeze([]);
 type PreparedAssetRow = NonNullable<RenderPublication['preparedAssets']>[number];
@@ -351,7 +489,7 @@ export function createRenderPublisher(
   const nextMaterialDependencies = new Map<number, readonly number[]>();
   const materialHolds = new Map<number, number>();
   let nextMaterialId = 1;
-  if (maxInFlight !== 2 && maxInFlight !== 3 && maxInFlight !== MAX_RENDER_FRAMES_IN_FLIGHT)
+  if (maxInFlight !== 2 && maxInFlight !== 3 && maxInFlight !== 4)
     throw new RenderPublicationError({ reason: 'shape', subject: 'publication capacity' });
   let activeObservation: SourcePreparationObservation | undefined;
   const publishedFullscreenFeatures = new Map<string, object>();
@@ -1446,6 +1584,7 @@ export function createRenderPublisher(
               ...(limits === undefined ? {} : { limits }),
               ...renderMaterialContext(capabilities, limits),
             }),
+        referenceMaterialProgram: (key) => this.publishProgram(key),
         referenceAssetVersion: (version) => {
           this.referenceAssetVersion(version.handle, version).unwrap();
         },
@@ -1633,7 +1772,7 @@ export function createRenderPublisher(
         ReturnType<AssetRegistry['getMaterialProjectionForPayload']>
       >();
       for (const [handle, value] of assetRows) {
-        if (value.kind !== 'material') continue;
+        if (value.kind !== 'material' || value.domain === 'decal') continue;
         const material = runtimeAssets(world.assets).resolveAsset(handle).unwrap();
         const projection = receivingMaterialProjections.project(
           material.kind === 'material'
@@ -2164,3 +2303,420 @@ function sameTextureSources(
     if (left.producerRoutes[route] !== right.producerRoutes[route]) return false;
   return true;
 }
+
+const NO_ENTITY_MATERIALS: readonly number[] = Object.freeze([]);
+
+/** Accepted material ids per published entity, interned and reference-counted. */
+export class EntityMaterialLists {
+  private readonly byEntity = new Map<number, number>();
+  private readonly lists: (readonly number[] | undefined)[] = [];
+  private readonly refs: number[] = [];
+  private readonly ids = new Map<string, number>();
+  private readonly free: number[] = [];
+
+  get(entity: number): readonly number[] {
+    const list = this.byEntity.get(entity);
+    return list === undefined ? NO_ENTITY_MATERIALS : (this.lists[list] ?? NO_ENTITY_MATERIALS);
+  }
+
+  set(entity: number, materials: readonly number[]): void {
+    const key = materials.join(',');
+    let list = this.ids.get(key);
+    if (list === undefined) {
+      list = this.free.pop() ?? this.lists.length;
+      this.lists[list] = Object.freeze([...materials]);
+      this.refs[list] = 0;
+      this.ids.set(key, list);
+    }
+    this.refs[list] = (this.refs[list] as number) + 1;
+    this.delete(entity);
+    this.byEntity.set(entity, list);
+  }
+
+  delete(entity: number): void {
+    const list = this.byEntity.get(entity);
+    if (list === undefined) return;
+    this.byEntity.delete(entity);
+    const refs = (this.refs[list] as number) - 1;
+    this.refs[list] = refs;
+    if (refs > 0) return;
+    this.ids.delete((this.lists[list] as readonly number[]).join(','));
+    this.lists[list] = undefined;
+    this.free.push(list);
+  }
+
+  clear(): void {
+    this.byEntity.clear();
+    this.lists.length = 0;
+    this.refs.length = 0;
+    this.ids.clear();
+    this.free.length = 0;
+  }
+}
+
+/** Publication encoding over the same dependency closure used by local rendering. */
+export class PublishedAssetClosure {
+  private readonly closure = new AssetClosure();
+
+  get size(): number {
+    return this.closure.size;
+  }
+
+  begin(owner: AssetReferenceOwner) {
+    const records = runtimeAssets(owner);
+    const transaction = this.closure.begin(owner);
+    const patches = new Map<number, PublishedAssetPatch>();
+    return {
+      acquire: transaction.acquire,
+      release: transaction.release,
+      update: (handle: number, change?: AssetChange): void => {
+        if (!transaction.update(handle)) return;
+        const base = this.closure.version(handle);
+        const patch =
+          change === undefined || base === undefined
+            ? undefined
+            : publishAssetPatch(records.resolveStoredAsset<Asset>(handle).unwrap(), change, base);
+        if (patch !== undefined) patches.set(handle, patch);
+      },
+      rows: (
+        usePrepared?: (handle: number, revision: number) => boolean,
+      ): readonly (readonly [number, Asset, number])[] => {
+        const rows: (readonly [number, Asset, number])[] = [];
+        for (const handle of transaction.changed) {
+          if (!transaction.has(handle) || patches.has(handle)) continue;
+          const revision = transaction.version(handle) ?? 0;
+          if (usePrepared?.(handle, revision)) continue;
+          rows.push([handle, records.resolveStoredAsset<Asset>(handle).unwrap(), revision]);
+        }
+        return rows;
+      },
+      patches: (): readonly PublishedAssetPatch[] =>
+        [...patches.values()].filter(({ handle }) => transaction.has(handle)),
+      retired: transaction.retired,
+      commit: transaction.commit,
+    };
+  }
+
+  clear(): void {
+    this.closure.clear();
+  }
+}
+
+/** Project immutable Cook facts to one receiver, without changing source Ready. */
+export class ReceivingMaterialProjections {
+  readonly #projections = new WeakMap<
+    MaterialRenderProjection,
+    { readonly domain: string; readonly projection: MaterialRenderProjection }
+  >();
+
+  project(
+    source: MaterialRenderProjection | undefined,
+    context: MaterialCookRasterContext | undefined,
+  ): MaterialRenderProjection | undefined {
+    if (source === undefined || context === undefined) return source;
+    const domain = `${context.backend}/${context.capability}`;
+    const known = this.#projections.get(source);
+    if (known?.domain === domain) return known.projection;
+    const passes = source.passes.map((pass) => ({
+      ...pass,
+      programs: pass.programs.filter(
+        ({ context: candidate }) =>
+          candidate.backend === context.backend &&
+          (candidate.pipeline === 'ray' || candidate.capability === context.capability),
+      ),
+    }));
+    const projection =
+      passes.some((pass) => pass.programs.length === 0) ||
+      passes.every((pass, index) => pass.programs.length === source.passes[index]?.programs.length)
+        ? source
+        : { ...source, passes };
+    this.#projections.set(source, { domain, projection });
+    return projection;
+  }
+}
+
+interface ProjectionRow {
+  readonly materialProjection?: MaterialRenderProjection | null;
+  readonly materialProjectionSource?: number;
+}
+
+/** Material projections the receiver holds as of the last accepted packet, by handle and identity. */
+export class PublishedMaterialProjections {
+  readonly #byHandle = new Map<number, MaterialRenderProjection | undefined>();
+  readonly #holders = new Map<object, Set<number>>();
+
+  row(
+    handle: number,
+    projection: MaterialRenderProjection | undefined,
+    retiring: readonly number[],
+    detach: (projection: MaterialRenderProjection | undefined) => MaterialRenderProjection | null,
+  ): ProjectionRow {
+    if (this.#byHandle.has(handle) && this.#byHandle.get(handle) === projection) return {};
+    if (projection !== undefined)
+      for (const holder of this.#holders.get(projection) ?? [])
+        if (!retiring.includes(holder)) return { materialProjectionSource: holder };
+    return { materialProjection: detach(projection) };
+  }
+
+  accept(
+    retired: readonly number[],
+    published: ReadonlyMap<number, MaterialRenderProjection | undefined>,
+  ): void {
+    for (const handle of retired) this.#release(handle);
+    for (const [handle, projection] of published) {
+      this.#release(handle);
+      this.#byHandle.set(handle, projection);
+      if (projection === undefined) continue;
+      let holders = this.#holders.get(projection);
+      if (holders === undefined) {
+        holders = new Set();
+        this.#holders.set(projection, holders);
+      }
+      holders.add(handle);
+    }
+  }
+
+  clear(): void {
+    this.#byHandle.clear();
+    this.#holders.clear();
+  }
+
+  #release(handle: number): void {
+    const projection = this.#byHandle.get(handle);
+    this.#byHandle.delete(handle);
+    if (projection === undefined) return;
+    const holders = this.#holders.get(projection);
+    holders?.delete(handle);
+    if (holders?.size === 0) this.#holders.delete(projection);
+  }
+}
+
+/** Private, opt-in source-side evidence. Never included in a RenderPublication. */
+export const SOURCE_PREPARATION_PROTOCOL = 'source-preparation-observation-v1';
+type SourcePreparationPhase =
+  | 'selection'
+  | 'extract'
+  | 'templates'
+  | 'feature'
+  | 'packet'
+  | 'clone'
+  | 'candidate'
+  | 'transfer-list'
+  | 'send'
+  | 'accept';
+export interface SourcePreparationControl {
+  protocol: typeof SOURCE_PREPARATION_PROTOCOL;
+  enabled: boolean;
+  token: string;
+  build: string;
+  worldIdentity: string;
+  maxAttempts: number;
+  attempts: number;
+  skipped: number;
+  dropped: number;
+  failures: number;
+  probeWallMs: number;
+  observerWallMs: number;
+  clockCalls: number;
+  clockFailures: number;
+  cancelled: boolean;
+  finalizationWallMs: number;
+  outcomes: Record<'accepted' | 'discarded' | 'prepare-error' | 'retired', number>;
+  result?: unknown;
+}
+type ObservationGlobal = typeof globalThis & {
+  __forgeaxFramePhaseDiagnostics?: { sourcePreparation?: SourcePreparationControl };
+};
+
+/** Absent/disabled means no allocation, clock, wrapper, or extra World read. */
+export function beginSourcePreparation(
+  world: { readonly identity: string },
+  source: string,
+  epoch: number,
+  revision: number,
+  frameId: number | undefined,
+  baseline: boolean,
+) {
+  let control: SourcePreparationControl | undefined;
+  try {
+    control = (globalThis as ObservationGlobal).__forgeaxFramePhaseDiagnostics?.sourcePreparation;
+    if (
+      control?.enabled !== true ||
+      control.protocol !== SOURCE_PREPARATION_PROTOCOL ||
+      control.worldIdentity !== world.identity ||
+      baseline ||
+      control.result !== undefined
+    )
+      return undefined;
+    if (control.attempts >= Math.min(120, control.maxAttempts)) {
+      control.enabled = false;
+      control.dropped++;
+      return undefined;
+    }
+    control.attempts++;
+  } catch {
+    return undefined;
+  }
+  const owner = control;
+  const worldIdentity = world.identity;
+  let clocks = 0,
+    clockFailures = 0;
+  const now = () => {
+    clocks++;
+    try {
+      return performance.now();
+    } catch {
+      clockFailures++;
+      return Number.NaN;
+    }
+  };
+  const begin = now();
+  let cursor = begin,
+    phase: SourcePreparationPhase = 'selection',
+    overheadMs = 0,
+    operations = 0,
+    closed = false,
+    runtimeMeshes = 0,
+    meshMutation = false,
+    omitted = 0;
+  const phases: Partial<Record<SourcePreparationPhase, number>> = {};
+  const counts: Record<string, number> = {};
+  const facts: Record<string, number | boolean> = {};
+  const rows: {
+    handle: number;
+    runtime: boolean;
+    verticesBytes: number | null;
+    indicesBytes: number | null;
+  }[] = [];
+  const observe = (write: (at: number) => void) => {
+    if (closed) return undefined;
+    try {
+      const at = now();
+      if (!Number.isFinite(at) || at < cursor) clockFailures++;
+      else phases[phase] = (phases[phase] ?? 0) + at - cursor;
+      operations++;
+      write(at);
+      const end = now();
+      if (!Number.isFinite(end) || end < at) clockFailures++;
+      else overheadMs += end - at;
+      cursor = end;
+      return end - at;
+    } catch {
+      try {
+        owner.failures++;
+      } catch {
+        /* Foreign control. */
+      }
+      return undefined;
+    }
+  };
+  return {
+    phase(next: SourcePreparationPhase) {
+      observe(() => {
+        phase = next;
+      });
+    },
+    count(reason: string, inserted?: boolean) {
+      observe(() => {
+        if (reason === 'mesh-filter-write') meshMutation = true;
+        counts[reason] = (counts[reason] ?? 0) + 1;
+        if (inserted === true)
+          counts[`${reason}:inserted`] = (counts[`${reason}:inserted`] ?? 0) + 1;
+      });
+    },
+    fact(name: string, value: number | boolean) {
+      observe(() => {
+        facts[name] = value;
+        if (
+          (name === 'pendingMeshContent' && typeof value === 'number' && value > 0) ||
+          (name === 'runtimeNewMesh' && value === true)
+        )
+          meshMutation = true;
+      });
+    },
+    mesh(handle: number, runtime: boolean, cloned: object) {
+      observe(() => {
+        if (runtime) runtimeMeshes++;
+        if (rows.length >= 64) {
+          omitted++;
+          return;
+        }
+        const bytes = (name: string) => {
+          const descriptor = Object.getOwnPropertyDescriptor(cloned, name);
+          const value = descriptor && 'value' in descriptor ? descriptor.value : undefined;
+          return ArrayBuffer.isView(value) ? value.byteLength : null;
+        };
+        rows.push({
+          handle,
+          runtime,
+          verticesBytes: bytes('vertices'),
+          indicesBytes: bytes('indices'),
+        });
+      });
+    },
+    finish(status: 'accepted' | 'discarded' | 'prepare-error' | 'retired') {
+      if (closed) return;
+      const finalizationMs = observe((at) => {
+        owner.outcomes[status]++;
+        owner.probeWallMs += at - begin;
+        owner.observerWallMs += overheadMs;
+        if (runtimeMeshes === 0 || !meshMutation) {
+          owner.skipped++;
+          return;
+        }
+        const result = {
+          protocol: SOURCE_PREPARATION_PROTOCOL,
+          token: owner.token,
+          buildAssertion: owner.build,
+          worldIdentity,
+          source,
+          epoch,
+          revision,
+          frameId: frameId ?? null,
+          beginMs: begin,
+          endMs: at,
+          timeOriginMs: performance.timeOrigin,
+          status: owner.cancelled ? 'cancelled' : status,
+          runtimeMeshes,
+          meshMutation,
+          phases,
+          counts,
+          facts,
+          rows,
+          omitted,
+          clock: { domain: 'EngineWorker-performance', calls: clocks, failures: clockFailures },
+          observer: { wallMs: overheadMs, operations, intrusive: true, includesFinalExport: false },
+          limitation:
+            'Reason counts overlap. Runtime means an emitted mesh without a Catalog GUID, not proof every such mesh changed. Phase wall is not CPU; no receiver replay, GPU fence, or net savings claim. Clone bytes cover top-level views only, not total payload or unique buffers.',
+        };
+        const encoded = JSON.stringify(result);
+        owner.result =
+          new TextEncoder().encode(encoded).byteLength <= 16384
+            ? result
+            : {
+                protocol: SOURCE_PREPARATION_PROTOCOL,
+                token: owner.token,
+                status: 'unavailable',
+                reason: 'byte-budget',
+                worldIdentity,
+                source,
+                epoch,
+                revision,
+                frameId: frameId ?? null,
+                omitted: rows.length + omitted,
+                maxBytes: 16384,
+              };
+        owner.enabled = false;
+      });
+      closed = true;
+      try {
+        owner.clockCalls += clocks;
+        owner.clockFailures += clockFailures;
+        if (Number.isFinite(finalizationMs)) owner.finalizationWallMs += finalizationMs ?? 0;
+      } catch {
+        /* A foreign observer cannot change transaction completion. */
+      }
+    },
+  };
+}
+export type SourcePreparationObservation = NonNullable<ReturnType<typeof beginSourcePreparation>>;

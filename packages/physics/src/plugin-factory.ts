@@ -1,8 +1,8 @@
 import { defineResource, type World } from '@forgeax/engine-ecs';
 import type { Plugin } from '@forgeax/engine-plugin';
 import { scenePlugin } from '@forgeax/engine-scene';
+import { PhysicsError } from '@forgeax/engine-types';
 import { registerPhysicsComponents } from './components.js';
-import { PhysicsError } from './errors.js';
 import { registerMobilityPhysicsConflict } from './mobility-conflict.js';
 import type { PhysicsWorld, PhysicsWorld2D } from './physics-world.js';
 import type { PhysicsOptions } from './solver-options.js';
@@ -55,22 +55,18 @@ export function definePhysicsPlugin<T extends PhysicsWorld | PhysicsWorld2D>(
       const startup = world.hasResource(PHYSICS_STARTUP_OPTIONS)
         ? world.getResource(PHYSICS_STARTUP_OPTIONS)
         : undefined;
-      const authoredOptions = options;
       if (
-        startup !== undefined &&
-        authoredOptions !== undefined &&
+        startup &&
+        options &&
         Object.entries(startup).some(
-          ([key, value]) =>
-            key in authoredOptions && authoredOptions[key as keyof PhysicsOptions] !== value,
+          ([key, value]) => key in options && options[key as keyof PhysicsOptions] !== value,
         )
-      ) {
+      )
         throw PhysicsError.fromDetail(
           'one physics constructor configuration',
           { code: 'invalid-body-config', field: 'startup', value: options },
           'remove conflicting plugin arguments or project physics settings',
         );
-      }
-      options = { ...options, ...startup };
       let native: unknown;
       try {
         native = await backend.load();
@@ -87,7 +83,7 @@ export function definePhysicsPlugin<T extends PhysicsWorld | PhysicsWorld2D>(
           detail: { code: 'wasm-load-failed', reason },
         });
       }
-      const physics = backend.create(native, options);
+      const physics = backend.create(native, { ...options, ...startup });
       ctx.effect(() => registerPhysicsComponents(world), 'physics/components');
       ctx.effect(() => {
         world.insertResource(backend.resource, physics);

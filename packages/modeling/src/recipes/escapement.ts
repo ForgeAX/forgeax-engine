@@ -1,16 +1,8 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { cos, sin } from '../dmath';
-import { type ModelingError, modelingError } from '../errors';
+import { invalidArgument, type ModelingError } from '../errors';
 import type { Point2 } from '../primitives';
-import {
-  checkAll,
-  circle,
-  degrees,
-  finishPart,
-  inRange,
-  type Range,
-  type RecipePart,
-} from './common';
+import { checkRanges, circle, degrees, finishPart, type Range, type RecipePart } from './common';
 import {
   checkSeat,
   type LockingOptions,
@@ -75,42 +67,33 @@ export function escapementWheel(
   const g = o.value;
   const { hubRadius: hub, spokeWidth } = options;
   const rimWall = g.root - RIM_WALL_SHARE * g.depth;
-  const checked = checkAll([
-    () => inRange('hubRadius', hub, scaled(g.tip, ESCAPEMENT_RANGES.hubTips)),
-    () => inRange('spokeWidth', spokeWidth, scaled(g.tip, ESCAPEMENT_RANGES.spokeWidthTips)),
+  const checked = checkRanges([
+    ['hubRadius', hub, scaled(g.tip, ESCAPEMENT_RANGES.hubTips)],
+    ['spokeWidth', spokeWidth, scaled(g.tip, ESCAPEMENT_RANGES.spokeWidthTips)],
   ]);
   if (!checked.ok) return checked;
   if (!(hub < rimWall)) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'the hub must lie inside the rim wall under the tooth roots',
-        { hubRadius: hub, rimWallRadius: rimWall },
-        'reduce the hub radius or the tooth depth',
-      ),
+    return invalidArgument(
+      'the hub must lie inside the rim wall under the tooth roots',
+      { hubRadius: hub, rimWallRadius: rimWall },
+      'reduce the hub radius or the tooth depth',
     );
   }
   const spokeHalf = spokeWidth / (2 * ((hub + rimWall) / 2));
   // Each opening spans one half-pitch on either side of its tooth, less the spoke web.
   const span = g.pitch / 2 - spokeHalf;
   if (!(span > 0.02)) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'the spokes leave no room for the spoke openings',
-        { teeth: g.teeth, spokeWidth },
-        'use fewer teeth or a narrower spoke',
-      ),
+    return invalidArgument(
+      'the spokes leave no room for the spoke openings',
+      { teeth: g.teeth, spokeWidth },
+      'use fewer teeth or a narrower spoke',
     );
   }
   if (g.bore > 0 && !(g.bore / 2 < hub)) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'the bore reaches the spoke openings',
-        { bore: g.bore, hubRadius: hub },
-        'reduce the bore',
-      ),
+    return invalidArgument(
+      'the bore reaches the spoke openings',
+      { bore: g.bore, hubRadius: hub },
+      'reduce the bore',
     );
   }
   const holes: Point2[][] = [];
@@ -158,9 +141,9 @@ export function steelyardStop(options: SteelyardStopOptions): Result<RecipePart,
   const name = options.name ?? 'steelyard-stop';
   const leverTips = options.leverTips ?? DEFAULT_LEVER_TIPS;
   const { torque } = options;
-  const checked = checkAll([
-    () => inRange('leverTips', leverTips, ESCAPEMENT_RANGES.leverTips),
-    () => inRange('torque', torque, [1e-9, 100]),
+  const checked = checkRanges([
+    ['leverTips', leverTips, ESCAPEMENT_RANGES.leverTips],
+    ['torque', torque, [1e-9, 100]],
   ]);
   if (!checked.ok) return checked;
   const l = locking({ direction: DRIVE_DIRECTION, ...options, name }, leverTips, name);
@@ -198,13 +181,10 @@ export function escapementReleaseAngle(
   if (!l.ok) return l;
   const beta = releaseAngle(l.value);
   if (beta === undefined) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'the lever cannot be lifted clear of the tooth tips',
-        { teeth: options.teeth, leverTips },
-        'lengthen the lever or reduce the tooth depth',
-      ),
+    return invalidArgument(
+      'the lever cannot be lifted clear of the tooth tips',
+      { teeth: options.teeth, leverTips },
+      'lengthen the lever or reduce the tooth depth',
     );
   }
   return ok(degrees(beta));
@@ -227,13 +207,10 @@ export function escapementStopAngle(
   if (!l.ok) return l;
   const beta = restingAngle(l.value, (wheelAngle * Math.PI) / 180);
   if (beta === undefined) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'the stop finds no resting contact on the wheel at this angle',
-        { wheelAngle, teeth: options.teeth },
-        'use fewer teeth, a shallower tooth or a smaller land',
-      ),
+    return invalidArgument(
+      'the stop finds no resting contact on the wheel at this angle',
+      { wheelAngle, teeth: options.teeth },
+      'use fewer teeth, a shallower tooth or a smaller land',
     );
   }
   return ok(degrees(beta));

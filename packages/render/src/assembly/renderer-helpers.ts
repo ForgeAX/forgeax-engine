@@ -6,10 +6,17 @@ import type { PipelineSpecError } from '../pipeline-spec';
 import { configurePipelineSurface, type PipelineState } from '../record/render-context';
 import type { HealthSnapshot } from '../render-contract';
 
+interface DirectOutputProfileHint {
+  readonly renderPath?: string | undefined;
+  readonly directOutput?: boolean | undefined;
+}
+
 /** Minimum device-bound surface contract needed by lazy context configuration. */
 interface RendererSurfaceInternals {
   readonly device: RhiDevice;
   readonly context: RhiCanvasContext;
+  readonly standardProfile?: DirectOutputProfileHint | undefined;
+  readonly options?: { readonly standardProfile?: DirectOutputProfileHint | undefined } | undefined;
   /** Output colour-space negotiation refreshed by every surface configure. */
   readonly outputColorSpace?: OutputColorSpaceState | undefined;
   readonly pack: {
@@ -22,19 +29,17 @@ interface RendererSurfaceInternals {
 export function wrapDisposeError(cause: unknown, step: string): RhiError {
   if (cause instanceof RhiError) return cause;
   const message = cause instanceof Error ? cause.message : String(cause);
-  return new RhiError({
-    code: 'webgpu-runtime-error',
-    expected: `${step} completes during Renderer.dispose() without throwing`,
-    hint: `dispose sub-step '${step}' threw: ${message}; cascade continues to subsequent steps`,
-  });
+  return RhiError.runtimeFailure(
+    `${step} completes during Renderer.dispose() without throwing`,
+    `dispose sub-step '${step}' threw: ${message}; cascade continues to subsequent steps`,
+  );
 }
 
 export function rendererInitializationPipelineError(error: PipelineSpecError): RhiError {
-  return new RhiError({
-    code: 'webgpu-runtime-error',
-    expected: 'Renderer.initialization three-step strict-serial succeeds',
-    hint: 'inspect detail.error for the underlying PipelineSpecError and GPU cause',
-    detail: {
+  return RhiError.runtimeFailure(
+    'Renderer.initialization three-step strict-serial succeeds',
+    'inspect detail.error for the underlying PipelineSpecError and GPU cause',
+    {
       error: {
         name: error.name,
         code: error.code,
@@ -42,16 +47,15 @@ export function rendererInitializationPipelineError(error: PipelineSpecError): R
         detail: error.detail,
       },
     },
-  });
+  );
 }
 
 export function rendererInitializationError(cause: unknown): RhiError {
   const message = cause instanceof Error ? cause.message : String(cause);
-  return new RhiError({
-    code: 'webgpu-runtime-error',
-    expected: 'Renderer.initialization three-step strict-serial succeeds',
-    hint: `pipeline build raised: ${message}`,
-  });
+  return RhiError.runtimeFailure(
+    'Renderer.initialization three-step strict-serial succeeds',
+    `pipeline build raised: ${message}`,
+  );
 }
 
 /**
@@ -90,11 +94,13 @@ export function ensureContextConfigured(
     errorRegistry.fire(configuredDevice.error);
     return err(configuredDevice.error);
   }
+  const profile = internals.standardProfile ?? internals.options?.standardProfile;
   const configured = configurePipelineSurface(
     context,
     configuredDevice?.value ?? device,
     state,
     internals.outputColorSpace,
+    profile?.renderPath !== 'deferred' && profile?.directOutput === true,
   );
   if (!configured.ok) errorRegistry.fire(configured.error);
   return configured;

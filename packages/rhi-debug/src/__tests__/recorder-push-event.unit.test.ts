@@ -34,6 +34,7 @@ import type {
   RhiCallEventSetScissorRect,
   RhiCallEventSetViewport,
 } from '../types';
+import { recordedFrame } from './recorded-frame.fixture';
 
 // ============================================================================
 // Helpers
@@ -157,7 +158,7 @@ async function buildMockAndArm(): Promise<{
  */
 function finalizeAndGetEvents(debugInst: DebugRhiInstance): readonly RhiCallEvent[] {
   debugInst.onFrameEnd();
-  const tape = debugInst.getTape() as any;
+  const tape = recordedFrame(debugInst) as any;
   if (tape?.events) return tape.events as readonly RhiCallEvent[];
   throw new Error('getTape() returned no events');
 }
@@ -598,7 +599,7 @@ describe('writeTexture blob capture', () => {
       { width: 1, height: 1 },
     );
     debugInst.onFrameEnd();
-    const tape = debugInst.getTape() as any;
+    const tape = recordedFrame(debugInst) as any;
     const writes = findEventsOfKind(tape.events, 'writeTexture') as any[];
     expect(writes).toHaveLength(2);
     const pool = debugInst.getBlobPool();

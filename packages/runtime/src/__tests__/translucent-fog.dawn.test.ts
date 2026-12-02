@@ -147,7 +147,7 @@ async function createFogHost() {
   const recorder = attachRecorder(webgpu).unwrap();
   const host = await constructRuntimeRendererHost(
     target.canvas,
-    { rhi: recorder.backend.rhi },
+    { rhi: recorder.backend.rhi, surfaceAlphaMode: 'premultiplied' },
     { shaderManifestUrl: manifestUrl },
   );
   if (!host.ok) throw new Error(JSON.stringify(host.error));

@@ -1,6 +1,6 @@
-import type { FrameArena, World } from '@forgeax/engine-ecs';
+import type { FrameArena, MemoryError, World } from '@forgeax/engine-ecs';
 import { type box3, mat4 } from '@forgeax/engine-math';
-import type { MeshAsset } from '@forgeax/engine-types';
+import type { MeshAsset, Result } from '@forgeax/engine-types';
 import { ok } from '@forgeax/engine-types';
 import {
   type InstanceBoundsCacheInspection,
@@ -40,7 +40,6 @@ import type {
 } from './render-scene-types';
 import type { RowContent } from './row-contents';
 import { RowContents } from './row-contents';
-import { SCENE_POSE_CHUNK_ROWS, ScenePoseAdmission } from './scene-pose-admission';
 import {
   reflectedPose,
   type SceneGeneratedSource,
@@ -50,6 +49,166 @@ import {
   SceneSlots,
 } from './scene-slots';
 import type { SkinSceneFrame } from './skin-scene-inputs';
+
+const SCENE_POSE_CHUNK_ROWS = 64;
+const POSE_FIELDS = 3;
+const POSE_CHUNK_FLOATS = SCENE_POSE_CHUNK_ROWS * POSE_FIELDS;
+const POSE_ADMITTED = ok(undefined);
+
+const decodedPoseSlot = (address: number): number => (address < 0 ? -address - 1 : address);
+const scenePoseOffset = (index: number): number => (index % SCENE_POSE_CHUNK_ROWS) * POSE_FIELDS;
+const scenePoseChunk = (chunks: readonly Float64Array[], index: number): Float64Array =>
+  chunks[Math.floor(index / SCENE_POSE_CHUNK_ROWS)] as Float64Array;
+
+function changedPose(
+  before: ArrayLike<number>,
+  beforeOffset: number,
+  after: ArrayLike<number>,
+  afterOffset: number,
+): boolean {
+  for (let lane = 0; lane < 16; lane++)
+    if (before[beforeOffset + lane] !== (after[afterOffset + lane] ?? 0)) return true;
+  return false;
+}
+
+/** Synchronous Scene-owned scratch. Only issued pose pages outlive the commit. */
+class ScenePoseAdmission {
+  private readonly owned: Float64Array[] = [];
+  private readonly borrowed: Float64Array[] = [];
+  private readonly columns: Readonly<Float32Array>[] = [];
+  private active = this.owned;
+  count = 0;
+  ignored = 0;
+
+  get backingBytes(): number {
+    return this.owned.length * POSE_CHUNK_FLOATS * Float64Array.BYTES_PER_ELEMENT;
+  }
+
+  end(): void {
+    this.borrowed.length = 0;
+    this.columns.length = 0;
+    this.active = this.owned;
+    this.count = this.ignored = 0;
+  }
+
+  trim(liveRows: number): void {
+    const chunks = Math.ceil(liveRows / SCENE_POSE_CHUNK_ROWS);
+    if (chunks === 0 || 4 * chunks < this.owned.length) this.owned.length = chunks;
+  }
+
+  stage<T extends object>(
+    slots: SceneSlots,
+    spans: readonly WorldTransformSpan[],
+    indices: (number | T | undefined)[],
+    arena?: FrameArena,
+    merge?: (
+      entity: number,
+      edit: T | undefined,
+      span: WorldTransformSpan,
+      offset: number,
+    ) => boolean,
+  ): Result<void, MemoryError> {
+    this.active = arena === undefined ? this.owned : this.borrowed;
+    try {
+      for (const span of spans) {
+        const result = this.stageSpan(slots, span, indices, arena, merge);
+        if (!result.ok) return result;
+      }
+      return POSE_ADMITTED;
+    } finally {
+      for (let index = 0; index < this.count; index++)
+        indices[
+          decodedPoseSlot(scenePoseChunk(this.active, index)[scenePoseOffset(index)] as number)
+        ] = undefined;
+    }
+  }
+
+  private stageSpan<T extends object>(
+    slots: SceneSlots,
+    span: WorldTransformSpan,
+    indices: (number | T | undefined)[],
+    arena: FrameArena | undefined,
+    merge:
+      | ((entity: number, edit: T | undefined, span: WorldTransformSpan, offset: number) => boolean)
+      | undefined,
+  ): Result<void, MemoryError> {
+    const chunks = this.active,
+      columns = this.columns;
+    const count = span.rows?.length ?? span.entities.length;
+    for (let cursor = 0; cursor < count; cursor++) {
+      const row = span.rows?.[cursor] ?? cursor;
+      const entity = span.entities[row];
+      if (entity === undefined) continue;
+      const slot = slots.slotOf(entity);
+      const admitted = slot === undefined ? undefined : indices[slot];
+      const offset = row * 16;
+      if (slot === undefined || typeof admitted === 'object') {
+        if (typeof admitted === 'object' && merge === undefined)
+          throw new Error('Scene commit staging is already active');
+        if (!merge?.(entity, typeof admitted === 'object' ? admitted : undefined, span, offset))
+          this.ignored++;
+        continue;
+      }
+      const worlds = span.worlds;
+      let index = admitted,
+        parity: boolean;
+      if (index === undefined) {
+        const change = slots.comparePose(slot, worlds, offset);
+        if (change === 'unchanged') continue;
+        parity = change === 'parity';
+        index = this.count;
+        if (Math.floor(index / SCENE_POSE_CHUNK_ROWS) === chunks.length) {
+          const reserved = this.appendChunk(arena);
+          if (!reserved.ok) return reserved;
+        }
+        scenePoseChunk(chunks, index)[scenePoseOffset(index)] = slot;
+        indices[slot] = index;
+        this.count++;
+      } else {
+        const chunk = scenePoseChunk(chunks, index),
+          base = scenePoseOffset(index);
+        const previous = columns[chunk[base + 1] as number] as Readonly<Float32Array>;
+        const previousOffset = chunk[base + 2] as number;
+        if (!changedPose(previous, previousOffset, worlds, offset)) continue;
+        parity =
+          (chunk[base] as number) < 0 ||
+          reflectedPose(previous, previousOffset) !== reflectedPose(worlds, offset);
+      }
+      const chunk = scenePoseChunk(chunks, index),
+        base = scenePoseOffset(index);
+      if (columns[columns.length - 1] !== worlds) columns.push(worlds);
+      chunk[base] = parity ? -slot - 1 : slot;
+      chunk[base + 1] = columns.length - 1;
+      chunk[base + 2] = offset;
+    }
+    return POSE_ADMITTED;
+  }
+
+  private appendChunk(arena: FrameArena | undefined): Result<void, MemoryError> {
+    if (arena === undefined) this.owned.push(new Float64Array(POSE_CHUNK_FLOATS));
+    else {
+      const allocated = arena.alloc(Float64Array, POSE_CHUNK_FLOATS);
+      if (!allocated.ok) return allocated;
+      this.borrowed.push(allocated.value);
+    }
+    return POSE_ADMITTED;
+  }
+
+  write(slots: SceneSlots, content: RenderSceneSlot[]): void {
+    const { count, columns } = this;
+    const chunks = this.active;
+    for (let index = 0; index < count; index++) {
+      const chunk = scenePoseChunk(chunks, index),
+        base = scenePoseOffset(index);
+      const worlds = columns[chunk[base + 1] as number] as Readonly<Float32Array>;
+      const address = chunk[base] as number,
+        slot = decodedPoseSlot(address),
+        offset = chunk[base + 2] as number;
+      if (address < 0) content.push(slots.writePose(slot, worlds, offset, count - index));
+      else slots.writePreparedPose(slot, worlds, offset, count - index);
+    }
+  }
+}
 
 const BOUNDS_SCRATCH = new Float64Array(6);
 
@@ -235,7 +394,7 @@ export interface SceneRowPreparation {
   release(): void;
 }
 
-const EMPTY_APPLY: RenderSceneApplyResult = Object.freeze({
+export const EMPTY_APPLY: RenderSceneApplyResult = Object.freeze({
   created: 0,
   updated: 0,
   removed: 0,
@@ -342,8 +501,7 @@ export class SceneRows {
         const target = scope;
         if (target === undefined || !current() || target.owner.committing)
           throw new Error('Scene row preparation is not current');
-        target.owner.committing = true;
-        try {
+        return target.owner.withCommit(() => {
           const geometry =
             publication === undefined
               ? undefined
@@ -370,9 +528,7 @@ export class SceneRows {
             createdSlots: [record],
             journal: target.owner.slots.journal,
           };
-        } finally {
-          target.owner.committing = false;
-        }
+        });
       },
       release: () => {
         const target = scope;
@@ -568,9 +724,11 @@ export class SceneRows {
     memory?: World,
   ): RenderSceneApplyResult {
     if (operations.length === 0 && spans.length === 0) return EMPTY_APPLY;
-    for (const operation of operations)
-      if (operation.kind === 'update' && operation.snapshot !== undefined)
-        this.assertUnreserved(operation.entityKey);
+    const assertUpdates = (list: readonly RenderSceneOperation[]) => {
+      for (const op of list)
+        if (op.kind === 'update' && op.snapshot !== undefined) this.assertUnreserved(op.entityKey);
+    };
+    assertUpdates(operations);
     if (owned && operations.length === 0 && memory !== undefined)
       return this.commitTransformSpans(spans, memory);
 
@@ -596,43 +754,43 @@ export class SceneRows {
               : { instances: ownInstances(operation.instances) }),
           };
         });
-    for (const operation of preparedOperations)
-      if (operation.kind === 'update' && operation.snapshot !== undefined)
-        this.assertUnreserved(operation.entityKey);
-    return this.commit(preparedOperations, spans);
+    assertUpdates(preparedOperations);
+    return this.withCommit(() => this.commitOperations(preparedOperations, spans));
+  }
+
+  private withCommit<T>(run: () => T): T {
+    if (this.committing) throw new Error('Scene commit cannot reenter');
+    this.committing = true;
+    try {
+      return run();
+    } finally {
+      this.committing = false;
+    }
   }
 
   /** A producer validated unique rows and owns the numeric inputs for this synchronous commit. */
   commitDistinctTransformSpans(spans: readonly WorldTransformSpan[]): RenderSceneApplyResult {
     if (spans.length === 0) return EMPTY_APPLY;
-    if (this.committing) throw new Error('Scene commit cannot reenter');
-    this.committing = true;
-    try {
+    return this.withCommit(() => {
       const first = this.slots.journal.position;
       const content: RenderSceneSlot[] = [];
       const ignored = this.slots.writeDistinctPoseSpans(spans, content);
       return this.poseDelta(first, content, ignored);
-    } finally {
-      this.committing = false;
-    }
+    });
   }
 
   commitTransformSpans(spans: readonly WorldTransformSpan[], world: World): RenderSceneApplyResult {
     if (spans.length === 0) return EMPTY_APPLY;
-    // Small and dense spans use the same versioned row writer. Only overflow needs an arena scope.
     let demand = 0;
     for (const span of spans) {
       demand += span.rows?.length ?? span.entities.length;
       if (demand > SCENE_POSE_CHUNK_ROWS) break;
     }
-    if (this.committing) throw new Error('Scene commit cannot reenter');
-    this.committing = true;
-    try {
-      if (demand <= SCENE_POSE_CHUNK_ROWS) return this.writeTransformSpans(spans).unwrap();
-      return world.withFrameArena(() => this.writeTransformSpans(spans, world.frameArena)).unwrap();
-    } finally {
-      this.committing = false;
-    }
+    return this.withCommit(() =>
+      demand <= SCENE_POSE_CHUNK_ROWS
+        ? this.writeTransformSpans(spans).unwrap()
+        : world.withFrameArena(() => this.writeTransformSpans(spans, world.frameArena)).unwrap(),
+    );
   }
 
   private writeTransformSpans(spans: readonly WorldTransformSpan[], arena?: FrameArena) {
@@ -669,19 +827,6 @@ export class SceneRows {
       contentUpdatedSlots,
       journal: this.slots.journal,
     };
-  }
-
-  private commit(
-    preparedOperations: readonly RenderSceneOperation[],
-    spans: readonly WorldTransformSpan[],
-  ): RenderSceneApplyResult {
-    if (this.committing) throw new Error('Scene commit cannot reenter');
-    this.committing = true;
-    try {
-      return this.commitOperations(preparedOperations, spans);
-    } finally {
-      this.committing = false;
-    }
   }
 
   private commitOperations(
@@ -767,19 +912,20 @@ export class SceneRows {
     pendingCount: number,
     ignoredLateUpdates: number,
   ): RenderSceneApplyResult {
-    let created = 0;
     let updated = 0;
-    let removed = 0;
-    let recreated = 0;
-    const createdSlots: RenderSceneSlot[] = [];
-    const updatedSlots: RenderSceneSlot[] = [];
-    const contentUpdatedSlots: RenderSceneSlot[] = [];
-    const instanceUpdatedSlots: RenderSceneSlot[] = [];
-    const removedSlots: RenderSceneSlot[] = [];
-    const recreatedSlots: RenderSceneSlot[] = [];
+    const createdSlots: RenderSceneSlot[] = [],
+      updatedSlots: RenderSceneSlot[] = [],
+      contentUpdatedSlots: RenderSceneSlot[] = [],
+      instanceUpdatedSlots: RenderSceneSlot[] = [],
+      removedSlots: RenderSceneSlot[] = [],
+      recreatedSlots: RenderSceneSlot[] = [];
     let previous: Map<RenderSceneSlot, RenderSceneSlot> | undefined;
     let adjacentNewContent: RowContent | undefined;
     let pendingPoses = this.pendingPoseWrites(pendingCount);
+    const notePrevious = (slot: RenderSceneSlot, before: RenderSceneSlot) => {
+      previous ??= new Map();
+      previous.set(slot, before);
+    };
     for (let index = 0; index < pendingCount; index++) {
       const pending = this.pendingOrder[index] as PendingIdentity;
       const current = pending.content();
@@ -794,13 +940,11 @@ export class SceneRows {
         );
         adjacentNewContent = slotContent(createdSlot);
         createdSlots.push(createdSlot);
-        created += 1;
         continue;
       }
       if (!pending.live) {
         this.release(pending.initial.slot);
         removedSlots.push(pending.initial);
-        removed += 1;
         continue;
       }
       if (pending.removed && current !== undefined) {
@@ -814,9 +958,7 @@ export class SceneRows {
         );
         adjacentNewContent = slotContent(recreatedSlot);
         recreatedSlots.push(recreatedSlot);
-        previous ??= new Map();
-        previous.set(recreatedSlot, pending.initial);
-        recreated += 1;
+        notePrevious(recreatedSlot, pending.initial);
         continue;
       }
       if (
@@ -828,10 +970,7 @@ export class SceneRows {
       const updatedSlot = this.writePending(pending, current, pending.initial, pendingPoses);
       if (pending.transformChanged) pendingPoses--;
       updatedSlots.push(updatedSlot);
-      if (pending.contentChange === 'authored') {
-        previous ??= new Map();
-        previous.set(updatedSlot, pending.initial);
-      }
+      if (pending.contentChange === 'authored') notePrevious(updatedSlot, pending.initial);
       if (pending.contentChange !== 'none') contentUpdatedSlots.push(updatedSlot);
       else if (pending.instances !== undefined) instanceUpdatedSlots.push(updatedSlot);
       updated += 1;
@@ -839,6 +978,9 @@ export class SceneRows {
     const poseStart = this.slots.journal.position;
     this.poseAdmission.write(this.slots, contentUpdatedSlots);
     updated += this.poseAdmission.count;
+    const created = createdSlots.length,
+      removed = removedSlots.length,
+      recreated = recreatedSlots.length;
     if (created + updated + removed + recreated === 0)
       return ignoredLateUpdates === 0 ? EMPTY_APPLY : { ...EMPTY_APPLY, ignoredLateUpdates };
     this.revisionValue += 1;
@@ -860,40 +1002,52 @@ export class SceneRows {
     };
   }
 
+  private replaceContentRow(
+    slot: number,
+    entityKey: number,
+    generation: number,
+    incoming: RowContent,
+    pose: SceneRowPose,
+    poseOffset?: number,
+    groupRows?: number,
+  ): RenderSceneSlot {
+    const before = this.slots.content(slot);
+    const content = this.contents.acquire(incoming, before);
+    if (before?.assetHandle !== content.assetHandle) {
+      this.releaseMesh(before?.assetHandle);
+      this.acquireMesh(content.assetHandle);
+    }
+    const updatedSlot = this.slots.write(
+      slot,
+      { entityKey, generation, content, pose, ...(poseOffset === undefined ? {} : { poseOffset }) },
+      groupRows,
+    );
+    if (before?.instances !== undefined && content.instances === undefined)
+      this.releaseInstanceBounds(slot);
+    if (before !== undefined) this.contents.release(before);
+    this.updatePreparation(slot, content);
+    return updatedSlot;
+  }
+
   private writePending(
     pending: PendingIdentity,
     current: RowContent | undefined,
     initial: RenderSceneSlot,
     pendingPoses: number,
   ): RenderSceneSlot {
-    const slot = initial.slot;
     const pose = pending.pose;
     if (pose === undefined) throw new Error('A live Scene row edit requires an accepted pose');
-    let updatedSlot: RenderSceneSlot;
-    if (current !== undefined) {
-      const before = this.slots.content(slot);
-      const content = this.contents.acquire(current, before);
-      if (before?.assetHandle !== content.assetHandle) {
-        this.releaseMesh(before?.assetHandle);
-        this.acquireMesh(content.assetHandle);
-      }
-      updatedSlot = this.slots.write(
-        slot,
-        {
-          entityKey: pending.entityKey,
-          generation: initial.generation,
-          content,
+    return current === undefined
+      ? this.slots.writePose(initial.slot, pose, pending.poseOffset, pendingPoses)
+      : this.replaceContentRow(
+          initial.slot,
+          pending.entityKey,
+          initial.generation,
+          current,
           pose,
-          poseOffset: pending.poseOffset,
-        },
-        pendingPoses,
-      );
-      if (before?.instances !== undefined && content.instances === undefined)
-        this.releaseInstanceBounds(slot);
-      if (before !== undefined) this.contents.release(before);
-      this.updatePreparation(slot, content);
-    } else updatedSlot = this.slots.writePose(slot, pose, pending.poseOffset, pendingPoses);
-    return updatedSlot;
+          pending.poseOffset,
+          pendingPoses,
+        );
   }
 
   /** Reconcile the current identity set while retaining slots for survivors. */
@@ -905,10 +1059,8 @@ export class SceneRows {
       desired.set(snapshot.entityKey, ownSnapshot(snapshot, this.poses));
     }
     for (const entity of desired.keys()) this.assertUnreserved(entity);
-    for (const slot of this.slots.capture()) {
-      if (slot === undefined) continue;
-      if (!desired.has(slot.entityKey)) this.release(slot.slot);
-    }
+    for (const slot of this.slots.capture())
+      if (slot !== undefined && !desired.has(slot.entityKey)) this.release(slot.slot);
     let adjacentNewContent: RowContent | undefined;
     for (const snapshot of desired.values()) {
       const existing = this.lookup(snapshot.entityKey);
@@ -917,24 +1069,15 @@ export class SceneRows {
         adjacentNewContent = slotContent(
           this.allocate(snapshot.entityKey, snapshot, pose, 0, adjacentNewContent),
         );
-        continue;
+      } else {
+        this.replaceContentRow(
+          existing.slot,
+          snapshot.entityKey,
+          existing.generation,
+          snapshot,
+          pose,
+        );
       }
-      const before = this.slots.content(existing.slot);
-      const content = this.contents.acquire(snapshot, before);
-      if (before?.assetHandle !== content.assetHandle) {
-        this.releaseMesh(before?.assetHandle);
-        this.acquireMesh(content.assetHandle);
-      }
-      this.slots.write(existing.slot, {
-        entityKey: snapshot.entityKey,
-        generation: existing.generation,
-        content,
-        pose,
-      });
-      if (before?.instances !== undefined && content.instances === undefined)
-        this.releaseInstanceBounds(existing.slot);
-      if (before !== undefined) this.contents.release(before);
-      this.updatePreparation(existing.slot, content);
     }
     this.poseAdmission.trim(this.slots.size);
     this.trimPendingIdentities();
@@ -992,17 +1135,17 @@ export class SceneRows {
       if (address !== undefined && this.slots.content(address.slot) !== undefined) throw cause;
       const failures = [cause];
       const restore = this.meshes === after;
-      if (acquired) {
+      for (const step of [
+        () => {
+          if (acquired) this.releaseMesh(content.assetHandle);
+        },
+        () => this.contents.release(content),
+      ]) {
         try {
-          this.releaseMesh(content.assetHandle);
+          step();
         } catch (cleanup) {
           failures.push(cleanup);
         }
-      }
-      try {
-        this.contents.release(content);
-      } catch (cleanup) {
-        failures.push(cleanup);
       }
       if (restore && failures.length === 1) this.meshes = before;
       if (failures.length > 1)
@@ -1095,30 +1238,12 @@ export class SceneRows {
     materials?: MaterialFrame,
   ): RenderSceneBounds | undefined {
     const box = BOUNDS_SCRATCH;
-    return this.resolveBounds(slot, meshes, materials, box)
+    return this.writeCullingWorldBoundsAt(slot, box as unknown as box3.Box3, meshes, materials)
       ? {
           min: [box[0] as number, box[1] as number, box[2] as number],
           max: [box[3] as number, box[4] as number, box[5] as number],
         }
       : undefined;
-  }
-
-  private resolveBounds(
-    slot: RenderSceneSlot,
-    meshes: MeshFrame,
-    materials: MaterialFrame | undefined,
-    out: { [lane: number]: number },
-  ): boolean {
-    return this.writePoseBounds(
-      slot.slot,
-      slot.version,
-      slotContent(slot),
-      slotPoseColumn(slot),
-      slotPoseOffset(slot),
-      out,
-      meshes,
-      materials,
-    );
   }
 
   /** Read accepted rigid pose coordinates directly into caller-owned bounds. */
@@ -1245,7 +1370,10 @@ export class SceneRows {
     const records: RenderSceneSlot[] = [];
     const candidate = new Float64Array(6);
     for (const record of current) {
-      if (record === undefined || !this.resolveBounds(record, this.meshes, undefined, candidate))
+      if (
+        record === undefined ||
+        !this.writeCullingWorldBoundsAt(record, candidate as unknown as box3.Box3)
+      )
         continue;
       if (
         (candidate[0] as number) <= bounds.max[0] &&

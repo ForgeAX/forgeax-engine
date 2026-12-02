@@ -1,6 +1,7 @@
 import type {
   ImportContext,
   ImportedAsset,
+  ImportResult,
   TextureAsset,
   TextureError,
 } from '@forgeax/engine-types';
@@ -35,39 +36,29 @@ interface TextureSourceReadError {
 }
 
 type TextureSourceError = TextureSourceDescriptorError | TextureSourceReadError | TextureError;
-
 type TextureSourceResult = Result<ImportedAsset<TextureAsset>, TextureSourceError>;
-
-function sourceReadError(input: TextureSourceInput, reason: unknown): TextureSourceReadError {
-  return {
-    code: 'source-read-failed',
-    expected: `readable raw sibling "${input.descriptor && typeof input.descriptor === 'object' && 'rawSibling' in input.descriptor ? input.descriptor.rawSibling : 'rawSibling'}"`,
-    hint: 'repair the raw sibling path or bytes and re-import the same texture GUID',
-    detail: {
-      sourceKey: input.sourceKey,
-      sibling:
-        input.descriptor && typeof input.descriptor === 'object' && 'rawSibling' in input.descriptor
-          ? String(input.descriptor.rawSibling)
-          : 'rawSibling',
-      reason: reason instanceof Error ? reason.message : String(reason),
-    },
-  };
-}
 
 function bodyMediaType(format: GPUTextureFormat): string {
   return format === 'r8unorm' ? 'application/x-forgeax-r8' : `application/x-forgeax-${format}`;
 }
 
-/** Produce one canonical TextureAsset and body artifact from a descriptor sibling. */
-export async function produceTextureSource(
-  input: TextureSourceInput,
+async function produceFromParsedDescriptor(
+  descriptor: TextureSourceDescriptor,
+  input: Omit<TextureSourceInput, 'descriptor'>,
 ): Promise<TextureSourceResult> {
-  const descriptorResult = parseTextureSourceDescriptor(input.descriptor);
-  if (!descriptorResult.ok) return descriptorResult;
-  const descriptor = descriptorResult.value;
   const sibling = await input.readSibling(descriptor.rawSibling);
-  if (!sibling.ok) return err(sourceReadError(input, sibling.error));
-
+  if (!sibling.ok) {
+    return err({
+      code: 'source-read-failed',
+      expected: `readable raw sibling "${descriptor.rawSibling}"`,
+      hint: 'repair the raw sibling path or bytes and re-import the same texture GUID',
+      detail: {
+        sourceKey: input.sourceKey,
+        sibling: descriptor.rawSibling,
+        reason: sibling.error instanceof Error ? sibling.error.message : String(sibling.error),
+      },
+    });
+  }
   const layout = deriveTextureLayout({
     shape: descriptor.shape,
     format: descriptor.format,
@@ -100,57 +91,44 @@ export async function produceTextureSource(
   });
 }
 
+/** Produce one canonical TextureAsset and body artifact from a descriptor sibling. */
+export async function produceTextureSource(
+  input: TextureSourceInput,
+): Promise<TextureSourceResult> {
+  const parsed = parseTextureSourceDescriptor(input.descriptor);
+  return parsed.ok ? produceFromParsedDescriptor(parsed.value, input) : parsed;
+}
+
 function sourceValidationError(ctx: ImportContext, error: TextureSourceError): ImportError {
   const detail = 'detail' in error ? error.detail : { field: 'descriptor', actual: error };
-  return new ImportError({
-    code: 'source-validation-failed',
+  return ImportError.sourceDiagnostic({
+    code: `texture-source-${error.code}`,
+    sourcePath: `${ctx.source}#${'field' in detail ? detail.field : 'rawSibling'}`,
+    rule: 'texture-source-descriptor',
     expected: error.expected,
+    actual: JSON.stringify(detail),
     hint: error.hint,
-    detail: {
-      diagnostics: [
-        {
-          code: `texture-source-${error.code}`,
-          severity: 'error',
-          sourcePath: `${ctx.source}#${'field' in detail ? detail.field : 'rawSibling'}`,
-          sourceRange: { start: 0, end: 0, line: 1, column: 1 },
-          rule: 'texture-source-descriptor',
-          expected: error.expected,
-          actual: JSON.stringify(detail),
-          hint: error.hint,
-        },
-      ],
-    },
   });
 }
 
 /** Import a JSON descriptor whose canonical bytes live in one raw sibling. */
-export async function importTextureSource(ctx: ImportContext): Promise<
-  | {
-      readonly ok: true;
-      readonly value: {
-        readonly assets: readonly ImportedAsset[];
-        readonly sourceDependencies: readonly string[];
-      };
-    }
-  | { readonly ok: false; readonly error: ImportError }
-> {
+export async function importTextureSource(ctx: ImportContext): Promise<ImportResult> {
   const source = await ctx.readSource();
   if (!source.ok) {
-    const reason = String(source.error);
     return {
       ok: false,
       error: new ImportError({
         code: 'source-read-failed',
         expected: `readable texture descriptor at "${ctx.source}"`,
         hint: 'repair the texture descriptor path and retry the import',
-        detail: { source: ctx.source, reason },
+        detail: { source: ctx.source, reason: String(source.error) },
       }),
     };
   }
 
-  let descriptor: unknown;
+  let rawDescriptor: unknown;
   try {
-    descriptor = JSON.parse(new TextDecoder().decode(source.value));
+    rawDescriptor = JSON.parse(new TextDecoder().decode(source.value));
   } catch (error) {
     return {
       ok: false,
@@ -177,18 +155,20 @@ export async function importTextureSource(ctx: ImportContext): Promise<
       }),
     };
   }
-  const produced = await produceTextureSource({
-    descriptor,
+  const parsed = parseTextureSourceDescriptor(rawDescriptor);
+  if (!parsed.ok) return { ok: false, error: sourceValidationError(ctx, parsed.error) };
+  const produced = await produceFromParsedDescriptor(parsed.value, {
     guid: subAsset.guid,
     sourceKey: subAsset.sourceKey ?? `${ctx.source}:texture`,
     readSibling: ctx.readSibling,
   });
   if (!produced.ok) return { ok: false, error: sourceValidationError(ctx, produced.error) };
-  const parsed = parseTextureSourceDescriptor(descriptor);
-  const sibling = parsed.ok ? parsed.value.rawSibling : ctx.source;
   return {
     ok: true,
-    value: { assets: [produced.value], sourceDependencies: [ctx.source, sibling] },
+    value: {
+      assets: [produced.value],
+      sourceDependencies: [ctx.source, parsed.value.rawSibling],
+    },
   };
 }
 

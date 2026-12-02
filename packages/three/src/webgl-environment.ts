@@ -6,15 +6,13 @@ import {
   type Texture,
   type Vector3,
 } from 'three/src/Three.Core.js';
-import { unsupported } from './errors';
+import { invalid, unsupported } from './errors';
 
-/** Capture a cube camera through the renderer's own ordered operations. */
 export const captureThreeCubeCamera = Symbol('captureThreeCubeCamera');
-/** The filtered environment of a cube render target's texture. */
 export const filterThreeEnvironment = Symbol('filterThreeEnvironment');
 
 interface EnvironmentRenderer {
-  [captureThreeCubeCamera](camera: SourceCubeCamera, scene: Scene): void;
+  [captureThreeCubeCamera](camera: SourceCubeCamera, scene: Scene, sigma?: number): void;
   [filterThreeEnvironment](texture: Texture): Texture;
 }
 
@@ -22,11 +20,6 @@ function environmentRenderer(renderer: object): EnvironmentRenderer | undefined 
   return captureThreeCubeCamera in renderer ? (renderer as EnvironmentRenderer) : undefined;
 }
 
-/**
- * r187 `CubeCamera`. With a `WebGLRenderer`, `update` hands the six faces and
- * their filtering to the renderer as one native capture, which completes on a
- * later frame; any other renderer keeps the r187 face-by-face update.
- */
 export class CubeCamera extends SourceCubeCamera {
   override update(renderer: object, scene: Scene): void {
     const owner = environmentRenderer(renderer);
@@ -36,13 +29,6 @@ export class CubeCamera extends SourceCubeCamera {
   }
 }
 
-/**
- * The r187 `PMREMGenerator` name for a `WebGLRenderer`. Filtering is native:
- * `fromCubemap` returns the filtered environment of a cube render target,
- * ready for `scene.environment` once the renderer has completed it, and
- * `fromScene` captures a scene into such a target first. Three's own PMREM
- * programs are never run, so its other sources stay rejected.
- */
 export class PMREMGenerator {
   private readonly renderer: EnvironmentRenderer;
 
@@ -57,10 +43,6 @@ export class PMREMGenerator {
     return { texture, dispose: () => texture.dispose() };
   }
 
-  /**
-   * r187 `fromScene`: the scene seen from `position` in six faces, filtered
-   * natively. The capture runs with the renderer's next ordered operations.
-   */
   fromScene(
     scene: Scene,
     sigma = 0,
@@ -68,15 +50,12 @@ export class PMREMGenerator {
     far = 100,
     options: { readonly size?: number; readonly position?: Vector3 } = {},
   ): { readonly texture: Texture; dispose(): void } {
-    // r187 blurs the base level by sigma with its own Gaussian; native filtering has none.
-    if (sigma !== 0)
-      unsupported(
-        'PMREMGenerator.fromScene sigma: native environment filtering has no base-level blur; pass 0',
-      ).unwrap();
+    if (!Number.isFinite(sigma) || sigma < 0)
+      invalid('PMREMGenerator.fromScene sigma must be a finite non-negative number').unwrap();
     const target = new WebGLCubeRenderTarget(options.size ?? 256, { type: HalfFloatType });
     const camera = new CubeCamera(near, far, target);
     if (options.position !== undefined) camera.position.copy(options.position);
-    this.renderer[captureThreeCubeCamera](camera, scene);
+    this.renderer[captureThreeCubeCamera](camera, scene, sigma > 0 ? sigma : undefined);
     const texture = this.renderer[filterThreeEnvironment](target.texture);
     return {
       texture,
@@ -93,10 +72,7 @@ export class PMREMGenerator {
     ).unwrap();
   }
 
-  /** Native filtering needs no program warm-up. */
   compileCubemapShader(): void {}
-
   compileEquirectangularShader(): void {}
-
   dispose(): void {}
 }

@@ -269,7 +269,7 @@ describe('mesh-bin v5 roundtrip contract', () => {
     if (!lod.ok) throw new Error('fixture guid must parse');
     const payload = {
       ...buildPayload(4, 0, false),
-      lods: [{ mesh: lod.value, screenCoverage: 0.5 }],
+      lods: [{ mesh: lod.value, screenSize: 0.5 }],
       lodHysteresis: 0.08,
     };
     const result = packMeshBin(payload, 'gltf://lod-root', [lodGuid]);
@@ -284,7 +284,7 @@ describe('mesh-bin v5 roundtrip contract', () => {
         result.value.subarray(jsonOffset, jsonOffset + header.value.jsonBytes),
       ),
     ) as { lods?: unknown; lodHysteresis?: unknown };
-    expect(meta.lods).toEqual([{ meshRef: 0, screenCoverage: 0.5 }]);
+    expect(meta.lods).toEqual([{ meshRef: 0, screenSize: 0.5 }]);
     expect(meta.lodHysteresis).toBe(0.08);
   });
 
@@ -292,7 +292,7 @@ describe('mesh-bin v5 roundtrip contract', () => {
     const lod = AssetGuid.parse('019d0000-0000-7000-8000-000000000007');
     if (!lod.ok) throw new Error('fixture guid must parse');
     const result = packMeshBin(
-      { ...buildPayload(4, 0, false), lods: [{ mesh: lod.value, screenCoverage: 0.5 }] },
+      { ...buildPayload(4, 0, false), lods: [{ mesh: lod.value, screenSize: 0.5 }] },
       'gltf://lod-missing-ref',
     );
     expect(result.ok).toBe(false);
@@ -308,8 +308,8 @@ describe('mesh-bin v5 roundtrip contract', () => {
       {
         ...buildPayload(4, 0, false),
         lods: [
-          { mesh: first.value, screenCoverage: 0.5 },
-          { mesh: second.value, screenCoverage: 0.5 },
+          { mesh: first.value, screenSize: 0.5 },
+          { mesh: second.value, screenSize: 0.5 },
         ],
       },
       'gltf://lod-invalid-coverage',
@@ -322,7 +322,7 @@ describe('mesh-bin v5 roundtrip contract', () => {
     const hysteresis = packMeshBin(
       {
         ...buildPayload(4, 0, false),
-        lods: [{ mesh: first.value, screenCoverage: 0.5 }],
+        lods: [{ mesh: first.value, screenSize: 0.5 }],
         lodHysteresis: 1,
       },
       'gltf://lod-invalid-hysteresis',

@@ -180,10 +180,10 @@ export async function verifyDecals(
     })
     .unwrap();
   const red = testAssets(world)
-    .create(Materials.standard({ baseColor: [0.8, 0.01, 0.01, 1], roughness: 0.8 }))
+    .create(Materials.decal({ baseColor: [0.8, 0.01, 0.01, 1], roughness: 0.8 }))
     .unwrap();
   const green = testAssets(world)
-    .create(Materials.standard({ baseColor: [0.01, 0.8, 0.01, 1], roughness: 0.8 }))
+    .create(Materials.decal({ baseColor: [0.01, 0.8, 0.01, 1], roughness: 0.8 }))
     .unwrap();
   const decal = world
     .spawn(
@@ -301,7 +301,7 @@ export async function verifyDecals(
       .create(texture([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 0]))
       .unwrap();
     const textured = testAssets(world)
-      .create(Materials.standard({ baseColor: [1, 1, 1, 1], baseColorTexture: pattern }))
+      .create(Materials.decal({ baseColor: [1, 1, 1, 1], baseColorTexture: pattern }))
       .unwrap();
     world.set(decal, ProjectedDecal, { material: textured }).unwrap();
     const mapped = await observe('gpu-texture');
@@ -312,9 +312,7 @@ export async function verifyDecals(
       .create(texture(Array(4).fill([230, 128, 255, 255]).flat()))
       .unwrap();
     const surface = testAssets(world)
-      .create(
-        Materials.standard({ baseColor: [1, 1, 1, 1], normalTexture: normal, roughness: 0.08 }),
-      )
+      .create(Materials.decal({ baseColor: [1, 1, 1, 1], normalTexture: normal, roughness: 0.08 }))
       .unwrap();
     world
       .set(decal, ProjectedDecal, {
@@ -326,7 +324,17 @@ export async function verifyDecals(
       .unwrap();
     const normalOnly = await observe('normal-only');
     expect(delta(patch(normalOnly, 64, 64), patch(off, 64, 64))).toBeGreaterThan(0.025);
-    world.set(decal, ProjectedDecal, { normalOpacity: 0, roughnessOpacity: 1 }).unwrap();
+    const wetMark = testAssets(world)
+      .create(Materials.decal({ roughness: 0.08 }))
+      .unwrap();
+    world
+      .set(decal, ProjectedDecal, {
+        material: wetMark,
+        colorOpacity: 1,
+        normalOpacity: 1,
+        roughnessOpacity: 1,
+      })
+      .unwrap();
     expect(
       delta(patch(await observe('roughness-only'), 64, 64), patch(off, 64, 64)),
     ).toBeGreaterThan(0.025);

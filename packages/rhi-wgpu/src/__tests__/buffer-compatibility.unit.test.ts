@@ -1,11 +1,19 @@
 import type { Texture } from '@forgeax/engine-rhi';
 import { describe, expect, it, vi } from 'vitest';
-import { makeRhiBuffer, type RawBufferLike } from '../buffer';
+import { makeRhiBuffer, type RawBufferLike, unwrapBuffer } from '../buffer';
 import { makeRhiCommandEncoder } from '../command-encoder';
 import { makeRhiQueue } from '../queue';
 import { rawCommandEncoder } from './raw-command-fixtures';
 
 describe('wgpu buffer and sequence compatibility', () => {
+  it('unwraps only the buffer returned by this backend', () => {
+    const raw = { size: 16 };
+    const buffer = makeRhiBuffer(raw);
+    const foreign = new Proxy(buffer, {});
+    expect(unwrapBuffer(buffer)).toBe(raw);
+    expect(unwrapBuffer(foreign)).toBe(foreign);
+  });
+
   it.each([undefined, 0, 12])('expands shorthand size %s before native u64 conversion', (size) => {
     const rawSource = { size: 16 } as RawBufferLike;
     const rawDestination = { size: 32 } as RawBufferLike;

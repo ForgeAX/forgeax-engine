@@ -1,5 +1,4 @@
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
-import { defineComponent, defineSystem } from '@forgeax/engine-ecs';
 import { buildCaptureFaces, type CaptureFace } from '../capture/faces';
 import { PlanarTargetLease } from '../capture/planar-target';
 import type { RendererCaptureOwner } from '../capture/renderer-captures';
@@ -24,15 +23,25 @@ import { planarFaceFeatureWork } from './capture-face-feature-systems';
 import { featureFrameOutcome, viewFeatureInputOf } from './feature-systems';
 import { ViewRecorder } from './render-views';
 import { RenderCommit, RenderPrepare, renderSubmission } from './render-world';
-import { readViewField, readViewState, requireViewField } from './view-field';
 import {
+  addSimpleSystem,
+  attachViewStates,
+  defineViewStateComponent,
+  type PendingViewStates,
+  publishViewOutcome,
+  readViewState,
+  requireViewState,
+  type ViewFrameOutcome,
+} from './view-field';
+import {
+  currentViewState,
   stagedViewInputs,
   ViewFrame,
   type ViewFrameState,
   type ViewRecordMode,
 } from './view-frame-systems';
 import { recordContext } from './view-record-context';
-import { ownerOf, type ViewSettlementOwner } from './view-settlement';
+import { requireViewOwner, type ViewSettlementOwner } from './view-settlement';
 
 export const CUBE_CAPTURE_COMMIT_SYSTEM = 'cube-capture-commit';
 export const RENDER_CAPTURE_SCHEDULE_SYSTEM = 'render-capture-schedule';
@@ -75,15 +84,8 @@ export function recordsViewWork(
   );
 }
 
-interface ViewCaptureWorkState {
-  frame: number;
-  outcome: ViewCaptureOutcome;
-}
-
 /** A recording view's capture work; written only by `render-capture-schedule`. */
-export const ViewCaptureWork = defineComponent('ViewCaptureWork', {
-  state: 'unique<ViewCaptureWork>',
-});
+export const ViewCaptureWork = defineViewStateComponent('ViewCaptureWork');
 
 function guarded<T extends { readonly kind: 'prepared' }>(
   run: () => T,
@@ -102,9 +104,8 @@ export function viewCaptureWorkOf(
   world: World,
   entity: EntityHandle | undefined,
 ): ViewCaptureOutcome | undefined {
-  const state = readViewState<ViewCaptureWorkState>(world, entity, ViewCaptureWork);
-  if (state === undefined) return undefined;
-  return state.frame === renderSubmission(world).frame ? state.outcome : undefined;
+  return currentViewState<ViewFrameOutcome<ViewCaptureOutcome>>(world, entity, ViewCaptureWork)
+    ?.outcome;
 }
 
 /** A viewport or scissor is a positive integer rectangle inside the written level. */
@@ -271,7 +272,7 @@ interface StagedCaptureView {
   readonly mode: ViewFrameState['mode'];
   /** The view joins the sealed Feature frame's shared work, as its recording will. */
   readonly shared: boolean;
-  readonly stored: ViewCaptureWorkState | undefined;
+  readonly stored: ViewFrameOutcome<ViewCaptureOutcome> | undefined;
 }
 
 /**
@@ -301,41 +302,34 @@ function sharedCaptureRecorder(views: readonly StagedCaptureView[]): StagedCaptu
  * it promotes it; any other frame rolls its selection back.
  */
 export function registerViewCaptureSystems(world: World): void {
-  const systemToken1 = defineSystem({
-    sets: [RenderCaptureScheduleOrder],
-    commands: 'none',
+  addSimpleSystem(world, RenderPrepare, {
     name: RENDER_CAPTURE_SCHEDULE_SYSTEM,
+    set: RenderCaptureScheduleOrder,
     after: [RenderFeatureViewsOrder, RenderFeatureBatchOrder],
     queries: [{ read: [ViewRecorder, ViewFrame], optional: [ViewCaptureWork] }],
     fn: (world, [rows]) => {
       const frame = renderSubmission(world).frame;
       const sealed = featureFrameOutcome(world)?.kind === 'sealed';
       const views: StagedCaptureView[] = [];
-
-      rows.forEach((row) => {
-        const entity = row.entity;
-
-        const staged = world
-          .resolveUniqueRef<ViewFrameState>(requireViewField(world, entity, ViewFrame, 'state'))
-          .unwrap();
+      rows.forEach(({ entity }) => {
+        const staged = requireViewState<ViewFrameState>(world, entity, ViewFrame);
         if (staged.frame !== frame || staged.result?.ok !== true) return;
         const input = viewFeatureInputOf(world, entity);
-        const stored = readViewField(world, entity, ViewCaptureWork, 'state');
         views.push({
-          entity: entity,
+          entity,
           staged,
-          owner: ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state')),
+          owner: requireViewOwner(world, entity),
           mode: staged.mode,
           shared: sealed && input?.kind === 'prepared' && input.value.input !== undefined,
-          stored:
-            stored === undefined
-              ? undefined
-              : world.resolveUniqueRef<ViewCaptureWorkState>(stored).unwrap(),
+          stored: readViewState<ViewFrameOutcome<ViewCaptureOutcome>>(
+            world,
+            entity,
+            ViewCaptureWork,
+          ),
         });
       });
       const explicit = views.find((view) => view.staged.opts.targetWrite !== undefined);
       const recorder = explicit ?? sharedCaptureRecorder(views);
-      // The first shared view's frame carries the cube snapshots, as its request did.
       const sharedView = explicit ?? views.find((view) => view.shared);
       const scheduled: ViewCaptureScheduleOutcome | undefined =
         sharedView === undefined
@@ -344,7 +338,7 @@ export function registerViewCaptureSystems(world: World): void {
               kind: 'prepared' as const,
               value: scheduleRendererCaptures(world, sharedView.staged, sharedView.owner),
             }));
-      const first: { entity: EntityHandle; state: ViewCaptureWorkState }[] = [];
+      let first: PendingViewStates<ViewFrameOutcome<ViewCaptureOutcome>> | undefined;
       for (const view of views) {
         const outcome: ViewCaptureOutcome =
           view === recorder && scheduled?.kind === 'failed'
@@ -361,70 +355,40 @@ export function registerViewCaptureSystems(world: World): void {
                   view.shared && view.mode !== true,
                 ),
               }));
-        if (view.stored === undefined) {
-          first.push({ entity: view.entity, state: { frame, outcome } });
-          continue;
-        }
-        view.stored.frame = frame;
-        view.stored.outcome = outcome;
+        first = publishViewOutcome(first, view.entity, view.stored, frame, outcome);
       }
-      // A view's first capture work attaches its component after the iteration.
-      for (const { entity, state } of first)
-        world
-          .addComponent(entity, {
-            component: ViewCaptureWork,
-            data: { state: world.allocUniqueRef('ViewCaptureWork', state) },
-          })
-          .unwrap();
+      attachViewStates(world, ViewCaptureWork, first);
     },
   });
-  world.addSystem(RenderPrepare, systemToken1).unwrap();
-  const systemToken2 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderCommit, {
     name: RENDER_VIEW_CAPTURE_COMMIT_SYSTEM,
     queries: [{ read: [ViewRecorder, ViewCaptureWork] }],
     fn: (world, [rows]) => {
       const submission = renderSubmission(world);
-
-      rows.forEach((row) => {
-        const entity = row.entity;
-
-        const state = world
-          .resolveUniqueRef<ViewCaptureWorkState>(
-            requireViewField(world, entity, ViewCaptureWork, 'state'),
-          )
-          .unwrap();
-        if (state.frame !== submission.frame) return;
-        ownerOf(
+      rows.forEach(({ entity }) => {
+        const state = requireViewState<ViewFrameOutcome<ViewCaptureOutcome>>(
           world,
-          requireViewField(world, entity, ViewRecorder, 'state'),
-        ).captures.planar?.settle(submission.accepted);
+          entity,
+          ViewCaptureWork,
+        );
+        if (state.frame === submission.frame)
+          requireViewOwner(world, entity).captures.planar?.settle(submission.accepted);
       });
     },
   });
-  world.addSystem(RenderCommit, systemToken2).unwrap();
 }
 
-/**
- * Register the RenderCommit system that settles the Renderer's progressive cube
- * capture with the frame's {@link renderSubmission}: an accepted submission
- * advances the recorded faces at its GPU completion; a rejected or abandoned
- * one aborts the candidate without advancing the target's history.
- */
 export function registerCaptureSystems(
   world: World,
   owner: RendererCaptureOwner,
   report: (error: RendererError) => void,
 ): void {
-  const systemToken3 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderCommit, {
     name: CUBE_CAPTURE_COMMIT_SYSTEM,
-    queries: [],
     fn: (world) => {
       const submission = renderSubmission(world);
       const completed = owner.complete(submission.accepted, submission.completion);
       if (!completed.ok) report(completed.error);
     },
   });
-  world.addSystem(RenderCommit, systemToken3).unwrap();
 }

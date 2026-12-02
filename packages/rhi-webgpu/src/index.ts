@@ -1,5 +1,9 @@
-import type { RhiCanvasTarget } from '@forgeax/engine-rhi';
-import { projectAdapterCapabilities, shaderCompileFailed } from '@forgeax/engine-rhi';
+import type { RawAdapterInfoSource, RhiCanvasTarget } from '@forgeax/engine-rhi';
+import {
+  projectAdapterCapabilities,
+  projectAdapterInfo,
+  shaderCompileFailed,
+} from '@forgeax/engine-rhi';
 // @forgeax/engine-rhi-webgpu — thin WebGPU shim implementing the @forgeax/engine-rhi interface shape.
 //
 // Shape rules (shared between README + AGENTS.md '## RHI / WebGPU' section):
@@ -54,15 +58,64 @@ import type {
 } from '@forgeax/engine-rhi';
 import { err, ok, RhiError as RhiErrorClass, validateRayQueryShader } from '@forgeax/engine-rhi';
 import { probeFloatTextureCapabilities } from '@forgeax/engine-rhi/float-texture-capabilities';
-import { probeDepthTextureLoad } from './depth-texture-load';
+import { probeDepthTextureLoad, probeVertexOnlyRenderBundles } from './depth-texture-load';
 import {
   _internal_getRawDevice,
   makeCanvasContext,
   makeRhiDevice,
   pipelineLibraryFor,
 } from './device';
-import { adapterUnavailable, requestAdapterFailed, requestDeviceFailed } from './errors';
-import { probeVertexOnlyRenderBundles } from './internal/vertex-only-render-bundles';
+
+function adapterUnavailable(): Result<never, RhiError> {
+  return err(
+    new RhiErrorClass({
+      code: 'adapter-unavailable',
+      expected: 'an available browser-native WebGPU adapter',
+      hint: 'this only reports the browser-native WebGPU channel; ForgeAX may continue through its wgpu/WebGL2 fallback, so do not conclude that the browser or machine is unsupported unless both backend causes fail',
+    }),
+  );
+}
+
+function nativeRequestFailed(
+  operation: 'requestAdapter' | 'requestDevice',
+  cause: unknown,
+): Result<never, RhiError> {
+  const record =
+    cause !== null && typeof cause === 'object'
+      ? (cause as { readonly name?: unknown; readonly message?: unknown })
+      : undefined;
+  const name = typeof record?.name === 'string' && record.name.length > 0 ? record.name : undefined;
+  let message =
+    typeof record?.message === 'string' && record.message.length > 0
+      ? record.message
+      : typeof cause === 'string'
+        ? cause
+        : '';
+  if (message.length === 0 && cause !== undefined) {
+    try {
+      const serialized = JSON.stringify(cause);
+      message = serialized && serialized !== '{}' ? serialized : 'unknown thrown object';
+    } catch {
+      message = 'unserializable thrown object';
+    }
+  }
+  if (message.length === 0) message = `unknown ${operation} failure`;
+  return err(
+    RhiErrorClass.runtimeFailure(
+      operation === 'requestAdapter'
+        ? 'navigator.gpu.requestAdapter() resolves with an adapter or null'
+        : 'GPUAdapter.requestDevice() resolves with a device',
+      'inspect detail.error before assigning the failure to WebGPU capability; the ForgeAX runtime can still attempt its wgpu/WebGL2 fallback',
+      {
+        error: {
+          code: operation === 'requestAdapter' ? 'request-adapter-threw' : 'request-device-threw',
+          ...(name === undefined ? {} : { name }),
+          message,
+        },
+      },
+    ),
+  );
+}
 
 /**
  * The `GPU` subset accepted at the provider seam (research §F-6 webgpu-utils +
@@ -81,7 +134,7 @@ export interface GpuLike {
 }
 
 /** The `GPUAdapter` subset accepted at the provider seam — capability limits plus `requestDevice`. */
-export interface GpuAdapterLike {
+export interface GpuAdapterLike extends RawAdapterInfoSource {
   readonly features?: GPUSupportedFeatures | undefined;
   readonly limits?: GPUSupportedLimits | undefined;
   // forgeax-async-whitelist: dom-native — spec `GPUAdapter.requestDevice()` raw entry
@@ -359,7 +412,9 @@ function makeRhiAdapter(rawAdapter: GpuAdapterLike, featureLevel?: string): RhiA
   // (the spec mandates them on real adapters, but unit-test mocks
   // historically expose only `requestDevice`). Defaults to empty
   // projections; real adapters always supply both fields.
+  const info = projectAdapterInfo(rawAdapter);
   return {
+    ...(info === undefined ? {} : { info }),
     ...projectAdapterCapabilities(
       rawAdapter.features as unknown as ReadonlySet<GPUFeatureName> | undefined,
       rawAdapter.limits as unknown as Record<string, unknown> | undefined,
@@ -373,7 +428,7 @@ function makeRhiAdapter(rawAdapter: GpuAdapterLike, featureLevel?: string): RhiA
           normalizeDeviceDescriptor(rawAdapter, opts as GPUDeviceDescriptor | undefined),
         );
       } catch (e) {
-        return requestDeviceFailed(e);
+        return nativeRequestFailed('requestDevice', e);
       }
       const native = rawDevice as unknown as GPUDevice;
       try {
@@ -390,13 +445,14 @@ function makeRhiAdapter(rawAdapter: GpuAdapterLike, featureLevel?: string): RhiA
           {
             depthTextureLoad,
             ...(vertexOnlyRenderBundles === undefined ? {} : { vertexOnlyRenderBundles }),
+            ...(info === undefined ? {} : { adapterInfo: info }),
           },
           floatTextureCapabilities,
         );
         return ok(device);
       } catch (cause) {
         native.destroy();
-        return requestDeviceFailed(cause);
+        return nativeRequestFailed('requestDevice', cause);
       }
     },
   };
@@ -446,7 +502,7 @@ export async function requestAdapterFrom(
   try {
     adapter = await ambient.requestAdapter(opts as GPURequestAdapterOptions | undefined);
   } catch (cause) {
-    return requestAdapterFailed(cause);
+    return nativeRequestFailed('requestAdapter', cause);
   }
   if (adapter === null) {
     return adapterUnavailable();

@@ -507,6 +507,22 @@ export class NativeGPUDevice extends EventTarget {
     return new NativeAccelerationStructure(this, id, descriptor.label);
   }
 
+  /** Ray Query extension: prepare a BLAS built with `allowCompaction` for compaction. */
+  prepareBlasCompaction(blas: NativeAccelerationStructure): boolean {
+    if (typeof this.native.prepareBlasCompaction !== 'function') return false;
+    const ready = this.native.prepareBlasCompaction(blas.nativeId);
+    this.touch();
+    return ready;
+  }
+
+  /** Ray Query extension: compact a prepared BLAS and return the compacted handle. */
+  compactBlas(blas: NativeAccelerationStructure): NativeAccelerationStructure | undefined {
+    if (typeof this.native.compactBlas !== 'function') return undefined;
+    const id = this.native.compactBlas(blas.nativeId);
+    this.touch();
+    return id === 0 ? undefined : new NativeAccelerationStructure(this, id, blas.label);
+  }
+
   /** Ray Query extension: the descriptor is the RHI `TlasDescriptor`. */
   createTlas(descriptor: { readonly label?: string | undefined }): NativeAccelerationStructure {
     const id = this.native.createTlas(JSON.stringify(descriptor));

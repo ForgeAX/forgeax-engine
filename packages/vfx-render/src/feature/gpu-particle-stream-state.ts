@@ -15,7 +15,6 @@ import {
   resolveIntent,
   type VfxGpuTickIntent,
 } from './gpu-particle-publication.js';
-import type { VfxRenderObservation } from './inspect.js';
 import type { VfxArenaInstance } from './instance-arena.js';
 import { isVfxIntentReference, type VfxIntentReference } from './intent-publication.js';
 import type { BindingValues, GraphicsProgramDescriptor } from './plan-memos.js';
@@ -63,18 +62,8 @@ export interface EmitterGroup {
 }
 
 export interface IntentOutcome {
-  readonly intent: VfxGpuTickIntent;
-  readonly state: IntentOutcomeState;
-}
-
-export interface PendingEntry {
-  readonly source: ExtractedWorld;
-  readonly generation: number;
-  readonly outcomes: readonly IntentOutcome[];
-  readonly observation: VfxRenderObservation;
-  readonly requiredPasses: readonly string[];
-  /** False when a retained stream was missing, so its device state was not rebuilt. */
-  readonly rebuilt: boolean;
+  readonly sequence: number;
+  readonly state: Exclude<IntentOutcomeState, 'deferred'>;
 }
 
 export interface RuntimeState {

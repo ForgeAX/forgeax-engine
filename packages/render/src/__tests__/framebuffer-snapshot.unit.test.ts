@@ -221,12 +221,15 @@ describe('Framebuffer region snapshot', () => {
       region: { x: 0, y: 0, width: 8, height: 8 },
     });
     if (!ticket.ok) throw ticket.error;
-    f.host.beginFrame();
+    expect(f.host.beginFrame()).toBe(true);
     f.host.encodeFramebufferSnapshots(f.encoder, f.source());
     f.host.onFrameSubmitted(Promise.resolve(ok));
     const receipt = f.frame([f.source()]);
     expect(f.copies).toHaveLength(2);
     expect((await f.host.observeFramebufferSnapshots(receipt, [ticket.value])).ok).toBe(true);
+    expect(f.host.beginFrame()).toBe(true);
+    expect(f.host.destroyRenderTarget(f.target).ok).toBe(true);
+    expect(f.host.beginFrame()).toBe(false);
   });
 
   it('invalidates an observed snapshot whose physical a resize replaced', async () => {

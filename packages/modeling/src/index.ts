@@ -1,3 +1,4 @@
+export { loadModelingKernel } from '@forgeax/modeling-kernel';
 export type { Affine, Angles } from './affine';
 export type { ArrayOptions } from './array';
 export {
@@ -62,16 +63,7 @@ export {
   type SurfaceBlend,
   type SurfaceCorner,
 } from './blend';
-export {
-  type BomCode,
-  type BomGeometry,
-  type BomItem,
-  type BomMaterial,
-  type BomReport,
-  type BomRow,
-  bom,
-  bomTable,
-} from './bom';
+export * from './bom';
 export type { BooleanOptions } from './boolean';
 export {
   type CaptureOptions,
@@ -243,24 +235,8 @@ export {
   type DeliveryStepReport,
   deliverAsset,
 } from './deliver';
-export {
-  OVERLAY_KINDS,
-  type Overlay,
-  type OverlayKind,
-  type OverlayLegendEntry,
-  overlayMesh,
-  projectOverlay,
-} from './diagnostics';
-export {
-  type Delta,
-  type DiffElement,
-  type DiffOptions,
-  diffMeshes,
-  type MeshDiff,
-  type MeshDifference,
-  type MeshDiffReason,
-  type ProvenanceDiff,
-} from './diff';
+export * from './diagnostics';
+export * from './diff';
 export {
   type ApplyDraftOptions,
   type DraftClass,
@@ -317,20 +293,8 @@ export {
   silhouetteIoU,
 } from './drawing-check';
 export { explodeDrawing, meshViewEdges } from './drawing-explode';
-export {
-  drawingDxf,
-  drawingSvg,
-  type SheetOptions,
-  type SheetSize,
-  type SheetSpec,
-  type SheetTitle,
-} from './drawing-export';
-export {
-  HLR_CREASE_ANGLE,
-  HLR_WORK_LIMIT,
-  meshViewLines,
-  type ViewLinesOptions,
-} from './drawing-hlr';
+export * from './drawing-export';
+export * from './drawing-hlr';
 export {
   drawingPng,
   drawingRaster,
@@ -355,7 +319,6 @@ export {
   type ModelingErrorDetail,
   type ModelingSite,
 } from './errors';
-export type { ExportTopology } from './export-topology';
 export type { Falloff, FalloffCurve, FalloffDistance } from './falloff';
 export {
   type ClipReport,
@@ -368,15 +331,7 @@ export {
   exportMesh,
   type NormalMode,
 } from './finish';
-export {
-  type FontErrorReason,
-  type FontRegionOptions,
-  type FontRegionResult,
-  fontRegion,
-  type GlyphInfo,
-  parseTrueTypeFont,
-  type TrueTypeFont,
-} from './font';
+export * from './font';
 export { decodeSnapshot, encodeSnapshot, FXEM_VERSION } from './fxem';
 export { type Axis, meshVolume, type SignedAxis, type Tuple3 } from './geom';
 export { type HighlightLine, type HighlightOptions, highlightLines } from './highlight-lines';
@@ -483,14 +438,7 @@ export {
   type MeshQualityReport,
   meshQuality,
 } from './mesh-quality';
-export {
-  type CornerChannelView,
-  type EditMeshSoaViews,
-  type EditMeshStore,
-  type KernelPolicy,
-  type MeshSnapshotToken,
-  TsEditMeshStore,
-} from './mesh-store';
+export * from './mesh-store';
 export {
   createEditMeshStore,
   kernelErrorToModelingError,
@@ -498,6 +446,7 @@ export {
   syncRustToTs,
   syncTsToRust,
 } from './mesh-store-rust';
+export type { ExportTopology } from './mesh-topology';
 export {
   type Checkpoint,
   type ExtrudeContourOptions,
@@ -576,24 +525,8 @@ export type {
   TorusOptions,
 } from './primitives';
 export * from './recipes';
-export {
-  type RegenFinding,
-  type RegenOptions,
-  type RegenReason,
-  type RegenReport,
-  type RegenRun,
-  regen,
-} from './regen';
-export {
-  type OffsetOptions,
-  type Region2,
-  type RegionInput,
-  type RegionOptions,
-  type RegionResult,
-  region2d,
-  type Shape2,
-  toRegion,
-} from './region2d';
+export * from './regen';
+export * from './region2d';
 export type {
   PreserveLevel,
   PreserveOptions,
@@ -683,35 +616,8 @@ export {
   readRigManifest,
   rigManifestJson,
 } from './rig-manifest';
-export {
-  type Bounds3,
-  type Quat,
-  SCENE_MANIFEST_ERROR_HINTS,
-  SCENE_OUTPUT_PROFILES,
-  type SceneAsset,
-  type SceneBudgetCode,
-  type SceneManifest,
-  type SceneManifestAsset,
-  type SceneManifestError,
-  type SceneManifestErrorCode,
-  type SceneManifestInstance,
-  type SceneManifestLod,
-  type SceneManifestTexture,
-  type SceneManifestTotals,
-  type SceneOutputProfile,
-  type SceneOutputProfileId,
-  type ScenePlacement,
-  type SceneWarningCode,
-  sceneManifest,
-  sceneTrianglesAt,
-} from './scene-manifest';
-export {
-  measureSeamVisibility,
-  type SeamChain,
-  type SeamIslandScore,
-  type SeamVisibilityOptions,
-  type SeamVisibilityReport,
-} from './seam-visibility';
+export * from './scene-manifest';
+export * from './seam-visibility';
 export {
   type Cardinality,
   type Domain,
@@ -732,15 +638,7 @@ export {
   type VertSelector,
 } from './selectors';
 export { type SheetBend, type SheetMetalSpec, sheet } from './sheet';
-export {
-  type BendForming,
-  type FormingCode,
-  type FormingReport,
-  SHEET_MATERIALS,
-  type SheetFormingOptions,
-  type SheetMaterial,
-  sheetForming,
-} from './sheet-forming';
+export * from './sheet-forming';
 export type { ShellDirection, ShellFlange, ShellOptions } from './shell';
 export { SHELL_WALL_ROLES } from './shell';
 export {
@@ -763,24 +661,8 @@ export {
   type ShutLineStatus,
   type ShutLineZone,
 } from './shut-lines';
-export type {
-  SketchConstraint,
-  SketchCurve,
-  SketchOptions,
-  SketchSolution,
-  SketchSpec,
-} from './sketch';
-export { sketch } from './sketch';
-export {
-  jointTreeOfPaths,
-  reduceSkinForLod,
-  type SkinLodInput,
-  type SkinLodMerge,
-  type SkinLodOptions,
-  type SkinLodReport,
-  type SkinLodResult,
-  type SkinLodSkeleton,
-} from './skin-lod';
+export * from './sketch';
+export * from './skin-lod';
 export type { SoftOptions } from './soft';
 export type { SpherizeOptions } from './spherize';
 export {
@@ -834,35 +716,9 @@ export {
   type SurfaceCheck,
   type SurfaceContract,
 } from './surface-contract';
-export {
-  type DeviationCode,
-  type DeviationOptions,
-  type DeviationReport,
-  type DeviationSide,
-  type DeviationTarget,
-  surfaceDeviation,
-} from './surface-deviation';
+export * from './surface-deviation';
 export type { FillBoundary, FillResidual } from './surface-fill';
-export {
-  createModelPbrSurface,
-  exportPbrTextureAssets,
-  generateBrick,
-  generateBrushed,
-  generatePerlinFbm,
-  generateWood,
-  generateWorley,
-  type PbrLayerOptions,
-  type PbrTextureAssets,
-  type RustImageBuffer,
-  type RustPbrSurface,
-  rustImageToTextureAsset,
-  type StandardPbrTextureSet,
-  type SurfaceBlendModeName,
-  textureAssetToRustImage,
-  type WebGpuDeviceLike,
-  WebGpuSurfaceAccelerator,
-  type WorleyModeName,
-} from './surface-kernel';
+export * from './surface-kernel';
 export {
   type Continuity,
   type ContinuityEdge,
@@ -890,20 +746,7 @@ export {
   type Worst,
 } from './surface-quality';
 export type { LoftMatch, LoftOptions, SweepOptions } from './sweep';
-export {
-  type FacePick,
-  jaccard,
-  liftedFaceTriangles,
-  type PickBox,
-  type PickRay,
-  pickFaces,
-  type SelectorSynthesis,
-  type SynthesisAtom,
-  type SynthesisAtomKind,
-  type SynthesisOptions,
-  synthesizeSelector,
-  transferSelection,
-} from './synthesize';
+export * from './synthesize';
 export { TEXT_CHARACTERS, type TextOptions, textRegion, textStrokes } from './text';
 export {
   coverage,

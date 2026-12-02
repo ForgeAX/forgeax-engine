@@ -1,16 +1,10 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { cos, sin } from '../dmath';
-import { type ModelingError, modelingError } from '../errors';
+import { invalidArgument, type ModelingError } from '../errors';
 import { type Model, model } from '../model';
+import { polygonArea } from '../polygon2d';
 import type { Point2 } from '../primitives';
-import {
-  checkAll,
-  finishPart,
-  inRange,
-  type Range,
-  type RecipeNaming,
-  type RecipePart,
-} from './common';
+import { checkRanges, finishPart, type Range, type RecipeNaming, type RecipePart } from './common';
 
 export const LATTICE_PATTERNS = ['bubujin', 'guibeijin', 'binglie', 'huiwen'] as const;
 export type LatticePattern = (typeof LATTICE_PATTERNS)[number];
@@ -90,45 +84,35 @@ function resolve(options: LatticePatternOptions): Result<Resolved, ModelingError
   const bar = options.bar ?? DEFAULT_BAR;
   const border = options.border ?? DEFAULT_BORDER;
   if (!(LATTICE_PATTERNS as readonly string[]).includes(pattern)) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'pattern is bubujin, guibeijin, binglie or huiwen',
-        { pattern: String(pattern) },
-        'pass a name from LATTICE_PATTERNS',
-      ),
+    return invalidArgument(
+      'pattern is bubujin, guibeijin, binglie or huiwen',
+      { pattern: String(pattern) },
+      'pass a name from LATTICE_PATTERNS',
     );
   }
   if (pattern === 'binglie' && options.seed === undefined) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'binglie needs an integer seed',
-        { pattern },
-        'pass seed; the same seed reproduces the layout',
-      ),
+    return invalidArgument(
+      'binglie needs an integer seed',
+      { pattern },
+      'pass seed; the same seed reproduces the layout',
     );
   }
   const seed = options.seed ?? 0;
-  const checked = checkAll([
-    () => inRange('width', width, LATTICE_PATTERN_RANGES.width),
-    () => inRange('height', height, LATTICE_PATTERN_RANGES.height),
-    () => inRange('thickness', thickness, LATTICE_PATTERN_RANGES.thickness),
-    () => inRange('cell', cell, LATTICE_PATTERN_RANGES.cell),
-    () => inRange('bar', bar, LATTICE_PATTERN_RANGES.bar),
-    () => inRange('border', border, LATTICE_PATTERN_RANGES.border),
-    () =>
-      pattern === 'binglie' ? inRange('seed', seed, LATTICE_PATTERN_RANGES.seed, true) : ok(0),
+  const checked = checkRanges([
+    ['width', width, LATTICE_PATTERN_RANGES.width],
+    ['height', height, LATTICE_PATTERN_RANGES.height],
+    ['thickness', thickness, LATTICE_PATTERN_RANGES.thickness],
+    ['cell', cell, LATTICE_PATTERN_RANGES.cell],
+    ['bar', bar, LATTICE_PATTERN_RANGES.bar],
+    ['border', border, LATTICE_PATTERN_RANGES.border],
+    pattern === 'binglie' && ['seed', seed, LATTICE_PATTERN_RANGES.seed, true],
   ]);
   if (!checked.ok) return checked;
   if (bar >= cell / 2) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'bar is below half the cell so every opening keeps a positive size',
-        { bar, cell },
-        'use a bar under cell / 2',
-      ),
+    return invalidArgument(
+      'bar is below half the cell so every opening keeps a positive size',
+      { bar, cell },
+      'use a bar under cell / 2',
     );
   }
 
@@ -139,13 +123,10 @@ function resolve(options: LatticePatternOptions): Result<Resolved, ModelingError
         ? seededCells(width, height, cell, bar, border, seed)
         : squareCells(pattern, width, height, cell, bar, border);
   if (openings.length === 0) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'at least one opening fits the panel',
-        { width, height, cell, border },
-        'enlarge the panel or reduce cell and border',
-      ),
+    return invalidArgument(
+      'at least one opening fits the panel',
+      { width, height, cell, border },
+      'enlarge the panel or reduce cell and border',
     );
   }
   return ok({ name, width, height, thickness, cell, bar, border, openings });
@@ -330,16 +311,6 @@ function mulberry32(seed: number): () => number {
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
-}
-
-function polygonArea(p: readonly Point2[]): number {
-  let twice = 0;
-  for (let i = 0; i < p.length; i++) {
-    const a = p[i] as Point2;
-    const b = p[(i + 1) % p.length] as Point2;
-    twice += a[0] * b[1] - b[0] * a[1];
-  }
-  return Math.abs(twice) / 2;
 }
 
 /** Smallest distance from an opening's vertices to the panel outline. */

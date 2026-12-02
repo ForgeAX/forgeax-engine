@@ -1,7 +1,16 @@
 import { maxOf, minOf } from './arrays';
 import { hypot2 } from './dmath';
-import { add, faceCentroid, scale, type Tuple3, triangulateLoop, windingNumber } from './geom';
+import {
+  add,
+  faceCentroid,
+  facePoints,
+  scale,
+  type Tuple3,
+  triangulateLoop,
+  windingNumber,
+} from './geom';
 import { type EditMesh, NONE } from './mesh';
+import { meshShells } from './mesh-topology';
 import type { OpDiagnostic } from './ops';
 import { orient2d, orient3d } from './predicates';
 
@@ -476,31 +485,8 @@ export function components(mesh: EditMesh): {
   faces: number[][];
   closed: boolean[];
 } {
-  const of = new Map<number, number>();
-  const faces: number[][] = [];
   const closed: boolean[] = [];
-  for (const seed of mesh.faces()) {
-    if (of.has(seed)) continue;
-    const id = faces.length;
-    const list: number[] = [];
-    let isClosed = true;
-    const stack = [seed];
-    of.set(seed, id);
-    while (stack.length > 0) {
-      const f = stack.pop() as number;
-      list.push(f);
-      for (const h of mesh.faceHalves(f)) {
-        const g = mesh.hFace[h ^ 1] as number;
-        if (g === NONE) isClosed = false;
-        else if (!of.has(g)) {
-          of.set(g, id);
-          stack.push(g);
-        }
-      }
-    }
-    faces.push(list);
-    closed.push(isClosed);
-  }
+  const { of, faces } = meshShells(mesh, closed);
   return { of, faces, closed };
 }
 
@@ -655,8 +641,15 @@ export function faceContacts(
   tolerance: number,
   /** Only pairs with at least one of these faces (an operation's written faces). */
   only?: ReadonlySet<number>,
+  shellParts?: ReturnType<typeof components>,
 ): { contacts: FaceContact[]; total: number } {
-  const tris: { face: number; verts: number[]; points: P[]; lo: number[]; hi: number[] }[] = [];
+  const tris: {
+    face: number;
+    corners: number;
+    verts: number[];
+    points: [P, P, P];
+    minX: number;
+  }[] = [];
   // Faces with the same vertex set share an id (the two sides of a double-sided sheet),
   // assigned when a pair first needs it.
   const setIds = new Map<string, number>();
@@ -674,7 +667,7 @@ export function faceContacts(
     return id;
   };
   const boundary = (f: number): Segment[] => {
-    const points = mesh.faceVertices(f).map((v) => mesh.position(v));
+    const points = facePoints(mesh, f);
     return points.map((p, i) => [p, points[(i + 1) % points.length] as P] as const);
   };
   // A face outside `only` pairs only with `only` faces, so one whose box misses their
@@ -711,19 +704,22 @@ export function faceContacts(
     const indices = triangulateLoop(points);
     if (indices === undefined) continue;
     for (let i = 0; i < indices.length; i += 3) {
-      const corners = [indices[i], indices[i + 1], indices[i + 2]] as [number, number, number];
-      const tp = corners.map((k) => points[k] as P) as [P, P, P];
-      const [p0, p1, p2] = tp;
+      const a = indices[i] as number,
+        b = indices[i + 1] as number,
+        c = indices[i + 2] as number;
+      const p = points[a] as P,
+        q = points[b] as P,
+        r = points[c] as P;
       tris.push({
         face: f,
-        verts: corners.map((k) => verts[k] as number),
-        points: tp,
-        lo: [0, 1, 2].map((a) => Math.min(p0[a] as number, p1[a] as number, p2[a] as number)),
-        hi: [0, 1, 2].map((a) => Math.max(p0[a] as number, p1[a] as number, p2[a] as number)),
+        corners: verts.length,
+        verts: [verts[a] as number, verts[b] as number, verts[c] as number],
+        points: [p, q, r],
+        minX: Math.min(p[0], q[0], r[0]),
       });
     }
   }
-  tris.sort((a, b) => (a.lo[0] as number) - (b.lo[0] as number));
+  tris.sort((a, b) => a.minX - b.minX);
   // Flat copies of the sweep keys, and skip links to the next triangle of an `only`
   // face: a triangle outside `only` pairs only with those, in the same sweep order.
   const count = tris.length;
@@ -733,10 +729,13 @@ export function faceContacts(
   const nextWanted = new Int32Array(count + 1).fill(count);
   for (let i = count - 1; i >= 0; i--) {
     const t = tris[i] as (typeof tris)[number];
-    for (let k = 0; k < 3; k++) {
-      lo[i * 3 + k] = t.lo[k] as number;
-      hi[i * 3 + k] = t.hi[k] as number;
-    }
+    const [p, q, r] = t.points;
+    const at = i * 3;
+    lo[at] = t.minX;
+    lo[at + 1] = Math.min(p[1], q[1], r[1]);
+    lo[at + 2] = Math.min(p[2], q[2], r[2]);
+    for (let k = 0; k < 3; k++)
+      hi[at + k] = Math.max(p[k] as number, q[k] as number, r[k] as number);
     faceOf[i] = t.face;
     nextWanted[i] = only === undefined || only.has(t.face) ? i : (nextWanted[i + 1] as number);
   }
@@ -778,7 +777,11 @@ export function faceContacts(
         if (v !== b0 && v !== b1 && v !== b2) continue;
         if (shared++ === 0) firstShared = v;
       }
-      if (shared === 3 || setIdOf(a.face) === setIdOf(b.face)) continue;
+      if (
+        shared === 3 ||
+        (a.corners !== 3 && a.corners === b.corners && setIdOf(a.face) === setIdOf(b.face))
+      )
+        continue;
       let contact: Contact;
       if (shared === 0) contact = triangleContact(a.points, b.points, tolerance);
       else if (shared === 2) contact = edgeContact(a.points, b.points, tolerance);
@@ -800,7 +803,7 @@ export function faceContacts(
       ) {
         contact = 'touch';
       }
-      const key = a.face < b.face ? `${a.face},${b.face}` : `${b.face},${a.face}`;
+      const key = pairKey(a.face, b.face);
       const known = seen.get(key);
       if (known === undefined) total++;
       if (known === undefined || (known.contact === 'touch' && contact === 'cross')) {
@@ -814,45 +817,46 @@ export function faceContacts(
   // Two closed parts in contact overlap for real when one reaches deeper than the
   // tolerance into the other, however shallow each face pair looks: a part sunk half
   // its height through an ulp-smaller opening, or cubes crossing on face diagonals.
-  if ([...seen.values()].every((c) => c.contact === 'cross'))
-    return finalContacts(seen, limit, total);
-  const parts = components(mesh);
-  const triangles = new Map<number, P[][]>();
-  for (const t of tris) {
-    const c = parts.of.get(t.face) as number;
-    const list = triangles.get(c) ?? [];
-    list.push(t.points);
-    triangles.set(c, list);
-  }
+  let parts = shellParts;
+  let triangles: Map<number, P[][]> | undefined;
   const verdict = new Map<string, boolean>();
   for (const [key, contact] of seen) {
     if (contact.contact === 'cross') continue;
+    parts ??= components(mesh);
     const ca = parts.of.get(contact.faces[0]) as number;
     const cb = parts.of.get(contact.faces[1]) as number;
     if (ca === cb || !parts.closed[ca] || !parts.closed[cb]) continue;
     const pair = ca < cb ? `${ca},${cb}` : `${cb},${ca}`;
     let deep = verdict.get(pair);
     if (deep === undefined) {
-      const faces = (c: number) => parts.faces[c] as number[];
-      const solid = (c: number) => triangles.get(c) ?? [];
-      deep =
-        reachesInto(mesh, faces(ca), faces(cb), solid(cb), tolerance) ||
-        reachesInto(mesh, faces(cb), faces(ca), solid(ca), tolerance);
+      if (!triangles) {
+        triangles = new Map();
+        for (const t of tris) {
+          const id = parts.of.get(t.face) as number;
+          const list = triangles.get(id);
+          if (list) list.push(t.points);
+          else triangles.set(id, [t.points]);
+        }
+      }
+      const fa = parts.faces[ca] as number[],
+        fb = parts.faces[cb] as number[];
+      const ta = triangles.get(ca) ?? [],
+        tb = triangles.get(cb) ?? [];
+      deep = reachesInto(mesh, fa, fb, tb, tolerance) || reachesInto(mesh, fb, fa, ta, tolerance);
       verdict.set(pair, deep);
     }
     if (deep) seen.set(key, { ...contact, contact: 'cross' });
   }
-  return finalContacts(seen, limit, total);
-}
-
-function finalContacts(
-  seen: ReadonlyMap<string, FaceContact>,
-  limit: number,
-  total: number,
-): { contacts: FaceContact[]; total: number } {
-  const contacts = [...seen.values()]
-    .sort((x, y) => (x.contact === y.contact ? 0 : x.contact === 'cross' ? -1 : 1))
-    .slice(0, limit);
+  // Crossings precede touches. Preserve discovery order within each kind and Array.slice's limit.
+  const end = Math.trunc(limit) || 0;
+  const max = end < 0 ? seen.size + end : end;
+  const contacts: FaceContact[] = [];
+  for (const kind of ['cross', 'touch'] as const) {
+    for (const contact of seen.values()) {
+      if (contacts.length >= max) break;
+      if (contact.contact === kind) contacts.push(contact);
+    }
+  }
   return { contacts, total };
 }
 

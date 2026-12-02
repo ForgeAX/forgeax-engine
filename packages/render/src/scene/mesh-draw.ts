@@ -1,7 +1,7 @@
 import { meshGeometryDraws } from '../gpu-driven/mesh-batches';
 import { getOpaqueResourceIdentity } from '../opaque-resource-identity';
 import type { RenderableSnapshot } from '../render-system-extract';
-import { offsetWaterMeshAdmissionDraw } from '../water/mesh-source-admission';
+import { offsetWaterMeshSource } from '../water/mesh-source-admission';
 import { CapturedSceneTransform, ScenePose, type ScenePoseStorage } from './captured-transform';
 import type { MeshFrame, MeshGeometry } from './mesh-frame';
 import {
@@ -29,27 +29,6 @@ export function slotDrawMaterials(
   return mesh === undefined
     ? source
     : effectiveMeshMaterials(source, mesh, meshMaterialGeometry(source));
-}
-
-function offsetWaterMeshSource(
-  source: NonNullable<RenderableSnapshot['waterMeshSource']>,
-  offset: number,
-): NonNullable<RenderableSnapshot['waterMeshSource']> {
-  if (offset === 0) return source;
-  return Object.freeze({
-    ...source,
-    materialStartIndex: source.materialStartIndex + offset,
-    views: Object.freeze(
-      source.views.map((view) =>
-        Object.freeze({
-          ...view,
-          draws: Object.freeze(
-            view.draws.map((draw) => offsetWaterMeshAdmissionDraw(draw, offset)),
-          ),
-        }),
-      ),
-    ),
-  });
 }
 
 function meshDrawMaterialsWithWaterSource(
@@ -94,7 +73,7 @@ class MeshDrawShape extends BoundMeshMaterials {
     const ordinary = this.read();
     if (ordinary !== this.binding || this.shape === undefined) {
       const materials = meshDrawMaterialsWithWaterSource(content, ordinary);
-      this.shape = projectMeshFields(content, this.mesh, materials, ordinary.materials);
+      this.shape = projectMeshDrawSnapshot(content, this.mesh, materials, ordinary.materials);
       this.binding = ordinary;
     }
     return this.shape;
@@ -162,10 +141,6 @@ class SceneDrawSnapshot {
 /** Numeric recording and sorting can use the existing address without opening a matrix view. */
 export function drawPoseStorage(source: Pick<RenderableSnapshot, 'transform'>): ScenePoseStorage {
   return SceneDrawSnapshot.pose(source) ?? CapturedSceneTransform.storage(source.transform);
-}
-
-export function nativeDrawSlot(source: RenderableSnapshot): SceneDrawSlot | undefined {
-  return SceneDrawSnapshot.pose(source);
 }
 
 export function drawPoseReflected(source: Pick<RenderableSnapshot, 'transform'>): boolean {
@@ -313,20 +288,11 @@ export function meshDrawSnapshot(
 }
 
 /** Fixed shared geometry/material projection used by Source and ordinary rows. */
-export function projectMeshDrawSnapshot(
-  source: RenderableSnapshot,
-  mesh: MeshGeometry,
-  materials: Pick<RenderableSnapshot, 'material' | 'materials'>,
-  geometryMaterials = materials.materials,
-): RenderableSnapshot {
-  return projectMeshFields(source, mesh, materials, geometryMaterials);
-}
-
-function projectMeshFields<T extends RowContent>(
+export function projectMeshDrawSnapshot<T extends RowContent>(
   source: T,
   mesh: MeshGeometry,
   materials: Pick<RenderableSnapshot, 'material' | 'materials'>,
-  geometryMaterials: RenderableSnapshot['materials'],
+  geometryMaterials = materials.materials,
 ): T {
   const authored: RowContent = source;
   const { lods: _lods, lodHysteresis: _hysteresis, localAabb: _bounds, ...current } = authored;

@@ -78,78 +78,15 @@ function nonNegativeInteger(name: string, value: number): number {
   return value;
 }
 
-function copySamples(
-  samples: readonly LodOcclusionInspectionSample[],
-): readonly LodOcclusionInspectionSample[] {
-  return Object.freeze(
-    [...samples]
-      .sort((left, right) => left.primitiveSlot - right.primitiveSlot)
-      .slice(0, MAX_INSPECTION_SAMPLES)
-      .map((sample) =>
-        Object.freeze({
-          primitiveSlot: nonNegativeInteger('sample.primitiveSlot', sample.primitiveSlot),
-          level: nonNegativeInteger('sample.level', sample.level),
-          visible: sample.visible,
-        }),
-      ),
-  );
-}
-
-function copyAttribution(
-  attribution: LodOcclusionAttribution | undefined,
-): LodOcclusionAttribution {
-  if (attribution === undefined) {
-    return Object.freeze({ status: 'unavailable', reason: 'projection-only' });
-  }
-  if (attribution.status === 'same-submit') {
-    if (typeof attribution.submit.build !== 'string' || attribution.submit.build.length === 0) {
-      throw new Error('attribution.submit.build must be a non-empty string');
-    }
-    nonNegativeInteger('attribution.submit.frameId', attribution.submit.frameId);
-    nonNegativeInteger('attribution.submit.deviceGeneration', attribution.submit.deviceGeneration);
-    return Object.freeze({
-      status: 'same-submit',
-      submit: Object.freeze({ ...attribution.submit }),
-    });
-  }
-  if (attribution.status !== 'unavailable' || attribution.reason !== 'projection-only') {
-    throw new Error('attribution must declare same-submit or projection-only');
-  }
-  return Object.freeze({ status: 'unavailable', reason: 'projection-only' });
-}
-
-function copyRow(row: LodOcclusionInspectionRow): LodOcclusionInspectionRow {
-  for (const [name, value] of Object.entries({
-    generation: row.generation,
-    candidates: row.count.candidates,
-    visible: row.count.visible,
-    occluded: row.count.occluded,
-  }))
-    nonNegativeInteger(`inspection.${name}`, value);
-  if (
-    row.view.cameraEntity < 0 ||
-    row.view.viewGeneration < 0 ||
-    row.slot.primitiveSlot < 0 ||
-    row.slot.slotGeneration < 0
-  ) {
-    throw new Error('inspection identity values must be non-negative');
-  }
-  return Object.freeze({
-    root: Object.freeze({ ...row.root }),
-    view: Object.freeze({ ...row.view }),
-    slot: Object.freeze({ ...row.slot }),
-    generation: row.generation,
-    count: Object.freeze({ ...row.count }),
-    lodHistogram: Object.freeze(
-      row.lodHistogram.map((histogram) =>
-        Object.freeze({
-          level: nonNegativeInteger('histogram.level', histogram.level),
-          count: nonNegativeInteger('histogram.count', histogram.count),
-        }),
-      ),
-    ),
-    samples: copySamples(row.samples),
-  });
+function validateSubmit(
+  prefix: string,
+  submit: LodOcclusionInspectionSubmit,
+): LodOcclusionInspectionSubmit {
+  if (typeof submit.build !== 'string' || submit.build.length === 0)
+    throw new Error(`${prefix}.build must be a non-empty string`);
+  nonNegativeInteger(`${prefix}.frameId`, submit.frameId);
+  nonNegativeInteger(`${prefix}.deviceGeneration`, submit.deviceGeneration);
+  return Object.freeze({ ...submit });
 }
 
 function copyGpuSelection(gpu: LodOcclusionGpuSelection): LodOcclusionGpuSelection {
@@ -170,31 +107,44 @@ function copyGpuSelection(gpu: LodOcclusionGpuSelection): LodOcclusionGpuSelecti
     nonNegativeInteger('inspection.gpu.occlusion.late', occlusion.late);
   }
   return Object.freeze({
-    candidateCount: gpu.candidateCount,
-    visible: gpu.visible,
-    frustumCulled: gpu.frustumCulled,
-    texelCulled: gpu.texelCulled,
-    cameraCulled: gpu.cameraCulled,
-    overflow: gpu.overflow,
-    geometryWork: gpu.geometryWork,
-    rootGeometryWork: gpu.rootGeometryWork,
+    ...gpu,
     ...(occlusion === undefined ? {} : { occlusion: Object.freeze({ ...occlusion }) }),
   });
 }
 
 export function inspectLodOcclusion(input: LodOcclusionInspectionInput): LodOcclusionInspection {
-  const row = copyRow(input);
-  const submit = input.submit ?? {
-    frameId: input.generation,
-    build: 'unknown',
-    deviceGeneration: 0,
-  };
-  nonNegativeInteger('inspection.submit.frameId', submit.frameId);
-  nonNegativeInteger('inspection.submit.deviceGeneration', submit.deviceGeneration);
-  if (typeof submit.build !== 'string' || submit.build.length === 0) {
-    throw new Error('inspection.submit.build must be a non-empty string');
+  for (const [name, value] of Object.entries({
+    generation: input.generation,
+    candidates: input.count.candidates,
+    visible: input.count.visible,
+    occluded: input.count.occluded,
+  }))
+    nonNegativeInteger(`inspection.${name}`, value);
+  if (
+    input.view.cameraEntity < 0 ||
+    input.view.viewGeneration < 0 ||
+    input.slot.primitiveSlot < 0 ||
+    input.slot.slotGeneration < 0
+  )
+    throw new Error('inspection identity values must be non-negative');
+  const submit = validateSubmit(
+    'inspection.submit',
+    input.submit ?? { frameId: input.generation, build: 'unknown', deviceGeneration: 0 },
+  );
+  let attribution: LodOcclusionAttribution;
+  if (input.attribution?.status === 'same-submit') {
+    attribution = Object.freeze({
+      status: 'same-submit',
+      submit: validateSubmit('attribution.submit', input.attribution.submit),
+    });
+  } else {
+    if (
+      input.attribution !== undefined &&
+      (input.attribution.status !== 'unavailable' || input.attribution.reason !== 'projection-only')
+    )
+      throw new Error('attribution must declare same-submit or projection-only');
+    attribution = Object.freeze({ status: 'unavailable', reason: 'projection-only' });
   }
-  const attribution = copyAttribution(input.attribution);
   if (input.gpu !== undefined && attribution.status !== 'same-submit')
     throw new Error('GPU selection requires same-submit attribution');
   if (
@@ -204,16 +154,39 @@ export function inspectLodOcclusion(input: LodOcclusionInspectionInput): LodOccl
       attribution.submit.deviceGeneration !== submit.deviceGeneration)
   )
     throw new Error('attribution must reference the parent inspection submit');
+  const gpu = input.gpu === undefined ? undefined : copyGpuSelection(input.gpu);
   const inspection: LodOcclusionInspection = Object.freeze({
     schema: LOD_OCCLUSION_INSPECTION_SCHEMA,
-    ...row,
-    submit: Object.freeze({ ...submit }),
+    root: Object.freeze({ ...input.root }),
+    view: Object.freeze({ ...input.view }),
+    slot: Object.freeze({ ...input.slot }),
+    generation: input.generation,
+    count: Object.freeze({ ...input.count }),
+    lodHistogram: Object.freeze(
+      input.lodHistogram.map((h) =>
+        Object.freeze({
+          level: nonNegativeInteger('histogram.level', h.level),
+          count: nonNegativeInteger('histogram.count', h.count),
+        }),
+      ),
+    ),
+    samples: Object.freeze(
+      [...input.samples]
+        .sort((left, right) => left.primitiveSlot - right.primitiveSlot)
+        .slice(0, MAX_INSPECTION_SAMPLES)
+        .map((s) =>
+          Object.freeze({
+            primitiveSlot: nonNegativeInteger('sample.primitiveSlot', s.primitiveSlot),
+            level: nonNegativeInteger('sample.level', s.level),
+            visible: s.visible,
+          }),
+        ),
+    ),
+    submit,
     attribution,
-    ...(input.gpu === undefined ? {} : { gpu: copyGpuSelection(input.gpu) }),
+    ...(gpu === undefined ? {} : { gpu }),
   });
-  if (JSON.stringify(inspection).length > LOD_OCCLUSION_INSPECTION_MAX_BYTES) {
-    throw new Error(`LOD occlusion inspection exceeds ${LOD_OCCLUSION_INSPECTION_MAX_BYTES} bytes`);
-  }
+  serializeLodOcclusionInspection(inspection);
   return inspection;
 }
 

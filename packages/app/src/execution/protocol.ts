@@ -1,7 +1,7 @@
 import type { AudioIntent } from '@forgeax/engine-audio';
 import type { GamepadFeedbackIntent, InputBackendSample } from '@forgeax/engine-input';
-import type { RenderError, RenderPublicationIdentity } from '@forgeax/engine-render';
-import type { BrowserFrameSubmitted } from '../browser-frame-signal';
+import type { FrameReceipt, RenderError, RenderPublicationIdentity } from '@forgeax/engine-render';
+import type { BrowserFrameSubmitted, FrameReceiptEvidence } from '../browser-frame-signal';
 import type { AppError } from '../errors';
 import type { CanvasDrawingBufferSize } from '../types';
 import type {
@@ -34,24 +34,42 @@ export interface ExecutionFrameMessage {
   readonly canvasHeight: number;
 }
 
-export interface ExecutionFrameCompletion {
-  readonly configurationRevision?: number;
-  readonly shadowWorkload?: import('@forgeax/engine-render').ShadowWorkloadObservation;
+/** Attach only portable, present receipt fields to the event being built for this frame. */
+export function withFrameReceiptEvidence<T extends object>(
+  event: T,
+  receipt: FrameReceiptEvidence,
+): T & FrameReceiptEvidence {
+  const target: T & { -readonly [K in keyof FrameReceiptEvidence]: FrameReceiptEvidence[K] } =
+    event;
+  if (receipt.shadowWorkload !== undefined) target.shadowWorkload = receipt.shadowWorkload;
+  if (receipt.configurationRevision !== undefined)
+    target.configurationRevision = receipt.configurationRevision;
+  if (receipt.graphGeneration !== undefined) target.graphGeneration = receipt.graphGeneration;
+  if (receipt.barrelDistortion !== undefined) target.barrelDistortion = receipt.barrelDistortion;
+  return target;
+}
+
+export function withCompletedFrameEvidence<T extends object>(
+  event: T,
+  receipt: FrameReceiptEvidence &
+    Partial<Pick<FrameReceipt, 'presentation' | 'presentationPendingReason'>>,
+) {
+  const complete: T & {
+    presentationPendingReason?: NonNullable<FrameReceipt['presentationPendingReason']>;
+  } = event;
+  if (receipt.presentation === 'pending' && receipt.presentationPendingReason !== undefined)
+    complete.presentationPendingReason = receipt.presentationPendingReason;
+  return withFrameReceiptEvidence(complete, receipt);
+}
+
+export interface ExecutionFrameCompletion extends FrameReceiptEvidence {
   readonly kind: 'frame-complete';
   readonly worldIdentity: string;
   readonly frameId: number;
   /** Renderer queue-submit generation for the browser compositor witness. */
   readonly deviceGeneration?: number;
-  /** Compiled graph generation paired with the submitted picture. */
-  readonly graphGeneration?: number;
   /** Render Worker milliseconds from queue submission to completion. */
   readonly renderSubmitToCompleteMs?: number;
-  /**
-   * Serialized output mapping for the accepted frame. `undefined` means that
-   * no accepted submitted display context is available; consumers must fail
-   * closed rather than manufacture identity from the omission.
-   */
-  readonly barrelDistortion?: import('@forgeax/engine-render').BarrelDistortionMapping;
   /** Renderer presentation readiness from the completed FrameReceipt. */
   readonly presentation?: import('@forgeax/engine-render').FramePresentation;
   readonly presentationPendingReason?: import('@forgeax/engine-render').FramePresentationPendingReason;
@@ -86,52 +104,52 @@ export type FrameCompletionDisposition = 'accepted' | 'duplicate' | 'stale-world
  */
 export const DEFAULT_RENDER_PIPELINE_CAPACITY = 3;
 
-type ResourceBudgets = Pick<
-  ExecutionInitMessage,
-  | 'dynamicGeometryMeshBudgetBytes'
-  | 'staticShadowBudgetBytes'
-  | 'assetBudgetBytes'
-  | 'textureMipSkip'
->;
+const PIPELINE_LIBRARIES = ['pipelineLibrary', 'backgroundPipelineLibrary'] as const;
+const PIPELINE_POLICY = ['viewportHitWarmup', 'backgroundPipelineLibraryConcurrency'] as const;
+const DISPLAY_POLICY = ['outputColorSpace', 'renderBackend'] as const;
+const STREAMING_BUDGETS = [
+  'dynamicGeometryMeshBudgetBytes',
+  'assetBudgetBytes',
+  'textureMipSkip',
+] as const;
 
-/** Forward present Renderer budgets while preserving omitted defaults. */
-export function forwardResourceBudgets(options: ResourceBudgets): ResourceBudgets {
-  return {
-    ...(options.staticShadowBudgetBytes === undefined
-      ? {}
-      : { staticShadowBudgetBytes: options.staticShadowBudgetBytes }),
-    ...(options.dynamicGeometryMeshBudgetBytes === undefined
-      ? {}
-      : { dynamicGeometryMeshBudgetBytes: options.dynamicGeometryMeshBudgetBytes }),
-    ...(options.assetBudgetBytes === undefined
-      ? {}
-      : { assetBudgetBytes: options.assetBudgetBytes }),
-    ...(options.textureMipSkip === undefined ? {} : { textureMipSkip: options.textureMipSkip }),
-  };
-}
+export const PIPELINE_PREPARATION_FIELDS = [...PIPELINE_LIBRARIES, ...PIPELINE_POLICY] as const;
+export const RENDER_HOST_FIELDS = [
+  ...PIPELINE_PREPARATION_FIELDS,
+  ...DISPLAY_POLICY,
+  'staticShadowBudgetBytes',
+  ...STREAMING_BUDGETS,
+] as const;
+/** The split source transfers pipeline libraries separately, once per receiver session. */
+export const SPLIT_SOURCE_RENDER_FIELDS = [
+  ...PIPELINE_POLICY,
+  ...DISPLAY_POLICY,
+  ...STREAMING_BUDGETS,
+  'featureTextureReadbackBudgetBytes',
+] as const;
+export const REALM_RENDER_FIELDS = [
+  ...SPLIT_SOURCE_RENDER_FIELDS,
+  'staticShadowBudgetBytes',
+] as const;
 
-type PipelinePreparationOptions = Pick<
-  ExecutionInitMessage,
-  | 'pipelineLibrary'
-  | 'backgroundPipelineLibrary'
-  | 'backgroundPipelineLibraryConcurrency'
-  | 'viewportHitWarmup'
->;
-
-/** Host and Worker startup messages carry the same explicit pipeline preparation policy. */
-export function forwardPipelinePreparation(
-  options: PipelinePreparationOptions,
-): PipelinePreparationOptions {
-  return {
-    ...(options.pipelineLibrary === undefined ? {} : { pipelineLibrary: options.pipelineLibrary }),
-    ...(options.backgroundPipelineLibrary === undefined
-      ? {}
-      : { backgroundPipelineLibrary: options.backgroundPipelineLibrary }),
-    ...(options.viewportHitWarmup === true ? { viewportHitWarmup: true } : {}),
-    ...(options.backgroundPipelineLibraryConcurrency === undefined
-      ? {}
-      : { backgroundPipelineLibraryConcurrency: options.backgroundPipelineLibraryConcurrency }),
-  };
+/** Project only admitted startup fields. Omitted options keep the receiver's defaults. */
+export function rendererStartupFields<Options extends object, K extends keyof Options>(
+  options: Options | undefined,
+  keys: readonly K[],
+): { [P in K]?: Exclude<Options[P], undefined> } {
+  const fields: { [P in K]?: Exclude<Options[P], undefined> } = {};
+  if (options === undefined) return fields;
+  for (const key of keys) {
+    const value = options[key];
+    if (
+      value === undefined ||
+      ((key === 'viewportHitWarmup' || key === 'shadowWorkload') && value !== true)
+    )
+      continue;
+    // TypeScript cannot distribute Exclude over an indexed generic after the presence check.
+    fields[key] = value as Exclude<Options[K], undefined>;
+  }
+  return fields;
 }
 
 export function renderPipelineCapacityOf(
@@ -140,11 +158,64 @@ export function renderPipelineCapacityOf(
   return capacity === 2 || capacity === 4 ? capacity : DEFAULT_RENDER_PIPELINE_CAPACITY;
 }
 
+/** Shared bundler option projection for local, Engine Worker and Render Worker realms. */
+export function createWorkerBundlerOptions(
+  source: {
+    readonly shaderManifestUrl?: string | undefined;
+    readonly build?:
+      | import('@forgeax/engine-runtime/internal/renderer-host').BundlerOptions['build']
+      | undefined;
+  },
+  importTransport?: import('@forgeax/engine-runtime/internal/renderer-host').BundlerOptions['importTransport'],
+): import('@forgeax/engine-runtime/internal/renderer-host').BundlerOptions | undefined {
+  if (
+    source.shaderManifestUrl === undefined &&
+    source.build === undefined &&
+    importTransport === undefined
+  )
+    return undefined;
+  return {
+    ...(source.shaderManifestUrl === undefined
+      ? {}
+      : { shaderManifestUrl: source.shaderManifestUrl }),
+    ...(source.build === undefined ? {} : { build: source.build }),
+    ...(importTransport === undefined ? {} : { importTransport }),
+  };
+}
+
+/** Shared bounded RPC request harness with timeout, AbortSignal and finish-once settlement. */
+export function dispatchWorkerRpc<T>(options: {
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal | undefined;
+  readonly register: (finish: (value: T) => void) => () => boolean;
+  readonly send: () => void;
+  readonly onTimeout: () => T;
+  readonly onAbort?: () => T;
+  readonly onSendError: (cause: unknown) => T;
+}): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let unregister: (() => boolean) | undefined;
+    const finish = (value: T) => {
+      if (unregister === undefined || !unregister()) return;
+      unregister = undefined;
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onAbort);
+      resolve(value);
+    };
+    const onAbort = () => finish((options.onAbort ?? options.onTimeout)());
+    const timer = setTimeout(() => finish(options.onTimeout()), options.timeoutMs);
+    unregister = options.register(finish);
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      options.send();
+    } catch (cause) {
+      finish(options.onSendError(cause));
+    }
+  });
+}
+
 export class FrameCreditLedger {
-  private nextFrameId = 1;
-  private inFlight: number | null = null;
   private completed = 0;
-  private completedCount = 0;
   private submitted = 0;
   private highWater = 0;
   private throttledTicks = 0;
@@ -159,14 +230,11 @@ export class FrameCreditLedger {
     temporalReset = false,
     render = true,
   ): ExecutionFrameMessage | undefined {
-    if (this.inFlight !== null) {
+    if (this.hasCreditInFlight) {
       this.throttledTicks += 1;
       return undefined;
     }
-    const frameId = this.nextFrameId;
-    this.nextFrameId += 1;
-    this.inFlight = frameId;
-    this.submitted += 1;
+    const frameId = ++this.submitted;
     this.highWater = Math.max(this.highWater, 1);
     return {
       kind: 'frame',
@@ -187,25 +255,23 @@ export class FrameCreditLedger {
   ): FrameCompletionDisposition {
     if (message.worldIdentity !== this.worldIdentity) return 'stale-world';
     if (message.frameId <= this.completed) return 'duplicate';
-    if (message.frameId !== this.inFlight) return 'late';
+    if (message.frameId !== this.submitted) return 'late';
     this.completed = message.frameId;
-    this.completedCount += 1;
-    this.inFlight = null;
     return 'accepted';
   }
 
   inspect(): ExecutionFrameInspection {
     return {
       submitted: this.submitted,
-      completed: this.completedCount,
-      inFlight: this.inFlight === null ? 0 : 1,
+      completed: this.completed,
+      inFlight: Number(this.hasCreditInFlight),
       highWater: this.highWater,
       throttledTicks: this.throttledTicks,
     };
   }
 
   get hasCreditInFlight(): boolean {
-    return this.inFlight !== null;
+    return this.submitted !== this.completed;
   }
 
   /** A due Host tick waited for simulation or render-pipeline credit. */

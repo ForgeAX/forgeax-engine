@@ -16,23 +16,19 @@ import {
   sameGeometryOffsets,
 } from '../record/geometry-bind-offsets';
 
-export interface PreparedRasterWindowPreparation {
-  isCurrent(): boolean;
-  replacement(bundle: RenderBundle): RenderBundle | undefined;
-  publish(): Result<void, RhiError>;
-  release(): void;
-}
+import { type BindingReplacements, bindingPublication } from './view-input-bindings.js';
+
+export type PreparedRasterWindowPreparation = BindingReplacements<RenderBundle>;
 
 function assertCurrent(current: (() => boolean) | undefined): void {
   if (current !== undefined && !current()) throw staleWindows();
 }
 
 function staleWindows(): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
-    expected: 'unchanged prepared raster entries and their window preparation',
-    hint: 'release this private recording and prepare against the current owners',
-  });
+  return RhiError.invalidDescriptor(
+    'unchanged prepared raster entries and their window preparation',
+    'release this private recording and prepare against the current owners',
+  );
 }
 
 /** Complete physical closure of a batch's immutable indirect commands. */
@@ -403,55 +399,32 @@ export class PreparedRasterBundleCache {
     const next = new Map(before);
     const replacements = new Map<RenderBundle, RenderBundle>();
     const counters: PreparedRasterCounters = { hits: 0, builds: 0, commands: 0, evictions: 0 };
-    let closed = false;
     let ready = false;
-    let observing = false;
     const live = () => {
-      if (closed || this.#preparingWindows !== api || !current()) return false;
+      if (this.#preparingWindows !== api || !current()) return false;
       // The supplied owner observation may itself reenter the cache.
-      if (closed || this.#preparingWindows !== api || this.#entries.size !== before.size)
-        return false;
+      if (this.#preparingWindows !== api || this.#entries.size !== before.size) return false;
       for (const [pass, entry] of before) if (this.#entries.get(pass) !== entry) return false;
       return true;
     };
-    const release = () => {
-      closed = true;
-      ready = false;
-      before.clear();
-      next.clear();
-      replacements.clear();
-      if (this.#preparingWindows === api) this.#preparingWindows = undefined;
-    };
-    const isCurrent = () => {
-      if (observing) return false;
-      observing = true;
-      try {
-        return ready && live();
-      } finally {
-        observing = false;
-      }
-    };
-    const api: PreparedRasterWindowPreparation = Object.freeze({
-      isCurrent,
-      replacement: (bundle: RenderBundle) => {
-        // The caller can probe several cache owners. A miss has no validity to prove.
-        if (!replacements.has(bundle) || !isCurrent()) return undefined;
-        return replacements.get(bundle);
-      },
-      publish: () => {
-        if (observing) return err(staleWindows());
-        observing = true;
-        try {
+    const api: PreparedRasterWindowPreparation = bindingPublication(
+      {
+        isCurrent: () => ready && live(),
+        replacement: (bundle: RenderBundle) => {
+          const mapped = replacements.get(bundle);
+          return mapped !== undefined && api.isCurrent() ? mapped : undefined;
+        },
+        publish: () => {
           if (!ready || !live()) return err(staleWindows());
           for (const [pass, entry] of next) this.#entries.set(pass, entry);
-          release();
           return ok(undefined);
-        } finally {
-          observing = false;
-        }
+        },
+        release: () => {
+          if (this.#preparingWindows === api) this.#preparingWindows = undefined;
+        },
       },
-      release,
-    });
+      staleWindows,
+    );
     this.#preparingWindows = api;
     let accepted = false;
     try {
@@ -479,7 +452,7 @@ export class PreparedRasterBundleCache {
       if (cause instanceof RhiError) return err(cause);
       throw cause;
     } finally {
-      if (!accepted) release();
+      if (!accepted) api.release();
     }
   }
 

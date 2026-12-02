@@ -1,4 +1,4 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import {
   type Affine,
   type Angles,
@@ -9,7 +9,7 @@ import {
   multiply,
   translation,
 } from './affine';
-import { type ModelingError, modelingError } from './errors';
+import { invalidArgument, type ModelingError } from './errors';
 import { type Axis, axisVector, type Tuple3 } from './geom';
 import { FIT_TOLERANCE } from './interference';
 
@@ -43,7 +43,7 @@ export function unit(axis: Axis | Tuple3): Tuple3 | undefined {
 }
 
 export function rejectSpec(expected: string, detail: Record<string, unknown>, hint?: string) {
-  return err(modelingError('model-invalid-argument', expected, detail, hint));
+  return invalidArgument(expected, detail, hint);
 }
 
 export function compileJoints(spec: RigSpec): Result<JointRecord[], ModelingError> {

@@ -6,7 +6,6 @@ import { EDGE_SHARP, type EditMesh, NONE } from './mesh';
 import {
   type Attribution,
   detachFaces,
-  detachRegion,
   edgeFlagsBetween,
   markRole,
   type OpDiagnostic,
@@ -16,7 +15,6 @@ import {
   requireSegments,
   restoreFace,
   setEdgeFlags,
-  sharedVertices,
 } from './ops';
 import { type CornerSource, rewriteFaces } from './rewrite';
 
@@ -34,19 +32,6 @@ export function copyEdgeIntent(
       if (flags !== 0) setEdgeFlags(to, map(a), map(b), flags);
     }
   }
-}
-
-/** Copy faces as a new island with their attributes, corner values and edge intent; role `copy`. */
-export function duplicate(
-  mesh: EditMesh,
-  faces: readonly number[],
-  label: number,
-): Result<RoleCounts, ModelingError> {
-  const copies = duplicateFaces(mesh, faces);
-  if (!copies.ok) return copies;
-  const counts: RoleCounts = {};
-  markRole(mesh, copies.value, label, 'copy', counts);
-  return ok(counts);
 }
 
 /** Copy faces (corner values, edge intent, attributes) as a separate island; returns the copies. */
@@ -75,27 +60,6 @@ export function duplicateFaces(
   return ok(copies);
 }
 
-/**
- * Detach faces from the rest of the mesh in place: vertices they share with other
- * faces are duplicated, so shared edges become two boundary edges.
- */
-export function disconnect(
-  mesh: EditMesh,
-  faces: readonly number[],
-): Result<RoleCounts, ModelingError> {
-  const shared = sharedVertices(mesh, faces, false);
-  if (shared.size === 0) {
-    return err(
-      modelingError('model-op-no-effect', 'the faces share a vertex with the rest of the mesh', {
-        faces: faces.length,
-      }),
-    );
-  }
-  const done = detachRegion(mesh, faces, () => undefined, false, shared);
-  if (!done.ok) return done;
-  return ok({ disconnected: faces.length, splitVertices: shared.size });
-}
-
 export interface AppendOptions {
   /** Offset applied to every appended vertex. */
   readonly translate?: Tuple3;
@@ -108,8 +72,9 @@ export interface AppendOptions {
 export function append(
   mesh: EditMesh,
   source: EditMesh,
-  options: AppendOptions,
-  attribution: Attribution,
+  options: AppendOptions = {},
+  attribution: Attribution = { label: 0, material: 0, tag: -1 },
+  addedFaces?: number[],
 ): Result<RoleCounts, ModelingError> {
   const t = options.translate ?? [0, 0, 0];
   for (const c of t) {
@@ -137,6 +102,7 @@ export function append(
     );
     if (!added.ok) return added;
     const g = added.value;
+    addedFaces?.push(g);
     loops.push(loop);
     mesh.fFlags[g] = source.fFlags[f] as number;
     if (attribution.label !== 0) {

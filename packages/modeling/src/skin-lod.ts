@@ -1,5 +1,5 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { type ModelingError, modelingError } from './errors';
+import { ok, type Result } from '@forgeax/engine-types';
+import { failedPrecondition, invalidArgument as invalid, type ModelingError } from './errors';
 
 const INFLUENCES = 4;
 
@@ -72,14 +72,6 @@ export function jointTreeOfPaths(jointPaths: readonly string[]): SkinLodSkeleton
     parents[i] = cut < 0 ? -1 : (byPath.get(path.slice(0, cut)) ?? -1);
   }
   return { names, parents };
-}
-
-function invalid(
-  expected: string,
-  detail: Readonly<Record<string, unknown>>,
-  hint?: string,
-): Result<never, ModelingError> {
-  return err(modelingError('model-invalid-argument', expected, detail, hint));
 }
 
 function validate(input: SkinLodInput, options: SkinLodOptions): Result<null, ModelingError> {
@@ -286,13 +278,10 @@ export function reduceSkinForLod(
     const over = budget !== undefined && left > budget;
     if (pick < 0) {
       if (over) {
-        return err(
-          modelingError(
-            'model-precondition',
-            'a budget no smaller than the joints that cannot merge',
-            { budget, floor: left },
-            'raise the budget or shorten the keep list',
-          ),
+        return failedPrecondition(
+          'a budget no smaller than the joints that cannot merge',
+          { budget, floor: left },
+          'raise the budget or shorten the keep list',
         );
       }
       break;

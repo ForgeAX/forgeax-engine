@@ -12,7 +12,6 @@ import { MaterialAbiRasterAdapter } from '../gpu-driven/production-raster-materi
 import { RetainedRasterEncodes } from '../gpu-driven/retained-raster-encode';
 import type { GpuDrivenView } from '../gpu-driven/view-gpu';
 import { GpuScene } from '../gpu-scene';
-import { GPU_SCENE_LAYOUTS } from '../gpu-scene-schema';
 import { standardPbrInputs } from './gpu-driven-production-fixture';
 import { collectWeakOwners } from './weak-owner-collection-fixture';
 
@@ -40,17 +39,7 @@ async function fixture(whole = true, manualCleanup = false) {
   const read = scene.inputs.capture();
   const previous = read.buffer().unwrap();
   read.seal().unwrap();
-  raster.ensureSceneTables(
-    scene.transformBuffer,
-    scene.transformByteLength,
-    scene.instanceBuffer,
-    scene.rowCapacity * GPU_SCENE_LAYOUTS.instance.stride,
-    scene.primitiveBuffer,
-    scene.rowCapacity * GPU_SCENE_LAYOUTS.primitive.stride,
-    undefined,
-    previous.buffer,
-    scene.inputs,
-  );
+  raster.ensureSceneTables(scene.tableBindings.geometry, undefined, previous.buffer, scene.inputs);
   const mainA = raster.visibleWindowBindGroupForBuffer(visible, 0, 64).unwrap();
   const mainB = raster.visibleWindowBindGroupForBuffer(visible, 64, 64).unwrap();
   const shadowA = raster.shadowVisibleWindowBindGroupForBuffer(shadow, 64, 64).unwrap();
@@ -134,6 +123,47 @@ describe('Production raster Inputs publication', () => {
     );
     return { read, accept, result };
   }
+
+  it('retries a failed native Probe replacement without publishing its handle', async () => {
+    const f = await fixture();
+    const probe = f.buffer();
+    onTestFinished(() => f.device.destroyBuffer(probe).unwrap());
+    const originalGroup = f.raster.instancesFrameGroup;
+    const originalWindows = f.raster.visibleBindingIdentity;
+    f.create.mockReturnValueOnce(
+      err(RhiError.invalidDescriptor('injected Probe binding', 'retry')),
+    );
+    expect(f.raster.ensureProbeBlendRecordBuffer(probe).ok).toBe(false);
+    expect(f.raster.instancesFrameGroup).toBe(originalGroup);
+    expect(f.raster.visibleBindingIdentity).toBe(originalWindows);
+    f.raster.ensureProbeBlendRecordBuffer(probe).unwrap();
+    expect(f.raster.instancesFrameGroup).not.toBe(originalGroup);
+    expect(f.raster.visibleBindingIdentity).not.toBe(originalWindows);
+    expect(f.create).toHaveBeenCalledTimes(2);
+    const descriptor = f.create.mock.calls[1]?.[0];
+    assert(descriptor !== undefined);
+    const binding = Array.from(descriptor.entries).find((entry) => entry.binding === 1);
+    expect(binding?.resource).toEqual({ kind: 'buffer', value: { buffer: probe } });
+  });
+
+  it('keeps the newer Surface frame if native Probe binding reenters allocation', async () => {
+    const f = await fixture();
+    const probe = f.buffer();
+    onTestFinished(() => f.device.destroyBuffer(probe).unwrap());
+    f.raster.ensureSurfaceDynamicInput(undefined, 1).unwrap();
+    const old = f.raster.surfaceDynamicFrameBuffer;
+    f.create.mockImplementationOnce((descriptor) => {
+      f.raster.ensureSurfaceDynamicInput(undefined, 2).unwrap();
+      return f.createNative(descriptor);
+    });
+    expect(f.raster.ensureProbeBlendRecordBuffer(probe).ok).toBe(false);
+    await f.device.queue.onSubmittedWorkDone();
+    const current = f.raster.surfaceDynamicFrameBuffer;
+    expect(current).not.toBe(old);
+    expect(f.raster.surfaceDynamicFrameBufferSize).toBe(96);
+    f.raster.ensureProbeBlendRecordBuffer(probe).unwrap();
+    expect(f.raster.surfaceDynamicFrameBuffer).toBe(current);
+  });
 
   it('qualifies the Production root independently of the number of private bundle variants', async () => {
     const f = await fixture();

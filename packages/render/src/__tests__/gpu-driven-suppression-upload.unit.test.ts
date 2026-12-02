@@ -1,5 +1,6 @@
-import type { Buffer, Result, RhiError } from '@forgeax/engine-rhi';
-import { ok } from '@forgeax/engine-rhi';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
+import { type Buffer, err, ok, type Result, RhiError } from '@forgeax/engine-rhi';
 import { rhi } from '@forgeax/engine-rhi-null';
 import { expect, it, vi } from 'vitest';
 import { patchSuppressedPrimitiveWords } from '../gpu-driven/production-raster-prepare';
@@ -12,6 +13,7 @@ import { SceneSlots, SlotIdentityKeys } from '../scene/scene-slots';
 interface SuppressionInternals {
   suppressionWordCapacity: number;
   suppressionMirror: Uint32Array;
+  suppressionReseed: boolean;
   updateSuppression(buffer: Buffer, reseed: boolean, target?: Uint32Array): Result<void, RhiError>;
   inspect(): { readonly suppressionUploadBytes: number };
 }
@@ -96,6 +98,77 @@ it('uploads a patched suppression bitmap by visiting only its changed words, at 
   }
   expect(visited[0]).toBe(visited[1]);
   expect(visited[0]).toBeLessThan(16);
+});
+
+it('reuses identical words and lets the current patch outlive its base bitmap', async () => {
+  const { retired, current } = (() => {
+    const slots = new SceneSlots();
+    setSceneRow(slots, 31, {
+      generation: 1,
+      entityKey: 31,
+      snapshot: { entityKey: 31 } as RenderableSnapshot,
+    });
+    const fixed = slots.capture();
+    const active = new SlotIdentityKeys(fixed);
+    const base = new Uint32Array(1);
+    const previous = { slots: fixed, activeEntityKeys: active, words: base, addressRevision: 0 };
+    const addresses = identityAddresses(32);
+    expect(patchSuppressedPrimitiveWords(previous, fixed, active, addresses)).toBe(base);
+    slots.remove(31);
+    return {
+      retired: new WeakRef(base),
+      current: patchSuppressedPrimitiveWords(
+        previous,
+        fixed,
+        new SlotIdentityKeys(slots.capture()),
+        addresses,
+      ),
+    };
+  })();
+  setFlagsFromString('--expose-gc');
+  const gc = runInNewContext('gc') as () => void;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  gc();
+  expect(retired.deref()).toBeUndefined();
+  expect(current?.[0]).toBe(0x80000000);
+});
+
+it.each([
+  'retry',
+  'restore',
+] as const)('recovers a partially rejected bitmap when asked to %s', async (action) => {
+  const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
+  const shader = (await rhi.createShaderModule(device, { code: 'synthetic' })).unwrap();
+  const view = GpuDrivenView.create({
+    device,
+    shaderModuleFactory: { createShaderModule: () => ok(shader) },
+  }).unwrap() as unknown as SuppressionInternals;
+  const base = new Uint32Array(3);
+  const next = new Uint32Array([1, 0, 2]);
+  const actual = new Uint8Array(base.byteLength);
+  const buffer = device
+    .createBuffer({
+      size: actual.byteLength,
+      usage: GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST,
+    })
+    .unwrap();
+  view.suppressionWordCapacity = base.length;
+  let reject = false;
+  vi.spyOn(device.queue, 'writeBuffer').mockImplementation((_buffer, offset, data) => {
+    if (reject && offset === 8)
+      return err(RhiError.unavailable('suppression upload', 'retry the frame'));
+    if (!ArrayBuffer.isView(data)) throw Error('expected a view of the bitmap bytes');
+    actual.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength), offset);
+    return ok(undefined);
+  });
+  view.updateSuppression(buffer, true, base).unwrap();
+  reject = true;
+  expect(view.updateSuppression(buffer, false, next).ok).toBe(false);
+  expect([...new Uint32Array(actual.buffer)]).toEqual([1, 0, 0]);
+  reject = false;
+  const target = action === 'retry' ? next : base;
+  view.updateSuppression(buffer, view.suppressionReseed, target).unwrap();
+  expect(new Uint32Array(actual.buffer)).toEqual(target);
 });
 
 function identityAddresses(rowAddressExtent: number) {

@@ -1,6 +1,6 @@
 import { curvePoint, pcurvePoint } from './curves';
 import { coedgeEnds, faceLoops, loopSignedArea, UV_TOL } from './faces';
-import { measureVolume } from './measure-volume';
+import { measureVolume } from './measure';
 import { ringDefect } from './profile';
 import { type BrepIssue, structureIssues } from './structure';
 import { surfacePoint } from './surfaces';

@@ -1,9 +1,9 @@
 import { posix } from 'node:path';
+import { preparePackProgramSelections } from '@forgeax/engine-pack/runtime';
 import { sha256 } from '@forgeax/engine-types';
 import { normalizePath, type Rolldown } from 'vite';
 import { type EngineCapabilityMeta, engineCapabilityMeta } from './execution-workers.js';
 import { rewriteModuleSpecifiers } from './module-specifiers.js';
-import { sealPluginProgramGraph } from './plugin-program-artifacts.js';
 
 function assertPortableResources(context: Rolldown.PluginContext, chunk: Rolldown.OutputChunk) {
   // Vite records normal assets/CSS in metadata. Worker and public URLs instead
@@ -25,14 +25,17 @@ function reachableModules(
   read: ReadModule,
   roots: Iterable<string>,
   parsedOnly: boolean,
+  includeDynamic = false,
 ): Set<string> {
   const seen = new Set<string>();
-  const visit = (id: string) => {
+  const visit = (module: string) => {
+    const id = includeDynamic ? normalizePath(module) : module;
     if (seen.has(id)) return;
     const node = read(id);
     if (!node || node.meta[engineCapabilityMeta] || (parsedOnly && node.code === null)) return;
     seen.add(id);
     for (const dependency of node.importedIds) visit(dependency);
+    if (includeDynamic) for (const dependency of node.dynamicallyImportedIds) visit(dependency);
   };
   for (const root of roots) visit(root);
   return seen;
@@ -111,7 +114,7 @@ export class BrowserPluginProgramArchive {
   /** Emitted entry chunks, keyed by selected export module. */
   private readonly chunks = new Map<string, string>();
   /** Every module of the program graph; group membership decides their output chunks. */
-  private readonly modules = new Set<string>();
+  private modules = new Set<string>();
   private readonly rendered = new Map<string, string>();
   private readonly groups = new Map<string, string>();
   private readonly hostGroups = new Map<string, string>();
@@ -128,18 +131,11 @@ export class BrowserPluginProgramArchive {
     );
   }
 
-  /** Modules the incremental walk has examined; their parse facts never change. */
-  private readonly walked = new Set<string>();
-  /** Reachable modules that Rolldown has not parsed yet. */
-  private readonly waiting = new Set<string>();
-  private readonly parsed = new Set<string>();
-
-  private admit(context: Rolldown.PluginContext, id: string, entries: ReadonlySet<string>): void {
-    this.modules.add(id);
-    // Only selected exports need a strict, addressable chunk. Interior modules
-    // join their reachability group, which keeps shared project modules out of
-    // the page bootstrap and gives page, plugins and tool executors one URL.
-    if (entries.has(id) && !this.chunks.has(id))
+  /** Select an addressable export while Rolldown can still load its chunk. */
+  select(context: Pick<Rolldown.PluginContext, 'emitFile'>, key: string, module: string): void {
+    const id = normalizePath(module);
+    this.entries.set(key, id);
+    if (!this.chunks.has(id))
       this.chunks.set(
         id,
         context.emitFile({
@@ -149,53 +145,6 @@ export class BrowserPluginProgramArchive {
           preserveSignature: 'strict',
         }),
       );
-  }
-
-  private retainGraph(
-    context: Rolldown.PluginContext,
-    starts: Iterable<string>,
-    visited: Set<string>,
-    readModule: (id: string) => ReturnType<Rolldown.PluginContext['getModuleInfo']> | undefined,
-  ): void {
-    const entries = new Set([...this.entries.values()].map(normalizePath));
-    const visit = (input: string) => {
-      const id = normalizePath(input);
-      if (visited.has(id)) return;
-      const info = readModule(id);
-      if (info === undefined) return;
-      visited.add(id);
-      if (!info || info.meta[engineCapabilityMeta]) return;
-      this.admit(context, id, entries);
-      for (const dependency of [...info.importedIds, ...info.dynamicallyImportedIds])
-        visit(dependency);
-    };
-    for (const id of starts) visit(id);
-  }
-
-  /** Examine a module once it is both reachable and parsed. */
-  preserveParsedModule(context: Rolldown.PluginContext, parsedId: string): void {
-    const parsed = normalizePath(parsedId);
-    this.parsed.add(parsed);
-    const starts = this.waiting.has(parsed)
-      ? [...this.entries.values(), parsed]
-      : this.entries.values();
-    this.retainGraph(context, starts, this.walked, (id) => {
-      const info = this.parsed.has(id) ? context.getModuleInfo(id) : null;
-      if (!info) {
-        this.waiting.add(id);
-        return undefined;
-      }
-      this.waiting.delete(id);
-      return info;
-    });
-  }
-
-  /** Complete walk of the program graph from every selected export. */
-  preserveModules(context: Rolldown.PluginContext): void {
-    this.retainGraph(context, this.entries.values(), new Set(), (id) => {
-      const info = context.getModuleInfo(id);
-      return !info || info.code === null ? null : info;
-    });
   }
 
   /**
@@ -213,6 +162,7 @@ export class BrowserPluginProgramArchive {
       if (!graph.has(id)) graph.set(id, context.getModuleInfo(id));
       return graph.get(id) ?? null;
     };
+    this.modules = reachableModules(read, this.entries.values(), true, true);
     const program = (id: string) => this.modules.has(normalizePath(id));
     const { programRoots, programModules, hostEntries, lazyHost } = collectGroupRoots(
       read,
@@ -357,7 +307,11 @@ export class BrowserPluginProgramArchive {
         visit(entry);
         return [key, entry] as const;
       });
-    const sealed = sealPluginProgramGraph(modules, imports, selections);
+    const sealed = preparePackProgramSelections(
+      { modules, imports },
+      selections,
+      'default',
+    ).unwrap();
     return {
       graph: sealed.graph,
       programs: Object.fromEntries(sealed.programs),

@@ -53,6 +53,30 @@ afterEach(() => {
 });
 
 describe('Worker browser execution bridge status', () => {
+  it('releases pending retries and ignores late messages from the disconnected socket', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    const readStatus = vi.fn();
+    const teardown = await installBrowserExecutionBridge({
+      execute: vi.fn() as never,
+      readStatus,
+      port: '5733',
+    });
+    const first = FakeWebSocket.current;
+    first?.emit('close', { code: 1006 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    const next = FakeWebSocket.current;
+    expect(next).toBeDefined();
+    expect(next).not.toBe(first);
+    first?.emit('message', { data: JSON.stringify({ type: 'status', id: 1 }) });
+    expect(readStatus).not.toHaveBeenCalled();
+    expect(next?.sent).toEqual([]);
+    next?.emit('close', { code: 1006 });
+    expect(vi.getTimerCount()).toBe(1);
+    teardown();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('answers Host-owned status without admitting a Worker eval', async () => {
     Object.defineProperty(globalThis, 'WebSocket', {
       configurable: true,

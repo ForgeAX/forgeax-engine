@@ -7,6 +7,54 @@ import type { Result } from './result.js';
 
 /** The built-in kind vocabulary is derived from the authoritative Asset union. */
 export type BuiltinAssetKind = Asset['kind'];
+
+/** The ordered built-in vocabulary. A caller owns its list, including the public Pack manifest. */
+export function builtinAssetKinds() {
+  const kinds = [
+    'plugin',
+    'mesh',
+    'material',
+    'scene',
+    'texture',
+    'texture-generator',
+    'gpu-texture',
+    'equirect',
+    'sampler',
+    'font',
+    'render-pipeline',
+    'tileset',
+    'video',
+    'skeleton',
+    'cloth',
+    'soft-body',
+    'skin',
+    'animation-clip',
+    'animation-graph',
+    'audio',
+    'particle-effect',
+    'subsurface-profile',
+    'ies-profile',
+    'terrain',
+    'navigation-mesh',
+    'water-body',
+    'water-zone',
+    'water-wave-set',
+    'water-brush-recipe',
+    'water-simulation-recipe',
+  ] as const satisfies readonly BuiltinAssetKind[];
+  return kinds satisfies Exclude<BuiltinAssetKind, (typeof kinds)[number]> extends never
+    ? typeof kinds
+    : never;
+}
+
+let admittedKinds: ReadonlySet<string> | undefined;
+
+/** Custom decoder payloads never select built-in admission by their optional kind field. */
+export function isBuiltinAssetKind(kind: string): kind is BuiltinAssetKind {
+  admittedKinds ??= new Set(builtinAssetKinds());
+  return admittedKinds.has(kind);
+}
+
 export type BuiltinAssetPayload<K extends BuiltinAssetKind> = Extract<Asset, { kind: K }>;
 
 declare const assetKindPayload: unique symbol;

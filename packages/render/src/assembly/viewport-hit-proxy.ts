@@ -3,6 +3,7 @@ import type {
   BindGroup,
   Buffer,
   RenderPipeline,
+  RenderPipelineDescriptor,
   RhiDevice,
   ShaderModule,
   Texture,
@@ -17,12 +18,11 @@ import {
 import { materialDepthStencil } from '../material-render-state';
 import { materialRasterSource } from '../pipeline-builder';
 import type { CameraSnapshot } from '../render-contract';
+import type { ViewportHitResult } from '../viewport-hit';
+import { getOrInit } from './bgl-helpers';
 
 type PickFailure = 'geometry-coverage' | 'material-coverage';
-type PickDetail = Extract<
-  import('../viewport-hit').ViewportHitResult,
-  { kind: 'unavailable' }
->['detail'];
+type PickDetail = Extract<ViewportHitResult, { kind: 'unavailable' }>['detail'];
 
 export interface ViewportHitDraw {
   readonly entity: number | null;
@@ -68,11 +68,7 @@ export function createViewportHitCapture(camera: CameraSnapshot, warmup = false)
       if (seen === undefined || failure !== undefined || recipes.length === MAX_WARMUP_PIPELINES)
         return;
       const key = JSON.stringify(hitDepth(state));
-      let variants = seen.get(pipeline);
-      if (variants === undefined) {
-        variants = new Set();
-        seen.set(pipeline, variants);
-      }
+      const variants = getOrInit(seen, pipeline, () => new Set<string>());
       if (variants.has(key)) return;
       variants.add(key);
       recipes.push({ pipeline, state });
@@ -157,17 +153,38 @@ export function createViewportHitProxy(
       throw error;
     }));
 
+  const trackPending = <T>(
+    map: Map<string, Preparation<T>>,
+    key: string,
+    promise: Promise<T>,
+    failed: Preparation<T>,
+  ): Preparation<T> => {
+    const pending: Preparation<T> = {
+      kind: 'pending',
+      completion: promise.then(
+        (value) => {
+          map.set(key, { kind: 'ready', value });
+        },
+        () => {
+          map.set(key, failed);
+        },
+      ),
+    };
+    map.set(key, pending);
+    return pending;
+  };
+
   function coverage(
     source: NonNullable<ReturnType<typeof materialRasterSource>>,
   ): Preparation<ShaderModule> {
     const fragment = source.descriptor.fragment;
     const entry = fragment?.entryPoint;
     if (fragment === undefined || entry === undefined) return COVERAGE_FAILED;
-    let entries = coverageModules.get(fragment.module);
-    if (entries === undefined) {
-      entries = new Map();
-      coverageModules.set(fragment.module, entries);
-    }
+    const entries = getOrInit(
+      coverageModules,
+      fragment.module,
+      () => new Map<string, Preparation<ShaderModule>>(),
+    );
     const existing = entries.get(entry);
     if (existing !== undefined) return existing;
     const fragmentSource = viewportHitFragmentSource(
@@ -180,18 +197,7 @@ export function createViewportHitProxy(
       entries.set(entry, COVERAGE_FAILED);
       return COVERAGE_FAILED;
     }
-    const owner = entries;
-    const completion = createShader(fragmentSource).then(
-      (value) => {
-        owner.set(entry, { kind: 'ready', value });
-      },
-      () => {
-        owner.set(entry, COVERAGE_FAILED);
-      },
-    );
-    const pending = { kind: 'pending', completion } as const;
-    entries.set(entry, pending);
-    return pending;
+    return trackPending(entries, entry, createShader(fragmentSource), COVERAGE_FAILED);
   }
 
   function pipeline(module: ShaderModule, draw: HitPipeline): Preparation<RenderPipeline> {
@@ -199,18 +205,18 @@ export function createViewportHitProxy(
     if (source === undefined || source.descriptor.layout === 'auto') return PIPELINE_FAILED;
     const depth = hitDepth(draw.state);
     const key = JSON.stringify(depth);
-    let variants = pipelines.get(draw.pipeline);
-    if (variants === undefined) {
-      variants = new Map();
-      pipelines.set(draw.pipeline, variants);
-    }
+    const variants = getOrInit(
+      pipelines,
+      draw.pipeline,
+      () => new Map<string, Preparation<RenderPipeline>>(),
+    );
     const cached = variants.get(key);
     if (cached !== undefined) return cached;
     const actualFragment = source.descriptor.fragment;
     const useCoverage = source.fragmentEffects?.mayDiscard === true;
     const specialized = useCoverage ? coverage(source) : undefined;
     if (specialized !== undefined && specialized.kind !== 'ready') return specialized;
-    const descriptor = {
+    const descriptor: RenderPipelineDescriptor = {
       label: 'viewport-hit-proxy',
       layout: source.descriptor.layout,
       vertex: source.descriptor.vertex,
@@ -231,23 +237,18 @@ export function createViewportHitProxy(
         ],
       },
       depthStencil: depth,
-    } satisfies import('@forgeax/engine-rhi').RenderPipelineDescriptor;
-    const owner = variants;
-    const completion = Promise.resolve()
-      .then(async () => {
-        const result =
-          device.createRenderPipelineAsync === undefined
-            ? device.createRenderPipeline(descriptor)
-            : await device.createRenderPipelineAsync(descriptor);
-        const value = result.unwrap();
-        owner.set(key, { kind: 'ready', value });
-      })
-      .catch(() => {
-        owner.set(key, PIPELINE_FAILED);
-      });
-    const pending = { kind: 'pending', completion } as const;
-    variants.set(key, pending);
-    return pending;
+    };
+    return trackPending(
+      variants,
+      key,
+      Promise.resolve().then(async () =>
+        (device.createRenderPipelineAsync === undefined
+          ? device.createRenderPipeline(descriptor)
+          : await device.createRenderPipelineAsync(descriptor)
+        ).unwrap(),
+      ),
+      PIPELINE_FAILED,
+    );
   }
 
   function prepareDraws(module: ShaderModule, draws: readonly ViewportHitDraw[]) {

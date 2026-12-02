@@ -1,15 +1,4 @@
-export type {
-  ExecutionBootstrapEntry,
-  ExecutionBootstrapHost,
-  PreparedExecutionBootstrap,
-} from './bootstrap-entry';
-export {
-  activateExecutionRoot,
-  executionBootstrapHostPlugin,
-  loadBootstrapEntry,
-  prepareBootstrapEntry,
-  validateExecutionBootstrapData,
-} from './bootstrap-entry';
+export * from './bootstrap-entry';
 export {
   missingExecutionCapabilities,
   probeExecutionCapabilities,

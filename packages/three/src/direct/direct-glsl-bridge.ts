@@ -16,6 +16,7 @@ import {
   type SamplerId,
   type ShaderProgramId,
   TEXTURE_FORMAT_DEPTH32_FLOAT,
+  TEXTURE_FORMAT_RGBA8_UNORM,
   type TextureId,
 } from '@forgeax/engine-render-kernel';
 import { type ShaderReflectionMember, sha256 } from '@forgeax/engine-types';
@@ -57,30 +58,79 @@ import {
 } from 'three/src/Three.Core.js';
 import type { ThreeFullscreenEntry, ThreeFullscreenPass } from '../fullscreen-pass';
 import { isShaderMaterial } from '../glsl-material';
-import { assembleThreeGlsl, GLSL_UNIFORMITY_DIRECTIVE, writeThreeUniforms } from '../glsl-program';
+import {
+  assembleThreeGlsl,
+  flipGlslTexelFetchY,
+  GLSL_UNIFORMITY_DIRECTIVE,
+  writeThreeUniforms,
+} from '../glsl-program';
 import {
   compileHookedShader,
   type HookedMaterial,
-  hasCompileHook,
+  hasDirectCompileHook,
   stockDefines,
   type ThreeStockShader,
 } from '../glsl-stock';
 import { threeFullscreenPass } from '../post-processing';
-import type { DirectMeshEntry, ThreeDirectAssetCache } from './direct-asset-cache';
+import type {
+  DirectCustomAttrMeshEntry,
+  DirectMeshEntry,
+  DirectPointsMeshEntry,
+  ThreeDirectAssetCache,
+} from './direct-asset-cache';
 import {
   DirectHookedLightPacker,
   injectDirectHookedLightingGlsl,
   injectDirectHookedVertexGlsl,
   isLitHookedMaterialType,
 } from './direct-hooked-lighting';
+import { POINT_VIEWPORT_UNIFORM, transformGlslForPointSprites } from './direct-points-sprite';
 
 const MAX_CACHED_PROGRAMS = 64;
 const RENDER_HEIGHT_UNIFORM = 'three_renderHeight';
+const EMPTY_CUSTOM_TEXTURES: readonly KernelStandardCustomDrawTexture[] = Object.freeze([]);
+
+const SAMPLER_KIND_2D = 0;
+const SAMPLER_KIND_CUBE = 1;
+const SAMPLER_KIND_SHADOW = 2;
+const SAMPLER_KIND_ENV_CUBE = 3;
+
+const FRAME_INVARIANT_OWNED_UNIFORMS = new Set<string>([
+  'receiveShadow',
+  'ambientLightColor',
+  'toneMappingExposure',
+  'projectionMatrix',
+  'viewMatrix',
+  'cameraPosition',
+  'isOrthographic',
+  RENDER_HEIGHT_UNIFORM,
+  POINT_VIEWPORT_UNIFORM,
+  'fxDirectLightCounts',
+  'fxDirectHemiGround',
+  'fxDirectDirDir',
+  'fxDirectDirColor',
+  'fxDirectPointPos',
+  'fxDirectPointColor',
+  'fxDirectSpotPos',
+  'fxDirectSpotDir',
+  'fxDirectSpotColor',
+  'fxDirectSpotMeta',
+  'fxDirectShadowVP',
+  'fxDirectShadowMeta',
+  'fxDirectShadowGrid',
+  'fxDirectPointShadowPos',
+  'fxDirectPointShadowMeta',
+  'fxDirectEnvMeta',
+  'fxDirectFogColor',
+  'fxDirectFogParams',
+]);
 
 interface BoundSamplerSlot {
   readonly name: string;
   readonly textureBinding: number;
   readonly samplerBinding: number | undefined;
+  readonly isCube: boolean;
+  readonly kind: 0 | 1 | 2 | 3;
 }
 
 interface CompiledMeshProgram {
@@ -89,8 +139,54 @@ interface CompiledMeshProgram {
   readonly uniformBinding: number;
   readonly uniformByteSize: number;
   readonly members: readonly ShaderReflectionMember[];
+  readonly frameMembers: readonly ShaderReflectionMember[];
+  readonly drawMembers: readonly ShaderReflectionMember[];
+  readonly frameTemplateBytes: Uint8Array;
+  frameTemplateEpoch: number;
+  frameTemplateCamera: Camera | undefined;
+  frameTemplateW: number;
+  frameTemplateH: number;
+  frameTemplateAmb0: number;
+  frameTemplateAmb1: number;
+  frameTemplateAmb2: number;
   readonly samplers: readonly BoundSamplerSlot[];
   lastUsedFrame: number;
+}
+
+interface MutableCustomDrawTexture {
+  slot: number;
+  textureId: TextureId;
+  depthAspect?: boolean | undefined;
+  cubeView?: boolean | undefined;
+  samplerSlot?: number | undefined;
+  samplerId?: SamplerId | undefined;
+}
+
+interface CachedMaterialTextures {
+  shaderId: ShaderProgramId;
+  frame: number;
+  shadowTexId: TextureId | undefined;
+  envCubeTexId: TextureId | undefined;
+  readonly texRefs: (Texture | undefined)[];
+  readonly texVersions: number[];
+  readonly textures: MutableCustomDrawTexture[];
+}
+
+interface MutableCustomDraw {
+  shader: ShaderProgramId;
+  meshId: number;
+  vertexLayoutId: 1 | 2;
+  indexCount: number;
+  vertexCount: number;
+  isUint32Index: boolean;
+  firstIndex: number;
+  baseVertex: number;
+  firstVertex: number;
+  instanceCount?: number | undefined;
+  firstInstance?: number | undefined;
+  uniformSlot?: number | undefined;
+  uniformBytes?: Uint8Array | undefined;
+  textures: readonly KernelStandardCustomDrawTexture[];
 }
 
 interface MeshProgramEntry {
@@ -130,12 +226,14 @@ interface HookedMaterialCacheEntry {
 
 interface FastMeshProgramCache {
   readonly version: number;
+  readonly externalTextureVersion: number;
   readonly formatKey: string;
   readonly hasDepth: boolean;
   readonly blendKey: string;
   readonly cullMode: 'none' | 'front' | 'back';
   readonly depthWrite: boolean;
   readonly depthTest: boolean;
+  readonly pointsLayoutKey: string;
   readonly entry: MeshProgramEntry;
   readonly uniforms: Readonly<Record<string, { readonly value: unknown } | undefined>>;
   readonly hookedRefresh?: (() => void) | undefined;
@@ -175,7 +273,7 @@ function collectMaterialSamplers(
     if (val !== null && typeof val === 'object' && 'isTexture' in val) {
       const tex = val as Texture;
       const entry = assets.ensureTexture(tex);
-      const isExternal = entry?.external === true;
+      const isExternal = tex.isRenderTargetTexture === true || entry?.external === true;
       const isDepth = tex instanceof DepthTexture || entry?.isDepthTexture === true;
       if (isExternal) flipped.push(name);
       if (isDepth) depth.push(name);
@@ -200,6 +298,13 @@ function isBindingStaticallyUsed(wgsl: string, group: number, binding: number): 
     if (count >= 2) return true;
   }
   return false;
+}
+
+function isBindingCubeTexture(wgsl: string, group: number, binding: number): boolean {
+  const declRe = new RegExp(
+    `@group\\(${group}\\)\\s+@binding\\(${binding}\\)\\s+var\\s+[A-Za-z_][A-Za-z0-9_]*\\s*:\\s*texture_cube<`,
+  );
+  return declRe.test(wgsl);
 }
 
 function extractSamplerSlots(
@@ -233,10 +338,21 @@ function extractSamplerSlots(
       samplers.find((s) => !usedSamplers.has(s.binding) && s.binding === tex.binding - 1);
     const samplerBinding = match?.binding;
     if (samplerBinding !== undefined) usedSamplers.add(samplerBinding);
+    const isCube = isBindingCubeTexture(wgsl, group, tex.binding);
+    const kind: 0 | 1 | 2 | 3 =
+      tex.name === 'fxDirectShadowMap'
+        ? SAMPLER_KIND_SHADOW
+        : tex.name === 'fxDirectEnvCube'
+          ? SAMPLER_KIND_ENV_CUBE
+          : isCube
+            ? SAMPLER_KIND_CUBE
+            : SAMPLER_KIND_2D;
     slots.push({
       name: tex.name,
       textureBinding: tex.binding,
       samplerBinding,
+      isCube,
+      kind,
     });
   }
   return slots;
@@ -308,7 +424,16 @@ function resolveMaterialBlend(material: Material): ResolvedMaterialBlend {
     return { blendMode: 'multiply', key: 'multiply' };
   }
   if (b === SubtractiveBlending) return { blendMode: 'subtractive', key: 'subtractive' };
-  if (b === AdditiveBlending) return { blendMode: 'additive', key: 'additive' };
+  if (b === AdditiveBlending) {
+    if (material.premultipliedAlpha) {
+      const blendState: GPUBlendState = {
+        color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+        alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+      };
+      return { blendMode: 'additive', blendState, key: 'additive-premul' };
+    }
+    return { blendMode: 'additive', key: 'additive' };
+  }
   if (b === NormalBlending && material.transparent === true) {
     const mode = material.premultipliedAlpha ? 'premultiplied' : 'alpha';
     return { blendMode: mode, key: mode };
@@ -332,13 +457,23 @@ export class ThreeDirectGlslBridge {
   private readonly fastMeshLookup = new WeakMap<Material, FastMeshProgramCache>();
   private readonly fastFsLookup = new WeakMap<Material, FastFullscreenProgramCache>();
   private readonly hookedMaterials = new WeakMap<HookedMaterial, HookedMaterialCacheEntry>();
+  private readonly cachedMaterialTextures = new WeakMap<Material, CachedMaterialTextures>();
   private readonly pendingPromises = new Set<Promise<void>>();
   private readonly uniformScratchPool: Uint8Array[] = [];
+  private readonly uniformScratchViews: (Uint8Array | undefined)[] = [];
   private uniformScratchCursor = 0;
+  private readonly drawPool: MutableCustomDraw[] = [];
+  private drawPoolCursor = 0;
   private readonly hookedLightPacker = new DirectHookedLightPacker();
+  private lightingEpoch = 0;
+  private cachedProjCamera: Camera | undefined;
+  private cachedProjEpoch = -1;
   private shadowAtlasTextureId: TextureId | undefined;
   private fallbackDepthTextureId: TextureId | undefined;
+  private envCubeTextureId: TextureId | undefined;
+  private fallbackEnvCubeTextureId: TextureId | undefined;
   private readonly ownedCamPos: [number, number, number] = [0, 0, 0];
+  private readonly ownedPointViewport = new Float32Array(2);
   private readonly ownedProjMat = new Float32Array(16);
   private readonly ownedScratch: Record<string, unknown> = {
     receiveShadow: true,
@@ -352,6 +487,7 @@ export class ThreeDirectGlslBridge {
     cameraPosition: [0, 0, 0],
     isOrthographic: false,
     [RENDER_HEIGHT_UNIFORM]: 1,
+    [POINT_VIEWPORT_UNIFORM]: [1, 1],
   };
   private readonly fsOwnedScratch: Record<string, unknown> = {
     ...FULLSCREEN_CAMERA,
@@ -384,18 +520,32 @@ export class ThreeDirectGlslBridge {
 
   beginFrame(): void {
     this.frameCounter += 1;
+    this.lightingEpoch += 1;
     this.uniformScratchCursor = 0;
+    this.drawPoolCursor = 0;
   }
 
-  private allocUniformScratch(byteLength: number): Uint8Array {
+  private allocUniformScratch(byteLength: number, zeroFill = true): Uint8Array {
     const idx = this.uniformScratchCursor++;
     let buf = this.uniformScratchPool[idx];
     if (buf === undefined || buf.byteLength < byteLength) {
       buf = new Uint8Array(Math.max(byteLength, 256));
       this.uniformScratchPool[idx] = buf;
+      this.uniformScratchViews[idx] = undefined;
     }
-    const view = buf.byteLength === byteLength ? buf : buf.subarray(0, byteLength);
-    view.fill(0);
+    let view: Uint8Array;
+    if (buf.byteLength === byteLength) {
+      view = buf;
+    } else {
+      const cached = this.uniformScratchViews[idx];
+      if (cached !== undefined && cached.byteLength === byteLength) {
+        view = cached;
+      } else {
+        view = buf.subarray(0, byteLength);
+        this.uniformScratchViews[idx] = view;
+      }
+    }
+    if (zeroFill) view.fill(0);
     return view;
   }
 
@@ -459,27 +609,76 @@ export class ThreeDirectGlslBridge {
     hasDepth: boolean,
     blendKey: string,
     cullMode: FastMeshProgramCache['cullMode'],
+    pointsLayoutKey: string,
   ): FastMeshProgramCache | undefined {
     const fast = this.fastMeshLookup.get(material);
     if (
       fast === undefined ||
       fast.version !== material.version ||
+      fast.externalTextureVersion !== this.assetCache.externalTextureVersion ||
       fast.formatKey !== formatKey ||
       fast.hasDepth !== hasDepth ||
       fast.blendKey !== blendKey ||
       fast.cullMode !== cullMode ||
       fast.depthWrite !== material.depthWrite ||
-      fast.depthTest !== material.depthTest
+      fast.depthTest !== material.depthTest ||
+      fast.pointsLayoutKey !== pointsLayoutKey
     ) {
       return undefined;
     }
     return fast;
   }
 
+  private resolveMaterialShaderSource(material: Material):
+    | {
+        readonly vertexShader: string;
+        readonly fragmentShader: string;
+        readonly defines: Readonly<Record<string, unknown>> | undefined;
+        readonly raw: boolean;
+        readonly glsl3: boolean;
+        readonly uniforms: Readonly<Record<string, { readonly value: unknown } | undefined>>;
+        readonly hookedRefresh: (() => void) | undefined;
+      }
+    | undefined {
+    if (isShaderMaterial(material)) {
+      return {
+        vertexShader: material.vertexShader,
+        fragmentShader: material.fragmentShader,
+        defines:
+          material.vertexColors === true
+            ? { USE_COLOR: '', ...(material.defines ?? {}) }
+            : material.defines,
+        raw: material.type === 'RawShaderMaterial',
+        glsl3: material.glslVersion === '300 es',
+        uniforms: material.uniforms,
+        hookedRefresh: undefined,
+      };
+    }
+    if (hasDirectCompileHook(material)) {
+      const hooked = this.resolveHookedShader(material);
+      if (hooked === undefined) return undefined;
+      return {
+        vertexShader: injectDirectHookedVertexGlsl(hooked.shader.vertexShader, material.type),
+        fragmentShader: injectDirectHookedLightingGlsl(hooked.shader.fragmentShader, material.type),
+        defines: {
+          ...stockDefines(material, { allowVertexColors: true, allowEnvMap: true }),
+          ...hooked.shader.defines,
+        },
+        raw: false,
+        glsl3: false,
+        uniforms: hooked.shader.uniforms,
+        hookedRefresh: hooked.refresh,
+      };
+    }
+    return undefined;
+  }
+
   private ensureMeshProgram(
     material: Material,
     colorFormats: readonly GPUTextureFormat[],
     hasDepth: boolean,
+    pointsMesh?: DirectPointsMeshEntry,
+    customLayout?: DirectCustomAttrMeshEntry,
   ):
     | {
         readonly program: CompiledMeshProgram;
@@ -487,14 +686,22 @@ export class ThreeDirectGlslBridge {
       }
     | undefined {
     const blend = resolveMaterialBlend(material);
-    const cullMode = mapMaterialCullMode(material);
+    const cullMode = pointsMesh !== undefined ? 'none' : mapMaterialCullMode(material);
     const depthWrite = material.depthWrite;
     const depthTest = material.depthTest;
+    const pointsLayoutKey = pointsMesh?.layoutKey ?? customLayout?.layoutKey ?? '';
     const formatKey =
       colorFormats.length === 1 ? (colorFormats[0] as string) : colorFormats.join('+');
 
     // O(1) steady-state fast path: bypasses JSON.stringify, sha256, and Object.keys().sort().
-    const fast = this.lookupFastMeshProgram(material, formatKey, hasDepth, blend.key, cullMode);
+    const fast = this.lookupFastMeshProgram(
+      material,
+      formatKey,
+      hasDepth,
+      blend.key,
+      cullMode,
+      pointsLayoutKey,
+    );
     if (fast !== undefined) {
       fast.entry.lastUsedFrame = this.frameCounter;
       if (fast.entry.error !== undefined) throw fast.entry.error;
@@ -504,32 +711,9 @@ export class ThreeDirectGlslBridge {
       return { program: fast.entry.program, uniforms: fast.uniforms };
     }
 
-    let vertexShader: string;
-    let fragmentShader: string;
-    let defines: Readonly<Record<string, unknown>> | undefined;
-    let raw = false;
-    let glsl3 = false;
-    let uniforms: Readonly<Record<string, { readonly value: unknown } | undefined>>;
-    let hookedRefresh: (() => void) | undefined;
-
-    if (isShaderMaterial(material)) {
-      vertexShader = material.vertexShader;
-      fragmentShader = material.fragmentShader;
-      defines = material.defines;
-      raw = material.type === 'RawShaderMaterial';
-      glsl3 = material.glslVersion === '300 es';
-      uniforms = material.uniforms;
-    } else if (hasCompileHook(material)) {
-      const hooked = this.resolveHookedShader(material);
-      if (hooked === undefined) return undefined;
-      vertexShader = injectDirectHookedVertexGlsl(hooked.shader.vertexShader, material.type);
-      fragmentShader = injectDirectHookedLightingGlsl(hooked.shader.fragmentShader, material.type);
-      defines = { ...stockDefines(material), ...hooked.shader.defines };
-      uniforms = hooked.shader.uniforms;
-      hookedRefresh = hooked.refresh;
-    } else {
-      return undefined;
-    }
+    const src = this.resolveMaterialShaderSource(material);
+    if (src === undefined) return undefined;
+    const { vertexShader, fragmentShader, defines, raw, glsl3, uniforms, hookedRefresh } = src;
 
     const samplerMeta = collectMaterialSamplers(uniforms, this.assetCache);
     if (hookedRefresh !== undefined && isLitHookedMaterialType(material.type)) {
@@ -551,6 +735,7 @@ export class ThreeDirectGlslBridge {
         cullMode,
         depthWrite,
         depthTest,
+        pointsLayoutKey,
       ]),
     );
 
@@ -578,6 +763,8 @@ export class ThreeDirectGlslBridge {
         cullMode,
         depthWrite,
         depthTest,
+        pointsMesh,
+        customLayout,
       ).then(
         (program) => {
           created.program = program;
@@ -592,12 +779,14 @@ export class ThreeDirectGlslBridge {
 
     this.fastMeshLookup.set(material, {
       version: material.version,
+      externalTextureVersion: this.assetCache.externalTextureVersion,
       formatKey,
       hasDepth,
       blendKey: blend.key,
       cullMode,
       depthWrite,
       depthTest,
+      pointsLayoutKey,
       entry,
       uniforms,
       hookedRefresh,
@@ -628,6 +817,8 @@ export class ThreeDirectGlslBridge {
     cullMode: 'none' | 'front' | 'back',
     depthWrite: boolean,
     depthTest: boolean,
+    pointsMesh?: DirectPointsMeshEntry,
+    customLayout?: DirectCustomAttrMeshEntry,
   ): Promise<CompiledMeshProgram> {
     const assembled = await assembleThreeGlsl({
       vertexShader: source.vertexShader,
@@ -639,13 +830,33 @@ export class ThreeDirectGlslBridge {
       mesh: false,
     });
     const { translateGlslProgram } = await import('@forgeax/engine-shader-compiler/program');
-    const translated = await translateGlslProgram(assembled.vertex, assembled.fragment, {
+    const rawFragmentGlsl = flipGlslTexelFetchY(assembled.fragment, flippedSamplers);
+    const stages =
+      pointsMesh !== undefined
+        ? transformGlslForPointSprites(
+            assembled.vertex,
+            rawFragmentGlsl,
+            new Set(pointsMesh.layoutKey.split(',').map((part) => part.split(':')[0] ?? '')),
+          )
+        : { vertex: assembled.vertex, fragment: rawFragmentGlsl };
+    const hasVertexColor =
+      source.defines !== undefined &&
+      ('USE_COLOR' in source.defines || 'USE_COLOR_ALPHA' in source.defines);
+    const inputLocations: Record<string, number> =
+      pointsMesh !== undefined
+        ? { ...pointsMesh.inputLocations }
+        : customLayout !== undefined
+          ? { ...customLayout.inputLocations }
+          : hasVertexColor
+            ? { position: 0, normal: 1, uv: 2, color: 3 }
+            : { position: 0, normal: 1, uv: 2, tangent: 3 };
+    const translated = await translateGlslProgram(stages.vertex, stages.fragment, {
       fragmentEntry: 'fs_main',
       webgl: {
         group: 0,
         uniformBinding: 0,
         nextBinding: 1,
-        inputLocations: { position: 0, normal: 1, uv: 2, tangent: 3 },
+        inputLocations,
         flippedSamplers,
         reversedDepthSamplers,
         renderHeightUniform: RENDER_HEIGHT_UNIFORM,
@@ -678,7 +889,12 @@ export class ThreeDirectGlslBridge {
       vertexEntryPoint: 'main',
       fragmentEntryPoint: 'fs_main',
       layoutFamilyId: 0,
-      vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
+      vertexBufferLayouts:
+        pointsMesh !== undefined
+          ? [pointsMesh.vertexBufferLayout]
+          : customLayout !== undefined
+            ? [customLayout.vertexBufferLayout]
+            : KERNEL_VERTEX_LAYOUT_STANDARD,
       colorTargets: colorFormats.map((format) => ({
         format,
         ...(blend.blendState !== undefined
@@ -699,12 +915,29 @@ export class ThreeDirectGlslBridge {
     });
     if (!reg.ok) throw reg.error;
 
+    const frameMembers: ShaderReflectionMember[] = [];
+    const drawMembers: ShaderReflectionMember[] = [];
+    for (const m of members) {
+      if (FRAME_INVARIANT_OWNED_UNIFORMS.has(m.name)) frameMembers.push(m);
+      else drawMembers.push(m);
+    }
+
     return {
       key,
       shaderId: reg.value,
       uniformBinding: 0,
       uniformByteSize,
       members,
+      frameMembers,
+      drawMembers,
+      frameTemplateBytes: new Uint8Array(uniformByteSize),
+      frameTemplateEpoch: -1,
+      frameTemplateCamera: undefined,
+      frameTemplateW: -1,
+      frameTemplateH: -1,
+      frameTemplateAmb0: Number.NaN,
+      frameTemplateAmb1: Number.NaN,
+      frameTemplateAmb2: Number.NaN,
       samplers,
       lastUsedFrame: this.frameCounter,
     };
@@ -717,8 +950,15 @@ export class ThreeDirectGlslBridge {
     envMapIntensity = 1.0,
     shadowAtlas?: KernelStandardShadowAtlasState,
     fog?: KernelStandardFogInput,
+    envCube?: {
+      readonly envCubeTextureId?: TextureId | undefined;
+      readonly envCubeIntensity?: number | undefined;
+      readonly envCubeMipCount?: number | undefined;
+    },
   ): void {
+    this.lightingEpoch += 1;
     this.shadowAtlasTextureId = shadowAtlas?.textureId;
+    this.envCubeTextureId = envCube?.envCubeTextureId;
     this.hookedLightPacker.pack(
       lights,
       skylight,
@@ -726,7 +966,29 @@ export class ThreeDirectGlslBridge {
       envMapIntensity,
       shadowAtlas,
       fog,
+      envCube,
     );
+  }
+
+  private ensureFallbackEnvCubeTextureId(): TextureId {
+    if (this.fallbackEnvCubeTextureId !== undefined) return this.fallbackEnvCubeTextureId;
+    const res = this.assetsApi.createTexture(
+      {
+        width: 1,
+        height: 1,
+        format: TEXTURE_FORMAT_RGBA8_UNORM,
+        arrayLayerCount: 6,
+        mipLevelCount: 1,
+        usage: 0x04 | 0x02,
+        label: 'three.direct.glsl.fallback-env-cube',
+      },
+      new Uint8Array(6 * 4),
+    );
+    if (res.ok) {
+      this.fallbackEnvCubeTextureId = res.value;
+      return res.value;
+    }
+    return this.defaultTextureId;
   }
 
   private ensureFallbackDepthTextureId(): TextureId {
@@ -745,34 +1007,157 @@ export class ThreeDirectGlslBridge {
     return this.defaultTextureId;
   }
 
-  private resolveCustomTextureSlot(
+  private updateCustomTextureSlotInPlace(
+    dst: MutableCustomDrawTexture,
     slot: BoundSamplerSlot,
-    uniforms: Readonly<Record<string, { readonly value: unknown } | undefined>>,
-  ): KernelStandardCustomDrawTexture {
-    if (slot.name === 'fxDirectShadowMap') {
-      return {
-        slot: slot.textureBinding,
-        textureId: this.shadowAtlasTextureId ?? this.ensureFallbackDepthTextureId(),
-        depthAspect: true,
-      };
+    texObj: Texture | undefined,
+  ): void {
+    dst.slot = slot.textureBinding;
+    dst.depthAspect = undefined;
+    dst.cubeView = undefined;
+    dst.samplerSlot = undefined;
+    dst.samplerId = undefined;
+    if (slot.kind === SAMPLER_KIND_SHADOW) {
+      dst.textureId = this.shadowAtlasTextureId ?? this.ensureFallbackDepthTextureId();
+      dst.depthAspect = true;
+      return;
     }
-    const val = uniforms[slot.name]?.value;
-    const texObj =
-      val !== null && typeof val === 'object' && 'isTexture' in val ? (val as Texture) : undefined;
+    if (slot.kind === SAMPLER_KIND_ENV_CUBE) {
+      const matCube =
+        texObj !== undefined ? this.assetCache.ensureEnvironmentCubemap(texObj) : undefined;
+      dst.textureId =
+        matCube?.textureId ?? this.envCubeTextureId ?? this.ensureFallbackEnvCubeTextureId();
+      dst.cubeView = true;
+      if (slot.samplerBinding !== undefined) {
+        dst.samplerSlot = slot.samplerBinding;
+        dst.samplerId = this.defaultSamplerId;
+      }
+      return;
+    }
+    if (slot.kind === SAMPLER_KIND_CUBE) {
+      const envCube =
+        texObj !== undefined ? this.assetCache.ensureEnvironmentCubemap(texObj) : undefined;
+      dst.textureId = envCube?.textureId ?? this.ensureFallbackEnvCubeTextureId();
+      dst.cubeView = true;
+      if (slot.samplerBinding !== undefined) {
+        dst.samplerSlot = slot.samplerBinding;
+        dst.samplerId = this.defaultSamplerId;
+      }
+      return;
+    }
     const texEntry = texObj !== undefined ? this.assetCache.ensureTexture(texObj) : undefined;
-    const samplerId =
-      texObj !== undefined
-        ? (this.assetCache.ensureSamplerIdForTexture(texObj) ?? this.defaultSamplerId)
-        : this.defaultSamplerId;
-    return {
-      slot: slot.textureBinding,
-      textureId: texEntry?.textureId ?? this.defaultTextureId,
-      ...(texEntry?.isDepthTexture === true ? { depthAspect: true } : {}),
-      ...(slot.samplerBinding === undefined ? {} : { samplerSlot: slot.samplerBinding, samplerId }),
-    };
+    dst.textureId = texEntry?.textureId ?? this.defaultTextureId;
+    if (texEntry?.isDepthTexture === true) dst.depthAspect = true;
+    if (slot.samplerBinding !== undefined) {
+      dst.samplerSlot = slot.samplerBinding;
+      dst.samplerId =
+        texObj !== undefined
+          ? (this.assetCache.ensureSamplerIdForTexture(texObj) ?? this.defaultSamplerId)
+          : this.defaultSamplerId;
+    }
+  }
+
+  private cachedTexturesMatch(
+    material: Material,
+    cached: CachedMaterialTextures,
+    samplers: readonly BoundSamplerSlot[],
+    uniforms: Readonly<Record<string, { readonly value: unknown } | undefined>>,
+  ): boolean {
+    if (
+      cached.frame !== this.frameCounter ||
+      cached.shadowTexId !== this.shadowAtlasTextureId ||
+      cached.envCubeTexId !== this.envCubeTextureId
+    ) {
+      return false;
+    }
+    const matEnvMap = (material as { readonly envMap?: Texture | null }).envMap ?? undefined;
+    for (let i = 0; i < samplers.length; i++) {
+      const slot = samplers[i] as BoundSamplerSlot;
+      if (slot.kind === SAMPLER_KIND_SHADOW) continue;
+      let texObj: Texture | undefined;
+      if (slot.kind === SAMPLER_KIND_ENV_CUBE) {
+        texObj = matEnvMap;
+      } else {
+        const val = uniforms[slot.name]?.value;
+        texObj =
+          val !== null && typeof val === 'object' && 'isTexture' in val
+            ? (val as Texture)
+            : undefined;
+      }
+      const ver = texObj !== undefined ? texObj.version : -1;
+      if (cached.texRefs[i] !== texObj || cached.texVersions[i] !== ver) return false;
+    }
+    return true;
+  }
+
+  private resolveTexturesForDraw(
+    material: Material,
+    program: CompiledMeshProgram,
+    uniforms: Readonly<Record<string, { readonly value: unknown } | undefined>>,
+  ): readonly KernelStandardCustomDrawTexture[] {
+    const samplers = program.samplers;
+    const count = samplers.length;
+    if (count === 0) return EMPTY_CUSTOM_TEXTURES;
+
+    let cached = this.cachedMaterialTextures.get(material);
+    if (
+      cached !== undefined &&
+      cached.shaderId === program.shaderId &&
+      cached.textures.length === count
+    ) {
+      if (this.cachedTexturesMatch(material, cached, samplers, uniforms)) return cached.textures;
+    } else {
+      const texRefs: (Texture | undefined)[] = new Array(count);
+      const texVersions: number[] = new Array(count).fill(-1);
+      const textures: MutableCustomDrawTexture[] = new Array(count);
+      for (let i = 0; i < count; i++) {
+        textures[i] = { slot: 0, textureId: this.defaultTextureId };
+      }
+      cached = {
+        shaderId: program.shaderId,
+        frame: -1,
+        shadowTexId: undefined,
+        envCubeTexId: undefined,
+        texRefs,
+        texVersions,
+        textures,
+      };
+      this.cachedMaterialTextures.set(material, cached);
+    }
+
+    const matEnvMap = (material as { readonly envMap?: Texture | null }).envMap ?? undefined;
+    for (let i = 0; i < count; i++) {
+      const slot = samplers[i] as BoundSamplerSlot;
+      let texObj: Texture | undefined;
+      if (slot.kind === SAMPLER_KIND_ENV_CUBE) {
+        texObj = matEnvMap;
+        cached.texRefs[i] = texObj;
+        cached.texVersions[i] = texObj !== undefined ? texObj.version : -1;
+      } else if (slot.kind < SAMPLER_KIND_SHADOW) {
+        const val = uniforms[slot.name]?.value;
+        texObj =
+          val !== null && typeof val === 'object' && 'isTexture' in val
+            ? (val as Texture)
+            : undefined;
+        cached.texRefs[i] = texObj;
+        cached.texVersions[i] = texObj !== undefined ? texObj.version : -1;
+      }
+      this.updateCustomTextureSlotInPlace(
+        cached.textures[i] as MutableCustomDrawTexture,
+        slot,
+        texObj,
+      );
+    }
+    cached.frame = this.frameCounter;
+    cached.shadowTexId = this.shadowAtlasTextureId;
+    cached.envCubeTexId = this.envCubeTextureId;
+    return cached.textures;
   }
 
   private fillWebGpuProjection(camera: Camera): Float32Array {
+    if (this.cachedProjEpoch === this.lightingEpoch && this.cachedProjCamera === camera) {
+      return this.ownedProjMat;
+    }
     const proj = this.ownedProjMat;
     const srcProj = camera.projectionMatrix.elements;
     proj.set(srcProj);
@@ -785,7 +1170,76 @@ export class ThreeDirectGlslBridge {
       proj[10] = 0.5 * ((srcProj[10] as number) + (srcProj[11] as number));
       proj[14] = 0.5 * ((srcProj[14] as number) + (srcProj[15] as number));
     }
+    this.cachedProjCamera = camera;
+    this.cachedProjEpoch = this.lightingEpoch;
     return proj;
+  }
+
+  private ensureProgramFrameTemplate(
+    program: CompiledMeshProgram,
+    camera: Camera,
+    renderWidth: number,
+    renderHeight: number,
+    ambientLightColor: readonly [number, number, number],
+    uniforms: Readonly<Record<string, { readonly value: unknown } | undefined>>,
+  ): void {
+    if (
+      program.frameTemplateEpoch === this.lightingEpoch &&
+      program.frameTemplateCamera === camera &&
+      program.frameTemplateW === renderWidth &&
+      program.frameTemplateH === renderHeight &&
+      program.frameTemplateAmb0 === ambientLightColor[0] &&
+      program.frameTemplateAmb1 === ambientLightColor[1] &&
+      program.frameTemplateAmb2 === ambientLightColor[2]
+    ) {
+      return;
+    }
+    tempCamPos.setFromMatrixPosition(camera.matrixWorld);
+    this.ownedCamPos[0] = tempCamPos.x;
+    this.ownedCamPos[1] = tempCamPos.y;
+    this.ownedCamPos[2] = tempCamPos.z;
+    this.ownedPointViewport[0] = Math.max(1, renderWidth);
+    this.ownedPointViewport[1] = Math.max(1, renderHeight);
+    const owned = this.ownedScratch;
+    owned.ambientLightColor = ambientLightColor;
+    owned.projectionMatrix = this.fillWebGpuProjection(camera);
+    owned.viewMatrix = camera.matrixWorldInverse.elements;
+    owned.cameraPosition = this.ownedCamPos;
+    owned.isOrthographic = camera instanceof OrthographicCamera;
+    owned[RENDER_HEIGHT_UNIFORM] = renderHeight;
+    owned[POINT_VIEWPORT_UNIFORM] = this.ownedPointViewport;
+    program.frameTemplateBytes.fill(0);
+    if (program.frameMembers.length > 0) {
+      writeThreeUniforms(program.frameTemplateBytes, program.frameMembers, uniforms, owned);
+    }
+    program.frameTemplateEpoch = this.lightingEpoch;
+    program.frameTemplateCamera = camera;
+    program.frameTemplateW = renderWidth;
+    program.frameTemplateH = renderHeight;
+    program.frameTemplateAmb0 = ambientLightColor[0];
+    program.frameTemplateAmb1 = ambientLightColor[1];
+    program.frameTemplateAmb2 = ambientLightColor[2];
+  }
+
+  private allocPooledDraw(): MutableCustomDraw {
+    const idx = this.drawPoolCursor++;
+    let draw = this.drawPool[idx];
+    if (draw === undefined) {
+      draw = {
+        shader: 0 as ShaderProgramId,
+        meshId: 0,
+        vertexLayoutId: 1,
+        indexCount: 0,
+        vertexCount: 0,
+        isUint32Index: false,
+        firstIndex: 0,
+        baseVertex: 0,
+        firstVertex: 0,
+        textures: EMPTY_CUSTOM_TEXTURES,
+      };
+      this.drawPool[idx] = draw;
+    }
+    return draw;
   }
 
   buildCustomMeshDraw(
@@ -794,61 +1248,95 @@ export class ThreeDirectGlslBridge {
     submeshIndex: number,
     worldMatrix: ArrayLike<number>,
     camera: Camera,
+    renderWidth: number,
     renderHeight: number,
     colorFormats: readonly GPUTextureFormat[],
     hasDepth = true,
     ambientLightColor: readonly [number, number, number] = [0.25, 0.27, 0.3],
+    pointsMesh?: DirectPointsMeshEntry,
+    customLayout?: DirectCustomAttrMeshEntry,
   ): KernelStandardCustomDraw | undefined {
-    const resolved = this.ensureMeshProgram(material, colorFormats, hasDepth);
+    if (pointsMesh !== undefined && pointsMesh.pointCount <= 0) return undefined;
+    const resolved = this.ensureMeshProgram(
+      material,
+      colorFormats,
+      hasDepth,
+      pointsMesh,
+      customLayout,
+    );
     if (resolved === undefined) return undefined;
     const { program, uniforms } = resolved;
-    const sub = meshEntry.submeshes[submeshIndex] ?? meshEntry.submeshes[0];
+    const sub = meshEntry.record.submeshes[submeshIndex] ?? meshEntry.record.submeshes[0];
     if (sub === undefined) return undefined;
 
-    tempModelMat.fromArray(worldMatrix);
-    tempModelViewMat.multiplyMatrices(camera.matrixWorldInverse, tempModelMat);
-    tempNormalMat.getNormalMatrix(tempModelViewMat);
-    tempCamPos.setFromMatrixPosition(camera.matrixWorld);
-
     const bytes =
-      program.uniformByteSize > 0 ? this.allocUniformScratch(program.uniformByteSize) : undefined;
+      program.uniformByteSize > 0
+        ? this.allocUniformScratch(program.uniformByteSize, false)
+        : undefined;
     if (bytes !== undefined && program.members.length > 0) {
-      this.ownedCamPos[0] = tempCamPos.x;
-      this.ownedCamPos[1] = tempCamPos.y;
-      this.ownedCamPos[2] = tempCamPos.z;
-      const owned = this.ownedScratch;
-      owned.ambientLightColor = ambientLightColor;
-      owned.modelMatrix = tempModelMat.elements;
-      owned.modelViewMatrix = tempModelViewMat.elements;
-      owned.projectionMatrix = this.fillWebGpuProjection(camera);
-      owned.viewMatrix = camera.matrixWorldInverse.elements;
-      owned.normalMatrix = tempNormalMat.elements;
-      owned.cameraPosition = this.ownedCamPos;
-      owned.isOrthographic = camera instanceof OrthographicCamera;
-      owned[RENDER_HEIGHT_UNIFORM] = renderHeight;
-      const matEnv = (material as { readonly envMapIntensity?: unknown }).envMapIntensity;
-      this.hookedLightPacker.setEnvMapIntensity(typeof matEnv === 'number' ? matEnv : 1.0);
-      writeThreeUniforms(bytes, program.members, uniforms, owned);
+      this.ensureProgramFrameTemplate(
+        program,
+        camera,
+        renderWidth,
+        renderHeight,
+        ambientLightColor,
+        uniforms,
+      );
+      bytes.set(program.frameTemplateBytes);
+      if (program.drawMembers.length > 0) {
+        tempModelMat.fromArray(worldMatrix);
+        tempModelViewMat.multiplyMatrices(camera.matrixWorldInverse, tempModelMat);
+        tempNormalMat.getNormalMatrix(tempModelViewMat);
+        const owned = this.ownedScratch;
+        owned.modelMatrix = tempModelMat.elements;
+        owned.modelViewMatrix = tempModelViewMat.elements;
+        owned.normalMatrix = tempNormalMat.elements;
+        const matEnv = (material as { readonly envMapIntensity?: unknown }).envMapIntensity;
+        const matEnvMap = (material as { readonly envMap?: Texture | null }).envMap ?? undefined;
+        const matEnvCube =
+          matEnvMap !== undefined ? this.assetCache.ensureEnvironmentCubemap(matEnvMap) : undefined;
+        this.hookedLightPacker.setEnvMapIntensity(
+          typeof matEnv === 'number' ? matEnv : 1.0,
+          matEnvCube?.mipCount,
+        );
+        writeThreeUniforms(bytes, program.drawMembers, uniforms, owned);
+      }
     }
 
-    const textures: KernelStandardCustomDrawTexture[] = [];
-    for (const slot of program.samplers) {
-      textures.push(this.resolveCustomTextureSlot(slot, uniforms));
+    const textures = this.resolveTexturesForDraw(material, program, uniforms);
+    const draw = this.allocPooledDraw();
+    draw.shader = program.shaderId;
+    draw.meshId = meshEntry.record.meshId;
+    draw.textures = textures;
+    if (bytes !== undefined) {
+      draw.uniformSlot = program.uniformBinding;
+      draw.uniformBytes = bytes;
+    } else {
+      draw.uniformSlot = undefined;
+      draw.uniformBytes = undefined;
     }
-
-    return {
-      shader: program.shaderId,
-      meshId: meshEntry.meshId,
-      vertexLayoutId: meshEntry.skinned ? 2 : 1,
-      indexCount: sub.indexCount,
-      vertexCount: sub.vertexCount,
-      isUint32Index: meshEntry.isUint32Index,
-      firstIndex: sub.firstIndex,
-      baseVertex: sub.baseVertex,
-      firstVertex: sub.firstVertex,
-      ...(bytes === undefined ? {} : { uniformSlot: program.uniformBinding, uniformBytes: bytes }),
-      textures,
-    };
+    if (pointsMesh !== undefined) {
+      draw.vertexLayoutId = 1;
+      draw.indexCount = 0;
+      draw.vertexCount = 6;
+      draw.isUint32Index = false;
+      draw.firstIndex = 0;
+      draw.baseVertex = 0;
+      draw.firstVertex = 0;
+      draw.instanceCount = pointsMesh.pointCount;
+      draw.firstInstance = pointsMesh.firstPoint;
+    } else {
+      draw.vertexLayoutId = meshEntry.record.skinned ? 2 : 1;
+      draw.indexCount = sub.indexCount;
+      draw.vertexCount = sub.vertexCount;
+      draw.isUint32Index = meshEntry.record.isUint32Index;
+      draw.firstIndex = sub.firstIndex;
+      draw.baseVertex = sub.baseVertex;
+      draw.firstVertex = sub.firstVertex;
+      draw.instanceCount = undefined;
+      draw.firstInstance = undefined;
+    }
+    return draw as unknown as KernelStandardCustomDraw;
   }
 
   ensureFullscreenProgram(
@@ -864,14 +1352,6 @@ export class ThreeDirectGlslBridge {
     const mat = shaderPass.material;
     const textureID = shaderPass.textureID;
     return this.ensureGlslFullscreenProgram(mat, textureID, outputFormat);
-  }
-
-  ensureFullscreenShaderMaterial(
-    material: ShaderMaterial,
-    outputFormat: GPUTextureFormat,
-    textureID = 'tDiffuse',
-  ): CompiledFullscreenProgram | undefined {
-    return this.ensureGlslFullscreenProgram(material, textureID, outputFormat);
   }
 
   private ensureCookedFullscreenProgram(
@@ -1014,19 +1494,22 @@ export class ThreeDirectGlslBridge {
     if (!vertex.ok) {
       throw new Error(`ThreeDirectGlslBridge fullscreen VS error: ${vertex.error.message}`);
     }
-    const fragment = await translateGlslStage(assembled.fragment, {
-      stage: 'fragment',
-      entryPoint: 'fs_main',
-      webgl: {
-        ...dialect,
-        samplerBindings: { [textureID]: 0 },
-        inputLocations: Object.fromEntries(
-          vertex.value.interface.filter((v) => !v.input).map((v) => [v.name, v.location]),
-        ),
-        flippedSamplers: [textureID],
-        renderHeightUniform: RENDER_HEIGHT_UNIFORM,
+    const fragment = await translateGlslStage(
+      flipGlslTexelFetchY(assembled.fragment, [textureID]),
+      {
+        stage: 'fragment',
+        entryPoint: 'fs_main',
+        webgl: {
+          ...dialect,
+          samplerBindings: { [textureID]: 0 },
+          inputLocations: Object.fromEntries(
+            vertex.value.interface.filter((v) => !v.input).map((v) => [v.name, v.location]),
+          ),
+          flippedSamplers: [textureID],
+          renderHeightUniform: RENDER_HEIGHT_UNIFORM,
+        },
       },
-    });
+    );
     if (!fragment.ok) {
       throw new Error(`ThreeDirectGlslBridge fullscreen FS error: ${fragment.error.message}`);
     }
@@ -1101,6 +1584,10 @@ struct DirectFsVert {
     if (this.fallbackDepthTextureId !== undefined) {
       this.assetsApi.destroyTexture(this.fallbackDepthTextureId);
       this.fallbackDepthTextureId = undefined;
+    }
+    if (this.fallbackEnvCubeTextureId !== undefined) {
+      this.assetsApi.destroyTexture(this.fallbackEnvCubeTextureId);
+      this.fallbackEnvCubeTextureId = undefined;
     }
     this.meshPrograms.clear();
     this.fullscreenPrograms.clear();

@@ -26,6 +26,7 @@
 #import forgeax_view::common::View
 #import forgeax_view::common::fullscreen_triangle
 #import forgeax_pbr::ibl_shared::{inverseRotateEnvironment}
+#import forgeax_material::fragment_output::{applyViewFragmentOutput}
 
 @group(0) @binding(0) var cubemap       : texture_cube<f32>;
 @group(0) @binding(1) var cubemapSampler : sampler;
@@ -71,5 +72,5 @@ fn skyboxDirection(uv : vec2<f32>) -> vec3<f32> {
 fn skybox_fs(in : FullscreenOutput) -> @location(0) vec4<f32> {
   let dir = skyboxDirection(in.uv);
   let color = textureSample(cubemap, cubemapSampler, dir).rgb;
-  return vec4<f32>(color, 1.0);
+  return applyViewFragmentOutput(vec4<f32>(color, 1.0), view.ssrParams);
 }

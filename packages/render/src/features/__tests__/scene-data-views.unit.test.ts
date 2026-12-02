@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { FeatureSceneDataViews } from '../scene-data-views';
+import { FeatureSceneDataViews } from '../host';
 
 it('holds one catalog per admitted view and gives reappearing views fresh ownership', () => {
   const views = new FeatureSceneDataViews();

@@ -23,6 +23,14 @@
       "types": "./dist/tsl.d.ts",
       "import": "./dist/tsl.mjs"
     },
+    "./host": {
+      "types": "./dist/host/index.d.ts",
+      "import": "./dist/host/index.mjs"
+    },
+    "./host/three": {
+      "types": "./dist/host/three.d.ts",
+      "import": "./dist/host/three.mjs"
+    },
     "./addons/postprocessing/EffectComposer.js": {
       "types": "./dist/addons/postprocessing/EffectComposer.d.ts",
       "import": "./dist/addons/postprocessing/EffectComposer.mjs"

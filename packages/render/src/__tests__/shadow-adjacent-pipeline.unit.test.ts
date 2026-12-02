@@ -9,7 +9,6 @@ import { rhi } from '@forgeax/engine-rhi-null';
 import { ok } from '@forgeax/engine-types';
 import { expect, it, vi } from 'vitest';
 import type { GpuDrivenShadowBatchProjection } from '../gpu-driven/production-raster';
-import { getOrCreateFromChain } from '../record/mesh-ssbo';
 import type { RenderSystemInternals } from '../record/render-context';
 import { encodeStaticShadowPass } from '../record/shadow-pass';
 import { replayShadowBundles } from './shadow-bundle.fixture';
@@ -300,23 +299,7 @@ it('keeps point winding and the next invocation separate', async () => {
   const f = await fixture();
   try {
     f.run();
-    const p = f.context.pipelineState;
-    getOrCreateFromChain(
-      f.context.frameState.viewBindGroupCache,
-      [
-        f.buffer,
-        defined(p.shadowArrayFallbackTextureView),
-        defined(p.perPassResources.shadowSampler),
-        defined(p.shadowAtlasFallbackTextureView),
-        f.buffer,
-        f.buffer,
-        defined(p.shadowArrayFallbackTextureView),
-        f.buffer,
-      ],
-      'view-shadow-point-0-0',
-      () => f.group,
-      f.context.bindGroupCounts,
-    );
+    f.seedView('view-shadow-point-0-0');
     Object.assign(f.context.frameState, { pointShadowSnapshots: [{ shadowAtlasLayer: 0 }] });
     (f.context.gpuDrivenShadowBatchProjections as Map<string, unknown>).set(
       'point:0:0:static',

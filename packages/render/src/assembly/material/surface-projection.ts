@@ -88,7 +88,8 @@ export function projectStandardSurfacePasses(
       : (['forward'] as StandardSurfacePassName[]);
   if (authoredPasses === undefined || options.surfaceKind !== 'full-custom') {
     const blended = options.renderState?.blend !== undefined;
-    if (!blended && options.layerPlan?.mode !== 'physical') passNames.push('deferred');
+    if (!blended && (options.layerPlan?.passFamily.includes('deferred') ?? true))
+      passNames.push('deferred');
     passNames.push('shadow-caster');
   }
   const entries = passNames.map((name) =>

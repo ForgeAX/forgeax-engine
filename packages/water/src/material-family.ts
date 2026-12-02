@@ -128,19 +128,23 @@ export const WATER_SURFACE_PARAMETERS: readonly MaterialParameter[] = Object.fre
   numeric('sceneDepthFoamAmount', 'f32', 0),
   numeric('sceneDepthFoamWidthM', 'f32', 1.2),
   numeric('contactFoamAmount', 'f32', 1),
-  { name: 'waterNormalTexture', type: 'texture' },
-  { name: 'waterFlowTexture', type: 'texture' },
-  { name: 'waterFoamTexture', type: 'texture' },
-  { name: 'waterFlowNormalTexture', type: 'texture' },
-  { name: 'waterFoamNormalTexture', type: 'texture' },
-  { name: 'waterNoiseTexture', type: 'texture' },
+  ...[
+    'waterNormalTexture',
+    'waterFlowTexture',
+    'waterFoamTexture',
+    'waterFlowNormalTexture',
+    'waterFoamNormalTexture',
+    'waterNoiseTexture',
+  ].map((name): MaterialParameter => ({ name, type: 'texture' })),
   { name: 'waterVolumeNoiseTexture', type: 'texture_3d' },
-  { name: 'waterShallowGridTexture', type: 'texture', sampleType: 'unfilterable-float' },
-  { name: 'waterShallowNormalTexture', type: 'texture', sampleType: 'unfilterable-float' },
-  { name: 'waterShallowFoamTexture', type: 'texture', sampleType: 'unfilterable-float' },
-  { name: 'waterShallowMappingTexture', type: 'texture', sampleType: 'unfilterable-float' },
-  { name: 'waterOceanPatchTexture', type: 'texture', sampleType: 'unfilterable-float' },
-  { name: 'NormalDetailTex', type: 'texture', sampleType: 'unfilterable-float' },
+  ...[
+    'waterShallowGridTexture',
+    'waterShallowNormalTexture',
+    'waterShallowFoamTexture',
+    'waterShallowMappingTexture',
+    'waterOceanPatchTexture',
+    'NormalDetailTex',
+  ].map((name): MaterialParameter => ({ name, type: 'texture', sampleType: 'unfilterable-float' })),
 ]);
 
 export const WATER_UNDERWATER_PARAMETERS: readonly MaterialParameter[] = Object.freeze([
@@ -187,6 +191,7 @@ export function buildWaterMaterialFamily(
   });
   assets.root = {
     kind: 'material',
+    domain: 'surface',
     colorSpace: 'linear',
     parameters: WATER_SURFACE_PARAMETERS,
     values,
@@ -325,6 +330,7 @@ export function buildWaterMaterialFamily(
   };
   assets.underwater = {
     kind: 'material',
+    domain: 'post-process',
     colorSpace: 'linear',
     parameters: WATER_UNDERWATER_PARAMETERS,
     staticSwitches: {

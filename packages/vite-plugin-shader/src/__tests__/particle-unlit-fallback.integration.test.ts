@@ -1,12 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { compileShader, materialVertexInputs } from '@forgeax/engine-shader-compiler';
-import { describe, expect, it } from 'vitest';
-import { loadEngineShaderEntries } from '../engine-inputs/load-engine-shader-entries';
 import {
+  compileShader,
   engineMaterialParamSchema,
   filterImportsByDefines,
-} from '../engine-inputs/prepare-engine-shader-source';
+  materialVertexInputs,
+} from '@forgeax/engine-shader-compiler';
+import { describe, expect, it } from 'vitest';
+import { loadEngineShaderEntries } from '../engine-inputs/load-engine-shader-entries';
 
 const read = (relative: string) =>
   readFileSync(fileURLToPath(new URL(relative, import.meta.url)), 'utf8');

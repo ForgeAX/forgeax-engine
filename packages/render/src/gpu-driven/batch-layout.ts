@@ -12,7 +12,7 @@ export function batchLodLevelCount(batch: Pick<GpuDrivenBatch, 'lod'>): number {
   if (lod === undefined) return 1;
   return Math.min(
     GPU_DRIVEN_LOD_LEVEL_CAPACITY,
-    Math.max(1, lod.coverages.length, (lod.ranges?.length ?? 0) + 1),
+    Math.max(1, lod.screenSizes.length, (lod.ranges?.length ?? 0) + 1),
   );
 }
 

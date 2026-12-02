@@ -6,7 +6,7 @@
   "mutations": [
     {
       "id": "quad-scaled-jacobian-halved",
-      "file": "src/brep/quad.ts",
+      "file": "src/quad/quality.ts",
       "old": "dot3(cross3(unit3(d1), unit3(d2)), normal)",
       "new": "0.5 * dot3(cross3(unit3(d1), unit3(d2)), normal)"
     },

@@ -11,7 +11,7 @@ import {
   validateMeshDistanceField,
 } from './distance-field-artifact';
 import { MESH_DISTANCE_FIELD_ARTIFACT_VERSION } from './distance-field-artifact-layout';
-import { copyMeshAttribute } from './mesh-storage';
+import { staticFloat32Positions } from './mesh-storage';
 import { visibilityDistanceFieldSourceDigest } from './visibility-distance-field';
 
 /** Existing asset codec profile binds this builder policy without a second identity field. */
@@ -63,18 +63,8 @@ export function meshDistanceFieldSource(
   const admittedDescriptor = sourceDescriptor(descriptor, mesh);
   if (!admittedDescriptor.ok) return admittedDescriptor;
   const data = admittedDescriptor.value;
-  const positions =
-    mesh.attributeStorage === 'interleaved'
-      ? copyMeshAttribute(mesh, 'position')
-      : mesh.attributes.position;
-  if (
-    !(positions instanceof Float32Array) ||
-    positions.length < 9 ||
-    positions.length % 3 ||
-    mesh.morphTargets !== undefined ||
-    mesh.attributes.skinIndex !== undefined ||
-    mesh.attributes.skinWeight !== undefined
-  )
+  const positions = staticFloat32Positions(mesh);
+  if (!positions)
     return distanceFieldFailure('mesh distance fields require static float32 triangle geometry');
   const indices = mesh.indices ?? Uint32Array.from({ length: positions.length / 3 }, (_, i) => i);
   if (indices.length % 3 || indices.length > 3_145_728 || positions.length > 3_145_728)

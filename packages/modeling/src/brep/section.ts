@@ -1,7 +1,7 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { atan2, cos, hypot2, sin } from '../dmath';
 import type { ModelingError } from '../errors';
-import { brepError } from './types';
+import { brepFail } from './types';
 import type { P2 } from './vec';
 
 /**
@@ -30,7 +30,7 @@ export function partial<T>(
   expected: string,
   ids?: Readonly<Record<string, unknown>>,
 ): Result<T, ModelingError> {
-  return err(brepError('brep-face-unsupported', expected, { reason, ...ids }));
+  return brepFail('brep-face-unsupported', expected, { reason, ...ids });
 }
 
 const dot = (a: P2, b: P2): number => a[0] * b[0] + a[1] * b[1];
@@ -94,13 +94,6 @@ export function intersect2(a: Element2, b: Element2): P2[] {
   const m = madd(ca.c, e, x);
   const h = Math.sqrt(h2);
   return [madd(m, [-e[1], e[0]], h), madd(m, [-e[1], e[0]], -h)];
-}
-
-/** Unit tangent of the element at `q`, signed to point along `toward`. */
-export function tangentToward(e: Element2, q: P2, toward: P2): P2 {
-  const n = normalAt(e, q);
-  const t: P2 = [-n[1], n[0]];
-  return dot(t, toward) >= 0 ? t : [-t[0], -t[1]];
 }
 
 /** True when `q` lies on the face side of the corner `at`: along `t` from it, measured along the element. */

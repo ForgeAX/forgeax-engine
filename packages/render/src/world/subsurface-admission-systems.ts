@@ -1,4 +1,4 @@
-import { defineComponent, defineSystem, type EntityHandle, type World } from '@forgeax/engine-ecs';
+import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { err, ok, type Result, type RhiDevice, RhiError } from '@forgeax/engine-rhi';
 import { isMultisampleAntialias } from '../components/camera';
 import type { StandardProfile } from '../pipeline/standard-profile';
@@ -12,7 +12,13 @@ import type { SubsurfaceDemand, SubsurfaceSelection } from '../subsurface/select
 import { RenderSubsurfaceAdmissionOrder } from '../system-order';
 import { type ViewPassPlanQueue, ViewPassPlans } from './pass-plan-systems';
 import { RenderQueue, renderSubmission, renderWorldFor } from './render-world';
-import { readViewField, requireViewField } from './view-field';
+import {
+  defineViewStateComponent,
+  registerViewOutcomeSystem,
+  requireViewState,
+  SKIP_VIEW_OUTCOME,
+  type ViewFrameOutcome,
+} from './view-field';
 
 /** RenderQueue: the view's subsurface diffusion topology per capture class. */
 export const RENDER_SUBSURFACE_ADMISSION_SYSTEM = 'render-subsurface-admission';
@@ -48,15 +54,7 @@ export type ViewSubsurfaceAdmissionOutcome = Readonly<
   Record<SubsurfaceCaptureClass, SubsurfaceCandidate>
 >;
 
-interface ViewSubsurfaceAdmissionState {
-  frame: number;
-  outcome: ViewSubsurfaceAdmissionOutcome;
-}
-
-/** A recording view's subsurface admission; written only by `render-subsurface-admission`. */
-export const ViewSubsurfaceAdmission = defineComponent('ViewSubsurfaceAdmission', {
-  state: 'unique<ViewSubsurfaceAdmission>',
-});
+export const ViewSubsurfaceAdmission = defineViewStateComponent('ViewSubsurfaceAdmission');
 
 /** The view's admission written this renderer frame; undefined when the system did not run for it. */
 export function viewSubsurfaceAdmissionOf(
@@ -65,11 +63,11 @@ export function viewSubsurfaceAdmissionOf(
 ): ViewSubsurfaceAdmissionOutcome | undefined {
   if (entity === undefined || !world.hasComponent(entity, ViewSubsurfaceAdmission))
     return undefined;
-  const state = world
-    .resolveUniqueRef<ViewSubsurfaceAdmissionState>(
-      requireViewField(world, entity, ViewSubsurfaceAdmission, 'state'),
-    )
-    .unwrap();
+  const state = requireViewState<ViewFrameOutcome<ViewSubsurfaceAdmissionOutcome>>(
+    world,
+    entity,
+    ViewSubsurfaceAdmission,
+  );
   return state.frame === renderSubmission(world).frame ? state.outcome : undefined;
 }
 
@@ -178,54 +176,19 @@ export function consumeViewSubsurface(
   throw candidate.error;
 }
 
-/**
- * Register `render-subsurface-admission` (RenderQueue): each staged view
- * admits its diffusion lane per capture class and stores a frame-stamped
- * outcome. A rejection is stored as data, never thrown.
- */
 export function registerSubsurfaceAdmissionSystem(world: World): void {
-  if (world.hasSystem(RenderQueue, RenderSubsurfaceAdmissionOrder)) return;
-  const system = defineSystem({
-    commands: 'none',
+  registerViewOutcomeSystem<ViewSubsurfaceAdmissionOutcome, 'ViewSubsurfaceAdmission'>(world, {
+    schedule: RenderQueue,
     name: RENDER_SUBSURFACE_ADMISSION_SYSTEM,
-    sets: [RenderSubsurfaceAdmissionOrder],
-    queries: [{ read: [ViewPassPlans], optional: [ViewSubsurfaceAdmission] }],
-    fn: (world, [views]) => {
-      const frame = renderSubmission(world).frame;
-      const first: { entity: EntityHandle; state: ViewSubsurfaceAdmissionState }[] = [];
-
-      views.forEach((row) => {
-        const entity = row.entity;
-
-        const input = world
-          .resolveUniqueRef<ViewPassPlanQueue>(
-            requireViewField(world, entity, ViewPassPlans, 'state'),
-          )
-          .unwrap().staged;
-        if (input === undefined) return;
-        const stored = readViewField(world, entity, ViewSubsurfaceAdmission, 'state');
-        const previous =
-          stored === undefined
-            ? undefined
-            : world.resolveUniqueRef<ViewSubsurfaceAdmissionState>(stored).unwrap();
-        if (previous?.frame === frame) return;
-        const outcome = admitViewSubsurface(input.subsurface);
-        if (previous === undefined) {
-          first.push({ entity: entity, state: { frame, outcome } });
-          return;
-        }
-        previous.frame = frame;
-        previous.outcome = outcome;
-      });
-      // A view's first admission attaches its component after the iteration.
-      for (const { entity, state } of first)
-        world
-          .addComponent(entity, {
-            component: ViewSubsurfaceAdmission,
-            data: { state: world.allocUniqueRef('ViewSubsurfaceAdmission', state) },
-          })
-          .unwrap();
+    set: RenderSubsurfaceAdmissionOrder,
+    guardIfPresent: true,
+    read: [ViewPassPlans],
+    component: ViewSubsurfaceAdmission,
+    frameOf: (w) => renderSubmission(w).frame,
+    skipCurrent: true,
+    evaluate: (w, entity) => {
+      const input = requireViewState<ViewPassPlanQueue>(w, entity, ViewPassPlans).staged;
+      return input === undefined ? SKIP_VIEW_OUTCOME : admitViewSubsurface(input.subsurface);
     },
   });
-  world.addSystem(RenderQueue, system).unwrap();
 }

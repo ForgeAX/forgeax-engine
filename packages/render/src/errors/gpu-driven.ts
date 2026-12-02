@@ -1,15 +1,6 @@
-export type GpuDrivenPreparationErrorCode =
-  | 'missing-material-receipt'
-  | 'material-abi-not-executable'
-  | 'material-resolution-failed'
-  | 'missing-uv'
-  | 'reflection-mismatch'
-  | 'vertex-input-mismatch'
-  | 'alpha-mask-mismatch'
-  | 'resource-not-ready'
-  | 'stale-generation'
-  | 'skin-receipt-mismatch'
-  | 'shadow-ownership';
+import { definePolicyError } from './factory';
+
+export type GpuDrivenPreparationErrorCode = keyof typeof ERROR_POLICY;
 
 export type GpuDrivenPreparationReason =
   | 'material-receipt-missing'
@@ -45,16 +36,7 @@ export interface GpuDrivenPreparationErrorDetail {
   readonly recovery?: GpuDrivenRecoveryAction;
 }
 
-const ERROR_POLICY: Readonly<
-  Record<
-    GpuDrivenPreparationErrorCode,
-    {
-      readonly expected: string;
-      readonly hint: string;
-      readonly recovery: GpuDrivenRecoveryAction;
-    }
-  >
-> = {
+const ERROR_POLICY = {
   'missing-material-receipt': {
     expected: 'a producer-owned material program receipt is present',
     hint: 'cook and load the selected material program artifact, then retry preparation',
@@ -110,24 +92,10 @@ const ERROR_POLICY: Readonly<
     hint: 'repair the ShadowCaster producer membership or keep the residual on its explicit CPU lane',
     recovery: 'route-cpu-lane',
   },
-};
+} satisfies Record<string, { expected: string; hint: string; recovery: GpuDrivenRecoveryAction }>;
 
-export class GpuDrivenPreparationError extends Error {
-  readonly code: GpuDrivenPreparationErrorCode;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: GpuDrivenPreparationErrorDetail;
-
-  constructor(code: GpuDrivenPreparationErrorCode, detail: GpuDrivenPreparationErrorDetail) {
-    const policy = ERROR_POLICY[code];
-    super(`[GpuDrivenPreparationError ${code}] ${policy.expected}`);
-    this.name = 'GpuDrivenPreparationError';
-    this.code = code;
-    this.expected = policy.expected;
-    this.hint = policy.hint;
-    this.detail = Object.freeze({
-      ...detail,
-      recovery: detail.recovery ?? policy.recovery,
-    });
-  }
-}
+export class GpuDrivenPreparationError extends definePolicyError(ERROR_POLICY, {
+  message: (code, policy) => `[GpuDrivenPreparationError ${code}] ${policy.expected}`,
+  transform: (_code, policy, detail: GpuDrivenPreparationErrorDetail) =>
+    Object.freeze({ ...detail, recovery: detail.recovery ?? policy.recovery }),
+}) {}

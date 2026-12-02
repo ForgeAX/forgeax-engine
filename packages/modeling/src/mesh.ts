@@ -1,6 +1,7 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { pushAll, replaceAll } from './arrays';
-import { type ModelingError, modelingError } from './errors';
+import { degenerateGeometry, failedPrecondition, type ModelingError } from './errors';
+import type { CornerChannelView, EditMeshSoaViews } from './mesh-store';
 
 /** Absent element reference in every topology array. */
 export const NONE = -1;
@@ -64,6 +65,40 @@ export const CORNER_CHANNEL_DIMENSIONS: Readonly<Record<CornerChannelName, numbe
   color: 4,
 };
 
+type FaceAttributes = Pick<
+  EditMeshSoaViews,
+  'fMaterial' | 'fLabel' | 'fRole' | 'fFlags' | 'tagWords' | 'fTags'
+>;
+
+export function copyFaceAttributes(
+  source: FaceAttributes,
+  from: number,
+  target: FaceAttributes,
+  to: number,
+) {
+  target.fMaterial[to] = source.fMaterial[from] as number;
+  target.fLabel[to] = source.fLabel[from] as number;
+  target.fRole[to] = source.fRole[from] as number;
+  target.fFlags[to] = source.fFlags[from] as number;
+  const words = Math.min(source.tagWords, target.tagWords);
+  for (let w = 0; w < words; w++) {
+    target.fTags[to * target.tagWords + w] = source.fTags[from * source.tagWords + w] as number;
+  }
+}
+
+/** Copy an authored corner between channel arrays after both stores have allocated them. */
+export function copyCornerValue(
+  source: CornerChannelView,
+  from: number,
+  target: CornerChannelView,
+  to: number,
+): void {
+  for (let i = 0; i < source.dim; i++) {
+    target.values[to * source.dim + i] = source.values[from * source.dim + i] as number;
+  }
+  target.set[to] = 1;
+}
+
 interface CornerChannel {
   readonly dim: number;
   values: Float32Array;
@@ -95,6 +130,21 @@ function comparePositions(mesh: EditMesh, ha: number, hb: number): number {
     if (d !== 0) return d;
   }
   return 0;
+}
+
+function remapUsedTagNames(
+  names: readonly string[],
+  used: Uint32Array,
+  target: string[],
+): Int32Array {
+  for (let t = 0; t < names.length; t++)
+    if (((used[t >>> 5] as number) & (1 << (t & 31))) !== 0) target.push(names[t] as string);
+  target.sort();
+  const rank = new Map<string, number>();
+  for (let i = 0; i < target.length; i++) rank.set(target[i] as string, i);
+  const remap = new Int32Array(names.length);
+  for (let t = 0; t < names.length; t++) remap[t] = rank.get(names[t] as string) ?? 0;
+  return remap;
 }
 
 export function edgeKey(a: number, b: number): number {
@@ -145,6 +195,7 @@ export class EditMesh {
 
   topologyStamp = 0;
   shapeStamp = 0;
+  replaceEpoch = 0;
 
   private readonly edgeIndex = new Map<number, number>();
   private readonly freeVertices: number[] = [];
@@ -242,32 +293,30 @@ export class EditMesh {
 
   private faceHalvesForAdd(loop: readonly number[]): Result<number[], ModelingError> {
     if (loop.length < 3) {
-      return err(modelingError('model-degenerate', 'a face needs at least 3 vertices', { loop }));
+      return degenerateGeometry('a face needs at least 3 vertices', { loop });
     }
-    const seen = new Set<number>();
-    for (const v of loop) {
+    const seen = loop.length > 8 ? new Set<number>() : undefined;
+    for (let i = 0; i < loop.length; i++) {
+      const v = loop[i] as number;
       if (!this.isVertexAlive(v)) {
-        return err(modelingError('model-precondition', 'face vertices must exist', { vertex: v }));
+        return failedPrecondition('face vertices must exist', { vertex: v });
       }
-      if (seen.has(v)) {
-        return err(modelingError('model-degenerate', 'a face must not repeat a vertex', { loop }));
+      if (seen === undefined ? loop.indexOf(v) < i : seen.has(v)) {
+        return degenerateGeometry('a face must not repeat a vertex', { loop });
       }
-      seen.add(v);
+      seen?.add(v);
     }
-    const halves: number[] = [];
+    const halves = new Array<number>(loop.length);
     for (let i = 0; i < loop.length; i++) {
       const a = loop[i] as number;
       const b = loop[(i + 1) % loop.length] as number;
       const h = this.findHalf(a, b);
-      halves.push(h);
+      halves[i] = h;
       if (h !== NONE && (this.hFace[h] as number) !== NONE) {
-        return err(
-          modelingError(
-            'model-precondition',
-            'each directed edge is used by at most one face (manifold, consistently oriented)',
-            { edge: [a, b], face: this.hFace[h] },
-            'the new face would overlap an existing face or disagree with its orientation',
-          ),
+        return failedPrecondition(
+          'each directed edge is used by at most one face (manifold, consistently oriented)',
+          { edge: [a, b], face: this.hFace[h] },
+          'the new face would overlap an existing face or disagree with its orientation',
         );
       }
     }
@@ -308,19 +357,15 @@ export class EditMesh {
   removeFace(f: number): void {
     if (!this.isFaceAlive(f)) return;
     const start = this.fHalf[f] as number;
-    let h = start;
-    const halves: number[] = [];
+    let half = start;
     do {
-      halves.push(h);
-      h = this.hNext[h] as number;
-    } while (h !== start);
-    for (const half of halves) {
+      const next = this.hNext[half] as number;
       this.hFace[half] = NONE;
       this.hNext[half] = NONE;
       this.hPrev[half] = NONE;
-      const twin = half ^ 1;
-      if ((this.hFace[twin] as number) === NONE) this.releaseEdge(half >> 1);
-    }
+      if ((this.hFace[half ^ 1] as number) === NONE) this.releaseEdge(half >> 1);
+      half = next;
+    } while (half !== start);
     this.fGen[f] = (this.fGen[f] as number) & ~ALIVE;
     this.freeFaces.push(f);
     this.topologyStamp++;
@@ -338,7 +383,10 @@ export class EditMesh {
   }
 
   faceVertices(f: number): number[] {
-    return this.faceHalves(f).map((h) => this.hVert[h] as number);
+    const vertices = this.faceHalves(f);
+    for (let i = 0; i < vertices.length; i++)
+      vertices[i] = this.hVert[vertices[i] as number] as number;
+    return vertices;
   }
 
   /** Alive faces in ascending id order. */
@@ -428,13 +476,7 @@ export class EditMesh {
 
   /** Copy face attributes from this mesh's face to a face of `target` (same name tables). */
   copyFaceAttributesTo(from: number, target: EditMesh, to: number): void {
-    target.fMaterial[to] = this.fMaterial[from] as number;
-    target.fLabel[to] = this.fLabel[from] as number;
-    target.fRole[to] = this.fRole[from] as number;
-    target.fFlags[to] = this.fFlags[from] as number;
-    for (let w = 0; w < Math.min(this.tagWords, target.tagWords); w++) {
-      target.fTags[to * target.tagWords + w] = this.fTags[from * this.tagWords + w] as number;
-    }
+    copyFaceAttributes(this, from, target, to);
   }
 
   nameIndex(names: string[], name: string): number {
@@ -466,6 +508,15 @@ export class EditMesh {
     const channel = this.channel(name);
     for (let i = 0; i < channel.dim; i++) channel.values[h * channel.dim + i] = value[i] as number;
     channel.set[h] = 1;
+  }
+
+  /** Copy the authored channels of one corner, including when both corners belong to this mesh. */
+  copyCornerTo(from: number, target: EditMesh, to: number): void {
+    for (const [name, source] of this.channels) {
+      if (source.set[from] === 0) continue;
+      const dest = target === this ? source : target.channel(name);
+      copyCornerValue(source, from, dest, to);
+    }
   }
 
   /** Corner value, or undefined when the corner has no value in the channel. */
@@ -521,100 +572,109 @@ export class EditMesh {
 
   /** Replace this mesh's state with another mesh (used to restore snapshots). */
   assign(source: EditMesh): void {
-    const copy = source.clone();
-    Object.assign(this, copy);
-    (this as unknown as { edgeIndex: Map<number, number> }).edgeIndex = copy.edgeIndex;
-    (this as unknown as { freeVertices: number[] }).freeVertices = copy.freeVertices;
-    (this as unknown as { freeEdges: number[] }).freeEdges = copy.freeEdges;
-    (this as unknown as { freeFaces: number[] }).freeFaces = copy.freeFaces;
+    takeMeshState(this, source.clone());
   }
 
   /**
-   * Canonical dense copy: faces keep ascending id order, tags are ordered by name, vertices are numbered by
+   * Canonical dense copy: faces sort by their vertex coordinates, tags by name, vertices by
    * first use, edges by creation during the rebuild and unreferenced vertices are
    * dropped. The result is independent of edit history.
    */
   compact(): { mesh: EditMesh; vertexMap: Int32Array; faceMap: Int32Array } {
+    return this._compactFaces(this.faces());
+  }
+
+  /** @internal Canonicalize resolved live faces. UV jobs supply their own edge and corner data. */
+  _compactFaces(
+    alive: readonly number[],
+    keepEdgesAndCorners = true,
+  ): { mesh: EditMesh; vertexMap: Int32Array; faceMap: Int32Array } {
     const out = new EditMesh();
-    const alive = this.faces();
-    const prune = (names: readonly string[], used: (i: number) => boolean, keepFirst: boolean) => {
-      const remap = new Int32Array(names.length).fill(0);
-      const kept: string[] = [];
-      for (let i = 0; i < names.length; i++) {
-        if ((keepFirst && i === 0) || used(i)) {
-          remap[i] = kept.length;
-          kept.push(names[i] as string);
-        }
-      }
-      return { remap, kept };
-    };
-    const usedOf = (field: Int32Array) => {
-      const set = new Set<number>();
-      for (const f of alive) set.add(field[f] as number);
-      return (i: number) => set.has(i);
-    };
-    const labels = prune(this.labelNames, usedOf(this.fLabel), true);
-    const roles = prune(this.roleNames, usedOf(this.fRole), true);
-    const materials = prune(this.materialNames, usedOf(this.fMaterial), true);
-    const tags = prune(this.tagNames, (t) => alive.some((f) => this.hasTag(f, t)), false);
-    const byName = [...tags.kept].sort((x, y) => (x < y ? -1 : x > y ? 1 : 0));
-    const rank = new Map(byName.map((name, i) => [name, i]));
-    for (let t = 0; t < this.tagNames.length; t++) {
-      const name = this.tagNames[t] as string;
-      tags.remap[t] = rank.get(name) ?? 0;
+    const labels = new Int32Array(this.labelNames.length);
+    const roles = new Int32Array(this.roleNames.length);
+    const materials = new Int32Array(this.materialNames.length);
+    const tagCount = this.tagNames.length;
+    const usedTags = new Uint32Array(Math.ceil(tagCount / 32));
+    for (const f of alive) {
+      labels[this.fLabel[f] as number] = 1;
+      roles[this.fRole[f] as number] = 1;
+      materials[this.fMaterial[f] as number] = 1;
+      for (let w = 0; w < usedTags.length; w++)
+        usedTags[w] = (usedTags[w] as number) | (this.fTags[f * this.tagWords + w] as number);
     }
-    replaceAll(tags.kept, byName);
-    pushAll(out.tagNames, tags.kept);
-    replaceAll(out.labelNames, labels.kept);
-    replaceAll(out.roleNames, roles.kept);
-    replaceAll(out.materialNames, materials.kept);
-    out.reserveTagWords(Math.max(1, Math.ceil(tags.kept.length / 32)));
+    const pruneNames = (names: readonly string[], remap: Int32Array, target: string[]) => {
+      target.length = 0;
+      for (let i = 0; i < names.length; i++) {
+        if (i !== 0 && remap[i] === 0) continue;
+        remap[i] = target.length;
+        target.push(names[i] as string);
+      }
+    };
+    pruneNames(this.labelNames, labels, out.labelNames);
+    pruneNames(this.roleNames, roles, out.roleNames);
+    pruneNames(this.materialNames, materials, out.materialNames);
+    const tagRemap = remapUsedTagNames(this.tagNames, usedTags, out.tagNames);
+    out.reserveTagWords(Math.max(1, Math.ceil(out.tagNames.length / 32)));
     const vertexMap = new Int32Array(this.vertexHighWater).fill(NONE);
     const faceMap = new Int32Array(this.faceHighWater).fill(NONE);
     const ordered = this.canonicalLoops(alive);
-    for (const { face: f, halves: src } of ordered) {
-      const loop = src
-        .map((h) => this.hVert[h] as number)
-        .map((v) => {
-          let mapped = vertexMap[v] as number;
-          if (mapped === NONE) {
-            mapped = out.addVertex(...this.position(v));
-            vertexMap[v] = mapped;
-          }
-          return mapped;
-        });
+    for (const { face: f, start } of ordered) {
+      const loop: number[] = [];
+      let h = start;
+      do {
+        const v = this.hVert[h] as number;
+        let mapped = vertexMap[v] as number;
+        if (mapped === NONE) {
+          mapped = out.addVertex(
+            this.pos[3 * v] as number,
+            this.pos[3 * v + 1] as number,
+            this.pos[3 * v + 2] as number,
+          );
+          vertexMap[v] = mapped;
+        }
+        loop.push(mapped);
+        h = this.hNext[h] as number;
+      } while (h !== start);
       const added = out.addFace(loop);
       if (!added.ok) continue;
       const g = added.value;
       faceMap[f] = g;
-      out.fMaterial[g] = materials.remap[this.fMaterial[f] as number] as number;
-      out.fLabel[g] = labels.remap[this.fLabel[f] as number] as number;
-      out.fRole[g] = roles.remap[this.fRole[f] as number] as number;
+      out.fMaterial[g] = materials[this.fMaterial[f] as number] as number;
+      out.fLabel[g] = labels[this.fLabel[f] as number] as number;
+      out.fRole[g] = roles[this.fRole[f] as number] as number;
       out.fFlags[g] = this.fFlags[f] as number;
-      for (let t = 0; t < this.tagNames.length; t++) {
-        if (this.hasTag(f, t)) out.addTag(g, tags.remap[t] as number);
-      }
-      const dst = out.faceHalves(g);
-      for (let i = 0; i < src.length; i++) {
-        const from = src[i] as number;
-        const to = dst[i] as number;
-        for (const [name, channel] of this.channels) {
-          if ((channel.set[from] as number) === 0) continue;
-          out.setCorner(
-            name,
-            to,
-            channel.values.subarray(from * channel.dim, (from + 1) * channel.dim),
-          );
+      for (let w = 0; w < usedTags.length; w++) {
+        let bits = this.fTags[f * this.tagWords + w] as number;
+        while (bits !== 0) {
+          const t = 32 * w + 31 - Math.clz32(bits & -bits);
+          if (t < tagCount) out.addTag(g, tagRemap[t] as number);
+          bits &= bits - 1;
         }
       }
+      if (!keepEdgesAndCorners || this.channels.size === 0) continue;
+      let from = start;
+      let to = out.fHalf[g] as number;
+      do {
+        for (const [name, channel] of this.channels) {
+          if (channel.set[from] !== 0)
+            out.setCorner(
+              name,
+              to,
+              channel.values.subarray(from * channel.dim, (from + 1) * channel.dim),
+            );
+        }
+        from = this.hNext[from] as number;
+        to = out.hNext[to] as number;
+      } while (from !== start);
     }
-    for (const e of this.edges()) {
-      const flags = this.eFlags[e] as number;
-      if (flags === 0) continue;
-      const [a, b] = this.edgeVertices(e);
-      const h = out.findHalf(vertexMap[a] as number, vertexMap[b] as number);
-      if (h !== NONE) out.eFlags[h >> 1] = flags;
-    }
+    if (keepEdgesAndCorners)
+      for (let e = 0; e * 2 < this.halfHighWater; e++) {
+        const flags = this.eFlags[e] as number;
+        if (flags === 0 || !this.isEdgeAlive(e)) continue;
+        const [a, b] = this.edgeVertices(e);
+        const h = out.findHalf(vertexMap[a] as number, vertexMap[b] as number);
+        if (h !== NONE) out.eFlags[h >> 1] = flags;
+      }
     return { mesh: out, vertexMap, faceMap };
   }
 
@@ -623,28 +683,25 @@ export class EditMesh {
    * smallest vertex position and loops sort by their position sequences, so the
    * order does not depend on id reuse or edit history.
    */
-  private canonicalLoops(
-    faces: readonly number[],
-  ): { face: number; halves: number[]; key: number[] }[] {
-    const keyed = faces.map((face) => {
-      const halves = this.faceHalves(face);
-      let start = 0;
-      for (let i = 1; i < halves.length; i++) {
-        if (comparePositions(this, halves[i] as number, halves[start] as number) < 0) start = i;
-      }
-      const rotated = [...halves.slice(start), ...halves.slice(0, start)];
-      const key = rotated.flatMap((h) => this.position(this.hVert[h] as number));
-      return { face, halves: rotated, key };
+  private canonicalLoops(faces: readonly number[]): { face: number; start: number }[] {
+    const ordered = faces.map((face) => {
+      const first = this.fHalf[face] as number;
+      let start = first;
+      for (let h = this.hNext[first] as number; h !== first; h = this.hNext[h] as number)
+        if (comparePositions(this, h, start) < 0) start = h;
+      return { face, start };
     });
-    keyed.sort((a, b) => {
-      const n = Math.min(a.key.length, b.key.length);
-      for (let i = 0; i < n; i++) {
-        const d = (a.key[i] as number) - (b.key[i] as number);
-        if (d !== 0) return d;
-      }
-      return a.key.length - b.key.length || a.face - b.face;
+    return ordered.sort((a, b) => {
+      let ah = a.start;
+      let bh = b.start;
+      do {
+        const order = comparePositions(this, ah, bh);
+        if (order !== 0) return order;
+        ah = this.hNext[ah] as number;
+        bh = this.hNext[bh] as number;
+      } while (ah !== a.start && bh !== b.start);
+      return (this.fLen[a.face] as number) - (this.fLen[b.face] as number) || a.face - b.face;
     });
-    return keyed;
   }
 
   // ---- internals ---------------------------------------------------------------
@@ -706,4 +763,19 @@ export class EditMesh {
     this.fTags = next;
     this.tagWords = words;
   }
+}
+
+/** Preserve slot generations, free-list order and name tables when replacing every face. */
+export function clearedMeshCopy(source: EditMesh): EditMesh {
+  const next = source.clone();
+  for (let f = 0; f < next.faceHighWater; f++) next.removeFace(f);
+  for (let v = 0; v < next.vertexHighWater; v++) next.removeVertex(v);
+  return next;
+}
+
+/** Transfer a private, freshly built or consumed snapshot into its destination. */
+export function takeMeshState(target: EditMesh, owned: EditMesh): void {
+  const nextEpoch = target.replaceEpoch + 1;
+  Object.assign(target, owned);
+  target.replaceEpoch = nextEpoch;
 }

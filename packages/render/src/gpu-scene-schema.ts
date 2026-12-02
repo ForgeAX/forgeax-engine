@@ -94,53 +94,49 @@ function deriveStandardMaterialFields(): readonly GpuSceneField[] {
   return fields.map(({ field }) => field);
 }
 
+const fieldsOf = (
+  entries: readonly (readonly [string, GpuSceneFieldType] | string)[],
+): readonly GpuSceneField[] =>
+  entries.map((entry) =>
+    typeof entry === 'string' ? { name: entry, type: 'u32' } : { name: entry[0], type: entry[1] },
+  );
+
 export const GPU_SCENE_SCHEMAS = Object.freeze({
   lod: {
     name: 'GpuSceneLod',
-    fields: [
-      { name: 'generation', type: 'u32' },
-      { name: 'level', type: 'u32' },
-      { name: 'firstIndex', type: 'u32' },
-      { name: 'indexCount', type: 'u32' },
-      { name: 'baseVertex', type: 'i32' },
-      { name: 'screenCoverage', type: 'f32' },
-      { name: 'hysteresis', type: 'f32' },
-      { name: 'ready', type: 'u32' },
-    ],
+    fields: fieldsOf([
+      'generation',
+      'level',
+      'firstIndex',
+      'indexCount',
+      ['baseVertex', 'i32'],
+      ['screenSize', 'f32'],
+      ['hysteresis', 'f32'],
+      'ready',
+    ]),
   },
   primitive: {
     name: 'GpuScenePrimitive',
-    fields: [
-      { name: 'generation', type: 'u32' },
-      { name: 'flags', type: 'u32' },
-      { name: 'transformIndex', type: 'u32' },
-      { name: 'materialIndex', type: 'u32' },
-      { name: 'instanceStart', type: 'u32' },
-      { name: 'instanceCount', type: 'u32' },
-      { name: 'sourceIndex', type: 'u32' },
-      { name: 'localBoundsMin', type: 'vec3<f32>' },
-      { name: 'lightingChannels', type: 'u32' },
-      { name: 'localBoundsMax', type: 'vec4<f32>' },
-    ],
+    fields: fieldsOf([
+      'generation',
+      'flags',
+      'transformIndex',
+      'materialIndex',
+      'instanceStart',
+      'instanceCount',
+      'sourceIndex',
+      ['localBoundsMin', 'vec3<f32>'],
+      'lightingChannels',
+      ['localBoundsMax', 'vec4<f32>'],
+    ]),
   },
   instance: {
     name: 'GpuSceneInstance',
-    fields: [
-      { name: 'primitiveIndex', type: 'u32' },
-      { name: 'transformIndex', type: 'u32' },
-      { name: 'customDataStart', type: 'u32' },
-      { name: 'flags', type: 'u32' },
-    ],
+    fields: fieldsOf(['primitiveIndex', 'transformIndex', 'customDataStart', 'flags']),
   },
   transform: {
     name: 'GpuSceneTransform',
-    fields: [
-      { name: 'currentWorld', type: 'mat4x4<f32>' },
-      // Row whose currentWorld holds this row's pose at the last submitted
-      // frame; read only while `stamp` equals the frame stamp in row 0.
-      { name: 'previousIndex', type: 'u32' },
-      { name: 'stamp', type: 'u32' },
-    ],
+    fields: fieldsOf([['currentWorld', 'mat4x4<f32>'], 'previousIndex', 'stamp']),
   },
   material: {
     name: 'GpuSceneMaterial',

@@ -14,7 +14,8 @@ import {
 } from './candidate';
 import type { CandidateRenderHost, LevelRenderSelection } from './candidate-render-source';
 import { AppLevelService, type LevelExchangeMembers, type LevelTarget } from './level-service';
-import { DEFAULT_LEVEL_WORK_SLICE_MS } from './work-slice';
+
+export const DEFAULT_LEVEL_WORK_SLICE_MS = 2;
 
 type ObserveCandidate = (status: Result<LevelCandidateStatus, LevelCandidateError>) => void;
 interface Entry {

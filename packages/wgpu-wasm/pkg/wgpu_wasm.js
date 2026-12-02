@@ -2058,6 +2058,30 @@ export class WasmWgpuRenderKernel {
         wasm.wasmwgpurenderkernel_set_capture_resolved(this.__wbg_ptr, enabled);
     }
     /**
+     * @param {number} id
+     * @param {Uint32Array} packed
+     */
+    set_mesh_submeshes(id, packed) {
+        const ptr0 = passArray32ToWasm0(packed, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmwgpurenderkernel_set_mesh_submeshes(this.__wbg_ptr, id, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * @param {number} slot_offset
+     * @param {Float32Array} joint_matrices
+     */
+    set_skin_joints(slot_offset, joint_matrices) {
+        const ptr0 = passArrayF32ToWasm0(joint_matrices, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmwgpurenderkernel_set_skin_joints(this.__wbg_ptr, slot_offset, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * Executes `RenderKernelCore::submit_frame` + `WgpuKernelExecutor::sync_scene_gpu_buffers`
      * + `WgpuKernelExecutor::execute_physical_stream_with_target` in a single WASM call.
      * @param {number} word_len
@@ -2094,6 +2118,30 @@ export class WasmWgpuRenderKernel {
     supports_scene_4bgl() {
         const ret = wasm.wasmwgpurenderkernel_supports_scene_4bgl(this.__wbg_ptr);
         return ret !== 0;
+    }
+    /**
+     * @param {number} id
+     * @param {Uint8Array} param_bytes
+     */
+    update_material_params(id, param_bytes) {
+        const ptr0 = passArray8ToWasm0(param_bytes, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmwgpurenderkernel_update_material_params(this.__wbg_ptr, id, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * @param {number} id
+     * @param {Uint8Array} vertex_data
+     */
+    update_mesh_vertices(id, vertex_data) {
+        const ptr0 = passArray8ToWasm0(vertex_data, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmwgpurenderkernel_update_mesh_vertices(this.__wbg_ptr, id, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
     }
     /**
      * @param {number} id
@@ -3737,18 +3785,18 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1939, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1942, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h9a8e4b1067196a8b);
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("Event")], shim_idx: 11, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h97ed1a418acbcee5);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("Event")], shim_idx: 13, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h276de89138c7726e);
             return ret;
         },
         __wbindgen_generic_0000000000000003: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 13, ret: RustStruct { name: "RhiWgpuCompletionRequest", unique_crate_identifier: "wgpu-wasm-be790ca1f18a4bd9" }, inner_ret: Some(RustStruct { name: "RhiWgpuCompletionRequest", unique_crate_identifier: "wgpu-wasm-be790ca1f18a4bd9" }) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__heb711a0de9369028);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 11, ret: RustStruct { name: "RhiWgpuCompletionRequest", unique_crate_identifier: "wgpu-wasm-be790ca1f18a4bd9" }, inner_ret: Some(RustStruct { name: "RhiWgpuCompletionRequest", unique_crate_identifier: "wgpu-wasm-be790ca1f18a4bd9" }) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h19faafb3552a4800);
             return ret;
         },
         __wbindgen_generic_0000000000000004: function(arg0) {
@@ -3817,13 +3865,13 @@ function __wbg_get_imports() {
     };
 }
 
-function wasm_bindgen__convert__closures_____invoke__heb711a0de9369028(arg0, arg1) {
-    const ret = wasm.wasm_bindgen__convert__closures_____invoke__heb711a0de9369028(arg0, arg1);
+function wasm_bindgen__convert__closures_____invoke__h19faafb3552a4800(arg0, arg1) {
+    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h19faafb3552a4800(arg0, arg1);
     return RhiWgpuCompletionRequest.__wrap(ret);
 }
 
-function wasm_bindgen__convert__closures_____invoke__h97ed1a418acbcee5(arg0, arg1, arg2) {
-    wasm.wasm_bindgen__convert__closures_____invoke__h97ed1a418acbcee5(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h276de89138c7726e(arg0, arg1, arg2) {
+    wasm.wasm_bindgen__convert__closures_____invoke__h276de89138c7726e(arg0, arg1, arg2);
 }
 
 function wasm_bindgen__convert__closures_____invoke__h9a8e4b1067196a8b(arg0, arg1, arg2) {
@@ -4144,9 +4192,23 @@ function makeMutClosure(arg0, arg1, f) {
     return real;
 }
 
+function passArray32ToWasm0(arg, malloc) {
+    const ptr = malloc(arg.length * 4, 4) >>> 0;
+    getUint32ArrayMemory0().set(arg, ptr / 4);
+    WASM_VECTOR_LEN = arg.length;
+    return ptr;
+}
+
 function passArray8ToWasm0(arg, malloc) {
     const ptr = malloc(arg.length * 1, 1) >>> 0;
     getUint8ArrayMemory0().set(arg, ptr / 1);
+    WASM_VECTOR_LEN = arg.length;
+    return ptr;
+}
+
+function passArrayF32ToWasm0(arg, malloc) {
+    const ptr = malloc(arg.length * 4, 4) >>> 0;
+    getFloat32ArrayMemory0().set(arg, ptr / 4);
     WASM_VECTOR_LEN = arg.length;
     return ptr;
 }

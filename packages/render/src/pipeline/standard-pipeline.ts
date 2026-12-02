@@ -19,13 +19,12 @@ import {
   deriveStandardTopologyInput,
   type StandardTopologyInputValue,
 } from './standard-lighting/topology';
-import { standardDeferredAntialiasError } from './standard-path-admission';
 import {
   DEFAULT_STANDARD_PROFILE,
   isStandardLightCount,
   STANDARD_MAX_LIGHT_COUNT,
   STANDARD_PIPELINE_ID,
-  type StandardProfile,
+  standardDeferredAntialiasError,
   standardTopology,
 } from './standard-profile';
 
@@ -238,45 +237,45 @@ interface StandardPipeline extends RenderPipeline {
   readonly identity: typeof STANDARD_PIPELINE_ID;
 }
 
-function profileFor(topology: RenderPipelineTopology): StandardProfile {
-  return topology.standardProfile ?? DEFAULT_STANDARD_PROFILE;
+function standardDescriptorInvalid(
+  field: string,
+  expected: string,
+  actual: string | number | undefined,
+  expectedMsg: string,
+  hint: string,
+) {
+  return err(
+    new RenderGraphError({
+      code: 'resource-descriptor-invalid',
+      expected: expectedMsg,
+      hint,
+      detail: { resourceLabel: 'forgeax::standard', field, expected, actual },
+    }),
+  );
 }
 
 function resolveStandardTopologyInput(
   context: RenderPipelineBuildContext<RenderPipelineFrame>,
 ): Result<StandardTopologyInputValue, RenderGraphError> {
   const supplied = context.standardLighting;
-  if (supplied !== undefined) {
-    const derived = deriveStandardTopologyInput(supplied);
-    if (derived.ok) return derived;
-    return err(
-      new RenderGraphError({
-        code: 'resource-descriptor-invalid',
-        expected: 'Forward/Deferred consume one prepared Standard topology input',
-        hint: derived.error.hint,
-        detail: {
-          resourceLabel: 'forgeax::standard',
-          field: `standardLighting.${derived.error.detail.field}`,
-          expected: derived.error.expected,
-          actual: 'invalid',
-        },
-      }),
+  if (supplied === undefined)
+    return standardDescriptorInvalid(
+      'standardLighting',
+      'prepared Standard lighting topology input',
+      'invalid',
+      'RenderPipelineBuildContext.standardLighting from frame preparation',
+      'prepare Standard lighting once, select a proven Cluster transport, and pass it to both lanes',
     );
-  }
-
-  return err(
-    new RenderGraphError({
-      code: 'resource-descriptor-invalid',
-      expected: 'RenderPipelineBuildContext.standardLighting from frame preparation',
-      hint: 'prepare Standard lighting once, select a proven Cluster transport, and pass it to both lanes',
-      detail: {
-        resourceLabel: 'forgeax::standard',
-        field: 'standardLighting',
-        expected: 'prepared Standard lighting topology input',
-        actual: 'invalid',
-      },
-    }),
-  );
+  const derived = deriveStandardTopologyInput(supplied);
+  return derived.ok
+    ? derived
+    : standardDescriptorInvalid(
+        `standardLighting.${derived.error.detail.field}`,
+        derived.error.expected,
+        'invalid',
+        'Forward/Deferred consume one prepared Standard topology input',
+        derived.error.hint,
+      );
 }
 
 /**
@@ -290,23 +289,15 @@ export function buildStandard(
   topology: RenderPipelineTopology,
   reuseAdjacentShadow = false,
 ): ReturnType<RenderPipeline['build']> {
-  const standardContext = context as StandardPipelineBuildContext;
-  const profile = profileFor(topology);
-  if (!isStandardLightCount(profile.lightCount)) {
-    return err(
-      new RenderGraphError({
-        code: 'resource-descriptor-invalid',
-        expected: `StandardProfile.lightCount is an integer from 1 to ${STANDARD_MAX_LIGHT_COUNT}`,
-        hint: `set StandardProfile.lightCount to an integer from 1 to ${STANDARD_MAX_LIGHT_COUNT}`,
-        detail: {
-          resourceLabel: 'forgeax::standard',
-          field: 'lightCount',
-          expected: `1..${STANDARD_MAX_LIGHT_COUNT}`,
-          actual: profile.lightCount,
-        },
-      }),
+  const profile = topology.standardProfile ?? DEFAULT_STANDARD_PROFILE;
+  if (!isStandardLightCount(profile.lightCount))
+    return standardDescriptorInvalid(
+      'lightCount',
+      `1..${STANDARD_MAX_LIGHT_COUNT}`,
+      profile.lightCount,
+      `StandardProfile.lightCount is an integer from 1 to ${STANDARD_MAX_LIGHT_COUNT}`,
+      `set StandardProfile.lightCount to an integer from 1 to ${STANDARD_MAX_LIGHT_COUNT}`,
     );
-  }
   if (profile.renderPath === 'deferred') {
     const failure = standardDeferredAntialiasError(topology.camera.antialias);
     if (failure !== undefined) return err(failure);
@@ -316,8 +307,8 @@ export function buildStandard(
   if (!lighting.ok) return lighting;
   // RenderQueue planned the opaque lane; a clear-only frame plans Forward.
   return effective.opaque.lane === 'forward'
-    ? buildStandardForwardLane(standardContext, effective, lighting.value, reuseAdjacentShadow)
-    : buildStandardDeferredLane(standardContext, effective, lighting.value, reuseAdjacentShadow);
+    ? buildStandardForwardLane(context, effective, lighting.value, reuseAdjacentShadow)
+    : buildStandardDeferredLane(context, effective, lighting.value, reuseAdjacentShadow);
 }
 
 export const standardPipeline: StandardPipeline = Object.freeze({

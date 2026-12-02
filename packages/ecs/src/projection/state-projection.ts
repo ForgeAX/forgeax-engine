@@ -134,8 +134,6 @@ class CurrentStateProjection implements StateProjection {
         },
       };
       this.assertReadable();
-      const poisoned = worldPoisonedError(world.execution);
-      if (poisoned !== undefined) throw poisoned;
       this.#acceptedEpoch = this.#owner.getMutationEpoch();
       this.#acceptedStructure = this.#owner.getStructureEpoch();
       this.#invalid = false;
@@ -152,8 +150,6 @@ class CurrentStateProjection implements StateProjection {
 
   resetBaseline(): void {
     this.assertReadable();
-    const poisoned = worldPoisonedError(this.#world.execution);
-    if (poisoned !== undefined) throw poisoned;
     this.#readToken++;
     this.#acceptedEpoch = this.#owner.getMutationEpoch();
     this.#acceptedStructure = this.#owner.getStructureEpoch();
@@ -230,8 +226,6 @@ class CurrentStateProjection implements StateProjection {
   }
   #read(membershipOnly: boolean): StateProjectionBatch {
     this.assertReadable();
-    const poisoned = worldPoisonedError(this.#world.execution);
-    if (poisoned !== undefined) throw poisoned;
     const token = ++this.#readToken;
     const epoch = this.#owner.getMutationEpoch();
     const structure = this.#owner.getStructureEpoch();
@@ -324,13 +318,15 @@ class CurrentStateProjection implements StateProjection {
     return this.#partialChanges;
   }
 
-  assertReadable(): void {
+  assertReadable(checkPoison = true): void {
     if (this.#owner.isDerivedWriteActive()) throw new DerivedWriteActiveError();
+    if (checkPoison) {
+      const poisoned = worldPoisonedError(this.#world.execution);
+      if (poisoned !== undefined) throw poisoned;
+    }
   }
   validateCandidate(token: number, epoch: number, structure: number): void {
     this.assertReadable();
-    const poisoned = worldPoisonedError(this.#world.execution);
-    if (poisoned !== undefined) throw poisoned;
     if (
       token !== this.#readToken ||
       !this.#inputsUnchangedSince(epoch) ||
@@ -402,7 +398,7 @@ class CurrentStateCandidate implements StateProjectionBatch {
     this.#projection.validateCandidate(this.#token, this.epoch, this.#structure);
   }
   #commit(): void {
-    this.#projection.assertReadable();
+    this.#projection.assertReadable(false);
     if (this.#accepted) return;
     this.#check();
     this.#projection.commitCandidate(this.epoch, this.#structure);

@@ -38,7 +38,7 @@ import {
   syncCanvasDrawingBuffer,
 } from './canvas-sizing';
 import type { ConfiguredAppOptions } from './configuration-host';
-import { APP_ERROR_HINTS, APP_EXPECTED, type AppError, makeAppError } from './errors';
+import { AppError, makeAppError } from './errors';
 import {
   activateExecutionRoot,
   createExecutionReport,
@@ -48,10 +48,10 @@ import {
   selectExecutionWorkers,
   unavailableExecutionCapabilities,
 } from './execution';
-import { createBrowserTaskPool } from './execution/browser-task-pool';
+import { createBrowserTaskPool } from './execution/browser-task-worker';
 import { createLocalExecutionControl, type LocalExecutionControl } from './execution/control';
+import { RENDER_HOST_FIELDS, rendererStartupFields } from './execution/protocol';
 import { createAppHostAudio } from './host-audio';
-import { createIdempotentRelease } from './internal/browser-bridge-release';
 import { attachInputAuto, type InputAttachHandle } from './internal/input-attach';
 import { mainEngineProfile } from './internal/main-engine-profile';
 import { remoteServerPlugin } from './internal/remote-server-plugin';
@@ -288,15 +288,12 @@ export async function createLocalBrowserApp(
     frameInspection,
     geometryLane: opts?.execution?.diagnostics?.geometryLane,
     onFrameSubmitted: (event) => {
-      opts?.configurationObserver?.('submitted', {
-        ...event,
-        ...(event.receipt === undefined ? {} : { presentation: event.receipt.presentation }),
-      });
-      publishBrowserFrameSubmitted(canvas, { ...event, worldIdentity: world.identity });
+      opts?.configurationObserver?.('submitted', event);
+      publishBrowserFrameSubmitted(canvas, event);
     },
     onFrameCompleted: (event) => {
       opts?.configurationObserver?.('completed', event);
-      publishBrowserFrameCompleted(canvas, { ...event, worldIdentity: world.identity });
+      publishBrowserFrameCompleted(canvas, event);
       opts?.onFrameCompleted?.(event);
     },
     inputBackend,
@@ -338,7 +335,7 @@ export async function createLocalBrowserApp(
   // smoke. The host owns relay startup and opts in only for pages that it owns.
   // Additive: the Node startServer path above and app.remote are untouched.
   const browserBridge = bundler?.browserRemoteBridge;
-  if (browserBridge !== undefined) {
+  if (browserBridge !== undefined)
     await installAppPlugin(
       browserRemoteBridgePlugin(
         browserBridge,
@@ -351,7 +348,6 @@ export async function createLocalBrowserApp(
         },
       ),
     );
-  }
   // The public capture entry must already belong to the App frame driver.
   // Publishing during renderer initialization would allow a bare recorder
   // snapshot to overlap the first frame's resource uploads.
@@ -367,12 +363,10 @@ function withLocalExecutionDiagnostics(
   const diagnostics = execution.diagnostics;
   let next: CreateAppOptions = opts;
   if (diagnostics?.shadowWorkload === true) next = { ...next, shadowWorkload: true };
-  if (diagnostics?.profiler === true && next.profiler === undefined) {
+  if (diagnostics?.profiler === true && next.profiler === undefined)
     next = { ...next, profiler: createProfiler() };
-  }
-  if (diagnostics?.gpuPassTiming !== undefined) {
+  if (diagnostics?.gpuPassTiming !== undefined)
     next = { ...next, gpuPassTiming: diagnostics.gpuPassTiming };
-  }
   return next;
 }
 
@@ -420,83 +414,27 @@ function rendererOptionsFor(
   opts: ConfiguredAppOptions | undefined,
   preparedExecutionBootstrap: PreparedExecutionBootstrap | undefined,
 ): import('@forgeax/engine-render').RendererOptions {
-  const rendererOpts: import('@forgeax/engine-render').RendererOptions = {
+  const features = preparedExecutionBootstrap?.features ?? opts?.features;
+  const ssrIdentity = preparedExecutionBootstrap?.ssrIdentity ?? opts?.ssrIdentity;
+  return {
+    ...rendererStartupFields(opts, RENDER_HOST_FIELDS),
+    ...rendererStartupFields(opts, [
+      'rhi',
+      'profiler',
+      'standardProfile',
+      'viewportOutput',
+      'featureTextureReadbackBudgetBytes',
+      'rhiInstrumentation',
+      'shadowWorkload',
+      'gpuPassTiming',
+      'captureReflectionFallbackReadback',
+    ]),
     ...(opts?.sceneMaxRenderShortSide === undefined
       ? {}
       : { maxRenderShortSide: opts.sceneMaxRenderShortSide }),
+    ...(features === undefined ? {} : { features }),
+    ...(ssrIdentity === undefined ? {} : { ssrIdentity }),
   };
-  if (opts?.rhi !== undefined) {
-    Object.assign(rendererOpts, { rhi: opts.rhi });
-  }
-  if (opts?.profiler !== undefined) {
-    Object.assign(rendererOpts, { profiler: opts.profiler });
-  }
-  const rendererFeatures = preparedExecutionBootstrap?.features ?? opts?.features;
-  if (rendererFeatures !== undefined) {
-    Object.assign(rendererOpts, { features: rendererFeatures });
-  }
-  if (opts?.standardProfile !== undefined) {
-    Object.assign(rendererOpts, { standardProfile: opts.standardProfile });
-  }
-  const forwardRendererPolicies = (
-    opts: CreateAppOptions | undefined,
-    rendererOpts: import('@forgeax/engine-render').RendererOptions,
-  ) => {
-    if (opts?.pipelineLibrary !== undefined)
-      Object.assign(rendererOpts, { pipelineLibrary: opts.pipelineLibrary });
-    if (opts?.backgroundPipelineLibrary !== undefined)
-      Object.assign(rendererOpts, { backgroundPipelineLibrary: opts.backgroundPipelineLibrary });
-    if (opts?.backgroundPipelineLibraryConcurrency !== undefined) {
-      Object.assign(rendererOpts, {
-        backgroundPipelineLibraryConcurrency: opts.backgroundPipelineLibraryConcurrency,
-      });
-    }
-    if (opts?.viewportHitWarmup === true) Object.assign(rendererOpts, { viewportHitWarmup: true });
-    if (opts?.viewportOutput !== undefined)
-      Object.assign(rendererOpts, { viewportOutput: opts.viewportOutput });
-    if (opts?.outputColorSpace !== undefined) {
-      Object.assign(rendererOpts, { outputColorSpace: opts.outputColorSpace });
-    }
-    if (opts?.renderBackend !== undefined) {
-      Object.assign(rendererOpts, { renderBackend: opts.renderBackend });
-    }
-    if (opts?.staticShadowBudgetBytes !== undefined)
-      Object.assign(rendererOpts, { staticShadowBudgetBytes: opts.staticShadowBudgetBytes });
-    if (opts?.dynamicGeometryMeshBudgetBytes !== undefined) {
-      Object.assign(rendererOpts, {
-        dynamicGeometryMeshBudgetBytes: opts.dynamicGeometryMeshBudgetBytes,
-      });
-    }
-    if (opts?.featureTextureReadbackBudgetBytes !== undefined) {
-      Object.assign(rendererOpts, {
-        featureTextureReadbackBudgetBytes: opts.featureTextureReadbackBudgetBytes,
-      });
-    }
-    if (opts?.assetBudgetBytes !== undefined) {
-      Object.assign(rendererOpts, { assetBudgetBytes: opts.assetBudgetBytes });
-    }
-    if (opts?.textureMipSkip !== undefined) {
-      Object.assign(rendererOpts, { textureMipSkip: opts.textureMipSkip });
-    }
-    if (opts?.rhiInstrumentation !== undefined) {
-      Object.assign(rendererOpts, { rhiInstrumentation: opts.rhiInstrumentation });
-    }
-    if (opts?.shadowWorkload === true) Object.assign(rendererOpts, { shadowWorkload: true });
-    if (opts?.gpuPassTiming !== undefined) {
-      Object.assign(rendererOpts, { gpuPassTiming: opts.gpuPassTiming });
-    }
-    if (opts?.captureReflectionFallbackReadback !== undefined) {
-      Object.assign(rendererOpts, {
-        captureReflectionFallbackReadback: opts.captureReflectionFallbackReadback,
-      });
-    }
-  };
-  forwardRendererPolicies(opts, rendererOpts);
-  const ssrIdentity = preparedExecutionBootstrap?.ssrIdentity ?? opts?.ssrIdentity;
-  if (ssrIdentity !== undefined) {
-    Object.assign(rendererOpts, { ssrIdentity });
-  }
-  return rendererOpts;
 }
 
 type RhiDebugGlobal = {
@@ -710,7 +648,7 @@ function browserHostServicePlugins(
     adapter?.createHostAudio !== undefined ||
     opts?.execution?.createHostAudio !== undefined ||
     opts?.startup?.settings.audio !== undefined
-  ) {
+  )
     plugins.push({
       name: 'execution-host-audio',
       provide: 'audio',
@@ -727,9 +665,8 @@ function browserHostServicePlugins(
         );
       },
     });
-  }
   const localProfiler = opts?.profiler;
-  if (localProfiler !== undefined && opts?.context === undefined) {
+  if (localProfiler !== undefined && opts?.context === undefined)
     plugins.push({
       name: 'app-profiler',
       provide: 'profiler',
@@ -737,7 +674,6 @@ function browserHostServicePlugins(
         ctx.provide('profiler', localProfiler);
       },
     });
-  }
   return plugins;
 }
 
@@ -801,12 +737,7 @@ async function disposeFibersInReverse(fibers: Fiber[]): Promise<void> {
 }
 
 function pluginActivationError(cause: unknown): AppError {
-  return makeAppError(
-    'app-plugin-activation-failed',
-    APP_EXPECTED['app-plugin-activation-failed'],
-    APP_ERROR_HINTS['app-plugin-activation-failed'],
-    { cause },
-  );
+  return makeAppError('app-plugin-activation-failed', { cause });
 }
 
 /** Activate the prepared bootstrap root; a failure releases the whole App context. */
@@ -874,16 +805,15 @@ async function installBrowserPlatform(
 ): Promise<Result<Platform, AppError>> {
   if (supplied !== undefined) return ok(supplied);
   const platformResult = createBrowserPlatform(canvas);
-  if (!platformResult.ok) {
+  if (!platformResult.ok)
     return err(
-      makeAppError(
-        'app-system-update-failed',
-        'native browser host facts and frame scheduling are available',
-        'inspect detail.cause and restore the canvas Window before creating the App',
-        { cause: platformResult.error },
-      ),
+      new AppError({
+        code: 'app-system-update-failed',
+        expected: 'native browser host facts and frame scheduling are available',
+        hint: 'inspect detail.cause and restore the canvas Window before creating the App',
+        detail: { cause: platformResult.error },
+      }),
     );
-  }
   const platform = platformResult.value;
   await installAppPlugin({
     name: 'browser-platform',
@@ -924,23 +854,26 @@ function browserRemoteBridgePlugin(
     name: 'browser-remote-bridge',
     inject: ['world', 'renderer', 'assets'],
     async apply(ctx) {
-      if (ctx.renderer === undefined || ctx.assets === undefined) {
+      if (ctx.renderer === undefined || ctx.assets === undefined)
         throw new Error('browser remote bridge requires renderer and assets services');
-      }
-      const release = createIdempotentRelease(
-        await bridgeAdapter.installLocalBridge({
-          world: ctx.world,
-          renderer: ctx.renderer,
-          assets: ctx.assets,
-          runtimeModule: engineRuntimeModule,
-          ...(rhiCapture !== undefined ? { rhiCapture } : {}),
-          plugins: pluginProjection,
-          simulation: app,
-          ...(opts?.profiler !== undefined ? { profiler: opts.profiler } : {}),
-          execution: app.execution,
-          port: bridgeAdapter.port,
-        }),
-      );
+      let released = false;
+      const rawRelease = await bridgeAdapter.installLocalBridge({
+        world: ctx.world,
+        renderer: ctx.renderer,
+        assets: ctx.assets,
+        runtimeModule: engineRuntimeModule,
+        ...(rhiCapture !== undefined ? { rhiCapture } : {}),
+        plugins: pluginProjection,
+        simulation: app,
+        ...(opts?.profiler !== undefined ? { profiler: opts.profiler } : {}),
+        execution: app.execution,
+        port: bridgeAdapter.port,
+      });
+      const release = () => {
+        if (released) return;
+        released = true;
+        rawRelease();
+      };
       ownRelease(release);
       bridgeAdapter.registerDispose(release);
       ctx.effect(() => release, 'remote/browser-bridge');

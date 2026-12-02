@@ -1,5 +1,6 @@
 import type { BindGroup, RhiQueue } from '@forgeax/engine-rhi';
 import { ok, type Result } from '@forgeax/engine-types';
+import { getOrInit } from '../assembly/bgl-helpers';
 import {
   type MeshSsboBufferWrapper,
   type MeshSsboCapacity,
@@ -74,7 +75,12 @@ export const MAX_UNIFORM_INSTANCES = 128;
 export const INSTANCE_STORAGE_STRIDE_FLOATS = 32;
 
 function copyMat4(out: Float32Array, at: number, from: Float32Array, base: number): void {
-  for (let k = 0; k < 16; k++) out[at + k] = from[base + k] as number;
+  for (let k = 0; k < 16; k += 4) {
+    out[at + k] = from[base + k] as number;
+    out[at + k + 1] = from[base + k + 1] as number;
+    out[at + k + 2] = from[base + k + 2] as number;
+    out[at + k + 3] = from[base + k + 3] as number;
+  }
 }
 
 /** Check the complete identity columns once, including rows outside the physical upload. */
@@ -107,6 +113,23 @@ export function packInstanceStorageRange(
     (first + count) * 16 > transforms.length
   )
     throw new RangeError('Instance storage output must match the packed instance count');
+  // Current and submitted transforms share the same row while motion settles.
+  if (
+    (order === undefined || (order === SAME_INSTANCE_ORDINALS && previous === transforms)) &&
+    out.buffer !== transforms.buffer
+  ) {
+    for (let local = 0; local < count; local++) {
+      const source = (first + local) * 16;
+      const target = local * INSTANCE_STORAGE_STRIDE_FLOATS;
+      for (let k = 0; k < 16; k += 4) {
+        out[target + k + 16] = out[target + k] = transforms[source + k] as number;
+        out[target + k + 17] = out[target + k + 1] = transforms[source + k + 1] as number;
+        out[target + k + 18] = out[target + k + 2] = transforms[source + k + 2] as number;
+        out[target + k + 19] = out[target + k + 3] = transforms[source + k + 3] as number;
+      }
+    }
+    return out;
+  }
   if (order === SAME_INSTANCE_ORDINALS || order === undefined) {
     const old = order === undefined ? transforms : previous;
     for (let local = 0; local < count; local++) {
@@ -179,21 +202,11 @@ export function bindGroupChainNode(
   root: WeakMap<object, unknown>,
   key: object,
 ): WeakMap<object, unknown> {
-  let next = root.get(key) as WeakMap<object, unknown> | undefined;
-  if (next === undefined) {
-    next = new WeakMap();
-    root.set(key, next);
-  }
-  return next;
+  return getOrInit(root, key, () => new WeakMap()) as WeakMap<object, unknown>;
 }
 
 function bindGroupVariantMap(node: WeakMap<object, unknown>): Map<string, BindGroup> {
-  let leaf = node.get(BIND_GROUP_CHAIN_LEAF_KEY) as Map<string, BindGroup> | undefined;
-  if (leaf === undefined) {
-    leaf = new Map();
-    node.set(BIND_GROUP_CHAIN_LEAF_KEY, leaf);
-  }
-  return leaf;
+  return getOrInit(node, BIND_GROUP_CHAIN_LEAF_KEY, () => new Map()) as Map<string, BindGroup>;
 }
 
 /** Variant map at the end of a handle chain; see `getOrCreateFromChain`. */
@@ -222,8 +235,9 @@ export function bindGroupChainLeaf3(
   b: object,
   c: object,
 ): Map<string, BindGroup> {
-  const node = bindGroupChainNode(bindGroupChainNode(root, a), b);
-  return bindGroupVariantMap(bindGroupChainNode(node, c));
+  return bindGroupVariantMap(
+    bindGroupChainNode(bindGroupChainNode(bindGroupChainNode(root, a), b), c),
+  );
 }
 
 /** Fixed four-handle domain, without a temporary key array. */
@@ -234,11 +248,12 @@ export function bindGroupChainLeaf4(
   c: object,
   d: object,
 ): Map<string, BindGroup> {
-  let node = bindGroupChainNode(root, a);
-  node = bindGroupChainNode(node, b);
-  node = bindGroupChainNode(node, c);
-  node = bindGroupChainNode(node, d);
-  return bindGroupVariantMap(node);
+  return bindGroupVariantMap(
+    bindGroupChainNode(
+      bindGroupChainNode(bindGroupChainNode(bindGroupChainNode(root, a), b), c),
+      d,
+    ),
+  );
 }
 
 /** Fixed six-handle domain, sharing the same variable-depth cache and marker. */
@@ -251,13 +266,11 @@ export function bindGroupChainLeaf6(
   e: object,
   f: object,
 ): Map<string, BindGroup> {
-  let node = bindGroupChainNode(root, a);
-  node = bindGroupChainNode(node, b);
-  node = bindGroupChainNode(node, c);
-  node = bindGroupChainNode(node, d);
-  node = bindGroupChainNode(node, e);
-  node = bindGroupChainNode(node, f);
-  return bindGroupVariantMap(node);
+  const n4 = bindGroupChainNode(
+    bindGroupChainNode(bindGroupChainNode(bindGroupChainNode(root, a), b), c),
+    d,
+  );
+  return bindGroupVariantMap(bindGroupChainNode(bindGroupChainNode(n4, e), f));
 }
 
 /** Numeric ranges belong to the same physical-resource cache as their groups. */
@@ -266,14 +279,11 @@ export function bindGroupByteRangeLeaf2(
   a: object,
   b: object,
 ): Map<number, BindGroup> {
-  let node = bindGroupChainNode(root, a);
-  node = bindGroupChainNode(node, b);
-  let leaf = node.get(BYTE_RANGE_LEAF_KEY) as Map<number, BindGroup> | undefined;
-  if (leaf === undefined) {
-    leaf = new Map();
-    node.set(BYTE_RANGE_LEAF_KEY, leaf);
-  }
-  return leaf;
+  return getOrInit(
+    bindGroupChainNode(bindGroupChainNode(root, a), b),
+    BYTE_RANGE_LEAF_KEY,
+    () => new Map(),
+  ) as Map<number, BindGroup>;
 }
 
 type SkinRangeGroups = Map<number, Map<number, Map<number, BindGroup>>>;
@@ -288,26 +298,13 @@ export function bindGroupSkinRangeLeaf4(
   meshBytes: number,
   dataBytes: number,
 ): Map<number, BindGroup> {
-  let node = bindGroupChainNode(root, a);
-  node = bindGroupChainNode(node, b);
-  node = bindGroupChainNode(node, c);
-  node = bindGroupChainNode(node, d);
-  let ranges = node.get(SKIN_RANGE_LEAF_KEY) as SkinRangeGroups | undefined;
-  if (ranges === undefined) {
-    ranges = new Map();
-    node.set(SKIN_RANGE_LEAF_KEY, ranges);
-  }
-  let mesh = ranges.get(meshBytes);
-  if (mesh === undefined) {
-    mesh = new Map();
-    ranges.set(meshBytes, mesh);
-  }
-  let data = mesh.get(dataBytes);
-  if (data === undefined) {
-    data = new Map();
-    mesh.set(dataBytes, data);
-  }
-  return data;
+  const node = bindGroupChainNode(
+    bindGroupChainNode(bindGroupChainNode(bindGroupChainNode(root, a), b), c),
+    d,
+  );
+  const ranges = getOrInit(node, SKIN_RANGE_LEAF_KEY, () => new Map()) as SkinRangeGroups;
+  const mesh = getOrInit(ranges, meshBytes, () => new Map());
+  return getOrInit(mesh, dataBytes, () => new Map());
 }
 
 /** Publish a successfully created group and account for its one native creation. */
@@ -315,11 +312,13 @@ export function rememberBindGroup<Key extends string | number>(
   leaf: Map<Key, BindGroup>,
   variant: Key,
   group: BindGroup,
-  counts: { createBindGroup: number; keys: string[] },
+  counts: { createBindGroup: number; keys: string[] } | undefined,
   label: string = String(variant),
 ): BindGroup {
-  counts.createBindGroup += 1;
-  counts.keys.push(label);
+  if (counts) {
+    counts.createBindGroup += 1;
+    counts.keys.push(label);
+  }
   leaf.set(variant, group);
   return group;
 }
@@ -343,7 +342,7 @@ export function getOrCreateFromChain(
   handles: readonly object[],
   variant: string,
   factory: () => BindGroup,
-  counts: { createBindGroup: number; keys: string[] },
+  counts: { createBindGroup: number; keys: string[] } | undefined,
 ): BindGroup {
   const leaf = bindGroupChainLeaf(root, handles);
   const hit = leaf.get(variant);
@@ -419,12 +418,13 @@ export function getOrCreatePerEntity(
   factory: () => BindGroup,
   counts: { createBindGroup: number; keys: string[] },
 ): BindGroup {
-  let inner = outerMap.get(outerKey) as WeakMap<object, unknown> | undefined;
-  if (inner === undefined) {
-    inner = new WeakMap();
-    outerMap.set(outerKey, inner);
-  }
-  return getOrCreateFromChain(inner, handles, variant, factory, counts);
+  return getOrCreateFromChain(
+    getOrInit(outerMap, outerKey, () => new WeakMap()),
+    handles,
+    variant,
+    factory,
+    counts,
+  );
 }
 
 /**
@@ -441,11 +441,7 @@ export function cleanPerEntityCache(
   cache: Map<number, WeakMap<object, unknown>>,
   validatedEntityKeys: Set<number>,
 ): void {
-  for (const ek of cache.keys()) {
-    if (!validatedEntityKeys.has(ek)) {
-      cache.delete(ek);
-    }
-  }
+  for (const ek of cache.keys()) if (!validatedEntityKeys.has(ek)) cache.delete(ek);
 }
 
 /** Ensure actual mesh and material demand before either upload. */
@@ -624,27 +620,17 @@ function writeMeshSlotCandidate(entry: MeshUpload, foldHead: boolean): void {
   candidate.fill(0, foldHead ? 0 : 32, MESH_SLOT_FLOATS);
   candidateBits[38] = entry.source.lightingChannels ?? LIGHTING_CHANNELS_DEFAULT;
   if (foldHead) {
-    candidate[0] = 1;
-    candidate[5] = 1;
-    candidate[10] = 1;
-    candidate[15] = 1;
-    // Fold heads use the instance storage path; keep the mesh temporal
-    // fields deterministic for shader variants that still read the slot.
-    candidate[16] = 1;
-    candidate[21] = 1;
-    candidate[26] = 1;
-    candidate[31] = 1;
+    for (let d = 0; d < 16; d += 5) candidate[d] = candidate[16 + d] = 1;
     candidate[32] = 1;
-    candidate[33] = meshSurfaceFlags(entry.source);
-    return;
+  } else {
+    const transform = recordingDrawPose(entry);
+    const previous = entry.source.temporal?.previousTransform;
+    const prior = previous === undefined ? undefined : CapturedSceneTransform.storage(previous);
+    CapturedSceneTransform.writeStorage(candidate, 0, transform);
+    if (prior === undefined || prior === transform) candidate.copyWithin(16, 0, 16);
+    else CapturedSceneTransform.writeStorage(candidate, 16, prior);
+    candidate[32] = entry.source.temporal?.reactive === true ? 1 : 0;
   }
-  const transform = recordingDrawPose(entry);
-  const previous = entry.source.temporal?.previousTransform;
-  const prior = previous === undefined ? undefined : CapturedSceneTransform.storage(previous);
-  CapturedSceneTransform.writeStorage(candidate, 0, transform);
-  if (prior === undefined || prior === transform) candidate.copyWithin(16, 0, 16);
-  else CapturedSceneTransform.writeStorage(candidate, 16, prior);
-  candidate[32] = entry.source.temporal?.reactive === true ? 1 : 0;
   candidate[33] = meshSurfaceFlags(entry.source);
 }
 
@@ -838,15 +824,16 @@ export class MeshDrawUploads {
     if (identity === null) throw new Error('mesh draw storage is not allocated');
     let pages = this.pages;
     if (this.identity !== identity || pages === undefined) {
-      pages = mirrors.get(identity);
-      if (pages === undefined) {
-        pages = new MeshUploadPages(
-          paged === undefined
-            ? undefined
-            : Math.max(1, Math.floor(paged.byteStride / MESH_PER_ENTITY_STRIDE)),
-        );
-        mirrors.set(identity, pages);
-      }
+      pages = getOrInit(
+        mirrors,
+        identity,
+        () =>
+          new MeshUploadPages(
+            paged === undefined
+              ? undefined
+              : Math.max(1, Math.floor(paged.byteStride / MESH_PER_ENTITY_STRIDE)),
+          ),
+      );
       this.identity = identity;
       this.pages = pages;
     }

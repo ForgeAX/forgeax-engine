@@ -4,14 +4,12 @@ import {
   type GraphTextureView,
   RenderGraphError,
 } from '@forgeax/engine-render-graph';
-import type { BindGroupEntry } from '@forgeax/engine-rhi';
 import { ok, type Result } from '@forgeax/engine-types';
 import type { DepthPyramidExtent } from '../depth-pyramid/plan';
 import {
   GPU_TEXTURE_USAGE_COPY_SRC,
   GPU_TEXTURE_USAGE_STORAGE_BINDING,
 } from '../gpu-texture-usage';
-import { getOrCreateFromChain } from '../record/mesh-ssbo';
 import type { _InternalRenderPipelineContext } from '../record/render-context';
 import {
   createRenderPipelineTarget,
@@ -31,7 +29,13 @@ import {
   resolveStandardGtaoExecution,
   type StandardPipelineBuildContext,
 } from './standard-build-context';
-import { addAoDepthInputs, addScreenAoRaster, reducedExtent } from './standard-screen-ssao';
+import {
+  addAoDepthInputs,
+  addScreenAoRaster,
+  bindScreenAo,
+  reducedExtent,
+  screenAoBindings,
+} from './standard-screen-ssao';
 import type { ReadViewHzb } from './standard-view-hzb';
 
 const GTAO_ANGLE_OFFSETS = [60, 300, 180, 240, 120, 0].map((angle) => (angle * Math.PI) / 360);
@@ -249,17 +253,15 @@ function addGtaoCompute(
     usage: GPU_TEXTURE_USAGE_COPY_SRC | GPU_TEXTURE_USAGE_STORAGE_BINDING,
   });
   if (!output.ok) return output;
-  const inputs = [
-    { binding: 5, view: depth },
-    { binding: 16, view: hzb },
-    ...(normal === undefined ? [] : [{ binding: 4, view: normal.target.view }]),
-  ];
-  const pass = graph.addComputePass('gtao-calc-compute', {
-    accesses: [
-      { resource: parameters, usage: 'uniform-read' },
-      ...inputs.map(({ view }) => ({ resource: view, usage: 'sampled-read' as const })),
-      { resource: output.value.view, usage: 'storage-write' },
-    ],
+  const bindings = screenAoBindings(
+    normal === undefined ? 'gtao-depth' : 'gtao-normal',
+    parameters,
+    { 5: depth, 16: hzb, 4: normal?.target.view },
+    output.value.view,
+  );
+  const name = 'gtao-calc-compute';
+  const pass = graph.addComputePass(name, {
+    accesses: bindings.accesses(),
     encodeDirect: (encoder, frame, resources) => {
       const internal = frame as _InternalRenderPipelineContext;
       const program = internal.pipelineState.perPassResources.gtaoScreenComputePipeline?.(
@@ -271,35 +273,8 @@ function addGtaoCompute(
           expected: 'native GTAO compute program for the active depth and normal layout',
           hint: 'include the Engine AO shader for this device generation',
         });
-      const buffer = resources.buffer(parameters).unwrap();
-      const views = [...inputs, { binding: 22, view: output.value.view }].map(
-        ({ binding, view }) => ({
-          binding,
-          value: resources.textureView(view).unwrap(),
-        }),
-      );
-      const entries: BindGroupEntry[] = [
-        {
-          binding: 14,
-          resource: { kind: 'buffer', value: { buffer, size: SCREEN_AO_UNIFORM_BYTES } },
-        },
-        ...views.map(({ binding, value }) => ({
-          binding,
-          resource: { kind: 'textureView' as const, value },
-        })),
-      ];
-      const group = getOrCreateFromChain(
-        internal.frameState.postProcessBgCache,
-        [buffer, ...views.map(({ value }) => value)],
-        'gtao-calc-compute',
-        () =>
-          internal.runtime.device
-            .createBindGroup({ label: 'gtao-calc-compute', layout: program.layout, entries })
-            .unwrap(),
-        internal.bindGroupCounts,
-      );
       encoder.setPipeline(program.pipeline);
-      encoder.setBindGroup(0, group);
+      encoder.setBindGroup(0, bindScreenAo(internal, resources, program.layout, name, bindings));
       encoder.dispatchWorkgroups(Math.ceil(size.width / 8), Math.ceil(size.height / 8), 1);
     },
   });

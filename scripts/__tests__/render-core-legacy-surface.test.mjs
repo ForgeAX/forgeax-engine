@@ -34,7 +34,7 @@ const OWNER_FILES = [
   'packages/render/src/authoring.ts',
   'packages/render/src/construct-renderer.ts',
   'packages/runtime/src/createRenderer.ts',
-  'packages/app/src/create-app.ts',
+  'packages/app/src/app-assembly.ts',
 ];
 
 test('render owners do not publish the retired architecture surface', () => {

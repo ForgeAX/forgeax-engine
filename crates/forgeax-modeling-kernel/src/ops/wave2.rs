@@ -3,7 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::error::KernelError;
-use crate::mesh::geom::{add, dot, face_normal, length, scale, sub, Vec3};
+use crate::mesh::geom::{add, dot, face_centroid, face_normal, length, scale, sub, Vec3};
+use crate::mesh::rewrite::{rewrite_faces, CornerSource, FaceRewrite};
 use crate::mesh::{CornerChannelKind, EditMesh, CHANNEL_COUNT, FACE_MIRRORED, NONE};
 use crate::ops::primitives::{mark_role, set_edge_flags_between};
 use crate::ops::region::{extrude_region_pub, region_groups, RegionMode};
@@ -123,6 +124,98 @@ pub fn offset(
     Ok((top_count, side_count))
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OffsetReport {
+    pub top: usize,
+    pub side: usize,
+    pub off_faces: usize,
+    pub clamped_faces: usize,
+    pub min_moved: f64,
+    pub max_moved: f64,
+}
+
+/// Offset faces and report miter-clamped / curved-region plane deviation diagnostics.
+pub fn offset_report(
+    mesh: &mut EditMesh,
+    faces: &[i32],
+    distance: f64,
+    mode: RegionMode,
+    label: i32,
+    tolerance: f64,
+) -> Result<OffsetReport, KernelError> {
+    if !distance.is_finite() || distance == 0.0 {
+        return Err(KernelError::invalid_value(
+            "distance",
+            "must be finite and non-zero",
+        ));
+    }
+    let mut top_count = 0usize;
+    let mut side_count = 0usize;
+    let mut off_faces = 0usize;
+    let mut clamped_faces = 0usize;
+    let mut min_moved = f64::INFINITY;
+    let mut max_moved = f64::NEG_INFINITY;
+    let limit = distance.abs() * OFFSET_MITER_LIMIT;
+
+    for group in region_groups(mesh, faces, mode) {
+        let planes: Vec<(Vec3, Vec3)> = group
+            .iter()
+            .map(|&f| (face_normal(mesh, f), face_centroid(mesh, f)))
+            .collect();
+        let mut incident: HashMap<i32, Vec<Vec3>> = HashMap::new();
+        let mut corners: Vec<Vec<i32>> = Vec::with_capacity(group.len());
+        for (i, &f) in group.iter().enumerate() {
+            let n = planes[i].0;
+            let mut fv = Vec::new();
+            for h in mesh.face_halves(f) {
+                let v = mesh.h_vert[h as usize];
+                fv.push(v);
+                incident.entry(v).or_default().push(n);
+            }
+            corners.push(fv);
+        }
+        let mut targets: HashMap<i32, Vec3> = HashMap::with_capacity(incident.len());
+        let mut clamped: HashSet<i32> = HashSet::new();
+        for (v, normals) in incident {
+            let mut mv = plane_offset(&normals, distance);
+            let reach = length(mv);
+            if reach > limit {
+                mv = scale(mv, limit / reach);
+                clamped.insert(v);
+            }
+            targets.insert(v, add(mesh.position(v), mv));
+        }
+        let (moved, walls) = extrude_region_pub(mesh, &group, |v, orig| {
+            targets.get(&v).copied().unwrap_or(orig)
+        })?;
+        for (i, &f) in moved.iter().enumerate() {
+            let (n, pt) = planes[i];
+            let disp = dot(sub(face_centroid(mesh, f), pt), n);
+            if (disp - distance).abs() > tolerance {
+                off_faces += 1;
+                if corners[i].iter().any(|v| clamped.contains(v)) {
+                    clamped_faces += 1;
+                }
+                min_moved = min_moved.min(disp);
+                max_moved = max_moved.max(disp);
+            }
+        }
+        mark_role(mesh, &moved, label, "top");
+        mark_role(mesh, &walls, label, "side");
+        top_count += moved.len();
+        side_count += walls.len();
+    }
+
+    Ok(OffsetReport {
+        top: top_count,
+        side: side_count,
+        off_faces,
+        clamped_faces,
+        min_moved: if off_faces > 0 { min_moved } else { 0.0 },
+        max_moved: if off_faces > 0 { max_moved } else { 0.0 },
+    })
+}
+
 /// Mirror the whole mesh across an axis plane through the origin (`0=x, 1=y, 2=z`).
 pub fn mirror(mesh: &mut EditMesh, axis: u8, weld_distance: f64) -> Result<usize, KernelError> {
     if axis > 2 || !weld_distance.is_finite() || weld_distance < 0.0 {
@@ -174,7 +267,12 @@ pub fn mirror(mesh: &mut EditMesh, axis: u8, weld_distance: f64) -> Result<usize
         let halves = scratch.face_halves(f);
         let rev_lp: Vec<i32> = lp.iter().rev().map(|v| image[v]).collect();
         let rev_halves: Vec<i32> = halves.iter().rev().copied().collect();
-        let g = mesh.add_face(&rev_lp, 0)?;
+        let g = mesh.add_face(&rev_lp, 0).map_err(|_| {
+            KernelError::precondition(
+                "mirror",
+                "the mesh is open along the mirror plane (model one half, then mirror)",
+            )
+        })?;
         scratch.copy_face_attributes_to(f, mesh, g);
         mesh.f_flags[g as usize] |= FACE_MIRRORED;
         let new_halves = mesh.face_halves(g);
@@ -199,9 +297,23 @@ pub fn mirror(mesh: &mut EditMesh, axis: u8, weld_distance: f64) -> Result<usize
     Ok(copies.len())
 }
 
+pub const MAX_REPAIR_SITES: usize = 32;
+
+pub struct WeldReport {
+    pub merged: usize,
+    pub collapsed: usize,
+    pub sites: Vec<([f64; 3], f64)>,
+}
+
 /// Merge vertices within `distance` (spatial hash, deterministic ascending order).
 /// Returns `(merged_vertex_count, collapsed_face_count)`.
 pub fn weld(mesh: &mut EditMesh, distance: f64) -> Result<(usize, usize), KernelError> {
+    let report = weld_report(mesh, distance)?;
+    Ok((report.merged, report.collapsed))
+}
+
+/// Merge vertices within `distance` and collect top repair sites by deviation descending.
+pub fn weld_report(mesh: &mut EditMesh, distance: f64) -> Result<WeldReport, KernelError> {
     if !distance.is_finite() || distance <= 0.0 {
         return Err(KernelError::invalid_value(
             "distance",
@@ -211,7 +323,7 @@ pub fn weld(mesh: &mut EditMesh, distance: f64) -> Result<(usize, usize), Kernel
     let cell = |x: f64| (x / distance).floor() as i64;
     let mut buckets: HashMap<(i64, i64, i64), Vec<i32>> = HashMap::new();
     let mut target: HashMap<i32, i32> = HashMap::new();
-    let mut merged = 0usize;
+    let mut events: Vec<([f64; 3], f64)> = Vec::new();
 
     for v in mesh.vertices() {
         let p = mesh.position(v);
@@ -236,11 +348,13 @@ pub fn weld(mesh: &mut EditMesh, distance: f64) -> Result<(usize, usize), Kernel
             target.insert(v, v);
         } else {
             target.insert(v, found);
-            merged += 1;
+            let at = mesh.position(found);
+            events.push((at, length(sub(at, p))));
         }
     }
+    let merged = events.len();
     if merged == 0 {
-        return Err(KernelError::precondition(
+        return Err(KernelError::no_effect(
             "weld",
             "weld merges at least one vertex pair within distance",
         ));
@@ -306,31 +420,53 @@ pub fn weld(mesh: &mut EditMesh, distance: f64) -> Result<(usize, usize), Kernel
             mesh.remove_vertex(v);
         }
     }
+    events.sort_by(|(a_at, a_dev), (b_at, b_dev)| {
+        b_dev
+            .total_cmp(a_dev)
+            .then_with(|| a_at[0].total_cmp(&b_at[0]))
+            .then_with(|| a_at[1].total_cmp(&b_at[1]))
+            .then_with(|| a_at[2].total_cmp(&b_at[2]))
+    });
+    events.truncate(MAX_REPAIR_SITES);
     let _ = CHANNEL_COUNT;
-    Ok((merged, collapsed))
+    Ok(WeldReport {
+        merged,
+        collapsed,
+        sites: events,
+    })
 }
 
 pub fn flip_faces(mesh: &mut EditMesh, faces: &[i32]) -> Result<usize, KernelError> {
-    let scratch = mesh.clone();
-    for &f in faces {
-        mesh.remove_face(f);
+    let selected: HashSet<_> = faces.iter().copied().collect();
+    if selected.len() != faces.len() || faces.iter().any(|&f| !mesh.is_face_alive(f)) {
+        return Err(KernelError::invalid_value(
+            "faces",
+            "faces must be live and distinct",
+        ));
     }
-    for &f in faces {
-        let mut lp = scratch.face_vertices(f);
-        let mut corners = scratch.face_halves(f);
-        lp.reverse();
-        corners.reverse();
-        let g = mesh.add_face(&lp, 0)?;
-        scratch.copy_face_attributes_to(f, mesh, g);
-        let dst_halves = mesh.face_halves(g);
-        for (i, &dh) in dst_halves.iter().enumerate() {
-            for kind in CornerChannelKind::ALL {
-                if let Some(val) = scratch.corner(kind, corners[i]) {
-                    mesh.set_corner(kind, dh, val);
-                }
-            }
+    let mut rewrites = Vec::with_capacity(faces.len());
+    for &face in faces {
+        let halves = mesh.face_halves(face);
+        if halves.iter().any(|&h| {
+            let neighbour = mesh.h_face[(h ^ 1) as usize];
+            neighbour != NONE && !selected.contains(&neighbour)
+        }) {
+            return Err(KernelError::precondition(
+                "faces",
+                "flip the whole connected component or disconnect the faces first",
+            ));
         }
+        let reversed = halves
+            .into_iter()
+            .rev()
+            .map(|h| CornerSource::from_corner(mesh.h_vert[h as usize], h))
+            .collect();
+        rewrites.push(FaceRewrite {
+            face,
+            loops: vec![reversed],
+        });
     }
+    rewrite_faces(mesh, &rewrites)?;
     Ok(faces.len())
 }
 

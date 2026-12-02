@@ -1,25 +1,15 @@
-import {
-  defineTool,
-  type SnapshotRef,
-  type ToolContribution,
-  type ToolSchema,
-  type ToolSubjectRef,
-} from '@forgeax/engine-tool-runtime';
+import type { SnapshotRef, ToolContribution, ToolSubjectRef } from '@forgeax/engine-tool-runtime';
 import { nativePreviewPlugin, nativePreviewTool } from './domains/subject.js';
 import { executeVfxPreview } from './domains/vfx.js';
 import {
-  domainFailure,
+  createPreviewContribution,
   enginePreviewDescriptor,
-  type PreviewDomainRunner,
-  previewRuntimeUnavailable,
-  validateDomainValue,
-} from './host.js';
-import {
   isNonemptyString,
   isRecord,
   isSafeInteger,
-  parsePreviewRequest,
-} from './request-schema.js';
+  type PreviewDomainRunner,
+  previewArgsSchema,
+} from './host.js';
 
 export interface VfxBinding {
   readonly guid: string;
@@ -52,40 +42,35 @@ export interface VfxPreviewReport {
   readonly captureNonBlackPixels: number;
 }
 
-const vfxPreviewArgsSchema: ToolSchema<VfxPreviewRequest> = {
-  parse(value) {
-    const envelope = parsePreviewRequest(value, 'ParticleEffectAsset');
-    if (!envelope.ok) return envelope;
-    const request = envelope.value;
-    const { binding, simulation } = request;
+const vfxPreviewArgsSchema = previewArgsSchema<VfxPreviewRequest>(
+  'ParticleEffectAsset',
+  ['guid', 'effectDigest'],
+  (request) => {
+    const { effectDigest } = request.binding;
+    const sim = request.simulation;
     if (
-      !isNonemptyString(binding.effectDigest) ||
-      !isRecord(simulation) ||
-      !isSafeInteger(simulation.seed) ||
-      typeof simulation.deltaSeconds !== 'number' ||
-      simulation.deltaSeconds <= 0 ||
-      !Number.isFinite(simulation.deltaSeconds) ||
-      !isSafeInteger(simulation.frames) ||
-      simulation.frames < 1 ||
-      simulation.frames > 240
+      !isNonemptyString(effectDigest) ||
+      !isRecord(sim) ||
+      !isSafeInteger(sim.seed) ||
+      typeof sim.deltaSeconds !== 'number' ||
+      sim.deltaSeconds <= 0 ||
+      !Number.isFinite(sim.deltaSeconds) ||
+      !isSafeInteger(sim.frames) ||
+      sim.frames < 1 ||
+      sim.frames > 240
     )
       return { ok: false, error: 'expected a bound effect and bounded deterministic timeline' };
     return {
       ok: true,
       value: {
         ...request,
-        binding: { guid: request.subject.guid, effectDigest: binding.effectDigest },
-        simulation: {
-          seed: simulation.seed,
-          deltaSeconds: simulation.deltaSeconds,
-          frames: simulation.frames,
-        },
+        binding: { guid: request.subject.guid, effectDigest },
+        simulation: { seed: sim.seed, deltaSeconds: sim.deltaSeconds, frames: sim.frames },
       },
     };
   },
-  describe:
-    '{"type":"object","required":["subject","snapshot","binding","simulation"],"properties":{"subject":{"type":"object","required":["kind","guid"],"properties":{"kind":{"const":"ParticleEffectAsset"},"guid":{"type":"string"}}},"snapshot":{"type":"object","required":["revision","digest"]},"binding":{"type":"object","required":["guid","effectDigest"]},"simulation":{"type":"object","required":["seed","deltaSeconds","frames"]}}}',
-};
+  { simulation: ['seed', 'deltaSeconds', 'frames'] },
+);
 
 export const vfxPreviewDescriptor = enginePreviewDescriptor(
   'vfx',
@@ -100,40 +85,34 @@ export function vfxDeterministicDigest(request: VfxPreviewRequest): string {
 }
 
 export function createVfxPreviewContribution(
-  runner: PreviewDomainRunner<VfxPreviewRequest, VfxPreviewReport> = async (request) =>
-    previewRuntimeUnavailable(request.subject, request.snapshot, 'vfx'),
+  runner?: PreviewDomainRunner<VfxPreviewRequest, VfxPreviewReport>,
 ): ToolContribution<VfxPreviewRequest, unknown> {
-  return defineTool(vfxPreviewDescriptor, async (request, context) => {
-    const result = await runner(request, context);
-    if (!result.ok) return result;
-    const report = result.value.report;
+  return createPreviewContribution('vfx', vfxPreviewDescriptor, runner, (request, report) => {
     const expectedDigest = vfxDeterministicDigest(request);
-    if (
-      report.bindingGuid !== request.subject.guid ||
-      report.seed !== request.simulation.seed ||
-      report.deltaSeconds !== request.simulation.deltaSeconds ||
-      report.frames !== request.simulation.frames ||
-      report.computeSteps !== request.simulation.frames ||
-      report.drawCalls !== request.simulation.frames ||
+    const sim = request.simulation;
+    return report.bindingGuid !== request.subject.guid ||
+      report.seed !== sim.seed ||
+      report.deltaSeconds !== sim.deltaSeconds ||
+      report.frames !== sim.frames ||
+      report.computeSteps !== sim.frames ||
+      report.drawCalls !== sim.frames ||
       report.subjectOutputDigest.length === 0 ||
       report.deterministicDigest !== expectedDigest ||
       report.captureNonBlackPixels <= 0
-    ) {
-      return domainFailure(
-        'preview-subject-falsified',
-        'the effect binding, fixed simulation input, compute/draw steps, and subject output to agree',
-        'Reject stale seed/delta reports and captures without a subject output.',
-        {
-          requestGuid: request.subject.guid,
-          reportBindingGuid: report.bindingGuid,
-          expectedDigest,
-          actualDigest: report.deterministicDigest,
-          computeSteps: report.computeSteps,
-          drawCalls: report.drawCalls,
-        },
-      );
-    }
-    return validateDomainValue(result.value, request);
+      ? {
+          expected:
+            'the effect binding, fixed simulation input, compute/draw steps, and subject output to agree',
+          hint: 'Reject stale seed/delta reports and captures without a subject output.',
+          detail: {
+            requestGuid: request.subject.guid,
+            reportBindingGuid: report.bindingGuid,
+            expectedDigest,
+            actualDigest: report.deterministicDigest,
+            computeSteps: report.computeSteps,
+            drawCalls: report.drawCalls,
+          },
+        }
+      : undefined;
   });
 }
 

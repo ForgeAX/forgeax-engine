@@ -19,12 +19,12 @@ import { type HostVersions, hostVersions } from '../host/versions.js';
 import type { DevKitAppOptions } from '../plugin-build.js';
 import type { BuildOptions, ProjectFacts } from '../types.js';
 import {
+  emitNativeUiFonts,
   nativeGameSource,
   nativeHostSource,
   nativeWasmPackages,
   releaseNativePlayerSource,
 } from './native-game-source.js';
-import { emitNativeUiFonts } from './native-ui-fonts.js';
 import { nativeGamePhysicsDimensions, type PluginSourceInventory } from './plugin-assets.js';
 import { staticPackProgramsSource } from './static-pack-programs.js';
 
@@ -62,9 +62,8 @@ async function consumeStartupPresentation(outDir: string): Promise<{
     value === null ||
     !('defaultFailure' in value) ||
     typeof value.defaultFailure !== 'boolean'
-  ) {
+  )
     throw new Error('Invalid WeChat startup presentation handoff');
-  }
   await rm(path);
   return {
     defaultFailure: value.defaultFailure,
@@ -114,48 +113,37 @@ export async function prepareWechatBuild(
     resolve(generated, 'wechat-entry.ts'),
     `function launch() {
 const entryInspection = globalThis.__forgeaxGameInspection;
-if (entryInspection) entryInspection.phase = 'standards-module';
-console.info('[forgeax.wechat.startup]', 'standards-module');
+const step = phase => { if (entryInspection) entryInspection.phase = phase; console.info('[forgeax.wechat.startup]', phase); };
+step('standards-module');
 import('@forgeax/engine/platform-wechat/standards').then(({ installWechatStandards }) => {
-  if (entryInspection) entryInspection.phase = 'standards-installation';
-  console.info('[forgeax.wechat.startup]', 'standards-installation');
-  installWechatStandards().unwrap();
-  if (entryInspection) entryInspection.phase = 'host-module';
-  console.info('[forgeax.wechat.startup]', 'host-module');
-  return import('./wechat-main.ts');
+  step('standards-installation'); installWechatStandards().unwrap();
+  step('host-module'); return import('./wechat-main.ts');
 }).then(module => module.start(launch)).catch(error => {
   console.error('ForgeAX graphics host failed', error);
   const seen = new Set();
-  const encoded = JSON.stringify(error, (key, value) => {
-    if (value !== null && typeof value === 'object') {
-      if (seen.has(value)) return '[circular]';
-      seen.add(value);
-      if (value instanceof Error) return { ...value, name: value.name, message: value.message, cause: value.cause, errors: value.errors };
+  const encoded = JSON.stringify(error, (_k, v) => {
+    if (v !== null && typeof v === 'object') {
+      if (seen.has(v)) return '[circular]';
+      seen.add(v);
+      if (v instanceof Error) return { ...v, name: v.name, message: v.message, cause: v.cause, errors: v.errors };
     }
-    return value;
+    return v;
   });
   const diagnostic = encoded === undefined ? String(error) : JSON.parse(encoded);
   const inspection = globalThis.__forgeaxGameInspection ?? entryInspection;
   if (inspection) { inspection.phase = 'failed'; inspection.error = diagnostic; }
   if (!${nativeFailureDefault(appOptions)}) return;
   let reason = ${JSON.stringify(labels.host.startupFailed)};
-  for (let current = diagnostic, depth = 0; current != null && depth < 16; depth++) {
-    if (typeof current === 'string') {
-      if (current !== '[circular]' && current.trim()) reason = current;
-      break;
-    }
-    if (typeof current !== 'object') break;
-    const message = current.message ?? current.errMsg ?? current.reason ?? current.detail?.reason;
-    if (typeof message === 'string' && message.trim()) reason = message;
-    current = current.cause ?? current.detail?.cause ?? current.error ?? current.failure ?? current.errors?.[0];
+  for (let cur = diagnostic, depth = 0; cur != null && depth < 16; depth++) {
+    if (typeof cur === 'string') { if (cur !== '[circular]' && cur.trim()) reason = cur; break; }
+    if (typeof cur !== 'object') break;
+    const msg = cur.message ?? cur.errMsg ?? cur.reason ?? cur.detail?.reason;
+    if (typeof msg === 'string' && msg.trim()) reason = msg;
+    cur = cur.cause ?? cur.detail?.cause ?? cur.error ?? cur.failure ?? cur.errors?.[0];
   }
   reason = reason.replace(/\\s+/g, ' ').trim();
   if (reason.length > 160) reason = reason.slice(0, 157) + '...';
-  wx.showModal?.({ title: ${JSON.stringify(labels.host.nativeStartupFailureTitle)},
-    content: reason + '\\n\\n' + ${JSON.stringify(labels.host.nativeReloadHint)},
-    confirmText: ${JSON.stringify(labels.reload)}, showCancel: false,
-    success(result) { if (result.confirm) launch(); },
-  });
+  wx.showModal?.({ title: ${JSON.stringify(labels.host.nativeStartupFailureTitle)}, content: reason + '\\n\\n' + ${JSON.stringify(labels.host.nativeReloadHint)}, confirmText: ${JSON.stringify(labels.reload)}, showCancel: false, success(r) { if (r.confirm) launch(); } });
 });
 }
 const register = Reflect.get(globalThis, '__forgeaxRegisterWechatPayload');
@@ -213,9 +201,8 @@ export async function ensureReady() { await bindings.nativeWgpuReady(); return b
       for (const [fileName, sourcePath] of [
         ['wasm/wgpu.wasm', resolve(native, 'wgpu.wasm')],
         ['wasm/wgpu.provenance.json', resolve(native, 'provenance.json')],
-      ] as const) {
+      ] as const)
         this.emitFile({ type: 'asset', fileName, source: await readFile(sourcePath) });
-      }
       for (const { root, wasm, evidence } of payloads)
         for (const [path, fileName] of [wasm, ...evidence])
           this.emitFile({
@@ -272,7 +259,7 @@ export async function writeWechatProject(
     path.endsWith('.js') ? [] : [resolve(payload, path)],
   );
   // Four independent files bound native compression memory without serializing the package.
-  for (let start = 0; start < resources.length; start += 4) {
+  for (let start = 0; start < resources.length; start += 4)
     await Promise.all(
       resources.slice(start, start + 4).map(async (path) => {
         const source = await readFile(path);
@@ -283,7 +270,6 @@ export async function writeWechatProject(
         await rm(path);
       }),
     );
-  }
   await Promise.all([
     writeFile(
       resolve(outDir, 'game.js'),
@@ -291,56 +277,27 @@ export async function writeWechatProject(
 const inspection = { phase: 'subpackage-loading', error: undefined, renderer: () => ({ state: 'initializing', phase: inspection.phase, lastError: inspection.error, packageLoad: { ...packageLoad } }) };
 globalThis.__forgeaxGameInspection = inspection;
 console.info('[forgeax.wechat.startup]', 'subpackage-loading');
-const payloadReady = new Promise(resolve => {
-  globalThis.__forgeaxRegisterWechatPayload = resolve;
-});
+const payloadReady = new Promise(r => { globalThis.__forgeaxRegisterWechatPayload = r; });
 let loadPending = true;
 const packageReady = new Promise(resolve => {
-  const succeed = () => {
-    if (!loadPending) return;
-    loadPending = false;
-    inspection.phase = 'subpackage-loaded';
-    console.info('[forgeax.wechat.startup]', 'subpackage-loaded');
-    resolve(true);
-  };
+  const succeed = () => { if (!loadPending) return; loadPending = false; inspection.phase = 'subpackage-loaded'; console.info('[forgeax.wechat.startup]', 'subpackage-loaded'); resolve(true); };
   const fail = error => {
     if (!loadPending) return;
-    loadPending = false;
-    resolve(false);
-    delete globalThis.__forgeaxRegisterWechatPayload;
-    const nativeMessage = error && error.errMsg;
-    const message = typeof nativeMessage === 'string' ? nativeMessage : String(error);
-    inspection.phase = 'failed';
-    inspection.error = { operation: 'wx.loadSubpackage', name: 'payload', message, cause: error };
+    loadPending = false; resolve(false); delete globalThis.__forgeaxRegisterWechatPayload;
+    const nativeMessage = error && error.errMsg, message = typeof nativeMessage === 'string' ? nativeMessage : String(error);
+    inspection.phase = 'failed'; inspection.error = { operation: 'wx.loadSubpackage', name: 'payload', message, cause: error };
     console.error('ForgeAX package failed', error);
     if (${presentation.defaultFailure}) wx.showModal({ title: ${JSON.stringify(presentation.packageFailureTitle)}, content: message, confirmText: ${JSON.stringify(presentation.confirm)}, showCancel: false });
   };
   let task;
-  try {
-    task = wx.loadSubpackage({ name: 'payload', success: succeed, fail });
-  } catch (error) { fail(error); }
-  try {
-    packageLoad.progressAvailable = !!task && typeof task.onProgressUpdate === 'function';
-    if (packageLoad.progressAvailable && loadPending) task.onProgressUpdate(observeProgress);
-  } catch (error) { packageLoad.observerError = String(error).slice(0, 512); }
+  try { task = wx.loadSubpackage({ name: 'payload', success: succeed, fail }); } catch (error) { fail(error); }
+  try { packageLoad.progressAvailable = !!task && typeof task.onProgressUpdate === 'function'; if (packageLoad.progressAvailable && loadPending) task.onProgressUpdate(observeProgress); } catch (error) { packageLoad.observerError = String(error).slice(0, 512); }
 });
-packageReady.then(async loaded => {
-  if (!loaded) return;
-  const launch = await payloadReady;
-  delete globalThis.__forgeaxRegisterWechatPayload;
-  launch();
-});
+packageReady.then(async loaded => { if (!loaded) return; const launch = await payloadReady; delete globalThis.__forgeaxRegisterWechatPayload; launch(); });
 function observeProgress(event) {
   if (!loadPending) return;
-  packageLoad.events++;
-  packageLoad.lastProgressAt = Date.now();
-  try {
-    for (const key of ['progress', 'totalBytesWritten', 'totalBytesExpectedToWrite']) {
-      const value = event && event[key];
-      if (Number.isSafeInteger(value) && value >= 0 && (key !== 'progress' || value <= 100)) packageLoad[key] = value;
-      else packageLoad.invalidFields = (packageLoad.invalidFields || 0) + 1;
-    }
-  } catch (error) { packageLoad.observerError = String(error).slice(0, 512); }
+  packageLoad.events++; packageLoad.lastProgressAt = Date.now();
+  try { for (const k of ['progress', 'totalBytesWritten', 'totalBytesExpectedToWrite']) { const v = event && event[k]; if (Number.isSafeInteger(v) && v >= 0 && (k !== 'progress' || v <= 100)) packageLoad[k] = v; else packageLoad.invalidFields = (packageLoad.invalidFields || 0) + 1; } } catch (error) { packageLoad.observerError = String(error).slice(0, 512); }
 }\n`,
     ),
     writeFile(
@@ -388,11 +345,10 @@ export async function verifyWechatPackageBudget(outDir: string): Promise<void> {
     }
   }
   await count(outDir);
-  if (main > 4 * 1024 * 1024 || total > 20 * 1024 * 1024) {
+  if (main > 4 * 1024 * 1024 || total > 20 * 1024 * 1024)
     throw new Error(
       `WeChat package exceeds deployment limits: main ${main}/4194304 bytes, total ${total}/20971520 bytes`,
     );
-  }
 }
 
 export function wechatHostSource(
@@ -415,184 +371,100 @@ ${cpuProfile ? "import { createProfiler } from '@forgeax/engine/profiler';" : ''
 import { inspectPluginFiber } from '@forgeax/engine/plugin';
 import { audioBackendPlugin, audioPlugin } from '@forgeax/engine/audio';
 ${assembly.imports}
-let generation = 0;
-let displayCanvas;
-let uiWasm;
-let wgpuHost;
-let dispose;
-let replacing = Promise.resolve();
+let generation = 0, displayCanvas, uiWasm, wgpuHost, dispose, replacing = Promise.resolve();
 export function start(reload) {
   const identity = ++generation;
   replacing = replacing.catch(() => {}).then(async () => { await dispose?.(); await boot(identity, reload); });
   return replacing;
 }
 async function boot(identity, reload) {
-  const releases = [];
-  const lifetime = new AbortController();
-  let startup;
-  let app;
-  let graphics;
-  let ui;
-  let startupError;
-  const appStartupErrors = [];
-  let completed = 0;
-  let presented = 0;
-  let lastCompletion;
-  let phase;
+  const releases = [], lifetime = new AbortController(), appStartupErrors = [];
+  let startup, app, graphics, ui, startupError, completed = 0, presented = 0, lastCompletion, phase;
   const profiler = ${cpuProfile ? 'createProfiler()' : 'undefined'};
   ${
     frameTrace
-      ? `let frameReceiptTrace;
-  let frameCaptureSequence = 0;
+      ? `let frameReceiptTrace, frameCaptureSequence = 0;
   const frameTraceStatistics = values => {
     if (values.length === 0) return { count: 0, mean: null, p50: null, p95: null, p99: null, max: null };
-    const sorted = values.slice().sort((a, b) => a - b);
-    const percentile = fraction => sorted[Math.floor((sorted.length - 1) * fraction)];
-    return { count: values.length, mean: values.reduce((sum, value) => sum + value, 0) / values.length,
-      p50: percentile(0.5), p95: percentile(0.95), p99: percentile(0.99), max: sorted[sorted.length - 1] };
+    const s = values.slice().sort((a, b) => a - b), pct = f => s[Math.floor((s.length - 1) * f)];
+    return { count: values.length, mean: values.reduce((a, v) => a + v, 0) / values.length, p50: pct(0.5), p95: pct(0.95), p99: pct(0.99), max: s[s.length - 1] };
   };
   const frameTraceState = () => {
-    const capture = frameReceiptTrace;
-    if (capture === undefined) return { status: 'not-started' };
-    const events = capture.events;
-    const intervals = events.slice(1).map((event, index) => event.completedAtMs - events[index].completedAtMs);
-    const submitToCompletion = events.flatMap(event => event.submitToCompletionMs === undefined ? [] : [event.submitToCompletionMs]);
-    const ready = events.filter(event => event.presentation === 'ready');
-    const worldIdentities = Array.from(new Set(events.map(event => event.worldIdentity).filter(Boolean)));
-    const deviceGenerations = Array.from(new Set(events.map(event => event.deviceGeneration)));
-    const first = events[0];
-    const last = events[events.length - 1];
-    const elapsedMs = first === undefined || last === undefined ? null : last.completedAtMs - first.completedAtMs;
-    const complete = !capture.active && events.length === capture.frameLimit;
-    const completionSilenceMs = wx.getPerformance().now() - (last?.completedAtMs ?? capture.startedAtMs);
-    const status = capture.active
-      ? completionSilenceMs > 1000 ? 'stalled' : 'capturing'
-      : complete ? 'complete' : 'incomplete';
-    return { status,
-      captureId: capture.captureId, frameLimit: capture.frameLimit, sampleCount: events.length,
-      droppedCount: capture.droppedCount, readyCount: ready.length, startedAtMs: capture.startedAtMs,
-      finishedAtMs: capture.finishedAtMs ?? null, elapsedMs, completionSilenceMs,
-      stopReason: capture.stopReason ?? null,
-      completedFps: elapsedMs !== null && elapsedMs > 0 && events.length > 1 ? (events.length - 1) * 1000 / elapsedMs : null,
-      readyFps: ready.length === events.length && elapsedMs !== null && elapsedMs > 0 && ready.length > 1
-        ? (ready.length - 1) * 1000 / elapsedMs : null,
-      frameIntervalMs: frameTraceStatistics(intervals), submitToCompletionMs: frameTraceStatistics(submitToCompletion),
-      worldIdentities, deviceGenerations,
-      submissionMatchCount: submitToCompletion.length };
+    const c = frameReceiptTrace;
+    if (c === undefined) return { status: 'not-started' };
+    const ev = c.events, intervals = ev.slice(1).map((e, i) => e.completedAtMs - ev[i].completedAtMs);
+    const s2c = ev.flatMap(e => e.submitToCompletionMs === undefined ? [] : [e.submitToCompletionMs]);
+    const ready = ev.filter(e => e.presentation === 'ready');
+    const first = ev[0], last = ev[ev.length - 1], elapsedMs = first === undefined || last === undefined ? null : last.completedAtMs - first.completedAtMs;
+    const completionSilenceMs = wx.getPerformance().now() - (last?.completedAtMs ?? c.startedAtMs);
+    const status = c.active ? (completionSilenceMs > 1000 ? 'stalled' : 'capturing') : (!c.active && ev.length === c.frameLimit ? 'complete' : 'incomplete');
+    return { status, captureId: c.captureId, frameLimit: c.frameLimit, sampleCount: ev.length, droppedCount: c.droppedCount, readyCount: ready.length, startedAtMs: c.startedAtMs, finishedAtMs: c.finishedAtMs ?? null, elapsedMs, completionSilenceMs, stopReason: c.stopReason ?? null,
+      completedFps: elapsedMs !== null && elapsedMs > 0 && ev.length > 1 ? (ev.length - 1) * 1000 / elapsedMs : null,
+      readyFps: ready.length === ev.length && elapsedMs !== null && elapsedMs > 0 && ready.length > 1 ? (ready.length - 1) * 1000 / elapsedMs : null,
+      frameIntervalMs: frameTraceStatistics(intervals), submitToCompletionMs: frameTraceStatistics(s2c),
+      worldIdentities: Array.from(new Set(ev.map(e => e.worldIdentity).filter(Boolean))), deviceGenerations: Array.from(new Set(ev.map(e => e.deviceGeneration))), submissionMatchCount: s2c.length };
   };
-  const recordFrameSubmission = detail => {
-    const capture = frameReceiptTrace;
-    if (capture?.active !== true) return;
-    if (capture.submittedAtMs.size >= 4) {
-      capture.submittedAtMs.delete(capture.submittedAtMs.keys().next().value);
-      capture.droppedCount++;
-    }
-    capture.submittedAtMs.set(detail.frameId, wx.getPerformance().now());
-  };
-  const recordFrameCompletion = detail => {
-    const capture = frameReceiptTrace;
-    if (capture?.active !== true) return;
-    const completedAtMs = wx.getPerformance().now();
-    const submittedAtMs = capture.submittedAtMs.get(detail.frameId);
-    capture.submittedAtMs.delete(detail.frameId);
-    const event = { frameId: detail.frameId, deviceGeneration: detail.deviceGeneration,
-      presentation: detail.presentation, worldIdentity: detail.worldIdentity,
-      completedAtMs, ...(submittedAtMs === undefined ? {} : { submitToCompletionMs: completedAtMs - submittedAtMs }) };
-    capture.events.push(event);
-    if (capture.events.length >= capture.frameLimit) {
-      capture.active = false;
-      capture.finishedAtMs = completedAtMs;
-    }
+  const recordFrameSubmission = d => { const c = frameReceiptTrace; if (c?.active !== true) return; if (c.submittedAtMs.size >= 4) { c.submittedAtMs.delete(c.submittedAtMs.keys().next().value); c.droppedCount++; } c.submittedAtMs.set(d.frameId, wx.getPerformance().now()); };
+  const recordFrameCompletion = d => {
+    const c = frameReceiptTrace; if (c?.active !== true) return;
+    const completedAtMs = wx.getPerformance().now(), submittedAtMs = c.submittedAtMs.get(d.frameId); c.submittedAtMs.delete(d.frameId);
+    c.events.push({ frameId: d.frameId, deviceGeneration: d.deviceGeneration, presentation: d.presentation, worldIdentity: d.worldIdentity, completedAtMs, ...(submittedAtMs === undefined ? {} : { submitToCompletionMs: completedAtMs - submittedAtMs }) });
+    if (c.events.length >= c.frameLimit) { c.active = false; c.finishedAtMs = completedAtMs; }
   };`
       : ''
   }
   ${releaseNativePlayerSource}${gameProjectionSource}
-  const advance = next => {
-    if (phase === next) return;
-    phase = next;
-    console.info('[forgeax.wechat.startup]', JSON.stringify({ generation: identity, phase }));
-  };
+  const advance = next => { if (phase === next) return; phase = next; console.info('[forgeax.wechat.startup]', JSON.stringify({ generation: identity, phase })); };
   const fail = (error, execution = app?.execution.report()) => {
     if (closed || startupError !== undefined) return;
-    const appErrors = appStartupErrors.filter(observed => observed !== error);
-    startupError = appErrors.length === 0 ? error : Object.assign(
-      new Error('WeChat Host startup failed', { cause: error }), { detail: { appErrors } });
+    const appErrors = appStartupErrors.filter(o => o !== error);
+    startupError = appErrors.length === 0 ? error : Object.assign(new Error('WeChat Host startup failed', { cause: error }), { detail: { appErrors } });
     advance('failed'); startup?.fail(startupError, execution);
   };
   const inspection = { ${rhiDebug ? 'get rhiCapture() { return app?.rhiCapture; },' : ''}
     ui: request => inspectUi(!closed && globalThis.__forgeaxGameInspection === inspection ? ui?.document.body : undefined, request, ui),
-    list: listGameProjection,
-    read: readGameProjection, assets: () => graphics?.assets.inspect(), world: () => app?.world.inspect(),
+    list: listGameProjection, read: readGameProjection, assets: () => graphics?.assets.inspect(), world: () => app?.world.inspect(),
     plugins: () => {
       const fibers = [];
       if (app === undefined) return { fibers, status: 'not-started' };
-      for (const runtime of app.pluginContext.registry.values()) {
-        for (const fiber of runtime.fibers) {
-          if (fibers.length >= 128) return { fibers, truncated: true };
-          fibers.push(inspectPluginFiber(fiber));
-        }
-      }
+      for (const runtime of app.pluginContext.registry.values()) for (const fiber of runtime.fibers) { if (fibers.length >= 128) return { fibers, truncated: true }; fibers.push(inspectPluginFiber(fiber)); }
       return { fibers, truncated: false };
     },
     runtimePacks: () => app?.pluginContext.runtimePacks?.producer.inspect(),
-    ${
-      cpuProfile
-        ? `profileStart: () => {
-      const started = profiler.startCapture({ frameLimit: 180, eventLimit: 16384 });
-      return started.ok ? { ok: true, captureId: profiler.activeCaptureId() } : { ok: false, error: started.error };
-    }, profileState: () => ({ activeCaptureId: profiler.activeCaptureId(), latest: profiler.latestCapture() }),`
-        : ''
-    }
+    ${cpuProfile ? `profileStart: () => { const s = profiler.startCapture({ frameLimit: 180, eventLimit: 16384 }); return s.ok ? { ok: true, captureId: profiler.activeCaptureId() } : { ok: false, error: s.error }; }, profileState: () => ({ activeCaptureId: profiler.activeCaptureId(), latest: profiler.latestCapture() }),` : ''}
     ${
       frameTrace
         ? `frameReceiptTraceStart: () => {
       if (phase !== 'ready') return { ok: false, error: 'scene-not-ready' };
       if (frameReceiptTrace?.active === true) return { ok: false, error: 'capture-active', captureId: frameReceiptTrace.captureId };
       const captureId = identity + '-receipt-' + (++frameCaptureSequence);
-      frameReceiptTrace = { captureId, active: true, frameLimit: 600, events: [], submittedAtMs: new Map(),
-        droppedCount: 0, startedAtMs: wx.getPerformance().now(), finishedAtMs: undefined };
+      frameReceiptTrace = { captureId, active: true, frameLimit: 600, events: [], submittedAtMs: new Map(), droppedCount: 0, startedAtMs: wx.getPerformance().now(), finishedAtMs: undefined };
       return { ok: true, captureId, frameLimit: frameReceiptTrace.frameLimit, clock: 'wx.getPerformance().now' };
     }, frameReceiptTraceStop: () => {
-      const capture = frameReceiptTrace;
-      if (capture?.active !== true) return { ok: false, error: 'capture-not-active', state: frameTraceState() };
-      capture.active = false;
-      capture.stopReason = 'operator';
-      capture.finishedAtMs = wx.getPerformance().now();
-      return { ok: true, state: frameTraceState() };
+      const capture = frameReceiptTrace; if (capture?.active !== true) return { ok: false, error: 'capture-not-active', state: frameTraceState() };
+      capture.active = false; capture.stopReason = 'operator'; capture.finishedAtMs = wx.getPerformance().now(); return { ok: true, state: frameTraceState() };
     }, frameReceiptTraceState: frameTraceState,`
         : ''
     }
-    renderer: () => ({ ...(app?.renderer.inspect() ?? { state: 'initializing' }),
-    generation: identity, phase, completed, presented, execution: app?.execution.report(),
-    lastCompletion: lastCompletion === undefined ? undefined : { ...lastCompletion }, startupError, lastError: app?.lastError }) };
+    renderer: () => ({ ...(app?.renderer.inspect() ?? { state: 'initializing' }), generation: identity, phase, completed, presented, execution: app?.execution.report(), lastCompletion: lastCompletion === undefined ? undefined : { ...lastCompletion }, startupError, lastError: app?.lastError }) };
   globalThis.__forgeaxGameInspection = inspection;
-  releases.push(() => { if (startupError === undefined && globalThis.__forgeaxGameInspection === inspection) delete globalThis.__forgeaxGameInspection; });
-  releases.push(() => gameProjectionDefinitions.clear());
+  releases.push(() => { if (startupError === undefined && globalThis.__forgeaxGameInspection === inspection) delete globalThis.__forgeaxGameInspection; }, () => gameProjectionDefinitions.clear());
   let closed = false;
   const stop = async () => {
     if (closed) return;
-    closed = true;
-    if (startupError === undefined) advance('disposing');
-    lifetime.abort();
+    closed = true; if (startupError === undefined) advance('disposing'); lifetime.abort();
     const failures = [];
-    try { startup?.destroy(); } catch (error) { failures.push(error); }
-    try { if (app?.execution.report().engine.health === 'running') app.pause().unwrap(); } catch (error) { failures.push(error); }
+    try { startup?.destroy(); } catch (e) { failures.push(e); }
+    try { if (app?.execution.report().engine.health === 'running') app.pause().unwrap(); } catch (e) { failures.push(e); }
     await releaseNativePlayer(releases, 'WeChat Host cleanup failed', failures);
   };
   dispose = stop;
   try {
   const configurationDefinition = ${JSON.stringify(engineConfigurationForAppOptions(appOptions, 'wechat'))};
   const preferenceKey = ${JSON.stringify(`forgeax:quality:${facts.id}`)};
-  const configurationStore = createEngineConfigurationStore({
-    read: () => wx.getStorageSync(preferenceKey),
-    write: bytes => wx.setStorageSync(preferenceKey, bytes),
-  });
+  const configurationStore = createEngineConfigurationStore({ read: () => wx.getStorageSync(preferenceKey), write: bytes => wx.setStorageSync(preferenceKey, bytes) });
   const plan = value(await prepareEngineStartup(configurationDefinition, {
-    readDeviceFacts() {
-      const device = wx.getDeviceInfo?.() ?? {};
-      const platform = device.platform === 'ios' || device.platform === 'android' ? device.platform : 'unknown';
-      return { platform, runtime: 'wechat', ...(typeof device.model === 'string' && device.model ? { model: device.model } : {}) };
-    },
+    readDeviceFacts() { const d = wx.getDeviceInfo?.() ?? {}; return { platform: d.platform === 'ios' || d.platform === 'android' ? d.platform : 'unknown', runtime: 'wechat', ...(typeof d.model === 'string' && d.model ? { model: d.model } : {}) }; },
     store: configurationStore,
   }));
   const configured = projectEngineStartup(plan);
@@ -600,51 +472,36 @@ async function boot(identity, reload) {
   if (unsupportedDomain !== undefined) throw new EngineConfigurationError('configuration-domain-unavailable', { path: unsupportedDomain, reason: 'the native WeChat Host does not construct this service or backend' });
   let configurationControl;
   advance('platform');
-  // WeChat's first Canvas is the display surface, even if Platform admission fails.
   displayCanvas ??= wx.createCanvas();
-  const platform = createWechatPlatform({ wx, requestAnimationFrame: callback => requestAnimationFrame(callback), cancelAnimationFrame: handle => cancelAnimationFrame(handle) }, displayCanvas).unwrap();
+  const platform = createWechatPlatform({ wx, requestAnimationFrame: cb => requestAnimationFrame(cb), cancelAnimationFrame: h => cancelAnimationFrame(h) }, displayCanvas).unwrap();
   releases.push(() => platform.dispose());
-  const canvas = platform.canvas;
-  const native = { wx, WXWebAssembly };
+  const canvas = platform.canvas, native = { wx, WXWebAssembly };
   const fetcher = createWechatPackageFetcher(wx, { root: 'payload', baseUrl: 'https://forgeax.package/', encoding: 'br' });
   const display = platform.display().unwrap();
   canvas.width = Math.max(1, Math.round(display.width * (configured.canvasPixelRatio ?? display.pixelRatio)));
   canvas.height = Math.max(1, Math.round(display.height * (configured.canvasPixelRatio ?? display.pixelRatio)));
   advance('ui-wasm-and-fonts');
-  // Cancel pending UI initialization, but retire a live document after its consumers.
-  const uiLifetime = new AbortController();
-  releases.push(() => uiLifetime.abort());
+  const uiLifetime = new AbortController(); releases.push(() => uiLifetime.abort());
   ui = await createBlitzUi({
     wasm: uiWasm ??= createWechatWasmHost(native, 'payload/wasm/ui.wasm.br').unwrap(),
     html: ${JSON.stringify(hostStartupDocument(facts.name, loadingLabels, versions, appOptions.startupUi).replace('</head>', '<link rel="stylesheet" href="ui-fonts/index.css"></head>'))},
     width: canvas.width, height: canvas.height, pixelRatio: display.pixelRatio,
-    font: new Uint8Array(await (await fetcher('https://forgeax.package/ui-fonts/files/noto-sans-sc-latin-wght-normal.woff2')).arrayBuffer()),
-    fontFamily: 'Noto Sans SC Variable',
+    font: new Uint8Array(await (await fetcher('https://forgeax.package/ui-fonts/files/noto-sans-sc-latin-wght-normal.woff2')).arrayBuffer()), fontFamily: 'Noto Sans SC Variable',
     resources: { baseUrl: 'https://forgeax.package/', read: async (url, signal) => new Uint8Array(await (await fetcher(url, { signal })).arrayBuffer()) },
-    signal: uiLifetime.signal,
-    onError: fail,
+    signal: uiLifetime.signal, onError: fail,
   });
   if (closed) { ui.dispose(); return; }
   if (startupError !== undefined) throw startupError;
-  const host = { document: ui.document, events: ui.document, surface: () => canvas,
-    now: () => platform.now().unwrap(), visible: () => platform.visible(),
-    reducedMotion: false, reload };
+  const host = { document: ui.document, events: ui.document, surface: () => canvas, now: () => platform.now().unwrap(), visible: () => platform.visible(), reducedMotion: false, reload };
   startup = ${hostStartupScript(true, 'host', loadingLabels, undefined, appOptions.startupUi)};
-  const input = createWechatInputBackend(wx, platform, { ui: ui.input, keyboard: wx,
-    onError: error => console.warn('ForgeAX native input failed', error) }).unwrap();
+  const input = createWechatInputBackend(wx, platform, { ui: ui.input, keyboard: wx, onError: error => console.warn('ForgeAX native input failed', error) }).unwrap();
   releases.push(() => input.detach());
   const audio = createWechatAudioBackend(wx, platform, { onError: error => console.warn('ForgeAX native audio failed', error) });
   releases.push(() => audio.destroy());
   startup.bindInput(enabled => input.setInputAllowed?.(enabled));
   advance('wgpu');
   await ensureReady({ initFn: async () => { await nativeWgpu.initializeNativeWgpu(wgpuHost ??= createWechatWgpuHost(native, 'payload/wasm/wgpu.wasm.br', [canvas]).unwrap()); return nativeWgpu; } });
-  ${
-    rhiDebug
-      ? `const recorder = value(attachRecorder({ rhi, createShaderModule, createShaderModuleImmediate }));
-  releases.push(async () => value(await recorder.dispose()));
-  const rhiCapture = createRhiCapture(recorder);`
-      : ''
-  }
+  ${rhiDebug ? `const recorder = value(attachRecorder({ rhi, createShaderModule, createShaderModuleImmediate })); releases.push(async () => value(await recorder.dispose())); const rhiCapture = createRhiCapture(recorder);` : ''}
   advance('graphics');
   ${assembly.graphics}
   releases.push(() => graphics.renderer.dispose());
@@ -656,32 +513,16 @@ async function boot(identity, reload) {
   const records = createWechatRecordStore(wx, ${JSON.stringify(facts.id)}, 'runtime-packs-v1');
   const saves = createRecordGameSaves(createWechatRecordStore(wx, ${JSON.stringify(facts.id)}, 'game-saves-v1'));
   const files = createWechatFileStore(wx, ${JSON.stringify(facts.id)}, 'game-files-v1');
-  const runtimePackCache = {
-    async read(key, signal) { return (await records.read(key, signal)).unwrap(); },
-    async write(key, bytes, signal) {
-      if (bytes.byteLength <= 32 * 1024 * 1024) (await records.replace(key, bytes, signal)).unwrap();
-    },
-  };
+  const runtimePackCache = { async read(k, s) { return (await records.read(k, s)).unwrap(); }, async write(k, b, s) { if (b.byteLength <= 32 * 1024 * 1024) (await records.replace(k, b, s)).unwrap(); } };
   app = (await createApp({
-    ${assembly.app}
-    ${rhiDebug ? 'rhiCapture,' : ''}
-    ${cpuProfile ? 'profiler,' : ''}
+    ${assembly.app} ${rhiDebug ? 'rhiCapture,' : ''}${cpuProfile ? '\n    profiler,' : ''}
     sceneAdmission: () => game !== undefined && startupError === undefined ? 'scene' : 'ui-only',
-    onFrameSubmitted: detail => {
-      configurationControl?.observe('submitted', { ...detail, presentation: detail.receipt?.presentation });
-      if (closed || generation !== identity) return;
-      ${frameTrace ? 'recordFrameSubmission(detail);' : ''}
-      startup.submitted(detail);
-    },
+    onFrameSubmitted: detail => { configurationControl?.observe('submitted', { ...detail, presentation: detail.receipt?.presentation }); if (closed || generation !== identity) return; ${frameTrace ? 'recordFrameSubmission(detail);' : ''} startup.submitted(detail); },
     onFrameCompleted: detail => {
-      configurationControl?.observe('completed', detail);
-      if (closed || generation !== identity) return;
+      configurationControl?.observe('completed', detail); if (closed || generation !== identity) return;
       ${frameTrace ? 'recordFrameCompletion(detail);' : ''}
       completed += 1; lastCompletion = detail;
-      if (game !== undefined && detail.presentation === 'ready') {
-        presented += 1;
-        if (presented === 60) console.info('[forgeax.wechat.completed]', JSON.stringify({ generation: identity, completed, presented, ...detail }));
-      }
+      if (game !== undefined && detail.presentation === 'ready' && ++presented === 60) console.info('[forgeax.wechat.completed]', JSON.stringify({ generation: identity, completed, presented, ...detail }));
       startup.enter(detail);
     },
   })).unwrap();
@@ -689,40 +530,25 @@ async function boot(identity, reload) {
   Object.assign(app, { configuration: configurationControl });
   releases.push(async () => { configurationControl.dispose(); (await app.dispose()).unwrap(); });
   startup.bindSession(world.identity);
-  releases.push(app.onError(error => {
-    // Activation owns its result, including child retirement before rejection.
-    // App errors during that transaction must not preempt the primary failure.
-    if (game === undefined) appStartupErrors.push(error);
-    else {
-      const execution = app.execution.report();
-      if (execution.fault !== undefined && execution.fault !== null) fail(error, execution);
-    }
-  }));
-  releases.push(platform.subscribe(event => {
-    if (event.kind === 'visibility') startup.visibilityChanged();
-    if (event.kind === 'display') {
-      const next = event.display;
-      canvas.width = Math.max(1, Math.round(next.width * next.pixelRatio));
-      canvas.height = Math.max(1, Math.round(next.height * next.pixelRatio));
-      ui.resize(canvas.width, canvas.height, next.pixelRatio);
-    }
-  }).unwrap());
-  releases.push(async () => { await gameLoading?.catch(() => {}); await game?.dispose(); });
+  releases.push(
+    app.onError(error => { if (game === undefined) appStartupErrors.push(error); else { const ex = app.execution.report(); if (ex.fault !== undefined && ex.fault !== null) fail(error, ex); } }),
+    platform.subscribe(event => {
+      if (event.kind === 'visibility') startup.visibilityChanged();
+      if (event.kind === 'display') { const n = event.display; canvas.width = Math.max(1, Math.round(n.width * n.pixelRatio)); canvas.height = Math.max(1, Math.round(n.height * n.pixelRatio)); ui.resize(canvas.width, canvas.height, n.pixelRatio); }
+    }).unwrap(),
+    async () => { await gameLoading?.catch(() => {}); await game?.dispose(); },
+  );
   app.start().unwrap();
   advance('renderer-initialization');
   void (async () => { try {
-    value(await graphics.initialization);
-    if (closed || generation !== identity) return;
+    value(await graphics.initialization); if (closed || generation !== identity) return;
     advance('scene');
-    const module = await import('./wechat-game.ts');
-    if (closed || generation !== identity) return;
-    gameLoading = module.activate({ app, graphics, ui, canvas, gameProjection, saves, files,
-      generation: identity, signal: lifetime.signal, active: () => !closed && generation === identity });
+    const module = await import('./wechat-game.ts'); if (closed || generation !== identity) return;
+    gameLoading = module.activate({ app, graphics, ui, canvas, gameProjection, saves, files, generation: identity, signal: lifetime.signal, active: () => !closed && generation === identity });
     game = await gameLoading;
     if (closed || generation !== identity) { await game.dispose(); return; }
     if (appStartupErrors.length > 0) throw appStartupErrors[0];
-    startup.prepare();
-    advance('ready');
+    startup.prepare(); advance('ready');
   } catch (error) { if (!closed && generation === identity) { console.error('ForgeAX game activation failed', error); fail(error); } } })();
   } catch (error) {
     if (closed) return;

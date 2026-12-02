@@ -40,9 +40,13 @@ import type {
   SamplerAsset,
   TextureAsset,
 } from '@forgeax/engine-types';
-import type { BakeAtlas, MsdfGenerator } from './atlas-font-data.js';
-import { atlasFontData } from './atlas-font-data.js';
-import { generateFontAtlas, resolveFontAtlasOptions } from './atlas-generator.js';
+import {
+  atlasFontData,
+  type BakeAtlas,
+  generateFontAtlas,
+  type MsdfGenerator,
+  resolveFontAtlasOptions,
+} from './atlas-generator.js';
 
 function makeAtlasTexture(atlas: BakeAtlas): TextureAsset {
   return {

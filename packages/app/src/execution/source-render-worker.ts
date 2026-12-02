@@ -45,13 +45,15 @@ import { type RhiCapture, toArtifact, uploadRhiTape } from '../internal/rhi-capt
 import type { CandidateRenderHost } from '../levels/candidate-render-source';
 import { forwardGpuStub } from './gpu-stub';
 import {
+  dispatchWorkerRpc,
   type EngineToHostMessage,
   type ExecutionFrameMessage,
   type ExecutionInitMessage,
   type RetainedExecutionInit,
+  rendererStartupFields,
   renderPipelineCapacityOf,
+  SPLIT_SOURCE_RENDER_FIELDS,
 } from './protocol';
-import { forwardRenderBackend } from './render-backend';
 import type { RenderWorkerConnection } from './render-worker-browser-channel';
 import {
   openRenderWorker,
@@ -509,11 +511,10 @@ export class SourceRenderWorker {
         failurePending = true;
         // A Host frame may already own simulation credit while the lost
         // receiver is still retiring. Keep its admission open until recovery settles.
-        if (ready && recoverable && !this.disposed) {
+        if (ready && recoverable && !this.disposed)
           this.readyWait = new Promise((resolve) => {
             this.resolveReady = resolve;
           });
-        }
         const meshReleaseUnconfirmed = this.meshResidency.requiresRetirementAcknowledgement;
         const finish = (
           unconfirmed: boolean,
@@ -572,12 +573,11 @@ export class SourceRenderWorker {
         }
         finish(meshReleaseUnconfirmed);
       };
-      if (this.init.startupTimeoutMs !== null) {
+      if (this.init.startupTimeoutMs !== null)
         this.deadline = setTimeout(
           () => failure('Render Worker initialization timed out'),
           this.init.startupTimeoutMs,
         );
-      }
       const acceptsSceneMessages = (): boolean => !this.disposed && !failurePending;
       worker.onerror = (event) => failure(event.message);
       const prepareInitialSourcePrograms = (
@@ -1033,63 +1033,27 @@ export class SourceRenderWorker {
         worldIdentity: this.world.identity,
         ...(this.init.diagnostics?.rhiCapture === true ? { rhiCapture: true } : {}),
         ...forwardGpuStub(this.init),
-        ...(this.init.diagnostics?.shadowWorkload === true ? { shadowWorkload: true } : {}),
-        ...(this.init.diagnostics?.gpuPassTiming === undefined
-          ? {}
-          : { gpuPassTiming: this.init.diagnostics.gpuPassTiming }),
-        ...(this.init.diagnostics?.featureReadOnlyDepthBatchDiagnostic === undefined
-          ? {}
-          : {
-              featureReadOnlyDepthBatchDiagnostic:
-                this.init.diagnostics.featureReadOnlyDepthBatchDiagnostic,
-            }),
-        ...(this.init.diagnostics?.gbufferBatchOrderDiagnostic === undefined
-          ? {}
-          : { gbufferBatchOrderDiagnostic: this.init.diagnostics.gbufferBatchOrderDiagnostic }),
-        ...(this.init.diagnostics?.geometryLane === undefined
-          ? {}
-          : { geometryLane: this.init.diagnostics.geometryLane }),
-        ...(this.init.diagnostics?.renderTaskYield === undefined
-          ? {}
-          : { renderTaskYield: this.init.diagnostics.renderTaskYield }),
+        ...rendererStartupFields(this.init.diagnostics, [
+          'shadowWorkload',
+          'gpuPassTiming',
+          'featureReadOnlyDepthBatchDiagnostic',
+          'gbufferBatchOrderDiagnostic',
+          'geometryLane',
+          'renderTaskYield',
+        ]),
         renderPipelineCapacity: this.publicationCapacity,
         ...this.takeStartupPipelineLibrary(),
-        ...(this.init.viewportHitWarmup === true ? { viewportHitWarmup: true } : {}),
-        ...(this.init.backgroundPipelineLibraryConcurrency === undefined
-          ? {}
-          : {
-              backgroundPipelineLibraryConcurrency: this.init.backgroundPipelineLibraryConcurrency,
-            }),
-        ...(this.init.outputColorSpace === undefined
-          ? {}
-          : { outputColorSpace: this.init.outputColorSpace }),
-        ...forwardRenderBackend(this.init),
-        ...(this.init.dynamicGeometryMeshBudgetBytes === undefined
-          ? {}
-          : { dynamicGeometryMeshBudgetBytes: this.init.dynamicGeometryMeshBudgetBytes }),
-        ...(this.init.assetBudgetBytes === undefined
-          ? {}
-          : { assetBudgetBytes: this.init.assetBudgetBytes }),
-        ...(this.init.featureTextureReadbackBudgetBytes === undefined
-          ? {}
-          : { featureTextureReadbackBudgetBytes: this.init.featureTextureReadbackBudgetBytes }),
-        ...(this.init.textureMipSkip === undefined
-          ? {}
-          : { textureMipSkip: this.init.textureMipSkip }),
-        ...(this.init.loadProgressScope === undefined
-          ? {}
-          : { loadProgressScope: this.init.loadProgressScope }),
-        ...(this.init.startup === undefined ? {} : { startup: this.init.startup }),
+        ...rendererStartupFields(this.init, [
+          ...SPLIT_SOURCE_RENDER_FIELDS,
+          'loadProgressScope',
+          'startup',
+          'bootstrapData',
+          'shaderManifestUrl',
+          'build',
+        ]),
         bootstrapUrl: this.init.bootstrapUrl,
-        ...(this.init.bootstrapData === undefined
-          ? {}
-          : { bootstrapData: this.init.bootstrapData }),
         canvas,
         identity: { source: this.source, epoch },
-        ...(this.init.shaderManifestUrl === undefined
-          ? {}
-          : { shaderManifestUrl: this.init.shaderManifestUrl }),
-        ...(this.init.build === undefined ? {} : { build: this.init.build }),
       } satisfies RenderWorkerInput,
       [canvas, hostChannel.port1, ...taskPort.transfer],
     );
@@ -1331,63 +1295,51 @@ export class SourceRenderWorker {
     if (worker === undefined || this.terrainRequests.size >= 32)
       return Promise.resolve(unavailable('session ended or request budget exhausted'));
     const requestId = ++this.nextRequestId;
-    return new Promise((resolve) => {
-      const finish = (
-        result: import('@forgeax/engine-types').Result<
-          number | undefined,
-          import('@forgeax/engine-types').TerrainError
-        >,
-      ) => {
-        clearTimeout(deadline);
-        this.terrainRequests.delete(requestId);
-        resolve(result);
-      };
-      const deadline = setTimeout(() => finish(unavailable('query deadline exceeded')), 30_000);
-      this.terrainRequests.set(requestId, { finish });
-      try {
+    return dispatchWorkerRpc({
+      timeoutMs: 30_000,
+      register: (finish) => {
+        this.terrainRequests.set(requestId, { finish });
+        return () => this.terrainRequests.delete(requestId);
+      },
+      send: () =>
         worker.postMessage({
           kind: 'terrain-height',
           requestId,
           frameId,
           request,
-        } satisfies RenderWorkerInput);
-      } catch (cause) {
-        finish(unavailable(String(cause)));
-      }
+        } satisfies RenderWorkerInput),
+      onTimeout: () => unavailable('query deadline exceeded'),
+      onSendError: (cause) => unavailable(String(cause)),
     });
   }
   private receiveResourceControl(message: RenderWorkerOutput): boolean {
-    if (message.kind === 'viewport-hit-result') {
-      if (
-        message.identity.source === this.source &&
-        message.identity.epoch === this.epoch &&
-        message.requestId === this.viewportHitRequest?.id
-      )
-        this.viewportHitRequest.finish(message.result);
-      return true;
+    switch (message.kind) {
+      case 'viewport-hit-result':
+        if (
+          message.identity.source === this.source &&
+          message.identity.epoch === this.epoch &&
+          message.requestId === this.viewportHitRequest?.id
+        )
+          this.viewportHitRequest.finish(message.result);
+        return true;
+      case 'closed-level-selection-result':
+        this.closedLevelRows.receiveSelection(message);
+        return true;
+      case 'closed-level-rows-result':
+        this.closedLevelRows.receive(message);
+        return true;
+      case 'mesh-reserved':
+      case 'mesh-ready':
+      case 'mesh-retired':
+      case 'mesh-released':
+        this.meshResidency.receive(message);
+        return true;
+      case 'configuration-result':
+        this.configurationRequests.receive(message);
+        return true;
+      default:
+        return false;
     }
-    if (message.kind === 'closed-level-selection-result') {
-      this.closedLevelRows.receiveSelection(message);
-      return true;
-    }
-    if (message.kind === 'closed-level-rows-result') {
-      this.closedLevelRows.receive(message);
-      return true;
-    }
-    if (
-      message.kind === 'mesh-reserved' ||
-      message.kind === 'mesh-ready' ||
-      message.kind === 'mesh-retired' ||
-      message.kind === 'mesh-released'
-    ) {
-      this.meshResidency.receive(message);
-      return true;
-    }
-    if (message.kind === 'configuration-result') {
-      this.configurationRequests.receive(message);
-      return true;
-    }
-    return false;
   }
   private readonly configurationRequests = new ConfigurationRequests();
   async applyConfiguration(plan: EngineStartupPlan, previousRevision: number) {
@@ -1400,8 +1352,6 @@ export class SourceRenderWorker {
         sourceMaterialProgramDemand(plan.rendering.profile),
       ) === true
     ) {
-      // Render applies configuration after its already posted draws. A packet
-      // parked on byte credit must join that earlier draw sequence as well.
       try {
         await this.pendingPublicationTransfer;
       } catch {
@@ -1430,31 +1380,28 @@ export class SourceRenderWorker {
     const worker = this.worker;
     if (worker === undefined) return Promise.reject(new Error('Render Worker session ended'));
     const requestId = ++this.nextRequestId;
-    return new Promise((resolve, reject) => {
-      const remove = () => {
-        clearTimeout(deadline);
-        this.boundsRequests.delete(requestId);
-      };
-      const fail = (cause: Error) => {
-        remove();
-        reject(cause);
-      };
-      const deadline = setTimeout(
-        () => fail(new Error('Render Worker bounds request timed out')),
-        30_000,
-      );
-      this.boundsRequests.set(requestId, {
-        finish: (bounds) => {
-          remove();
-          resolve(bounds);
-        },
-        fail,
-      });
-      try {
-        worker.postMessage({ kind: 'bounds', requestId, entity } satisfies RenderWorkerInput);
-      } catch (cause) {
-        fail(cause instanceof Error ? cause : new Error(String(cause)));
-      }
+    return dispatchWorkerRpc<
+      | { readonly ok: true; readonly value: RenderSceneBounds | undefined }
+      | { readonly ok: false; readonly cause: Error }
+    >({
+      timeoutMs: 30_000,
+      register: (finish) => {
+        this.boundsRequests.set(requestId, {
+          finish: (value) => finish({ ok: true, value }),
+          fail: (cause) => finish({ ok: false, cause }),
+        });
+        return () => this.boundsRequests.delete(requestId);
+      },
+      send: () =>
+        worker.postMessage({ kind: 'bounds', requestId, entity } satisfies RenderWorkerInput),
+      onTimeout: () => ({ ok: false, cause: new Error('Render Worker bounds request timed out') }),
+      onSendError: (cause) => ({
+        ok: false,
+        cause: cause instanceof Error ? cause : new Error(String(cause)),
+      }),
+    }).then((result) => {
+      if (result.ok) return result.value;
+      throw result.cause;
     });
   }
   requestViewportHit(
@@ -1469,38 +1416,33 @@ export class SourceRenderWorker {
     this.viewportHitRequest?.finish({ kind: 'stale', reason: 'superseded-request' });
     const requestId = ++this.nextRequestId;
     const identity = { source: this.source, epoch: this.epoch };
-    return new Promise((resolve) => {
-      const finish = (result: import('@forgeax/engine-render').ViewportHitResult) => {
-        if (this.viewportHitRequest?.id !== requestId) return;
-        this.viewportHitRequest = undefined;
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', cancel);
-        resolve(result);
-      };
-      const cancel = () => {
-        try {
-          worker.postMessage({
-            kind: 'viewport-hit-cancel',
-            requestId,
-          } satisfies RenderWorkerInput);
-        } catch {
-          // The request may outlive a Worker transport that has already closed.
-        }
-        finish({ kind: 'stale', reason: 'cancelled' });
-      };
-      const timer = setTimeout(cancel, 4000);
-      this.viewportHitRequest = { id: requestId, finish };
-      signal?.addEventListener('abort', cancel, { once: true });
+    const cancel = (): import('@forgeax/engine-render').ViewportHitResult => {
       try {
+        worker.postMessage({ kind: 'viewport-hit-cancel', requestId } satisfies RenderWorkerInput);
+      } catch {}
+      return { kind: 'stale', reason: 'cancelled' };
+    };
+    return dispatchWorkerRpc({
+      timeoutMs: 4000,
+      signal,
+      register: (finish) => {
+        this.viewportHitRequest = { id: requestId, finish };
+        return () => {
+          if (this.viewportHitRequest?.id !== requestId) return false;
+          this.viewportHitRequest = undefined;
+          return true;
+        };
+      },
+      send: () =>
         worker.postMessage({
           kind: 'viewport-hit',
           requestId,
           identity,
           request,
-        } satisfies RenderWorkerInput);
-      } catch {
-        finish({ kind: 'unavailable', reason: 'transport' });
-      }
+        } satisfies RenderWorkerInput),
+      onTimeout: cancel,
+      onAbort: cancel,
+      onSendError: () => ({ kind: 'unavailable', reason: 'transport' }),
     });
   }
   observeNextGeometry(
@@ -1530,40 +1472,38 @@ export class SourceRenderWorker {
     const id = ++this.nextRequestId;
     const cancelKind = kind === 'geometry' ? 'geometry-observe-cancel' : 'hdr-observe-cancel';
     const nextKind = kind === 'geometry' ? 'geometry-observe-next' : 'hdr-observe-next';
-    return new Promise((resolve) => {
-      const finish = (result: R) => {
-        if (requests[kind]?.id !== id) return;
-        delete requests[kind];
-        clearTimeout(timer);
-        options.signal?.removeEventListener('abort', cancel);
-        resolve(
-          this.worker === worker && this.epoch === epoch && !this.disposed
-            ? result
-            : rendererInspectionFailure('stale-session'),
-        );
-      };
-      const abandon = (reason: 'cancelled' | 'timeout') => {
-        try {
-          worker.postMessage({ kind: cancelKind, requestId: id } satisfies RenderWorkerInput);
-        } finally {
-          finish(rendererInspectionFailure(reason));
-        }
-      };
-      const cancel = () => abandon('cancelled');
-      const timer = setTimeout(() => abandon('timeout'), 30000);
-      requests[kind] = { id, finish };
-      options.signal?.addEventListener('abort', cancel, { once: true });
+    const abandon = (reason: 'cancelled' | 'timeout'): R => {
       try {
+        worker.postMessage({ kind: cancelKind, requestId: id } satisfies RenderWorkerInput);
+      } catch {}
+      return rendererInspectionFailure(reason);
+    };
+    return dispatchWorkerRpc<R>({
+      timeoutMs: 30_000,
+      signal: options.signal,
+      register: (finish) => {
+        requests[kind] = { id, finish };
+        return () => {
+          if (requests[kind]?.id !== id) return false;
+          delete requests[kind];
+          return true;
+        };
+      },
+      send: () =>
         worker.postMessage({
           kind: nextKind,
           requestId: id,
           identity: { source: this.source, epoch },
           worldIdentity: this.world.identity,
-        } satisfies RenderWorkerInput);
-      } catch (error) {
-        finish(rendererInspectionFailure('transport', error));
-      }
-    });
+        } satisfies RenderWorkerInput),
+      onTimeout: () => abandon('timeout'),
+      onAbort: () => abandon('cancelled'),
+      onSendError: (error) => rendererInspectionFailure('transport', error),
+    }).then((result) =>
+      this.worker === worker && this.epoch === epoch && !this.disposed
+        ? result
+        : rendererInspectionFailure('stale-session'),
+    );
   }
   private matchesSourceWorld(
     message: Pick<
@@ -1612,55 +1552,40 @@ export class SourceRenderWorker {
     if (this.inspectionRequests.size >= 32)
       return Promise.resolve(rendererInspectionFailure('request-limit'));
     const requestId = ++this.nextRequestId;
-    return new Promise((resolve) => {
-      const finish = (result: ExecutionRendererInspectionResult<Partial<RenderInspection>>) => {
-        if (!this.inspectionRequests.has(requestId)) return;
-        this.inspectionRequests.delete(requestId);
-        clearTimeout(timer);
-        options.signal?.removeEventListener('abort', cancel);
-        const current =
-          this.worker === worker &&
-          this.epoch === epoch &&
-          this.world.identity === worldIdentity &&
-          !this.disposed;
-        // The child projects the requested fields before transport; the request owns K.
-        resolve(
-          (result.ok && !current
-            ? rendererInspectionFailure('stale-session')
-            : result) as ExecutionRendererInspectionResult<Pick<RenderInspection, K>>,
-        );
-      };
-      const cancel = () => finish(rendererInspectionFailure('cancelled'));
-      // New inspection read bound follows existing child-read policy; caller abort may close sooner.
-      const timer = setTimeout(() => finish(rendererInspectionFailure('timeout')), 30_000);
-      this.inspectionRequests.set(requestId, { finish });
-      options.signal?.addEventListener('abort', cancel, { once: true });
-      try {
+    return dispatchWorkerRpc<ExecutionRendererInspectionResult<Partial<RenderInspection>>>({
+      timeoutMs: 30_000,
+      signal: options.signal,
+      register: (finish) => {
+        this.inspectionRequests.set(requestId, { finish });
+        return () => this.inspectionRequests.delete(requestId);
+      },
+      send: () =>
         worker.postMessage({
           kind: 'inspect',
-          ...(options.fields === undefined ? {} : { fields: options.fields }),
-          ...(options.pipelineLibrary === undefined
-            ? {}
-            : { pipelineLibrary: options.pipelineLibrary }),
-          ...(options.pipelineLibraryCollection === undefined
-            ? {}
-            : { pipelineLibraryCollection: options.pipelineLibraryCollection }),
-          ...(options.pipelineLibraryLimits === undefined
-            ? {}
-            : { pipelineLibraryLimits: options.pipelineLibraryLimits }),
-          ...(options.pipelineLibraryRequestedOnly === undefined
-            ? {}
-            : { pipelineLibraryRequestedOnly: options.pipelineLibraryRequestedOnly }),
-          ...(options.runtimeRequests === undefined
-            ? {}
-            : { runtimeRequests: options.runtimeRequests }),
+          ...rendererStartupFields(options, [
+            'fields',
+            'pipelineLibrary',
+            'pipelineLibraryCollection',
+            'pipelineLibraryLimits',
+            'pipelineLibraryRequestedOnly',
+            'runtimeRequests',
+          ]),
           requestId,
           identity: { source: this.source, epoch },
           worldIdentity,
-        } satisfies RenderWorkerInput);
-      } catch (cause) {
-        finish(rendererInspectionFailure('transport', cause));
-      }
+        } satisfies RenderWorkerInput),
+      onTimeout: () => rendererInspectionFailure('timeout'),
+      onAbort: () => rendererInspectionFailure('cancelled'),
+      onSendError: (cause) => rendererInspectionFailure('transport', cause),
+    }).then((result) => {
+      const current =
+        this.worker === worker &&
+        this.epoch === epoch &&
+        this.world.identity === worldIdentity &&
+        !this.disposed;
+      return (
+        result.ok && !current ? rendererInspectionFailure('stale-session') : result
+      ) as ExecutionRendererInspectionResult<Pick<RenderInspection, K>>;
     });
   }
   readonly upload: RhiCapture['upload'] = uploadRhiTape;
@@ -1675,6 +1600,10 @@ export class SourceRenderWorker {
       options.signal?.aborted
     )
       return Promise.resolve(unavailable('Render Worker capture is unavailable or cancelled'));
+    if (!this.inspectionReady)
+      return Promise.resolve(
+        unavailable('Render Worker initialization for this session is pending'),
+      );
     if (this.captureRequest !== undefined)
       return Promise.resolve(
         err(
@@ -1685,35 +1614,33 @@ export class SourceRenderWorker {
         ),
       );
     const id = ++this.nextRequestId;
-    return new Promise((resolve) => {
-      const cancel = () => {
-        worker.postMessage({ kind: 'capture-cancel', requestId: id } satisfies RenderWorkerInput);
-        finish(
-          unavailable(
-            'Render Worker capture was cancelled or did not complete before its deadline',
-          ),
-        );
-      };
-      const deadline = setTimeout(cancel, (options.snapshotTimeoutMs ?? 30_000) + 30_000);
-      const finish = (result: CaptureResult) => {
-        if (this.captureRequest?.id !== id) return;
-        this.captureRequest = undefined;
-        clearTimeout(deadline);
-        options.signal?.removeEventListener('abort', cancel);
-        resolve(result);
-      };
-      this.captureRequest = { id, finish };
-      options.signal?.addEventListener('abort', cancel, { once: true });
-      const { signal: _signal, ...configuration } = options;
-      try {
+    const { signal: _signal, ...configuration } = options;
+    const cancel = () => {
+      worker.postMessage({ kind: 'capture-cancel', requestId: id } satisfies RenderWorkerInput);
+      return unavailable(
+        'Render Worker capture was cancelled or did not complete before its deadline',
+      );
+    };
+    return dispatchWorkerRpc<CaptureResult>({
+      timeoutMs: (options.snapshotTimeoutMs ?? 30_000) + 30_000,
+      signal: options.signal,
+      register: (finish) => {
+        this.captureRequest = { id, finish };
+        return () => {
+          if (this.captureRequest?.id !== id) return false;
+          this.captureRequest = undefined;
+          return true;
+        };
+      },
+      send: () =>
         worker.postMessage({
           kind: 'capture',
           requestId: id,
           options: configuration,
-        } satisfies RenderWorkerInput);
-      } catch (cause) {
-        finish(unavailable(String(cause)));
-      }
+        } satisfies RenderWorkerInput),
+      onTimeout: cancel,
+      onAbort: cancel,
+      onSendError: (cause) => unavailable(String(cause)),
     });
   }
   private receiveGpuPassTiming(

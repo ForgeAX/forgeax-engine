@@ -8,6 +8,7 @@ import { VIEW_WORKSPACE_TAB_ID } from '@forgeax/view-workspace-core/contract';
 import { selectWorkspaceSceneSurfaceTarget } from '@forgeax/view-workspace-core/resource-open';
 import { createWorkspaceStateReader } from '@forgeax/view-workspace-core/workspace-state';
 import { t, subscribeLocale } from './i18n/index.ts';
+import { mountSceneLighting } from './scene-lighting.ts';
 
 // Lucide 0.460.0 icon geometry, kept local because the Engine-pinned workspace lockfile cannot be changed by View.
 const iconPaths = {
@@ -340,8 +341,11 @@ export function mountPlayToolbar({ document, element, client }: { document: Docu
         render();
       });
   };
-  toolbar.append(outputButton, status);
+  toolbar.append(outputButton);
+  const lighting = mountSceneLighting({ document, toolbar, client });
+  toolbar.append(status);
   const render = () => {
+    lighting.sync(state);
     toolbar.setAttribute('aria-label', t('viewport.execution'));
     navHint.textContent = t('viewport.navigation');
     outputButton.setAttribute('aria-label', t('viewport.outputMode'));
@@ -411,5 +415,5 @@ export function mountPlayToolbar({ document, element, client }: { document: Docu
   const unsubscribeLocale = subscribeLocale(render);
   render();
   return { surface,
-    dispose() { disposed = true; closeOutputMenu(); win?.removeEventListener?.('pointerdown', onOutsidePointer); win?.removeEventListener?.('keydown', onEscapeKey); playRequest?.abort(); outputRequest?.abort(); unsubscribe(); unsubscribeLocale(); toolbar.remove(); surface.remove(); } };
+    dispose() { disposed = true; lighting.dispose(); closeOutputMenu(); win?.removeEventListener?.('pointerdown', onOutsidePointer); win?.removeEventListener?.('keydown', onEscapeKey); playRequest?.abort(); outputRequest?.abort(); unsubscribe(); unsubscribeLocale(); toolbar.remove(); surface.remove(); } };
 }

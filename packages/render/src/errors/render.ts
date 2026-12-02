@@ -1,18 +1,3 @@
-// @forgeax/engine-render -- render cluster error classes.
-//
-// feat-20260704-runtime-tier1-decomposition M2 / w8 (D-3): the monolithic
-// errors.ts RuntimeErrorCode / RuntimeError top-level aggregate unions are
-// decomposed into five per-cluster files (render / asset / skin / recover /
-// environment). Each cluster owns a closed *ErrorCode code union + a closed
-// *Error class union; error class names, .code literals, and .detail shapes
-// are preserved byte-for-byte (OOS-4: zero semantic change).
-//
-// The render cluster holds the shadow / HDRP cluster-forward + deferred /
-// g-buffer / point-shadow-atlas / video-upload / vertex-storage-buffer render
-// path errors. ShadowInvalidConfigError is consumed by the DirectionalLight /
-// SpotLight / PointLightShadow component validators (forward cross-directory
-// import, no cycle -- research Finding C2).
-
 import type {
   RenderSurfaceFailureDetail,
   SurfaceFailureCode,
@@ -40,12 +25,12 @@ import type {
 } from '../temporal/scene-data';
 import type { TransmissionCapabilityFact } from '../transmission/backdrop';
 import type { CloudLayerError } from './cloud';
+import { defineDetailError, defineRenderError, defineStaticError } from './factory';
 import type { RecoveryOutcome, RecoveryPhase } from './recover';
 import type { SceneSdfUnavailableError } from './scene-sdf';
 
 // Public render errors keep one machine-readable order: closed `code`,
-// expected state, actionable `hint`, then typed `detail`. Consumers branch on
-// that shape and never use Error.message as a protocol.
+// expected state, actionable `hint`, then typed `detail`.
 
 export type {
   AutoExposureCapabilityUnavailableDetail,
@@ -82,18 +67,13 @@ export interface LifecycleConstructionFailureDetail {
   readonly receipt: DeviceScopeReceipt;
 }
 
-export class LifecycleConstructionError extends Error {
-  readonly code = 'lifecycle-construction-failed' as const;
-  readonly expected = 'all DeviceScope resources establish and terminate in order';
-  readonly hint = 'inspect detail and cleanupFailures, then recover or rebuild the DeviceScope';
-  readonly detail: LifecycleConstructionFailureDetail;
-
-  constructor(detail: LifecycleConstructionFailureDetail) {
-    super(`lifecycle-construction-failed: ${detail.resourceKind} lifecycle transaction failed`);
-    this.name = 'LifecycleConstructionError';
-    this.detail = detail;
-  }
-}
+export class LifecycleConstructionError extends defineDetailError(
+  'lifecycle-construction-failed',
+  (detail: LifecycleConstructionFailureDetail) =>
+    `lifecycle-construction-failed: ${detail.resourceKind} lifecycle transaction failed`,
+  'all DeviceScope resources establish and terminate in order',
+  'inspect detail and cleanupFailures, then recover or rebuild the DeviceScope',
+) {}
 
 const SURFACE_FAILURE_POLICY: Readonly<
   Record<SurfaceFailureCode, { readonly expected: string; readonly hint: string }>
@@ -131,9 +111,7 @@ export class RenderSurfaceError<
 
   constructor(code: Code, detail: RenderSurfaceFailureDetail) {
     const policy = SURFACE_FAILURE_POLICY[code];
-    if (policy === undefined) {
-      throw new Error(`unknown render surface failure code: ${code}`);
-    }
+    if (policy === undefined) throw new Error(`unknown render surface failure code: ${code}`);
     super(`[RenderSurfaceError ${code}] expected: ${policy.expected}; hint: ${policy.hint}`);
     this.name = 'RenderSurfaceError';
     this.code = code;
@@ -167,25 +145,15 @@ export interface LightResourceUnavailableDetail {
   readonly reason: LightResourceFailureReason;
 }
 
-export class LightResourceUnavailableError extends Error {
-  readonly code = 'light-resource-unavailable' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: LightResourceUnavailableDetail;
-
-  constructor(
-    detail: LightResourceUnavailableDetail,
-    expected: string,
-    actual: string,
-    hint: string,
-  ) {
-    super(`light-resource-unavailable: ${detail.feature} ${actual}`);
-    this.name = 'LightResourceUnavailableError';
-    this.expected = expected;
-    this.hint = hint;
-    this.detail = detail;
-  }
-}
+export class LightResourceUnavailableError extends defineRenderError(
+  'light-resource-unavailable',
+  (detail: LightResourceUnavailableDetail, expected: string, actual: string, hint: string) => ({
+    message: `light-resource-unavailable: ${detail.feature} ${actual}`,
+    expected,
+    hint,
+    detail,
+  }),
+) {}
 
 export function createLightResourceUnavailable(input: {
   readonly entity: number;
@@ -215,26 +183,16 @@ export interface TemporalFrameSubmitDetail {
   readonly reason: 'queue-submit-failed';
 }
 
-export class TemporalFrameSubmitError extends Error {
-  readonly code = 'temporal-frame-submit-rejected' as const;
-  readonly expected = 'the staged frame is accepted by queue.submit before temporal facts advance';
-  readonly hint = 'inspect the queue submission and retry the frame after the device is available';
-  readonly detail: TemporalFrameSubmitDetail;
+export class TemporalFrameSubmitError extends defineRenderError(
+  'temporal-frame-submit-rejected',
+  'the staged frame is accepted by queue.submit before temporal facts advance',
+  'inspect the queue submission and retry the frame after the device is available',
+  (reason: 'queue-submit-failed'): readonly [string, TemporalFrameSubmitDetail] => [
+    `temporal-frame-submit-rejected: ${reason}`,
+    { reason },
+  ],
+) {}
 
-  constructor(reason: 'queue-submit-failed') {
-    super(`temporal-frame-submit-rejected: ${reason}`);
-    this.name = 'TemporalFrameSubmitError';
-    this.detail = { reason };
-  }
-}
-// ── ShadowInvalidConfigError ──────────────────────────────────────────────
-
-/**
- * Detail for `RenderErrorCode 'shadow-invalid-config'`.
- *
- * The four fields are the only recovery surface: AI users read the invalid
- * field, actual value, structured bound, and reason without parsing prose.
- */
 export type ShadowInvalidConfigBound =
   | { readonly kind: 'range'; readonly min: number; readonly max: number }
   | { readonly kind: 'lower-bound'; readonly operator: '>' | '>='; readonly value: number }
@@ -245,37 +203,6 @@ export interface ShadowInvalidConfigDetail {
   readonly actual: number;
   readonly bound: ShadowInvalidConfigBound;
   readonly reason: string;
-}
-
-/**
- * Structured error for shadow component config validation failures.
- *
- * Emitted by Directional, Point, and Spot shadow validation. All three
- * component owners share this error class so `switch (err.code)` on
- * `RenderErrorCode` needs one branch (charter P4 — closed-union SSOT).
- * Four-field surface:
- *   - `.code = 'shadow-invalid-config'` (closed RenderErrorCode)
- *   - `.expected` — expected-state description (programmatic predicate form)
- *   - `.hint` — actionable recovery guidance (imperative; AI users paste into
- *     spawn calls).
- *   - `.detail = { field, actual, bound, reason }` — structured values.
- */
-export class ShadowInvalidConfigError extends Error {
-  readonly code = 'shadow-invalid-config' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: ShadowInvalidConfigDetail;
-
-  constructor(field: string, actual: number, bound: ShadowInvalidConfigBound, reason?: string) {
-    const resolvedReason = reason ?? shadowBoundReason(bound);
-    const expected = shadowBoundExpected(field, bound);
-    const hint = `set ${field} to ${resolvedReason}; got ${actual}`;
-    super(`shadow component .${field} is invalid: ${resolvedReason}; got ${actual}`);
-    this.name = 'ShadowInvalidConfigError';
-    this.hint = hint;
-    this.expected = expected;
-    this.detail = { field, actual, bound, reason: resolvedReason };
-  }
 }
 
 function shadowBoundExpected(field: string, bound: ShadowInvalidConfigBound): string {
@@ -300,263 +227,128 @@ function shadowBoundReason(bound: ShadowInvalidConfigBound): string {
   }
 }
 
-// ── EquirectProjectionFailedError ────────────────────────────────────────────
+/** Structured error for Directional, Point, and Spot shadow component validation. */
+export class ShadowInvalidConfigError extends defineRenderError(
+  'shadow-invalid-config',
+  (field: string, actual: number, bound: ShadowInvalidConfigBound, reason?: string) => {
+    const resolvedReason = reason ?? shadowBoundReason(bound);
+    return {
+      message: `shadow component .${field} is invalid: ${resolvedReason}; got ${actual}`,
+      expected: shadowBoundExpected(field, bound),
+      hint: `set ${field} to ${resolvedReason}; got ${actual}`,
+      detail: { field, actual, bound, reason: resolvedReason } as ShadowInvalidConfigDetail,
+    };
+  },
+) {}
 
-/**
- * Detail for `RenderErrorCode 'equirect-projection-failed'`.
- *
- * Emitted when the equirect-to-cubemap IBL projection fails for the equirect
- * handle referenced by a `Skylight` / `SkyboxBackground` component. The handle
- * id is carried so AI users can trace which equirect source failed projection.
- * Degradation: the record arm records `status:'failed'`, binds the white-cube
- * fallback, fires this error ONCE, and does NOT retry the projection.
- *
- * feat-20260630 D-5: structured error with detail carrying the handle id.
- */
-export interface EquirectProjectionFailedDetail {
-  readonly handle: number;
-  /** The projection step's own structured failure, e.g. `invalid-source-format`. */
-  readonly cause: EquirectProjectionFailureCause;
-}
-
-/** The asset or RHI failure the store recorded when it marked the projection failed. */
 export interface EquirectProjectionFailureCause {
   readonly code: AssetError['code'] | RhiError['code'];
   readonly expected: string;
   readonly hint: string;
 }
 
-/**
- * Structured error for a failed equirect-to-cubemap IBL projection.
- *
- * Emitted by the record stage when the internal cubemap projection for an
- * equirect handle returns a failure (or records `status:'failed'`). Four-field
- * surface per AGENTS.md error model:
- *   - `.code = 'equirect-projection-failed'` (closed RenderErrorCode)
- *   - `.expected` — equirect-to-cubemap projection + IBL precompute succeeds
- *   - `.hint` — declare `Skylight{equirect}` with a valid HDR equirect source;
- *     check `device.caps.rgba16floatRenderable`. The projection is internal —
- *     there is no user upload call to retry
- *   - `.detail = { handle, cause }` — the equirect handle id and the recorded
- *     asset/RHI failure (`cause.code`, e.g. `invalid-source-format`)
- */
-export class EquirectProjectionFailedError extends Error {
-  readonly code = 'equirect-projection-failed' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: EquirectProjectionFailedDetail;
-
-  constructor(handle: number, cause: EquirectProjectionFailureCause) {
-    const expected = `equirect handle ${handle} projects to a GPU cubemap + IBL precompute`;
-    const hint =
-      `equirect handle ${handle} referenced by Skylight/SkyboxBackground failed projection with ` +
-      `${cause.code} (${cause.hint}); fix detail.cause, then declare Skylight/SkyboxBackground with a new ` +
-      `equirect handle. The projection is internal (no user upload call); the record arm does not retry`;
-    super(`equirect handle ${handle} cubemap projection failed: ${cause.code}`);
-    this.name = 'EquirectProjectionFailedError';
-    this.expected = expected;
-    this.hint = hint;
-    this.detail = {
-      handle,
-      cause: { code: cause.code, expected: cause.expected, hint: cause.hint },
-    };
-  }
+export interface EquirectProjectionFailedDetail {
+  readonly handle: number;
+  readonly cause: EquirectProjectionFailureCause;
 }
 
-// ── StandardClusterTransportUnavailableError ───────────────────────────────
+export class EquirectProjectionFailedError extends defineRenderError(
+  'equirect-projection-failed',
+  (handle: number, cause: EquirectProjectionFailureCause) => ({
+    message: `equirect handle ${handle} cubemap projection failed: ${cause.code}`,
+    expected: `equirect handle ${handle} projects to a GPU cubemap + IBL precompute`,
+    hint:
+      `equirect handle ${handle} referenced by Skylight/SkyboxBackground failed projection with ` +
+      `${cause.code} (${cause.hint}); fix detail.cause, then declare Skylight/SkyboxBackground with a new ` +
+      `equirect handle. The projection is internal (no user upload call); the record arm does not retry`,
+    detail: {
+      handle,
+      cause: { code: cause.code, expected: cause.expected, hint: cause.hint },
+    } as EquirectProjectionFailedDetail,
+  }),
+) {}
 
 export interface StandardClusterTransportUnavailableDetail {
   readonly requested: number;
   readonly admitted: 0;
 }
 
-/**
- * Structured capability refusal. Standard never turns an unproven transport
- * into a smaller direct-light lane; the caller receives the exact requested
- * local-light count and an admitted count of zero.
- */
-export class StandardClusterTransportUnavailableError extends Error {
-  readonly code = 'standard-cluster-transport-unavailable' as const;
-  readonly expected = 'all requested local lights have a proven Cluster transport';
-  readonly hint: string;
-  readonly detail: StandardClusterTransportUnavailableDetail;
-
-  constructor(
+export class StandardClusterTransportUnavailableError extends defineRenderError(
+  'standard-cluster-transport-unavailable',
+  'all requested local lights have a proven Cluster transport',
+  'enable a proven Cluster storage transport before drawing',
+  (
     requested: number,
-    hint = 'enable a proven Cluster storage transport before drawing',
-  ) {
-    super(`Standard Cluster transport unavailable for ${requested} local lights`);
-    this.name = 'StandardClusterTransportUnavailableError';
-    this.hint = hint;
-    this.detail = { requested, admitted: 0 };
-  }
-}
-
-// ── StandardProfileInvalidError ───────────────────────────────────────────
+    hint: string = 'enable a proven Cluster storage transport before drawing',
+  ) => ({
+    message: `Standard Cluster transport unavailable for ${requested} local lights`,
+    hint,
+    detail: { requested, admitted: 0 } as StandardClusterTransportUnavailableDetail,
+  }),
+) {}
 
 export interface StandardProfileInvalidDetail {
   readonly field: string;
   readonly actual: unknown;
 }
 
-/** Structured validation failure for the single Standard profile surface. */
-export class StandardProfileInvalidError extends Error {
-  readonly code = 'standard-profile-invalid' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: StandardProfileInvalidDetail;
+export class StandardProfileInvalidError extends defineRenderError(
+  'standard-profile-invalid',
+  (message: string, detail?: StandardProfileInvalidDetail) => {
+    const resolved = detail ?? { field: 'profile', actual: message };
+    const isGrid = resolved.field === 'clusterGrid';
+    return {
+      message,
+      expected: isGrid
+        ? 'clusterGrid.{x,y,z} each positive integer in [1, 64]'
+        : 'StandardProfile contains only supported fields and values',
+      hint: isGrid
+        ? 'set clusterGrid.x, clusterGrid.y, and clusterGrid.z to positive integers in [1, 64]'
+        : 'repair the Standard profile fields and retry setProfile',
+      detail: resolved,
+    };
+  },
+) {}
 
-  constructor(message: string, detail?: StandardProfileInvalidDetail) {
-    super(message);
-    this.name = 'StandardProfileInvalidError';
-    this.detail = detail ?? { field: 'profile', actual: message };
-    if (this.detail.field === 'clusterGrid') {
-      this.expected = 'clusterGrid.{x,y,z} each positive integer in [1, 64]';
-      this.hint =
-        'set clusterGrid.x, clusterGrid.y, and clusterGrid.z to positive integers in [1, 64]';
-    } else {
-      this.expected = 'StandardProfile contains only supported fields and values';
-      this.hint = 'repair the Standard profile fields and retry setProfile';
-    }
-  }
-}
+export class PointShadowAtlasUninitializedError extends defineStaticError(
+  'point-shadow-atlas-uninitialized',
+  'ShadowAtlas.faceView called before ensure(); the cube_array texture is not allocated',
+  'ShadowAtlas.ensure() invoked before faceView()',
+  'Gate faceView on isAllocated() or call ensure() once in the per-frame extract step before iterating face views',
+) {}
 
-// ── PointShadowAtlasUninitializedError ─────────────────────────────────────
-
-/**
- * Structured error for `ShadowAtlas.faceView` called before `ensure()`
- * allocated the cube_array texture. Replaces the prior bare
- * `throw new Error()` (Round-2 F-4: P3 closed-union compliance).
- *
- *   - `.code = 'point-shadow-atlas-uninitialized'`
- *   - `.expected` — call `ensure()` before iterating face views
- *   - `.hint` — gate `faceView` on `isAllocated()` or call `ensure()` once
- *     in the per-frame extract step before recording the 6 x N caster passes
- *   - `.detail = undefined` (no per-call data needed)
- */
-export class PointShadowAtlasUninitializedError extends Error {
-  readonly code = 'point-shadow-atlas-uninitialized' as const;
-  readonly expected: string;
-  readonly hint: string;
-
-  constructor() {
-    const expected = 'ShadowAtlas.ensure() invoked before faceView()';
-    const hint =
-      'Gate faceView on isAllocated() or call ensure() once in the per-frame extract step before iterating face views';
-    super('ShadowAtlas.faceView called before ensure(); the cube_array texture is not allocated');
-    this.name = 'PointShadowAtlasUninitializedError';
-    this.expected = expected;
-    this.hint = hint;
-  }
-}
-
-// ── PointShadowAtlasBoundsViolationError ───────────────────────────────────
-
-/**
- * Detail for `RenderErrorCode 'point-shadow-atlas-bounds-violation'`.
- *
- * Emitted by `ShadowAtlas.faceView` when `layer` falls outside `[0, layers)`
- * or `face` falls outside `[0, 6)`. Both axes are reported as
- * `{ axis, value, max }` so AI users discriminate without parsing the message.
- */
 export interface PointShadowAtlasBoundsViolationDetail {
   readonly axis: 'layer' | 'face';
   readonly value: number;
   readonly max: number;
 }
 
-/**
- * Structured error for `ShadowAtlas.faceView(layer, face)` arguments outside
- * the allocated atlas range. Replaces the prior bare `throw new Error()`
- * (Round-2 F-4: P3 closed-union compliance).
- *
- *   - `.code = 'point-shadow-atlas-bounds-violation'`
- *   - `.expected` — `0 <= layer < layers && 0 <= face < 6`
- *   - `.hint` — clamp `shadowAtlasLayer` or face index before calling
- *     `faceView`; the layer cap is the renderer-owned ShadowAtlas capacity
- *   - `.detail = { axis, value, max }` — discriminates layer vs face
- */
-export class PointShadowAtlasBoundsViolationError extends Error {
-  readonly code = 'point-shadow-atlas-bounds-violation' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: PointShadowAtlasBoundsViolationDetail;
-
-  constructor(axis: 'layer' | 'face', value: number, max: number) {
-    const expected = `0 <= ${axis} < ${max}`;
-    const hint =
+export class PointShadowAtlasBoundsViolationError extends defineRenderError(
+  'point-shadow-atlas-bounds-violation',
+  (axis: 'layer' | 'face', value: number, max: number) => ({
+    message: `ShadowAtlas.faceView ${axis} out of range: ${value} (must be in [0, ${max}))`,
+    expected: `0 <= ${axis} < ${max}`,
+    hint:
       axis === 'layer'
         ? `clamp PointLight.shadowAtlasLayer to [0, ${max}); the cap on layers equals PointLightShadow cardinality (4)`
-        : `clamp face index to [0, ${max}); cube faces are indexed 0..5 in +X/-X/+Y/-Y/+Z/-Z order`;
-    super(`ShadowAtlas.faceView ${axis} out of range: ${value} (must be in [0, ${max}))`);
-    this.name = 'PointShadowAtlasBoundsViolationError';
-    this.expected = expected;
-    this.hint = hint;
-    this.detail = { axis, value, max };
-  }
-}
+        : `clamp face index to [0, ${max}); cube faces are indexed 0..5 in +X/-X/+Y/-Y/+Z/-Z order`,
+    detail: { axis, value, max } as PointShadowAtlasBoundsViolationDetail,
+  }),
+) {}
 
-// ── VideoUploadUnsupportedError ─────────────────────────────────────────
+export class VideoUploadUnsupportedError extends defineStaticError(
+  'video-upload-unsupported',
+  'video upload unsupported — no host video source for this VideoPlayer',
+  'a host video source for the VideoPlayer entity; both the copy path and zero-copy importExternalTexture read it',
+  'register a VideoSourceProvider that returns the HTMLVideoElement or VideoFrame for this entity, or render a static texture instead',
+) {}
 
-/**
- * Structured error for `RenderErrorCode 'video-upload-unsupported'`
- * (feat-20260623-world-space-video-asset M3 / w11 — AC-10).
- *
- * Fired once per loss episode by the per-frame record stage
- * (`videoTextureView`) when a VideoPlayer entity has no host video source:
- * neither the copy path nor zero-copy `importExternalTexture` can run. The
- * last good (or default) view stays bound so the draw survives.
- *   - `.code = 'video-upload-unsupported'`
- *   - `.expected` — a host video source (both upload paths read it)
- *   - `.hint` — actionable recovery: register a VideoSourceProvider or use a static texture
- *   - `.detail` — undefined (no narrowed detail variant)
- */
-export class VideoUploadUnsupportedError extends Error {
-  readonly code = 'video-upload-unsupported' as const;
-  readonly expected: string;
-  readonly hint: string;
-
-  constructor() {
-    const expected =
-      'a host video source for the VideoPlayer entity; both the copy path and zero-copy importExternalTexture read it';
-    const hint =
-      'register a VideoSourceProvider that returns the HTMLVideoElement or VideoFrame for this entity, or render a static texture instead';
-    super('video upload unsupported — no host video source for this VideoPlayer');
-    this.name = 'VideoUploadUnsupportedError';
-    this.expected = expected;
-    this.hint = hint;
-  }
-}
-
-// ── VertexStorageBufferUnavailableError ─────────────────────────────────
-
-/**
- * Structured error for missing vertex-stage storage buffer capability.
- *
- * Emitted at createRenderer time (cap-gate).
- *   - `.code = 'vertex-storage-buffer-unavailable'`
- *   - `.expected` — device.caps supports vertex-stage storage buffer
- *   - `.hint` — switch to a WebGPU adapter with vertex storage buffer support or use uniform-buffer fallback (OOS-uniform-palette)
- *   - `.detail` — undefined (no narrowed detail variant)
- */
-export class VertexStorageBufferUnavailableError extends Error {
-  readonly code = 'vertex-storage-buffer-unavailable' as const;
-  readonly expected: string;
-  readonly hint: string;
-
-  constructor() {
-    const expected =
-      'device.caps supports vertex-stage storage buffer (maxStorageBuffersPerShaderStage >= 1)';
-    const hint =
-      'this device does not support vertex-stage storage buffers; skinning requires vertex-stage storage buffer access (OOS-uniform-palette fallback not implemented)';
-    super('vertex-stage storage buffer unavailable — skinning cannot operate');
-    this.name = 'VertexStorageBufferUnavailableError';
-    this.expected = expected;
-    this.hint = hint;
-  }
-}
-
-// ── VertexColorVariantConflictError ───────────────────────────────────────
+export class VertexStorageBufferUnavailableError extends defineStaticError(
+  'vertex-storage-buffer-unavailable',
+  'vertex-stage storage buffer unavailable — skinning cannot operate',
+  'device.caps supports vertex-stage storage buffer (maxStorageBuffersPerShaderStage >= 1)',
+  'this device does not support vertex-stage storage buffers; skinning requires vertex-stage storage buffer access (OOS-uniform-palette fallback not implemented)',
+) {}
 
 export interface VertexColorVariantConflictDetail {
   readonly authored: true;
@@ -564,137 +356,79 @@ export interface VertexColorVariantConflictDetail {
   readonly projected: boolean;
 }
 
-/** The authored color axis disagrees with the canonical geometry projection. */
-export class VertexColorVariantConflictError extends Error {
-  readonly code = 'vertex-color-variant-conflict' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: VertexColorVariantConflictDetail;
-
-  constructor(authoredValue: string, projected: boolean) {
+export class VertexColorVariantConflictError extends defineRenderError(
+  'vertex-color-variant-conflict',
+  (authoredValue: string, projected: boolean) => {
     const expected = `VERTEX_COLOR_AVAILABLE=${projected ? 'true' : 'false'}`;
-    const hint =
-      'derive the shader variant from the mesh VertexLayoutProjection; COLOR_0 presence is a geometry fact';
-    super(`authored vertex-color variant ${authoredValue} disagrees with projected ${expected}`);
-    this.name = 'VertexColorVariantConflictError';
-    this.expected = expected;
-    this.hint = hint;
-    this.detail = { authored: true, authoredValue, projected };
-  }
-}
+    return {
+      message: `authored vertex-color variant ${authoredValue} disagrees with projected ${expected}`,
+      expected,
+      hint: 'derive the shader variant from the mesh VertexLayoutProjection; COLOR_0 presence is a geometry fact',
+      detail: { authored: true, authoredValue, projected } as VertexColorVariantConflictDetail,
+    };
+  },
+) {}
 
-// ── Skin palette/material validation errors ────────────────────────────────
-
-/** Detail for a palette buffer that exceeds the device storage limit. */
 export interface SkinPaletteOverflowDetail {
   readonly requestedBytes: number;
   readonly limit: number;
 }
 
-/**
- * Structured render error for a skin palette allocation that exceeds the
- * device storage-buffer binding limit. The allocator that emits this error
- * lives in render, so the error belongs to the render union rather than the
- * renderer-independent skinning binding package.
- */
-export class SkinPaletteOverflowError extends Error {
-  readonly code = 'skin-palette-overflow' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: SkinPaletteOverflowDetail;
+export class SkinPaletteOverflowError extends defineRenderError(
+  'skin-palette-overflow',
+  (requestedBytes: number, limit: number) => ({
+    message: `skin palette buffer needs ${requestedBytes} B, exceeds device limit ${limit} B`,
+    expected: `skinned joint palette (${requestedBytes} B) fits within device.limits.maxStorageBufferBindingSize (${limit} B)`,
+    hint: 'palette buffer exceeds device maxStorageBufferBindingSize; reduce skinned entity count or split into multiple palette buffers (OOS-skin-palette-batch)',
+    detail: { requestedBytes, limit } as SkinPaletteOverflowDetail,
+  }),
+) {}
 
-  constructor(requestedBytes: number, limit: number) {
-    const expected = `skinned joint palette (${requestedBytes} B) fits within device.limits.maxStorageBufferBindingSize (${limit} B)`;
-    const hint =
-      'palette buffer exceeds device maxStorageBufferBindingSize; reduce skinned entity count or split into multiple palette buffers (OOS-skin-palette-batch)';
-    super(`skin palette buffer needs ${requestedBytes} B, exceeds device limit ${limit} B`);
-    this.name = 'SkinPaletteOverflowError';
-    this.expected = expected;
-    this.hint = hint;
-    this.detail = { requestedBytes, limit };
-  }
-}
-
-/** Detail for a recorded Skin draw outside its view's RenderQueue demand set. */
 export interface SkinDemandMissingDetail {
   readonly entityKey: number;
   readonly pass: 'main' | 'shadow';
 }
 
-/**
- * Structured render diagnostic for a CPU Skin draw whose row the view's
- * `render-skin-demand` system did not demand. Recording never composes a
- * palette late; the draw is skipped and this error reports the gap.
- */
-export class SkinDemandMissingError extends Error {
-  readonly code = 'skin-demand-missing' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: SkinDemandMissingDetail;
+export class SkinDemandMissingError extends defineRenderError(
+  'skin-demand-missing',
+  (entityKey: number, pass: 'main' | 'shadow') => ({
+    message: `Skin draw for entity ${entityKey} (world ) was not demanded for this view`,
+    expected:
+      "every CPU-recorded Skin draw belongs to its view's ViewSkinDemand set (render-skin-demand, RenderQueue)",
+    hint: `entity ${entityKey} of world  reached the ${pass} pass without a demanded Skin palette; the demand set derives from the view's ViewFrame rows and shadow casters, so a recorded row outside them means the recording selected a row its RenderQueue inputs did not name`,
+    detail: { entityKey, pass } as SkinDemandMissingDetail,
+  }),
+) {}
 
-  constructor(entityKey: number, pass: 'main' | 'shadow') {
-    const expected =
-      "every CPU-recorded Skin draw belongs to its view's ViewSkinDemand set (render-skin-demand, RenderQueue)";
-    const hint = `entity ${entityKey} of world  reached the ${pass} pass without a demanded Skin palette; the demand set derives from the view's ViewFrame rows and shadow casters, so a recorded row outside them means the recording selected a row its RenderQueue inputs did not name`;
-    super(`Skin draw for entity ${entityKey} (world ) was not demanded for this view`);
-    this.name = 'SkinDemandMissingError';
-    this.expected = expected;
-    this.hint = hint;
-    this.detail = { entityKey, pass };
-  }
-}
-
-/** Detail for a skinned entity using a non-skin material shader. */
 export interface SkinMaterialMismatchDetail {
   readonly entity: number;
   readonly actualShader: string | undefined;
 }
 
-/** Structured render error for a Skin/non-skin-material mismatch. */
-export class SkinMaterialMismatchError extends Error {
-  readonly code = 'skin-material-mismatch' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: SkinMaterialMismatchDetail;
+export class SkinMaterialMismatchError extends defineRenderError(
+  'skin-material-mismatch',
+  (entity: number, actualShader: string | undefined) => ({
+    message: `Skin / material mismatch on entity ${entity}: expected forgeax::pbr-skin, got ${actualShader ?? '<empty>'}`,
+    expected: "Skin entity's first material program module === 'forgeax::pbr-skin'",
+    hint: `entity ${entity} has Skin but the first material program module is ${actualShader ?? '<empty>'}; load the mesh via the gltf importer (cooker auto-routes 'forgeax::pbr-skin' for skinned primitives), or remove the Skin component to render the entity unskinned with Materials.standard / Materials.unlit`,
+    detail: { entity, actualShader } as SkinMaterialMismatchDetail,
+  }),
+) {}
 
-  constructor(entity: number, actualShader: string | undefined) {
-    const expected = "Skin entity's first material program module === 'forgeax::pbr-skin'";
-    const hint = `entity ${entity} has Skin but the first material program module is ${actualShader ?? '<empty>'}; load the mesh via the gltf importer (cooker auto-routes 'forgeax::pbr-skin' for skinned primitives), or remove the Skin component to render the entity unskinned with Materials.standard / Materials.unlit`;
-    super(
-      `Skin / material mismatch on entity ${entity}: expected forgeax::pbr-skin, got ${actualShader ?? '<empty>'}`,
-    );
-    this.name = 'SkinMaterialMismatchError';
-    this.expected = expected;
-    this.hint = hint;
-    this.detail = { entity, actualShader };
-  }
-}
-
-/** Detail for a pbr-skin material whose mesh lacks skin attributes. */
 export interface MaterialSkinAttrMissingDetail {
   readonly entity: number;
   readonly missing: 'skinIndex' | 'skinWeight' | 'both';
 }
 
-/** Structured render error for a pbr-skin material/mesh attribute mismatch. */
-export class MaterialSkinAttrMissingError extends Error {
-  readonly code = 'material-skin-attr-missing' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: MaterialSkinAttrMissingDetail;
-
-  constructor(entity: number, missing: 'skinIndex' | 'skinWeight' | 'both') {
-    const expected = 'pbr-skin material requires mesh.attributes.skinIndex + skinWeight';
-    const hint = `entity ${entity} uses forgeax::pbr-skin but its MeshAsset is missing ${missing}; switch the entity to a skinned glTF mesh authored with JOINTS_0 + WEIGHTS_0, or change the material to a non-skin shader via Materials.standard / Materials.unlit`;
-    super(
-      `material/skin attribute mismatch on entity ${entity}: pbr-skin material with mesh missing ${missing}`,
-    );
-    this.name = 'MaterialSkinAttrMissingError';
-    this.expected = expected;
-    this.hint = hint;
-    this.detail = { entity, missing };
-  }
-}
+export class MaterialSkinAttrMissingError extends defineRenderError(
+  'material-skin-attr-missing',
+  (entity: number, missing: 'skinIndex' | 'skinWeight' | 'both') => ({
+    message: `material/skin attribute mismatch on entity ${entity}: pbr-skin material with mesh missing ${missing}`,
+    expected: 'pbr-skin material requires mesh.attributes.skinIndex + skinWeight',
+    hint: `entity ${entity} uses forgeax::pbr-skin but its MeshAsset is missing ${missing}; switch the entity to a skinned glTF mesh authored with JOINTS_0 + WEIGHTS_0, or change the material to a non-skin shader via Materials.standard / Materials.unlit`,
+    detail: { entity, missing } as MaterialSkinAttrMissingDetail,
+  }),
+) {}
 
 export interface TransmissionCapabilityMissingDetail {
   readonly material: string;
@@ -705,13 +439,11 @@ export interface TransmissionCapabilityMissingDetail {
   readonly missing: readonly TransmissionCapabilityFact[];
 }
 
-export class TransmissionCapabilityMissingError extends Error {
-  readonly code = 'transmission-capability-missing' as const;
-  readonly expected = 'the renderer exposes the transmission capability for this material';
-  readonly hint = 'disable transmission or provide the renderer capability before drawing';
-  readonly detail: TransmissionCapabilityMissingDetail;
-
-  constructor(
+export class TransmissionCapabilityMissingError extends defineRenderError(
+  'transmission-capability-missing',
+  'the renderer exposes the transmission capability for this material',
+  'disable transmission or provide the renderer capability before drawing',
+  (
     material: string,
     stage: 'prepare' | 'record',
     evidence: {
@@ -719,55 +451,41 @@ export class TransmissionCapabilityMissingError extends Error {
       readonly format: string;
       readonly missing: readonly TransmissionCapabilityFact[];
     },
-  ) {
-    super(`transmission capability is missing for material '${material}'`);
-    this.name = 'TransmissionCapabilityMissingError';
-    this.detail = { material, capability: 'transmission', stage, ...evidence };
-  }
-}
+  ): readonly [string, TransmissionCapabilityMissingDetail] => [
+    `transmission capability is missing for material '${material}'`,
+    { material, capability: 'transmission', stage, ...evidence },
+  ],
+) {}
 
 export interface MaterialSampledTextureBudgetExceededDetail {
-  /** Stable material source handle, or -1 when the snapshot carries none. */
   readonly materialHandle: number;
   readonly limit: number;
   readonly required: number;
-  /** Authored split scalar maps that occupy the shared transmission pairs. */
   readonly conflicts: readonly string[];
 }
 
-/**
- * A Standard material cannot fit the device sampled-texture budget. Transmission
- * reports its occupied shared slots; explicitly requested DFG LUT resources fail
- * admission instead of silently substituting the fitted lighting model.
- */
-export class MaterialSampledTextureBudgetExceededError extends Error {
-  readonly code = 'material-sampled-texture-budget-exceeded' as const;
-  readonly expected = 'the material sampled-texture bindings fit the device per-stage limit';
-  readonly hint =
-    'remove optional material textures, select fitted direct multiscattering, pack shared transmission maps, or use a device with maxSampledTexturesPerShaderStage >= required';
-  readonly detail: MaterialSampledTextureBudgetExceededDetail;
-
-  constructor(detail: MaterialSampledTextureBudgetExceededDetail) {
-    super(
-      `material ${detail.materialHandle} needs ${detail.required} sampled textures with ${detail.conflicts.join(', ')}; device limit is ${detail.limit}`,
-    );
-    this.name = 'MaterialSampledTextureBudgetExceededError';
-    this.detail = detail;
-  }
-}
+export class MaterialSampledTextureBudgetExceededError extends defineDetailError(
+  'material-sampled-texture-budget-exceeded',
+  (detail: MaterialSampledTextureBudgetExceededDetail) =>
+    `material ${detail.materialHandle} needs ${detail.required} sampled textures with ${detail.conflicts.join(', ')}; device limit is ${detail.limit}`,
+  'the material sampled-texture bindings fit the device per-stage limit',
+  'remove optional material textures, select fitted direct multiscattering, pack shared transmission maps, or use a device with maxSampledTexturesPerShaderStage >= required',
+) {}
 
 // -- RenderFeature errors ---------------------------------------------------
 
-export type RenderFeatureErrorCode =
-  | 'render-feature-registration-conflict'
-  | 'render-feature-stage-failed'
-  | 'render-feature-capability-missing'
-  | 'render-feature-pass-order-conflict'
-  | 'render-feature-preparation-failed'
-  | 'render-feature-prepared-state-mismatch'
-  | 'render-feature-draw-recording-failed'
-  | 'render-feature-input-unavailable'
-  | 'render-feature-batch-incomplete';
+type RenderFeatureError =
+  | RenderFeatureRegistrationConflictError
+  | RenderFeatureStageFailedError
+  | RenderFeatureCapabilityMissingError
+  | RenderFeaturePassOrderConflictError
+  | RenderFeaturePreparationFailedError
+  | RenderFeaturePreparedStateMismatchError
+  | RenderFeatureDrawRecordingFailedError
+  | RenderFeatureInputUnavailableError
+  | RenderFeatureBatchIncompleteError;
+
+export type RenderFeatureErrorCode = RenderFeatureError['code'];
 
 export interface RenderFeatureRegistrationConflictDetail {
   readonly featureIdentity: string;
@@ -787,7 +505,6 @@ export interface RenderFeatureStageFailedDetail {
   readonly stage: RenderFeatureStage;
   readonly recovery: RenderFeatureRecovery;
   readonly cleanupFailures?: readonly RenderFeatureCleanupFailure[];
-  /** Original stage exception when the feature did not return a RenderError. */
   readonly cause?: unknown;
 }
 
@@ -809,100 +526,57 @@ export interface RenderFeaturePreparationFailedDetail {
   readonly order: number;
   readonly stage: 'prepare';
   readonly operation: string;
-  readonly resourceKind: PreparedKind;
+  readonly resourceKind: PreparedKind | 'texture-view' | 'sampler' | 'uniform-data';
   readonly resourceName: string;
   readonly reason: string;
   readonly recovery: RenderFeatureRecovery;
 }
 
-export type RenderFeaturePreparedStateMismatchDetail =
+export type RenderFeaturePreparedStateMismatchDetail = {
+  readonly featureIdentity: string;
+  readonly order: number;
+  readonly stage: 'contribute';
+  readonly operation: string;
+  readonly resourceKind: PreparedKind;
+  readonly recovery: RenderFeatureRecovery;
+} & (
+  | { readonly reason: 'missing-prepared-state'; readonly missingResource: string }
   | {
-      readonly featureIdentity: string;
-      readonly order: number;
-      readonly stage: 'contribute';
-      readonly operation: string;
-      readonly resourceKind: PreparedKind;
-      readonly reason: 'missing-prepared-state';
-      readonly missingResource: string;
-      readonly recovery: RenderFeatureRecovery;
-    }
-  | {
-      readonly featureIdentity: string;
-      readonly order: number;
-      readonly stage: 'contribute';
-      readonly operation: string;
-      readonly resourceKind: PreparedKind;
       readonly reason: 'foreign-feature';
       readonly expectedFeatureIdentity: string;
       readonly actualFeatureIdentity: string;
-      readonly recovery: RenderFeatureRecovery;
     }
   | {
-      readonly featureIdentity: string;
-      readonly order: number;
-      readonly stage: 'contribute';
-      readonly operation: string;
-      readonly resourceKind: PreparedKind;
       readonly reason: 'foreign-view';
       readonly expectedViewIdentity: string;
       readonly actualViewIdentity: string;
-      readonly recovery: RenderFeatureRecovery;
     }
   | {
-      readonly featureIdentity: string;
-      readonly order: number;
-      readonly stage: 'contribute';
-      readonly operation: string;
-      readonly resourceKind: PreparedKind;
       readonly reason: 'foreign-kind';
       readonly expectedKind: PreparedKind;
       readonly actualKind: PreparedKind;
-      readonly recovery: RenderFeatureRecovery;
     }
   | {
-      readonly featureIdentity: string;
-      readonly order: number;
-      readonly stage: 'contribute';
-      readonly operation: string;
-      readonly resourceKind: PreparedKind;
       readonly reason: 'generation-mismatch';
       readonly expectedGeneration: number;
       readonly actualGeneration: number;
-      readonly recovery: RenderFeatureRecovery;
     }
   | {
-      readonly featureIdentity: string;
-      readonly order: number;
-      readonly stage: 'contribute';
-      readonly operation: string;
-      readonly resourceKind: PreparedKind;
       readonly reason: 'device-generation-mismatch';
       readonly expectedGeneration: number;
       readonly actualGeneration: number;
-      readonly recovery: RenderFeatureRecovery;
     }
   | {
-      readonly featureIdentity: string;
-      readonly order: number;
-      readonly stage: 'contribute';
-      readonly operation: string;
-      readonly resourceKind: PreparedKind;
       readonly reason: 'layout-mismatch';
       readonly expectedLayout: string;
       readonly actualLayout: string;
-      readonly recovery: RenderFeatureRecovery;
     }
   | {
-      readonly featureIdentity: string;
-      readonly order: number;
-      readonly stage: 'contribute';
-      readonly operation: string;
-      readonly resourceKind: PreparedKind;
       readonly reason: 'format-mismatch';
       readonly expectedFormat: string;
       readonly actualFormat: string;
-      readonly recovery: RenderFeatureRecovery;
-    };
+    }
+);
 
 export interface RenderFeatureDrawRecordingFailedDetail {
   readonly featureIdentity: string;
@@ -915,10 +589,6 @@ export interface RenderFeatureDrawRecordingFailedDetail {
   readonly recovery: RenderFeatureRecovery;
 }
 
-/**
- * Why `render-feature-views` produced no Feature frame input for a recording
- * view this frame. Each reason stops that view's recording before Features.
- */
 export type RenderFeatureInputUnavailableReason =
   | 'not-prepared'
   | 'view-frame-failed'
@@ -926,31 +596,19 @@ export type RenderFeatureInputUnavailableReason =
   | 'published-feature-unimplemented';
 
 export interface RenderFeatureInputUnavailableDetail {
-  /** The view's Feature scope identity. */
   readonly view: string;
   readonly reason: RenderFeatureInputUnavailableReason;
-  /** The published Feature row this receiver does not implement. */
   readonly featureIdentity?: string;
 }
 
 export interface RenderFeatureBatchIncompleteDetail {
-  /** Installed Features whose `render-feature:<id>` system did not join the frame. */
   readonly missing: readonly string[];
 }
 
 export type RenderFeatureErrorDetailByCode = {
-  'render-feature-registration-conflict': RenderFeatureRegistrationConflictDetail;
-  'render-feature-stage-failed': RenderFeatureStageFailedDetail;
-  'render-feature-capability-missing': RenderFeatureCapabilityMissingDetail;
-  'render-feature-pass-order-conflict': RenderFeaturePassOrderConflictDetail;
-  'render-feature-preparation-failed': RenderFeaturePreparationFailedDetail;
-  'render-feature-prepared-state-mismatch': RenderFeaturePreparedStateMismatchDetail;
-  'render-feature-draw-recording-failed': RenderFeatureDrawRecordingFailedDetail;
-  'render-feature-input-unavailable': RenderFeatureInputUnavailableDetail;
-  'render-feature-batch-incomplete': RenderFeatureBatchIncompleteDetail;
+  [Failure in RenderFeatureError as Failure['code']]: Failure['detail'];
 };
 
-/** Machine-readable four-field diagnostic exposed by every feature error. */
 export type RenderFeatureErrorDescriptor = {
   [Code in RenderFeatureErrorCode]: {
     readonly code: Code;
@@ -972,102 +630,74 @@ const renderFeatureRecoveryHintByRecovery = {
   (featureIdentity: string, stage: RenderFeatureStage) => string
 >;
 
-export class RenderFeatureRegistrationConflictError extends Error {
-  readonly code = 'render-feature-registration-conflict' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: RenderFeatureRegistrationConflictDetail;
+export class RenderFeatureRegistrationConflictError extends defineRenderError(
+  'render-feature-registration-conflict',
+  (featureIdentity: string, order: number, conflictingOrder: number) => ({
+    message: `render feature registration conflict for '${featureIdentity}'`,
+    expected: `feature identity '${featureIdentity}' is unique`,
+    hint: `rename '${featureIdentity}' or remove the duplicate feature before registration`,
+    detail: {
+      featureIdentity,
+      order,
+      conflictingOrder,
+    } as RenderFeatureRegistrationConflictDetail,
+  }),
+) {}
 
-  constructor(featureIdentity: string, order: number, conflictingOrder: number) {
-    const expected = `feature identity '${featureIdentity}' is unique`;
-    const hint = `rename '${featureIdentity}' or remove the duplicate feature before registration`;
-    super(`render feature registration conflict for '${featureIdentity}'`);
-    this.name = 'RenderFeatureRegistrationConflictError';
-    this.expected = expected;
-    this.hint = hint;
-    this.detail = { featureIdentity, order, conflictingOrder };
-  }
-}
-
-export class RenderFeatureStageFailedError extends Error {
-  readonly code = 'render-feature-stage-failed' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: RenderFeatureStageFailedDetail;
-
-  constructor(
+export class RenderFeatureStageFailedError extends defineRenderError(
+  'render-feature-stage-failed',
+  (
     featureIdentity: string,
     order: number,
     stage: RenderFeatureStage,
     recovery: RenderFeatureRecovery,
     cause?: unknown,
-  ) {
-    const expected = `feature '${featureIdentity}' completes its ${stage} stage without an error`;
-    const hint = renderFeatureRecoveryHintByRecovery[recovery](featureIdentity, stage);
-    super(`render feature '${featureIdentity}' failed during ${stage}`);
-    this.name = 'RenderFeatureStageFailedError';
-    this.expected = expected;
-    this.hint = hint;
-    this.detail = {
+  ) => ({
+    message: `render feature '${featureIdentity}' failed during ${stage}`,
+    expected: `feature '${featureIdentity}' completes its ${stage} stage without an error`,
+    hint: renderFeatureRecoveryHintByRecovery[recovery](featureIdentity, stage),
+    detail: {
       featureIdentity,
       order,
       stage,
       recovery,
       ...(cause === undefined ? {} : { cause }),
-    };
-  }
-}
+    } as RenderFeatureStageFailedDetail,
+  }),
+) {}
 
-export class RenderFeatureCapabilityMissingError extends Error {
-  readonly code = 'render-feature-capability-missing' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: RenderFeatureCapabilityMissingDetail;
-
-  constructor(
+export class RenderFeatureCapabilityMissingError extends defineRenderError(
+  'render-feature-capability-missing',
+  (
     featureIdentity: string,
     order: number,
     capability: RenderFeatureCapabilityMissingDetail['capability'],
-  ) {
-    const expected = `device capability '${capability}' is available for feature '${featureIdentity}'`;
-    const hint = `disable '${featureIdentity}' or use a device with '${capability}' capability`;
-    super(`render feature '${featureIdentity}' requires missing capability '${capability}'`);
-    this.name = 'RenderFeatureCapabilityMissingError';
-    this.expected = expected;
-    this.hint = hint;
-    this.detail = { featureIdentity, order, capability };
-  }
-}
+  ) => ({
+    message: `render feature '${featureIdentity}' requires missing capability '${capability}'`,
+    expected: `device capability '${capability}' is available for feature '${featureIdentity}'`,
+    hint: `disable '${featureIdentity}' or use a device with '${capability}' capability`,
+    detail: { featureIdentity, order, capability } as RenderFeatureCapabilityMissingDetail,
+  }),
+) {}
 
-export class RenderFeaturePassOrderConflictError extends Error {
-  readonly code = 'render-feature-pass-order-conflict' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: RenderFeaturePassOrderConflictDetail;
+export class RenderFeaturePassOrderConflictError extends defineRenderError(
+  'render-feature-pass-order-conflict',
+  (featureIdentity: string, order: number, passIdentity: string, dependencyIdentity: string) => ({
+    message: `render feature '${featureIdentity}' pass order conflict`,
+    expected: `feature pass '${passIdentity}' follows dependency '${dependencyIdentity}'`,
+    hint: `reorder '${featureIdentity}' passes so '${passIdentity}' follows '${dependencyIdentity}'`,
+    detail: {
+      featureIdentity,
+      order,
+      passIdentity,
+      dependencyIdentity,
+    } as RenderFeaturePassOrderConflictDetail,
+  }),
+) {}
 
-  constructor(
-    featureIdentity: string,
-    order: number,
-    passIdentity: string,
-    dependencyIdentity: string,
-  ) {
-    const expected = `feature pass '${passIdentity}' follows dependency '${dependencyIdentity}'`;
-    const hint = `reorder '${featureIdentity}' passes so '${passIdentity}' follows '${dependencyIdentity}'`;
-    super(`render feature '${featureIdentity}' pass order conflict`);
-    this.name = 'RenderFeaturePassOrderConflictError';
-    this.expected = expected;
-    this.hint = hint;
-    this.detail = { featureIdentity, order, passIdentity, dependencyIdentity };
-  }
-}
-
-export class RenderFeaturePreparationFailedError extends Error {
-  readonly code = 'render-feature-preparation-failed' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: RenderFeaturePreparationFailedDetail;
-
-  constructor(
+export class RenderFeaturePreparationFailedError extends defineRenderError(
+  'render-feature-preparation-failed',
+  (
     featureIdentity: string,
     order: number,
     operation: string,
@@ -1075,14 +705,11 @@ export class RenderFeaturePreparationFailedError extends Error {
     resourceName: string,
     reason: string,
     recovery: RenderFeatureRecovery,
-  ) {
-    const expected = `${resourceKind} '${resourceName}' is prepared during ${operation}`;
-    const hint = `repair '${resourceName}' and retry feature '${featureIdentity}' on ${recovery}`;
-    super(`render feature '${featureIdentity}' preparation failed for '${resourceName}'`);
-    this.name = 'RenderFeaturePreparationFailedError';
-    this.expected = expected;
-    this.hint = hint;
-    this.detail = {
+  ) => ({
+    message: `render feature '${featureIdentity}' preparation failed for '${resourceName}'`,
+    expected: `${resourceKind} '${resourceName}' is prepared during ${operation}`,
+    hint: `repair '${resourceName}' and retry feature '${featureIdentity}' on ${recovery}`,
+    detail: {
       featureIdentity,
       order,
       stage: 'prepare',
@@ -1091,34 +718,21 @@ export class RenderFeaturePreparationFailedError extends Error {
       resourceName,
       reason,
       recovery,
-    };
-  }
-}
+    } as RenderFeaturePreparationFailedDetail,
+  }),
+) {}
 
-export class RenderFeaturePreparedStateMismatchError extends Error {
-  readonly code = 'render-feature-prepared-state-mismatch' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: RenderFeaturePreparedStateMismatchDetail;
+export class RenderFeaturePreparedStateMismatchError extends defineDetailError(
+  'render-feature-prepared-state-mismatch',
+  (detail: RenderFeaturePreparedStateMismatchDetail) =>
+    `render feature '${detail.featureIdentity}' prepared state mismatch`,
+  (detail) => `${detail.resourceKind} state is compatible for '${detail.operation}'`,
+  (detail) => `repair '${detail.reason}' for feature '${detail.featureIdentity}' and retry`,
+) {}
 
-  constructor(detail: RenderFeaturePreparedStateMismatchDetail) {
-    const expected = `${detail.resourceKind} state is compatible for '${detail.operation}'`;
-    const hint = `repair '${detail.reason}' for feature '${detail.featureIdentity}' and retry`;
-    super(`render feature '${detail.featureIdentity}' prepared state mismatch`);
-    this.name = 'RenderFeaturePreparedStateMismatchError';
-    this.expected = expected;
-    this.hint = hint;
-    this.detail = detail;
-  }
-}
-
-export class RenderFeatureDrawRecordingFailedError extends Error {
-  readonly code = 'render-feature-draw-recording-failed' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: RenderFeatureDrawRecordingFailedDetail;
-
-  constructor(
+export class RenderFeatureDrawRecordingFailedError extends defineRenderError(
+  'render-feature-draw-recording-failed',
+  (
     featureIdentity: string,
     order: number,
     operation: string,
@@ -1126,14 +740,11 @@ export class RenderFeatureDrawRecordingFailedError extends Error {
     reason: string,
     backendReason: string,
     recovery: RenderFeatureRecovery,
-  ) {
-    const expected = `${resourceKind} recording succeeds for '${operation}'`;
-    const hint = `repair '${reason}' and retry feature '${featureIdentity}' after ${recovery}`;
-    super(`render feature '${featureIdentity}' draw recording failed`);
-    this.name = 'RenderFeatureDrawRecordingFailedError';
-    this.expected = expected;
-    this.hint = hint;
-    this.detail = {
+  ) => ({
+    message: `render feature '${featureIdentity}' draw recording failed`,
+    expected: `${resourceKind} recording succeeds for '${operation}'`,
+    hint: `repair '${reason}' and retry feature '${featureIdentity}' after ${recovery}`,
+    detail: {
       featureIdentity,
       order,
       stage: 'record',
@@ -1142,9 +753,9 @@ export class RenderFeatureDrawRecordingFailedError extends Error {
       reason,
       backendReason,
       recovery,
-    };
-  }
-}
+    } as RenderFeatureDrawRecordingFailedDetail,
+  }),
+) {}
 
 const renderFeatureInputUnavailableHint = {
   'not-prepared': 'register render-feature-views in the Render World that stages the view',
@@ -1154,38 +765,23 @@ const renderFeatureInputUnavailableHint = {
     'install the published Feature on the receiving Renderer or stop publishing it',
 } satisfies Record<RenderFeatureInputUnavailableReason, string>;
 
-/** `render-feature-views` produced no Feature frame input for the recording view. */
-export class RenderFeatureInputUnavailableError extends Error {
-  readonly code = 'render-feature-input-unavailable' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: RenderFeatureInputUnavailableDetail;
+export class RenderFeatureInputUnavailableError extends defineDetailError(
+  'render-feature-input-unavailable',
+  (detail: RenderFeatureInputUnavailableDetail) =>
+    `render view '${detail.view}' has no Feature frame input: ${detail.reason}`,
+  (detail) => `render-feature-views prepares the Feature frame input of view '${detail.view}'`,
+  (detail) => renderFeatureInputUnavailableHint[detail.reason],
+) {}
 
-  constructor(detail: RenderFeatureInputUnavailableDetail) {
-    super(`render view '${detail.view}' has no Feature frame input: ${detail.reason}`);
-    this.name = 'RenderFeatureInputUnavailableError';
-    this.expected = `render-feature-views prepares the Feature frame input of view '${detail.view}'`;
-    this.hint = renderFeatureInputUnavailableHint[detail.reason];
-    this.detail = detail;
-  }
-}
+export class RenderFeatureBatchIncompleteError extends defineDetailError(
+  'render-feature-batch-incomplete',
+  (detail: RenderFeatureBatchIncompleteDetail) =>
+    `Feature frame sealed without Features: ${detail.missing.join(', ')}`,
+  'every installed Feature joins the Renderer frame in RenderPrepare',
+  'keep each installed render-feature:<id> system in RenderPrepare; install Features through the Renderer',
+) {}
 
-/** `render-feature-batch` sealed a Feature frame that some installed Feature never joined. */
-export class RenderFeatureBatchIncompleteError extends Error {
-  readonly code = 'render-feature-batch-incomplete' as const;
-  readonly expected = 'every installed Feature joins the Renderer frame in RenderPrepare';
-  readonly hint =
-    'keep each installed render-feature:<id> system in RenderPrepare; install Features through the Renderer';
-  readonly detail: RenderFeatureBatchIncompleteDetail;
-
-  constructor(detail: RenderFeatureBatchIncompleteDetail) {
-    super(`Feature frame sealed without Features: ${detail.missing.join(', ')}`);
-    this.name = 'RenderFeatureBatchIncompleteError';
-    this.detail = detail;
-  }
-}
-
-// ── ObservationUnavailableError ───────────────────────────────────────────
+// -- Observation / SceneData / Temporal / Contract errors -------------------
 
 export type ObservationUnavailableReason =
   | 'no-frame'
@@ -1201,31 +797,30 @@ export interface ObservationUnavailableDetail {
   readonly recovery: 'draw-current-frame' | 'enable-copy-src' | 'retry-readback';
 }
 
-/** A producer-owned current-frame observation could not be made available. */
-export class ObservationUnavailableError extends Error {
-  readonly code = 'observation-unavailable' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: ObservationUnavailableDetail;
-
-  constructor(reason: ObservationUnavailableReason, hint: string) {
-    let recovery: ObservationUnavailableDetail['recovery'];
-    if (reason === 'copy-src') recovery = 'enable-copy-src';
-    else if (reason === 'resource' || reason === 'readback-failed') recovery = 'retry-readback';
-    else recovery = 'draw-current-frame';
-    super(`current-frame observation unavailable: ${reason}`);
-    this.name = 'ObservationUnavailableError';
-    this.expected = 'a fresh producer-owned rgba16float current-frame observation';
-    this.hint = hint;
-    this.detail = { reason, recovery };
-  }
-}
+export class ObservationUnavailableError extends defineRenderError(
+  'observation-unavailable',
+  (reason: ObservationUnavailableReason, hint: string) => {
+    const recovery: ObservationUnavailableDetail['recovery'] =
+      reason === 'copy-src'
+        ? 'enable-copy-src'
+        : reason === 'resource' || reason === 'readback-failed'
+          ? 'retry-readback'
+          : 'draw-current-frame';
+    return {
+      message: `current-frame observation unavailable: ${reason}`,
+      expected: 'a fresh producer-owned rgba16float current-frame observation',
+      hint,
+      detail: { reason, recovery } as ObservationUnavailableDetail,
+    };
+  },
+) {}
 
 export type SceneDataUnavailableReason =
   | 'capability-missing'
   | 'producer-missing'
   | 'coverage-incomplete'
   | 'renderer-recovering';
+
 export interface SceneDataUnavailableDetail {
   readonly featureIdentity: string;
   readonly schema: SceneDataSchemaId;
@@ -1259,22 +854,19 @@ function freezeSceneDataProgramFact(
   });
 }
 
-export class SceneDataUnavailableError extends Error {
-  readonly code = 'scene-data-unavailable' as const;
-  readonly expected = 'the requested semantic scene data is available for the active plan';
-  readonly hint: string;
-  readonly detail: SceneDataUnavailableDetail;
-  constructor(detail: SceneDataUnavailableDetail) {
-    const hint =
-      detail.recovery === 'enable-capability'
-        ? 'enable rgba16floatRenderable and retry the current frame'
-        : detail.recovery === 'renderer-recover'
-          ? 'wait for renderer recovery, then retry the frame'
-          : 'restore the producer coverage and retry on the next frame';
-    super(`scene data '${detail.schema}' unavailable for '${detail.featureIdentity}'`);
-    this.name = 'SceneDataUnavailableError';
-    this.hint = hint;
-    this.detail = Object.freeze({
+export class SceneDataUnavailableError extends defineDetailError(
+  'scene-data-unavailable',
+  (detail: SceneDataUnavailableDetail) =>
+    `scene data '${detail.schema}' unavailable for '${detail.featureIdentity}'`,
+  'the requested semantic scene data is available for the active plan',
+  (detail) =>
+    detail.recovery === 'enable-capability'
+      ? 'enable rgba16floatRenderable and retry the current frame'
+      : detail.recovery === 'renderer-recover'
+        ? 'wait for renderer recovery, then retry the frame'
+        : 'restore the producer coverage and retry on the next frame',
+  (detail) =>
+    Object.freeze({
       ...detail,
       missingContributorIds: Object.freeze([...detail.missingContributorIds].slice(0, 32)),
       ...(detail.missingContributors === undefined
@@ -1306,26 +898,21 @@ export class SceneDataUnavailableError extends Error {
         detail.omittedMissingContributorCount,
         Math.max(0, detail.missingContributorIds.length - 32),
       ),
-    });
-  }
-}
+    }),
+) {}
 
-export class TaaUnavailableError extends Error {
-  readonly code = 'taa-unavailable' as const;
-  readonly expected =
-    'Standard TAA has a renderable rgba16float target and a complete resolve path';
-  readonly hint =
-    'enable rgba16float rendering or select none/fxaa explicitly; do not treat TAA as no-AA';
-  readonly detail: {
-    readonly reason: 'capability' | 'topology' | 'history';
-    readonly observed?: string;
-  };
-  constructor(reason: 'capability' | 'topology' | 'history', observed?: string) {
-    super(`taa-unavailable: ${reason}`);
-    this.name = 'TaaUnavailableError';
-    this.detail = observed === undefined ? { reason } : { reason, observed };
-  }
-}
+export class TaaUnavailableError extends defineRenderError(
+  'taa-unavailable',
+  'Standard TAA has a renderable rgba16float target and a complete resolve path',
+  'enable rgba16float rendering or select none/fxaa explicitly; do not treat TAA as no-AA',
+  (
+    reason: 'capability' | 'topology' | 'history',
+    observed?: string,
+  ): readonly [
+    string,
+    { readonly reason: 'capability' | 'topology' | 'history'; readonly observed?: string },
+  ] => [`taa-unavailable: ${reason}`, observed === undefined ? { reason } : { reason, observed }],
+) {}
 
 export interface FrameReceiptStaleDetail {
   readonly frameId: number;
@@ -1333,61 +920,51 @@ export interface FrameReceiptStaleDetail {
   readonly currentGeneration: number;
 }
 
-/** Receipt-bound observation failed closed at a generation fence. */
-export class FrameReceiptStaleError extends Error {
-  readonly code = 'frame-receipt-stale' as const;
-  readonly expected = 'the observation receipt belongs to the active device generation';
-  readonly hint = 'draw a new frame and call observe with its returned FrameReceipt';
-  readonly detail: FrameReceiptStaleDetail;
-
-  constructor(detail: FrameReceiptStaleDetail) {
-    super('frame receipt belongs to a retired device generation');
-    this.name = 'FrameReceiptStaleError';
-    this.detail = detail;
-  }
-}
+export class FrameReceiptStaleError extends defineDetailError<
+  'frame-receipt-stale',
+  FrameReceiptStaleDetail
+>(
+  'frame-receipt-stale',
+  'frame receipt belongs to a retired device generation',
+  'the observation receipt belongs to the active device generation',
+  'draw a new frame and call observe with its returned FrameReceipt',
+) {}
 
 export interface RendererContractFailureDetail {
   readonly operation: 'construct' | 'attach' | 'draw' | 'request-observation' | 'observe';
   readonly cause: string;
 }
 
-/** Structured boundary failure while adapting an owner contract. */
-export class RendererContractFailureError extends Error {
-  readonly code = 'renderer-contract-failed' as const;
-  readonly expected = 'renderer owner contracts remain valid at the public boundary';
-  readonly hint = 'repair the owner contract and retry the operation';
-  readonly detail: RendererContractFailureDetail;
-
-  constructor(operation: RendererContractFailureDetail['operation'], cause: string) {
-    super(`renderer ${operation} contract failed: ${cause}`);
-    this.name = 'RendererContractFailureError';
-    this.detail = { operation, cause };
-  }
-}
+export class RendererContractFailureError extends defineRenderError(
+  'renderer-contract-failed',
+  'renderer owner contracts remain valid at the public boundary',
+  'repair the owner contract and retry the operation',
+  (
+    operation: RendererContractFailureDetail['operation'],
+    cause: string,
+  ): readonly [string, RendererContractFailureDetail] => [
+    `renderer ${operation} contract failed: ${cause}`,
+    { operation, cause },
+  ],
+) {}
 
 export interface DebugOverlayFailedDetail {
   readonly reason: import('../render-contract').DebugOverlayFailureCode;
   readonly cause: unknown;
 }
 
-/**
- * The debug overlay was skipped for a frame. The scene frame itself continues:
- * debug geometry is diagnostic, so its failure never fails the frame.
- */
-export class DebugOverlayFailedError extends Error {
-  readonly code = 'debug-overlay-failed' as const;
-  readonly expected = 'the debug overlay source, upload and pipeline succeed';
-  readonly hint =
-    'repair the owner named by detail.reason (source take, vertex upload, or overlay pipeline); the scene frame continues without the overlay';
-  readonly detail: DebugOverlayFailedDetail;
-
-  constructor(reason: DebugOverlayFailedDetail['reason'], cause: unknown) {
-    super(`debug overlay skipped: ${reason}`);
-    this.name = 'DebugOverlayFailedError';
-    this.detail = { reason, cause };
-  }
-}
+export class DebugOverlayFailedError extends defineRenderError(
+  'debug-overlay-failed',
+  'the debug overlay source, upload and pipeline succeed',
+  'repair the owner named by detail.reason (source take, vertex upload, or overlay pipeline); the scene frame continues without the overlay',
+  (
+    reason: DebugOverlayFailedDetail['reason'],
+    cause: unknown,
+  ): readonly [string, DebugOverlayFailedDetail] => [
+    `debug overlay skipped: ${reason}`,
+    { reason, cause },
+  ],
+) {}
 
 export interface EnvironmentSourceConflictDetail {
   readonly owners: readonly {
@@ -1397,71 +974,67 @@ export interface EnvironmentSourceConflictDetail {
   }[];
 }
 
-export class EnvironmentSourceConflictError extends Error {
-  readonly code = 'environment-source-conflict' as const;
-  readonly expected = 'exactly one environment source owns the frame';
-  readonly hint = 'remove all but one image or atmosphere environment owner';
-  readonly detail: EnvironmentSourceConflictDetail;
-
-  constructor(owners: readonly EnvironmentSourceConflictDetail['owners'][number][]) {
-    super('environment source owners conflict');
-    this.name = 'EnvironmentSourceConflictError';
-    this.detail = { owners: owners.map((owner) => Object.freeze({ ...owner })) };
-  }
-}
+export class EnvironmentSourceConflictError extends defineRenderError(
+  'environment-source-conflict',
+  'exactly one environment source owns the frame',
+  'remove all but one image or atmosphere environment owner',
+  (
+    owners: readonly EnvironmentSourceConflictDetail['owners'][number][],
+  ): readonly [string, EnvironmentSourceConflictDetail] => [
+    'environment source owners conflict',
+    { owners: owners.map((owner) => Object.freeze({ ...owner })) },
+  ],
+) {}
 
 export interface FogCardinalityDetail {
   readonly count: number;
 }
 
-export class FogCardinalityError extends Error {
-  readonly code = 'fog-cardinality' as const;
-  readonly expected = 'zero or one Fog owner contributes to a frame';
-  readonly hint = 'remove extra Fog owners so the resource owner has at most one';
-  readonly detail: FogCardinalityDetail;
-
-  constructor(count: number) {
-    super(`Fog owner cardinality is ${count}`);
-    this.name = 'FogCardinalityError';
-    this.detail = { count };
-  }
-}
+export class FogCardinalityError extends defineRenderError(
+  'fog-cardinality',
+  'zero or one Fog owner contributes to a frame',
+  'remove extra Fog owners so the resource owner has at most one',
+  (count: number): readonly [string, FogCardinalityDetail] => [
+    `Fog owner cardinality is ${count}`,
+    { count },
+  ],
+) {}
 
 export interface TaaCapsInsufficientDetail {
   readonly required: readonly string[];
   readonly available: readonly string[];
 }
 
-export class TaaCapsInsufficientError extends Error {
-  readonly code = 'taa-caps-insufficient' as const;
-  readonly expected = 'the backend exposes the capabilities required by TAA';
-  readonly hint = 'select a backend with the required TAA capabilities or disable TAA on Camera';
-  readonly detail: TaaCapsInsufficientDetail;
-
-  constructor(required: readonly string[], available: readonly string[]) {
-    super('TAA capabilities are insufficient');
-    this.name = 'TaaCapsInsufficientError';
-    this.detail = { required: [...required], available: [...available] };
-  }
-}
+export class TaaCapsInsufficientError extends defineRenderError(
+  'taa-caps-insufficient',
+  'the backend exposes the capabilities required by TAA',
+  'select a backend with the required TAA capabilities or disable TAA on Camera',
+  (
+    required: readonly string[],
+    available: readonly string[],
+  ): readonly [string, TaaCapsInsufficientDetail] => [
+    'TAA capabilities are insufficient',
+    { required: [...required], available: [...available] },
+  ],
+) {}
 
 export interface EnvironmentGenerationFailedDetail {
   readonly sourceKey: string;
   readonly stage: 'prepare' | 'build' | 'execute' | 'finish' | 'submit';
 }
 
-export class EnvironmentGenerationFailedError extends Error {
-  readonly code = 'environment-generation-failed' as const;
-  readonly expected = 'the selected environment generation completes its owner stage';
-  readonly hint = 'inspect the stage and sourceKey, then retry after correcting the environment';
-  readonly detail: EnvironmentGenerationFailedDetail;
-
-  constructor(sourceKey: string, stage: EnvironmentGenerationFailedDetail['stage']) {
-    super(`environment generation failed during ${stage}`);
-    this.name = 'EnvironmentGenerationFailedError';
-    this.detail = { sourceKey, stage };
-  }
-}
+export class EnvironmentGenerationFailedError extends defineRenderError(
+  'environment-generation-failed',
+  'the selected environment generation completes its owner stage',
+  'inspect the stage and sourceKey, then retry after correcting the environment',
+  (
+    sourceKey: string,
+    stage: EnvironmentGenerationFailedDetail['stage'],
+  ): readonly [string, EnvironmentGenerationFailedDetail] => [
+    `environment generation failed during ${stage}`,
+    { sourceKey, stage },
+  ],
+) {}
 
 export interface AtmosphereInvalidParameterDetail {
   readonly field: string;
@@ -1473,23 +1046,20 @@ export interface AtmosphereParameterRange {
   readonly max: number;
 }
 
-export class AtmosphereInvalidParameterError extends Error {
-  readonly code = 'atmosphere-invalid-parameter' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: AtmosphereInvalidParameterDetail;
-
-  constructor(field: string, value: number, range: AtmosphereParameterRange) {
-    super(`Atmosphere.${field} is invalid`);
-    this.name = 'AtmosphereInvalidParameterError';
-    this.detail = { field, value };
+export class AtmosphereInvalidParameterError extends defineRenderError(
+  'atmosphere-invalid-parameter',
+  (field: string, value: number, range: AtmosphereParameterRange) => {
     const rangeText = Number.isFinite(range.max)
       ? `[${range.min}, ${range.max}]`
       : `>= ${range.min}`;
-    this.expected = `Atmosphere.${field} must be finite and ${rangeText}`;
-    this.hint = `set Atmosphere.${field} to a finite value ${rangeText}`;
-  }
-}
+    return {
+      message: `Atmosphere.${field} is invalid`,
+      expected: `Atmosphere.${field} must be finite and ${rangeText}`,
+      hint: `set Atmosphere.${field} to a finite value ${rangeText}`,
+      detail: { field, value } as AtmosphereInvalidParameterDetail,
+    };
+  },
+) {}
 
 export interface DynamicResolutionInvalidParameterDetail {
   readonly field: 'targetGpuMs' | 'minScale' | 'maxScale';
@@ -1497,125 +1067,113 @@ export interface DynamicResolutionInvalidParameterDetail {
   readonly expected: string;
 }
 
-export class DynamicResolutionInvalidParameterError extends Error {
-  readonly code = 'dynamic-resolution-invalid-parameter' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: DynamicResolutionInvalidParameterDetail;
-
-  constructor(detail: DynamicResolutionInvalidParameterDetail) {
-    super(`DynamicResolution.${detail.field} is invalid`);
-    this.name = 'DynamicResolutionInvalidParameterError';
-    this.expected = `DynamicResolution.${detail.field} must be ${detail.expected}`;
-    this.hint = `set DynamicResolution.${detail.field} to a value that is ${detail.expected}`;
-    this.detail = detail;
-  }
-}
+export class DynamicResolutionInvalidParameterError extends defineDetailError(
+  'dynamic-resolution-invalid-parameter',
+  (detail: DynamicResolutionInvalidParameterDetail) =>
+    `DynamicResolution.${detail.field} is invalid`,
+  (detail) => `DynamicResolution.${detail.field} must be ${detail.expected}`,
+  (detail) => `set DynamicResolution.${detail.field} to a value that is ${detail.expected}`,
+) {}
 
 export interface DynamicResolutionRequiresTaaDetail {
   readonly antialias: Exclude<Antialias, 'taa' | 'tsr'>;
 }
 
-export class DynamicResolutionRequiresTaaError extends Error {
-  readonly code = 'dynamic-resolution-requires-taa' as const;
-  readonly expected = "DynamicResolution requires Camera.antialias to be 'taa' or 'tsr'";
-  readonly hint =
-    "set Camera.antialias to 'taa' or 'tsr', or remove DynamicResolution before retrying";
-  readonly detail: DynamicResolutionRequiresTaaDetail;
-
-  constructor(detail: DynamicResolutionRequiresTaaDetail) {
-    super('DynamicResolution requires temporal antialiasing');
-    this.name = 'DynamicResolutionRequiresTaaError';
-    this.detail = detail;
-  }
-}
+export class DynamicResolutionRequiresTaaError extends defineDetailError<
+  'dynamic-resolution-requires-taa',
+  DynamicResolutionRequiresTaaDetail
+>(
+  'dynamic-resolution-requires-taa',
+  'DynamicResolution requires temporal antialiasing',
+  "DynamicResolution requires Camera.antialias to be 'taa' or 'tsr'",
+  "set Camera.antialias to 'taa' or 'tsr', or remove DynamicResolution before retrying",
+) {}
 
 export interface DynamicResolutionTimingUnavailableDetail {
   readonly generation: number;
   readonly operation: 'timestamp-query';
 }
 
-export class DynamicResolutionTimingUnavailableError extends Error {
-  readonly code = 'dynamic-resolution-timing-unavailable' as const;
-  readonly expected = 'adaptive resolution receives a completed GPU timing sample';
-  readonly hint = 'use fixed minScale=maxScale or retry after timestamp support is available';
-  readonly detail: DynamicResolutionTimingUnavailableDetail;
-
-  constructor(detail: DynamicResolutionTimingUnavailableDetail) {
-    super(`DynamicResolution timing is unavailable for generation ${detail.generation}`);
-    this.name = 'DynamicResolutionTimingUnavailableError';
-    this.detail = detail;
-  }
-}
+export class DynamicResolutionTimingUnavailableError extends defineDetailError(
+  'dynamic-resolution-timing-unavailable',
+  (detail: DynamicResolutionTimingUnavailableDetail) =>
+    `DynamicResolution timing is unavailable for generation ${detail.generation}`,
+  'adaptive resolution receives a completed GPU timing sample',
+  'use fixed minScale=maxScale or retry after timestamp support is available',
+) {}
 
 export type DynamicResolutionError =
   | DynamicResolutionInvalidParameterError
   | DynamicResolutionRequiresTaaError
   | DynamicResolutionTimingUnavailableError;
 
-export class OutlineInvalidParameterError extends Error {
-  readonly code = 'outline-invalid-parameter' as const;
-  readonly hint: string;
-  readonly detail: { readonly field: string; readonly value: number };
-  constructor(
-    field: string,
-    value: number,
-    readonly expected: string,
-  ) {
-    super(`Outline.${field} must be ${expected}`);
-    this.name = 'OutlineInvalidParameterError';
-    this.hint = `repair Outline.${field} on the active camera`;
-    this.detail = { field, value };
-  }
-}
+export class OutlineInvalidParameterError extends defineRenderError(
+  'outline-invalid-parameter',
+  (field: string, value: number, expected: string) => ({
+    message: `Outline.${field} must be ${expected}`,
+    expected,
+    hint: `repair Outline.${field} on the active camera`,
+    detail: { field, value } as { readonly field: string; readonly value: number },
+  }),
+) {}
 
-export class LensFlareInvalidParameterError extends Error {
-  readonly code = 'lens-flare-invalid-parameter' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: {
-    readonly field: keyof import('../components/lens-flare').LensFlareData;
-    readonly value: number;
-    readonly minimum: number;
-    readonly maximum: number;
-  };
-  constructor(
-    field: LensFlareInvalidParameterError['detail']['field'],
+export class LensFlareInvalidParameterError extends defineRenderError(
+  'lens-flare-invalid-parameter',
+  (
+    field: keyof import('../components/lens-flare').LensFlareData,
     value: number,
     minimum: number,
     maximum: number,
-  ) {
-    super(`LensFlare.${field} is invalid`);
-    this.name = 'LensFlareInvalidParameterError';
-    this.expected = `finite LensFlare.${field} in [${minimum}, ${maximum}]`;
-    this.hint = `repair LensFlare.${field} on the camera and retry`;
-    this.detail = { field, value, minimum, maximum };
-  }
-}
+  ) => ({
+    message: `LensFlare.${field} is invalid`,
+    expected: `finite LensFlare.${field} in [${minimum}, ${maximum}]`,
+    hint: `repair LensFlare.${field} on the camera and retry`,
+    detail: { field, value, minimum, maximum } as {
+      readonly field: keyof import('../components/lens-flare').LensFlareData;
+      readonly value: number;
+      readonly minimum: number;
+      readonly maximum: number;
+    },
+  }),
+) {}
 
-export class LensEffectsInvalidParameterError extends Error {
-  readonly code = 'lens-effects-invalid-parameter' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: {
-    readonly field: keyof import('../components/lens-effects').LensEffectsData;
-    readonly value: number;
-    readonly minimum: number;
-    readonly maximum: number;
-  };
-  constructor(
-    field: LensEffectsInvalidParameterError['detail']['field'],
+export class LightShaftsInvalidParameterError extends defineRenderError(
+  'light-shafts-invalid-parameter',
+  (
+    field: keyof import('../components/light-shafts').LightShaftsData,
     value: number,
     minimum: number,
     maximum: number,
-  ) {
-    super(`LensEffects.${field} is invalid`);
-    this.name = 'LensEffectsInvalidParameterError';
-    this.expected = `finite LensEffects.${field} in [${minimum}, ${maximum}]`;
-    this.hint = `repair LensEffects.${field} on the camera and retry`;
-    this.detail = { field, value, minimum, maximum };
-  }
-}
+  ) => ({
+    message: `LightShafts.${field} is invalid`,
+    expected:
+      field === 'samples'
+        ? `integer LightShafts.samples in [${minimum}, ${maximum}]`
+        : `finite LightShafts.${field} in [${minimum}, ${maximum}]`,
+    hint: `repair LightShafts.${field} on the camera and retry`,
+    detail: { field, value, minimum, maximum },
+  }),
+) {}
+
+export class LensEffectsInvalidParameterError extends defineRenderError(
+  'lens-effects-invalid-parameter',
+  (
+    field: keyof import('../components/lens-effects').LensEffectsData,
+    value: number,
+    minimum: number,
+    maximum: number,
+  ) => ({
+    message: `LensEffects.${field} is invalid`,
+    expected: `finite LensEffects.${field} in [${minimum}, ${maximum}]`,
+    hint: `repair LensEffects.${field} on the camera and retry`,
+    detail: { field, value, minimum, maximum } as {
+      readonly field: keyof import('../components/lens-effects').LensEffectsData;
+      readonly value: number;
+      readonly minimum: number;
+      readonly maximum: number;
+    },
+  }),
+) {}
 
 export interface BarrelDistortionInvalidParameterDetail {
   readonly field: 'width' | 'height' | 'strength' | 'centerX' | 'centerY';
@@ -1623,38 +1181,32 @@ export interface BarrelDistortionInvalidParameterDetail {
   readonly expected: string;
 }
 
-export class BarrelDistortionInvalidParameterError extends Error {
-  readonly code = 'barrel-distortion-invalid-parameter' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: BarrelDistortionInvalidParameterDetail;
-
-  constructor(detail: BarrelDistortionInvalidParameterDetail) {
-    super(`BarrelDistortion.${detail.field} is invalid`);
-    this.name = 'BarrelDistortionInvalidParameterError';
-    this.expected = `BarrelDistortion.${detail.field} must be ${detail.expected}`;
-    this.hint = `set BarrelDistortion.${detail.field} to a value that is ${detail.expected}`;
-    this.detail = detail;
-  }
-}
+export class BarrelDistortionInvalidParameterError extends defineDetailError(
+  'barrel-distortion-invalid-parameter',
+  (detail: BarrelDistortionInvalidParameterDetail) => `BarrelDistortion.${detail.field} is invalid`,
+  (detail) => `BarrelDistortion.${detail.field} must be ${detail.expected}`,
+  (detail) => `set BarrelDistortion.${detail.field} to a value that is ${detail.expected}`,
+) {}
 
 export interface OwnerStageFailedDetail {
   readonly owner: 'environment' | 'temporal' | 'fog' | 'renderer';
   readonly stage: 'extract' | 'prepare' | 'record' | 'finish' | 'submit';
 }
 
-export class OwnerStageFailedError extends Error {
-  readonly code = 'owner-stage-failed' as const;
-  readonly expected = 'the owner completes its current frame stage';
-  readonly hint = 'inspect the owner and stage, keep the last-known-good frame, and retry';
-  readonly detail: OwnerStageFailedDetail;
+export class OwnerStageFailedError extends defineRenderError(
+  'owner-stage-failed',
+  'the owner completes its current frame stage',
+  'inspect the owner and stage, keep the last-known-good frame, and retry',
+  (
+    owner: OwnerStageFailedDetail['owner'],
+    stage: OwnerStageFailedDetail['stage'],
+  ): readonly [string, OwnerStageFailedDetail] => [
+    `${owner} owner failed during ${stage}`,
+    { owner, stage },
+  ],
+) {}
 
-  constructor(owner: OwnerStageFailedDetail['owner'], stage: OwnerStageFailedDetail['stage']) {
-    super(`${owner} owner failed during ${stage}`);
-    this.name = 'OwnerStageFailedError';
-    this.detail = { owner, stage };
-  }
-}
+// -- RendererOperationError -------------------------------------------------
 
 export interface RendererOperationCause {
   readonly code: string;
@@ -1821,7 +1373,7 @@ export type RendererExpectedOperationError = {
   readonly [Code in RendererOperationErrorCode]: RendererOperationError<Code>;
 }[RendererOperationErrorCode];
 
-// -- Points/Lines admission errors -------------------------------------------
+// -- Points/Lines admission errors ------------------------------------------
 
 export interface PointsLinesInvalidStyleDetail {
   readonly entity: number;
@@ -1831,20 +1383,13 @@ export interface PointsLinesInvalidStyleDetail {
   readonly expected: string;
 }
 
-export class PointsLinesInvalidStyleError extends Error {
-  readonly code = 'points-lines-invalid-style' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: PointsLinesInvalidStyleDetail;
-
-  constructor(detail: PointsLinesInvalidStyleDetail) {
-    super(`invalid ${detail.component} style at ${detail.field}`);
-    this.name = 'PointsLinesInvalidStyleError';
-    this.expected = detail.expected;
-    this.hint = `repair entity ${detail.entity} ${detail.component}.${detail.field} and retry admission`;
-    this.detail = detail;
-  }
-}
+export class PointsLinesInvalidStyleError extends defineDetailError(
+  'points-lines-invalid-style',
+  (detail: PointsLinesInvalidStyleDetail) => `invalid ${detail.component} style at ${detail.field}`,
+  (detail) => detail.expected,
+  (detail) =>
+    `repair entity ${detail.entity} ${detail.component}.${detail.field} and retry admission`,
+) {}
 
 export interface PointsLinesTopologyMismatchDetail {
   readonly entity: number;
@@ -1853,20 +1398,14 @@ export interface PointsLinesTopologyMismatchDetail {
   readonly actual: string;
 }
 
-export class PointsLinesTopologyMismatchError extends Error {
-  readonly code = 'points-lines-topology-mismatch' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: PointsLinesTopologyMismatchDetail;
-
-  constructor(detail: PointsLinesTopologyMismatchDetail) {
-    super(`Points/Lines topology mismatch at submesh ${detail.submesh}`);
-    this.name = 'PointsLinesTopologyMismatchError';
-    this.expected = `submesh ${detail.submesh} topology is ${detail.expected}`;
-    this.hint = `rebuild entity ${detail.entity} with ${detail.expected} geometry before retrying Points/Lines admission`;
-    this.detail = detail;
-  }
-}
+export class PointsLinesTopologyMismatchError extends defineDetailError(
+  'points-lines-topology-mismatch',
+  (detail: PointsLinesTopologyMismatchDetail) =>
+    `Points/Lines topology mismatch at submesh ${detail.submesh}`,
+  (detail) => `submesh ${detail.submesh} topology is ${detail.expected}`,
+  (detail) =>
+    `rebuild entity ${detail.entity} with ${detail.expected} geometry before retrying Points/Lines admission`,
+) {}
 
 export interface PointsLinesStyleUnsupportedDetail {
   readonly lane: string;
@@ -1875,20 +1414,13 @@ export interface PointsLinesStyleUnsupportedDetail {
   readonly supported: readonly string[];
 }
 
-export class PointsLinesStyleUnsupportedError extends Error {
-  readonly code = 'points-lines-style-unsupported' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: PointsLinesStyleUnsupportedDetail;
-
-  constructor(detail: PointsLinesStyleUnsupportedDetail) {
-    super(`unsupported Points/Lines ${detail.field} member ${detail.member}`);
-    this.name = 'PointsLinesStyleUnsupportedError';
-    this.expected = `${detail.field} is one of ${detail.supported.join(', ')}`;
-    this.hint = `use a supported Points/Lines ${detail.field} member or wait for a later milestone`;
-    this.detail = detail;
-  }
-}
+export class PointsLinesStyleUnsupportedError extends defineDetailError(
+  'points-lines-style-unsupported',
+  (detail: PointsLinesStyleUnsupportedDetail) =>
+    `unsupported Points/Lines ${detail.field} member ${detail.member}`,
+  (detail) => `${detail.field} is one of ${detail.supported.join(', ')}`,
+  (detail) => `use a supported Points/Lines ${detail.field} member or wait for a later milestone`,
+) {}
 
 export interface PointsLinesMaterialUnsupportedDetail {
   readonly entity: number;
@@ -1898,19 +1430,13 @@ export interface PointsLinesMaterialUnsupportedDetail {
   readonly reason: string;
 }
 
-export class PointsLinesMaterialUnsupportedError extends Error {
-  readonly code = 'points-lines-material-unsupported' as const;
-  readonly expected = 'one engine-owned unlit forward MaterialAsset pass';
-  readonly hint: string;
-  readonly detail: PointsLinesMaterialUnsupportedDetail;
-
-  constructor(detail: PointsLinesMaterialUnsupportedDetail) {
-    super(`Points/Lines material is unsupported on entity ${detail.entity}`);
-    this.name = 'PointsLinesMaterialUnsupportedError';
-    this.hint = `use Materials.unlit without a shadow-caster pass for entity ${detail.entity}`;
-    this.detail = detail;
-  }
-}
+export class PointsLinesMaterialUnsupportedError extends defineDetailError(
+  'points-lines-material-unsupported',
+  (detail: PointsLinesMaterialUnsupportedDetail) =>
+    `Points/Lines material is unsupported on entity ${detail.entity}`,
+  'one engine-owned unlit forward MaterialAsset pass',
+  (detail) => `use Materials.unlit without a shadow-caster pass for entity ${detail.entity}`,
+) {}
 
 export interface PointsLinesBudgetExceededDetail {
   readonly lane: string;
@@ -1919,20 +1445,13 @@ export interface PointsLinesBudgetExceededDetail {
   readonly unit: 'points' | 'segments' | 'vertices' | 'indices' | 'bytes' | 'draws';
 }
 
-export class PointsLinesBudgetExceededError extends Error {
-  readonly code = 'points-lines-budget-exceeded' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: PointsLinesBudgetExceededDetail;
-
-  constructor(detail: PointsLinesBudgetExceededDetail) {
-    super(`Points/Lines ${detail.unit} budget exceeded`);
-    this.name = 'PointsLinesBudgetExceededError';
-    this.expected = `${detail.unit} <= ${detail.limit}`;
-    this.hint = `reduce Points/Lines ${detail.unit} or split the entity into bounded equivalent batches`;
-    this.detail = detail;
-  }
-}
+export class PointsLinesBudgetExceededError extends defineDetailError(
+  'points-lines-budget-exceeded',
+  (detail: PointsLinesBudgetExceededDetail) => `Points/Lines ${detail.unit} budget exceeded`,
+  (detail) => `${detail.unit} <= ${detail.limit}`,
+  (detail) =>
+    `reduce Points/Lines ${detail.unit} or split the entity into bounded equivalent batches`,
+) {}
 
 export interface PointsLinesPrepareFailedDetail {
   readonly owner: string;
@@ -1942,23 +1461,18 @@ export interface PointsLinesPrepareFailedDetail {
   readonly lastKnownGood: boolean;
 }
 
-export class PointsLinesPrepareFailedError extends Error {
-  readonly code = 'points-lines-prepare-failed' as const;
-  readonly expected = 'the complete Points/Lines candidate validates before publication';
-  readonly hint: string;
-  readonly detail: PointsLinesPrepareFailedDetail;
-
-  constructor(detail: PointsLinesPrepareFailedDetail) {
-    super(`Points/Lines prepare failed at generation ${detail.generation}`);
-    this.name = 'PointsLinesPrepareFailedError';
-    this.hint = detail.lastKnownGood
+export class PointsLinesPrepareFailedError extends defineDetailError(
+  'points-lines-prepare-failed',
+  (detail: PointsLinesPrepareFailedDetail) =>
+    `Points/Lines prepare failed at generation ${detail.generation}`,
+  'the complete Points/Lines candidate validates before publication',
+  (detail) =>
+    detail.lastKnownGood
       ? 'retain the last known good candidate, repair the producer, and retry prepare'
-      : 'repair the producer and retry prepare; the failed first candidate produces zero draw';
-    this.detail = detail;
-  }
-}
+      : 'repair the producer and retry prepare; the failed first candidate produces zero draw',
+) {}
 
-// -- RenderTarget errors ------------------------------------------------------
+// -- RenderTarget / Snapshot / ExternalTexture errors -----------------------
 
 export interface RenderTargetDescriptorInvalidDetail {
   readonly field: string;
@@ -1966,20 +1480,14 @@ export interface RenderTargetDescriptorInvalidDetail {
   readonly expected: string;
 }
 
-export class RenderTargetDescriptorInvalidError extends Error {
-  readonly code = 'render-target-descriptor-invalid' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: RenderTargetDescriptorInvalidDetail;
-
-  constructor(detail: RenderTargetDescriptorInvalidDetail) {
-    super(`render-target-descriptor-invalid: ${detail.field} does not satisfy ${detail.expected}`);
-    this.name = 'RenderTargetDescriptorInvalidError';
-    this.expected = detail.expected;
-    this.hint = `set RenderTargetDescriptor.${detail.field} to the expected value, then retry create or resize`;
-    this.detail = detail;
-  }
-}
+export class RenderTargetDescriptorInvalidError extends defineDetailError(
+  'render-target-descriptor-invalid',
+  (detail: RenderTargetDescriptorInvalidDetail) =>
+    `render-target-descriptor-invalid: ${detail.field} does not satisfy ${detail.expected}`,
+  (detail) => detail.expected,
+  (detail) =>
+    `set RenderTargetDescriptor.${detail.field} to the expected value, then retry create or resize`,
+) {}
 
 export interface RenderTargetCapabilityMissingDetail {
   readonly operation: 'create' | 'resize' | 'source' | 'readback';
@@ -1988,54 +1496,32 @@ export interface RenderTargetCapabilityMissingDetail {
   readonly actual: string;
 }
 
-export class RenderTargetCapabilityMissingError extends Error {
-  readonly code = 'render-target-capability-missing' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: RenderTargetCapabilityMissingDetail;
-
-  constructor(detail: RenderTargetCapabilityMissingDetail) {
-    super(
-      `render-target-capability-missing: ${detail.capability} does not admit ${detail.requested}`,
-    );
-    this.name = 'RenderTargetCapabilityMissingError';
-    this.expected = `${detail.capability} admits ${detail.requested}`;
-    this.hint = `choose an admitted target descriptor or use a backend providing ${detail.capability}`;
-    this.detail = detail;
-  }
-}
+export class RenderTargetCapabilityMissingError extends defineDetailError(
+  'render-target-capability-missing',
+  (detail: RenderTargetCapabilityMissingDetail) =>
+    `render-target-capability-missing: ${detail.capability} does not admit ${detail.requested}`,
+  (detail) => `${detail.capability} admits ${detail.requested}`,
+  (detail) =>
+    `choose an admitted target descriptor or use a backend providing ${detail.capability}`,
+) {}
 
 export interface RenderTargetLayerInvalidDetail {
-  /** `write` is a `Camera.targetLayer` writer; `readback` a readback request. */
   readonly operation: 'write' | 'readback';
   readonly layer: unknown;
   readonly shape: import('../targets/contracts').RenderTargetShape;
   readonly layerCount: number;
 }
 
-/**
- * A writer or readback named a layer outside the target: a cube face, array
- * layer, or 3D depth slice must be an integer in `[0, layerCount - 1]`.
- */
-export class RenderTargetLayerInvalidError extends Error {
-  readonly code = 'render-target-layer-invalid' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: RenderTargetLayerInvalidDetail;
-
-  constructor(detail: RenderTargetLayerInvalidDetail) {
-    super(
-      `render-target-layer-invalid: ${detail.operation} layer ${String(detail.layer)} is outside a ${detail.shape} target with ${detail.layerCount} layer(s)`,
-    );
-    this.name = 'RenderTargetLayerInvalidError';
-    this.expected = `an integer layer in [0, ${detail.layerCount - 1}]`;
-    this.hint =
-      detail.operation === 'write'
-        ? 'set Camera.targetLayer to a layer (cube face, array layer, or 3D depth slice) of its Camera.target'
-        : 'request a layer (cube face, array layer, or 3D depth slice) that exists in the target';
-    this.detail = detail;
-  }
-}
+export class RenderTargetLayerInvalidError extends defineDetailError(
+  'render-target-layer-invalid',
+  (detail: RenderTargetLayerInvalidDetail) =>
+    `render-target-layer-invalid: ${detail.operation} layer ${String(detail.layer)} is outside a ${detail.shape} target with ${detail.layerCount} layer(s)`,
+  (detail) => `an integer layer in [0, ${detail.layerCount - 1}]`,
+  (detail) =>
+    detail.operation === 'write'
+      ? 'set Camera.targetLayer to a layer (cube face, array layer, or 3D depth slice) of its Camera.target'
+      : 'request a layer (cube face, array layer, or 3D depth slice) that exists in the target',
+) {}
 
 export type RenderTargetStateInvalidReason =
   | 'foreign-renderer'
@@ -2051,21 +1537,13 @@ export interface RenderTargetStateInvalidDetail {
   readonly generation: number;
 }
 
-export class RenderTargetStateInvalidError extends Error {
-  readonly code = 'render-target-state-invalid' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: RenderTargetStateInvalidDetail;
-
-  constructor(detail: RenderTargetStateInvalidDetail) {
-    super(`render-target-state-invalid: ${detail.operation} cannot use ${detail.reason}`);
-    this.name = 'RenderTargetStateInvalidError';
-    this.expected = `target state permits ${detail.operation}`;
-    this.hint =
-      'use the Renderer that created the target, then initialize, recover, or stop using the destroyed token';
-    this.detail = detail;
-  }
-}
+export class RenderTargetStateInvalidError extends defineDetailError(
+  'render-target-state-invalid',
+  (detail: RenderTargetStateInvalidDetail) =>
+    `render-target-state-invalid: ${detail.operation} cannot use ${detail.reason}`,
+  (detail) => `target state permits ${detail.operation}`,
+  'use the Renderer that created the target, then initialize, recover, or stop using the destroyed token',
+) {}
 
 export interface RenderTargetOperationFailedDetail {
   readonly operation: 'create' | 'resize' | 'source' | 'readback' | 'destroy' | 'recover';
@@ -2075,21 +1553,13 @@ export interface RenderTargetOperationFailedDetail {
   readonly recovery: 'retry' | 'recover' | 'retain-last-known-good';
 }
 
-export class RenderTargetOperationFailedError extends Error {
-  readonly code = 'render-target-operation-failed' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: RenderTargetOperationFailedDetail;
-
-  constructor(detail: RenderTargetOperationFailedDetail) {
-    super(`render-target-operation-failed: ${detail.operation} failed during ${detail.stage}`);
-    this.name = 'RenderTargetOperationFailedError';
-    this.expected = `${detail.operation} completes ${detail.stage}`;
-    this.hint =
-      'inspect detail.cause, then retry, recover the Renderer, or retain the last-known-good generation';
-    this.detail = detail;
-  }
-}
+export class RenderTargetOperationFailedError extends defineDetailError(
+  'render-target-operation-failed',
+  (detail: RenderTargetOperationFailedDetail) =>
+    `render-target-operation-failed: ${detail.operation} failed during ${detail.stage}`,
+  (detail) => `${detail.operation} completes ${detail.stage}`,
+  'inspect detail.cause, then retry, recover the Renderer, or retain the last-known-good generation',
+) {}
 
 export type FramebufferSnapshotFailureReason =
   | 'request-invalid'
@@ -2104,7 +1574,6 @@ export interface FramebufferSnapshotFailedDetail {
   readonly reason: FramebufferSnapshotFailureReason;
   readonly expected: string;
   readonly actual: unknown;
-  /** Receipt frame the failure is bound to; absent for request-time rejection. */
   readonly frameId?: number;
 }
 
@@ -2124,20 +1593,12 @@ const FRAMEBUFFER_SNAPSHOT_HINTS: Readonly<Record<FramebufferSnapshotFailureReas
     'the target was resized, recovered or rewritten before observe; request a new snapshot',
 };
 
-export class FramebufferSnapshotFailedError extends Error {
-  readonly code = 'framebuffer-snapshot-failed' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: FramebufferSnapshotFailedDetail;
-
-  constructor(detail: FramebufferSnapshotFailedDetail) {
-    super(`framebuffer-snapshot-failed: ${detail.reason}`);
-    this.name = 'FramebufferSnapshotFailedError';
-    this.expected = detail.expected;
-    this.hint = FRAMEBUFFER_SNAPSHOT_HINTS[detail.reason];
-    this.detail = detail;
-  }
-}
+export class FramebufferSnapshotFailedError extends defineDetailError(
+  'framebuffer-snapshot-failed',
+  (detail: FramebufferSnapshotFailedDetail) => `framebuffer-snapshot-failed: ${detail.reason}`,
+  (detail) => detail.expected,
+  (detail) => FRAMEBUFFER_SNAPSHOT_HINTS[detail.reason],
+) {}
 
 export interface ReflectionProbeBudgetExceededDetail {
   readonly actual: number;
@@ -2160,21 +1621,15 @@ export interface ExternalTextureInvalidDetail {
   readonly actual: string;
 }
 
-/** An `importTexture` input the renderer cannot bind as a material texture. */
-export class ExternalTextureInvalidError extends Error {
-  readonly code = 'external-texture-invalid' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: ExternalTextureInvalidDetail;
-
-  constructor(detail: ExternalTextureInvalidDetail, expected: string, hint: string) {
-    super(`external-texture-invalid: ${detail.kind} ${detail.reason} (${detail.actual})`);
-    this.name = 'ExternalTextureInvalidError';
-    this.expected = expected;
-    this.hint = hint;
-    this.detail = detail;
-  }
-}
+export class ExternalTextureInvalidError extends defineRenderError(
+  'external-texture-invalid',
+  (detail: ExternalTextureInvalidDetail, expected: string, hint: string) => ({
+    message: `external-texture-invalid: ${detail.kind} ${detail.reason} (${detail.actual})`,
+    expected,
+    hint,
+    detail,
+  }),
+) {}
 
 export type ExternalTextureStateInvalidReason =
   | 'released'
@@ -2188,43 +1643,30 @@ export interface ExternalTextureStateInvalidDetail {
   readonly generation: number;
 }
 
-/** A released, pre-recovery, or foreign external texture reached a material or handle call. */
-export class ExternalTextureStateInvalidError extends Error {
-  readonly code = 'external-texture-state-invalid' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: ExternalTextureStateInvalidDetail;
+export class ExternalTextureStateInvalidError extends defineDetailError(
+  'external-texture-state-invalid',
+  (detail: ExternalTextureStateInvalidDetail) =>
+    `external-texture-state-invalid: ${detail.operation} cannot use ${detail.reason}`,
+  'a live external texture imported by this renderer at its current generation',
+  (detail) =>
+    detail.reason === 'stale-generation'
+      ? 'after recover(), create a GPUTexture on renderer.nativeDevice() and replace() or import it again'
+      : detail.reason === 'released'
+        ? 'import the texture again; a released handle never binds'
+        : detail.reason === 'source-expired'
+          ? 'replace() with a decoded source: an open VideoFrame, or a video with readyState >= HAVE_CURRENT_DATA'
+          : 'bind the source only in Worlds drawn by the Renderer that imported it',
+) {}
 
-  constructor(detail: ExternalTextureStateInvalidDetail) {
-    super(`external-texture-state-invalid: ${detail.operation} cannot use ${detail.reason}`);
-    this.name = 'ExternalTextureStateInvalidError';
-    this.expected = 'a live external texture imported by this renderer at its current generation';
-    this.hint =
-      detail.reason === 'stale-generation'
-        ? 'after recover(), create a GPUTexture on renderer.nativeDevice() and replace() or import it again'
-        : detail.reason === 'released'
-          ? 'import the texture again; a released handle never binds'
-          : detail.reason === 'source-expired'
-            ? 'replace() with a decoded source: an open VideoFrame, or a video with readyState >= HAVE_CURRENT_DATA'
-            : 'bind the source only in Worlds drawn by the Renderer that imported it';
-    this.detail = detail;
-  }
-}
-
-export class ReflectionProbeBudgetExceededError extends Error {
-  readonly code = 'reflection-probe-budget-exceeded' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: ReflectionProbeBudgetExceededDetail;
-
-  constructor(actual: number, budget: number) {
-    super(`reflection-probe-budget-exceeded: ${actual} > ${budget}`);
-    this.name = 'ReflectionProbeBudgetExceededError';
-    this.expected = `reflection probe work <= ${budget}`;
-    this.hint = 'reduce probe updates for this frame or raise the RenderProfile probe budget';
-    this.detail = { actual, budget };
-  }
-}
+export class ReflectionProbeBudgetExceededError extends defineRenderError(
+  'reflection-probe-budget-exceeded',
+  (actual: number, budget: number) => ({
+    message: `reflection-probe-budget-exceeded: ${actual} > ${budget}`,
+    expected: `reflection probe work <= ${budget}`,
+    hint: 'reduce probe updates for this frame or raise the RenderProfile probe budget',
+    detail: { actual, budget } as ReflectionProbeBudgetExceededDetail,
+  }),
+) {}
 
 export interface RenderIntentInvalidDetail {
   readonly component: 'CubeCamera' | 'ReflectionProbe';
@@ -2233,95 +1675,95 @@ export interface RenderIntentInvalidDetail {
   readonly allowed: readonly [0, 1, 2];
 }
 
-export class RenderIntentInvalidError extends Error {
-  readonly code = 'render-intent-invalid' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: RenderIntentInvalidDetail;
+export class RenderIntentInvalidError extends defineRenderError(
+  'render-intent-invalid',
+  (component: RenderIntentInvalidDetail['component'], value: number) => ({
+    message: `render-intent-invalid: ${component}.updateIntent is not an admitted value`,
+    expected: `${component}.updateIntent is one of 0, 1, or 2`,
+    hint: `set ${component}.updateIntent to 0, 1, or 2`,
+    detail: {
+      component,
+      field: 'updateIntent',
+      value,
+      allowed: [0, 1, 2],
+    } as RenderIntentInvalidDetail,
+  }),
+) {}
 
-  constructor(component: RenderIntentInvalidDetail['component'], value: number) {
-    super(`render-intent-invalid: ${component}.updateIntent is not an admitted value`);
-    this.name = 'RenderIntentInvalidError';
-    this.expected = `${component}.updateIntent is one of 0, 1, or 2`;
-    this.hint = `set ${component}.updateIntent to 0, 1, or 2`;
-    this.detail = { component, field: 'updateIntent', value, allowed: [0, 1, 2] };
-  }
-}
+// -- Volume / Projector / CameraView / StereoCamera errors ------------------
 
-export interface VolumeOwnerConflictDetail {
+export interface VolumeOwnerBudgetExceededDetail {
+  /** Valid VolumetricFog owners in the rendered World. */
   readonly ownerCount: number;
+  /** Owners one view integrates (`MAX_VOLUMETRIC_FOG_OWNERS`). */
+  readonly budget: number;
+  /** Input positions (World query order) of the owners skipped this frame. */
+  readonly dropped: readonly number[];
 }
 
-export class VolumeOwnerConflictError extends Error {
-  readonly code = 'volume-owner-conflict' as const;
-  readonly expected = 'at most eleven local VolumetricFog owners per rendered World';
-  readonly hint = 'reduce simultaneously visible volume owners and retry extraction';
-  readonly detail: VolumeOwnerConflictDetail;
-
-  constructor(ownerCount: number) {
-    super(`volume-owner-conflict: received ${ownerCount} owners`);
-    this.name = 'VolumeOwnerConflictError';
-    this.detail = { ownerCount };
-  }
-}
+/**
+ * Warning: more local volumes than one view integrates. The most important
+ * `budget` owners (largest bounds relative to their distance from the camera)
+ * still draw; the rest are skipped until the count falls back within budget.
+ */
+export class VolumeOwnerBudgetExceededError extends defineRenderError(
+  'volume-owner-budget-exceeded',
+  (ownerCount: number, budget: number, dropped: readonly number[]) => ({
+    // The console shows only the message, so it carries the limit and the outcome.
+    message: `volume-owner-budget-exceeded: ${ownerCount} VolumetricFog owners; the ${budget} most important by screen contribution render, ${dropped.length} are skipped`,
+    expected: `at most ${budget} VolumetricFog owners per rendered World`,
+    hint: 'merge nearby media into one owner (a shared density texture or one uniform box), remove distant owners, or let the camera-ranked budget choose',
+    detail: { ownerCount, budget, dropped } as VolumeOwnerBudgetExceededDetail,
+  }),
+) {}
 
 export interface VolumeDensityShapeMismatchDetail {
   readonly guid: string;
   readonly viewDimension: string;
 }
 
-export class VolumeDensityShapeMismatchError extends Error {
-  readonly code = 'volume-density-shape-mismatch' as const;
-  readonly expected = 'density is a linear 3D TextureAsset, or sampling is uniform';
-  readonly hint =
-    "bind a verified linear texture with viewDimension 3d, or set sampling 'uniform' for a constant medium";
-  readonly detail: VolumeDensityShapeMismatchDetail;
-
-  constructor(guid: string, viewDimension: string) {
-    super(`volume-density-shape-mismatch: ${viewDimension} density is not 3d`);
-    this.name = 'VolumeDensityShapeMismatchError';
-    this.detail = { guid, viewDimension };
-  }
-}
+export class VolumeDensityShapeMismatchError extends defineRenderError(
+  'volume-density-shape-mismatch',
+  'density is a linear 3D TextureAsset, or sampling is uniform',
+  "bind a verified linear texture with viewDimension 3d, or set sampling 'uniform' for a constant medium",
+  (guid: string, viewDimension: string): readonly [string, VolumeDensityShapeMismatchDetail] => [
+    `volume-density-shape-mismatch: ${viewDimension} density is not 3d`,
+    { guid, viewDimension },
+  ],
+) {}
 
 export interface VolumeInvalidBoundsDetail {
   readonly min: readonly [number, number, number];
   readonly max: readonly [number, number, number];
 }
 
-export class VolumeInvalidBoundsError extends Error {
-  readonly code = 'volume-invalid-bounds' as const;
-  readonly expected = 'bounds are finite and max is greater than min on every axis';
-  readonly hint = 'set finite non-degenerate volume bounds';
-  readonly detail: VolumeInvalidBoundsDetail;
-
-  constructor(bounds: VolumeInvalidBoundsDetail) {
-    super('volume-invalid-bounds: bounds must be finite and non-degenerate');
-    this.name = 'VolumeInvalidBoundsError';
-    this.detail = bounds;
-  }
-}
+export class VolumeInvalidBoundsError extends defineDetailError<
+  'volume-invalid-bounds',
+  VolumeInvalidBoundsDetail
+>(
+  'volume-invalid-bounds',
+  'volume-invalid-bounds: bounds must be finite and non-degenerate',
+  'bounds are finite and max is greater than min on every axis',
+  'set finite non-degenerate volume bounds',
+) {}
 
 export interface VolumeInvalidParametersDetail {
   readonly field: string;
   readonly value: unknown;
 }
 
-export class VolumeInvalidParametersError extends Error {
-  readonly code = 'volume-invalid-parameters' as const;
-  readonly expected = 'volume parameters remain finite and inside their closed ranges';
-  readonly hint =
-    'repair optics or sampling (noise, density, density-albedo, uniform); density-albedo requires linear rgba8unorm or rgba16float';
-  readonly detail: VolumeInvalidParametersDetail;
-
-  constructor(
+export class VolumeInvalidParametersError extends defineRenderError(
+  'volume-invalid-parameters',
+  'volume parameters remain finite and inside their closed ranges',
+  'repair optics or sampling (noise, density, density-albedo, uniform); density-albedo requires linear rgba8unorm or rgba16float',
+  (
     input: {
       readonly maxDistance?: number;
       readonly anisotropy?: number;
       readonly sampling?: string;
     },
     detail?: VolumeInvalidParametersDetail,
-  ) {
+  ): readonly [string, VolumeInvalidParametersDetail] => {
     const invalidSampling =
       input.sampling !== undefined &&
       input.sampling !== 'noise' &&
@@ -2338,14 +1780,15 @@ export class VolumeInvalidParametersError extends Error {
       : field === 'maxDistance'
         ? input.maxDistance
         : input.anisotropy;
-    super(`volume-invalid-parameters: ${detail?.field ?? field} is outside the authored range`);
-    this.name = 'VolumeInvalidParametersError';
-    this.detail = detail ?? { field, value };
-  }
-}
+    return [
+      `volume-invalid-parameters: ${detail?.field ?? field} is outside the authored range`,
+      detail ?? { field, value },
+    ];
+  },
+) {}
 
 export type VolumeError =
-  | VolumeOwnerConflictError
+  | VolumeOwnerBudgetExceededError
   | VolumeDensityShapeMismatchError
   | VolumeInvalidBoundsError
   | VolumeInvalidParametersError;
@@ -2355,70 +1798,52 @@ export interface ProjectorBindingDetail {
   readonly status: 'pending' | 'invalid' | 'bind-failed';
 }
 
-export class ProjectorBindingError extends Error {
-  readonly code = 'projector-binding-failed' as const;
-  readonly expected = 'authored projector is accepted and bound for both surface and volume';
-  readonly hint =
-    'inspect the projector Meta/Pack receipt, repair the source, and retry with the same GUID';
-  readonly detail: ProjectorBindingDetail;
+export class ProjectorBindingError extends defineRenderError(
+  'projector-binding-failed',
+  'authored projector is accepted and bound for both surface and volume',
+  'inspect the projector Meta/Pack receipt, repair the source, and retry with the same GUID',
+  (
+    guid: string,
+    status: ProjectorBindingDetail['status'],
+  ): readonly [string, ProjectorBindingDetail] => [
+    `projector binding failed for ${guid}: ${status}`,
+    { guid, status },
+  ],
+) {}
 
-  constructor(guid: string, status: ProjectorBindingDetail['status']) {
-    super(`projector binding failed for ${guid}: ${status}`);
-    this.name = 'ProjectorBindingError';
-    this.detail = { guid, status };
-  }
-}
+export class CameraViewInvalidError extends defineRenderError(
+  'camera-view-invalid',
+  (field: string, value: unknown, expected: string) => ({
+    message: `Invalid CameraView.${field}`,
+    expected,
+    hint: `repair CameraView.${field} before drawing again`,
+    detail: { field, value } as { readonly field: string; readonly value: unknown },
+  }),
+) {}
 
-// -- RenderErrorCode / RenderError closed unions --------------------------------
-
-/**
- * Closed union of render-cluster error codes. AI users perform exhaustive
- * `switch (err.code)` without default; TS guards completeness.
- */
-export type RenderErrorCode = RenderError['code'];
-
-/**
- * Closed union of the render-cluster structured error classes, each carrying a
- * `RenderErrorCode` discriminant on `.code`.
- */
-export class CameraViewInvalidError extends Error {
-  readonly code = 'camera-view-invalid';
-  readonly hint: string;
-  readonly detail: { readonly field: string; readonly value: unknown };
-  constructor(
-    field: string,
-    value: unknown,
-    readonly expected: string,
-  ) {
-    super(`Invalid CameraView.${field}`);
-    this.name = 'CameraViewInvalidError';
-    this.hint = `repair CameraView.${field} before drawing again`;
-    this.detail = { field, value };
-  }
-}
-
-/** Invalid StereoCamera authoring; `detail.field` names the rejected fact. */
-export class StereoCameraInvalidError extends Error {
-  readonly code = 'stereo-camera-invalid';
-  readonly hint: string;
-  readonly detail: {
-    readonly field: import('../components/stereo-camera').StereoCameraInvalidField;
-    readonly value: unknown;
-  };
-  constructor(
+export class StereoCameraInvalidError extends defineRenderError(
+  'stereo-camera-invalid',
+  (
     field: import('../components/stereo-camera').StereoCameraInvalidField,
     value: unknown,
-    readonly expected: string,
-  ) {
-    super(`Invalid StereoCamera.${field}`);
-    this.name = 'StereoCameraInvalidError';
-    this.hint =
+    expected: string,
+  ) => ({
+    message: `Invalid StereoCamera.${field}`,
+    expected,
+    hint:
       field === 'projection' || field === 'target' || field === 'planarReflection'
         ? `remove StereoCamera or the conflicting Camera ${field} before drawing again`
-        : `repair StereoCamera.${field} before drawing again`;
-    this.detail = { field, value };
-  }
-}
+        : `repair StereoCamera.${field} before drawing again`,
+    detail: { field, value } as {
+      readonly field: import('../components/stereo-camera').StereoCameraInvalidField;
+      readonly value: unknown;
+    },
+  }),
+) {}
+
+// -- RenderErrorCode / RenderError closed unions ----------------------------
+
+export type RenderErrorCode = RenderError['code'];
 
 export type RenderError =
   | SceneSdfUnavailableError
@@ -2451,15 +1876,7 @@ export type RenderError =
   | MaterialSkinAttrMissingError
   | TransmissionCapabilityMissingError
   | MaterialSampledTextureBudgetExceededError
-  | RenderFeatureRegistrationConflictError
-  | RenderFeatureStageFailedError
-  | RenderFeatureCapabilityMissingError
-  | RenderFeaturePassOrderConflictError
-  | RenderFeaturePreparationFailedError
-  | RenderFeaturePreparedStateMismatchError
-  | RenderFeatureDrawRecordingFailedError
-  | RenderFeatureInputUnavailableError
-  | RenderFeatureBatchIncompleteError
+  | RenderFeatureError
   | EnvironmentSourceConflictError
   | FogCardinalityError
   | SunCardinalityError
@@ -2470,6 +1887,7 @@ export type RenderError =
   | BarrelDistortionInvalidParameterError
   | LensEffectsInvalidParameterError
   | LensFlareInvalidParameterError
+  | LightShaftsInvalidParameterError
   | CloudLayerError
   | DynamicResolutionInvalidParameterError
   | DynamicResolutionRequiresTaaError

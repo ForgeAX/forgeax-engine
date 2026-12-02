@@ -4,7 +4,7 @@ import physics2d from '@forgeax/engine-physics-rapier2d';
 import physics3d from '@forgeax/engine-physics-rapier3d';
 import type { Renderer } from '@forgeax/engine-render';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { createApp } from '../create-app';
+import { createAppFromAssemble as createApp } from '../app-assembly';
 import { testPlatform } from './platform-fixture';
 
 const rapier3d = vi.hoisted(() => ({

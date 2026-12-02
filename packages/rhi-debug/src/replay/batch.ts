@@ -13,6 +13,7 @@ import {
   isCommandClosureEvent,
   isRetainedCreate,
   openDebugGroups,
+  replayPendingUploads,
   replayThroughWork,
 } from './prefix';
 import {
@@ -316,19 +317,13 @@ async function submitSegment(
   if (!groups.ok) return groups;
   const finished = command.finish();
   if (!finished.ok) return eventFailure(work.eventIndex, begin, 'finish', finished.error);
-  // Queue uploads before the recorded submission precede every command of
-  // this encoder; apply them now and skip them when the stream reaches them.
-  for (let index = work.eventIndex + 1; index < split.submitEventIndex; index++) {
-    const event = context.tape.events[index];
-    if (event?.kind !== 'writeBuffer' && event?.kind !== 'writeTexture') continue;
-    if (earlyWrites.has(index)) continue;
-    const target =
-      event.kind === 'writeBuffer' ? event.handleId : event.destination.textureHandleId;
-    if (context.table.get(target) === undefined) continue;
-    const uploaded = await executeEvent(context, event, index);
-    if (!uploaded.ok) return uploaded;
-    earlyWrites.add(index);
-  }
+  const uploads = await replayPendingUploads(
+    context,
+    work.eventIndex + 1,
+    split.submitEventIndex,
+    earlyWrites,
+  );
+  if (!uploads.ok) return uploads;
   const submitted = context.queue.submit([finished.value]);
   if (!submitted.ok) return eventFailure(work.eventIndex, begin, 'submit', submitted.error);
   await context.queue.onSubmittedWorkDone();

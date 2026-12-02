@@ -1,11 +1,21 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { type Affine, applyPoint, invertRigid, multiply } from './affine';
+import { ok, type Result } from '@forgeax/engine-types';
+import { type Affine, applyPoint, IDENTITY, invertRigid, multiply } from './affine';
 import { maxOf, pushAll } from './arrays';
+import { closestTriangleEdges2 } from './compute/clearance';
+import {
+  type MedianTriangleBvh as Bvh,
+  buildMedianTriangleBvh,
+  nearestMedianDistance2,
+  nodeDistance2,
+  packedTriangleDistance2,
+  pointTriangleDistance2,
+} from './compute/mesh-query';
 import { hypot3 } from './dmath';
-import { type ModelingError, modelingError } from './errors';
+import { type ModelingError, modelingFailure } from './errors';
 import { type Tuple3, triangulateLoop, windingNumber } from './geom';
-import { pointTriangleDistance, triangleContact } from './intersect';
+import { triangleContact } from './intersect';
 import type { EditMesh } from './mesh';
+import { UnionFind } from './mesh-topology';
 import type { Clamp, PoseOptions } from './rig';
 
 /**
@@ -282,7 +292,6 @@ export interface ConnectivityReport {
 
 type P = readonly [number, number, number];
 
-const LEAF = 4;
 const FACE_LIMIT = 16;
 const DEPTH_SAMPLES = 64;
 const FLUSH_PLANES = 8;
@@ -291,17 +300,6 @@ const FLUSH_LIFTS = 80;
 const FLUSH_EPSILON = 1e-9;
 /** Overlap below a square micrometer is the rounding of two touching edges, not a shared face. */
 const FLUSH_AREA = 1e-12;
-
-interface Bvh {
-  /** Per node: min xyz, max xyz. */
-  readonly bounds: Float64Array;
-  /** Per node: right child (inner; the left child is the next node) or first triangle slot (leaf). */
-  readonly start: Int32Array;
-  /** Per node: 0 for inner nodes, else the leaf's triangle count. */
-  readonly count: Int32Array;
-  /** Triangle ids in leaf order. */
-  readonly order: Int32Array;
-}
 
 /** @internal One bound part in its rest (model) space, prepared for exact tests. */
 export interface PartGeometry {
@@ -313,8 +311,6 @@ export interface PartGeometry {
   readonly tris: Float64Array;
   readonly triFace: Int32Array;
   readonly bvh: Bvh;
-  /** Up to DEPTH_SAMPLES vertex positions (3 numbers each). */
-  readonly samples: Float64Array;
   /** Every vertex position (3 numbers each). */
   readonly points: Float64Array;
 }
@@ -326,72 +322,6 @@ function triangle(tris: Float64Array, t: number): P[] {
     [tris[o + 3] as number, tris[o + 4] as number, tris[o + 5] as number],
     [tris[o + 6] as number, tris[o + 7] as number, tris[o + 8] as number],
   ];
-}
-
-function buildBvh(tris: Float64Array): Bvh {
-  const n = tris.length / 9;
-  const order = Int32Array.from({ length: n }, (_, i) => i);
-  const centroid = new Float64Array(n * 3);
-  for (let t = 0; t < n; t++) {
-    for (let a = 0; a < 3; a++) {
-      centroid[t * 3 + a] =
-        ((tris[t * 9 + a] as number) +
-          (tris[t * 9 + 3 + a] as number) +
-          (tris[t * 9 + 6 + a] as number)) /
-        3;
-    }
-  }
-  const bounds: number[] = [];
-  const start: number[] = [];
-  const count: number[] = [];
-  const build = (lo: number, hi: number): number => {
-    const node = start.length;
-    start.push(0);
-    count.push(0);
-    const box = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
-    const cbox = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
-    for (let i = lo; i < hi; i++) {
-      const t = order[i] as number;
-      for (let k = 0; k < 9; k++) {
-        const a = k % 3;
-        const v = tris[t * 9 + k] as number;
-        if (v < (box[a] as number)) box[a] = v;
-        if (v > (box[a + 3] as number)) box[a + 3] = v;
-      }
-      for (let a = 0; a < 3; a++) {
-        const c = centroid[t * 3 + a] as number;
-        if (c < (cbox[a] as number)) cbox[a] = c;
-        if (c > (cbox[a + 3] as number)) cbox[a + 3] = c;
-      }
-    }
-    pushAll(bounds, box);
-    if (hi - lo <= LEAF) {
-      start[node] = lo;
-      count[node] = hi - lo;
-      return node;
-    }
-    const [ex, ey, ez] = [0, 1, 2].map((a) => (cbox[a + 3] as number) - (cbox[a] as number)) as [
-      number,
-      number,
-      number,
-    ];
-    const axis = ex >= ey && ex >= ez ? 0 : ey >= ez ? 1 : 2;
-    const slice = Array.from(order.subarray(lo, hi)).sort(
-      (x, y) => (centroid[x * 3 + axis] as number) - (centroid[y * 3 + axis] as number) || x - y,
-    );
-    order.set(slice, lo);
-    const mid = (lo + hi) >> 1;
-    build(lo, mid);
-    start[node] = build(mid, hi);
-    return node;
-  };
-  if (n > 0) build(0, n);
-  return {
-    bounds: Float64Array.from(bounds),
-    start: Int32Array.from(start),
-    count: Int32Array.from(count),
-    order,
-  };
 }
 
 function overlaps(bounds: Float64Array, node: number, lo: P, hi: P): boolean {
@@ -424,44 +354,20 @@ function query(bvh: Bvh, lo: P, hi: P, visit: (t: number) => void): void {
 }
 
 function boxDistance(bvh: Bvh, node: number, p: P): number {
-  const o = node * 6;
-  let s = 0;
-  for (let a = 0; a < 3; a++) {
-    const lo = bvh.bounds[o + a] as number;
-    const hi = bvh.bounds[o + 3 + a] as number;
-    const c = p[a] as number;
-    const d = c < lo ? lo - c : c > hi ? c - hi : 0;
-    s += d * d;
-  }
-  return Math.sqrt(s);
+  return Math.sqrt(nodeDistance2(bvh, node, p));
+}
+
+/** Query the packed rest-space triangles directly without materializing their corners. */
+function partTriangleDistance2(part: PartGeometry, t: number, p: P, out?: Float64Array): number {
+  const i = 9 * t;
+  return packedTriangleDistance2(part.tris, i, i + 3, i + 6, p[0], p[1], p[2], out, true);
 }
 
 /** @internal Distance from `p` to the nearest triangle of a part. */
 export function nearest(part: PartGeometry, p: P): number {
-  let best = Infinity;
-  const stack = [0];
-  while (stack.length > 0) {
-    const node = stack.pop() as number;
-    if (boxDistance(part.bvh, node, p) >= best) continue;
-    const count = part.bvh.count[node] as number;
-    if (count > 0) {
-      const s = part.bvh.start[node] as number;
-      for (let i = s; i < s + count; i++) {
-        const d = pointTriangleDistance(p, triangle(part.tris, part.bvh.order[i] as number));
-        if (d < best) best = d;
-      }
-    } else {
-      const right = part.bvh.start[node] as number;
-      const left = node + 1;
-      // A near leaf tightens the bound before a farther sibling is examined.
-      if (boxDistance(part.bvh, right, p) < boxDistance(part.bvh, left, p)) {
-        stack.push(left, right);
-      } else {
-        stack.push(right, left);
-      }
-    }
-  }
-  return best;
+  return Math.sqrt(
+    nearestMedianDistance2(part.bvh, p, (triangle) => partTriangleDistance2(part, triangle, p)),
+  );
 }
 
 /** @internal Triangulate a part's faces in rest space and index them. */
@@ -486,12 +392,12 @@ export function partGeometry(
     }
   }
   const sorted = [...vertices].sort((a, b) => a - b);
-  const stride = Math.max(1, Math.ceil(sorted.length / DEPTH_SAMPLES));
-  const samples: number[] = [];
-  for (let i = 0; i < sorted.length; i += stride)
-    pushAll(samples, mesh.position(sorted[i] as number));
+  const points = new Float64Array(sorted.length * 3);
+  for (let i = 0; i < sorted.length; i++) {
+    const from = (sorted[i] as number) * 3;
+    for (let k = 0; k < 3; k++) points[i * 3 + k] = mesh.pos[from + k] as number;
+  }
   const packed = Float64Array.from(tris);
-  const points = sorted.flatMap((v) => mesh.position(v));
   return {
     name,
     mesh,
@@ -499,9 +405,8 @@ export function partGeometry(
     closed,
     tris: packed,
     triFace: Int32Array.from(triFace),
-    bvh: buildBvh(packed),
-    samples: Float64Array.from(samples),
-    points: Float64Array.from(points),
+    bvh: buildMedianTriangleBvh(packed, undefined, 4, 'centroid'),
+    points,
   };
 }
 
@@ -540,22 +445,7 @@ function bounds(tri: readonly P[]): [P, P] {
 }
 
 function rootBox(part: PartGeometry, m: Affine): [P, P] | undefined {
-  if (part.bvh.order.length === 0) return undefined;
-  const b = part.bvh.bounds;
-  const lo = [Infinity, Infinity, Infinity];
-  const hi = [-Infinity, -Infinity, -Infinity];
-  for (let corner = 0; corner < 8; corner++) {
-    const p = applyPoint(m, [
-      b[corner & 1 ? 3 : 0] as number,
-      b[corner & 2 ? 4 : 1] as number,
-      b[corner & 4 ? 5 : 2] as number,
-    ]);
-    for (let a = 0; a < 3; a++) {
-      lo[a] = Math.min(lo[a] as number, p[a] as number);
-      hi[a] = Math.max(hi[a] as number, p[a] as number);
-    }
-  }
-  return [lo as unknown as P, hi as unknown as P];
+  return part.bvh.order.length === 0 ? undefined : nodeBox(part.bvh, 0, m);
 }
 
 function padded(box: [P, P] | undefined, pad: number): [P, P] | undefined {
@@ -563,10 +453,17 @@ function padded(box: [P, P] | undefined, pad: number): [P, P] | undefined {
   return [box[0].map((v) => v - pad) as unknown as P, box[1].map((v) => v + pad) as unknown as P];
 }
 
-function boxesOverlap(a: [P, P], b: [P, P]): boolean {
-  return [0, 1, 2].every(
-    (k) => (a[0][k] as number) <= (b[1][k] as number) && (b[0][k] as number) <= (a[1][k] as number),
-  );
+function boxesOverlap(a: [P, P], b: [P, P], pad = 0): boolean {
+  for (let k = 0; k < 3; k++) {
+    if (
+      !(
+        (a[0][k] as number) - pad <= (b[1][k] as number) &&
+        (b[0][k] as number) <= (a[1][k] as number) + pad
+      )
+    )
+      return false;
+  }
+  return true;
 }
 
 function pairKey(a: string, b: string): string {
@@ -579,11 +476,11 @@ function containedDepth(
   outer: PartGeometry,
   toOuter: Affine,
 ): number | undefined {
-  const s = inner.samples;
+  const s = inner.points;
   if (s.length === 0 || !outer.closed) return undefined;
   // A part inside another lies inside its bounds; most pairs fail here before the winding number.
   const box = rootBox(inner, toOuter);
-  const bounds = rootBox(outer, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]);
+  const bounds = rootBox(outer, IDENTITY);
   if (box === undefined || bounds === undefined) return undefined;
   if (
     [0, 1, 2].some(
@@ -596,7 +493,8 @@ function containedDepth(
   const first = applyPoint(toOuter, [s[0] as number, s[1] as number, s[2] as number]);
   if (windingNumber(outer.mesh, outer.faces, first) <= 0.5) return undefined;
   let depth = 0;
-  for (let i = 0; i < s.length; i += 3) {
+  const stride = 3 * Math.ceil(s.length / (3 * DEPTH_SAMPLES));
+  for (let i = 0; i < s.length; i += stride) {
     depth = Math.max(
       depth,
       nearest(outer, applyPoint(toOuter, [s[i] as number, s[i + 1] as number, s[i + 2] as number])),
@@ -627,7 +525,7 @@ function containedDepth(
  * so a part sunk into another along its mesh lines shows up only here.
  */
 function vertexDepth(inner: PartGeometry, outer: PartGeometry, toOuter: Affine): number {
-  const bounds = rootBox(outer, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]);
+  const bounds = rootBox(outer, IDENTITY);
   if (bounds === undefined || !outer.closed) return 0;
   const s = inner.points;
   let depth = 0;
@@ -905,10 +803,14 @@ export interface Placement {
  */
 function trianglesNear(part: PartGeometry, m: Affine, box: readonly [P, P], pad: number): number[] {
   const out: number[] = [];
+  const transformed: [Tuple3, Tuple3] = [
+    [0, 0, 0],
+    [0, 0, 0],
+  ];
   const stack = part.bvh.order.length === 0 ? [] : [0];
   while (stack.length > 0) {
     const node = stack.pop() as number;
-    const [lo, hi] = nodeBox(part.bvh, node, m);
+    const [lo, hi] = nodeBox(part.bvh, node, m, transformed);
     if (boxSeparation(lo, hi, box) > pad) continue;
     const count = part.bvh.count[node] as number;
     if (count === 0) {
@@ -1124,7 +1026,7 @@ export function pairInterference(
   const deltaA = placement.deltas[a] as Affine;
   const deltaB = placement.deltas[b] as Affine;
   const rel = placement.relative(a, b);
-  const boxA = rootBox(A, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]);
+  const boxA = rootBox(A, IDENTITY);
   const boxB = rootBox(B, rel);
   if (boxA === undefined || boxB === undefined || !boxesOverlap(boxA, boxB)) return undefined;
   let triangles = 0;
@@ -1260,7 +1162,7 @@ export function pairInterference(
     reason = 'contained';
     depth = Math.max(depth, contained);
     const inner = inA !== undefined ? B : A;
-    const s = inner.samples;
+    const s = inner.points;
     at = applyPoint(inner === A ? deltaA : deltaB, [
       s[0] as number,
       s[1] as number,
@@ -1466,23 +1368,39 @@ export interface MotionBound {
 }
 
 /** Node box of `bvh` mapped by `m` (axis-aligned bound of the 8 corners). */
-function nodeBox(bvh: Bvh, node: number, m: Affine): [P, P] {
+function nodeBox(
+  bvh: Bvh,
+  node: number,
+  m: Affine,
+  box: [Tuple3, Tuple3] = [
+    [0, 0, 0],
+    [0, 0, 0],
+  ],
+): [Tuple3, Tuple3] {
   const b = bvh.bounds;
   const o = node * 6;
-  const lo = [Infinity, Infinity, Infinity];
-  const hi = [-Infinity, -Infinity, -Infinity];
-  for (let corner = 0; corner < 8; corner++) {
-    const p = applyPoint(m, [
-      b[o + (corner & 1 ? 3 : 0)] as number,
-      b[o + (corner & 2 ? 4 : 1)] as number,
-      b[o + (corner & 4 ? 5 : 2)] as number,
-    ]);
-    for (let a = 0; a < 3; a++) {
-      lo[a] = Math.min(lo[a] as number, p[a] as number);
-      hi[a] = Math.max(hi[a] as number, p[a] as number);
+  for (let axis = 0; axis < 3; axis++) {
+    const r = axis * 4;
+    const x0 = (m[r] as number) * (b[o] as number);
+    const x1 = (m[r] as number) * (b[o + 3] as number);
+    const y0 = (m[r + 1] as number) * (b[o + 1] as number);
+    const y1 = (m[r + 1] as number) * (b[o + 4] as number);
+    const z0 = (m[r + 2] as number) * (b[o + 2] as number);
+    const z1 = (m[r + 2] as number) * (b[o + 5] as number);
+    const t = m[r + 3] as number;
+    // Monotonicity selects one corner per extremum. Keep applyPoint's addition order.
+    box[0][axis] = Math.min(x0, x1) + Math.min(y0, y1) + Math.min(z0, z1) + t;
+    box[1][axis] = Math.max(x0, x1) + Math.max(y0, y1) + Math.max(z0, z1) + t;
+    if (!Number.isFinite(box[0][axis]) || !Number.isFinite(box[1][axis])) {
+      // Overflow can give a non-extremal corner NaN, which the original bounds propagate.
+      for (let corner = 0; corner < 8; corner++) {
+        const value = (corner & 1 ? x1 : x0) + (corner & 2 ? y1 : y0) + (corner & 4 ? z1 : z0) + t;
+        box[0][axis] = Math.min(box[0][axis] as number, value);
+        box[1][axis] = Math.max(box[1][axis] as number, value);
+      }
     }
   }
-  return [lo as unknown as P, hi as unknown as P];
+  return box;
 }
 
 function boxGap(bvh: Bvh, node: number, box: [P, P]): number {
@@ -1507,26 +1425,29 @@ function boxGap(bvh: Bvh, node: number, box: [P, P]): number {
 function nodeTravel(bvh: Bvh, node: number, motion: MotionBound): number {
   if (motion.turns.length === 0) return motion.linear;
   const o = node * 6;
-  const c = [0, 0, 0];
-  let radius = 0;
-  for (let k = 0; k < 3; k++) {
-    const lo = bvh.bounds[o + k] as number;
-    const hi = bvh.bounds[o + 3 + k] as number;
-    c[k] = (lo + hi) / 2;
-    radius += ((hi - lo) / 2) * ((hi - lo) / 2);
-  }
-  const r = Math.sqrt(radius);
+  const b = bvh.bounds;
+  const minX = b[o] as number,
+    minY = b[o + 1] as number,
+    minZ = b[o + 2] as number;
+  const maxX = b[o + 3] as number,
+    maxY = b[o + 4] as number,
+    maxZ = b[o + 5] as number;
+  const cx = (minX + maxX) / 2,
+    cy = (minY + maxY) / 2,
+    cz = (minZ + maxZ) / 2;
+  const rx = (maxX - minX) / 2,
+    ry = (maxY - minY) / 2,
+    rz = (maxZ - minZ) / 2;
+  const r = Math.sqrt(rx * rx + ry * ry + rz * rz);
   let total = 0;
   let sum = motion.linear;
   for (const turn of motion.turns) {
-    const d = [0, 1, 2].map((k) => (c[k] as number) - (turn.origin[k] as number)) as [
-      number,
-      number,
-      number,
-    ];
-    let distance = Math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    const dx = cx - turn.origin[0],
+      dy = cy - turn.origin[1],
+      dz = cz - turn.origin[2];
+    let distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
     if (turn.axis !== undefined) {
-      const along = d[0] * turn.axis[0] + d[1] * turn.axis[1] + d[2] * turn.axis[2];
+      const along = dx * turn.axis[0] + dy * turn.axis[1] + dz * turn.axis[2];
       distance = Math.sqrt(Math.max(0, distance * distance - along * along));
     }
     total += turn.angle;
@@ -1537,42 +1458,6 @@ function nodeTravel(bvh: Bvh, node: number, motion: MotionBound): number {
 
 /** Smallest travel guard a thin wall lowers the spacing to (meters): thinner walls may still tunnel. */
 const MIN_WALL_TRAVEL = 1e-4;
-
-/**
- * Conservative advancement on the two BVHs: whether some leaf pair is closer at the
- * interval start than its points can travel together, and could travel more than its
- * guard: `maxTravel`, lowered to the thicker of the two nodes' thinnest walls (but not
- * below MIN_WALL_TRAVEL). Two volumes crossing overlap over a relative travel of at least the
- * sum of their thicknesses, so a sample lands inside the overlap. A node's guard is at most
- * its leaves', so a pruned node pair cannot hold a leaf pair that needs a split. Pairs that
- * are farther apart than their motion bound stay apart.
- */
-function needsSplit(
-  a: PartGeometry,
-  b: PartGeometry,
-  rel: Affine,
-  motion: readonly [MotionBound, MotionBound],
-  maxTravel: number,
-): boolean {
-  if (a.bvh.order.length === 0 || b.bvh.order.length === 0) return false;
-  const stack: [number, number][] = [[0, 0]];
-  while (stack.length > 0) {
-    const [na, nb] = stack.pop() as [number, number];
-    const la = nodeTravel(a.bvh, na, motion[0]);
-    const lb = nodeTravel(b.bvh, nb, motion[1]);
-    // A node's bound covers every point below it: nothing here can travel farther.
-    if (la + lb <= Math.min(maxTravel, MIN_WALL_TRAVEL)) continue;
-    const wall = Math.max(wallThickness(a, na), wallThickness(b, nb));
-    if (la + lb <= Math.min(maxTravel, Math.max(MIN_WALL_TRAVEL, wall))) continue;
-    if (boxGap(a.bvh, na, nodeBox(b.bvh, nb, rel)) > la + lb) continue;
-    const leafA = (a.bvh.count[na] as number) > 0;
-    const leafB = (b.bvh.count[nb] as number) > 0;
-    if (leafA && leafB) return true;
-    if (!leafA && (leafB || la >= lb)) stack.push([na + 1, nb], [a.bvh.start[na] as number, nb]);
-    else stack.push([na, nb + 1], [na, b.bvh.start[nb] as number]);
-  }
-  return false;
-}
 
 /** @internal What the scan needs from the rig at one u. */
 export interface ScanPose extends Placement {
@@ -1589,7 +1474,9 @@ interface Posed extends ScanPose {
 /**
  * Largest motion bound over the leaf pairs that could come within `reach` of each other
  * during the interval (0 when none can): a leaf pair whose gap at the start exceeds its
- * travel plus `reach` stays farther apart than `reach` throughout.
+ * travel plus `reach` stays farther apart than `reach` throughout. When testing a
+ * split, stop at the first such pair moving farther than maxTravel or its thicker
+ * wall (floored at MIN_WALL_TRAVEL). A parent bounds all travel below it.
  */
 function approachTravel(
   a: PartGeometry,
@@ -1597,25 +1484,39 @@ function approachTravel(
   rel: Affine,
   motion: readonly [MotionBound, MotionBound],
   reach: number,
+  maxTravel?: number,
 ): number {
   if (a.bvh.order.length === 0 || b.bvh.order.length === 0) return 0;
   let worst = 0;
-  const stack: [number, number][] = [[0, 0]];
+  const box: [Tuple3, Tuple3] = [
+    [0, 0, 0],
+    [0, 0, 0],
+  ];
+  const stack: number[] = [0, 0];
   while (stack.length > 0) {
-    const [na, nb] = stack.pop() as [number, number];
+    const nb = stack.pop() as number;
+    const na = stack.pop() as number;
     const la = nodeTravel(a.bvh, na, motion[0]);
     const lb = nodeTravel(b.bvh, nb, motion[1]);
     // A node's bound covers every point below it: nothing here can raise the result.
-    if (la + lb <= worst) continue;
-    if (boxGap(a.bvh, na, nodeBox(b.bvh, nb, rel)) > la + lb + reach) continue;
+    const travel = la + lb;
+    if (maxTravel === undefined) {
+      if (travel <= worst) continue;
+    } else {
+      if (travel <= Math.min(maxTravel, MIN_WALL_TRAVEL)) continue;
+      const wall = Math.max(wallThickness(a, na), wallThickness(b, nb));
+      if (travel <= Math.min(maxTravel, Math.max(MIN_WALL_TRAVEL, wall))) continue;
+    }
+    if (boxGap(a.bvh, na, nodeBox(b.bvh, nb, rel, box)) > travel + reach) continue;
     const leafA = (a.bvh.count[na] as number) > 0;
     const leafB = (b.bvh.count[nb] as number) > 0;
     if (leafA && leafB) {
-      worst = la + lb;
+      if (maxTravel !== undefined) return Infinity;
+      worst = travel;
       continue;
     }
-    if (!leafA && (leafB || la >= lb)) stack.push([na + 1, nb], [a.bvh.start[na] as number, nb]);
-    else stack.push([na, nb + 1], [na, b.bvh.start[nb] as number]);
+    if (!leafA && (leafB || la >= lb)) stack.push(na + 1, nb, a.bvh.start[na] as number, nb);
+    else stack.push(na, nb + 1, na, b.bvh.start[nb] as number);
   }
   return worst;
 }
@@ -1769,31 +1670,30 @@ export function scanPath(
       const rel = multiply(invertRigid(s0.deltas[a] as Affine), s0.deltas[b] as Affine);
       const motion = options.motion(s0, s1, a, b);
       return (
-        needsSplit(
+        approachTravel(
           parts[a] as PartGeometry,
           parts[b] as PartGeometry,
           rel,
           motion,
+          0,
           options.maxTravel,
-        ) || dips(k, s0, s1, rel, motion)
+        ) > 0 || dips(k, s0, s1, rel, motion)
       );
     });
     if (keep.length === 0) continue;
     if (s1.u - s0.u < 1e-7 || ++split > SCAN_WORK_LIMIT) {
       const [a, b] = pairs[keep[0] as number] as [number, number];
-      return err(
-        modelingError(
-          'model-work-budget',
-          `a path whose motion bound is met within ${SCAN_WORK_LIMIT} subdivision poses and 1e-7 in u`,
-          {
-            u: [s0.u, s1.u],
-            parts: [(parts[a] as PartGeometry).name, (parts[b] as PartGeometry).name],
-            evaluated,
-          },
-          'the motion between samples cannot be bounded: a joint near a singularity, or a part ' +
-            'moving fast against a wall thinner than maxTravel. Raise maxTravel, split the path ' +
-            'into shorter keys, or check the loop for a lock-up at this u',
-        ),
+      return modelingFailure(
+        'model-work-budget',
+        `a path whose motion bound is met within ${SCAN_WORK_LIMIT} subdivision poses and 1e-7 in u`,
+        {
+          u: [s0.u, s1.u],
+          parts: [(parts[a] as PartGeometry).name, (parts[b] as PartGeometry).name],
+          evaluated,
+        },
+        'the motion between samples cannot be bounded: a joint near a singularity, or a part ' +
+          'moving fast against a wall thinner than maxTravel. Raise maxTravel, split the path ' +
+          'into shorter keys, or check the loop for a lock-up at this u',
       );
     }
     const mid = pose((s0.u + s1.u) / 2);
@@ -1932,115 +1832,6 @@ function dedupeClamps(clamped: readonly (Clamp & { u: number })[]): (Clamp & { u
   return [...seen.values()];
 }
 
-/** Squared distance between segments pq and rs (closest points clamped to both). */
-function segmentDistance2(p: P, q: P, r: P, s: P): number {
-  const d1x = q[0] - p[0];
-  const d1y = q[1] - p[1];
-  const d1z = q[2] - p[2];
-  const d2x = s[0] - r[0];
-  const d2y = s[1] - r[1];
-  const d2z = s[2] - r[2];
-  const wx = p[0] - r[0];
-  const wy = p[1] - r[1];
-  const wz = p[2] - r[2];
-  const a = d1x * d1x + d1y * d1y + d1z * d1z;
-  const e = d2x * d2x + d2y * d2y + d2z * d2z;
-  const f = d2x * wx + d2y * wy + d2z * wz;
-  let t1 = 0;
-  let t2 = 0;
-  if (a <= 0 && e <= 0) {
-    t1 = 0;
-    t2 = 0;
-  } else if (a <= 0) {
-    t2 = Math.min(1, Math.max(0, f / e));
-  } else {
-    const c = d1x * wx + d1y * wy + d1z * wz;
-    if (e <= 0) {
-      t1 = Math.min(1, Math.max(0, -c / a));
-    } else {
-      const b = d1x * d2x + d1y * d2y + d1z * d2z;
-      const denom = a * e - b * b;
-      t1 = denom > 0 ? Math.min(1, Math.max(0, (b * f - c * e) / denom)) : 0;
-      t2 = (b * t1 + f) / e;
-      if (t2 < 0) {
-        t2 = 0;
-        t1 = Math.min(1, Math.max(0, -c / a));
-      } else if (t2 > 1) {
-        t2 = 1;
-        t1 = Math.min(1, Math.max(0, (b - c) / a));
-      }
-    }
-  }
-  const x = wx + d1x * t1 - d2x * t2;
-  const y = wy + d1y * t1 - d2y * t2;
-  const z = wz + d1z * t1 - d2z * t2;
-  return x * x + y * y + z * z;
-}
-
-/** Squared distance from `p` to triangle abc (Ericson, Real-Time Collision Detection 5.1.5). */
-function pointTriangleDistance2(p: P, a: P, b: P, c: P): number {
-  const abx = b[0] - a[0];
-  const aby = b[1] - a[1];
-  const abz = b[2] - a[2];
-  const acx = c[0] - a[0];
-  const acy = c[1] - a[1];
-  const acz = c[2] - a[2];
-  const apx = p[0] - a[0];
-  const apy = p[1] - a[1];
-  const apz = p[2] - a[2];
-  const d1 = abx * apx + aby * apy + abz * apz;
-  const d2 = acx * apx + acy * apy + acz * apz;
-  let qx: number;
-  let qy: number;
-  let qz: number;
-  const bpx = p[0] - b[0];
-  const bpy = p[1] - b[1];
-  const bpz = p[2] - b[2];
-  const d3 = abx * bpx + aby * bpy + abz * bpz;
-  const d4 = acx * bpx + acy * bpy + acz * bpz;
-  const cpx = p[0] - c[0];
-  const cpy = p[1] - c[1];
-  const cpz = p[2] - c[2];
-  const d5 = abx * cpx + aby * cpy + abz * cpz;
-  const d6 = acx * cpx + acy * cpy + acz * cpz;
-  const vc = d1 * d4 - d3 * d2;
-  const vb = d5 * d2 - d1 * d6;
-  const va = d3 * d6 - d5 * d4;
-  if (d1 <= 0 && d2 <= 0) {
-    [qx, qy, qz] = a;
-  } else if (d3 >= 0 && d4 <= d3) {
-    [qx, qy, qz] = b;
-  } else if (vc <= 0 && d1 >= 0 && d3 <= 0) {
-    const v = d1 / (d1 - d3);
-    qx = a[0] + abx * v;
-    qy = a[1] + aby * v;
-    qz = a[2] + abz * v;
-  } else if (d6 >= 0 && d5 <= d6) {
-    [qx, qy, qz] = c;
-  } else if (vb <= 0 && d2 >= 0 && d6 <= 0) {
-    const w = d2 / (d2 - d6);
-    qx = a[0] + acx * w;
-    qy = a[1] + acy * w;
-    qz = a[2] + acz * w;
-  } else if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {
-    const w = (d4 - d3) / (d4 - d3 + (d5 - d6));
-    qx = b[0] + (c[0] - b[0]) * w;
-    qy = b[1] + (c[1] - b[1]) * w;
-    qz = b[2] + (c[2] - b[2]) * w;
-  } else {
-    const denom = 1 / (va + vb + vc);
-    const v = vb * denom;
-    const w = vc * denom;
-    qx = a[0] + abx * v + acx * w;
-    qy = a[1] + aby * v + acy * w;
-    qz = a[2] + abz * v + acz * w;
-  }
-  const x = p[0] - qx;
-  const y = p[1] - qy;
-  const z = p[2] - qz;
-  return x * x + y * y + z * z;
-}
-
 /**
  * @internal Distance between two triangles: 0 when they touch or cross. `disjoint` skips the exact
  * contact test for triangles already known not to meet. Disjoint triangles are closest at
@@ -2050,27 +1841,17 @@ export function triangleDistance(t1: readonly P[], t2: readonly P[], disjoint = 
   if (!disjoint && triangleContact(t1, t2) !== 'none') return 0;
   const [a, b, c] = t1 as [P, P, P];
   const [d, e, f] = t2 as [P, P, P];
-  let best = Math.min(
-    pointTriangleDistance2(a, d, e, f),
-    pointTriangleDistance2(b, d, e, f),
-    pointTriangleDistance2(c, d, e, f),
-    pointTriangleDistance2(d, a, b, c),
-    pointTriangleDistance2(e, a, b, c),
-    pointTriangleDistance2(f, a, b, c),
+  return Math.sqrt(
+    Math.min(
+      closestTriangleEdges2(t1, t2),
+      pointTriangleDistance2(a, d, e, f),
+      pointTriangleDistance2(b, d, e, f),
+      pointTriangleDistance2(c, d, e, f),
+      pointTriangleDistance2(d, a, b, c),
+      pointTriangleDistance2(e, a, b, c),
+      pointTriangleDistance2(f, a, b, c),
+    ),
   );
-  for (const [p, q] of [
-    [a, b],
-    [b, c],
-    [c, a],
-  ] as const) {
-    best = Math.min(
-      best,
-      segmentDistance2(p, q, d, e),
-      segmentDistance2(p, q, e, f),
-      segmentDistance2(p, q, f, d),
-    );
-  }
-  return Math.sqrt(best);
 }
 
 /**
@@ -2092,18 +1873,22 @@ export function partDistance(
   const A = parts[a] as PartGeometry;
   const B = parts[b] as PartGeometry;
   const rel = placement.relative(a, b);
-  const boxA = padded(rootBox(A, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]), limit);
+  const unpadded = rootBox(A, IDENTITY);
   const boxB = rootBox(B, rel);
-  if (boxA === undefined || boxB === undefined || !boxesOverlap(boxA, boxB)) return Infinity;
+  if (unpadded === undefined || boxB === undefined) return Infinity;
+  if (!boxesOverlap(unpadded, boxB, limit)) return Infinity;
   let best = Infinity;
   // Only B's nodes within reach of A's bounds hold candidates: a part far larger than the
   // other is pruned to the region near it.
-  const unpadded = rootBox(A, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]) as [P, P];
+  const box: [Tuple3, Tuple3] = [
+    [0, 0, 0],
+    [0, 0, 0],
+  ];
   const stack = [0];
   while (stack.length > 0 && best > enough) {
     const node = stack.pop() as number;
     const reach = Math.min(best, limit);
-    const [nlo, nhi] = nodeBox(B.bvh, node, rel);
+    const [nlo, nhi] = nodeBox(B.bvh, node, rel, box);
     if (boxSeparation(nlo, nhi, unpadded) > reach) continue;
     const count = B.bvh.count[node] as number;
     if (count === 0) {
@@ -2181,41 +1966,30 @@ export function partGroups(
 } {
   const boxes = parts.map((p, i) => rootBox(p, placement.deltas[i] as Affine));
   const near = (a: number, b: number, pad: number) => {
-    const ba = padded(boxes[a], pad);
+    const ba = boxes[a];
     const bb = boxes[b];
-    return ba !== undefined && bb !== undefined && boxesOverlap(ba, bb);
+    return ba !== undefined && bb !== undefined && boxesOverlap(ba, bb, pad);
   };
-  const up = Int32Array.from({ length: parts.length }, (_, i) => i);
-  const find = (i: number): number => {
-    let r = i;
-    while ((up[r] as number) !== r) r = up[r] as number;
-    while ((up[i] as number) !== r) {
-      const next = up[i] as number;
-      up[i] = r;
-      i = next;
-    }
-    return r;
-  };
-  const union = (a: number, b: number) => {
-    const ra = find(a);
-    const rb = find(b);
-    if (ra < rb) up[rb] = ra;
-    else up[ra] = rb;
-  };
-  for (const s of seeds) union(seeds[0] as number, s);
+  const groups = new UnionFind(parts.length);
+  for (const s of seeds) groups.union(seeds[0] as number, s);
   const touching: [number, number][] = [];
   for (let a = 0; a < parts.length; a++) {
     for (let b = a + 1; b < parts.length; b++) {
       const cross = crossing(a, b);
       // Crossings are always measured: they also report which joints are linked.
-      if ((!cross && !same(a, b)) || (!cross && find(a) === find(b)) || !near(a, b, gap)) continue;
+      if (
+        (!cross && !same(a, b)) ||
+        (!cross && groups.find(a) === groups.find(b)) ||
+        !near(a, b, gap)
+      )
+        continue;
       if (partDistance(parts, a, b, placement, gap, gap) <= gap) {
-        union(a, b);
+        groups.union(a, b);
         if (cross) touching.push([a, b]);
       }
     }
   }
-  const group = Int32Array.from({ length: parts.length }, (_, i) => find(i));
+  const group = Int32Array.from({ length: parts.length }, (_, i) => groups.find(i));
   const home = seeds.length > 0 ? group[seeds[0] as number] : -1;
   const nearest = new Map<number, { part: number; distance: number }>();
   for (let f = 0; f < parts.length; f++) {
@@ -2233,78 +2007,55 @@ export function partGroups(
   return { group, nearest, touching };
 }
 
-/** Closest point of triangle `t` to `p` (Ericson, Real-Time Collision Detection 5.1.5). */
-function closestOnTriangle(p: P, t: readonly P[]): P {
-  const [a, b, c] = t as [P, P, P];
-  const sub3 = (x: P, y: P): P => [x[0] - y[0], x[1] - y[1], x[2] - y[2]];
-  const dot = (x: P, y: P) => x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
-  const along = (o: P, d: P, s: number): P => [o[0] + d[0] * s, o[1] + d[1] * s, o[2] + d[2] * s];
-  const ab = sub3(b, a);
-  const ac = sub3(c, a);
-  const ap = sub3(p, a);
-  const d1 = dot(ab, ap);
-  const d2 = dot(ac, ap);
-  if (d1 <= 0 && d2 <= 0) return a;
-  const bp = sub3(p, b);
-  const d3 = dot(ab, bp);
-  const d4 = dot(ac, bp);
-  if (d3 >= 0 && d4 <= d3) return b;
-  const vc = d1 * d4 - d3 * d2;
-  if (vc <= 0 && d1 >= 0 && d3 <= 0) return along(a, ab, d1 / (d1 - d3));
-  const cp = sub3(p, c);
-  const d5 = dot(ab, cp);
-  const d6 = dot(ac, cp);
-  if (d6 >= 0 && d5 <= d6) return c;
-  const vb = d5 * d2 - d1 * d6;
-  if (vb <= 0 && d2 >= 0 && d6 <= 0) return along(a, ac, d2 / (d2 - d6));
-  const va = d3 * d6 - d5 * d4;
-  if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {
-    return along(b, sub3(c, b), (d4 - d3) / (d4 - d3 + (d5 - d6)));
-  }
-  const denom = 1 / (va + vb + vc);
-  const v = vb * denom;
-  const w = vc * denom;
-  return [a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w];
-}
-
 /** @internal The closest surface point of a part (rest space) to `p`, with its triangle's unit normal. */
 export function closestPoint(
   part: PartGeometry,
   p: Tuple3,
 ): { readonly point: Tuple3; readonly normal: Tuple3; readonly distance: number } | undefined {
-  let best: { point: P; tri: number; distance: number } | undefined;
-  const stack = part.bvh.order.length === 0 ? [] : [0];
+  const tree = part.bvh;
+  if (tree.order.length === 0) return undefined;
+  const foot = new Float64Array(6),
+    point: Tuple3 = [0, 0, 0];
+  let bestSlot = -1,
+    distance = Infinity;
+  const stack = [0];
   while (stack.length > 0) {
     const node = stack.pop() as number;
-    if (best !== undefined && boxDistance(part.bvh, node, p) >= best.distance) continue;
-    const count = part.bvh.count[node] as number;
-    if (count > 0) {
-      const s = part.bvh.start[node] as number;
-      for (let i = s; i < s + count; i++) {
-        const t = part.bvh.order[i] as number;
-        const q = closestOnTriangle(p, triangle(part.tris, t));
-        const d = hypot3(q[0] - p[0], q[1] - p[1], q[2] - p[2]);
-        if (best === undefined || d < best.distance) best = { point: q, tri: t, distance: d };
+    if (boxDistance(tree, node, p) > distance) continue;
+    const count = tree.count[node] as number,
+      start = tree.start[node] as number;
+    if (count === 0) {
+      if (nodeDistance2(tree, start, p) < nodeDistance2(tree, node + 1, p))
+        stack.push(node + 1, start);
+      else stack.push(start, node + 1);
+      continue;
+    }
+    for (let slot = start; slot < start + count; slot++) {
+      const d = Math.sqrt(partTriangleDistance2(part, tree.order[slot] as number, p, foot));
+      // Slots are in original left-first triangle order, even after visiting a nearer right subtree first.
+      if (bestSlot === -1 || d < distance || (d === distance && slot < bestSlot)) {
+        bestSlot = slot;
+        distance = d;
+        point[0] = foot[0] as number;
+        point[1] = foot[1] as number;
+        point[2] = foot[2] as number;
       }
-    } else {
-      stack.push(part.bvh.start[node] as number, node + 1);
     }
   }
-  if (best === undefined) return undefined;
-  const [a, b, c] = triangle(part.tris, best.tri) as [P, P, P];
-  const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-  const v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-  const n = [
-    (u[1] as number) * (v[2] as number) - (u[2] as number) * (v[1] as number),
-    (u[2] as number) * (v[0] as number) - (u[0] as number) * (v[2] as number),
-    (u[0] as number) * (v[1] as number) - (u[1] as number) * (v[0] as number),
-  ];
-  const l = hypot3(n[0] as number, n[1] as number, n[2] as number) || 1;
-  return {
-    point: [...best.point] as Tuple3,
-    normal: n.map((x) => x / l) as Tuple3,
-    distance: best.distance,
-  };
+  if (bestSlot < 0) return undefined;
+  const i = 9 * (tree.order[bestSlot] as number),
+    v = part.tris;
+  const ux = (v[i + 3] as number) - (v[i] as number),
+    uy = (v[i + 4] as number) - (v[i + 1] as number),
+    uz = (v[i + 5] as number) - (v[i + 2] as number);
+  const vx = (v[i + 6] as number) - (v[i] as number),
+    vy = (v[i + 7] as number) - (v[i + 1] as number),
+    vz = (v[i + 8] as number) - (v[i + 2] as number);
+  const nx = uy * vz - uz * vy,
+    ny = uz * vx - ux * vz,
+    nz = ux * vy - uy * vx;
+  const length = hypot3(nx, ny, nz) || 1;
+  return { point, normal: [nx / length, ny / length, nz / length], distance };
 }
 
 /**

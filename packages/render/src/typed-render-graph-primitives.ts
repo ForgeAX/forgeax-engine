@@ -22,6 +22,7 @@ import {
   type Result,
   SINGLE_LAYER_WATER_PASS_OUTPUTS,
 } from '@forgeax/engine-types';
+import { bgBuf, bglTex, bgSamp, bgView, STAGE_F } from './assembly/bgl-helpers';
 import {
   deferredPostProcessEntry,
   postProcessFragmentEntry,
@@ -32,11 +33,13 @@ import {
   type RasterAtmosphereReads,
 } from './environment/luts';
 import type { PostProcessShaderEntry } from './fullscreen-post-process-pass';
+import { definedProps } from './gpu-resource';
 import {
   GPU_TEXTURE_USAGE_COPY_SRC,
   GPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
   GPU_TEXTURE_USAGE_TEXTURE_BINDING,
 } from './gpu-texture-usage';
+import { forwardPrepassDisabled } from './pipeline/standard-profile';
 import { BloomDraw, type BloomStage } from './record/bloom-draw';
 import { addCurrentMaterialDepth } from './record/current-material-depth';
 import { buildPerFrameBindGroups } from './record/frame-lighting';
@@ -92,9 +95,7 @@ import {
   encodeFullscreenPass,
   type FullscreenPassInputs,
   recordGtaoComputePass,
-  recordSsaoBlurPass,
-  recordSsaoCalcPass,
-  recordSsaoDepthPass,
+  recordSsaoRaster,
 } from './render-graph-primitives';
 import type {
   GpuDrivenDrawPhase,
@@ -124,29 +125,86 @@ import {
 import { recordContext } from './world/view-record-context';
 
 function resolvedView(resources: GraphResourceResolver, view: GraphTextureView): TextureView {
-  const result = resources.textureView(view);
-  if (!result.ok) throw result.error;
-  return result.value;
+  return resources.textureView(view).unwrap();
 }
+
+function optView(
+  resources: GraphResourceResolver,
+  view: GraphTextureView | undefined,
+): TextureView | undefined {
+  return view === undefined ? undefined : resources.textureView(view).unwrap();
+}
+
+const clearAttachment = (
+  view: GraphTextureView,
+  clearValue: GPUColor | ((frame: RenderPipelineFrame) => GPUColor) = { r: 0, g: 0, b: 0, a: 0 },
+) => ({ view, loadOp: 'clear' as const, storeOp: 'store' as const, clearValue });
+
+const frameTemporalState = (frame: RenderPipelineFrame) =>
+  getTemporalGpuState(
+    (frame as _InternalRenderPipelineContext).frameState,
+    frame.runtime.device,
+    recordContext(frame.runtime as import('./record/render-context').RenderSystemRuntime)
+      .deviceScope,
+    frame.targetW,
+    frame.targetH,
+    false,
+    frame.camera,
+  );
+
+const observationSourceFor = (
+  texture: import('@forgeax/engine-rhi').Texture,
+  target: RenderPipelineTarget,
+  size: { readonly width: number; readonly height: number },
+  internal: _InternalRenderPipelineContext,
+) => ({
+  texture,
+  descriptor: {
+    texture,
+    format: target.format,
+    size,
+    usage:
+      GPU_TEXTURE_USAGE_COPY_SRC |
+      GPU_TEXTURE_USAGE_RENDER_ATTACHMENT |
+      GPU_TEXTURE_USAGE_TEXTURE_BINDING,
+    sample: target.sampleCount,
+  },
+  frameId: internal.frameState.frameNumber,
+  pipelineId: 'forgeax::standard' as const,
+  backendId: internal.runtime.device.caps.backendKind,
+});
 
 function throwTemporalEncodeFailure(expected: string, cause?: unknown): never {
-  throw new RhiError({
-    code: 'webgpu-runtime-error',
+  throw RhiError.runtimeFailure(
     expected,
-    hint:
-      cause === undefined
-        ? 'retry the temporal frame after repairing its GPU resource'
-        : String(cause),
-  });
+    cause === undefined
+      ? 'retry the temporal frame after repairing its GPU resource'
+      : String(cause),
+  );
 }
 
+const rgbaColor = (c?: readonly number[]): GPUColor => ({
+  r: c?.[0] ?? 0,
+  g: c?.[1] ?? 0,
+  b: c?.[2] ?? 0,
+  a: c?.[3] ?? 1,
+});
+
+const depthStencilStore = (
+  view: GraphTextureView,
+  loadOp: GPULoadOp,
+): RasterDepthStencilAttachment<RenderPipelineFrame> => ({
+  view,
+  depthClearValue: 0,
+  depthLoadOp: loadOp,
+  depthStoreOp: 'store',
+  stencilClearValue: 0,
+  stencilLoadOp: loadOp,
+  stencilStoreOp: 'store',
+});
+
 export function typedFrameClearColor(frame: RenderPipelineFrame): GPUColor {
-  return {
-    r: frame.clear[0] ?? 0,
-    g: frame.clear[1] ?? 0,
-    b: frame.clear[2] ?? 0,
-    a: frame.clear[3] ?? 1,
-  };
+  return rgbaColor(frame.clear);
 }
 
 function depthSampleView(
@@ -176,11 +234,9 @@ export function addObservationCapturePass(
     {
       accesses: [{ resource: target.view, usage: 'copy-src' }],
       encodeDirect: (encoder, frame, resources) => {
-        const texture = resources.texture(target.texture);
-        if (!texture.ok) throw texture.error;
-        const extent = resources.textureViewExtent(target.view);
-        if (!extent.ok) throw extent.error;
-        const size = { width: extent.value.width, height: extent.value.height };
+        const texture = resources.texture(target.texture).unwrap();
+        const extent = resources.textureViewExtent(target.view).unwrap();
+        const size = { width: extent.width, height: extent.height };
         const internal = frame as _InternalRenderPipelineContext;
         // The RenderSystem frame counter is the identity used by
         // observeCurrentFrame after this submission. The public receipt counter
@@ -188,25 +244,15 @@ export function addObservationCapturePass(
         // using observationFrameId here makes a current source look stale by one
         // frame to the legacy same-frame observer.
         if (domain === 'linear-hdr') {
-          internal.frameState.frameOutputs.observationSource = {
-            texture: texture.value,
-            descriptor: {
-              texture: texture.value,
-              format: target.format,
-              size,
-              usage:
-                GPU_TEXTURE_USAGE_COPY_SRC |
-                GPU_TEXTURE_USAGE_RENDER_ATTACHMENT |
-                GPU_TEXTURE_USAGE_TEXTURE_BINDING,
-              sample: target.sampleCount,
-            },
-            frameId: internal.frameState.frameNumber,
-            pipelineId: 'forgeax::standard',
-            backendId: frame.runtime.device.caps.backendKind,
-          };
+          internal.frameState.frameOutputs.observationSource = observationSourceFor(
+            texture,
+            target,
+            size,
+            internal,
+          );
           if (target.sampleCount === 1) {
             recordContext(frame.runtime).encodeFramebufferSnapshots?.(encoder, {
-              texture: texture.value,
+              texture,
               format: target.format,
               ...size,
               camera: undefined,
@@ -215,7 +261,7 @@ export function addObservationCapturePass(
           }
         }
         encodeFrameObservationCapture(frame.runtime, encoder, {
-          texture: texture.value,
+          texture,
           format: target.format,
           domain,
           ...(domain === 'visible-surface'
@@ -236,44 +282,31 @@ export function addTypedSkyboxPass(
   color: RenderPipelineTarget,
   sceneDepth?: { readonly target: RenderPipelineTarget; readonly loadOp: GPULoadOp },
 ): Result<void, RenderGraphError> {
-  return graph.addRasterPass('skybox', {
-    accesses: [
-      ...graph.consumerReads('render-feature.scene'),
-      { resource: color.view, usage: 'color-attachment' },
-      ...(sceneDepth === undefined
-        ? []
-        : [{ resource: sceneDepth.target.view, usage: 'depth-stencil-write' as const }]),
-    ],
-    ...(sceneDepth === undefined
-      ? {}
-      : {
-          depthStencilAttachment: {
-            view: sceneDepth.target.view,
-            depthClearValue: 0,
-            depthLoadOp: sceneDepth.loadOp,
-            depthStoreOp: 'store' as const,
-            stencilClearValue: 0,
-            stencilLoadOp: sceneDepth.loadOp,
-            stencilStoreOp: 'store' as const,
-          },
-        }),
-    colorAttachments: [
-      {
-        view: color.view,
-        loadOp: 'clear',
-        storeOp: 'store',
-        clearValue: typedFrameClearColor,
+  return graph.addRasterPass(
+    'skybox',
+    definedProps({
+      accesses: [
+        ...graph.consumerReads('render-feature.scene'),
+        { resource: color.view, usage: 'color-attachment' as const },
+        ...(sceneDepth === undefined
+          ? []
+          : [{ resource: sceneDepth.target.view, usage: 'depth-stencil-write' as const }]),
+      ],
+      depthStencilAttachment:
+        sceneDepth === undefined
+          ? undefined
+          : depthStencilStore(sceneDepth.target.view, sceneDepth.loadOp),
+      colorAttachments: [clearAttachment(color.view, typedFrameClearColor)],
+      encodeDirect: (pass: RhiRenderPassEncoder, frame: RenderPipelineFrame) => {
+        encodeSkyboxPass(
+          frame as _InternalRenderPipelineContext,
+          pass,
+          sceneDepth?.target.format,
+          color.format,
+        );
       },
-    ],
-    encodeDirect: (pass, frame, _graphresources) => {
-      encodeSkyboxPass(
-        frame as _InternalRenderPipelineContext,
-        pass,
-        sceneDepth?.target.format,
-        color.format,
-      );
-    },
-  });
+    }),
+  );
 }
 
 export type SceneRasterWriter = Pick<
@@ -329,11 +362,12 @@ export interface TypedScenePassOptions {
   readonly colorLoadOp?: GPULoadOp | readonly GPULoadOp[] | undefined;
   /** Auto lets the graph release resolved MSAA color after its last declared consumer. */
   readonly colorStoreOp?: GPUStoreOp | 'auto' | undefined;
+  readonly depthStoreOp?: GPUStoreOp | undefined;
   readonly depthLoadOp?: GPULoadOp | undefined;
   /** The loaded depth is the exact prepass raster of this pass's opaque draws. */
   readonly seededDepth?: boolean | undefined;
-  /** The native Forward display can assign depth to the color draw after material admission. */
-  readonly forwardDisplayDepth?: 'prepass' | 'color' | 'primed-color';
+  /** Display color owns the camera clear and skybox. */
+  readonly forwardDisplayColor?: true;
   /** Standard opaque rasters share their view's prepared rows across physical outputs. */
   readonly standardOpaqueRows?: true;
   /** Preserve nearest transparent fragment depth for downstream medium clipping. */
@@ -505,14 +539,6 @@ function scenePassBindingDemand(
   );
 }
 
-function assignOptionalMaterialDepth(
-  options: { materialSceneDepth?: TextureView },
-  resources: GraphResourceResolver,
-  depth: GraphTextureView | undefined,
-): void {
-  if (depth !== undefined) options.materialSceneDepth = resolvedView(resources, depth);
-}
-
 type EncodeSceneRaster = (
   pass: RhiRenderPassEncoder,
   frame: RenderPipelineFrame,
@@ -554,12 +580,42 @@ function sceneUsesCurrentSkybox(
   return firstColorWriter && options.environment === undefined;
 }
 
+function usesVisibleForwardPreparation(
+  options: TypedScenePassOptions,
+  request: ScenePassRequest,
+): boolean {
+  return (
+    (options.standardOpaqueRows === true || request.recordMode === 'opaque-depth') &&
+    request.passKind === 'forward' &&
+    options.selectEntities === undefined &&
+    options.selection === undefined
+  );
+}
+
+function sceneColorTargets(options: TypedScenePassOptions) {
+  return options.colorTargets ?? (options.color === undefined ? [] : [options.color]);
+}
+
+function sceneDepthStencilAttachment(options: TypedScenePassOptions) {
+  const loadOp = options.depthLoadOp ?? 'clear';
+  const storeOp = options.depthStoreOp ?? 'store';
+  return {
+    view: options.depth.view,
+    depthClearValue: 0,
+    depthLoadOp: loadOp,
+    depthStoreOp: storeOp,
+    stencilClearValue: 0,
+    stencilLoadOp: loadOp,
+    stencilStoreOp: storeOp,
+  };
+}
+
 export function addTypedScenePass(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   options: TypedScenePassOptions,
   physical?: PhysicalSceneRaster,
 ): Result<void, RenderGraphError> {
-  const colorTargets = options.colorTargets ?? (options.color === undefined ? [] : [options.color]);
+  const colorTargets = sceneColorTargets(options);
   const validateWaterAttachments = () => {
     const waterPass = waterRecordPass(options.recordMode)?.[0];
     const waterOutputs =
@@ -605,9 +661,7 @@ export function addTypedScenePass(
       late: options.gpuDrivenPhase === 'late',
       capture: false,
       selectsEntities: options.selectEntities !== undefined,
-      ...(options.currentTransparencyPass === undefined
-        ? {}
-        : { currentTransparencyPass: options.currentTransparencyPass }),
+      ...definedProps({ currentTransparencyPass: options.currentTransparencyPass }),
     },
     options.standardOpaqueRows === true && options.selection === undefined,
   );
@@ -675,106 +729,91 @@ export function addTypedScenePass(
     if (formats[1] === 'rgba16float') selected.reflectionFallbackColorFormat = 'rgba16float';
     if (options.rasterProjection === 'unjittered')
       selected.viewBindGroupDynamicOffset = POST_PROCESS_VIEW_UNIFORM_OFFSET;
-    requestVisibleForwardPipelines(selected, request.selector, {
-      formats,
-      sampleCount,
-      ...(request.recordMode === undefined ? {} : { recordMode: request.recordMode }),
-      ...(request.excludeSelector === undefined
-        ? {}
-        : { excludeSelector: request.excludeSelector }),
-      coverageOnly: options.coverageOnly ?? false,
-      opaqueDepthPrimed: options.opaqueDepthPrimed ?? false,
-      seededDepth:
-        options.seededDepth === true &&
-        (options.forwardDisplayDepth !== 'color' || loadForwardDepth(context) === 'load'),
-      ...(fragmentEntryPoint === undefined ? {} : { fragmentEntryPoint }),
-    });
-  };
-  const registerDepthVariant = (seededDepth: boolean) =>
-    registerScenePipelinePreparation(
-      graph,
-      (context, artifacts) => {
-        const selection = options.selectEntities?.(context);
-        const entries =
-          options.selectEntities === undefined
-            ? context.pipelinePreparationEntries
-            : context.pipelinePreparationEntries?.filter(
-                (entry) => selection?.entities.includes(entry.source.entityKey) === true,
-              );
-        // A graph can declare this preparation lane while the current frame has
-        // no pending material pipelines. Do not copy its whole context in that case.
-        if (entries === undefined || entries.length === 0) return false;
-        const matched = prepareTypedScenePipelineDemand(
-          {
-            ...geometryPipelineRequestContext(context),
-            ...(entries === undefined ? {} : { pipelinePreparationEntries: entries }),
-            ...(context.materialFrame === undefined
-              ? {}
-              : { materialFrame: context.materialFrame }),
-            frameState: context.frameState,
-            selectionCamera: context.camera,
-            tonemapActive: context.tonemapActive,
-            ...(context.viewBindGroupDynamicOffset === undefined
-              ? {}
-              : { viewBindGroupDynamicOffset: context.viewBindGroupDynamicOffset }),
-            gpuDrivenGeometryLane: context.gpuDrivenGeometryLane,
-            hasLocalLights: (context.standardLighting?.prepared.local.length ?? 0) > 0,
-            ssao: context.frameState.installedPipelineConfig?.ambientOcclusion?.enabled === true,
-            reflectionFallbackDemand: context.reflectionFallbackDemand === true,
-            probeBlend:
-              projectedProbeCount(context.frameState.probeBlendRecordProjection?.projection) > 0,
-          },
-          artifacts,
-          {
-            pass: request,
-            formats,
-            sampleCount,
-            fragmentEntryPoint,
-            coverageOnly: options.coverageOnly ?? false,
-            transparentDepthWrite: options.transparentDepthWrite ?? false,
-            seededDepth,
-            opaqueDepthPrimed: options.opaqueDepthPrimed === true,
-            ...(options.selectEntities !== undefined || options.selection === undefined
-              ? {}
-              : { selection: options.selection }),
-          },
-        );
-        if (matched && options.selector !== undefined)
-          prepareMainPassGeometryPipelines(
-            context,
-            options.selector,
-            options,
-            selectScenePassPipelineEntries(entries, options.selection, context.camera),
-          );
-        return matched;
-      },
-      options.selectEntities === undefined
-        ? {
-            bindings: scenePassBindingDemand(options),
-            ...(bundleDescriptor === undefined ? {} : { bundleDescriptor }),
-            gpuFragmentEntryPoint,
-            gpuPhase: options.gpuDrivenPhase ?? 'all',
-            pass: request,
-            formats,
-            sampleCount,
-            fragmentEntryPoint,
-            coverageOnly: options.coverageOnly ?? false,
-            transparentDepthWrite: options.transparentDepthWrite ?? false,
-            seededDepth,
-            opaqueDepthPrimed: options.opaqueDepthPrimed === true,
-            ...(options.selection === undefined ? {} : { selection: options.selection }),
-          }
-        : undefined,
-      (options.standardOpaqueRows === true || request.recordMode === 'opaque-depth') &&
-        request.passKind === 'forward' &&
-        options.selectEntities === undefined &&
-        options.selection === undefined &&
-        seededDepth === (options.seededDepth === true)
-        ? prepareVisible
-        : undefined,
+    requestVisibleForwardPipelines(
+      selected,
+      request.selector,
+      definedProps({
+        formats,
+        sampleCount,
+        recordMode: request.recordMode,
+        excludeSelector: request.excludeSelector,
+        coverageOnly: options.coverageOnly ?? false,
+        opaqueDepthPrimed: options.opaqueDepthPrimed ?? false,
+        seededDepth: options.seededDepth === true,
+        fragmentEntryPoint,
+      }),
     );
-  registerDepthVariant(options.seededDepth === true);
-  if (options.forwardDisplayDepth === 'color') registerDepthVariant(false);
+  };
+  const seededDepth = options.seededDepth === true;
+  const prepPassDescriptor = {
+    pass: request,
+    formats,
+    sampleCount,
+    fragmentEntryPoint,
+    coverageOnly: options.coverageOnly ?? false,
+    transparentDepthWrite: options.transparentDepthWrite ?? false,
+    seededDepth,
+    opaqueDepthPrimed: options.opaqueDepthPrimed === true,
+    ...definedProps({
+      selection: options.selectEntities !== undefined ? undefined : options.selection,
+    }),
+  };
+  registerScenePipelinePreparation(
+    graph,
+    (context, artifacts) => {
+      const selection = options.selectEntities?.(context);
+      const entries =
+        options.selectEntities === undefined
+          ? context.pipelinePreparationEntries
+          : context.pipelinePreparationEntries?.filter(
+              (entry) => selection?.entities.includes(entry.source.entityKey) === true,
+            );
+      // A graph can declare this preparation lane while the current frame has
+      // no pending material pipelines. Do not copy its whole context in that case.
+      if (entries === undefined || entries.length === 0) return false;
+      const matched = prepareTypedScenePipelineDemand(
+        {
+          ...geometryPipelineRequestContext(context),
+          pipelinePreparationEntries: entries,
+          frameState: context.frameState,
+          selectionCamera: context.camera,
+          tonemapActive: context.tonemapActive,
+          gpuDrivenGeometryLane: context.gpuDrivenGeometryLane,
+          hasLocalLights: (context.standardLighting?.prepared.local.length ?? 0) > 0,
+          ssao:
+            !forwardPrepassDisabled(context.frameState.cameraStandardProfile) &&
+            context.frameState.installedPipelineConfig?.ambientOcclusion?.enabled === true,
+          reflectionFallbackDemand: context.reflectionFallbackDemand === true,
+          probeBlend:
+            projectedProbeCount(context.frameState.probeBlendRecordProjection?.projection) > 0,
+          ...definedProps({
+            materialFrame: context.materialFrame,
+            viewBindGroupDynamicOffset: context.viewBindGroupDynamicOffset,
+          }),
+        },
+        artifacts,
+        prepPassDescriptor,
+      );
+      if (matched && options.selector !== undefined)
+        prepareMainPassGeometryPipelines(
+          context,
+          options.selector,
+          options,
+          selectScenePassPipelineEntries(entries, options.selection, context.camera),
+        );
+      return matched;
+    },
+    options.selectEntities === undefined
+      ? {
+          ...prepPassDescriptor,
+          bindings: scenePassBindingDemand(options),
+          ...definedProps({ bundleDescriptor }),
+          gpuFragmentEntryPoint,
+          gpuPhase: options.gpuDrivenPhase ?? 'all',
+        }
+      : undefined,
+    usesVisibleForwardPreparation(options, request) ? prepareVisible : undefined,
+  );
   options.gpuDriven?.registerPipelinePreparation?.(
     formats,
     options.gpuDrivenFilter,
@@ -797,122 +836,91 @@ export function addTypedScenePass(
     gpu: RenderPipelineGpuDrivenProjection | undefined,
     nativeBackdrop?: NativeMaterialView,
   ): MainPassOptions => {
-    const result: { -readonly [K in keyof MainPassOptions]: MainPassOptions[K] } = {
+    const materialSceneDepth =
+      depthWriter === undefined
+        ? optView(resources, sampledMaterialDepth.value)
+        : (frame as _InternalRenderPipelineContext).frameState.ordinaryMaterialDepth?.sampled(
+            depthWriter,
+          );
+    const result: { -readonly [K in keyof MainPassOptions]: MainPassOptions[K] } = definedProps({
       sampleCount,
       preparedSkylight,
-    };
-    if (bundleDescriptor !== undefined) result.bundleDescriptor = bundleDescriptor;
-    if (options.selectEntities !== undefined) result.selection = options.selectEntities(frame);
-    else if (options.selection !== undefined)
-      result.selection = resolveScenePassSelection(options.selection, frame.camera);
-    result.colorFormats = formats;
-    if (depthWriter === undefined)
-      assignOptionalMaterialDepth(result, resources, sampledMaterialDepth.value);
-    else {
-      const sampled = (
-        frame as _InternalRenderPipelineContext
-      ).frameState.ordinaryMaterialDepth?.sampled(depthWriter);
-      if (sampled !== undefined) result.materialSceneDepth = sampled;
-    }
-    result.passKind = request.passKind;
-    if (request.recordMode !== undefined) result.recordMode = request.recordMode;
-    if (options.transparentDepthWrite !== undefined)
-      result.transparentDepthWrite = options.transparentDepthWrite;
-    if (options.opaqueDepthPrimed !== undefined)
-      result.opaqueDepthPrimed = options.opaqueDepthPrimed;
-    if (options.coverageOnly !== undefined) result.coverageOnly = options.coverageOnly;
-    result.seededDepth =
-      options.seededDepth === true &&
-      (options.forwardDisplayDepth !== 'color' || loadForwardDepth(frame) === 'load');
-    if (request.excludeSelector !== undefined) result.excludeSelector = request.excludeSelector;
-    if (options.transmissionBackdrop !== undefined || nativeBackdrop !== undefined)
-      result.transmissionBackdropView = transmissionBackdrop;
-    if (surfaceRawDepth !== null) result.surfaceRawDepthView = surfaceRawDepth;
-    if (surfaceNearestLayer !== null) result.surfaceNearestLayerView = surfaceNearestLayer;
-    if (surfaceNearestDepth !== null) result.surfaceNearestDepthView = surfaceNearestDepth;
-    if (surfaceFoamSimulation !== null) result.surfaceFoamSimulationView = surfaceFoamSimulation;
+      bundleDescriptor,
+      selection:
+        options.selectEntities !== undefined
+          ? options.selectEntities(frame)
+          : options.selection !== undefined
+            ? resolveScenePassSelection(options.selection, frame.camera)
+            : undefined,
+      colorFormats: formats,
+      materialSceneDepth,
+      passKind: request.passKind,
+      recordMode: request.recordMode,
+      transparentDepthWrite: options.transparentDepthWrite,
+      opaqueDepthPrimed: options.opaqueDepthPrimed,
+      coverageOnly: options.coverageOnly,
+      seededDepth: options.seededDepth === true,
+      excludeSelector: request.excludeSelector,
+      transmissionBackdropView:
+        options.transmissionBackdrop !== undefined || nativeBackdrop !== undefined
+          ? transmissionBackdrop
+          : undefined,
+      surfaceRawDepthView: surfaceRawDepth ?? undefined,
+      surfaceNearestLayerView: surfaceNearestLayer ?? undefined,
+      surfaceNearestDepthView: surfaceNearestDepth ?? undefined,
+      surfaceFoamSimulationView: surfaceFoamSimulation ?? undefined,
+      waterFrame:
+        options.waterInfoTargets !== undefined && options.waterInfoTargets.size > 0
+          ? { targets: options.waterInfoTargets, resources }
+          : undefined,
+      materialGraphViews: materialGraphViewsForPass(
+        frame,
+        options,
+        transmissionBackdrop,
+        surfaceRawDepth,
+        surfaceNearestLayer,
+        surfaceNearestDepth,
+        nativeBackdrop,
+      ),
+      fragmentEntryPoint,
+      gpuDriven:
+        gpu === undefined
+          ? undefined
+          : definedProps({ projection: gpu, resources, phase: options.gpuDrivenPhase }),
+      gpuDrivenFilter: options.gpuDrivenFilter,
+    });
     applySurfaceFluidBindings(result, options.surfaceFluidSimulation, resources);
-    if (options.waterInfoTargets !== undefined && options.waterInfoTargets.size > 0)
-      result.waterFrame = { targets: options.waterInfoTargets, resources };
-    const graphViews = materialGraphViewsForPass(
-      frame,
-      options,
-      transmissionBackdrop,
-      surfaceRawDepth,
-      surfaceNearestLayer,
-      surfaceNearestDepth,
-      nativeBackdrop,
-    );
-    if (graphViews !== undefined) result.materialGraphViews = graphViews;
-    if (fragmentEntryPoint !== undefined) result.fragmentEntryPoint = fragmentEntryPoint;
-    if (gpu !== undefined)
-      result.gpuDriven = {
-        projection: gpu,
-        resources,
-        ...(options.gpuDrivenPhase === undefined ? {} : { phase: options.gpuDrivenPhase }),
-      };
-    if (options.gpuDrivenFilter !== undefined) result.gpuDrivenFilter = options.gpuDrivenFilter;
     return result;
   };
   const accesses = typedScenePassAccesses(options, colorTargets);
   if (sampledMaterialDepth.value !== undefined)
     accesses.push({ resource: sampledMaterialDepth.value, usage: 'sampled-read' });
   graph.appendConsumerReads('render-feature.scene', accesses);
-  // The same current writer decides whether the early geometry issues and which
-  // depth the opaque raster loads. Resource declarations still cover both outcomes.
-  const firstColorWriter =
-    options.forwardDisplayDepth === 'color' || options.forwardDisplayDepth === 'primed-color';
+  const firstColorWriter = options.forwardDisplayColor === true;
   const writesSkybox = sceneUsesCurrentSkybox(options, firstColorWriter);
-  const loadForwardDepth = (frame: RenderPipelineFrame): GPULoadOp =>
-    (frame as _InternalRenderPipelineContext).forwardColorWritesDepth === true &&
-    !(options.gpuDriven?.currentCameraWork?.() ?? options.gpuDriven !== undefined)
-      ? 'clear'
-      : 'load';
   const enabled = (frame: RenderPipelineFrame) =>
     phaseActive(frame) &&
-    (options.forwardDisplayDepth !== 'prepass' || loadForwardDepth(frame) === 'load') &&
     (!request.late || (options.gpuDriven?.currentCameraWork?.() ?? true)) &&
     (options.executeIf?.(frame, request) ?? true);
   const encode: EncodeSceneRaster = (pass, frame, resources, nativeBackdrop) => {
     const gpu = options.gpuDriven?.currentCameraWork?.() === false ? undefined : options.gpuDriven;
     const internal = detachedScenePassContext(frame, request);
+    internal.msaaActive = sampleCount === 4;
     if (writesSkybox && internal.skyboxActive)
       encodeSkyboxPass(internal, pass, options.depth.format, colorTargets[0]?.format);
-    const directionalShadow =
-      options.directionalShadow === undefined
-        ? undefined
-        : resolvedView(resources, options.directionalShadow.view);
-    const spotShadow =
-      options.spotShadow === undefined
-        ? undefined
-        : resolvedView(resources, options.spotShadow.view);
-    const cloudShadow =
-      options.cloudShadow === undefined
-        ? undefined
-        : resolvedView(resources, options.cloudShadow.view);
-    const ssao =
-      options.ssao === undefined ? undefined : resolvedView(resources, options.ssao.view);
+    const directionalShadow = optView(resources, options.directionalShadow?.view);
+    const spotShadow = optView(resources, options.spotShadow?.view);
+    const cloudShadow = optView(resources, options.cloudShadow?.view);
+    const ssao = optView(resources, options.ssao?.view);
     const transmissionBackdrop =
-      nativeBackdrop?.view ??
-      (options.transmissionBackdrop === undefined
-        ? null
-        : resolvedView(resources, options.transmissionBackdrop));
+      nativeBackdrop?.view ?? optView(resources, options.transmissionBackdrop) ?? null;
     const surfaceRawDepth =
       options.surfacePair?.rawDepth.status === 'available'
         ? resolvedView(resources, options.surfacePair.rawDepth.view)
         : null;
-    const surfaceNearestLayer =
-      options.surfaceNearestLayer === undefined
-        ? null
-        : resolvedView(resources, options.surfaceNearestLayer);
-    const surfaceNearestDepth =
-      options.surfaceNearestDepth === undefined
-        ? null
-        : resolvedView(resources, options.surfaceNearestDepth);
-    const surfaceFoamSimulation =
-      options.surfaceFoamSimulation === undefined
-        ? null
-        : resolvedView(resources, options.surfaceFoamSimulation);
+    const surfaceNearestLayer = optView(resources, options.surfaceNearestLayer) ?? null;
+    const surfaceNearestDepth = optView(resources, options.surfaceNearestDepth) ?? null;
+    const surfaceFoamSimulation = optView(resources, options.surfaceFoamSimulation) ?? null;
     // Each pass publishes only the shadow inputs it actually binds. A later
     // selection pass has none and must preserve the main receiver's evidence.
     if (directionalShadow !== undefined)
@@ -933,14 +941,8 @@ export function addTypedScenePass(
       planarReflection:
         internal.planarReflectionAllowed === false ? undefined : internal.planarReflectionView,
       forwardScreenSurface: ssao,
-      hiZ:
-        options.ssrSource === undefined
-          ? undefined
-          : resolvedView(resources, options.ssrSource.hiZ),
-      ssrColor:
-        options.ssrSource === undefined
-          ? undefined
-          : resolvedView(resources, options.ssrSource.color),
+      hiZ: optView(resources, options.ssrSource?.hiZ),
+      ssrColor: optView(resources, options.ssrSource?.color),
       directionalShadow,
       spotShadow,
       cloudShadow,
@@ -1011,7 +1013,6 @@ export function addTypedScenePass(
       accesses,
       executeIf:
         options.executeIf === undefined &&
-        options.forwardDisplayDepth !== 'prepass' &&
         request.currentTransparencyPass === undefined &&
         !(request.late && options.gpuDriven?.currentCameraWork !== undefined)
           ? undefined
@@ -1030,28 +1031,9 @@ export function addTypedScenePass(
         clearValue:
           firstColorWriter && index === 0
             ? typedFrameClearColor
-            : {
-                r: options.colorClearValues?.[index]?.[0] ?? options.clearColor?.[0] ?? 0,
-                g: options.colorClearValues?.[index]?.[1] ?? options.clearColor?.[1] ?? 0,
-                b: options.colorClearValues?.[index]?.[2] ?? options.clearColor?.[2] ?? 0,
-                a: options.colorClearValues?.[index]?.[3] ?? options.clearColor?.[3] ?? 1,
-              },
+            : rgbaColor(options.colorClearValues?.[index] ?? options.clearColor),
       })),
-      depthStencilAttachment: {
-        view: options.depth.view,
-        depthClearValue: 0,
-        depthLoadOp:
-          options.forwardDisplayDepth === 'color'
-            ? loadForwardDepth
-            : (options.depthLoadOp ?? 'clear'),
-        depthStoreOp: 'store',
-        stencilClearValue: 0,
-        stencilLoadOp:
-          options.forwardDisplayDepth === 'color'
-            ? loadForwardDepth
-            : (options.depthLoadOp ?? 'clear'),
-        stencilStoreOp: 'store',
-      },
+      depthStencilAttachment: sceneDepthStencilAttachment(options),
       encodeDirect: encode,
     },
     'transfer',
@@ -1076,24 +1058,12 @@ export function addReflectionFallbackObservationPass(
       accesses: [{ resource: target.view, usage: 'copy-src' }],
       encodeDirect: (_graphencoder, frame, resources) => {
         const internal = frame as _InternalRenderPipelineContext;
-        const texture = resources.texture(target.texture);
-        if (!texture.ok) throw texture.error;
-        internal.frameState.reflectionFallbackObservationSource = {
-          texture: texture.value,
-          descriptor: {
-            texture: texture.value,
-            format: target.format,
-            size: { width: frame.targetW, height: frame.targetH },
-            usage:
-              GPU_TEXTURE_USAGE_COPY_SRC |
-              GPU_TEXTURE_USAGE_RENDER_ATTACHMENT |
-              GPU_TEXTURE_USAGE_TEXTURE_BINDING,
-            sample: target.sampleCount,
-          },
-          frameId: internal.frameState.frameNumber,
-          pipelineId: 'forgeax::standard',
-          backendId: internal.runtime.device.caps.backendKind,
-        };
+        internal.frameState.reflectionFallbackObservationSource = observationSourceFor(
+          resources.texture(target.texture).unwrap(),
+          target,
+          { width: frame.targetW, height: frame.targetH },
+          internal,
+        );
       },
     },
     'transfer',
@@ -1147,14 +1117,7 @@ export function addTypedBloomPasses(
           ...inputs.map((resource) => ({ resource, usage: 'sampled-read' as const })),
           { resource: write.view, usage: 'color-attachment' },
         ],
-        colorAttachments: [
-          {
-            view: write.view,
-            loadOp: 'clear',
-            storeOp: 'store',
-            clearValue: { r: 0, g: 0, b: 0, a: 0 },
-          },
-        ],
+        colorAttachments: [clearAttachment(write.view)],
         encodeDirect: (pass, frame, resources) =>
           draw.encode(frame as _InternalRenderPipelineContext, pass, resources),
       },
@@ -1179,10 +1142,10 @@ export function addTypedBloomPasses(
   )
     return invalidLevels();
   for (let level = targets.sources.length - 1; level >= 0; level--) {
-    const source = targets.sources[level];
-    const horizontal = targets.horizontal[level];
-    const vertical = targets.vertical[level];
-    const coarser = targets.vertical[level + 1];
+    const source = targets.sources[level],
+      horizontal = targets.horizontal[level],
+      vertical = targets.vertical[level],
+      coarser = targets.vertical[level + 1];
     if (!source || !horizontal || !vertical) return invalidLevels();
     const h = add(
       typedBloomLevelPassName('horizontal', level),
@@ -1226,158 +1189,64 @@ export function addTypedSsaoPasses(
 ): Result<void, RenderGraphError> {
   const depth = depthSampleView(graph, targets.depth, 'typed-ssao-depth-only-view');
   if (!depth.ok) return depth;
-  if (targets.normal === undefined) return addTypedSsaoDepthPasses(graph, targets, depth.value);
-  return addTypedSsaoNormalPasses(graph, { ...targets, normal: targets.normal }, depth.value);
-}
-
-/** Depth-only prepass AO: calc and blur read depth alone (UE normal reconstruction). */
-function addTypedSsaoDepthPasses(
-  graph: RenderGraphBuilder<RenderPipelineFrame>,
-  targets: TypedSsaoTargets,
-  depth: GraphTextureView,
-): Result<void, RenderGraphError> {
-  const stage = (
-    name: 'ssao-calc' | 'ssao-blur',
-    output: RenderPipelineTarget,
-    raw?: RenderPipelineTarget,
-  ): Result<void, RenderGraphError> =>
-    graph.addRasterPass(name, {
-      accesses: [
-        ...(raw === undefined ? [] : [{ resource: raw.view, usage: 'sampled-read' as const }]),
-        { resource: depth, usage: 'sampled-read' },
-        { resource: output.view, usage: 'color-attachment' },
-      ],
-      colorAttachments: [
-        {
-          view: output.view,
-          loadOp: 'clear',
-          storeOp: 'store',
-          clearValue: { r: 1, g: 1, b: 1, a: 1 },
-        },
-      ],
-      encodeDirect: (pass, frame, resources) =>
-        recordSsaoDepthPass(
-          frame as _InternalRenderPipelineContext,
-          raw === undefined ? 'calc' : 'blur',
-          pass,
-          {
-            output: resolvedView(resources, output.view),
-            depth: resolvedView(resources, depth),
-            raw: raw === undefined ? undefined : resolvedView(resources, raw.view),
-          },
-        ),
-    });
-  const calc = stage('ssao-calc', targets.raw);
-  if (!calc.ok) return calc;
-  return stage('ssao-blur', targets.blurred, targets.raw);
-}
-
-function addTypedSsaoNormalPasses(
-  graph: RenderGraphBuilder<RenderPipelineFrame>,
-  targets: TypedSsaoTargets & { readonly normal: RenderPipelineTarget },
-  depthView: GraphTextureView,
-): Result<void, RenderGraphError> {
-  const depth = { value: depthView };
+  const { normal } = targets;
+  const depthView = depth.value;
   const gbufferLayout =
     targets.gbufferNormalLayout ??
-    (targets.normal.format === 'rg32uint' ? 'standard-gbuffer/2' : undefined);
+    (normal?.format === 'rg32uint' ? 'standard-gbuffer/2' : undefined);
+  const raster = (
+    stage: 'calc' | 'blur',
+    output: RenderPipelineTarget,
+    raw?: RenderPipelineTarget,
+  ) =>
+    graph.addRasterPass(`ssao-${stage}`, {
+      accesses: [
+        ...(raw === undefined ? [] : [{ resource: raw.view, usage: 'sampled-read' as const }]),
+        ...(normal === undefined
+          ? []
+          : [{ resource: normal.view, usage: 'sampled-read' as const }]),
+        { resource: depthView, usage: 'sampled-read' },
+        { resource: output.view, usage: 'color-attachment' },
+      ],
+      colorAttachments: [clearAttachment(output.view, { r: 1, g: 1, b: 1, a: 1 })],
+      encodeDirect: (pass, frame, resources) =>
+        recordSsaoRaster(
+          frame as _InternalRenderPipelineContext,
+          stage,
+          {
+            output: resolvedView(resources, output.view),
+            depth: resolvedView(resources, depthView),
+            normal: optView(resources, normal?.view),
+            raw: optView(resources, raw?.view),
+            gbufferLayout,
+          },
+          pass,
+        ),
+    });
   const calc =
-    targets.execution === 'compute'
+    normal !== undefined && targets.execution === 'compute'
       ? graph.addComputePass(
           'gtao-calc-compute',
           {
             accesses: [
-              { resource: targets.normal.view, usage: 'sampled-read' },
-              { resource: depth.value, usage: 'sampled-read' },
+              { resource: normal.view, usage: 'sampled-read' },
+              { resource: depthView, usage: 'sampled-read' },
               { resource: targets.raw.view, usage: 'storage-write' },
             ],
             encodeDirect: (pass, frame, resources) => {
-              const extent = resources.textureViewExtent(targets.raw.view);
-              if (!extent.ok) throw extent.error;
               recordGtaoComputePass(frame as _InternalRenderPipelineContext, pass, {
                 gbufferV2: gbufferLayout === 'standard-gbuffer/2',
                 output: resolvedView(resources, targets.raw.view),
-                normal: resolvedView(resources, targets.normal.view),
-                depth: resolvedView(resources, depth.value),
-                ...extent.value,
+                normal: resolvedView(resources, normal.view),
+                depth: resolvedView(resources, depthView),
+                ...resources.textureViewExtent(targets.raw.view).unwrap(),
               });
             },
           },
           'transfer',
         )
-      : graph.addRasterPass('ssao-calc', {
-          accesses: [
-            { resource: targets.normal.view, usage: 'sampled-read' },
-            { resource: depth.value, usage: 'sampled-read' },
-            { resource: targets.raw.view, usage: 'color-attachment' },
-          ],
-          colorAttachments: [
-            {
-              view: targets.raw.view,
-              loadOp: 'clear',
-              storeOp: 'store',
-              clearValue: { r: 1, g: 1, b: 1, a: 1 },
-            },
-          ],
-          encodeDirect: (pass, frame, resources) => {
-            const normal = resolvedView(resources, targets.normal.view);
-            const depthView = resolvedView(resources, depth.value);
-            recordSsaoCalcPass(
-              frame as _InternalRenderPipelineContext,
-              undefined,
-              undefined,
-              undefined,
-              undefined,
-              pass,
-              {
-                gbufferLayout,
-                output: resolvedView(resources, targets.raw.view),
-                normal,
-                depth: depthView,
-                depthCacheKey: depthView,
-              },
-            );
-          },
-        });
-  if (!calc.ok) return calc;
-
-  return graph.addRasterPass('ssao-blur', {
-    accesses: [
-      { resource: targets.raw.view, usage: 'sampled-read' },
-      { resource: targets.normal.view, usage: 'sampled-read' },
-      { resource: depth.value, usage: 'sampled-read' },
-      { resource: targets.blurred.view, usage: 'color-attachment' },
-    ],
-    colorAttachments: [
-      {
-        view: targets.blurred.view,
-        loadOp: 'clear',
-        storeOp: 'store',
-        clearValue: { r: 1, g: 1, b: 1, a: 1 },
-      },
-    ],
-    encodeDirect: (pass, frame, resources) => {
-      const normal = resolvedView(resources, targets.normal.view);
-      const depthView = resolvedView(resources, depth.value);
-      recordSsaoBlurPass(
-        frame as _InternalRenderPipelineContext,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        pass,
-        {
-          gbufferLayout,
-          output: resolvedView(resources, targets.blurred.view),
-          raw: resolvedView(resources, targets.raw.view),
-          normal,
-          depth: depthView,
-          depthCacheKey: depthView,
-        },
-      );
-    },
-  });
+      : raster('calc', targets.raw);
+  return calc.ok ? raster('blur', targets.blurred, targets.raw) : calc;
 }
 
 interface TypedFullscreenPassInputs {
@@ -1427,7 +1296,7 @@ export interface TemporalSecondaryReactivity {
   readonly view: GraphTextureView;
   readonly width: number;
   readonly height: number;
-  readonly format: 'rgba8unorm' | 'r32float';
+  readonly format: 'r8unorm' | 'rgba8unorm' | 'r32float';
 }
 
 const TAA_REACTIVITY_ROWS_ENTRY = 'fs_secondary_reactivity_rows';
@@ -1444,7 +1313,7 @@ function addTemporalSecondaryReactivityRows(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   source: TemporalSecondaryReactivity,
 ): Result<GraphTextureView, RenderGraphError> {
-  const format = source.format === 'rgba8unorm' ? 'r8unorm' : 'r32float';
+  const format = source.format === 'r32float' ? 'r32float' : 'r8unorm';
   const texture = graph.createTexture('taa-secondary-reactivity-rows', {
     format,
     size: { width: source.width, height: source.height },
@@ -1461,41 +1330,17 @@ function addTemporalSecondaryReactivityRows(
       { resource: source.view, usage: 'sampled-read' },
       { resource: rows.value, usage: 'color-attachment' },
     ],
-    colorAttachments: [
-      {
-        view: rows.value,
-        loadOp: 'clear',
-        storeOp: 'store',
-        clearValue: { r: 0, g: 0, b: 0, a: 1 },
-      },
-    ],
+    colorAttachments: [clearAttachment(rows.value, { r: 0, g: 0, b: 0, a: 1 })],
     encodeDirect: (pass, frame, resources) => {
-      const internal = frame as _InternalRenderPipelineContext;
-      const state = getTemporalGpuState(
-        internal.frameState,
-        frame.runtime.device,
-        recordContext(frame.runtime as import('./record/render-context').RenderSystemRuntime)
-          .deviceScope,
-        frame.targetW,
-        frame.targetH,
-        false,
-        frame.camera,
-      );
+      const state = frameTemporalState(frame);
       let layout = reactivityRowsLayouts.get(state);
       if (layout === undefined) {
         const created = frame.runtime.device.createBindGroupLayout({
           label: 'taa-secondary-reactivity-rows-bind-group',
-          entries: [
-            {
-              binding: 10,
-              visibility: 2,
-              texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-            },
-          ],
+          entries: [bglTex(10, STAGE_F, 'unfilterable-float')],
         });
-        if (!created.ok) {
+        if (!created.ok)
           throwTemporalEncodeFailure('TAA reactivity rows layout creation succeeds', created.error);
-        }
         state.childScope._adopt('binding', created.value, () => undefined);
         reactivityRowsLayouts.set(state, created.value);
         layout = created.value;
@@ -1505,14 +1350,13 @@ function addTemporalSecondaryReactivityRows(
         const group = frame.runtime.device.createBindGroup({
           label: 'taa-secondary-reactivity-rows-bind-group',
           layout,
-          entries: [{ binding: 10, resource: { kind: 'textureView', value: producer } }],
+          entries: [bgView(10, producer)],
         });
-        if (!group.ok) {
+        if (!group.ok)
           throwTemporalEncodeFailure(
             'TAA reactivity rows bind group creation succeeds',
             group.error,
           );
-        }
         binding = { layout, source: producer, group: group.value };
       }
       const resolve = frame.runtime.lookupPostProcess?.('forgeax.taa-resolve');
@@ -1525,9 +1369,8 @@ function addTemporalSecondaryReactivityRows(
         entry === undefined
           ? undefined
           : frame.runtime.getPostProcessPipeline?.('forgeax.taa-resolve', layout, [format], entry);
-      if (pipeline === null || pipeline === undefined) {
+      if (pipeline == null)
         throwTemporalEncodeFailure('TAA reactivity rows pipeline is ready before frame encoding');
-      }
       pass.setPipeline(pipeline);
       pass.setBindGroup(1, binding.group);
       pass.draw(3, 1, 0, 0);
@@ -1639,17 +1482,6 @@ export function addTypedTemporalResolvePass(
     targets.writeStability.format,
     targets.writeFlicker.format,
   ] as GPUTextureFormat[];
-  const temporalState = (frame: RenderPipelineFrame) =>
-    getTemporalGpuState(
-      (frame as _InternalRenderPipelineContext).frameState,
-      frame.runtime.device,
-      recordContext(frame.runtime as import('./record/render-context').RenderSystemRuntime)
-        .deviceScope,
-      frame.targetW,
-      frame.targetH,
-      false,
-      frame.camera,
-    );
   registerScenePipelinePreparation(
     graph,
     (frame) => {
@@ -1659,7 +1491,7 @@ export function addTypedTemporalResolvePass(
         lookup(
           'forgeax.taa-resolve',
           getTemporalBindGroupResources(
-            temporalState(frame as RenderPipelineFrame),
+            frameTemporalState(frame as RenderPipelineFrame),
             sceneVelocity !== undefined,
           ).layout,
           formats,
@@ -1675,66 +1507,44 @@ export function addTypedTemporalResolvePass(
     },
     'utility',
   );
-  const added = graph.addRasterPass('taa-resolve', {
+  const sampledReads: GraphAccess[] = [
+    targets.scene.view,
+    targets.currentTemporal.view,
+    sceneVelocity?.depth,
+    targets.coverage?.view,
+    targets.coverageDepth?.view,
+    targets.historyColor.view,
+    targets.historyTemporal.view,
+    targets.historyStability.view,
+    targets.historyFlicker.view,
+    targets.secondaryReactivity?.view,
+    secondaryReactivity,
+  ]
+    .filter((resource): resource is GraphTextureView => resource !== undefined)
+    .map((resource) => ({ resource, usage: 'sampled-read' as const }));
+  const writeViews = [
+    targets.writeColor.view,
+    targets.writeTemporal.view,
+    targets.writeStability.view,
+    targets.writeFlicker.view,
+  ] as const;
+  return graph.addRasterPass('taa-resolve', {
     accesses: [
-      { resource: targets.scene.view, usage: 'sampled-read' },
-      { resource: targets.currentTemporal.view, usage: 'sampled-read' },
+      ...sampledReads,
       ...(sceneVelocity === undefined
         ? []
-        : [
-            { resource: sceneVelocity.depth, usage: 'sampled-read' as const },
-            { resource: sceneVelocity.view, usage: 'uniform-read' as const },
-          ]),
-      ...(targets.coverage === undefined
-        ? []
-        : [{ resource: targets.coverage.view, usage: 'sampled-read' as const }]),
-      ...(targets.coverageDepth === undefined
-        ? []
-        : [{ resource: targets.coverageDepth.view, usage: 'sampled-read' as const }]),
-      { resource: targets.historyColor.view, usage: 'sampled-read' },
-      { resource: targets.historyTemporal.view, usage: 'sampled-read' },
-      { resource: targets.historyStability.view, usage: 'sampled-read' },
-      { resource: targets.historyFlicker.view, usage: 'sampled-read' },
-      ...(targets.secondaryReactivity === undefined
-        ? []
-        : [{ resource: targets.secondaryReactivity.view, usage: 'sampled-read' as const }]),
-      ...(secondaryReactivity === undefined
-        ? []
-        : [{ resource: secondaryReactivity, usage: 'sampled-read' as const }]),
-      { resource: targets.writeColor.view, usage: 'color-attachment' },
-      { resource: targets.writeTemporal.view, usage: 'color-attachment' },
-      { resource: targets.writeStability.view, usage: 'color-attachment' },
-      { resource: targets.writeFlicker.view, usage: 'color-attachment' },
+        : [{ resource: sceneVelocity.view, usage: 'uniform-read' as const }]),
+      ...writeViews.map((resource) => ({ resource, usage: 'color-attachment' as const })),
     ],
     colorAttachments: [
-      {
-        view: targets.writeColor.view,
-        loadOp: 'clear',
-        storeOp: 'store',
-        clearValue: { r: 0, g: 0, b: 0, a: 1 },
-      },
-      {
-        view: targets.writeTemporal.view,
-        loadOp: 'clear',
-        storeOp: 'store',
-        clearValue: { r: 0, g: 0, b: 0, a: 0 },
-      },
-      {
-        view: targets.writeStability.view,
-        loadOp: 'clear',
-        storeOp: 'store',
-        clearValue: { r: 0, g: 0, b: 0, a: 0 },
-      },
-      {
-        view: targets.writeFlicker.view,
-        loadOp: 'clear',
-        storeOp: 'store',
-        clearValue: { r: 0, g: 0, b: 0, a: 0 },
-      },
+      clearAttachment(targets.writeColor.view, { r: 0, g: 0, b: 0, a: 1 }),
+      clearAttachment(targets.writeTemporal.view),
+      clearAttachment(targets.writeStability.view),
+      clearAttachment(targets.writeFlicker.view),
     ],
     encodeDirect: (pass, frame, resources) => {
       const internal = frame as _InternalRenderPipelineContext;
-      const state = temporalState(frame);
+      const state = frameTemporalState(frame);
       const built = getTemporalBindGroupResources(state, sceneVelocity !== undefined);
       const current = resolvedView(resources, targets.scene.view);
       const currentTemporal = resolvedView(resources, targets.currentTemporal.view);
@@ -1743,14 +1553,11 @@ export function addTypedTemporalResolvePass(
       const historyStability = resolvedView(resources, targets.historyStability.view);
       const historyFlicker = resolvedView(resources, targets.historyFlicker.view);
       const temporalPlaceholder = sceneVelocity === undefined ? currentTemporal : historyTemporal;
-      const depth =
-        sceneVelocity === undefined ? undefined : resolvedView(resources, sceneVelocity.depth);
+      const depth = optView(resources, sceneVelocity?.depth);
       const view =
         sceneVelocity === undefined ? undefined : resources.buffer(sceneVelocity.view).unwrap();
       const secondarySource =
-        targets.secondaryReactivity === undefined
-          ? temporalPlaceholder
-          : resolvedView(resources, targets.secondaryReactivity.view);
+        optView(resources, targets.secondaryReactivity?.view) ?? temporalPlaceholder;
       const params = getTemporalParamsBuffer(state);
       if (params === undefined || built.sampler === null || built.temporalSampler === null) {
         throwTemporalEncodeFailure('TAA resolve has an admitted params buffer and sampler');
@@ -1762,14 +1569,8 @@ export function addTypedTemporalResolvePass(
         secondaryReactivity !== undefined,
         targets.coverage !== undefined,
       );
-      const secondary =
-        secondaryReactivity === undefined
-          ? temporalPlaceholder
-          : resolvedView(resources, secondaryReactivity);
-      const coverage =
-        targets.coverage === undefined
-          ? temporalPlaceholder
-          : resolvedView(resources, targets.coverage.view);
+      const secondary = optView(resources, secondaryReactivity) ?? temporalPlaceholder;
+      const coverage = optView(resources, targets.coverage?.view) ?? temporalPlaceholder;
       const sources = [
         state,
         frame.runtime.device,
@@ -1797,47 +1598,23 @@ export function addTypedTemporalResolvePass(
           label: 'taa-resolve-bind-group',
           layout: built.layout,
           entries: [
-            { binding: 0, resource: { kind: 'textureView', value: current } },
-            { binding: 1, resource: { kind: 'sampler', value: built.sampler } },
-            { binding: 2, resource: { kind: 'textureView', value: historyColor } },
-            { binding: 3, resource: { kind: 'sampler', value: built.sampler } },
-            { binding: 4, resource: { kind: 'textureView', value: historyTemporal } },
-            { binding: 5, resource: { kind: 'sampler', value: built.temporalSampler } },
-            { binding: 6, resource: { kind: 'textureView', value: currentTemporal } },
-            { binding: 7, resource: { kind: 'sampler', value: built.temporalSampler } },
-            { binding: 8, resource: { kind: 'buffer', value: { buffer: params } } },
-            { binding: 9, resource: { kind: 'textureView', value: historyStability } },
-            { binding: 13, resource: { kind: 'textureView', value: historyFlicker } },
-            {
-              binding: 10,
-              resource: {
-                kind: 'textureView',
-                value: secondary,
-              },
-            },
-            {
-              binding: 11,
-              resource: {
-                kind: 'textureView',
-                value: coverage,
-              },
-            },
-            {
-              binding: 12,
-              resource: {
-                kind: 'textureView',
-                value: secondarySource,
-              },
-            },
+            bgView(0, current),
+            bgSamp(1, built.sampler),
+            bgView(2, historyColor),
+            bgSamp(3, built.sampler),
+            bgView(4, historyTemporal),
+            bgSamp(5, built.temporalSampler),
+            bgView(6, currentTemporal),
+            bgSamp(7, built.temporalSampler),
+            bgBuf(8, params),
+            bgView(9, historyStability),
+            bgView(13, historyFlicker),
+            bgView(10, secondary),
+            bgView(11, coverage),
+            bgView(12, secondarySource),
             ...(view === undefined || depth === undefined
               ? []
-              : [
-                  { binding: 14, resource: { kind: 'textureView', value: depth } },
-                  {
-                    binding: 15,
-                    resource: { kind: 'buffer', value: { buffer: view, size: VIEW_UNIFORM_BYTES } },
-                  },
-                ]),
+              : [bgView(14, depth), bgBuf(15, view, undefined, VIEW_UNIFORM_BYTES)]),
           ] as never,
         });
         if (!bindGroup.ok) {
@@ -1862,7 +1639,6 @@ export function addTypedTemporalResolvePass(
       stageTemporalGpuWrite(internal.frameState, state);
     },
   });
-  return added;
 }
 
 function fullscreenDepthAttachment(
@@ -1940,12 +1716,7 @@ export function addTypedFullscreenPass(
       view: target.view,
       loadOp: options.colorLoadOp ?? 'clear',
       storeOp: 'store',
-      clearValue: {
-        r: options.clearColor?.[0] ?? 0,
-        g: options.clearColor?.[1] ?? 0,
-        b: options.clearColor?.[2] ?? 0,
-        a: options.clearColor?.[3] ?? 1,
-      },
+      clearValue: rgbaColor(options.clearColor),
     })),
     depthStencilAttachment,
     encodeDirect: (pass, frame, resources) => {
@@ -2054,11 +1825,10 @@ export function addTypedOutputTransformPass(
       if (params === undefined || params.byteLength !== TONEMAP_PARAMS_LAYOUT.byteSize) {
         return params;
       }
-      const extent = resources.textureViewExtent(output.view);
-      if (!extent.ok) throw extent.error;
+      const extent = resources.textureViewExtent(output.view).unwrap();
       uniform.set(params);
-      values.setFloat32(TONEMAP_PARAMS_LAYOUT.outputWidthOffset, extent.value.width, true);
-      values.setFloat32(TONEMAP_PARAMS_LAYOUT.outputHeightOffset, extent.value.height, true);
+      values.setFloat32(TONEMAP_PARAMS_LAYOUT.outputWidthOffset, extent.width, true);
+      values.setFloat32(TONEMAP_PARAMS_LAYOUT.outputHeightOffset, extent.height, true);
       if (options.dither !== undefined) {
         values.setFloat32(
           TONEMAP_PARAMS_LAYOUT.ditherOffset,

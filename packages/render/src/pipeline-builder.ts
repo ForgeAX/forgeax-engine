@@ -397,11 +397,10 @@ function materialPipelineSource(
   for (const key of Object.keys(defines)) {
     if (!defineKeyRe.test(key)) {
       return err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: `define key matching /^[A-Z_][A-Z0-9_]*$/`,
-          hint: `illegal define key '${key}' — use uppercase letters, digits, and underscores, starting with a letter or underscore`,
-        }),
+        RhiError.invalidDescriptor(
+          `define key matching /^[A-Z_][A-Z0-9_]*$/`,
+          `illegal define key '${key}' — use uppercase letters, digits, and underscores, starting with a letter or underscore`,
+        ),
       );
     }
   }
@@ -461,6 +460,15 @@ function materialFragmentConstants(
     : constants;
 }
 
+function resolveTemporalFragmentEntry(
+  source: string | MaterialShaderProgram,
+  fsEntry: string,
+): string {
+  if (fsEntry !== 'fs_temporal_depth') return fsEntry;
+  const code = typeof source === 'string' ? source : source.source;
+  return code.includes('fn fs_temporal_depth') ? fsEntry : 'fs_temporal';
+}
+
 export function buildPipelineForMaterialShader(
   id: string,
   entry: MaterialShaderEntry,
@@ -487,6 +495,7 @@ export function buildPipelineForMaterialShader(
   const resolvedSource = materialPipelineSource(entry, defines);
   if (!resolvedSource.ok) return resolvedSource;
   const source = resolvedSource.value;
+  const resolvedFsEntry = resolveTemporalFragmentEntry(source, fsEntry);
   const attachmentFormats = ctx.colorFormats ?? colorFormatsForPassKind(passKind, ctx.colorFormat);
   const { positionOnly, vertexBuffers, vsEntry, vertexContext } = materialVertexInput(
     entry,
@@ -537,7 +546,7 @@ export function buildPipelineForMaterialShader(
       yield [
         'fragment',
         {
-          entryPoint: fsEntry,
+          entryPoint: resolvedFsEntry,
           ...(fragmentConstants === undefined ? {} : { constants: fragmentConstants }),
           targets: attachmentFormats.map((format, index) =>
             materialColorTarget(format, renderState, index),

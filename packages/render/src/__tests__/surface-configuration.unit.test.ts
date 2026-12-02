@@ -54,11 +54,14 @@ describe('configureSurface', () => {
   });
 
   it.each([
-    [undefined, undefined, 'premultiplied'],
+    [undefined, undefined, 'opaque'],
     [undefined, 'opaque', 'opaque'],
+    [undefined, 'premultiplied', 'premultiplied'],
     [['opaque', 'premultiplied'], 'opaque', 'opaque'],
-    [['opaque', 'premultiplied'], undefined, 'premultiplied'],
+    [['opaque', 'premultiplied'], 'premultiplied', 'premultiplied'],
+    [['opaque', 'premultiplied'], undefined, 'opaque'],
     [['opaque'], undefined, 'opaque'],
+    [['opaque'], 'premultiplied', 'opaque'],
   ] as const)('configures alpha mode from surface %j and request %s as %s', (supportedAlphaModes, requested, alphaMode) => {
     const configure = vi.fn(() => ok(undefined));
     const context = { configure, supportedAlphaModes } as unknown as RhiCanvasContext;
@@ -128,7 +131,7 @@ describe('configureSurface', () => {
     expect(configure).toHaveBeenCalledWith({
       device: webGpuDevice,
       format: 'bgra8unorm',
-      alphaMode: 'premultiplied',
+      alphaMode: 'opaque',
       usage: 0x10 | 0x04 | 0x01,
       viewFormats: ['bgra8unorm-srgb'],
     });
@@ -186,7 +189,7 @@ describe('configureSurface', () => {
     expect(configure).toHaveBeenCalledWith({
       device: webGpuDevice,
       format: 'bgra8unorm',
-      alphaMode: 'premultiplied',
+      alphaMode: 'opaque',
       usage: 0x10 | 0x01,
       viewFormats: ['bgra8unorm-srgb'],
     });

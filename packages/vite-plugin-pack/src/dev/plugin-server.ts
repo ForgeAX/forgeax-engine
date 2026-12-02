@@ -13,10 +13,10 @@ import {
   appendPluginPackCleanup,
   createPluginPackFailure,
   type PluginPackFailure,
+  projectRuntimeDiagnostics,
 } from '../errors.js';
 import type { HttpArtifactCompression } from '../http-artifact.js';
 import type { PluginPackInternalOptions, PluginPackSourceProgress } from '../plugin-contract.js';
-import { projectRuntimeDiagnostics } from '../runtime-diagnostics.js';
 import type { DispatcherServer, MiddlewareDispatcher } from './dispatcher.js';
 import { createMiddlewareDispatcher } from './dispatcher.js';
 import type { PreparedMetaImport } from './meta-import.js';
@@ -277,15 +277,9 @@ export function createPluginServer(context: PluginServerContext) {
     if (startupFailure !== undefined || failedRebindState?.status === 'failed') {
       const failedRebindFailure =
         startupFailure ??
-        (failedRebindState?.status === 'failed' ? failedRebindState.error : undefined);
-      if (failedRebindFailure === undefined) {
-        throw createPluginPackFailure({
-          code: 'watch-failed',
-          expected: 'the replacement watcher to complete its ready barrier',
-          hint: 'inspect the watcher diagnostic, repair the root, rebuild, verify, and retry',
-          detail: { stage: 'watch', subject: lifecycle.roots[0] ?? 'watcher' },
-        });
-      }
+        (failedRebindState?.status === 'failed'
+          ? failedRebindState.error
+          : normalizeRebindFailure(undefined, lifecycle.roots[0] ?? 'watcher'));
       const rebindDiagnostics = projectRuntimeDiagnostics([
         {
           code: failedRebindFailure.code,
@@ -298,20 +292,16 @@ export function createPluginServer(context: PluginServerContext) {
       if (
         startupFailure === undefined &&
         previousRuntime === undefined &&
-        failedRebindSession !== undefined
+        failedRebindSession?.runtimeScope() !== undefined
       ) {
-        const failedBinding = failedRebindSession.runtimeScope();
-        if (failedBinding !== undefined) {
-          failedRebindSession.publishRuntime('degraded', 'degraded', rebindDiagnostics);
-          return failedRebindSession.runtimeScope() ?? binding;
-        }
+        failedRebindSession.publishRuntime('degraded', 'degraded', rebindDiagnostics);
+        return failedRebindSession.runtimeScope() ?? binding;
       }
       // Capture the failed generation's watcher before configureServer can
       // replace the lifecycle handle during rollback. Its async close is part
       // of the rollback fence, not a best-effort background cleanup.
-      const stopFailedWatcher = lifecycle.stopWatcher;
       const cleanupError = await closeGeneration(
-        stopFailedWatcher,
+        lifecycle.stopWatcher,
         failedRebindSession,
         'failed-rebind',
       );
@@ -323,25 +313,16 @@ export function createPluginServer(context: PluginServerContext) {
       lifecycle.roots = previousRoots;
       context.setProjectDdcRoot(previousProjectDdcRoot);
       configureServerForGeneration(server, previousRoots, previousRuntime);
+      let restoreFailure: PluginPackFailure | undefined;
       try {
         await lifecycle.startupReady;
       } catch (error) {
-        const restoreFailure = normalizeRebindFailure(error, lifecycle.roots[0] ?? 'watcher');
-        const restoredSession = lifecycle.devSession;
-        const stopRestoredWatcher = lifecycle.stopWatcher;
-        const restoreCleanup = await closeGeneration(
-          stopRestoredWatcher,
-          restoredSession,
-          'restored',
-        );
-        throw restoreCleanup === undefined
-          ? restoreFailure
-          : appendPluginPackCleanup(restoreFailure, restoreCleanup);
+        restoreFailure = normalizeRebindFailure(error, lifecycle.roots[0] ?? 'watcher');
       }
       const restoredSession = lifecycle.devSession;
       const restoredState = restoredSession?.state();
-      if (restoredState?.status === 'failed') {
-        const restoreFailure = restoredState.error;
+      restoreFailure ??= restoredState?.status === 'failed' ? restoredState.error : undefined;
+      if (restoreFailure !== undefined) {
         const restoreCleanup = await closeGeneration(
           lifecycle.stopWatcher,
           restoredSession,
@@ -356,8 +337,10 @@ export function createPluginServer(context: PluginServerContext) {
       }
       if (restoredSession !== undefined) {
         const restoredBinding = restoredSession.runtimeScope();
-        const restoredDiagnostics = [...(restoredBinding?.diagnostics ?? []), ...rebindDiagnostics];
-        restoredSession.publishRuntime('degraded', 'degraded', restoredDiagnostics);
+        restoredSession.publishRuntime('degraded', 'degraded', [
+          ...(restoredBinding?.diagnostics ?? []),
+          ...rebindDiagnostics,
+        ]);
       }
       return restoredSession?.runtimeScope() ?? binding;
     }

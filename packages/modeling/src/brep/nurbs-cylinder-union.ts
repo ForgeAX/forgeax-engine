@@ -5,7 +5,7 @@ import { type LoopEdge, ShapeAssembler } from './assembler';
 import { Copier } from './copier';
 import { measure } from './measure';
 import { type Side, subNurbs } from './nurbs-plane-union';
-import { brepFail, type Coedge, type Face, type Shape, type Surface } from './types';
+import { brepFail, type Face, type Shape, type Surface } from './types';
 import { dist3, dot3, type P3, sub3, TWO_PI } from './vec';
 
 /**
@@ -191,23 +191,17 @@ export function unionNurbsCylinder(input: NurbsCylinderUnionInput): Result<Shape
     const surfaceRef = solids[wallSide].surfaces[face.surface];
     const mine = sections.flatMap((s, i) => (s.wallFace === f ? [i] : []));
     if (mine.length === 0) {
-      const corners = wallCorners(solids[wallSide], face);
-      if (corners.length > 0 && inside(lateralSide, centroidOf(corners)))
+      const center = cw.boundaryCenter(face);
+      if (center !== undefined && inside(lateralSide, center))
         return refuse('wall-face-inside-cylinder', { face: f });
-      const ids: number[] = [];
-      for (const l of face.loops) {
-        const edges =
-          surfaceRef?.kind === 'nurbs' ? nurbsEdges(cw, solids[wallSide], l) : cw.loopEdges(l);
-        const id = out.loop(surf, edges, solids[wallSide].loops[l]?.outer ?? true);
-        if (!id.ok) return id;
-        ids.push(id.value);
-      }
-      faces.push(out.face(surf, ids, face.reversed, face.label, face.role));
+      const copy = cw.face(face, face.reversed, surfaceRef?.kind === 'nurbs');
+      if (!copy.ok) return copy;
+      faces.push(copy.value);
       continue;
     }
     if (surfaceRef?.kind !== 'nurbs' || face.loops.length !== 1)
       return refuse('section-wall-kind', { face: f });
-    const outer = out.loop(surf, nurbsEdges(cw, solids[wallSide], face.loops[0] as number), true);
+    const outer = out.loop(surf, cw.loopEdges(face.loops[0] as number, true), true);
     if (!outer.ok) return outer;
     const holes: number[] = [outer.value];
     for (const i of mine) {
@@ -238,8 +232,8 @@ export function unionNurbsCylinder(input: NurbsCylinderUnionInput): Result<Shape
     const surfaceRef = solids[lateralSide].surfaces[face.surface];
     if (surfaceRef?.kind !== 'plane' || face.loops.length !== 1)
       return refuse('cylinder-cap-kind', { face: f });
-    const corners = wallCorners(solids[lateralSide], face);
-    if (corners.length > 0 && inside(wallSide, centroidOf(corners))) continue;
+    const center = cl.boundaryCenter(face);
+    if (center !== undefined && inside(wallSide, center)) continue;
     const surf = cl.surface(face.surface);
     const id = out.loop(surf, cl.loopEdges(face.loops[0] as number), true);
     if (!id.ok) return id;
@@ -355,30 +349,4 @@ function seamLine(out: ShapeAssembler, p: P3, q: P3): number {
   const len = dist3(p, q);
   const d: P3 = [(q[0] - p[0]) / len, (q[1] - p[1]) / len, (q[2] - p[2]) / len];
   return out.edge(out.curve({ kind: 'line', o: p, d }), 0, len);
-}
-
-function nurbsEdges(cw: Copier, shape: Shape, loop: number): LoopEdge[] {
-  return (shape.loops[loop]?.coedges ?? []).map((c) => {
-    const co = shape.coedges[c] as Coedge;
-    return { edge: cw.edge(co.edge), pcurve: co.pcurve };
-  });
-}
-
-function wallCorners(shape: Shape, face: Face): P3[] {
-  return face.loops.flatMap((l) =>
-    (shape.loops[l]?.coedges ?? []).map((c) => {
-      const co = shape.coedges[c] as Coedge;
-      const e = shape.edges[co.edge];
-      return shape.vertices[co.reversed ? (e?.v1 ?? 0) : (e?.v0 ?? 0)]?.p ?? ([0, 0, 0] as P3);
-    }),
-  );
-}
-
-function centroidOf(pts: readonly P3[]): P3 {
-  const n = pts.length;
-  return [
-    pts.reduce((acc, q) => acc + q[0], 0) / n,
-    pts.reduce((acc, q) => acc + q[1], 0) / n,
-    pts.reduce((acc, q) => acc + q[2], 0) / n,
-  ];
 }

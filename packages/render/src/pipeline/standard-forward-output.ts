@@ -15,13 +15,17 @@ import {
   addObservationCapturePass,
   addTypedOutputTransformPass,
 } from '../typed-render-graph-primitives';
-import { addEncodedOutputEffects, addHdrOutputEffects } from './hdr-output-effects';
 import { renderInternalSize } from './render-extent';
 import type { StandardPipelineBuildContext } from './standard-build-context';
 import { premultipliedOutlineActive } from './standard-output/layout';
 import { addNativeOutputParameters, addNativeOutputPass } from './standard-output/native-gpu';
 import { buildStandard, standardPipeline } from './standard-pipeline';
-import { addStandardBloom, encodedPostEffects } from './standard-post';
+import {
+  addEncodedOutputEffects,
+  addHdrOutputEffects,
+  addStandardBloom,
+  encodedPostEffects,
+} from './standard-post';
 
 /** Replace only Forward's color target and finishing graph; all scene work stays shared. */
 export interface StandardForwardOutput {
@@ -38,11 +42,54 @@ export interface StandardForwardOutput {
   ): ReturnType<RenderPipeline['build']>;
 }
 
+const PREMULTIPLIED_FORWARD_DESCRIPTOR = Symbol.for(
+  'forgeax.render.premultiplied-forward-pipeline',
+);
+
+interface PremultipliedForwardDescriptor {
+  readonly format: 'rgba16float' | 'rgba8unorm';
+  readonly targetName: string;
+}
+
 const standardForwardBuilders = new WeakSet<RenderPipeline['build']>();
+const hydratedPremultipliedPipelines = new WeakMap<RenderPipeline, typeof standardPipeline>();
+
+function readPremultipliedDescriptor(
+  pipeline: RenderPipeline | undefined,
+): PremultipliedForwardDescriptor | undefined {
+  if (pipeline === undefined || pipeline === null || typeof pipeline !== 'object') {
+    return undefined;
+  }
+  const record = pipeline as unknown as Record<symbol, unknown>;
+  const desc = record[PREMULTIPLIED_FORWARD_DESCRIPTOR];
+  if (
+    typeof desc === 'object' &&
+    desc !== null &&
+    ((desc as { format?: unknown }).format === 'rgba16float' ||
+      (desc as { format?: unknown }).format === 'rgba8unorm') &&
+    typeof (desc as { targetName?: unknown }).targetName === 'string'
+  ) {
+    return desc as PremultipliedForwardDescriptor;
+  }
+  return undefined;
+}
+
+/** Hydrate a lightweight premultiplied forward descriptor into a concrete RenderPipeline. */
+export function resolvePremultipliedForwardPipeline(pipeline: RenderPipeline): RenderPipeline {
+  const desc = readPremultipliedDescriptor(pipeline);
+  if (desc === undefined) return pipeline;
+  let resolved = hydratedPremultipliedPipelines.get(pipeline);
+  if (resolved === undefined) {
+    resolved = createPremultipliedForwardPipeline(desc.format, desc.targetName);
+    hydratedPremultipliedPipelines.set(pipeline, resolved);
+  }
+  return resolved;
+}
 
 /** The registered builder owns scene raster work even when presentation is replaced. */
 export function ownsStandardForwardRaster(pipeline: RenderPipeline): boolean {
-  return standardForwardBuilders.has(pipeline.build);
+  const resolved = resolvePremultipliedForwardPipeline(pipeline);
+  return resolved !== undefined && resolved !== null && standardForwardBuilders.has(resolved.build);
 }
 
 export function createStandardForwardPipeline(
@@ -71,15 +118,16 @@ const premultipliedOutputs = new WeakMap<RenderPipeline, PremultipliedForwardOut
 export function premultipliedForwardOutput(
   pipeline: RenderPipeline,
 ): PremultipliedForwardOutput | undefined {
-  return premultipliedOutputs.get(pipeline);
+  return premultipliedOutputs.get(resolvePremultipliedForwardPipeline(pipeline));
 }
 
 export function standardForwardTargetKey(pipeline: RenderPipeline): string | undefined {
-  return premultipliedOutputs.get(pipeline)?.targetKey;
+  return premultipliedForwardOutput(pipeline)?.targetKey;
 }
 
 export function standardViewRecording(pipeline: RenderPipeline): boolean {
-  return pipeline === standardPipeline || premultipliedOutputs.has(pipeline);
+  const resolved = resolvePremultipliedForwardPipeline(pipeline);
+  return resolved === standardPipeline || premultipliedOutputs.has(resolved);
 }
 
 export function buildStandardViewRecording(
@@ -87,7 +135,7 @@ export function buildStandardViewRecording(
   context: StandardPipelineBuildContext,
   topology: RenderPipelineTopology,
 ): ReturnType<RenderPipeline['build']> {
-  const output = premultipliedOutputs.get(pipeline);
+  const output = premultipliedForwardOutput(pipeline);
   if (output === undefined) return buildStandard(context, topology, true);
   return buildStandard(
     { ...context, forwardOutput: output },
@@ -161,6 +209,28 @@ export function createPremultipliedForwardPipeline(
   return pipeline;
 }
 
+function presentEncodedDisplay(
+  graph: RenderPipelineBuildContext<RenderPipelineFrame>['graph'],
+  display: RenderPipelineTarget,
+  storage: RenderPipelineTarget,
+  capture: boolean,
+  encodedEffects?: (
+    display: RenderPipelineTarget,
+  ) => Result<RenderPipelineTarget, RenderGraphError>,
+) {
+  const finished = encodedEffects === undefined ? ok(display) : encodedEffects(display);
+  if (!finished.ok) return finished;
+  if (capture) {
+    const observed = addObservationCapturePass(graph, finished.value, 'final-display');
+    if (!observed.ok) return observed;
+  }
+  return addTypedOutputTransformPass(graph, finished.value, storage, {
+    outputOnly: true,
+    fragmentEntryPoint: 'fs_present',
+    dither: false,
+  });
+}
+
 /** Reuse Standard Grade and Final for explicit camera controls on premultiplied color. */
 function finishPremultipliedGrade(
   context: RenderPipelineBuildContext<RenderPipelineFrame>,
@@ -219,18 +289,9 @@ function finishPremultipliedGrade(
     );
     if (!final.ok) return final;
   }
-  if (!needsIntermediate) return ok(undefined);
-  const finished = encodedEffects === undefined ? display : encodedEffects(display.value);
-  if (!finished.ok) return finished;
-  if (capture) {
-    const observed = addObservationCapturePass(graph, finished.value, 'final-display');
-    if (!observed.ok) return observed;
-  }
-  return addTypedOutputTransformPass(graph, finished.value, storage, {
-    outputOnly: true,
-    fragmentEntryPoint: 'fs_present',
-    dither: false,
-  });
+  return needsIntermediate
+    ? presentEncodedDisplay(graph, display.value, storage, capture, encodedEffects)
+    : ok(undefined);
 }
 
 /** A requested capture owns a readable encoded image through the observation and present. */
@@ -241,7 +302,6 @@ export function finishPremultipliedForwardOutput(
   targetName: string,
   direct: boolean,
   capture: boolean,
-  /** Effects on the encoded image; they need it as a sampled target of its own. */
   encodedEffects?: (
     display: RenderPipelineTarget,
   ) => Result<RenderPipelineTarget, RenderGraphError>,
@@ -252,14 +312,11 @@ export function finishPremultipliedForwardOutput(
     encodedEffects === undefined &&
     color.texture !== storage.texture &&
     (storage.format === 'rgba8unorm' || storage.format === 'bgra8unorm')
-  ) {
-    // The old final sample was a same-size texel copy of an RGBA8 target.
-    // The surface performs the identical UNORM conversion on this write.
+  )
     return addTypedOutputTransformPass(graph, color, storage, {
       dither: false,
       fragmentEntryPoint: 'fs_premultiplied',
     });
-  }
   const display = createRenderPipelineTarget(graph, targetName, {
     format: 'rgba8unorm',
     size: 'surface',
@@ -271,17 +328,7 @@ export function finishPremultipliedForwardOutput(
     fragmentEntryPoint: 'fs_premultiplied',
   });
   if (!transformed.ok) return transformed;
-  const finished = encodedEffects === undefined ? display : encodedEffects(display.value);
-  if (!finished.ok) return finished;
-  if (capture) {
-    const capture = addObservationCapturePass(graph, finished.value, 'final-display');
-    if (!capture.ok) return capture;
-  }
-  return addTypedOutputTransformPass(graph, finished.value, storage, {
-    outputOnly: true,
-    fragmentEntryPoint: 'fs_present',
-    dither: false,
-  });
+  return presentEncodedDisplay(graph, display.value, storage, capture, encodedEffects);
 }
 
 /** Give custom Forward outputs the Standard HDR Bloom stage before output encoding. */

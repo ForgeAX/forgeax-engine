@@ -305,9 +305,9 @@ export function captureBatchLod(
 ): GpuDrivenBatchLod | undefined {
   const lod = batch.lod;
   if (lod === undefined) return undefined;
-  const coverages: number[] = [];
-  for (let i = 0; i < Math.min(lod.coverages.length, GPU_DRIVEN_LOD_LEVEL_CAPACITY); i++)
-    coverages.push(lod.coverages[i] as number);
+  const screenSizes: number[] = [];
+  for (let i = 0; i < Math.min(lod.screenSizes.length, GPU_DRIVEN_LOD_LEVEL_CAPACITY); i++)
+    screenSizes.push(lod.screenSizes[i] as number);
   const ranges: NonNullable<GpuDrivenBatchLod['ranges']>[number][] = [];
   const count = Math.max(
     0,
@@ -335,7 +335,7 @@ export function captureBatchLod(
     );
   }
   return Object.freeze({
-    coverages: Object.freeze(coverages),
+    screenSizes: Object.freeze(screenSizes),
     ...(lod.hysteresis === undefined ? {} : { hysteresis: lod.hysteresis }),
     ...(lod.crossfade === undefined ? {} : { crossfade: lod.crossfade }),
     ...(lod.ranges === undefined && mesh?.lodRanges === undefined

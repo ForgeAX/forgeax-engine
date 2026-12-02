@@ -51,8 +51,19 @@
 //     'destroy-after-destroy', ... })` (RHI errors.ts §RhiErrorCode;
 //     introduced in feat-20260612 M1 / w1).
 
-import type { Buffer, Result, RhiDevice, RhiError, Texture } from '@forgeax/engine-rhi';
+import type {
+  Buffer,
+  Result,
+  RhiDevice,
+  RhiError,
+  SamplerDescriptor,
+  Texture,
+  TextureFormat,
+  TextureViewDescriptor,
+} from '@forgeax/engine-rhi';
+import { err, ok } from '@forgeax/engine-rhi';
 import type { DeviceScope } from './device/device-scope';
+import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_UNIFORM } from './gpu-usage';
 
 /**
  * Runtime wrapper around an RHI `Buffer` opaque handle that exposes
@@ -75,21 +86,18 @@ import type { DeviceScope } from './device/device-scope';
  *     // typically 'destroy-after-destroy' on a stale handle.
  *   }
  */
-export class GpuBuffer {
+abstract class GpuResourceHandle<H> {
   readonly device: RhiDevice;
-  readonly handle: Buffer;
-  // SSOT note: the canonical destroyed: boolean lives on the RHI shim's
-  // BUFFER_META_MAP. This local flag is a derived view written only on
-  // the success branch of `device.destroyBuffer(...)`; charter §F1.
+  readonly handle: H;
   private destroyed = false;
   private destroyFailure: RhiError | undefined;
   private releaseScope: (() => void) | undefined;
 
-  constructor(device: RhiDevice, handle: Buffer, scope?: DeviceScope) {
+  constructor(kind: 'buffer' | 'texture', device: RhiDevice, handle: H, scope?: DeviceScope) {
     this.device = device;
     this.handle = handle;
     if (scope !== undefined) {
-      const ref = scope._adopt('buffer', this, (value) => {
+      const ref = scope._adopt(kind, this, (value) => {
         if (!value.isDestroyed) value.destroy();
       });
       this.releaseScope = () => scope._release(ref);
@@ -105,14 +113,10 @@ export class GpuBuffer {
     return this.destroyed;
   }
 
-  /**
-   * Destroy the underlying GPU buffer. Forwards to
-   * `device.destroyBuffer(handle)`; on ok flips `isDestroyed` to true,
-   * on err leaves the flag unchanged so a downstream second destroy
-   * still surfaces the underlying RHI fail-fast.
-   */
+  protected abstract destroyNative(device: RhiDevice, handle: H): Result<void, RhiError>;
+
   destroy(): Result<void, RhiError> {
-    const r = this.device.destroyBuffer(this.handle);
+    const r = this.destroyNative(this.device, this.handle);
     if (!r.ok) this.destroyFailure ??= r.error;
     if (r.ok) {
       this.destroyed = true;
@@ -123,62 +127,21 @@ export class GpuBuffer {
   }
 }
 
-/**
- * Runtime wrapper around an RHI `Texture` opaque handle that exposes
- * an explicit `.destroy()` lifecycle. Mirrors `GpuBuffer` exactly --
- * the only difference is the underlying RHI surface
- * (`device.destroyTexture` instead of `device.destroyBuffer`) and the
- * handle brand. Same SSOT rationale: the destroyed bookkeeping lives
- * on the RHI shim's TEXTURE_META_MAP; the local flag is a derived view.
- *
- * @example
- *   import { GpuTexture } from './gpu-resource';
- *   const r = device.createTexture({ size: [w, h, 1], format: 'rgba8unorm', usage: ... });
- *   if (!r.ok) return;
- *   const gpuTex = new GpuTexture(device, r.value);
- *   // ... use gpuTex.handle in RHI calls ...
- *   gpuTex.destroy();
- */
-export class GpuTexture {
-  readonly device: RhiDevice;
-  readonly handle: Texture;
-  private destroyed = false;
-  private destroyFailure: RhiError | undefined;
-  private releaseScope: (() => void) | undefined;
+export class GpuBuffer extends GpuResourceHandle<Buffer> {
+  constructor(device: RhiDevice, handle: Buffer, scope?: DeviceScope) {
+    super('buffer', device, handle, scope);
+  }
+  protected destroyNative(device: RhiDevice, handle: Buffer): Result<void, RhiError> {
+    return device.destroyBuffer(handle);
+  }
+}
 
+export class GpuTexture extends GpuResourceHandle<Texture> {
   constructor(device: RhiDevice, handle: Texture, scope?: DeviceScope) {
-    this.device = device;
-    this.handle = handle;
-    if (scope !== undefined) {
-      const ref = scope._adopt('texture', this, (value) => {
-        if (!value.isDestroyed) value.destroy();
-      });
-      this.releaseScope = () => scope._release(ref);
-    }
+    super('texture', device, handle, scope);
   }
-
-  /** First actual native destruction failure, retained across later owner cleanup. */
-  get destructionFailure(): RhiError | undefined {
-    return this.destroyFailure;
-  }
-
-  get isDestroyed(): boolean {
-    return this.destroyed;
-  }
-
-  /**
-   * Destroy the underlying GPU texture. Forwards to
-   * `device.destroyTexture(handle)`; ok branch sets `isDestroyed=true`.
-   */
-  destroy(): Result<void, RhiError> {
-    const r = this.device.destroyTexture(this.handle);
-    if (!r.ok) this.destroyFailure ??= r.error;
-    if (r.ok) {
-      this.destroyed = true;
-      this.releaseScope?.();
-      this.releaseScope = undefined;
-    }
-    return r;
+  protected destroyNative(device: RhiDevice, handle: Texture): Result<void, RhiError> {
+    return device.destroyTexture(handle);
   }
 }
 
@@ -190,3 +153,109 @@ export class GpuTexture {
  * is required. Charter F1 single-entry indexability.
  */
 export type GpuResource = GpuBuffer | GpuTexture;
+
+/** Shared isotropic sampler descriptor for init-time resource setup. */
+export function samplerDescriptor(
+  label: string | undefined,
+  filter: 'linear' | 'nearest' = 'linear',
+  address: 'clamp-to-edge' | 'repeat' = 'clamp-to-edge',
+): SamplerDescriptor {
+  return definedProps({
+    label,
+    magFilter: filter,
+    minFilter: filter,
+    mipmapFilter: filter,
+    addressModeU: address,
+    addressModeV: address,
+    addressModeW: address,
+  });
+}
+
+/** Shared single-mip, single-layer 2D texture view descriptor. */
+export function textureView2dDescriptor(
+  label: string,
+  format?: TextureFormat,
+  aspect: 'all' | 'depth-only' = 'all',
+): TextureViewDescriptor {
+  return definedProps({
+    label,
+    format,
+    dimension: '2d' as const,
+    aspect,
+    baseMipLevel: 0,
+    mipLevelCount: 1,
+    baseArrayLayer: 0,
+    arrayLayerCount: 1,
+  });
+}
+
+type DefinedKey<T, K extends keyof T> = undefined extends T[K] ? never : K;
+type OptionalKey<T, K extends keyof T> = undefined extends T[K] ? K : never;
+
+/** Copy own properties with defined values so cold/descriptor builders satisfy `exactOptionalPropertyTypes` without chained conditional spreads. */
+export type DefinedProps<T extends object> = {
+  [K in keyof T as DefinedKey<T, K>]: T[K];
+} & {
+  [K in keyof T as OptionalKey<T, K>]?: Exclude<T[K], undefined>;
+};
+
+export function definedProps<T extends object>(source: T): DefinedProps<T> {
+  const out: Record<string, unknown> = {};
+  for (const key in source) {
+    const value = source[key];
+    if (value !== undefined) out[key] = value;
+  }
+  return out as DefinedProps<T>;
+}
+
+/** Shared uniform buffer descriptor (UNIFORM | COPY_DST, unmapped). */
+export function uniformBufferDescriptor(label: string, size: number) {
+  return {
+    label,
+    size,
+    usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
+    mappedAtCreation: false as const,
+  };
+}
+
+/** Run a Result-returning sequence, short-circuiting on the first Err without touching unrelated throws. */
+export function tryResult<T, E>(run: (u: <V>(result: Result<V, E>) => V) => T): Result<T, E> {
+  const sentinel = {};
+  let failed: E | undefined;
+  try {
+    return ok(
+      run((result) => {
+        if (!result.ok) {
+          failed = result.error;
+          throw sentinel;
+        }
+        return result.value;
+      }),
+    );
+  } catch (thrown) {
+    if (thrown === sentinel) return err(failed as E);
+    throw thrown;
+  }
+}
+
+/** Async counterpart of `tryResult`, short-circuiting on the first Err without catching unrelated throws. */
+export async function tryResultAsync<T, E>(
+  run: (u: <V>(result: Result<V, E>) => V) => Promise<T>,
+): Promise<Result<T, E>> {
+  const sentinel = {};
+  let failed: E | undefined;
+  try {
+    return ok(
+      await run((result) => {
+        if (!result.ok) {
+          failed = result.error;
+          throw sentinel;
+        }
+        return result.value;
+      }),
+    );
+  } catch (thrown) {
+    if (thrown === sentinel) return err(failed as E);
+    throw thrown;
+  }
+}

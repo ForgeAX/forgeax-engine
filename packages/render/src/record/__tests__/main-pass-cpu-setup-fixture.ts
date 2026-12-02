@@ -258,7 +258,7 @@ export function cpuSetupFixture(device: RhiDevice, module: ShaderModule) {
               },
             } as never,
             lod: {
-              coverages: Array.from(
+              screenSizes: Array.from(
                 { length: gpuLodLevels.get(binding.material) ?? 1 },
                 (_, i) => 1 / (i + 1),
               ),

@@ -32,26 +32,12 @@ export function deriveStorageBufferCeiling(
     maxUniformBufferBindingSize?: number;
   }>,
 ): number {
-  // Preferred: the device-reported storage-buffer binding size (when > 0).
-  if (
-    typeof limits.maxStorageBufferBindingSize === 'number' &&
-    limits.maxStorageBufferBindingSize > 0
-  ) {
-    return limits.maxStorageBufferBindingSize;
-  }
-  // Fallback 1: maxBufferSize (device-level buffer allocation limit).
-  if (typeof limits.maxBufferSize === 'number' && limits.maxBufferSize > 0) {
-    return limits.maxBufferSize;
-  }
-  // Fallback 2: maxUniformBufferBindingSize (uniform binding limit, lower
-  // but still a real device capacity signal).
-  if (
-    typeof limits.maxUniformBufferBindingSize === 'number' &&
-    limits.maxUniformBufferBindingSize > 0
-  ) {
-    return limits.maxUniformBufferBindingSize;
-  }
-  // Fallback 3: WebGPU spec floor — always non-zero, safe as last resort.
+  for (const candidate of [
+    limits.maxStorageBufferBindingSize,
+    limits.maxBufferSize,
+    limits.maxUniformBufferBindingSize,
+  ])
+    if (typeof candidate === 'number' && candidate > 0) return candidate;
   return WEBGPU_SPEC_FLOOR_MAX_STORAGE_BUFFER_BINDING_SIZE;
 }
 

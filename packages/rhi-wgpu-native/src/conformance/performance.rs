@@ -1,10 +1,11 @@
 //! A bounded same-input, paired GPU query benchmark; not an Engine GI benchmark.
+use super::gpu::{map_readback, readback_buffer, single_triangle_build};
+use crate::device::{
+    compact_blas_blocking, create_bind_group_entries, create_storage_and_readback,
+};
 use bytemuck::{Pod, Zeroable};
 use serde_json::{json, Value};
-use std::{
-    sync::mpsc,
-    time::{Duration, Instant},
-};
+use std::time::Instant;
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
 const WARMUP: u32 = 5;
@@ -59,23 +60,7 @@ fn build_nodes(triangles: &[Triangle], start: usize, end: usize, nodes: &mut Vec
 }
 
 fn read(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Result<Vec<u8>, String> {
-    let (sender, receiver) = mpsc::channel();
-    buffer.map_async(wgpu::MapMode::Read, .., move |result| {
-        let _ = sender.send(result);
-    });
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|e| e.to_string())?;
-    receiver
-        .recv_timeout(Duration::from_secs(30))
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    let result = buffer
-        .get_mapped_range(..)
-        .map_err(|error| error.to_string())?
-        .to_vec();
-    buffer.unmap();
-    Ok(result)
+    map_readback(device, buffer, "benchmark", None)
 }
 
 fn verify(bytes: &[u8], count: u32, triangles: u32, empty: bool) -> Result<String, String> {
@@ -182,12 +167,7 @@ impl Timer {
                 usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             }),
-            readback: device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size: 32,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            }),
+            readback: readback_buffer(device, "paired benchmark timestamp readback", 32),
         }
     }
     fn resolve(&self, encoder: &mut wgpu::CommandEncoder, count: u32) {
@@ -195,11 +175,7 @@ impl Timer {
         encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.readback, 0, u64::from(count) * 8);
     }
     fn pairs(&self, device: &wgpu::Device) -> Result<[[u64; 2]; 2], String> {
-        let bytes = read(device, &self.readback)?;
-        let ticks: Vec<_> = bytes
-            .chunks_exact(8)
-            .map(|w| u64::from_le_bytes(w.try_into().unwrap()))
-            .collect();
+        let ticks: Vec<u64> = map_readback(device, &self.readback, "timestamp", None)?;
         Ok([[ticks[0], ticks[1]], [ticks[2], ticks[3]]])
     }
 }
@@ -229,50 +205,21 @@ impl Query {
             compilation_options: Default::default(),
             cache: None,
         });
-        let output = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(entry),
-            size: output_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: output_size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let (output, readback) = create_storage_and_readback(device, entry, entry, output_size);
         let mut entries = vec![
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: rays.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: output.as_entire_binding(),
-            },
+            (1, rays.as_entire_binding()),
+            (2, output.as_entire_binding()),
         ];
         if entry == "hardware" {
-            entries.push(wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::AccelerationStructure(tlas),
-            });
+            entries.push((0, wgpu::BindingResource::AccelerationStructure(tlas)));
         } else {
             entries.extend([
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: triangles.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: nodes.as_entire_binding(),
-                },
+                (3, triangles.as_entire_binding()),
+                (4, nodes.as_entire_binding()),
             ]);
         }
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(entry),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &entries,
-        });
+        let group =
+            create_bind_group_entries(device, entry, &pipeline.get_bind_group_layout(0), &entries);
         Self {
             pipeline,
             group,
@@ -424,110 +371,59 @@ pub fn run(
     };
     let tlas = make_tlas(&blas, false);
     let timer = Timer::new(device);
+    let submit = |encode: &dyn Fn(&mut wgpu::CommandEncoder)| {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encode(&mut encoder);
+        queue.submit(Some(encoder.finish()));
+    };
+    let build_entry = single_triangle_build(&blas, &geometry_size, &vertex_buffer);
     let mut build_pairs = Vec::new();
     for sample in 0..WARMUP + SAMPLES {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        encoder.write_timestamp(&timer.set, 0);
-        encoder.build_acceleration_structures(
-            [&wgpu::BlasBuildEntry {
-                blas: &blas,
-                geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
-                    wgpu::BlasTriangleGeometry {
-                        size: &geometry_size,
-                        vertex_buffer: &vertex_buffer,
-                        first_vertex: 0,
-                        vertex_stride: 12,
-                        index_buffer: None,
-                        first_index: None,
-                        transform_buffer: None,
-                        transform_buffer_offset: None,
-                    },
-                ]),
-            }],
-            [&tlas],
-        );
-        encoder.write_timestamp(&timer.set, 1);
-        timer.resolve(&mut encoder, 2);
-        queue.submit(Some(encoder.finish()));
+        submit(&|encoder| {
+            encoder.write_timestamp(&timer.set, 0);
+            encoder.build_acceleration_structures([&build_entry], [&tlas]);
+            encoder.write_timestamp(&timer.set, 1);
+            timer.resolve(encoder, 2);
+        });
         let pair = timer.pairs(device)?[0];
         if sample >= WARMUP {
             build_pairs.push(pair);
         }
     }
     let shader = device.create_shader_module(wgpu::include_wgsl!("performance.wgsl"));
-    let first = Query::new(
-        device,
-        &shader,
-        "hardware",
-        &tlas,
-        &ray_buffer,
-        &triangle_buffer,
-        &node_buffer,
-    );
+    let make_query = |entry, tlas: &wgpu::Tlas, nodes: &wgpu::Buffer| {
+        Query::new(
+            device,
+            &shader,
+            entry,
+            tlas,
+            &ray_buffer,
+            &triangle_buffer,
+            nodes,
+        )
+    };
+    let first = make_query("hardware", &tlas, &node_buffer);
     let compacted;
     let compact_tlas;
     let second;
     let compaction_cpu_ms;
     if compact {
-        let (sender, receiver) = mpsc::channel();
-        blas.prepare_compaction_async(move |r| {
-            let _ = sender.send(r.map_err(|e| e.to_string()));
-        });
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| e.to_string())?;
-        receiver
-            .recv_timeout(Duration::from_secs(30))
-            .map_err(|e| e.to_string())??;
-        if !blas.ready_for_compaction() {
-            return Err("compaction did not become ready".into());
-        }
-        let started = Instant::now();
-        compacted = queue.compact_blas(&blas);
-        queue.submit([]);
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| e.to_string())?;
-        compaction_cpu_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+        let (compacted_blas, cpu_ms) = compact_blas_blocking(device, queue, &blas)?;
+        compacted = compacted_blas;
+        compaction_cpu_ms = Some(cpu_ms);
         compact_tlas = make_tlas(&compacted, false);
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        encoder.build_acceleration_structures([], [&compact_tlas]);
-        queue.submit(Some(encoder.finish()));
-        second = Query::new(
-            device,
-            &shader,
-            "hardware",
-            &compact_tlas,
-            &ray_buffer,
-            &triangle_buffer,
-            &node_buffer,
-        );
+        submit(&|encoder| encoder.build_acceleration_structures([], [&compact_tlas]));
+        second = make_query("hardware", &compact_tlas, &node_buffer);
     } else {
         compaction_cpu_ms = None;
-        second = Query::new(
-            device,
-            &shader,
-            "software",
-            &tlas,
-            &ray_buffer,
-            &triangle_buffer,
-            &node_buffer,
-        );
+        second = make_query("software", &tlas, &node_buffer);
     }
     let empty_tlas = make_tlas(&blas, true);
-    let empty_query = Query::new(
-        device,
-        &shader,
-        "hardware",
-        &empty_tlas,
-        &ray_buffer,
-        &triangle_buffer,
-        &node_buffer,
-    );
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    encoder.build_acceleration_structures([], [&empty_tlas]);
-    empty_query.encode(&mut encoder, &timer, 0, ray_count);
-    queue.submit(Some(encoder.finish()));
+    let empty_query = make_query("hardware", &empty_tlas, &node_buffer);
+    submit(&|encoder| {
+        encoder.build_acceleration_structures([], [&empty_tlas]);
+        empty_query.encode(encoder, &timer, 0, ray_count);
+    });
     let empty_hash = verify(
         &read(device, &empty_query.readback)?,
         ray_count,
@@ -546,18 +442,8 @@ pub fn run(
             bytemuck::cast_slice(&unavailable_root),
             wgpu::BufferUsages::STORAGE,
         );
-        let unavailable_query = Query::new(
-            device,
-            &shader,
-            "software",
-            &tlas,
-            &ray_buffer,
-            &triangle_buffer,
-            &unavailable_buffer,
-        );
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        unavailable_query.encode(&mut encoder, &timer, 0, ray_count);
-        queue.submit(Some(encoder.finish()));
+        let unavailable_query = make_query("software", &tlas, &unavailable_buffer);
+        submit(&|encoder| unavailable_query.encode(encoder, &timer, 0, ray_count));
         let bytes = read(device, &unavailable_query.readback)?;
         verify(&bytes, ray_count, primitive_count, true)?;
         if verify(&bytes, ray_count, primitive_count, false).is_ok() {
@@ -570,16 +456,16 @@ pub fn run(
     let mut second_hashes = Vec::new();
     let mut pair_differences = Vec::new();
     for index in 0..WARMUP + SAMPLES {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        if index % 2 == 0 {
-            first.encode(&mut encoder, &timer, 0, ray_count);
-            second.encode(&mut encoder, &timer, 2, ray_count);
-        } else {
-            second.encode(&mut encoder, &timer, 2, ray_count);
-            first.encode(&mut encoder, &timer, 0, ray_count);
-        }
-        timer.resolve(&mut encoder, 4);
-        queue.submit(Some(encoder.finish()));
+        submit(&|encoder| {
+            if index % 2 == 0 {
+                first.encode(encoder, &timer, 0, ray_count);
+                second.encode(encoder, &timer, 2, ray_count);
+            } else {
+                second.encode(encoder, &timer, 2, ray_count);
+                first.encode(encoder, &timer, 0, ray_count);
+            }
+            timer.resolve(encoder, 4);
+        });
         let ticks = timer.pairs(device)?;
         save(
             &format!("timestamps-{index}.bin"),
@@ -628,11 +514,15 @@ mod tests {
     }
     #[test]
     fn invalid_timestamps_and_wrong_primitive_cannot_qualify() {
-        assert!(distribution(&[[0, 2]], 1.0).is_err());
-        assert!(distribution(&[[2, 2]], 1.0).is_err());
-        assert!(distribution(&[[3, 2]], 1.0).is_err());
-        assert!(distribution(&[[1, 2]], f32::NAN).is_err());
-        assert!(distribution(&[[1, 2], [1, 2]], 1.0).is_err());
+        for (pairs, period) in [
+            (&[[0, 2]][..], 1.0),
+            (&[[2, 2]][..], 1.0),
+            (&[[3, 2]][..], 1.0),
+            (&[[1, 2]][..], f32::NAN),
+            (&[[1, 2], [1, 2]][..], 1.0),
+        ] {
+            assert!(distribution(pairs, period).is_err());
+        }
         let counters = distribution(&[[u64::MAX - 2, u64::MAX - 1]], 1.0).unwrap();
         assert_eq!(counters["rawTicks"][0][0], (u64::MAX - 2).to_string());
         let first = [1u32, 0, 2.0f32.to_bits(), 0];

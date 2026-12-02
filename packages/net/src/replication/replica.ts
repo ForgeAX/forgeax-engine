@@ -9,6 +9,15 @@ import type { ReplicationDataPacket } from './protocol';
 
 export type ReplicaPacketOutcome = 'accepted' | 'duplicate' | 'ignored-old-epoch';
 
+type NetErrInit = ConstructorParameters<typeof NetError>[0];
+const netErr = (
+  code: NetErrInit['code'],
+  expected: string,
+  hint: string,
+  detail: NetErrInit['detail'],
+): Result<never, NetError> =>
+  err(new NetError({ code, expected, hint, detail } as NetErrInit) as NetError);
+
 export class ReplicaCoordinator {
   readonly #world: World;
   readonly #profile: ReplicationProfile;
@@ -62,114 +71,91 @@ export class ReplicaCoordinator {
   }
   #validate(packet: ReplicationDataPacket): Result<ReplicaPacketOutcome, NetError> {
     if (this.#stopped)
-      return err(
-        new NetError({
-          code: 'apply-invariant-failed',
-          expected: 'an active replica coordinator',
-          hint: 'create a new session after a fatal apply failure',
-          detail: { reason: 'replication stopped' },
-        }),
+      return netErr(
+        'apply-invariant-failed',
+        'an active replica coordinator',
+        'create a new session after a fatal apply failure',
+        { reason: 'replication stopped' },
       );
     if (packet.fingerprint !== this.#profile.fingerprint)
-      return err(
-        new NetError({
-          code: 'schema-invalid',
-          expected: 'a batch for the negotiated replication profile',
-          hint: 'complete handshake before applying replication bytes',
-          detail: { component: '', reason: 'fingerprint mismatch' },
-        }),
+      return netErr(
+        'schema-invalid',
+        'a batch for the negotiated replication profile',
+        'complete handshake before applying replication bytes',
+        { component: '', reason: 'fingerprint mismatch' },
       );
     const newEpoch = packet.epoch > this.#epoch;
     if (this.#epoch < 0 && packet.kind !== 'baseline')
-      return err(
-        new NetError({
-          code: 'session-illegal-transition',
-          expected: 'a baseline before any delta in a session epoch',
-          hint: 'accept a complete authoritative baseline before applying deltas',
-          detail: { from: 'connecting', to: packet.kind },
-        }),
+      return netErr(
+        'session-illegal-transition',
+        'a baseline before any delta in a session epoch',
+        'accept a complete authoritative baseline before applying deltas',
+        { from: 'connecting', to: packet.kind },
       );
-    if (packet.epoch > this.#epoch && (packet.kind !== 'baseline' || packet.sequence !== 1))
-      return err(
-        new NetError({
-          code: 'session-illegal-transition',
-          expected: 'a sequence-one baseline at the start of a new epoch',
-          hint: 'request a fresh baseline before applying the next delta',
-          detail: { from: 'resyncing', to: packet.kind },
-        }),
+    if (newEpoch && (packet.kind !== 'baseline' || packet.sequence !== 1))
+      return netErr(
+        'session-illegal-transition',
+        'a sequence-one baseline at the start of a new epoch',
+        'request a fresh baseline before applying the next delta',
+        { from: 'resyncing', to: packet.kind },
       );
     if (packet.epoch < this.#epoch) return ok('ignored-old-epoch');
-    if (packet.kind === 'baseline' && !newEpoch && this.#lastSequence >= 1) {
+    if (
+      (packet.kind === 'baseline' && !newEpoch && this.#lastSequence >= 1) ||
+      (packet.kind === 'delta' && packet.sequence <= this.#lastSequence)
+    )
       return ok('duplicate');
-    }
-    if (packet.kind === 'delta' && packet.sequence <= this.#lastSequence) {
-      return ok('duplicate');
-    }
     if (packet.kind === 'delta' && packet.sequence !== this.#lastSequence + 1)
-      return err(
-        new NetError({
-          code: 'ordering-invalid-tick',
-          expected: 'the next contiguous replication sequence',
-          hint: 'request a fresh baseline when a sequence gap is detected',
-          detail: { receivedTick: packet.sequence, lastTick: this.#lastSequence },
-        }),
+      return netErr(
+        'ordering-invalid-tick',
+        'the next contiguous replication sequence',
+        'request a fresh baseline when a sequence gap is detected',
+        { receivedTick: packet.sequence, lastTick: this.#lastSequence },
       );
     if (!newEpoch && packet.tick <= this.#lastTick)
-      return err(
-        new NetError({
-          code: 'ordering-invalid-tick',
-          expected: 'a strictly monotonic authority tick',
-          hint: 'discard duplicate, stale, and out-of-order batches',
-          detail: { receivedTick: packet.tick, lastTick: this.#lastTick },
-        }),
+      return netErr(
+        'ordering-invalid-tick',
+        'a strictly monotonic authority tick',
+        'discard duplicate, stale, and out-of-order batches',
+        { receivedTick: packet.tick, lastTick: this.#lastTick },
       );
     const batchIds = new Set<number>();
     const knownIds = newEpoch ? new Set<number>() : new Set(this.#entities.keys());
     for (const record of packet.entities) {
       if (!Number.isSafeInteger(record.id) || record.id <= 0 || batchIds.has(record.id))
-        return err(
-          new NetError({
-            code: 'identity-invalid',
-            expected: 'unique non-zero NetEntityId values',
-            hint: 'use session-issued identity values exactly once per batch',
-            detail: { id: record.id, reason: 'zero, invalid, or duplicate identity' },
-          }),
+        return netErr(
+          'identity-invalid',
+          'unique non-zero NetEntityId values',
+          'use session-issued identity values exactly once per batch',
+          { id: record.id, reason: 'zero, invalid, or duplicate identity' },
         );
       batchIds.add(record.id);
     }
     for (const record of packet.entities) {
       if (record.kind === 'despawn' && !knownIds.has(record.id))
-        return err(
-          new NetError({
-            code: 'identity-invalid',
-            expected: 'a known identity for despawn',
-            hint: 'do not reuse or despawn unknown network identities',
-            detail: { id: record.id, reason: 'unknown identity' },
-          }),
+        return netErr(
+          'identity-invalid',
+          'a known identity for despawn',
+          'do not reuse or despawn unknown network identities',
+          { id: record.id, reason: 'unknown identity' },
         );
       for (const entry of record.components) {
-        const component = this.#profile.components.find(
-          (candidate) => candidate.name === entry.name,
-        );
+        const component = this.#profile.components.find((c) => c.name === entry.name);
         if (component === undefined)
-          return err(
-            new NetError({
-              code: 'schema-invalid',
-              expected: 'a component selected by the negotiated profile',
-              hint: 'send only components from the ordered replication profile',
-              detail: { component: entry.name, reason: 'unselected component' },
-            }),
+          return netErr(
+            'schema-invalid',
+            'a component selected by the negotiated profile',
+            'send only components from the ordered replication profile',
+            { component: entry.name, reason: 'unselected component' },
           );
         if (entry.operation === 'remove') continue;
         for (const [field, value] of Object.entries(entry.data)) {
           if (!(field in componentSchema(component)))
-            return err(
-              new NetError({
-                code: 'schema-invalid',
-                expected: 'component fields declared by the negotiated ECS schema',
-                hint: 'send only fields declared by the replicated component token',
-                detail: { component: entry.name, reason: `unknown field ${field}` },
-              }),
+            return netErr(
+              'schema-invalid',
+              'component fields declared by the negotiated ECS schema',
+              'send only fields declared by the replicated component token',
+              { component: entry.name, reason: `unknown field ${field}` },
             );
           const kind = classifyEntityField(component, field);
           const refs = kind?.isArray ? this.#entityReferences(value) : kind ? [value] : [];
@@ -180,25 +166,28 @@ export class ReplicaCoordinator {
                 reference === 0 ||
                 (!knownIds.has(reference) && !batchIds.has(reference)))
             )
-              return err(
-                new NetError({
-                  code: 'remap-unresolved-reference',
-                  expected: 'every entity reference to resolve in the current or same batch',
-                  hint: 'include the referenced spawn in this batch; cross-batch pending references are unsupported',
-                  detail: { id: record.id, referencedId: Number(reference) },
-                }),
+              return netErr(
+                'remap-unresolved-reference',
+                'every entity reference to resolve in the current or same batch',
+                'include the referenced spawn in this batch; cross-batch pending references are unsupported',
+                { id: record.id, referencedId: Number(reference) },
               );
         }
       }
     }
     return ok('accepted');
   }
+  #resolveRef(id: unknown): EntityHandle | null {
+    if (id === null) return null;
+    const reference = this.#entities.get(id as number);
+    if (reference === undefined) throw new Error(`missing entity reference ${id}`);
+    return reference;
+  }
   apply(packet: ReplicationDataPacket): Result<ReplicaPacketOutcome, NetError> {
     const decision = this.#validate(packet);
     if (!decision.ok || decision.value !== 'accepted') return decision;
-    const replacingEpoch = packet.epoch > this.#epoch;
     try {
-      if (replacingEpoch) {
+      if (packet.epoch > this.#epoch) {
         for (const entity of this.#entities.values()) this.#world.despawn(entity).unwrap();
         this.#entities.clear();
       }
@@ -210,9 +199,7 @@ export class ReplicaCoordinator {
           const entity = this.#entities.get(record.id);
           if (entity === undefined) throw new Error(`missing allocated entity ${record.id}`);
           for (const entry of record.components) {
-            const component = this.#profile.components.find(
-              (candidate) => candidate.name === entry.name,
-            );
+            const component = this.#profile.components.find((c) => c.name === entry.name);
             if (component === undefined) throw new Error(`missing profile component ${entry.name}`);
             if (entry.operation === 'remove') {
               const removal = this.#world.removeComponent(entity, component);
@@ -223,26 +210,17 @@ export class ReplicaCoordinator {
               Object.entries(entry.data).map(([field, value]) => {
                 const kind = classifyEntityField(component, field);
                 if (kind === null) return [field, value];
-                const mapped = kind.isArray
-                  ? this.#entityReferences(value).map((id) => {
-                      if (id === null) return null;
-                      const reference = this.#entities.get(id as number);
-                      if (reference === undefined)
-                        throw new Error(`missing entity reference ${id}`);
-                      return reference;
-                    })
-                  : value === null
-                    ? null
-                    : this.#entities.get(value as number);
-                if (mapped === undefined) throw new Error(`missing entity reference ${value}`);
-                return [field, mapped];
+                return [
+                  field,
+                  kind.isArray
+                    ? this.#entityReferences(value).map((id) => this.#resolveRef(id))
+                    : this.#resolveRef(value),
+                ];
               }),
-            );
-            const typedData = data as never;
-            const exists = this.#world.get(entity, component);
-            const write = exists.ok
-              ? this.#world.set(entity, component, typedData)
-              : this.#world.addComponent(entity, { component, data: typedData });
+            ) as never;
+            const write = this.#world.get(entity, component).ok
+              ? this.#world.set(entity, component, data)
+              : this.#world.addComponent(entity, { component, data });
             if (!write.ok) throw write.error;
           }
         }
@@ -259,13 +237,11 @@ export class ReplicaCoordinator {
       return ok('accepted');
     } catch (cause) {
       this.#stopped = true;
-      return err(
-        new NetError({
-          code: 'apply-invariant-failed',
-          expected: 'ECS apply invariants to accept a validated batch',
-          hint: 'stop this replication session and inspect the ECS error',
-          detail: { reason: cause instanceof Error ? cause.message : String(cause) },
-        }),
+      return netErr(
+        'apply-invariant-failed',
+        'ECS apply invariants to accept a validated batch',
+        'stop this replication session and inspect the ECS error',
+        { reason: cause instanceof Error ? cause.message : String(cause) },
       );
     }
   }
@@ -289,18 +265,13 @@ export function decodeAndApplyReplicationPacket(
   limits: ReplicationLimits,
 ): Result<ReplicaPacketOutcome, NetError> {
   const decoded = decodeReplicationPacket(bytes, limits);
-  if (!decoded.ok) {
-    return err(decoded.error);
-  }
-  if (!isReplicationDataPacket(decoded.value)) {
-    return err(
-      new NetError({
-        code: 'decode-invalid-payload',
-        expected: 'a baseline or delta replication packet',
-        hint: 'apply only data packets through the replica coordinator',
-        detail: { reason: 'control packet cannot be applied as ECS data' },
-      }),
+  if (!decoded.ok) return err(decoded.error);
+  if (!isReplicationDataPacket(decoded.value))
+    return netErr(
+      'decode-invalid-payload',
+      'a baseline or delta replication packet',
+      'apply only data packets through the replica coordinator',
+      { reason: 'control packet cannot be applied as ECS data' },
     );
-  }
   return replica.apply(decoded.value);
 }

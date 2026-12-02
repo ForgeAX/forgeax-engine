@@ -18,8 +18,6 @@ const FIXED_SIZE = [
   // chunk of at most BASE64_CHUNK / 3 * 4 codes
   'base64.ts String.fromCharCode(...codes.slice(0, c))',
   // Tuple3 operands
-  'compute/bake-cage.ts .push(...a)',
-  'compute/bake-cage.ts .push(...b)',
   'diagnostics.ts .push(...mesh.position(a))',
   'diagnostics.ts .push(...mesh.position(b))',
   'diagnostics.ts .push(...c)',
@@ -30,10 +28,9 @@ const FIXED_SIZE = [
   'surface-analysis.ts .push(...TOOTH)',
   'surface-analysis.ts .push(...(tips[k - 1] as Tuple3))',
   'surface-analysis.ts .push(...ENVELOPE)',
-  // one face loop's coedges, or one coedge's samples: bounded by the face, not by a mesh
+  // one face loop's coedges
   'brep/faces.ts .push(...first.coedges)',
   'brep/faces.ts .push(...loop.coedges)',
-  'brep/tessellate.ts .push(...(out.length === 0 ? s : s.slice(1)))',
   // 3-vectors
   'tools/golden.ts Math.hypot(...v)',
 ];

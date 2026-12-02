@@ -90,12 +90,14 @@ export const BINDING_TEX_ASPECT_ALL = 0;
 export const BINDING_TEX_ASPECT_DEPTH_ONLY = 1;
 export const BINDING_TEX_ASPECT_STENCIL_ONLY = 2;
 export const BINDING_TEX_SUBRESOURCE_FLAG = 1 << 30;
+export const BINDING_TEX_CUBE_VIEW_FLAG = 0x8000_0000;
 
 export interface KernelTextureViewSubresource {
   readonly baseMipLevel?: number;
   readonly mipLevelCount?: number;
   readonly baseArrayLayer?: number;
   readonly aspect?: 'all' | 'depth-only' | 'stencil-only';
+  readonly dimension?: '2d' | 'cube';
 }
 
 export function packTextureBindingSubresource(view?: KernelTextureViewSubresource): number {
@@ -109,9 +111,13 @@ export function packTextureBindingSubresource(view?: KernelTextureViewSubresourc
       : view.aspect === 'stencil-only'
         ? BINDING_TEX_ASPECT_STENCIL_ONLY
         : BINDING_TEX_ASPECT_ALL;
-  if (baseMip === 0 && mipCount === 0 && baseLayer === 0 && aspectCode === 0) return 0;
+  const cubeBit = view.dimension === 'cube' ? BINDING_TEX_CUBE_VIEW_FLAG : 0;
+  if (baseMip === 0 && mipCount === 0 && baseLayer === 0 && aspectCode === 0 && cubeBit === 0) {
+    return 0;
+  }
   return (
-    (BINDING_TEX_SUBRESOURCE_FLAG |
+    (cubeBit |
+      BINDING_TEX_SUBRESOURCE_FLAG |
       ((aspectCode & 0x3) << 28) |
       (baseLayer << 16) |
       (mipCount << 8) |
@@ -324,7 +330,10 @@ export class FrameRecorder {
   } {
     this.ensureUniformBytes(data.byteLength);
     const offset = (this.uniformCursor + 255) & ~255;
-    const src = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    const src =
+      data instanceof Uint8Array
+        ? data
+        : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
     this.uniformBytes.set(src, offset);
     this.uniformCursor = offset + data.byteLength;
     return {

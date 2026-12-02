@@ -90,6 +90,7 @@ export type KernelGraphClearColor<Frame> =
 export interface KernelGraphColorAttachment<Frame> {
   readonly target: KernelGraphTextureRef;
   readonly resolveTarget?: KernelGraphTextureRef;
+  readonly arrayLayer?: number | ((frame: Frame) => number);
   readonly loadOp: KernelGraphLoadOp<Frame>;
   readonly storeOp?: KernelGraphColorStoreOp;
   readonly clearColor?: KernelGraphClearColor<Frame>;

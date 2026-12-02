@@ -9,7 +9,7 @@ import type {
   ShaderEntryPointReads,
 } from '@forgeax/engine-types';
 
-import type { DispatchEntry } from './render-system-extract';
+import type { DispatchEntry, RenderableSnapshot } from './render-system-extract';
 
 export { PREDEPTH_FRAGMENT_ENTRY } from '@forgeax/engine-shader';
 
@@ -32,9 +32,30 @@ export function predepthCoversMaterial(
   artifact: DepthProgram | undefined,
   state: MaterialRenderState | undefined,
 ): boolean {
+  return artifact?.receipt?.positionBounds !== undefined && coversDepth(artifact, state);
+}
+
+/**
+ * Whether one direct draw is an early-depth writer. An engine Terrain section displaces
+ * positions from its height texture, so its program carries no position-bounds proof;
+ * the depth pass runs the same vertex entry with the same `@invariant` clip position as
+ * the colour pass, which is the equality the seeded colour draw needs. Terrain then
+ * reaches every consumer of the opaque depth before the colour pass: the depth pyramid
+ * that reflections and AO trace, and screen shadows.
+ */
+export function predepthCoversDraw(
+  source: Pick<RenderableSnapshot, 'terrainSection'>,
+  artifact: DepthProgram | undefined,
+  state: MaterialRenderState | undefined,
+): boolean {
+  return source.terrainSection === undefined
+    ? predepthCoversMaterial(artifact, state)
+    : artifact !== undefined && coversDepth(artifact, state);
+}
+
+function coversDepth(artifact: DepthProgram, state: MaterialRenderState | undefined): boolean {
   if (
-    artifact?.receipt?.positionBounds === undefined ||
-    artifact.receipt.sceneDepth !== undefined ||
+    artifact.receipt?.sceneDepth !== undefined ||
     state?.depthWriteEnabled === false ||
     ((state?.depthCompare ?? 'less') !== 'less' && state?.depthCompare !== 'less-equal') ||
     state?.blend !== undefined ||

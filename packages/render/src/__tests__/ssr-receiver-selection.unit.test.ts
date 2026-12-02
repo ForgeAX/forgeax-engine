@@ -3,8 +3,8 @@ import { MaterialResource } from '../material-resource';
 import type { ValidatedRenderable } from '../record/frame-snapshot';
 import {
   createMainPassMaterialSelectionOwner,
-  hasSsrSceneInputs,
   selectMainPassMaterials,
+  ssrSceneInputs,
 } from '../record/main-pass';
 import {
   type DispatchEntry,
@@ -20,7 +20,7 @@ import {
 } from '../systems/pass-selector';
 
 type SelectionContext = Parameters<typeof selectMainPassMaterials>[0] &
-  Pick<Parameters<typeof hasSsrSceneInputs>[0], 'materialFrame' | 'renderables'>;
+  Pick<Parameters<typeof ssrSceneInputs>[0], 'materialFrame' | 'renderables'>;
 
 function material(handle: number, options: Partial<MaterialSnapshot> = {}): MaterialSnapshot {
   return { ...defaultMaterialSnapshot(handle), materialShaderId: `cooked:${handle}`, ...options };
@@ -32,11 +32,16 @@ function row(index: number, materials: readonly MaterialSnapshot[]): ValidatedRe
   return {
     renderableIndex: index,
     source: {
+      entityKey: 100 + index,
       material: new MaterialResource(first),
       materials: materials.map((value) => new MaterialResource(value)),
     },
   } as unknown as ValidatedRenderable;
 }
+
+/** The admission availability of the separate (not inline) trace. */
+const hasSsrSceneInputs = (c: SelectionContext, renderPath: 'forward' | 'deferred') =>
+  ssrSceneInputs(c, renderPath).available;
 
 function pass(index: number, handle: number, lightMode: string): DispatchEntry {
   return {
@@ -170,6 +175,34 @@ describe('SSR receiver selection', () => {
     expect(hasSsrSceneInputs(c, 'deferred')).toBe(true);
   });
 
+  it('admits Standard materials cooked under a content-addressed id to the inline trace only', () => {
+    const cooked = 'sha256:96f5db0c2b5d9f6388758ca138fed3223c724f64ffc960e55a9e5470782e7706';
+    const standard = context(
+      [material(1, { materialShaderId: cooked, surfaceModel: 'standard' })],
+      [pass(0, 1, 'Forward')],
+    );
+    // The cooked program writes no fallback attachments: the separate trace would
+    // bind a Forward pass the program cannot draw into (game-3d template).
+    expect(hasSsrSceneInputs(standard, 'forward')).toBe(false);
+    expect(ssrSceneInputs(standard, 'forward', { forwardInline: true })).toEqual({
+      available: true,
+      fallbackWriters: false,
+    });
+    // The id alone proves nothing, and another surface model is not a Standard receiver.
+    const unknown = context([material(1, { materialShaderId: cooked })], [pass(0, 1, 'Forward')]);
+    expect(hasSsrSceneInputs(unknown, 'forward')).toBe(false);
+    const medium = context(
+      [material(1, { materialShaderId: cooked, surfaceModel: 'single-layer-medium' })],
+      [pass(0, 1, 'Forward')],
+    );
+    expect(hasSsrSceneInputs(medium, 'forward')).toBe(false);
+    const named = context(
+      [material(1, { materialShaderId: 'forgeax::default-standard-pbr' })],
+      [pass(0, 1, 'Forward')],
+    );
+    expect(hasSsrSceneInputs(named, 'forward')).toBe(true);
+  });
+
   it('ignores later blended and medium submeshes while retaining the opaque receiver', () => {
     const c = context(
       [
@@ -261,6 +294,101 @@ describe('SSR receiver selection', () => {
         'forward',
       ),
     ).toBe(false);
+  });
+});
+
+describe('SSR scene inputs with terrain and media in the view', () => {
+  const cooked = 'sha256:96f5db0c2b5d9f6388758ca138fed3223c724f64ffc960e55a9e5470782e7706';
+  const terrainShader = 'sha256:1310ed70c9576ad00396f4f0bbe54ce66745af51fb2fa94fa61f37c9562c4822';
+  const floor = () => material(1, { materialShaderId: cooked, surfaceModel: 'standard' });
+  // A Terrain section material: the Standard template under a cooked id, with no surface model.
+  const terrain = () => material(2, { materialShaderId: terrainShader });
+  const lake = () =>
+    material(3, {
+      materialShaderId: 'forgeax::single-layer-medium',
+      surfaceModel: 'single-layer-medium',
+    });
+  const scene = (...materials: MaterialSnapshot[]) =>
+    prepare(
+      materials.map((value, index) => row(index, [value])),
+      materials.map((value, index) => pass(index, value.materialHandle ?? 0, 'Forward')),
+    );
+
+  it('admits the inline Forward trace when Terrain is drawn beside a Standard receiver', () => {
+    const inputs = ssrSceneInputs(scene(floor(), terrain()), 'forward', { forwardInline: true });
+    // Terrain contributes depth and colour; it only rules the fallback attachment out.
+    expect(inputs).toEqual({ available: true, fallbackWriters: false });
+    expect(
+      ssrSceneInputs(scene(terrain(), floor()), 'forward', { forwardInline: true }).available,
+    ).toBe(true);
+  });
+
+  it('admits the inline Forward trace for a single-layer medium, which reflects for itself', () => {
+    expect(ssrSceneInputs(scene(terrain(), lake()), 'forward', { forwardInline: true })).toEqual({
+      available: true,
+      fallbackWriters: false,
+    });
+    expect(
+      ssrSceneInputs(scene(floor(), terrain(), lake()), 'forward', { forwardInline: true })
+        .available,
+    ).toBe(true);
+  });
+
+  it('keeps complete canonical Standard scenes eligible for the fallback attachment', () => {
+    const canonical = material(1, {
+      materialShaderId: 'forgeax::default-standard-pbr',
+      surfaceModel: 'standard',
+    });
+    expect(ssrSceneInputs(scene(canonical), 'forward', { forwardInline: true })).toEqual({
+      available: true,
+      fallbackWriters: true,
+    });
+  });
+
+  it('names the renderable that withholds the separate Forward trace', () => {
+    const canonical = material(1, {
+      materialShaderId: 'forgeax::default-standard-pbr',
+      surfaceModel: 'standard',
+    });
+    expect(ssrSceneInputs(scene(canonical, terrain()), 'forward')).toEqual({
+      available: false,
+      fallbackWriters: false,
+      withheld: {
+        reason: 'writer-without-reflection-outputs',
+        renderableIndex: 1,
+        entityKey: 101,
+        materialShader: terrainShader,
+      },
+    });
+    expect(ssrSceneInputs(scene(canonical, lake()), 'forward').withheld).toEqual({
+      reason: 'writer-without-reflection-outputs',
+      renderableIndex: 1,
+      entityKey: 101,
+      materialShader: 'forgeax::single-layer-medium',
+      surfaceModel: 'single-layer-medium',
+    });
+  });
+
+  it('reports a view with no reflecting material and an empty view by reason', () => {
+    expect(ssrSceneInputs(scene(terrain()), 'forward', { forwardInline: true }).withheld).toEqual({
+      reason: 'no-receiver',
+    });
+    expect(ssrSceneInputs(prepare([], []), 'forward', { forwardInline: true }).withheld).toEqual({
+      reason: 'no-renderable',
+    });
+  });
+
+  it('names a selected Deferred writer that has no G-buffer pass', () => {
+    const c = prepare(
+      [row(0, [material(1, { deferredPass: true })]), row(1, [material(2)])],
+      [pass(0, 1, 'Deferred'), pass(1, 2, 'Deferred')],
+    );
+    expect(ssrSceneInputs(c, 'deferred').withheld).toEqual({
+      reason: 'writer-not-gbuffer',
+      renderableIndex: 1,
+      entityKey: 101,
+      materialShader: 'cooked:2',
+    });
   });
 });
 

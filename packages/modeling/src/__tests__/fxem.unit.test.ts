@@ -29,6 +29,17 @@ describe('FXEM snapshot', () => {
     expect(encoded.faceMap).toEqual(expected.faceMap);
   });
 
+  it.each([0, 3])('owns decoded data from a Node Buffer at offset %i', (offset) => {
+    const expected = sample().snapshot();
+    const backing = Buffer.alloc(expected.length + 16);
+    const bytes = backing.subarray(offset, offset + expected.length);
+    bytes.set(expected);
+    const decoded = decodeSnapshot(bytes);
+    if (!decoded.ok) throw decoded.error;
+    backing.fill(0);
+    expect(encodeSnapshot(decoded.value)).toEqual(expected);
+  });
+
   it('round-trips byte for byte', () => {
     const bytes = sample().snapshot();
     const decoded = decodeSnapshot(bytes);

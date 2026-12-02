@@ -1,5 +1,11 @@
 import { err, ok } from '@forgeax/engine-rhi';
 import { type RendererOperationCause, RendererOperationError } from '../errors/render';
+import {
+  type AutoExposureCandidate,
+  type AutoExposureState,
+  commitAutoExposureCandidate,
+  prepareAutoExposureCandidate,
+} from '../pipeline/standard-output/auto-exposure/state';
 import type { FrameReceipt, RenderInspection } from '../render-contract';
 import { structuredRendererCause } from './renderer-facade';
 
@@ -45,20 +51,12 @@ export function observeFrameCompletionStages(
   let reflectionState: 'pending' | 'fulfilled' | 'rejected' | 'not-required' =
     reflection === undefined ? 'not-required' : 'pending';
   void queue.then(
-    () => {
-      queueState = 'fulfilled';
-    },
-    () => {
-      queueState = 'rejected';
-    },
+    () => (queueState = 'fulfilled'),
+    () => (queueState = 'rejected'),
   );
   void reflection?.then(
-    () => {
-      reflectionState = 'fulfilled';
-    },
-    () => {
-      reflectionState = 'rejected';
-    },
+    () => (reflectionState = 'fulfilled'),
+    () => (reflectionState = 'rejected'),
   );
   return () => Object.freeze({ queue: queueState, reflection: reflectionState });
 }
@@ -296,20 +294,17 @@ export function executeAutoExposureFrameTransaction(
 ): AutoExposureFrameTransactionResult {
   let committed = false;
   const prepared = prepareAutoExposureCandidate(state, candidate);
+  const stageResult = (stage: 'execute' | 'finish' | 'submit'): RendererFrameStageResult<void> =>
+    options.failAt === stage ? { ok: false, stage } : { ok: true, value: undefined };
   const transaction = executeRendererFrameTransaction<AutoExposureCandidate>({
     build: () =>
       prepared.ok && options.failAt !== 'build'
         ? { ok: true, value: prepared.value }
         : { ok: false, stage: 'build' },
-    execute: (_value) =>
-      options.failAt === 'execute'
-        ? { ok: false, stage: 'execute' }
-        : { ok: true, value: undefined },
-    finish: (_value) =>
-      options.failAt === 'finish' ? { ok: false, stage: 'finish' } : { ok: true, value: undefined },
-    submit: (_value) =>
-      options.failAt === 'submit' ? { ok: false, stage: 'submit' } : { ok: true, value: undefined },
-    commit: (_value) => {
+    execute: () => stageResult('execute'),
+    finish: () => stageResult('finish'),
+    submit: () => stageResult('submit'),
+    commit: () => {
       committed = true;
     },
   });
@@ -323,10 +318,3 @@ export function executeAutoExposureFrameTransaction(
   }
   return { ok: true, state: commitAutoExposureCandidate(state, candidate), commitCount: 1 };
 }
-
-import {
-  type AutoExposureCandidate,
-  type AutoExposureState,
-  commitAutoExposureCandidate,
-  prepareAutoExposureCandidate,
-} from '../pipeline/standard-output/auto-exposure/state';

@@ -58,33 +58,8 @@ export function wrap(
     deferredAccelerationStructureBuilds: [],
   };
 
-  const lifecycle = createRecorderLifecycle(s, createShaderModule);
-  const {
-    arm,
-    onFrameEnd,
-    getTape,
-    getState,
-    getEvents,
-    getBlobPool,
-    transitionToError,
-    disposeError,
-    releaseTape,
-    snapshotResource,
-    snapshotAllLiveResources,
-  } = lifecycle;
-
   const debugInst: DebugRhiInstance = {
-    arm,
-    onFrameEnd,
-    getTape,
-    getState,
-    getEvents,
-    getBlobPool,
-    transitionToError,
-    disposeError,
-    releaseTape,
-    snapshotResource,
-    snapshotAllLiveResources,
+    ...createRecorderLifecycle(s, createShaderModule),
     lookupPipeline(device, pipeline) {
       const entry = s.handleMap.get(pipeline);
       const realDevice = (device as Partial<import('./core').RecorderDevice>)._realDevice;
@@ -146,9 +121,6 @@ export function wrap(
     bootstrapEvents(): readonly RhiCallEvent[] {
       return Array.from(s.bootstrapCreates.values());
     },
-    omittedSeeds() {
-      return s.omittedSeeds;
-    },
     descriptorTable() {
       return s.descriptorTable;
     },
@@ -162,6 +134,7 @@ export function wrap(
 
       const realAdapter = res.value;
       const proxyAdapter: RhiAdapter = {
+        ...(realAdapter.info === undefined ? {} : { info: realAdapter.info }),
         features: realAdapter.features,
         limits: realAdapter.limits,
         async requestDevice(devOpts?: RequestDeviceOptions | undefined) {

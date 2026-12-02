@@ -7,10 +7,12 @@ import { runnerResources, shaderProducerHeapSize } from './runner-resources.mjs'
 
 const canonicalBuildScript = 'vite build';
 const localProjectWorkers = JSON.stringify({ engine: false, render: false, kernels: false });
-const canonicalProjectBuildScript = `FORGEAX_EXECUTION_WORKERS='${localProjectWorkers}' forgeax project build`;
+const projectBuildScript = 'forgeax project build';
+const localProjectBuildScript = `FORGEAX_EXECUTION_WORKERS='${localProjectWorkers}' ${projectBuildScript}`;
 
 function usesProjectBuild(app) {
-  return app.manifest.scripts?.build === canonicalProjectBuildScript;
+  const script = app.manifest.scripts?.build;
+  return script === projectBuildScript || script === localProjectBuildScript;
 }
 
 export function appBuildOutputMode(app, consumerInputs = false) {
@@ -31,7 +33,7 @@ export function validateCanonicalAppBuild(app) {
   ) {
     throw new Error(
       `[build-apps] unsupported build script for ${app.manifest.name}: ` +
-        `expected ${JSON.stringify(canonicalBuildScript)} or ${JSON.stringify(budgetedBuildScript)}, received ${JSON.stringify(buildScript)}`,
+        `expected ${JSON.stringify(canonicalBuildScript)}, ${JSON.stringify(budgetedBuildScript)} or a ForgeAX project build, received ${JSON.stringify(buildScript)}`,
     );
   }
 }
@@ -111,7 +113,9 @@ export function createAppBuildInvocation(options) {
       shell: false,
       env: {
         ...baseEnv,
-        FORGEAX_EXECUTION_WORKERS: localProjectWorkers,
+        ...(app.manifest.scripts.build === localProjectBuildScript
+          ? { FORGEAX_EXECUTION_WORKERS: localProjectWorkers }
+          : {}),
         ...(appFactsDir === undefined ? {} : { FORGEAX_BUILD_METRICS_DIR: appFactsDir }),
       },
     },

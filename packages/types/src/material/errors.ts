@@ -1,3 +1,5 @@
+import { type ErrorGuidance, errorGuidanceTables } from '../domain-error.js';
+
 export const MATERIAL_ERROR_CODES = [
   'material-output-contract-invalid',
   'material-parent-not-found',
@@ -26,6 +28,7 @@ export const MATERIAL_ERROR_CODES = [
   'material-surface-abi-mismatch',
   'material-surface-forbidden-interface',
   'material-parallax-contract-invalid',
+  'material-layer-unsupported',
 ] as const;
 
 export type MaterialErrorCode = (typeof MATERIAL_ERROR_CODES)[number];
@@ -51,7 +54,7 @@ export interface MaterialChildContractInvalidDetail {
   readonly code: 'material-child-contract-invalid';
   readonly material: string;
   readonly parent: string;
-  readonly forbidden: readonly ('colorSpace' | 'passes' | 'parameters' | 'surface')[];
+  readonly forbidden: readonly ('colorSpace' | 'passes' | 'parameters' | 'surface' | 'domain')[];
   readonly action: 'remove-forbidden-fields';
 }
 
@@ -231,6 +234,21 @@ export interface MaterialPhysicalContractInvalidDetail {
   readonly reason: 'incomplete-layer' | 'child-parameter' | 'deferred-pass';
 }
 
+/**
+ * A selected program silently cannot evaluate an authored layer. Reported once
+ * per material publication as a warning; the material still renders without it.
+ */
+export interface MaterialLayerUnsupportedDetail {
+  readonly code: 'material-layer-unsupported';
+  readonly material: string;
+  readonly layer: MaterialPhysicalLayer;
+  readonly parameters: readonly string[];
+  readonly program: string;
+  /** Render path that drops the layer. */
+  readonly path: 'forward-and-deferred' | 'deferred';
+  readonly reason: 'layer-free-root' | 'custom-data-owned-by-subsurface';
+}
+
 export interface MaterialTangentRequiredDetail {
   readonly code: 'material-tangent-required';
   readonly material: string;
@@ -321,6 +339,7 @@ interface MaterialErrorDetailByCode {
   readonly 'material-surface-abi-mismatch': MaterialSurfaceAbiMismatchDetail;
   readonly 'material-surface-forbidden-interface': MaterialSurfaceForbiddenInterfaceDetail;
   readonly 'material-parallax-contract-invalid': MaterialParallaxContractInvalidDetail;
+  readonly 'material-layer-unsupported': MaterialLayerUnsupportedDetail;
 }
 
 export type MaterialErrorDetail = MaterialErrorDetailByCode[MaterialErrorCode];
@@ -455,21 +474,14 @@ const MATERIAL_ERROR_POLICY = {
       'displacementMode parallax has a normalTexture value and no independent metallicTexture value',
     hint: MATERIAL_PARALLAX_HINTS.normalTexture,
   },
-} satisfies {
-  readonly [C in MaterialErrorCode]: {
-    readonly expected: string;
-    readonly hint: string;
-  };
-};
-
-export const MATERIAL_ERROR_EXPECTED: Readonly<Record<MaterialErrorCode, string>> =
-  Object.fromEntries(
-    MATERIAL_ERROR_CODES.map((code) => [code, MATERIAL_ERROR_POLICY[code].expected]),
-  ) as Readonly<Record<MaterialErrorCode, string>>;
-
-export const MATERIAL_ERROR_HINTS: Readonly<Record<MaterialErrorCode, string>> = Object.fromEntries(
-  MATERIAL_ERROR_CODES.map((code) => [code, MATERIAL_ERROR_POLICY[code].hint]),
-) as Readonly<Record<MaterialErrorCode, string>>;
+  'material-layer-unsupported': {
+    expected:
+      'the Standard program selected for the material evaluates every authored physical layer',
+    hint: 'bind the material to a cooked Standard alias that declares the named layer (or keep it on Forward), or remove the authored values',
+  },
+} satisfies Record<MaterialErrorCode, ErrorGuidance>;
+export const { expected: MATERIAL_ERROR_EXPECTED, hints: MATERIAL_ERROR_HINTS } =
+  errorGuidanceTables(MATERIAL_ERROR_POLICY, MATERIAL_ERROR_CODES);
 
 export function createMaterialError<C extends MaterialErrorCode>(
   code: C,

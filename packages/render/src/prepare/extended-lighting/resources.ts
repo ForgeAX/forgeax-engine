@@ -52,7 +52,7 @@ export function writeCookieSliceMipChain(
   }
   return ok(undefined);
 }
-export const COOKIE_MATRIX_BYTES = 32 * 16 * Float32Array.BYTES_PER_ELEMENT;
+export const COOKIE_MATRIX_BYTES = COOKIE_SLICE_CAPACITY * 16 * Float32Array.BYTES_PER_ELEMENT;
 /**
  * Minimum per-stage sampled-texture limit for the shared PBR + extended-
  * lighting pipeline-layout topology. The current BGL closure reserves 22
@@ -138,4 +138,29 @@ export function deriveExtendedLightingCapability(
     };
   }
   return { admitted: true, topology: EXTENDED_LIGHTING_TOPOLOGY, reason: undefined };
+}
+
+export interface LtcResourcePlanInput {
+  readonly scope: DeviceScope;
+  readonly ltcAvailable: boolean;
+  readonly residentGeneration?: number;
+}
+
+export interface LtcResourcePlan {
+  readonly topology: typeof EXTENDED_LIGHTING_TOPOLOGY;
+  readonly generation: number;
+  readonly rectAdmission: 'admitted' | 'omitted';
+  readonly tableCount: number;
+  readonly uploadCount: number;
+}
+
+export function deriveLtcResourcePlan(input: LtcResourcePlanInput): LtcResourcePlan {
+  const admitted = input.ltcAvailable;
+  return {
+    topology: EXTENDED_LIGHTING_TOPOLOGY,
+    generation: input.scope.generation,
+    rectAdmission: admitted ? 'admitted' : 'omitted',
+    tableCount: admitted ? 2 : 0,
+    uploadCount: admitted && input.residentGeneration !== input.scope.generation ? 2 : 0,
+  };
 }

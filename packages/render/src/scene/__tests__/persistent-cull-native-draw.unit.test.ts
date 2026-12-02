@@ -438,7 +438,7 @@ it('publishes changing camera membership and dense dispatch ranks across physica
   expect(first?.cameraAdmission?.hidden.has(31)).toBe(true);
 });
 
-it('preserves exact monotonic rank order for interleaved bounded and unbounded rows under RenderKernel batch cull', () => {
+it('preserves exact monotonic rank order for interleaved bounded and unbounded rows under RenderKernel batch cull', async () => {
   const source = receiptRow().source;
   const scene = new RenderScene();
   const material = new MaterialFrame(undefined).with(source.material);
@@ -490,8 +490,9 @@ it('preserves exact monotonic rank order for interleaved bounded and unbounded r
     undefined,
     writeBounds,
   ).frame;
-  const bridge = createRenderKernelBridge('ts', 64);
+  const bridge = createRenderKernelBridge('wasm', 64);
   try {
+    expect(await bridge.ready()).toBe(true);
     const batched = cullPersistentFrame(
       frame,
       material,

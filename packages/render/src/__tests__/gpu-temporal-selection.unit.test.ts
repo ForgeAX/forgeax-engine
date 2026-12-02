@@ -11,11 +11,11 @@ it.each([
   ['forgeax::default-standard-pbr', 'rigid', [1, 0.5], true],
   ['forgeax::default-standard-pbr', 'skin', [1, 0.5], false],
   ['game::custom', 'rigid', [1, 0.5], false],
-] as const)('keeps CPU temporal work unless accepted GPU raster consumes it: %s %s %j', (material, deformation, coverages, owns) => {
+] as const)('keeps CPU temporal work unless accepted GPU raster consumes it: %s %s %j', (material, deformation, screenSizes, owns) => {
   const scene = new RenderScene();
   const source = {
     ...receiptRow().source,
-    lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenCoverage: 0.5 }],
+    lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenSize: 0.5 }],
   };
   const topology = new BatchTopology();
   topology.apply(scene.apply([{ kind: 'update', entityKey: source.entityKey, snapshot: source }]));
@@ -26,7 +26,7 @@ it.each([
       prepared: {
         identity: { material, deformation, geometry: 'triangle' },
       } as PreparedGpuDrivenDraw,
-      ...(coverages === undefined ? {} : { lod: { coverages, ranges: [] } }),
+      ...(screenSizes === undefined ? {} : { lod: { screenSizes, ranges: [] } }),
       get candidates(): never {
         throw new Error('Pass selection enumerated candidates');
       },

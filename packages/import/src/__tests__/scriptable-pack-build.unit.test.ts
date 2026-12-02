@@ -82,6 +82,53 @@ describe('ScriptablePack import bridge with optional parameters', () => {
     expect(result).toMatchObject({ ok: true });
     expect(written).toMatchObject(unmarkedProduct);
   });
+  it('uses the plugin capability selected before a pending subject build', async () => {
+    const pendingBuild = testGate();
+    const entered = testGate();
+    const id = definePackageId('01900000-0000-7000-8000-000000000763');
+    const subject = {
+      sourcePath: 'subject.pack.ts',
+      definition: packDefinition(id, async () => {
+        entered.resolve();
+        await pendingBuild.promise;
+        return ok({
+          'plugin/main': { kind: 'plugin', module: { specifier: './runtime.ts' } },
+          'scene/main': scene(),
+        });
+      }),
+    };
+    const pending = buildScriptablePackWorklist({ subjects: [subject], outputs: producers() });
+    await entered.promise;
+    subject.definition = { ...subject.definition, plugins: true } as typeof subject.definition;
+    pendingBuild.resolve();
+    const product = (await pending).unwrap();
+    expect(product.stagedOutputs.map((row) => row.sourceKey)).toEqual(['scene/main']);
+  });
+
+  it('keeps each cache resolver bound to the outputs published when that subject started', async () => {
+    const previous = definePackageId('01900000-0000-7000-8000-000000000761');
+    const next = definePackageId('01900000-0000-7000-8000-000000000762');
+    const resolvers: ((guid: string) => Promise<string | undefined>)[] = [];
+    const result = await buildScriptablePackWorklist({
+      subjects: [previous, next].map((packageId, i) => ({
+        sourcePath: `assets/${i}.pack.ts`,
+        definition: packDefinition(packageId, () => ok({ main: scene() })),
+      })),
+      outputs: producers(),
+      cache: {
+        async read(_subject, resolve) {
+          if (resolve) resolvers.push(resolve);
+          return undefined;
+        },
+        async write() {},
+      },
+    });
+    expect(result.ok).toBe(true);
+    const guid = AssetGuid.format(AssetGuid.derive(previous, 'main'));
+    expect(resolvers).toHaveLength(2);
+    await expect(resolvers[0]?.(guid)).resolves.toBeUndefined();
+    await expect(resolvers[1]?.(guid)).resolves.toMatch(/^sha256:/);
+  });
   it('refills an idle lane before a slow earlier subject completes, with bounded lookahead', async () => {
     const { promise: gate, resolve: release } = testGate();
     const entered: string[] = [];

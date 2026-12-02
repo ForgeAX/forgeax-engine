@@ -1,6 +1,7 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import {
   type AssetChange,
+  AssetClosure,
   type AssetContentLease,
   runtimeAssetRegistry,
   runtimeAssets,
@@ -19,7 +20,14 @@ import {
   type SceneRosterObservation,
 } from '@forgeax/engine-scene/internal';
 import type { ShaderRegistry } from '@forgeax/engine-shader';
-import { err, type MeshAsset, ok, type Result, type SkeletonAsset } from '@forgeax/engine-types';
+import {
+  type AssetReferenceOwner,
+  err,
+  type MeshAsset,
+  ok,
+  type Result,
+  type SkeletonAsset,
+} from '@forgeax/engine-types';
 import { planarCaptureDemanded } from '../capture/planar-material';
 import type { ResidencyLease } from '../device/residency-lifetime';
 import { EnvironmentFrameGate } from '../extract/environment-frame-gate';
@@ -41,7 +49,7 @@ import {
 import { GpuInputArena } from '../gpu-input-arena';
 import { GpuScene } from '../gpu-scene';
 import type { PersistentRenderSceneInspection } from '../inspection-types';
-import type { InstanceProjectionStore } from '../instances';
+import type { InstanceCollectionId, InstanceProjectionStore } from '../instances';
 import { MaterialResource, materialResource } from '../material-resource';
 import type { MaterialSourceSnapshot } from '../material-source';
 import { RenderPublicationError, type RenderPublicationIdentity } from '../publication/contract';
@@ -52,8 +60,8 @@ import { worldRenderResources } from '../publication/resource-scope';
 import type {
   DispatchList,
   ExtractedFrame,
+  MaterialSnapshotCache,
   MaterialSnapshotContexts,
-  RenderableSnapshot,
 } from '../render-system-extract';
 import {
   materialSnapshotContext,
@@ -70,9 +78,39 @@ import {
   retiredSlots,
   type SceneMaterialChange,
 } from '../world/material-systems';
-import { SceneAssetClosure } from './asset-closure';
-import { CompositionAdoptionWork } from './composition-adoption';
 import { CompositionSkinAdoption } from './composition-skin';
+
+/** Scene membership is maintained at binding changes, never expanded from asset edits. */
+class SceneAssetClosure {
+  readonly assets = new AssetClosure();
+  private readonly roots = new Map<number, readonly number[]>();
+  private contentRevision = 0;
+  constructor(private readonly owner: AssetReferenceOwner) {}
+  get revision(): number {
+    return this.contentRevision;
+  }
+  replace(entity: number, handles: readonly number[]): void {
+    const previous = this.roots.get(entity) ?? [];
+    if (previous.length === handles.length && previous.every((h, i) => h === handles[i])) return;
+    const transaction = this.assets.begin(this.owner);
+    for (const handle of handles) transaction.acquire(handle);
+    for (const handle of previous) transaction.release(handle);
+    transaction.commit();
+    if (handles.length === 0) this.roots.delete(entity);
+    else this.roots.set(entity, handles);
+  }
+  pending(changes: readonly AssetChange[]): boolean {
+    return changes.some((change) => this.assets.has(change.handle));
+  }
+  adopt(changes: readonly AssetChange[]): void {
+    if (!this.pending(changes)) return;
+    const transaction = this.assets.begin(this.owner);
+    for (const change of changes) if (!change.removed) transaction.update(change.handle);
+    transaction.commit();
+    this.contentRevision++;
+  }
+}
+
 import type { FrameList } from './frame-list';
 import { FrameSet } from './frame-set';
 import { LocalMeshSource, LocalMeshSourceStage } from './local-mesh-source';
@@ -104,6 +142,7 @@ import {
   readRenderSourceChanges,
   renderSourceLayout,
 } from './render-source';
+import { EMPTY_APPLY } from './scene-rows';
 import type { SceneSlotFrame } from './scene-slots';
 import type { SkinSceneInputs } from './skin-scene-inputs';
 import {
@@ -191,7 +230,7 @@ export interface SceneAdvance {
 type SceneAcceptance =
   | {
       readonly kind: 'sources';
-      readonly changes: CompositionChanges;
+      readonly changes: ReturnType<SceneComposition['observeCompositionChanges']>;
       readonly lease: RenderReadLease;
     }
   | {
@@ -223,8 +262,6 @@ export interface SceneObservation {
   readonly stage: SceneStage;
 }
 
-type PersistentGpuSceneInspection = PersistentRenderSceneInspection['gpu'];
-
 /** The complete retained composition a frame reads, with its source currency checks. */
 export interface RetainedComposition {
   readonly identity: object;
@@ -238,16 +275,9 @@ export interface RetainedComposition {
   isSourceCurrent(): boolean;
 }
 
-/** The rows' journal a content-only GPU sync still appends to. */
-function sceneJournal(projection: RenderScene): Pick<RenderSceneApplyResult, 'journal'> {
-  const journal = projection.slotsSnapshot().journal;
-  return journal === undefined ? {} : { journal };
-}
-
 function sourceMembershipChanged(world: World, slot: RenderSceneSlot): boolean {
-  const entity = slot.entityKey as EntityHandle;
   const snapshot = slotContent(slot);
-  const layout = renderSourceLayout(world)(entity);
+  const layout = renderSourceLayout(world)(slot.entityKey as EntityHandle);
   return (
     !layout?.global ||
     (snapshot.instances !== undefined) !== layout.instances ||
@@ -312,60 +342,6 @@ function topologyDeltaForAvailable(
     : { ...delta, contentUpdatedSlots, instanceUpdatedSlots };
 }
 
-/** One frame's observed World change evidence, before any producer runs. */
-interface CompositionChanges {
-  readonly changedEntities: Set<number>;
-  readonly contentChanged: Set<number>;
-  nextReadVersion: RenderReadVersion | undefined;
-  sourceChange: RenderSourceChanges | undefined;
-  readonly removedSlots: RenderSceneSlot[];
-  readonly transformSpans: PresentationSpan[];
-}
-type AppliedCompositionChanges = Omit<SceneMaterialChange, 'materialUpdates'> & {
-  readonly delta: RenderSceneApplyResult;
-};
-/** Incremental source observation requires the same lease and resource scope. */
-function sameCompositionInputs(
-  entry: CompositionEntry,
-  world: World,
-  lease: RenderReadLease,
-): boolean {
-  return entry.source.world === world && entry.readLease === lease;
-}
-
-/**
- * Change queries have been observed, but this publication never ran.
- * Retain every consumed transform identity for the producer retry.
- */
-function retainObservedTransforms(
-  entry: CompositionEntry,
-  transformSpans: readonly PresentationSpan[],
-): void {
-  for (const span of transformSpans) {
-    const pending = entry.pendingRenderableEntities;
-    for (const entity of span.entities) {
-      if (entry.projection.has(entity)) pending?.add(entity);
-    }
-  }
-}
-
-/** New or content-changed rows replace their snapshot; others update only their instances. */
-function partialUpdateOperation(
-  entry: CompositionEntry,
-  changes: CompositionChanges,
-  snapshot: RenderableSnapshot,
-): RenderSceneOperation {
-  const existing = entry.projection.slot(snapshot.entityKey);
-  const contentChanged = existing === undefined || changes.contentChanged?.has(snapshot.entityKey);
-  return {
-    kind: 'update',
-    entityKey: snapshot.entityKey,
-    ...(contentChanged || snapshot.instances === undefined
-      ? { snapshot }
-      : { instances: snapshot.instances }),
-  };
-}
-
 /** Drop reports for re-requested or departed entities, then append the producer's new ones. */
 function refreshHiddenEntityReports(
   entry: CompositionEntry,
@@ -385,53 +361,36 @@ function refreshHiddenEntityReports(
   entry.hiddenEntityReports = owned ? captureHiddenEntityReports(reports) : reports;
 }
 
-/** Clear published or departed requests; keep unpublished ones pending and out of dispatch. */
-function settleRequestedIdentities(
+/** Clear published/departed requests; mark unpublished retained slots pending and unavailable. */
+function settleRequestedSlots(
   entry: CompositionEntry,
   world: World,
   requested: ReadonlySet<number>,
   published: ReadonlySet<number>,
-): RenderSceneSlot[] {
+  delta: RenderSceneApplyResult,
+): { readonly unpublished: RenderSceneSlot[]; readonly newlyUnavailable: RenderSceneSlot[] } {
   const unpublished: RenderSceneSlot[] = [];
+  const newlyUnavailable: RenderSceneSlot[] = [];
   const pending = entry.pendingRenderableEntities;
   for (const entityKey of requested) {
     const slot = entry.projection.slot(entityKey);
     if (published.has(entityKey)) {
       pending.delete(entityKey);
-      continue;
-    }
-    if (slot === undefined) {
-      if (!isRenderableMember(world, entityKey)) pending.delete(entityKey);
-      continue;
-    }
-    pending.add(entityKey);
-    unpublished.push(slot);
-  }
-  return unpublished;
-}
-
-/** Mark unpublished retained slots unavailable; return those that just became so. */
-function updateUnavailableSlots(
-  entry: CompositionEntry,
-  requested: ReadonlySet<number>,
-  published: ReadonlySet<number>,
-  delta: RenderSceneApplyResult,
-): RenderSceneSlot[] {
-  const newlyUnavailable: RenderSceneSlot[] = [];
-  for (const entityKey of requested) {
-    const slot = entry.projection.slot(entityKey);
-    if (slot === undefined || published.has(entityKey)) {
       if (slot !== undefined) entry.unavailableSlots = entry.unavailableSlots.without(slot.slot);
-      continue;
+    } else if (slot === undefined) {
+      if (!isRenderableMember(world, entityKey)) pending.delete(entityKey);
+    } else {
+      pending.add(entityKey);
+      unpublished.push(slot);
+      if (!entry.unavailableSlots.has(slot.slot)) newlyUnavailable.push(slot);
+      entry.unavailableSlots = entry.unavailableSlots.with(slot.slot);
     }
-    if (!entry.unavailableSlots.has(slot.slot)) newlyUnavailable.push(slot);
-    entry.unavailableSlots = entry.unavailableSlots.with(slot.slot);
   }
   for (const removed of delta.removedSlots)
     entry.unavailableSlots = entry.unavailableSlots.without(removed.slot);
   for (const recreated of delta.recreatedSlots)
     entry.unavailableSlots = entry.unavailableSlots.without(recreated.slot);
-  return newlyUnavailable;
+  return { unpublished, newlyUnavailable };
 }
 
 /** Each removed or (re)published slot replaces its retained asset roots. */
@@ -439,18 +398,25 @@ function replaceSlotAssetClosures(entry: CompositionEntry, delta: RenderSceneApp
   const closure = entry.assetClosure;
   if (closure === undefined) return;
   for (const removed of delta.removedSlots) closure.replace(removed.entityKey, []);
-  for (const slot of delta.createdSlots)
+  const update = (slot: RenderSceneSlot) =>
     closure.replace(slot.entityKey, renderableAssetRoots(slotContent(slot)));
-  for (const slot of delta.contentUpdatedSlots)
-    if (delta.previous.has(slot))
-      closure.replace(slot.entityKey, renderableAssetRoots(slotContent(slot)));
-  for (const slot of delta.recreatedSlots)
-    closure.replace(slot.entityKey, renderableAssetRoots(slotContent(slot)));
+  for (const slot of delta.createdSlots) update(slot);
+  for (const slot of delta.contentUpdatedSlots) if (delta.previous.has(slot)) update(slot);
+  for (const slot of delta.recreatedSlots) update(slot);
 }
 
-/** Accept every validated source batch and adopt its captured membership rows. */
-function acceptObservedSources(changes: CompositionChanges): void {
-  changes.sourceChange?.accept();
+/** Run every step; rethrow single failure or AggregateError. */
+export function runAllSteps(message: string, steps: Iterable<() => void>): void {
+  const failures: unknown[] = [];
+  for (const step of steps) {
+    try {
+      step();
+    } catch (cause) {
+      failures.push(cause);
+    }
+  }
+  if (failures.length > 1) throw new AggregateError(failures, message, { cause: failures[0] });
+  if (failures.length === 1) throw failures[0];
 }
 
 const EMPTY_MATERIAL_UPDATES: readonly MaterialResource[] = Object.freeze([]);
@@ -481,11 +447,16 @@ export class SceneComposition {
   });
 
   /** Skin and Instances adoption this composition's steps leave for their systems. */
-  private readonly adoptionWork = new CompositionAdoptionWork<CompositionEntry>();
+  private skinWork: { readonly entry: CompositionEntry; readonly run: () => void }[] = [];
+  private instanceWork: ((collections: InstanceProjectionStore) => void)[] = [];
   private readonly stagedSources = new Set<MeshSourceStage>();
   private sourceCleanupCursor: Iterator<MeshSourceStage> | undefined;
   private sourceEditing = false;
   private pendingStage: SceneStage | undefined;
+
+  private queueSkin(entry: CompositionEntry, run: () => void): void {
+    this.skinWork.push({ entry, run });
+  }
 
   /** Internal C0 source records. Native admission remains closed until its real bridge exists. */
   beginStagedGroup(
@@ -494,11 +465,15 @@ export class SceneComposition {
     lease: RenderReadLease,
   ): Result<StagedMeshSource, StagedMeshSourceError> {
     try {
-      return this.editSourceTask(() => {
+      return this.withSourceEdit(true, () => {
         if (!isSceneRosterObservation(observation))
           throw new StagedMeshSourceError({ reason: 'source' });
         const entry = this.composition;
-        if (entry === undefined || !sameCompositionInputs(entry, observation.world, lease))
+        if (
+          entry === undefined ||
+          entry.source.world !== observation.world ||
+          entry.readLease !== lease
+        )
           throw new StagedMeshSourceError({ reason: 'session' });
         assertSceneRosterObservation(observation);
         const contextKey = this.materialContextKey;
@@ -547,7 +522,7 @@ export class SceneComposition {
     input: PublishedLevelMeshInput,
     referenced: (handle: number) => boolean,
   ): MeshSourceStage {
-    return this.editSourceTask(() => {
+    return this.withSourceEdit(true, () => {
       const entry = this.composition;
       if (
         entry === undefined ||
@@ -612,7 +587,7 @@ export class SceneComposition {
         this.composition === entry &&
         this.materialSnapshotCaches === materials &&
         session.current(),
-      edit: (run) => this.editSourceTask(run),
+      edit: (run) => this.withSourceEdit(true, run),
       publish: (delta, before) => this.publishSourceRows(entry, delta, before),
       release: (stage) => {
         this.stagedSources.delete(stage);
@@ -621,18 +596,9 @@ export class SceneComposition {
     };
   }
 
-  private editSourceTask<T>(run: () => T): T {
-    if (this.sourceEditing || this.pendingStage !== undefined)
+  private withSourceEdit<T>(requireIdle: boolean, run: () => T): T {
+    if (this.sourceEditing || (requireIdle && this.pendingStage !== undefined))
       throw new StagedMeshSourceError({ reason: 'busy' });
-    this.sourceEditing = true;
-    try {
-      return run();
-    } finally {
-      this.sourceEditing = false;
-    }
-  }
-  private observeSource<T>(run: () => T): T {
-    if (this.sourceEditing) throw new StagedMeshSourceError({ reason: 'busy' });
     this.sourceEditing = true;
     try {
       return run();
@@ -654,12 +620,6 @@ export class SceneComposition {
       this.plan = undefined;
       this.record(entry, before, delta, []);
     }
-  }
-
-  private retireSourceScope(entry: CompositionEntry | undefined): void {
-    if (entry !== undefined && [...this.stagedSources].some((task) => task.belongsTo(entry)))
-      entry.topology.rebuild(entry.projection.slotsSnapshot());
-    this.pendingStage = undefined;
   }
 
   /** Real owner cleanup quanta; no render frame, source cursor acceptance or whole-store disposal. */
@@ -711,11 +671,10 @@ export class SceneComposition {
           break;
         }
         if (result.value.phase === 'retired') break;
-        if (result.value.pending !== undefined) {
+        if (result.value.pending !== undefined || step === limit - 1) {
           failures.push(new StagedMeshSourceError({ reason: 'busy' }));
           break;
         }
-        if (step === limit - 1) failures.push(new StagedMeshSourceError({ reason: 'busy' }));
       }
     }
     return failures.length === 0
@@ -755,6 +714,11 @@ export class SceneComposition {
   readonly terrainSources = new TerrainSourceCache();
   readonly glyphSources = new GlyphSources();
   readonly tilemapSources = new TilemapSources();
+  private readonly derivedSources = [
+    this.terrainSources,
+    this.glyphSources,
+    this.tilemapSources,
+  ] as const;
   private composition: CompositionEntry | undefined;
   private latest: SceneAdvance | undefined;
   private advances = 0;
@@ -807,17 +771,47 @@ export class SceneComposition {
   }
 
   private notifyAssetChange(scope: RenderResourceScope, change: AssetChange): void {
-    const failures: unknown[] = [];
-    for (const consumer of this.assetConsumers) {
-      try {
-        consumer(scope, change);
-      } catch (cause) {
-        failures.push(cause);
-      }
-    }
-    if (failures.length > 1)
-      throw new AggregateError(failures, 'Render asset consumers failed', { cause: failures[0] });
-    if (failures.length === 1) throw failures[0];
+    runAllSteps(
+      'Render asset consumers failed',
+      [...this.assetConsumers].map((consumer) => () => consumer(scope, change)),
+    );
+  }
+
+  private adoptSourceCaches(scope: RenderResourceScope, changes: readonly AssetChange[]): void {
+    for (const source of this.derivedSources) source.adopt(scope, changes);
+    this.options.terrainLayers?.adopt(scope, changes);
+  }
+
+  private clearSourceCaches(): void {
+    this.materialSnapshotCaches.clear();
+    this.planarDemand = undefined;
+    for (const source of this.derivedSources) source.clear();
+  }
+
+  private resolveCachedMaterial(
+    handle: number,
+    scope: RenderResourceScope,
+    assets: AssetRegistry,
+    entry: {
+      readonly cache: MaterialSnapshotCache;
+      readonly geometry: MeshMaterialGeometry;
+      readonly vertexColor: boolean;
+    },
+    explicitGeometry?: MeshMaterialGeometry,
+  ) {
+    return resolveMaterialSnapshot(
+      handle,
+      scope,
+      assets,
+      undefined,
+      entry.cache,
+      this.materialContext === undefined
+        ? undefined
+        : { ...this.materialContext, geometry: entry.geometry },
+      undefined,
+      entry.vertexColor,
+      explicitGeometry,
+    );
   }
 
   get terrainLayers(): TerrainLayers | undefined {
@@ -839,19 +833,20 @@ export class SceneComposition {
 
   /** The resident storage-buffer scene the GPU-driven lane culls and draws from. */
   get gpuSceneResident(): GpuScene | undefined {
-    const scene = this.residentScene();
-    return scene?.backend === 'buffer' ? scene : undefined;
+    return this.residentScene('buffer');
   }
 
   /** The resident texture-backed scene; direct draws read its rows by `textureLoad`. */
   get gpuSceneTextureResident(): GpuScene | undefined {
-    const scene = this.residentScene();
-    return scene?.backend === 'texture' ? scene : undefined;
+    return this.residentScene('texture');
   }
 
-  private residentScene(): GpuScene | undefined {
+  private residentScene(backend: 'buffer' | 'texture'): GpuScene | undefined {
     const entry = this.composition;
-    return entry !== undefined && this.gpuOwner === entry.token && this.gpuStatus === 'resident'
+    return entry !== undefined &&
+      this.gpuOwner === entry.token &&
+      this.gpuStatus === 'resident' &&
+      this.gpuScene?.backend === backend
       ? this.gpuScene
       : undefined;
   }
@@ -887,25 +882,21 @@ export class SceneComposition {
     );
     this.adoptMaterialSources(entry);
     switch (acceptance.kind) {
-      case 'sources': {
-        const { changes, lease } = acceptance;
-        acceptObservedSources(changes);
-        entry.readLease = lease;
-        entry.readVersion = changes.nextReadVersion;
-        this.pendingStage = undefined;
-        return;
-      }
+      case 'sources':
+        acceptance.changes.sourceChange?.accept();
+        entry.readLease = acceptance.lease;
+        entry.readVersion = acceptance.changes.nextReadVersion;
+        break;
       case 'recompose':
         if (acceptance.attached) this.fullRebuilds += 1;
         this.lastResyncReason = 'attach';
         acceptance.sourceState.batch.accept();
-        this.pendingStage = undefined;
-        return;
+        break;
       case 'publication':
         this.consumedRevision = acceptance.revision;
-        this.pendingStage = undefined;
-        return;
+        break;
     }
+    this.pendingStage = undefined;
   }
 
   private adoptMaterialSources(entry: CompositionEntry): void {
@@ -997,19 +988,18 @@ export class SceneComposition {
       throw new Error(
         'Mesh material preparation requires an accepted resource scope and asset service',
       );
-    const contexts = this.materialSnapshotCaches;
     const revision = world.assetRevision(handle);
     const publication = world.revision;
     const context = this.materialContextKey;
-    const snapshot = resolveMaterialSnapshot(
+    const snapshot = this.resolveCachedMaterial(
       handle,
       world,
       assets,
-      undefined,
-      materialSnapshotContext(contexts, geometry, vertexColor),
-      this.materialContext === undefined ? undefined : { ...this.materialContext, geometry },
-      undefined,
-      vertexColor,
+      {
+        cache: materialSnapshotContext(this.materialSnapshotCaches, geometry, vertexColor),
+        geometry,
+        vertexColor,
+      },
       geometry,
     );
     if (
@@ -1020,113 +1010,91 @@ export class SceneComposition {
       throw new Error('Material source changed during Pass preparation');
     return MaterialResource.from(snapshot);
   }
-  private adoptAssetChanges(
-    world: World,
+  private refreshCachedMaterials(
+    resources: RenderResourceScope,
     assets: AssetRegistry,
-  ): { readonly materialUpdates: readonly MaterialResource[]; readonly changed: boolean } {
-    let updates: MaterialResource[] | undefined;
-    let changed = false;
-    if (world.assets !== undefined) {
-      const records = runtimeAssets(world.assets);
-      if (this.assetObserver?.world !== world) {
-        this.assetObserver?.observer.dispose();
-        this.assetObserver = { world, observer: records.observe().unwrap() };
-        for (const { cache } of this.materialSnapshotCaches.values()) cache.resetSourceObserver();
-      }
-      const observer = this.assetObserver.observer;
-      const batch = observer.read().unwrap();
-      const observedRevision = records.currentRevision;
-      this.terrainSources.adopt(worldRenderResources(world), batch.changes);
-      this.glyphSources.adopt(worldRenderResources(world), batch.changes);
-      this.tilemapSources.adopt(worldRenderResources(world), batch.changes);
-      this.options.terrainLayers?.adopt(worldRenderResources(world), batch.changes);
-      changed ||= batch.changes.length > 0;
-      const closure = this.composition?.assetClosure;
-      if (closure !== undefined) {
-        const previous = closure.revision;
-        closure.adopt(batch.changes);
-        if (closure.revision !== previous && this.composition !== undefined)
-          this.composition.assetRevision++;
-      }
-      const contexts = this.materialSnapshotCaches;
-      for (const change of batch.changes) {
-        this.adoptLocalAsset(world, change);
-      }
-      const sourceChanges =
-        observedRevision === records.currentRevision
-          ? batch.changes
-          : observer.read().unwrap().changes;
-      const resources = worldRenderResources(world);
-      const handles = this.changedMaterialHandles;
-      for (const { cache, geometry, vertexColor } of contexts.values()) {
-        handles.clear();
-        for (const change of batch.changes) {
-          if (change.removed) cache.delete(change.handle);
-          else if (cache.has(change.handle)) handles.add(change.handle);
-        }
-        cache.collectSourceChanges(resources, sourceChanges, handles, 'all');
-        for (const handle of handles) {
-          const previous = cache.get(handle)?.snapshot;
-          const snapshot = resolveMaterialSnapshot(
-            handle,
-            resources,
-            assets,
-            undefined,
-            cache,
-            this.materialContext === undefined ? undefined : { ...this.materialContext, geometry },
-            undefined,
-            vertexColor,
-          );
-          const resource = materialResource(snapshot);
-          if (resource !== undefined && snapshot !== previous) {
-            updates ??= [];
-            updates.push(resource);
-            changed = true;
-          }
-        }
-      }
-      handles.clear();
-      batch.accept();
-    }
-    return { materialUpdates: updates ?? EMPTY_MATERIAL_UPDATES, changed };
-  }
-  /** A capture demand flip re-routes this source's cached planar receivers. */
-  private adoptPlanarRouting(world: World, assets: AssetRegistry): MaterialResource[] | undefined {
-    const demanded = planarCaptureDemanded(world);
-    if (this.planarDemand === demanded) return undefined;
-    this.planarDemand = demanded;
-    const resources = worldRenderResources(world);
+    onlyChanged: boolean,
+    collect: (
+      entry: MaterialSnapshotContexts extends Map<string, infer V> ? V : never,
+      handles: Set<number>,
+    ) => void,
+  ): MaterialResource[] | undefined {
     let updates: MaterialResource[] | undefined;
     const handles = this.changedMaterialHandles;
-    for (const { cache, geometry, vertexColor } of this.materialSnapshotCaches.values()) {
+    for (const entry of this.materialSnapshotCaches.values()) {
       handles.clear();
-      cache.collectPlanarReceivers(handles);
+      collect(entry, handles);
       for (const handle of handles) {
-        const snapshot = resolveMaterialSnapshot(
-          handle,
-          resources,
-          assets,
-          undefined,
-          cache,
-          this.materialContext === undefined ? undefined : { ...this.materialContext, geometry },
-          undefined,
-          vertexColor,
-        );
+        const previous = onlyChanged ? entry.cache.get(handle)?.snapshot : undefined;
+        const snapshot = this.resolveCachedMaterial(handle, resources, assets, entry);
         const resource = materialResource(snapshot);
-        if (resource === undefined) continue;
-        updates ??= [];
-        updates.push(resource);
+        if (resource !== undefined && (!onlyChanged || snapshot !== previous)) {
+          updates ??= [];
+          updates.push(resource);
+        }
       }
     }
     handles.clear();
     return updates;
   }
 
-  private adoptLocalAsset(world: World, change: AssetChange): void {
-    if (world.assets === undefined) return;
-    this.notifyAssetChange(worldRenderResources(world), change);
-    if (this.composition !== undefined)
-      this.adoptGeometryAsset(this.composition, worldRenderResources(world), change);
+  private adoptAssetChanges(
+    world: World,
+    assets: AssetRegistry,
+  ): { readonly materialUpdates: readonly MaterialResource[]; readonly changed: boolean } {
+    if (world.assets === undefined)
+      return { materialUpdates: EMPTY_MATERIAL_UPDATES, changed: false };
+    const records = runtimeAssets(world.assets);
+    if (this.assetObserver?.world !== world) {
+      this.assetObserver?.observer.dispose();
+      this.assetObserver = { world, observer: records.observe().unwrap() };
+      for (const { cache } of this.materialSnapshotCaches.values()) cache.resetSourceObserver();
+    }
+    const observer = this.assetObserver.observer;
+    const batch = observer.read().unwrap();
+    const observedRevision = records.currentRevision;
+    const resources = worldRenderResources(world);
+    this.adoptSourceCaches(resources, batch.changes);
+    const closure = this.composition?.assetClosure;
+    if (closure !== undefined) {
+      const previous = closure.revision;
+      closure.adopt(batch.changes);
+      if (closure.revision !== previous && this.composition !== undefined)
+        this.composition.assetRevision++;
+    }
+    for (const change of batch.changes) {
+      this.notifyAssetChange(resources, change);
+      if (this.composition !== undefined)
+        this.adoptGeometryAsset(this.composition, resources, change);
+    }
+    const sourceChanges =
+      observedRevision === records.currentRevision
+        ? batch.changes
+        : observer.read().unwrap().changes;
+    const updates = this.refreshCachedMaterials(resources, assets, true, (entry, handles) => {
+      for (const change of batch.changes) {
+        if (change.removed) entry.cache.delete(change.handle);
+        else if (entry.cache.has(change.handle)) handles.add(change.handle);
+      }
+      entry.cache.collectSourceChanges(resources, sourceChanges, handles, 'all');
+    });
+    batch.accept();
+    return {
+      materialUpdates: updates ?? EMPTY_MATERIAL_UPDATES,
+      changed: batch.changes.length > 0 || (updates?.length ?? 0) > 0,
+    };
+  }
+  /** A capture demand flip re-routes this source's cached planar receivers. */
+  private adoptPlanarRouting(world: World, assets: AssetRegistry): MaterialResource[] | undefined {
+    const demanded = planarCaptureDemanded(world);
+    if (this.planarDemand === demanded) return undefined;
+    this.planarDemand = demanded;
+    return this.refreshCachedMaterials(
+      worldRenderResources(world),
+      assets,
+      false,
+      (entry, handles) => entry.cache.collectPlanarReceivers(handles),
+    );
   }
 
   private adoptGeometryAsset(
@@ -1139,7 +1107,11 @@ export class SceneComposition {
       if (
         (change.removed || (mesh?.ok && mesh.value.kind === 'mesh')) &&
         entry.projection.adoptMesh(change.handle, mesh?.ok ? mesh.value : undefined) &&
-        isMeshContentPatch(change)
+        !change.removed &&
+        change.ranges.length > 0 &&
+        change.fields.every(
+          (f) => f === 'aabb' || f === 'collision' || f === 'distanceField' || f === 'cardLayout',
+        )
       )
         entry.topology.recordContentPatch();
     }
@@ -1173,33 +1145,19 @@ export class SceneComposition {
     } catch (cause) {
       const scene = this.gpuScene,
         device = this.gpuDevice;
-      this.numericArena = undefined;
-      this.gpuScene = undefined;
-      this.gpuDevice = undefined;
-      this.gpuOwner = undefined;
+      this.numericArena = this.gpuScene = this.gpuDevice = this.gpuOwner = undefined;
       this.gpuStatus = this.options.getDevice === undefined ? 'inactive' : 'rebuild-pending';
-      const failures: unknown[] = [];
-      // Abandon the failed address space before Skin/GPU owners release ranges.
-      // Their physical buffers retain their existing submission completion owner.
       try {
-        arena.dispose();
+        runAllSteps('Failed numeric arena retirement', [
+          () => arena.dispose(),
+          () => this.invalidate(),
+          () => this.retireGpuScene(scene, device),
+        ]);
       } catch (cleanup) {
-        failures.push(cleanup);
+        const errors =
+          cleanup instanceof AggregateError ? [cause, ...cleanup.errors] : [cause, cleanup];
+        throw new AggregateError(errors, 'Failed numeric arena retirement', { cause });
       }
-      try {
-        this.invalidate();
-      } catch (cleanup) {
-        failures.push(cleanup);
-      }
-      try {
-        this.retireGpuScene(scene, device);
-      } catch (cleanup) {
-        failures.push(cleanup);
-      }
-      if (failures.length > 0)
-        throw new AggregateError([cause, ...failures], 'Failed numeric arena retirement', {
-          cause,
-        });
     }
   }
   /** Cold initialization is derived from the retained source, not a second watermark. */
@@ -1250,7 +1208,7 @@ export class SceneComposition {
     readonly advance: SceneAdvance;
     readonly stage: SceneStage | undefined;
   } {
-    return this.observeSource(() => this.consumePublication(input));
+    return this.withSourceEdit(false, () => this.consumePublication(input));
   }
   private consumePublication(input: PreparedRenderPublication): {
     readonly advance: SceneAdvance;
@@ -1265,7 +1223,7 @@ export class SceneComposition {
       current.source === resources
     )
       return { advance: this.latest, stage: undefined };
-    this.adoptionWork.clear();
+    this.discardAdoption();
     this.validatePublication(input);
     const fresh = current === undefined || packet.baseline;
     const entry = fresh ? this.initializePublication(input) : current;
@@ -1273,15 +1231,23 @@ export class SceneComposition {
     entry.projection.setSource(resources);
     this.worldEntitiesScanned = 0;
     this.sceneTableUploadBytes = 0;
-    this.terrainSources.adopt(resources, input.assetChanges);
-    this.glyphSources.adopt(resources, input.assetChanges);
-    this.tilemapSources.adopt(resources, input.assetChanges);
-    this.options.terrainLayers?.adopt(resources, input.assetChanges);
+    this.adoptSourceCaches(resources, input.assetChanges);
     this.seedPublishedMaterials(input);
     const before = fresh ? -1 : entry.projection.observedRows;
-    for (const change of input.assetChanges) this.adoptPublishedAsset(entry, resources, change);
+    for (const change of input.assetChanges) {
+      this.notifyAssetChange(resources, change);
+      this.adoptGeometryAsset(entry, resources, change);
+      this.adoptPublishedMaterial(entry, resources, change);
+    }
     const delta = this.applyPublicationRows(entry, input, fresh);
-    this.advancePublicationRevision(entry, packet);
+    if (
+      packet.assets.length > 0 ||
+      packet.assetPatches.length > 0 ||
+      packet.materials.length > 0 ||
+      packet.retiredAssets.length > 0
+    )
+      entry.assetRevision++;
+    entry.publicationRevision = packet.revision;
     // Every published row (complete snapshot) replaces its slot's dispatch binding.
     const stage = this.stage(entry, {
       change: {
@@ -1311,14 +1277,15 @@ export class SceneComposition {
       });
   }
 
-  private initializePublication(input: PreparedRenderPublication): CompositionEntry {
-    const { resources, packet } = input;
-    this.invalidate();
-    // Every view reads the receiver's shared rows; it owns only derived state.
-    const projection = new RenderScene(input.scene.rows, input.scene.stageRows);
-    const entry: CompositionEntry = {
+  private createCompositionEntry(
+    source: RenderResourceScope,
+    projection: RenderScene,
+    useSourceAssets: boolean,
+    fields: Partial<CompositionEntry>,
+  ): CompositionEntry {
+    return {
       token: {},
-      source: resources,
+      source,
       projection,
       assetClosure: undefined,
       assetRevision: 0,
@@ -1326,17 +1293,34 @@ export class SceneComposition {
       hiddenEntityReports: [],
       readVersion: undefined,
       readLease: undefined,
-      publicationRevision: packet.revision,
+      publicationRevision: undefined,
       transformQuery: undefined,
       sourceState: undefined,
       materialDispatch: new MaterialDispatch((handle, geometry, vertexColor) =>
-        this.prepareMeshMaterial(resources, handle, geometry, vertexColor),
+        this.prepareMeshMaterial(
+          source,
+          handle,
+          geometry,
+          vertexColor,
+          useSourceAssets ? this.sourceAssets : undefined,
+        ),
       ),
       skin: undefined,
       pendingRenderableEntities: new Set(),
       unavailableSlots: new FrameSet(),
       probeProjection: new ProbeBlendSceneProjection(),
+      ...fields,
     };
+  }
+
+  private initializePublication(input: PreparedRenderPublication): CompositionEntry {
+    this.invalidate();
+    const entry = this.createCompositionEntry(
+      input.resources,
+      new RenderScene(input.scene.rows, input.scene.stageRows),
+      false,
+      { publicationRevision: input.packet.revision },
+    );
     this.composition = entry;
     this.fullRebuilds++;
     this.lastResyncReason = 'attach';
@@ -1361,44 +1345,27 @@ export class SceneComposition {
     }
   }
 
-  private adoptPublishedAsset(
-    entry: CompositionEntry,
-    resources: RenderResourceScope,
-    change: AssetChange,
-  ): void {
-    this.notifyAssetChange(resources, change);
-    this.adoptGeometryAsset(entry, resources, change);
-    this.adoptPublishedMaterial(entry, resources, change);
-  }
-
   private adoptPublishedMaterial(
     entry: CompositionEntry,
     resources: RenderResourceScope,
     change: AssetChange,
   ): void {
-    const materialDispatch = entry.materialDispatch;
-    for (const { cache, geometry, vertexColor } of this.materialSnapshotCaches.values()) {
-      const cached = cache.get(change.handle);
+    for (const cachedEntry of this.materialSnapshotCaches.values()) {
+      const cached = cachedEntry.cache.get(change.handle);
       if (cached === undefined) continue;
       if (change.removed) {
-        cache.delete(change.handle);
+        cachedEntry.cache.delete(change.handle);
         continue;
       }
       if (cached.assetRevision === change.revision) continue;
       const assets = this.options.assets;
       if (assets === undefined)
         throw new Error('Published material adoption requires the renderer asset service');
-      const snapshot = resolveMaterialSnapshot(
-        change.handle,
-        resources,
-        assets,
-        undefined,
-        cache,
-        this.materialContext === undefined ? undefined : { ...this.materialContext, geometry },
-        undefined,
-        vertexColor,
+      entry.materialDispatch.adopt(
+        MaterialResource.from(
+          this.resolveCachedMaterial(change.handle, resources, assets, cachedEntry),
+        ),
       );
-      materialDispatch.adopt(MaterialResource.from(snapshot));
     }
   }
 
@@ -1427,18 +1394,17 @@ export class SceneComposition {
         input.operations.length + delta.updatedSlots.length - delta.contentUpdatedSlots.length,
       );
     }
-    this.adoptionWork.skin.push(
-      { kind: 'rows', entry, delta },
-      {
-        kind: 'published',
+    this.queueSkin(entry, () => {
+      this.skinAdoption.apply(entry, delta);
+      this.skinAdoption.published(
         entry,
-        baseline: packet.baseline,
-        retired: input.skinJoints?.retired ?? [],
-        rows: input.skinJoints?.rows ?? [],
-        entities: packet.transformEntities,
-        transforms: packet.transforms,
-      },
-    );
+        packet.baseline,
+        input.skinJoints?.retired ?? [],
+        input.skinJoints?.rows ?? [],
+        packet.transformEntities,
+        packet.transforms,
+      );
+    });
     if (
       delta.created + delta.recreated + delta.contentUpdatedSlots.length > 0 ||
       packet.removed.length
@@ -1449,20 +1415,6 @@ export class SceneComposition {
     else this.noChangeFrames++;
     this.transformUpdates += delta.updated;
     return delta;
-  }
-
-  private advancePublicationRevision(
-    entry: CompositionEntry,
-    packet: PreparedRenderPublication['packet'],
-  ): void {
-    if (
-      packet.assets.length > 0 ||
-      packet.assetPatches.length > 0 ||
-      packet.materials.length > 0 ||
-      packet.retiredAssets.length > 0
-    )
-      entry.assetRevision++;
-    entry.publicationRevision = packet.revision;
   }
   /**
    * Observe the source Worlds into the shared composition. The Render World
@@ -1475,7 +1427,9 @@ export class SceneComposition {
     buildCandidateFrame: (request: PersistentRenderCandidateRequest) => ExtractedFrame,
     lease: RenderReadLease,
   ): SceneObservation {
-    return this.observeSource(() => this.extractSources(world, assets, buildCandidateFrame, lease));
+    return this.withSourceEdit(false, () =>
+      this.extractSources(world, assets, buildCandidateFrame, lease),
+    );
   }
   private extractSources(
     world: World,
@@ -1483,7 +1437,7 @@ export class SceneComposition {
     buildCandidateFrame: (request: PersistentRenderCandidateRequest) => ExtractedFrame,
     lease: RenderReadLease,
   ): SceneObservation {
-    this.adoptionWork.clear();
+    this.discardAdoption();
     this.retireFailedInputArena();
     this.worldEntitiesScanned = 0;
     this.sceneTableUploadBytes = 0;
@@ -1492,13 +1446,15 @@ export class SceneComposition {
     let materialUpdates = adopted.materialUpdates;
     const assetsChanged = adopted.changed;
     const entry = this.composition;
-    if (entry === undefined || !sameCompositionInputs(entry, world, lease))
+    if (entry === undefined || entry.source.world !== world || entry.readLease !== lease)
       return this.reconcileComposition(world, buildCandidateFrame, lease);
     const before = entry.projection.observedRows;
     const changes = this.observeCompositionChanges(entry, world, lease);
-    for (const entityKey of changes.changedEntities) entry.pendingRenderableEntities.add(entityKey);
+    changes.changedEntities.forEach((key) => {
+      entry.pendingRenderableEntities.add(key);
+    });
     let resourceFrame: ExtractedFrame;
-    let applied: AppliedCompositionChanges | undefined;
+    let applied: ReturnType<SceneComposition['applyCompositionChanges']> | undefined;
     try {
       const hasWork =
         changes.changedEntities.size > 0 ||
@@ -1524,7 +1480,10 @@ export class SceneComposition {
         );
       }
     } catch (cause) {
-      retainObservedTransforms(entry, changes.transformSpans);
+      changes.transformSpans.forEach((span) => {
+        for (const entity of span.entities)
+          if (entry.projection.has(entity)) entry.pendingRenderableEntities.add(entity);
+      });
       throw cause;
     }
     const changedDelta = applied?.delta;
@@ -1532,7 +1491,7 @@ export class SceneComposition {
     else replaceSlotAssetClosures(entry, changedDelta);
     this.resourceFrameRoots = undefined;
     this.fenceResourceFrame(entry.assetClosure, resourceFrame);
-    this.adoptionWork.skin.push({ kind: 'initialize', entry });
+    this.queueSkin(entry, () => this.skinAdoption.initializeJoints(entry));
     const stage = this.stage(entry, {
       change: {
         retired: applied?.retired ?? [],
@@ -1555,40 +1514,30 @@ export class SceneComposition {
   }
 
   /** Read each World's change evidence into one frame's requested identities and spans. */
-  private observeCompositionChanges(
-    entry: CompositionEntry,
-    world: World,
-    lease: RenderReadLease,
-  ): CompositionChanges {
-    const changes: CompositionChanges = {
-      changedEntities: new Set(entry.pendingRenderableEntities),
-      contentChanged: new Set(entry.pendingRenderableEntities),
+  private observeCompositionChanges(entry: CompositionEntry, world: World, lease: RenderReadLease) {
+    const changed = new Set(entry.pendingRenderableEntities);
+    const content = new Set(entry.pendingRenderableEntities);
+    const changes: {
+      readonly changedEntities: Set<number>;
+      readonly contentChanged: Set<number>;
+      nextReadVersion: RenderReadVersion | undefined;
+      sourceChange: RenderSourceChanges | undefined;
+      readonly removedSlots: RenderSceneSlot[];
+      readonly transformSpans: PresentationSpan[];
+    } = {
+      changedEntities: changed,
+      contentChanged: content,
       nextReadVersion: entry.readVersion,
       sourceChange: undefined,
       removedSlots: [],
       transformSpans: [],
     };
-    this.observeWorldChanges(entry, world, lease, changes);
-    return changes;
-  }
-
-  private observeWorldChanges(
-    entry: CompositionEntry,
-    world: World,
-    lease: RenderReadLease,
-    changes: CompositionChanges,
-  ): void {
     const source = entry.sourceState;
     const version = entry.readVersion;
-    if (source === undefined || version === undefined) return;
+    if (source === undefined || version === undefined) return changes;
     const read = lease.readChanges(version);
     changes.nextReadVersion = read.version;
-    const changed = changes.changedEntities;
-    const content = changes.contentChanged;
-    if (changed === undefined || content === undefined) return;
-    if (version.structureEpoch !== read.version.structureEpoch) {
-      this.activeEntityEpoch += 1;
-    }
+    if (version.structureEpoch !== read.version.structureEpoch) this.activeEntityEpoch += 1;
     const observed = readRenderSourceChanges(
       world,
       source,
@@ -1604,59 +1553,55 @@ export class SceneComposition {
     );
     changes.sourceChange = observed;
     this.worldEntitiesScanned += observed.batch.scannedRows;
-    this.reconcileSourceIdentities(entry, observed, changes);
-    for (const entity of content) changed.add(entity);
-    const query = entry.transformQuery;
-    if (query === undefined) return;
-    collectPresentationTransformSpans(
-      world,
-      query,
-      changes.transformSpans,
-      entry.skin === undefined
-        ? undefined
-        : (entities) => {
-            this.adoptionWork.skin.push({ kind: 'joints', entry, entities });
-          },
-    );
-  }
-  /** Both local admission and Worker publication consume the same source change facts. */
-  private reconcileSourceIdentities(
-    entry: CompositionEntry,
-    source: RenderSourceChanges,
-    changes: CompositionChanges,
-  ): void {
-    const changed = changes.changedEntities;
-    const content = changes.contentChanged;
-    if (changed === undefined || content === undefined) return;
-    const observed = source.changes;
-    for (const entity of observed.removed) {
+    for (const entity of observed.changes.removed) {
       const slot = entry.projection.slot(entity);
       if (slot !== undefined) changes.removedSlots.push(slot);
       changed.add(entity);
     }
-    if (entry.skin !== undefined && observed.retiredTransforms.size > 0)
-      this.adoptionWork.skin.push({
-        kind: 'joints',
-        entry,
-        entities: [...observed.retiredTransforms],
-      });
+    if (entry.skin !== undefined && observed.changes.retiredTransforms.size > 0) {
+      const retired = [...observed.changes.retiredTransforms];
+      this.queueSkin(entry, () => this.skinAdoption.joints(entry, retired));
+    }
+    for (const entity of content) changed.add(entity);
+    if (entry.transformQuery !== undefined)
+      collectPresentationTransformSpans(
+        world,
+        entry.transformQuery,
+        changes.transformSpans,
+        entry.skin === undefined
+          ? undefined
+          : (entities) => this.queueSkin(entry, () => this.skinAdoption.joints(entry, entities)),
+      );
+    return changes;
   }
   /** Publish requested identities through the partial producer and apply the resulting delta. */
   private applyCompositionChanges(
     entry: CompositionEntry,
     world: World,
-    changes: CompositionChanges,
+    changes: ReturnType<SceneComposition['observeCompositionChanges']>,
     publishedEntities: Set<number>,
     partial: ExtractedFrame | undefined,
-  ): AppliedCompositionChanges {
+  ) {
     const { changedEntities, removedSlots, transformSpans } = changes;
-    const operations: RenderSceneOperation[] = [];
-    for (const slot of removedSlots) {
-      operations.push({ kind: 'remove', entityKey: slot.entityKey });
-    }
-    this.validateOrdinarySourceRows(world, partial);
+    const operations: RenderSceneOperation[] = removedSlots.map((slot) => ({
+      kind: 'remove',
+      entityKey: slot.entityKey,
+    }));
+    for (const row of partial?.renderables ?? [])
+      for (const task of this.stagedSources)
+        if (task.ownsIn(world, row.entityKey))
+          throw new StagedMeshSourceError({ reason: 'collision' });
     for (const snapshot of partial?.renderables ?? []) {
-      operations.push(partialUpdateOperation(entry, changes, snapshot));
+      const contentChanged =
+        entry.projection.slot(snapshot.entityKey) === undefined ||
+        changes.contentChanged.has(snapshot.entityKey);
+      operations.push({
+        kind: 'update',
+        entityKey: snapshot.entityKey,
+        ...(contentChanged || snapshot.instances === undefined
+          ? { snapshot }
+          : { instances: snapshot.instances }),
+      });
       publishedEntities.add(snapshot.entityKey);
     }
     // This synchronous query owns the source World's borrowed numeric columns.
@@ -1664,22 +1609,22 @@ export class SceneComposition {
       operations.length === 0
         ? entry.projection.applyPresentationSpans(transformSpans)
         : entry.projection.apply(operations, transformSpans, world);
-    this.adoptionWork.skin.push({ kind: 'rows', entry, delta: changedDelta });
+    this.queueSkin(entry, () => this.skinAdoption.apply(entry, changedDelta));
     this.queueInstanceSettlement(world, changedDelta, partial);
     if (partial !== undefined || removedSlots.length > 0)
       refreshHiddenEntityReports(entry, world, changedEntities, partial);
-    const unpublished = settleRequestedIdentities(entry, world, changedEntities, publishedEntities);
-    const newlyUnavailable = updateUnavailableSlots(
+    const { unpublished, newlyUnavailable } = settleRequestedSlots(
       entry,
+      world,
       changedEntities,
       publishedEntities,
       changedDelta,
     );
-    this.deltaFrames +=
+    if (
       changedDelta.created + changedDelta.updated + changedDelta.removed + changedDelta.recreated >
       0
-        ? 1
-        : 0;
+    )
+      this.deltaFrames += 1;
     this.transformUpdates += changedDelta.updated;
     // An unpublished requested identity keeps its CPU slot but stops
     // submitting stale dispatch. Every published renderable replaces its slot
@@ -1717,13 +1662,6 @@ export class SceneComposition {
     return { ordinary: ordinary ?? requested, fulfilled };
   }
 
-  private validateOrdinarySourceRows(world: World, partial: ExtractedFrame | undefined): void {
-    for (const row of partial?.renderables ?? [])
-      for (const task of this.stagedSources)
-        if (task.ownsIn(world, row.entityKey))
-          throw new StagedMeshSourceError({ reason: 'collision' });
-  }
-
   /** Removed slots and published rows release or accept their Instances collections. */
   private queueInstanceSettlement(
     world: World,
@@ -1731,21 +1669,15 @@ export class SceneComposition {
     partial: ExtractedFrame | undefined,
   ): void {
     if (this.options.instanceCollections === undefined) return;
-    const work = this.adoptionWork.instances;
-    for (const slot of delta.removedSlots) {
-      if (world !== undefined) work.push({ kind: 'release', world, entityKey: slot.entityKey });
-    }
+    for (const slot of delta.removedSlots)
+      this.instanceWork.push((collections) => collections.release(world, slot.entityKey));
     for (const snapshot of partial?.renderables ?? []) {
-      if (world === undefined) continue;
-      if (snapshot.instances === undefined)
-        work.push({ kind: 'release', world, entityKey: snapshot.entityKey });
-      else
-        work.push({
-          kind: 'accept',
-          world,
-          entityKey: snapshot.entityKey,
-          instances: snapshot.instances,
-        });
+      const instances = snapshot.instances;
+      this.instanceWork.push(
+        instances === undefined
+          ? (collections) => collections.release(world, snapshot.entityKey)
+          : (collections) => collections.accept(world, snapshot.entityKey, instances),
+      );
     }
   }
   private reconcileComposition(
@@ -1768,34 +1700,27 @@ export class SceneComposition {
     this.invalidate();
     const source = worldRenderResources(world);
     const projection = new RenderScene(source);
-    const materialDispatch = new MaterialDispatch((handle, geometry, vertexColor) =>
-      this.prepareMeshMaterial(source, handle, geometry, vertexColor, this.sourceAssets),
-    );
     const delta = this.reconcileRows(projection, candidateFrame.renderables, world);
-    const assetClosure = this.reconcileAssetClosure(world, candidateFrame);
-    const entry: CompositionEntry = {
-      token: {},
-      source,
-      projection,
+    const assetClosure =
+      world.assets === undefined ? undefined : new SceneAssetClosure(world.assets);
+    for (const row of candidateFrame.renderables)
+      assetClosure?.replace(row.entityKey, renderableAssetRoots(row));
+    this.resourceFrameRoots = undefined;
+    this.fenceResourceFrame(assetClosure, candidateFrame);
+    const entry = this.createCompositionEntry(source, projection, true, {
       assetClosure,
-      assetRevision: 0,
-      topology: new BatchTopology(),
       hiddenEntityReports: candidateFrame.hiddenEntityReports,
       readLease: lease,
-      publicationRevision: undefined,
       readVersion: lease.captureVersion(),
       transformQuery: createGlobalTransformChangeQuery(world),
       sourceState,
-      materialDispatch,
-      skin: undefined,
-      pendingRenderableEntities: new Set(),
-      unavailableSlots: new FrameSet(),
-      probeProjection: new ProbeBlendSceneProjection(),
-    };
+    });
     this.composition = entry;
     if (candidateFrame.renderables.some((snapshot) => snapshot.skinBinding !== undefined))
-      this.adoptionWork.skin.push({ kind: 'baseline', entry });
-    this.adoptionWork.skin.push({ kind: 'initialize', entry });
+      this.queueSkin(entry, () =>
+        this.skinAdoption.apply(entry, sceneSnapshotDelta(entry.projection.slotsSnapshot())),
+      );
+    this.queueSkin(entry, () => this.skinAdoption.initializeJoints(entry));
     const stage = this.stage(entry, {
       change: {
         retired: [],
@@ -1825,50 +1750,28 @@ export class SceneComposition {
   ): RenderSceneApplyResult {
     const desired = new Set(renderables.map((snapshot) => snapshot.entityKey));
     const operations: RenderSceneOperation[] = [];
-    for (const slot of projection.slotsSnapshot()) {
-      if (!desired.has(slot.entityKey)) {
+    for (const slot of projection.slotsSnapshot())
+      if (!desired.has(slot.entityKey))
         operations.push({ kind: 'remove', entityKey: slot.entityKey });
-      }
-    }
-    for (const snapshot of renderables) {
-      operations.push({
-        kind: 'update',
-        entityKey: snapshot.entityKey,
-        snapshot,
-      });
-    }
+    for (const snapshot of renderables)
+      operations.push({ kind: 'update', entityKey: snapshot.entityKey, snapshot });
     const delta = projection.apply(operations);
     if (this.options.instanceCollections !== undefined) {
-      const work = this.adoptionWork.instances;
       for (const snapshot of renderables) {
-        if (world !== undefined && snapshot.instances !== undefined)
-          work.push({
-            kind: 'accept',
-            world,
-            entityKey: snapshot.entityKey,
-            instances: snapshot.instances,
-          });
+        const instances = snapshot.instances;
+        if (instances !== undefined)
+          this.instanceWork.push((collections) =>
+            collections.accept(world, snapshot.entityKey, instances),
+          );
       }
-      const collections = new Set<import('../instances').InstanceCollectionId>();
+      const collections = new Set<InstanceCollectionId>();
       for (const slot of projection.slotsSnapshot()) {
         const id = slotContent(slot).instances?.collectionId;
         if (id !== undefined) collections.add(id);
       }
-      work.push({ kind: 'retain', ids: collections });
+      this.instanceWork.push((store) => store.retain(collections));
     }
     return delta;
-  }
-
-  private reconcileAssetClosure(
-    world: World,
-    candidateFrame: ExtractedFrame,
-  ): SceneAssetClosure | undefined {
-    const closure = world.assets === undefined ? undefined : new SceneAssetClosure(world.assets);
-    for (const row of candidateFrame.renderables)
-      closure?.replace(row.entityKey, renderableAssetRoots(row));
-    this.resourceFrameRoots = undefined;
-    this.fenceResourceFrame(closure, candidateFrame);
-    return closure;
   }
   /** Each view adds its resource roots to this frame's accepted source closure. */
   private fenceResourceFrame(closure: SceneAssetClosure | undefined, frame: ExtractedFrame): void {
@@ -1885,25 +1788,26 @@ export class SceneComposition {
     this.fenceResourceFrame(this.composition?.assetClosure, frame);
   }
 
+  private teardownComposition(entry: CompositionEntry | undefined): SkinSceneInputs | undefined {
+    this.releaseMaterialSources();
+    const skin = entry?.skin;
+    if (entry !== undefined) {
+      entry.skin = undefined;
+      entry.projection.dispose();
+      if ([...this.stagedSources].some((task) => task.belongsTo(entry)))
+        entry.topology.rebuild(entry.projection.slotsSnapshot());
+    }
+    this.pendingStage = undefined;
+    this.composition = this.latest = this.passes = undefined;
+    this.activeEntityEpoch += 1;
+    return skin;
+  }
+
   /** Drop the composition; every view re-derives its state from the next advance. */
   invalidate(): void {
-    const previous = this.composition;
-    this.releaseMaterialSources();
-    const skin = this.composition?.skin;
-    if (this.composition !== undefined) this.composition.skin = undefined;
-    // Owned rows leave with their composition.
-    this.composition?.projection.dispose();
-    this.retireSourceScope(previous);
-    this.composition = undefined;
-    this.latest = undefined;
-    this.passes = undefined;
+    const skin = this.teardownComposition(this.composition);
     this.consumedRevision = undefined;
-    this.materialSnapshotCaches.clear();
-    this.planarDemand = undefined;
-    this.terrainSources.clear();
-    this.glyphSources.clear();
-    this.tilemapSources.clear();
-    this.activeEntityEpoch += 1;
+    this.clearSourceCaches();
     this.lastResyncReason = 'explicit-invalidate';
     skin?.dispose();
   }
@@ -1924,45 +1828,33 @@ export class SceneComposition {
     }
     this.materialSnapshotCaches.clear();
     this.planarDemand = undefined;
-    this.terrainSources.detach(worldRenderResources(world));
-    this.glyphSources.detach(worldRenderResources(world));
-    this.tilemapSources.detach(worldRenderResources(world));
-    this.options.terrainLayers?.detach(worldRenderResources(world));
-    const detachedComposition =
-      this.composition?.source === worldRenderResources(world) ? this.composition : undefined;
-    const skin = detachedComposition?.skin;
-    if (detachedComposition !== undefined) {
-      this.releaseMaterialSources();
-      detachedComposition.skin = undefined;
-      detachedComposition.projection.dispose();
-      this.retireSourceScope(detachedComposition);
-      this.composition = undefined;
-      this.latest = undefined;
-      this.passes = undefined;
-      this.activeEntityEpoch += 1;
-    }
+    const scope = worldRenderResources(world);
+    for (const source of this.derivedSources) source.detach(scope);
+    this.options.terrainLayers?.detach(scope);
+    const detachedComposition = this.composition?.source === scope ? this.composition : undefined;
+    const skin =
+      detachedComposition === undefined ? undefined : this.teardownComposition(detachedComposition);
     if (this.gpuOwner === world || this.gpuOwner === detachedComposition?.token) {
-      // The GPU Scene is renderer-owned. A frame graph recorded for the current
-      // device may retain its table bindings after a World detaches, while the
-      // next attached composition can rebuild the same tables in place. Keep
-      // that single scene resident until device replacement or renderer
-      // disposal; retiring it here lets a reused graph submit destroyed buffers.
       this.gpuOwner = undefined;
       this.gpuStatus = this.gpuScene === undefined ? 'inactive' : 'resident';
     }
     skin?.dispose();
   }
 
-  /** Drop only device-owned tables; the CPU projection remains the recovery authority. */
-  resetGpuForRecover(): void {
-    this.releaseMaterialSources();
+  private clearGpu(status: typeof this.gpuStatus, clearDevice = false): void {
     const scene = this.gpuScene,
       device = this.gpuDevice;
     this.gpuScene = undefined;
     this.gpuOwner = undefined;
-    this.gpuDevice = undefined;
-    this.gpuStatus = this.options.getDevice === undefined ? 'inactive' : 'rebuild-pending';
+    if (clearDevice) this.gpuDevice = undefined;
+    this.gpuStatus = status;
     this.retireGpuScene(scene, device);
+  }
+
+  /** Drop only device-owned tables; the CPU projection remains the recovery authority. */
+  resetGpuForRecover(): void {
+    this.releaseMaterialSources();
+    this.clearGpu(this.options.getDevice === undefined ? 'inactive' : 'rebuild-pending', true);
   }
 
   /**
@@ -1970,62 +1862,23 @@ export class SceneComposition {
    * A failure retires the whole composition and rethrows its cause.
    */
   adoptSkinInputs(): void {
-    const work = this.adoptionWork.skin;
-    this.adoptionWork.skin = [];
-    for (const op of work) {
-      const entry = op.entry;
-      if (entry !== this.composition) continue;
-      switch (op.kind) {
-        case 'rows':
-          this.skinAdoption.apply(entry, op.delta);
-          break;
-        case 'baseline':
-          this.skinAdoption.apply(entry, sceneSnapshotDelta(entry.projection.slotsSnapshot()));
-          break;
-        case 'joints':
-          this.skinAdoption.joints(entry, op.entities);
-          break;
-        case 'initialize':
-          this.skinAdoption.initializeJoints(entry);
-          break;
-        case 'published':
-          this.skinAdoption.published(
-            entry,
-            op.baseline,
-            op.retired,
-            op.rows,
-            op.entities,
-            op.transforms,
-          );
-          break;
-      }
-    }
+    const work = this.skinWork;
+    this.skinWork = [];
+    for (const op of work) if (op.entry === this.composition) op.run();
   }
 
   /** Settle this frame's accepted Instances collections (the `instance-collections` system). */
   adoptInstanceCollections(): void {
-    const work = this.adoptionWork.instances;
-    this.adoptionWork.instances = [];
+    const work = this.instanceWork;
+    this.instanceWork = [];
     const collections = this.options.instanceCollections;
-    if (collections === undefined) return;
-    for (const op of work) {
-      switch (op.kind) {
-        case 'release':
-          collections.release(op.world, op.entityKey);
-          break;
-        case 'accept':
-          collections.accept(op.world, op.entityKey, op.instances);
-          break;
-        case 'retain':
-          collections.retain(op.ids);
-          break;
-      }
-    }
+    if (collections !== undefined) for (const op of work) op(collections);
   }
 
   /** Drop adoption a failed or skipped scene step queued. */
   discardAdoption(): void {
-    this.adoptionWork.clear();
+    this.skinWork = [];
+    this.instanceWork = [];
   }
 
   /** Record that a Skin adoption failure retires the composition. */
@@ -2036,52 +1889,22 @@ export class SceneComposition {
   }
 
   dispose(): void {
-    const previous = this.composition;
-    this.releaseMaterialSources();
     this.assetConsumers.clear();
-    const skin = this.composition?.skin;
-    if (this.composition !== undefined) this.composition.skin = undefined;
-    this.composition?.projection.dispose();
-    this.retireSourceScope(previous);
-    this.composition = undefined;
-    this.latest = undefined;
-    this.passes = undefined;
+    const skin = this.teardownComposition(this.composition);
     this.assetObserver?.observer.dispose();
     this.assetObserver = undefined;
-    this.retireGpuScene(this.gpuScene);
-    this.gpuScene = undefined;
-    this.gpuOwner = undefined;
-    this.gpuDevice = undefined;
-    this.gpuStatus = 'inactive';
-    this.materialSnapshotCaches.clear();
-    this.planarDemand = undefined;
-    this.terrainSources.clear();
-    this.glyphSources.clear();
-    this.tilemapSources.clear();
-    this.activeEntityEpoch += 1;
+    this.clearGpu('inactive', true);
+    this.clearSourceCaches();
     const arena = this.numericArena;
     this.numericArena = undefined;
-    let failure: unknown = this.drainStagedSources();
-    try {
-      skin?.dispose();
-    } catch (cause) {
-      failure =
-        failure === undefined
-          ? cause
-          : new AggregateError([failure, cause], 'Staged source and Skin retirement failed', {
-              cause: failure,
-            });
-    }
-    try {
-      arena?.dispose();
-    } catch (cause) {
-      if (failure !== undefined)
-        throw new AggregateError([failure, cause], 'Skin and numeric arena retirement failed', {
-          cause: failure,
-        });
-      throw cause;
-    }
-    if (failure !== undefined) throw failure;
+    const stagedFailure = this.drainStagedSources();
+    runAllSteps('Skin and numeric arena retirement failed', [
+      () => {
+        if (stagedFailure !== undefined) throw stagedFailure;
+      },
+      () => skin?.dispose(),
+      () => arena?.dispose(),
+    ]);
   }
 
   private retireGpuScene(scene: GpuScene | undefined, device = this.gpuDevice): void {
@@ -2129,11 +1952,11 @@ export class SceneComposition {
         ? entry.projection.cullingWorldBoundsAt(slot)
         : this.skinQueryBounds(entry, slot);
     if (bounds === undefined) return undefined;
-    for (const axis of [0, 1, 2] as const) {
+    for (let axis = 0; axis < 3; axis++) {
       if (
         !Number.isFinite(bounds.min[axis]) ||
         !Number.isFinite(bounds.max[axis]) ||
-        bounds.min[axis] > bounds.max[axis]
+        (bounds.min[axis] as number) > (bounds.max[axis] as number)
       )
         return undefined;
     }
@@ -2184,8 +2007,10 @@ export class SceneComposition {
       changeJournalBackingBytes: entry?.projection.changeJournalBackingBytes ?? 0,
       ...(entry === undefined
         ? {}
-        : { instanceBoundsCache: entry.projection.instanceBoundsStatistics() }),
-      ...(entry === undefined ? {} : { probeBlend: entry.probeProjection.inspect() }),
+        : {
+            instanceBoundsCache: entry.projection.instanceBoundsStatistics(),
+            probeBlend: entry.probeProjection.inspect(),
+          }),
       topology:
         entry?.topology.inspect() ??
         ({
@@ -2273,13 +2098,10 @@ export class SceneComposition {
     return ok(undefined);
   }
 
-  private inspectGpu(): PersistentGpuSceneInspection {
-    if (this.gpuStatus === 'resident' && this.gpuScene !== undefined) {
-      return { status: 'resident', ...this.gpuScene.inspect() };
-    }
-    if (this.gpuStatus === 'rebuild-pending') return { status: 'rebuild-pending' };
-    if (this.gpuStatus === 'error') return { status: 'error' };
-    return { status: 'inactive' };
+  private inspectGpu(): PersistentRenderSceneInspection['gpu'] {
+    return this.gpuStatus === 'resident' && this.gpuScene !== undefined
+      ? { status: 'resident', ...this.gpuScene.inspect() }
+      : { status: this.gpuStatus === 'resident' ? 'inactive' : this.gpuStatus };
   }
 
   /** Internal topology fact; the renderer does not expose demand as public API. */
@@ -2292,18 +2114,16 @@ export class SceneComposition {
     );
   }
 
-  /** Validate the whole source domain before publishing an actual Pass query. */
   /**
    * The Pass query of the latest step. Each query is one dispatch-entry
    * generation, so every view of a frame reads this one list instead of
    * re-querying.
    */
   materialPasses(entry: CompositionEntry): DispatchList {
-    const passes = this.passes;
-    if (passes === undefined || passes.entry !== entry)
+    if (this.passes === undefined || this.passes.entry !== entry)
       throw new Error('Material Passes are read from the composition step that queried them');
-    assertRenderResidencySelection(passes.selection);
-    return passes.list;
+    assertRenderResidencySelection(this.passes.selection);
+    return this.passes.list;
   }
 
   /** `render-material-passes`: the step's one Pass query; the GPU Scene sync uploads its rows. */
@@ -2320,11 +2140,10 @@ export class SceneComposition {
 
   /** The batch plan of the latest step; every view of a frame reads this one plan. */
   batchPlan(entry: CompositionEntry): SubmissionPlan {
-    const plan = this.plan;
-    if (plan === undefined || plan.entry !== entry)
+    if (this.plan === undefined || this.plan.entry !== entry)
       throw new Error('The batch plan is read from the composition step that planned it');
-    assertRenderResidencySelection(plan.selection);
-    return plan.plan;
+    assertRenderResidencySelection(this.plan.selection);
+    return this.plan.plan;
   }
 
   private queryMaterialPassList(
@@ -2345,17 +2164,14 @@ export class SceneComposition {
         this.composition !== entry ||
         entry.source !== scope ||
         this.materialContextKey !== context ||
-        entry.projection.revisionValue() !== revision
-      )
-        throw new Error('Scene source changed during Pass query');
-      if (records?.currentRevision !== assets)
-        throw new Error('Scene assets changed during Pass query');
-      if (
+        entry.projection.revisionValue() !== revision ||
         scope.revision !== publication ||
         (scope.world === undefined && scope.revision !== entry.publicationRevision) ||
         (scope.world !== undefined && readMutationEpoch(scope.world) !== epoch)
       )
         throw new Error('Scene source changed during Pass query');
+      if (records?.currentRevision !== assets)
+        throw new Error('Scene assets changed during Pass query');
       const world = scope.world;
       if (world !== undefined && !entered) {
         const pending = (
@@ -2377,30 +2193,26 @@ export class SceneComposition {
   projectProbes(entry: CompositionEntry, frame: ExtractedFrame): void {
     const probes = frame.lightProbes;
     if (!probes?.length && !entry.probeProjection.hasLocalInputs()) return;
-    const sky =
-      frame.skylight === undefined
-        ? {
-            available: false,
-            irradiance: [0, 0, 0] as const,
-            fallbackReason: 'no-skylight',
-          }
-        : {
-            available: true,
-            identity: `skylight:${frame.skylight.entityHandle}`,
-            sourceKey:
-              frame.skylight.equirectHandle > 0
-                ? `equirect:${frame.skylight.equirectHandle}`
-                : `skylight:${frame.skylight.entityHandle}`,
-            irradiance: [
-              frame.skylight.color[0] * frame.skylight.intensity,
-              frame.skylight.color[1] * frame.skylight.intensity,
-              frame.skylight.color[2] * frame.skylight.intensity,
-            ] as [number, number, number],
-          };
+    const s = frame.skylight;
     entry.probeProjection.apply({
       objects: entry.projection.slotsSnapshot(),
       probes: probes ?? [],
-      sky,
+      sky:
+        s === undefined
+          ? { available: false, irradiance: [0, 0, 0] as const, fallbackReason: 'no-skylight' }
+          : {
+              available: true,
+              identity: `skylight:${s.entityHandle}`,
+              sourceKey:
+                s.equirectHandle > 0
+                  ? `equirect:${s.equirectHandle}`
+                  : `skylight:${s.entityHandle}`,
+              irradiance: [
+                s.color[0] * s.intensity,
+                s.color[1] * s.intensity,
+                s.color[2] * s.intensity,
+              ] as [number, number, number],
+            },
     });
   }
 
@@ -2420,24 +2232,10 @@ export class SceneComposition {
       this.sceneTableUploadBytes = acquired.uploadBytes;
       return;
     }
+    const journal = projection.slotsSnapshot().journal;
     const result = acquired.scene.sync(
       {
-        ...(delta ?? {
-          created: 0,
-          updated: 0,
-          removed: 0,
-          recreated: 0,
-          ignoredLateUpdates: 0,
-          createdSlots: [],
-          updatedSlots: [],
-          contentUpdatedSlots: [],
-          instanceUpdatedSlots: [],
-          removedSlots: [],
-          recreatedSlots: [],
-          previous: new Map(),
-          resynced: 0,
-          ...sceneJournal(projection),
-        }),
+        ...(delta ?? { ...EMPTY_APPLY, ...(journal === undefined ? {} : { journal }) }),
         ...(materialUpdates === undefined ? {} : { materialUpdates }),
         meshes: projection.meshFrame(),
         materials,
@@ -2460,94 +2258,56 @@ export class SceneComposition {
   ):
     | { readonly scene: GpuScene; readonly rebuilt: boolean; readonly uploadBytes: number }
     | undefined {
-    const getDevice = this.options.getDevice;
-    if (getDevice === undefined) return undefined;
-    const device = getDevice();
-    if (this.gpuDevice !== undefined && this.gpuDevice !== device) {
-      this.retireGpuScene(this.gpuScene, this.gpuDevice);
-      this.gpuScene = undefined;
-      this.gpuOwner = undefined;
-      this.gpuStatus = 'rebuild-pending';
-    }
+    if (this.options.getDevice === undefined) return undefined;
+    const device = this.options.getDevice();
+    if (this.gpuDevice !== undefined && this.gpuDevice !== device) this.clearGpu('rebuild-pending');
     if (this.gpuStatus === 'error' && this.gpuDevice === device) return undefined;
-    if (this.gpuScene !== undefined && this.gpuOwner === owner) {
+    if (this.gpuScene !== undefined && this.gpuOwner === owner)
       return { scene: this.gpuScene, rebuilt: false, uploadBytes: 0 };
-    }
-    // A new device has no accepted temporal history. Cold flags come from
-    // the same current rows as initial extraction, independently of each view.
     const temporal = projection.gpuMotionReader(true);
-    if (this.gpuScene !== undefined && this.gpuDevice === device) {
-      // Composition rebuilds replace the CPU projection token, but the GPU
-      // table resource can be rebuilt in place. Keeping one scene identity
-      // avoids destroying buffers that cached frame graphs still reference
-      // and lets queue ordering preserve writes across the next submission.
-      const slots = projection.slotsSnapshot();
-      const rebuilt = this.gpuScene.sync(
-        { ...sceneSnapshotDelta(slots), meshes: projection.meshFrame(), materials },
-        temporal,
-        projection,
+    const reusing = this.gpuScene !== undefined && this.gpuDevice === device;
+    let scene = this.gpuScene;
+    if (!reusing) {
+      this.clearGpu(this.gpuStatus);
+      this.gpuDevice = device;
+      const created = GpuScene.create(
+        device,
+        Math.max(256, projection.slotCapacity),
+        this.options.shaderRegistry,
+        this.inputArena(),
       );
-      if (!rebuilt.ok) {
-        this.failGpu(rebuilt.error);
+      if (!created.ok) {
+        this.failGpu(created.error);
         return undefined;
       }
-      this.gpuOwner = owner;
-      this.gpuStatus = 'resident';
-      return { scene: this.gpuScene, rebuilt: true, uploadBytes: rebuilt.value.bytes };
+      scene = created.value.scene;
     }
-    this.retireGpuScene(this.gpuScene);
-    this.gpuScene = undefined;
-    this.gpuOwner = undefined;
-    this.gpuDevice = device;
-    const created = GpuScene.create(
-      device,
-      Math.max(256, projection.slotCapacity),
-      this.options.shaderRegistry,
-      this.inputArena(),
-    );
-    if (!created.ok) {
-      this.failGpu(created.error);
-      return undefined;
-    }
-    const scene = created.value.scene;
-    const slots = projection.slotsSnapshot();
-    const rebuilt = scene.sync(
-      { ...sceneSnapshotDelta(slots), meshes: projection.meshFrame(), materials },
+    const target = scene as GpuScene;
+    const rebuilt = target.sync(
+      {
+        ...sceneSnapshotDelta(projection.slotsSnapshot()),
+        meshes: projection.meshFrame(),
+        materials,
+      },
       temporal,
       projection,
     );
     if (!rebuilt.ok) {
-      scene.dispose();
+      if (!reusing) target.dispose();
       this.failGpu(rebuilt.error);
       return undefined;
     }
-    scene.inputs.activate();
-    this.gpuScene = scene;
+    if (!reusing) {
+      target.inputs.activate();
+      this.gpuScene = target;
+    }
     this.gpuOwner = owner;
     this.gpuStatus = 'resident';
-    return { scene, rebuilt: true, uploadBytes: rebuilt.value.bytes };
+    return { scene: target, rebuilt: true, uploadBytes: rebuilt.value.bytes };
   }
 
   private failGpu(error: RhiError): void {
-    this.retireGpuScene(this.gpuScene);
-    this.gpuScene = undefined;
-    this.gpuOwner = undefined;
-    this.gpuStatus = 'error';
+    this.clearGpu('error');
     this.options.onGpuError?.(error);
   }
-}
-
-/** Range-only evidence cannot change submeshes, so batch keys and membership stay intact. */
-function isMeshContentPatch(change: AssetChange): boolean {
-  return (
-    !change.removed &&
-    change.ranges.length > 0 &&
-    change.fields.every(
-      (field) =>
-        field === 'aabb' ||
-        field === 'collision' ||
-        field === 'distanceField' ||
-        field === 'cardLayout',
-    )
-  );
 }

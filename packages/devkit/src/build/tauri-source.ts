@@ -87,24 +87,19 @@ export const tauriLibrarySource = String.raw`use std::path::PathBuf;
 use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
 use tauri::Manager;
 mod storage;
-
 #[cfg(any(target_os = "windows", target_os = "android"))]
 mod asset_server;
 
-struct HostState {
-    report_dir: Option<PathBuf>,
-    report: Mutex<serde_json::Value>,
-    closing: AtomicBool,
-}
+struct HostState { report_dir: Option<PathBuf>, report: Mutex<serde_json::Value>, closing: AtomicBool }
 
 fn save(state: &HostState) -> Result<(), String> {
     if let Some(directory) = &state.report_dir {
-        std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-        let report = state.report.lock().map_err(|error| error.to_string())?;
-        let bytes = serde_json::to_vec_pretty(&*report).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+        let report = state.report.lock().map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec_pretty(&*report).map_err(|e| e.to_string())?;
         let pending = directory.join("report.pending.json");
-        std::fs::write(&pending, bytes).map_err(|error| error.to_string())?;
-        std::fs::rename(pending, directory.join("report.json")).map_err(|error| error.to_string())?;
+        std::fs::write(&pending, bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(pending, directory.join("report.json")).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -115,20 +110,15 @@ fn smoke_report(window: tauri::WebviewWindow, state: tauri::State<'_, HostState>
     #[cfg(target_os = "macos")]
     let phase = report["phase"].as_str().unwrap_or("").to_owned();
     #[cfg(target_os = "macos")]
-    let viewport = report["viewport"]["innerWidth"].as_f64()
-        .zip(report["viewport"]["innerHeight"].as_f64());
+    let viewport = report["viewport"]["innerWidth"].as_f64().zip(report["viewport"]["innerHeight"].as_f64());
     report["native"] = serde_json::json!({ "tauri": tauri::VERSION, "os": std::env::consts::OS, "arch": std::env::consts::ARCH });
-    *state.report.lock().map_err(|error| error.to_string())? = report;
+    *state.report.lock().map_err(|e| e.to_string())? = report;
     save(&state)?;
     #[cfg(target_os = "macos")]
-    if matches!(phase.as_str(), "document-loaded" | "ready" | "failed") {
-        capture_webview(&window, phase, viewport)?;
-    }
+    if matches!(phase.as_str(), "document-loaded" | "ready" | "failed") { capture_webview(&window, phase, viewport)?; }
     Ok(())
 }
 
-// WKWebView captures its own composited page without desktop recording access.
-// This also preserves an actual failed-startup image from an SSH-launched app.
 #[cfg(target_os = "macos")]
 fn capture_webview(window: &tauri::WebviewWindow, phase: String, viewport: Option<(f64, f64)>) -> Result<(), String> {
     use objc2::{AnyThread, MainThreadOnly};
@@ -140,9 +130,8 @@ fn capture_webview(window: &tauri::WebviewWindow, phase: String, viewport: Optio
         let native = &*(webview.inner() as *const WKWebView);
         let bounds = native.bounds();
         let configuration = WKSnapshotConfiguration::new(native.mtm());
-        // WKWebView bounds can include title-bar inset space outside the JS viewport.
-        let rect = match viewport.filter(|(width, height)| *width > 0.0 && *height > 0.0) {
-            Some((width, height)) => NSRect::new(bounds.origin, NSSize::new(width.min(bounds.size.width), height.min(bounds.size.height))),
+        let rect = match viewport.filter(|(w, h)| *w > 0.0 && *h > 0.0) {
+            Some((w, h)) => NSRect::new(bounds.origin, NSSize::new(w.min(bounds.size.width), h.min(bounds.size.height))),
             None => bounds,
         };
         configuration.setRect(rect);
@@ -151,34 +140,29 @@ fn capture_webview(window: &tauri::WebviewWindow, phase: String, viewport: Optio
             let result = (|| -> Result<String, String> {
                 let image = image.as_ref().ok_or_else(|| format!("WebView snapshot failed: {:?}", error.as_ref()))?;
                 let tiff = image.TIFFRepresentation().ok_or("WebView snapshot has no image bytes")?;
-                let bitmap = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &tiff)
-                    .ok_or("WebView snapshot cannot be decoded")?;
-                let png = bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
-                    .ok_or("WebView snapshot cannot be encoded")?;
+                let bitmap = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &tiff).ok_or("WebView snapshot cannot be decoded")?;
+                let png = bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()).ok_or("WebView snapshot cannot be encoded")?;
                 let name = format!("webview-{phase}.png");
                 let path = state.report_dir.as_ref().ok_or("smoke-not-enabled")?.join(&name);
-                std::fs::write(&path, png.as_bytes_unchecked()).map_err(|error| error.to_string())?;
+                std::fs::write(&path, png.as_bytes_unchecked()).map_err(|e| e.to_string())?;
                 eprintln!("[forgeax.tauri.snapshot] {}", path.display());
                 Ok(name)
             })();
             if let Ok(mut report) = state.report.lock() {
                 report["snapshotBounds"] = serde_json::json!({ "x": bounds.origin.x, "y": bounds.origin.y, "width": bounds.size.width, "height": bounds.size.height });
                 report["snapshotRect"] = serde_json::json!({ "x": rect.origin.x, "y": rect.origin.y, "width": rect.size.width, "height": rect.size.height });
-                match result {
-                    Ok(name) => report["snapshot"] = name.into(),
-                    Err(error) => report["snapshotError"] = error.into(),
-                }
+                match result { Ok(name) => report["snapshot"] = name.into(), Err(err) => report["snapshotError"] = err.into() }
             }
             let _ = save(&state);
         });
         native.takeSnapshotWithConfiguration_completionHandler(Some(&configuration), &callback);
-    }).map_err(|error| error.to_string())
+    }).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn finish_close(app: tauri::AppHandle, state: tauri::State<'_, HostState>, error: Option<String>) -> Result<(), String> {
     {
-        let mut report = state.report.lock().map_err(|error| error.to_string())?;
+        let mut report = state.report.lock().map_err(|e| e.to_string())?;
         report["phase"] = "closed".into();
         report["cleanup"] = if error.is_none() { "completed" } else { "failed" }.into();
         if let Some(reason) = &error { report["closeError"] = reason.clone().into(); }
@@ -189,54 +173,33 @@ fn finish_close(app: tauri::AppHandle, state: tauri::State<'_, HostState>, error
 }
 
 #[tauri::command]
-fn request_close(window: tauri::WebviewWindow) -> Result<(), String> {
-    window.close().map_err(|error| error.to_string())
-}
+fn request_close(window: tauri::WebviewWindow) -> Result<(), String> { window.close().map_err(|e| e.to_string()) }
 
-const CLOSE: &str = r#"(async () => {
-  let error = null;
-  try { await globalThis.__forgeaxTauriDispose?.(); }
-  catch (cause) { error = cause?.message ?? JSON.stringify(cause); }
-  await window.__TAURI__.core.invoke('finish_close', { error });
-})().catch(console.error);"#;
+const CLOSE: &str = r#"(async () => { let error = null; try { await globalThis.__forgeaxTauriDispose?.(); } catch (cause) { error = cause?.message ?? JSON.stringify(cause); } await window.__TAURI__.core.invoke('finish_close', { error }); })().catch(console.error);"#;
 
 const SMOKE: &str = r#"(() => {
-  const errors = [];
-  let permissionDenied;
-  let permissionProbe;
+  const errors = []; let permissionDenied, permissionProbe, enteredAt;
   addEventListener('error', event => errors.push(String(event.error?.stack ?? event.message ?? ('Resource failed: ' + event.target?.src))), true);
   addEventListener('securitypolicyviolation', event => errors.push('CSP ' + event.violatedDirective + ': ' + event.blockedURI));
   addEventListener('unhandledrejection', event => errors.push(String(event.reason?.stack ?? event.reason)));
   const started = performance.now();
-  let enteredAt;
   const uiText = root => [...root.querySelectorAll('*')].flatMap(node => node.shadowRoot ? [node.shadowRoot.textContent, ...uiText(node.shadowRoot)] : []).join('\n');
   const timer = setInterval(async () => {
     if (!window.__TAURI__?.core) return;
-    permissionProbe ??= window.__TAURI__.core.invoke('plugin:window|set_title', { label: 'main', title: 'Unauthorized title' })
-      .then(() => errors.push('undeclared native window permission was admitted'), error => { permissionDenied = String(error); });
-    const observation = globalThis.__forgeaxGameInspection?.renderer?.();
-    const completed = observation?.execution?.frame?.completed ?? 0;
+    permissionProbe ??= window.__TAURI__.core.invoke('plugin:window|set_title', { label: 'main', title: 'Unauthorized title' }).then(() => errors.push('undeclared native window permission was admitted'), error => { permissionDenied = String(error); });
+    const observation = globalThis.__forgeaxGameInspection?.renderer?.(), completed = observation?.execution?.frame?.completed ?? 0;
     if (document.documentElement.dataset.forgeaxInput === 'open' && enteredAt === undefined) enteredAt = completed;
-    const presented = enteredAt === undefined ? 0 : completed - enteredAt;
-    const ready = observation?.state === 'alive' && presented >= 60;
+    const presented = enteredAt === undefined ? 0 : completed - enteredAt, ready = observation?.state === 'alive' && presented >= 60;
     const startup = globalThis.__forgeaxStartup?.inspect?.();
     const fatal = startup?.phase === 'failed' && startup.recovery !== 'retrying' ? startup.diagnostics || startup.message : undefined;
     if (fatal && errors.length === 0) errors.push(fatal);
     if (!ready && errors.length === 0 && performance.now() - started < 90000) return;
-    clearInterval(timer);
-    await permissionProbe;
+    clearInterval(timer); await permissionProbe;
     let probe;
-    if (ready && globalThis.__forgeaxTauriSmokeProbe) {
-      try { probe = await globalThis.__forgeaxTauriSmokeProbe(); }
-      catch (error) { errors.push(String(error?.stack ?? error)); }
-    }
-    const report = { mode: 'tauri-webview', phase: ready ? 'ready' : 'failed', completed, presented, probe,
-      errors, observation, permissionDenied, userAgent: navigator.userAgent,
-      url: location.href, secureContext: isSecureContext,
-      viewport: { innerWidth, innerHeight, outerWidth, outerHeight, devicePixelRatio,
-        document: document.documentElement.getBoundingClientRect().toJSON(), body: document.body.getBoundingClientRect().toJSON() },
-      startup: { text: document.querySelector('#forgeax-loading')?.textContent, fatal: globalThis.__forgeaxStartup?.inspect?.().diagnostics,
-        scripts: [...document.scripts].map(script => ({ src: script.src, type: script.type })), inspection: typeof globalThis.__forgeaxGameInspection },
+    if (ready && globalThis.__forgeaxTauriSmokeProbe) { try { probe = await globalThis.__forgeaxTauriSmokeProbe(); } catch (error) { errors.push(String(error?.stack ?? error)); } }
+    const report = { mode: 'tauri-webview', phase: ready ? 'ready' : 'failed', completed, presented, probe, errors, observation, permissionDenied, userAgent: navigator.userAgent, url: location.href, secureContext: isSecureContext,
+      viewport: { innerWidth, innerHeight, outerWidth, outerHeight, devicePixelRatio, document: document.documentElement.getBoundingClientRect().toJSON(), body: document.body.getBoundingClientRect().toJSON() },
+      startup: { text: document.querySelector('#forgeax-loading')?.textContent, fatal: globalThis.__forgeaxStartup?.inspect?.().diagnostics, scripts: [...document.scripts].map(script => ({ src: script.src, type: script.type })), inspection: typeof globalThis.__forgeaxGameInspection },
       canvas: [...document.querySelectorAll('canvas')].map(canvas => ({ width: canvas.width, height: canvas.height })),
       ui: { count: document.querySelectorAll('#game-ui > *').length, text: uiText(document.querySelector('#game-ui') ?? document) },
       resources: performance.getEntriesByType('resource').map(entry => ({ name: entry.name, duration: entry.duration })) };
@@ -253,17 +216,12 @@ pub fn run() {
     let args: Vec<_> = std::env::args().collect();
     #[cfg(mobile)]
     let args: Vec<String> = Vec::new();
-    let smoke = args.iter().any(|argument| argument == "--smoke");
-    let report_dir = smoke.then(|| args.windows(2)
-        .find(|pair| pair[0] == "--report-dir")
-        .map(|pair| PathBuf::from(&pair[1])).unwrap_or_else(|| PathBuf::from("report")));
-    let probe = if smoke { args.windows(2).find(|pair| pair[0] == "--smoke-probe")
-        .map(|pair| std::fs::read_to_string(&pair[1]).expect("Smoke probe could not be read")) } else { None };
+    let smoke = args.iter().any(|a| a == "--smoke");
+    let report_dir = smoke.then(|| args.windows(2).find(|p| p[0] == "--report-dir").map(|p| PathBuf::from(&p[1])).unwrap_or_else(|| PathBuf::from("report")));
+    let probe = if smoke { args.windows(2).find(|p| p[0] == "--smoke-probe").map(|p| std::fs::read_to_string(&p[1]).expect("Smoke probe could not be read")) } else { None };
     let builder = tauri::Builder::default();
     #[cfg(target_os = "android")]
-    let builder = builder.register_uri_scheme_protocol(asset_server::PROTOCOL, |context, request| {
-        asset_server::protocol_response(context.app_handle(), request)
-    });
+    let builder = builder.register_uri_scheme_protocol(asset_server::PROTOCOL, |ctx, req| asset_server::protocol_response(ctx.app_handle(), req));
     builder
         .manage(HostState { report_dir, report: Mutex::new(serde_json::json!({ "phase": "launching" })), closing: AtomicBool::new(false) })
         .manage(storage::StorageState::default())
@@ -272,13 +230,7 @@ pub fn run() {
             if smoke {
                 eprintln!("[forgeax.tauri.page] {:?} {}", payload.event(), payload.url());
                 if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
-                    let _ = window.eval(r#"globalThis.__TAURI_INTERNALS__?.invoke('smoke_report', { report: {
-                        phase: 'document-loaded', url: location.href, visibility: document.visibilityState,
-                        tauriGlobal: !!globalThis.__TAURI__, ready: document.readyState,
-                        title: document.title, scripts: document.scripts.length,
-                        viewport: { innerWidth, innerHeight, devicePixelRatio },
-                        startupError: document.querySelector('#forgeax-fatal-details')?.textContent,
-                    } });"#);
+                    let _ = window.eval(r#"globalThis.__TAURI_INTERNALS__?.invoke('smoke_report', { report: { phase: 'document-loaded', url: location.href, visibility: document.visibilityState, tauriGlobal: !!globalThis.__TAURI__, ready: document.readyState, title: document.title, scripts: document.scripts.length, viewport: { innerWidth, innerHeight, devicePixelRatio }, startupError: document.querySelector('#forgeax-fatal-details')?.textContent } });"#);
                 }
             }
         })
@@ -289,8 +241,7 @@ pub fn run() {
             let url = asset_server::start(app)?;
             #[cfg(not(any(target_os = "windows", target_os = "android")))]
             let url = tauri::WebviewUrl::App("index.html".into());
-            let mut builder = tauri::WebviewWindowBuilder::new(app, "main", url)
-                .title(title).inner_size(1280.0, 800.0);
+            let mut builder = tauri::WebviewWindowBuilder::new(app, "main", url).title(title).inner_size(1280.0, 800.0);
             if let Some(source) = &probe { builder = builder.initialization_script(source); }
             if smoke { builder = builder.initialization_script(SMOKE); }
             let window = builder.build()?;
@@ -302,8 +253,7 @@ pub fn run() {
             window.on_window_event(move |event| {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
-                    let state = handle.state::<HostState>();
-                    if !state.closing.swap(true, Ordering::SeqCst) {
+                    if !handle.state::<HostState>().closing.swap(true, Ordering::SeqCst) {
                         if let Some(window) = handle.get_webview_window("main") {
                             if let Err(error) = window.eval(CLOSE) { eprintln!("ForgeAX Host close failed: {error}"); handle.exit(1); }
                         }
@@ -316,14 +266,9 @@ pub fn run() {
         .expect("Tauri WebView Host failed")
         .run(|app, event| {
             #[cfg(any(target_os = "windows", target_os = "android"))]
-            if matches!(event, tauri::RunEvent::Exit) {
-                if let Some(server) = app.try_state::<asset_server::ResourceServer>() { server.stop(); }
-            }
+            if matches!(event, tauri::RunEvent::Exit) { if let Some(s) = app.try_state::<asset_server::ResourceServer>() { s.stop(); } }
             #[cfg(desktop)]
-            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
-                api.prevent_exit();
-                if let Some(window) = app.get_webview_window("main") { let _ = window.close(); }
-            }
+            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event { api.prevent_exit(); if let Some(w) = app.get_webview_window("main") { let _ = w.close(); } }
         });
 }
 `;

@@ -35,27 +35,12 @@ function includeBox(
   candidate: ArrayLike<number>,
   initialized: boolean,
 ): boolean {
-  const minX = candidate[0] as number;
-  const minY = candidate[1] as number;
-  const minZ = candidate[2] as number;
-  const maxX = candidate[3] as number;
-  const maxY = candidate[4] as number;
-  const maxZ = candidate[5] as number;
-  if (!initialized) {
-    out[0] = minX;
-    out[1] = minY;
-    out[2] = minZ;
-    out[3] = maxX;
-    out[4] = maxY;
-    out[5] = maxZ;
-    return true;
+  for (let i = 0; i < 3; i += 1) {
+    const lo = candidate[i] as number;
+    const hi = candidate[i + 3] as number;
+    if (!initialized || lo < (out[i] as number)) out[i] = lo;
+    if (!initialized || hi > (out[i + 3] as number)) out[i + 3] = hi;
   }
-  if (minX < (out[0] ?? Number.POSITIVE_INFINITY)) out[0] = minX;
-  if (minY < (out[1] ?? Number.POSITIVE_INFINITY)) out[1] = minY;
-  if (minZ < (out[2] ?? Number.POSITIVE_INFINITY)) out[2] = minZ;
-  if (maxX > (out[3] ?? Number.NEGATIVE_INFINITY)) out[3] = maxX;
-  if (maxY > (out[4] ?? Number.NEGATIVE_INFINITY)) out[4] = maxY;
-  if (maxZ > (out[5] ?? Number.NEGATIVE_INFINITY)) out[5] = maxZ;
   return true;
 }
 
@@ -65,61 +50,39 @@ function transformAabb(
   local: ArrayLike<number>,
   matrix: ArrayLike<number>,
 ): boolean {
-  const minX = local[0] as number;
-  const minY = local[1] as number;
-  const minZ = local[2] as number;
-  const maxX = local[3] as number;
-  const maxY = local[4] as number;
-  const maxZ = local[5] as number;
-  const centerX = (minX + maxX) * 0.5;
-  const centerY = (minY + maxY) * 0.5;
-  const centerZ = (minZ + maxZ) * 0.5;
-  const extentX = (maxX - minX) * 0.5;
-  const extentY = (maxY - minY) * 0.5;
-  const extentZ = (maxZ - minZ) * 0.5;
+  const minX = local[0] as number,
+    minY = local[1] as number,
+    minZ = local[2] as number;
+  const maxX = local[3] as number,
+    maxY = local[4] as number,
+    maxZ = local[5] as number;
 
   if (isAffine(matrix)) {
-    const centerWorldX =
-      (matrix[0] as number) * centerX +
-      (matrix[4] as number) * centerY +
-      (matrix[8] as number) * centerZ +
-      (matrix[12] as number);
-    const centerWorldY =
-      (matrix[1] as number) * centerX +
-      (matrix[5] as number) * centerY +
-      (matrix[9] as number) * centerZ +
-      (matrix[13] as number);
-    const centerWorldZ =
-      (matrix[2] as number) * centerX +
-      (matrix[6] as number) * centerY +
-      (matrix[10] as number) * centerZ +
-      (matrix[14] as number);
-    const extentWorldX =
-      Math.abs(matrix[0] as number) * extentX +
-      Math.abs(matrix[4] as number) * extentY +
-      Math.abs(matrix[8] as number) * extentZ;
-    const extentWorldY =
-      Math.abs(matrix[1] as number) * extentX +
-      Math.abs(matrix[5] as number) * extentY +
-      Math.abs(matrix[9] as number) * extentZ;
-    const extentWorldZ =
-      Math.abs(matrix[2] as number) * extentX +
-      Math.abs(matrix[6] as number) * extentY +
-      Math.abs(matrix[10] as number) * extentZ;
-    out[0] = centerWorldX - extentWorldX;
-    out[1] = centerWorldY - extentWorldY;
-    out[2] = centerWorldZ - extentWorldZ;
-    out[3] = centerWorldX + extentWorldX;
-    out[4] = centerWorldY + extentWorldY;
-    out[5] = centerWorldZ + extentWorldZ;
+    const cx = (minX + maxX) * 0.5,
+      cy = (minY + maxY) * 0.5,
+      cz = (minZ + maxZ) * 0.5;
+    const ex = (maxX - minX) * 0.5,
+      ey = (maxY - minY) * 0.5,
+      ez = (maxZ - minZ) * 0.5;
+    for (let axis = 0; axis < 3; axis += 1) {
+      const m0 = matrix[axis] as number,
+        m1 = matrix[axis + 4] as number,
+        m2 = matrix[axis + 8] as number;
+      const center = m0 * cx + m1 * cy + m2 * cz + (matrix[axis + 12] as number);
+      const extent = Math.abs(m0) * ex + Math.abs(m1) * ey + Math.abs(m2) * ez;
+      out[axis] = center - extent;
+      out[axis + 3] = center + extent;
+    }
     return isFiniteBounds3(out);
   }
 
   // Projective/non-affine matrices need the reference corner route. A w
   // interval crossing zero is unbounded, so explicitly return no-cull rather
   // than pretending the finite corner samples enclose the volume.
-  let minimumW = Number.POSITIVE_INFINITY;
-  let maximumW = Number.NEGATIVE_INFINITY;
+  let minW = Number.POSITIVE_INFINITY,
+    maxW = Number.NEGATIVE_INFINITY;
+  out[0] = out[1] = out[2] = Number.POSITIVE_INFINITY;
+  out[3] = out[4] = out[5] = Number.NEGATIVE_INFINITY;
   for (let corner = 0; corner < 8; corner += 1) {
     const x = (corner & 1) === 0 ? minX : maxX;
     const y = (corner & 2) === 0 ? minY : maxY;
@@ -130,64 +93,21 @@ function transformAabb(
       (matrix[11] as number) * z +
       (matrix[15] as number);
     if (!Number.isFinite(w)) return false;
-    if (w < minimumW) minimumW = w;
-    if (w > maximumW) maximumW = w;
-  }
-  if (minimumW <= 0 && maximumW >= 0) return false;
-
-  let unionMinX = Number.POSITIVE_INFINITY;
-  let unionMinY = Number.POSITIVE_INFINITY;
-  let unionMinZ = Number.POSITIVE_INFINITY;
-  let unionMaxX = Number.NEGATIVE_INFINITY;
-  let unionMaxY = Number.NEGATIVE_INFINITY;
-  let unionMaxZ = Number.NEGATIVE_INFINITY;
-  for (let corner = 0; corner < 8; corner += 1) {
-    const x = (corner & 1) === 0 ? minX : maxX;
-    const y = (corner & 2) === 0 ? minY : maxY;
-    const z = (corner & 4) === 0 ? minZ : maxZ;
-    const rawX =
-      (matrix[0] as number) * x +
-      (matrix[4] as number) * y +
-      (matrix[8] as number) * z +
-      (matrix[12] as number);
-    const rawY =
-      (matrix[1] as number) * x +
-      (matrix[5] as number) * y +
-      (matrix[9] as number) * z +
-      (matrix[13] as number);
-    const rawZ =
-      (matrix[2] as number) * x +
-      (matrix[6] as number) * y +
-      (matrix[10] as number) * z +
-      (matrix[14] as number);
-    const w =
-      (matrix[3] as number) * x +
-      (matrix[7] as number) * y +
-      (matrix[11] as number) * z +
-      (matrix[15] as number);
-    const projectedX = rawX / w;
-    const projectedY = rawY / w;
-    const projectedZ = rawZ / w;
-    if (
-      !Number.isFinite(projectedX) ||
-      !Number.isFinite(projectedY) ||
-      !Number.isFinite(projectedZ)
-    ) {
-      return false;
+    if (w < minW) minW = w;
+    if (w > maxW) maxW = w;
+    if (minW <= 0 && maxW >= 0) return false;
+    for (let axis = 0; axis < 3; axis += 1) {
+      const projected =
+        ((matrix[axis] as number) * x +
+          (matrix[axis + 4] as number) * y +
+          (matrix[axis + 8] as number) * z +
+          (matrix[axis + 12] as number)) /
+        w;
+      if (!Number.isFinite(projected)) return false;
+      if (projected < (out[axis] as number)) out[axis] = projected;
+      if (projected > (out[axis + 3] as number)) out[axis + 3] = projected;
     }
-    if (projectedX < unionMinX) unionMinX = projectedX;
-    if (projectedY < unionMinY) unionMinY = projectedY;
-    if (projectedZ < unionMinZ) unionMinZ = projectedZ;
-    if (projectedX > unionMaxX) unionMaxX = projectedX;
-    if (projectedY > unionMaxY) unionMaxY = projectedY;
-    if (projectedZ > unionMaxZ) unionMaxZ = projectedZ;
   }
-  out[0] = unionMinX;
-  out[1] = unionMinY;
-  out[2] = unionMinZ;
-  out[3] = unionMaxX;
-  out[4] = unionMaxY;
-  out[5] = unionMaxZ;
   return isFiniteBounds3(out);
 }
 

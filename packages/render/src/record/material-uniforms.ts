@@ -1,5 +1,6 @@
 import { type BindGroupEntry, type Buffer, RhiError } from '@forgeax/engine-rhi';
 import { type AssetHandle, derive } from '@forgeax/engine-types';
+import { getOrInit } from '../assembly/bgl-helpers';
 import {
   meshSsboBuffer,
   meshSsboByteOffset,
@@ -168,12 +169,10 @@ class MaterialUniformSlots {
     }
     if (entry.payload !== undefined) {
       this.retiredPayloads ??= new WeakMap();
-      let versions = this.retiredPayloads.get(entry.resources);
-      if (versions === undefined) {
-        versions = new WeakMap();
-        this.retiredPayloads.set(entry.resources, versions);
-      }
-      versions.set(entry.snapshot, entry.payload);
+      getOrInit(this.retiredPayloads, entry.resources, () => new WeakMap()).set(
+        entry.snapshot,
+        entry.payload,
+      );
       delete entry.payload;
     }
     this.free.add(entry.slot);
@@ -253,15 +252,11 @@ class MaterialUniformSlots {
 
 const allocations = new WeakMap<object, MaterialUniformSlots>();
 function allocation(runtime: RenderSystemRuntime): MaterialUniformSlots {
-  // Capture runtimes inherit the storage controller from their display view.
-  // One physical buffer must have one address allocator across those runtimes.
-  const owner = recordContext(runtime).meshSsboState ?? runtime;
-  let slots = allocations.get(owner);
-  if (slots === undefined) {
-    slots = new MaterialUniformSlots();
-    allocations.set(owner, slots);
-  }
-  return slots;
+  return getOrInit(
+    allocations,
+    recordContext(runtime).meshSsboState ?? runtime,
+    () => new MaterialUniformSlots(),
+  );
 }
 
 /** Called once at frame admission; only changed roots allocate or release addresses. */
@@ -290,7 +285,7 @@ const resourceLeaf = {};
 export function materialUniformResources(handles: readonly object[]): object {
   let node = resourceChains;
   for (const handle of handles) node = resourceChild(node, handle);
-  return resourceIdentity(node);
+  return getOrInit(node, resourceLeaf, () => ({})) as object;
 }
 
 /** The record owner already has both regions. Walk their physical handles in ABI
@@ -303,30 +298,20 @@ export function materialBindingUniformResources(
   for (let index = 1; index < entries.length; index++)
     node = resourceChild(node, extractEntryResourceHandle(entries[index] as BindGroupEntry));
   for (const pair of physical) node = resourceChild(resourceChild(node, pair.sampler), pair.view);
-  return resourceIdentity(node);
+  return getOrInit(node, resourceLeaf, () => ({})) as object;
 }
 
 /** `materialUniformResources([resources, extra])` without the per-draw array. */
 function extendedUniformResources(resources: object, extra: object): object {
-  return resourceIdentity(resourceChild(resourceChild(resourceChains, resources), extra));
+  return getOrInit(
+    resourceChild(resourceChild(resourceChains, resources), extra),
+    resourceLeaf,
+    () => ({}),
+  ) as object;
 }
 
 function resourceChild(node: WeakMap<object, unknown>, handle: object): WeakMap<object, unknown> {
-  let next = node.get(handle) as WeakMap<object, unknown> | undefined;
-  if (next === undefined) {
-    next = new WeakMap();
-    node.set(handle, next);
-  }
-  return next;
-}
-
-function resourceIdentity(node: WeakMap<object, unknown>): object {
-  let identity = node.get(resourceLeaf) as object | undefined;
-  if (identity === undefined) {
-    identity = {};
-    node.set(resourceLeaf, identity);
-  }
-  return identity;
+  return getOrInit(node, handle, () => new WeakMap<object, unknown>()) as WeakMap<object, unknown>;
 }
 
 interface Payload {
@@ -341,36 +326,17 @@ interface PhysicalUniformRow {
 const writers = new WeakMap<Buffer, Map<number, PhysicalUniformRow>>();
 
 function physicalRow(buffer: Buffer, offset: number): PhysicalUniformRow {
-  let offsets = writers.get(buffer);
-  if (offsets === undefined) {
-    offsets = new Map();
-    writers.set(buffer, offsets);
-  }
-  let row = offsets.get(offset);
-  if (row === undefined) {
-    row = { writes: 0, version: undefined };
-    offsets.set(offset, row);
-  }
-  return row;
-}
-
-/** A callback can encode another write before the first call returns.
- * Neither writer can attest the order of two overlapping native calls. */
-function beginWrite(row: PhysicalUniformRow, payload: Payload): void {
-  row.version = row.writes === 0 ? payload.version : undefined;
-  row.writes++;
+  const offsets = getOrInit(writers, buffer, () => new Map<number, PhysicalUniformRow>());
+  return getOrInit(offsets, offset, () => ({ writes: 0, version: undefined }));
 }
 
 type UniformStorage = PerSubmeshMaterialBgDeps['pipelineState']['materialUniformBuffer'];
 
-function pageRow(
-  pages: NonNullable<UniformStorage['pages']>,
-  page: number,
-  offset: number,
-): PhysicalUniformRow {
-  const buffer = pages.buffers[page];
+function targetRow(storage: UniformStorage, page: number, offset: number): PhysicalUniformRow {
+  if (storage.pages === undefined) return physicalRow(storage.buffer as Buffer, offset);
+  const buffer = storage.pages.buffers[page];
   if (buffer === undefined) throw new Error('Material upload requires an allocated physical page');
-  return physicalRow(buffer, Math.max(0, offset - page * pages.byteStride));
+  return physicalRow(buffer, Math.max(0, offset - page * storage.pages.byteStride));
 }
 
 function counters(frameState: PerSubmeshMaterialBgDeps['frameState']) {
@@ -440,11 +406,10 @@ export function prepareMaterialUniform(
       ? recordContext(runtime).growMeshSsbo?.(0, slots.count)
       : undefined;
   if (capacity?.ok === false)
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'capacity for the material versions used by this submission',
-      hint: 'release unused resources or reduce simultaneous material versions',
-    });
+    throw RhiError.unavailable(
+      'capacity for the material versions used by this submission',
+      'release unused resources or reduce simultaneous material versions',
+    );
   let payload = entry.payload;
   if (payload === undefined) {
     const bytes = new Uint8Array(MATERIAL_PER_ENTITY_STRIDE);
@@ -514,38 +479,35 @@ function uploadMaterialPayload(
         );
   if (last < first || (pages === undefined && buffer === null))
     throw new Error('Material upload requires an allocated physical row');
-  const row =
-    pages === undefined
-      ? physicalRow(buffer as Buffer, byteOffset)
-      : pageRow(pages, first, byteOffset);
-  let current = row.version === payload.version && row.writes === 0;
-  // Check every intersecting page before changing any proof. Most rows have a single target.
-  if (pages !== undefined)
-    for (let page = first + 1; page <= last; page++) {
-      const other = pageRow(pages, page, byteOffset);
-      if (other.version !== payload.version || other.writes !== 0) current = false;
-    }
+  const snapshot: UniformStorage = {
+    buffer,
+    sizeInBytes: storage.sizeInBytes,
+    ...(pages === undefined ? {} : { pages }),
+  };
+  let current = true;
+  for (let page = first; page <= last; page++) {
+    const row = targetRow(snapshot, page, byteOffset);
+    if (row.version !== payload.version || row.writes !== 0) current = false;
+  }
   if (current) {
     inspection.skippedUploads++;
     return;
   }
-  beginWrite(row, payload);
-  if (pages !== undefined)
-    for (let page = first + 1; page <= last; page++)
-      beginWrite(pageRow(pages, page, byteOffset), payload);
+  for (let page = first; page <= last; page++) {
+    const row = targetRow(snapshot, page, byteOffset);
+    row.version = row.writes === 0 ? payload.version : undefined;
+    row.writes++;
+  }
   let completed = false;
   try {
     writeMeshSsboBuffer(runtime.device.queue, storage, byteOffset, payload.bytes);
     completed = true;
   } finally {
-    row.writes--;
-    if (!completed) row.version = undefined;
-    if (pages !== undefined)
-      for (let page = first + 1; page <= last; page++) {
-        const other = pageRow(pages, page, byteOffset);
-        other.writes--;
-        if (!completed) other.version = undefined;
-      }
+    for (let page = first; page <= last; page++) {
+      const row = targetRow(snapshot, page, byteOffset);
+      row.writes--;
+      if (!completed) row.version = undefined;
+    }
   }
   inspection.uploadRanges++;
   inspection.uploadedLogicalBytes += payload.bytes.byteLength;

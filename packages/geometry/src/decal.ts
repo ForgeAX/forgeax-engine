@@ -1,6 +1,7 @@
 import { type Mat4Like, mat4, vec3 } from '@forgeax/engine-math';
 import { AssetError, err, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
 import { meshFromInterleaved } from './box';
+import { type Vec as Point, point } from './deformation-math';
 
 export interface DecalGeometryOptions {
   /** Maps the unit projection box [-0.5, 0.5] into the source mesh's local space. */
@@ -9,7 +10,6 @@ export interface DecalGeometryOptions {
   readonly normalThreshold?: number;
 }
 
-type Point = readonly [number, number, number];
 interface Vertex {
   readonly position: Point;
   readonly normal: Point;
@@ -30,10 +30,6 @@ function attribute(raw: unknown): Float32Array | undefined {
   if (raw instanceof Float32Array) return raw;
   if (raw instanceof ArrayBuffer && raw.byteLength % 4 === 0) return new Float32Array(raw);
   return undefined;
-}
-
-function point(values: ArrayLike<number>, offset: number): Point {
-  return [values[offset] as number, values[offset + 1] as number, values[offset + 2] as number];
 }
 
 function interpolate(a: Point, b: Point, t: number): Point {

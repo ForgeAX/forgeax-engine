@@ -1,7 +1,6 @@
-import { createHash } from 'node:crypto';
-import { copyFile, lstat, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readdir, stat, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { isFilesystemPathWithin } from './filesystem-path.js';
+import { hashFile, isFilesystemPathWithin } from './filesystem-path.js';
 import type { CommandResult, PackageOptions, ProjectFacts } from './types.js';
 import { completeCommand, failCommand as fail } from './types.js';
 
@@ -70,22 +69,19 @@ function hasForbiddenDesktopOption(options: PackageOptions): boolean {
 
 function resolveMobileOutputDir(root: string, output: string): CommandResult<string> {
   const trimmed = output.trim();
-  if (!trimmed || trimmed.includes('\0')) {
+  if (!trimmed || trimmed.includes('\0'))
     return fail(
       'native-package-output-invalid',
       'a valid output directory path for the mobile native bundle',
       'Pass --output release/<app>-android-arm64 (or omit for the default release/ path).',
     );
-  }
   const resolved = isAbsolute(trimmed) ? resolve(trimmed) : resolve(root, trimmed);
-  const distDir = resolve(root, 'dist');
-  if (isFilesystemPathWithin(distDir, resolved)) {
+  if (isFilesystemPathWithin(resolve(root, 'dist'), resolved))
     return fail(
       'native-package-output-invalid',
       'a mobile package output path outside dist/',
       'Write packaged mobile bundles under release/ instead of dist/.',
     );
-  }
   return completeCommand(resolved);
 }
 
@@ -98,13 +94,12 @@ export function planMobileNativePackage(
     (options.platform !== 'android' && options.platform !== 'ios') ||
     (options.arch !== undefined && options.arch !== 'arm64') ||
     hasForbiddenDesktopOption(options)
-  ) {
+  )
     return fail(
       'native-package-target-invalid',
       'an Android or iOS arm64 mobile native destination',
       'Use --format native --platform android|ios --arch arm64 with --bundle-id.',
     );
-  }
   const version = options.version ?? facts.packageJson.version;
   const bundleId = options.bundleId?.trim();
   if (
@@ -112,22 +107,22 @@ export function planMobileNativePackage(
     !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version) ||
     !bundleId ||
     !/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_-]*)+$/.test(bundleId)
-  ) {
+  )
     return fail(
       'native-package-identity-invalid',
       'a reverse-DNS bundle/application ID and three-part semver version',
       'Pass --bundle-id com.example.game and --version 1.0.0.',
     );
-  }
   const platform: MobileNativePlatform = options.platform;
-  const defaultOut = `release/${bundleId}-${version}-${platform}-arm64`;
-  const outputDir = resolveMobileOutputDir(facts.root, options.output ?? defaultOut);
+  const outputDir = resolveMobileOutputDir(
+    facts.root,
+    options.output ?? `release/${bundleId}-${version}-${platform}-arm64`,
+  );
   if (!outputDir.ok) return outputDir;
-  const name = facts.name.replace(/[\p{Cc}/:]/gu, '-').trim() || facts.id;
   return completeCommand({
     platform,
     arch: 'arm64',
-    name,
+    name: facts.name.replace(/[\p{Cc}/:]/gu, '-').trim() || facts.id,
     version,
     bundleId,
     outputDir: outputDir.value,
@@ -139,12 +134,6 @@ export function planMobileNativePackage(
         ? 'libforgeax_render_kernel_napi.so'
         : 'ForgeaxKernelNative.framework/ForgeaxKernelNative',
   });
-}
-
-async function sha256File(filePath: string): Promise<{ bytes: number; sha256: string }> {
-  const bytes = await readFile(filePath);
-  const digest = createHash('sha256').update(bytes).digest('hex');
-  return { bytes: bytes.byteLength, sha256: digest };
 }
 
 async function copyTreeZeroWasm(
@@ -170,10 +159,8 @@ async function copyTreeZeroWasm(
       continue;
     }
     const dstPath = join(targetRoot, relPath);
-    await mkdir(dirname(dstPath), { recursive: true });
     await copyFile(srcPath, dstPath);
-    const info = await sha256File(dstPath);
-    receipts.push({ path: `game/${relPath}`, bytes: info.bytes, sha256: info.sha256 });
+    receipts.push({ path: `game/${relPath}`, ...(await hashFile(dstPath)) });
   }
 }
 
@@ -183,6 +170,22 @@ export interface StageMobileNativeBundleInput {
   readonly nativeAddonSource: string;
 }
 
+const missingMobileAddon = (platform: MobileNativePlatform) =>
+  fail(
+    'native-package-runtime-missing',
+    `a prebuilt ${platform}-arm64 render-kernel native library`,
+    `Build it with: node packages/render-kernel/scripts/build-native-addon.mjs --target ${platform}-arm64`,
+  );
+
+const isStat = async (path: string, kind: 'file' | 'dir'): Promise<boolean> => {
+  try {
+    const st = await stat(path);
+    return kind === 'file' ? st.isFile() : st.isDirectory();
+  } catch {
+    return false;
+  }
+};
+
 /**
  * Stages a deterministic Zero-WASM mobile bundle (game JS + ASTC assets + mobile-preload.cjs +
  * target native kernel library + SHA-256 manifest) ready for Android APK or iOS .app assembly.
@@ -191,22 +194,7 @@ export async function stageMobileNativeBundle(
   input: StageMobileNativeBundleInput,
 ): Promise<CommandResult<MobileNativePackageManifest>> {
   const { plan, gameDistDir, nativeAddonSource } = input;
-  try {
-    const st = await stat(nativeAddonSource);
-    if (!st.isFile()) {
-      return fail(
-        'native-package-runtime-missing',
-        `a prebuilt ${plan.platform}-arm64 render-kernel native library`,
-        `Build it with: node packages/render-kernel/scripts/build-native-addon.mjs --target ${plan.platform}-arm64`,
-      );
-    }
-  } catch {
-    return fail(
-      'native-package-runtime-missing',
-      `a prebuilt ${plan.platform}-arm64 render-kernel native library`,
-      `Build it with: node packages/render-kernel/scripts/build-native-addon.mjs --target ${plan.platform}-arm64`,
-    );
-  }
+  if (!(await isStat(nativeAddonSource, 'file'))) return missingMobileAddon(plan.platform);
 
   const gameOut = join(plan.outputDir, 'game');
   await mkdir(gameOut, { recursive: true });
@@ -217,18 +205,15 @@ export async function stageMobileNativeBundle(
   const preloadRel = 'game/mobile-preload.cjs';
   const preloadPath = join(plan.outputDir, preloadRel);
   await writeFile(preloadPath, MOBILE_PRELOAD_CJS, 'utf8');
-  const preloadInfo = await sha256File(preloadPath);
-  files.push({ path: preloadRel, bytes: preloadInfo.bytes, sha256: preloadInfo.sha256 });
+  files.push({ path: preloadRel, ...(await hashFile(preloadPath)) });
 
   const addonRel = join('native', plan.addonFileName).replaceAll('\\', '/');
   const addonDest = join(plan.outputDir, addonRel);
   await mkdir(dirname(addonDest), { recursive: true });
   await copyFile(nativeAddonSource, addonDest);
-  const addonInfo = await sha256File(addonDest);
   const nativeAddon: MobileStagedFileReceipt = {
     path: addonRel,
-    bytes: addonInfo.bytes,
-    sha256: addonInfo.sha256,
+    ...(await hashFile(addonDest)),
   };
 
   files.sort((a, b) => a.path.localeCompare(b.path));
@@ -258,14 +243,12 @@ async function resolveDefaultMobileAddon(
   platform: MobileNativePlatform,
 ): Promise<string | undefined> {
   const fileName = `forgeax-render-kernel.${platform}-arm64.node`;
-  const candidates = [
+  for (const candidate of [
     join(root, 'node_modules', '@forgeax', 'engine-render-kernel', 'native', fileName),
     join(root, 'packages', 'render-kernel', 'native', fileName),
-  ];
-  for (const candidate of candidates) {
+  ]) {
     try {
-      const st = await lstat(candidate);
-      if (st.isFile()) return candidate;
+      if ((await lstat(candidate)).isFile()) return candidate;
     } catch {
       // Try next location.
     }
@@ -280,38 +263,21 @@ export async function packageMobileNativeProject(
   const planned = planMobileNativePackage(facts, options);
   if (!planned.ok) return planned;
   const plan = planned.value;
-  if (plan.platform === 'ios' && process.platform !== 'darwin') {
+  if (plan.platform === 'ios' && process.platform !== 'darwin')
     return fail(
       'native-package-host-unsupported',
       'a macOS host to package iOS arm64 bundles',
       'Run --format native --platform ios on macOS with Xcode installed.',
     );
-  }
   const addonPath = await resolveDefaultMobileAddon(facts.root, plan.platform);
-  if (addonPath === undefined) {
-    return fail(
-      'native-package-runtime-missing',
-      `a prebuilt ${plan.platform}-arm64 render-kernel native library`,
-      `Build it with: node packages/render-kernel/scripts/build-native-addon.mjs --target ${plan.platform}-arm64`,
-    );
-  }
+  if (addonPath === undefined) return missingMobileAddon(plan.platform);
   const gameDistDir = resolve(facts.root, 'dist');
-  try {
-    const st = await stat(gameDistDir);
-    if (!st.isDirectory()) {
-      return fail(
-        'native-package-game-invalid',
-        'a built dist/ directory before mobile native packaging',
-        'Run forgeax project build first, then retry mobile packaging.',
-      );
-    }
-  } catch {
+  if (!(await isStat(gameDistDir, 'dir')))
     return fail(
       'native-package-game-invalid',
       'a built dist/ directory before mobile native packaging',
       'Run forgeax project build first, then retry mobile packaging.',
     );
-  }
   const staged = await stageMobileNativeBundle({
     plan,
     gameDistDir,

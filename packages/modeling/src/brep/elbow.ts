@@ -2,7 +2,7 @@ import { err, type Result } from '@forgeax/engine-types';
 import type { ModelingError } from '../errors';
 import { type LoopEdge, ShapeAssembler } from './assembler';
 import type { ToleranceOptions } from './tolerance';
-import { brepError, type Frame, type Shape } from './types';
+import { brepFail, type Frame, type Shape } from './types';
 import { HALF_PI, type P3 } from './vec';
 
 const TWO_PI = 2 * Math.PI;
@@ -28,7 +28,7 @@ export interface PipeElbowOptions extends ToleranceOptions {
  */
 export function pipeElbow(options: PipeElbowOptions): Result<Shape, ModelingError> {
   const bad = (why: string, ids?: Record<string, unknown>) =>
-    err(brepError('brep-bad-argument', why, ids));
+    brepFail('brep-bad-argument', why, ids);
   const { bend: R, outer: ro, inner: ri, leg: L } = options;
   if (!(Number.isFinite(ri) && ri > 0)) return bad('inner is a finite number greater than 0');
   if (!(Number.isFinite(ro) && ri < ro)) return bad('outer is greater than inner');

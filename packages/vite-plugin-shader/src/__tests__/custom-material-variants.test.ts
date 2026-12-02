@@ -6,7 +6,7 @@ import {
   type MaterialShaderManifestEntry,
   readShaderManifestPublication,
 } from '@forgeax/engine-shader';
-import { MATERIAL_WGSL_PROFILE } from '@forgeax/engine-shader-compiler';
+import { MATERIAL_WGSL_PROFILE, stockShaderVariants } from '@forgeax/engine-shader-compiler';
 import { describe, expect, it } from 'vitest';
 import { forgeaxShader } from '../index.js';
 
@@ -404,8 +404,13 @@ describe('user material shader variant manifest', () => {
   });
 
   it('cooks skinned Standard transmission roots with the shared mesh ABI retained', async () => {
+    const basePath = resolve(repoRoot, 'packages/shader/src/default-standard-pbr.wgsl');
     const sourcePath = resolve(repoRoot, 'packages/shader/src/default-standard-pbr-skin.wgsl');
-    const source = await readFile(sourcePath, 'utf8');
+    const baseSource = await readFile(basePath, 'utf8');
+    const source = stockShaderVariants('default-standard-pbr.wgsl', baseSource)?.find(
+      (variant) => variant.fileName === 'default-standard-pbr-skin.wgsl',
+    )?.source;
+    if (source === undefined) throw new Error('Missing stock default-standard-pbr-skin.wgsl');
     const fullPack = resolve(
       repoRoot,
       'apps/hello/physical-material/src/skin-full-physical.pack.json',

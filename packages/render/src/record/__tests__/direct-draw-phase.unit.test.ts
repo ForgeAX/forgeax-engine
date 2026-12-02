@@ -594,7 +594,7 @@ it.each([
   transforms[30] = -35;
   Object.assign(snapshot, {
     instances: { transforms, instanceCount: 2, cacheKey: 7, archVersion: 0 },
-    lods: [{ mesh: '00000000-0000-7000-8000-000000000001', screenCoverage: 0.5 }],
+    lods: [{ mesh: '00000000-0000-7000-8000-000000000001', screenSize: 0.5 }],
     lodHysteresis: 0,
   });
   const f = setup([snapshot]);

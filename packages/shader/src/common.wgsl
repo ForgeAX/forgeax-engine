@@ -89,6 +89,12 @@ fn sampleMaterialTextureBiased(
   return textureSampleBias(texture, textureSampler, uv * uvScale, view.surfaceMipBias.x);
 }
 
+// Hashed-alpha sample staged into forgeax_material::alpha_hash by raster
+// entries of this View: the fragment pixel, frame rotation and temporal flag.
+fn viewAlphaHashSample(fragmentPosition : vec4<f32>) -> vec4<f32> {
+  return vec4<f32>(floor(fragmentPosition.xy), view.surfaceMipBias.yz);
+}
+
 // Keep linear HDR writes finite and representable by rgba16float without
 // applying an LDR clamp. NaN/Inf remains an upstream producer failure.
 fn clampLinearHdr(color : vec3<f32>) -> vec3<f32> {
@@ -198,7 +204,9 @@ struct View {
   // the existing tail padding and keeps temporal reprojection on one SSOT.
   temporalPreviousCameraPos : vec4<f32>,
   // SSR authoring facts share the fixed View UBO tail. x/y/z are the validated
-  // maxDistance/thickness/maxRoughness values; w is a finite enabled sentinel.
+  // maxDistance/thickness/maxRoughness values; w is a finite enabled sentinel (> 0.5).
+  // When Standard Forward directOutput is active (SSR disabled), this vec4 carries
+  // (exposure, whitePoint, 0, -flags) with flags >= 16 (w <= -16.0).
   ssrParams : vec4<f32>,
   // Renderer-owned texel-snapped cloud shadow projection. The map itself is
   // group(0) bindings 16/17; these lanes carry its world-space basis and
@@ -237,7 +245,9 @@ struct View {
   groundSolar : vec4<f32>,
   // X = automatic surface texture mip bias (UE View.MaterialTextureMipBias):
   // negative under temporal upsampling of the display view, zero elsewhere.
-  // YZW are reserved.
+  // Y = hashed-alpha frame rotation in [0, 1) and Z = 1 for a View whose
+  // TAA/TSR integrates stochastic coverage (both zero otherwise). W = 1 on a
+  // planar reflection capture: fog starts at the mirror (fog.wgsl).
   surfaceMipBias : vec4<f32>,
 };
 
@@ -402,6 +412,10 @@ struct DirectLightSlot {
   auxiliary           : vec4<f32>, // row3: auxiliary Rect axis
   metadata : vec4<u32>,
   channels : vec4<u32>, // row5: raw channels, Spot decay bits, projected Deferred channels, Forward shadow channel
+  // row6: Point/Spot extended source, world metres: tube half axis xyz
+  // (sourceLength / 2 along the light axis) + sphere sourceRadius. Zero is a
+  // point source; Rect and Directional keep zero (punctualSpecularSource).
+  source : vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> view : View;

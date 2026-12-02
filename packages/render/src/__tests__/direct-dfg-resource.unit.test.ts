@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { err, RhiError } from '@forgeax/engine-rhi';
 import { RhiNullAdapter } from '@forgeax/engine-rhi-null';
-import { directDfgLutBytes, ShaderRegistry } from '@forgeax/engine-shader';
+import { DIRECT_DFG_LUT_SIZE, directDfgLutBytes, ShaderRegistry } from '@forgeax/engine-shader';
 import {
   type ParamSchemaEntry,
   ParamSchemaProjectionOwner,
@@ -25,6 +25,26 @@ describe('direct DFG texture ownership', () => {
     expect(createHash('sha256').update(bytes).digest('hex')).toBe(
       'b41ba8e2bd29fa007dfbf034d4d58b853f378062183847846b1f6d228f2c7e79',
     );
+  });
+
+  it('writes both table axes and preserves the padding on unaligned rows', () => {
+    const tight = directDfgLutBytes();
+    const size = DIRECT_DFG_LUT_SIZE;
+    const pitch = size * 4 + 1;
+    for (const axis of ['roughness', 'NdotV'] as const) {
+      const padded = directDfgLutBytes(pitch, axis);
+      expect(padded.byteLength).toBe(size * pitch);
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const from = (axis === 'roughness' ? y * size + x : x * size + y) * 4;
+          const to = y * pitch + x * 4;
+          expect(padded.subarray(to, to + 4)).toEqual(tight.subarray(from, from + 4));
+        }
+        expect(padded[y * pitch + size * 4]).toBe(0);
+      }
+    }
+    for (const invalid of [63, 64.5, NaN])
+      expect(() => directDfgLutBytes(invalid)).toThrow(RangeError);
   });
 
   it('requires the actual optional u32 parameter, including disabled children of LUT roots', () => {

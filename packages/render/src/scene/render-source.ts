@@ -35,6 +35,7 @@ import { GlyphText } from '../components/glyph-text';
 import { GpuMeshVertexSource } from '../components/gpu-mesh-vertex-source';
 import { Tilemap } from '../components/tilemap';
 import { Cloth, SoftBody } from '../deformation/component';
+import { growTypedArray } from './frame-list';
 export interface RenderSourceEntity {
   readonly entity: EntityHandle;
   /** Accepted presence only, needed because ECS value ticks omit removed components. */
@@ -130,7 +131,10 @@ export class RenderSourceEntities {
   }
 
   set(index: number, row: RenderSourceEntity): void {
-    if (index >= this.presence.length) this.grow(index);
+    if (index >= this.presence.length) {
+      this.entities = growTypedArray(this.entities, index + 1);
+      this.presence = growTypedArray(this.presence, index + 1, -1);
+    }
     if ((this.presence[index] as number) < 0) this.size++;
     this.entities[index] = row.entity as number;
     this.presence[index] = row.hierarchyPresence;
@@ -147,17 +151,6 @@ export class RenderSourceEntities {
       const row = this.get(index);
       if (row !== undefined) yield row;
     }
-  }
-
-  private grow(index: number): void {
-    let capacity = this.presence.length;
-    while (capacity <= index) capacity *= 2;
-    const entities = new Uint32Array(capacity);
-    entities.set(this.entities);
-    const presence = new Int8Array(capacity).fill(-1);
-    presence.set(this.presence);
-    this.entities = entities;
-    this.presence = presence;
   }
 }
 
@@ -324,38 +317,16 @@ export interface RenderSourceMembership {
   changed?(entity: number): boolean;
 }
 
-interface RenderSourceDelta {
-  readonly changed: ReadonlySet<number>;
-  readonly content: ReadonlySet<number>;
-  readonly removed: ReadonlySet<number>;
-  readonly retiredTransforms: ReadonlySet<number>;
-  readonly meshFilterWrites: number;
-}
-
 const EMPTY_ENTITIES: ReadonlySet<number> = new Set();
-interface RenderSourceChangeBuffers {
-  readonly changed: Set<number>;
-  readonly content: Set<number> | false;
-  readonly removed: Set<number>;
-  readonly onChanged?: (
-    reason: 'hierarchy' | 'renderable-component-or-new',
-    inserted: boolean,
-  ) => void;
-}
-
-interface HierarchyWalk {
-  readonly visited: Set<number>;
-  readonly pending: EntityHandle[];
-}
 
 function markSourceHierarchyChanges(
   world: World,
   current: EntityHandle,
-  hierarchy: HierarchyWalk,
+  visited: Set<number>,
+  pending: EntityHandle[],
   content: Set<number> | false,
   markChanged: (entity: number, reason: 'hierarchy') => void,
 ): void {
-  const { visited, pending } = hierarchy;
   pending.push(current);
   while (pending.length > 0) {
     const entity = pending.pop();
@@ -380,25 +351,44 @@ function observeRenderSourceChanges(
   rows: readonly (RenderSourceEntity | undefined)[],
   members: RenderSourceMembership,
   baseline: boolean,
-  buffers: RenderSourceChangeBuffers,
-): RenderSourceDelta {
+  buffers: {
+    readonly changed: Set<number>;
+    readonly content: Set<number> | false;
+    readonly removed: Set<number>;
+    readonly onChanged?: (
+      reason: 'hierarchy' | 'renderable-component-or-new',
+      inserted: boolean,
+    ) => void;
+  },
+) {
   const { changed, content, removed } = buffers;
+  const contentOut: ReadonlySet<number> = content === false ? EMPTY_ENTITIES : content;
   if (batch.indices.length === 0)
     return {
       changed,
-      content: content === false ? EMPTY_ENTITIES : content,
+      content: contentOut,
       removed,
       retiredTransforms: EMPTY_ENTITIES,
       meshFilterWrites: 0,
     };
-  let retiredTransforms: Set<number> | undefined;
-  let hierarchy: HierarchyWalk | undefined;
+  let retiredTransforms: Set<number> | undefined,
+    visited: Set<number> | undefined,
+    pending: EntityHandle[] | undefined,
+    meshFilterWrites = 0,
+    cursor = 0;
   const markChanged = (entity: number, reason: 'hierarchy' | 'renderable-component-or-new') => {
     const size = changed.size;
     changed.add(entity);
     buffers.onChanged?.(reason, size !== changed.size);
   };
-  let meshFilterWrites = 0;
+  const retirePrevious = (previous: EntityHandle, current: EntityHandle | undefined) => {
+    if (members.has(previous) && (previous !== current || !isRenderableMember(world, previous)))
+      removed.add(previous);
+    if (previous !== current || !world.hasComponent(previous, GlobalTransform)) {
+      retiredTransforms ??= new Set();
+      retiredTransforms.add(previous);
+    }
+  };
   const contentComponents = source.renderableComponents.filter(
     (component) => component !== Instances && batch.changedComponents.includes(component),
   );
@@ -415,26 +405,12 @@ function observeRenderSourceChanges(
     }
     return dirty;
   };
-  const retirePrevious = (
-    previous: EntityHandle | undefined,
-    current: EntityHandle | undefined,
-  ) => {
-    if (previous !== undefined) {
-      if (members.has(previous) && (previous !== current || !isRenderableMember(world, previous)))
-        removed.add(previous);
-      if (previous !== current || !world.hasComponent(previous, GlobalTransform)) {
-        retiredTransforms ??= new Set();
-        retiredTransforms.add(previous);
-      }
-    }
-  };
   const instancesChanged = batch.changedComponents.includes(Instances);
-  let cursor = 0;
   for (const index of batch.indices) {
     const row = rows[cursor++];
     const current = row?.entity;
     const previous = source.entities.entity(index);
-    retirePrevious(previous, current);
+    if (previous !== undefined) retirePrevious(previous, current);
     if (current === undefined) continue;
     const dirty = contentChanged(index, current);
     if (isRenderableMember(world, current)) {
@@ -443,12 +419,13 @@ function observeRenderSourceChanges(
         markChanged(current, 'renderable-component-or-new');
     }
     if (row === undefined || !renderSourceHierarchyChanged(source, index, row)) continue;
-    hierarchy ??= { visited: new Set(), pending: [] };
-    markSourceHierarchyChanges(world, current, hierarchy, content, markChanged);
+    visited ??= new Set();
+    pending ??= [];
+    markSourceHierarchyChanges(world, current, visited, pending, content, markChanged);
   }
   return {
     changed,
-    content: content === false ? EMPTY_ENTITIES : content,
+    content: contentOut,
     removed,
     retiredTransforms: retiredTransforms ?? EMPTY_ENTITIES,
     meshFilterWrites,
@@ -461,7 +438,7 @@ export function readRenderSourceChanges(
   source: ReturnType<typeof createRenderSourceState>,
   members: RenderSourceMembership,
   baseline = false,
-  buffers: RenderSourceChangeBuffers = {
+  buffers: Parameters<typeof observeRenderSourceChanges>[6] = {
     changed: new Set(),
     content: new Set(),
     removed: new Set(),

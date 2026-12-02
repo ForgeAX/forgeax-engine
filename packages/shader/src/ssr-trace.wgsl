@@ -2,7 +2,7 @@
 #import forgeax_pbr::gbuffer::{loadStandardNormalRoughness, decodeStandardNormalRoughness, loadStandardSceneSurfaceValid, loadCompactGBufferRoughness}
 #import forgeax_scene_temporal::{unpackSceneTemporalV1}
 #import forgeax_depth_pyramid::sample::{DEPTH_PYRAMID_EMPTY_DEPTH, linearizeViewDepth}
-#import forgeax_ssr::ray::{SsrRayHit, traceSsrRay, ssrReflectionDirection, ssrVignette, ssrClipUv}
+#import forgeax_ssr::ray::{SsrRayHit, traceSsrRayAtDepth, ssrReflectionDirection, ssrVignette, ssrClipUv}
 @group(0) @binding(0) var sceneDepth : texture_depth_2d;
 @group(0) @binding(1) var sceneNormal : texture_2d<u32>;
 @group(0) @binding(14) var defaultGBufferB : texture_2d<u32>;
@@ -107,7 +107,7 @@ fn ssrStepCount(roughness: f32) -> u32 {
 
 #if !PORTABLE_FRAGMENT
 fn waterReflectionWeight(hitUv: vec2<f32>, colorUv: vec2<f32>, roughness: f32, maximumRoughness: f32) -> f32 {
-  return screenSpaceReflectionRoughnessFade(roughness, maximumRoughness, view.ssrQuality.w > 0.0) * waterParams.hitColorParams.z *
+  return screenSpaceReflectionRoughnessFade(roughness, maximumRoughness, false) * waterParams.hitColorParams.z *
     min(ssrVignette(hitUv), ssrVignette(colorUv));
 }
 
@@ -135,12 +135,14 @@ fn waterSsrReceiver(pixel: vec2<i32>, size: vec2<u32>) -> WaterSsrReceiver {
   return WaterSsrReceiver(true, origin, normal.xyz / normalLength, toCamera / cameraDistance, normal.a);
 }
 
-fn traceWaterWorldRay(receiver: WaterSsrReceiver, pixel: vec2u, ray: u32) -> SsrRayHit {
-  let direction = ssrReflectionDirection(receiver.normal, receiver.toCamera, receiver.roughness, pixel,
-    u32(view.ssrQuality.w), ray);
+// SingleLayerWater composites directly without a reflection denoiser: trace the
+// deterministic mirror ray against opaque depth and let wave normals spread the
+// reflection while mirror roughness fade transitions rough water to skylight.
+fn traceWaterWorldRay(receiver: WaterSsrReceiver) -> SsrRayHit {
+  let direction = reflect(-receiver.toCamera, receiver.normal);
   if (dot(receiver.normal, direction) <= 0.0) { return SsrRayHit(vec2f(0.0), 0.0, false); }
-  return traceSsrRay(depthPyramid, view, textureDimensions(sceneDepth, 0), receiver.origin,
-    direction, receiver.roughness, ssrStepCount(receiver.roughness));
+  return traceSsrRayAtDepth(depthPyramid, sceneDepth, view, textureDimensions(sceneDepth, 0), receiver.origin,
+    direction, 0.0, ssrStepCount(0.0), false);
 }
 
 fn waterHitHistoryColor(screenUv: vec2<f32>) -> vec3<f32> {
@@ -151,6 +153,8 @@ fn waterHitHistoryColor(screenUv: vec2<f32>) -> vec3<f32> {
 
 fn waterCurrentReflection(hit: SsrRayHit, roughness: f32) -> vec4<f32> {
   if (!hit.found) { return vec4<f32>(0.0); }
+  let sourcePixel = ssrHitPixel(hit.uv, textureDimensions(sceneDepth, 0));
+  if (textureLoad(sceneDepth, sourcePixel, 0) <= 0.0) { return vec4<f32>(0.0); }
   let weight = waterReflectionWeight(hit.uv, hit.uv, roughness, view.ssrParams.z);
   let color = sampleSsrSceneColor(sceneColor, hit.uv);
   if (!all(vec3<bool>(isFinite(color.r), isFinite(color.g), isFinite(color.b))) || !isFinite(weight)) {
@@ -162,6 +166,8 @@ fn waterCurrentReflection(hit: SsrRayHit, roughness: f32) -> vec4<f32> {
 fn waterHistoryReflection(hit: SsrRayHit, roughness: f32) -> vec4<f32> {
   if (waterParams.hitColorParams.x <= 0.5) { return waterCurrentReflection(hit, roughness); }
   if (!hit.found) { return vec4<f32>(0.0); }
+  let sourcePixel = ssrHitPixel(hit.uv, textureDimensions(sceneDepth, 0));
+  if (textureLoad(sceneDepth, sourcePixel, 0) <= 0.0) { return vec4<f32>(0.0); }
   let previousScreen = ssrPreviousHitUv(hit, ssrHitPixel(hit.uv, textureDimensions(sceneTemporal, 0)));
   let weight = waterReflectionWeight(hit.uv, previousScreen, roughness, view.ssrParams.z);
   let color = waterHitHistoryColor(previousScreen);
@@ -177,18 +183,15 @@ fn storeWaterReflection(globalId: vec3u, history: bool) {
   let pixel = vec2i(globalId.xy);
   let receiver = waterSsrReceiver(pixel, size);
   var reflection = vec4f(0.0);
-  if (receiver.valid && screenSpaceReflectionRoughnessFade(receiver.roughness, view.ssrParams.z, view.ssrQuality.w > 0.0) > 0.0) {
-    let rays = select(1u, max(1u, u32(view.ssrQuality.z)), receiver.roughness >= 0.1);
-    for (var ray = 0u; ray < rays; ray++) {
-      let hit = traceWaterWorldRay(receiver, globalId.xy, ray);
-      if (!hit.found) { continue; }
+  if (receiver.valid && screenSpaceReflectionRoughnessFade(receiver.roughness, view.ssrParams.z, false) > 0.0) {
+    let hit = traceWaterWorldRay(receiver);
+    if (hit.found) {
       if (history) {
-        reflection += waterHistoryReflection(hit, receiver.roughness);
+        reflection = waterHistoryReflection(hit, receiver.roughness);
       } else {
-        reflection += waterCurrentReflection(hit, receiver.roughness);
+        reflection = waterCurrentReflection(hit, receiver.roughness);
       }
     }
-    reflection /= f32(rays);
   }
   textureStore(traceOutput, pixel, reflection);
 }
@@ -209,8 +212,10 @@ fn ssrLuminanceWeight(rgb : vec3<f32>) -> vec3<f32> {
   return rgb / (1.0 + max(0.0, ssrLuminance(rgb)));
 }
 
-fn evaluateSsrTrace(globalId : vec3<u32>, context : texture_2d<u32>, compact : bool) -> SsrTraceOutput {
+fn evaluateSsrTrace(globalId : vec3<u32>, context : texture_2d<u32>, compact : bool, historyOnly : bool) -> SsrTraceOutput {
   var output = SsrTraceOutput(vec4<f32>(0.0), 0.0);
+  // The history-only Forward pass leaves environment lighting intact on a reset.
+  if (historyOnly && view.ssrParams.w < 2.5) { return output; }
   let fullSize = textureDimensions(sceneDepth, 0);
   let traceScale = select(1.0, view.ssrQuality.x, view.ssrQuality.x > 0.0);
   let traceSize = max(vec2<u32>(vec2<f32>(fullSize) * traceScale), vec2<u32>(1u));
@@ -243,12 +248,13 @@ fn evaluateSsrTrace(globalId : vec3<u32>, context : texture_2d<u32>, compact : b
   for (var ray = 0u; ray < rays; ray++) {
     let direction = ssrReflectionDirection(normal, toCamera, surface.w, fullPixel, u32(view.ssrQuality.w), ray);
     if (dot(normal, direction) <= 0.0) { continue; }
-    let hit = traceSsrRay(depthPyramid, view, fullSize, world, direction, surface.w, steps);
+    let hit = traceSsrRayAtDepth(depthPyramid, sceneDepth, view, fullSize, world, direction, surface.w, steps, true);
     if (!hit.found) { continue; }
     let sourcePixel = ssrHitPixel(hit.uv, fullSize);
+    if (textureLoad(sceneDepth, sourcePixel, 0) <= 0.0) { continue; }
     var weight = ssrVignette(hit.uv);
     var color = vec3f(0.0);
-    if (glossy && view.temporalPreviousCameraPos.w > 0.5 && view.ssrParams.w > 3.5) {
+    if (historyOnly || (glossy && view.temporalPreviousCameraPos.w > 0.5 && view.ssrParams.w > 3.5)) {
       let previousUv = ssrPreviousHitUv(hit, sourcePixel);
       weight = min(weight, ssrVignette(previousUv));
       color = sampleSsrSceneColor(sceneColorHistory, previousUv);
@@ -271,15 +277,18 @@ fn evaluateSsrTrace(globalId : vec3<u32>, context : texture_2d<u32>, compact : b
   return vec4<f32>(positions[index], 0.0, 1.0);
 }
 @fragment fn ssr_trace_fragment(@builtin(position) position : vec4<f32>) -> SsrTraceOutput {
-  return evaluateSsrTrace(vec3<u32>(vec2<u32>(position.xy), 0u), sceneNormal, false);
+  return evaluateSsrTrace(vec3<u32>(vec2<u32>(position.xy), 0u), sceneNormal, false, false);
+}
+@fragment fn ssr_trace_fragment_history(@builtin(position) position : vec4<f32>) -> SsrTraceOutput {
+  return evaluateSsrTrace(vec3<u32>(vec2<u32>(position.xy), 0u), sceneNormal, false, true);
 }
 @fragment fn ssr_trace_fragment_compact(@builtin(position) position : vec4<f32>) -> SsrTraceOutput {
-  return evaluateSsrTrace(vec3<u32>(vec2<u32>(position.xy), 0u), defaultGBufferB, true);
+  return evaluateSsrTrace(vec3<u32>(vec2<u32>(position.xy), 0u), defaultGBufferB, true, false);
 }
 #else
 fn storeOpaqueSsrTrace(globalId : vec3<u32>, context : texture_2d<u32>, compact : bool) {
   if (any(globalId.xy >= textureDimensions(traceOutput))) { return; }
-  let output = evaluateSsrTrace(globalId, context, compact);
+  let output = evaluateSsrTrace(globalId, context, compact, false);
   textureStore(traceOutput, vec2<i32>(globalId.xy), output.color);
   textureStore(hitReactivityOutput, vec2<i32>(globalId.xy), vec4<f32>(output.reactivity));
 }

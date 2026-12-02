@@ -1,15 +1,11 @@
-import { AssetGuid } from '@forgeax/engine-pack/guid';
 import { NativeCookerRegistry } from '@forgeax/engine-pack/native-cooker';
-import { err, ok, type TextureAsset } from '@forgeax/engine-types';
+import { ok, type TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
+import { Materials } from '../../../materials';
 import type { CloudMaterialAsset, CloudMaterialSource } from '../../contracts';
-import { cloudAuthoringError } from '../../errors';
 import { createCloudCookers } from '../assets';
 import { cloudIdentity } from '../identity';
-import { validateCloudLayer } from '../layer';
-import { validateCloudMaterial } from '../material';
-import { CloudPublication, type CloudPublicationLease } from '../publication';
-import { resolveCloudMaterial, verifyCloudTexture } from '../resolve';
+import { resolveCloudMaterial, validateCloudMaterial, verifyCloudTexture } from '../material';
 
 const location = { guid: '019a50a5-0000-7000-8000-000000000004', source: 'clouds.pack.ts' };
 const textureGuid = '019a50a5-0000-7000-8000-000000000005';
@@ -89,27 +85,30 @@ describe('cloud material authoring', () => {
     ).toBe(true);
   });
 
-  it('keeps trace distance and thickness in meters with explicit trace distance origin', () => {
-    const guid = AssetGuid.parse(location.guid);
-    if (!guid.ok) throw guid.error;
-    const layer = {
-      material: guid.value,
-      bottomMeters: 5000,
-      thicknessMeters: 10_000,
-      trace: {
-        tracingStartMaxDistanceMeters: 350_000,
-        tracingMaxDistanceMeters: 50_000,
-        tracingMaxDistanceMode: 'from-layer-entry' as const,
-        viewSampleCountScale: 1,
-        shadowViewSampleCountScale: 1,
-        stopTransmittance: 0.005,
-      },
-    };
-    expect(validateCloudLayer(layer, location).unwrap()).toEqual(layer);
-    expect(validateCloudLayer({ ...layer, thicknessMeters: 0 }, location)).toMatchObject({
+  it('names the failed parameter rule and the accepted scalar units', () => {
+    const withParameter = (name: string, parameter: unknown) =>
+      validateCloudMaterial({ ...source, parameters: { [name]: parameter } }, location);
+    expect(withParameter('coverage', { kind: 'scalar', unit: '1', default: 0.4 })).toMatchObject({
       ok: false,
-      error: { detail: { field: 'thicknessMeters' } },
+      error: {
+        detail: {
+          field: 'parameters.coverage.unit',
+          reason: "expected one of 'm', 'm/s', 'm^-1', 'unitless'",
+        },
+      },
     });
+    expect(withParameter('2nd', { kind: 'scalar', unit: 'm', default: 1 })).toMatchObject({
+      ok: false,
+      error: {
+        detail: { field: 'parameters.2nd', reason: 'invalid or reserved public parameter name' },
+      },
+    });
+    expect(
+      withParameter('reach', { kind: 'scalar', unit: 'm', default: 1, range: [2, 1] }),
+    ).toMatchObject({ ok: false, error: { detail: { field: 'parameters.reach' } } });
+    expect(withParameter('coverage', { kind: 'scalar', unit: 'unitless', default: 0.4 }).ok).toBe(
+      true,
+    );
   });
 
   it('preserves the Pack GUID, cooks static variants and keeps value overrides out of program identity', async () => {
@@ -231,51 +230,19 @@ describe('cloud material authoring', () => {
   });
 });
 
-describe('cloud publication leases', () => {
-  it('rejects late generations, reuses a revision, and retains the prior value on failure', async () => {
-    const publication = new CloudPublication<number>();
-    const oldRelease = vi.fn();
-    const acceptedRelease = vi.fn();
-    const accepted: CloudPublicationLease<number> = {
-      revision: 'new',
-      value: 2,
-      release: acceptedRelease,
-    };
-    type Candidate = ReturnType<typeof ok<CloudPublicationLease<number>>>;
-    let resolveOld: (candidate: Candidate) => void = () => {
-      throw new Error('The old candidate has not been created');
-    };
-    const old = new Promise<Candidate>((resolve) => {
-      resolveOld = resolve;
-    });
-    const pending = publication.prepare({ load: () => old }, location);
-    expect((await publication.prepare({ load: async () => ok(accepted) }, location)).unwrap()).toBe(
-      2,
-    );
-    resolveOld(ok({ revision: 'old', value: 1, release: oldRelease }));
-    expect(await pending).toMatchObject({ ok: false, error: { code: 'cloud-publication-stale' } });
-    expect(oldRelease).toHaveBeenCalledOnce();
-    const duplicateRelease = vi.fn();
-    expect(
-      (
-        await publication.prepare(
-          { load: async () => ok({ ...accepted, release: duplicateRelease }) },
-          location,
-        )
-      ).unwrap(),
-    ).toBe(2);
-    expect(duplicateRelease).toHaveBeenCalledOnce();
-    await publication.prepare(
-      {
-        load: async () =>
-          err(cloudAuthoringError('cloud-dependency-invalid', location, 'material', 'missing')),
-      },
-      location,
-    );
-    expect(publication.current()).toBe(2);
-    expect(acceptedRelease).not.toHaveBeenCalled();
-    publication.dispose();
-    expect(publication.current()).toBeUndefined();
-    expect(acceptedRelease).toHaveBeenCalledOnce();
+it('publishes an unchanged cloud cooker declaration through the volume domain', () => {
+  const model = {
+    kind: 'uniform',
+    sample: {
+      extinctionPerMeter: 0.002,
+      albedo: [1, 1, 1],
+      emissivePerMeter: [0, 0, 0],
+      materialAO: 1,
+    },
+  } as const;
+  expect(Materials.volume.cloud({ model })).toEqual({
+    kind: 'cloud-material',
+    execution: 'cooked',
+    source: { version: 1, model, parameters: {} },
   });
 });

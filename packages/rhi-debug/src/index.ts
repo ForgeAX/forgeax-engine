@@ -19,6 +19,7 @@ export type {
   JsonValue,
   ResourceConsumer,
   ResourceEntry,
+  UnseededResource,
   WorkAccelerationStructure,
   WorkBinding,
   WorkEntry,
@@ -32,15 +33,15 @@ export {
   type ResourceLifecycleEntry,
   type ResourceLifecycleSummary,
 } from './frame-model';
-export { type FrameSummary, summarizeFrame } from './frame-summary';
 export * from './image';
-export type { UnseededResource } from './initial-contents';
 export {
+  type FrameSummary,
   type PassPipelineCount,
   type PassSummary,
   type PassTargetSummary,
   passLine,
   type ResourceSummary,
+  summarizeFrame,
   summarizePasses,
   summarizeResources,
 } from './pass-summary';
@@ -53,24 +54,8 @@ export {
   readTapePreamble,
   TAPE_PREAMBLE_BYTES,
 } from './protocol/codec';
-export type { EventCategory } from './protocol/event-semantics';
-export {
-  categoryFor,
-  createdHandles,
-  eventKinds,
-  handleAccess,
-  isWorkEvent,
-  resourceKindForEvent,
-  retiredHandles,
-  workEventKinds,
-} from './protocol/event-semantics';
-export type {
-  TapeIndex,
-  TapePassEntry,
-  TapeResourceEntry,
-  TapeWorkEntry,
-} from './protocol/tape-index';
-export { buildTapeIndex } from './protocol/tape-index';
+export * from './protocol/event-semantics';
+export * from './protocol/tape-index';
 export type {
   BootstrapResource,
   InitialDataSlice,
@@ -87,19 +72,7 @@ export {
 } from './protocol/types';
 export * from './protocol/upload';
 export { readbackTexturePixels } from './readback';
-export {
-  attachRecorder,
-  type CaptureFrameOptions,
-  type CreateShaderModuleFn,
-  type CreateShaderModuleImmediateFn,
-  type EncodedTape,
-  type RecordableBackend,
-  type RecorderAttachment,
-  type RecorderBackend,
-  type RecorderOptions,
-  type TapeArtifact,
-  tapeArtifact,
-} from './recorder/session';
+export * from './recorder/session';
 export { replayDeviceRequest, usesAccelerationStructures } from './replay/device-request';
 export {
   type BatchReadRequest,

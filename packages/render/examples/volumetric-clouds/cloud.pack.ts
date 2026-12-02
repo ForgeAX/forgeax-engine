@@ -1,3 +1,4 @@
+import { Materials } from '@forgeax/engine/render';
 import { AssetGuid, definePack, definePackageId } from '@forgeax/engine/pack/source';
 import { ok } from '@forgeax/engine/types';
 
@@ -25,11 +26,7 @@ export default definePack({
   schemaVersion: '2.0.0',
   packageId,
   build: () => ok({
-    cloud: {
-      kind: 'cloud-material',
-      execution: 'cooked',
-      source: { version: 1, model: { kind: 'program', source: 'cloud.wgsl' }, parameters },
-    },
+    cloud: Materials.volume.cloud({ model: { kind: 'program', source: 'cloud.wgsl' }, parameters }),
     light: instance({ density: 0.00022, detail: false }),
     dense: instance({ density: 0.0012, detail: true }),
   }),

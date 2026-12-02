@@ -1284,6 +1284,23 @@ test('twenty shadow contact cases retain five independent four-filter processes'
   );
 });
 
+test('the complete TSR renderer journey gets its own browser process', () => {
+  const target = 'packages/runtime/src/__tests__/tsr-renderer.browser.test.ts';
+  assert.deepEqual(
+    dryRunGroups().filter((group) => group.includes(target)),
+    [[target]],
+  );
+});
+
+test('TSR feedback keeps an exclusive software GPU slot for its motion-sign control', () => {
+  const file = 'packages/render/src/__tests__/tsr-feedback.browser.test.ts';
+  assert.deepEqual(
+    dryRunGroups().filter((group) => group.includes(file)),
+    [[file]],
+  );
+  assert.equal(browserGroupRequiresExclusiveRunner([file]), true);
+});
+
 test('Render Worker recovery and pressure keep separate complete owners', () => {
   const groups = dryRunGroups();
   for (const target of [

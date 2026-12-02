@@ -143,14 +143,13 @@ export function createCliRhiDebugOperationContext(): RhiDebugOperationContext {
         }),
       ),
     async readArtifact(artifact: ArtifactRef) {
-      if (artifact.path === undefined) {
+      if (artifact.path === undefined)
         return failCommand(
           'artifact-path-missing',
           'ArtifactRef.path to identify a readable .rhitape file',
           'Pass the path returned by the capture host together with its digest.',
           { digest: artifact.digest },
         );
-      }
       try {
         return { ok: true as const, value: new Uint8Array(await readFile(artifact.path)) };
       } catch (cause) {

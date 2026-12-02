@@ -35,27 +35,17 @@ interface ProgramEntry {
   error?: unknown;
 }
 
-/** A material whose GLSL program the material compiler has admitted. */
 export interface ReadyGlslMaterial {
   readonly program: ThreeGlslMaterialProgram;
-  /** The uniform values the program reads: the material's own, or its hooked program's. */
   readonly uniforms: Uniforms;
-  /** The sampler uniforms and the textures they hold now. */
   readonly samplers: [string, Texture][];
-  /** The native material for these parameter values, bound to the compiled program. */
   readonly asset: (values: Readonly<Record<string, MaterialValue>>) => MaterialRootAsset;
 }
 
-/** A GLSL-authored material: a `ShaderMaterial`, or a standard material with `onBeforeCompile`. */
 export function isGlslMaterial(material: Material): material is ShaderMaterial | HookedMaterial {
   return isShaderMaterial(material) || hasCompileHook(material);
 }
 
-/**
- * The hooked program as the native Standard material with the program as its
- * Surface. The stock projection supplies passes, render state and the
- * Standard parameters; a deferred resolve has no step for `finish_surface`.
- */
 export function standardSurfaceAsset(
   program: Pick<ThreeGlslMaterialProgram, 'module' | 'parameters'>,
   material: HookedMaterial,
@@ -91,15 +81,12 @@ function samplerSignature(uniforms: Uniforms): string {
   return signature;
 }
 
-/** The single owner of a renderer's GLSL material programs and their uniform state. */
 export class ThreeGlslMaterials {
   private readonly programs = new Map<string, ProgramEntry>();
-  /** The programs a material last resolved to, by variant, valid while its version and samplers stand. */
   private readonly resolved = new WeakMap<
     Material,
     { readonly version: number; readonly samplers: string; readonly keys: Map<string, string> }
   >();
-  /** The r187 program each hooked material's `onBeforeCompile` last produced. */
   private readonly hooks = new WeakMap<
     HookedMaterial,
     {
@@ -121,14 +108,6 @@ export class ThreeGlslMaterials {
     ) => Promise<Bind>,
   ) {}
 
-  /**
-   * The material's program once it can draw. Translation and compilation run
-   * off the frame, as r187 compiles a program in parallel: until they finish
-   * this is `undefined` and the object is not drawn. A failure is thrown from
-   * each frame that would draw the material. An `InstancedMesh` draws a
-   * `ShaderMaterial` with r187's instanced program; a hooked material's
-   * instances are applied by the native draw after its vertex stage.
-   */
   program(
     material: ShaderMaterial | HookedMaterial,
     instanced = false,
@@ -161,7 +140,6 @@ export class ThreeGlslMaterials {
           ),
       };
     }
-    // As r187 does, run the hook once for each version of the material.
     const cacheKey = material.customProgramCacheKey();
     let hook = this.hooks.get(material);
     if (hook?.version !== material.version || hook.cacheKey !== cacheKey) {
@@ -201,7 +179,6 @@ export class ThreeGlslMaterials {
     };
   }
 
-  /** The shared program of a material's current source, started on first sight. */
   private entry(
     material: Material,
     uniforms: Uniforms,
@@ -211,8 +188,6 @@ export class ThreeGlslMaterials {
       key: string,
     ) => Promise<{ program: ThreeGlslMaterialProgram; template: MaterialRootAsset }>,
   ): ProgramEntry | undefined {
-    // As in Three, a program follows its material's version, not its source
-    // text: the source is hashed once per version, never per frame.
     const samplers = samplerSignature(uniforms);
     let resolved = this.resolved.get(material);
     if (resolved?.version !== material.version || resolved.samplers !== samplers) {
@@ -243,11 +218,6 @@ export class ThreeGlslMaterials {
     return entry;
   }
 
-  /**
-   * The parameter values to write for one published material this frame:
-   * every parameter when `handle` is new for this material use, otherwise
-   * only what changed since the last write.
-   */
   values(
     ready: ReadyGlslMaterial,
     material: Material,

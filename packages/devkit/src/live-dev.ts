@@ -28,9 +28,8 @@ import type { BrowserCapture, BrowserCaptureSession } from './browser-capture.js
 import { captureRenderFailure } from './capture-render-failure.js';
 import { backendHeapEnv, stopChildProcess } from './child-process.js';
 import { liveDevBrowserHeadless } from './chromium-sandbox.js';
-import { executionHealth } from './execution-health.js';
 import { environmentExecutionWorkers } from './execution-workers.js';
-import { failureSummary } from './failure-summary.js';
+import { executionHealth, failureSummary } from './failure-summary.js';
 import { writeFileAtomic } from './filesystem-path.js';
 import { observeBrowserStartup, readStartupObservation } from './host/startup-ui.js';
 import { LIVE_BRIDGE_OWNER_PARAM, ownerPageUrl } from './live-bridge-url.js';
@@ -432,16 +431,31 @@ function writeSessionFile(
   return next;
 }
 
+function sessionRealm(session: BrowserCaptureSession): BrowserExecutionTarget['realm'] {
+  return session.execution?.realm ?? session.page;
+}
+
+async function readStartupBudget(
+  root: string,
+  fallback: number,
+): Promise<CommandResult<number | null>> {
+  const { readProjectStartupTimeoutMs } = await import('./project.js');
+  const policy = await readProjectStartupTimeoutMs(root);
+  if (!policy.ok) return policy;
+  return { ok: true, value: policy.value === undefined ? fallback : policy.value };
+}
+
 export async function waitForFirstFrame(
   session: BrowserCaptureSession,
   timeoutMs: number | null = DEV_EXECUTION_TIMEOUT_MS,
 ): Promise<boolean> {
-  const realm: BrowserExecutionTarget['realm'] = session.execution?.realm ?? session.page;
   let observation: JSHandle<unknown>;
   try {
-    observation = await realm.waitForFunction(observeBrowserStartup, 'frame' as const, {
-      timeout: timeoutMs ?? 0,
-    });
+    observation = await sessionRealm(session).waitForFunction(
+      observeBrowserStartup,
+      'frame' as const,
+      { timeout: timeoutMs ?? 0 },
+    );
   } catch {
     return false;
   }
@@ -455,8 +469,7 @@ export async function waitForFirstFrame(
 }
 
 async function submittedFrameId(session: BrowserCaptureSession): Promise<number | undefined> {
-  const realm: BrowserExecutionTarget['realm'] = session.execution?.realm ?? session.page;
-  return realm.evaluate(
+  return sessionRealm(session).evaluate(
     () => document.querySelector('canvas')?.forgeaxFrameProgress?.submitted?.frameId,
   );
 }
@@ -466,14 +479,10 @@ async function waitForFrameAfter(
   previous: number | undefined,
   timeoutMs = 120_000,
 ): Promise<void> {
-  const realm: BrowserExecutionTarget['realm'] = session.execution?.realm ?? session.page;
-  await realm.waitForFunction(
-    (afterFrameId) => {
-      return (
-        (document.querySelector('canvas')?.forgeaxFrameProgress?.submitted?.frameId ?? 0) >
-        afterFrameId
-      );
-    },
+  await sessionRealm(session).waitForFunction(
+    (afterFrameId) =>
+      (document.querySelector('canvas')?.forgeaxFrameProgress?.submitted?.frameId ?? 0) >
+      afterFrameId,
     previous ?? 0,
     { timeout: timeoutMs },
   );
@@ -561,13 +570,12 @@ function assertLiveIdentity(
   state: LiveDevDaemonState,
   args: Record<string, unknown>,
 ): ReturnType<typeof commandError> | undefined {
-  if (args.revision !== undefined && args.revision !== state.status.revision) {
+  if (args.revision !== undefined && args.revision !== state.status.revision)
     return commandError(
       'live-revision-stale',
       'The runtime changed; inspect the current scene before repeating this operation.',
       { revision: state.status.revision },
     );
-  }
   if (typeof args.ref === 'string') {
     const [revision, rawEntity, extra] = args.ref.split('/');
     const entity = Number(rawEntity);
@@ -576,9 +584,8 @@ function assertLiveIdentity(
       rawEntity === undefined ||
       !Number.isSafeInteger(entity) ||
       entity < 0
-    ) {
+    )
       return commandError('live-reference-invalid', 'Use an unmodified ref returned by dev find.');
-    }
     if (revision !== state.status.revision)
       return commandError(
         'live-revision-stale',
@@ -591,7 +598,7 @@ function assertLiveIdentity(
 
 function assertRuntimeHealth(status: LiveOwnerStatus): ReturnType<typeof commandError> | undefined {
   const execution = status.execution;
-  if (!isExecutionReport(execution) || execution.world.identity !== status.worldIdentity) {
+  if (!isExecutionReport(execution) || execution.world.identity !== status.worldIdentity)
     return commandError(
       'live-verification-unavailable',
       'The current execution report is unavailable.',
@@ -599,7 +606,6 @@ function assertRuntimeHealth(status: LiveOwnerStatus): ReturnType<typeof command
         revision: status.revision,
       },
     );
-  }
   switch (executionHealth(execution)) {
     case 'faulted':
       return commandError(
@@ -653,7 +659,7 @@ function bridgeRequest(
     | { readonly type: 'status' },
   timeoutMs: number | null = 10_000,
 ): BridgeCall {
-  if (state.bridge?.readyState !== WebSocket.OPEN) {
+  if (state.bridge?.readyState !== WebSocket.OPEN)
     return {
       promise: Promise.reject(
         bridgeError(
@@ -664,7 +670,6 @@ function bridgeRequest(
       started: () => false,
       cancel: () => Promise.resolve(false),
     };
-  }
   const id = state.bridgeNextId++;
   const progress: BridgeRequestProgress = { started: false, cancelResolve: undefined };
   const promise = state.bridgePending
@@ -941,13 +946,13 @@ async function awaitAdmissibleRuntime(
   state: LiveDevDaemonState,
   pinned: string | undefined,
   deadline: number,
-  abandoned: () => boolean,
+  signal: AbortSignal,
 ): Promise<'ready' | 'stale' | 'settled'> {
   // One reopen per request: a page that cannot keep a bridge ends at the deadline.
   let reopened = false;
   for (;;) {
     await new Promise((resolveDelay) => setTimeout(resolveDelay, LIVE_DEV_POLL_INTERVAL_MS));
-    if (abandoned() || isStopped(state)) return 'settled';
+    if (signal.aborted || isStopped(state)) return 'settled';
     if (pinned !== undefined && state.status.revision !== pinned) return 'stale';
     // An evaluation past its caller wait ends only when its realm returns.
     if (state.evaluation?.continuing === true) return 'settled';
@@ -1029,7 +1034,6 @@ function withWaited(outcome: LiveOutcome, waitedMs: number): LiveOutcome {
  */
 async function runWhenReady(
   state: LiveDevDaemonState,
-  url: URL,
   operation: string,
   args: Record<string, unknown>,
   budgetMs: number,
@@ -1038,24 +1042,14 @@ async function runWhenReady(
 ): Promise<LiveOutcome> {
   const startedAt = Date.now();
   const deadline = startedAt + budgetMs;
-  let closed = false;
-  // A caller that disconnected must not have its request admitted later.
-  const onClose = () => {
-    closed = true;
-  };
+  const caller = new AbortController();
+  const onClose = () => caller.abort();
   response.once('close', onClose);
   try {
-    const abandoned = () => closed;
     const remaining = () => Math.max(0, deadline - Date.now());
-    let outcome = await runLiveOperation(
-      state,
-      url,
-      args,
-      request,
-      response,
-      abandoned,
-      remaining(),
-    );
+    const run = () =>
+      runLiveOperation(state, operation, args, request, response, caller.signal, remaining());
+    let outcome = await run();
     let waited = false;
     while (budgetMs > 0 && retryable(outcome, operation, args)) {
       waited = true;
@@ -1063,9 +1057,9 @@ async function runWhenReady(
         state,
         pinnedRevision(args),
         deadline,
-        abandoned,
+        caller.signal,
       );
-      if (closed) return outcome;
+      if (caller.signal.aborted) return outcome;
       if (settled === 'stale') {
         outcome = {
           status: 409,
@@ -1080,7 +1074,7 @@ async function runWhenReady(
         };
         break;
       }
-      outcome = await runLiveOperation(state, url, args, request, response, abandoned, remaining());
+      outcome = await run();
       if (settled === 'settled' || Date.now() >= deadline) break;
     }
     return waited ? withWaited(outcome, Date.now() - startedAt) : outcome;
@@ -1312,18 +1306,13 @@ async function openSession(
     // A display host carrier owns the user's visible workspace and may be backgrounded
     // while the CLI keeps running. Only the private-browser fallback is safe
     // to foreground because it is Engine-owned for this run.
-    if (!state.status.headless && state.status.carrier === 'private-browser') {
+    if (!state.status.headless && state.status.carrier === 'private-browser')
       await state.session.page.bringToFront();
-    }
-    const { readProjectStartupTimeoutMs } = await import('./project.js');
-    const startupPolicy = await readProjectStartupTimeoutMs(state.executionRoot);
+    const startupPolicy = await readStartupBudget(state.executionRoot, DEV_EXECUTION_TIMEOUT_MS);
     if (!startupPolicy.ok) throw startupPolicy.error;
     const session = state.session;
     const firstFrame = await traceDevStartup('first-frame', () =>
-      waitForFirstFrame(
-        session,
-        startupPolicy.value === undefined ? DEV_EXECUTION_TIMEOUT_MS : startupPolicy.value,
-      ),
+      waitForFirstFrame(session, startupPolicy.value),
     );
     if (stopped()) return;
     const connected =
@@ -1635,10 +1624,9 @@ export async function startOnPreferredPort<T>(
 }
 
 async function replaceProjectProcess(state: LiveDevDaemonState, generation: number): Promise<void> {
-  const { readProjectStartupTimeoutMs } = await import('./project.js');
-  const policy = await readProjectStartupTimeoutMs(state.executionRoot);
+  const policy = await readStartupBudget(state.executionRoot, DEV_PREPARATION_TIMEOUT_MS);
   if (!policy.ok) throw policy.error;
-  const budget = policy.value === undefined ? DEV_PREPARATION_TIMEOUT_MS : policy.value;
+  const budget = policy.value;
   await stopProjectProcess(state);
   const projectPort = await replacementProjectPort(state.projectUrl);
   const child = spawn(
@@ -1770,9 +1758,8 @@ export async function runLiveProjectProcess(
   const root = resolve(rootInput);
   const generation = Number(generationInput);
   const projectPort = Number(projectPortInput);
-  if (!Number.isSafeInteger(projectPort) || projectPort < 0 || projectPort > 65_535) {
+  if (!Number.isSafeInteger(projectPort) || projectPort < 0 || projectPort > 65_535)
     throw new Error(`live project process received invalid project port: ${projectPortInput}`);
-  }
   const startedAt = Date.now();
   process.stderr.write('live project: loading DevKit host\n');
   const { readProjectFacts } = await import('./project.js');
@@ -1871,7 +1858,7 @@ async function respondStatus(state: LiveDevDaemonState, response: ServerResponse
     await reconcileProjectInputs(state);
   // The owner's health endpoint must not wait for the game frame loop. One
   // outstanding bridge request already represents a probe; do not queue more.
-  if (!state.snapshot && state.bridgePending.size === 0 && state.reloadInFlight === undefined) {
+  if (!state.snapshot && state.bridgePending.size === 0 && state.reloadInFlight === undefined)
     void refreshBridgeStatus(state)
       .then(() => refreshFrameStatus(state))
       .catch((error) => {
@@ -1883,8 +1870,11 @@ async function respondStatus(state: LiveDevDaemonState, response: ServerResponse
           };
         }
       });
-  }
   jsonResponse(response, 200, { ok: true, value: publicStatus(statusSnapshot(state)) });
+}
+
+function jsonFailure(response: ServerResponse, status: number, code: string, hint: string): void {
+  jsonResponse(response, status, rejectCommand(commandError(code, hint)));
 }
 
 async function handleRequest(
@@ -1893,60 +1883,41 @@ async function handleRequest(
   response: ServerResponse,
 ): Promise<void> {
   const url = new URL(request.url ?? '/', 'http://127.0.0.1');
-  if (state.controlToken && request.headers.authorization !== `Bearer ${state.controlToken}`) {
-    jsonResponse(response, 403, {
-      ok: false,
-      error: commandError('run-unauthorized', 'Use the Engine run client.'),
-    });
-    return;
-  }
-  if (url.pathname === '/observe') {
-    respondObservation(state, response);
-    return;
-  }
-  if (request.method === 'GET' && url.pathname === '/status') {
-    await respondStatus(state, response);
-    return;
-  }
-  if (request.method !== 'POST') {
-    jsonResponse(
+  if (state.controlToken && request.headers.authorization !== `Bearer ${state.controlToken}`)
+    return jsonFailure(response, 403, 'run-unauthorized', 'Use the Engine run client.');
+  if (url.pathname === '/observe') return respondObservation(state, response);
+  if (request.method === 'GET' && url.pathname === '/status')
+    return await respondStatus(state, response);
+  if (request.method !== 'POST')
+    return jsonFailure(
       response,
       405,
-      rejectCommand(
-        commandError('live-method-not-allowed', 'Use GET /status or a supported POST operation.'),
-      ),
+      'live-method-not-allowed',
+      'Use GET /status or a supported POST operation.',
     );
-    return;
-  }
   const operation = url.pathname.slice(1);
   if (liveOperationPolicy(operation)?.readiness === undefined) {
-    const outcome = await runLiveOperation(state, url, {}, request, response);
-    jsonResponse(response, outcome.status, outcome.value);
-    return;
+    const outcome = await runLiveOperation(state, operation, {}, request, response);
+    return jsonResponse(response, outcome.status, outcome.value);
   }
   let input: Record<string, unknown>;
   try {
     const parsed = await readLoopbackJson(request, { emptyObject: true });
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      jsonResponse(response, 400, {
-        ok: false,
-        error: commandError('tool-invalid-args', 'Send the operation arguments as a JSON object.'),
-      });
-      return;
-    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))
+      return jsonFailure(
+        response,
+        400,
+        'tool-invalid-args',
+        'Send the operation arguments as a JSON object.',
+      );
     input = parsed as Record<string, unknown>;
   } catch (error) {
-    jsonResponse(
+    return jsonFailure(
       response,
       400,
-      rejectCommand(
-        commandError(
-          'live-operation-failed',
-          error instanceof Error ? error.message : String(error),
-        ),
-      ),
+      'live-operation-failed',
+      error instanceof Error ? error.message : String(error),
     );
-    return;
   }
   const { readyTimeoutMs, ...args } = input;
   if (
@@ -1954,22 +1925,15 @@ async function handleRequest(
     (typeof readyTimeoutMs !== 'number' ||
       !Number.isSafeInteger(readyTimeoutMs) ||
       readyTimeoutMs < 0)
-  ) {
-    jsonResponse(
+  )
+    return jsonFailure(
       response,
       400,
-      rejectCommand(
-        commandError(
-          'live-invalid-timeout',
-          'readyTimeoutMs must be a non-negative integer; 0 disables waiting.',
-        ),
-      ),
+      'live-invalid-timeout',
+      'readyTimeoutMs must be a non-negative integer; 0 disables waiting.',
     );
-    return;
-  }
   const outcome = await runWhenReady(
     state,
-    url,
     operation,
     args,
     readyTimeoutMs ?? LIVE_READY_WAIT_MS,
@@ -1979,45 +1943,6 @@ async function handleRequest(
   jsonResponse(response, outcome.status, outcome.value);
 }
 
-async function runLiveOperation(
-  state: LiveDevDaemonState,
-  url: URL,
-  input: Record<string, unknown>,
-  request: IncomingMessage,
-  response: ServerResponse,
-  abandoned: () => boolean = () => false,
-  startupWaitMs?: number,
-): Promise<LiveOutcome> {
-  const attempt: LiveAttempt = {
-    outcome: undefined,
-    admitted: false,
-    abandoned,
-    ...(startupWaitMs === undefined ? {} : { startupWaitMs }),
-  };
-  await routeLiveOperation(state, url, input, request, response, attempt);
-  return {
-    ...(attempt.outcome ?? {
-      status: 500,
-      value: {
-        ok: false,
-        error: commandError('live-operation-failed', 'The live owner produced no response.'),
-      },
-    }),
-    admitted: attempt.admitted,
-  };
-}
-
-interface LiveAttempt {
-  outcome: { readonly status: number; readonly value: unknown } | undefined;
-  /** Set at the first effect on the live instance; only unadmitted mutations may be retried. */
-  admitted: boolean;
-  /** The caller disconnected; nothing may be admitted for it any more. */
-  readonly abandoned: () => boolean;
-  /** What is left of the caller's ready budget; a look spends it waiting out a startup overlay. */
-  readonly startupWaitMs?: number;
-}
-
-/** Routes write their single response through `reply` and return early. */
 function boundedCaptureLimit(value: unknown, min: number, max: number, fallback: number): number {
   return typeof value === 'number' && Number.isSafeInteger(value)
     ? Math.min(max, Math.max(min, value))
@@ -2115,34 +2040,36 @@ function lookResponse(
   };
 }
 
-async function routeLiveOperation(
+async function runLiveOperation(
   state: LiveDevDaemonState,
-  url: URL,
+  operation: string,
   input: Record<string, unknown>,
   request: IncomingMessage,
   response: ServerResponse,
-  attempt: LiveAttempt,
-): Promise<void> {
-  const operation = url.pathname.slice(1);
+  signal?: AbortSignal,
+  startupWaitMs?: number,
+): Promise<LiveOutcome> {
   const policy = liveOperationPolicy(operation);
+  let admitted = false;
+  let outcome: LiveOutcome | undefined;
   const reply: LiveReply = (status, value) => {
-    attempt.outcome = { status, value };
+    outcome = { status, value, admitted };
   };
   const replyFailure: LiveReply = (status, error) => reply(status, rejectCommand(error));
+  const fail = (status: number, code: string, hint: string, detail?: Record<string, unknown>) =>
+    replyFailure(status, commandError(code, hint, detail));
   const replySuccess: LiveReply = (status, value) => reply(status, completeCommand(value));
   // Every admission point follows awaits, so re-check the caller right before it.
   const admit = (): boolean => {
-    if (attempt.abandoned()) {
-      replyFailure(
+    if (signal?.aborted) {
+      fail(
         409,
-        commandError(
-          'live-request-abandoned',
-          'The caller disconnected before the request was admitted.',
-        ),
+        'live-request-abandoned',
+        'The caller disconnected before the request was admitted.',
       );
       return false;
     }
-    attempt.admitted = true;
+    admitted = true;
     return true;
   };
   let evaluation: LiveEvaluation | undefined;
@@ -2160,10 +2087,8 @@ async function routeLiveOperation(
     if (releaseEvaluation(owned)) void checkSessionOwner().catch(() => undefined);
   }
   async function beginEvaluation(busyHint: string): Promise<boolean> {
-    // The first check can precede I/O. Acquire here before another request
-    // can claim the same execution realm.
     if (!requireIdleEvaluation(busyHint)) return false;
-    if (attempt.abandoned()) return admit();
+    if (signal?.aborted) return admit();
     const previous = state.status;
     const owned = { continuing: false };
     evaluation = state.evaluation = owned;
@@ -2174,10 +2099,7 @@ async function routeLiveOperation(
       sameLiveInstance(previous, state.status)
     )
       return admit();
-    replyFailure(
-      409,
-      commandError('live-instance-changed', 'The runtime changed before evaluation began.'),
-    );
+    fail(409, 'live-instance-changed', 'The runtime changed before evaluation began.');
     return false;
   }
   const holdCapture = () => {
@@ -2190,12 +2112,12 @@ async function routeLiveOperation(
   const replyLiveNotReady = () => replyFailure(409, liveNotReady());
   const requireIdleEvaluation = (hint: string): boolean => {
     if (state.evaluation === undefined) return true;
-    replyFailure(409, commandError('live-eval-running', hint));
+    fail(409, 'live-eval-running', hint);
     return false;
   };
   const requireCaptureAvailable = (hint = 'Wait for the current capture.') => {
     if (!state.captureRunning) return true;
-    replyFailure(409, commandError('run-capture-busy', hint));
+    fail(409, 'run-capture-busy', hint);
     return false;
   };
   const requireCurrentCommand = (): boolean => {
@@ -2211,8 +2133,7 @@ async function routeLiveOperation(
   const currentCaptureTarget = async (refreshFrame = false) => {
     if (!(await requireCurrentBridge(state, replyFailure))) return undefined;
     if (refreshFrame) await refreshFrameStatus(state);
-    const status = state.status;
-    const session = state.session;
+    const { status, session } = state;
     const error =
       assertLiveIdentity(state, input) ??
       (session === undefined || status.phase !== 'ready' ? liveNotReady() : undefined);
@@ -2223,51 +2144,41 @@ async function routeLiveOperation(
     if (!(await requireCurrentBridge(state, replyFailure))) return undefined;
     if (refreshFrame) await refreshFrameStatus(state);
     if (sameLiveInstance(before, state.status)) return state.status;
-    replyFailure(409, commandError('live-instance-changed', hint));
+    fail(409, 'live-instance-changed', hint);
     return undefined;
   };
   async function captureRhi(): Promise<void> {
     const busyHint = 'RHI capture is blocked until the current evaluation completes.';
     if (!requireIdleEvaluation(busyHint)) return;
-    const args = input;
-    if (!state.rhiCapture) {
-      replyFailure(409, rhiCaptureDisabledError());
-      return;
-    }
+    if (!state.rhiCapture) return replyFailure(409, rhiCaptureDisabledError());
     const target = await currentCaptureTarget();
-    if (target === undefined) return;
+    if (target === undefined || !(await beginEvaluation(busyHint))) return;
     const { status: before } = target;
-    const runId = `live-rhi-${randomUUID()}`;
-    if (!(await beginEvaluation(busyHint))) return;
-    const captured = await bridgeEval(state, rhiCaptureScript(runId), 120_000);
-    if (captured === null || typeof captured !== 'object' || Reflect.get(captured, 'ok') !== true) {
-      const error = captureResponseError(
-        captured,
-        'capture-unavailable',
-        'The live App did not return an RHI tape.',
+    const captured = await bridgeEval(state, rhiCaptureScript(`live-rhi-${randomUUID()}`), 120_000);
+    if (captured === null || typeof captured !== 'object' || Reflect.get(captured, 'ok') !== true)
+      return replyFailure(
+        409,
+        captureResponseError(
+          captured,
+          'capture-unavailable',
+          'The live App did not return an RHI tape.',
+        ),
       );
-      replyFailure(409, error);
-      return;
-    }
     const after = await stillCurrent(
       before,
       'The live instance changed while capturing RHI work; retry against the new status.',
     );
     if (after === undefined) return;
     const value = Reflect.get(captured, 'value');
-    if (value === null || typeof value !== 'object') {
-      replyFailure(
+    if (value === null || typeof value !== 'object')
+      return fail(
         500,
-        commandError(
-          'capture-artifact-invalid',
-          'The live RHI provider returned no artifact reference.',
-        ),
+        'capture-artifact-invalid',
+        'The live RHI provider returned no artifact reference.',
       );
-      return;
-    }
     const artifact = value as Record<string, unknown>;
-    if (typeof args.output === 'string' && typeof artifact.path === 'string') {
-      const output = resolve(state.root, args.output);
+    if (typeof input.output === 'string' && typeof artifact.path === 'string') {
+      const output = resolve(state.root, input.output);
       await mkdir(dirname(output), { recursive: true });
       await writeFile(output, await readFile(artifact.path));
       artifact.path = output;
@@ -2276,11 +2187,10 @@ async function routeLiveOperation(
     const frame = await capturedFrame(state, submittedFrame);
     if (releaseEvaluation()) await checkSessionOwner();
     replySuccess(200, { revision: after.revision, ...frame, ...tape });
-    return;
   }
 
   async function captureImage(): Promise<void> {
-    const verifying = url.pathname === '/verify';
+    const verifying = operation === 'verify';
     if (!requireCaptureAvailable()) return;
     await holdCapture();
     if (!requireIdleEvaluation('Capture is blocked until the current evaluation completes.'))
@@ -2292,43 +2202,31 @@ async function routeLiveOperation(
       readonly revision?: unknown;
       readonly timeoutMs?: number;
     };
-    function validCaptureArgs(): boolean {
-      // Without a revision, verify checks whichever execution is current; the
-      // before/after identity check below still rejects a change during capture.
-      if (
-        verifying &&
-        args.timeoutMs !== undefined &&
-        (!Number.isSafeInteger(args.timeoutMs) || args.timeoutMs < 1)
-      ) {
-        replyFailure(
-          400,
-          commandError(
-            'live-invalid-timeout',
-            'Verification timeoutMs must be a positive integer.',
-          ),
-        );
-        return false;
-      }
-      return true;
-    }
-    if (!validCaptureArgs()) return;
+    if (
+      verifying &&
+      args.timeoutMs !== undefined &&
+      (!Number.isSafeInteger(args.timeoutMs) || args.timeoutMs < 1)
+    )
+      return fail(
+        400,
+        'live-invalid-timeout',
+        'Verification timeoutMs must be a positive integer.',
+      );
     const target = await currentCaptureTarget(true);
     if (target === undefined) return;
     const { status: before, session } = target;
-    function requireHealthyCapture(status: LiveOwnerStatus): boolean {
+    const requireHealthyCapture = (status: LiveOwnerStatus): boolean => {
       if (!verifying) return true;
       const error = assertRuntimeHealth(status);
       if (error === undefined) return true;
       replyFailure(409, error);
       return false;
-    }
+    };
     if (!requireHealthyCapture(before)) return;
-    // Fail before entering the 120s compositor wait when the project has no
-    // renderable camera. Capture is an observation of the live World, so the
-    // realm's structured camera error is the honest terminal result.
-    async function captureCameraReady(): Promise<boolean> {
+    const checkCameraReady = async (): Promise<boolean> => {
       try {
         await bridgeCall(state, 'return simulation.observation?.camera.get();', 5_000).promise;
+        return true;
       } catch (error) {
         replyFailure(
           409,
@@ -2340,123 +2238,104 @@ async function routeLiveOperation(
         );
         return false;
       }
-      return true;
-    }
-    if (!(await captureCameraReady())) return;
-    if (!admit()) return;
-    function captureRecord() {
-      return session.capture(typeof args.checkpoint === 'string' ? args.checkpoint : undefined, {
-        purpose: verifying ? 'validate' : 'observe',
-        ...(verifying && before.frameId !== undefined ? { afterFrameId: before.frameId } : {}),
-        ...(verifying && args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
-        ...(args.requireUi === undefined ? {} : { requireUi: args.requireUi }),
-        ...(typeof args.output === 'string' ? { output: args.output } : {}),
-      });
-    }
-    const record = await captureRecord();
+    };
+    const captureOpts = () => ({
+      purpose: verifying ? ('validate' as const) : ('observe' as const),
+      ...(verifying && before.frameId !== undefined ? { afterFrameId: before.frameId } : {}),
+      ...(verifying && args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+      ...(args.requireUi === undefined ? {} : { requireUi: args.requireUi }),
+      ...(typeof args.output === 'string' ? { output: args.output } : {}),
+    });
+    if (!(await checkCameraReady()) || !admit()) return;
+    const record = await session.capture(
+      typeof args.checkpoint === 'string' ? args.checkpoint : undefined,
+      captureOpts(),
+    );
     const after = await stillCurrent(
       before,
       'The live instance changed while capturing; retry against the new status.',
       true,
     );
-    if (after === undefined) return;
-    if (!requireHealthyCapture(after)) return;
-    const report = session.report();
-    const renderFailure = captureRenderFailure(record);
-    const reportPath = `${record.output}.json`;
-    const reportBytes = `${JSON.stringify({ revision: after.revision, ...(verifying ? { execution: after.execution } : {}), record, consoleErrors: report.consoleErrors, pageErrors: report.pageErrors }, null, 2)}\n`;
-    await writeFile(reportPath, reportBytes, 'utf8');
-    if (
-      verifying &&
-      (!record.ok || report.consoleErrors.length > 0 || report.pageErrors.length > 0)
-    ) {
-      replyFailure(
-        409,
-        commandError('live-runtime-failed', 'Runtime errors were observed during verification.', {
-          output: record.output,
-          report: reportPath,
-        }),
-      );
-      return;
-    }
-    const screenshot = { uri: record.output, mediaType: 'image/png', digest: record.digest };
-    const reportArtifact = {
-      kind: 'tool-result',
-      uri: reportPath,
-      mediaType: 'application/json',
-      digest: `sha256:${sha256(reportBytes)}`,
-    };
-    reply(200, {
-      ok: true,
-      artifacts: [{ kind: 'png', ...screenshot }, reportArtifact],
-      value: {
-        revision: after.revision,
-        ...(verifying ? { verified: 'runtime' as const } : {}),
-        ...(state.snapshot ? { runId: after.runId, inputVersion: after.inputVersion } : {}),
-        frameId: record.runtime.engineFrameId,
-        screenshot: { kind: 'screenshot', ...screenshot },
-        report: reportArtifact,
-        pixels: {
-          width: record.pixels.width,
-          height: record.pixels.height,
-          rendered: renderFailure === undefined,
-          ...(renderFailure === undefined ? {} : { reason: renderFailure.reason }),
+    if (after === undefined || !requireHealthyCapture(after)) return;
+    const publishCapture = async () => {
+      const report = session.report();
+      const renderFailure = captureRenderFailure(record);
+      const reportPath = `${record.output}.json`;
+      const reportBytes = `${JSON.stringify({ revision: after.revision, ...(verifying ? { execution: after.execution } : {}), record, consoleErrors: report.consoleErrors, pageErrors: report.pageErrors }, null, 2)}\n`;
+      await writeFile(reportPath, reportBytes, 'utf8');
+      if (
+        verifying &&
+        (!record.ok || report.consoleErrors.length > 0 || report.pageErrors.length > 0)
+      )
+        return fail(
+          409,
+          'live-runtime-failed',
+          'Runtime errors were observed during verification.',
+          {
+            output: record.output,
+            report: reportPath,
+          },
+        );
+      const screenshot = { uri: record.output, mediaType: 'image/png', digest: record.digest };
+      const reportArtifact = {
+        kind: 'tool-result',
+        uri: reportPath,
+        mediaType: 'application/json',
+        digest: `sha256:${sha256(reportBytes)}`,
+      };
+      reply(200, {
+        ok: true,
+        artifacts: [{ kind: 'png', ...screenshot }, reportArtifact],
+        value: {
+          revision: after.revision,
+          ...(verifying ? { verified: 'runtime' as const } : {}),
+          ...(state.snapshot ? { runId: after.runId, inputVersion: after.inputVersion } : {}),
+          frameId: record.runtime.engineFrameId,
+          screenshot: { kind: 'screenshot', ...screenshot },
+          report: reportArtifact,
+          pixels: {
+            width: record.pixels.width,
+            height: record.pixels.height,
+            rendered: renderFailure === undefined,
+            ...(renderFailure === undefined ? {} : { reason: renderFailure.reason }),
+          },
+          ...(renderFailure === undefined ? {} : { hint: renderFailure.hint }),
+          ...(record.runtime.rendererError === null
+            ? {}
+            : { rendererError: record.runtime.rendererError }),
+          errors: { console: report.consoleErrors.length, page: report.pageErrors.length },
         },
-        ...(renderFailure === undefined ? {} : { hint: renderFailure.hint }),
-        ...(record.runtime.rendererError === null
-          ? {}
-          : { rendererError: record.runtime.rendererError }),
-        errors: { console: report.consoleErrors.length, page: report.pageErrors.length },
-      },
-    });
-    return;
+      });
+    };
+    await publishCapture();
   }
 
-  /**
-   * `project play --session`: reloads through the ordinary reload, then runs the
-   * playthrough in the replacement page of this warm browser. Unchanged inputs keep
-   * the running project child and replace only the page; edited inputs replace the
-   * child as any reload does. Captures,
-   * evaluations and the cached observation wait until the play ends.
-   */
   async function playInPage(): Promise<void> {
-    if (state.snapshot || state.carrier !== undefined) {
-      replyFailure(
+    if (state.snapshot || state.carrier !== undefined)
+      return fail(
         409,
-        commandError(
-          'live-play-unavailable',
-          state.snapshot
-            ? 'A sealed run snapshot cannot host a play; use `forgeax dev start`.'
-            : 'A borrowed display carrier cannot host a play; rerun without --session.',
-        ),
+        'live-play-unavailable',
+        state.snapshot
+          ? 'A sealed run snapshot cannot host a play; use `forgeax dev start`.'
+          : 'A borrowed display carrier cannot host a play; rerun without --session.',
       );
+    if (
+      !requireCaptureAvailable('Wait for the current capture or play.') ||
+      !requireIdleEvaluation('A play is blocked until the current evaluation completes.')
+    )
       return;
-    }
-    if (!requireCaptureAvailable('Wait for the current capture or play.')) return;
-    if (!requireIdleEvaluation('A play is blocked until the current evaluation completes.')) return;
-    // The first page is still opening; the play reloads only an owner past startup.
-    if (state.status.phase === 'starting') {
-      replyFailure(
-        409,
-        commandError('live-not-ready', 'Wait for the live instance to finish starting.'),
-      );
-      return;
-    }
+    if (state.status.phase === 'starting')
+      return fail(409, 'live-not-ready', 'Wait for the live instance to finish starting.');
     if (!admit()) return;
-    const observing = holdCapture();
-    // A caller that disconnects cancels the play instead of leaving it to run unseen.
-    const cancel = new AbortController();
-    const watch = setInterval(() => {
-      if (attempt.abandoned()) cancel.abort();
-    }, 500);
-    try {
-      await observing;
-      const { playCommand } = await import('./play.js');
-      const { root: _root, session: _session, ...options } = input as Record<string, unknown>;
-      const result = await playCommand(
+    await holdCapture();
+    const { playCommand } = await import('./play.js');
+    const { root: _root, session: _session, ...options } = input as Record<string, unknown>;
+    reply(
+      200,
+      await playCommand(
         { ...(options as Omit<PlayOptions, 'root'>), root: state.root, progress: false },
         {
-          signal: cancel.signal,
+          ...(signal === undefined ? {} : { signal }),
           sessionHost: {
             open: async () => {
               await reloadSession(state, { pageOnly: true });
@@ -2470,14 +2349,10 @@ async function routeLiveOperation(
             },
           },
         },
-      );
-      reply(200, result);
-    } finally {
-      clearInterval(watch);
-    }
+      ),
+    );
   }
 
-  /** `dev look`: views of the current revision with an automatic visual report. */
   async function captureLook(): Promise<void> {
     if (!requireCaptureAvailable()) return;
     try {
@@ -2486,9 +2361,8 @@ async function routeLiveOperation(
       if (!requireIdleEvaluation('Look is blocked until the current evaluation completes.')) return;
       const request = parseLookRequest(input);
       const target = await currentCaptureTarget(true);
-      if (target === undefined) return;
+      if (target === undefined || !admit()) return;
       const { status: before, session } = target;
-      if (!admit()) return;
       const outputDir =
         typeof input.output === 'string'
           ? resolve(state.root, input.output)
@@ -2497,7 +2371,7 @@ async function routeLiveOperation(
         lookDriver(state, session, outputDir),
         request,
         undefined,
-        attempt.startupWaitMs,
+        startupWaitMs,
       );
       const after = await stillCurrent(
         before,
@@ -2508,7 +2382,7 @@ async function routeLiveOperation(
       reply(200, lookResponse(after, look, session, Date.now() - startedAt));
     } catch (error) {
       if (!(error instanceof LookRequestError)) throw error;
-      replyFailure(400, commandError(error.code, error.hint));
+      fail(400, error.code, error.hint);
     }
   }
 
@@ -2519,23 +2393,16 @@ async function routeLiveOperation(
       )
     )
       return;
-    const args = input;
     if (state.session === undefined) return replyLiveNotReady();
     if (!(await requireCurrentBridge(state, replyFailure)) || !requireCurrentCommand()) return;
     const before = state.status;
     if (
-      url.pathname === '/focus' &&
-      (typeof args.name === 'string') === (typeof args.ref === 'string')
-    ) {
-      replyFailure(
-        400,
-        commandError('live-target-required', 'Pass exactly one of --name or --ref.'),
-      );
-      return;
-    }
-    const script = observation(args);
+      operation === 'focus' &&
+      (typeof input.name === 'string') === (typeof input.ref === 'string')
+    )
+      return fail(400, 'live-target-required', 'Pass exactly one of --name or --ref.');
+    const script = observation(input);
     if (!admit()) return;
-    // A pick samples the next presented HDR frame, which the realm bounds at 30 s.
     const result = await bridgeEval(state, script, operation === 'pick' ? 35_000 : undefined);
     if (policy?.readiness === 'mutate') await waitForFrameAfter(state.session, before.frameId);
     const after = await stillCurrent(
@@ -2549,19 +2416,16 @@ async function routeLiveOperation(
       frameId: after.frameId,
       ...observationValue(result, after.revision),
     });
-    return;
   }
 
   async function captureProfile(): Promise<void> {
     const busyHint = 'Profile capture is already running.';
     if (!requireIdleEvaluation(busyHint)) return;
-    const args = input;
     const target = await currentCaptureTarget();
-    if (target === undefined) return;
+    if (target === undefined || !(await beginEvaluation(busyHint))) return;
     const { status: before } = target;
-    const frameLimit = boundedCaptureLimit(args.frameLimit, 1, 120, 30);
-    const eventLimit = boundedCaptureLimit(args.eventLimit, 64, 20_000, 4_096);
-    if (!(await beginEvaluation(busyHint))) return;
+    const frameLimit = boundedCaptureLimit(input.frameLimit, 1, 120, 30);
+    const eventLimit = boundedCaptureLimit(input.eventLimit, 64, 20_000, 4_096);
     const started = await bridgeEval(
       state,
       `return (() => {
@@ -2571,26 +2435,25 @@ async function routeLiveOperation(
         })();`,
       10_000,
     );
-    if (started === null || typeof started !== 'object' || Reflect.get(started, 'ok') !== true) {
-      const error = captureResponseError(
-        started,
-        'profile-capture-unavailable',
-        'The live App did not start profiling.',
+    if (started === null || typeof started !== 'object' || Reflect.get(started, 'ok') !== true)
+      return replyFailure(
+        409,
+        captureResponseError(
+          started,
+          'profile-capture-unavailable',
+          'The live App did not start profiling.',
+        ),
       );
-      replyFailure(409, error);
-      return;
-    }
     const captureId = Reflect.get(started, 'captureId');
     if (typeof captureId === 'string')
       profileCapture = { captureId, worldIdentity: before.worldIdentity };
     await waitForProfilerCompletion(state, before.frameId, 120_000);
     const capture = await bridgeEval(state, 'return profiler?.latestCapture() ?? null;', 10_000);
-    if (capture === null || typeof capture !== 'object') {
+    if (capture === null || typeof capture !== 'object')
       throw bridgeError(
         'profile-capture-unavailable',
         'The live profiler finished without an artifact.',
       );
-    }
     const after = await stillCurrent(
       before,
       'The live instance changed while profiling; retry against the new status.',
@@ -2598,22 +2461,25 @@ async function routeLiveOperation(
     if (after === undefined) return;
     const output = resolve(
       state.root,
-      typeof args.output === 'string'
-        ? args.output
+      typeof input.output === 'string'
+        ? input.output
         : `.forgeax/profiles/${before.revision}-${String(Date.now())}.json`,
     );
     await mkdir(dirname(output), { recursive: true });
     const bytes = `${JSON.stringify(capture, null, 2)}\n`;
     await writeFile(output, bytes, 'utf8');
-    const digest = `sha256:${sha256(bytes)}`;
     if (releaseEvaluation()) await checkSessionOwner();
     profileCapture = undefined;
     replySuccess(200, {
       revision: after.revision,
       captureId: Reflect.get(capture, 'captureId'),
-      artifact: { kind: 'profile-capture', uri: output, path: output, digest },
+      artifact: {
+        kind: 'profile-capture',
+        uri: output,
+        path: output,
+        digest: `sha256:${sha256(bytes)}`,
+      },
     });
-    return;
   }
 
   async function evaluate(): Promise<void> {
@@ -2623,23 +2489,14 @@ async function routeLiveOperation(
       readonly revision?: unknown;
       readonly lease?: unknown;
     };
-    if (typeof args.revision !== 'string') {
-      replyFailure(
+    if (typeof args.revision !== 'string')
+      return fail(
         400,
-        commandError(
-          'live-revision-required',
-          'Pass --revision from dev status before evaluating code.',
-        ),
+        'live-revision-required',
+        'Pass --revision from dev status before evaluating code.',
       );
-      return;
-    }
-    if (typeof args.code !== 'string' || args.code.trim().length === 0) {
-      replyFailure(
-        400,
-        commandError('live-invalid-eval', 'Provide a non-empty JavaScript expression in code.'),
-      );
-      return;
-    }
+    if (typeof args.code !== 'string' || args.code.trim().length === 0)
+      return fail(400, 'live-invalid-eval', 'Provide a non-empty JavaScript expression in code.');
     const busyHint = 'Only status, reload, and stop are available while eval is running.';
     if (!requireIdleEvaluation(busyHint)) return;
     if (state.session === undefined) return replyLiveNotReady();
@@ -2647,11 +2504,6 @@ async function routeLiveOperation(
     const before = state.status;
     if (!(await beginEvaluation(busyHint))) return;
     const timeout = typeof args.timeoutMs === 'number' ? Math.max(0, args.timeoutMs) : 30_000;
-    // The caller timeout only bounds the HTTP wait. The bridge request stays
-    // pending until the actual realm returns or a hard reload/stop closes it.
-    // `lease: true` makes synthetic input a lexical session resource. The
-    // actual realm clears it after normal return or throw; bridge teardown
-    // and Worker disconnects cover the remaining owner boundaries.
     notifyLiveBridge(state, { type: 'input-lease-open' });
     const evaluationCode =
       args.lease === true
@@ -2689,28 +2541,22 @@ async function routeLiveOperation(
         if (!admitted) {
           finishLease();
           if (releaseEvaluation()) await checkSessionOwner();
-          replyFailure(
+          return fail(
             409,
-            commandError(
-              'live-eval-cancelled-before-execution',
-              'The evaluation did not start before the caller deadline and was cancelled.',
-              { continuing: false, revision: before.revision },
-            ),
+            'live-eval-cancelled-before-execution',
+            'The evaluation did not start before the caller deadline and was cancelled.',
+            { continuing: false, revision: before.revision },
           );
-          return;
         }
       }
-      replyFailure(
+      fail(
         408,
-        commandError(
-          'live-eval-continuing',
-          'The caller wait ended; the owner still tracks the evaluation.',
-          { continuing: true, revision: before.revision },
-        ),
+        'live-eval-continuing',
+        'The caller wait ended; the owner still tracks the evaluation.',
+        { continuing: true, revision: before.revision },
       );
       const continuing = evaluation;
       if (continuing !== undefined) continuing.continuing = true;
-      // This request no longer releases it on exit; the realm's return does.
       evaluation = undefined;
       const release = () => {
         finishLease();
@@ -2726,27 +2572,23 @@ async function routeLiveOperation(
     replySuccess(200, { revision: before.revision, result: timed.value });
   }
 
-  try {
+  async function dispatch(): Promise<void> {
     if (policy?.observation !== undefined) return await applyObservation(policy.observation);
     switch (operation) {
       case 'reload':
-        // A healthy sealed run already serves its immutable dependency graph.
-        // Replace the App realm and bridge while keeping those module URLs live.
         await reloadSession(state, {
           pageOnly:
             state.inputSnapshot !== undefined &&
             state.status.phase === 'ready' &&
             state.status.bridgeConnected,
         });
-        reply(
+        return reply(
           state.status.phase === 'ready' ? 200 : 409,
           readyResult({ ok: true, value: publicStatus(statusSnapshot(state)) }),
         );
-        return;
       case 'stop':
         await stopLiveDaemon(state);
-        replySuccess(200, publicStatus(statusSnapshot(state)));
-        return;
+        return replySuccess(200, publicStatus(statusSnapshot(state)));
       case 'rhi/capture':
         return await captureRhi();
       case 'capture':
@@ -2761,11 +2603,11 @@ async function routeLiveOperation(
       case 'eval':
         return await evaluate();
       default:
-        replyFailure(
-          404,
-          commandError('live-route-not-found', 'Use status, reload, stop, eval, capture, or play.'),
-        );
+        fail(404, 'live-route-not-found', 'Use status, reload, stop, eval, capture, or play.');
     }
+  }
+  try {
+    await dispatch();
   } catch (error) {
     if (profileCapture !== undefined)
       notifyLiveBridge(state, { type: 'profile-finish', ...profileCapture });
@@ -2783,6 +2625,15 @@ async function routeLiveOperation(
     if (captureHeld) state.captureRunning = false;
     releaseEvaluationInBackground();
   }
+  return (
+    outcome ?? {
+      status: 500,
+      admitted,
+      value: rejectCommand(
+        commandError('live-operation-failed', 'The live owner produced no response.'),
+      ),
+    }
+  );
 }
 
 /** One bounded producer per run; observing its cached output never advances the game. */
@@ -2813,14 +2664,13 @@ function pollRunObservation(state: LiveDevDaemonState): void {
           state.session === session &&
           state.status.revision === revision &&
           png.byteLength <= 4 * 1024 * 1024
-        ) {
+        )
           state.observation = {
             capturedAt: new Date().toISOString(),
             revision,
             frameId: state.status.frameId,
             png: `data:image/png;base64,${Buffer.from(png).toString('base64')}`,
           };
-        }
       }
     } catch {
       // Status carries target failures; a missed observation never fails the run.
@@ -3452,11 +3302,9 @@ async function awaitExistingOwner(
   existing: unknown,
 ): Promise<unknown> {
   if (!ownerTransitioning(ownerPhase(existing))) return existing;
-  const { readProjectStartupTimeoutMs } = await import('./project.js');
-  const policy = await readProjectStartupTimeoutMs(root);
+  const policy = await readStartupBudget(root, DEV_PREPARATION_TIMEOUT_MS);
   if (!policy.ok) return policy;
-  const budget = policy.value === undefined ? DEV_PREPARATION_TIMEOUT_MS : policy.value;
-  const deadline = budget === null ? Infinity : Date.now() + budget;
+  const deadline = policy.value === null ? Infinity : Date.now() + policy.value;
   let status = existing;
   while (ownerTransitioning(ownerPhase(status)) && Date.now() < deadline) {
     await new Promise((resolveDelay) => setTimeout(resolveDelay, LIVE_DEV_POLL_INTERVAL_MS));
@@ -3465,13 +3313,11 @@ async function awaitExistingOwner(
   return status;
 }
 
-interface LiveStartOptions {
-  readonly snapshot?: boolean;
-  readonly headless?: boolean;
-  readonly backend?: LiveDevBackend;
-  readonly workers?: ExecutionWorkersOptions;
-  readonly animation?: AnimationPlaybackOptions;
-  readonly rhiCapture?: boolean;
+interface LiveStartOptions
+  extends Pick<
+    LiveDevDaemonOptions,
+    'snapshot' | 'headless' | 'backend' | 'workers' | 'animation' | 'rhiCapture'
+  > {
   /** Explicit process-local composition; never sent through detached CLI arguments. */
   readonly inProcess?: {
     readonly carrier?: BrowserCarrierAdapter;
@@ -3522,12 +3368,9 @@ export async function startLiveDev(
       ok: false,
       error: commandError('run-owner-invalid', 'Independent runs require a detached Engine owner.'),
     };
-  const { readProjectStartupTimeoutMs } = await import('./project.js');
-  const startupPolicy = await readProjectStartupTimeoutMs(root);
+  const startupPolicy = await readStartupBudget(root, DEV_PREPARATION_TIMEOUT_MS);
   if (!startupPolicy.ok) return startupPolicy;
-  const startupTimeout =
-    startupPolicy.value === undefined ? DEV_PREPARATION_TIMEOUT_MS : startupPolicy.value;
-  const deadline = startupTimeout === null ? Infinity : Date.now() + startupTimeout;
+  const deadline = startupPolicy.value === null ? Infinity : Date.now() + startupPolicy.value;
   // Parallel starts for one project converge on one owner.
   const release = await traceDevStartup('start-lock', () =>
     acquireStartLock(startLockPath(root, options.snapshot === true), deadline),

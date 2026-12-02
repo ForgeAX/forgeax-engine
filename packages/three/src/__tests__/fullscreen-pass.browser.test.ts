@@ -58,9 +58,11 @@ it('projects live Three uniforms into HDR before OutputPass and removes disabled
       composer.render();
       const receipt = renderer.inspect().receipt;
       if (receipt === undefined) throw new Error('missing composer receipt');
-      (await receipt.completed).unwrap();
+      const completed = await receipt.completed;
+      if (!completed.ok) throw completed.error;
       if (receipt.presentation === 'ready') return;
-      (await receipt.preparationCompleted)?.unwrap();
+      const prepared = await receipt.preparationCompleted;
+      if (prepared !== undefined && !prepared.ok) throw prepared.error;
     }
     throw new Error('composer did not present');
   };
@@ -68,12 +70,13 @@ it('projects live Three uniforms into HDR before OutputPass and removes disabled
     const native = (Reflect.get(renderer, 'runtime') as { readonly native: Renderer }).native;
     const requested = native.requestObservation?.(['final-display']);
     if (requested === undefined) throw new Error('missing native output observation');
-    requested.unwrap();
+    if (!requested.ok) throw requested.error;
     await draw();
     const frame = THREE.readThreeFrame(renderer);
     if (frame === undefined) throw new Error('missing composer frame');
-    const capture = (await frame.observe({ include: ['final-display'] })).unwrap();
-    const image = capture.observations?.find((entry) => entry.domain === 'final-display');
+    const capture = await frame.observe({ include: ['final-display'] });
+    if (!capture.ok) throw capture.error;
+    const image = capture.value.observations?.find((entry) => entry.domain === 'final-display');
     if (image === undefined) throw new Error('missing display pixels');
     return toRgba8(decodeImage(image.bytes, image.metadata).unwrap())[(32 * 64 + 32) * 4];
   };

@@ -498,6 +498,27 @@ it('rebinds actual Deferred View and buffer groups on current physical replaceme
   }
 });
 
+it('rebinds the View when the SSR color changes independently of depth', async () => {
+  const f = await actualBindingFixture();
+  try {
+    const bind = (ssrColor?: typeof f.stable) =>
+      buildViewBindGroup(
+        f.frame.runtime,
+        f.frame.frameState,
+        f.frame.pipelineState,
+        f.frame.bindGroupCounts,
+        { ssrColor },
+      );
+    const traced = bind(f.stable);
+    expect(traced).not.toBeNull();
+    expect(bind(f.stable)).toBe(traced);
+    expect(bind(f.replacement)).not.toBe(traced);
+    expect(bind()).not.toBe(traced);
+  } finally {
+    f.dispose();
+  }
+});
+
 it('shares the Cluster View binding across mesh replacement and tracks a different View payload', async () => {
   const f = await actualBindingFixture();
   const replacement = f.device.createBuffer({ size: 256, usage: 0x40 | 0x80 }).unwrap();

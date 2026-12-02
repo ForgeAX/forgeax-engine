@@ -1,3 +1,5 @@
+import { defineDetailError } from './factory';
+
 export type SceneSdfUnavailableReason =
   | 'invalid-range'
   | 'missing-source'
@@ -8,19 +10,15 @@ export type SceneSdfUnavailableReason =
   | 'capability'
   | 'preparing';
 
-export class SceneSdfUnavailableError extends Error {
-  readonly code = 'scene-sdf-unavailable' as const;
-  readonly expected = 'a current geometric field for the current source and requested range';
-  readonly hint =
-    'inspect detail, cook the same Mesh GUID with a geometric distance-field policy, or recover the named producer';
-  readonly detail: {
-    readonly reason: SceneSdfUnavailableReason;
-    readonly entity?: number;
-    readonly cause?: unknown;
-  };
-  constructor(detail: SceneSdfUnavailableError['detail']) {
-    super(`Scene SDF unavailable: ${detail.reason}`);
-    this.name = 'SceneSdfUnavailableError';
-    this.detail = detail;
-  }
+export interface SceneSdfUnavailableDetail {
+  readonly reason: SceneSdfUnavailableReason;
+  readonly entity?: number;
+  readonly cause?: unknown;
 }
+
+export class SceneSdfUnavailableError extends defineDetailError(
+  'scene-sdf-unavailable',
+  (detail: SceneSdfUnavailableDetail) => `Scene SDF unavailable: ${detail.reason}`,
+  'a current geometric field for the current source and requested range',
+  'inspect detail, cook the same Mesh GUID with a geometric distance-field policy, or recover the named producer',
+) {}

@@ -2,8 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ModelingError } from '../../errors';
 import { ShapeAssembler } from '../assembler';
 import { cone, cylinder, revolve, sphere, torus } from '../build';
-import { measure } from '../measure';
-import { measureTrimmedFace } from '../measure-trimmed';
+import { measure, measureTrimmedFace } from '../measure';
 import type { Frame, Shape } from '../types';
 import type { P3 } from '../vec';
 

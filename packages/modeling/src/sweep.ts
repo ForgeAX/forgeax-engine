@@ -9,7 +9,13 @@ import {
   samplePath,
 } from './curve';
 import { atan2, cos, sin } from './dmath';
-import { type ModelingError, modelingError } from './errors';
+import {
+  degenerateGeometry,
+  failedPrecondition,
+  invalidArgument,
+  type ModelingError,
+  modelingError,
+} from './errors';
 import { add, cross, dot, length, newell, normalize, scale, sub, type Tuple3 } from './geom';
 import { triangleContact } from './intersect';
 import { EDGE_SEAM, EDGE_SHARP, type EditMesh } from './mesh';
@@ -24,6 +30,7 @@ import {
   requireSegments,
   setFaceUv,
 } from './ops';
+import { signedArea as shoelace } from './polygon2d';
 import { type Point2, readOutline, requireOutwardShell, segmentsCross } from './primitives';
 
 /** Fraction distance under which matched profile vertices count as the same position. */
@@ -107,16 +114,6 @@ function turnAngles(loop: Loop): number[] {
   });
 }
 
-function shoelace(points: readonly Point2[]): number {
-  let area = 0;
-  for (let i = 0; i < points.length; i++) {
-    const a = points[i] as Point2;
-    const b = points[(i + 1) % points.length] as Point2;
-    area += a[0] * b[1] - b[0] * a[1];
-  }
-  return area / 2;
-}
-
 function crossingEdges(points: readonly Point2[]): [number, number] | undefined {
   const n = points.length;
   for (let i = 0; i < n; i++) {
@@ -149,21 +146,16 @@ function requireSimple(
 ): Result<Point2[], ModelingError> {
   const area = shoelace(points);
   if (Math.abs(area) <= tolerance * tolerance) {
-    return err(
-      modelingError(
-        'model-degenerate',
-        `the ${name} encloses a non-zero area (its points are not colinear)`,
-        { area },
-      ),
+    return degenerateGeometry(
+      `the ${name} encloses a non-zero area (its points are not colinear)`,
+      { area },
     );
   }
   const crossing = crossingEdges(points);
   if (crossing !== undefined) {
-    return err(
-      modelingError('model-invalid-argument', `the ${name} does not cross itself`, {
-        edges: crossing,
-      }),
-    );
+    return invalidArgument(`the ${name} does not cross itself`, {
+      edges: crossing,
+    });
   }
   return ok(area < 0 ? reversed(points) : [...points]);
 }
@@ -182,11 +174,9 @@ function requireAngleDegrees(name: string, value: number): Result<number, Modeli
   const finite = requireFinite(name, value);
   if (!finite.ok) return finite;
   if (value < 0 || value > 180) {
-    return err(
-      modelingError('model-invalid-argument', `${name} is in degrees, within [0, 180]`, {
-        [name]: value,
-      }),
-    );
+    return invalidArgument(`${name} is in degrees, within [0, 180]`, {
+      [name]: value,
+    });
   }
   return ok(value);
 }
@@ -213,7 +203,7 @@ function ramp(
 
 // ---- tube assembly -----------------------------------------------------------------
 
-interface Tube {
+export interface Tube {
   /** Rows of vertex positions, all of one length; consecutive rows are joined. */
   readonly rows: readonly (readonly Tuple3[])[];
   /** The last row joins the first. */
@@ -253,13 +243,24 @@ function sideSplit(points: readonly Tuple3[], tolerance: number): number[][] | u
       ];
 }
 
+export function emitTube(
+  mesh: EditMesh,
+  plan: Result<Tube, ModelingError>,
+  attribution: Attribution,
+  tolerance: number,
+  diagnostics: OpDiagnostic[],
+): Result<RoleCounts, ModelingError> {
+  if (!plan.ok) return plan;
+  return buildTube(mesh, plan.value, attribution, tolerance, diagnostics);
+}
+
 function buildTube(
   mesh: EditMesh,
   tube: Tube,
   attribution: Attribution,
   tolerance: number,
   diagnostics: OpDiagnostic[],
-): Result<{ counts: RoleCounts; faces: number[] }, ModelingError> {
+): Result<RoleCounts, ModelingError> {
   const rows = tube.rows.length;
   const n = (tube.rows[0] as readonly Tuple3[]).length;
   const ids = tube.rows.map((row) => row.map((p) => mesh.addVertex(p[0], p[1], p[2])));
@@ -350,7 +351,7 @@ function buildTube(
     );
     if (!outward.ok) return outward;
   }
-  return ok({ counts, faces });
+  return ok(counts);
 }
 
 // ---- sweep ---------------------------------------------------------------------------
@@ -548,18 +549,15 @@ function overlapError(
  * A section that would fold over itself between two stations (a bend tighter than
  * the section) is `model-precondition`, and so is a tube whose distant parts cross.
  */
-export function sweep(
-  mesh: EditMesh,
+export function prepareSweep(
   options: SweepOptions,
-  attribution: Attribution,
   tolerance: number,
-  diagnostics: OpDiagnostic[],
-): Result<RoleCounts, ModelingError> {
+): Result<Tube, ModelingError> {
   const list = isProfileList(options.profile)
     ? options.profile
     : [options.profile as readonly Point2[]];
   if (list.length === 0) {
-    return err(modelingError('model-invalid-argument', 'profile has at least one section', {}));
+    return invalidArgument('profile has at least one section', {});
   }
   const sections: Point2[][] = [];
   for (const [i, raw] of list.entries()) {
@@ -572,13 +570,7 @@ export function sweep(
     : matchLoops(sections)) as unknown as Point2[][];
   const closed = options.closed ?? false;
   if (closed && options.caps === true) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'a closed sweep has no caps (caps: false or omitted)',
-        {},
-      ),
-    );
+    return invalidArgument('a closed sweep has no caps (caps: false or omitted)', {});
   }
   const caps = !closed && (options.caps ?? true);
   const twist = ramp('twist', options.twist, 0);
@@ -595,18 +587,14 @@ export function sweep(
     const checked = requireFinite('up', c);
     if (!checked.ok) return checked;
   }
-  if (length(up) === 0)
-    return err(modelingError('model-invalid-argument', 'up is a non-zero vector', { up }));
+  if (length(up) === 0) return invalidArgument('up is a non-zero vector', { up });
   if (closed) {
     const [t0, t1] = twist.value;
     const [s0, s1] = sizes.value;
     if ((t1 - t0) % 360 !== 0 || s0 !== s1 || matched.length > 1) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'a closed sweep ends where it starts: twist changes by a multiple of 360, scale is constant and one section is used',
-          { twist: twist.value, scale: sizes.value, sections: matched.length },
-        ),
+      return invalidArgument(
+        'a closed sweep ends where it starts: twist changes by a multiple of 360, scale is constant and one section is used',
+        { twist: twist.value, scale: sizes.value, sections: matched.length },
       );
     }
   }
@@ -665,13 +653,10 @@ export function sweep(
         direction,
       );
       if (advance <= tolerance) {
-        return err(
-          modelingError(
-            'model-precondition',
-            'every section point advances along each path span (the tube does not fold over itself)',
-            { span: i, profileVertex: j, advance, at: a.point },
-            'widen the path bends (bend radius larger than the section) or shrink the section',
-          ),
+        return failedPrecondition(
+          'every section point advances along each path span (the tube does not fold over itself)',
+          { span: i, profileVertex: j, advance, at: a.point },
+          'widen the path bends (bend radius larger than the section) or shrink the section',
         );
       }
     }
@@ -692,27 +677,19 @@ export function sweep(
   for (const l of lengths) u.push((u.at(-1) as number) + l);
   const v = frames.map((frame) => frame.s);
   if (closed) v.push(total);
-  const built = buildTube(
-    mesh,
-    {
-      rows,
-      closed,
-      caps,
-      u,
-      v,
-      sharpColumn: (_, j) => sharp[j] === true,
-      sharpRows: frames.map((frame) => frame.turn > threshold),
-      capUv: (row, column) => {
-        const p = (stationSections[row] as Point2[])[column] as Point2;
-        return row === 0 ? [-p[0], p[1]] : [p[0], p[1]];
-      },
+  return ok({
+    rows,
+    closed,
+    caps,
+    u,
+    v,
+    sharpColumn: (_, j) => sharp[j] === true,
+    sharpRows: frames.map((frame) => frame.turn > threshold),
+    capUv: (row, column) => {
+      const p = (stationSections[row] as Point2[])[column] as Point2;
+      return row === 0 ? [-p[0], p[1]] : [p[0], p[1]];
     },
-    attribution,
-    tolerance,
-    diagnostics,
-  );
-  if (!built.ok) return built;
-  return ok(built.value.counts);
+  });
 }
 
 // ---- loft ------------------------------------------------------------------------------
@@ -748,6 +725,7 @@ function readSection(
   index: number,
   raw: readonly Tuple3[],
   tolerance: number,
+  requirePlanar: boolean,
 ): Result<PlanarSection, ModelingError> {
   const name = `profiles[${index}]`;
   for (const p of raw) {
@@ -770,57 +748,50 @@ function readSection(
     points = points.slice(0, -1);
   }
   if (points.length < 3) {
-    return err(
-      modelingError('model-invalid-argument', `${name} has at least 3 distinct points`, {
-        count: points.length,
-      }),
-    );
+    return invalidArgument(`${name} has at least 3 distinct points`, {
+      count: points.length,
+    });
   }
   for (let i = 0; i < points.length; i++) {
     const d = length(sub(points[(i + 1) % points.length] as Tuple3, points[i] as Tuple3));
     if (d <= tolerance) {
-      return err(
-        modelingError('model-degenerate', `consecutive ${name} points differ`, {
-          index: i,
-          distance: d,
-        }),
-      );
+      return degenerateGeometry(`consecutive ${name} points differ`, {
+        index: i,
+        distance: d,
+      });
     }
   }
   const area = newell(points);
   if (length(area) / 2 <= tolerance * tolerance) {
-    return err(
-      modelingError(
-        'model-degenerate',
-        `${name} encloses a non-zero area (its points are not colinear)`,
-        { area: length(area) / 2 },
-      ),
-    );
+    return degenerateGeometry(`${name} encloses a non-zero area (its points are not colinear)`, {
+      area: length(area) / 2,
+    });
   }
   const normal = normalize(area);
   const centroid = scale(
     points.reduce((a, p) => add(a, p), [0, 0, 0] as Tuple3),
     1 / points.length,
   );
-  const deviation = maxOf(points.map((p) => Math.abs(dot(sub(p, centroid), normal))));
-  if (deviation > tolerance * 10) {
-    return err(
-      modelingError(
-        'model-precondition',
+  if (requirePlanar) {
+    const deviation = maxOf(points.map((p) => Math.abs(dot(sub(p, centroid), normal))));
+    if (deviation > tolerance * 10) {
+      return failedPrecondition(
         `${name} is planar`,
         { deviation, tolerance: tolerance * 10 },
         'flatten the section or split it into planar sections',
-      ),
+      );
+    }
+    const e1 = normalize(sub(points[0] as Tuple3, centroid));
+    const e2 = cross(normal, e1);
+    const flat = points.map(
+      (p) => [dot(sub(p, centroid), e1), dot(sub(p, centroid), e2)] as Point2,
     );
-  }
-  const e1 = normalize(sub(points[0] as Tuple3, centroid));
-  const e2 = cross(normal, e1);
-  const flat = points.map((p) => [dot(sub(p, centroid), e1), dot(sub(p, centroid), e2)] as Point2);
-  const crossing = crossingEdges(flat);
-  if (crossing !== undefined) {
-    return err(
-      modelingError('model-invalid-argument', `${name} does not cross itself`, { edges: crossing }),
-    );
+    const crossing = crossingEdges(flat);
+    if (crossing !== undefined) {
+      return invalidArgument(`${name} does not cross itself`, {
+        edges: crossing,
+      });
+    }
   }
   return ok({ points, normal, centroid });
 }
@@ -882,32 +853,17 @@ function catmullRomRow(p0: Tuple3, p1: Tuple3, p2: Tuple3, p3: Tuple3, t: number
  * `start` and `end`; uv0 holds the section perimeter fraction times the first
  * section's perimeter (u) against the distance between section centroids (v).
  */
-export function loft(
-  mesh: EditMesh,
-  options: LoftOptions,
-  attribution: Attribution,
-  tolerance: number,
-  diagnostics: OpDiagnostic[],
-): Result<RoleCounts, ModelingError> {
+export function prepareLoft(options: LoftOptions, tolerance: number): Result<Tube, ModelingError> {
   const closed = options.closed ?? false;
   const count = options.profiles.length;
   if (count < (closed ? 3 : 2)) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        `a ${closed ? 'closed' : 'open'} loft has at least ${closed ? 3 : 2} profiles`,
-        { count },
-      ),
+    return invalidArgument(
+      `a ${closed ? 'closed' : 'open'} loft has at least ${closed ? 3 : 2} profiles`,
+      { count },
     );
   }
   if (closed && options.caps === true) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'a closed loft has no caps (caps: false or omitted)',
-        {},
-      ),
-    );
+    return invalidArgument('a closed loft has no caps (caps: false or omitted)', {});
   }
   const caps = !closed && (options.caps ?? true);
   const segments = options.segments ?? 1;
@@ -918,7 +874,7 @@ export function loft(
   const match = options.match ?? 'arclength';
   let sections: PlanarSection[] = [];
   for (const [i, raw] of options.profiles.entries()) {
-    const read = readSection(i, raw, tolerance);
+    const read = readSection(i, raw, tolerance, match !== 'index');
     if (!read.ok) return read;
     sections.push(read.value);
   }
@@ -930,12 +886,10 @@ export function loft(
       ),
     );
     if (d <= tolerance) {
-      return err(
-        modelingError('model-degenerate', 'consecutive profiles have distinct centroids', {
-          profiles: [i, (i + 1) % count],
-          distance: d,
-        }),
-      );
+      return degenerateGeometry('consecutive profiles have distinct centroids', {
+        profiles: [i, (i + 1) % count],
+        distance: d,
+      });
     }
   }
   // Index matching keeps the author's correspondence: sections are never reversed one by
@@ -954,13 +908,10 @@ export function loft(
     const prev = sections[closed ? (i + count - 1) % count : Math.max(0, i - 1)] as PlanarSection;
     const next = sections[closed ? (i + 1) % count : Math.min(count - 1, i + 1)] as PlanarSection;
     if (Math.abs(dot(section.normal, normalize(sub(next.centroid, prev.centroid)))) <= 1e-6) {
-      return err(
-        modelingError(
-          'model-degenerate',
-          'each profile plane crosses the loft direction',
-          { profile: i },
-          'turn the profile to face along the path between its neighbours',
-        ),
+      return degenerateGeometry(
+        'each profile plane crosses the loft direction',
+        { profile: i },
+        'turn the profile to face along the path between its neighbours',
       );
     }
   }
@@ -968,13 +919,10 @@ export function loft(
   if (match === 'index') {
     const counts = sections.map((s) => s.points.length);
     if (counts.some((c) => c !== counts[0])) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          "match 'index' joins profiles with equal vertex counts",
-          { counts },
-          "use match: 'arclength' to resample profiles with different counts",
-        ),
+      return invalidArgument(
+        "match 'index' joins profiles with equal vertex counts",
+        { counts },
+        "use match: 'arclength' to resample profiles with different counts",
       );
     }
     loops = sections.map((s) => s.points);
@@ -1042,39 +990,36 @@ export function loft(
     const e1 = normalize(sub((rows[row] as Tuple3[])[0] as Tuple3, section.centroid));
     return { section, e1, e2: cross(section.normal, e1) };
   };
-  const built = buildTube(
-    mesh,
-    {
-      rows,
-      closed,
-      caps,
-      u,
-      v,
-      sharpColumn: (span, j) => {
-        const section = Math.floor(span / segments);
-        const corner = (k: number) => ((turns[k % count] as number[])[j] as number) > threshold;
-        return corner(section) || corner(section + 1);
-      },
-      sharpRows: rows.map(() => false),
-      capUv: (row, column) => {
-        const { section, e1, e2 } = capFrame(row);
-        const d = sub((rows[row] as Tuple3[])[column] as Tuple3, section.centroid);
-        return row === 0 ? [-dot(d, e1), dot(d, e2)] : [dot(d, e1), dot(d, e2)];
-      },
+  const startFrame = caps ? capFrame(0) : undefined;
+  const endFrame = caps ? capFrame(rows.length - 1) : undefined;
+  return ok({
+    rows,
+    closed,
+    caps,
+    u,
+    v,
+    sharpColumn: (span, j) => {
+      const section = Math.floor(span / segments);
+      const corner = (k: number) => ((turns[k % count] as number[])[j] as number) > threshold;
+      return corner(section) || corner(section + 1);
     },
-    attribution,
-    tolerance,
-    diagnostics,
-  );
-  if (!built.ok) return built;
-  return ok(built.value.counts);
+    sharpRows: rows.map(() => false),
+    capUv: (row, column) => {
+      const frame = row === 0 ? startFrame : endFrame;
+      if (frame === undefined) return [0, 0];
+      const { section, e1, e2 } = frame;
+      const d = sub((rows[row] as Tuple3[])[column] as Tuple3, section.centroid);
+      return row === 0 ? [-dot(d, e1), dot(d, e2)] : [dot(d, e1), dot(d, e2)];
+    },
+  });
 }
 
 /** Signed volume of the surface joining loops index by index (with fan caps when open). */
 function loftVolume(loops: readonly (readonly Tuple3[])[], closed: boolean): number {
+  const pivot = loops[0]?.[0] as Tuple3;
   let six = 0;
   const tri = (a: Tuple3, b: Tuple3, c: Tuple3) => {
-    six += dot(a, cross(b, c));
+    six += dot(sub(a, pivot), cross(sub(b, pivot), sub(c, pivot)));
   };
   const spans = closed ? loops.length : loops.length - 1;
   for (let i = 0; i < spans; i++) {

@@ -7,10 +7,8 @@ import type {
   BindGroup,
   BindGroupLayout,
   RenderPipeline,
-  Result,
   RhiCommandEncoder,
   RhiDevice,
-  RhiError,
   RhiRenderPassEncoder,
   Texture,
   TextureFormat,
@@ -27,6 +25,14 @@ import type { DisplayComposition } from '../render-contract';
 import type { RenderTargetPhysical } from '../targets/physical';
 import { renderWorldFor } from '../world/render-world';
 import { retireAfterSubmission } from '../world/submission-systems';
+import {
+  bglSamp,
+  bglTex,
+  bgSamp,
+  bgView,
+  createFullscreenRenderPipeline,
+  STAGE_F,
+} from './bgl-helpers';
 
 const SOURCE = `
 struct Vertex { @builtin(position) position: vec4f, @location(0) uv: vec2f }
@@ -72,11 +78,6 @@ interface CompositeView {
   readonly channels: CompositeChannels;
 }
 
-function value<T>(result: Result<T, RhiError>): T {
-  if (!result.ok) throw result.error;
-  return result.value;
-}
-
 function createCompositePrograms(
   internals: RenderSystemInternals,
   device: RhiDevice,
@@ -85,19 +86,14 @@ function createCompositePrograms(
 ) {
   const factory = internals.immediateShaderModuleFactory;
   if (factory === undefined) return undefined;
-  const module = value(
-    factory.createShaderModule({ code: SOURCE, label: 'camera-view-composite' }),
-  );
-  const layout = value(
-    device.createBindGroupLayout({
-      entries: [
-        { binding: 0, visibility: 2, texture: { sampleType: 'float', viewDimension: '2d' } },
-        { binding: 1, visibility: 2, sampler: { type: 'filtering' } },
-      ],
-    }),
-  );
-  const pipelineLayout = value(device.createPipelineLayout({ bindGroupLayouts: [layout] }));
-  const sampler = value(device.createSampler({ minFilter: 'linear', magFilter: 'linear' }));
+  const module = factory
+    .createShaderModule({ code: SOURCE, label: 'camera-view-composite' })
+    .unwrap();
+  const layout = device
+    .createBindGroupLayout({ entries: [bglTex(0, STAGE_F), bglSamp(1, STAGE_F)] })
+    .unwrap();
+  const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] }).unwrap();
+  const sampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear' }).unwrap();
   const pipelines: Partial<Record<CompositeChannels, RenderPipeline>> = {};
   return {
     device,
@@ -106,19 +102,14 @@ function createCompositePrograms(
     layout,
     sampler,
     pipeline(channels: CompositeChannels): RenderPipeline {
-      pipelines[channels] ??= value(
-        device.createRenderPipeline({
-          label: `camera-view-composite:${channels}`,
-          layout: pipelineLayout,
-          vertex: { module, entryPoint: 'vertex', buffers: [] },
-          fragment: {
-            module,
-            entryPoint: linear ? 'linear_fragment' : 'fragment',
-            targets: [{ format, writeMask: CHANNEL_WRITE_MASK[channels] }],
-          },
-          primitive: { topology: 'triangle-list', cullMode: 'none' },
-        }),
-      );
+      pipelines[channels] ??= createFullscreenRenderPipeline(device, {
+        label: `camera-view-composite:${channels}`,
+        layout: pipelineLayout,
+        module,
+        vertexEntry: 'vertex',
+        fragmentEntry: linear ? 'linear_fragment' : 'fragment',
+        targets: [{ format, writeMask: CHANNEL_WRITE_MASK[channels] }],
+      }).unwrap();
       return pipelines[channels];
     },
   };
@@ -134,16 +125,13 @@ function pictureBinding(
 ): BindGroup {
   const previous = source.binding;
   if (previous?.layout === programs.layout && previous.format === format) return previous.group;
-  const sampled = view ?? value(programs.device.createTextureView(source.texture, { format }));
-  const group = value(
-    programs.device.createBindGroup({
+  const sampled = view ?? programs.device.createTextureView(source.texture, { format }).unwrap();
+  const group = programs.device
+    .createBindGroup({
       layout: programs.layout,
-      entries: [
-        { binding: 0, resource: { kind: 'textureView', value: sampled } },
-        { binding: 1, resource: { kind: 'sampler', value: programs.sampler } },
-      ],
-    }),
-  );
+      entries: [bgView(0, sampled), bgSamp(1, programs.sampler)],
+    })
+    .unwrap();
   source.binding = { layout: programs.layout, format, group };
   return group;
 }
@@ -248,16 +236,16 @@ function createObservedOutput(
   format: TextureFormat,
 ): ObservedOutput {
   const device = internals.device;
-  const texture = value(
-    device.createTexture({
+  const texture = device
+    .createTexture({
       label: 'observed-display',
       size: { width, height },
       format,
       usage: 0x10 | 0x04 | 0x01,
-    }),
-  );
+    })
+    .unwrap();
   try {
-    const view = value(device.createTextureView(texture, { format }));
+    const view = device.createTextureView(texture, { format }).unwrap();
     return {
       device,
       texture,
@@ -340,7 +328,7 @@ export function createViewCompositor(internals: RenderSystemInternals) {
         observed ??= createObservedOutput(internals, width, height, format);
       else releaseObserved();
       const endpoint = observed;
-      const outputView = target?.view ?? value(device.createTextureView(output, { format }));
+      const outputView = target?.view ?? device.createTextureView(output, { format }).unwrap();
       const destination = endpoint?.texture ?? output;
       if ('texture' in pictures) checkSource(pictures, destination);
       else for (const picture of pictures) checkSource(picture.source, destination);

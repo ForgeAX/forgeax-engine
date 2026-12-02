@@ -15,11 +15,13 @@ import {
   shaderSourceForDescriptor,
   textureFormatBlock,
 } from '@forgeax/engine-types';
+import { bgSamp, bgView } from '../assembly/bgl-helpers';
 import { buildCubeCameraFaceViews } from '../capture/cube-views';
 import { createPrefilterUniformsBuffer, writeAllPrefilterUniforms } from '../device/gpu-residency';
 import type { SelectedEnvironmentFrame } from '../environment/frame';
 import { type AtmosphereLease, retainAtmosphere } from '../environment/storage';
 import { ReflectionProbeBindingProjection } from '../gpu-driven/material-bindings';
+import { samplerDescriptor } from '../gpu-resource';
 import {
   GPU_TEXTURE_USAGE_COPY_SRC,
   GPU_TEXTURE_USAGE_RENDER_ATTACHMENT_AND_TEXTURE_BINDING,
@@ -58,13 +60,6 @@ import type { SkyboxSnapshot, SkylightSnapshot } from '../render-system-extract'
 import { recordContext } from '../world/view-record-context';
 import { createProbeBackgroundResources, type ProbeBackgroundResources } from './background';
 import {
-  type FallbackReceiptFields,
-  type FallbackStagingFrame,
-  fallbackReceiptFields,
-  type StagedFallbackEvidence,
-  stageFallbackEvidence,
-} from './fallback-staging';
-import {
   advanceProbeFilter,
   commitProbeFilterStep,
   createProbeFilterState,
@@ -81,12 +76,189 @@ import {
 import {
   admitReflectionProbe,
   DEFAULT_REFLECTION_PROBE_LIMITS,
+  deriveReflectionFallbackProjection,
+  type ReflectionFallbackInputInvalid,
   type ReflectionFallbackProjection,
   type ReflectionProbeFact,
   type ReflectionProbeSelectionResult,
+  reflectionFallbackCoverage,
   reflectionFallbackProjectionSignature,
+  reflectionFallbackSourceKey,
   resolveReflectionFallbackSource,
 } from './projection';
+
+type FallbackReceiptFields = Omit<ReflectionFallbackProjection, 'linearHdr'>;
+interface FallbackStagingFrame {
+  readonly skylight: { readonly entityHandle: number; readonly equirectHandle: number } | undefined;
+  readonly skylightSignature: string;
+  readonly environmentSignature: string;
+}
+interface StagedFallbackEvidence {
+  readonly ok: true;
+  readonly projection: ReflectionFallbackProjection;
+  readonly signature: string;
+  readonly receiptFields: FallbackReceiptFields;
+  readonly selectionKind: ReflectionProbeSelectionResult['kind'];
+  readonly entityKey: number;
+  readonly normalizedDistance: number;
+  readonly probeKey: string | undefined;
+  readonly skylightSignature: string;
+  readonly skylightEntity: number;
+  readonly skylightEquirect: number;
+  readonly environmentSignature: string;
+  readonly activeGeneration: number;
+  readonly boxProjection: boolean;
+  readonly intensity: number;
+}
+interface FallbackOutput {
+  readonly format: TextureFormat;
+  readonly size: { readonly width: number; readonly height: number };
+  readonly frameId: number;
+  readonly graphGeneration: number;
+  readonly textureIdentity: number;
+  readonly readback?: Promise<{
+    readonly linearHdr: readonly [number, number, number, number];
+    readonly hash: string;
+    readonly graphGeneration: number;
+    readonly textureIdentity: number;
+  }>;
+}
+
+function fallbackReceiptFields(projection: ReflectionFallbackProjection): FallbackReceiptFields {
+  const { linearHdr: _referencePixel, ...fields } = projection;
+  return Object.freeze(fields);
+}
+
+function sameNumbers(a: readonly number[] | undefined, b: readonly number[] | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function minKey(keys: Iterable<string>): string | undefined {
+  let best: string | undefined;
+  for (const key of keys) if (best === undefined || key < best) best = key;
+  return best;
+}
+
+function probeUniformData(fact: ReflectionProbeFact, diffuse: readonly number[]): Float32Array {
+  return new Float32Array([
+    -(Math.max(0, fact.intensity) + PROBE_INTENSITY_SENTINEL_OFFSET),
+    ...fact.center,
+    ...fact.halfExtents,
+    fact.boxProjection === true ? 1 : 0,
+    ...diffuse,
+  ]);
+}
+
+function sameFallbackInputs(
+  staged: StagedFallbackEvidence,
+  selection: ReflectionProbeSelectionResult,
+  resource: ProbeGpuResource | undefined,
+  frame: FallbackStagingFrame,
+): boolean {
+  if (selection.kind !== staged.selectionKind) return false;
+  if (
+    selection.kind === 'probe' &&
+    (selection.entityKey !== staged.entityKey ||
+      selection.normalizedDistance !== staged.normalizedDistance)
+  )
+    return false;
+  if (!sameNumbers(staged.projection.extent, resource?.fact.halfExtents)) return false;
+  if (staged.projection.source === 'probe') {
+    return (
+      resource !== undefined &&
+      resource.filter.activeGeneration === staged.activeGeneration &&
+      (resource.fact.boxProjection === true) === staged.boxProjection &&
+      resource.fact.intensity === staged.intensity
+    );
+  }
+  if (staged.projection.source === 'skylight') {
+    return (
+      frame.skylight !== undefined &&
+      frame.skylight.entityHandle === staged.skylightEntity &&
+      frame.skylight.equirectHandle === staged.skylightEquirect &&
+      frame.environmentSignature === staged.environmentSignature
+    );
+  }
+  return true;
+}
+
+function fallbackSourceKey(
+  source: ReflectionFallbackProjection['source'],
+  selection: ReflectionProbeSelectionResult,
+  resource: ProbeGpuResource | undefined,
+  frame: FallbackStagingFrame,
+): string {
+  const probeSuffix =
+    source === 'probe' && resource !== undefined
+      ? `@${resource.filter.activeGeneration}:${resource.fact.boxProjection === true}:${resource.fact.intensity}`
+      : '';
+  const envSuffix = source === 'skylight' ? `:environment:${frame.environmentSignature}` : '';
+  return (
+    reflectionFallbackSourceKey(source, selection, frame.skylight) +
+    probeSuffix +
+    frame.skylightSignature +
+    envSuffix
+  );
+}
+
+function stageFallbackEvidence(
+  previous: StagedFallbackEvidence | undefined,
+  renderableKey: string,
+  selection: ReflectionProbeSelectionResult,
+  accepted: ReadonlyMap<string, ProbeGpuResource>,
+  frame: FallbackStagingFrame,
+): StagedFallbackEvidence | { readonly ok: false; readonly error: ReflectionFallbackInputInvalid } {
+  const isProbe = selection.kind === 'probe';
+  const probeKey = !isProbe
+    ? undefined
+    : previous?.probeKey !== undefined && previous.entityKey === selection.entityKey
+      ? previous.probeKey
+      : `${selection.entityKey}`;
+  const resource = probeKey === undefined ? undefined : accepted.get(probeKey);
+  const source = resolveReflectionFallbackSource(
+    selection,
+    resource?.pmrem.active !== undefined &&
+      sameNumbers(resource.activeFact?.center, resource.fact.center),
+    frame.skylight !== undefined,
+  );
+  if (
+    previous !== undefined &&
+    previous.projection.source === source &&
+    previous.skylightSignature === frame.skylightSignature &&
+    sameFallbackInputs(previous, selection, resource, frame)
+  )
+    return previous;
+  const projection = deriveReflectionFallbackProjection({
+    renderableKey,
+    sourceKey: fallbackSourceKey(source, selection, resource, frame),
+    source,
+    coverage: reflectionFallbackCoverage(source, resource?.fact, selection),
+    ...(resource === undefined ? {} : { extent: resource.fact.halfExtents }),
+    linearHdr: [0, 0, 0, 0] as const,
+    brdfSignature: 'standard-pbr-ibl-v1',
+  });
+  if (!projection.ok) return projection;
+  return {
+    ok: true,
+    projection: projection.value,
+    signature: reflectionFallbackProjectionSignature(projection.value),
+    receiptFields: fallbackReceiptFields(projection.value),
+    selectionKind: selection.kind,
+    entityKey: isProbe ? selection.entityKey : 0,
+    normalizedDistance: isProbe ? selection.normalizedDistance : 0,
+    probeKey,
+    skylightSignature: frame.skylightSignature,
+    skylightEntity: frame.skylight?.entityHandle ?? 0,
+    skylightEquirect: frame.skylight?.equirectHandle ?? 0,
+    environmentSignature: frame.environmentSignature,
+    activeGeneration: resource?.filter.activeGeneration ?? 0,
+    boxProjection: resource?.fact.boxProjection === true,
+    intensity: resource?.fact.intensity ?? 0,
+  };
+}
 
 type ProbeCubeSet = {
   readonly texture: Texture;
@@ -304,20 +476,26 @@ export class ReflectionProbeRecordOwner {
     return false;
   }
 
+  private fallbackReceiptBase() {
+    return {
+      rendererId: recordContext(this.internals).deviceScope.owner,
+      producerId: REFLECTION_PROBE_PRODUCER_ID,
+      ...(this.internals.ssrIdentity === undefined ? {} : { identity: this.internals.ssrIdentity }),
+      candidateVisible: false as const,
+    };
+  }
+
   private createFallbackReceipt(
     state: ReflectionFallbackReceipt['state'],
   ): ReflectionFallbackReceipt {
     return Object.freeze({
-      rendererId: recordContext(this.internals).deviceScope.owner,
-      producerId: REFLECTION_PROBE_PRODUCER_ID,
-      ...(this.internals.ssrIdentity === undefined ? {} : { identity: this.internals.ssrIdentity }),
+      ...this.fallbackReceiptBase(),
       source: 'neutral',
       sourceKey: 'neutral',
       sourceGeneration: 0,
       projectionGeneration: 0,
       deviceGeneration: recordContext(this.internals).deviceScope.generation,
       state,
-      candidateVisible: false,
       coverage: 0,
       extent: [1, 1, 1] as const,
       brdfSignature: 'standard-pbr-ibl-v1',
@@ -333,10 +511,7 @@ export class ReflectionProbeRecordOwner {
       this.fallbackReceipt = preferred;
       return;
     }
-    let replacementKey: string | undefined;
-    for (const key of this.fallbackReceipts.keys()) {
-      if (replacementKey === undefined || key < replacementKey) replacementKey = key;
-    }
+    const replacementKey = minKey(this.fallbackReceipts.keys());
     if (replacementKey !== undefined) {
       this.fallbackReceiptKey = replacementKey;
       this.fallbackReceipt = this.fallbackReceipts.get(replacementKey) as ReflectionFallbackReceipt;
@@ -460,6 +635,30 @@ export class ReflectionProbeRecordOwner {
     return this.fallbackReceipt;
   }
 
+  private admitOrderedProbes<T>(
+    facts: readonly ReflectionProbeFact[],
+    resolve: (key: string, fact: ReflectionProbeFact, index: number) => T | undefined,
+  ): Map<string, T> {
+    let acceptedCount = 0;
+    let acceptedBytes = 0;
+    const accepted = new Map<string, T>();
+    for (const fact of facts.slice().sort((a, b) => a.entityKey - b.entityKey)) {
+      const admission = admitReflectionProbe(
+        fact,
+        { acceptedCount, acceptedBytes },
+        DEFAULT_REFLECTION_PROBE_LIMITS,
+      );
+      if (!admission.ok) continue;
+      const key = `${fact.entityKey}`;
+      const value = resolve(key, fact, acceptedCount);
+      if (value === undefined) continue;
+      acceptedCount += 1;
+      acceptedBytes = admission.acceptedBytes;
+      accepted.set(key, value);
+    }
+    return accepted;
+  }
+
   /** Read the same fallback source demand without advancing capture/filter work or tickets. */
   pipelineFallbackDemand(
     facts: readonly ReflectionProbeFact[],
@@ -472,31 +671,17 @@ export class ReflectionProbeRecordOwner {
     )
       return false;
     if (facts.length === 0 && skylight === undefined) return false;
-    let acceptedCount = 0;
-    let acceptedBytes = 0;
-    const accepted = new Map<
-      string,
-      { readonly fact: ReflectionProbeFact; readonly ready: boolean }
-    >();
-    for (const fact of facts.slice().sort((a, b) => a.entityKey - b.entityKey)) {
-      const admission = admitReflectionProbe(
-        fact,
-        { acceptedCount, acceptedBytes },
-        DEFAULT_REFLECTION_PROBE_LIMITS,
-      );
-      if (!admission.ok) continue;
-      const key = `${fact.entityKey}`;
+    const accepted = this.admitOrderedProbes(facts, (key, fact) => {
       const resource = this.resources.get(key);
-      if (resource === undefined) continue;
-      acceptedCount += 1;
-      acceptedBytes = admission.acceptedBytes;
-      accepted.set(key, {
-        fact,
-        ready:
-          resource.pmrem.active !== undefined &&
-          resource.activeFact?.center.every((v, i) => v === fact.center[i]) === true,
-      });
-    }
+      return resource === undefined
+        ? undefined
+        : {
+            fact,
+            ready:
+              resource.pmrem.active !== undefined &&
+              resource.activeFact?.center.every((v, i) => v === fact.center[i]) === true,
+          };
+    });
     for (const selection of selections.values()) {
       const probe = selection.kind === 'probe' ? accepted.get(`${selection.entityKey}`) : undefined;
       if (
@@ -544,9 +729,9 @@ export class ReflectionProbeRecordOwner {
         label: `reflection-probe-${resource.index}-filter-input`,
         layout: this.shared.prefilterGroup1Bgl,
         entries: [
-          { binding: 0, resource: { kind: 'textureView', value: resource.raw.cubeView } },
-          { binding: 1, resource: { kind: 'sampler', value: this.shared.sampler } },
-          { binding: 2, resource: { kind: 'textureView', value: scratch.view } },
+          bgView(0, resource.raw.cubeView),
+          bgSamp(1, this.shared.sampler),
+          bgView(2, scratch.view),
         ],
       });
       if (!group.ok) {
@@ -604,33 +789,10 @@ export class ReflectionProbeRecordOwner {
     }
     if (facts.length > 0) this.ensurePipelineWarmup();
     void this.pipelineWarmup;
-    const ordered = facts.slice().sort((a, b) => a.entityKey - b.entityKey);
-    let acceptedCount = 0;
-    let acceptedBytes = 0;
-    const accepted = new Map<string, ProbeGpuResource>();
-    for (const fact of ordered) {
-      const admission = admitReflectionProbe(
-        fact,
-        { acceptedCount, acceptedBytes },
-        DEFAULT_REFLECTION_PROBE_LIMITS,
-      );
-      if (!admission.ok) continue;
-      const key = `${fact.entityKey}`;
-      const resource = this.resourceFor(
-        key,
-        fact,
-        acceptedCount,
-        sceneRevision,
-        skylight,
-        environment,
-        resourceWorld,
-      );
-      if (resource === undefined) continue;
-      acceptedCount += 1;
-      acceptedBytes = admission.acceptedBytes;
-      accepted.set(key, resource);
-    }
-    this.lastAcceptedCount = acceptedCount;
+    const accepted = this.admitOrderedProbes(facts, (key, fact, index) =>
+      this.resourceFor(key, fact, index, sceneRevision, skylight, environment, resourceWorld),
+    );
+    this.lastAcceptedCount = accepted.size;
     const fallback = this.fallbackFormatAvailable
       ? this.stageFallbackProjections(
           facts,
@@ -823,19 +985,7 @@ export class ReflectionProbeRecordOwner {
     submitted: boolean,
     fallbackTickets: ReadonlyMap<string, PendingFallback>,
     completed?: Promise<unknown>,
-    fallbackOutput?: {
-      readonly format: import('@forgeax/engine-rhi').TextureFormat;
-      readonly size: { readonly width: number; readonly height: number };
-      readonly frameId: number;
-      readonly graphGeneration: number;
-      readonly textureIdentity: number;
-      readonly readback?: Promise<{
-        readonly linearHdr: readonly [number, number, number, number];
-        readonly hash: string;
-        readonly graphGeneration: number;
-        readonly textureIdentity: number;
-      }>;
-    },
+    fallbackOutput?: FallbackOutput,
     fallbackRequested = true,
     captureTickets: readonly {
       resource: ProbeGpuResource;
@@ -1041,17 +1191,10 @@ export class ReflectionProbeRecordOwner {
     tickets: ReadonlyMap<string, PendingFallback>,
     skylightAvailable: boolean,
   ): void {
-    // When the environment source is absent and the first selected consumer
-    // is outside every probe, a neutral row is the only producer-owned zero
-    // fallback that can represent that sample. Prefer it instead of retaining
-    // the previous Skylight representative across the transition. A local
-    // probe selection still wins through the source-key match below.
     if (!skylightAvailable && this.lastSelection.kind !== 'probe') {
-      let neutralKey: string | undefined;
-      for (const [key, pending] of tickets) {
-        if (pending.projection.source !== 'neutral') continue;
-        if (neutralKey === undefined || key < neutralKey) neutralKey = key;
-      }
+      const neutralKey = minKey(
+        [...tickets].filter(([, p]) => p.projection.source === 'neutral').map(([k]) => k),
+      );
       if (neutralKey !== undefined) {
         this.fallbackReceiptKey = neutralKey;
         return;
@@ -1059,24 +1202,21 @@ export class ReflectionProbeRecordOwner {
     }
     const selectedSourcePrefix =
       this.lastSelection.kind === 'probe' ? `probe:${this.lastSelection.entityKey}@` : undefined;
-    let sourceMatch: string | undefined;
-    for (const [key, pending] of tickets) {
-      const matches =
-        (selectedSourcePrefix !== undefined &&
-          pending.projection.sourceKey?.startsWith(selectedSourcePrefix) === true) ||
-        (selectedSourcePrefix === undefined && pending.projection.source === 'skylight');
-      if (matches && (sourceMatch === undefined || key < sourceMatch)) sourceMatch = key;
-    }
+    const sourceMatch = minKey(
+      [...tickets]
+        .filter(([, p]) =>
+          selectedSourcePrefix !== undefined
+            ? p.projection.sourceKey?.startsWith(selectedSourcePrefix) === true
+            : p.projection.source === 'skylight',
+        )
+        .map(([k]) => k),
+    );
     if (sourceMatch !== undefined) {
       this.fallbackReceiptKey = sourceMatch;
       return;
     }
     if (this.fallbackReceiptKey !== undefined && tickets.has(this.fallbackReceiptKey)) return;
-    let firstKey: string | undefined;
-    for (const key of tickets.keys()) {
-      if (firstKey === undefined || key < firstKey) firstKey = key;
-    }
-    this.fallbackReceiptKey = firstKey;
+    this.fallbackReceiptKey = minKey(tickets.keys());
   }
 
   private commitFallbackProjection(
@@ -1088,15 +1228,12 @@ export class ReflectionProbeRecordOwner {
     if (!this.fallbackReceipts.has(renderableKey)) consumer.generation++;
     const receipt = Object.freeze({
       ...pending.receiptFields,
-      rendererId: recordContext(this.internals).deviceScope.owner,
-      producerId: REFLECTION_PROBE_PRODUCER_ID,
-      ...(this.internals.ssrIdentity === undefined ? {} : { identity: this.internals.ssrIdentity }),
+      ...this.fallbackReceiptBase(),
       frameId: pending.frameId,
       sourceGeneration: consumer.generation,
       projectionGeneration: consumer.generation,
       deviceGeneration: pending.deviceGeneration,
       state,
-      candidateVisible: false,
     }) satisfies ReflectionFallbackReceipt;
     this.fallbackReceipts.set(renderableKey, receipt);
     if (this.fallbackReceiptKey === undefined) this.fallbackReceiptKey = renderableKey;
@@ -1133,19 +1270,7 @@ export class ReflectionProbeRecordOwner {
   private async completeFallbackSubmission(
     submitted: boolean,
     fallbackTickets: ReadonlyMap<string, PendingFallback>,
-    fallbackOutput?: {
-      readonly format: import('@forgeax/engine-rhi').TextureFormat;
-      readonly size: { readonly width: number; readonly height: number };
-      readonly frameId: number;
-      readonly graphGeneration: number;
-      readonly textureIdentity: number;
-      readonly readback?: Promise<{
-        readonly linearHdr: readonly [number, number, number, number];
-        readonly hash: string;
-        readonly graphGeneration: number;
-        readonly textureIdentity: number;
-      }>;
-    },
+    fallbackOutput?: FallbackOutput,
     submissionFailure?: ReflectionFallbackFailureInput,
   ): Promise<void> {
     // A late completion from the previous device/capability generation must
@@ -1335,26 +1460,22 @@ export class ReflectionProbeRecordOwner {
 
   private acceptedAtlas(resource: ProbeGpuResource): PmremAtlas | PmremArrayLayer | undefined {
     return resource.activeFact?.center.every((v, i) => v === resource.fact.center[i])
-      ? this.activeAtlas(resource)
+      ? this.atlasOf(resource, 'active')
       : undefined;
   }
 
-  private activeAtlas(resource: ProbeGpuResource): PmremAtlas | PmremArrayLayer | undefined {
+  private atlasOf(
+    resource: ProbeGpuResource,
+    slot: 'active' | 'candidate',
+  ): PmremAtlas | PmremArrayLayer | undefined {
     const state = resource.pmrem;
-    return state.kind === 'array'
-      ? state.active === undefined
-        ? undefined
-        : this.arrays.snapshot(state.active)
-      : state.active;
+    if (state.kind !== 'array') return state[slot];
+    const lease = state[slot];
+    return lease === undefined ? undefined : this.arrays.snapshot(lease);
   }
 
   private candidateAtlas(resource: ProbeGpuResource): PmremAtlas | PmremArrayLayer | undefined {
-    const state = resource.pmrem;
-    return state.kind === 'array'
-      ? state.candidate === undefined
-        ? undefined
-        : this.arrays.snapshot(state.candidate)
-      : state.candidate;
+    return this.atlasOf(resource, 'candidate');
   }
 
   private filterScratch(resource: ProbeGpuResource) {
@@ -1547,13 +1668,7 @@ export class ReflectionProbeRecordOwner {
         const written = this.internals.device.queue.writeBuffer(
           existing.uniformBuffer,
           0,
-          new Float32Array([
-            -(Math.max(0, fact.intensity) + PROBE_INTENSITY_SENTINEL_OFFSET),
-            ...fact.center,
-            ...fact.halfExtents,
-            fact.boxProjection === true ? 1 : 0,
-            ...diffuse,
-          ]),
+          probeUniformData(fact, diffuse),
         );
         if (!written.ok) this.internals.errorRegistry.fire(written.error);
         else existing.diffusePayload = diffuse;
@@ -1599,18 +1714,11 @@ export class ReflectionProbeRecordOwner {
       releaseSets();
       return replacement;
     }
-    const payload = new Float32Array([
-      -(Math.max(0, fact.intensity) + PROBE_INTENSITY_SENTINEL_OFFSET),
-      fact.center[0],
-      fact.center[1],
-      fact.center[2],
-      fact.halfExtents[0],
-      fact.halfExtents[1],
-      fact.halfExtents[2],
-      fact.boxProjection === true ? 1 : 0,
-      ...diffuse,
-    ]);
-    const written = this.internals.device.queue.writeBuffer(uniformBuffer.value, 0, payload);
+    const written = this.internals.device.queue.writeBuffer(
+      uniformBuffer.value,
+      0,
+      probeUniformData(fact, diffuse),
+    );
     if (!written.ok) {
       releaseSets();
       this.internals.device.destroyBuffer(uniformBuffer.value);
@@ -1641,11 +1749,8 @@ export class ReflectionProbeRecordOwner {
       filterGroup1: undefined,
     };
     if (replacement !== undefined) {
-      if (resource.pmrem.kind === 'array' && replacement.pmrem.kind === 'array') {
-        resource.pmrem.active = replacement.pmrem.active;
-        replacement.pmrem.active = undefined;
-      } else if (resource.pmrem.kind === 'atlas' && replacement.pmrem.kind === 'atlas') {
-        resource.pmrem.active = replacement.pmrem.active;
+      if (resource.pmrem.kind === replacement.pmrem.kind) {
+        (resource.pmrem as { active: unknown }).active = replacement.pmrem.active;
         replacement.pmrem.active = undefined;
       }
       if (replacement.activeFact !== undefined) resource.activeFact = replacement.activeFact;
@@ -1664,8 +1769,8 @@ export class ReflectionProbeRecordOwner {
       this.internals.device,
       DEFAULT_REFLECTION_PROBE_LIMITS.maxResolution,
     );
-    if (!prefilterUniforms.ok) return undefined;
     if (
+      !prefilterUniforms.ok ||
       !writeAllPrefilterUniforms(
         this.internals.device,
         prefilterUniforms.value,
@@ -1674,100 +1779,90 @@ export class ReflectionProbeRecordOwner {
       ).ok
     )
       return undefined;
-    const sampler = this.internals.device.createSampler({
-      label: 'reflection-probe-pmrem-sampler',
-      magFilter: 'linear',
-      minFilter: 'linear',
-      mipmapFilter: 'linear',
-      addressModeU: 'clamp-to-edge',
-      addressModeV: 'clamp-to-edge',
-      addressModeW: 'clamp-to-edge',
-    });
-    const cache = getOrCreateIblCache(recordContext(this.internals).deviceScope);
-    if (
-      !sampler.ok ||
-      cache.prefilterGroup1Bgl === undefined ||
-      cache.prefilterGroup0Bgl === undefined
-    ) {
+    const sampler = this.internals.device.createSampler(
+      samplerDescriptor('reflection-probe-pmrem-sampler', 'linear', 'clamp-to-edge'),
+    );
+    const { prefilterGroup0Bgl, prefilterGroup1Bgl } = getOrCreateIblCache(
+      recordContext(this.internals).deviceScope,
+    );
+    if (!sampler.ok || prefilterGroup1Bgl === undefined || prefilterGroup0Bgl === undefined)
       return undefined;
-    }
     return {
       background,
       prefilterUniforms: prefilterUniforms.value,
       sampler: sampler.value,
       filterPipeline,
-      prefilterGroup1Bgl: cache.prefilterGroup1Bgl,
-      prefilterGroup0Bgl: cache.prefilterGroup0Bgl,
+      prefilterGroup1Bgl,
+      prefilterGroup0Bgl,
     };
   }
 
   private createCubeSet(label: string, size: number): ProbeCubeSet | undefined {
-    const texture = this.internals.device.createTexture({
+    const device = this.internals.device;
+    const owned: Texture[] = [];
+    const makeTex = (
+      texLabel: string,
+      depthOrArrayLayers: number,
+      format: TextureFormat,
+      usage: number,
+    ): Texture | undefined => {
+      const res = device.createTexture({
+        label: texLabel,
+        size: { width: size, height: size, depthOrArrayLayers },
+        mipLevelCount: 1,
+        sampleCount: 1,
+        dimension: '2d',
+        format,
+        usage,
+        viewFormats: [],
+        textureBindingViewDimension: undefined,
+      });
+      if (!res.ok) return undefined;
+      owned.push(res.value);
+      return res.value;
+    };
+    const cleanup = () => {
+      for (const tex of owned) device.destroyTexture(tex);
+      return undefined;
+    };
+    const texture = makeTex(
       label,
-      size: { width: size, height: size, depthOrArrayLayers: 6 },
-      mipLevelCount: 1,
-      sampleCount: 1,
-      dimension: '2d',
-      format: this.outputFormat,
-      usage: GPU_TEXTURE_USAGE_RENDER_ATTACHMENT_AND_TEXTURE_BINDING | GPU_TEXTURE_USAGE_COPY_SRC,
-      viewFormats: [],
-      textureBindingViewDimension: undefined,
-    });
-    if (!texture.ok) return undefined;
-    const cubeView = this.internals.device.createTextureView(texture.value, {
+      6,
+      this.outputFormat,
+      GPU_TEXTURE_USAGE_RENDER_ATTACHMENT_AND_TEXTURE_BINDING | GPU_TEXTURE_USAGE_COPY_SRC,
+    );
+    if (texture === undefined) return cleanup();
+    const cubeView = device.createTextureView(texture, {
       label: `${label}-cube`,
       dimension: 'cube',
       baseMipLevel: 0,
       mipLevelCount: 1,
       arrayLayerCount: 6,
     });
-    if (!cubeView.ok) {
-      this.internals.device.destroyTexture(texture.value);
-      return undefined;
-    }
+    if (!cubeView.ok) return cleanup();
     const faceViews: TextureView[] = [];
     for (let face = 0; face < 6; face++) {
-      const view = this.internals.device.createTextureView(texture.value, {
+      const view = device.createTextureView(texture, {
         label: `${label}-face${face}`,
         dimension: '2d',
         baseArrayLayer: face,
         arrayLayerCount: 1,
       });
-      if (!view.ok) {
-        this.internals.device.destroyTexture(texture.value);
-        return undefined;
-      }
+      if (!view.ok) return cleanup();
       faceViews.push(view.value);
     }
-    const depthTexture = this.internals.device.createTexture({
-      label: `${label}-depth`,
-      size: { width: size, height: size, depthOrArrayLayers: 1 },
-      mipLevelCount: 1,
-      sampleCount: 1,
-      dimension: '2d',
-      format: 'depth32float-stencil8',
-      usage: 0x10,
-      viewFormats: [],
-      textureBindingViewDimension: undefined,
-    });
-    if (!depthTexture.ok) {
-      this.internals.device.destroyTexture(texture.value);
-      return undefined;
-    }
-    const depthView = this.internals.device.createTextureView(depthTexture.value, {
+    const depthTexture = makeTex(`${label}-depth`, 1, 'depth32float-stencil8', 0x10);
+    if (depthTexture === undefined) return cleanup();
+    const depthView = device.createTextureView(depthTexture, {
       label: `${label}-depth-view`,
       dimension: '2d',
     });
-    if (!depthView.ok) {
-      this.internals.device.destroyTexture(texture.value);
-      this.internals.device.destroyTexture(depthTexture.value);
-      return undefined;
-    }
+    if (!depthView.ok) return cleanup();
     return {
-      texture: texture.value,
+      texture,
       cubeView: cubeView.value,
       faceViews,
-      depthTexture: depthTexture.value,
+      depthTexture,
       depthView: depthView.value,
       size,
     };

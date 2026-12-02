@@ -979,4 +979,51 @@ impl Scene4BglState {
 
         stats
     }
+
+    /// Uploads raw joint matrices (16 f32s per joint) directly into the GPU skinning storage buffer
+    /// at `slot_offset`, growing the buffer and invalidating Group 2 bind groups when needed.
+    pub fn upload_skin_joints(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot_offset: u32,
+        joint_matrices: &[f32],
+    ) {
+        let joint_count = joint_matrices.len() / 16;
+        if joint_count == 0 {
+            return;
+        }
+        let end_slot = (slot_offset as usize).saturating_add(joint_count);
+        if end_slot > self.skin_joints_cap {
+            let mut cap = self.skin_joints_cap.max(64);
+            while cap < end_slot {
+                cap *= 2;
+            }
+            self.skin_joints_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("kernel.4bgl.skin-joints"),
+                size: (cap * 64) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.skin_joints_cap = cap;
+            self.mesh_scene_bind_group = Self::make_mesh_scene_bg(
+                device,
+                &self.bgl_mesh_scene,
+                &self.scene_objects_buf,
+                &self.scene_lights_buf,
+                &self.default_shadow_view,
+                &self.shadow_sampler,
+                &self.skin_joints_buf,
+                &self.default_env_cube_view,
+                &self.env_cube_sampler,
+            );
+            self.invalidate_shadow_bgs();
+        }
+        let aligned_floats = joint_count * 16;
+        queue.write_buffer(
+            &self.skin_joints_buf,
+            (slot_offset as u64) * 64,
+            as_byte_slice(&joint_matrices[..aligned_floats]),
+        );
+    }
 }

@@ -14,7 +14,7 @@ import {
   type ResolvedDrawing,
   type Segment2,
 } from './drawing';
-import { type ModelingError, modelingError } from './errors';
+import { failedPrecondition, type ModelingError, modelingError, modelingFailure } from './errors';
 import type { Point2 } from './primitives';
 import { ORTHO_VIEWS, type OrthoView } from './views';
 
@@ -587,13 +587,10 @@ function plan(d: ResolvedDrawing, options: SheetOptions): Result<Plan, ModelingE
       : (ISO_SCALES.map(attempt).find((a) => a.fits) ??
         attempt(ISO_SCALES[ISO_SCALES.length - 1] as number));
   if (!choice.fits) {
-    return err(
-      modelingError(
-        'model-precondition',
-        `the views fit the ${spec.size} sheet at 1:${trimNumber(1000 / choice.scale)}`,
-        { needed: choice.needed, available },
-        'use a larger sheet, fewer views or a smaller scale',
-      ),
+    return failedPrecondition(
+      `the views fit the ${spec.size} sheet at 1:${trimNumber(1000 / choice.scale)}`,
+      { needed: choice.needed, available },
+      'use a larger sheet, fewer views or a smaller scale',
     );
   }
   return ok({
@@ -778,12 +775,10 @@ function cellContent(
     };
     const [u, v] = [axis(box[0], box[2]), axis(box[1], box[3])];
     if (u.last - u.first + 1 > GRID_LINE_LIMIT || v.last - v.first + 1 > GRID_LINE_LIMIT) {
-      return err(
-        modelingError(
-          'model-work-budget',
-          `a grid draws at most ${GRID_LINE_LIMIT} lines per axis and view`,
-          { grid: step, lines: Math.max(u.last - u.first + 1, v.last - v.first + 1) },
-        ),
+      return modelingFailure(
+        'model-work-budget',
+        `a grid draws at most ${GRID_LINE_LIMIT} lines per axis and view`,
+        { grid: step, lines: Math.max(u.last - u.first + 1, v.last - v.first + 1) },
       );
     }
     const values = (r: { first: number; last: number }) =>

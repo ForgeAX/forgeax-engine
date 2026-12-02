@@ -78,6 +78,7 @@
 
 /// <reference types="@webgpu/types" />
 
+import { DomainError } from '@forgeax/engine-types';
 /**
  * Closed RhiErrorCode union. `switch` exhaustive checks need no default
  * fallback - tsc strict mode guards union completeness (charter proposition 4
@@ -353,11 +354,8 @@ export type RhiErrorDetail =
  * refactor (each variant carrying its own `code` literal field) is left
  * to `feat-future-rhi-error-detail-discriminant` spinoff.
  */
-export class RhiError extends Error {
-  readonly code: RhiErrorCode;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: RhiErrorDetail | undefined;
+export class RhiError extends DomainError<RhiErrorCode, RhiErrorDetail | undefined> {
+  declare readonly detail: RhiErrorDetail | undefined;
 
   constructor(args: {
     code: RhiErrorCode;
@@ -365,12 +363,7 @@ export class RhiError extends Error {
     hint: string;
     detail?: RhiErrorDetail | undefined;
   }) {
-    super(`[RhiError ${args.code}] expected: ${args.expected}; hint: ${args.hint}`);
-    this.name = 'RhiError';
-    this.code = args.code;
-    this.expected = args.expected;
-    this.hint = args.hint;
-    this.detail = args.detail;
+    super('RhiError', args.code, args.expected, args.hint, args.detail);
   }
   static runtimeFailure(expected: string, hint: string, detail?: RhiErrorDetail): RhiError {
     return new RhiError({ code: 'webgpu-runtime-error', expected, hint, detail });

@@ -29,7 +29,7 @@ it.each([
     const compiled = await compiler.compileShader(
       `
         #import forgeax_pbr::brdf::{prepareDirectSpecularView, setSubsurfaceMaterial, subsurfaceTransmission}
-        #import forgeax_pbr::lighting_punctual::{evalPointLobes}
+        #import forgeax_pbr::lighting_punctual::{DirectSurface, evalPointLobes}
         @group(0) @binding(0) var<storage, read_write> result: array<vec4<f32>, 7>;
         @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
           let normal = vec3<f32>(0.0, 1.0, 0.0);
@@ -54,9 +54,9 @@ it.each([
             return;
           }
 #endif
-          let value = evalPointLobes(lightPos, vec3<f32>(1.0), 0.0, 2.0, vec3<f32>(0.0), normal,
-            viewDir, vec3<f32>(0.5), 0.0, 0.25, vec3<f32>(0.04), transmission,
-            prepareDirectSpecularView(0.25, 1.0, vec3<f32>(0.04), false), false);
+          let surface = DirectSurface(normal, viewDir, vec3<f32>(0.5), 0.0, 0.25, vec3<f32>(0.04),
+            transmission, prepareDirectSpecularView(0.25, 1.0, vec3<f32>(0.04), false), false);
+          let value = evalPointLobes(lightPos, vec3<f32>(1.0), 0.0, 2.0, vec4<f32>(0.0), vec3<f32>(0.0), surface);
           result[id.x] = vec4<f32>(value.radiance, 1.0);
         }`,
       {

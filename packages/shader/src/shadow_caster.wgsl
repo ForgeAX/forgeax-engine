@@ -80,8 +80,6 @@ struct Frame32Input {
 #ifndef STANDARD_UV_INPUT_UNUSED
   @location(2) uv : vec2<f32>,
 #endif
-#ifndef STANDARD_TANGENT_INPUT_UNUSED
-#endif
 #if VERTEX_COLOR_AVAILABLE == true
   @location(13) color : vec4<f32>,
 #endif

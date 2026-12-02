@@ -7,13 +7,17 @@ import {
 } from '@forgeax/engine-rhi';
 import {
   findVariantByKey,
+  type MaterialShaderProgram,
   materialShaderHasVariants,
   PARTICLE_MESH_SURFACE_PARAM_SCHEMA,
+  type RegisteredMaterialShaderEntry,
   type ShaderCatalog,
   standardPhysicalTextureFields,
 } from '@forgeax/engine-shader';
 import {
   derive,
+  isPostProcessBinding,
+  MATERIAL_POST_PROCESS_COLOR_LAYOUT,
   MATERIAL_POST_PROCESS_SCENE_LAYOUT,
   type MaterialProgramBindingContract,
   type ParamSchemaEntry,
@@ -29,7 +33,7 @@ import {
   viewEntryReads,
 } from '../../environment/bindings';
 import { MaterialSampledTextureBudgetExceededError } from '../../errors/render';
-import { GPU_SHADER_STAGE_FRAGMENT, GPU_SHADER_STAGE_VERTEX } from '../../gpu-stage';
+import { GPU_SHADER_STAGE_FRAGMENT } from '../../gpu-stage';
 import {
   buildPbrViewBglEntries,
   isStandardPbrMaterialShader,
@@ -42,6 +46,7 @@ import { buildBindGroupLayoutDescriptor, type PipelineSpec } from '../../pipelin
 import { FirstEntryMap } from '../../record/first-entry-map';
 import type { PipelineState } from '../../record/render-context';
 import { waterMaterialFrameBindGroupLayoutEntries } from '../../water/wave-material';
+import { bglBuf, bglSamp, bglTex, getOrInit, STAGE_VF } from '../bgl-helpers';
 import { transmissionBackdropAvailable } from '../device-feature-admission';
 import {
   isSharedMaterialUserRegionCompatible,
@@ -60,7 +65,6 @@ import {
 } from './pipeline-helpers';
 import { MaterialPipelineRequestCache } from './pipeline-request-cache';
 
-/** Material layouts use the active or candidate generation's existing cache. */
 export const preparedPipelineViews = new WeakMap<PipelineLayout, BindGroupLayout>();
 
 export function createMaterialLayoutCache({
@@ -78,6 +82,33 @@ export function createMaterialLayoutCache({
   readonly viewAndSceneDepthLayoutEntries: () => GPUBindGroupLayoutEntry[];
   readonly reportError: (error: RhiError) => void;
 }) {
+  const tryCreate = <T>(
+    res: { ok: true; value: T } | { ok: false; error: RhiError },
+    report = true,
+  ): T | null => {
+    if (!res.ok) {
+      if (report) reportError(res.error);
+      return null;
+    }
+    return res.value;
+  };
+  const createBgl = (
+    desc: {
+      readonly label?: string | undefined;
+      readonly entries: readonly BindGroupLayoutEntry[];
+    },
+    report = true,
+  ) => tryCreate(currentBuildDevice().createBindGroupLayout(desc), report);
+  const createLayout = (
+    label: string,
+    bindGroupLayouts: readonly BindGroupLayout[],
+    report = true,
+  ) => tryCreate(currentBuildDevice().createPipelineLayout({ label, bindGroupLayouts }), report);
+  const standardViewDepthEntries = (state: PipelineState, clustered: boolean) => [
+    ...preparedStandardViewDepthLayoutEntries(state, currentBuildDevice()),
+    ...(clustered ? clusterViewLayoutEntries(currentBuildDevice().caps.storageBuffer) : []),
+  ];
+
   const getMaterialShaderBindingContract = (
     materialShaderId: string,
   ): MaterialShaderBindingContract => {
@@ -90,6 +121,7 @@ export function createMaterialLayoutCache({
         : { forwardFog: lookup.value.program.forwardFog }),
     });
   };
+
   type StorageLayout = { readonly pipelineLayout: PipelineLayout; readonly identity: string };
   const storageLayouts = new WeakMap<
     RendererPipelineCacheState,
@@ -106,88 +138,28 @@ export function createMaterialLayoutCache({
         : manifest?.reflection;
     const reject = () => {
       reportError(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'compiled group(0) storage and depth reflection for prepared graphics',
-          hint: `republish the exact shader reflection for ${materialShaderId}`,
-        }),
+        RhiError.invalidDescriptor(
+          'compiled group(0) storage and depth reflection for prepared graphics',
+          `republish the exact shader reflection for ${materialShaderId}`,
+        ),
       );
       return null;
     };
     if (reflection === undefined) return reject();
     const state = currentPipelineCacheState();
-    let layouts = storageLayouts.get(state);
-    const cached = layouts?.get(reflection);
+    const cached = storageLayouts.get(state)?.get(reflection);
     if (cached !== undefined) return cached;
-    const captureStorageLayoutEntries = (
-      reflection: ShaderReflection,
-    ): BindGroupLayoutEntry[] | null => {
-      const entries: BindGroupLayoutEntry[] = [];
-      for (const global of reflection.boundGlobals) {
-        const visibility =
-          global.visibility & (GPU_SHADER_STAGE_VERTEX | GPU_SHADER_STAGE_FRAGMENT);
-        if (visibility === 0) continue;
-        if (global.group !== 0) return reject();
-        const common = { binding: global.binding, visibility };
-        if (
-          global.resourceKind === 'storage-buffer' &&
-          (global.resourceAccess === 'read-only' || global.resourceAccess === 'read-write')
-        ) {
-          entries.push({
-            ...common,
-            buffer: {
-              type: global.resourceAccess === 'read-only' ? 'read-only-storage' : 'storage',
-            },
-          });
-        } else if (
-          global.resourceKind === 'texture' &&
-          global.textureClass === 'sampled' &&
-          global.sampleType === 'depth' &&
-          global.viewDimension === '2d' &&
-          typeof global.multisampled === 'boolean'
-        ) {
-          entries.push({
-            ...common,
-            texture: {
-              sampleType: 'depth',
-              viewDimension: '2d',
-              multisampled: global.multisampled,
-            },
-          });
-        } else return reject();
-      }
-
-      return entries;
-    };
-    const entries = captureStorageLayoutEntries(reflection);
-    if (entries === null) return null;
-    const group = currentBuildDevice().createBindGroupLayout({
-      label: `prepared-storage-${materialShaderId}`,
-      entries,
-    });
-    if (!group.ok) {
-      reportError(group.error);
-      return null;
-    }
-    const layout = currentBuildDevice().createPipelineLayout({
-      label: `prepared-storage-${materialShaderId}`,
-      bindGroupLayouts: [group.value],
-    });
-    if (!layout.ok) {
-      reportError(layout.error);
-      return null;
-    }
-    if (layouts === undefined) {
-      layouts = new WeakMap();
-      storageLayouts.set(state, layouts);
-    }
-    const result = {
-      pipelineLayout: layout.value,
-      identity: sha256(JSON.stringify(reflection.boundGlobals)),
-    };
-    layouts.set(reflection, result);
+    const entries = collectStorageLayoutEntries(reflection);
+    if (entries === null) return reject();
+    const group = createBgl({ label: `prepared-storage-${materialShaderId}`, entries });
+    if (group === null) return null;
+    const pipelineLayout = createLayout(`prepared-storage-${materialShaderId}`, [group]);
+    if (pipelineLayout === null) return null;
+    const result = { pipelineLayout, identity: sha256(JSON.stringify(reflection.boundGlobals)) };
+    getOrInit(storageLayouts, state, () => new WeakMap()).set(reflection, result);
     return result;
   };
+
   const getOrBuildGroup0MaterialLayout = (): {
     materialBgl: BindGroupLayout;
     pipelineLayout: PipelineLayout;
@@ -195,64 +167,42 @@ export function createMaterialLayoutCache({
     const cacheState = currentPipelineCacheState();
     if (cacheState.group0MaterialLayout !== null) return cacheState.group0MaterialLayout;
     if (currentPipelineState() === null) return null;
-    const bglRes = currentBuildDevice().createBindGroupLayout({ entries: [] });
-    if (!bglRes.ok) {
-      reportError(bglRes.error);
-      return null;
-    }
-    const plRes = currentBuildDevice().createPipelineLayout({
-      label: 'material-group-0-pipeline-layout',
-      bindGroupLayouts: [bglRes.value],
-    });
-    if (!plRes.ok) {
-      reportError(plRes.error);
-      return null;
-    }
-    cacheState.group0MaterialLayout = { materialBgl: bglRes.value, pipelineLayout: plRes.value };
-    return cacheState.group0MaterialLayout;
+    const materialBgl = createBgl({ entries: [] });
+    const pipelineLayout =
+      materialBgl === null ? null : createLayout('material-group-0-pipeline-layout', [materialBgl]);
+    if (materialBgl === null || pipelineLayout === null) return null;
+    const built = { materialBgl, pipelineLayout };
+    cacheState.group0MaterialLayout = built;
+    return built;
   };
+
   const getOrBuildViewOnlyMaterialPipelineLayout = (): PipelineLayout | null => {
     const cacheState = currentPipelineCacheState();
-    if (cacheState.viewOnlyMaterialPipelineLayout !== null) {
+    if (cacheState.viewOnlyMaterialPipelineLayout !== null)
       return cacheState.viewOnlyMaterialPipelineLayout;
-    }
     const currentState = currentPipelineState();
     if (currentState === null) return null;
-    const plRes = currentBuildDevice().createPipelineLayout({
-      label: 'material-view-only-pipeline-layout',
-      bindGroupLayouts: [currentState.viewBindGroupLayout],
-    });
-    if (!plRes.ok) {
-      reportError(plRes.error);
-      return null;
-    }
-    cacheState.viewOnlyMaterialPipelineLayout = plRes.value;
-    return cacheState.viewOnlyMaterialPipelineLayout;
+    const pl = createLayout('material-view-only-pipeline-layout', [
+      currentState.viewBindGroupLayout,
+    ]);
+    if (pl !== null) cacheState.viewOnlyMaterialPipelineLayout = pl;
+    return pl;
   };
+
   const getOrBuildViewAndSceneDepthMaterialPipelineLayout = (): PipelineLayout | null => {
     const cacheState = currentPipelineCacheState();
-    if (cacheState.viewAndSceneDepthMaterialPipelineLayout !== null) {
+    if (cacheState.viewAndSceneDepthMaterialPipelineLayout !== null)
       return cacheState.viewAndSceneDepthMaterialPipelineLayout;
-    }
-    const bglRes = currentBuildDevice().createBindGroupLayout({
+    const bgl = createBgl({
       label: 'material-view-scene-depth-bgl',
       entries: viewAndSceneDepthLayoutEntries(),
     });
-    if (!bglRes.ok) {
-      reportError(bglRes.error);
-      return null;
-    }
-    const plRes = currentBuildDevice().createPipelineLayout({
-      label: 'material-view-scene-depth-pipeline-layout',
-      bindGroupLayouts: [bglRes.value],
-    });
-    if (!plRes.ok) {
-      reportError(plRes.error);
-      return null;
-    }
-    cacheState.viewAndSceneDepthMaterialPipelineLayout = plRes.value;
-    return cacheState.viewAndSceneDepthMaterialPipelineLayout;
+    const pl =
+      bgl === null ? null : createLayout('material-view-scene-depth-pipeline-layout', [bgl]);
+    if (pl !== null) cacheState.viewAndSceneDepthMaterialPipelineLayout = pl;
+    return pl;
   };
+
   const getOrBuildGroup0ResourceLayout = (
     materialShaderId: string,
   ): { materialBgl: BindGroupLayout; pipelineLayout: PipelineLayout } | null => {
@@ -260,33 +210,112 @@ export function createMaterialLayoutCache({
     const cached = cacheState.group0ResourceLayouts.get(materialShaderId);
     if (cached !== undefined) return cached;
     const lookup = getShader().findMaterialArtifact(materialShaderId);
-    if (!lookup.ok || lookup.value.receipt?.bindings !== 'group-0-resource') {
-      return null;
-    }
-    const bgl = currentBuildDevice().createBindGroupLayout({
-      label: `material-group-0-resource-${materialShaderId}`,
-      entries: [
-        {
-          binding: 0,
-          visibility: GPU_SHADER_STAGE_VERTEX | GPU_SHADER_STAGE_FRAGMENT,
-          texture: { sampleType: 'depth', viewDimension: '2d', multisampled: false },
-        },
-      ],
-    });
-    if (!bgl.ok) return null;
-    const pipelineLayout = currentBuildDevice().createPipelineLayout({
-      label: `material-group-0-resource-pl-${materialShaderId}`,
-      bindGroupLayouts: [bgl.value],
-    });
-    if (!pipelineLayout.ok) return null;
-    const built = { materialBgl: bgl.value, pipelineLayout: pipelineLayout.value };
+    if (!lookup.ok || lookup.value.receipt?.bindings !== 'group-0-resource') return null;
+    const materialBgl = createBgl(
+      {
+        label: `material-group-0-resource-${materialShaderId}`,
+        entries: [bglTex(0, STAGE_VF, 'depth', '2d', false)],
+      },
+      false,
+    );
+    const pipelineLayout =
+      materialBgl === null
+        ? null
+        : createLayout(`material-group-0-resource-pl-${materialShaderId}`, [materialBgl], false);
+    if (materialBgl === null || pipelineLayout === null) return null;
+    const built = { materialBgl, pipelineLayout };
     cacheState.group0ResourceLayouts.set(materialShaderId, built);
     return built;
   };
+
   const preparedRequests = new WeakMap<
     RendererPipelineCacheState,
     MaterialPipelineRequestCache<PipelineLayout>
   >();
+  const resolvePreparedSceneInputLayout = (
+    materialShaderId: string,
+    currentState: PipelineState,
+    sceneInputKind: ReturnType<typeof preparedMaterialLayoutFacts>['sceneInputKind'],
+    bindings: MaterialProgramBindingContract,
+    clustered: boolean,
+    projectedView: BindGroupLayout | undefined,
+  ): BindGroupLayout | null => {
+    if (projectedView !== undefined || sceneInputKind === 'view') {
+      return projectedView ?? currentState.viewBindGroupLayout;
+    }
+    const standardDepth =
+      sceneInputKind === 'view-depth' &&
+      (bindings === 'render-lit-material-and-scene-depth' ||
+        bindings === 'render-standard-material-and-scene-depth');
+    const entries = isPostProcessBinding(sceneInputKind)
+      ? (sceneInputKind === 'post-process-color'
+          ? MATERIAL_POST_PROCESS_COLOR_LAYOUT
+          : MATERIAL_POST_PROCESS_SCENE_LAYOUT
+        ).entries
+      : standardDepth
+        ? standardViewDepthEntries(currentState, clustered)
+        : sceneInputKind === 'view-depth'
+          ? viewAndSceneDepthLayoutEntries()
+          : [bglTex(0, STAGE_VF, 'depth', '2d', false)];
+    const layout = createBgl({
+      label: `prepared-material-${sceneInputKind}-${materialShaderId}`,
+      entries,
+    });
+    if (layout !== null && standardDepth) retainViewLayout(layout, entries);
+    return layout;
+  };
+
+  const resolvePreparedShaderLayouts = (
+    cacheState: RendererPipelineCacheState,
+    materialShaderId: string,
+    source: string,
+    bindings: MaterialProgramBindingContract,
+    waterInfoFormat: 'rgba16float' | 'rgba32float' | undefined,
+  ) => {
+    const existing = cacheState.preparedMaterialPipelineLayoutCache.get(materialShaderId);
+    if (
+      existing !== undefined &&
+      existing.source === source &&
+      existing.bindings === bindings &&
+      existing.waterInfoFormat === waterInfoFormat
+    )
+      return existing;
+    const created = preparedMaterialLayoutFacts(source, bindings, waterInfoFormat);
+    cacheState.preparedMaterialPipelineLayoutCache.set(materialShaderId, created);
+    return created;
+  };
+
+  const buildPreparedWaterLightingLayout = (
+    materialShaderId: string,
+    lookup: ReturnType<ShaderCatalog['findMaterialArtifact']>,
+    waterInfoFormat: 'rgba16float' | 'rgba32float' | undefined,
+  ): BindGroupLayout | null | undefined => {
+    if (!lookup.ok || lookup.value.receipt?.systemInputs?.water !== 'water-frame/3')
+      return undefined;
+    return createBgl({
+      label: `prepared-water-frame-${materialShaderId}`,
+      entries: waterMaterialFrameBindGroupLayoutEntries(
+        waterInfoFormat,
+        16,
+        lookup.value.receipt?.entryPoints,
+      ),
+    });
+  };
+
+  const commitPreparedPipelineLayout = (
+    shaderLayouts: PreparedMaterialPipelineLayoutCacheEntry,
+    result: PipelineLayout,
+    sceneInputLayout: BindGroupLayout,
+    clustered: boolean,
+    projectedView: BindGroupLayout | undefined,
+  ): PipelineLayout => {
+    if (clustered) {
+      preparedPipelineViews.set(result, sceneInputLayout);
+      if (projectedView === undefined) shaderLayouts.clusterLayout = result;
+    } else shaderLayouts.meshLayout = result;
+    return result;
+  };
+
   const getOrBuildPreparedMaterialPipelineLayout = (
     materialShaderId: string,
     clustered = false,
@@ -297,24 +326,21 @@ export function createMaterialLayoutCache({
     const lookup = getShader().findMaterialArtifact(materialShaderId);
     const currentState = currentPipelineState();
     if (currentState === null) return null;
-    let requests = preparedRequests.get(cacheState);
-    if (requests === undefined) {
-      requests = new MaterialPipelineRequestCache();
-      preparedRequests.set(cacheState, requests);
-    }
-    const program = lookup.ok ? lookup.value.program : undefined;
-    const source = program?.identity ?? '';
-    const bindings = (lookup.ok ? lookup.value.receipt?.bindings : undefined) ?? 'render-material';
-    let shaderLayouts = cacheState.preparedMaterialPipelineLayoutCache.get(materialShaderId);
-    if (
-      shaderLayouts === undefined ||
-      shaderLayouts.source !== source ||
-      shaderLayouts.bindings !== bindings ||
-      shaderLayouts.waterInfoFormat !== waterInfoFormat
-    ) {
-      shaderLayouts = preparedMaterialLayoutFacts(source, bindings, waterInfoFormat);
-      cacheState.preparedMaterialPipelineLayoutCache.set(materialShaderId, shaderLayouts);
-    }
+    const requests = getOrInit(
+      preparedRequests,
+      cacheState,
+      () => new MaterialPipelineRequestCache<PipelineLayout>(),
+    );
+    const artifact = lookup.ok ? lookup.value : undefined;
+    const program = artifact?.program;
+    const bindings = artifact?.receipt?.bindings ?? 'render-material';
+    const shaderLayouts = resolvePreparedShaderLayouts(
+      cacheState,
+      materialShaderId,
+      program?.identity ?? '',
+      bindings,
+      waterInfoFormat,
+    );
     const projectedView = selectPreparedViewLayout(
       currentBuildDevice(),
       currentState.viewBindGroupLayout,
@@ -324,7 +350,7 @@ export function createMaterialLayoutCache({
     );
     const facts = [
       materialShaderId,
-      lookup.ok ? lookup.value : undefined,
+      artifact,
       clustered,
       waterInfoFormat,
       currentState,
@@ -333,100 +359,147 @@ export function createMaterialLayoutCache({
     ];
     const prepared = requests.get(facts);
     if (prepared !== undefined) return prepared;
-    const { sceneInputKind } = shaderLayouts;
     const cached = clustered ? shaderLayouts.clusterLayout : shaderLayouts.meshLayout;
     if (cached !== undefined && projectedView === undefined) {
       if (lookup.ok) requests.set(facts, cached);
       return cached;
     }
-    const materialBgl =
-      getOrBuildPerShaderMaterialLayout(materialShaderId)?.materialBgl ??
-      currentState.materialBindGroupLayout;
-    const buildSceneInputLayout = () => {
-      if (projectedView !== undefined) return projectedView;
-      let sceneInputLayout = currentState.viewBindGroupLayout;
-      if (sceneInputKind !== 'view') {
-        const standardDepth =
-          sceneInputKind === 'view-depth' &&
-          (bindings === 'render-lit-material-and-scene-depth' ||
-            bindings === 'render-standard-material-and-scene-depth');
-        const entries =
-          sceneInputKind === 'post-process'
-            ? MATERIAL_POST_PROCESS_SCENE_LAYOUT.entries
-            : standardDepth
-              ? [
-                  ...preparedStandardViewDepthLayoutEntries(currentState, currentBuildDevice()),
-                  ...(clustered
-                    ? clusterViewLayoutEntries(currentBuildDevice().caps.storageBuffer)
-                    : []),
-                ]
-              : sceneInputKind === 'view-depth'
-                ? viewAndSceneDepthLayoutEntries()
-                : [
-                    {
-                      binding: 0,
-                      visibility: GPU_SHADER_STAGE_VERTEX | GPU_SHADER_STAGE_FRAGMENT,
-                      texture: {
-                        sampleType: 'depth' as const,
-                        viewDimension: '2d' as const,
-                        multisampled: false,
-                      },
-                    },
-                  ];
-        const sceneInputLayoutResult = currentBuildDevice().createBindGroupLayout({
-          label: `prepared-material-${sceneInputKind}-${materialShaderId}`,
-          entries,
-        });
-        if (!sceneInputLayoutResult.ok) {
-          reportError(sceneInputLayoutResult.error);
-          return null;
-        }
-        sceneInputLayout = sceneInputLayoutResult.value;
-        if (standardDepth) retainViewLayout(sceneInputLayout, entries);
-      }
-      return sceneInputLayout;
-    };
-    const buildPreparedPipelineLayout = () => {
-      const sceneInputLayout = buildSceneInputLayout();
-      if (sceneInputLayout === null) return null;
-      const waterSystemInputs =
-        lookup.ok && lookup.value.receipt?.systemInputs?.water === 'water-frame/3';
-      const usesMaterialGroup = clustered || waterSystemInputs || shaderLayouts.usesMaterialGroup;
-      const lightingLayout = waterSystemInputs
-        ? currentBuildDevice().createBindGroupLayout({
-            label: `prepared-water-frame-${materialShaderId}`,
-            entries: waterMaterialFrameBindGroupLayoutEntries(
-              waterInfoFormat,
-              16,
-              lookup.ok ? lookup.value.receipt?.entryPoints : undefined,
-            ),
-          })
-        : undefined;
-      if (lightingLayout !== undefined && !lightingLayout.ok) {
-        reportError(lightingLayout.error);
-        return null;
-      }
-      const result = currentBuildDevice().createPipelineLayout({
-        label: `prepared-material-pl-${materialShaderId}`,
-        bindGroupLayouts: [
-          sceneInputLayout,
-          ...(usesMaterialGroup ? [materialBgl] : []),
-          ...(lightingLayout?.ok ? [lightingLayout.value] : []),
-        ],
-      });
-      if (!result.ok) {
-        reportError(result.error);
-        return null;
-      }
-      if (clustered) {
-        preparedPipelineViews.set(result.value, sceneInputLayout);
-        if (projectedView === undefined) shaderLayouts.clusterLayout = result.value;
-      } else shaderLayouts.meshLayout = result.value;
-      if (lookup.ok) requests.set(facts, result.value);
-      return result.value;
-    };
-    return buildPreparedPipelineLayout();
+    const sceneInputLayout = resolvePreparedSceneInputLayout(
+      materialShaderId,
+      currentState,
+      shaderLayouts.sceneInputKind,
+      bindings,
+      clustered,
+      projectedView,
+    );
+    if (sceneInputLayout === null) return null;
+    const lightingLayout = buildPreparedWaterLightingLayout(
+      materialShaderId,
+      lookup,
+      waterInfoFormat,
+    );
+    if (lightingLayout === null) return null;
+    const layouts: BindGroupLayout[] = [sceneInputLayout];
+    if (clustered || lightingLayout !== undefined || shaderLayouts.usesMaterialGroup) {
+      layouts.push(
+        getOrBuildPerShaderMaterialLayout(materialShaderId)?.materialBgl ??
+          currentState.materialBindGroupLayout,
+      );
+    }
+    if (lightingLayout !== undefined) layouts.push(lightingLayout);
+    const result = createLayout(`prepared-material-pl-${materialShaderId}`, layouts);
+    if (result === null) return null;
+    if (lookup.ok) requests.set(facts, result);
+    return commitPreparedPipelineLayout(
+      shaderLayouts,
+      result,
+      sceneInputLayout,
+      clustered,
+      projectedView,
+    );
   };
+
+  const buildPerShaderMaterialEntries = (
+    device: RhiDevice,
+    materialShaderId: string,
+    paramSchema: readonly ParamSchemaEntry[],
+    program: MaterialShaderProgram | undefined,
+    singleLayerMedium: boolean,
+    fluidSimulation: boolean,
+    clustered: boolean,
+    directDfg: boolean,
+    planar: boolean,
+  ) => {
+    const spec: PipelineSpec = {
+      shader: { id: materialShaderId, passKind: 'forward', variantSet: undefined },
+      attachments: { colorFormats: [], depthFormat: undefined, sampleCount: 1 },
+      geometry: { topology: 'triangle-list', vertexLayout: {} },
+      renderState: undefined,
+    };
+    const baseDesc = buildBindGroupLayoutDescriptor(spec, {
+      kind: 'pbr-material-merged',
+      registry: getShader(),
+      materialParamSchema: paramSchema,
+      caps: {
+        storageBuffer: device.caps.storageBuffer,
+        transmissionBackdrop: transmissionBackdropAvailable(
+          device.limits.maxSampledTexturesPerShaderStage,
+        ),
+      },
+    });
+    const surfaceStart = derive(paramSchema).userRegionBindingEnd;
+    const allEntries: GPUBindGroupLayoutEntry[] = [
+      ...baseDesc.entries,
+      ...(singleLayerMedium && program?.materialBindings?.includes(surfaceStart + 17) === true
+        ? [
+            bglSamp(surfaceStart + 16, GPU_SHADER_STAGE_FRAGMENT, 'filtering'),
+            bglTex(surfaceStart + 17, GPU_SHADER_STAGE_FRAGMENT, 'float', '2d'),
+            bglSamp(surfaceStart + 18, GPU_SHADER_STAGE_FRAGMENT, 'filtering'),
+          ]
+        : []),
+      ...(fluidSimulation
+        ? [
+            bglTex(surfaceStart + 19, STAGE_VF, 'unfilterable-float', '2d-array'),
+            bglBuf(surfaceStart + 20, STAGE_VF, 'read-only-storage'),
+          ]
+        : []),
+    ];
+    const entries = projectSurfaceMaterialBindings(allEntries, getShader(), materialShaderId);
+    if (directDfg || planar || fluidSimulation) {
+      checkOptionalMaterialTextureBudget(
+        entries,
+        viewAndSceneDepthLayoutEntries(),
+        clustered ? clusterViewLayoutEntries(device.caps.storageBuffer) : [],
+        device.limits.maxSampledTexturesPerShaderStage,
+        directDfg,
+        planar,
+      );
+    }
+    return { baseDesc, entries, allEntryCount: allEntries.length };
+  };
+
+  const usesDefaultSharedMaterialLayout = (
+    materialShaderId: string,
+    paramSchema: readonly ParamSchemaEntry[],
+    artifact: RegisteredMaterialShaderEntry | undefined,
+    customLit: boolean,
+    clustered: boolean,
+    singleLayerMedium: boolean,
+    hasOptionalResources: boolean,
+  ): boolean => {
+    const requiresStandardMapLayout = standardPhysicalTextureFields(paramSchema).length > 0;
+    return (
+      !customLit &&
+      !clustered &&
+      !singleLayerMedium &&
+      artifact?.receipt?.surface === undefined &&
+      !hasOptionalResources &&
+      !isStandardPbrMaterialShader(materialShaderId) &&
+      !requiresStandardMapLayout &&
+      isSharedMaterialUserRegionCompatible(paramSchema)
+    );
+  };
+
+  const resolveMaterialOptionalFeatures = (
+    customLit: boolean,
+    paramSchema: readonly ParamSchemaEntry[] | undefined,
+    artifact: RegisteredMaterialShaderEntry | undefined,
+  ) => {
+    const directDfg = !customLit && materialUsesDirectDfgLut(paramSchema);
+    const planar = !customLit && materialUsesPlanarReflection(paramSchema);
+    const fluidSimulation =
+      artifact?.receipt?.systemInputs?.water === 'water-frame/3' &&
+      artifact.program?.materialBindings?.includes(
+        derive(paramSchema ?? []).userRegionBindingEnd + 19,
+      ) === true;
+    return {
+      directDfg,
+      planar,
+      fluidSimulation,
+      hasOptionalResources: directDfg || planar || fluidSimulation,
+    };
+  };
+
   const getOrBuildPerShaderMaterialLayout = (
     materialShaderId: string,
     explicitParamSchema?: readonly ParamSchemaEntry[],
@@ -440,51 +513,31 @@ export function createMaterialLayoutCache({
     const artifact = lookup.ok ? lookup.value : undefined;
     const program = artifact?.program;
     const source = program?.identity ?? '';
-    const standardMaterialContract =
-      lookup.ok && lookup.value.receipt?.bindings === 'render-standard-material-and-scene-depth';
-    const paramSchema = standardMaterialContract
-      ? PARTICLE_MESH_SURFACE_PARAM_SCHEMA
-      : lookup.ok
-        ? lookup.value.paramSchema
-        : explicitParamSchema;
-    // An entry is retained only after the derivations below accepted this exact
-    // (source, schema) pair, so a hit is the answer they would reproduce.
+    const paramSchema =
+      artifact?.receipt?.bindings === 'render-standard-material-and-scene-depth'
+        ? PARTICLE_MESH_SURFACE_PARAM_SCHEMA
+        : (artifact?.paramSchema ?? explicitParamSchema);
     const cacheKey = materialLayoutSlot(layoutKind, clustered);
     const cached = cacheState.perShaderMaterialLayoutCache.get(materialShaderId)?.get(cacheKey);
     if (sameMaterialLayoutPublication(cached, source, paramSchema)) return cached.layout;
-    // Optional engine-owned resources extend the Standard layout and its texture budget.
-    const inspectOptionalMaterialResources = () => {
-      const customLit = materialUsesLitSceneInputs(getShader(), materialShaderId);
-      const directMultiscatteringLut = !customLit && materialUsesDirectDfgLut(paramSchema);
-      const planarReflection = !customLit && materialUsesPlanarReflection(paramSchema);
-      const fluidSimulation =
-        artifact?.receipt?.systemInputs?.water === 'water-frame/3' &&
-        program?.materialBindings?.includes(derive(paramSchema ?? []).userRegionBindingEnd + 19) ===
-          true;
-      const hasOptionalResources = directMultiscatteringLut || planarReflection || fluidSimulation;
-      return { directMultiscatteringLut, planarReflection, fluidSimulation, hasOptionalResources };
-    };
-    const { directMultiscatteringLut, planarReflection, fluidSimulation, hasOptionalResources } =
-      inspectOptionalMaterialResources();
+
+    const customLit = materialUsesLitSceneInputs(getShader(), materialShaderId);
+    const { directDfg, planar, fluidSimulation, hasOptionalResources } =
+      resolveMaterialOptionalFeatures(customLit, paramSchema, artifact);
     if (isSharedLayoutMaterialShader(materialShaderId) && !clustered && !hasOptionalResources)
       return null;
-    const singleLayerMedium = materialUsesSurfaceSceneInputs(getShader(), materialShaderId);
     if (paramSchema === undefined) return null;
-    // A custom schema may reuse the shared PBR layout only when every derived
-    // binding is an identical canonical prefix. Otherwise build its own layout
-    // so texture dimensions and sampler/storage shapes cannot drift.
-    const requiresStandardMapLayout =
-      isStandardPbrMaterialShader(materialShaderId) ||
-      standardPhysicalTextureFields(paramSchema).length > 0;
-    const isStandardMapLayout = requiresStandardMapLayout;
+    const singleLayerMedium = materialUsesSurfaceSceneInputs(getShader(), materialShaderId);
     if (
-      !materialUsesLitSceneInputs(getShader(), materialShaderId) &&
-      !clustered &&
-      !singleLayerMedium &&
-      artifact?.receipt?.surface === undefined &&
-      !isStandardMapLayout &&
-      !hasOptionalResources &&
-      isSharedMaterialUserRegionCompatible(paramSchema)
+      usesDefaultSharedMaterialLayout(
+        materialShaderId,
+        paramSchema,
+        artifact,
+        customLit,
+        clustered,
+        singleLayerMedium,
+        hasOptionalResources,
+      )
     ) {
       retainMaterialLayout(cacheState, materialShaderId, layoutKind, clustered, {
         source,
@@ -493,176 +546,80 @@ export function createMaterialLayoutCache({
       });
       return null;
     }
-    const buildPerShaderMaterialLayout = () => {
-      const spec: PipelineSpec = {
-        shader: {
-          id: materialShaderId,
-          passKind: 'forward',
-          variantSet: undefined,
-        },
-        attachments: { colorFormats: [], depthFormat: undefined, sampleCount: 1 },
-        geometry: { topology: 'triangle-list', vertexLayout: {} },
-        renderState: undefined,
-      };
-      const baseDesc = buildBindGroupLayoutDescriptor(spec, {
-        kind: 'pbr-material-merged',
-        registry: getShader(),
-        materialParamSchema: paramSchema,
-        caps: {
-          storageBuffer: currentBuildDevice().caps.storageBuffer,
-          transmissionBackdrop: transmissionBackdropAvailable(
-            currentBuildDevice().limits.maxSampledTexturesPerShaderStage,
-          ),
-        },
-      });
-      const surfaceStart = derive(paramSchema).userRegionBindingEnd;
-      const desc: typeof baseDesc = {
-        ...baseDesc,
-        entries: [
-          ...baseDesc.entries,
-          ...(singleLayerMedium && program?.materialBindings?.includes(surfaceStart + 17) === true
-            ? ([
-                {
-                  binding: surfaceStart + 16,
-                  visibility: GPU_SHADER_STAGE_FRAGMENT,
-                  sampler: { type: 'filtering' },
-                },
-                {
-                  binding: surfaceStart + 17,
-                  visibility: GPU_SHADER_STAGE_FRAGMENT,
-                  texture: { sampleType: 'float', viewDimension: '2d' },
-                },
-                {
-                  binding: surfaceStart + 18,
-                  visibility: GPU_SHADER_STAGE_FRAGMENT,
-                  sampler: { type: 'filtering' },
-                },
-              ] satisfies GPUBindGroupLayoutEntry[])
-            : []),
-          ...(fluidSimulation
-            ? ([
-                {
-                  binding: surfaceStart + 19,
-                  visibility: GPU_SHADER_STAGE_VERTEX | GPU_SHADER_STAGE_FRAGMENT,
-                  texture: { sampleType: 'unfilterable-float', viewDimension: '2d-array' },
-                },
-                {
-                  binding: surfaceStart + 20,
-                  visibility: GPU_SHADER_STAGE_VERTEX | GPU_SHADER_STAGE_FRAGMENT,
-                  buffer: { type: 'read-only-storage' },
-                },
-              ] satisfies GPUBindGroupLayoutEntry[])
-            : []),
-        ],
-      };
-      const entries = projectSurfaceMaterialBindings(desc.entries, getShader(), materialShaderId);
-      if (hasOptionalResources) {
-        const fragmentTextures = (entries: Iterable<GPUBindGroupLayoutEntry>) =>
-          Array.from(entries).filter(
-            (entry) =>
-              (entry.visibility & GPU_SHADER_STAGE_FRAGMENT) !== 0 &&
-              (entry.texture !== undefined || entry.externalTexture !== undefined),
-          ).length;
-        const required =
-          fragmentTextures(entries) +
-          fragmentTextures(viewAndSceneDepthLayoutEntries()) +
-          (clustered
-            ? fragmentTextures(clusterViewLayoutEntries(currentBuildDevice().caps.storageBuffer))
-            : 0);
-        const limit = currentBuildDevice().limits.maxSampledTexturesPerShaderStage;
-        if (limit !== undefined && required > limit)
-          throw new MaterialSampledTextureBudgetExceededError({
-            materialHandle: -1,
-            limit,
-            required,
-            conflicts: optionalMaterialResourceConflicts(
-              directMultiscatteringLut,
-              planarReflection,
-            ),
-          });
-      }
-      const bglRes = currentBuildDevice().createBindGroupLayout({
-        ...desc,
-        entries,
-      });
-      if (!bglRes.ok) {
-        reportError(bglRes.error);
-        return null;
-      }
-      const bindGroups = resolveMaterialPipelineBindGroups(
-        layoutKind,
-        currentState,
-        program?.probeBlendRecordRequired ?? false,
-      );
-      if (bindGroups === null) return null;
-      let litView = currentState.viewBindGroupLayout;
-      if (materialUsesLitSceneInputs(getShader(), materialShaderId)) {
-        const entries = [
-          ...preparedStandardViewDepthLayoutEntries(currentState, currentBuildDevice()),
-          ...(clustered ? clusterViewLayoutEntries(currentBuildDevice().caps.storageBuffer) : []),
-        ];
-        litView = currentBuildDevice()
-          .createBindGroupLayout({ label: `lit-view-depth-${materialShaderId}`, entries })
-          .unwrap();
-        retainViewLayout(litView, entries);
-      }
-      const plRes = currentBuildDevice().createPipelineLayout({
-        label: `pbr-pl-${materialShaderId}`,
-        bindGroupLayouts: [
-          litView,
-          bglRes.value,
-          bindGroups.meshLayout,
-          bindGroups.instancesLayout,
-        ],
-      });
-      if (!plRes.ok) {
-        reportError(plRes.error);
-        return null;
-      }
-      if (entries.length !== desc.entries.length)
-        retainProjectedMaterialSlots(bglRes.value, entries);
-      const built = { materialBgl: bglRes.value, pipelineLayout: plRes.value };
-      retainMaterialLayout(cacheState, materialShaderId, layoutKind, clustered, {
-        source,
-        paramSchema,
-        layout: built,
-      });
-      return built;
-    };
-    return buildPerShaderMaterialLayout();
+
+    const device = currentBuildDevice();
+    const { baseDesc, entries, allEntryCount } = buildPerShaderMaterialEntries(
+      device,
+      materialShaderId,
+      paramSchema,
+      program,
+      singleLayerMedium,
+      fluidSimulation,
+      clustered,
+      directDfg,
+      planar,
+    );
+    const materialBgl = createBgl({ ...baseDesc, entries });
+    if (materialBgl === null) return null;
+    const bindGroups = resolveMaterialPipelineBindGroups(
+      layoutKind,
+      currentState,
+      program?.probeBlendRecordRequired ?? false,
+    );
+    if (bindGroups === null) return null;
+    let litView = currentState.viewBindGroupLayout;
+    if (customLit) {
+      const litEntries = standardViewDepthEntries(currentState, clustered);
+      litView = device
+        .createBindGroupLayout({ label: `lit-view-depth-${materialShaderId}`, entries: litEntries })
+        .unwrap();
+      retainViewLayout(litView, litEntries);
+    }
+    const pipelineLayout = createLayout(`pbr-pl-${materialShaderId}`, [
+      litView,
+      materialBgl,
+      bindGroups.meshLayout,
+      bindGroups.instancesLayout,
+    ]);
+    if (pipelineLayout === null) return null;
+    if (entries.length !== allEntryCount) retainProjectedMaterialSlots(materialBgl, entries);
+    const built = { materialBgl, pipelineLayout };
+    retainMaterialLayout(cacheState, materialShaderId, layoutKind, clustered, {
+      source,
+      paramSchema,
+      layout: built,
+    });
+    return built;
   };
+
   const getParamSchema = (materialShaderId: string) => {
     const lookup = getShader().findMaterialArtifact(materialShaderId);
     if (lookup.ok && lookup.value.receipt?.bindings === 'render-standard-material-and-scene-depth')
       return PARTICLE_MESH_SURFACE_PARAM_SCHEMA;
     return lookup.ok ? lookup.value.paramSchema : undefined;
   };
-  // feat-20260621-learn-render-5-5-parallax M2 / w6 (D-1): expose the per-shader
-  // material BGL so the record stage creates the material bind group against
-  // the matching paramSchema-derived layout. Returns undefined only for
-  // group-0 / view-only contracts or an unavailable shader layout; built-in
-  // material IDs continue to resolve through the shared layout path.
+
   const getMaterialBindGroupLayout = (
     materialShaderId: string,
     materialParamSchema?: readonly ParamSchemaEntry[],
   ): BindGroupLayout | undefined => {
     if (isSharedLayoutMaterialShader(materialShaderId)) return undefined;
     const lookup = getShader().findMaterialArtifact(materialShaderId);
-    const contract = lookup.ok
-      ? (lookup.value.receipt?.bindings ?? 'render-material')
-      : 'render-material';
-    if (contract === 'group-0') {
-      return getOrBuildGroup0MaterialLayout()?.materialBgl;
+    switch (lookup.ok ? (lookup.value.receipt?.bindings ?? 'render-material') : 'render-material') {
+      case 'group-0':
+        return getOrBuildGroup0MaterialLayout()?.materialBgl;
+      case 'group-0-resource':
+        return getOrBuildGroup0ResourceLayout(materialShaderId)?.materialBgl;
+      case 'view-and-scene-depth':
+        return undefined;
+      default:
+        return (
+          getOrBuildPerShaderMaterialLayout(materialShaderId, materialParamSchema)?.materialBgl ??
+          undefined
+        );
     }
-    if (contract === 'group-0-resource') {
-      return getOrBuildGroup0ResourceLayout(materialShaderId)?.materialBgl;
-    }
-    if (contract === 'view-and-scene-depth') return undefined;
-    return (
-      getOrBuildPerShaderMaterialLayout(materialShaderId, materialParamSchema)?.materialBgl ??
-      undefined
-    );
   };
+
   const lookupMaterialBindGroupLayout = (
     materialShaderId: string,
     explicitParamSchema?: readonly ParamSchemaEntry[],
@@ -692,6 +649,7 @@ export function createMaterialLayoutCache({
       }
     }
   };
+
   return {
     getMaterialShaderBindingContract,
     getOrBuildPreparedStoragePipelineLayout,
@@ -707,17 +665,72 @@ export function createMaterialLayoutCache({
   };
 }
 
-function sameMaterialLayoutPublication(
+function collectStorageLayoutEntries(reflection: ShaderReflection): BindGroupLayoutEntry[] | null {
+  const entries: BindGroupLayoutEntry[] = [];
+  for (const global of reflection.boundGlobals) {
+    const visibility = global.visibility & STAGE_VF;
+    if (visibility === 0) continue;
+    if (global.group !== 0) return null;
+    if (
+      global.resourceKind === 'storage-buffer' &&
+      (global.resourceAccess === 'read-only' || global.resourceAccess === 'read-write')
+    ) {
+      entries.push(
+        bglBuf(
+          global.binding,
+          visibility,
+          global.resourceAccess === 'read-only' ? 'read-only-storage' : 'storage',
+        ),
+      );
+    } else if (
+      global.resourceKind === 'texture' &&
+      global.textureClass === 'sampled' &&
+      global.sampleType === 'depth' &&
+      global.viewDimension === '2d' &&
+      typeof global.multisampled === 'boolean'
+    ) {
+      entries.push(bglTex(global.binding, visibility, 'depth', '2d', global.multisampled));
+    } else return null;
+  }
+  return entries;
+}
+
+function checkOptionalMaterialTextureBudget(
+  materialEntries: readonly GPUBindGroupLayoutEntry[],
+  viewEntries: readonly GPUBindGroupLayoutEntry[],
+  clusterEntries: readonly GPUBindGroupLayoutEntry[],
+  limit: number | undefined,
+  directDfg: boolean,
+  planar: boolean,
+): void {
+  if (limit === undefined) return;
+  const count = (entries: readonly GPUBindGroupLayoutEntry[]) =>
+    entries.filter(
+      (e) =>
+        (e.visibility & GPU_SHADER_STAGE_FRAGMENT) !== 0 &&
+        (e.texture !== undefined || e.externalTexture !== undefined),
+    ).length;
+  const required = count(materialEntries) + count(viewEntries) + count(clusterEntries);
+  if (required > limit) {
+    const conflicts: string[] = [];
+    if (directDfg) conflicts.push('directMultiscatteringLut');
+    if (planar) conflicts.push('planarReflection');
+    throw new MaterialSampledTextureBudgetExceededError({
+      materialHandle: -1,
+      limit,
+      required,
+      conflicts,
+    });
+  }
+}
+
+const sameMaterialLayoutPublication = (
   cached: PerShaderMaterialLayoutCacheEntry | undefined,
   source: string,
   paramSchema: readonly ParamSchemaEntry[] | undefined,
-): cached is PerShaderMaterialLayoutCacheEntry {
-  return (
-    paramSchema !== undefined && cached?.source === source && cached.paramSchema === paramSchema
-  );
-}
+): cached is PerShaderMaterialLayoutCacheEntry =>
+  paramSchema !== undefined && cached?.source === source && cached.paramSchema === paramSchema;
 
-// Exhaustive codes encode the closed layout union; these are cache keys only.
 const MATERIAL_LAYOUT_CODES: Readonly<Record<LayoutKind, number>> = {
   pbr: 0,
   'pbr-skin': 1,
@@ -742,15 +755,6 @@ function materialLayoutSlot(kind: LayoutKind, clustered: boolean): number | stri
     : `${kind}:${clustered}`;
 }
 
-/** Only a rejected texture budget needs a list of the optional resource names. */
-function optionalMaterialResourceConflicts(directDfg: boolean, planar: boolean): string[] {
-  const resources: string[] = [];
-  if (directDfg) resources.push('directMultiscatteringLut');
-  if (planar) resources.push('planarReflection');
-  return resources;
-}
-
-/** Inline the common single contract; allocate a hash table only for actual fanout. */
 function retainMaterialLayout(
   state: RendererPipelineCacheState,
   shaderId: string,
@@ -758,12 +762,10 @@ function retainMaterialLayout(
   clustered: boolean,
   entry: PerShaderMaterialLayoutCacheEntry,
 ): void {
-  let shaderLayouts = state.perShaderMaterialLayoutCache.get(shaderId);
-  if (shaderLayouts === undefined) {
-    shaderLayouts = new FirstEntryMap();
-    state.perShaderMaterialLayoutCache.set(shaderId, shaderLayouts);
-  }
-  shaderLayouts.set(materialLayoutSlot(kind, clustered), entry);
+  getOrInit(state.perShaderMaterialLayoutCache, shaderId, () => new FirstEntryMap()).set(
+    materialLayoutSlot(kind, clustered),
+    entry,
+  );
 }
 
 function preparedMaterialLayoutFacts(
@@ -775,19 +777,18 @@ function preparedMaterialLayoutFacts(
     source,
     bindings,
     ...(waterInfoFormat === undefined ? {} : { waterInfoFormat }),
-    sceneInputKind:
-      bindings === 'post-process'
-        ? 'post-process'
-        : bindings === 'render-material-and-scene-depth' ||
-            bindings === 'render-lit-material-and-scene-depth' ||
-            bindings === 'render-standard-material-and-scene-depth'
-          ? 'view-depth'
-          : bindings === 'render-material-with-scene-depth'
-            ? 'depth'
-            : 'view',
+    sceneInputKind: isPostProcessBinding(bindings)
+      ? bindings
+      : bindings === 'render-material-and-scene-depth' ||
+          bindings === 'render-lit-material-and-scene-depth' ||
+          bindings === 'render-standard-material-and-scene-depth'
+        ? 'view-depth'
+        : bindings === 'render-material-with-scene-depth'
+          ? 'depth'
+          : 'view',
     usesMaterialGroup:
       bindings === 'render-material' ||
-      bindings === 'post-process' ||
+      isPostProcessBinding(bindings) ||
       bindings === 'render-material-with-scene-depth' ||
       bindings === 'render-material-and-scene-depth' ||
       bindings === 'render-lit-material-and-scene-depth' ||
@@ -797,7 +798,6 @@ function preparedMaterialLayoutFacts(
   };
 }
 
-/** Prepared features use the exact program requested by the raster pipeline. */
 function selectPreparedViewLayout(
   device: RhiDevice,
   base: BindGroupLayout,
@@ -810,7 +810,6 @@ function selectPreparedViewLayout(
   return reads === undefined ? undefined : projectViewLayout(device, base, reads);
 }
 
-/** A prepared Standard material draw needs the complete shared View ABI plus scene depth. */
 function preparedStandardViewDepthLayoutEntries(
   state: PipelineState,
   device: RhiDevice,
@@ -825,10 +824,6 @@ function preparedStandardViewDepthLayoutEntries(
         device.limits.maxSampledTexturesPerShaderStage,
       ),
     }),
-    {
-      binding: 1,
-      visibility: GPU_SHADER_STAGE_VERTEX | GPU_SHADER_STAGE_FRAGMENT,
-      texture: { sampleType: 'depth', viewDimension: '2d', multisampled: false },
-    },
+    bglTex(1, STAGE_VF, 'depth', '2d', false),
   ];
 }

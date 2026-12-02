@@ -165,7 +165,9 @@ describe('ScriptablePack external Meta staging', () => {
         },
       },
     );
-    expect((await lazy.readByGuid(parseGuid(GUID))).unwrap()).toEqual({
+    expect(Object.keys(lazy)).toEqual(['readByGuid']);
+    const { readByGuid } = lazy;
+    expect((await readByGuid(parseGuid(GUID))).unwrap()).toEqual({
       asset: output.asset,
       generation: 1,
       digest: await scriptablePackFingerprintAsync(output.asset),
@@ -258,6 +260,16 @@ describe('ScriptablePack external Meta staging', () => {
       [parseGuid(outputGuid), parseGuid(materialGuid)],
     );
     expect(cookCalls).toBe(0);
+    if (declaration.value.format !== 'direct') throw new Error('expected a direct Pack');
+    const assets = { ...declaration.value.assets };
+    declaration.value = { ...declaration.value, assets };
+    Object.defineProperty(assets, 'vfx/main', { enumerable: false });
+    expect(await lazy.readByGuid(parseGuid(outputGuid))).toMatchObject({
+      ok: false,
+      error: { code: 'pack-source-output-invalid' },
+    });
+    expect(cookCalls).toBe(0);
+    Object.defineProperty(assets, 'vfx/main', { enumerable: true });
     const [first, second] = await Promise.all([
       lazy.readByGuid(parseGuid(outputGuid)),
       lazy.readByGuid(parseGuid(outputGuid)),

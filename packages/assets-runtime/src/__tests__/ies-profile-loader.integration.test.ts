@@ -2,7 +2,7 @@ import { IES_PROFILE_BYTE_LENGTH } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { AssetRegistry } from '../asset-registry';
 import { createCatalogSource } from '../catalog-source';
-import { iesProfileContribution } from '../loaders/ies-profile';
+import { iesProfileContribution } from '../loaders/contributions';
 import { catalogPack } from './fixtures/catalog-pack';
 
 it('loads published IES byte arrays through the owner decoder and rejects nonfinite half floats', async () => {

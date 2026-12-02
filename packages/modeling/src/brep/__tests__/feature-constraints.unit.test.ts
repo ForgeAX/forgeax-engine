@@ -6,7 +6,7 @@ import {
   deriveFeatureConstraints,
   inspectConstraints,
 } from '../feature-constraints';
-import { filletBox } from '../fillet-box';
+import { filletBox } from '../fillet';
 import type { Shape } from '../types';
 
 function must<T>(r: { ok: true; value: T } | { ok: false; error: unknown }): T {

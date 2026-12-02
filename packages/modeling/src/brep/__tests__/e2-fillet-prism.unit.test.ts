@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { atan2, cos, sin } from '../../dmath';
-import { filletPrism } from '../fillet-prism';
+import { filletPrism } from '../fillet';
 import { measure } from '../measure';
 import { tessellate } from '../tessellate';
 import type { P2 } from '../vec';

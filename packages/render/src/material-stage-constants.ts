@@ -217,52 +217,50 @@ export function projectStandardCoverageConstants(
   return Object.keys(remaining).length === 0 ? undefined : remaining;
 }
 
+const FRAGMENT_ONLY_OVERRIDES = [
+  STANDARD_ORM_REUSE_OVERRIDE,
+  STANDARD_SURFACE_DISCARDS_OVERRIDE,
+  STANDARD_SHADOW_RECEPTION_OVERRIDE,
+] as const;
+const ENGINE_ABI_OVERRIDES = [STANDARD_TEXTURE_MASK_OVERRIDE, ...FRAGMENT_ONLY_OVERRIDES] as const;
+
+function omitOverrides(
+  constants: Readonly<Record<string, number>> | undefined,
+  keys: readonly string[],
+  dropWhen: (key: string) => boolean,
+  emptyToUndefined: boolean,
+): Readonly<Record<string, number>> | undefined {
+  if (constants === undefined) return undefined;
+  let selected: Record<string, number> | undefined;
+  for (const key of keys) {
+    if (!Object.hasOwn(constants, key) || !dropWhen(key)) continue;
+    selected ??= { ...constants };
+    delete selected[key];
+  }
+  if (selected === undefined) return constants;
+  return emptyToUndefined && Object.keys(selected).length === 0 ? undefined : selected;
+}
+
 /** Engine ABI values specialize only programs that declare those overrides.
  * Authored constants stay intact so the backend can validate their contract. */
 export function materialProgramRasterConstants(
   constants: Readonly<Record<string, number>> | undefined,
   program: Pick<MaterialShaderArtifact['program'], 'overrideIds'> | string | undefined,
 ): Readonly<Record<string, number>> | undefined {
-  if (constants === undefined || program === undefined || typeof program === 'string')
-    return constants;
-  const overrideIds = program.overrideIds;
-  const omitTexture =
-    Object.hasOwn(constants, STANDARD_TEXTURE_MASK_OVERRIDE) &&
-    !overrideIds.includes(STANDARD_TEXTURE_MASK_OVERRIDE);
-  const omitOrmReuse =
-    Object.hasOwn(constants, STANDARD_ORM_REUSE_OVERRIDE) &&
-    !overrideIds.includes(STANDARD_ORM_REUSE_OVERRIDE);
-  const omitDiscards =
-    Object.hasOwn(constants, STANDARD_SURFACE_DISCARDS_OVERRIDE) &&
-    !overrideIds.includes(STANDARD_SURFACE_DISCARDS_OVERRIDE);
-  const omitShadow =
-    Object.hasOwn(constants, STANDARD_SHADOW_RECEPTION_OVERRIDE) &&
-    !overrideIds.includes(STANDARD_SHADOW_RECEPTION_OVERRIDE);
-  if (!omitTexture && !omitOrmReuse && !omitDiscards && !omitShadow) return constants;
-  const selected = { ...constants };
-  if (omitTexture) delete selected[STANDARD_TEXTURE_MASK_OVERRIDE];
-  if (omitOrmReuse) delete selected[STANDARD_ORM_REUSE_OVERRIDE];
-  if (omitDiscards) delete selected[STANDARD_SURFACE_DISCARDS_OVERRIDE];
-  if (omitShadow) delete selected[STANDARD_SHADOW_RECEPTION_OVERRIDE];
-  return Object.keys(selected).length === 0 ? undefined : selected;
+  if (program === undefined || typeof program === 'string') return constants;
+  return omitOverrides(
+    constants,
+    ENGINE_ABI_OVERRIDES,
+    (key) => !program.overrideIds.includes(key),
+    true,
+  );
 }
 
 /** Texture masks also select vertex displacement; the surface discard gate is fragment-only. */
 export function materialVertexConstants(
   constants: Readonly<Record<string, number>> | undefined,
 ): Readonly<Record<string, number>> | undefined {
-  if (
-    constants === undefined ||
-    (!Object.hasOwn(constants, STANDARD_ORM_REUSE_OVERRIDE) &&
-      !Object.hasOwn(constants, STANDARD_SURFACE_DISCARDS_OVERRIDE) &&
-      !Object.hasOwn(constants, STANDARD_SHADOW_RECEPTION_OVERRIDE))
-  )
-    return constants;
-  const vertex = { ...constants };
-  delete vertex[STANDARD_ORM_REUSE_OVERRIDE];
-  delete vertex[STANDARD_SURFACE_DISCARDS_OVERRIDE];
-  delete vertex[STANDARD_SHADOW_RECEPTION_OVERRIDE];
-  return vertex;
+  return omitOverrides(constants, FRAGMENT_ONLY_OVERRIDES, () => true, false);
 }
 
 /** One vertex-stage selection rule for ordinary and prepared material descriptors. */

@@ -6,7 +6,7 @@ import {
   ok,
   type Result,
 } from '@forgeax/engine-types';
-import { copyMeshAttribute } from './mesh-storage';
+import { staticFloat32Positions } from './mesh-storage';
 
 function failure(reason: string): Result<never, AssetError> {
   return err(
@@ -21,20 +21,8 @@ function failure(reason: string): Result<never, AssetError> {
 
 /** Admit the static position stream before any section traversal or welding. */
 function collisionSourcePositions(mesh: MeshAsset): Result<Float32Array, AssetError> {
-  const source =
-    mesh.attributeStorage === 'interleaved'
-      ? copyMeshAttribute(mesh, 'position')
-      : mesh.attributes?.position;
-  if (
-    !(source instanceof Float32Array) ||
-    source.length < 9 ||
-    source.length % 3 ||
-    source.length > 3_145_728 ||
-    (mesh.indices?.length ?? 0) > 3_145_728 ||
-    mesh.morphTargets?.length ||
-    mesh.attributes.skinIndex ||
-    mesh.attributes.skinWeight
-  )
+  const source = staticFloat32Positions(mesh, true);
+  if (!source || source.length > 3_145_728 || (mesh.indices?.length ?? 0) > 3_145_728)
     return failure(
       'collision cooking requires a static mesh with at most 1,048,576 vertices and triangles',
     );

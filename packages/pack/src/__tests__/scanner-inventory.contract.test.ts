@@ -2,7 +2,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { temporaryDirectories } from '../../../../scripts/test/temporary-directories.mjs';
-import { AssetGuid } from '../guid.js';
+import { AssetGuid, textureContentIdentity } from '../guid.js';
 import { scan, scanInventory } from '../scanner.js';
 import { directPackFixture } from './support/direct-pack-fixture.js';
 
@@ -45,6 +45,46 @@ describe('engine-pack scanner inventory contract', () => {
       { path: broken, code: 'pack-malformed-pack' },
       { path: legacy, code: 'pack-malformed-pack' },
     ]);
+  });
+
+  it('merges direct and repeated content-identified sidecar rows in source order', async () => {
+    const root = await scratch.make('forgeax-pack-mixed-inventory-');
+    const path = join(root, 'a.meta.json');
+    const texture = textureContentIdentity(new Uint8Array([17]), {});
+    await writeFile(join(root, 'a.png'), '');
+    await writeFile(
+      path,
+      JSON.stringify({
+        kind: 'external-asset-package',
+        schemaVersion: 1,
+        importer: 'image',
+        source: 'a.png',
+        importSettings: {},
+        subAssets: [{ ...texture, kind: 'texture', sourceIndex: 7 }],
+      }),
+    );
+    const pack = join(root, 'b.pack.json');
+    await writeFile(
+      pack,
+      JSON.stringify({
+        schemaVersion: '3.0.0',
+        packageId: '01900000-0000-7000-8000-000000000070',
+        assets: {
+          z: { kind: 'mesh', refs: [], payload: {} },
+          a: { kind: 'mesh', refs: [], payload: {} },
+        },
+      }),
+    );
+    const scanned = await scanInventory([root, path]);
+    if (!scanned.ok) throw scanned.error;
+    const rows = scanned.value.inventory;
+    expect(rows.map((row) => [row.sourcePath, row.sourceKey, row.sourceIndex])).toEqual([
+      [path, texture.sourceKey, 7],
+      [path, texture.sourceKey, 7],
+      [pack, 'a', 0],
+      [pack, 'z', 1],
+    ]);
+    expect(rows[0]).not.toBe(rows[1]);
   });
 
   it('returns the parsed Meta, Pack, and ScriptablePack declarations from one scan pass', async () => {

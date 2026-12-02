@@ -19,8 +19,10 @@ import {
   initializedBuffer,
   program,
   read,
+  readbackPass,
   storage,
   texture,
+  textureWithView,
   view,
   write,
 } from './advanced-graph';
@@ -133,13 +135,19 @@ export function dispersiveStateResources(
   prefix: string,
   size: number,
   generation: number,
+  paused = false,
 ): RenderFeatureResourceDeclaration[] {
   return ['state', 'source-state'].flatMap((suffix) => {
     const name = `${prefix}-${suffix}`;
-    return [
-      texture(name, size, size, 'rgba32float', `${name}-g${generation}-s${size}`, true),
-      view(`${name}-view`, name),
-    ];
+    const resource = texture(
+      name,
+      size,
+      size,
+      'rgba32float',
+      `${name}-g${generation}-s${size}`,
+      paused ? 'retain' : true,
+    );
+    return paused ? [resource] : [resource, view(`${name}-view`, name)];
   });
 }
 
@@ -176,55 +184,49 @@ export function dispersiveSourceRequiresReseed(previous: string, current: string
   return old.some((identity) => !next.has(identity));
 }
 
-/** All spectra use raw forward sums of metre-valued cells; inverse divides by N squared once. */
-export function appendDispersiveOcean(
-  input: DispersiveOceanInput,
-  resources: RenderFeatureResourceDeclaration[],
-  passes: RenderFeaturePassDeclaration[],
-): void {
-  const { prefix, size, frame, config, collisions, outputs } = input;
-  const source = dispersiveOceanShader(config.normalRtFormat);
-  const captureTransportGroups = (
-    collisions: AdvancedCollisionSnapshot,
-    frame: DispersiveOceanInput['frame'],
-  ) => {
-    // Compound elements share one submerged union and velocity. The field's last
-    // lane is a local group ordinal, never a truncated native entity identity.
-    const groups = new Map<string, { ordinal: number; velocityXZ: readonly [number, number] }>();
-    const primitives = collisions.primitives.slice();
-    let hasEntrySources = false;
-    for (const [index, row] of collisions.roster.entries()) {
-      if (!row.sourceMotion) {
-        hasEntrySources = true;
-        continue;
-      }
-      const key = canonicalJson([row.entity, row.bodyGeneration]);
-      let group = groups.get(key);
-      if (!group) {
-        group = { ordinal: groups.size + 1, velocityXZ: row.sourceMotion.velocityXZ };
-        groups.set(key, group);
-      }
-      primitives[index * ADVANCED_COLLISION_FLOATS + 39] = group.ordinal;
+function captureTransportGroups(
+  collisions: AdvancedCollisionSnapshot,
+  frame: DispersiveOceanInput['frame'],
+) {
+  // Compound elements share one submerged union and velocity. The field's last
+  // lane is a local group ordinal, never a truncated native entity identity.
+  const groups = new Map<string, { ordinal: number; velocityXZ: readonly [number, number] }>();
+  const primitives = collisions.primitives.slice();
+  let hasEntrySources = false;
+  for (const [index, row] of collisions.roster.entries()) {
+    if (!row.sourceMotion) {
+      hasEntrySources = true;
+      continue;
     }
-    // The diagnostic producer retains every stage. Ordinary frames omit only
-    // mathematically empty source work; the persistent wave state still advances.
-    const entrySourcesRequired = hasEntrySources || frame.captureStages;
-    const transportGroupsRequired = frame.captureStages
-      ? [...groups.values()]
-      : [...groups.values()].filter(({ velocityXZ }) => velocityXZ[0] !== 0 || velocityXZ[1] !== 0);
-    return { groups, primitives, entrySourcesRequired, transportGroupsRequired };
-  };
-  const { groups, primitives, entrySourcesRequired, transportGroupsRequired } =
-    captureTransportGroups(collisions, frame);
-  const base = new Float32Array([
+    const key = canonicalJson([row.entity, row.bodyGeneration]);
+    let group = groups.get(key);
+    if (!group) {
+      group = { ordinal: groups.size + 1, velocityXZ: row.sourceMotion.velocityXZ };
+      groups.set(key, group);
+    }
+    primitives[index * ADVANCED_COLLISION_FLOATS + 39] = group.ordinal;
+  }
+  // The diagnostic producer retains every stage. Ordinary frames omit only
+  // mathematically empty source work; the persistent wave state still advances.
+  const entrySourcesRequired = hasEntrySources || frame.captureStages;
+  const transportGroupsRequired = frame.captureStages
+    ? [...groups.values()]
+    : [...groups.values()].filter(({ velocityXZ }) => velocityXZ[0] !== 0 || velocityXZ[1] !== 0);
+  return { groups, primitives, entrySourcesRequired, transportGroupsRequired };
+}
+
+function buildDispersiveBaseParams(input: DispersiveOceanInput, groupCount: number): Float32Array {
+  const { size, config, collisions } = input;
+  const absorbing = config.boundary.kind === 'absorbing' ? config.boundary : undefined;
+  return new Float32Array([
     size,
     config.domainLengthM,
     input.deltaSeconds,
     config.baseHeightM,
     config.referenceDepthM,
     config.gravityMPerSec2,
-    config.boundary.kind === 'absorbing' ? config.boundary.widthM : 0,
-    config.boundary.kind === 'absorbing' ? config.boundary.dampingPerSecond : 0,
+    absorbing?.widthM ?? 0,
+    absorbing?.dampingPerSecond ?? 0,
     config.entryWaveMultiplier ?? 1,
     config.foam.slopeThreshold,
     config.foam.emissionPerSecond,
@@ -244,11 +246,24 @@ export function appendDispersiveOcean(
     collisions.roster.length,
     config.collisions.fieldStepM,
     config.collisions.maximumFieldSamplesPerColumn,
-    groups.size,
+    groupCount,
     ...config.centerXZ,
     config.waveDampingPerSecond ?? 0.35,
     config.surfaceTransportMultiplier ?? 1,
   ]);
+}
+
+/** All spectra use raw forward sums of metre-valued cells; inverse divides by N squared once. */
+export function appendDispersiveOcean(
+  input: DispersiveOceanInput,
+  resources: RenderFeatureResourceDeclaration[],
+  passes: RenderFeaturePassDeclaration[],
+): void {
+  const { prefix, size, frame, config, collisions, outputs } = input;
+  const source = dispersiveOceanShader(config.normalRtFormat);
+  const { groups, primitives, entrySourcesRequired, transportGroupsRequired } =
+    captureTransportGroups(collisions, frame);
+  const base = buildDispersiveBaseParams(input, groups.size);
   const uploadWaveImpulses = () => {
     const impulses = frame.waveImpulses ?? [];
     base[19] = impulses.length;
@@ -282,44 +297,32 @@ export function appendDispersiveOcean(
       ? [buffer(`${prefix}-fields`, collisions.sdfFields)]
       : [initializedBuffer(`${prefix}-fields`, input.fieldInitialization)]),
   );
-  const declareTransportTextures = () => {
-    for (const suffix of ['a', 'b', 'source-a', 'source-b', 'occupancy']) {
-      const name = `${prefix}-${suffix}`;
-      resources.push(
-        texture(name, size, size, 'rgba32float', `${name}-g${input.generation}-s${size}`),
-        view(`${name}-view`, name),
-      );
-    }
-    if (transportGroupsRequired.length > 0)
-      for (const suffix of ['flux-x', 'flux-z']) {
-        const name = `${prefix}-${suffix}`;
-        resources.push(
-          texture(name, size, size, 'rgba32float', `${name}-g${input.generation}-s${size}`),
-          view(`${name}-view`, name),
-        );
-      }
-  };
-  declareTransportTextures();
+  const addTempTexture = (name: string) =>
+    resources.push(
+      ...textureWithView(name, size, size, 'rgba32float', `${name}-g${input.generation}-s${size}`),
+    );
+  for (const suffix of [
+    'a',
+    'b',
+    'source-a',
+    'source-b',
+    'occupancy',
+    ...(transportGroupsRequired.length > 0 ? ['flux-x', 'flux-z'] : []),
+  ])
+    addTempTexture(`${prefix}-${suffix}`);
+  const columnsLayout = [
+    write(1, 'rgba32float'),
+    storage(2),
+    storage(11),
+    write(12, 'rgba32float'),
+    storage(17),
+    storage(18),
+    storage(19),
+  ];
   const layouts = {
     clear: [write(1, 'rgba32float'), storage(2)],
-    columns: [
-      write(1, 'rgba32float'),
-      storage(2),
-      storage(11),
-      write(12, 'rgba32float'),
-      storage(17),
-      storage(18),
-      storage(19),
-    ],
-    transportcolumns: [
-      write(1, 'rgba32float'),
-      storage(2),
-      storage(11),
-      write(12, 'rgba32float'),
-      storage(17),
-      storage(18),
-      storage(19),
-    ],
+    columns: columnsLayout,
+    transportcolumns: columnsLayout,
     transportdivergence: [read(0), write(1, 'rgba32float'), storage(2), read(3)],
     butterfly: [read(0), write(1, 'rgba32float'), storage(2)],
     project: [read(0), write(1, 'rgba32float'), storage(2), read(3), storage(11)],
@@ -384,12 +387,9 @@ export function appendDispersiveOcean(
   };
   const capture = (stage: string, target: string) => {
     if (frame.captureStages)
-      passes.push({
-        kind: 'copy',
-        name: `${prefix}-${stage}-capture`,
-        copies: [],
-        textureReadbacks: [{ name: `${prefix}-${stage}`, target }],
-      });
+      passes.push(
+        readbackPass(`${prefix}-${stage}-capture`, [{ name: `${prefix}-${stage}`, target }]),
+      );
   };
   dispatch('clear-projection', 'clear', [
     [1, `${prefix}-source-a-view`],
@@ -493,10 +493,7 @@ export function appendDispersiveOcean(
   ]);
   capture('advanced-wave', `${prefix}-${evolved}`);
   const nextSource = `${prefix}-source-b-next`;
-  resources.push(
-    texture(nextSource, size, size, 'rgba32float', `${nextSource}-g${input.generation}-s${size}`),
-    view(`${nextSource}-view`, nextSource),
-  );
+  addTempTexture(nextSource);
   const inverse = fft('wave-inverse', evolved, 1);
   capture('inverse-wave', `${prefix}-${inverse}`);
   if (input.queryOnly)
@@ -521,29 +518,27 @@ export function appendDispersiveOcean(
     ]);
   }
   const nextState = `${prefix}-state-next`;
+  addTempTexture(nextState);
+  const commitProgram = `${prefix}-commit-program`;
   resources.push(
-    texture(nextState, size, size, 'rgba32float', `${nextState}-g${input.generation}-s${size}`),
-    view(`${nextState}-view`, nextState),
+    program(
+      commitProgram,
+      `@group(0) @binding(0) var source:texture_2d<f32>;
+@group(0) @binding(1) var destination:texture_storage_2d<rgba32float,write>;
+@compute @workgroup_size(8,8) fn commit(@builtin(global_invocation_id) id:vec3<u32>){if(all(id.xy<textureDimensions(source))){textureStore(destination,vec2<i32>(id.xy),textureLoad(source,vec2<i32>(id.xy),0));}}`,
+      'commit',
+      [read(0), write(1, 'rgba32float')],
+    ),
   );
   for (const [name, from, target] of [
     ['commit-state', nextState, `${prefix}-state`],
     ['commit-source', nextSource, `${prefix}-source-state`],
   ] as const) {
-    resources.push(
-      program(
-        `${prefix}-${name}-program`,
-        `@group(0) @binding(0) var source:texture_2d<f32>;
-@group(0) @binding(1) var destination:texture_storage_2d<rgba32float,write>;
-@compute @workgroup_size(8,8) fn commit(@builtin(global_invocation_id) id:vec3<u32>){if(all(id.xy<textureDimensions(source))){textureStore(destination,vec2<i32>(id.xy),textureLoad(source,vec2<i32>(id.xy),0));}}`,
-        'commit',
-        [read(0), write(1, 'rgba32float')],
-      ),
-    );
     compute(
       resources,
       passes,
       `${prefix}-${name}`,
-      `${prefix}-${name}-program`,
+      commitProgram,
       'commit',
       [
         { binding: 0, resource: `${from}-view` },
@@ -554,12 +549,13 @@ export function appendDispersiveOcean(
     );
   }
   if (frame.captureStages)
-    passes.push({
-      kind: 'copy',
-      name: `${prefix}-state-capture`,
-      copies: [],
-      textureReadbacks: [`${prefix}-state`, `${prefix}-source-state`, `${prefix}-occupancy`].map(
-        (name) => ({ name, target: name }),
+    passes.push(
+      readbackPass(
+        `${prefix}-state-capture`,
+        [`${prefix}-state`, `${prefix}-source-state`, `${prefix}-occupancy`].map((name) => ({
+          name,
+          target: name,
+        })),
       ),
-    });
+    );
 }

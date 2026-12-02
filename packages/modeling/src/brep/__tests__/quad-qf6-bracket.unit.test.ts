@@ -3,8 +3,8 @@ import { bracketFixture } from '../../../examples/qf-m6-bracket/fixture';
 import type { EditMesh } from '../../mesh';
 import type { QuadResult } from '../quad';
 import { quadrangulate } from '../quad';
-import { g1RowContinuity } from '../quad-g1-metric';
-import { thinWallEdges } from '../quad-thin';
+import { thinWallEdges } from '../quad-counts';
+import { g1RowContinuity } from './quad-g1-metric-support';
 
 const SIZE = 0.5;
 

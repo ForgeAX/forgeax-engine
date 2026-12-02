@@ -3,6 +3,7 @@ import {
   directDfgLutBytes,
   STANDARD_PHYSICAL_BINDING_START,
 } from '@forgeax/engine-shader';
+import { bgBuf, bgSamp, bgView } from '../assembly/bgl-helpers';
 import { PLANAR_REFLECTION_UNIFORM_SIZE } from '../record/view-ubo';
 import { constantSkySh, SKY_SH_BYTES } from './sky-sh';
 
@@ -22,6 +23,7 @@ import type {
   TextureView,
   TextureViewDescriptor,
 } from '@forgeax/engine-rhi';
+import { samplerDescriptor } from '../gpu-resource';
 import {
   GPU_TEXTURE_USAGE_COPY_DST,
   GPU_TEXTURE_USAGE_TEXTURE_BINDING,
@@ -279,108 +281,57 @@ export function assembleMaterialWithSkylightEntries(
   // A null transmission omits the unavailable backdrop slots. Otherwise the
   // existing Skylight resources fill unused slots without changing their ABI.
   // Physical injections below keep their fixed binding numbers in either case.
-  const transmissionSampler = transmission?.sampler ?? skylight.irradianceSampler;
-  const transmissionView = transmission?.backdropView ?? skylight.brdfLutView;
   const transmissionStart = result.length;
   if (transmission !== null)
     result.push(
-      {
-        binding: transmissionStart,
-        resource: { kind: 'sampler', value: transmissionSampler },
-      },
-      {
-        binding: transmissionStart + 1,
-        resource: { kind: 'textureView', value: transmissionView },
-      },
+      bgSamp(transmissionStart, transmission?.sampler ?? skylight.irradianceSampler),
+      bgView(transmissionStart + 1, transmission?.backdropView ?? skylight.brdfLutView),
     );
   if (surfaceMedium !== undefined) {
     const surfaceStart = result.length;
     result.push(
-      {
-        binding: surfaceStart,
-        resource: { kind: 'sampler', value: surfaceMedium.rawDepthSampler },
-      },
-      {
-        binding: surfaceStart + 1,
-        resource: { kind: 'textureView', value: surfaceMedium.rawDepthView },
-      },
-      {
-        binding: surfaceStart + 2,
-        resource: { kind: 'sampler', value: surfaceMedium.nearestLayerSampler },
-      },
-      {
-        binding: surfaceStart + 3,
-        resource: { kind: 'textureView', value: surfaceMedium.nearestLayerView },
-      },
-      {
-        binding: surfaceStart + 4,
-        resource: { kind: 'sampler', value: surfaceMedium.nearestDepthSampler },
-      },
-      {
-        binding: surfaceStart + 5,
-        resource: { kind: 'textureView', value: surfaceMedium.nearestDepthView },
-      },
-      {
-        binding: surfaceStart + 6,
-        resource: { kind: 'textureView', value: surfaceMedium.planarView },
-      },
-      {
-        binding: surfaceStart + 7,
-        resource: {
-          kind: 'buffer',
-          value: {
-            buffer: surfaceMedium.planarUniform,
-            offset: surfaceMedium.planarUniformOffset,
-            size: PLANAR_REFLECTION_UNIFORM_SIZE,
-          },
-        },
-      },
+      bgSamp(surfaceStart, surfaceMedium.rawDepthSampler),
+      bgView(surfaceStart + 1, surfaceMedium.rawDepthView),
+      bgSamp(surfaceStart + 2, surfaceMedium.nearestLayerSampler),
+      bgView(surfaceStart + 3, surfaceMedium.nearestLayerView),
+      bgSamp(surfaceStart + 4, surfaceMedium.nearestDepthSampler),
+      bgView(surfaceStart + 5, surfaceMedium.nearestDepthView),
+      bgView(surfaceStart + 6, surfaceMedium.planarView),
+      bgBuf(
+        surfaceStart + 7,
+        surfaceMedium.planarUniform,
+        surfaceMedium.planarUniformOffset,
+        PLANAR_REFLECTION_UNIFORM_SIZE,
+      ),
     );
     if (surfaceMedium.foamSimulation !== undefined) {
       result.push(
-        {
-          binding: surfaceStart + 8,
-          resource: { kind: 'sampler', value: surfaceMedium.foamSimulation.sampler },
-        },
-        {
-          binding: surfaceStart + 9,
-          resource: { kind: 'textureView', value: surfaceMedium.foamSimulation.view },
-        },
-        {
-          binding: surfaceStart + 10,
-          resource: { kind: 'sampler', value: surfaceMedium.foamSimulation.heightSampler },
-        },
+        bgSamp(surfaceStart + 8, surfaceMedium.foamSimulation.sampler),
+        bgView(surfaceStart + 9, surfaceMedium.foamSimulation.view),
+        bgSamp(surfaceStart + 10, surfaceMedium.foamSimulation.heightSampler),
       );
     }
   }
   if (fluidSimulation !== undefined)
     result.push(
-      { binding: iblStart + 19, resource: { kind: 'textureView', value: fluidSimulation.fields } },
-      {
-        binding: iblStart + 20,
-        resource: { kind: 'buffer', value: { buffer: fluidSimulation.descriptors } },
-      },
+      bgView(iblStart + 19, fluidSimulation.fields),
+      bgBuf(iblStart + 20, fluidSimulation.descriptors),
     );
   // Standard physical maps occupy fixed bindings starting at STANDARD_PHYSICAL_BINDING_START.  The `slot` value
   // is the canonical index from STANDARD_PHYSICAL_TEXTURE_FIELDS; preserve
   // gaps for omitted authored maps instead of compacting this tail.
-  const physicalStart = STANDARD_PHYSICAL_BINDING_START;
   for (let index = 0; index < textureInjections.length; index += 1) {
     const resource = textureInjections[index];
     if (resource === undefined) continue;
-    const binding = physicalStart + resource.slot * 2;
-    result.push(
-      {
-        binding,
-        resource: { kind: 'sampler', value: resource.sampler },
-      },
-      {
-        binding: binding + 1,
-        resource: { kind: 'textureView', value: resource.view },
-      },
-    );
+    const binding = STANDARD_PHYSICAL_BINDING_START + resource.slot * 2;
+    result.push(bgSamp(binding, resource.sampler), bgView(binding + 1, resource.view));
   }
   return result;
+}
+
+function unwrapRhi<T>(result: Result<T, RhiError>): T {
+  if (!result.ok) throw result.error;
+  return result.value;
 }
 
 // ─── Fallback constructor (createRenderer wires this into pipelineState) ────
@@ -397,24 +348,12 @@ export function createSkylightFallback(
 ): SkylightFallback {
   // BRDF lookup and the default PMREM use this linear-clamp sampler.
   // A per-draw reflection probe may replace the PMREM sampler.
-  const samplerResult = device.createSampler({
-    label: 'skylight-fallback-sampler',
-    magFilter: 'linear',
-    minFilter: 'linear',
-    mipmapFilter: 'linear',
-    addressModeU: 'clamp-to-edge',
-    addressModeV: 'clamp-to-edge',
-    addressModeW: 'clamp-to-edge',
-  });
-  if (!samplerResult.ok) throw samplerResult.error;
-  const sampler = samplerResult.value;
+  const sampler = unwrapRhi(device.createSampler(samplerDescriptor('skylight-fallback-sampler')));
 
   const createFallback = (descriptor: TexelFallbackDescriptor, texel: Uint16Array): Texture => {
-    const texture = device.createTexture(descriptor);
-    if (!texture.ok) throw texture.error;
-    const written = writeTexelFallback(queue, texture.value, descriptor, texel);
-    if (!written.ok) throw written.error;
-    return texture.value;
+    const texture = unwrapRhi(device.createTexture(descriptor));
+    unwrapRhi(writeTexelFallback(queue, texture, descriptor, texel));
+    return texture;
   };
   const white = new Uint16Array([0x3c00, 0x3c00, 0x3c00, 0x3c00]);
   const irradianceTexture = createFallback(
@@ -430,76 +369,54 @@ export function createSkylightFallback(
     height: DIRECT_DFG_LUT_SIZE,
     depthOrArrayLayers: 1,
   };
-  const brdf = device.createTexture({
-    ...texelFallbackDescriptor('skylight-fallback-brdf-lut', 'rg16float'),
-    size: brdfSize,
-  });
-  if (!brdf.ok) throw brdf.error;
-  const brdfLutTexture = brdf.value;
-  const bytes = directDfgLutBytes();
-  const upload = new Uint8Array(FALLBACK_BYTES_PER_ROW * DIRECT_DFG_LUT_SIZE);
-  // Source DFG uses (roughness, NdotV); baked IBL and its shared shader use
-  // (NdotV, roughness). Transpose on upload to preserve that sampling contract.
-  for (let roughness = 0; roughness < DIRECT_DFG_LUT_SIZE; roughness++) {
-    for (let nDotV = 0; nDotV < DIRECT_DFG_LUT_SIZE; nDotV++) {
-      const source = (nDotV * DIRECT_DFG_LUT_SIZE + roughness) * 4;
-      upload.set(
-        bytes.subarray(source, source + 4),
-        roughness * FALLBACK_BYTES_PER_ROW + nDotV * 4,
-      );
-    }
-  }
-  const written = queue.writeTexture(
-    { texture: brdfLutTexture },
-    upload,
-    { offset: 0, bytesPerRow: FALLBACK_BYTES_PER_ROW, rowsPerImage: DIRECT_DFG_LUT_SIZE },
-    brdfSize,
+  const brdfLutTexture = unwrapRhi(
+    device.createTexture({
+      ...texelFallbackDescriptor('skylight-fallback-brdf-lut', 'rg16float'),
+      size: brdfSize,
+    }),
   );
-  if (!written.ok) throw written.error;
+  unwrapRhi(
+    queue.writeTexture(
+      { texture: brdfLutTexture },
+      directDfgLutBytes(FALLBACK_BYTES_PER_ROW, 'NdotV'),
+      { offset: 0, bytesPerRow: FALLBACK_BYTES_PER_ROW, rowsPerImage: DIRECT_DFG_LUT_SIZE },
+      brdfSize,
+    ),
+  );
 
   // The 1x1 cube serves background and custom cube fallback consumers.
-  const irradianceViewResult = device.createTextureView(irradianceTexture, {
-    label: 'skylight-fallback-irradiance-cube-view',
-    dimension: 'cube',
-    arrayLayerCount: 6,
-  });
-  if (!irradianceViewResult.ok) throw irradianceViewResult.error;
-  const irradianceView = irradianceViewResult.value;
+  const view2d = (texture: Texture, label: string) =>
+    unwrapRhi(device.createTextureView(texture, { label, dimension: '2d' }));
+  const irradianceView = unwrapRhi(
+    device.createTextureView(irradianceTexture, {
+      label: 'skylight-fallback-irradiance-cube-view',
+      dimension: 'cube',
+      arrayLayerCount: 6,
+    }),
+  );
+  const prefilterView = view2d(prefilterTexture, 'skylight-fallback-prefilter-view');
+  const brdfLutView = view2d(brdfLutTexture, 'skylight-fallback-brdf-lut-view');
 
-  const prefilterViewResult = device.createTextureView(prefilterTexture, {
-    label: 'skylight-fallback-prefilter-view',
-    dimension: '2d',
-  });
-  if (!prefilterViewResult.ok) throw prefilterViewResult.error;
-  const prefilterView = prefilterViewResult.value;
-
-  const brdfLutViewResult = device.createTextureView(brdfLutTexture, {
-    label: 'skylight-fallback-brdf-lut-view',
-    dimension: '2d',
-  });
-  if (!brdfLutViewResult.ok) throw brdfLutViewResult.error;
-  const brdfLutView = brdfLutViewResult.value;
-
+  const createUniform = (label: string, size: number, initial: Float32Array): Buffer => {
+    const buf = unwrapRhi(
+      device.createBuffer({
+        label,
+        size,
+        usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
+      }),
+    );
+    const uploaded = queue.writeBuffer(buf, 0, initial);
+    if (uploaded?.ok === false) throw uploaded.error;
+    return buf;
+  };
   // The environment payload retains probe diffuse color/rotation, an
   // independent constant diffuse-irradiance lane and the hemisphere ground lane.
-  const intensityBufResult = device.createBuffer({
-    label: 'skylight-fallback-intensity',
-    size: SKYLIGHT_UNIFORM_BYTES,
-    usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-  });
-  if (!intensityBufResult.ok) throw intensityBufResult.error;
-  const intensityBuffer = intensityBufResult.value;
-  queue.writeBuffer(intensityBuffer, 0, new Float32Array([0, 0, 0, 0, 0, 0, 0, 1]));
-
-  const skyShResult = device.createBuffer({
-    label: 'skylight-fallback-sh',
-    size: SKY_SH_BYTES,
-    usage: GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_UNIFORM,
-  });
-  if (!skyShResult.ok) throw skyShResult.error;
-  const skySh = skyShResult.value;
-  const uploaded = queue.writeBuffer(skySh, 0, constantSkySh([1, 1, 1]));
-  if (uploaded?.ok === false) throw uploaded.error;
+  const intensityBuffer = createUniform(
+    'skylight-fallback-intensity',
+    SKYLIGHT_UNIFORM_BYTES,
+    new Float32Array([0, 0, 0, 0, 0, 0, 0, 1]),
+  );
+  const skySh = createUniform('skylight-fallback-sh', SKY_SH_BYTES, constantSkySh([1, 1, 1]));
   return {
     irradianceTexture,
     irradianceView,
@@ -518,30 +435,12 @@ function materialSkylightEntries(
   skylight: SkylightBindGroupResources,
 ): BindGroupEntry[] {
   return [
-    {
-      binding: iblStart,
-      resource: { kind: 'buffer', value: { buffer: skylight.skySh, size: SKY_SH_BYTES } },
-    },
-    {
-      binding: iblStart + 1,
-      resource: { kind: 'sampler', value: skylight.irradianceSampler },
-    },
-    {
-      binding: iblStart + 2,
-      resource: { kind: 'textureView', value: skylight.prefilterView },
-    },
-    {
-      binding: iblStart + 3,
-      resource: { kind: 'sampler', value: skylight.prefilterSampler },
-    },
-    {
-      binding: iblStart + 4,
-      resource: { kind: 'textureView', value: skylight.brdfLutView },
-    },
-    {
-      binding: iblStart + 5,
-      resource: { kind: 'buffer', value: { buffer: skylight.intensityBuffer } },
-    },
+    bgBuf(iblStart, skylight.skySh, undefined, SKY_SH_BYTES),
+    bgSamp(iblStart + 1, skylight.irradianceSampler),
+    bgView(iblStart + 2, skylight.prefilterView),
+    bgSamp(iblStart + 3, skylight.prefilterSampler),
+    bgView(iblStart + 4, skylight.brdfLutView),
+    bgBuf(iblStart + 5, skylight.intensityBuffer),
   ];
 }
 

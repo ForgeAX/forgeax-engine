@@ -1,5 +1,5 @@
-import { type ByteCache, err, ok, type Result } from '@forgeax/engine-types';
-import { type ModelingError, modelingError } from '../errors';
+import { type ByteCache, ok, type Result } from '@forgeax/engine-types';
+import { invalidArgument, type ModelingError, modelingError, modelingFailure } from '../errors';
 import type { NormalMode } from '../finish';
 import type { Tuple3 } from '../geom';
 import type { CornerChannelName } from '../mesh';
@@ -1168,13 +1168,11 @@ export function resolveBackend(
       return ok(ts);
     case 'native':
       if (ready === undefined) {
-        return err(
-          modelingError(
-            'model-capability-unavailable',
-            `a native compute backend for '${kind}' is installed`,
-            { kind, policy, backend: 'native' },
-            NATIVE_HINT,
-          ),
+        return modelingFailure(
+          'model-capability-unavailable',
+          `a native compute backend for '${kind}' is installed`,
+          { kind, policy, backend: 'native' },
+          NATIVE_HINT,
         );
       }
       return ok(ready);
@@ -1190,20 +1188,15 @@ export function runComputeJob<K extends ComputeJobKind>(
   options: ComputeOptions = {},
 ): Result<ComputeJobResult<K>, ModelingError> {
   if (!COMPUTE_JOB_KINDS.includes(request.kind)) {
-    return err(
-      modelingError('model-invalid-argument', `kind is one of ${COMPUTE_JOB_KINDS.join(', ')}`, {
-        kind: request.kind,
-      }),
-    );
+    return invalidArgument(`kind is one of ${COMPUTE_JOB_KINDS.join(', ')}`, {
+      kind: request.kind,
+    });
   }
   const fault = plainParamsFault(request.params);
   if (fault !== undefined) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'params are plain JSON values (objects, arrays, strings, numbers, booleans, null)',
-        { kind: request.kind, at: fault },
-      ),
+    return invalidArgument(
+      'params are plain JSON values (objects, arrays, strings, numbers, booleans, null)',
+      { kind: request.kind, at: fault },
     );
   }
   const backend = resolveBackend(request.kind, options.policy ?? 'auto', ts, options.native);
@@ -1230,26 +1223,22 @@ export function runComputeJob<K extends ComputeJobKind>(
   try {
     out = chosen.run(request, work);
   } catch (cause) {
-    out = err(
-      modelingError('model-internal', 'the job runs without a kernel fault', {
-        cause: String((cause as Error)?.message ?? cause).slice(0, 500),
-      }),
-    );
+    out = modelingFailure('model-internal', 'the job runs without a kernel fault', {
+      cause: String((cause as Error)?.message ?? cause).slice(0, 500),
+    });
   }
   if (!out.ok) {
     const cause = out.error;
-    return err(
-      modelingError(
-        cause.code,
-        cause.expected,
-        {
-          ...cause.detail,
-          backend: chosen.name,
-          backendIdentity: chosen.identity,
-          work: work.units,
-        },
-        cause.hint,
-      ),
+    return modelingFailure(
+      cause.code,
+      cause.expected,
+      {
+        ...cause.detail,
+        backend: chosen.name,
+        backendIdentity: chosen.identity,
+        work: work.units,
+      },
+      cause.hint,
     );
   }
   const { metrics, ...rest } = out.value;

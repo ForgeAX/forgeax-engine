@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { refuseOpenChain } from '../nurbs-chain';
+import { refuseOpenChain } from '../nurbs-clip';
 import { joinBranches } from '../query/stitch';
 
 describe('NURBS open chains', () => {

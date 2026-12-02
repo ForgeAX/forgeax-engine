@@ -86,9 +86,10 @@ import type {
 import type { FrameList } from '../scene/frame-list';
 import type { PersistentShadowCasterProjection } from '../scene/render-scene';
 import type { DeferredAoNormalLayout } from '../ssao-config';
-import type { SsrAdmissionIdentity } from '../ssr/identity';
+import type { SsrAdmissionIdentity } from '../ssr/admission';
 import type { RenderTarget } from '../targets/contracts';
 import type { RenderTargetPhysical } from '../targets/physical';
+import type { LightModifierVersion } from './frame-lighting.js';
 import type { DrawRows } from './frame-snapshot';
 import type { GpuPassTimingError } from './gpu-pass-timing/errors';
 import type { GpuPassTimingCapture, GpuPassTimingSession } from './gpu-pass-timing/session';
@@ -139,6 +140,50 @@ export interface RasterMaterialLayout {
   readonly perShaderLayout: BindGroupLayout | undefined;
   readonly lit: boolean;
 }
+
+type MaterialPipelineLayoutOverride =
+  | 'pbr'
+  | 'hdrp-pbr'
+  | 'pbr-skin'
+  | 'gpu-driven-pbr'
+  | 'gpu-driven-skin'
+  | 'gpu-driven-cluster-pbr'
+  | 'gpu-driven-cluster-skin'
+  | 'surface-direct-pbr'
+  | 'surface-direct-cluster-pbr'
+  | 'scene-direct-unlit'
+  | 'scene-direct-cluster-unlit';
+
+export type MaterialShaderPipelineBuilder<Layout extends string = MaterialPipelineLayoutOverride> =
+  (
+    materialShaderId: string,
+    isHdr: boolean,
+    renderState?: MaterialRenderState,
+    topology?: PrimitiveTopology,
+    indexFormat?: 'uint16' | 'uint32',
+    variantSet?: string,
+    passKind?: PassKind,
+    meshAttributes?: VertexAttributeMap,
+    sampleCount?: number,
+    /** Omitted uses the pass default; null explicitly requests no color targets. */
+    colorFormatOverride?: GPUTextureFormat | null,
+    shaderUvSetCount?: number,
+    depthFormatOverride?: GPUTextureFormat | null,
+    vertexLayout?: string,
+    vertexLayoutProjection?: VertexLayoutProjection,
+    shaderModuleMode?: RenderFeatureShaderModuleMode,
+    layoutKindOverride?: Layout,
+    /** Optional vertex entry override for receipt-owned scene-index passes. */
+    vertexEntryPoint?: string,
+    additionalColorFormats?: readonly GPUTextureFormat[],
+    vertexEntry?: string,
+    /** `null` selects a vertex-only depth pipeline; omitted keeps the program default. */
+    fragmentEntry?: string | null,
+    particleInputLanes?: number,
+    constants?: Readonly<Record<string, number>>,
+    waterInfoFormat?: 'rgba16float' | 'rgba32float',
+    preparedStorageBindings?: boolean,
+  ) => RhiRenderPipeline | null;
 
 export interface MaterialShaderPipelineEntry {
   readonly rasterMaterialLayout?: RasterMaterialLayout;
@@ -262,6 +307,10 @@ export interface RenderSystemRuntime {
   readonly deviceScope: DeviceScope;
   /** Domains explicitly armed for the frame being encoded. */
   readonly observationCaptureDomains?: readonly FrameObservationDomain[] | undefined;
+  /** Armed once a caller observes `lod-occlusion`, keeping ordinary frames readback-free. */
+  lodSelectionReadbackDemanded?: boolean | undefined;
+  /** Retained once a caller requests linear-HDR/LDR readbacks so recovery stays on rgba16float. */
+  linearObservationDemanded?: boolean | undefined;
   /** Resolve a recorder/backend wrapper before configuring the native surface. */
   readonly resolveSurfaceDevice?: (device: RhiDevice) => Result<RhiDevice, RhiError>;
   /**
@@ -299,46 +348,7 @@ export interface RenderSystemRuntime {
   ) => void;
   readonly prepareMaterialShaderPipeline?: RenderSystemRuntime['getMaterialShaderPipeline'];
   readonly prepareMaterialShaderPipelineEntry?: RenderSystemRuntime['getMaterialShaderPipelineEntry'];
-  readonly getMaterialShaderPipeline?: (
-    materialShaderId: string,
-    isHdr: boolean,
-    renderState?: MaterialRenderState,
-    topology?: PrimitiveTopology,
-    indexFormat?: 'uint16' | 'uint32',
-    variantSet?: string,
-    passKind?: PassKind,
-    meshAttributes?: VertexAttributeMap,
-    sampleCount?: number,
-    /** Omitted uses the pass default; null explicitly requests no color targets. */
-    colorFormatOverride?: GPUTextureFormat | null,
-    shaderUvSetCount?: number,
-    depthFormatOverride?: GPUTextureFormat | null,
-    vertexLayout?: string,
-    vertexLayoutProjection?: VertexLayoutProjection,
-    shaderModuleMode?: RenderFeatureShaderModuleMode,
-    layoutKindOverride?:
-      | 'pbr'
-      | 'hdrp-pbr'
-      | 'pbr-skin'
-      | 'gpu-driven-pbr'
-      | 'gpu-driven-skin'
-      | 'gpu-driven-cluster-pbr'
-      | 'gpu-driven-cluster-skin'
-      | 'surface-direct-pbr'
-      | 'surface-direct-cluster-pbr'
-      | 'scene-direct-unlit'
-      | 'scene-direct-cluster-unlit',
-    /** Optional vertex entry override for receipt-owned scene-index passes. */
-    vertexEntryPoint?: string,
-    additionalColorFormats?: readonly GPUTextureFormat[],
-    vertexEntry?: string,
-    /** `null` selects a vertex-only depth pipeline; omitted keeps the program default. */
-    fragmentEntry?: string | null,
-    particleInputLanes?: number,
-    constants?: Readonly<Record<string, number>>,
-    waterInfoFormat?: 'rgba16float' | 'rgba32float',
-    preparedStorageBindings?: boolean,
-  ) => RhiRenderPipeline | null;
+  readonly getMaterialShaderPipeline?: MaterialShaderPipelineBuilder;
   readonly getMaterialShaderPipelineEntry?: (
     ...args: Parameters<NonNullable<RenderSystemRuntime['getMaterialShaderPipeline']>>
   ) => MaterialShaderPipelineEntry | null;
@@ -415,46 +425,13 @@ export interface PointsLinesPreparedRows {
   slot(entry: Pick<ValidatedRenderable, 'source'>): number;
 }
 
-export type FxaaPassResources = Pick<
-  PerPassResources,
-  'fxaaPipeline' | 'fxaaBindGroupLayout' | 'fxaaSampler'
->;
-
-export type SkyboxPassResources = Pick<
-  PerPassResources,
-  | 'skyboxPipeline'
-  | 'skyboxPipelineMsaa'
-  | 'skyboxScenePipeline'
-  | 'skyboxBindGroupLayout'
-  | 'skyboxSampler'
-  | 'skyboxRotationBuffer'
->;
-
-export type LegacySsaoResources = Pick<
-  PerPassResources,
-  | 'ssaoCalcPipeline'
-  | 'ssaoBlurPipeline'
-  | 'ssaoBgl'
-  | 'ssaoDepthCalcPipeline'
-  | 'ssaoDepthBlurPipeline'
-  | 'ssaoDepthBgl'
-  | 'ssaoGBufferPipelines'
->;
-
-export type LegacyGtaoResources = Pick<
-  PerPassResources,
-  'gtaoComputePipeline' | 'gtaoComputeBgl' | 'gtaoGBufferComputePipeline'
->;
-
-export interface PerPassResources {
-  configured: boolean;
-  readonly getFxaaResources?: (() => FxaaPassResources | undefined) | undefined;
-  readonly getSkyboxResources?: (() => SkyboxPassResources | undefined) | undefined;
-  readonly getLegacySsaoResources?: (() => LegacySsaoResources) | undefined;
-  readonly getLegacyGtaoResources?: (() => LegacyGtaoResources) | undefined;
+export interface FxaaPassResources {
   readonly fxaaPipeline: RhiRenderPipeline | null;
   readonly fxaaBindGroupLayout: BindGroupLayout | null;
   readonly fxaaSampler: Sampler | null;
+}
+
+export interface SkyboxPassResources {
   readonly skyboxPipeline: RhiRenderPipeline | null;
   readonly skyboxPipelineMsaa: RhiRenderPipeline | null;
   /** Scene-compatible variant, prepared only when a depth-bearing sky draw is admitted. */
@@ -468,16 +445,43 @@ export interface PerPassResources {
   readonly skyboxBindGroupLayout: BindGroupLayout | null;
   readonly skyboxSampler: Sampler | null;
   readonly skyboxRotationBuffer: Buffer | null;
-  bloomHorizontalPipeline: RhiRenderPipeline | null;
-  bloomVerticalPipeline: RhiRenderPipeline | null;
-  bloomCompositePipeline: RhiRenderPipeline | null;
-  bloomHorizontalBindGroupLayout: BindGroupLayout | null;
-  bloomVerticalBindGroupLayout: BindGroupLayout | null;
-  bloomCompositeBindGroupLayout: BindGroupLayout | null;
-  bloomSampler: Sampler | null;
-  bloomHorizontalParamsBuffer: Buffer | null;
-  bloomVerticalParamsBuffer: Buffer | null;
-  bloomCompositeParamsBuffer: Buffer | null;
+}
+
+export interface SsaoRasterPrograms {
+  readonly layout: BindGroupLayout;
+  readonly calc: RhiRenderPipeline;
+  readonly blur: RhiRenderPipeline;
+}
+
+export interface LegacySsaoResources {
+  readonly normal: SsaoRasterPrograms;
+  readonly depth: SsaoRasterPrograms;
+  readonly gbuffer: (layout: DeferredAoNormalLayout) => SsaoRasterPrograms | undefined;
+}
+
+export interface LegacyGtaoResources {
+  readonly layout: BindGroupLayout;
+  readonly pipeline: ComputePipeline;
+  readonly gbuffer?: (() => ComputePipeline) | undefined;
+}
+
+/** Mutable targets and samplers start empty in every device generation and writable view. */
+export const INITIAL_VIEW_PASS_RESOURCES = {
+  configured: false,
+  shadowTexture: null,
+  shadowMapSize: 0,
+  shadowCascadeCount: 0,
+  ssaoFilteringSampler: null,
+  ssaoDepthSampler: null,
+  ssaoFallbackRawView: null,
+} as const;
+
+export interface PerPassResources {
+  configured: boolean;
+  readonly getFxaaResources?: (() => FxaaPassResources | undefined) | undefined;
+  readonly getSkyboxResources?: (() => SkyboxPassResources | undefined) | undefined;
+  readonly getLegacySsaoResources?: (() => LegacySsaoResources) | undefined;
+  readonly getLegacyGtaoResources?: (() => LegacyGtaoResources) | undefined;
   ensureBloomResources?: () => void;
   getBloomResources?: () => BloomPersistentBundle | null;
   commitBloomResources?: () => void;
@@ -487,22 +491,6 @@ export interface PerPassResources {
   /** Drain candidate, active, and fence-retiring Bloom generations. */
   drainBloomResources?: () => void;
   inspectBloomResources?: (graph?: CompiledRenderGraphInfo) => BloomInspection;
-  /** Compiled only for an admitted Deferred normal layout. */
-  ssaoGBufferPipelines?:
-    | ((
-        layout: DeferredAoNormalLayout,
-      ) => { readonly calc: RhiRenderPipeline; readonly blur: RhiRenderPipeline } | undefined)
-    | undefined;
-  gtaoGBufferComputePipeline?: (() => ComputePipeline) | undefined;
-  ssaoCalcPipeline: RhiRenderPipeline | null;
-  ssaoBlurPipeline: RhiRenderPipeline | null;
-  ssaoBgl: BindGroupLayout | null;
-  gtaoComputePipeline?: ComputePipeline | null;
-  gtaoComputeBgl?: BindGroupLayout | null;
-  /** Depth-only prepass AO (normals reconstructed from depth; no binding 4). */
-  ssaoDepthCalcPipeline?: RhiRenderPipeline | null;
-  ssaoDepthBlurPipeline?: RhiRenderPipeline | null;
-  ssaoDepthBgl?: BindGroupLayout | null;
   ssaoScreenPipeline?:
     | ((
         stage: import('../ssao-screen-program').SsaoScreenStage,
@@ -631,8 +619,9 @@ export interface PipelineState {
   readonly cookieTexture?: Texture;
   readonly cookieMatrixBuffer?: Buffer;
   spotModifierUploadState?: {
-    readonly ies: Map<number, number>;
-    readonly cookie: Map<number, number>;
+    recent?: LightModifierVersion[];
+    readonly ies: Map<number, LightModifierVersion>;
+    readonly cookie: Map<number, LightModifierVersion>;
     readonly cookieMatrix: Map<number, Float32Array>;
   };
   readonly iesProfileTextureView?: TextureView;
@@ -708,8 +697,6 @@ export interface RenderSystemInternals extends RenderSystemRuntime {
   ) => Promise<
     Result<import('@forgeax/engine-rhi').ShaderModule, import('@forgeax/engine-rhi').RhiError>
   >;
-  /** Optional handle-first factory for feature-owned generated shader programs. */
-  readonly immediateShaderModuleFactory?: PipelineBuilderShaderModuleFactory;
   readonly profiler?: Profiler | undefined;
   readonly context: RhiCanvasContext | null;
   readonly getPipelineState: () => PipelineState | null;
@@ -725,7 +712,6 @@ export interface RenderSystemInternals extends RenderSystemRuntime {
         rendererOwnedSource?: boolean,
       ) => RhiRenderPipeline | null)
     | undefined;
-  rendererFrameNumber?: number | undefined;
   readonly prepareSceneAddressCapacity?: (
     scene: import('../gpu-scene').GpuScene,
     extent: number,
@@ -763,6 +749,7 @@ export interface RenderSystemInternals extends RenderSystemRuntime {
     write: import('../assembly/render-target-host').RenderTargetPhysicalWrite,
   ) => void;
   readonly encodeRenderTargetReadbacks?: (encoder: RhiCommandEncoder) => void;
+  readonly hasFramebufferSnapshotTarget?: boolean;
   readonly encodeFramebufferSnapshots?:
     | ((
         encoder: RhiCommandEncoder,
@@ -836,7 +823,6 @@ export interface _StandardForwardSceneView {
     | undefined;
   readonly currentMaterialDepthDemand?: boolean | undefined;
   /** The current ordered Forward color draws own opaque depth for this view. */
-  readonly forwardColorWritesDepth?: boolean;
   readonly ordinaryDepthViewTargets?: import('./frame-lighting').ViewBindGroupTargets;
   readonly viewBindGroup: BindGroup | null;
   /** Dynamic View-UBO slot used by auxiliary cube/probe face cameras. */
@@ -1063,12 +1049,13 @@ export function recordProfileRunner(
 
 /** Graph-pass boundaries and once-per-record GPU-driven owners under `passes` detail. */
 export function isPassProfilePhase(phase: RenderRecordPhase): boolean {
-  if (phase.startsWith('record/gpu-driven-prepare') && !phase.endsWith('/groups/key')) return true;
-  if (phase === 'record/graph-execute') return true;
-  if (phase.startsWith('record/graph-execute/pass/')) return true;
-  if (!phase.startsWith('record/graph-execute/')) return false;
   return (
-    !phase.slice('record/graph-execute/'.length).includes('/') || phase.endsWith('/geometry-loop')
+    (phase.startsWith('record/gpu-driven-prepare') && !phase.endsWith('/groups/key')) ||
+    phase === 'record/graph-execute' ||
+    phase.startsWith('record/graph-execute/pass/') ||
+    (phase.startsWith('record/graph-execute/') &&
+      (!phase.slice('record/graph-execute/'.length).includes('/') ||
+        phase.endsWith('/geometry-loop')))
   );
 }
 
@@ -1104,14 +1091,23 @@ export interface SurfaceCapabilityFacts {
   readonly surfaceViewFormats: boolean;
   readonly rawAttachment: boolean;
   readonly floatRenderAttachment: boolean;
+  /** Standard Forward direct-output mode writes display-encoded 8-bit color without float RTs. */
+  readonly directOutput?: boolean;
 }
+
+const rawEndpointFailure = (expected: string, hint: string, message: string) =>
+  err(
+    RhiError.runtimeFailure(expected, hint, {
+      error: { code: 'surface-raw-endpoint-failed', message },
+    }),
+  );
 
 export function resolveSurfaceProfile(
   storageFormat: GPUTextureFormat,
   viewFormat: GPUTextureFormat,
   facts: SurfaceCapabilityFacts,
 ): Result<SurfaceProfile, RhiError> {
-  if (facts.surfaceViewFormats) {
+  if (facts.surfaceViewFormats)
     return ok({
       kind: 'dual-view',
       storageFormat,
@@ -1119,22 +1115,12 @@ export function resolveSurfaceProfile(
       viewFormats: [viewFormat],
       hasDisplayEndpoint: true,
     });
-  }
-  if (!facts.rawAttachment || !facts.floatRenderAttachment) {
-    return err(
-      new RhiError({
-        code: 'webgpu-runtime-error',
-        expected: 'raw surface attachment and rgba16float render attachment capabilities',
-        hint: 'surface profile cannot establish a raw-only linear output route',
-        detail: {
-          error: {
-            code: 'surface-raw-endpoint-failed',
-            message: 'raw-only surface capabilities are incomplete',
-          },
-        },
-      }),
+  if (!facts.rawAttachment || (!facts.floatRenderAttachment && facts.directOutput !== true))
+    return rawEndpointFailure(
+      'raw surface attachment and rgba16float render attachment capabilities',
+      'surface profile cannot establish a raw-only linear output route',
+      'raw-only surface capabilities are incomplete',
     );
-  }
   return ok({
     kind: 'raw-only',
     storageFormat,
@@ -1144,44 +1130,26 @@ export function resolveSurfaceProfile(
   });
 }
 
-function surfaceCapabilityFacts(
-  device: RhiDevice,
-  storageFormat: GPUTextureFormat,
-): SurfaceCapabilityFacts {
-  const internal = device as unknown as { readonly surfaceViewFormats?: boolean };
-  return {
-    surfaceViewFormats: internal.surfaceViewFormats ?? device.caps?.backendKind !== 'wgpu-webgl2',
-    rawAttachment: storageFormat === 'rgba8unorm' || storageFormat === 'bgra8unorm',
-    floatRenderAttachment: device.caps?.rgba16floatRenderable ?? true,
-  };
-}
-
 function negotiateSurfaceTextureUsage(
   context: RhiCanvasContext,
   device: RhiDevice,
 ): Result<number, RhiError> {
-  const backendKind = device.caps?.backendKind ?? 'webgpu';
-  const supportsTextureBinding =
-    backendKind !== 'wgpu-webgl2' && (device.caps?.storageBuffer ?? true);
-  const supportedUsages = context.supportedTextureUsages;
-  const supportsUsage = (usage: number) =>
-    supportedUsages === undefined || (supportedUsages & usage) === usage;
-  if (!supportsUsage(GPU_TEXTURE_USAGE_RENDER_ATTACHMENT))
+  const isWebGl2 = (device.caps?.backendKind ?? 'webgpu') === 'wgpu-webgl2';
+  const supported = context.supportedTextureUsages;
+  const has = (usage: number) => supported === undefined || (supported & usage) === usage;
+  if (!has(GPU_TEXTURE_USAGE_RENDER_ATTACHMENT))
     return err(
-      new RhiError({
-        code: 'webgpu-runtime-error',
-        expected: 'the concrete surface supports render attachment usage',
-        hint: 'recreate a surface advertising RENDER_ATTACHMENT before rendering',
-      }),
+      RhiError.runtimeFailure(
+        'the concrete surface supports render attachment usage',
+        'recreate a surface advertising RENDER_ATTACHMENT before rendering',
+      ),
     );
   return ok(
     GPU_TEXTURE_USAGE_RENDER_ATTACHMENT |
-      (supportsTextureBinding && supportsUsage(GPU_TEXTURE_USAGE_TEXTURE_BINDING)
+      (!isWebGl2 && (device.caps?.storageBuffer ?? true) && has(GPU_TEXTURE_USAGE_TEXTURE_BINDING)
         ? GPU_TEXTURE_USAGE_TEXTURE_BINDING
         : 0) |
-      (backendKind !== 'wgpu-webgl2' && supportsUsage(GPU_TEXTURE_USAGE_COPY_SRC)
-        ? GPU_TEXTURE_USAGE_COPY_SRC
-        : 0),
+      (!isWebGl2 && has(GPU_TEXTURE_USAGE_COPY_SRC) ? GPU_TEXTURE_USAGE_COPY_SRC : 0),
   );
 }
 
@@ -1199,27 +1167,21 @@ export function configureSurface(
   format: TextureFormat,
   colorAttachmentFormat: TextureFormat,
   colorSpace: OutputColorSpace = 'srgb',
-  requestedAlphaMode: SurfaceAlphaMode = 'premultiplied',
+  requestedAlphaMode: SurfaceAlphaMode = 'opaque',
+  directOutput = false,
 ): Result<OutputColorSpaceReport, RhiError> {
-  const backendKind = device.caps?.backendKind ?? 'webgpu';
-  const isWebGl2 = backendKind === 'wgpu-webgl2';
-  const surfaceFormats: SwapChainFormatPair = { storage: format, view: colorAttachmentFormat };
-  const profile = resolveSurfaceProfile(
-    surfaceFormats.storage,
-    surfaceFormats.view,
-    surfaceCapabilityFacts(device, surfaceFormats.storage),
-  );
+  const isWebGl2 = (device.caps?.backendKind ?? 'webgpu') === 'wgpu-webgl2';
+  const internal = device as unknown as { readonly surfaceViewFormats?: boolean };
+  const profile = resolveSurfaceProfile(format, colorAttachmentFormat, {
+    surfaceViewFormats: internal.surfaceViewFormats ?? !isWebGl2,
+    rawAttachment: format === 'rgba8unorm' || format === 'bgra8unorm',
+    floatRenderAttachment: device.caps?.rgba16floatRenderable ?? true,
+    ...(directOutput ? { directOutput: true } : {}),
+  });
   if (!profile.ok) return profile;
-  // WebGL2 surface pixels are proven by the compositor fixture, so it has no
-  // surface consumer for optional TEXTURE_BINDING/COPY_SRC usage. The concrete
-  // wgpu surface derives supported usages from SurfaceCapabilities and rejects
-  // unsupported requests; this path requests only the guaranteed attachment
-  // usage. Raw-only deliberately has no alternate view.
   const usage = negotiateSurfaceTextureUsage(context, device);
   if (!usage.ok) return usage;
   const modes = context.supportedAlphaModes;
-  // An opaque request is never widened to a blending mode; a premultiplied
-  // request keeps its existing fallback to the only mode a surface advertises.
   const alphaMode =
     modes === undefined
       ? isWebGl2
@@ -1232,15 +1194,14 @@ export function configureSurface(
           : undefined;
   if (alphaMode === undefined)
     return err(
-      new RhiError({
-        code: 'webgpu-runtime-error',
-        expected: `the concrete surface supports ${requestedAlphaMode} canvas composition`,
-        hint: 'the surface does not advertise the requested alpha mode; recreate a usable presentation target or request another mode',
-      }),
+      RhiError.runtimeFailure(
+        `the concrete surface supports ${requestedAlphaMode} canvas composition`,
+        'the surface does not advertise the requested alpha mode; recreate a usable presentation target or request another mode',
+      ),
     );
   const descriptor = {
     device,
-    format: surfaceFormats.storage,
+    format,
     alphaMode,
     usage: usage.value,
     viewFormats: [...profile.value.viewFormats],
@@ -1256,27 +1217,18 @@ export function configureSurface(
     const configured = context.configure(descriptor);
     if (!configured.ok) return configured;
   }
-  if (isWebGl2 && !hasSurfacePresentationProof(context.presentationProof)) {
-    return err(
-      new RhiError({
-        code: 'webgpu-runtime-error',
-        expected: 'WebGL2 surface storage has descriptor, acquisition, and validation proof',
-        hint: 'run the concrete presentation probe and retain the last-known-good graph when proof is absent',
-        detail: {
-          error: {
-            code: 'surface-raw-endpoint-failed',
-            message: 'surface storage raw endpoint proof is incomplete',
-          },
-        },
-      }),
+  if (isWebGl2 && !hasSurfacePresentationProof(context.presentationProof))
+    return rawEndpointFailure(
+      'WebGL2 surface storage has descriptor, acquisition, and validation proof',
+      'run the concrete presentation probe and retain the last-known-good graph when proof is absent',
+      'surface storage raw endpoint proof is incomplete',
     );
-  }
   return ok(colorSpaceReport);
 }
 
 function hasSurfacePresentationProof(proof: RhiCanvasContext['presentationProof']): boolean {
-  if (!proof?.descriptor) return false;
   return (
+    proof?.descriptor === true &&
     proof.acquisition &&
     proof.validation &&
     typeof proof.surfaceIdentity === 'string' &&
@@ -1297,6 +1249,7 @@ export function configurePipelineSurface(
   device: RhiDevice,
   state: PipelineState,
   outputColorSpace: OutputColorSpaceState | undefined,
+  directOutput = false,
 ): Result<void, RhiError> {
   const configured = configureSurface(
     context,
@@ -1305,6 +1258,7 @@ export function configurePipelineSurface(
     state.colorAttachmentFormat,
     outputColorSpace?.requested,
     outputColorSpace?.alphaMode,
+    directOutput,
   );
   if (!configured.ok) return configured;
   state.perPassResources.configured = true;
@@ -1318,33 +1272,22 @@ export function selectSwapChainFormat(
   storageBufferCapable: boolean,
   surfaceViewFormats = true,
 ): SwapChainFormatPair {
-  if (!storageBufferCapable) {
-    return {
-      storage: 'rgba8unorm',
-      view: surfaceViewFormats ? 'rgba8unorm-srgb' : 'rgba8unorm',
-    };
-  }
-  const nav = (
+  const gpu = (
     globalThis as { navigator?: { gpu?: { getPreferredCanvasFormat?: () => GPUTextureFormat } } }
-  ).navigator;
-  const gpu = nav?.gpu;
-  const getPreferred = gpu?.getPreferredCanvasFormat;
-  if (gpu !== undefined && typeof getPreferred === 'function') {
-    const storage = getPreferred.call(gpu);
+  ).navigator?.gpu;
+  if (storageBufferCapable && typeof gpu?.getPreferredCanvasFormat === 'function') {
+    const storage = gpu.getPreferredCanvasFormat();
     const view =
       storage === 'rgba8unorm'
         ? 'rgba8unorm-srgb'
         : storage === 'bgra8unorm'
           ? 'bgra8unorm-srgb'
           : storage;
-    return {
-      storage,
-      view: surfaceViewFormats ? view : storage,
-    };
+    return { storage, view: surfaceViewFormats ? view : storage };
   }
   return {
     storage: 'rgba8unorm',
     view: surfaceViewFormats ? 'rgba8unorm-srgb' : 'rgba8unorm',
-    fallbackReason: 'preferred-canvas-format-missing',
+    ...(storageBufferCapable ? { fallbackReason: 'preferred-canvas-format-missing' as const } : {}),
   };
 }

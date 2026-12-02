@@ -1,20 +1,13 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { maxOf } from '../arrays';
-import { type ModelingError, modelingError } from '../errors';
+import { invalidArgument, type ModelingError } from '../errors';
 import type { Tuple3 } from '../geom';
 import type { DesignedContact } from '../interference';
 import { type Model, model } from '../model';
 import type { Point2 } from '../primitives';
 import { sel } from '../selectors';
 import { CAI_DEPTH_FEN, CAI_WIDTH_FEN, caiFen, XIE_WIDTH_FEN } from './caifen';
-import {
-  checkAll,
-  finishPart,
-  inRange,
-  type Range,
-  type RecipeNaming,
-  type RecipePart,
-} from './common';
+import { checkRanges, finishPart, type Range, type RecipeNaming, type RecipePart } from './common';
 
 export type DougongPuzuo = 4 | 5;
 /**
@@ -561,34 +554,28 @@ export function dougong(options: DougongOptions = {}): Result<RecipePart, Modeli
   };
   const armThickness = options.armThicknessFen ?? MOUTH_FEN;
   if (curlKind !== 'fashi' && curlKind !== 'parabola') {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'a juansha curl of fashi or parabola',
-        { curl: curlKind },
-        'choose fashi, the Yingzao Fashi envelope, or parabola',
-      ),
+    return invalidArgument(
+      'a juansha curl of fashi or parabola',
+      { curl: curlKind },
+      'choose fashi, the Yingzao Fashi envelope, or parabola',
     );
   }
-  const checked = checkAll([
-    () => inRange('puzuo', puzuo, DOUGONG_RANGES.puzuo, true),
-    () => inRange('curlFacets', parabola.facets, DOUGONG_RANGES.curlFacets, true),
-    () => inRange('curlRunFen', parabola.run, DOUGONG_RANGES.curlRunFen),
-    () => inRange('curlDropFen', parabola.drop, DOUGONG_RANGES.curlDropFen),
-    () => inRange('armThicknessFen', armThickness, DOUGONG_RANGES.armThicknessFen),
+  const checked = checkRanges([
+    ['puzuo', puzuo, DOUGONG_RANGES.puzuo, true],
+    ['curlFacets', parabola.facets, DOUGONG_RANGES.curlFacets, true],
+    ['curlRunFen', parabola.run, DOUGONG_RANGES.curlRunFen],
+    ['curlDropFen', parabola.drop, DOUGONG_RANGES.curlDropFen],
+    ['armThicknessFen', armThickness, DOUGONG_RANGES.armThicknessFen],
   ]);
   if (!checked.ok) return checked;
   if (
     curlKind === 'parabola' &&
     (parabola.run >= SHORTEST_CURLED_FEN / 2 || parabola.drop >= CAI_WIDTH_FEN)
   ) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'the juansha curve must fit inside the shortest wall member: run below half its length, drop below the cai width',
-        { curlRunFen: parabola.run, curlDropFen: parabola.drop },
-        'shorten curlRunFen or curlDropFen',
-      ),
+    return invalidArgument(
+      'the juansha curve must fit inside the shortest wall member: run below half its length, drop below the cai width',
+      { curlRunFen: parabola.run, curlDropFen: parabola.drop },
+      'shorten curlRunFen or curlDropFen',
     );
   }
   const cai = caiFen(grade);

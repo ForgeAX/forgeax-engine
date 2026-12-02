@@ -8,10 +8,8 @@ import { assembleThreeGlsl, writeThreeUniforms } from './glsl-program';
 import { threeFullscreenPass } from './post-processing';
 
 export interface ThreeFullscreenProgram {
-  /** Stable build identity. WGSL uses vs_main/fs_main and the native fullscreen bindings. */
   readonly identity: string;
   readonly source: string;
-  /** Optional digest of the original LF-normalized fragment source. */
   readonly sourceDigest?: string;
   readonly uniformWords: number;
   readonly uniforms: readonly {
@@ -21,7 +19,6 @@ export interface ThreeFullscreenProgram {
   }[];
 }
 
-/** A cooked color-only pass. The composer supplies the preceding HDR texture. */
 export class ThreeFullscreenPass extends Pass {
   readonly [threeFullscreenPass] = true;
   readonly fragmentShader: string;
@@ -46,10 +43,8 @@ export class ThreeFullscreenPass extends Pass {
   }
 }
 
-/** Which side of the output transform a pass runs on: linear HDR, or display-encoded. */
 export type ThreeFullscreenStage = 'before-output' | 'after-output';
 
-/** One enabled fullscreen pass of a composer frame, in composer order. */
 export interface ThreeFullscreenEntry {
   readonly pass: ThreeFullscreenPass | ShaderPass;
   readonly stage: ThreeFullscreenStage;
@@ -59,11 +54,9 @@ interface Program {
   readonly name: string;
   readonly source: string;
   readonly byteSize: number;
-  /** Write the material's current uniform values into the program's block. */
   readonly write: (material: ShaderMaterial, bytes: Uint8Array, renderHeight: number) => void;
 }
 
-/** One planned program of the frame; plain data, so a plan needs no producer state. */
 interface ActiveProgram {
   readonly name: string;
   readonly source: string;
@@ -71,12 +64,8 @@ interface ActiveProgram {
   readonly bytes: Uint8Array;
 }
 
-/** Translated programs retained by one renderer; the least recently used retires first. */
 const TRANSLATED_PROGRAM_LIMIT = 32;
-
-/** Block member the compiler adds for `gl_FragCoord`; it holds the target height. */
 const RENDER_HEIGHT = 'three_renderHeight';
-/** What r187's FullScreenQuad camera supplies to the built-in fragment uniforms. */
 const FULLSCREEN_CAMERA = {
   viewMatrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
   cameraPosition: [0, 0, 0],
@@ -148,13 +137,6 @@ function cookedProgram(program: ThreeFullscreenProgram, identities: Set<string>)
   };
 }
 
-/**
- * Translate a ShaderPass into a native fullscreen program. Its fragment stage
- * is compiled as written. The native fullscreen triangle stands in for its
- * vertex stage, which is compiled only to learn the varyings it writes: the
- * fragment may read one `vec2` of them, and that one receives the fullscreen
- * coordinate with GLSL's bottom-left origin.
- */
 async function translateProgram(pass: ShaderPass, name: string): Promise<Program> {
   const { material, textureID } = pass;
   const source = await assembleThreeGlsl({
@@ -351,12 +333,6 @@ export class ThreeFullscreenPrograms {
     return buf;
   }
 
-  /**
-   * Publish the frame's passes in composer order with their current uniform
-   * values. A pass joins the chain once its program exists, as the renderer
-   * admits a new effect once its pipeline does; frames keep presenting until
-   * then, and a program that fails to translate is thrown here.
-   */
   select(entries: readonly ThreeFullscreenEntry[] | undefined, renderHeight: number): void {
     this.frame++;
     if (entries === undefined || entries.length === 0) {

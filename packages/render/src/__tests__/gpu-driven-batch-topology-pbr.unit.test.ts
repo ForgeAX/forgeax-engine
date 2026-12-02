@@ -23,6 +23,7 @@ import type { MaterialSnapshot, RenderableSnapshot } from '../render-system-extr
 import type { Node } from '../scene/frame-tree';
 import { TreeFrame } from '../scene/frame-tree-list';
 import { RenderScene } from '../scene/render-scene';
+import { GPU_LOD_ROOT_SCREEN_SIZE } from '../scene/visibility/gpu-lod';
 import { testAssets } from './helpers/runtime-assets';
 
 const receipt = createStandardPbrArtifactReceipt();
@@ -374,7 +375,7 @@ describe('PBR prepared GPU-driven batch topology', () => {
     if (source === undefined) throw new Error('missing fixture row');
     const lod = {
       ...source,
-      lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenCoverage: 0.25 }],
+      lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenSize: 0.25 }],
     };
     topology.apply(projection.apply([updateSnapshot(withInstances(lod, 1024))]));
     const large = topology.query(topology.sourcePlan(), undefined).active;
@@ -564,7 +565,7 @@ describe('PBR prepared GPU-driven batch topology', () => {
   it('moves members to the batch of their new LOD chain when the chain changes', () => {
     const initial = {
       ...snapshot(1, prepared()),
-      lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenCoverage: 0.5 }],
+      lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenSize: 0.5 }],
       lodHysteresis: 0.08,
       instances: {
         transforms: new Float32Array([
@@ -589,7 +590,7 @@ describe('PBR prepared GPU-driven batch topology', () => {
       {
         ...updateSnapshot({
           ...initial,
-          lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenCoverage: 0.25 }],
+          lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenSize: 0.25 }],
           lodHysteresis: 0.2,
         }),
       },
@@ -601,7 +602,7 @@ describe('PBR prepared GPU-driven batch topology', () => {
     expect(after.revision).toBeGreaterThan(before.revision);
     expect(after.batches).toHaveLength(1);
     expect(after.batches.at(0)?.candidates).toHaveLength(2);
-    expect(after.batches.at(0)?.lod?.coverages).toEqual([1, 0.25]);
+    expect(after.batches.at(0)?.lod?.screenSizes).toEqual([GPU_LOD_ROOT_SCREEN_SIZE, 0.25]);
     expect(after.batches.at(0)?.lod?.hysteresis).toBe(0.2);
     expect(topology.inspect()).toMatchObject({ contentPatches: 0, patches: 1 });
     expect(topology.inspect().membershipAllocations ?? 0).toBeGreaterThan(allocationsBefore);

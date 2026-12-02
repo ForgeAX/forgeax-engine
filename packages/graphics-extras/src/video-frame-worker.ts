@@ -11,14 +11,15 @@ import { type AssetHandle, err, ok, type Result, type VideoAsset } from '@forgea
 import {
   closeFrameSource,
   isVideoFrameNotice,
+  VIDEO_SOURCE_PROVIDER_KEY,
   type VideoFrameBridgeError,
   type VideoFrameNotice,
   type VideoFramePort,
   type VideoFrameRequest,
+  VideoPlayer,
+  type VideoSourceProvider,
   videoFrameBridgeError,
-} from './video-frame-protocol';
-import { VideoPlayer } from './video-player';
-import { VIDEO_SOURCE_PROVIDER_KEY, type VideoSourceProvider } from './video-source-provider';
+} from './video-source-provider';
 
 /** Worker end of one page port: id allocation and notice routing for every provider on it. */
 export interface VideoFrameEndpoint {

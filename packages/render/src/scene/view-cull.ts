@@ -78,9 +78,10 @@ class ResidualReadRoster {
     const read = (slot: number): void => {
       const present =
         residual.has(slot) && !unavailable.has(slot) && slots.contentAt(slot) !== undefined;
-      if (previous.has(slot) === present) return;
-      edits ??= new Map();
-      edits.set(slot, present);
+      if (previous.has(slot) !== present) {
+        edits ??= new Map();
+        edits.set(slot, present);
+      }
     };
     if (
       !sameRows &&

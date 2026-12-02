@@ -99,7 +99,8 @@ it('selects view clipping per camera for one cooked opaque material through colo
           (program) =>
             program.context.pipeline !== 'ray' &&
             program.context.viewClipping !== true &&
-            program.context.lodCoverage !== true,
+            program.context.lodCoverage !== true &&
+            program.context.inlineReflection !== true,
         ) ?? [];
     expect(programs.length).toBeGreaterThan(0);
     const families = programs.map((program) => ({
@@ -116,14 +117,21 @@ it('selects view clipping per camera for one cooked opaque material through colo
         family.context.pipeline !== 'ray' &&
         family.context.capability !== 'uniform-fallback' &&
         (family.context.geometry === 'mesh' || family.context.pass === 'shadow');
-      expect(family.variants).toEqual(
-        lod
-          ? [0, 1, 2, 3].map((mask) => ({
-              CLIPPING_PLANES: (mask & 2) !== 0,
-              LOD_DITHER: (mask & 1) !== 0,
-            }))
-          : [{ CLIPPING_PLANES: false }, { CLIPPING_PLANES: true }],
-      );
+      // A forward colour family also carries the inline-reflection sibling of
+      // each coverage form; shadow and depth families never do.
+      const reflects = family.variants?.some((variant) => 'FORWARD_INLINE_SSR' in variant) === true;
+      if (reflects) expect(family.context.pass).not.toBe('shadow');
+      const masks = Array.from({ length: (lod ? 4 : 2) * (reflects ? 2 : 1) }, (_, index) => index);
+      const expected = masks.map((index) => {
+        const mask = lod ? index : ((index & 1) << 1) | ((index & 2) << 1);
+        return {
+          CLIPPING_PLANES: (mask & 2) !== 0,
+          ...(lod ? { LOD_DITHER: (mask & 1) !== 0 } : {}),
+          ...(reflects ? { FORWARD_INLINE_SSR: (mask & 4) !== 0 } : {}),
+        };
+      });
+      expect(family.variants).toHaveLength(expected.length);
+      expect(family.variants).toEqual(expect.arrayContaining(expected));
     }
     const readyMs = Math.round(performance.now() - started);
     await verifyClippingPlanes(

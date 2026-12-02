@@ -1,6 +1,11 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { maxOf } from './arrays';
-import { type ModelingError, modelingError } from './errors';
+import {
+  degenerateGeometry,
+  failedPrecondition,
+  type ModelingError,
+  modelingError,
+} from './errors';
 import type { Tuple3 } from './geom';
 import {
   checkSurface,
@@ -17,6 +22,7 @@ import {
   surfaceFromH,
   surfaceH,
   surfacePoint,
+  transpose,
 } from './nurbs';
 
 /**
@@ -28,7 +34,53 @@ import {
 export type SurfaceDirection = 'u' | 'v';
 
 /** A boundary of a patch: `u0` is the isoparm u = u-min (it runs along v). */
-export type PatchSide = 'u0' | 'u1' | 'v0' | 'v1';
+export const PATCH_SIDES = ['u0', 'u1', 'v0', 'v1'] as const;
+export type PatchSide = (typeof PATCH_SIDES)[number];
+export const OPPOSITE_SIDE: Readonly<Record<PatchSide, PatchSide>> = {
+  u0: 'u1',
+  u1: 'u0',
+  v0: 'v1',
+  v1: 'v0',
+};
+
+/** Cross-edge derivative order for each supported geometric continuity grade. */
+export const CONTINUITY_ORDER = { G0: 0, G1: 1, G2: 2, G3: 3 } as const;
+export type Continuity = keyof typeof CONTINUITY_ORDER;
+
+/** Bring a side to the start of `axis`, or undo that frame when returning an edited control net. */
+export function frameSurface(
+  s: NurbsSurface,
+  side: PatchSide,
+  axis: SurfaceDirection,
+  inverse = false,
+): NurbsSurface {
+  const swap = side[0] !== axis;
+  if (swap && !inverse) s = transpose(s);
+  if (side[1] === '1') s = surfaceReverse(s, axis);
+  return swap && inverse ? transpose(s) : s;
+}
+
+/** Parameters (u, v) of normalized position `f` along a side. */
+export function sideParameters(s: NurbsSurface, side: PatchSide, f: number): [number, number] {
+  const [[u0, u1], [v0, v1]] = surfaceDomain(s);
+  const u = u0 + (u1 - u0) * f;
+  const v = v0 + (v1 - v0) * f;
+  switch (side) {
+    case 'u0':
+      return [u0, v];
+    case 'u1':
+      return [u1, v];
+    case 'v0':
+      return [u, v0];
+    case 'v1':
+      return [u, v1];
+  }
+}
+
+export function sidePoint(s: NurbsSurface, side: PatchSide, f: number): Tuple3 {
+  const [u, v] = sideParameters(s, side, f);
+  return surfacePoint(s, u, v);
+}
 
 export interface ExtendOptions {
   /**
@@ -54,15 +106,16 @@ function linesOf(s: NurbsSurface, dir: SurfaceDirection): Lines {
   const nu = s.points.length;
   const nv = (s.points[0] as readonly Tuple3[]).length;
   const h = surfaceH(s);
-  const [count, lines] = dir === 'u' ? [nu, nv] : [nv, nu];
   const hs: H[] = [];
-  for (let l = 0; l < lines; l++) {
-    const line = new Float64Array(4 * count);
-    for (let k = 0; k < count; k++) {
-      const o = 4 * (dir === 'u' ? k * nv + l : l * nv + k);
-      line.set(h.subarray(o, o + 4), 4 * k);
+  if (dir === 'u') {
+    for (let v = 0; v < nv; v++) {
+      const line = new Float64Array(4 * nu);
+      for (let u = 0; u < nu; u++)
+        for (let c = 0; c < 4; c++) line[4 * u + c] = h[4 * (u * nv + v) + c] as number;
+      hs.push(line);
     }
-    hs.push(line);
+  } else {
+    for (let u = 0; u < nu; u++) hs.push(h.slice(4 * u * nv, 4 * (u + 1) * nv));
   }
   return dir === 'u'
     ? { p: s.degreeU, knots: [...s.knotsU], hs }
@@ -72,17 +125,9 @@ function linesOf(s: NurbsSurface, dir: SurfaceDirection): Lines {
 function withLines(s: NurbsSurface, dir: SurfaceDirection, lines: Lines): NurbsSurface {
   const count = (lines.hs[0] as H).length / 4;
   const n = lines.hs.length;
-  const [nu, nv] = dir === 'u' ? [count, n] : [n, count];
-  const h = new Float64Array(4 * nu * nv);
-  for (const [l, line] of lines.hs.entries()) {
-    for (let k = 0; k < count; k++) {
-      const o = 4 * (dir === 'u' ? k * nv + l : l * nv + k);
-      h.set(line.subarray(4 * k, 4 * k + 4), o);
-    }
-  }
   return dir === 'u'
-    ? surfaceFromH(lines.p, s.degreeV, lines.knots, s.knotsV, h, nu, nv)
-    : surfaceFromH(s.degreeU, lines.p, s.knotsU, lines.knots, h, nu, nv);
+    ? surfaceFromH(lines.p, s.degreeV, lines.knots, s.knotsV, lines.hs, count, n, true)
+    : surfaceFromH(s.degreeU, lines.p, s.knotsU, lines.knots, lines.hs, n, count);
 }
 
 /** Apply one curve operation to every line along `dir`; all lines share the resulting knots. */
@@ -92,6 +137,15 @@ export function mapLines(
   degree: number,
   op: (p: number, knots: readonly number[], h: H) => { knots: number[]; h: H },
 ): NurbsSurface {
+  return withLines(s, dir, transformLines(s, dir, degree, op));
+}
+
+function transformLines(
+  s: NurbsSurface,
+  dir: SurfaceDirection,
+  degree: number,
+  op: (p: number, knots: readonly number[], h: H) => { knots: number[]; h: H },
+): Lines {
   const lines = linesOf(s, dir);
   let knots: number[] = lines.knots;
   const hs = lines.hs.map((h) => {
@@ -99,7 +153,7 @@ export function mapLines(
     knots = out.knots;
     return out.h;
   });
-  return withLines(s, dir, { p: degree, knots, hs });
+  return { p: degree, knots, hs };
 }
 
 function checked(s: NurbsSurface, dir?: unknown): Result<NurbsSurface, ModelingError> {
@@ -189,24 +243,28 @@ export function surfaceSplit(
       invalid('the split parameter lies strictly inside the domain', { dir, t, domain: [a, b] }),
     );
   const p = dir === 'u' ? s.degreeU : s.degreeV;
-  const lines = linesOf(
-    mapLines(s, dir, p, (q, knots, h) => {
-      const clamped = clampH(q, knots, h);
-      return insertH(q, clamped.knots, clamped.h, t, q);
-    }),
-    dir,
-  );
+  const lines = transformLines(s, dir, p, (q, knots, h) => {
+    const clamped = clampH(q, knots, h);
+    return insertH(q, clamped.knots, clamped.h, t, q);
+  });
+  // Split controls retain the Cartesian rounding applied when a curve operation publishes its net.
+  for (const h of lines.hs) {
+    for (let i = 0; i < h.length; i += 4) {
+      const w = h[i + 3] as number;
+      if (w !== 1) for (let c = i; c < i + 3; c++) h[c] = ((h[c] as number) / w) * w;
+    }
+  }
   const first = lines.knots.indexOf(t);
   const last = lines.knots.lastIndexOf(t);
   const before: Lines = {
     p,
     knots: [...lines.knots.slice(0, first), ...new Array<number>(p + 1).fill(t)],
-    hs: lines.hs.map((h) => h.slice(0, 4 * first)),
+    hs: lines.hs.map((h) => h.subarray(0, 4 * first)),
   };
   const after: Lines = {
     p,
     knots: [...new Array<number>(p + 1).fill(t), ...lines.knots.slice(last + 1)],
-    hs: lines.hs.map((h) => h.slice(4 * (last - p))),
+    hs: lines.hs.map((h) => h.subarray(4 * (last - p))),
   };
   return ok([withLines(s, dir, before), withLines(s, dir, after)]);
 }
@@ -457,11 +515,9 @@ export function surfaceExtend(
   }
   speed /= SIDE_SAMPLES + 1;
   if (!(speed > 0))
-    return err(
-      modelingError('model-degenerate', 'the patch has a cross-boundary tangent at the side', {
-        side,
-      }),
-    );
+    return degenerateGeometry('the patch has a cross-boundary tangent at the side', {
+      side,
+    });
   // Secant iteration on the reach, starting from the first-order step.
   let d0 = length / speed;
   let extended = extendEnd(base, dir, d0, continuity);
@@ -478,18 +534,15 @@ export function surfaceExtend(
   const valid = checked(extended);
   const got = reach(base, extended, endSide);
   if (!valid.ok || !(Math.abs(got - length) <= EXTEND_REACH_TOLERANCE * length))
-    return err(
-      modelingError(
-        'model-precondition',
-        'the extension cannot reach the requested length with a valid patch',
-        {
-          side,
-          requested: length,
-          reached: got,
-          valid: valid.ok,
-          hint: 'extend by a shorter length or extend in several steps',
-        },
-      ),
+    return failedPrecondition(
+      'the extension cannot reach the requested length with a valid patch',
+      {
+        side,
+        requested: length,
+        reached: got,
+        valid: valid.ok,
+        hint: 'extend by a shorter length or extend in several steps',
+      },
     );
   if (!atStart) return ok(extended);
   // Reversing back maps [a, b + d] onto itself; shift so the original part keeps [a, b].

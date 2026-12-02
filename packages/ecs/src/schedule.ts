@@ -1,4 +1,4 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { err, findReferenceCycle, ok, type Result } from '@forgeax/engine-types';
 import { type CommandBuffer, createCommandBuffer, flushCommands } from './commands';
 import type { Component } from './component';
 import {
@@ -178,6 +178,14 @@ export function createSchedule(
     referencesValidated: false,
   };
 }
+function ensureSetRecord(schedule: Schedule, set: SystemSet): SetRecord {
+  let record = schedule.sets.get(set);
+  if (record === undefined) {
+    record = { members: new Set(), runIf: set.runIf, chained: set.chained ?? false };
+    schedule.sets.set(set, record);
+  }
+  return record;
+}
 export function addSystem<const Qs extends readonly QueryDescriptor[]>(
   schedule: Schedule,
   system: System<Qs>,
@@ -192,15 +200,7 @@ export function addSystem<const Qs extends readonly QueryDescriptor[]>(
     queries: null,
     deferredCommands: system.commands !== 'none',
   });
-  for (const set of system.sets ?? []) {
-    if (!isSystemSet(set)) throw new TypeError('Use defineSystemSet to create a system set');
-    let record = schedule.sets.get(set);
-    if (record === undefined) {
-      record = { members: new Set(), runIf: set.runIf, chained: set.chained ?? false };
-      schedule.sets.set(set, record);
-    }
-    record.members.add(system);
-  }
+  for (const set of system.sets ?? []) ensureSetRecord(schedule, set).members.add(system);
   schedule.dirty = true;
 }
 export function removeSystem(
@@ -249,11 +249,7 @@ export function addSystems<const Qs extends readonly QueryDescriptor[]>(
 ): Result<void, SystemSetNotRegisteredError> {
   if (!isSystemSet(set)) return err(systemSetNotRegistered('Unknown', []));
   if (systems.length === 0) return ok(undefined);
-  let record = schedule.sets.get(set);
-  if (record === undefined) {
-    record = { members: new Set(), runIf: set.runIf, chained: set.chained ?? false };
-    schedule.sets.set(set, record);
-  }
+  const record = ensureSetRecord(schedule, set);
   for (const system of systems) {
     addSystem(schedule, system);
     record.members.add(system);
@@ -349,8 +345,7 @@ export function buildSchedule(schedule: Schedule): ScheduleNode[] {
     queue.push(...ready.sort(compare));
   }
   if (sorted.length !== nodes.length) {
-    const unfinished = nodes.filter((node) => !sorted.includes(node));
-    throw createCyclicDependencyError(findCyclePath(unfinished, adjacent).map((node) => node.name));
+    throw createCyclicDependencyError(scheduleCycleNames(nodes, degree, adjacent));
   }
   schedule.sortedOrder = sorted;
   schedule.predecessors = predecessors;
@@ -372,34 +367,17 @@ export function buildSchedule(schedule: Schedule): ScheduleNode[] {
   schedule.dirty = false;
   return sorted;
 }
-function findCyclePath(
-  nodes: ScheduleNode[],
-  edges: Map<ScheduleNode, Set<ScheduleNode>>,
-): ScheduleNode[] {
-  const remaining = new Set(nodes);
-  const done = new Set<ScheduleNode>();
-  const path: ScheduleNode[] = [];
-  const active = new Set<ScheduleNode>();
-  const visit = (node: ScheduleNode): ScheduleNode[] | undefined => {
-    if (active.has(node)) return [...path.slice(path.indexOf(node)), node];
-    if (done.has(node)) return undefined;
-    active.add(node);
-    path.push(node);
-    for (const next of edges.get(node) ?? []) {
-      if (!remaining.has(next)) continue;
-      const cycle = visit(next);
-      if (cycle !== undefined) return cycle;
-    }
-    path.pop();
-    active.delete(node);
-    done.add(node);
-    return undefined;
-  };
-  for (const node of nodes) {
-    const cycle = visit(node);
-    if (cycle !== undefined) return cycle;
-  }
-  return nodes;
+function scheduleCycleNames(
+  nodes: readonly ScheduleNode[],
+  degree: ReadonlyMap<ScheduleNode, number>,
+  adjacent: ReadonlyMap<ScheduleNode, ReadonlySet<ScheduleNode>>,
+): string[] {
+  const unfinished = (node: ScheduleNode) => (degree.get(node) ?? 0) > 0;
+  const remaining = nodes.filter(unfinished);
+  const cycle = findReferenceCycle(remaining, (node) =>
+    unfinished(node) ? adjacent.get(node) : undefined,
+  );
+  return (cycle ?? remaining).map((node) => node.name);
 }
 
 function poisonSystemFailure(
@@ -483,6 +461,42 @@ function flushPredecessorCommands(
   }
 }
 
+function prepareSystemRun(
+  schedule: Schedule,
+  world: World,
+  name: SystemToken,
+  record: SystemRecord,
+  commandsBySystem: Map<SystemToken, ReturnType<typeof createCommandBuffer>> | undefined,
+  setConditionsPass: (system: SystemToken) => boolean,
+): boolean {
+  flushPredecessorCommands(
+    schedule.predecessors.get(name),
+    schedule.token.name,
+    world,
+    commandsBySystem,
+  );
+  if (record.queries === null) {
+    record.queries = record.descriptor.queries.map((descriptor) => {
+      const result = world.query(descriptor);
+      if (!result.ok) throw result.error;
+      return result.value;
+    });
+  }
+  return setConditionsPass(name) && (!record.descriptor.runIf || record.descriptor.runIf(world));
+}
+
+function failSystem(
+  world: World,
+  name: string,
+  scheduleName: string,
+  cause: unknown,
+  commandsBySystem: Map<SystemToken, ReturnType<typeof createCommandBuffer>> | undefined,
+): never {
+  abortOutstandingCommands(commandsBySystem);
+  poisonSystemFailure(world, name, scheduleName, cause);
+  throw createSystemFailedError(name, scheduleName, cause);
+}
+
 /** One invocation owns its capability, error boundary and returned Result. */
 function invokeSystem(
   record: SystemRecord,
@@ -512,16 +526,12 @@ function invokeSystem(
     if (isSuspendedMemoryResult(returnValue))
       throw new MemoryError({ kind: 'scope', reason: 'asynchronous' });
   } catch (error) {
-    abortOutstandingCommands(commandsBySystem);
-    poisonSystemFailure(world, name, scheduleName, error);
-    throw createSystemFailedError(name, scheduleName, error);
+    failSystem(world, name, scheduleName, error, commandsBySystem);
   }
   if (returnValue && typeof returnValue === 'object' && 'ok' in returnValue) {
     const result = returnValue as { ok: boolean; error?: unknown };
     if (result.ok === false && result.error !== undefined) {
-      abortOutstandingCommands(commandsBySystem);
-      poisonSystemFailure(world, name, scheduleName, result.error);
-      throw createSystemFailedError(name, scheduleName, result.error);
+      failSystem(world, name, scheduleName, result.error, commandsBySystem);
     }
   }
 }
@@ -545,44 +555,7 @@ function runScheduleBody(
   end: number,
 ): readonly ScheduleNode[] | undefined {
   const order = schedule.sortedOrder;
-  if (selected === undefined && (commandsBySystem?.size ?? 0) === 0 && schedule.plain) {
-    const runPlainSchedule = () => {
-      for (let index = start; index < end; index++) {
-        const name = order[index] as SystemToken;
-        const record = schedule.systems.get(name);
-        /* istanbul ignore next -- sortedOrder comes from systems Map keys */
-        if (!record) continue;
-        const observation = world[scheduleObservers];
-        observation?.start(schedule.token.name, name.name);
-        let outcome: 'skipped' | 'failed-before-invoke' | 'invoked' | 'failed-invoke' = 'skipped';
-        try {
-          try {
-            invokeSystem(
-              record,
-              name,
-              schedule.token.name,
-              world,
-              EMPTY_QUERY_RESULTS,
-              commandsBySystem,
-              observation,
-            );
-            outcome = 'invoked';
-          } catch (cause) {
-            outcome = 'failed-invoke';
-            throw cause;
-          }
-          if (schedule.suspendIf?.(world))
-            return schedule.sortedOrder.slice(schedule.sortedOrder.indexOf(name) + 1);
-        } finally {
-          observation?.end(schedule.token.name, name.name, outcome);
-        }
-      }
-      if (finalDrain && commandsBySystem !== undefined)
-        drainScheduleCommands(world, schedule.token.name, commandsBySystem);
-      return undefined;
-    };
-    return runPlainSchedule();
-  }
+  const plain = selected === undefined && (commandsBySystem?.size ?? 0) === 0 && schedule.plain;
   const systemToSets = schedule.systemToSets;
 
   // Per-frame set runIf cache (D-5). Discarded at frame end — no cross-frame state.
@@ -607,7 +580,7 @@ function runScheduleBody(
 
   for (let index = start; index < end; index++) {
     const name = order[index] as SystemToken;
-    if (selected && !selected.has(name)) continue;
+    if (!plain && selected && !selected.has(name)) continue;
     const record = schedule.systems.get(name);
     /* istanbul ignore next -- defensive: sortedOrder comes from systems Map keys */
     if (!record) continue;
@@ -615,38 +588,21 @@ function runScheduleBody(
     observation?.start(schedule.token.name, name.name);
     let outcome: 'skipped' | 'failed-before-invoke' | 'invoked' | 'failed-invoke' = 'skipped';
     try {
-      flushPredecessorCommands(
-        schedule.predecessors.get(name),
-        schedule.token.name,
-        world,
-        commandsBySystem,
-      );
-
-      // Lazily initialize the persistent executable queries on first run.
-      if (record.queries === null) {
-        record.queries = record.descriptor.queries.map((descriptor) => {
-          const result = world.query(descriptor);
-          if (!result.ok) throw result.error;
-          return result.value;
-        });
-      }
-      if (!setConditionsPass(name)) continue;
-
-      // ── Run condition (runIf) — evaluated after query preparation, before
-      // query iteration. false -> skip silently (no query, no fn, no cursor advance). ──
-      if (record.descriptor.runIf && !record.descriptor.runIf(world)) {
+      if (
+        !plain &&
+        !prepareSystemRun(schedule, world, name, record, commandsBySystem, setConditionsPass)
+      )
         continue;
-      }
 
-      // ── Layer 3: system execution + Result collection ──
-      // trusted-cast: the descriptor tuple constructed the matching Query tuple above.
       try {
         invokeSystem(
           record,
           name,
           schedule.token.name,
           world,
-          record.queries as Parameters<typeof record.descriptor.fn>[1],
+          plain
+            ? EMPTY_QUERY_RESULTS
+            : (record.queries as Parameters<typeof record.descriptor.fn>[1]),
           commandsBySystem,
           observation,
         );
@@ -655,17 +611,16 @@ function runScheduleBody(
         outcome = 'failed-invoke';
         throw cause;
       }
-      if (schedule.suspendIf?.(world))
-        return schedule.sortedOrder
-          .slice(schedule.sortedOrder.indexOf(name) + 1)
-          .filter((candidate) => selected === undefined || selected.has(candidate));
+      if (schedule.suspendIf?.(world)) {
+        const rest = schedule.sortedOrder.slice(schedule.sortedOrder.indexOf(name) + 1);
+        return selected === undefined ? rest : rest.filter((candidate) => selected.has(candidate));
+      }
     } catch (cause) {
-      if (outcome === 'skipped') outcome = 'failed-before-invoke';
+      if (!plain && outcome === 'skipped') outcome = 'failed-before-invoke';
       throw cause;
     } finally {
       observation?.end(schedule.token.name, name.name, outcome);
     }
-    // void return is treated as successful execution.
   }
 
   if (finalDrain && commandsBySystem !== undefined)

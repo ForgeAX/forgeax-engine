@@ -1,6 +1,6 @@
 import type { AssetLoadError, Result } from '@forgeax/engine-types';
 import { err, ok } from '@forgeax/engine-types';
-import { freezeRuntimePayload } from './immutable-payload.js';
+import { freezeRuntimePayload } from './asset-data.js';
 import { assetLoadCancelled as cancelled, waitForAsset } from './wait-for-asset.js';
 
 interface AssetGraphOptions<
@@ -520,9 +520,7 @@ export class AssetGraph<
         if (!this.forward.has(ref)) continue;
         if (child === undefined) {
           vertex.low = Math.min(vertex.low, visit(ref).low);
-        } else if (child.onStack) {
-          vertex.low = Math.min(vertex.low, child.index);
-        }
+        } else if (child.onStack) vertex.low = Math.min(vertex.low, child.index);
       }
       if (vertex.low !== vertex.index) return vertex;
       const component: string[] = [];

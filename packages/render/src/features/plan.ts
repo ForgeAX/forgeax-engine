@@ -6,9 +6,9 @@ import { deformationRasterExtent } from '../deformation/raster-layout';
 import type { RenderError } from '../errors/render';
 import { isSceneDataTarget, type SceneDataTarget } from '../temporal/scene-data';
 import {
+  featureTextureUsage,
   type RenderFeatureSamplerDescriptor,
   type RenderFeatureTextureDescriptor,
-  validFeatureTexture,
 } from './feature-texture';
 import {
   isRenderFeatureTextureSource,
@@ -16,13 +16,20 @@ import {
 } from './feature-texture-source';
 import {
   isOwnedRenderFeatureProgramData,
+  type RenderFeatureGpuBufferDescriptor,
   type RenderFeatureGpuBufferUsage,
   type RenderFeatureGpuProgramDescriptor,
   type RenderFeatureNativePlanBuilder,
   type RenderFeatureNativePlanToken,
   validRenderFeatureWorkgroups,
 } from './prepared-gpu-work';
-import type { RenderFeaturePipelineDescriptor } from './prepared-graphics';
+import type {
+  RenderFeatureDrawCommand,
+  RenderFeatureIndexDataDescriptor,
+  RenderFeatureIndexedDrawCommand,
+  RenderFeaturePipelineDescriptor,
+  RenderFeatureVertexDataDescriptor,
+} from './prepared-graphics';
 import { type RenderFeatureTemporalStage, validRenderFeatureTemporalStage } from './temporal-stage';
 import {
   isRenderFeatureTextureReference,
@@ -104,6 +111,16 @@ export type RenderFeatureBindingValue =
   | readonly RenderFeatureBindingValue[]
   | { readonly [name: string]: RenderFeatureBindingValue };
 
+/** Fixed world-space sampling range, independent of cameras and GI settings. */
+export interface RenderFeatureSceneSdfDescriptor {
+  readonly origin: readonly [number, number, number];
+  readonly dimensions: readonly [number, number, number];
+  readonly spacing: number;
+  readonly maxDistance: number;
+  readonly maxInstances: number;
+  readonly maxFieldBytes: number;
+}
+
 export type RenderFeatureResourceDeclaration =
   | RenderFeatureFullscreenProgramDeclaration
   | {
@@ -125,6 +142,8 @@ export type RenderFeatureResourceDeclaration =
       readonly allocationKey: string;
       /** Expose this view as a same-frame ordinary material texture source. */
       readonly materialSource?: boolean;
+      /** Keep previously initialized persistent storage available across a graph with no pass using it. */
+      readonly retainWhileUnused?: true;
       readonly descriptor: import('@forgeax/engine-render-graph').GraphTextureDescriptor & {
         readonly size: {
           readonly width: number;
@@ -145,7 +164,7 @@ export type RenderFeatureResourceDeclaration =
       /** Renderer-owned geometric field from this exact composition World. */
       readonly kind: 'scene-sdf';
       readonly name: string;
-      readonly descriptor: import('./scene-sdf').RenderFeatureSceneSdfDescriptor;
+      readonly descriptor: RenderFeatureSceneSdfDescriptor;
     }
   | {
       readonly kind: 'compute-program';
@@ -159,21 +178,7 @@ export type RenderFeatureResourceDeclaration =
       readonly name: string;
       readonly program: RenderFeaturePipelineDescriptor;
     }
-  | {
-      readonly kind: 'buffer';
-      readonly name: string;
-      /** Replace storage transactionally when its committed content identity changes. */
-      readonly allocationKey?: string;
-      readonly size: number;
-      readonly usage: readonly RenderFeatureGpuBufferUsage[];
-      readonly data?: ArrayBufferView;
-      readonly initialization?: RenderFeatureGpuBufferInitialization;
-      /** Ordered writes to disjoint or deliberately overlapping buffer ranges. */
-      readonly uploads?: readonly {
-        readonly offset: number;
-        readonly data: ArrayBufferView;
-      }[];
-    }
+  | ({ readonly kind: 'buffer'; readonly name: string } & RenderFeatureGpuBufferDescriptor)
   | {
       /** A resident generation-owned resource supplied by a render-owned provider. */
       readonly kind: 'prepared-gpu-resource';
@@ -216,38 +221,14 @@ export type RenderFeatureResourceDeclaration =
       readonly values: Readonly<Record<string, RenderFeatureBindingValue>>;
       readonly logicalTargets?: Readonly<Record<string, string>>;
     }
-  | {
+  | ({
       readonly kind: 'vertex-data';
       readonly name: string;
-      readonly layout: string;
-      readonly data: ArrayBufferView | readonly number[];
-      readonly buffer?: never;
-    }
-  | {
-      readonly kind: 'vertex-data';
-      readonly name: string;
-      readonly layout: string;
-      readonly buffer: string;
-      readonly offset?: number;
-      readonly size?: number;
-      readonly data?: never;
-    }
-  | {
+    } & RenderFeatureVertexDataDescriptor<string>)
+  | ({
       readonly kind: 'index-data';
       readonly name: string;
-      readonly format: 'uint16' | 'uint32';
-      readonly data: Uint16Array | Uint32Array;
-      readonly buffer?: never;
-    }
-  | {
-      readonly kind: 'index-data';
-      readonly name: string;
-      readonly format: 'uint16' | 'uint32';
-      readonly buffer: string;
-      readonly offset?: number;
-      readonly size?: number;
-      readonly data?: never;
-    };
+    } & RenderFeatureIndexDataDescriptor<string>);
 
 /** Renderer-owned once-per-frame scene captures; only frame-scoped work may declare them. */
 export type RenderFeatureSceneResource = Extract<
@@ -283,21 +264,8 @@ export type RenderFeatureDispatch =
     };
 
 export type RenderFeatureDraw =
-  | {
-      readonly kind: 'draw';
-      readonly vertexCount: number;
-      readonly instanceCount: number;
-      readonly firstVertex?: number;
-      readonly firstInstance?: number;
-    }
-  | {
-      readonly kind: 'draw-indexed';
-      readonly indexCount: number;
-      readonly instanceCount: number;
-      readonly firstIndex?: number;
-      readonly baseVertex?: number;
-      readonly firstInstance?: number;
-    }
+  | ({ readonly kind: 'draw' } & RenderFeatureDrawCommand)
+  | ({ readonly kind: 'draw-indexed' } & RenderFeatureIndexedDrawCommand)
   | {
       readonly kind: 'draw-indirect' | 'draw-indexed-indirect';
       readonly resource: string;
@@ -821,35 +789,47 @@ function cloneSignatureBytes(
   return { kind: 'bytes', bytes: new Uint8Array(bytes) };
 }
 
+function cloneCopyOnWriteArray<S, T>(
+  getLength: () => number,
+  previous: readonly T[] | undefined,
+  read: (index: number) => S,
+  cloneItem: (item: S, prior: T | undefined) => T,
+): readonly T[] {
+  const initialLength = getLength();
+  let values: T[] | undefined =
+    previous === undefined || previous.length !== getLength()
+      ? new Array(initialLength)
+      : undefined;
+  for (let index = 0; index < getLength(); index += 1) {
+    const prior = previous?.[index];
+    const next = cloneItem(read(index), prior);
+    if (values === undefined && next !== prior) {
+      values = new Array(initialLength);
+      for (let prefix = 0; prefix < index; prefix += 1) values[prefix] = previous?.[prefix] as T;
+    }
+    if (values !== undefined) values[index] = next;
+  }
+  return values === undefined && previous !== undefined ? previous : Object.freeze(values ?? []);
+}
+
 function cloneSignatureArray(
   value: readonly unknown[],
   previous: RenderFeaturePlanSignatureNode | undefined,
   frameData: SignatureFrameData,
   ownedStringTokens: OwnedStringTokens | undefined,
 ): RenderFeaturePlanSignatureNode {
-  const initialLength = value.length;
   const previousValues = previous?.kind === 'array' ? previous.values : undefined;
-  let values: (RenderFeaturePlanSignatureNode | undefined)[] | undefined =
-    previousValues === undefined || previousValues.length !== value.length
-      ? new Array(initialLength)
-      : undefined;
-  for (let index = 0; index < value.length; index += 1) {
-    const child = value[index];
-    const prior = previousValues?.[index];
-    const next =
+  const values = cloneCopyOnWriteArray<unknown, RenderFeaturePlanSignatureNode | undefined>(
+    () => value.length,
+    previousValues,
+    (index) => value[index],
+    (child, prior) =>
       child === undefined
         ? undefined
-        : cloneSignatureNode(child, prior, frameData, ownedStringTokens);
-    if (values === undefined && next !== prior) {
-      values = new Array(initialLength);
-      // The source can shrink from a getter: only visited rows belong to
-      // this projection; its unvisited suffix must remain holes.
-      for (let prefix = 0; prefix < index; prefix += 1) values[prefix] = previousValues?.[prefix];
-    }
-    if (values !== undefined) values[index] = next;
-  }
-  if (values === undefined && previous?.kind === 'array') return previous;
-  return Object.freeze({ kind: 'array', values: Object.freeze(values ?? []) });
+        : cloneSignatureNode(child, prior, frameData, ownedStringTokens),
+  );
+  if (values === previousValues && previous?.kind === 'array') return previous;
+  return Object.freeze({ kind: 'array', values });
 }
 
 /** Frame payload fields that are upload evidence rather than signature topology. */
@@ -994,21 +974,42 @@ function fullscreenProgramTopology(resource: RenderFeatureFullscreenProgramDecla
   };
 }
 
-function signatureResourceValue(resource: RenderFeatureResourceDeclaration): unknown {
+function signatureResourceValue(
+  resource: RenderFeatureResourceDeclaration,
+  metrics?: RenderFeaturePlanSignatureMetrics,
+  normalizePrepared = false,
+): unknown {
   if (resource.kind === 'fullscreen-program') return fullscreenProgramTopology(resource);
   if (resource.kind === 'scene-depth') return { ...resource, camera: undefined };
-  if (resource.kind !== 'buffer') return resource;
-  // Match resourceTopology exactly: buffer payloads are upload evidence, not
-  // topology identity, while usage order is canonicalized before comparison.
-  const { uploads: _uploads, initialization, ...descriptor } = resource;
-  return {
-    ...descriptor,
-    ...(initialization === undefined
-      ? {}
-      : { initialization: bufferInitializationTopology(initialization) }),
-    usage: [...resource.usage].sort(compareStableKeys),
-    data: undefined,
-  };
+  if (resource.kind === 'buffer') {
+    if (metrics !== undefined && resource.data !== undefined)
+      metrics.typedArrayBytes += resource.data.byteLength;
+    // Buffer payloads are upload evidence, not topology identity; canonicalize usage order.
+    const { uploads: _uploads, initialization, ...descriptor } = resource;
+    return {
+      ...descriptor,
+      ...(initialization === undefined
+        ? {}
+        : { initialization: bufferInitializationTopology(initialization) }),
+      usage: [...resource.usage].sort(compareStableKeys),
+      data: undefined,
+    };
+  }
+  if (normalizePrepared && resource.kind === 'prepared-gpu-resource') {
+    const { acquireResidencyLease: _acquireResidencyLease, ...descriptor } = resource;
+    return {
+      ...descriptor,
+      resource:
+        resource.resource.kind === 'buffer'
+          ? {
+              kind: 'buffer',
+              size: resource.resource.size,
+              usage: [...(resource.resource.usage ?? [])].sort(compareStableKeys),
+            }
+          : { kind: resource.resource.kind },
+    };
+  }
+  return resource;
 }
 
 /** Initialization bytes are upload evidence; only their owner version affects topology. */
@@ -1018,6 +1019,12 @@ function bufferInitializationTopology(
   return { version: initialization.version, byteLength: initialization.byteLength };
 }
 
+function omitEnabled<T extends { readonly enabled?: boolean | undefined }>(item: T): unknown {
+  if (!Object.hasOwn(item, 'enabled')) return item;
+  const { enabled: _enabled, ...command } = item;
+  return command;
+}
+
 function signaturePassValue(pass: RenderFeaturePassDeclaration): unknown {
   if (pass.kind === 'deformation-texture') {
     const { pose: _pose, ...topology } = pass;
@@ -1025,14 +1032,7 @@ function signaturePassValue(pass: RenderFeaturePassDeclaration): unknown {
   }
   if (pass.kind === 'copy') {
     const { enabled: _enabled, copies, ...topology } = pass;
-    return {
-      ...topology,
-      copies: copies.map((copy) => {
-        if (!Object.hasOwn(copy, 'enabled')) return copy;
-        const { enabled: _enabled, ...command } = copy;
-        return command;
-      }),
-    };
+    return { ...topology, copies: copies.map(omitEnabled) };
   }
   if (pass.kind === 'compute') {
     const { enabled: _enabled, dispatches, ...topology } = pass;
@@ -1047,14 +1047,7 @@ function signaturePassValue(pass: RenderFeaturePassDeclaration): unknown {
   }
   if (pass.kind === 'raster' || pass.kind === 'shadow-caster') {
     const { enabled: _enabled, draws, ...topology } = pass;
-    return {
-      ...topology,
-      draws: draws.map((draw) => {
-        if (!Object.hasOwn(draw, 'enabled')) return draw;
-        const { enabled: _enabled, ...command } = draw;
-        return command;
-      }),
-    };
+    return { ...topology, draws: draws.map(omitEnabled) };
   }
   return pass;
 }
@@ -1097,48 +1090,21 @@ function cloneSignatureSnapshot(
   metrics?: RenderFeatureSignatureTokenReuseMetrics,
 ): RenderFeaturePlanSignatureSnapshot {
   let ownedStringTokens: OwnedStringTokens | undefined;
-  function captureResourceSignatures(): readonly RenderFeaturePlanSignatureNode[] {
-    const initialLength = plan.resources.length;
-    let resources: RenderFeaturePlanSignatureNode[] | undefined =
-      previous === undefined || previous.resources.length !== initialLength
-        ? new Array(initialLength)
-        : undefined;
-    for (let index = 0; index < plan.resources.length; index += 1) {
-      const resource = plan.resources[index] as RenderFeatureResourceDeclaration;
-      // The public resource can have getters or be a Proxy. Choosing evidence
-      // by a speculative name read changes its original observation/error order.
-      const prior = previous?.resources[index];
-      let next: RenderFeaturePlanSignatureNode;
-      if (prior !== undefined && equalResourceNode(resource, prior)) {
-        next = prior;
-      } else {
-        // Buffer `data` is deliberately outside topology identity, so avoid
-        // materialising its normalized spread object on the common upload-only
-        // update path.  Changed declarations still share equal descendants.
-        if (reuseStringTokens) ownedStringTokens ??= ownedStringTokenReuse(metrics);
-        next = cloneResourceSignature(resource, prior, ownedStringTokens);
-      }
-      if (resources === undefined && next !== prior) {
-        resources = new Array(initialLength);
-        for (let prefix = 0; prefix < index; prefix += 1)
-          resources[prefix] = previous?.resources[prefix] as RenderFeaturePlanSignatureNode;
-      }
-      if (resources !== undefined) resources[index] = next;
-    }
-    const nextResources =
-      resources === undefined && previous !== undefined
-        ? previous.resources
-        : Object.freeze(resources ?? []);
-    return nextResources;
-  }
-  const nextResources = captureResourceSignatures();
+  const nextResources = cloneCopyOnWriteArray(
+    () => plan.resources.length,
+    previous?.resources,
+    (index) => plan.resources[index] as RenderFeatureResourceDeclaration,
+    (resource, prior) => {
+      if (prior !== undefined && equalResourceNode(resource, prior)) return prior;
+      if (reuseStringTokens) ownedStringTokens ??= ownedStringTokenReuse(metrics);
+      return cloneResourceSignature(resource, prior, ownedStringTokens);
+    },
+  );
   let nextPasses = previous?.passes;
-  // Host hits only compare existing evidence. Defer its token table and pass
-  // projection until there is changed work; generic capture retains its reads.
   if (
     !reuseStringTokens ||
     nextPasses === undefined ||
-    !equalSignaturePasses(plan.passes, nextPasses)
+    !equalSignaturePasses(() => plan.passes, nextPasses, true)
   ) {
     if (reuseStringTokens) ownedStringTokens ??= ownedStringTokenReuse(metrics);
     nextPasses = cloneSignatureNode(plan.passes, nextPasses, 'passes', ownedStringTokens);
@@ -1204,23 +1170,10 @@ function equalSignatureNode(
     return false;
   }
   const source = value as Readonly<Record<string, unknown>>;
-  const payloadKey =
-    frameData === 'draws' || frameData === 'copies'
-      ? 'enabled'
-      : frameData === 'dispatches' && source.kind === 'direct'
-        ? 'workgroups'
-        : undefined;
-  // Avoid allocating Object.keys(source) on every frame. The snapshot keeps
-  // the canonical key order, so an own-property count plus direct lookups is
-  // equivalent while leaving the hot validation path allocation-free.
-  let ownKeyCount = 0;
-  for (const key in source) {
-    if (key !== payloadKey && Object.hasOwn(source, key)) ownKeyCount += 1;
-  }
-  if (ownKeyCount !== snapshot.keys.length) return false;
+  const payloadKey = signaturePayloadKey(frameData, source);
+  if (!hasSignatureKeySet(source, snapshot.keys, payloadKey)) return false;
   for (let index = 0; index < snapshot.keys.length; index += 1) {
     const key = snapshot.keys[index] as string;
-    if (!Object.hasOwn(source, key)) return false;
     if (
       !equalSignatureNode(source[key], snapshot.values[index] as RenderFeaturePlanSignatureNode)
     ) {
@@ -1350,14 +1303,8 @@ function equalResourceNode(resource: unknown, snapshot: RenderFeaturePlanSignatu
       if (
         !equalSignatureNode(
           comparableChild,
-          snapshotValues[snapshotIndex] as RenderFeaturePlanSignatureNode,
-          kind === 'copy' && key === 'copies'
-            ? 'copies'
-            : kind === 'compute' && key === 'dispatches'
-              ? 'dispatches'
-              : (kind === 'raster' || kind === 'shadow-caster') && key === 'draws'
-                ? 'draws'
-                : false,
+          next,
+          passChildFrameData(kind, key) as false | 'dispatches' | 'draws' | 'copies',
         )
       ) {
         return false;
@@ -1401,25 +1348,20 @@ export function renderFeaturePlanSignatureSnapshotEquals(
       return false;
     }
   }
-  // The public checker observes the top-level accessor at every original
-  // length/item read; only Host capture holds one array for its comparison.
-  if (snapshot.passes.kind !== 'array' || plan.passes.length !== snapshot.passes.values.length)
-    return false;
-  for (let index = 0; index < plan.passes.length; index += 1) {
-    const pass = snapshot.passes.values[index];
-    if (pass === undefined || !equalResourceNode(plan.passes[index], pass)) return false;
-  }
-  return true;
+  return equalSignaturePasses(() => plan.passes, snapshot.passes, false);
 }
 
 function equalSignaturePasses(
-  passes: readonly RenderFeaturePassDeclaration[],
+  getPasses: () => readonly RenderFeaturePassDeclaration[],
   snapshot: RenderFeaturePlanSignatureNode,
+  cacheArray: boolean,
 ): boolean {
-  if (snapshot.kind !== 'array' || passes.length !== snapshot.values.length) return false;
-  for (let index = 0; index < passes.length; index += 1) {
+  const cached = cacheArray ? getPasses() : undefined;
+  const read = () => cached ?? getPasses();
+  if (snapshot.kind !== 'array' || read().length !== snapshot.values.length) return false;
+  for (let index = 0; index < read().length; index += 1) {
     const pass = snapshot.values[index];
-    if (pass === undefined || !equalResourceNode(passes[index], pass)) return false;
+    if (pass === undefined || !equalResourceNode(read()[index], pass)) return false;
   }
   return true;
 }
@@ -1498,43 +1440,6 @@ function appendStable(
   parts.push(JSON.stringify(value) ?? 'undefined');
 }
 
-function resourceTopology(
-  resource: RenderFeatureResourceDeclaration,
-  metrics?: RenderFeaturePlanSignatureMetrics,
-): unknown {
-  if (resource.kind === 'fullscreen-program') return fullscreenProgramTopology(resource);
-  if (resource.kind === 'scene-depth') return { ...resource, camera: undefined };
-  if (resource.kind === 'buffer') {
-    if (metrics !== undefined && resource.data !== undefined) {
-      metrics.typedArrayBytes += resource.data.byteLength;
-    }
-    const { uploads: _uploads, initialization, ...descriptor } = resource;
-    return {
-      ...descriptor,
-      ...(initialization === undefined
-        ? {}
-        : { initialization: bufferInitializationTopology(initialization) }),
-      usage: [...resource.usage].sort(),
-      data: undefined,
-    };
-  }
-  if (resource.kind === 'prepared-gpu-resource') {
-    const { acquireResidencyLease: _acquireResidencyLease, ...descriptor } = resource;
-    return {
-      ...descriptor,
-      resource:
-        resource.resource.kind === 'buffer'
-          ? {
-              kind: 'buffer',
-              size: resource.resource.size,
-              usage: [...(resource.resource.usage ?? [])].sort(),
-            }
-          : { kind: resource.resource.kind },
-    };
-  }
-  return resource;
-}
-
 /** Canonical signature used by typed-graph topology and last-known-good swap. */
 export function renderFeaturePlanSignature(
   plan: RenderFeatureWorkPlan,
@@ -1544,7 +1449,7 @@ export function renderFeaturePlanSignature(
   const signature = stable(
     {
       ...(plan.placement === undefined ? {} : { placement: plan.placement }),
-      resources: plan.resources.map((resource) => resourceTopology(resource, metrics)),
+      resources: plan.resources.map((resource) => signatureResourceValue(resource, metrics, true)),
       ...(plan.submission === undefined ? {} : { submission: plan.submission }),
       passes: plan.passes.map(signaturePassValue),
     },
@@ -1805,7 +1710,7 @@ function validPlanResource(
     !isRenderFeatureTextureSource(resource.source)
   )
     return false;
-  if (resource.kind === 'texture' && !validFeatureTexture(resource)) return false;
+  if (resource.kind === 'texture' && featureTextureUsage(resource) === 0) return false;
   if (resource.kind === 'graphics-bindings' && !validGraphicsBufferSlots(resource, resources))
     return false;
   if (resource.kind === 'scene-depth' && !validSceneDepthCamera(resource.camera)) return false;
@@ -2102,6 +2007,8 @@ function validGraphTextureResource(
   const { descriptor } = resource;
   if (
     !validName(resource.allocationKey) ||
+    (resource.retainWhileUnused !== undefined &&
+      (resource.retainWhileUnused !== true || descriptor.lifetime !== 'persistent')) ||
     !Number.isInteger(descriptor.size.width) ||
     descriptor.size.width <= 0 ||
     !Number.isInteger(descriptor.size.height) ||

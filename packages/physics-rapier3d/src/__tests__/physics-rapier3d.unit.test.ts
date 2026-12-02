@@ -1427,8 +1427,6 @@ describe('incremental physics ECS reconciliation', () => {
     const body = rapierBodyFor(pw, entity);
     // biome-ignore lint/suspicious/noExplicitAny: test-only inspection of the backend receipt cache.
     const receipts = (pw as any).kccCache as Map<number, unknown>;
-    // biome-ignore lint/suspicious/noExplicitAny: test-only inspection of the backend receipt cache.
-    const offsets = (pw as any).kccOffsets as Map<number, number>;
     const receipt = receipts.get(entity);
     const removeEntitySpy = vi.spyOn(pw, 'removeEntity');
     const ensureBodySpy = vi.spyOn(pw, 'ensureBody');
@@ -1440,7 +1438,9 @@ describe('incremental physics ECS reconciliation', () => {
     expect(removeEntitySpy).not.toHaveBeenCalled();
     expect(ensureBodySpy).not.toHaveBeenCalled();
     expect(receipts.get(entity)).not.toBe(receipt);
-    expect(offsets.get(entity)).toBeCloseTo(0.5, 5);
+    expect(
+      pw.getKinematicControllerStates().find((row) => row.entity === entity)?.offset,
+    ).toBeCloseTo(0.5, 5);
   });
 
   it('rebuilds the cached character controller receipt from a same-tick remove and add', async () => {
@@ -1463,8 +1463,6 @@ describe('incremental physics ECS reconciliation', () => {
     const body = rapierBodyFor(pw, entity);
     // biome-ignore lint/suspicious/noExplicitAny: test-only inspection of the backend receipt cache.
     const receipts = (pw as any).kccCache as Map<number, unknown>;
-    // biome-ignore lint/suspicious/noExplicitAny: test-only inspection of the backend receipt cache.
-    const offsets = (pw as any).kccOffsets as Map<number, number>;
     const receipt = receipts.get(entity);
     const removeEntitySpy = vi.spyOn(pw, 'removeEntity');
     const ensureBodySpy = vi.spyOn(pw, 'ensureBody');
@@ -1482,7 +1480,9 @@ describe('incremental physics ECS reconciliation', () => {
     expect(removeEntitySpy).not.toHaveBeenCalled();
     expect(ensureBodySpy).not.toHaveBeenCalled();
     expect(receipts.get(entity)).not.toBe(receipt);
-    expect(offsets.get(entity)).toBeCloseTo(0.4, 5);
+    expect(
+      pw.getKinematicControllerStates().find((row) => row.entity === entity)?.offset,
+    ).toBeCloseTo(0.4, 5);
   });
 
   it('keeps the cached character controller receipt for grounded-only writes', async () => {

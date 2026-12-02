@@ -25,7 +25,6 @@ import type {
 } from '@forgeax/engine-rhi';
 import type { Result } from '@forgeax/engine-types';
 import { ok } from '@forgeax/engine-types';
-import { INITIAL_VERTEX_CAPACITY, MAX_VERTEX_CAPACITY, VERTEX_STRIDE_BYTES } from './constants';
 import type { DebugDrawError } from './errors';
 import {
   bufferAllocationFailed,
@@ -33,9 +32,19 @@ import {
   pipelineCreateFailed,
   viewProjRequired,
 } from './errors';
-import { DEBUG_OVERLAY_SHADER } from './shader';
-import { DebugDrawSource, normalizeCapacity } from './source';
-import type { DebugDraw as DebugDrawInterface, DebugDrawOptions } from './types';
+import {
+  DEBUG_OVERLAY_SHADER,
+  type DebugDraw as DebugDrawInterface,
+  type DebugDrawOptions,
+  DebugDrawSource,
+  INITIAL_VERTEX_CAPACITY,
+  MAX_VERTEX_CAPACITY,
+  normalizeCapacity,
+  VERTEX_STRIDE_BYTES,
+} from './source';
+
+const _uniformF32 = new Float32Array(16);
+const _uniformU8 = new Uint8Array(_uniformF32.buffer);
 
 // ==========================================================================
 // Internal helpers
@@ -140,42 +149,36 @@ export class DebugDraw extends DebugDrawSource implements DebugDrawInterface {
     return true;
   }
 
-  // -- flush (w13) --
+  private preflight(viewProj: Mat4): Result<boolean, DebugDrawError> {
+    if (this.resources === undefined) return flushedAfterDestroy();
+    if (viewProj === undefined || viewProj === null) return viewProjRequired();
+    if (this.stagingLen === 0) {
+      this.lastFlushedVertexCount = 0;
+      return ok(false);
+    }
+    return ok(true);
+  }
 
   flush(
     encoder: RhiCommandEncoder,
     view: TextureView,
     viewProj: Mat4,
   ): Result<void, DebugDrawError> {
-    if (this.resources === undefined) return flushedAfterDestroy();
-    if (viewProj === undefined || viewProj === null) return viewProjRequired();
-    if (this.stagingLen === 0) {
-      this.lastFlushedVertexCount = 0;
-      return ok(undefined as void);
-    }
-
-    // Begin render pass with loadOp='load' to preserve scene content.
-    // When depthMode is 'less-equal', a depthStencilAttachment is required
-    // matching the PSO's depth format. The caller must provide depthView
-    // for less-equal mode; without it, the render pass will fail validation.
+    const ready = this.preflight(viewProj);
+    if (!ready.ok || !ready.value) return ready.ok ? ok(undefined as void) : ready;
     const passDesc: RenderPassDescriptor = {
-      colorAttachments: [
-        {
-          view,
-          loadOp: 'load',
-          storeOp: 'store',
-        },
-      ],
+      colorAttachments: [{ view, loadOp: 'load', storeOp: 'store' }],
+      ...(this.depthView !== null
+        ? {
+            depthStencilAttachment: {
+              view: this.depthView,
+              depthLoadOp: 'load' as const,
+              depthStoreOp: 'store' as const,
+            },
+          }
+        : {}),
     };
-    if (this.depthView !== null) {
-      passDesc.depthStencilAttachment = {
-        view: this.depthView,
-        depthLoadOp: 'load',
-        depthStoreOp: 'store',
-      };
-    }
     const pass = encoder.beginRenderPass(passDesc);
-
     const encoded = this.encode(pass, viewProj);
     pass.end();
     return encoded;
@@ -186,26 +189,18 @@ export class DebugDraw extends DebugDrawSource implements DebugDrawInterface {
     viewProj: Mat4,
     colorFormat?: TextureFormat,
   ): Result<void, DebugDrawError> {
-    const resources = this.resources;
-    if (resources === undefined) return flushedAfterDestroy();
-    if (viewProj === undefined || viewProj === null) return viewProjRequired();
-    if (this.stagingLen === 0) {
-      this.lastFlushedVertexCount = 0;
-      return ok(undefined as void);
-    }
+    const ready = this.preflight(viewProj);
+    if (!ready.ok || !ready.value) return ready.ok ? ok(undefined as void) : ready;
+    const resources = this.resources as DebugDrawResources;
     const resolved = this.pipelineFor(resources.pipeline, colorFormat);
     if (!resolved.ok) return resolved;
-    const pipeline = resolved.value;
-
     const batch = this.take();
     if (batch === null) return ok(undefined as void);
     const { vbo, uniformBuffer: uniformBuf, bindGroup } = resources;
     this.rhiDevice.queue.writeBuffer(vbo, 0, batch.bytes, 0, batch.bytes.byteLength);
-    const uniformData = new Float32Array(16);
-    for (let i = 0; i < 16; i++) uniformData[i] = viewProj[i] as number;
-    this.rhiDevice.queue.writeBuffer(uniformBuf, 0, new Uint8Array(uniformData.buffer), 0, 64);
-
-    pass.setPipeline(pipeline);
+    for (let i = 0; i < 16; i++) _uniformF32[i] = viewProj[i] as number;
+    this.rhiDevice.queue.writeBuffer(uniformBuf, 0, _uniformU8, 0, 64);
+    pass.setPipeline(resolved.value);
     pass.setBindGroup(0, bindGroup);
     pass.setVertexBuffer(0, vbo);
     pass.draw(batch.vertexCount);
@@ -272,10 +267,7 @@ export class DebugDraw extends DebugDrawSource implements DebugDrawInterface {
 export async function createDebugDraw(
   opts: DebugDrawOptions,
 ): Promise<Result<DebugDraw, DebugDrawError>> {
-  const device = opts.device;
-  const fmt = opts.format ?? 'bgra8unorm';
-  const depthFormat = opts.depthFormat;
-  const depthMode = opts.depthMode ?? 'always';
+  const { device, depthFormat, format: fmt = 'bgra8unorm', depthMode = 'always' } = opts;
   const maxCap = normalizeCapacity(
     opts.maxVertexCapacity ?? MAX_VERTEX_CAPACITY,
     MAX_VERTEX_CAPACITY,
@@ -287,20 +279,16 @@ export async function createDebugDraw(
     ),
     maxCap,
   );
-
-  // Allocate GPU vertex buffer
-  // GPUBufferUsage.COPY_DST=8, VERTEX=32
   const vboByteSize = initialCap * VERTEX_STRIDE_BYTES;
   const vboResult = device.createBuffer({
     size: vboByteSize,
-    usage: 8 | 32, // COPY_DST | VERTEX
+    usage: 8 | 32,
     label: 'debug-draw-vbo',
   });
-  if (!vboResult.ok) {
+  if (!vboResult.ok)
     return bufferAllocationFailed(
       `createBuffer(COPY_DST|VERTEX, ${vboByteSize}B): ${vboResult.error.code}`,
     );
-  }
   const vbo = vboResult.value;
   let uniformBuf: Buffer | undefined;
   let transferred = false;
@@ -310,57 +298,38 @@ export async function createDebugDraw(
       usage: 64 | 8,
       label: 'debug-draw-uniform',
     });
-    if (!uniformBufResult.ok) {
+    if (!uniformBufResult.ok)
       return bufferAllocationFailed(
         `createBuffer(UNIFORM|COPY_DST, 64B): ${uniformBufResult.error.code}`,
       );
-    }
     uniformBuf = uniformBufResult.value;
-
-    // Compile WGSL shader modules via injected factory
     const vsResult = await opts.createShaderModule(device, {
       label: 'debug-draw-vs',
       code: DEBUG_OVERLAY_SHADER.vertexWgsl,
     });
-    if (!vsResult.ok) {
+    if (!vsResult.ok)
       return pipelineCreateFailed(`createShaderModule(vertex): ${vsResult.error.code}`);
-    }
-    const vsModule = vsResult.value;
-
     const fsResult = await opts.createShaderModule(device, {
       label: 'debug-draw-fs',
       code: DEBUG_OVERLAY_SHADER.fragmentWgsl,
     });
-    if (!fsResult.ok) {
+    if (!fsResult.ok)
       return pipelineCreateFailed(`createShaderModule(fragment): ${fsResult.error.code}`);
-    }
-    const fsModule = fsResult.value;
-
     const bglResult = device.createBindGroupLayout({
       label: 'debug-draw-bind-group-layout',
-      entries: [
-        {
-          binding: 0,
-          visibility: 1,
-          buffer: { type: 'uniform', minBindingSize: 64 },
-        },
-      ],
+      entries: [{ binding: 0, visibility: 1, buffer: { type: 'uniform', minBindingSize: 64 } }],
     });
-    if (!bglResult.ok) {
+    if (!bglResult.ok)
       return pipelineCreateFailed(`createBindGroupLayout: ${bglResult.error.code}`);
-    }
-
     const pipelineLayoutResult = device.createPipelineLayout({
       label: 'debug-draw-pipeline-layout',
       bindGroupLayouts: [bglResult.value],
     });
-    if (!pipelineLayoutResult.ok) {
+    if (!pipelineLayoutResult.ok)
       return pipelineCreateFailed(`createPipelineLayout: ${pipelineLayoutResult.error.code}`);
-    }
+    const vsModule = vsResult.value;
+    const fsModule = fsResult.value;
 
-    // Build render pipeline descriptor.
-    // For 'always' mode: no depthStencil — the overlay draws on top regardless of depth.
-    // For 'less-equal' mode: depthStencil included so the overlay respects scene depth.
     const depthStencil: RenderPipelineDescriptor['depthStencil'] =
       depthMode === 'less-equal'
         ? {

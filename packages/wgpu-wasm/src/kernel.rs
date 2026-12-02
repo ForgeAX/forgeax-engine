@@ -5,120 +5,34 @@
 
 use crate::rhi::{lookup_device, lookup_texture_view};
 use forgeax_render_kernel_core::cull::CullParams;
-use forgeax_render_kernel_core::scene::{MaterialMeta, MeshMeta};
+use forgeax_render_kernel_core::scene::{MaterialMeta, MeshMeta, SubmeshRange};
 use forgeax_render_kernel_core::{KernelCoreError, RenderKernelCore};
 use forgeax_render_kernel_wgpu::types::{
-    NativeBufferDesc, NativeColorTargetDesc, NativeDepthStencilDesc, NativeKernelError,
-    NativeMaterialDesc, NativeMeshDesc, NativeSamplerDesc, NativeShaderProgramDesc,
-    NativeSubmeshDesc, NativeTextureDesc, NativeVertexAttribute, NativeVertexBufferLayout,
+    NativeBlendState, NativeBufferDesc, NativeColorTargetDesc, NativeDepthStencilDesc,
+    NativeKernelError, NativeMaterialDesc, NativeMeshDesc, NativeSamplerDesc,
+    NativeShaderProgramDesc, NativeSubmeshDesc, NativeTextureDesc, NativeVertexBufferLayout,
 };
 use forgeax_render_kernel_wgpu::WgpuKernelExecutor;
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct JsColorTargetDesc {
-    format: String,
-    #[serde(default)]
-    blend_mode: Option<String>,
-    #[serde(default)]
-    write_mask: Option<u32>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct JsDepthStencilDesc {
-    format: String,
-    #[serde(default)]
-    depth_write_enabled: Option<bool>,
-    #[serde(default)]
-    depth_compare: Option<String>,
-    #[serde(default)]
-    depth_bias: Option<i32>,
-    #[serde(default)]
-    depth_bias_slope_scale: Option<f32>,
-    #[serde(default)]
-    depth_bias_clamp: Option<f32>,
-}
-
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct JsExtraPipelineState {
     #[serde(default)]
-    color_targets: Vec<JsColorTargetDesc>,
+    color_targets: Vec<NativeColorTargetDesc>,
     #[serde(default)]
-    depth_stencil: Option<JsDepthStencilDesc>,
+    depth_stencil: Option<NativeDepthStencilDesc>,
+    #[serde(default)]
+    blend_state: Option<NativeBlendState>,
     #[serde(default)]
     cull_mode: Option<String>,
     #[serde(default)]
     front_face: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct JsVertexAttribute {
-    format: String,
-    offset: u64,
-    shader_location: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct JsVertexBufferLayout {
-    array_stride: u64,
-    step_mode: Option<String>,
-    attributes: Vec<JsVertexAttribute>,
-}
-
 fn map_core_err(e: KernelCoreError) -> JsValue {
-    let code = match e {
-        KernelCoreError::Handle(h) => match h {
-            forgeax_render_kernel_core::handles::HandleError::Invalid => "kernel-handle-invalid",
-            forgeax_render_kernel_core::handles::HandleError::StaleGeneration => {
-                "kernel-handle-stale-generation"
-            }
-            forgeax_render_kernel_core::handles::HandleError::AlreadyDestroyed => {
-                "kernel-handle-already-destroyed"
-            }
-            forgeax_render_kernel_core::handles::HandleError::CapacityExceeded => {
-                "kernel-budget-exceeded"
-            }
-        },
-        KernelCoreError::Delta(d) => match d {
-            forgeax_render_kernel_core::scene::DeltaError::MalformedHeader
-            | forgeax_render_kernel_core::scene::DeltaError::MalformedPayload => {
-                "kernel-delta-malformed"
-            }
-            forgeax_render_kernel_core::scene::DeltaError::VersionMismatch => {
-                "kernel-protocol-version-mismatch"
-            }
-            forgeax_render_kernel_core::scene::DeltaError::BaseMismatch => {
-                "kernel-delta-base-mismatch"
-            }
-            forgeax_render_kernel_core::scene::DeltaError::InvalidHandle(_) => {
-                "kernel-handle-invalid"
-            }
-        },
-        KernelCoreError::Plan(p) => match p {
-            forgeax_render_kernel_core::planner::PlanError::MalformedStream => {
-                "kernel-command-stream-malformed"
-            }
-            forgeax_render_kernel_core::planner::PlanError::PassResourceConflict => {
-                "kernel-pass-resource-conflict"
-            }
-            forgeax_render_kernel_core::planner::PlanError::TempTextureOutOfScope => {
-                "kernel-temp-texture-out-of-scope"
-            }
-            forgeax_render_kernel_core::planner::PlanError::InvalidCullHandle => {
-                "kernel-handle-invalid"
-            }
-        },
-        KernelCoreError::FrameNotActive | KernelCoreError::FrameAlreadyActive => {
-            "kernel-command-stream-malformed"
-        }
-    };
-    JsValue::from_str(code)
+    JsValue::from_str(e.code())
 }
 
 fn read_forgeax_token(js: &JsValue) -> Option<u32> {
@@ -241,6 +155,35 @@ impl WasmWgpuRenderKernel {
         self.executor
             .create_mesh(id, &desc, vertex_data, index_data.as_deref());
         Ok(id)
+    }
+
+    pub fn set_mesh_submeshes(&mut self, id: u32, packed: &[u32]) -> Result<(), JsValue> {
+        let count = packed.len() / 5;
+        let mut ranges = Vec::with_capacity(count);
+        for i in 0..count {
+            let b = i * 5;
+            ranges.push(SubmeshRange {
+                first_index: packed[b],
+                index_count: packed[b + 1],
+                base_vertex: packed[b + 2] as i32,
+                first_vertex: packed[b + 3],
+                vertex_count: packed[b + 4],
+            });
+        }
+        let mesh = self
+            .core
+            .scene
+            .meshes
+            .get_mut(id)
+            .map_err(|e| JsValue::from_str(&format!("{e:?}")))?;
+        mesh.submeshes = ranges;
+        Ok(())
+    }
+
+    pub fn update_mesh_vertices(&mut self, id: u32, vertex_data: &[u8]) -> Result<(), JsValue> {
+        self.executor
+            .update_mesh_vertices(id, vertex_data)
+            .map_err(map_exec_err)
     }
 
     pub fn destroy_mesh(&mut self, id: u32) {
@@ -402,26 +345,8 @@ impl WasmWgpuRenderKernel {
             _ => JsExtraPipelineState::default(),
         };
         let vertex_buffer_layouts: Vec<NativeVertexBufferLayout> = match vertex_layouts_json {
-            Some(ref s) if !s.is_empty() => {
-                let parsed: Vec<JsVertexBufferLayout> = serde_json::from_str(s)
-                    .map_err(|e| JsValue::from_str(&format!("kernel-wgpu-bad-vertex-layout:{e}")))?;
-                parsed
-                    .into_iter()
-                    .map(|l| NativeVertexBufferLayout {
-                        array_stride: l.array_stride,
-                        step_mode: l.step_mode,
-                        attributes: l
-                            .attributes
-                            .into_iter()
-                            .map(|a| NativeVertexAttribute {
-                                format: a.format,
-                                offset: a.offset,
-                                shader_location: a.shader_location,
-                            })
-                            .collect(),
-                    })
-                    .collect()
-            }
+            Some(ref s) if !s.is_empty() => serde_json::from_str(s)
+                .map_err(|e| JsValue::from_str(&format!("kernel-wgpu-bad-vertex-layout:{e}")))?,
             _ => Vec::new(),
         };
         let color_formats: Vec<String> = match color_formats_json {
@@ -442,26 +367,12 @@ impl WasmWgpuRenderKernel {
             layout_family_id,
             vertex_buffer_layouts,
             color_formats,
-            color_targets: extra
-                .color_targets
-                .into_iter()
-                .map(|ct| NativeColorTargetDesc {
-                    format: ct.format,
-                    blend_mode: ct.blend_mode,
-                    write_mask: ct.write_mask,
-                })
-                .collect(),
+            color_targets: extra.color_targets,
             depth_format,
-            depth_stencil: extra.depth_stencil.map(|ds| NativeDepthStencilDesc {
-                format: ds.format,
-                depth_write_enabled: ds.depth_write_enabled,
-                depth_compare: ds.depth_compare,
-                depth_bias: ds.depth_bias,
-                depth_bias_slope_scale: ds.depth_bias_slope_scale,
-                depth_bias_clamp: ds.depth_bias_clamp,
-            }),
+            depth_stencil: extra.depth_stencil,
             sample_count: sample_count.max(1),
             blend_mode,
+            blend_state: extra.blend_state,
             cull_mode: extra.cull_mode,
             front_face: extra.front_face,
             primitive_topology,
@@ -520,10 +431,27 @@ impl WasmWgpuRenderKernel {
             emissive_texture_id: opt(emissive_texture_id),
             occlusion_texture_id: opt(occlusion_texture_id),
             sampler_id: opt(sampler_id),
+            dynamic_texture_ids: Vec::new(),
             label,
         };
         self.executor.create_material(id, &desc, param_bytes);
         Ok(id)
+    }
+
+    pub fn update_material_params(&mut self, id: u32, param_bytes: &[u8]) -> Result<(), JsValue> {
+        if let Ok(meta) = self.core.scene.materials.get_mut(id) {
+            meta.param_bytes = param_bytes.to_vec();
+            meta.param_dirty = false;
+        }
+        self.executor
+            .update_material_params(id, param_bytes)
+            .map_err(map_exec_err)
+    }
+
+    pub fn set_skin_joints(&mut self, slot_offset: u32, joint_matrices: &[f32]) -> Result<(), JsValue> {
+        self.executor
+            .upload_skin_joints(slot_offset, joint_matrices)
+            .map_err(map_exec_err)
     }
 
     pub fn destroy_material(&mut self, id: u32) {
@@ -583,31 +511,7 @@ impl WasmWgpuRenderKernel {
             lod_bias,
         };
         let rec = self.core.cull(&params).map_err(map_core_err)?;
-        self.cull_summary_words[0] = rec.cull_id;
-        self.cull_summary_words[1] = rec.candidate_count;
-        self.cull_summary_words[2] = rec.visible_opaque_count;
-        self.cull_summary_words[3] = rec.visible_masked_count;
-        self.cull_summary_words[4] = rec.visible_transparent_count;
-        self.cull_summary_words[5] = rec.visible_shadow_caster_count;
-        self.cull_summary_words[6] = rec.visible_bounds_min[0].to_bits();
-        self.cull_summary_words[7] = rec.visible_bounds_min[1].to_bits();
-        self.cull_summary_words[8] = rec.visible_bounds_min[2].to_bits();
-        self.cull_summary_words[9] = rec.visible_bounds_max[0].to_bits();
-        self.cull_summary_words[10] = rec.visible_bounds_max[1].to_bits();
-        self.cull_summary_words[11] = rec.visible_bounds_max[2].to_bits();
-        self.cull_summary_words[12] = rec.visible_lights.len() as u32;
-        self.cull_summary_words[13] = rec.visible_rows_len as u32;
-
-        self.cull_lights_words.clear();
-        for l in &rec.visible_lights {
-            self.cull_lights_words.push(l.light_id);
-            self.cull_lights_words.push(
-                (l.kind as u32)
-                    | ((u32::from(l.cast_shadow)) << 8)
-                    | ((l.cascade_count as u32) << 16),
-            );
-            self.cull_lights_words.push(l.screen_coverage.to_bits());
-        }
+        rec.write_summary(&mut self.cull_summary_words, &mut self.cull_lights_words);
         Ok(rec.cull_id)
     }
 
@@ -644,16 +548,7 @@ impl WasmWgpuRenderKernel {
             .core
             .submit_frame(&self.cmd_buf[..len])
             .map_err(map_core_err)?;
-        self.receipt_words[0] = stats.submitted_pass_count;
-        self.receipt_words[1] = stats.merged_pass_count;
-        self.receipt_words[2] = stats.submitted_draw_count;
-        self.receipt_words[3] = stats.submitted_indirect_count;
-        self.receipt_words[4] = stats.pending_pipeline_count;
-        self.receipt_words[5] = stats.first_missing_object_id;
-        self.receipt_words[6] = stats.first_missing_submesh;
-        self.receipt_words[7] = stats.pool_texture_count;
-        self.receipt_words[8] = stats.pool_allocations;
-        self.receipt_words[9] = stats.pool_reuses;
+        self.receipt_words = stats.receipt_words();
 
         self.executor
             .sync_scene_gpu_buffers(&mut self.core.scene, &self.core.draw_instance_rows);

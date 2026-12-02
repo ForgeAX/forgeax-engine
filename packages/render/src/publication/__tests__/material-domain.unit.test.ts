@@ -2,7 +2,7 @@ import type { MaterialRenderProjection } from '@forgeax/engine-assets-runtime';
 import type { MaterialCookRasterContext } from '@forgeax/engine-pack/material-cook';
 import { expect, it } from 'vitest';
 import { renderMaterialContext } from '../../extract/material-context';
-import { ReceivingMaterialProjections } from '../material-projections';
+import { ReceivingMaterialProjections } from '../publisher';
 
 function context(limit = 26): MaterialCookRasterContext {
   const selected = renderMaterialContext(

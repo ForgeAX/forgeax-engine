@@ -14,12 +14,7 @@ import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_UNIFORM } from '../gpu-usag
 import { MaterialResource } from '../material-resource';
 import { buildDispatchPlan } from '../record/frame';
 import { MaterialBgAssemblyCache } from '../record/material-bg-assembly-cache';
-import {
-  encodeDirectionalShadowPass,
-  encodePointShadowPass,
-  encodeSpotShadowPass,
-  recordShadowCasterDraws,
-} from '../record/shadow-pass';
+import { encodeShadowPass, recordShadowCasterDraws } from '../record/shadow-pass';
 import type { RenderableSnapshot } from '../render-system-extract';
 import { MaterialFrame } from '../scene/material-dispatch';
 import { receiptSelection } from './gpu-draw-selection-fixture';
@@ -741,10 +736,10 @@ describe('GPU-driven production shadow projection', () => {
     const pass = { setBindGroup: vi.fn() } as unknown as RhiRenderPassEncoder;
     const encode = () =>
       kind === 'directional'
-        ? encodeDirectionalShadowPass(context, pass, 0, feature)
+        ? encodeShadowPass(context, pass, { kind: 'directional', index: 0 }, feature)
         : kind === 'point'
-          ? encodePointShadowPass(context, pass, 0, 0, feature)
-          : encodeSpotShadowPass(context, pass, 0, feature);
+          ? encodeShadowPass(context, pass, { kind: 'point', index: 0, face: 0 }, feature)
+          : encodeShadowPass(context, pass, { kind: 'spot', index: 0 }, feature);
     expect(encode).not.toThrow();
     expect(cpuPipeline).not.toHaveBeenCalled();
     expect(feature).toHaveBeenCalledOnce();
@@ -783,9 +778,9 @@ describe('GPU-driven production shadow projection', () => {
     } as never;
     const pass = {} as RhiRenderPassEncoder;
     const calls = [
-      () => encodeDirectionalShadowPass(context, pass, 0),
-      () => encodePointShadowPass(context, pass, 0, 0),
-      () => encodeSpotShadowPass(context, pass, 0),
+      () => encodeShadowPass(context, pass, { kind: 'directional', index: 0 }),
+      () => encodeShadowPass(context, pass, { kind: 'point', index: 0, face: 0 }),
+      () => encodeShadowPass(context, pass, { kind: 'spot', index: 0 }),
     ];
     for (const call of calls) {
       expect(call).toThrowError(RhiError);

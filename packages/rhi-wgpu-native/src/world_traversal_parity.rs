@@ -15,41 +15,33 @@ use crate::acceleration::{
     BuildPreference, TlasBuild, TlasDescriptor, TlasInstance, TriangleGeometry,
     TriangleGeometrySize, UpdateMode,
 };
+use crate::device::{
+    create_bind_group_entries, create_compute_pipeline_wgsl, create_storage_and_readback,
+    map_readback_pod,
+};
 use glam::{Mat4, Quat, Vec3, Vec3Swizzles, Vec4Swizzles};
-use std::sync::mpsc;
 use std::time::Duration;
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
-const FIXTURES: [(&str, &str); 7] = [
-    (
-        "global-sdf.wgsl",
-        include_str!("__tests__/fixtures/world-traversal/global-sdf.wgsl"),
-    ),
-    (
-        "ray-query.wgsl",
-        include_str!("__tests__/fixtures/world-traversal/ray-query.wgsl"),
-    ),
-    (
-        "compose.wgsl",
-        include_str!("__tests__/fixtures/world-traversal/compose.wgsl"),
-    ),
-    (
-        "card-surface.ray-query.wgsl",
-        include_str!("__tests__/fixtures/world-traversal/card-surface.ray-query.wgsl"),
-    ),
-    (
-        "trace-probes.ray-query.wgsl",
-        include_str!("__tests__/fixtures/world-traversal/trace-probes.ray-query.wgsl"),
-    ),
-    (
-        "trace-reflections.ray-query.wgsl",
-        include_str!("__tests__/fixtures/world-traversal/trace-reflections.ray-query.wgsl"),
-    ),
-    (
-        "screen-probe-world.ray-query.wgsl",
-        include_str!("__tests__/fixtures/world-traversal/screen-probe-world.ray-query.wgsl"),
-    ),
+macro_rules! fixture_table {
+    ($($name:literal),* $(,)?) => {
+        [$(($name, include_str!(concat!("__tests__/fixtures/world-traversal/", $name)))),*]
+    };
+}
+
+const FIXTURES: [(&str, &str); 7] = fixture_table![
+    "global-sdf.wgsl",
+    "ray-query.wgsl",
+    "compose.wgsl",
+    "card-surface.ray-query.wgsl",
+    "trace-probes.ray-query.wgsl",
+    "trace-reflections.ray-query.wgsl",
+    "screen-probe-world.ray-query.wgsl",
 ];
+
+fn read_le_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
 
 fn fixture(name: &str) -> &'static str {
     FIXTURES.iter().find(|(n, _)| *n == name).unwrap().1
@@ -306,20 +298,20 @@ struct Scene {
     source_expected: [u32; 4],
 }
 
-fn storage(gpu: &Gpu, label: &str, contents: &[u8]) -> wgpu::Buffer {
+fn buffer_init(gpu: &Gpu, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
     gpu.device.create_buffer_init(&BufferInitDescriptor {
         label: Some(label),
         contents,
-        usage: wgpu::BufferUsages::STORAGE,
+        usage,
     })
 }
 
+fn storage(gpu: &Gpu, label: &str, contents: &[u8]) -> wgpu::Buffer {
+    buffer_init(gpu, label, contents, wgpu::BufferUsages::STORAGE)
+}
+
 fn uniform(gpu: &Gpu, label: &str, contents: &[u8]) -> wgpu::Buffer {
-    gpu.device.create_buffer_init(&BufferInitDescriptor {
-        label: Some(label),
-        contents,
-        usage: wgpu::BufferUsages::UNIFORM,
-    })
+    buffer_init(gpu, label, contents, wgpu::BufferUsages::UNIFORM)
 }
 
 fn octahedral(n: Vec3) -> [f32; 2] {
@@ -430,48 +422,45 @@ fn build_scene(
         .iter_mut()
         .zip(canonical.card_owner_index.chunks_exact(8))
     {
-        card.ids[2] = u32::from_le_bytes(encoded[..4].try_into().unwrap());
-        card.ids[3] = u32::from_le_bytes(encoded[4..].try_into().unwrap());
+        card.ids[2] = read_le_u32(encoded, 0);
+        card.ids[3] = read_le_u32(encoded, 4);
+    }
+    fn atlas_desc<'a>(
+        label: &'a str,
+        format: wgpu::TextureFormat,
+        usage: wgpu::TextureUsages,
+    ) -> wgpu::TextureDescriptor<'a> {
+        wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: ATLAS.0,
+                height: ATLAS.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        }
     }
     let texture = |label: &str, format: wgpu::TextureFormat, data: &[u8]| {
         device
             .create_texture_with_data(
                 &gpu.queue,
-                &wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width: ATLAS.0,
-                        height: ATLAS.1,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
+                &atlas_desc(label, format, wgpu::TextureUsages::TEXTURE_BINDING),
                 wgpu::util::TextureDataOrder::LayerMajor,
                 data,
             )
             .create_view(&Default::default())
     };
     let zero = vec![0u8; texels * 4];
-    let depth = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("parity.card-depth"),
-        size: wgpu::Extent3d {
-            width: ATLAS.0,
-            height: ATLAS.1,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Depth32Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
-    let depth_view = depth.create_view(&Default::default());
+    let depth = device.create_texture(&atlas_desc(
+        "parity.card-depth",
+        wgpu::TextureFormat::Depth32Float,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+    ));
     let textures = vec![
         texture("parity.albedo", wgpu::TextureFormat::Rgba8Unorm, &zero),
         texture(
@@ -481,7 +470,7 @@ fn build_scene(
         ),
         texture("parity.emission", wgpu::TextureFormat::Rgba8Unorm, &zero),
         texture("parity.f0", wgpu::TextureFormat::Rgba8Unorm, &f0),
-        depth_view,
+        depth.create_view(&Default::default()),
     ];
 
     // Ray Query inputs: one BLAS for the unit box, one TLAS row per instance.
@@ -500,16 +489,18 @@ fn build_scene(
                 .into()
         })
         .collect();
-    let vertex_buffer = device.create_buffer_init(&BufferInitDescriptor {
-        label: Some("parity.box-vertices"),
-        contents: bytemuck::cast_slice(&vertices),
-        usage: wgpu::BufferUsages::BLAS_INPUT,
-    });
-    let index_buffer = device.create_buffer_init(&BufferInitDescriptor {
-        label: Some("parity.box-indices"),
-        contents: bytemuck::cast_slice(&indices),
-        usage: wgpu::BufferUsages::BLAS_INPUT,
-    });
+    let vertex_buffer = buffer_init(
+        gpu,
+        "parity.box-vertices",
+        bytemuck::cast_slice(&vertices),
+        wgpu::BufferUsages::BLAS_INPUT,
+    );
+    let index_buffer = buffer_init(
+        gpu,
+        "parity.box-indices",
+        bytemuck::cast_slice(&indices),
+        wgpu::BufferUsages::BLAS_INPUT,
+    );
     let blas = create_blas(
         device,
         &gpu.caps,
@@ -659,21 +650,7 @@ fn build_scene(
 }
 
 fn pipeline(gpu: &Gpu, source: &str) -> wgpu::ComputePipeline {
-    let module = gpu
-        .device
-        .create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("parity"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-    gpu.device
-        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("parity"),
-            layout: None,
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        })
+    create_compute_pipeline_wgsl(&gpu.device, "parity", source, "main")
 }
 
 fn bind_group(
@@ -681,18 +658,12 @@ fn bind_group(
     pipeline: &wgpu::ComputePipeline,
     entries: &[(u32, wgpu::BindingResource<'_>)],
 ) -> wgpu::BindGroup {
-    let entries: Vec<_> = entries
-        .iter()
-        .map(|(binding, resource)| wgpu::BindGroupEntry {
-            binding: *binding,
-            resource: resource.clone(),
-        })
-        .collect();
-    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("parity"),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &entries,
-    })
+    create_bind_group_entries(
+        &gpu.device,
+        "parity",
+        &pipeline.get_bind_group_layout(0),
+        entries,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -705,18 +676,8 @@ fn trace(gpu: &Gpu, scene: &Scene, traversal: Traversal, rays: &[GpuRay]) -> Vec
     let device = &gpu.device;
     let size = (rays.len() * std::mem::size_of::<Traced>()) as u64;
     let ray_buffer = storage(gpu, "parity.rays", bytemuck::cast_slice(rays));
-    let output = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("parity.traced"),
-        size,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("parity.readback"),
-        size,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let (output, readback) =
+        create_storage_and_readback(device, "parity.traced", "parity.readback", size);
     let parity = uniform(
         gpu,
         "parity.trace",
@@ -774,16 +735,7 @@ fn trace(gpu: &Gpu, scene: &Scene, traversal: Traversal, rays: &[GpuRay]) -> Vec
     }
     encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, size);
     gpu.queue.submit([encoder.finish()]);
-    let (tx, rx) = mpsc::channel();
-    readback.map_async(wgpu::MapMode::Read, .., move |result| {
-        let _ = tx.send(result);
-    });
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    rx.recv_timeout(Duration::from_secs(120)).unwrap().unwrap();
-    let traced =
-        bytemuck::cast_slice::<u8, Traced>(&readback.get_mapped_range(..).unwrap()).to_vec();
-    readback.unmap();
-    traced
+    map_readback_pod(device, &readback, "parity", None, Duration::from_secs(120)).unwrap()
 }
 
 fn fibonacci(count: usize) -> impl Iterator<Item = Vec3> {
@@ -933,37 +885,49 @@ fn world_trace_implicit_layout_matches_active_entry_point_bindings() {
     }
 }
 
+fn sample_room_rays(
+    boxes: &[Box3],
+    origins: &[[f32; 3]],
+    per_origin: usize,
+) -> (Vec<GpuRay>, Vec<Expected>) {
+    let origins: Vec<Vec3> = origins.iter().copied().map(Vec3::from).collect();
+    for &origin in &origins {
+        assert!(
+            clearance(boxes, origin) > 0.3,
+            "origin {origin} must start in free space"
+        );
+    }
+    let rays: Vec<GpuRay> = origins
+        .iter()
+        .flat_map(|&o| fibonacci(per_origin).map(move |d| ray(o, d, 0xff)))
+        .collect();
+    let expected: Vec<Expected> = rays
+        .iter()
+        .map(|r| oracle(boxes, r).expect("a closed room hits every ray"))
+        .collect();
+    (rays, expected)
+}
+
 #[test]
 fn hardware_and_global_sdf_traversal_agree_on_one_scene() {
     let prepared = read_same_host_canonical_parity_payload();
     let Some(gpu) = gpu() else { return };
     let scope = validation_scope(&gpu);
     let scene = build_scene(&gpu, prepared.scene("furnished"), furnished(), &[]);
-    let origins = [
-        [0.0, 0.0, 0.0],
-        [2.0, 1.0, 2.0],
-        [-2.4, 2.4, 0.4],
-        [-2.0, -1.0, -2.5],
-        [2.2, 2.0, -2.0],
-        [0.0, 2.5, 0.0],
-        [-2.5, -2.3, 2.4],
-        [1.5, -0.5, -2.5],
-    ]
-    .map(Vec3::from);
-    for origin in origins {
-        assert!(
-            clearance(&scene.boxes, origin) > 0.3,
-            "origin {origin} must start in free space"
-        );
-    }
-    let rays: Vec<GpuRay> = origins
-        .iter()
-        .flat_map(|&o| fibonacci(128).map(move |d| ray(o, d, 0xff)))
-        .collect();
-    let expected: Vec<Expected> = rays
-        .iter()
-        .map(|r| oracle(&scene.boxes, r).expect("a closed room hits every ray"))
-        .collect();
+    let (rays, expected) = sample_room_rays(
+        &scene.boxes,
+        &[
+            [0.0, 0.0, 0.0],
+            [2.0, 1.0, 2.0],
+            [-2.4, 2.4, 0.4],
+            [-2.0, -1.0, -2.5],
+            [2.2, 2.0, -2.0],
+            [0.0, 2.5, 0.0],
+            [-2.5, -2.3, 2.4],
+            [1.5, -0.5, -2.5],
+        ],
+        128,
+    );
     let hardware = trace(&gpu, &scene, Traversal::RayQuery, &rays);
     let software = trace(&gpu, &scene, Traversal::GlobalSdf, &rays);
     assert_no_validation_error(scope);
@@ -1174,27 +1138,16 @@ fn pending_cards_are_unlit_on_ray_query_and_global_sdf() {
     let scope = validation_scope(&gpu);
     const PENDING: u32 = 200;
     let mut scene = build_scene(&gpu, prepared.scene("furnished"), furnished(), &[PENDING]);
-    let origins = [
-        [0.0, 0.0, 0.0],
-        [2.5, -0.5, -1.5],
-        [0.0, -1.5, 2.2],
-        [2.6, -2.0, 2.5],
-    ]
-    .map(Vec3::from);
-    for origin in origins {
-        assert!(
-            clearance(&scene.boxes, origin) > 0.3,
-            "origin {origin} must start in free space"
-        );
-    }
-    let rays: Vec<GpuRay> = origins
-        .iter()
-        .flat_map(|&o| fibonacci(1024).map(move |d| ray(o, d, 0xff)))
-        .collect();
-    let expected: Vec<Expected> = rays
-        .iter()
-        .map(|r| oracle(&scene.boxes, r).expect("a closed room hits every ray"))
-        .collect();
+    let (rays, expected) = sample_room_rays(
+        &scene.boxes,
+        &[
+            [0.0, 0.0, 0.0],
+            [2.5, -0.5, -1.5],
+            [0.0, -1.5, 2.2],
+            [2.6, -2.0, 2.5],
+        ],
+        1024,
+    );
     let hardware = trace(&gpu, &scene, Traversal::RayQuery, &rays);
     let software = trace(&gpu, &scene, Traversal::GlobalSdf, &rays);
     scene.residency_pending = 0;
@@ -1523,12 +1476,7 @@ fn validate_card_owner_index(bytes: &[u8], owners: &[u32]) {
     assert!(owners.iter().all(|owner| *owner != u32::MAX));
     let words: Vec<_> = bytes
         .chunks_exact(8)
-        .map(|row| {
-            [
-                u32::from_le_bytes(row[..4].try_into().unwrap()),
-                u32::from_le_bytes(row[4..].try_into().unwrap()),
-            ]
-        })
+        .map(|row| [read_le_u32(row, 0), read_le_u32(row, 4)])
         .collect();
     let mut visited = vec![false; owners.len()];
     let mut previous_owner = None;
@@ -1738,19 +1686,34 @@ fn prepared_parity_payload_rejects_changed_source_and_upload_bytes_before_gpu() 
     );
     let original: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     decode_parity_payload(&bytes);
-    for control in 0..9 {
+    let assert_rejected = |label: &str, changed: &serde_json::Value| {
+        let altered = serde_json::to_vec(changed).unwrap();
+        assert!(
+            std::panic::catch_unwind(|| decode_parity_payload(&altered)).is_err(),
+            "{label} must reject before gpu()"
+        );
+    };
+    let refresh_upload = |changed: &mut serde_json::Value, key: &str, bytes: Vec<u8>| {
+        changed["scenes"][0]["digests"][key] = serde_json::json!(parity_sha256(&bytes));
+        changed["scenes"][0][key] = serde_json::json!(bytes);
+    };
+    // Deliberately pass internally valid JSON documents to the real reader:
+    // source equality, upload digests, and independently authored V3 expectations must each contribute.
+    for control in 0..21 {
         let mut changed = original.clone();
-        let source = &mut changed["source"];
         match control {
-            0 => source["scenes"][2]["instances"][6]["mask"] = serde_json::json!(1),
-            1 => source["scenes"][0]["instances"][0]["id"] = serde_json::json!(999),
+            0 => changed["source"]["scenes"][2]["instances"][6]["mask"] = serde_json::json!(1),
+            1 => changed["source"]["scenes"][0]["instances"][0]["id"] = serde_json::json!(999),
             2 => {
-                source["scenes"][0]["instances"][0]["transformF32Bits"][3] =
+                changed["source"]["scenes"][0]["instances"][0]["transformF32Bits"][3] =
                     serde_json::json!(0x8000_0000u32)
             }
-            3 => source["indices"].as_array_mut().unwrap().swap(0, 1),
+            3 => changed["source"]["indices"]
+                .as_array_mut()
+                .unwrap()
+                .swap(0, 1),
             4 => {
-                let indices = source["indices"].as_array_mut().unwrap();
+                let indices = changed["source"]["indices"].as_array_mut().unwrap();
                 for index in 0..3 {
                     indices.swap(index, index + 3);
                 }
@@ -1759,75 +1722,51 @@ fn prepared_parity_payload_rejects_changed_source_and_upload_bytes_before_gpu() 
                 let word = changed["scenes"][0]["fields"][0].as_u64().unwrap();
                 changed["scenes"][0]["fields"][0] = serde_json::json!(word ^ 1);
             }
-            6 => source["scenes"][0]["instances"][0]["geometryId"] = serde_json::json!(1),
-            7 => source["scenes"][0]["cardOwners"][0] = serde_json::json!(999),
+            6 => {
+                changed["source"]["scenes"][0]["instances"][0]["geometryId"] = serde_json::json!(1)
+            }
+            7 => changed["source"]["scenes"][0]["cardOwners"][0] = serde_json::json!(999),
             8 => {
                 let byte = changed["scenes"][0]["cardOwnerIndex"][0].as_u64().unwrap();
                 changed["scenes"][0]["cardOwnerIndex"][0] = serde_json::json!(byte ^ 1);
             }
-            _ => unreachable!(),
-        }
-        let altered = serde_json::to_vec(&changed).unwrap();
-        // Deliberately pass an internally valid JSON document to the real
-        // reader: source equality and upload digest checks must each contribute.
-        assert!(
-            std::panic::catch_unwind(|| decode_parity_payload(&altered)).is_err(),
-            "negative control {control} must reject before gpu()"
-        );
-    }
-    // Independently authored expectation must not be reconstructed from a
-    // coherently forged Grid tail, even if its upload digest is refreshed.
-    for control in 0..12 {
-        let mut changed = original.clone();
-        match control {
-            0 => changed["format"] = serde_json::json!("native-world-parity-canonical/1"),
-            1 => {
+            9 => changed["format"] = serde_json::json!("native-world-parity-canonical/1"),
+            10 => {
                 changed["scenes"][0]
                     .as_object_mut()
                     .unwrap()
                     .remove("sourceExpected");
             }
-            2 => changed["scenes"][0]["sourceExpected"] = serde_json::json!([324, 16, 9]),
-            3 => changed["scenes"][0]["sourceExpected"] = serde_json::json!([324, 16, 9, 1, 0]),
-            4..=7 => {
-                let index = control - 4;
+            11 => changed["scenes"][0]["sourceExpected"] = serde_json::json!([324, 16, 9]),
+            12 => changed["scenes"][0]["sourceExpected"] = serde_json::json!([324, 16, 9, 1, 0]),
+            13..=16 => {
+                let index = control - 13;
                 let value = changed["scenes"][0]["sourceExpected"][index]
                     .as_u64()
                     .unwrap();
                 changed["scenes"][0]["sourceExpected"][index] = serde_json::json!(value ^ 1);
             }
-            8 | 9 => {
+            17 | 18 => {
                 let mut settings: Vec<u8> =
                     serde_json::from_value(changed["scenes"][0]["settings"].clone()).unwrap();
-                if control == 8 {
+                if control == 17 {
                     changed["scenes"][0]["sourceExpected"][3] = serde_json::json!(2);
                     settings[60..64].copy_from_slice(&2u32.to_le_bytes());
                 } else {
                     settings.truncate(48);
                 }
-                changed["scenes"][0]["digests"]["settings"] =
-                    serde_json::json!(parity_sha256(&settings));
-                changed["scenes"][0]["settings"] = serde_json::json!(settings);
+                refresh_upload(&mut changed, "settings", settings);
             }
-            10 => changed["format"] = serde_json::json!("native-world-parity-canonical/2"),
-            11 => {
-                // A valid refreshed digest must not authorize an invalid index.
+            19 => changed["format"] = serde_json::json!("native-world-parity-canonical/2"),
+            20 => {
                 let mut index: Vec<u8> =
                     serde_json::from_value(changed["scenes"][0]["cardOwnerIndex"].clone()).unwrap();
                 index[..4].copy_from_slice(&u32::MAX.to_le_bytes());
-                changed["scenes"][0]["digests"]["cardOwnerIndex"] =
-                    serde_json::json!(parity_sha256(&index));
-                changed["scenes"][0]["cardOwnerIndex"] = serde_json::json!(index);
+                refresh_upload(&mut changed, "cardOwnerIndex", index);
             }
             _ => unreachable!(),
         }
-        assert!(
-            std::panic::catch_unwind(|| decode_parity_payload(
-                &serde_json::to_vec(&changed).unwrap()
-            ))
-            .is_err(),
-            "V3 source control {control} must reject before gpu()"
-        );
+        assert_rejected(&format!("negative control {control}"), &changed);
     }
 }
 

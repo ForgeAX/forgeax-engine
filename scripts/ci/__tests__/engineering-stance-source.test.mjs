@@ -17,7 +17,7 @@ test('stance source inventory admits every regular source without per-file stats
     fs.writeFileSync(join(root, 'ignored.bin'), 'source');
     const excluded = join(root, 'gate.mjs');
     fs.writeFileSync(excluded, 'source');
-    for (const directory of ['dist', 'node_modules', '.git']) {
+    for (const directory of ['dist', 'node_modules', '.git', '.forgeax']) {
       fs.mkdirSync(join(root, directory));
       fs.writeFileSync(join(root, directory, 'excluded.ts'), 'source');
     }

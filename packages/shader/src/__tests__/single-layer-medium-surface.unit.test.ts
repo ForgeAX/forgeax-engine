@@ -131,6 +131,25 @@ describe('single-layer medium sun, sky and fog', () => {
     expect(template).toContain('footprintVariance');
   });
 
+  it('reflects opaque scene depth through the view pyramid before falling back to the sky', () => {
+    const trace = source('ssr-forward.wgsl');
+    // Both render paths bind the pyramid and the opaque colour for the colour pass; the
+    // helper must not depend on the inline Forward mode of the Standard receivers.
+    expect(trace).toContain('fn forwardSsrMedium(');
+    expect(trace).toContain(
+      'if (v.ssrParams.w < 0.5 || fade <= 0.0 || all(textureDimensions(source, 0) == vec2<u32>(1u))) {',
+    );
+    expect(template).toContain('#import forgeax_ssr::forward::{forwardSsrMedium}');
+    expect(template).toContain('@group(0) @binding(27) var forwardHiZ: texture_2d<f32>;');
+    expect(template).toContain('@group(0) @binding(28) var forwardSsrColor: texture_2d<f32>;');
+    expect(template).toContain(
+      'let tracedReflection = screenReflection.rgb + skyReflection * (1.0 - screenReflection.a);',
+    );
+    expect(template).toContain(
+      'let reflection = planar.rgb + tracedReflection * (1.0 - planar.a);',
+    );
+  });
+
   it('fogs the water surface at its own depth and keeps the already fogged backdrop', () => {
     expect(template).toContain('#import forgeax_view::fog::{view_fog}');
     expect(template).toContain('let fog = view_fog(view, input.positionWS);');

@@ -1,7 +1,7 @@
-import { err, type Result } from '@forgeax/engine-types';
+import type { Result } from '@forgeax/engine-types';
 import type { ModelingError } from '../errors';
 import { type RevolveOptions, revolve } from './build';
-import { brepError, type Shape } from './types';
+import { brepFail, type Shape } from './types';
 import type { P2 } from './vec';
 
 export interface RevolveShellOptions extends Omit<RevolveOptions, 'profile'> {
@@ -16,7 +16,7 @@ export interface RevolveShellOptions extends Omit<RevolveOptions, 'profile'> {
 }
 
 function bad(why: string, ids?: Record<string, unknown>) {
-  return err(brepError('brep-bad-argument', why, ids));
+  return brepFail('brep-bad-argument', why, ids);
 }
 
 /**

@@ -2,12 +2,9 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-const localTemporalShaders = ['unlit.wgsl', 'sprite.wgsl', 'sprite-lit.wgsl'] as const;
+const localTemporalShaders = ['unlit.wgsl', 'sprite.wgsl'] as const;
 
-const pbrTemporalConsumers = [
-  'default-standard-pbr.wgsl',
-  'default-standard-pbr-skin.wgsl',
-] as const;
+const pbrTemporalConsumers = ['default-standard-pbr.wgsl'] as const;
 
 describe('scene temporal varyings', () => {
   it.each([

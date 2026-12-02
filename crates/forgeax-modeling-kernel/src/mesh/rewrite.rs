@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::error::KernelError;
 
-use super::geom::{cross, dot, length, newell, normalize, sub, Vec3};
+pub use super::triangulate::triangulate_loop;
 use super::{CornerChannelKind, EditMesh, CHANNEL_COUNT, EDGE_SEAM, EDGE_SHARP, NONE};
 
 pub const CREASE_STEPS: f64 = 4.0;
@@ -16,16 +16,28 @@ const MAX_CODE: u8 = 39; // 10 * 4 - 1
 
 #[inline]
 pub fn flag_sharpness(flags: u8, fallback_infinite: bool) -> f64 {
+    flag_sharpness_with_fallback(
+        flags,
+        if fallback_infinite {
+            f64::INFINITY
+        } else {
+            CREASE_INFINITE
+        },
+    )
+}
+
+#[inline]
+pub fn flag_sharpness_with_fallback(flags: u8, fallback: f64) -> f64 {
     if (flags & EDGE_SHARP) == 0 {
         return 0.0;
     }
     let code = (flags & CODE_MASK) >> CODE_SHIFT;
     if code != 0 {
         (code as f64) / CREASE_STEPS
-    } else if fallback_infinite {
+    } else if fallback >= CREASE_INFINITE {
         f64::INFINITY
     } else {
-        CREASE_INFINITE
+        fallback
     }
 }
 
@@ -61,11 +73,12 @@ pub fn set_edge_intent_flag(flags: u8, bit: u8, on: bool) -> u8 {
 }
 
 /// Source of a vertex corner on a rewritten face.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct CornerSource {
     pub v: i32,
     pub corner: Option<i32>,
     pub interp: Option<(i32, i32, f64)>,
+    pub weights: Option<Vec<(i32, f64)>>,
 }
 
 impl CornerSource {
@@ -74,6 +87,7 @@ impl CornerSource {
             v,
             corner: Some(corner),
             interp: None,
+            weights: None,
         }
     }
 
@@ -82,6 +96,16 @@ impl CornerSource {
             v,
             corner: None,
             interp: Some((from, to, t)),
+            weights: None,
+        }
+    }
+
+    pub fn from_weights(v: i32, weights: impl Into<Vec<(i32, f64)>>) -> Self {
+        Self {
+            v,
+            corner: None,
+            interp: None,
+            weights: Some(weights.into()),
         }
     }
 
@@ -90,6 +114,7 @@ impl CornerSource {
             v,
             corner: None,
             interp: None,
+            weights: None,
         }
     }
 }
@@ -112,6 +137,39 @@ struct SnapshotFace {
 pub fn rewrite_faces(
     mesh: &mut EditMesh,
     rewrites: &[FaceRewrite],
+) -> Result<Vec<Vec<i32>>, KernelError> {
+    rewrite_faces_with_origin(mesh, rewrites, &HashMap::new())
+}
+
+/// Replace `rewrites` faces atomically while also mapping duplicated vertices in `origin`
+/// back to their source vertex when restoring edge intent flags (sharp, seam, crease).
+pub fn rewrite_faces_with_origin(
+    mesh: &mut EditMesh,
+    rewrites: &[FaceRewrite],
+    origin: &HashMap<i32, i32>,
+) -> Result<Vec<Vec<i32>>, KernelError> {
+    rewrite_faces_full(mesh, rewrites, &HashMap::new(), origin)
+}
+
+/// Replace `rewrites` faces atomically while also inheriting edge flags from split-edge `parent`
+/// (`inserted_vertex -> (orig_a, orig_b)`).
+pub fn rewrite_faces_with_parent(
+    mesh: &mut EditMesh,
+    rewrites: &[FaceRewrite],
+    parent: &HashMap<i32, (i32, i32)>,
+) -> Result<Vec<Vec<i32>>, KernelError> {
+    rewrite_faces_full(mesh, rewrites, parent, &HashMap::new())
+}
+
+fn edge_pair_key(a: i32, b: i32) -> (i32, i32) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
+fn rewrite_faces_full(
+    mesh: &mut EditMesh,
+    rewrites: &[FaceRewrite],
+    parent: &HashMap<i32, (i32, i32)>,
+    origin: &HashMap<i32, i32>,
 ) -> Result<Vec<Vec<i32>>, KernelError> {
     if rewrites.is_empty() {
         return Ok(Vec::new());
@@ -236,11 +294,71 @@ pub fn rewrite_faces(
                             }
                         }
                     }
+                } else if let Some(ws) = &cs.weights {
+                    let mut slots: Vec<(usize, f64)> = Vec::with_capacity(ws.len());
+                    let mut all_found = !ws.is_empty();
+                    for &(ch, wt) in ws {
+                        if let Some(&s) = corner_map.get(&ch) {
+                            slots.push((s, wt));
+                        } else {
+                            all_found = false;
+                            break;
+                        }
+                    }
+                    if all_found {
+                        for ch_idx in 0..CHANNEL_COUNT {
+                            let dim = match &corner_values[slots[0].0][ch_idx] {
+                                Some(v) => v.len(),
+                                None => continue,
+                            };
+                            if !slots.iter().all(|&(s, _)| corner_values[s][ch_idx].is_some()) {
+                                continue;
+                            }
+                            let mut blended = vec![0.0f64; dim];
+                            for &(s, wt) in &slots {
+                                let vals = corner_values[s][ch_idx].as_ref().unwrap();
+                                for k in 0..dim {
+                                    blended[k] += (vals[k] as f64) * wt;
+                                }
+                            }
+                            let out_f32: Vec<f32> = blended.into_iter().map(|v| v as f32).collect();
+                            if let Some(kind) = CornerChannelKind::ALL.get(ch_idx).copied() {
+                                mesh.set_corner(kind, nh, &out_f32);
+                            }
+                        }
+                    }
                 }
                 let e = nh >> 1;
                 let [va, vb] = mesh.edge_vertices(e);
-                let key = if va < vb { (va, vb) } else { (vb, va) };
-                if let Some(&fl) = edge_flags.get(&key) {
+                let key = edge_pair_key(va, vb);
+                let fl = edge_flags
+                    .get(&key)
+                    .copied()
+                    .or_else(|| {
+                        if !parent.is_empty() {
+                            if let Some(&(pa, pb)) = parent.get(&va) {
+                                if vb == pa || vb == pb || parent.get(&vb) == Some(&(pa, pb)) {
+                                    if let Some(&f) = edge_flags.get(&edge_pair_key(pa, pb)) {
+                                        return Some(f);
+                                    }
+                                }
+                            }
+                            if let Some(&(pa, pb)) = parent.get(&vb) {
+                                if va == pa || va == pb {
+                                    if let Some(&f) = edge_flags.get(&edge_pair_key(pa, pb)) {
+                                        return Some(f);
+                                    }
+                                }
+                            }
+                        }
+                        if origin.is_empty() {
+                            return None;
+                        }
+                        let oa = origin.get(&va).copied().unwrap_or(va);
+                        let ob = origin.get(&vb).copied().unwrap_or(vb);
+                        edge_flags.get(&edge_pair_key(oa, ob)).copied()
+                    });
+                if let Some(fl) = fl {
                     mesh.e_flags[e as usize] = merge_flags(mesh.e_flags[e as usize], fl);
                 }
             }
@@ -254,111 +372,19 @@ pub fn rewrite_faces(
     Ok(result)
 }
 
-/// Triangulate a simple 3D polygon loop in its Newell best-fit plane via ear clipping.
-/// Strictly convex loops fan from vertex 0. Returns vertex indices into `points`.
-pub fn triangulate_loop(points: &[Vec3]) -> Option<Vec<usize>> {
-    let n = points.len();
-    if n < 3 {
-        return None;
+/// Remove touched vertices that no longer belong to a live edge.
+pub fn remove_isolated_vertices(mesh: &mut EditMesh, mut candidates: HashSet<i32>) {
+    if candidates.is_empty() {
+        return;
     }
-    if n == 3 {
-        return Some(vec![0, 1, 2]);
-    }
-    let normal = normalize(newell(points));
-    if !(length(normal) > 0.0) {
-        return None;
-    }
-
-    let ref_v = if normal[0].abs() < 0.9 {
-        [1.0, 0.0, 0.0]
-    } else {
-        [0.0, 1.0, 0.0]
-    };
-    let u_ax = normalize(cross(normal, ref_v));
-    let v_ax = cross(normal, u_ax);
-    let p0 = points[0];
-    let pts2: Vec<[f64; 2]> = points
-        .iter()
-        .map(|&p| {
-            let d = sub(p, p0);
-            [dot(d, u_ax), dot(d, v_ax)]
-        })
-        .collect();
-
-    #[inline]
-    fn orient2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
-        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-    }
-
-    // Fast path: strictly convex polygon
-    let mut strictly_convex = true;
-    for i in 0..n {
-        let a = pts2[(i + n - 1) % n];
-        let b = pts2[i];
-        let c = pts2[(i + 1) % n];
-        if orient2(a, b, c) <= 1e-12 {
-            strictly_convex = false;
-            break;
+    for e in mesh.edges() {
+        for v in mesh.edge_vertices(e) {
+            candidates.remove(&v);
         }
     }
-    if strictly_convex {
-        let mut out = Vec::with_capacity((n - 2) * 3);
-        for i in 1..(n - 1) {
-            out.push(0);
-            out.push(i);
-            out.push(i + 1);
-        }
-        return Some(out);
+    let mut ordered: Vec<_> = candidates.into_iter().collect();
+    ordered.sort_unstable();
+    for v in ordered {
+        mesh.remove_vertex(v);
     }
-
-    // Ear clipping
-    let mut rem: Vec<usize> = (0..n).collect();
-    let mut out = Vec::with_capacity((n - 2) * 3);
-    let mut guard = n * n * 2;
-    let mut i = 0usize;
-    while rem.len() > 3 && guard > 0 {
-        guard -= 1;
-        let len = rem.len();
-        let ia = rem[(i + len - 1) % len];
-        let ib = rem[i % len];
-        let ic = rem[(i + 1) % len];
-        let pa = pts2[ia];
-        let pb = pts2[ib];
-        let pc = pts2[ic];
-        if orient2(pa, pb, pc) > 1e-14 {
-            let mut empty = true;
-            for &id in &rem {
-                if id == ia || id == ib || id == ic {
-                    continue;
-                }
-                let pd = pts2[id];
-                if orient2(pa, pb, pd) >= -1e-14
-                    && orient2(pb, pc, pd) >= -1e-14
-                    && orient2(pc, pa, pd) >= -1e-14
-                {
-                    empty = false;
-                    break;
-                }
-            }
-            if empty {
-                out.push(ia);
-                out.push(ib);
-                out.push(ic);
-                rem.remove(i % len);
-                if rem.is_empty() {
-                    break;
-                }
-                i %= rem.len();
-                continue;
-            }
-        }
-        i = (i + 1) % len;
-    }
-    if rem.len() != 3 {
-        return None;
-    }
-    out.push(rem[0]);
-    out.push(rem[1]);
-    out.push(rem[2]);
-    Some(out)
 }

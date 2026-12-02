@@ -46,7 +46,7 @@ import {
   SPOT_LIGHT_COUNT,
   spotLightPositions,
   debrisChunks,
-  LOD_SCREEN_COVERAGE,
+  LOD_SCREEN_SIZE,
   LOD_SPHERE_RADIUS,
   lodGridPositions,
   occasionalPositions,
@@ -540,8 +540,8 @@ const primitiveCube = assets.create(createPrimitiveMesh('cube').unwrap()).unwrap
     const lodMesh = assets.create({
       ...sphere(32, 24),
       lods: [
-        { mesh: lodMeshes[0], screenCoverage: LOD_SCREEN_COVERAGE[0] },
-        { mesh: lodMeshes[1], screenCoverage: LOD_SCREEN_COVERAGE[1] },
+        { mesh: lodMeshes[0], screenSize: LOD_SCREEN_SIZE[0] },
+        { mesh: lodMeshes[1], screenSize: LOD_SCREEN_SIZE[1] },
       ],
     }).unwrap();
     const grid = lodGridPositions(options.lodGridSide);

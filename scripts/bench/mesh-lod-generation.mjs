@@ -13,8 +13,8 @@ const meshGuid = (suffix) => {
 const options = {
   maxError: 0.02,
   levels: [
-    { mesh: meshGuid(1), triangleRatio: 0.5, screenCoverage: 0.5 },
-    { mesh: meshGuid(2), triangleRatio: 0.25, screenCoverage: 0.2 },
+    { mesh: meshGuid(1), triangleRatio: 0.5, screenSize: 0.5 },
+    { mesh: meshGuid(2), triangleRatio: 0.25, screenSize: 0.2 },
   ],
 };
 const quantile = (values, q) => [...values].sort((a, b) => a - b)[Math.ceil(q * values.length) - 1];

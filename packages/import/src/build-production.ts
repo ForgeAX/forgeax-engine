@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { availableParallelism, freemem } from 'node:os';
 import { resolve } from 'node:path';
 import { getHeapStatistics } from 'node:v8';
@@ -12,7 +11,7 @@ import {
 } from '@forgeax/engine-pack/build';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import type { NativeCooker } from '@forgeax/engine-pack/native-cooker';
-import { declaredRuntimePackGuids } from '@forgeax/engine-pack/scanner';
+import { declaredRuntimePackGuids, type ScanSourceDeclaration } from '@forgeax/engine-pack/scanner';
 import { PackageId, projectDirectPackJson } from '@forgeax/engine-pack/source';
 import {
   createScriptablePackModuleExecutorPool,
@@ -30,6 +29,7 @@ import {
   projectPackBuildCatalog,
   publishImportedCatalogRows,
 } from './pack-projection.js';
+import { defined, guidKey, lowerKindMap } from './pack-value.js';
 import type { ScriptablePackBuildProduct } from './scriptable-pack-build.js';
 import {
   canonicalScriptableSourcePath,
@@ -40,15 +40,40 @@ import {
   prepareDirectPackTransport,
   produceScriptablePackProducts,
   projectPreparedPackPublication,
-  type ScriptablePackInput,
   type ScriptablePackProductionOptions,
 } from './scriptable-pack-host.js';
+import { memoizedSha256Hex, sha256Hex } from './scriptable-pack-product-cache.js';
 import { prepareImportedPackPublication, produceSourcePackage } from './source-package.js';
 import {
   createSourcePackageBuildDdc,
   type SourcePackageBuildDdc,
 } from './source-package-build-product.js';
-import { sourceDeclarationForCatalogPath } from './source-path.js';
+
+export interface CatalogSourceDeclaration {
+  readonly sourcePath: string;
+  readonly declaration: ScanSourceDeclaration;
+}
+
+/**
+ * Resolve a Catalog row's logical source locator back to its physical scanner
+ * declaration. Catalog rows are host identities; declaration maps remain
+ * physical because production still has to read those files from disk.
+ */
+export function sourceDeclarationForCatalogPath(
+  sourcePath: string,
+  declarations: ReadonlyMap<string, ScanSourceDeclaration>,
+  sourceIdentityFor?: (sourcePath: string) => string,
+  cwd = process.cwd(),
+): CatalogSourceDeclaration | undefined {
+  const resolved = resolve(cwd, sourcePath);
+  const direct = declarations.get(resolved);
+  if (direct !== undefined) return { sourcePath: resolved, declaration: direct };
+  const normalized = sourcePath.replaceAll('\\', '/').replace(/^\.\//, '');
+  for (const [physicalPath, declaration] of declarations)
+    if (catalogSourcePathFor(cwd, physicalPath, sourceIdentityFor) === normalized)
+      return { sourcePath: physicalPath, declaration };
+  return undefined;
+}
 
 export interface BuildProductionFailure {
   readonly code: string;
@@ -94,27 +119,15 @@ export interface BuildProductionOptions
   readonly fail: (failure: BuildProductionFailure) => Error;
 }
 
-function materialProgramTransport(
+const materialProgramTransport = (
   context: Pick<BuildProductionOptions, 'materialProgramTransport'>,
-): Pick<PackageFinalizePolicy, 'materialProgramTransport'> {
-  const { materialProgramTransport } = context;
-  return materialProgramTransport === undefined ? {} : { materialProgramTransport };
-}
-
-interface PackBuildBundle {
-  readonly input: ScriptablePackInput;
-  readonly prepared: PreparedScriptablePack;
-  readonly entries: readonly PackIndexEntry[];
-}
+) => defined({ materialProgramTransport: context.materialProgramTransport });
 
 function dynamicFailure(context: BuildProductionOptions, value: unknown): never {
-  const candidate = value !== null && typeof value === 'object' ? value : {};
-  const error = candidate as {
-    readonly code?: unknown;
-    readonly expected?: unknown;
-    readonly hint?: unknown;
-    readonly detail?: unknown;
-  };
+  const error = (value !== null && typeof value === 'object' ? value : {}) as Record<
+    string,
+    unknown
+  >;
   throw context.fail({
     code: typeof error.code === 'string' ? error.code : 'pack-build-failed',
     expected:
@@ -125,12 +138,12 @@ function dynamicFailure(context: BuildProductionOptions, value: unknown): never 
       typeof error.hint === 'string'
         ? error.hint
         : 'inspect the Pack source subject and rebuild the current generation',
-    ...(error.detail === undefined ? {} : { detail: error.detail }),
+    ...defined({ detail: error.detail }),
   });
 }
 
 /** Build ScriptablePack roots and Pack JSON instances before normal emission. */
-async function buildPackSources(context: BuildProductionOptions): Promise<PackBuildBundle[]> {
+async function buildPackSources(context: BuildProductionOptions) {
   // NativeCookerRegistry serializes calls to each serial cooker across Packs.
   // Independent Pack preparation can still use the host's available lanes.
   const maxConcurrency = packBuildConcurrency(
@@ -150,27 +163,22 @@ async function buildPackSources(context: BuildProductionOptions): Promise<PackBu
   const sourceSnapshot = context.sourceSnapshot ?? createScriptablePackSourceSnapshot();
   const programTransport = materialProgramTransport(context);
   try {
-    const artifactPaths = new WeakMap<Uint8Array, string>();
-    const artifactPath = (bytes: Uint8Array): string => {
-      let path = artifactPaths.get(bytes);
-      if (path === undefined) {
-        path = `shared/${createHash('sha256').update(bytes).digest('hex')}.bin`;
-        artifactPaths.set(bytes, path);
-      }
-      return path;
-    };
+    const artifactDigests = new WeakMap<Uint8Array, string>();
     const policy = (packageId: PackageId) => (product: ScriptablePackBuildProduct) => {
       const paths = new Map(
         product.product.assets.flatMap((asset) =>
           Object.entries(asset.artifacts).map(
             ([key, artifact]) =>
-              [`${asset.guid.toLowerCase()}/${key}`, artifactPath(artifact.bytes)] as const,
+              [
+                `${asset.guid.toLowerCase()}/${key}`,
+                `shared/${memoizedSha256Hex(artifactDigests, artifact.bytes)}.bin`,
+              ] as const,
           ),
         ),
       );
       return {
         ...programTransport,
-        base: context.basePrefix === '' ? '/' : context.basePrefix,
+        base: context.basePrefix || '/',
         packagePath: `assets/${PackageId.format(packageId)}${RUNTIME_PACK_SUFFIX}`,
         artifactPath: (guid: string, key: string) => {
           const path = paths.get(`${guid.toLowerCase()}/${key}`);
@@ -201,84 +209,70 @@ async function buildPackSources(context: BuildProductionOptions): Promise<PackBu
       },
     );
     if (inputs.length === 0) return [];
-
-    const requiredGuids = context.inventory.entries.flatMap((entry) => {
+    const requiredGuids = context.inventory.entries.map((entry) => {
       const parsed = AssetGuid.parse(entry.guid);
       if (!parsed.ok) dynamicFailure(context, parsed.error);
-      return [parsed.value];
+      return parsed.value;
     });
-    const assetSource = createDeclaredPackAssetSnapshotSource(
-      context.inventory.sourceDeclarations,
-      context.cookers,
-      requiredGuids,
-      {
-        importerRegistry: context.importerRegistry,
-        fsForImport: context.fsForImport,
-      },
-    );
-    const availableGuids = new Set(
-      requiredGuids.map((guid) => AssetGuid.format(guid).toLowerCase()),
-    );
-    const availableKinds = new Map(
-      context.inventory.entries.map((entry) => [entry.guid.toLowerCase(), entry.kind] as const),
-    );
     const built = await produceScriptablePackProducts({
       sources: inputs,
-      assetSource,
+      assetSource: createDeclaredPackAssetSnapshotSource(
+        context.inventory.sourceDeclarations,
+        context.cookers,
+        requiredGuids,
+        { importerRegistry: context.importerRegistry, fsForImport: context.fsForImport },
+      ),
       cookers: context.cookers,
       maxConcurrency,
-      availableGuids,
-      availableKinds,
-      ...(process.env.FORGEAX_BUILD_PROGRESS === '1'
-        ? {
-            onProgress: (
-              event: Parameters<NonNullable<ScriptablePackProductionOptions['onProgress']>>[0],
-            ) =>
-              process.stderr.write(
-                `[forgeax.pack-build] ${JSON.stringify({
-                  ...event,
-                  ...(event.phase === 'ready'
-                    ? {
-                        memory: {
-                          heapUsedMiB: Math.ceil(process.memoryUsage().heapUsed / 1024 ** 2),
-                          rssMiB: Math.ceil(process.memoryUsage().rss / 1024 ** 2),
-                          peakRssMiB: Math.ceil(process.resourceUsage().maxRSS / 1024),
-                        },
-                      }
-                    : {}),
-                })}\n`,
-              ),
-          }
-        : {}),
-      ...(context.buildCacheRoot === undefined
-        ? {}
-        : { buildCacheRoot: context.buildCacheRoot, cacheIdentityRoot: context.cwd }),
-      ...(context.buildCacheSeedRoot === undefined
-        ? {}
-        : { buildCacheSeedRoot: context.buildCacheSeedRoot }),
+      availableGuids: new Set(requiredGuids.map(guidKey)),
+      availableKinds: lowerKindMap(
+        context.inventory.entries.map((entry) => [entry.guid, entry.kind] as const),
+      ),
+      ...defined({
+        onProgress:
+          process.env.FORGEAX_BUILD_PROGRESS === '1'
+            ? (event: Parameters<NonNullable<ScriptablePackProductionOptions['onProgress']>>[0]) =>
+                process.stderr.write(
+                  `[forgeax.pack-build] ${JSON.stringify({
+                    ...event,
+                    ...(event.phase === 'ready'
+                      ? {
+                          memory: {
+                            heapUsedMiB: Math.ceil(process.memoryUsage().heapUsed / 1024 ** 2),
+                            rssMiB: Math.ceil(process.memoryUsage().rss / 1024 ** 2),
+                            peakRssMiB: Math.ceil(process.resourceUsage().maxRSS / 1024),
+                          },
+                        }
+                      : {}),
+                  })}\n`,
+                )
+            : undefined,
+        buildCacheRoot: context.buildCacheRoot,
+        cacheIdentityRoot: context.buildCacheRoot === undefined ? undefined : context.cwd,
+        buildCacheSeedRoot: context.buildCacheSeedRoot,
+      }),
     });
     if (!built.ok) dynamicFailure(context, built.error);
-
-    const bundles: PackBuildBundle[] = [];
-    for (const input of inputs) {
+    return inputs.map((input) => {
       const prepared = built.value.get(input.displaySourcePath);
-      if (prepared === undefined) {
+      if (prepared === undefined)
         dynamicFailure(context, {
           code: 'pack-build-failed',
           expected: 'the worklist to return one prepared result per source subject',
           hint: 'rerun Pack source generation from a clean inventory',
           detail: { sourcePath: input.sourcePath },
         });
-      }
-      const entries = projectPackBuildCatalog(
-        prepared.product,
-        input.displaySourcePath,
-        input.subjectPackageId ?? input.definition.packageId,
-        `${context.basePrefix === '/' ? '' : context.basePrefix}/${input.displaySourcePath}`,
-      );
-      bundles.push({ input, prepared, entries });
-    }
-    return bundles;
+      return {
+        input,
+        prepared,
+        entries: projectPackBuildCatalog(
+          prepared.product,
+          input.displaySourcePath,
+          input.subjectPackageId ?? input.definition.packageId,
+          `${context.basePrefix === '/' ? '' : context.basePrefix}/${input.displaySourcePath}`,
+        ),
+      };
+    });
   } finally {
     await executors.dispose();
   }
@@ -314,6 +308,10 @@ function importedArtifactPath(assetGuid: string, key: string): string {
   return CONTENT_ADDRESSED_PROGRAM.test(key) ? `shared/${key}` : `${assetGuid}-${key}.bin`;
 }
 
+function emitFileUrl(sink: BuildProductionSink, file: BuildProductionFile): string {
+  return sink.fileUrl(sink.getFileName(sink.emitFile(file)));
+}
+
 async function emitPackDocument(
   work: BuildEmissionWork,
   options: PackEmissionOptions,
@@ -321,19 +319,17 @@ async function emitPackDocument(
   for (const artifact of options.artifacts) {
     const shared = /^shared\/materials\/programs\/([a-f0-9]{64})\.wgsl$/.exec(artifact.path);
     if (shared !== null) {
-      // Packages share programs; bytes equal to an already verified copy need
-      // no second digest.
+      // Packages share programs; bytes equal to an already verified copy need no second digest.
       const verified = work.sharedMaterialPrograms.get(artifact.path);
       if (verified?.equals(artifact.bytes) === true) continue;
-      const actual = createHash('sha256').update(artifact.bytes).digest('hex');
-      if (actual !== shared[1]) {
+      const actual = sha256Hex(artifact.bytes);
+      if (actual !== shared[1])
         throw work.context.fail({
           code: 'producer-artifact-invalid',
           expected: 'the shared material program path to match its content digest',
           hint: 'repair the material cooker artifact before Pack emission',
           detail: { path: artifact.path, actual },
         });
-      }
       if (verified !== undefined) continue;
       work.sharedMaterialPrograms.set(artifact.path, Buffer.from(artifact.bytes));
     }
@@ -343,7 +339,7 @@ async function emitPackDocument(
       source: artifact.bytes,
     });
   }
-  const referenceId = work.context.sink.emitFile({
+  const packageUrl = emitFileUrl(work.context.sink, {
     type: 'asset',
     fileName: options.packageName.startsWith('assets/')
       ? options.packageName
@@ -352,25 +348,21 @@ async function emitPackDocument(
     originalFileName: options.originalFileName,
     source: new TextEncoder().encode(JSON.stringify(projectMaterialPackTransport(options.pack))),
   });
-  const packageUrl = work.context.sink.fileUrl(work.context.sink.getFileName(referenceId));
   const receiptUrls = new Map<string, string>();
   for (const receipt of options.receipts ?? []) {
     const guid = receipt.guid.toLowerCase();
-    const receiptReferenceId = work.context.sink.emitFile({
-      type: 'asset',
-      fileName: `assets/${guid}.receipt.json`,
-      name: `${guid}.receipt.json`,
-      originalFileName: options.originalFileName,
-      source: JSON.stringify({
-        ...receipt,
-        ...(receipt.outputDigest === undefined && options.receiptOutputDigest === undefined
-          ? {}
-          : { outputDigest: receipt.outputDigest ?? options.receiptOutputDigest }),
-      }),
-    });
     receiptUrls.set(
       guid,
-      work.context.sink.fileUrl(work.context.sink.getFileName(receiptReferenceId)),
+      emitFileUrl(work.context.sink, {
+        type: 'asset',
+        fileName: `assets/${guid}.receipt.json`,
+        name: `${guid}.receipt.json`,
+        originalFileName: options.originalFileName,
+        source: JSON.stringify({
+          ...receipt,
+          ...defined({ outputDigest: receipt.outputDigest ?? options.receiptOutputDigest }),
+        }),
+      }),
     );
   }
   publishImportedCatalogRows(work.importedEntries, { ...options, packageUrl }, receiptUrls);
@@ -434,24 +426,6 @@ async function emitAuthoredPack(
   );
 }
 
-async function emitScriptablePack(
-  work: BuildEmissionWork,
-  guidSeen: Set<string>,
-  bundle: PackBuildBundle,
-): Promise<void> {
-  const { input, prepared } = bundle;
-  const packageId = PackageId.format(input.subjectPackageId ?? input.definition.packageId);
-  await emitCookedPack(
-    work,
-    guidSeen,
-    prepared,
-    packageId,
-    input.sourcePath,
-    input.displaySourcePath,
-    prepared.publication.generation,
-  );
-}
-
 async function emitCookedPack(
   work: BuildEmissionWork,
   guidSeen: Set<string>,
@@ -492,19 +466,19 @@ function emitOwnerArtifactPaths(
   work: BuildEmissionWork,
   metaPath: string,
   guid: string,
-  product: Extract<
-    Awaited<ReturnType<typeof produceSourcePackage>>,
-    { readonly ok: true }
-  >['value']['product'],
+  product: {
+    readonly assets: readonly {
+      readonly artifacts: Readonly<Record<string, { readonly bytes: Uint8Array }>>;
+    }[];
+  },
 ) {
   const artifactPaths = new Map<string, string>();
-  const sourceAsset = product.assets[0];
-  for (const [path, artifact] of Object.entries(sourceAsset?.artifacts ?? {})) {
+  for (const [path, { bytes }] of Object.entries(product.assets[0]?.artifacts ?? {})) {
     const ref = work.context.sink.emitFile({
       type: 'asset',
       name: path,
       originalFileName: path,
-      source: artifact.bytes,
+      source: bytes,
     });
     artifactPaths.set(path, work.context.sink.getFileName(ref));
   }
@@ -543,38 +517,34 @@ async function emitBuildEntry(
     else guidSeen.add(guid);
     return;
   }
-  const declaration = work.context.inventory.declarations.get(metaPath);
-  if (declaration === undefined) {
+  const meta = work.context.inventory.declarations.get(metaPath);
+  if (meta === undefined)
     throw work.context.fail({
       code: 'catalog-declaration-missing',
       expected: 'every indexed Meta path to have one validated producer declaration',
       hint: 'rerun the inventory and repair the Catalog declaration index',
       detail: { metaPath },
     });
-  }
-  const runMeta = declaration;
-  const subAssets = runMeta.subAssets;
-  for (const sub of subAssets) guidSeen.add(sub.guid.toLowerCase());
+  for (const sub of meta.subAssets) guidSeen.add(sub.guid.toLowerCase());
   const sourcePackage = await produceSourcePackage({
-    meta: runMeta,
+    meta,
     registry: work.context.importerRegistry,
     fs: work.context.fsForImport,
     cookers: work.context.cookers,
-    ...(work.sourcePackageDdc === undefined ? {} : { ddc: work.sourcePackageDdc }),
+    ...defined({ ddc: work.sourcePackageDdc }),
   });
   if (!sourcePackage.ok) throw work.context.fail(sourcePackage.error);
-  const ownerFinalizer = work.context.importerRegistry.get(runMeta.importer)?.finalize;
-  const ownerGuid = subAssets[0]?.guid;
+  const ownerFinalizer = work.context.importerRegistry.get(meta.importer)?.finalize;
+  const ownerGuid = meta.subAssets[0]?.guid;
   if (ownerFinalizer !== undefined && ownerGuid === undefined) return;
   const packageName = `${ownerGuid ?? 'pack'}${RUNTIME_PACK_SUFFIX}`;
-  const product = sourcePackage.value.product;
   const owner =
     ownerFinalizer && ownerGuid
-      ? emitOwnerArtifactPaths(work, metaPath, ownerGuid, product)
+      ? emitOwnerArtifactPaths(work, metaPath, ownerGuid, sourcePackage.value.product)
       : undefined;
   const sourcePath = canonicalScriptableSourcePath(entry.sourcePath);
   const prepared = await prepareImportedPackPublication(
-    product,
+    sourcePackage.value.product,
     owner?.policy ?? {
       ...materialProgramTransport(work.context),
       base: work.context.basePrefix,
@@ -585,7 +555,7 @@ async function emitBuildEntry(
       scopeId: work.context.runtimeBinding?.scopeId ?? 'asset-runtime',
       generation: work.context.runtimeBinding?.generation ?? work.context.generation,
       sourcePath,
-      ...(ownerFinalizer === undefined ? { sourceKeys: importSourceKeys(subAssets) } : {}),
+      ...(ownerFinalizer === undefined ? { sourceKeys: importSourceKeys(meta.subAssets) } : {}),
     }),
     owner && ownerFinalizer
       ? { finalize: ownerFinalizer, artifactUrl: owner.artifactUrl }
@@ -596,7 +566,7 @@ async function emitBuildEntry(
     ...prepared.value,
     packageName,
     originalFileName: metaPath,
-    guids: subAssets.map((sub) => sub.guid),
+    guids: meta.subAssets.map((sub) => sub.guid),
     projection: work.context.cookedCurrentProjection,
     sourcePath,
   });
@@ -626,12 +596,21 @@ export async function produceBuildAssets(
     importedEntries,
     context,
     sharedMaterialPrograms: new Map(),
-    ...(sourcePackageDdc === undefined ? {} : { sourcePackageDdc }),
+    ...defined({ sourcePackageDdc }),
   };
   // Emission owns the remaining queue. Published payloads no longer need to
   // survive while subsequent Packs are cooked; Catalog rows live in entries.
   for (let bundle = dynamicBundles.shift(); bundle !== undefined; bundle = dynamicBundles.shift()) {
-    await emitScriptablePack(work, guidSeen, bundle);
+    const { input, prepared } = bundle;
+    await emitCookedPack(
+      work,
+      guidSeen,
+      prepared,
+      PackageId.format(input.subjectPackageId ?? input.definition.packageId),
+      input.sourcePath,
+      input.displaySourcePath,
+      prepared.publication.generation,
+    );
   }
   for (const entry of importedEntries) {
     if (!guidSeen.has(entry.guid.toLowerCase()))

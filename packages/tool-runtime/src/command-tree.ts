@@ -91,7 +91,7 @@ function normalizePath(path: ToolCommandPath | string): string[] {
   return segments;
 }
 
-function descriptorPath(descriptor: ToolDescriptor): string[] {
+export function commandPath(descriptor: ToolDescriptor): ToolCommandPath {
   const path = normalizePath(descriptor.path ?? descriptor.id.split('.'));
   if (path.length === 0) {
     throw new ToolCommandError(
@@ -117,116 +117,86 @@ function schemaValue(describe: string | undefined): JsonValue | undefined {
   }
 }
 
-function nodeForDescriptor(
-  descriptor: ToolDescriptor,
-  path: ToolCommandPath,
-  includeLeaf = true,
-): ToolCommandNode {
+function commandLeaf(descriptor: ToolDescriptor): NonNullable<ToolCommandNode['leaf']> {
   const inputSchema = descriptor.inputSchema ?? schemaValue(descriptor.argsSchema.describe);
   const outputSchema = descriptor.outputSchema ?? schemaValue(descriptor.resultSchema.describe);
-  const node: ToolCommandNode = {
-    name: path[path.length - 1] as string,
-    path: pathKey(path),
-    summary: descriptor.summary,
+  return {
+    title: descriptor.title,
+    realm: descriptor.realm,
+    ...(inputSchema === undefined
+      ? descriptor.argsSchema.describe === undefined
+        ? {}
+        : { inputDescription: descriptor.argsSchema.describe }
+      : { inputSchema }),
+    ...(outputSchema === undefined
+      ? descriptor.resultSchema.describe === undefined
+        ? {}
+        : { outputDescription: descriptor.resultSchema.describe }
+      : { outputSchema }),
+    capabilities: [...(descriptor.capabilities ?? [])],
+    errors: [...(descriptor.errors ?? [])],
+    ...(descriptor.example === undefined ? {} : { example: descriptor.example }),
   };
-  if (includeLeaf) {
-    return {
-      ...node,
-      leaf: {
-        title: descriptor.title,
-        realm: descriptor.realm,
-        ...(inputSchema === undefined
-          ? descriptor.argsSchema.describe === undefined
-            ? {}
-            : { inputDescription: descriptor.argsSchema.describe }
-          : { inputSchema }),
-        ...(outputSchema === undefined
-          ? descriptor.resultSchema.describe === undefined
-            ? {}
-            : { outputDescription: descriptor.resultSchema.describe }
-          : { outputSchema }),
-        capabilities: [...(descriptor.capabilities ?? [])],
-        errors: [...(descriptor.errors ?? [])],
-        ...(descriptor.example === undefined ? {} : { example: descriptor.example }),
-      },
-    };
-  }
-  return node;
 }
 
 interface Registered {
-  readonly path: readonly string[];
+  readonly key: string;
   readonly contribution: ToolContribution;
 }
 
-function compareRegistered(left: Registered, right: Registered): number {
-  return pathKey(left.path).localeCompare(pathKey(right.path));
-}
+type CommandChildren = Map<string, CommandGroup | ToolContribution>;
 
-function hasPrefix(left: ToolCommandPath, right: ToolCommandPath): boolean {
-  return left.length < right.length && left.every((segment, index) => segment === right[index]);
-}
-
-function findNode(
-  registered: readonly Registered[],
-  path: ToolCommandPath,
-): Registered | undefined {
-  return registered.find(
-    (candidate) =>
-      candidate.path.length === path.length &&
-      candidate.path.every((segment, index) => segment === path[index]),
-  );
-}
-
-function descendants(registered: readonly Registered[], path: ToolCommandPath): Registered[] {
-  return registered.filter((candidate) => hasPrefix(path, candidate.path));
-}
-
-function projectNodes(
-  registered: readonly Registered[],
-  path: ToolCommandPath,
-  recursive: boolean,
-): ToolCommandNode[] {
-  const children = new Map<string, Registered | undefined>();
-  for (const candidate of registered) {
-    if (
-      candidate.path.length <= path.length ||
-      !path.every((segment, index) => candidate.path[index] === segment)
-    )
-      continue;
-    const next = candidate.path[path.length] as string;
-    const existing = children.get(next);
-    if (
-      existing === undefined ||
-      candidate.path.length < (existing?.path.length ?? Number.MAX_SAFE_INTEGER)
-    )
-      children.set(next, candidate.path.length === path.length + 1 ? candidate : undefined);
+class CommandGroup extends Map<string, CommandGroup | ToolContribution> {
+  constructor(public first: Registered) {
+    super();
   }
-  return [...children.entries()]
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([name, exact]) => {
-      const childPath = [...path, name];
-      if (exact !== undefined)
-        return nodeForDescriptor(exact.contribution.descriptor, childPath, false);
-      const node: ToolCommandNode = {
-        name,
-        path: pathKey(childPath),
-        summary: descendants(registered, childPath)[0]?.contribution.descriptor.summary ?? '',
-      };
-      if (recursive) return { ...node, children: projectNodes(registered, childPath, true) };
-      return node;
-    });
 }
 
-export function commandPath(descriptor: ToolDescriptor): ToolCommandPath {
-  return descriptorPath(descriptor);
+function register(root: CommandChildren, path: ToolCommandPath, entry: Registered): void {
+  const conflict = () =>
+    new ToolCommandError(
+      'tool-command-conflict',
+      entry.key,
+      'command paths cannot collide with a leaf or its descendants',
+      { path: entry.key },
+    );
+  let group = root;
+  for (let i = 0; i < path.length - 1; i++) {
+    const name = path[i] as string;
+    let child = group.get(name);
+    if (child === undefined) {
+      child = new CommandGroup(entry);
+      group.set(name, child);
+    } else if (!(child instanceof CommandGroup)) {
+      throw conflict();
+    } else if (entry.key.localeCompare(child.first.key) < 0) {
+      child.first = entry;
+    }
+    group = child;
+  }
+  const name = path[path.length - 1] as string;
+  if (group.has(name)) throw conflict();
+  group.set(name, entry.contribution);
+}
+
+function projectNodes(group: CommandChildren, path: string, recursive: boolean): ToolCommandNode[] {
+  return [...group]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([name, entry]) => {
+      const key = path ? `${path} ${name}` : name;
+      const contribution = entry instanceof CommandGroup ? entry.first.contribution : entry;
+      const node = { name, path: key, summary: contribution.descriptor.summary };
+      return recursive && entry instanceof CommandGroup
+        ? { ...node, children: projectNodes(entry, key, true) }
+        : node;
+    });
 }
 
 export function defineCommand<TArgs, TResult>(
   descriptor: Omit<ToolCommandDescriptor<TArgs, TResult>, 'id'> & { readonly id?: string },
   execute: ToolExecutor<TArgs, TResult>,
 ): ToolContribution<TArgs, TResult> {
-  const path = descriptorPath(descriptor as ToolDescriptor);
+  const path = commandPath(descriptor as ToolDescriptor);
   return {
     descriptor: {
       ...descriptor,
@@ -240,78 +210,86 @@ export function defineCommand<TArgs, TResult>(
 export function createToolCommandRegistry(
   contributions: readonly ToolContribution[],
 ): ToolCommandRegistry {
-  const registered: Registered[] = [];
-  const byPath = new Map<string, ToolContribution>();
-  for (const contribution of contributions) {
-    const path = descriptorPath(contribution.descriptor);
-    const key = pathKey(path);
-    if (
-      byPath.has(key) ||
-      registered.some(
-        (candidate) => hasPrefix(candidate.path, path) || hasPrefix(path, candidate.path),
-      )
-    ) {
-      throw new ToolCommandError(
-        'tool-command-conflict',
-        key,
-        'command paths cannot collide with a leaf or its descendants',
-        { path: key },
-      );
+  const root: CommandChildren = new Map();
+  const registered = contributions.map((contribution) => {
+    const path = commandPath(contribution.descriptor);
+    const entry = { key: pathKey(path), contribution };
+    register(root, path, entry);
+    return entry;
+  });
+  const ordered = registered
+    .sort((a, b) => a.key.localeCompare(b.key))
+    .map((entry) => entry.contribution);
+  const { run } = createToolRuntime(ordered);
+  const isGroup = (node: unknown): node is CommandChildren =>
+    node === root || node instanceof CommandGroup;
+  const lookup = (path: ToolCommandPath) => {
+    let node: CommandChildren | ToolContribution | undefined = root;
+    for (const segment of path) {
+      if (!isGroup(node)) return undefined;
+      node = node.get(segment);
     }
-    byPath.set(key, contribution);
-    registered.push({ path, contribution });
-  }
-  registered.sort(compareRegistered);
-  const runtime = createToolRuntime(registered.map((entry) => entry.contribution));
-  const find = (pathInput: ToolCommandPath | string): Registered | undefined => {
-    const path = normalizePath(pathInput);
-    return findNode(registered, path);
+    return node;
+  };
+  const get = (path: ToolCommandPath | string) => {
+    const node = lookup(normalizePath(path));
+    return isGroup(node) ? undefined : node;
+  };
+  const nodes = (path: ToolCommandPath, recursive: boolean) => {
+    const node = lookup(path);
+    return isGroup(node) ? projectNodes(node, pathKey(path), recursive) : [];
   };
   const help = (pathInput?: ToolCommandPath | string, recursive = false): ToolCommandHelp => {
     const path = pathInput === undefined ? [] : normalizePath(pathInput);
-    const exact = path.length === 0 ? undefined : findNode(registered, path);
-    const descendant = path.length === 0 ? registered : descendants(registered, path);
-    if (path.length > 0 && exact === undefined && descendant.length === 0) {
-      let parent = path.slice(0, -1);
-      while (parent.length > 0 && descendants(registered, parent).length === 0)
-        parent = parent.slice(0, -1);
-      throw new ToolCommandError(
-        'tool-command-not-found',
-        pathKey(path),
-        'command path was not found',
-        {
-          parent: pathKey(parent),
-          candidates: projectNodes(registered, parent, false).map((node) => node.name),
-        },
-      );
+    const key = pathKey(path);
+    const node = lookup(path);
+    if (node === undefined) {
+      const parent = path.slice(0, -1);
+      let group = lookup(parent);
+      while (!isGroup(group)) {
+        parent.pop();
+        group = lookup(parent);
+      }
+      return missingCommand(key, pathKey(parent), group);
     }
-    const leaf =
-      exact === undefined ? undefined : nodeForDescriptor(exact.contribution.descriptor, path).leaf;
-    const summary = exact?.contribution.descriptor.summary;
-    return {
-      path: pathKey(path),
-      ...(summary === undefined ? {} : { summary }),
-      nodes: projectNodes(registered, path, recursive || exact !== undefined),
-      ...(leaf === undefined ? {} : { leaf }),
-    };
+    if (isGroup(node)) return { path: key, nodes: projectNodes(node, key, recursive) };
+    const descriptor = node.descriptor;
+    return { path: key, summary: descriptor.summary, nodes: [], leaf: commandLeaf(descriptor) };
   };
   return {
-    contributions: registered.map((entry) => entry.contribution),
-    list: (path = []) => projectNodes(registered, path, false),
-    tree: (path: ToolCommandPath | string = []) =>
-      projectNodes(registered, normalizePath(path), true),
-    describe: (pathInput) =>
-      find(pathInput)?.contribution.descriptor as ToolCommandDescriptor | undefined,
+    contributions: ordered,
+    list: (path = []) => nodes(path, false),
+    tree: (path = []) => nodes(normalizePath(path), true),
+    describe: (path) => get(path)?.descriptor as ToolCommandDescriptor | undefined,
     help,
-    get: (pathInput) => find(pathInput)?.contribution,
+    get,
     run: <TResult = unknown>(
-      pathInput: ToolCommandPath | string,
+      path: ToolCommandPath | string,
       args: unknown,
       options?: ToolRunOptions,
-    ): ToolRun<TResult> | undefined => {
-      const contribution = find(pathInput)?.contribution;
-      if (contribution === undefined) return undefined;
-      return runtime.run(contribution, args, options) as ToolRun<TResult>;
+    ) => {
+      const contribution = get(path);
+      return contribution === undefined
+        ? undefined
+        : (run(contribution, args, options) as ToolRun<TResult>);
     },
   };
+}
+
+function missingCommand(key: string, parent: string, group: CommandChildren): never {
+  throw new ToolCommandError('tool-command-not-found', key, 'command path was not found', {
+    parent,
+    candidates: [...group.keys()].sort((a, b) => a.localeCompare(b)),
+  });
+}
+
+/** Transport spellings of one public domain operation ID. */
+export function operationCommandPath(id: string): readonly string[] {
+  if (!/^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)*$/.test(id))
+    throw new TypeError(`invalid public operation ID: ${id}`);
+  return id.split('.');
+}
+
+export function operationMcpName(id: string): string {
+  return `forgeax_${operationCommandPath(id).join('_').replaceAll('-', '_')}`;
 }

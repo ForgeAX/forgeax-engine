@@ -22,6 +22,13 @@ export class WasmHotPathAccel {
         return ret >>> 0;
     }
     /**
+     * @returns {number}
+     */
+    capacity() {
+        const ret = wasm.wasmhotpathaccel_capacity(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
      * @param {number} count
      */
     ensure_capacity(count) {
@@ -38,6 +45,13 @@ export class WasmHotPathAccel {
      */
     flags_ptr() {
         const ret = wasm.wasmhotpathaccel_flags_ptr(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @returns {number}
+     */
+    frustum_camera_capacity() {
+        const ret = wasm.wasmhotpathaccel_frustum_camera_capacity(this.__wbg_ptr);
         return ret >>> 0;
     }
     /**
@@ -371,7 +385,7 @@ export class WasmRenderKernel {
         return ret >>> 0;
     }
     /**
-     * Packs only dirty scene object ranges from the latest `commit_scene_delta` into a compact
+     * Packs only dirty scene object ranges from accumulated `commit_scene_delta` calls into a compact
      * staging buffer. Returns the number of contiguous ranges; each range is encoded as 3 u32s
      * `[dst_byte_offset, byte_len, src_byte_offset]` at `dirty_ranges_ptr()`.
      * @returns {number}
@@ -588,6 +602,30 @@ export class WasmRenderKernel {
             throw takeFromExternrefTable0(ret[1]);
         }
         return ret[0] !== 0;
+    }
+    /**
+     * 3-state DynamicTexture update: `0` = unchanged revision, `1` = same-size in-place, `2` = reallocated.
+     * @param {number} id
+     * @param {number} revision
+     * @param {number} width
+     * @param {number} height
+     * @returns {number}
+     */
+    update_dynamic_texture_status(id, revision, width, height) {
+        const ret = wasm.wasmrenderkernel_update_dynamic_texture_status(this.__wbg_ptr, id, revision, width, height);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0];
+    }
+    /**
+     * @param {number} id
+     */
+    validate_buffer(id) {
+        const ret = wasm.wasmrenderkernel_validate_buffer(this.__wbg_ptr, id);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
     }
 }
 if (Symbol.dispose) WasmRenderKernel.prototype[Symbol.dispose] = WasmRenderKernel.prototype.free;

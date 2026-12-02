@@ -112,6 +112,8 @@ it('Unlit consumes the native per-slot UV set and TRS on the real shader', async
     size: 8,
     usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
   });
+  // Texture-slot scroll reads the View clock; a zero View keeps time at zero.
+  const view = device.createBuffer({ size: 65536, usage: GPUBufferUsage.UNIFORM });
   try {
     const module = device.createShaderModule({
       code: await program(`
@@ -131,7 +133,10 @@ it('Unlit consumes the native per-slot UV set and TRS on the real shader', async
     });
     const outputGroup = device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
-      entries: [{ binding: 31, resource: { buffer: result } }],
+      entries: [
+        { binding: 0, resource: { buffer: view } },
+        { binding: 31, resource: { buffer: result } },
+      ],
     });
     const materialGroup = device.createBindGroup({
       layout: pipeline.getBindGroupLayout(1),
@@ -169,6 +174,7 @@ it('Unlit consumes the native per-slot UV set and TRS on the real shader', async
     readback.destroy();
     result.destroy();
     material.destroy();
+    view.destroy();
     device.destroy();
   }
 });

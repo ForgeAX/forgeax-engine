@@ -6,7 +6,7 @@ import {
   type TextureError,
   validateTextureShape,
 } from '@forgeax/engine-types';
-import { parseTextureMipPolicy, parseTextureShape } from './parse-layout';
+import { isRecord, parseTextureMipPolicy, parseTextureShape } from './parse-layout';
 
 /** Versioned source-side declaration for one logical sampled texture. */
 export interface TextureSourceDescriptor
@@ -27,10 +27,6 @@ type TextureSourceDescriptorResult = Result<
   TextureSourceDescriptorError | TextureError
 >;
 
-function record(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
 function descriptorError(field: string, actual: unknown) {
   return err<TextureSourceDescriptorError>({
     code: 'texture-source-descriptor-invalid',
@@ -42,7 +38,7 @@ function descriptorError(field: string, actual: unknown) {
 
 /** Parse and validate source facts before any raw sibling bytes are consumed. */
 export function parseTextureSourceDescriptor(value: unknown): TextureSourceDescriptorResult {
-  if (!record(value)) return descriptorError('descriptor', value);
+  if (!isRecord(value)) return descriptorError('descriptor', value);
   if (value.schemaVersion !== '1') return descriptorError('schemaVersion', value.schemaVersion);
   const shape = parseTextureShape(value.shape);
   if (shape === undefined) return descriptorError('shape', value.shape);

@@ -1,6 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { WebGpuPipelineLibrary } from '../pipeline-library';
-import { PipelineResourceIndex } from '../pipeline-resource-index';
+import { PipelineResourceIndex, WebGpuPipelineLibrary } from '../pipeline-library';
 import { createMockGpu } from './__mocks__/gpu-device';
 
 function required<T>(value: T | undefined): T {

@@ -373,6 +373,13 @@ export function decodeRenderPublication(
     metadata = merged as unknown as RenderPublicationMetadata;
   }
   if (metadata === undefined) return shape('publication metadata');
+  const decodedSide: Record<string, unknown> = {};
+  for (const key of SIDE_KEYS) {
+    const value = side[key];
+    if (value !== undefined) decodedSide[key] = value;
+    else if (key !== 'canvasFrames' && key !== 'surfaceDynamicInputs' && key !== 'preparedAssets')
+      decodedSide[key] = EMPTY;
+  }
   return ok({
     source: message.source,
     epoch: message.epoch,
@@ -396,24 +403,7 @@ export function decodeRenderPublication(
     metadata,
     ...renderPublicationRecordColumns(message.record, counts),
     drawParameters: side.drawParameters,
-    materials: side.materials ?? EMPTY,
-    retiredMaterials: side.retiredMaterials ?? EMPTY,
-    templates: side.templates ?? EMPTY,
-    ...(side.canvasFrames === undefined ? {} : { canvasFrames: side.canvasFrames }),
-    videoFrames: side.videoFrames ?? EMPTY,
-    targets: side.targets ?? EMPTY,
-    targetSources: side.targetSources ?? EMPTY,
-    features: side.features ?? EMPTY,
-    ...(side.surfaceDynamicInputs === undefined
-      ? {}
-      : { surfaceDynamicInputs: side.surfaceDynamicInputs }),
-    programs: side.programs ?? EMPTY,
-    assets: side.assets ?? EMPTY,
-    ...(side.preparedAssets === undefined ? {} : { preparedAssets: side.preparedAssets }),
-    assetVersions: side.assetVersions ?? EMPTY,
-    retiredAssetVersions: side.retiredAssetVersions ?? EMPTY,
-    assetPatches: side.assetPatches ?? EMPTY,
-    retiredAssets: side.retiredAssets ?? EMPTY,
+    ...(decodedSide as Pick<RenderPublication, SideKey>),
   });
 }
 

@@ -1,13 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { createRenderKernelBridge } from '../render-kernel-bridge';
 
-describe('RenderKernelBridge switchable TS / Rust WASM integration', () => {
-  it('supports explicit ts mode and tracks batch cull and sort counters cleanly', () => {
-    const bridge = createRenderKernelBridge('ts', 64);
+describe('RenderKernelBridge Rust WASM integration', () => {
+  it('initializes Rust WASM hot path and tracks sort and cull counters cleanly', async () => {
+    const bridge = createRenderKernelBridge('wasm', 64);
     try {
-      expect(bridge.requestedMode).toBe('ts');
-      expect(bridge.activeMode).toBe('ts');
-      expect(bridge.wasmReady).toBe(false);
+      expect(bridge.requestedMode).toBe('wasm');
+      expect(await bridge.ready()).toBe(true);
+      expect(bridge.activeMode).toBe('wasm');
+      expect(bridge.wasmReady).toBe(true);
 
       const order = bridge.sortTransparentIndices(3, 0, 0, 0, (pos, layers, ties) => {
         pos.set([0, 0, 1, 0, 0, 5, 0, 0, 3]);
@@ -25,14 +26,10 @@ describe('RenderKernelBridge switchable TS / Rust WASM integration', () => {
     expect(bridge.inspect().disposed).toBe(true);
   });
 
-  it('produces identical batch world-AABB frustum culling bitmasks on TS and WASM modes', async () => {
-    const tsBridge = createRenderKernelBridge('ts', 64);
-    const wasmBridge = createRenderKernelBridge('wasm', 64);
+  it('produces exact batch world-AABB frustum culling bitmasks on Rust WASM', async () => {
+    const bridge = createRenderKernelBridge('auto', 64);
     try {
-      const deadline = Date.now() + 2000;
-      while (!wasmBridge.wasmReady && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 10));
-      }
+      expect(await bridge.ready()).toBe(true);
 
       const planes = [
         new Float32Array([
@@ -53,17 +50,15 @@ describe('RenderKernelBridge switchable TS / Rust WASM integration', () => {
         }
       };
 
-      const tsCull = tsBridge.cullWorldAabbs(64, planes, fillAabbs);
-      const wasmCull = wasmBridge.cullWorldAabbs(64, planes, fillAabbs);
-
-      expect(tsCull.visibleCount).toBe(32);
-      expect(wasmCull.visibleCount).toBe(tsCull.visibleCount);
-      expect(Array.from(wasmCull.bits)).toEqual(Array.from(tsCull.bits));
-      expect(tsBridge.inspect().batchCullCalls).toBe(1);
-      expect(tsBridge.inspect().batchCullCandidates).toBe(64);
+      const wasmCull = bridge.cullWorldAabbs(64, planes, fillAabbs);
+      expect(wasmCull.visibleCount).toBe(32);
+      // Even indices are inside, odd indices are outside -> 0x55555555 per 32-item word.
+      expect(wasmCull.bits[0]).toBe(0x5555_5555);
+      expect(wasmCull.bits[1]).toBe(0x5555_5555);
+      expect(bridge.inspect().batchCullCalls).toBe(1);
+      expect(bridge.inspect().batchCullCandidates).toBe(64);
     } finally {
-      tsBridge.dispose();
-      wasmBridge.dispose();
+      bridge.dispose();
     }
   });
 });

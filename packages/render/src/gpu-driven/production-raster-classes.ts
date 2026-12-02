@@ -37,6 +37,7 @@ import type { RenderPipelineFrame, RenderPipelineGpuDrivenFilter } from '../rend
 import type { GpuDrivenBatch } from './batch-topology';
 import type { LiveRasterBatch } from './live-raster';
 import { withFrameLighting } from './pbr-program';
+import { certifiesStockTemporalRaster } from './prepared-draw';
 import type { MaterialAbiRasterAdapter } from './production-raster-material';
 import type { PreparedBatch } from './production-raster-prepare';
 import {
@@ -55,23 +56,12 @@ export type RasterPipelineFor = (
   opaqueDepthPrimed?: boolean,
 ) => Result<RenderPipeline, RhiError>;
 
-export interface ProjectedRasterPipelines {
-  readonly pipelineFor: RasterPipelineFor;
-  readonly predepthPipelineFor: RasterPipelineFor;
-  readonly temporalPipelineFor: RasterPipelineFor;
-  readonly sceneVelocityPipelineFor: RasterPipelineFor;
-  readonly temporalDepthPipelineFor: RasterPipelineFor;
-  readonly coveragePipelineFor: RasterPipelineFor;
-  readonly gbufferPipelineFor: RasterPipelineFor;
-  readonly compactGbufferPipelineFor: RasterPipelineFor;
-  /** Forward entry for the unfogged base View slot; equals `pipelineFor` for authored entries. */
-  readonly opaquePipelineFor: RasterPipelineFor;
-  /** Forward colour entries over a prepass-seeded depth (see seededDepthRenderState). */
-  readonly seededPipelineFor: (fragmentEntryPoint: string | undefined) => RasterPipelineFor;
-  readonly screenPipelineFor: RasterPipelineFor;
-  readonly nearestPipelineFor?: RasterPipelineFor;
-  readonly colorPipelineFor?: RasterPipelineFor;
-}
+/** Select a shader entry from the live pass demand, then specialize its physical attachments. */
+export type ProjectedRasterPipelines = (
+  fragmentEntry?: string,
+  coverageOnly?: boolean,
+  seededDepth?: boolean,
+) => RasterPipelineFor;
 
 /**
  * Raster classes are the compiled graph's resource facts: pipelines, mesh
@@ -220,6 +210,49 @@ function maskedInEarlyPassArtifact(
     : { ...artifact, variantSet };
 }
 
+function passArtifact(
+  shape: RasterPipelineShape,
+  fragmentEntry: string | undefined,
+  coverageOnly: boolean,
+  seededDepth: boolean,
+): MaterialShaderArtifact {
+  const artifact = fragmentArtifact(shape.artifact, fragmentEntry, coverageOnly);
+  return seededDepth && shape.predepthCovered
+    ? maskedInEarlyPassArtifact(shape, artifact)
+    : artifact;
+}
+
+function buildRasterPipeline(
+  shape: RasterPipelineShape,
+  artifact: MaterialShaderArtifact,
+  formats: readonly TextureFormat[],
+  preparation: boolean,
+  sampleCount: 1 | 4,
+  renderState: MaterialRenderState | undefined,
+  forwardColorPass: boolean,
+) {
+  const layout = shape.layoutProjection ?? shape.prepared?.mesh.layoutProjection;
+  const topology = shape.topology ?? shape.prepared?.batch.key.topology;
+  if (layout === undefined || topology === undefined)
+    throw new Error('A raster pipeline needs its admitted vertex layout and topology');
+  return shape.raster.pipeline(
+    rasterColorFormat(formats, shape.format),
+    sampleCount,
+    layout,
+    // The producer receipt owns the selected shader's UV ABI.
+    shape.shaderUvSetCount,
+    topology,
+    shape.stripIndexFormat,
+    renderState,
+    artifact,
+    formats.slice(1),
+    shape.rendererRecording ? shape.standardTextureMask : shape.prepared?.standardTextureMask,
+    forwardColorPass,
+    preparation ? shape.preparationFactory : undefined,
+    shape.standardSurfaceDiscards,
+  );
+}
+
 /**
  * Artifact and render state are fixed by this graph projection. Only
  * attachment formats vary at encode; the returned function retains one owned
@@ -233,37 +266,12 @@ function pipelineForFragment(
   seededDepth = false,
 ): RasterPipelineFor {
   // At most four variants per actual attachment tuple (samples x primed depth).
-  let projectedPipelines: Map<string, (ResultOk<RenderPipeline> | undefined)[]> | undefined;
+  let firstKey: string | undefined;
+  let firstVariant = -1;
+  let firstPipeline: ResultOk<RenderPipeline> | undefined;
+  let otherPipelines: Map<string, (ResultOk<RenderPipeline> | undefined)[]> | undefined;
   let generalArtifact: MaterialShaderArtifact | undefined;
   let selectedArtifact: MaterialShaderArtifact | undefined;
-  let renderState: MaterialRenderState | undefined;
-  const build = (
-    artifact: MaterialShaderArtifact,
-    formats: readonly TextureFormat[],
-    preparation: boolean,
-    sampleCount: 1 | 4,
-  ) => {
-    const layout = shape.layoutProjection ?? shape.prepared?.mesh.layoutProjection;
-    const topology = shape.topology ?? shape.prepared?.batch.key.topology;
-    if (layout === undefined || topology === undefined)
-      throw new Error('A raster pipeline needs its admitted vertex layout and topology');
-    return shape.raster.pipeline(
-      rasterColorFormat(formats, shape.format),
-      sampleCount,
-      layout,
-      // The producer receipt owns the selected shader's UV ABI.
-      shape.shaderUvSetCount,
-      topology,
-      shape.stripIndexFormat,
-      renderState,
-      artifact,
-      formats.slice(1),
-      shape.rendererRecording ? shape.standardTextureMask : shape.prepared?.standardTextureMask,
-      forwardColorPass,
-      preparation ? shape.preparationFactory : undefined,
-      shape.standardSurfaceDiscards,
-    );
-  };
   return (
     formats,
     formatKey,
@@ -273,18 +281,12 @@ function pipelineForFragment(
   ) => {
     const key = formatKey ?? formats.join(',');
     const variant = (sampleCount === 4 ? 2 : 0) + Number(opaqueDepthPrimed);
-    let variants = projectedPipelines?.get(key);
-    const projected = variants?.[variant];
+    const first = key === firstKey && variant === firstVariant;
+    let variants = first ? undefined : otherPipelines?.get(key);
+    const projected = first ? firstPipeline : variants?.[variant];
     if (projected !== undefined) return shape.rendererRecording ? projected : ok(projected.value);
-    // Unused G-buffer, temporal and coverage entries need no artifact copy.
-    if (generalArtifact === undefined) {
-      generalArtifact = fragmentArtifact(shape.artifact, fragmentEntry, coverageOnly);
-      // The pass state follows the authored ALPHA_MASK lane; the general and
-      // simple receivers share it.
-      if (seededDepth && shape.predepthCovered)
-        generalArtifact = maskedInEarlyPassArtifact(shape, generalArtifact);
-    }
-    renderState = shapeRenderState(
+    generalArtifact ??= passArtifact(shape, fragmentEntry, coverageOnly, seededDepth);
+    const renderState = shapeRenderState(
       shape,
       generalArtifact,
       coverageOnly,
@@ -299,125 +301,123 @@ function pipelineForFragment(
           shape.forwardInlineSsr === true,
         )
       : generalArtifact;
-    const selected = build(selectedArtifact, formats, preparation, sampleCount);
+    const selected = buildRasterPipeline(
+      shape,
+      selectedArtifact,
+      formats,
+      preparation,
+      sampleCount,
+      renderState,
+      forwardColorPass,
+    );
     // Both specializations preserve the general program's output. While a
     // specialized PSO builds, the frame draws with that general program;
     // the fallback is not retained, so the selected PSO takes over once ready.
     if (!selected.ok && selectedArtifact !== generalArtifact) {
-      const general = build(generalArtifact, formats, preparation, sampleCount);
+      const general = buildRasterPipeline(
+        shape,
+        generalArtifact,
+        formats,
+        preparation,
+        sampleCount,
+        renderState,
+        forwardColorPass,
+      );
       if (general.ok && !preparation) return shape.rendererRecording ? general : ok(general.value);
     }
     if (selected.ok) {
-      projectedPipelines ??= new Map();
-      // Retain an owned result; an RHI result may observe value reads.
-      if (variants === undefined) {
-        variants = [];
-        projectedPipelines.set(key, variants);
+      // A pass usually has one attachment and sample configuration. Only a second
+      // demand needs a lookup table; each stored result owns its RHI value.
+      const owned = ok(selected.value);
+      if (firstPipeline === undefined) {
+        firstKey = key;
+        firstVariant = variant;
+        firstPipeline = owned;
+      } else {
+        if (variants === undefined) {
+          otherPipelines ??= new Map();
+          variants = [];
+          otherPipelines.set(key, variants);
+        }
+        variants[variant] = owned;
       }
-      variants[variant] = ok(selected.value);
     }
     return selected;
   };
 }
 
-export function createRasterPipelines(shape: RasterPipelineShape): ProjectedRasterPipelines {
-  const { artifact } = shape;
-  const pipelineFor = pipelineForFragment(shape, undefined, false, true);
-  const predepthPipelineFor = pipelineForFragment(shape, PREDEPTH_FRAGMENT_ENTRY);
-  // Only the template forward entry has an fs_opaque twin; an authored
-  // fragment entry keeps its own pipeline.
-  const templateEntry =
-    artifact.fragmentEntry === undefined || artifact.fragmentEntry === 'fs_main';
-  const opaquePipelineFor = templateEntry
-    ? pipelineForFragment(shape, STANDARD_OPAQUE_FRAGMENT_ENTRY, false, true)
-    : pipelineFor;
-  const seeded = new Map<string | undefined, RasterPipelineFor>();
-  const seededPipelineFor = (fragmentEntryPoint: string | undefined): RasterPipelineFor => {
-    // Template entries keep their fs_opaque / screen twin; authored ones their own.
-    const entry =
-      templateEntry &&
-      (fragmentEntryPoint === STANDARD_OPAQUE_FRAGMENT_ENTRY ||
-        fragmentEntryPoint === STANDARD_FORWARD_SCREEN_FRAGMENT_ENTRY ||
-        isForwardShadowColorEntry(fragmentEntryPoint))
-        ? fragmentEntryPoint
-        : undefined;
-    let pipeline = seeded.get(entry);
-    if (pipeline === undefined) {
-      pipeline = pipelineForFragment(shape, entry, false, true, true);
-      seeded.set(entry, pipeline);
-    }
-    return pipeline;
-  };
-  const gbufferPipelineFor = pipelineForFragment(
-    shape,
-    shape.deformation === 'skin' && shape.visibleSurface
-      ? SKIN_UNCOVERED_GBUFFER_ENTRY
-      : 'fs_gbuffer',
-  );
-  const compact = pipelineForFragment(shape, 'fs_gbuffer_compact');
-  const compactGbufferPipelineFor: RasterPipelineFor = (...args) => {
-    requireStandardGBufferReceipt(artifact.receipt, true);
-    return compact(...args);
-  };
-  const temporalPipelineFor = pipelineForFragment(shape, 'fs_temporal');
-  // Output-domain TAAU coverage reuses the culled/LOD-selected indirect rows;
-  // only the binary variant and depth writes differ.
-  const coveragePipelineFor = pipelineForFragment(shape, 'fs_temporal', true);
-  const pipelines = {
-    pipelineFor,
-    predepthPipelineFor,
-    opaquePipelineFor,
-    seededPipelineFor,
-    screenPipelineFor: templateEntry
-      ? pipelineForFragment(shape, STANDARD_FORWARD_SCREEN_FRAGMENT_ENTRY, false, true)
-      : pipelineFor,
-    gbufferPipelineFor,
-    compactGbufferPipelineFor,
-    temporalPipelineFor,
-    sceneVelocityPipelineFor: pipelineForFragment(shape, 'fs_scene_velocity'),
-    temporalDepthPipelineFor: pipelineForFragment(shape, 'fs_temporal_depth'),
-    coveragePipelineFor,
-  };
-  if (!isSingleLayerMediumArtifact(artifact)) return pipelines;
-  return {
-    ...pipelines,
-    nearestPipelineFor: pipelineForFragment(shape, 'fs_nearest_layer'),
-    colorPipelineFor: pipelineForFragment(shape, 'fs_color'),
-  };
+function rasterEntry(
+  requested: string | undefined,
+  template: boolean,
+  medium: boolean,
+  gbuffer: string,
+): string | undefined {
+  switch (requested) {
+    case PREDEPTH_FRAGMENT_ENTRY:
+    case 'fs_temporal':
+    case 'fs_scene_velocity':
+    case 'fs_temporal_depth':
+    case 'fs_gbuffer_compact':
+      return requested;
+    case 'fs_gbuffer':
+      return gbuffer;
+    case 'fs_nearest_layer':
+    case 'fs_color':
+      return medium ? requested : undefined;
+    case STANDARD_FORWARD_SCREEN_FRAGMENT_ENTRY:
+    case STANDARD_OPAQUE_FRAGMENT_ENTRY:
+      return template ? requested : undefined;
+    default:
+      return undefined;
+  }
 }
 
-export function selectRasterPipeline(
-  batch: ProjectedRasterClass,
-  fragmentEntryPoint: string | undefined,
-  coverageOnly: boolean,
-  seededDepth = false,
-): RasterPipelineFor {
-  const { pipelines } = batch;
-  if (seededDepth) return pipelines.seededPipelineFor(fragmentEntryPoint);
-  switch (fragmentEntryPoint) {
-    case 'fs_scene_velocity':
-      return pipelines.sceneVelocityPipelineFor;
-    case 'fs_temporal_depth':
-      return pipelines.temporalDepthPipelineFor;
-    case 'fs_temporal':
-      return coverageOnly ? pipelines.coveragePipelineFor : pipelines.temporalPipelineFor;
-    case 'fs_gbuffer':
-      return pipelines.gbufferPipelineFor;
-    case 'fs_gbuffer_compact':
-      return pipelines.compactGbufferPipelineFor;
-    case PREDEPTH_FRAGMENT_ENTRY:
-      return pipelines.predepthPipelineFor;
-    case 'fs_nearest_layer':
-      return pipelines.nearestPipelineFor ?? pipelines.pipelineFor;
-    case 'fs_color':
-      return pipelines.colorPipelineFor ?? pipelines.pipelineFor;
-    case STANDARD_FORWARD_SCREEN_FRAGMENT_ENTRY:
-      return pipelines.screenPipelineFor;
-    case STANDARD_OPAQUE_FRAGMENT_ENTRY:
-      return pipelines.opaquePipelineFor;
-    default:
-      return pipelines.pipelineFor;
-  }
+export function createRasterPipelines(shape: RasterPipelineShape): ProjectedRasterPipelines {
+  const { artifact } = shape;
+  const template = artifact.fragmentEntry === undefined || artifact.fragmentEntry === 'fs_main';
+  const medium = isSingleLayerMediumArtifact(artifact);
+  const gbuffer =
+    shape.deformation === 'skin' && shape.visibleSurface
+      ? SKIN_UNCOVERED_GBUFFER_ENTRY
+      : 'fs_gbuffer';
+  const direct: Record<string, RasterPipelineFor | undefined> = {};
+  let seeded: Map<string | undefined, RasterPipelineFor> | undefined;
+  return (requested, coverageOnly = false, seededDepth = false) => {
+    if (seededDepth) {
+      const entry =
+        template &&
+        (requested === STANDARD_OPAQUE_FRAGMENT_ENTRY ||
+          requested === STANDARD_FORWARD_SCREEN_FRAGMENT_ENTRY ||
+          isForwardShadowColorEntry(requested))
+          ? requested
+          : undefined;
+      const known = seeded?.get(entry);
+      if (known !== undefined) return known;
+      const next = pipelineForFragment(shape, entry, false, true, true);
+      seeded ??= new Map();
+      seeded.set(entry, next);
+      return next;
+    }
+    const entry = rasterEntry(requested, template, medium, gbuffer);
+    const coverage = entry === 'fs_temporal' && coverageOnly;
+    const key = coverage ? 'fs_temporal:coverage' : (entry ?? '');
+    const known = direct[key];
+    if (known !== undefined) return known;
+    const forwardColor =
+      entry === undefined ||
+      entry === STANDARD_OPAQUE_FRAGMENT_ENTRY ||
+      entry === STANDARD_FORWARD_SCREEN_FRAGMENT_ENTRY;
+    const build = pipelineForFragment(shape, entry, coverage, forwardColor);
+    const next: RasterPipelineFor =
+      entry === 'fs_gbuffer_compact'
+        ? (...args) => {
+            requireStandardGBufferReceipt(artifact.receipt, true);
+            return build(...args);
+          }
+        : build;
+    direct[key] = next;
+    return next;
+  };
 }
 
 /** Raw graphs retain each Mesh resolver; physical aliases admit later compatible bindings. */
@@ -489,8 +489,9 @@ export function rasterClassFor(
     !gpuTemporalEligible(
       batch.artifact.material,
       batch.deformation,
-      live.batch.lod?.coverages.length ?? 0,
+      live.batch.lod?.screenSizes.length ?? 0,
       filter,
+      certifiesStockTemporalRaster(batch.artifact.receipt),
     )
   )
     return undefined;

@@ -3,7 +3,6 @@ import { createShaderModule } from '@forgeax/engine-rhi-webgpu';
 import { assert, expect, it, vi } from 'vitest';
 import { MaterialAbiRasterAdapter } from '../gpu-driven/production-raster-material';
 import { GpuScene } from '../gpu-scene';
-import { GPU_SCENE_LAYOUTS } from '../gpu-scene-schema';
 import { buildGpuDrivenPbrInstancesBindGroupLayout } from '../pbr-pipeline';
 import { standardPbrInputs } from './gpu-driven-production-fixture';
 import { nativeDeviceFixture } from './native-device-fixture';
@@ -65,16 +64,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) color: vec4<f32> }
     .createTexture({ size: { width: 4, height: 4 }, format: 'rgba8unorm', usage: 16 | 1 })
     .unwrap();
   try {
-    raster.ensureSceneTables(
-      scene.transformBuffer,
-      scene.transformByteLength,
-      scene.instanceBuffer,
-      scene.rowCapacity * GPU_SCENE_LAYOUTS.instance.stride,
-      scene.primitiveBuffer,
-      scene.rowCapacity * GPU_SCENE_LAYOUTS.primitive.stride,
-      undefined,
-      oldInput.buffer,
-    );
+    raster.ensureSceneTables(scene.tableBindings.geometry, undefined, oldInput.buffer);
     const mainA = raster.visibleWindowBindGroupForBuffer(visible, 0, 64).unwrap();
     const shadowA = raster.shadowVisibleWindowBindGroupForBuffer(shadow, 0, 64).unwrap();
     const task = raster

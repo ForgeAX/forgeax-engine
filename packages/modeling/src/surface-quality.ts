@@ -1,8 +1,8 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { maxOf, minOf, pushAll } from './arrays';
-import { atan2 } from './dmath';
-import { type ModelingError, modelingError } from './errors';
-import type { Tuple3 } from './geom';
+import { atan2, hypot3 } from './dmath';
+import { degenerateGeometry, type ModelingError, modelingError } from './errors';
+import { cross, dot, length as norm, sub, type Tuple3, normalize as unit } from './geom';
 import {
   type Field,
   fieldOf,
@@ -27,19 +27,26 @@ import {
   surfaceCurvature,
   surfaceDerivatives,
   surfaceDomain,
+  surfaceH,
+  surfacePoint,
 } from './nurbs';
-import type { PatchSide } from './nurbs-surface';
+import {
+  CONTINUITY_ORDER,
+  type Continuity,
+  OPPOSITE_SIDE,
+  PATCH_SIDES,
+  type PatchSide,
+  sideParameters,
+} from './nurbs-surface';
 import type { Point2 } from './primitives';
 import { type Coverage, coverageOf, type Issue, type UncheckedReason } from './report';
-
-export type { PatchSide };
 
 /**
  * Surface-quality checks: continuity along the shared edges of NURBS
  * patches, control-net density, and the fairness of feature curves. Everything is
  * measured on the exact evaluated geometry and reported with its location.
  */
-export type Continuity = 'G0' | 'G1' | 'G2' | 'G3';
+export type { Continuity, PatchSide };
 
 /**
  * What makes a patch a transition: `kind` 'blend' a fillet or blend band, 'corner' a quad of
@@ -352,8 +359,6 @@ export interface SurfaceQualityInput {
   readonly curves?: readonly FeatureLine[];
 }
 
-const SIDES: readonly PatchSide[] = ['u0', 'u1', 'v0', 'v1'];
-
 /** The exact isoparm of `s` at normalized `f` across direction `along` ('u' runs along u, v fixed). */
 export function isoparm(s: NurbsSurface, along: 'u' | 'v', f: number): NurbsCurve {
   const [[u0, u1], [v0, v1]] = surfaceDomain(s);
@@ -395,50 +400,17 @@ export function isoparm(s: NurbsSurface, along: 'u' | 'v', f: number): NurbsCurv
     ...(rational ? { weights } : {}),
   };
 }
-const LEVEL: Readonly<Record<Continuity | 'none', number>> = {
-  none: -1,
-  G0: 0,
-  G1: 1,
-  G2: 2,
-  G3: 3,
-};
+const LEVEL = { none: -1, ...CONTINUITY_ORDER } as const;
 const ACHIEVED = ['none', 'G0', 'G1', 'G2', 'G3'] as const;
 const DEGREES = 180 / Math.PI;
 
-const sub = (a: Tuple3, b: Tuple3): Tuple3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-const dot = (a: Tuple3, b: Tuple3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const cross = (a: Tuple3, b: Tuple3): Tuple3 => [
-  a[1] * b[2] - a[2] * b[1],
-  a[2] * b[0] - a[0] * b[2],
-  a[0] * b[1] - a[1] * b[0],
-];
-const norm = (a: Tuple3) => Math.sqrt(dot(a, a));
-const unit = (a: Tuple3): Tuple3 => {
-  const l = norm(a);
-  return l > 0 ? [a[0] / l, a[1] / l, a[2] / l] : [0, 0, 0];
-};
 const angleBetween = (a: Tuple3, b: Tuple3) => atan2(norm(cross(a, b)), dot(a, b)) * DEGREES;
 
 function invalid(expected: string, detail: Record<string, unknown>): ModelingError {
   return modelingError('model-invalid-argument', expected, detail);
 }
 
-/** Parameters (u, v) of normalized position `f` along a side. */
-export function sideParameters(s: NurbsSurface, side: PatchSide, f: number): [number, number] {
-  const [[u0, u1], [v0, v1]] = surfaceDomain(s);
-  const u = u0 + (u1 - u0) * f;
-  const v = v0 + (v1 - v0) * f;
-  switch (side) {
-    case 'u0':
-      return [u0, v];
-    case 'u1':
-      return [u1, v];
-    case 'v0':
-      return [u, v0];
-    case 'v1':
-      return [u, v1];
-  }
-}
+export { sideParameters } from './nurbs-surface';
 
 /** Derivative along the side and toward the patch interior at a curvature frame. */
 function sideVectors(c: SurfaceCurvature, side: PatchSide): { along: Tuple3; inward: Tuple3 } {
@@ -456,22 +428,68 @@ function sideVectors(c: SurfaceCurvature, side: PatchSide): { along: Tuple3; inw
 
 interface SideSampler {
   readonly side: PatchSide;
+  readonly box?: readonly [Tuple3, Tuple3];
   readonly points: readonly Tuple3[];
   readonly length: number;
 }
 
 const SIDE_SAMPLES = 32;
 
-function sideSampler(s: NurbsSurface, side: PatchSide): SideSampler {
+/** The end of a clamped patch with positive weights lies in its boundary control hull. */
+function boundaryBox(s: NurbsSurface, side: PatchSide): [Tuple3, Tuple3] | undefined {
+  const fixedU = side === 'u0' || side === 'u1';
+  const start = side === 'u0' || side === 'v0';
+  const nu = s.points.length,
+    nv = s.points[0]?.length as number;
+  const knots = fixedU ? s.knotsU : s.knotsV;
+  const degree = fixedU ? s.degreeU : s.degreeV;
+  const count = fixedU ? nu : nv;
+  if (start ? knots[0] !== knots[degree] : knots[count] !== knots[knots.length - 1])
+    return undefined;
+  const lo: Tuple3 = [Infinity, Infinity, Infinity],
+    hi: Tuple3 = [-Infinity, -Infinity, -Infinity];
+  const h = surfaceH(s);
+  const fixed = start ? 0 : count - 1;
+  let minWeight = Infinity,
+    maxWeight = 0;
+  for (let k = 0; k < (fixedU ? nv : nu); k++) {
+    const offset = 4 * (fixedU ? fixed * nv + k : k * nv + fixed);
+    const w = h[offset + 3] as number;
+    if (!(w > 0 && Number.isFinite(w))) return undefined;
+    minWeight = Math.min(minWeight, w);
+    maxWeight = Math.max(maxWeight, w);
+    for (let c = 0; c < 3; c++) {
+      const x = (h[offset + c] as number) / w;
+      lo[c] = Math.min(lo[c] as number, x);
+      hi[c] = Math.max(hi[c] as number, x);
+    }
+  }
+  // Expand for rounding in the tensor basis and the final homogeneous division.
+  for (let c = 0; c < 3; c++) {
+    const slack =
+      Math.max(1, Math.abs(lo[c] as number), Math.abs(hi[c] as number)) *
+      Number.EPSILON *
+      64 *
+      (s.degreeU + 1) *
+      (s.degreeV + 1) *
+      (maxWeight / minWeight);
+    lo[c] = (lo[c] as number) - slack;
+    hi[c] = (hi[c] as number) + slack;
+  }
+  return [lo, hi];
+}
+
+function sideSampler(s: NurbsSurface, side: PatchSide, boundContacts = false): SideSampler {
   const points: Tuple3[] = [];
   let length = 0;
   for (let k = 0; k <= SIDE_SAMPLES; k++) {
     const [u, v] = sideParameters(s, side, k / SIDE_SAMPLES);
-    const p = (surfaceDerivatives(s, u, v, 0)[0] as Tuple3[])[0] as Tuple3;
+    const p = surfacePoint(s, u, v);
     if (k > 0) length += norm(sub(p, points[k - 1] as Tuple3));
     points.push(p);
   }
-  return { side, points, length };
+  const box = boundContacts ? boundaryBox(s, side) : undefined;
+  return box === undefined ? { side, points, length } : { side, points, length, box };
 }
 
 /** Closest point of a side to `p`: sampled start, then Newton on the squared distance. */
@@ -482,8 +500,9 @@ function closestOnSide(
 ): { f: number; distance: number } {
   let best = 0;
   let bestD = Infinity;
-  for (const [k, q] of sampler.points.entries()) {
-    const d = norm(sub(q, p));
+  for (let k = 0; k < sampler.points.length; k++) {
+    const q = sampler.points[k] as Tuple3;
+    const d = hypot3(q[0] - p[0], q[1] - p[1], q[2] - p[2]);
     if (d < bestD) {
       bestD = d;
       best = k;
@@ -491,12 +510,14 @@ function closestOnSide(
   }
   let f = best / SIDE_SAMPLES;
   const [[u0, u1], [v0, v1]] = surfaceDomain(s);
-  const span = sampler.side === 'u0' || sampler.side === 'u1' ? v1 - v0 : u1 - u0;
+  const along = sampler.side === 'u0' || sampler.side === 'u1';
+  const span = along ? v1 - v0 : u1 - u0;
+  const fixed = along ? (sampler.side === 'u0' ? u0 : u1) : sampler.side === 'v0' ? v0 : v1;
   for (let it = 0; it < 30; it++) {
-    const [u, v] = sideParameters(s, sampler.side, f);
+    const u = along ? fixed : u0 + span * f;
+    const v = along ? v0 + span * f : fixed;
     const d = surfaceDerivatives(s, u, v, 2);
     const S = (d[0] as Tuple3[])[0] as Tuple3;
-    const along = sampler.side === 'u0' || sampler.side === 'u1';
     const d1 = (along ? (d[0] as Tuple3[])[1] : (d[1] as Tuple3[])[0]) as Tuple3;
     const d2 = (along ? (d[0] as Tuple3[])[2] : (d[2] as Tuple3[])[0]) as Tuple3;
     const r = sub(S, p);
@@ -508,8 +529,9 @@ function closestOnSide(
     f = next;
     if (done) break;
   }
-  const [u, v] = sideParameters(s, sampler.side, f);
-  const q = (surfaceDerivatives(s, u, v, 0)[0] as Tuple3[])[0] as Tuple3;
+  const u = along ? fixed : u0 + span * f;
+  const v = along ? v0 + span * f : fixed;
+  const q = surfacePoint(s, u, v);
   return { f, distance: norm(sub(q, p)) };
 }
 
@@ -653,8 +675,6 @@ function beyondEnd(s: NurbsSurface, side: PatchSide, f: number, p: Tuple3): bool
   return (outward * dot(sub(p, c.point), along)) / Math.max(norm(along), 1e-300) > 1e-9;
 }
 
-const OPPOSITE: Readonly<Record<PatchSide, PatchSide>> = { u0: 'u1', u1: 'u0', v0: 'v1', v1: 'v0' };
-
 /**
  * Share of a transition band's widest station below which it counts as a run-out tip: there
  * the band narrows to nothing and its normals and curvature are fit noise, not continuity.
@@ -664,9 +684,9 @@ const TIP_SHARE = 0.01;
 /** Width of a patch across from `side` (to the opposite side) at `f`. */
 function bandWidth(s: NurbsSurface, side: PatchSide, f: number): number {
   const [u, v] = sideParameters(s, side, f);
-  const [uo, vo] = sideParameters(s, OPPOSITE[side], f);
-  const p = (surfaceDerivatives(s, u, v, 0)[0] as Tuple3[])[0] as Tuple3;
-  const q = (surfaceDerivatives(s, uo, vo, 0)[0] as Tuple3[])[0] as Tuple3;
+  const [uo, vo] = sideParameters(s, OPPOSITE_SIDE[side], f);
+  const p = surfacePoint(s, u, v);
+  const q = surfacePoint(s, uo, vo);
   return norm(sub(p, q));
 }
 
@@ -714,10 +734,9 @@ function runOutTip(
   const [lo, hi] = tipsOf(entry.surface, side);
   if (!(f <= lo || f >= hi)) return false;
   const s = entry.surface;
-  const point = (u: number, v: number) =>
-    (surfaceDerivatives(s, u, v, 0)[0] as Tuple3[])[0] as Tuple3;
+  const point = (u: number, v: number) => surfacePoint(s, u, v);
   const [u0, v0] = sideParameters(s, side, f);
-  const [u1, v1] = sideParameters(s, OPPOSITE[side], f);
+  const [u1, v1] = sideParameters(s, OPPOSITE_SIDE[side], f);
   const p0 = point(u0, v0);
   const d = sub(point(u1, v1), p0);
   const pm = point((u0 + u1) / 2, (v0 + v1) / 2);
@@ -728,7 +747,7 @@ function runOutTip(
 /** Whether a patch is a blend band that runs out to a point (`tipsOf`). */
 function runsOut(entry: NamedSurface): boolean {
   if (entry.transition?.kind !== 'blend') return false;
-  return SIDES.some((side) => {
+  return PATCH_SIDES.some((side) => {
     const [lo, hi] = tipsOf(entry.surface, side);
     return lo >= 0 || hi <= 1;
   });
@@ -772,6 +791,121 @@ function facesAcross(
   );
 }
 
+type BoundaryFrame = ReturnType<typeof sideVectors>;
+
+interface ContactSample {
+  readonly f: number;
+  readonly u: number;
+  readonly v: number;
+  readonly ub: number;
+  readonly vb: number;
+  readonly ca: SurfaceCurvature;
+  readonly cb: SurfaceCurvature;
+  readonly frame: BoundaryFrame;
+  readonly otherFrame: BoundaryFrame;
+}
+
+/** Grade a shared edge in sample order. A single point of contact is only a corner. */
+function contactMeasurements(
+  identity: Pick<EdgeMeasure, 'a' | 'b' | 'sideA' | 'trim'>,
+  A: NurbsSurface,
+  B: NurbsSurface,
+  limits: ClassLimits,
+  h: number,
+) {
+  function initial(sideB: PatchSide, f: number) {
+    const zero: Worst = { value: 0, t: f, point: [0, 0, 0] };
+    return {
+      ...identity,
+      sideB,
+      fs: [] as number[],
+      points: [] as Tuple3[],
+      skipped: 0,
+      gap: zero,
+      angle: zero,
+      curvature: zero,
+      rate: zero,
+      achieved: 'none' as EdgeMeasure['achieved'],
+    };
+  }
+  type Group = ReturnType<typeof initial>;
+  const groups = new Map<PatchSide, Group | ContactSample>();
+  const skipped = new Map<PatchSide, number>();
+  function grade(group: Group, sample: ContactSample) {
+    const { f, u, v, ub, vb, ca, cb, frame, otherFrame } = sample;
+    const e = compareFrames(ca, frame, cb, otherFrame);
+    const judged = judge(e, limits, f, ca.point, A, u, v, B, ub, vb, h);
+    const jump = Math.abs(e.ka - e.kb);
+    if (e.gap > group.gap.value) group.gap = { value: e.gap, t: f, point: ca.point };
+    if (e.kink > group.angle.value) group.angle = { value: e.kink, t: f, point: ca.point };
+    if (jump > group.curvature.value) group.curvature = { value: jump, t: f, point: ca.point };
+    if (judged.rate !== undefined && judged.rate.value > group.rate.value) group.rate = judged.rate;
+    if (group.fs.length === 0 || judged.level < LEVEL[group.achieved])
+      group.achieved = ACHIEVED[judged.level + 1] as EdgeMeasure['achieved'];
+    group.fs.push(f);
+    group.points.push(ca.point);
+  }
+  return {
+    skip(side: PatchSide) {
+      skipped.set(side, (skipped.get(side) ?? 0) + 1);
+    },
+    add(side: PatchSide, sample: ContactSample) {
+      const prev = groups.get(side);
+      if (prev === undefined) {
+        groups.set(side, sample);
+      } else if ('fs' in prev) {
+        grade(prev, sample);
+      } else {
+        const group = initial(side, prev.f);
+        groups.set(side, group);
+        grade(group, prev);
+        grade(group, sample);
+      }
+    },
+    finish(): EdgeMeasure[] {
+      const out: EdgeMeasure[] = [];
+      for (const group of groups.values()) {
+        if (!('fs' in group)) continue;
+        group.skipped = skipped.get(group.sideB) ?? 0;
+        out.push(group);
+      }
+      if (out.length === 0) {
+        // A tip beside a measured segment belongs to that segment. With no segment, report the skipped contact.
+        for (const [side, count] of skipped) {
+          const group = initial(side, 0);
+          group.skipped = count;
+          out.push(group);
+        }
+      }
+      return out;
+    },
+  };
+}
+
+function closestContactSide(
+  surface: NurbsSurface,
+  sides: readonly SideSampler[],
+  point: Tuple3,
+  adjacency: number,
+  reach: number,
+  exclude?: PatchSide,
+) {
+  let best: { side: PatchSide; f: number; distance: number } | undefined;
+  for (const sampler of sides) {
+    if (sampler.side === exclude || sampler.length < adjacency) continue;
+    if (sampler.box !== undefined) {
+      const [lo, hi] = sampler.box;
+      const limit = best?.distance ?? reach;
+      if (point.some((x, c) => x < (lo[c] as number) - limit || x > (hi[c] as number) + limit))
+        continue;
+    }
+    const hit = closestOnSide(surface, sampler, point);
+    if (hit.distance <= reach && (best === undefined || hit.distance < best.distance))
+      best = { side: sampler.side, ...hit };
+  }
+  return best;
+}
+
 /** Measure the shared part of side `sideA` of `a` against every side of `b`. */
 function measureSide(
   surfaces: readonly NamedSurface[],
@@ -784,9 +918,10 @@ function measureSide(
 ): EdgeMeasure[] {
   const A = (surfaces[a] as NamedSurface).surface;
   const B = (surfaces[b] as NamedSurface).surface;
-  const h = rateStep((samplers[a] as readonly SideSampler[])[SIDES.indexOf(sideA)] as SideSampler);
-  const groups = new Map<PatchSide, { f: number; fb: number }[]>();
-  const skipped = new Map<PatchSide, number>();
+  const h = rateStep(
+    (samplers[a] as readonly SideSampler[])[PATCH_SIDES.indexOf(sideA)] as SideSampler,
+  );
+  const measurements = contactMeasurements({ a, sideA, b }, A, B, limits, h);
   const samples = samplesFor(surfaces, a, b, t);
   for (let k = 0; k < samples; k++) {
     const f = (k + 0.5) / samples;
@@ -795,14 +930,14 @@ function measureSide(
     const [u, v] = sideParameters(A, sideA, f);
     const ca = surfaceCurvature(A, u, v);
     if (ca === undefined) continue;
-    let best: { side: PatchSide; f: number; distance: number } | undefined;
-    for (const sampler of samplers[b] as readonly SideSampler[]) {
-      if (a === b && sampler.side === sideA) continue;
-      if (sampler.length < t.adjacency) continue;
-      const hit = closestOnSide(B, sampler, ca.point);
-      if (hit.distance <= t.reach && (best === undefined || hit.distance < best.distance))
-        best = { side: sampler.side, ...hit };
-    }
+    const best = closestContactSide(
+      B,
+      samplers[b] as readonly SideSampler[],
+      ca.point,
+      t.adjacency,
+      t.reach,
+      a === b ? sideA : undefined,
+    );
     if (best === undefined) continue;
     if (trimmed(surfaces[b] as NamedSurface, best.side, best.f)) continue;
     if (best.distance > t.adjacency && !facesAcross(sideA, ca, B, best.side, best.f)) continue;
@@ -825,80 +960,19 @@ function measureSide(
       (runOutTip(surfaces[a] as NamedSurface, sideA, f, limits.position) ||
         runOutTip(surfaces[b] as NamedSurface, best.side, best.f, limits.position))
     ) {
-      skipped.set(best.side, (skipped.get(best.side) ?? 0) + 1);
+      measurements.skip(best.side);
       continue;
     }
     const [ub, vb] = sideParameters(B, best.side, best.f);
     const cb = surfaceCurvature(B, ub, vb);
     if (cb === undefined) continue;
     // Sides that merely cross at a corner are not a shared edge.
-    const ta = unit(sideVectors(ca, sideA).along);
-    const tb = unit(sideVectors(cb, best.side).along);
-    if (Math.abs(dot(ta, tb)) < 0.866) continue;
-    const list = groups.get(best.side) ?? [];
-    list.push({ f, fb: best.f });
-    groups.set(best.side, list);
+    const frame = sideVectors(ca, sideA);
+    const otherFrame = sideVectors(cb, best.side);
+    if (Math.abs(dot(unit(frame.along), unit(otherFrame.along))) < 0.866) continue;
+    measurements.add(best.side, { f, u, v, ub, vb, ca, cb, frame, otherFrame });
   }
-  const out: EdgeMeasure[] = [];
-  const none: Worst = { value: 0, t: 0, point: [0, 0, 0] };
-  // Tip samples with no measured part of `b` beside them: that shared part went unmeasured
-  // (where some side of `b` was measured, the tip's other pairings are its far contact).
-  const measured = [...groups.values()].some((list) => list.length >= 2);
-  for (const [sideB, count] of skipped)
-    if (!measured)
-      out.push({
-        a,
-        sideA,
-        b,
-        sideB,
-        fs: [],
-        skipped: count,
-        gap: none,
-        angle: none,
-        curvature: none,
-        rate: none,
-        achieved: 'none',
-        points: [],
-      });
-  for (const [sideB, list] of groups) {
-    if (list.length < 2) continue;
-    let gap: Worst = { value: 0, t: list[0]?.f as number, point: [0, 0, 0] };
-    let angle: Worst = gap;
-    let curvature: Worst = gap;
-    let rate: Worst = gap;
-    let level = 3;
-    const points: Tuple3[] = [];
-    for (const { f, fb } of list) {
-      const [u, v] = sideParameters(A, sideA, f);
-      const [ub, vb] = sideParameters(B, sideB, fb);
-      const ca = surfaceCurvature(A, u, v) as SurfaceCurvature;
-      const cb = surfaceCurvature(B, ub, vb) as SurfaceCurvature;
-      points.push(ca.point);
-      const e = compareAt(ca, sideA, cb, sideB);
-      const s = judge(e, limits, f, ca.point, A, u, v, B, ub, vb, h);
-      if (e.gap > gap.value) gap = { value: e.gap, t: f, point: ca.point };
-      if (e.kink > angle.value) angle = { value: e.kink, t: f, point: ca.point };
-      const jump = Math.abs(e.ka - e.kb);
-      if (jump > curvature.value) curvature = { value: jump, t: f, point: ca.point };
-      if (s.rate !== undefined && s.rate.value > rate.value) rate = s.rate;
-      level = Math.min(level, s.level);
-    }
-    out.push({
-      a,
-      sideA,
-      b,
-      sideB,
-      fs: list.map((x) => x.f),
-      skipped: skipped.get(sideB) ?? 0,
-      gap,
-      angle,
-      curvature,
-      rate,
-      achieved: ACHIEVED[level + 1] as Continuity | 'none',
-      points,
-    });
-  }
-  return out;
+  return measurements.finish();
 }
 
 /** Whether normalized position `f` along `side` lies in a region the patch trims away. */
@@ -961,22 +1035,14 @@ function measureTrim(
   const count = 2 * samplesFor(surfaces, a, b, t);
   const h = Math.max(
     1e-6,
-    1e-4 * maxOf(SIDES.map((_, i) => ((samplers[a] as SideSampler[])[i] as SideSampler).length)),
+    1e-4 *
+      maxOf(PATCH_SIDES.map((_, i) => ((samplers[a] as SideSampler[])[i] as SideSampler).length)),
   );
-  type Sample = {
-    f: number;
-    fb: number;
-    side: PatchSide;
-    u: number;
-    v: number;
-    frame: { along: Tuple3; inward: Tuple3 };
-  };
-  const groups = new Map<PatchSide, Sample[]>();
-  const skipped = new Map<PatchSide, number>();
+  const measurements = contactMeasurements({ a, sideA: 'trim', trim: k, b }, A, B, held, h);
+  let i = 0;
   for (let k2 = 0; k2 < count; k2++) {
     const f = (k2 + 0.5) / count;
     const at = f * total;
-    let i = 0;
     while (i + 1 < n && (lengths[i + 1] as number) < at) i++;
     const p = loop[i] as Point2;
     const q = loop[(i + 1) % n] as Point2;
@@ -999,13 +1065,13 @@ function measureTrim(
       ca.su[1] * m[0] * (u1 - u0) + ca.sv[1] * m[1] * (v1 - v0),
       ca.su[2] * m[0] * (u1 - u0) + ca.sv[2] * m[1] * (v1 - v0),
     ];
-    let best: { side: PatchSide; f: number; distance: number } | undefined;
-    for (const sampler of samplers[b] as readonly SideSampler[]) {
-      if (sampler.length < t.adjacency) continue;
-      const hit = closestOnSide(B, sampler, ca.point);
-      if (hit.distance <= t.adjacency && (best === undefined || hit.distance < best.distance))
-        best = { side: sampler.side, ...hit };
-    }
+    const best = closestContactSide(
+      B,
+      samplers[b] as readonly SideSampler[],
+      ca.point,
+      t.adjacency,
+      t.adjacency,
+    );
     if (best === undefined) continue;
     if (best.distance > t.position && (best.f <= 1e-9 || best.f >= 1 - 1e-9)) continue;
     if (trimmed(surfaces[b] as NamedSurface, best.side, best.f)) continue;
@@ -1015,77 +1081,28 @@ function measureTrim(
       best.distance <= held.position &&
       runOutTip(surfaces[b] as NamedSurface, best.side, best.f, limits.position)
     ) {
-      skipped.set(best.side, (skipped.get(best.side) ?? 0) + 1);
+      measurements.skip(best.side);
       continue;
     }
     const [ub, vb] = sideParameters(B, best.side, best.f);
     const cb = surfaceCurvature(B, ub, vb);
     if (cb === undefined) continue;
     const along = vec(d);
-    if (Math.abs(dot(unit(along), unit(sideVectors(cb, best.side).along))) < 0.866) continue;
-    const list = groups.get(best.side) ?? [];
-    list.push({ f, fb: best.f, side: best.side, u, v, frame: { along, inward: vec(normal) } });
-    groups.set(best.side, list);
-  }
-  const out: EdgeMeasure[] = [];
-  const none: Worst = { value: 0, t: 0, point: [0, 0, 0] };
-  const measured = [...groups.values()].some((list) => list.length >= 2);
-  for (const [sideB, count] of skipped)
-    if (!measured)
-      out.push({
-        a,
-        sideA: 'trim',
-        trim: k,
-        b,
-        sideB,
-        fs: [],
-        skipped: count,
-        gap: none,
-        angle: none,
-        curvature: none,
-        rate: none,
-        achieved: 'none',
-        points: [],
-      });
-  for (const [sideB, list] of groups) {
-    if (list.length < 2) continue;
-    let gap: Worst = { value: 0, t: list[0]?.f as number, point: [0, 0, 0] };
-    let angle: Worst = gap;
-    let curvature: Worst = gap;
-    let rate: Worst = gap;
-    let level = 3;
-    const points: Tuple3[] = [];
-    for (const sample of list) {
-      const ca = surfaceCurvature(A, sample.u, sample.v) as SurfaceCurvature;
-      const [ub, vb] = sideParameters(B, sideB, sample.fb);
-      const cb = surfaceCurvature(B, ub, vb) as SurfaceCurvature;
-      points.push(ca.point);
-      const e = compareFrames(ca, sample.frame, cb, sideVectors(cb, sideB));
-      const s = judge(e, held, sample.f, ca.point, A, sample.u, sample.v, B, ub, vb, h);
-      if (e.gap > gap.value) gap = { value: e.gap, t: sample.f, point: ca.point };
-      if (e.kink > angle.value) angle = { value: e.kink, t: sample.f, point: ca.point };
-      const jump = Math.abs(e.ka - e.kb);
-      if (jump > curvature.value) curvature = { value: jump, t: sample.f, point: ca.point };
-      if (s.rate !== undefined && s.rate.value > rate.value) rate = s.rate;
-      level = Math.min(level, s.level);
-    }
-    out.push({
-      a,
-      sideA: 'trim',
-      trim: k,
-      b,
-      sideB,
-      fs: list.map((x) => x.f),
-      skipped: skipped.get(sideB) ?? 0,
-      gap,
-      angle,
-      curvature,
-      rate,
-      achieved: ACHIEVED[level + 1] as Continuity | 'none',
-      points,
+    const otherFrame = sideVectors(cb, best.side);
+    if (Math.abs(dot(unit(along), unit(otherFrame.along))) < 0.866) continue;
+    measurements.add(best.side, {
+      f,
+      u,
+      v,
+      ub,
+      vb,
+      ca,
+      cb,
+      frame: { along, inward: vec(normal) },
+      otherFrame,
     });
   }
-  return out;
+  return measurements.finish();
 }
 
 /** Worst cross-edge deviations along one known pair of sides (`measureEdge`). */
@@ -1249,7 +1266,7 @@ export function measureEdgeTo(
     const c = checkSurface(s);
     if (!c.ok) return c;
   }
-  if (!SIDES.includes(sideA) || targets.some((t) => !SIDES.includes(t.side)))
+  if (!PATCH_SIDES.includes(sideA) || targets.some((t) => !PATCH_SIDES.includes(t.side)))
     return err(
       invalid("sides are 'u0', 'u1', 'v0' or 'v1'", {
         sideA,
@@ -1496,8 +1513,7 @@ function judgeFairness(
   const { maxInflections, spikeRatio, maxRate, maxRatio } = limits;
   const samples = ks.length;
   const length = ss[samples - 1] as number;
-  if (!(length > 0))
-    return err(modelingError('model-degenerate', 'the curve has length', { name }));
+  if (!(length > 0)) return degenerateGeometry('the curve has length', { name });
   const place = (k: number): CurvePlace => ({ t: ts[k] as number, point: points[k] as Tuple3 });
   const maxCurvature = maxOf(ks);
   // Curvature below 1 % of the maximum is noise around a flat point, not a side.
@@ -2101,7 +2117,7 @@ export function checkSurfaceQuality(
   const fairnessOptions = options.fairness ?? {};
   const issues: Issue<SurfaceQualityCode>[] = [];
   // Subjects are listed from the input before any check; each check marks what it evaluated.
-  const sideIds = surfaces.flatMap(({ name }) => SIDES.map((side) => `${name}:${side}`));
+  const sideIds = surfaces.flatMap(({ name }) => PATCH_SIDES.map((side) => `${name}:${side}`));
   const trimIds = surfaces.flatMap(({ name, trims }) =>
     (trims ?? []).map((_, k) => `${name}:trim${k}`),
   );
@@ -2210,7 +2226,9 @@ export function checkSurfaceQuality(
   }
 
   const polylines = curves.map((c) => curvePolyline(c.curve, 512));
-  const samplers = surfaces.map(({ surface }) => SIDES.map((side) => sideSampler(surface, side)));
+  const samplers = surfaces.map(({ surface }) =>
+    PATCH_SIDES.map((side) => sideSampler(surface, side, true)),
+  );
   const boxes = surfaces.map(({ surface }) => bounds(surface));
   const edges: ContinuityEdge[] = [];
   const record = (m: EdgeMeasure, cls: EdgeClass) => {
@@ -2303,7 +2321,7 @@ export function checkSurfaceQuality(
   // A side is examined when its surface is paired with another patch, or with itself for a seam.
   const examine = (k: number) => {
     const { name } = surfaces[k] as NamedSurface;
-    for (const [i, side] of SIDES.entries())
+    for (const [i, side] of PATCH_SIDES.entries())
       if (((samplers[k] as SideSampler[])[i] as SideSampler).length >= adjacency)
         done.sides.add(`${name}:${side}`);
   };
@@ -2323,9 +2341,10 @@ export function checkSurfaceQuality(
         )
       )
         continue;
-      for (const sideA of SIDES) {
+      for (const sideA of PATCH_SIDES) {
         if (
-          ((samplers[a] as SideSampler[])[SIDES.indexOf(sideA)] as SideSampler).length < adjacency
+          ((samplers[a] as SideSampler[])[PATCH_SIDES.indexOf(sideA)] as SideSampler).length <
+          adjacency
         )
           continue;
         // On one patch, a seam pairs u0 with u1 and v0 with v1 once; a transition band's sides

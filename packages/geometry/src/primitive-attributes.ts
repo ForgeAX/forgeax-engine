@@ -15,6 +15,19 @@ export interface PrimitiveAttributes {
   readonly uv: Float32Array;
 }
 
+export function set3(a: Float32Array, i: number, x: number, y: number, z: number): void {
+  const o = i * 3;
+  a[o] = x;
+  a[o + 1] = y;
+  a[o + 2] = z;
+}
+
+export function set2(a: Float32Array, i: number, u: number, v: number): void {
+  const o = i * 2;
+  a[o] = u;
+  a[o + 1] = v;
+}
+
 /** Fixed-cardinality primitives write the canonical attribute arrays directly. */
 export function createPrimitiveAttributes(vertexCount: number): PrimitiveAttributes {
   return {
@@ -24,11 +37,43 @@ export function createPrimitiveAttributes(vertexCount: number): PrimitiveAttribu
   };
 }
 
+type PrimitiveMesh = MeshAsset & {
+  readonly attributes: VertexAttributeMap;
+  readonly aabb: Float32Array;
+};
+
+/** Each topology owns its draw metadata and bounds; immutable vertex storage may be shared by LODs. */
+export function primitiveMeshWithIndices(
+  vertices: MeshAsset['vertices'],
+  attributes: VertexAttributeMap,
+  vertexCount: number,
+  indices: Uint16Array | Uint32Array,
+  aabb: Float32Array,
+): PrimitiveMesh {
+  return {
+    kind: 'mesh',
+    vertices,
+    indices,
+    attributes,
+    submeshes: [
+      {
+        indexOffset: 0,
+        indexCount: indices.length,
+        vertexCount,
+        topology: 'triangle-list',
+        materialSlot: 0,
+      },
+    ],
+    materialSlots: [{ slotName: 'Default' }],
+    aabb,
+  };
+}
+
 /** Internal primitive topology is complete; the public interleaved adapter preflights its input. */
 export function finishPrimitiveMesh(
   source: PrimitiveAttributes,
   indices: Uint16Array | Uint32Array,
-): Result<MeshAsset, AssetError> {
+): Result<PrimitiveMesh, AssetError> {
   const { position: positions, normal: normals, uv: uvs } = source;
   const vertexCount = positions.length / 3;
   const tangentResult = computeTangentVec4(positions, normals, uvs, indices);
@@ -42,25 +87,13 @@ export function finishPrimitiveMesh(
   };
   const packed = packInterleavedVertexAttributes(attributes, vertexCount);
   if (!packed.ok) return packed;
-  return ok({
-    kind: 'mesh',
-    vertices: packed.value.vertices,
-    indices,
-    attributes,
-    submeshes: [
-      {
-        indexOffset: 0,
-        indexCount: indices.length,
-        vertexCount,
-        topology: 'triangle-list',
-        materialSlot: 0,
-      },
-    ],
-    materialSlots: [{ slotName: 'Default' }],
-    // Procedural meshes carry their own local-space AABB: after feat-20260614
-    // (D-15) `allocSharedRef` stores the payload verbatim -- there is no
-    // `withMeshAabb` pass like the old `register`/`catalog` path -- so the cull
-    // + pick path can only read an AABB the POD already holds.
-    aabb: box3.fromPositions(box3.create(), positions),
-  });
+  return ok(
+    primitiveMeshWithIndices(
+      packed.value.vertices,
+      attributes,
+      vertexCount,
+      indices,
+      box3.fromPositions(box3.create(), positions),
+    ),
+  );
 }

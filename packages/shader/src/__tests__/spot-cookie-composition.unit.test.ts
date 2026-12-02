@@ -13,19 +13,17 @@ function extractSpotModifierFactors(source: string): string {
 
 describe('Cookie RGBA Spot modifier composition', () => {
   it('rejects scalar Cookie sampling and applies linear RGB times alpha', async () => {
-    const [standard, skin, modifiers, clustered, common, ies] = await Promise.all([
+    const [standard, modifiers, clustered, common, ies] = await Promise.all([
       readShader('default-standard-pbr.wgsl'),
-      readShader('default-standard-pbr-skin.wgsl'),
       readShader('lighting-spot-modifiers.wgsl'),
       readShader('standard-cluster.wgsl'),
       readShader('common.wgsl'),
       readShader('lighting-ies-profile.wgsl'),
     ]);
+    expect(standard).toContain('#ifdef SKINNING_ENABLED');
     expect(standard).not.toContain('lighting_spot_modifiers::{spotModifierFactors}');
-    expect(skin).not.toContain('lighting_spot_modifiers::{spotModifierFactors}');
     expect(clustered).toContain('lighting_spot_modifiers::{spotModifierFactors}');
     expect(standard).not.toContain('fn spotModifierFactors(');
-    expect(skin).not.toContain('fn spotModifierFactors(');
     expect(modifiers).toContain(
       'textureSampleLevel(cookieTexture, spotModifierSampler, cookieUv, metadata.w, 0.0)',
     );
@@ -42,17 +40,15 @@ describe('Cookie RGBA Spot modifier composition', () => {
   });
 
   it('keeps skin and non-skin sampling and missing-resource identity aligned', async () => {
-    const [standard, skin, modifiers, clustered] = await Promise.all([
+    const [standard, modifiers, clustered] = await Promise.all([
       readShader('default-standard-pbr.wgsl'),
-      readShader('default-standard-pbr-skin.wgsl'),
       readShader('lighting-spot-modifiers.wgsl'),
       readShader('standard-cluster.wgsl'),
     ]);
     expect(extractSpotModifierFactors(standard)).toBe('');
-    expect(extractSpotModifierFactors(skin)).toBe('');
     expect(modifiers).toContain('cookie : f32');
     expect(modifiers).toContain('brdf * range * cone * ies * cookie * shadow');
     expect(clustered).toContain('spotModifierFactors');
-    expect(clustered).toContain(') * modifier');
+    expect(clustered).toContain('), modifier)');
   });
 });

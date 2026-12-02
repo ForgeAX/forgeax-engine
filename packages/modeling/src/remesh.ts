@@ -556,18 +556,15 @@ export function simplifyFaces(
   return ok({ simplified: processed });
 }
 
-/**
- * Isotropic remeshing (Botsch-Kobbelt) of faces toward one edge length as a `remesh`
- * job; output triangles keep the attributes of their source face, constrained feature
- * curves stay sharp, and every vertex is reprojected onto the input surface.
- */
-export function remeshFaces(
-  mesh: EditMesh,
-  faces: readonly number[],
-  options: RemeshOptions,
-  context: ProcessContext,
-  diagnostics: OpDiagnostic[],
-): Result<RoleCounts, ModelingError> {
+export function remeshSettings(options: RemeshOptions): Result<
+  {
+    readonly targetEdgeLength: number;
+    readonly iterations: number;
+    readonly smoothing: number;
+    readonly constraints: RemeshConstraints;
+  },
+  ModelingError
+> {
   const length = requirePositive('targetEdgeLength', options.targetEdgeLength);
   if (!length.ok) return length;
   const iterations = requireSegments('iterations', options.iterations, 1);
@@ -585,6 +582,31 @@ export function remeshFaces(
       modelingError('model-invalid-argument', 'smoothing is within [0, 1]', { smoothing }),
     );
   }
+  const constraints = constraintsOf(options.preserve);
+  if (!constraints.ok) return constraints;
+  return ok({
+    targetEdgeLength: length.value,
+    iterations: iterations.value,
+    smoothing,
+    constraints: constraints.value,
+  });
+}
+
+/**
+ * Isotropic remeshing (Botsch-Kobbelt) of faces toward one edge length as a `remesh`
+ * job; output triangles keep the attributes of their source face, constrained feature
+ * curves stay sharp, and every vertex is reprojected onto the input surface.
+ */
+export function remeshFaces(
+  mesh: EditMesh,
+  faces: readonly number[],
+  options: RemeshOptions,
+  context: ProcessContext,
+  diagnostics: OpDiagnostic[],
+): Result<RoleCounts, ModelingError> {
+  const settings = remeshSettings(options);
+  if (!settings.ok) return settings;
+  const { targetEdgeLength, iterations, smoothing, constraints } = settings.value;
   if (options.clearance !== undefined) {
     const clearance = requirePositive('clearance', options.clearance);
     if (!clearance.ok) return clearance;
@@ -594,29 +616,27 @@ export function remeshFaces(
     if (!error.ok) return error;
     const minEdge = requirePositive('adaptive.minEdge', options.adaptive.minEdge);
     if (!minEdge.ok) return minEdge;
-    if (options.adaptive.minEdge > length.value) {
+    if (options.adaptive.minEdge > targetEdgeLength) {
       return err(
         modelingError('model-invalid-argument', 'adaptive.minEdge is at most targetEdgeLength', {
           minEdge: options.adaptive.minEdge,
-          targetEdgeLength: length.value,
+          targetEdgeLength,
         }),
       );
     }
   }
-  const constraints = constraintsOf(options.preserve);
-  if (!constraints.ok) return constraints;
   const direction = directionOf(mesh, options.direction);
   if (!direction.ok) return direction;
   const area = faces.reduce((sum, f) => sum + faceArea(mesh, f), 0);
   // An equilateral triangle of edge L covers sqrt(3)/4 L^2.
-  const predicted = Math.ceil(area / ((Math.sqrt(3) / 4) * length.value * length.value));
+  const predicted = Math.ceil(area / ((Math.sqrt(3) / 4) * targetEdgeLength * targetEdgeLength));
   const untouched = mesh.faceCount - faces.length;
   if (predicted + untouched > context.faceBudget) {
     return err(
       modelingError(
         'model-work-budget',
         `the remeshed mesh stays within ${context.faceBudget} faces`,
-        { predicted, targetEdgeLength: length.value },
+        { predicted, targetEdgeLength },
         'raise targetEdgeLength or remesh fewer faces',
       ),
     );
@@ -626,9 +646,9 @@ export function remeshFaces(
     faces,
     {
       operation: 'isotropic',
-      constraints: constraints.value,
-      targetEdgeLength: length.value,
-      iterations: iterations.value,
+      constraints,
+      targetEdgeLength,
+      iterations,
       smoothing,
       ...(options.clearance === undefined ? {} : { clearance: options.clearance }),
       ...(options.adaptive === undefined ? {} : { adaptive: options.adaptive }),
@@ -642,10 +662,13 @@ export function remeshFaces(
   const metrics = result.report.metrics;
   const mean = metrics.edgeLengthMean ?? 0;
   // Adaptive lengths are shorter than the target by design.
-  if (options.adaptive === undefined && Math.abs(mean - length.value) > 0.25 * length.value) {
+  if (
+    options.adaptive === undefined &&
+    Math.abs(mean - targetEdgeLength) > 0.25 * targetEdgeLength
+  ) {
     diagnostics.push({
       severity: 'warn',
-      message: `the mean edge length ${mean} m is more than 25% off targetEdgeLength ${length.value} m; constraints or too few iterations hold edges back`,
+      message: `the mean edge length ${mean} m is more than 25% off targetEdgeLength ${targetEdgeLength} m; constraints or too few iterations hold edges back`,
       detail: { edgeLengthMean: mean, edgesInRange: metrics.edgesInRange },
     });
   }
@@ -654,10 +677,10 @@ export function remeshFaces(
   if (!replaced.ok) return replaced;
   diagnostics.push(
     jobDiagnostic('remesh', result.report, {
-      targetEdgeLength: length.value,
-      iterations: iterations.value,
+      targetEdgeLength,
+      iterations,
       smoothing,
-      constraints: constraints.value,
+      constraints,
       ...(options.clearance === undefined ? {} : { clearance: options.clearance }),
       ...(options.adaptive === undefined ? {} : { adaptive: options.adaptive }),
       ...directionReport(direction.value, metrics),

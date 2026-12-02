@@ -2,13 +2,14 @@ import {
   runtimeAssetReference,
   runtimeAssetRegistry,
 } from '@forgeax/engine-assets-runtime/internal';
-
 import { type EntityHandle, Time } from '@forgeax/engine-ecs';
-
-import type { TerrainAsset } from '@forgeax/engine-types';
-
-import { err, materialPassLightMode, ok, type Result } from '@forgeax/engine-types';
-
+import {
+  err,
+  materialPassLightMode,
+  ok,
+  type Result,
+  type TerrainAsset,
+} from '@forgeax/engine-types';
 import {
   buildWaterWaveUploadBody,
   buildWaterWaveUploadPlan,
@@ -16,7 +17,6 @@ import {
   snapshotWaterBakedQueryGrid,
   WATER_SYSTEM_RESOURCE,
   type WaterBodySnapshot,
-  type WaterInfoContext,
   WaterInfoSliceAllocator,
   type WaterOperationObserver,
   type WaterSystem,
@@ -30,7 +30,6 @@ import {
   waterInfoZoneTransformSupported,
   waterMeshGridTemplate,
 } from '@forgeax/engine-water';
-
 import {
   acceptWaterMeshViewForRenderer,
   requireWaterValue,
@@ -39,33 +38,35 @@ import {
   waterMeshCandidateViewsForRenderer,
   waterZoneMeshViewForRenderer,
 } from '@forgeax/engine-water/internal';
-
 import { type RenderError, RenderFeatureCapabilityMissingError } from '../errors/render';
-
 import type {
   RenderFeaturePlan,
   RenderFeaturePlanContext,
   RenderFeatureWork,
 } from '../features/plan';
-
 import { captureFeatureSourceAssetVersion } from '../features/source';
-
 import type {
   RenderFeature,
   RenderFeatureExtractContext,
   RenderFeatureSubmission,
 } from '../features/types';
-
 import { materialProgramSelectionsForMaterial } from '../material-program-selection';
-
 import { buildWaterGpuMeshZone, type WaterGpuMeshZone } from './gpu-mesh-source';
-
 import {
-  appendWaterInfoTerrainTriangles,
-  buildWaterInfoTriangleBuffer,
-  WATER_INFO_TRIANGLE_STRIDE_FLOATS,
+  appendWaterInfoGroundVertices,
+  appendWaterInfoMeshVertices,
+  type WaterInfoTerrainSource,
   type WaterInfoTriangleSource,
-} from './water-info-producer';
+  waterInfoRasterProjection,
+} from './water-info-publication-work';
+
+const ownerKeyOf = (row: {
+  readonly worldIdentity: string;
+  readonly bodyGuid: string;
+  readonly bodyGeneration: number;
+  readonly zoneGeneration: number;
+}): string =>
+  waterBodyOwnerKey(row.worldIdentity, row.bodyGuid, row.bodyGeneration, row.zoneGeneration);
 
 const WATER_INFO_PROFILE_WORK = Object.freeze([
   'water/mesh/owner-roster',
@@ -206,48 +207,6 @@ interface WaterInfoZoneRasterInput {
   readonly dilationVertices: Float32Array;
 }
 
-function rasterVerticesForKind(
-  triangles: Float32Array,
-  context: Pick<WaterInfoContext, 'centerXZ' | 'extentXZ' | 'groundYMinM' | 'waterYMinM'>,
-  captureZM: number,
-  minimumYM: number,
-  kind: 0 | 1 | 2,
-): Float32Array {
-  const result: number[] = [];
-  const depthRange = Math.max(
-    captureZM - Math.min(minimumYM, context.groundYMinM, context.waterYMinM),
-    1e-6,
-  );
-  const minX = context.centerXZ[0] - context.extentXZ[0] * 0.5;
-  const minZ = context.centerXZ[1] - context.extentXZ[1] * 0.5;
-  for (
-    let offset = 0;
-    offset + WATER_INFO_TRIANGLE_STRIDE_FLOATS <= triangles.length;
-    offset += WATER_INFO_TRIANGLE_STRIDE_FLOATS
-  ) {
-    if (triangles[offset + 12] !== kind) continue;
-    for (let vertex = 0; vertex < 3; vertex += 1) {
-      const positionOffset = offset + vertex * 4;
-      const x = requireWaterValue(triangles[positionOffset]);
-      const y = requireWaterValue(triangles[positionOffset + 1]);
-      const z = requireWaterValue(triangles[positionOffset + 2]);
-      const flowOffset = offset + 16 + vertex * 2;
-      const clipX = ((x - minX) / context.extentXZ[0]) * 2 - 1;
-      const clipY = 1 - ((z - minZ) / context.extentXZ[1]) * 2;
-      const clipZ = Math.max(0, Math.min(1, (captureZM - y) / depthRange));
-      result.push(
-        clipX,
-        clipY,
-        clipZ,
-        captureZM - y,
-        requireWaterValue(triangles[flowOffset]),
-        requireWaterValue(triangles[flowOffset + 1]),
-      );
-    }
-  }
-  return new Float32Array(result);
-}
-
 function captureCacheIdentity(
   viewIdentity: string,
   deviceGeneration: number,
@@ -266,6 +225,7 @@ function captureCacheKey(
   deviceGeneration: number,
   zone: WaterZoneSnapshot,
   system: WaterSystem,
+  bodies: readonly WaterBodySnapshot[],
   extractContext: RenderFeatureExtractContext,
   ground: WaterZoneGroundQuerySnapshot | undefined,
 ): string {
@@ -284,38 +244,26 @@ function captureCacheKey(
     extent: bounds.extentXZ,
     tileSizeM: zone.asset.tileSizeM,
     waterInfo: zone.asset.waterInfo,
-    bodies: system
-      .snapshots()
-      .filter(
-        (body) =>
-          body.binding.kind === 'bound' &&
-          body.binding.zoneGuid === zone.guid &&
-          body.binding.zoneGeneration === zone.generation,
-      )
-      .map((body) => ({
-        guid: body.guid,
-        sourceVersion: body.sourceVersion,
-        generation: body.sceneGeneration,
-        worldMatrixM: body.worldMatrixM,
-        affectsWaterInfo: body.asset.flags.affectsWaterInfo,
-        waterInfoMaterial:
-          body.asset.waterInfoMaterialGuid === undefined
-            ? undefined
-            : waterInfoMaterialCacheToken(
-                extractContext,
-                worldId,
-                body.asset.waterInfoMaterialGuid,
-              ),
-        dirty: [...body.dirty].sort(),
-        geometryOutputStatus: body.outputs.geometry,
-        geometryOutput: body.outputReceipts.geometry?.digest ?? '',
-        geometryOutputGeneration: body.outputGenerations.geometry,
-        dependencies: body.dependencies.map((dependency) => [
-          dependency.guid,
-          dependency.kind,
-          dependency.status,
-        ]),
-      })),
+    bodies: bodies.map((body) => ({
+      guid: body.guid,
+      sourceVersion: body.sourceVersion,
+      generation: body.sceneGeneration,
+      worldMatrixM: body.worldMatrixM,
+      affectsWaterInfo: body.asset.flags.affectsWaterInfo,
+      waterInfoMaterial:
+        body.asset.waterInfoMaterialGuid === undefined
+          ? undefined
+          : waterInfoMaterialCacheToken(extractContext, worldId, body.asset.waterInfoMaterialGuid),
+      dirty: [...body.dirty].sort(),
+      geometryOutputStatus: body.outputs.geometry,
+      geometryOutput: body.outputReceipts.geometry?.digest ?? '',
+      geometryOutputGeneration: body.outputGenerations.geometry,
+      dependencies: body.dependencies.map((dependency) => [
+        dependency.guid,
+        dependency.kind,
+        dependency.status,
+      ]),
+    })),
     ground:
       ground === undefined
         ? null
@@ -331,15 +279,6 @@ function captureCacheKey(
   });
 }
 
-function proxyOwnerIdentity(
-  worldIdentity: string,
-  bodyGuid: string,
-  bodyGeneration: number,
-  zoneGeneration: number,
-): string {
-  return waterBodyOwnerKey(worldIdentity, bodyGuid, bodyGeneration, zoneGeneration);
-}
-
 function retainProxyPublication(
   previous: WaterInfoFramePublication | undefined,
   roster: ReadonlyMap<string, WaterMeshProxyRef>,
@@ -351,9 +290,7 @@ function retainProxyPublication(
   const rows = new Map<string, WaterInfoDescriptorRow>();
   const remapped = new Map<string, WaterInfoDescriptorRow>();
   for (const row of previous?.rows.values() ?? []) {
-    const proxy = roster.get(
-      proxyOwnerIdentity(row.worldIdentity, row.bodyGuid, row.bodyGeneration, row.zoneGeneration),
-    );
+    const proxy = roster.get(ownerKeyOf(row));
     if (
       proxy === undefined ||
       proxy.owner.waterInfoFormat !== row.targetFormat ||
@@ -373,24 +310,8 @@ function retainProxyPublication(
   }
   const waveBodies = new Map<string, WaterWaveUploadBody>();
   for (const body of previous?.waveBodies ?? []) {
-    const oldOwnerKey = waterBodyOwnerKey(
-      body.worldIdentity,
-      body.bodyGuid,
-      body.bodyGeneration,
-      body.zoneGeneration,
-    );
-    const row = remapped.get(oldOwnerKey);
-    const proxy =
-      row === undefined
-        ? undefined
-        : roster.get(
-            proxyOwnerIdentity(
-              row.worldIdentity,
-              row.bodyGuid,
-              row.bodyGeneration,
-              row.zoneGeneration,
-            ),
-          );
+    const row = remapped.get(ownerKeyOf(body));
+    const proxy = row === undefined ? undefined : roster.get(ownerKeyOf(row));
     if (row === undefined || proxy === undefined || waveBodies.has(row.ownerKey)) continue;
     waveBodies.set(
       row.ownerKey,
@@ -546,74 +467,69 @@ function isWaterInfoSourceDependency(field: string | undefined): field is string
   );
 }
 
-function waterInfoSourceAvailability(
-  body: WaterBodySnapshot,
-  bodies: readonly WaterBodySnapshot[],
-): WaterInfoSourceAvailability {
-  const binding = body.binding;
-  if (binding.kind !== 'bound')
-    return Object.freeze({
-      kind: 'missing',
-      bodyGuid: body.guid,
-      bodyGeneration: body.sceneGeneration,
-      field: 'zoneGuid',
-      ...(body.asset.zoneGuid === undefined ? {} : { guid: body.asset.zoneGuid }),
-    });
-  const participants = bodies.filter(
-    (candidate) =>
-      candidate.asset.flags.affectsWaterInfo &&
-      candidate.binding.kind === 'bound' &&
-      candidate.binding.zoneGuid === binding.zoneGuid &&
-      candidate.binding.zoneGeneration === binding.zoneGeneration,
-  );
-  const dependencies = participants.flatMap((candidate) =>
-    candidate.dependencies
-      .filter((dependency) => isWaterInfoSourceDependency(dependency.field))
-      .map((dependency) => ({
-        bodyGuid: candidate.guid,
-        bodyGeneration: candidate.sceneGeneration,
-        dependency,
-      })),
-  );
-  for (const { bodyGuid, bodyGeneration, dependency } of dependencies) {
-    const reference = {
-      bodyGuid,
-      bodyGeneration,
-      field: requireWaterValue(dependency.field),
-      guid: dependency.guid,
-    };
-    switch (dependency.status) {
-      case 'failed':
-        return Object.freeze({ ...reference, kind: 'failed', failure: dependency.failure });
-      case 'unavailable':
-        return Object.freeze({ ...reference, kind: 'missing' });
-      case 'invalid-kind':
-        return Object.freeze({
-          ...reference,
-          kind: 'incompatible',
-          ...(dependency.actualKind === undefined ? {} : { actualKind: dependency.actualKind }),
-        });
-      case 'valid':
-      case 'pending':
-        break;
+/** The first terminal dependency wins over pending dependencies in the same zone generation. */
+function waterInfoZoneBlockers(bodies: readonly WaterBodySnapshot[]) {
+  const blockers = new Map<string, WaterInfoSourceAvailability>();
+  for (const body of bodies) {
+    const binding = body.binding;
+    if (!body.asset.flags.affectsWaterInfo || binding.kind !== 'bound') continue;
+    const key = `${binding.zoneGeneration}/${binding.zoneGuid}`;
+    const previous = blockers.get(key);
+    if (previous !== undefined && previous.kind !== 'pending') continue;
+    for (const dependency of body.dependencies) {
+      if (dependency.status === 'valid' || !isWaterInfoSourceDependency(dependency.field)) continue;
+      if (dependency.status === 'pending' && blockers.has(key)) continue;
+      const reference = {
+        bodyGuid: body.guid,
+        bodyGeneration: body.sceneGeneration,
+        field: dependency.field,
+        guid: dependency.guid,
+      };
+      switch (dependency.status) {
+        case 'failed':
+          blockers.set(
+            key,
+            Object.freeze({ ...reference, kind: 'failed', failure: dependency.failure }),
+          );
+          break;
+        case 'unavailable':
+          blockers.set(key, Object.freeze({ ...reference, kind: 'missing' }));
+          break;
+        case 'invalid-kind':
+          blockers.set(
+            key,
+            Object.freeze({
+              ...reference,
+              kind: 'incompatible',
+              ...(dependency.actualKind === undefined ? {} : { actualKind: dependency.actualKind }),
+            }),
+          );
+          break;
+        case 'pending':
+          blockers.set(key, Object.freeze({ ...reference, kind: 'pending' }));
+          continue;
+      }
+      break;
     }
   }
-  const pending = dependencies.find(({ dependency }) => dependency.status === 'pending');
-  if (pending !== undefined)
-    return Object.freeze({
-      kind: 'pending',
-      bodyGuid: pending.bodyGuid,
-      bodyGeneration: pending.bodyGeneration,
-      field: requireWaterValue(pending.dependency.field),
-      guid: pending.dependency.guid,
-    });
+  return blockers;
+}
+
+function missingWaterInfoSource(body: WaterBodySnapshot): WaterInfoSourceAvailability {
+  const bound = body.binding.kind === 'bound';
+  const guid = bound ? body.asset.waterInfoMeshGuid : body.asset.zoneGuid;
   return Object.freeze({
     kind: 'missing',
     bodyGuid: body.guid,
     bodyGeneration: body.sceneGeneration,
-    field: 'waterInfo',
-    ...(body.asset.waterInfoMeshGuid === undefined ? {} : { guid: body.asset.waterInfoMeshGuid }),
+    field: bound ? 'waterInfo' : 'zoneGuid',
+    ...(guid === undefined ? {} : { guid }),
   });
+}
+
+function waterTimeSeconds(world: RenderFeatureExtractContext['world']): number {
+  const elapsed = world.getResource(Time).elapsed;
+  return Number.isFinite(elapsed) ? Math.max(0, elapsed) : 0;
 }
 
 function independentBodyInputs(
@@ -635,6 +551,7 @@ function independentBodyInputs(
       );
     const zones = system.zoneSnapshots();
     const snapshots = system.snapshots();
+    let blockers: ReturnType<typeof waterInfoZoneBlockers> | undefined;
     for (const body of snapshots) {
       // Mounted Bodies can still await their first Catalog wave dependency.
       if (bodyWaveDependencyPending(body)) continue;
@@ -673,8 +590,7 @@ function independentBodyInputs(
         );
       const bounds =
         zone === undefined ? undefined : zoneViewBounds(zone, cameraPosition, system, viewIdentity);
-      const elapsed = world.getResource(Time).elapsed;
-      const timeSeconds = Number.isFinite(elapsed) ? Math.max(0, elapsed) : 0;
+      const timeSeconds = waterTimeSeconds(world);
       const baked = system.bakedQueryGrid(body.guid, body.sceneGeneration);
       const wave = buildWaterWaveUploadBody(body, {
         worldId,
@@ -698,6 +614,11 @@ function independentBodyInputs(
             { ownerKey, cause: wave.error },
           ),
         );
+      let blocker: WaterInfoSourceAvailability | undefined;
+      if (binding.kind === 'bound') {
+        blockers ??= waterInfoZoneBlockers(snapshots);
+        blocker = blockers.get(`${binding.zoneGeneration}/${binding.zoneGuid}`);
+      }
       inputs.push(
         Object.freeze({
           kind: 'independent',
@@ -708,7 +629,7 @@ function independentBodyInputs(
           bodyGeneration: body.sceneGeneration,
           zoneGeneration,
           outputGeneration: body.outputGenerations.waterInfo,
-          waterInfoAvailability: waterInfoSourceAvailability(body, snapshots),
+          waterInfoAvailability: blocker ?? missingWaterInfoSource(body),
           waveBody: publicationWaveBody(wave.value),
         }),
       );
@@ -721,17 +642,11 @@ function appendIndependentBodies(
   publication: WaterInfoFramePublication,
   inputs: readonly WaterInfoPublicationInputView['bodies'][number][],
 ): Result<WaterInfoFramePublication, RenderError> {
-  const bodies = new Map(
-    publication.waveBodies.map((body) => [
-      waterBodyOwnerKey(
-        body.worldIdentity,
-        body.bodyGuid,
-        body.bodyGeneration,
-        body.zoneGeneration,
-      ),
-      body,
-    ]),
-  );
+  if (
+    !inputs.some((input) => input.kind === 'independent' && !publication.rows.has(input.ownerKey))
+  )
+    return ok(publication);
+  const bodies = new Map(publication.waveBodies.map((body) => [ownerKeyOf(body), body]));
   const waterInfoAvailability = new Map<string, WaterInfoSourceAvailability>();
   for (const input of inputs)
     if (input.kind === 'independent' && !publication.rows.has(input.ownerKey)) {
@@ -739,7 +654,8 @@ function appendIndependentBodies(
       if (input.waterInfoAvailability !== undefined)
         waterInfoAvailability.set(input.ownerKey, input.waterInfoAvailability);
     }
-  const waveUploadPlan = buildWaterWaveUploadPlan([...bodies.values()]);
+  const waveBodies = Object.freeze([...bodies.values()]);
+  const waveUploadPlan = buildWaterWaveUploadPlan(waveBodies);
   if (!waveUploadPlan.ok)
     return err(
       featureFailure('valid per-view independent Body/wave/Baked publication', {
@@ -750,44 +666,39 @@ function appendIndependentBodies(
     Object.freeze({
       ...publication,
       waterInfoAvailability,
-      waveBodies: Object.freeze([...bodies.values()]),
+      waveBodies,
       waveUploadPlan: waveUploadPlan.value,
     }),
   );
 }
 
-function sourceWaveBody(
+function buildCapturedWaveBody(
   body: WaterBodySnapshot,
-  capture: WaterInfoZoneRasterInput,
-  worldId: number,
-  worldIdentity: string,
+  capture: Pick<WaterInfoZoneRasterInput, 'worldId' | 'worldIdentity' | 'context'>,
   timeSeconds: number,
   previousTimeSeconds: number,
   system: WaterSystem,
-): Result<WaterInfoPublicationWaveBody, RenderError> {
+  ownerKey: string,
+  slice: number,
+): Result<WaterWaveUploadBody, RenderError> {
   const baked = system.bakedQueryGrid(body.guid, body.sceneGeneration);
   const waveBody = buildWaterWaveUploadBody(body, {
-    worldId,
-    worldIdentity,
+    worldId: capture.worldId,
+    worldIdentity: capture.worldIdentity,
     timeSeconds,
     previousTimeSeconds,
     meshEdgeOverlayEnabled: system.meshEdgeOverlayEnabled(),
     heightSource: !body.asset.flags.affectsWaterInfo
       ? { kind: 'fixed' }
-      : { kind: 'water-info', zoneIndex: 0, slice: 0 },
+      : { kind: 'water-info', zoneIndex: slice, slice },
     dynamicBoundsCenterExtentXZ: [...capture.context.centerXZ, ...capture.context.extentXZ],
     ...(baked === undefined ? {} : { bakedGrid: baked.grid }),
   });
   return waveBody.ok
-    ? ok(publicationWaveBody(waveBody.value))
+    ? waveBody
     : err(
         featureFailure('valid same-generation water wave upload input', {
-          ownerKey: waterBodyOwnerKey(
-            worldIdentity,
-            body.guid,
-            body.sceneGeneration,
-            capture.zone.generation,
-          ),
+          ownerKey,
           cause: waveBody.error,
         }),
       );
@@ -853,65 +764,63 @@ function captureWaterGpuMeshes(
   position: readonly number[],
 ): Result<readonly WaterGpuMeshZone[], RenderError> {
   const sources: WaterGpuMeshZone[] = [];
-  for (const world of [context.world]) {
-    if (!world.hasResource(WATER_SYSTEM_RESOURCE)) continue;
-    const water = world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE);
-    const visibility = context.visibilitySnapshot;
-    const observe: WaterOperationObserver | undefined =
-      context.beginProfileWork === undefined ? undefined : { begin: context.beginProfileWork };
-    const zones = water.zoneSnapshots();
-    if (!zones.some((zone) => zone.asset.gpuMesh !== undefined)) continue;
-    const roster = water.waterMeshOwnerRoster(viewIdentity, observe);
-    const ownerMatchScope = context.beginProfileWork?.('water/render/wgpu-mesh-owner-matching');
-    let snapshots: WaterBodySnapshot[];
-    try {
-      snapshots = water.snapshots().filter((body) => {
-        const entity = body.instanceEntity ?? Number(/^scene-entity:(\d+)$/.exec(body.guid)?.[1]);
-        return (
-          (!Number.isSafeInteger(entity) ||
-            visibility?.effective(entity as EntityHandle) !== 'hidden') &&
-          roster.some(
-            (owner) =>
-              owner.bodyGuid === body.guid &&
-              owner.bodyGeneration === body.sceneGeneration &&
-              body.binding.kind === 'bound' &&
-              owner.zoneGuid === body.binding.zoneGuid &&
-              owner.zoneGeneration === body.binding.zoneGeneration,
-          )
-        );
-      });
-    } finally {
-      ownerMatchScope?.end();
-    }
-    for (const zone of zones) {
-      if (zone.asset.gpuMesh === undefined) continue;
-      const window = water.zoneViewWindow(zone.guid, viewIdentity, position);
-      const signatureMatchScope = context.beginProfileWork?.(
-        'water/render/wgpu-mesh-signature-matching',
+  const world = context.world;
+  if (!world.hasResource(WATER_SYSTEM_RESOURCE)) return ok(Object.freeze(sources));
+  const water = world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE);
+  const visibility = context.visibilitySnapshot;
+  const observe: WaterOperationObserver | undefined =
+    context.beginProfileWork === undefined ? undefined : { begin: context.beginProfileWork };
+  const zones = water.zoneSnapshots();
+  if (!zones.some((zone) => zone.asset.gpuMesh !== undefined)) return ok(Object.freeze(sources));
+  const roster = water.waterMeshOwnerRoster(viewIdentity, observe);
+  const ownerMatchScope = context.beginProfileWork?.('water/render/wgpu-mesh-owner-matching');
+  let snapshots: WaterBodySnapshot[];
+  try {
+    snapshots = water.snapshots().filter((body) => {
+      const entity = body.instanceEntity ?? Number(/^scene-entity:(\d+)$/.exec(body.guid)?.[1]);
+      return (
+        (!Number.isSafeInteger(entity) ||
+          visibility?.effective(entity as EntityHandle) !== 'hidden') &&
+        roster.some(
+          (owner) =>
+            owner.bodyGuid === body.guid &&
+            owner.bodyGeneration === body.sceneGeneration &&
+            body.binding.kind === 'bound' &&
+            owner.zoneGuid === body.binding.zoneGuid &&
+            owner.zoneGeneration === body.binding.zoneGeneration,
+        )
       );
-      let farTiles: NonNullable<Parameters<typeof buildWaterGpuMeshZone>[3]['farTiles']>;
-      try {
-        farTiles =
-          (
-            waterMeshCandidateViewsForRenderer(water, viewIdentity).find(
-              (publication) =>
-                publication.zoneGuid === zone.guid &&
-                publication.zoneGeneration === zone.generation,
-            ) ?? waterZoneMeshViewForRenderer(water, zone.guid, viewIdentity)
-          )?.receipt.instances ?? [];
-      } finally {
-        signatureMatchScope?.end();
-      }
-      const source = buildWaterGpuMeshZone(world.identity, zone, snapshots, {
-        identity: viewIdentity,
-        position,
-        ...(window ? { window } : {}),
-        farTiles,
-      });
-      if (!source.ok)
-        return err(featureFailure('accepted static GPU WaterMesh sources', source.error));
-      if (source.value !== undefined) sources.push(source.value);
+    });
+  } finally {
+    ownerMatchScope?.end();
+  }
+  for (const zone of zones) {
+    if (zone.asset.gpuMesh === undefined) continue;
+    const window = water.zoneViewWindow(zone.guid, viewIdentity, position);
+    const signatureMatchScope = context.beginProfileWork?.(
+      'water/render/wgpu-mesh-signature-matching',
+    );
+    let farTiles: NonNullable<Parameters<typeof buildWaterGpuMeshZone>[3]['farTiles']>;
+    try {
+      farTiles =
+        (
+          waterMeshCandidateViewsForRenderer(water, viewIdentity).find(
+            (publication) =>
+              publication.zoneGuid === zone.guid && publication.zoneGeneration === zone.generation,
+          ) ?? waterZoneMeshViewForRenderer(water, zone.guid, viewIdentity)
+        )?.receipt.instances ?? [];
+    } finally {
+      signatureMatchScope?.end();
     }
+    const source = buildWaterGpuMeshZone(world.identity, zone, snapshots, {
+      identity: viewIdentity,
+      position,
+      ...(window ? { window } : {}),
+      farTiles,
+    });
+    if (!source.ok)
+      return err(featureFailure('accepted static GPU WaterMesh sources', source.error));
+    if (source.value !== undefined) sources.push(source.value);
   }
   return ok(Object.freeze(sources));
 }
@@ -923,8 +832,7 @@ function buildWaterInfoSourceFrame(
   Readonly<{ input: WaterInfoPublicationInput; frame: WaterInfoSourceFrame }>,
   RenderError
 > {
-  const sourceSession =
-    context.receiverSession ?? JSON.stringify([context.world].map((world) => world.identity));
+  const sourceSession = context.receiverSession ?? JSON.stringify([context.world.identity]);
   const observe: WaterOperationObserver | undefined =
     context.beginProfileWork === undefined ? undefined : { begin: context.beginProfileWork };
   const inputViews: WaterInfoPublicationInputView[] = [];
@@ -952,121 +860,102 @@ function buildWaterInfoSourceFrame(
     let captureFailure: RenderError | undefined;
     let deferredCapture = false;
     const collectSourceWorldCaptures = (): void => {
-      for (let worldId = 0; worldId < [context.world].length; worldId += 1) {
-        const world = requireWaterValue(context.world);
-        if (!world.hasResource(WATER_SYSTEM_RESOURCE)) continue;
-        const system = world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE);
-        const worldIdentity = world.identity;
-        const elapsed = world.getResource(Time).elapsed;
-        const timeSeconds = Number.isFinite(elapsed) ? Math.max(0, elapsed) : 0;
-        systems.push({ worldId, worldIdentity, system });
-        for (const owner of system.waterMeshOwnerRoster(view.identity, observe))
-          meshOwners.push(
-            Object.freeze({
-              worldId,
-              worldIdentity,
-              timeSeconds,
-              owner: Object.freeze({ ...owner }),
-            }),
-          );
-        const meshSignatureScope = context.beginProfileWork?.(
-          'water/render/wgpu-mesh-signature-matching',
-        );
-        let meshCandidateViews: ReturnType<typeof waterMeshCandidateViewsForRenderer>;
-        try {
-          meshCandidateViews = waterMeshCandidateViewsForRenderer(system, view.identity);
-        } finally {
-          meshSignatureScope?.end();
-        }
-        for (const candidate of meshCandidateViews) {
-          meshCandidates.push(publicationMeshCandidate(worldId, worldIdentity, candidate));
-          candidateRefs.push({ worldId, worldIdentity, system, candidate });
-        }
-        for (const zone of system.zoneSnapshots()) {
-          const capture = collectZoneRasterInput(
+      const world = context.world;
+      if (!world.hasResource(WATER_SYSTEM_RESOURCE)) return;
+      const worldId = 0;
+      const system = world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE);
+      const worldIdentity = world.identity;
+      const timeSeconds = waterTimeSeconds(world);
+      systems.push({ worldId, worldIdentity, system });
+      for (const owner of system.waterMeshOwnerRoster(view.identity, observe))
+        meshOwners.push(
+          Object.freeze({
             worldId,
             worldIdentity,
-            view.identity,
-            cameraPosition,
-            zone,
-            system,
-            context,
-            system.zoneGroundQuerySnapshot(zone.guid),
+            timeSeconds,
+            owner: Object.freeze({ ...owner }),
+          }),
+        );
+      const meshSignatureScope = context.beginProfileWork?.(
+        'water/render/wgpu-mesh-signature-matching',
+      );
+      let meshCandidateViews: ReturnType<typeof waterMeshCandidateViewsForRenderer>;
+      try {
+        meshCandidateViews = waterMeshCandidateViewsForRenderer(system, view.identity);
+      } finally {
+        meshSignatureScope?.end();
+      }
+      for (const candidate of meshCandidateViews) {
+        meshCandidates.push(publicationMeshCandidate(worldId, worldIdentity, candidate));
+        candidateRefs.push({ worldId, worldIdentity, system, candidate });
+      }
+      for (const zone of system.zoneSnapshots()) {
+        const capture = collectZoneRasterInput(
+          worldId,
+          worldIdentity,
+          view.identity,
+          cameraPosition,
+          zone,
+          system,
+          context,
+          system.zoneGroundQuerySnapshot(zone.guid),
+          system.snapshots(zone),
+        );
+        if (capture === WATER_INFO_CAPTURE_DEFERRED) {
+          deferredCapture = true;
+          break;
+        }
+        if (capture !== undefined && 'code' in capture) {
+          captureFailure = capture;
+          break;
+        }
+        if (capture === undefined) continue;
+        captures.push({ system, capture });
+        for (const body of system.snapshots(zone)) {
+          const ownerKey = waterBodyOwnerKey(
+            worldIdentity,
+            body.guid,
+            body.sceneGeneration,
+            capture.zone.generation,
           );
-          if (capture === WATER_INFO_CAPTURE_DEFERRED) {
-            deferredCapture = true;
+          const waveBody = buildCapturedWaveBody(
+            body,
+            capture,
+            timeSeconds,
+            bodyTimes.get(view.identity)?.get(ownerKey) ?? timeSeconds,
+            system,
+            ownerKey,
+            0,
+          );
+          if (!waveBody.ok) {
+            captureFailure = waveBody.error;
             break;
           }
-          if (capture !== undefined && 'code' in capture) {
-            captureFailure = capture;
-            break;
-          }
-          if (capture === undefined) continue;
-          captures.push({ system, capture });
-          for (const body of system.snapshots()) {
-            if (
-              body.binding.kind !== 'bound' ||
-              body.binding.zoneGuid !== capture.zoneGuid ||
-              body.binding.zoneGeneration !== capture.zone.generation
-            )
-              continue;
-            const ownerKey = waterBodyOwnerKey(
-              worldIdentity,
-              body.guid,
-              body.sceneGeneration,
-              capture.zone.generation,
-            );
-            const waveBody = sourceWaveBody(
-              body,
-              capture,
+          sourceBodies.push(
+            Object.freeze({
+              kind: 'water-info',
+              ownerKey,
               worldId,
               worldIdentity,
-              timeSeconds,
-              bodyTimes.get(view.identity)?.get(ownerKey) ?? timeSeconds,
-              system,
-            );
-            if (!waveBody.ok) {
-              captureFailure = waveBody.error;
-              break;
-            }
-            sourceBodies.push(
-              Object.freeze({
-                kind: 'water-info',
-                ownerKey,
-                worldId,
-                worldIdentity,
-                bodyGuid: body.guid,
-                bodyGeneration: body.sceneGeneration,
-                outputGeneration: body.outputGenerations.waterInfo,
-                zoneGuid: capture.zoneGuid,
-                zoneGeneration: capture.zone.generation,
-                targetFormat: targetFormatForContext(capture.context.format),
-                waveBody: waveBody.value,
-              }),
-            );
-          }
-          if (captureFailure !== undefined) break;
+              bodyGuid: body.guid,
+              bodyGeneration: body.sceneGeneration,
+              outputGeneration: body.outputGenerations.waterInfo,
+              zoneGuid: capture.zoneGuid,
+              zoneGeneration: capture.zone.generation,
+              targetFormat: targetFormatForContext(capture.context.format),
+              waveBody: publicationWaveBody(waveBody.value),
+            }),
+          );
         }
-        if (captureFailure !== undefined || deferredCapture) break;
+        if (captureFailure !== undefined) break;
       }
     };
     collectSourceWorldCaptures();
     if (captureFailure !== undefined) context.reportError?.(captureFailure);
     const acceptedCaptures = captureFailure === undefined && !deferredCapture ? captures : [];
     const acceptedBodies = acceptedCaptures.length === captures.length ? sourceBodies : [];
-    const independentSystems = [context.world].flatMap((world, worldId) =>
-      world.hasResource(WATER_SYSTEM_RESOURCE)
-        ? [
-            {
-              worldId,
-              worldIdentity: world.identity,
-              system: world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE),
-            },
-          ]
-        : [],
-    );
     const independent = independentBodyInputs(
-      independentSystems,
+      systems,
       cameraPosition,
       bodyTimes.get(view.identity) ?? new Map(),
       [context.world],
@@ -1129,21 +1018,14 @@ function sameWaterInfoGenerationRows(
   source: WaterInfoPublicationInputView,
   receiver: WaterInfoSourceFeedback['views'][number],
 ): boolean {
-  const sourceRows = new Set(
-    source.bodies.map((row) =>
-      JSON.stringify([row.ownerKey, row.bodyGeneration, row.outputGeneration, row.zoneGeneration]),
-    ),
-  );
-  const receiverRows = new Set(
-    receiver.bodies.map((row) =>
-      JSON.stringify([row.ownerKey, row.bodyGeneration, row.outputGeneration, row.zoneGeneration]),
-    ),
-  );
+  if (source.bodies.length !== receiver.bodies.length) return false;
+  const key = (row: (typeof receiver.bodies)[number]) =>
+    JSON.stringify([row.ownerKey, row.bodyGeneration, row.outputGeneration, row.zoneGeneration]);
+  const pending = new Set<string>();
+  for (const row of source.bodies) pending.add(key(row));
   return (
-    sourceRows.size === source.bodies.length &&
-    receiverRows.size === receiver.bodies.length &&
-    sourceRows.size === receiverRows.size &&
-    [...sourceRows].every((key) => receiverRows.has(key))
+    pending.size === source.bodies.length &&
+    receiver.bodies.every((row) => pending.delete(key(row)))
   );
 }
 
@@ -1226,33 +1108,14 @@ function waterInfoPassesForView(
   return foundScope ? passes : undefined;
 }
 
-function waterInfoResolvedDispatchCount(pass: WaterInfoSubmissionPass): number | undefined {
-  const value: unknown = pass;
-  if (!isWaterInfoWireRecord(value)) return undefined;
-  const summary = value.resolvedGpuComputeDispatchCount;
-  const resolved = value.resolvedGpuCompute;
-  if (
-    summary !== undefined &&
-    (typeof summary !== 'number' || !Number.isSafeInteger(summary) || summary < 0)
-  )
-    return undefined;
-  let local: number | undefined;
-  if (resolved !== undefined) {
-    if (!isWaterInfoWireRecord(resolved)) return undefined;
-    const dispatches = resolved.dispatches;
-    if (!Array.isArray(dispatches)) return undefined;
-    local = dispatches.length;
-  }
-  if (summary !== undefined && local !== undefined && summary !== local) return undefined;
-  return (summary as number | undefined) ?? local;
-}
-
 function waterInfoHasOneDispatch(
   passes: ReadonlyMap<string, WaterInfoSubmissionPass>,
   name: string,
 ): boolean {
   const pass = passes.get(name);
-  return pass !== undefined && waterInfoResolvedDispatchCount(pass) === 1;
+  const local = pass?.resolvedGpuCompute?.dispatches.length;
+  const count = pass?.resolvedGpuComputeDispatchCount ?? local;
+  return count === 1 && (local === undefined || local === count);
 }
 
 function waterInfoRasterMatches(
@@ -1261,20 +1124,38 @@ function waterInfoRasterMatches(
   vertices: Float32Array,
   drawCount = vertices.length > 0 ? 1 : 0,
 ): boolean {
-  const pass = passes.get(name);
-  const value: unknown = pass;
-  if (
-    !isWaterInfoWireRecord(value) ||
-    !isWaterInfoWireRecord(value.graphics) ||
-    !Array.isArray(value.graphics.draws) ||
-    !(vertices instanceof Float32Array)
-  )
-    return false;
-  const draws = value.graphics.draws;
+  const draws = passes.get(name)?.graphics?.draws;
   return (
-    Array.isArray(draws) &&
-    draws.length === drawCount &&
-    draws.every((draw: unknown) => isWaterInfoWireRecord(draw) && draw.kind === 'draw')
+    draws !== undefined && draws.length === drawCount && draws.every((draw) => draw.kind === 'draw')
+  );
+}
+
+function waterInfoCaptureWasSubmitted(
+  capture: WaterInfoSubmissionCapture,
+  index: number,
+  passes: ReadonlyMap<string, WaterInfoSubmissionPass>,
+): boolean {
+  let draws: number | undefined;
+  if (capture.waterDraws) {
+    draws = 0;
+    for (const draw of capture.waterDraws) if (draw.vertexCount > 0) draws++;
+  }
+  return (
+    waterInfoRasterMatches(
+      passes,
+      `water-info-water-raster-${index}`,
+      capture.waterVertices,
+      draws,
+    ) &&
+    waterInfoRasterMatches(passes, `water-info-ground-raster-${index}`, capture.groundVertices) &&
+    waterInfoRasterMatches(
+      passes,
+      `water-info-dilation-raster-${index}`,
+      capture.dilationVertices,
+    ) &&
+    waterInfoHasOneDispatch(passes, `water-info-merge-${index}`) &&
+    waterInfoHasOneDispatch(passes, `water-info-flow-blur-${index}`) &&
+    waterInfoHasOneDispatch(passes, `water-info-finalize-${index}`)
   );
 }
 
@@ -1290,15 +1171,6 @@ function isWaterInfoSubmissionCapture(value: unknown): value is WaterInfoSubmiss
   );
 }
 
-function isWaterInfoSubmissionTarget(value: unknown): value is WaterInfoSubmissionTarget {
-  return (
-    isWaterInfoWireRecord(value) &&
-    isNonEmptyWireString(value.targetName) &&
-    isWireWaterInfoFormat(value.targetFormat) &&
-    typeof value.write === 'boolean'
-  );
-}
-
 /** Prove each target was fully written or explicitly retained for this view. */
 function waterInfoViewSubmissionIsComplete(
   viewIdentity: string,
@@ -1306,82 +1178,38 @@ function waterInfoViewSubmissionIsComplete(
   targets: readonly WaterInfoSubmissionTarget[],
   submission: RenderFeatureSubmission | undefined,
 ): boolean {
-  if (
-    !Array.isArray(captures) ||
-    !captures.every(isWaterInfoSubmissionCapture) ||
-    !Array.isArray(targets) ||
-    !targets.every(isWaterInfoSubmissionTarget)
-  )
-    return false;
+  if (!Array.isArray(captures) || !waterInfoTargetRosterIsValid(targets)) return false;
   const passes = waterInfoPassesForView(viewIdentity, submission);
-  if (passes === undefined || !waterInfoTargetRosterIsValid(targets)) return false;
-  if (targets.length === 0) return captures.length === 0;
-  if (
-    captures.some(
-      (capture) =>
-        !targets.some(
-          (target) => target.targetFormat === targetFormatForContext(capture.context.format),
-        ),
-    )
-  )
-    return false;
-
-  const writableCaptures = captures.filter((capture) =>
-    targets.some(
-      (target) =>
-        target.write && target.targetFormat === targetFormatForContext(capture.context.format),
-    ),
-  );
+  if (passes === undefined) return false;
+  // The wire permits exactly the two floating-point target formats.
+  let formats = 0;
+  let writable = 0;
   for (const target of targets) {
-    if (!target.write) {
-      if (!waterInfoHasOneDispatch(passes, `water-info-retain-${target.targetName}`)) return false;
-      continue;
-    }
-    const targetCaptures = writableCaptures.filter(
-      (capture) => targetFormatForContext(capture.context.format) === target.targetFormat,
-    );
-    if (
-      targetCaptures.length === 0 ||
-      !waterInfoHasOneDispatch(passes, `water-info-clear-array-${target.targetName}`)
-    )
+    const bit = target.targetFormat === 'rgba16float' ? 1 : 2;
+    formats |= bit;
+    const operation = target.write ? 'clear-array' : 'retain';
+    if (!waterInfoHasOneDispatch(passes, `water-info-${operation}-${target.targetName}`))
       return false;
-    for (const capture of targetCaptures) {
-      const suffix = String(writableCaptures.indexOf(capture));
-      const rasterRows = [
-        waterInfoRasterMatches(
-          passes,
-          `water-info-water-raster-${suffix}`,
-          capture.waterVertices,
-          capture.waterDraws?.filter((draw) => draw.vertexCount > 0).length,
-        ),
-        waterInfoRasterMatches(
-          passes,
-          `water-info-ground-raster-${suffix}`,
-          capture.groundVertices,
-        ),
-        waterInfoRasterMatches(
-          passes,
-          `water-info-dilation-raster-${suffix}`,
-          capture.dilationVertices,
-        ),
-      ];
-      if (
-        !rasterRows.every(Boolean) ||
-        !waterInfoHasOneDispatch(passes, `water-info-merge-${suffix}`) ||
-        !waterInfoHasOneDispatch(passes, `water-info-flow-blur-${suffix}`) ||
-        !waterInfoHasOneDispatch(passes, `water-info-finalize-${suffix}`)
-      )
-        return false;
-    }
+    if (target.write) writable |= bit;
   }
-  return true;
+  let submitted = 0;
+  let index = 0;
+  for (const capture of captures) {
+    if (!isWaterInfoSubmissionCapture(capture)) return false;
+    const bit = targetFormatForContext(capture.context.format) === 'rgba16float' ? 1 : 2;
+    if (!(formats & bit)) return false;
+    if (!(writable & bit)) continue;
+    if (!waterInfoCaptureWasSubmitted(capture, index++, passes)) return false;
+    submitted |= bit;
+  }
+  return submitted === writable;
 }
 
-function sourceViewWasAccepted(
+function acceptedWaterInfoTargets(
   inputView: WaterInfoPublicationInputView,
   feedbackView: WaterInfoSourceFeedback['views'][number],
   submission: RenderFeatureSubmission | undefined,
-): boolean {
+): ReadonlyMap<string, (typeof feedbackView.targets)[number]> | undefined {
   if (
     feedbackView === undefined ||
     inputView.sourceFrameGeneration < 0 ||
@@ -1391,27 +1219,7 @@ function sourceViewWasAccepted(
     feedbackView.deviceGeneration < 0 ||
     !sameWaterInfoGenerationRows(inputView, feedbackView)
   )
-    return false;
-  const expectedTargets = new Map<string, string>();
-  for (const capture of inputView.captures)
-    expectedTargets.set(
-      targetFormatForContext(capture.context.format),
-      waterInfoTargetDigest(inputView.captures, targetFormatForContext(capture.context.format)),
-    );
-  const targetsByFormat = new Map<string, (typeof feedbackView.targets)[number][]>();
-  if (!waterInfoTargetRosterIsValid(feedbackView.targets)) return false;
-  for (const target of feedbackView.targets) {
-    const formatTargets = targetsByFormat.get(target.targetFormat) ?? [];
-    formatTargets.push(target);
-    targetsByFormat.set(target.targetFormat, formatTargets);
-    const expectedDigest = expectedTargets.get(target.targetFormat);
-    if (target.write && (expectedDigest === undefined || target.sourceDigest !== expectedDigest))
-      return false;
-  }
-  for (const [targetFormat, sourceDigest] of expectedTargets) {
-    if (!targetsByFormat.get(targetFormat)?.some((target) => target.sourceDigest === sourceDigest))
-      return false;
-  }
+    return undefined;
   if (
     !waterInfoViewSubmissionIsComplete(
       inputView.viewIdentity,
@@ -1420,20 +1228,26 @@ function sourceViewWasAccepted(
       submission,
     )
   )
-    return false;
-  const candidateKeys = new Set(
-    inputView.meshCandidates.map((candidate) =>
-      JSON.stringify([
-        candidate.worldIdentity,
-        candidate.zoneGuid,
-        candidate.zoneGeneration,
-        candidate.publicationGeneration,
-      ]),
-    ),
-  );
+    return undefined;
+  const expected = new Map<string, string>();
+  for (const capture of inputView.captures) {
+    const format = targetFormatForContext(capture.context.format);
+    if (!expected.has(format))
+      expected.set(format, waterInfoTargetDigest(inputView.captures, format));
+  }
+  const accepted = new Map<string, (typeof feedbackView.targets)[number]>();
+  for (const target of feedbackView.targets) {
+    if (target.sourceDigest === expected.get(target.targetFormat)) {
+      if (!accepted.has(target.targetFormat)) accepted.set(target.targetFormat, target);
+    } else if (target.write) return undefined;
+  }
+  if (accepted.size !== expected.size) return undefined;
+  const candidateKeys = new Set(inputView.meshCandidates.map(feedbackCandidateKey));
   return feedbackView.meshCandidates.every((candidate) =>
     candidateKeys.has(feedbackCandidateKey(candidate)),
-  );
+  )
+    ? accepted
+    : undefined;
 }
 
 /** Source-side WaterInfo feature. Its only cross-worker value is a detached input DTO. */
@@ -1492,42 +1306,16 @@ export function createWaterInfoSourceFeature(): RenderFeature<WaterInfoPublicati
         if (
           inputView === undefined ||
           feedbackView === undefined ||
-          inputView.sourceFrameGeneration !== input.sourceFrameGeneration ||
-          !sourceViewWasAccepted(inputView, feedbackView, submission)
+          inputView.sourceFrameGeneration !== input.sourceFrameGeneration
         )
           continue;
+        const targets = acceptedWaterInfoTargets(inputView, feedbackView, submission);
+        if (!targets) continue;
         for (const { system, capture } of sourceView.captures) {
           const targetFormat = targetFormatForContext(capture.context.format);
-          const sourceDigest = waterInfoTargetDigest(inputView.captures, targetFormat);
-          const target = feedbackView.targets.find(
-            (candidate) =>
-              candidate.targetFormat === targetFormat && candidate.sourceDigest === sourceDigest,
-          );
-          const currentZone = system.zoneSnapshots().find((zone) => zone.guid === capture.zoneGuid);
-          const currentGround = system.zoneGroundQuerySnapshot(capture.zoneGuid);
-          const groundMatches =
-            capture.groundGeneration === undefined
-              ? currentGround === undefined
-              : currentGround?.pending === false &&
-                currentGround.generation === capture.groundGeneration &&
-                currentGround.zoneGeneration === capture.zone.generation;
-          if (
-            target?.write === true &&
-            currentZone?.generation === capture.zone.generation &&
-            groundMatches
-          )
-            acceptSubmittedWaterInfoGround(
-              system,
-              capture.zoneGuid,
-              capture.groundGeneration,
-              true,
-            );
-          if (
-            target?.write !== true ||
-            currentZone?.generation !== capture.zone.generation ||
-            !groundMatches
-          )
-            continue;
+          const target = targets.get(targetFormat);
+          if (target?.write !== true || !waterInfoCaptureIsCurrent(system, capture)) continue;
+          acceptSubmittedWaterInfoGround(system, capture.zoneGuid, capture.groundGeneration, true);
           const acceptSubmittedSourceBodies = (): void => {
             for (const bodyInput of inputView.bodies) {
               if (
@@ -1538,21 +1326,13 @@ export function createWaterInfoSourceFeature(): RenderFeature<WaterInfoPublicati
                 bodyInput.targetFormat !== targetFormat
               )
                 continue;
-              const body = system.snapshot(bodyInput.bodyGuid);
-              if (
-                body === undefined ||
-                body.sceneGeneration !== bodyInput.bodyGeneration ||
-                body.outputGenerations.waterInfo !== bodyInput.outputGeneration ||
-                body.asset.flags.affectsWaterInfo !== true ||
-                body.binding.kind !== 'bound' ||
-                body.binding.zoneGuid !== capture.zoneGuid ||
-                body.binding.zoneGeneration !== capture.zone.generation
-              )
-                continue;
-              system.acceptOutput(bodyInput.bodyGuid, 'waterInfo', bodyInput.outputGeneration, {
-                generation: feedbackView.receiverFrameGeneration,
-                digest: capture.context.sourceDigest,
-              });
+              acceptCapturedWaterBody(
+                system,
+                bodyInput,
+                capture.zone,
+                feedbackView.receiverFrameGeneration,
+                capture.context.sourceDigest,
+              );
             }
           };
           acceptSubmittedSourceBodies();
@@ -1605,7 +1385,7 @@ export function createWaterInfoSourceFeature(): RenderFeature<WaterInfoPublicati
           feedbackView === undefined ||
           feedbackView.deviceGeneration !== completion.deviceGeneration ||
           feedbackView.receiverFrameGeneration !== completion.frameId ||
-          !sourceViewWasAccepted(inputView, feedbackView, submission)
+          !acceptedWaterInfoTargets(inputView, feedbackView, submission)
         )
           continue;
         for (const { system, worldIdentity, candidate } of sourceView.candidates) {
@@ -1627,25 +1407,20 @@ export function createWaterInfoSourceFeature(): RenderFeature<WaterInfoPublicati
               targetFormatForContext(row.capture.context.format) === candidate.waterInfoFormat,
           );
           if (capture === undefined) continue;
-          const owners = candidate.receipt.buckets.flatMap((bucket) => bucket.ownerDraws);
-          const exactClosure = owners.every((owner) => {
-            if (candidate.sourceGenerations[owner.ownerGuid] !== owner.ownerGeneration)
-              return false;
-            const ownerKey = waterBodyOwnerKey(
-              capture.capture.worldIdentity,
-              owner.ownerGuid,
-              owner.ownerGeneration,
-              candidate.zoneGeneration,
-            );
-            const bodyInput = inputView.bodies.find((row) => row.ownerKey === ownerKey);
-            return (
-              bodyInput !== undefined &&
-              bodyInput.bodyGeneration === owner.ownerGeneration &&
-              bodyInput.zoneGuid === candidate.zoneGuid &&
-              bodyInput.zoneGeneration === candidate.zoneGeneration &&
-              bodyInput.targetFormat === candidate.waterInfoFormat
-            );
-          });
+          const exactClosure = meshCandidateExactClosure(
+            candidate,
+            capture.capture.worldIdentity,
+            (ownerKey, owner) => {
+              const bodyInput = inputView.bodies.find((row) => row.ownerKey === ownerKey);
+              return (
+                bodyInput !== undefined &&
+                bodyInput.bodyGeneration === owner.ownerGeneration &&
+                bodyInput.zoneGuid === candidate.zoneGuid &&
+                bodyInput.zoneGeneration === candidate.zoneGeneration &&
+                bodyInput.targetFormat === candidate.waterInfoFormat
+              );
+            },
+          );
           if (exactClosure) acceptWaterMeshViewForRenderer(system, candidate);
         }
       }
@@ -1654,6 +1429,30 @@ export function createWaterInfoSourceFeature(): RenderFeature<WaterInfoPublicati
       sourceFrames.delete(input);
     },
   };
+}
+
+function meshCandidateExactClosure(
+  candidate: ReturnType<typeof waterMeshCandidateViewsForRenderer>[number],
+  worldIdentity: string,
+  matches: (
+    ownerKey: string,
+    owner: { readonly ownerGuid: string; readonly ownerGeneration: number },
+  ) => boolean,
+): boolean {
+  const owners = candidate.receipt.buckets.flatMap((bucket) => bucket.ownerDraws);
+  return owners.every(
+    (owner) =>
+      candidate.sourceGenerations[owner.ownerGuid] === owner.ownerGeneration &&
+      matches(
+        waterBodyOwnerKey(
+          worldIdentity,
+          owner.ownerGuid,
+          owner.ownerGeneration,
+          candidate.zoneGeneration,
+        ),
+        owner,
+      ),
+  );
 }
 
 export function isWaterInfoBodyGeometryAccepted(
@@ -1685,6 +1484,41 @@ export function acceptSubmittedWaterInfoGround(
   system.acceptZoneGround(zoneGuid, groundGeneration);
 }
 
+function waterInfoCaptureIsCurrent(
+  system: WaterSystem,
+  capture: Pick<WaterInfoZoneRasterInput, 'zone' | 'zoneGuid' | 'groundGeneration'>,
+): boolean {
+  const zone = system.zoneSnapshots().find((zone) => zone.guid === capture.zoneGuid);
+  const ground = system.zoneGroundQuerySnapshot(capture.zoneGuid);
+  return (
+    zone?.generation === capture.zone.generation &&
+    (capture.groundGeneration === undefined
+      ? ground === undefined
+      : ground?.pending === false &&
+        ground.generation === capture.groundGeneration &&
+        ground.zoneGeneration === capture.zone.generation)
+  );
+}
+
+function acceptCapturedWaterBody(
+  system: WaterSystem,
+  row: Pick<WaterInfoDescriptorRow, 'bodyGuid' | 'bodyGeneration' | 'outputGeneration'>,
+  zone: WaterZoneSnapshot,
+  generation: number,
+  digest: string,
+): void {
+  const body = system.snapshot(row.bodyGuid);
+  if (
+    body?.sceneGeneration === row.bodyGeneration &&
+    body.outputGenerations.waterInfo === row.outputGeneration &&
+    body.asset.flags.affectsWaterInfo === true &&
+    body.binding.kind === 'bound' &&
+    body.binding.zoneGuid === zone.guid &&
+    body.binding.zoneGeneration === zone.generation
+  )
+    system.acceptOutput(row.bodyGuid, 'waterInfo', row.outputGeneration, { generation, digest });
+}
+
 function acceptSubmittedWaterInfoBodies(frame: WaterInfoViewFrame): void {
   for (const capture of frame.captures) {
     if (capture.source !== 'direct') continue;
@@ -1692,20 +1526,10 @@ function acceptSubmittedWaterInfoBodies(frame: WaterInfoViewFrame): void {
     const target = frame.publication.targets.find(
       (candidate) => candidate.targetFormat === targetFormatForContext(capture.context.format),
     );
-    const currentZone = system.zoneSnapshots().find((zone) => zone.guid === capture.zoneGuid);
-    const currentGround = system.zoneGroundQuerySnapshot(capture.zoneGuid);
-    const groundGenerationMatches =
-      capture.groundGeneration === undefined
-        ? currentGround === undefined
-        : currentGround?.pending === false &&
-          currentGround.generation === capture.groundGeneration &&
-          currentGround.zoneGeneration === capture.zone.generation;
     if (
-      target === undefined ||
-      !target.write ||
+      target?.write !== true ||
       target.contentFrameGeneration !== frame.frameGeneration ||
-      currentZone?.generation !== capture.zone.generation ||
-      !groundGenerationMatches
+      !waterInfoCaptureIsCurrent(system, capture)
     )
       continue;
     for (const row of frame.publication.rows.values()) {
@@ -1729,21 +1553,13 @@ function acceptSubmittedWaterInfoBodies(frame: WaterInfoViewFrame): void {
           row.targetFormat !== target.targetFormat
         );
       if (!matchesCaptureRow()) continue;
-      const body = system.snapshot(row.bodyGuid);
-      if (
-        body === undefined ||
-        body.sceneGeneration !== row.bodyGeneration ||
-        body.outputGenerations.waterInfo !== row.outputGeneration ||
-        body.binding.kind !== 'bound' ||
-        body.binding.zoneGuid !== row.zoneGuid ||
-        body.binding.zoneGeneration !== row.zoneGeneration ||
-        body.asset.flags.affectsWaterInfo !== true
-      )
-        continue;
-      system.acceptOutput(row.bodyGuid, 'waterInfo', row.outputGeneration, {
-        generation: frame.frameGeneration,
-        digest: row.context.sourceDigest,
-      });
+      acceptCapturedWaterBody(
+        system,
+        row,
+        capture.zone,
+        frame.frameGeneration,
+        row.context.sourceDigest,
+      );
     }
   }
 }
@@ -1864,7 +1680,7 @@ function acceptedBodySources(
   zone: WaterZoneSnapshot,
 ):
   | {
-      sources: (WaterInfoTriangleSource & { readonly bodyGuid: string })[];
+      sources: (WaterInfoTriangleSource & { readonly body: WaterBodySnapshot })[];
       bodyVersions: string[];
       waterMin: number;
       waterMax: number;
@@ -1873,22 +1689,13 @@ function acceptedBodySources(
   | RenderError
   | typeof WATER_INFO_CAPTURE_DEFERRED
   | undefined {
-  const sources: (WaterInfoTriangleSource & { readonly bodyGuid: string })[] = [];
+  const sources: (WaterInfoTriangleSource & { readonly body: WaterBodySnapshot })[] = [];
   const bodyVersions: string[] = [];
-  let hasBoundBodies = false;
-  let hasWaterInfoParticipants = false;
+  if (bodies.length === 0) return undefined;
   let waterMin = Number.POSITIVE_INFINITY;
   let waterMax = Number.NEGATIVE_INFINITY;
   for (const body of bodies) {
-    if (
-      body.binding.kind !== 'bound' ||
-      body.binding.zoneGuid !== zone.guid ||
-      body.binding.zoneGeneration !== zone.generation
-    )
-      continue;
-    hasBoundBodies = true;
     if (!body.asset.flags.affectsWaterInfo) continue;
-    hasWaterInfoParticipants = true;
     const geometryReceipt = body.outputReceipts.geometry;
     if (!isWaterInfoBodySourceReady(body, geometryReceipt)) return WATER_INFO_CAPTURE_DEFERRED;
     if (geometryReceipt === undefined) return WATER_INFO_CAPTURE_DEFERRED;
@@ -1907,11 +1714,10 @@ function acceptedBodySources(
         meshGuid: body.asset.waterInfoMeshGuid,
       });
     sources.push({
-      bodyGuid: body.guid,
+      body,
       mesh: undilated.mesh,
       worldMatrixM: body.worldMatrixM,
       kind: 'water',
-      velocityXZ: [0, 0],
       ...(flowXZByVertex === undefined ? {} : { flowXZByVertex }),
     });
     bodyVersions.push(
@@ -1926,7 +1732,7 @@ function acceptedBodySources(
           meshGuid: body.asset.dilatedWaterInfoMeshGuid,
         });
       sources.push({
-        bodyGuid: body.guid,
+        body,
         mesh: dilated.mesh,
         worldMatrixM: body.worldMatrixM,
         kind: 'dilation',
@@ -1942,7 +1748,7 @@ function acceptedBodySources(
     waterMin = Math.min(waterMin, meshBounds[0]);
     waterMax = Math.max(waterMax, meshBounds[1]);
   }
-  if (!hasBoundBodies) return undefined;
+  const hasWaterInfoParticipants = sources.length > 0;
   if (!Number.isFinite(waterMin) || !Number.isFinite(waterMax)) {
     // Fixed-height bodies still need a current descriptor row, but cannot define B-channel normalization.
     waterMin = 0;
@@ -2067,6 +1873,7 @@ function collectZoneRasterInput(
   system: WaterSystem,
   extractContext: RenderFeatureExtractContext,
   expectedGround: WaterZoneGroundQuerySnapshot | undefined,
+  bodies: readonly WaterBodySnapshot[],
 ): WaterInfoZoneRasterInput | RenderError | typeof WATER_INFO_CAPTURE_DEFERRED | undefined {
   if (expectedGround?.pending === true) return WATER_INFO_CAPTURE_DEFERRED;
   if (!waterInfoZoneTransformSupported(zone.worldMatrixM))
@@ -2076,7 +1883,6 @@ function collectZoneRasterInput(
     );
   const local = zone.asset.waterInfo.localTessellation;
   const qualifiedZoneGuid = JSON.stringify([worldIdentity, zone.guid]);
-  const bodies = system.snapshots();
   const selected = acceptedBodySources(bodies, zone);
   if (selected === undefined || selected === WATER_INFO_CAPTURE_DEFERRED) return selected;
   if ('code' in selected) return selected;
@@ -2097,7 +1903,7 @@ function collectZoneRasterInput(
       !isWaterInfoGroundCurrent(ground, zone.generation)
     );
   if (!matchesGroundGeneration()) return WATER_INFO_CAPTURE_DEFERRED;
-  const rows: number[] = [...buildWaterInfoTriangleBuffer(selected.sources)];
+  const terrains: WaterInfoTerrainSource[] = [];
   let groundMin = Number.POSITIVE_INFINITY;
   let groundMax = Number.NEGATIVE_INFINITY;
   const appendAcceptedGround = () => {
@@ -2113,13 +1919,20 @@ function collectZoneRasterInput(
             terrainVersion: provider.terrainVersion,
           },
         );
-      const before = rows.length;
-      appendWaterInfoTerrainTriangles(rows, { terrain, worldMatrixM: provider.worldMatrixM });
-      if (rows.length === before)
+      if (
+        !(
+          terrain.columns >= 2 &&
+          terrain.rows >= 2 &&
+          terrain.spacing > 0 &&
+          terrain.heights.length === terrain.columns * terrain.rows &&
+          provider.worldMatrixM.length === 16
+        )
+      )
         return featureFailure('non-empty top-view triangles from accepted TerrainAsset', {
           zoneGuid: zone.guid,
           terrainGuid: provider.terrainGuid,
         });
+      terrains.push({ terrain, worldMatrixM: provider.worldMatrixM });
       for (let z = 0; z < terrain.rows; z += 1)
         for (let x = 0; x < terrain.columns; x += 1) {
           const height =
@@ -2154,7 +1967,6 @@ function collectZoneRasterInput(
     centerXZ,
     bounds.extentXZ,
   ]);
-  const triangles = new Float32Array([...rows]);
   const captureZM = Math.max(waterYMaxM, groundMax) + UNDERGROUND_DILATION_OFFSET_M;
   const context: WaterInfoPublicationContext = Object.freeze({
     zoneGuid: qualifiedZoneGuid,
@@ -2172,22 +1984,22 @@ function collectZoneRasterInput(
     zoneGeneration: zone.generation,
     sourceDigest,
   });
+  const project = waterInfoRasterProjection(context, captureZM);
+  const waterVertices: number[] = [],
+    dilationVertices: number[] = [],
+    groundVertices: number[] = [];
+  for (const terrain of terrains) appendWaterInfoGroundVertices(groundVertices, terrain, project);
   const projectWaterMaterialDraws = () => {
     const waterDraws: WaterInfoWaterDraw[] = [];
-    let firstVertex = 0;
     for (const source of selected.sources) {
-      if (source.kind !== 'water') continue;
-      const vertexCount =
-        rasterVerticesForKind(
-          buildWaterInfoTriangleBuffer([source]),
-          context,
-          captureZM,
-          groundMin,
-          0,
-        ).length / 6;
-      const body = requireWaterValue(
-        bodies.find((candidate) => candidate.guid === source.bodyGuid),
-      );
+      if (source.kind === 'dilation') {
+        appendWaterInfoMeshVertices(dilationVertices, source, project);
+        continue;
+      }
+      const firstVertex = waterVertices.length / 6;
+      appendWaterInfoMeshVertices(waterVertices, source, project);
+      const vertexCount = waterVertices.length / 6 - firstVertex;
+      const body = source.body;
       let material: WaterInfoWaterDraw['material'];
       if (body.asset.waterInfoMaterialGuid !== undefined) {
         const resolved = resolveWaterInfoMaterial(
@@ -2205,7 +2017,6 @@ function collectZoneRasterInput(
         vertexCount,
         ...(material === undefined ? {} : { material }),
       });
-      firstVertex += vertexCount;
     }
     return ok(waterDraws);
   };
@@ -2230,10 +2041,10 @@ function collectZoneRasterInput(
         ]),
       ]),
     },
-    waterVertices: rasterVerticesForKind(triangles, context, captureZM, groundMin, 0),
+    waterVertices: new Float32Array(waterVertices),
     waterDraws,
-    groundVertices: rasterVerticesForKind(triangles, context, captureZM, groundMin, 2),
-    dilationVertices: rasterVerticesForKind(triangles, context, captureZM, groundMin, 1),
+    groundVertices: new Float32Array(groundVertices),
+    dilationVertices: new Float32Array(dilationVertices),
     captureZM,
   };
 }
@@ -2252,6 +2063,7 @@ function collectZoneCapture(
   system: WaterSystem,
   allocator: WaterInfoSliceAllocator,
   extractContext: RenderFeatureExtractContext,
+  bodies: readonly WaterBodySnapshot[],
 ): WaterInfoZoneCapture | RenderError | typeof WATER_INFO_CAPTURE_DEFERRED | undefined {
   const raster = collectZoneRasterInput(
     worldId,
@@ -2262,6 +2074,7 @@ function collectZoneCapture(
     system,
     extractContext,
     expectedGround,
+    bodies,
   );
   if (raster === undefined || raster === WATER_INFO_CAPTURE_DEFERRED || 'code' in raster)
     return raster;
@@ -2281,21 +2094,7 @@ function collectZoneCapture(
       capacity: allocator.maxSlices,
     });
   const context = createWaterInfoContext(
-    {
-      zoneGuid: raster.context.zoneGuid,
-      viewId,
-      zone: zone.asset,
-      centerXZ: raster.context.centerXZ,
-      extentXZ: raster.context.extentXZ,
-      waterYMinM: raster.context.waterYMinM,
-      waterYMaxM: raster.context.waterYMaxM,
-      groundYMinM: raster.context.groundYMinM,
-      maxVelocityMPerSec: raster.context.maxVelocityMPerSec,
-      zoneGeneration: raster.context.zoneGeneration,
-      deviceGeneration,
-      frameGeneration,
-      sourceDigest: raster.context.sourceDigest,
-    },
+    waterInfoContextInput(raster.context, zone, viewId, deviceGeneration, frameGeneration),
     reservation,
   );
   if (context === undefined)
@@ -2345,17 +2144,21 @@ function materializePublicationWaveBody(
   });
 }
 
-function retireWaterInfoReceiverState(
-  context: RenderFeaturePlanContext,
+function releaseUnusedWaterInfoSlices(
   state: WaterInfoPublicationState,
   allocator: WaterInfoSliceAllocator,
   committedReservations: Set<string>,
 ): void {
-  const liveDevices = new Map(
-    context.views
-      .filter((view) => view.render)
-      .map((view) => [view.identity, view.sceneData.deviceGeneration]),
-  );
+  committedReservations.clear();
+  for (const reservations of state.reservations.values())
+    for (const key of reservations) committedReservations.add(key);
+  allocator.releaseExcept(committedReservations);
+}
+
+function retireWaterInfoViewDevices(
+  liveDevices: ReadonlyMap<string, number>,
+  state: WaterInfoPublicationState,
+): void {
   for (const [key, publication] of state.pending)
     if (liveDevices.get(publication.viewIdentity) !== publication.deviceGeneration)
       state.pending.delete(key);
@@ -2375,10 +2178,161 @@ function retireWaterInfoReceiverState(
     )
       state.history.delete(key);
   }
-  committedReservations.clear();
-  for (const reservations of state.reservations.values())
-    for (const key of reservations) committedReservations.add(key);
-  allocator.releaseExcept(committedReservations);
+}
+
+/** Join newly captured rows with the exact targets and wave owners retained by live mesh proxies. */
+function mergeWaterInfoPublication(
+  retained: WaterInfoFramePublication,
+  currentTargets: WaterInfoFramePublication['targets'],
+  currentRows: Map<string, WaterInfoDescriptorRow>,
+  waveBodies: Map<string, WaterWaveUploadBody>,
+  caps: RenderFeatureExtractContext['caps'],
+  received?: WaterInfoPublicationInputView,
+): Result<WaterInfoFramePublication, RenderError> {
+  const rows = retained.rows.size ? new Map(retained.rows) : currentRows;
+  if (rows !== currentRows) for (const [key, row] of currentRows) rows.set(key, row);
+  for (const body of retained.waveBodies) {
+    const key = waterBodyOwnerKey(
+      body.worldIdentity,
+      body.bodyGuid,
+      body.bodyGeneration,
+      body.zoneGeneration,
+    );
+    if (rows.has(key) && !waveBodies.has(key)) waveBodies.set(key, body);
+  }
+  const bodies = [...waveBodies.values()];
+  const waveUploadPlan = buildWaterWaveUploadPlan(bodies);
+  if (!waveUploadPlan.ok)
+    return err(
+      featureFailure('valid per-view water wave upload plan', {
+        viewIdentity: retained.viewIdentity,
+        cause: waveUploadPlan.error,
+      }),
+    );
+
+  const targets = [...currentTargets];
+  const retainedNames = new Set<string>();
+  for (const row of rows.values()) {
+    if (
+      currentTargets.some((target) => target.targetName === row.targetName) ||
+      retainedNames.has(row.targetName)
+    )
+      continue;
+    retainedNames.add(row.targetName);
+  }
+  if (retainedNames.size) {
+    const previousTargets = new Map(retained.targets.map((target) => [target.targetName, target]));
+    for (const name of retainedNames) {
+      const target = previousTargets.get(name);
+      if (target) targets.push(target);
+    }
+  }
+  for (const { targetFormat } of targets) {
+    const renderable = `${targetFormat}Renderable` as const;
+    const storage = `${targetFormat}Storage` as const;
+    const missing =
+      caps?.[renderable] !== true ? renderable : caps?.[storage] !== true ? storage : undefined;
+    if (missing)
+      return err(new RenderFeatureCapabilityMissingError(WATER_INFO_FEATURE_IDENTITY, -1, missing));
+  }
+  return ok(
+    Object.freeze({
+      ...retained,
+      targets: Object.freeze(targets),
+      graphResourceVersion: targets
+        .map((t) => `${t.targetName}:${t.graphResourceVersion}`)
+        .join('|'),
+      rows,
+      waveBodies: Object.freeze(bodies),
+      waveUploadPlan: waveUploadPlan.value,
+      bindingSnapshots: Object.freeze(
+        (retained.bindingSnapshots ?? []).filter((snapshot) =>
+          snapshot.targets.some((t) => retainedNames.has(t.targetName)),
+        ),
+      ),
+      ...(received === undefined
+        ? {}
+        : {
+            gpuMeshes: Object.freeze(
+              received.gpuMeshes.map((source) => {
+                const template = waterMeshGridTemplate(
+                  Math.log2(source.quadsPerDraw),
+                  0,
+                  false,
+                ).unwrap();
+                return Object.freeze({
+                  ...structuredClone(source),
+                  mesh: template.mesh,
+                  indexCount: template.indexCount,
+                });
+              }),
+            ),
+          }),
+    }),
+  );
+}
+
+function projectReceivedWaterBodies(
+  inputView: WaterInfoPublicationInputView,
+  captures: readonly WaterInfoZoneCapture[],
+  targets: WaterInfoFramePublication['targets'],
+  deviceGeneration: number,
+  frameGeneration: number,
+) {
+  // Wire admission already matched each body to a unique capture and generation.
+  // Emit in capture order, keeping the source's insertion order within each zone.
+  const rows = new Map<string, WaterInfoDescriptorRow>();
+  const waveBodies = new Map<string, WaterWaveUploadBody>();
+  const bodiesByZone = new Map<string, WaterInfoPublicationInputView['bodies'][number][]>();
+  if (captures.length > 1) {
+    for (const body of inputView.bodies) {
+      if (body.kind !== 'water-info') continue;
+      const key = JSON.stringify([body.worldIdentity, body.zoneGuid, body.zoneGeneration]);
+      const group = bodiesByZone.get(key);
+      if (group) group.push(body);
+      else bodiesByZone.set(key, [body]);
+    }
+  }
+  for (const capture of captures) {
+    const targetFormat = targetFormatForContext(capture.context.format);
+    const target = targets.find((candidate) => candidate.targetFormat === targetFormat);
+    if (!target) continue;
+    const bodies =
+      captures.length === 1
+        ? inputView.bodies
+        : bodiesByZone.get(
+            JSON.stringify([capture.worldIdentity, capture.zoneGuid, capture.zone.generation]),
+          );
+    if (!bodies) continue;
+    for (const bodyInput of bodies) {
+      if (bodyInput.kind !== 'water-info') continue;
+      const ownerKey = bodyInput.ownerKey;
+      const row: WaterInfoDescriptorRow = Object.freeze({
+        ownerKey,
+        worldId: bodyInput.worldId,
+        worldIdentity: bodyInput.worldIdentity,
+        bodyGuid: bodyInput.bodyGuid,
+        bodyGeneration: bodyInput.bodyGeneration,
+        outputGeneration: bodyInput.outputGeneration,
+        zoneGuid: bodyInput.zoneGuid,
+        zoneGeneration: bodyInput.zoneGeneration,
+        deviceGeneration,
+        frameGeneration,
+        targetName: target.targetName,
+        targetFormat,
+        slice: capture.context.slice,
+        descriptor: waterInfoDescriptorBytes(capture.context),
+        context: capture.context,
+      });
+      rows.set(ownerKey, row);
+      waveBodies.set(
+        ownerKey,
+        materializePublicationWaveBody(bodyInput.waveBody, capture.context.slice),
+      );
+    }
+  }
+
+  return { rows, waveBodies };
 }
 
 function materializeWaterInfoPublication(
@@ -2393,12 +2347,7 @@ function materializeWaterInfoPublication(
     allocator.releaseExcept(committedReservations);
     return err(failure);
   };
-  if (
-    !Number.isSafeInteger(input.sourceFrameGeneration) ||
-    input.sourceFrameGeneration < 0 ||
-    !Number.isSafeInteger(frameGeneration) ||
-    frameGeneration < 0
-  )
+  if (!Number.isSafeInteger(frameGeneration) || frameGeneration < 0)
     return fail(
       featureFailure('non-negative renderer frame generations for WaterInfo publication', {
         sourceFrameGeneration: input.sourceFrameGeneration,
@@ -2406,25 +2355,13 @@ function materializeWaterInfoPublication(
       }),
     );
   const views: WaterInfoViewFrame[] = [];
-  const seenViews = new Set<string>();
-  retireWaterInfoReceiverState(context, state, allocator, committedReservations);
+  const devices = new Map<string, number>();
+  for (const view of context.views)
+    if (view.render) devices.set(view.identity, view.sceneData.deviceGeneration);
+  retireWaterInfoViewDevices(devices, state);
+  releaseUnusedWaterInfoSlices(state, allocator, committedReservations);
 
   for (const inputView of input.views) {
-    if (
-      seenViews.has(inputView.viewIdentity) ||
-      inputView.sourceFrameGeneration !== input.sourceFrameGeneration
-    )
-      return fail(
-        featureFailure(
-          'unique WaterInfo view identities with the matching source frame generation',
-          {
-            viewIdentity: inputView.viewIdentity,
-            sourceFrameGeneration: inputView.sourceFrameGeneration,
-            expectedFrameGeneration: input.sourceFrameGeneration,
-          },
-        ),
-      );
-    seenViews.add(inputView.viewIdentity);
     const planView = context.views.find(
       (view) => view.identity === inputView.viewIdentity && view.render,
     );
@@ -2439,45 +2376,7 @@ function materializeWaterInfoPublication(
     allocator.invalidateDevice(deviceGeneration);
     const admitReceivedCaptures = (): Result<WaterInfoZoneCapture[], RenderError> => {
       const captures: WaterInfoZoneCapture[] = [];
-      const captureKeys = new Set<string>();
       for (const inputCapture of inputView.captures) {
-        if (
-          inputCapture.context.zoneGeneration !== inputCapture.zone.generation ||
-          inputCapture.zoneGuid !== inputCapture.zone.guid ||
-          inputCapture.context.zoneGuid !==
-            JSON.stringify([inputCapture.worldIdentity, inputCapture.zoneGuid]) ||
-          inputCapture.context.viewId !==
-            (inputCapture.zone.asset.waterInfo.localTessellation
-              ? inputView.viewIdentity
-              : 'shared') ||
-          !Number.isFinite(inputCapture.captureZM) ||
-          !(inputCapture.waterVertices instanceof Float32Array) ||
-          !(inputCapture.groundVertices instanceof Float32Array) ||
-          !(inputCapture.dilationVertices instanceof Float32Array) ||
-          [
-            inputCapture.waterVertices,
-            inputCapture.groundVertices,
-            inputCapture.dilationVertices,
-          ].some((vertices) => vertices.length % 6 !== 0 || !vertices.every(Number.isFinite))
-        )
-          return err(
-            featureFailure('matching WaterZone input and raster generations', {
-              viewIdentity: inputView.viewIdentity,
-              zoneGuid: inputCapture.zoneGuid,
-              zoneGeneration: inputCapture.context.zoneGeneration,
-              snapshotGeneration: inputCapture.zone.generation,
-            }),
-          );
-        const captureKey = JSON.stringify([
-          inputCapture.worldIdentity,
-          inputCapture.zoneGuid,
-          inputCapture.zone.generation,
-        ]);
-        if (captureKeys.has(captureKey))
-          return err(
-            featureFailure('unique WaterInfo capture per World/Zone generation', { captureKey }),
-          );
-        captureKeys.add(captureKey);
         const local = inputCapture.zone.asset.waterInfo.localTessellation;
         const reservation = allocator.reserve({
           zoneGuid: inputCapture.context.zoneGuid,
@@ -2543,89 +2442,18 @@ function materializeWaterInfoPublication(
     const previousPublication = history.publication;
     const targets = planWaterInfoTargets(captures, history, frameGeneration);
 
-    const projectReceivedBodyRows = () => {
-      const rows = new Map<string, WaterInfoDescriptorRow>();
-      const waveBodies = new Map<string, WaterWaveUploadBody>();
-      for (const capture of captures) {
-        const targetFormat = targetFormatForContext(capture.context.format);
-        const target = targets.find((candidate) => candidate.targetFormat === targetFormat);
-        if (target === undefined) continue;
-        for (const bodyInput of inputView.bodies) {
-          if (
-            bodyInput.worldId !== capture.worldId ||
-            bodyInput.worldIdentity !== capture.worldIdentity ||
-            bodyInput.zoneGuid !== capture.zoneGuid ||
-            bodyInput.zoneGeneration !== capture.zone.generation ||
-            bodyInput.targetFormat !== targetFormat
-          )
-            continue;
-          const ownerKey = waterBodyOwnerKey(
-            bodyInput.worldIdentity,
-            bodyInput.bodyGuid,
-            bodyInput.bodyGeneration,
-            bodyInput.zoneGeneration,
-          );
-          if (bodyInput.ownerKey !== ownerKey) {
-            return err(
-              featureFailure(
-                'WaterInfo body owner key qualified by exact World/body/Zone generations',
-                { ownerKey: bodyInput.ownerKey },
-              ),
-            );
-          }
-          const sourceWave = bodyInput.waveBody;
-          if (
-            sourceWave.worldId !== bodyInput.worldId ||
-            sourceWave.worldIdentity !== bodyInput.worldIdentity ||
-            sourceWave.bodyGuid !== bodyInput.bodyGuid ||
-            sourceWave.bodyGeneration !== bodyInput.bodyGeneration ||
-            sourceWave.zoneGeneration !== bodyInput.zoneGeneration ||
-            (sourceWave.heightSource.kind !== 'fixed' &&
-              sourceWave.heightSource.kind !== 'water-info' &&
-              sourceWave.heightSource.kind !== 'baked')
-          ) {
-            return err(
-              featureFailure('Wave upload body matched to its WaterInfo owner generations', {
-                ownerKey,
-              }),
-            );
-          }
-          const row: WaterInfoDescriptorRow = Object.freeze({
-            ownerKey,
-            worldId: bodyInput.worldId,
-            worldIdentity: bodyInput.worldIdentity,
-            bodyGuid: bodyInput.bodyGuid,
-            bodyGeneration: bodyInput.bodyGeneration,
-            outputGeneration: bodyInput.outputGeneration,
-            zoneGuid: bodyInput.zoneGuid,
-            zoneGeneration: bodyInput.zoneGeneration,
-            deviceGeneration,
-            frameGeneration,
-            targetName: target.targetName,
-            targetFormat,
-            slice: capture.context.slice,
-            descriptor: waterInfoDescriptorBytes(capture.context),
-            context: capture.context,
-          });
-          rows.set(ownerKey, row);
-          waveBodies.set(
-            ownerKey,
-            materializePublicationWaveBody(bodyInput.waveBody, capture.context.slice),
-          );
-        }
-      }
-
-      return ok({ rows, waveBodies });
-    };
-    const joinedBodies = projectReceivedBodyRows();
-    if (!joinedBodies.ok) return fail(joinedBodies.error);
-    const { rows, waveBodies } = joinedBodies.value;
-
+    const { rows, waveBodies } = projectReceivedWaterBodies(
+      inputView,
+      captures,
+      targets,
+      deviceGeneration,
+      frameGeneration,
+    );
     const receiverProxyRoster = (): Map<string, WaterMeshProxyRef> => {
       const proxyRoster = new Map<string, WaterMeshProxyRef>();
       for (const entry of inputView.meshOwners)
         proxyRoster.set(
-          proxyOwnerIdentity(
+          waterBodyOwnerKey(
             entry.worldIdentity,
             entry.owner.bodyGuid,
             entry.owner.bodyGeneration,
@@ -2652,111 +2480,16 @@ function materializeWaterInfoPublication(
     if (!retained.ok) {
       return fail(retained.error);
     }
-    const combineReceiverPublication = () => {
-      const combinedRows = new Map<string, WaterInfoDescriptorRow>(retained.value.rows);
-      for (const [ownerKey, row] of rows) combinedRows.set(ownerKey, row);
-      const combinedWaveBodies = new Map<string, WaterWaveUploadBody>();
-      for (const [ownerKey, body] of waveBodies) combinedWaveBodies.set(ownerKey, body);
-      for (const body of retained.value.waveBodies) {
-        const ownerKey = waterBodyOwnerKey(
-          body.worldIdentity,
-          body.bodyGuid,
-          body.bodyGeneration,
-          body.zoneGeneration,
-        );
-        if (combinedRows.has(ownerKey) && !combinedWaveBodies.has(ownerKey))
-          combinedWaveBodies.set(ownerKey, body);
-      }
-      const retainedNames = new Set(
-        [...combinedRows.values()]
-          .filter((row) => !targets.some((target) => target.targetName === row.targetName))
-          .map((row) => row.targetName),
-      );
-      const previousTargets = new Map(
-        retained.value.targets.map((target) => [target.targetName, target]),
-      );
-      const retainedTargets = [...retainedNames].flatMap((targetName) => {
-        const target = previousTargets.get(targetName);
-        return target === undefined ? [] : [Object.freeze({ ...target, write: false })];
-      });
-      const publicationTargets = [...targets, ...retainedTargets];
-      const retainedWaveBodies = [...combinedWaveBodies]
-        .filter(([ownerKey]) => combinedRows.has(ownerKey))
-        .map(([, body]) => body);
-      return { combinedRows, retainedNames, publicationTargets, retainedWaveBodies };
-    };
-    const { combinedRows, retainedNames, publicationTargets, retainedWaveBodies } =
-      combineReceiverPublication();
-    const waveUploadPlan = buildWaterWaveUploadPlan(retainedWaveBodies);
-    if (!waveUploadPlan.ok) {
-      return fail(
-        featureFailure('valid per-view water wave upload plan', {
-          viewIdentity: inputView.viewIdentity,
-          cause: waveUploadPlan.error,
-        }),
-      );
-    }
-    const admitPublicationTargetCapabilities = (): RenderError | undefined => {
-      for (const target of publicationTargets) {
-        const renderableCapability =
-          target.targetFormat === 'rgba32float'
-            ? context.caps.rgba32floatRenderable
-            : context.caps.rgba16floatRenderable;
-        if (renderableCapability !== true) {
-          return new RenderFeatureCapabilityMissingError(
-            WATER_INFO_FEATURE_IDENTITY,
-            -1,
-            target.targetFormat === 'rgba32float'
-              ? 'rgba32floatRenderable'
-              : 'rgba16floatRenderable',
-          );
-        }
-        const storageCapability =
-          target.targetFormat === 'rgba32float'
-            ? context.caps.rgba32floatStorage
-            : context.caps.rgba16floatStorage;
-        if (storageCapability !== true) {
-          return new RenderFeatureCapabilityMissingError(
-            WATER_INFO_FEATURE_IDENTITY,
-            -1,
-            target.targetFormat === 'rgba32float' ? 'rgba32floatStorage' : 'rgba16floatStorage',
-          );
-        }
-      }
-      return undefined;
-    };
-    const capabilityFailure = admitPublicationTargetCapabilities();
-    if (capabilityFailure !== undefined) return fail(capabilityFailure);
-    const graphResourceVersion = publicationTargets
-      .map((target) => `${target.targetName}:${target.graphResourceVersion}`)
-      .join('|');
-    const publication: WaterInfoFramePublication = Object.freeze({
-      viewIdentity: inputView.viewIdentity,
-      frameGeneration,
-      deviceGeneration,
-      graphResourceVersion,
-      targets: Object.freeze(publicationTargets),
-      rows: combinedRows,
-      waterInfoAvailability: new Map(),
-      waveBodies: Object.freeze(retainedWaveBodies),
-      waveUploadPlan: waveUploadPlan.value,
-      bindingSnapshots: Object.freeze(
-        (retained.value.bindingSnapshots ?? []).filter((snapshot) =>
-          snapshot.targets.some((target) => retainedNames.has(target.targetName)),
-        ),
-      ),
-      gpuMeshes: Object.freeze(
-        inputView.gpuMeshes.map((source) => {
-          const template = waterMeshGridTemplate(Math.log2(source.quadsPerDraw), 0, false).unwrap();
-          return Object.freeze({
-            ...structuredClone(source),
-            mesh: template.mesh,
-            indexCount: template.indexCount,
-          });
-        }),
-      ),
-    });
-    const independentPublication = appendIndependentBodies(publication, inputView.bodies);
+    const publication = mergeWaterInfoPublication(
+      retained.value,
+      targets,
+      rows,
+      waveBodies,
+      context.caps,
+      inputView,
+    );
+    if (!publication.ok) return fail(publication.error);
+    const independentPublication = appendIndependentBodies(publication.value, inputView.bodies);
     if (!independentPublication.ok) return fail(independentPublication.error);
     const frame: WaterInfoViewFrame = Object.freeze({
       viewIdentity: inputView.viewIdentity,
@@ -2967,6 +2700,17 @@ function createWaterInfoFeatureOwned(
       candidate: WaterMeshCandidateView;
     }>[]
   >();
+  const resolveKnownFrame = (data: WaterInfoFeatureFrame | WaterInfoPublicationInput) => {
+    const dataKind = waterInfoFrameDataKind(data);
+    if (dataKind === 'publication-input') {
+      if (!isWaterInfoPublicationInput(data)) return undefined;
+      const frameData = receiverFrames.get(data);
+      return frameData === undefined ? undefined : { frameData, receivedInput: data };
+    }
+    return dataKind === 'feature-frame' && knownFrames.has(data as object)
+      ? { frameData: data as WaterInfoFeatureFrame, receivedInput: undefined }
+      : undefined;
+  };
   const feature: WaterInfoFeature = {
     identity: WATER_INFO_FEATURE_IDENTITY,
     inactiveSourceData,
@@ -3004,34 +2748,12 @@ function createWaterInfoFeatureOwned(
           )
             submittedMeshCandidates.delete(key);
         }
-        for (const world of [context.world]) {
-          if (!world.hasResource(WATER_SYSTEM_RESOURCE)) continue;
-          const system = world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE);
+        if (context.world.hasResource(WATER_SYSTEM_RESOURCE)) {
+          const system = context.world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE);
           for (const [viewId, deviceGeneration] of liveViewDevices)
             system.observeWaterMeshViewDevice(viewId, deviceGeneration);
         }
-        for (const [key, publication] of state.pending) {
-          if (liveViewDevices.get(publication.viewIdentity) === publication.deviceGeneration)
-            continue;
-          state.pending.delete(key);
-        }
-        for (const [key, publication] of state.submitted) {
-          if (liveViewDevices.get(publication.viewIdentity) === publication.deviceGeneration)
-            continue;
-          state.submitted.delete(key);
-          state.reservations.delete(key);
-          state.bodyTimes.delete(publication.viewIdentity);
-        }
-        for (const key of state.history.keys()) {
-          const parts = parseTupleKey(key);
-          if (
-            parts?.length !== 2 ||
-            typeof parts[0] !== 'string' ||
-            typeof parts[1] !== 'number' ||
-            liveViewDevices.get(parts[0]) !== parts[1]
-          )
-            state.history.delete(key);
-        }
+        retireWaterInfoViewDevices(liveViewDevices, state);
         const retireDeadCaptureCache = () => {
           for (const key of state.captureCache.keys()) {
             const parts = parseTupleKey(key);
@@ -3041,7 +2763,7 @@ function createWaterInfoFeatureOwned(
               typeof parts[1] !== 'number' ||
               typeof parts[2] !== 'string' ||
               liveViewDevices.get(parts[0]) !== parts[1] ||
-              ![context.world].some((world) => world.identity === parts[2])
+              context.world.identity !== parts[2]
             )
               state.captureCache.delete(key);
           }
@@ -3049,10 +2771,7 @@ function createWaterInfoFeatureOwned(
         retireDeadCaptureCache();
         for (const viewIdentity of state.bodyTimes.keys())
           if (!liveViewDevices.has(viewIdentity)) state.bodyTimes.delete(viewIdentity);
-        committedReservations.clear();
-        for (const reservations of state.reservations.values())
-          for (const key of reservations) committedReservations.add(key);
-        allocator.releaseExcept(committedReservations);
+        releaseUnusedWaterInfoSlices(state, allocator, committedReservations);
       };
       retireExtractedOwners();
       const views: WaterInfoViewFrame[] = [];
@@ -3079,39 +2798,35 @@ function createWaterInfoFeatureOwned(
           Readonly<{ worldId: number; worldIdentity: string; system: WaterSystem }>
         > = [];
         const collectViewProxyRoster = (): void => {
-          for (let worldId = 0; worldId < [context.world].length; worldId += 1) {
-            const world = requireWaterValue(context.world);
-            if (!world.hasResource(WATER_SYSTEM_RESOURCE)) continue;
-            const system = world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE);
-            systems.push({ worldId, worldIdentity: world.identity, system });
-            const elapsed = world.getResource(Time).elapsed;
-            const timeSeconds = Number.isFinite(elapsed) ? Math.max(0, elapsed) : 0;
-            for (const owner of system.waterMeshOwnerRoster(view.identity, observe)) {
-              proxyRoster.set(
-                proxyOwnerIdentity(
-                  world.identity,
-                  owner.bodyGuid,
-                  owner.bodyGeneration,
-                  owner.zoneGeneration,
-                ),
-                {
-                  worldId,
-                  worldIdentity: world.identity,
-                  timeSeconds,
-                  owner,
-                },
-              );
-            }
+          const world = context.world;
+          if (!world.hasResource(WATER_SYSTEM_RESOURCE)) return;
+          const worldId = 0;
+          const system = world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE);
+          systems.push({ worldId, worldIdentity: world.identity, system });
+          const timeSeconds = waterTimeSeconds(world);
+          for (const owner of system.waterMeshOwnerRoster(view.identity, observe)) {
+            proxyRoster.set(
+              waterBodyOwnerKey(
+                world.identity,
+                owner.bodyGuid,
+                owner.bodyGeneration,
+                owner.zoneGeneration,
+              ),
+              {
+                worldId,
+                worldIdentity: world.identity,
+                timeSeconds,
+                owner,
+              },
+            );
           }
         };
         collectViewProxyRoster();
         const captures: WaterInfoZoneCapture[] = [];
         let retryError: RenderError | undefined;
         let deferredCapture = false;
-        const retainPreviousOnFailure = (failure?: RenderError): Result<void, RenderError> => {
-          if (failure !== undefined) context.reportError?.(failure);
-          allocator.releaseExcept(reservationKeysToKeep());
-          const retained = retainProxyPublication(
+        const retainProxy = () =>
+          retainProxyPublication(
             previousPublication,
             proxyRoster,
             state.bodyTimes.get(view.identity) ?? new Map(),
@@ -3119,80 +2834,90 @@ function createWaterInfoFeatureOwned(
             context.frameNumber,
             facts.deviceGeneration,
           );
-          if (!retained.ok) return err(retained.error);
-          const publication = retained.value;
+        const pushViewFrame = (
+          viewCaptures: readonly WaterInfoZoneCapture[],
+          publication: WaterInfoFramePublication,
+        ) => {
           views.push(
             Object.freeze({
               viewIdentity: view.identity,
               deviceGeneration: facts.deviceGeneration,
               frameGeneration: context.frameNumber,
               history,
-              captures: Object.freeze([]),
+              captures: Object.freeze(viewCaptures),
               systems: Object.freeze(systems),
               publication,
             }),
           );
+        };
+        const retainPreviousOnFailure = (failure?: RenderError): Result<void, RenderError> => {
+          if (failure !== undefined) context.reportError?.(failure);
+          allocator.releaseExcept(reservationKeysToKeep());
+          const retained = retainProxy();
+          if (!retained.ok) return err(retained.error);
+          pushViewFrame([], retained.value);
           return ok(undefined);
         };
         const liveCaptureIdentities = new Set<string>();
         liveCaptureIdentitiesByView.set(view.identity, liveCaptureIdentities);
         const collectViewCaptures = (): void => {
-          for (let worldId = 0; worldId < [context.world].length; worldId += 1) {
-            const world = requireWaterValue(context.world);
-            if (!world.hasResource(WATER_SYSTEM_RESOURCE)) continue;
-            const system = world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE);
-            for (const zone of system.zoneSnapshots()) {
-              const cacheIdentity = captureCacheIdentity(
-                view.identity,
-                facts.deviceGeneration,
-                world.identity,
-                zone.guid,
-                zone.generation,
-              );
-              liveCaptureIdentities.add(cacheIdentity);
-              const expectedGround = system.zoneGroundQuerySnapshot(zone.guid);
-              const cacheKey = captureCacheKey(
-                worldId,
-                world.identity,
-                view.identity,
-                facts.cameraPosition,
-                facts.deviceGeneration,
-                zone,
-                system,
-                context,
-                expectedGround,
-              );
-              const cached = state.captureCache.get(cacheIdentity);
-              if (cached?.key === cacheKey && cached.capture.system === system) {
-                captures.push(cached.capture);
-                continue;
-              }
-              const capture = collectZoneCapture(
-                worldId,
-                world.identity,
-                cacheIdentity,
-                cacheKey,
-                expectedGround,
-                view.identity,
-                facts.cameraPosition,
-                facts.deviceGeneration,
-                context.frameNumber,
-                zone,
-                system,
-                allocator,
-                context,
-              );
-              if (capture === WATER_INFO_CAPTURE_DEFERRED) {
-                deferredCapture = true;
-                break;
-              }
-              if (capture !== undefined && 'code' in capture) {
-                retryError = capture;
-                break;
-              }
-              if (capture !== undefined) captures.push(capture);
+          const world = context.world;
+          if (!world.hasResource(WATER_SYSTEM_RESOURCE)) return;
+          const worldId = 0;
+          const system = world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE);
+          for (const zone of system.zoneSnapshots()) {
+            const cacheIdentity = captureCacheIdentity(
+              view.identity,
+              facts.deviceGeneration,
+              world.identity,
+              zone.guid,
+              zone.generation,
+            );
+            liveCaptureIdentities.add(cacheIdentity);
+            const expectedGround = system.zoneGroundQuerySnapshot(zone.guid);
+            const bodies = system.snapshots(zone);
+            const cacheKey = captureCacheKey(
+              worldId,
+              world.identity,
+              view.identity,
+              facts.cameraPosition,
+              facts.deviceGeneration,
+              zone,
+              system,
+              bodies,
+              context,
+              expectedGround,
+            );
+            const cached = state.captureCache.get(cacheIdentity);
+            if (cached?.key === cacheKey && cached.capture.system === system) {
+              captures.push(cached.capture);
+              continue;
             }
-            if (retryError !== undefined || deferredCapture) break;
+            const capture = collectZoneCapture(
+              worldId,
+              world.identity,
+              cacheIdentity,
+              cacheKey,
+              expectedGround,
+              view.identity,
+              facts.cameraPosition,
+              facts.deviceGeneration,
+              context.frameNumber,
+              zone,
+              system,
+              allocator,
+              context,
+              bodies,
+            );
+            if (capture === WATER_INFO_CAPTURE_DEFERRED) {
+              deferredCapture = true;
+              break;
+            }
+            if (capture !== undefined && 'code' in capture) {
+              retryError = capture;
+              break;
+            }
+            if (capture !== undefined) captures.push(capture);
           }
         };
         collectViewCaptures();
@@ -3229,22 +2954,15 @@ function createWaterInfoFeatureOwned(
           continue;
         }
         const rows = new Map<string, WaterInfoDescriptorRow>();
-        const waveBodies: WaterWaveUploadBody[] = [];
+        const waveBodies = new Map<string, WaterWaveUploadBody>();
         const projectDirectBodyRows = (): void => {
           for (const capture of captures) {
             const ownerWorld = context.world;
             if (ownerWorld === undefined || !ownerWorld.hasResource(WATER_SYSTEM_RESOURCE))
               continue;
             const ownerSystem = ownerWorld.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE);
-            const elapsed = ownerWorld.getResource(Time).elapsed;
-            const timeSeconds = Number.isFinite(elapsed) ? Math.max(0, elapsed) : 0;
-            for (const body of ownerSystem.snapshots()) {
-              if (
-                body.binding.kind !== 'bound' ||
-                body.binding.zoneGuid !== capture.zoneGuid ||
-                body.binding.zoneGeneration !== capture.zone.generation
-              )
-                continue;
+            const timeSeconds = waterTimeSeconds(ownerWorld);
+            for (const body of ownerSystem.snapshots(capture.zone)) {
               const ownerWorldIdentity = ownerWorld.identity;
               const ownerKey = waterBodyOwnerKey(
                 ownerWorldIdentity,
@@ -3279,34 +2997,20 @@ function createWaterInfoFeatureOwned(
               );
               const previousTimeSeconds =
                 state.bodyTimes.get(view.identity)?.get(ownerKey) ?? timeSeconds;
-              const baked = ownerSystem.bakedQueryGrid(body.guid, body.sceneGeneration);
-              const waveBody = buildWaterWaveUploadBody(body, {
-                worldId: capture.worldId,
-                worldIdentity: ownerWorldIdentity,
+              const waveBody = buildCapturedWaveBody(
+                body,
+                capture,
                 timeSeconds,
                 previousTimeSeconds,
-                meshEdgeOverlayEnabled: ownerSystem.meshEdgeOverlayEnabled(),
-                heightSource: !body.asset.flags.affectsWaterInfo
-                  ? { kind: 'fixed' }
-                  : {
-                      kind: 'water-info',
-                      zoneIndex: capture.context.slice,
-                      slice: capture.context.slice,
-                    },
-                dynamicBoundsCenterExtentXZ: [
-                  ...capture.context.centerXZ,
-                  ...capture.context.extentXZ,
-                ],
-                ...(baked ? { bakedGrid: baked.grid } : {}),
-              });
+                ownerSystem,
+                ownerKey,
+                capture.context.slice,
+              );
               if (!waveBody.ok) {
-                retryError = featureFailure('valid same-generation water wave upload input', {
-                  ownerKey,
-                  cause: waveBody.error,
-                });
+                retryError = waveBody.error;
                 break;
               }
-              waveBodies.push(waveBody.value);
+              waveBodies.set(ownerKey, waveBody.value);
             }
             if (retryError !== undefined) break;
           }
@@ -3317,142 +3021,28 @@ function createWaterInfoFeatureOwned(
           if (!retained.ok) return retained;
           continue;
         }
-        const retainedPrevious = retainProxyPublication(
-          previousPublication,
-          proxyRoster,
-          state.bodyTimes.get(view.identity) ?? new Map(),
-          view.identity,
-          context.frameNumber,
-          facts.deviceGeneration,
-        );
+        const retainedPrevious = retainProxy();
         if (!retainedPrevious.ok) {
           allocator.releaseExcept(reservationKeysToKeep());
           return retainedPrevious;
         }
-        const combineRetainedBodyPublication = () => {
-          const combinedRows = new Map<string, WaterInfoDescriptorRow>(retainedPrevious.value.rows);
-          for (const [ownerKey, row] of rows) combinedRows.set(ownerKey, row);
-          const combinedWaveBodies = new Map<string, WaterWaveUploadBody>();
-          for (const body of waveBodies)
-            combinedWaveBodies.set(
-              waterBodyOwnerKey(
-                body.worldIdentity,
-                body.bodyGuid,
-                body.bodyGeneration,
-                body.zoneGeneration,
-              ),
-              body,
-            );
-          for (const body of retainedPrevious.value.waveBodies) {
-            const ownerKey = waterBodyOwnerKey(
-              body.worldIdentity,
-              body.bodyGuid,
-              body.bodyGeneration,
-              body.zoneGeneration,
-            );
-            if (combinedRows.has(ownerKey) && !combinedWaveBodies.has(ownerKey))
-              combinedWaveBodies.set(ownerKey, body);
+        const publication = mergeWaterInfoPublication(
+          retainedPrevious.value,
+          targets,
+          rows,
+          waveBodies,
+          context.caps,
+        );
+        if (!publication.ok) {
+          if (publication.error instanceof RenderFeatureCapabilityMissingError) {
+            allocator.releaseExcept(reservationKeysToKeep());
+            return err(publication.error);
           }
-          const retainedNames = new Set(
-            [...combinedRows.values()]
-              .filter((row) => !targets.some((target) => target.targetName === row.targetName))
-              .map((row) => row.targetName),
-          );
-          const previousTargets = new Map(
-            retainedPrevious.value.targets.map((target) => [target.targetName, target]),
-          );
-          const retainedTargets = [...retainedNames].flatMap((targetName) => {
-            const target = previousTargets.get(targetName);
-            return target === undefined ? [] : [Object.freeze({ ...target, write: false })];
-          });
-          const publicationTargets = [...targets, ...retainedTargets];
-          const retainedWaveBodies = [...combinedWaveBodies]
-            .filter(([ownerKey]) => combinedRows.has(ownerKey))
-            .map(([, body]) => body);
-          return { combinedRows, retainedNames, publicationTargets, retainedWaveBodies };
-        };
-        const { combinedRows, retainedNames, publicationTargets, retainedWaveBodies } =
-          combineRetainedBodyPublication();
-        const waveUploadPlan = buildWaterWaveUploadPlan(retainedWaveBodies);
-        if (!waveUploadPlan.ok) {
-          const retained = retainPreviousOnFailure(
-            featureFailure('valid per-view water wave upload plan', {
-              viewIdentity: view.identity,
-              cause: waveUploadPlan.error,
-            }),
-          );
+          const retained = retainPreviousOnFailure(publication.error);
           if (!retained.ok) return retained;
           continue;
         }
-        const admitDirectTargetCapabilities = () => {
-          for (const target of publicationTargets) {
-            const renderableCapability =
-              target.targetFormat === 'rgba32float'
-                ? context.caps?.rgba32floatRenderable
-                : context.caps?.rgba16floatRenderable;
-            if (renderableCapability !== true) {
-              allocator.releaseExcept(reservationKeysToKeep());
-              return err(
-                new RenderFeatureCapabilityMissingError(
-                  WATER_INFO_FEATURE_IDENTITY,
-                  -1,
-                  target.targetFormat === 'rgba32float'
-                    ? 'rgba32floatRenderable'
-                    : 'rgba16floatRenderable',
-                ),
-              );
-            }
-            const storageCapability =
-              target.targetFormat === 'rgba32float'
-                ? context.caps?.rgba32floatStorage
-                : context.caps?.rgba16floatStorage;
-            if (storageCapability !== true) {
-              allocator.releaseExcept(reservationKeysToKeep());
-              return err(
-                new RenderFeatureCapabilityMissingError(
-                  WATER_INFO_FEATURE_IDENTITY,
-                  -1,
-                  target.targetFormat === 'rgba32float'
-                    ? 'rgba32floatStorage'
-                    : 'rgba16floatStorage',
-                ),
-              );
-            }
-          }
-          return undefined;
-        };
-        const capabilityFailure = admitDirectTargetCapabilities();
-        if (capabilityFailure !== undefined) return capabilityFailure;
-        const graphResourceVersion = publicationTargets
-          .map((target) => `${target.targetName}:${target.graphResourceVersion}`)
-          .join('|');
-        const publication: WaterInfoFramePublication = Object.freeze({
-          viewIdentity: view.identity,
-          frameGeneration: context.frameNumber,
-          deviceGeneration: facts.deviceGeneration,
-          graphResourceVersion,
-          targets: Object.freeze(publicationTargets),
-          rows: combinedRows,
-          waterInfoAvailability: new Map(),
-          waveBodies: Object.freeze(retainedWaveBodies),
-          waveUploadPlan: waveUploadPlan.value,
-          bindingSnapshots: Object.freeze(
-            (retainedPrevious.value.bindingSnapshots ?? []).filter((snapshot) =>
-              snapshot.targets.some((target) => retainedNames.has(target.targetName)),
-            ),
-          ),
-        });
-        views.push(
-          Object.freeze({
-            viewIdentity: view.identity,
-            deviceGeneration: facts.deviceGeneration,
-            frameGeneration: context.frameNumber,
-            history,
-            captures: Object.freeze(captures),
-            systems: Object.freeze(systems),
-            publication,
-          }),
-        );
+        pushViewFrame(captures, publication.value);
       }
       const appendIndependentViewPublication = () => {
         for (const key of state.captureCache.keys()) {
@@ -3577,17 +3167,9 @@ function createWaterInfoFeatureOwned(
       const meshCandidates: Array<
         NonNullable<ReturnType<typeof submittedMeshCandidates.get>>[number]
       > = [];
-      const dataKind = waterInfoFrameDataKind(data);
-      let receivedInput: WaterInfoPublicationInput | undefined;
-      let frameData: WaterInfoFeatureFrame | undefined;
-      if (dataKind === 'publication-input') {
-        if (!isWaterInfoPublicationInput(data)) return;
-        receivedInput = data;
-        frameData = receiverFrames.get(receivedInput);
-      } else if (dataKind === 'feature-frame' && knownFrames.has(data as object)) {
-        frameData = data as WaterInfoFeatureFrame;
-      } else return;
-      if (frameData === undefined) return;
+      const resolved = resolveKnownFrame(data);
+      if (resolved === undefined) return;
+      const { frameData, receivedInput } = resolved;
       const acceptedViews = new Set(
         frameData.views
           .filter(
@@ -3683,28 +3265,23 @@ function createWaterInfoFeatureOwned(
                     targetFormatForContext(capture.context.format) === candidate.waterInfoFormat,
                 );
                 if (!zoneCapture) continue;
-                const owners = candidate.receipt.buckets.flatMap((bucket) => bucket.ownerDraws);
-                const exactClosure = owners.every((owner) => {
-                  if (candidate.sourceGenerations[owner.ownerGuid] !== owner.ownerGeneration)
-                    return false;
-                  const ownerKey = waterBodyOwnerKey(
-                    worldIdentity,
-                    owner.ownerGuid,
-                    owner.ownerGeneration,
-                    candidate.zoneGeneration,
-                  );
-                  const row = pending.rows.get(ownerKey);
-                  return (
-                    row !== undefined &&
-                    row.worldIdentity === worldIdentity &&
-                    row.bodyGeneration === owner.ownerGeneration &&
-                    row.zoneGuid === candidate.zoneGuid &&
-                    row.zoneGeneration === candidate.zoneGeneration &&
-                    row.targetFormat === candidate.waterInfoFormat &&
-                    row.frameGeneration === frame.frameGeneration &&
-                    pending.waveUploadPlan.bodyIndices.has(ownerKey)
-                  );
-                });
+                const exactClosure = meshCandidateExactClosure(
+                  candidate,
+                  worldIdentity,
+                  (ownerKey, owner) => {
+                    const row = pending.rows.get(ownerKey);
+                    return (
+                      row !== undefined &&
+                      row.worldIdentity === worldIdentity &&
+                      row.bodyGeneration === owner.ownerGeneration &&
+                      row.zoneGuid === candidate.zoneGuid &&
+                      row.zoneGeneration === candidate.zoneGeneration &&
+                      row.targetFormat === candidate.waterInfoFormat &&
+                      row.frameGeneration === frame.frameGeneration &&
+                      pending.waveUploadPlan.bodyIndices.has(ownerKey)
+                    );
+                  },
+                );
                 if (exactClosure) meshCandidates.push({ frame, system, candidate });
               }
             }
@@ -3727,10 +3304,7 @@ function createWaterInfoFeatureOwned(
         const liveViewIdentities = new Set(frameData.views.map((frame) => frame.viewIdentity));
         for (const viewIdentity of state.bodyTimes.keys())
           if (!liveViewIdentities.has(viewIdentity)) state.bodyTimes.delete(viewIdentity);
-        committedReservations.clear();
-        for (const reservations of state.reservations.values())
-          for (const key of reservations) committedReservations.add(key);
-        allocator.releaseExcept(committedReservations);
+        releaseUnusedWaterInfoSlices(state, allocator, committedReservations);
       };
       retirePreviousSubmissions();
       if (receivedInput !== undefined) receiverFrames.delete(receivedInput);
@@ -3760,17 +3334,9 @@ function createWaterInfoFeatureOwned(
         });
     },
     onFrameAborted(data: WaterInfoFeatureFrame | WaterInfoPublicationInput) {
-      const dataKind = waterInfoFrameDataKind(data);
-      let receivedInput: WaterInfoPublicationInput | undefined;
-      let frameData: WaterInfoFeatureFrame | undefined;
-      if (dataKind === 'publication-input') {
-        if (!isWaterInfoPublicationInput(data)) return;
-        receivedInput = data;
-        frameData = receiverFrames.get(receivedInput);
-      } else if (dataKind === 'feature-frame' && knownFrames.has(data as object)) {
-        frameData = data as WaterInfoFeatureFrame;
-      } else return;
-      if (frameData === undefined) return;
+      const resolved = resolveKnownFrame(data);
+      if (resolved === undefined) return;
+      const { frameData, receivedInput } = resolved;
       knownFrames.delete(frameData);
       for (const frame of frameData.views) {
         submittedMeshCandidates.delete(
@@ -3800,7 +3366,6 @@ import {
   isWaterInfoSourceFeedback,
   isWaterInfoWireRecord,
   isWireWaterDraws,
-  isWireWaterInfoFormat,
   MAX_VELOCITY_M_PER_SEC,
   MAX_WATER_INFO_SLICES,
   makeWork,

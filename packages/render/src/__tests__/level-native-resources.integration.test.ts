@@ -9,7 +9,7 @@ import type { LevelCandidate } from '../../../app/src/levels/candidate';
 import type { SourceViewPreparation } from '../assembly/source-view-preparation';
 import { Camera, MeshFilter, MeshRenderer } from '../components';
 import type { GpuTexture } from '../gpu-resource';
-import { PrimitiveAllocations } from '../gpu-scene-allocations';
+import { PrimitiveAllocations } from '../gpu-scene';
 import { GpuSceneCapacityPreparation } from '../gpu-scene-capacity';
 import { GPU_SCENE_LAYOUTS } from '../gpu-scene-schema';
 import { Materials } from '../materials';

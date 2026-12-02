@@ -216,7 +216,7 @@ it.each([
           {
             ...f.row.origin,
             lod: {
-              coverages: [0.5, 0.2, 0.1],
+              screenSizes: [0.5, 0.2, 0.1],
               ranges: [
                 { first: 3, count: 3, baseVertex: 0 },
                 { first: 6, count: 3, baseVertex: 0 },
@@ -242,7 +242,7 @@ it('protects accepted active membership after the caller mutates a raw source ar
   const publication = owner.update(assemblePreparedPlan(raw, [f.first]));
   batches.length = 0;
   const row = prepareBatchRows(
-    { ...f.first.origin, lod: { coverages: [0.5, 0.2] } },
+    { ...f.first.origin, lod: { screenSizes: [0.5, 0.2] } },
     { mesh: undefined, execution: { route: 'none' } },
     f.first.origin,
   );

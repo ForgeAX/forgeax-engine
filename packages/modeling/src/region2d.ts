@@ -1,4 +1,4 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { tsBackend } from './compute/boolean-ts';
 import {
   type ComputeJobResult,
@@ -8,7 +8,8 @@ import {
 } from './compute/job';
 import { decodeRegion, encodeRegion, type Region2, type Shape2 } from './compute/region-ts';
 import { cos, sin } from './dmath';
-import { type ModelingError, modelingError } from './errors';
+import { invalidArgument, type ModelingError } from './errors';
+import { signedArea } from './polygon2d';
 import { orient2d } from './predicates';
 import type { Point2 } from './primitives';
 
@@ -65,16 +66,6 @@ function job(
   return ok({ ...rest, region: decoded.value });
 }
 
-function signedArea(ring: readonly Point2[]): number {
-  let area = 0;
-  for (let i = 0; i < ring.length; i++) {
-    const a = ring[i] as Point2;
-    const b = ring[(i + 1) % ring.length] as Point2;
-    area += a[0] * b[1] - b[0] * a[1];
-  }
-  return area / 2;
-}
-
 function winding(ring: readonly Point2[], q: Point2): number {
   let w = 0;
   for (let i = 0; i < ring.length; i++) {
@@ -114,11 +105,9 @@ export const region2d = {
   ) => {
     for (const line of lines) {
       if (line.length < 2) {
-        return err(
-          modelingError('model-invalid-argument', 'every stroke polyline has at least 2 points', {
-            count: line.length,
-          }),
-        );
+        return invalidArgument('every stroke polyline has at least 2 points', {
+          count: line.length,
+        });
       }
     }
     return job(

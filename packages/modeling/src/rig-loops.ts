@@ -1,5 +1,5 @@
 import { type Affine, applyPoint } from './affine';
-import type { Axis, Tuple3 } from './geom';
+import { type Axis, cross, type Tuple3 } from './geom';
 
 /**
  * How two bodies of a rig meet where a closed loop is cut: `pin` (a revolute closure,
@@ -36,10 +36,6 @@ export interface ClosureRecord {
 
 /** Constraint rows a closure removes in space; a planar closure removes 2 (pin, slide). */
 export const CLOSURE_ROWS: Readonly<Record<LoopClosure, number>> = { pin: 5, ball: 3, slide: 5 };
-
-function cross(a: Tuple3, b: Tuple3): Tuple3 {
-  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-}
 
 function dot(a: readonly number[], b: readonly number[]): number {
   return (

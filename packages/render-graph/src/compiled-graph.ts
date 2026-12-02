@@ -52,13 +52,14 @@ import {
   resolutionError,
 } from './native-recording-resources.js';
 import type { RasterBatch } from './raster-batching.js';
-import { coversUsage, SubgraphBindings } from './subgraph-bindings.js';
 import type {
   CompiledRenderGraph,
   CompiledRenderGraphInfo,
   GraphAccelerationStructure,
   GraphAccess,
+  GraphAccessUsage,
   GraphBuffer,
+  GraphPassKind,
   GraphPreparationStep,
   GraphResourceResolver,
   GraphTexture,
@@ -73,6 +74,125 @@ import type {
   RenderGraphPassRunner,
   RenderGraphResourceAllocationInspection,
 } from './types.js';
+
+const USAGE_ROLE = {
+  'uniform-read': 1,
+  'storage-read': 2,
+  'storage-write': 4,
+  'storage-read-write': 8,
+  'indirect-read': 16,
+  'vertex-read': 32,
+  'index-read': 64,
+  'copy-src': 128,
+  'copy-dst': 256,
+  'sampled-read': 512,
+  'sampled-storage-read-write': 1024,
+  'sampled-storage-write': 2048,
+  'color-attachment': 4096,
+  'depth-stencil-read': 8192,
+  'depth-stencil-write': 16384,
+  'acceleration-structure-build': 32768,
+  'acceleration-structure-read': 65536,
+} satisfies Record<GraphAccessUsage, number>;
+
+function usageGrants(usage: GraphAccessUsage): number {
+  if (usage === 'depth-stencil-write') return USAGE_ROLE[usage] | USAGE_ROLE['depth-stencil-read'];
+  if (usage === 'storage-read-write')
+    return USAGE_ROLE[usage] | USAGE_ROLE['storage-read'] | USAGE_ROLE['storage-write'];
+  if (usage === 'sampled-storage-read-write')
+    return (
+      USAGE_ROLE[usage] |
+      USAGE_ROLE['sampled-read'] |
+      USAGE_ROLE['storage-read'] |
+      USAGE_ROLE['storage-write'] |
+      USAGE_ROLE['storage-read-write'] |
+      USAGE_ROLE['sampled-storage-write']
+    );
+  return USAGE_ROLE[usage];
+}
+
+function coversUsage(port: GraphAccessUsage, child: GraphAccessUsage): boolean {
+  return (usageGrants(port) & USAGE_ROLE[child]) !== 0;
+}
+
+class SubgraphBindings {
+  private readonly buffers = new Map<object, number>();
+  private readonly views = new Map<object, number>();
+  private readonly previous: Uint32Array;
+  readonly next: Uint32Array;
+  private readonly permissions = new WeakMap<readonly GraphAccess[], ReadonlyMap<number, number>>();
+
+  constructor(physical: Pick<PhysicalGraphSlots<never>, 'addressCount' | 'entries'>) {
+    this.previous = new Uint32Array(physical.addressCount);
+    this.next = new Uint32Array(physical.addressCount);
+    for (const slot of physical.entries()) {
+      if (slot?.handle === undefined) continue;
+      if ('textureId' in slot) this.replace('texture-view', slot.id, undefined, slot.handle);
+      else if (slot.kind === 'buffer') this.replace('buffer', slot.id, undefined, slot.handle);
+    }
+  }
+
+  replace(
+    kind: 'buffer' | 'texture-view',
+    id: number,
+    old: object | undefined,
+    value: object | undefined,
+  ): void {
+    if (old === value) return;
+    const heads = kind === 'buffer' ? this.buffers : this.views;
+    if (old !== undefined) {
+      const prev = this.previous[id] as number,
+        next = this.next[id] as number;
+      if (prev !== 0) this.next[prev] = next;
+      else if (next === 0) heads.delete(old);
+      else heads.set(old, next);
+      if (next !== 0) this.previous[next] = prev;
+    }
+    const head = value === undefined ? 0 : (heads.get(value) ?? 0);
+    this.previous[id] = 0;
+    this.next[id] = head;
+    if (value !== undefined) {
+      if (head !== 0) this.previous[head] = id;
+      heads.set(value, id);
+    }
+  }
+
+  first(kind: 'buffer' | 'texture-view', handle: object): number {
+    return (kind === 'buffer' ? this.buffers : this.views).get(handle) ?? 0;
+  }
+
+  grantsFor(ports: readonly GraphAccess[]): ReadonlyMap<number, number> {
+    let allowed = this.permissions.get(ports);
+    if (allowed !== undefined) return allowed;
+    const map = new Map<number, number>();
+    for (const port of ports) {
+      const data = handleData(port.resource);
+      if (data !== undefined) map.set(data.id, (map.get(data.id) ?? 0) | usageGrants(port.usage));
+    }
+    allowed = map;
+    this.permissions.set(ports, allowed);
+    return allowed;
+  }
+
+  static allows(mask: number | undefined, usage: GraphAccessUsage): boolean {
+    return ((mask ?? 0) & USAGE_ROLE[usage]) !== 0;
+  }
+}
+
+function encodeFailure(
+  passName: string,
+  passKind: GraphPassKind,
+  expected: string,
+  cause: unknown,
+  hint = 'inspect detail.cause and repair the pass-owned RHI command',
+): ResultErr<RenderGraphError> {
+  return RenderGraphError.failure({
+    code: 'pass-encode-failed',
+    expected,
+    hint,
+    detail: { passName, passKind, cause },
+  });
+}
 
 function rasterBatchBoundary<FrameCtx extends RenderGraphFrame>(
   passes: readonly CompiledPass<FrameCtx>[],
@@ -503,27 +623,28 @@ export class CompiledRenderGraphImpl<FrameCtx extends RenderGraphFrame>
     this.pendingTextureWrites.clear();
   }
 
-  getColorTargetView(name: string): TextureView | undefined {
+  private colorTargetResource(
+    name: string,
+  ): Extract<CompiledResource<FrameCtx>, { kind: 'texture' }> | undefined {
     const slot = this.slotsByLabel.get(name);
-    if (slot === undefined) return undefined;
-    const resource = this.physical.resource(slot);
-    if (resource?.firstView === undefined || resource.passLocal) return undefined;
-    return this.physical.handle<TextureView>(resource.firstView);
+    const resource = slot === undefined ? undefined : this.physical.resource(slot);
+    return resource?.kind === 'texture' && !resource.passLocal ? resource : undefined;
+  }
+
+  getColorTargetView(name: string): TextureView | undefined {
+    const resource = this.colorTargetResource(name);
+    return resource?.firstView === undefined
+      ? undefined
+      : this.physical.handle<TextureView>(resource.firstView);
   }
 
   getColorTargetTexture(name: string): Texture | undefined {
-    const slot = this.slotsByLabel.get(name);
-    if (slot === undefined) return undefined;
-    const resource = this.physical.resource(slot);
-    if (resource?.kind !== 'texture' || resource.passLocal) return undefined;
-    return resource.handle;
+    return this.colorTargetResource(name)?.handle;
   }
 
   getColorTargetDescriptor(name: string): ResolvedColorTargetDescriptor | undefined {
-    const slot = this.slotsByLabel.get(name);
-    if (slot === undefined) return undefined;
-    const resource = this.physical.resource(slot);
-    if (resource?.kind !== 'texture' || resource.passLocal) return undefined;
+    const resource = this.colorTargetResource(name);
+    if (resource === undefined) return undefined;
     if (resource.colorTarget !== undefined) return resource.colorTarget;
     const descriptor = resource.resolvedDescriptor ?? resource.textureShape?.descriptor;
     if (descriptor === undefined) return undefined;
@@ -645,16 +766,13 @@ export class CompiledRenderGraphImpl<FrameCtx extends RenderGraphFrame>
               continue;
             }
           } catch (cause) {
-            return RenderGraphError.failure({
-              code: 'pass-encode-failed',
-              expected: `raster batch '${batch.name}' observes a valid execution boundary`,
-              hint: 'repair the observation callback and retry the graph',
-              detail: {
-                passName: this.passes[passIndex]?.name ?? batch.name,
-                passKind: 'raster',
-                cause,
-              },
-            });
+            return encodeFailure(
+              this.passes[passIndex]?.name ?? batch.name,
+              'raster',
+              `raster batch '${batch.name}' observes a valid execution boundary`,
+              cause,
+              'repair the observation callback and retry the graph',
+            );
           }
         }
         const pass = this.passes[passIndex] as CompiledPass<FrameCtx>;
@@ -702,12 +820,12 @@ export class CompiledRenderGraphImpl<FrameCtx extends RenderGraphFrame>
             cause.code === 'pass-encode-failed'
           )
             return err(cause);
-          return RenderGraphError.failure({
-            code: 'pass-encode-failed',
-            expected: `pass '${pass.name}' encodes without throwing`,
-            hint: 'inspect detail.cause and repair the pass-owned RHI command',
-            detail: { passName: pass.name, passKind: pass.pass.kind, cause },
-          });
+          return encodeFailure(
+            pass.name,
+            pass.pass.kind,
+            `pass '${pass.name}' encodes without throwing`,
+            cause,
+          );
         }
       }
       return ok(undefined);
@@ -845,22 +963,22 @@ export class CompiledRenderGraphImpl<FrameCtx extends RenderGraphFrame>
       // store/resolve semantics, even when a diagnostic omits a logical body.
       if (encoder !== undefined) this.#stagePassTextureWrites(final, writes);
     } catch (cause) {
-      outcome = RenderGraphError.failure({
-        code: 'pass-encode-failed',
-        expected: `pass '${active.name}' encodes without throwing`,
-        hint: 'inspect detail.cause and repair the pass-owned RHI command',
-        detail: { passName: active.name, passKind: 'raster', cause },
-      });
+      outcome = encodeFailure(
+        active.name,
+        'raster',
+        `pass '${active.name}' encodes without throwing`,
+        cause,
+      );
     } finally {
       try {
         encoder?.end();
       } catch (cause) {
-        outcome = RenderGraphError.failure({
-          code: 'pass-encode-failed',
-          expected: `raster batch '${name}' closes without throwing`,
-          hint: 'inspect detail.cause and repair the pass-owned RHI command',
-          detail: { passName: active.name, passKind: 'raster', cause },
-        });
+        outcome = encodeFailure(
+          active.name,
+          'raster',
+          `raster batch '${name}' closes without throwing`,
+          cause,
+        );
       } finally {
         safeEndPass(scope);
       }
@@ -1392,15 +1510,24 @@ export class CompiledRenderGraphImpl<FrameCtx extends RenderGraphFrame>
       });
     };
 
+    const resolvePhysical = <T extends object>(
+      resource: GraphBuffer | GraphTexture | GraphTextureView | GraphAccelerationStructure,
+      kind: ResourceHandleData['kind'],
+      fallbackLabel: string,
+    ): Result<T, RenderGraphError> => {
+      const data = lookup(resource, kind);
+      if ('error' in data) return data;
+      const resolved = this.physical.result<T>(data.id);
+      if (resolved !== undefined) return resolved;
+      const label =
+        kind === 'texture-view'
+          ? this.physical.view(data.id)?.label
+          : this.physical.resource(data.id)?.label;
+      return err(resolutionError(label ?? fallbackLabel));
+    };
+
     return {
-      buffer: (resource) => {
-        const data = lookup(resource, 'buffer');
-        if ('error' in data) return data;
-        const buffer = this.physical.result<Buffer>(data.id);
-        return buffer === undefined
-          ? err(resolutionError(this.physical.resource(data.id)?.label ?? 'buffer'))
-          : buffer;
-      },
+      buffer: (resource) => resolvePhysical<Buffer>(resource, 'buffer', 'buffer'),
       bufferSource: (resource) => {
         const data = lookup(resource, 'buffer');
         if ('error' in data) return data;
@@ -1418,14 +1545,7 @@ export class CompiledRenderGraphImpl<FrameCtx extends RenderGraphFrame>
           }),
         );
       },
-      texture: (resource) => {
-        const data = lookup(resource, 'texture');
-        if ('error' in data) return data;
-        const texture = this.physical.result<Texture>(data.id);
-        return texture === undefined
-          ? err(resolutionError(this.physical.resource(data.id)?.label ?? 'texture'))
-          : texture;
-      },
+      texture: (resource) => resolvePhysical<Texture>(resource, 'texture', 'texture'),
       textureViewSource: (resource) => {
         const data = lookup(resource, 'texture-view');
         if ('error' in data) return data;
@@ -1467,14 +1587,8 @@ export class CompiledRenderGraphImpl<FrameCtx extends RenderGraphFrame>
           }),
         );
       },
-      textureView: (resource) => {
-        const data = lookup(resource, 'texture-view');
-        if ('error' in data) return data;
-        const view = this.physical.result<TextureView>(data.id);
-        return view === undefined
-          ? err(resolutionError(this.physical.view(data.id)?.label ?? 'texture view'))
-          : view;
-      },
+      textureView: (resource) =>
+        resolvePhysical<TextureView>(resource, 'texture-view', 'texture view'),
       textureViewExtent: (resource) => {
         const data = lookup(resource, 'texture-view');
         if ('error' in data) return data;
@@ -1485,14 +1599,8 @@ export class CompiledRenderGraphImpl<FrameCtx extends RenderGraphFrame>
           return view.extent.resolvedViewExtent ?? err(resolutionError('owner-sized texture view'));
         return view.extent ?? err(resolutionError('texture view'));
       },
-      accelerationStructure: (resource) => {
-        const data = lookup(resource, 'acceleration-structure');
-        if ('error' in data) return data;
-        const tlas = this.physical.result<Tlas>(data.id);
-        return tlas === undefined
-          ? err(resolutionError(this.physical.resource(data.id)?.label ?? 'acceleration structure'))
-          : tlas;
-      },
+      accelerationStructure: (resource) =>
+        resolvePhysical<Tlas>(resource, 'acceleration-structure', 'acceleration structure'),
     };
   }
 }

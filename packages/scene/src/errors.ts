@@ -1,5 +1,6 @@
 import type { EcsError, EntityHandle } from '@forgeax/engine-ecs';
 import type { SceneEntityRef } from '@forgeax/engine-types';
+import { DomainError } from '@forgeax/engine-types';
 
 export type SceneErrorCode = 'hierarchy-broken' | 'hierarchy-cycle';
 
@@ -37,11 +38,8 @@ export interface SceneDerivedWriteErrorDetail {
 
 export type SceneErrorDetail = SceneHierarchyErrorDetail | SceneDerivedWriteErrorDetail;
 
-export class SceneError extends Error {
-  readonly code: SceneErrorCode;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: SceneErrorDetail | undefined;
+export class SceneError extends DomainError<SceneErrorCode, SceneErrorDetail | undefined> {
+  declare readonly detail: SceneErrorDetail | undefined;
 
   constructor(args: {
     code: SceneErrorCode;
@@ -49,12 +47,7 @@ export class SceneError extends Error {
     hint: string;
     detail?: SceneErrorDetail;
   }) {
-    super(`[SceneError ${args.code}] expected: ${args.expected}; hint: ${args.hint}`);
-    this.name = 'SceneError';
-    this.code = args.code;
-    this.expected = args.expected;
-    this.hint = args.hint;
-    this.detail = args.detail;
+    super('SceneError', args.code, args.expected, args.hint, args.detail);
   }
 }
 

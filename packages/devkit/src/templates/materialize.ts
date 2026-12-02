@@ -102,29 +102,23 @@ export function resolveProjectIdentity(
 ): Result<ProjectIdentity, ProjectIdentityError> {
   const overrides = input.overrides ?? {};
   const targetBasename = input.targetBasename;
-  if (overrides.id === undefined && !isProjectId(targetBasename)) {
+  if (overrides.id === undefined && !isProjectId(targetBasename))
     return err(identityError('target', targetBasename));
-  }
 
   const templateDefault = input.descriptor.defaultIdentity;
   if (
     templateDefault.name.trim().length === 0 ||
     templateDefault.name !== templateDefault.name.trim() ||
     !isPackageName(templateDefault.packageName)
-  ) {
+  )
     return err(identityError('templateDefault', templateDefault.packageName));
-  }
 
   const id = overrides.id ?? targetBasename;
   if (!isProjectId(id)) return err(identityError('id', id));
   const name = overrides.name ?? id;
-  if (name.trim().length === 0 || name !== name.trim()) {
-    return err(identityError('name', name));
-  }
+  if (name.trim().length === 0 || name !== name.trim()) return err(identityError('name', name));
   const packageName = overrides.packageName ?? packageNameFor(id, templateDefault.packageName);
-  if (!isPackageName(packageName)) {
-    return err(identityError('packageName', packageName));
-  }
+  if (!isPackageName(packageName)) return err(identityError('packageName', packageName));
   return ok({ id, name, packageName });
 }
 
@@ -182,12 +176,11 @@ export async function writeProjectIdentity(root: string, identity: ProjectIdenti
     packageJson === null ||
     typeof packageJson !== 'object' ||
     Array.isArray(packageJson)
-  ) {
+  )
     throw materializeError(
       'validate-manifests',
       'forge.json and package.json must contain objects',
     );
-  }
   const nextManifest = manifest as Record<string, unknown>;
   const nextPackage = packageJson as Record<string, unknown>;
   nextManifest.id = identity.id;

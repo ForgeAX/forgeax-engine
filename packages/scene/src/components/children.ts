@@ -70,7 +70,7 @@ import { Transform } from './transform';
  *     buffer and expands each root parent-first. The forward list is also
  *     available for AI-user traversal / debug / inspection.
  *   - Children <-> ChildOf consistency is maintained by the engine via the
- *     ChildOf `relationship` mirror hook (see ./child-of.ts): adding /
+ *     ChildOf relationship mirror hook: adding /
  *     removing / reparenting ChildOf on a child auto-updates the parent's
  *     `entities` list. AI users do not hand-sync the two sides for the
  *     hierarchy.

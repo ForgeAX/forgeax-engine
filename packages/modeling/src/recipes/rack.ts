@@ -4,14 +4,7 @@ import type { ModelingError } from '../errors';
 import { model } from '../model';
 import type { Point2 } from '../primitives';
 import { sel } from '../selectors';
-import {
-  checkAll,
-  finishPart,
-  inRange,
-  type Range,
-  type RecipeNaming,
-  type RecipePart,
-} from './common';
+import { checkRanges, finishPart, type Range, type RecipeNaming, type RecipePart } from './common';
 
 export interface RackOptions extends RecipeNaming {
   /** Module m, the same as the meshing gear's (meters). */
@@ -61,14 +54,14 @@ export function rack(options: RackOptions): Result<RecipePart, ModelingError> {
   const pressureAngle = options.pressureAngle ?? 20;
   const height = options.height ?? 2 * m;
   const backlash = options.backlash ?? 0.05 * m;
-  const checked = checkAll([
-    () => inRange('module', m, RACK_RANGES.module),
-    () => inRange('teeth', options.teeth, RACK_RANGES.teeth, true),
-    () => inRange('width', options.width, [m * 2, m * 30]),
-    () => inRange('height', height, [m, m * 20]),
-    () => inRange('pressureAngle', pressureAngle, RACK_RANGES.pressureAngle),
-    () => inRange('backlash', backlash, [0, 0.2 * m]),
-    () => inRange('chamfer', options.chamfer ?? 0, [0, 0.25 * m]),
+  const checked = checkRanges([
+    ['module', m, RACK_RANGES.module],
+    ['teeth', options.teeth, RACK_RANGES.teeth, true],
+    ['width', options.width, [m * 2, m * 30]],
+    ['height', height, [m, m * 20]],
+    ['pressureAngle', pressureAngle, RACK_RANGES.pressureAngle],
+    ['backlash', backlash, [0, 0.2 * m]],
+    ['chamfer', options.chamfer ?? 0, [0, 0.25 * m]],
   ]);
   if (!checked.ok) return checked;
   const alpha = (pressureAngle * Math.PI) / 180;

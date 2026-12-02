@@ -1,26 +1,25 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
-  createDesktopNativeSceneRenderer,
   createNativeRenderKernel,
+  createNativeStandardSceneRenderer,
   isNativeRenderKernelAvailable,
 } from '../desktop/index.js';
+import type { BindingSetId } from '../handles.js';
 import {
   compileKernelRenderPipeline,
   createPipelineTargets,
+  createRenderKernel,
   type KernelRenderFeature,
   type KernelRenderPipeline,
-} from '../graph/index.js';
-import type { BindingSetId } from '../handles.js';
-import { createRenderKernel } from '../index.js';
-import {
   type KernelStandardFrameInput,
   type KernelStandardPipelineFrame,
   KernelStandardSceneRenderer,
+  kernelErr,
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4Perspective,
   packKernelMeshVertices,
-} from '../pipeline/index.js';
+} from '../index.js';
 
 function makeBoxGeometry(
   halfX: number,
@@ -132,6 +131,133 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 `;
 
 describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
+  it.skipIf(!isNativeRenderKernelAvailable())(
+    'releases built-ins after failed and successful construction on a borrowed kernel',
+    () => {
+      const kernel = createNativeRenderKernel({ headless: true }).unwrap();
+      const assets = kernel.assets;
+      const register = assets.registerShaderProgram.bind(assets);
+      const programs: number[] = [];
+      const destroyShader = vi.spyOn(assets, 'destroyShaderProgram');
+      const destroyTexture = vi.spyOn(assets, 'destroyTexture');
+      const destroySampler = vi.spyOn(assets, 'destroySampler');
+      let rejecting = true;
+      vi.spyOn(assets, 'registerShaderProgram').mockImplementation((desc) => {
+        if (rejecting && desc.label === 'standard.tonemap-output')
+          return kernelErr(
+            'kernel-budget-exceeded',
+            'test.builtins',
+            'available program',
+            'retry creation',
+          );
+        const result = register(desc);
+        if (result.ok) programs.push(result.value);
+        return result;
+      });
+      try {
+        for (const fail of [true, false]) {
+          rejecting = fail;
+          const result = KernelStandardSceneRenderer.create(kernel, { headless: true });
+          expect(result.ok).toBe(!fail);
+          if (result.ok) result.value.dispose();
+          else expect(result.error.code).toBe('kernel-budget-exceeded');
+          expect(programs.length).toBeGreaterThan(1);
+          expect(destroyShader.mock.calls.map(([id]) => id).sort()).toEqual(programs.sort());
+          expect(destroyTexture).toHaveBeenCalledTimes(1);
+          expect(destroySampler).toHaveBeenCalledTimes(1);
+          programs.length = 0;
+          destroyShader.mockClear();
+          destroyTexture.mockClear();
+          destroySampler.mockClear();
+        }
+      } finally {
+        kernel.dispose();
+      }
+    },
+  );
+
+  it.skipIf(!isNativeRenderKernelAvailable())(
+    'publishes retained tint edits across row removal and retries rejected object bytes',
+    async () => {
+      const kernel = createNativeRenderKernel().unwrap();
+      const renderer = KernelStandardSceneRenderer.create(kernel, { headless: true }).unwrap();
+      const vertices = packKernelMeshVertices(
+        [-1, -1, 0, 1, -1, 0, 0, 1, 0],
+        [0, 0, 1, 0, 0, 1, 0, 0, 1],
+      );
+      const tint: [number, number, number, number] = [0.8, 0.1, 0.1, 1];
+      const visible = {
+        entityId: 68,
+        meshKey: 1,
+        materialKey: 1,
+        worldMatrix: translationMat4(0, 0, 0),
+        tint,
+      };
+      const objects = Array.from({ length: 67 }, (_, i) => ({
+        entityId: i + 1,
+        meshKey: 1,
+        materialKey: 1,
+        worldMatrix: translationMat4(10 + i, 0, 0),
+      }));
+      objects.push(visible);
+      const frame = {
+        width: 32,
+        height: 32,
+        camera: {
+          viewProj: translationMat4(0, 0, 0),
+          position: [0, 0, 2] as const,
+          tonemap: 'none' as const,
+        },
+        lights: [],
+        objects,
+      };
+      const sample = async (ticket: number) => {
+        renderer.renderFrame({ ...frame, readbackTicketId: ticket }).unwrap();
+        const { pixels } = (await renderer.readbackTicket(ticket)).unwrap();
+        return [...pixels.subarray((16 * 32 + 16) * 4, (16 * 32 + 16) * 4 + 3)];
+      };
+      try {
+        renderer.ensureMesh({ key: 1, vertices, indices: new Uint16Array([0, 1, 2]) }).unwrap();
+        renderer
+          .ensureMaterial({ key: 1, baseColor: [1, 1, 1, 1], unlit: true, doubleSided: true })
+          .unwrap();
+        const red = await sample(1);
+        expect(red[0] as number).toBeGreaterThan((red[1] as number) + 80);
+        objects.splice(0, 65);
+        tint[0] = 0.1;
+        tint[1] = 0.8;
+        const green = await sample(2);
+        expect(green[1] as number).toBeGreaterThan((green[0] as number) + 80);
+
+        const acceptedRevision = renderer.stats().sceneRevision;
+        const commit = kernel.commitSceneDelta.bind(kernel);
+        let rejected: Uint8Array | undefined;
+        const spy = vi
+          .spyOn(kernel, 'commitSceneDelta')
+          .mockImplementationOnce((writer) => {
+            rejected = writer.finish().slice();
+            return kernelErr('kernel-budget-exceeded', 'test', 'accepted object delta', 'retry');
+          })
+          .mockImplementationOnce((writer) => {
+            expect(writer.finish()).toEqual(rejected);
+            return commit(writer);
+          });
+        visible.worldMatrix[12] = 0.05;
+        expect(renderer.renderFrame(frame).ok).toBe(false);
+        expect(renderer.stats().sceneRevision).toBe(acceptedRevision);
+        kernel.beginSceneDelta().reset(3, 100, 0, 0).setLights([]);
+        tint[1] = 0.1;
+        tint[2] = 0.8;
+        const blue = await sample(3);
+        expect(blue[2] as number).toBeGreaterThan((blue[1] as number) + 80);
+        expect(spy).toHaveBeenCalledTimes(3);
+      } finally {
+        renderer.dispose();
+        kernel.dispose();
+      }
+    },
+  );
+
   it('orders stage features topologically by dependencies and rejects dependency cycles', () => {
     const order: string[] = [];
     const makeFeat = (
@@ -520,11 +646,12 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
   );
 
   it.skipIf(!isNativeRenderKernelAvailable())(
-    'executes user KernelRenderFeature installed on DesktopNativeSceneRenderer',
+    'executes user KernelRenderFeature installed on native KernelStandardSceneRenderer witness path',
     () => {
-      const desktop = createDesktopNativeSceneRenderer({ headless: true }).unwrap();
+      const session = createNativeStandardSceneRenderer({ headless: true }).unwrap();
+      const desktop = session.renderer;
       try {
-        const shader = desktop.kernel.assets
+        const shader = session.kernel.assets
           .registerShaderProgram({
             code: POST_TINT_WGSL,
             vertexEntryPoint: 'vs_main',
@@ -604,7 +731,7 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
         const rAfter = after.image.pixels[center] as number;
         expect(rAfter).toBeGreaterThan(rBefore + 40);
       } finally {
-        desktop.dispose();
+        session.dispose();
       }
     },
   );

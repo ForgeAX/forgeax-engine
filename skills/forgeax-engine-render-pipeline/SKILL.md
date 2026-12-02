@@ -21,6 +21,10 @@ prior readiness and sample an unwritten target. See the
 
 ## Volumetric clouds
 
+Use this section to mount or tune an existing cloud layer. To match a reference
+sky by making a new four-texture set, use
+[Cloud texture authoring](../forgeax-engine-cloud-authoring/SKILL.md).
+
 Use Standard HDR with a single-sample camera, an `Atmosphere`, a
 `DirectionalLight`, and one `VolumetricCloudLayer` per World. Copy the
 [Render package example](../../packages/render/examples/volumetric-clouds)
@@ -493,6 +497,7 @@ picking, so cast interaction rays from the mono Camera. Contract:
 |:--|:--|
 | tonemap / bloom / FXAA / MSAA | Camera fields |
 | Image-based lens flare ghosts | `LensFlare` camera companion (HDR, after Bloom) |
+| Sun shafts / god rays through foliage, terrain or cloud edges | `LightShafts` camera companion (HDR, before TAA/TSR) |
 | Skybox | SkyboxBackground |
 | Side-by-side / top-bottom / anaglyph stereo | `StereoCamera` on a perspective Camera |
 | Rough/glossy reflections of off-screen content under ray-traced GI | Deferred `diffuseGi: { gather, reflections: {} defaults 0.4/0.1 }` with `ibl: false`, any gather; `'exact'` traces both lobes, `'irradiance-field'`/`'screen-probe'` read the radiance cache above the trace threshold and trace Global SDF→Card below it, then denoise the traced lobe (hit-distance reprojection, same-reflector rejection, 3x3 variance clamp, 8-frame cap, edge-stopping filter; passes `irradiance-field.reflection-temporal` / `.reflection-denoise`). SSR stays first, world value fills misses. [Lite reflections](../../packages/render/README.md#lite-reflections-world-traced-specular-indirect) |
@@ -789,6 +794,19 @@ ghost is the exact zero-work path. It needs no light entity: occluded sources
 simply are not bright pixels. Invalid fields report
 `lens-flare-invalid-parameter`. Contract:
 [render README](../../packages/render/README.md#camera-lens-flare).
+
+### Built-in light shafts
+
+`LightShafts` is an HDR camera companion for screen-space sun shafts after
+Unreal Engine's light shaft bloom and GPU Gems 3. Unoccluded pixels near the
+projected directional light, above `threshold` and capped at `maxBrightness`
+(scene-linear luminance), are blurred radially toward the sun and added before
+TAA/TSR, Bloom and exposure. The result falls to zero at `falloffRadius`
+screen heights from the sun (default 0.6), so an open sky does not veil the
+whole frame; raise it for longer rays. The sun's view angle and off-screen distance fade
+it; zero intensity, zero cap or zero tint is the exact zero-work path. Invalid
+fields report `light-shafts-invalid-parameter`. Contract:
+[render README](../../packages/render/README.md#camera-light-shafts).
 
 ### Built-in barrel distortion
 

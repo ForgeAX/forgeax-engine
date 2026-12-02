@@ -139,7 +139,7 @@ export function validateAutoExposureGraphPlan(
     plan.passes.some(
       (pass, index) => pass.name !== expectedPasses[index] || pass.kind !== 'compute',
     )
-  ) {
+  )
     return err(
       new AutoExposureGraphError(
         'passes',
@@ -147,22 +147,20 @@ export function validateAutoExposureGraphPlan(
         expectedPasses.join(','),
       ),
     );
-  }
-  const expectedDispatch = AUTO_EXPOSURE_HISTOGRAM_DISPATCH;
+  const { x, y, z } = AUTO_EXPOSURE_HISTOGRAM_DISPATCH;
   if (
-    plan.dispatch.x !== expectedDispatch.x ||
-    plan.dispatch.y !== expectedDispatch.y ||
-    plan.dispatch.z !== expectedDispatch.z ||
+    plan.dispatch.x !== x ||
+    plan.dispatch.y !== y ||
+    plan.dispatch.z !== z ||
     plan.dispatch.x * plan.dispatch.y * plan.dispatch.z !== AUTO_EXPOSURE_HISTOGRAM_WORKGROUP_COUNT
-  ) {
+  )
     return err(
       new AutoExposureGraphError(
         'dispatch',
         `${plan.dispatch.x}x${plan.dispatch.y}x${plan.dispatch.z}`,
-        `${expectedDispatch.x}x${expectedDispatch.y}x${expectedDispatch.z}`,
+        `${x}x${y}x${z}`,
       ),
     );
-  }
   const expectedWorkgroupSizes = [
     [AUTO_EXPOSURE_CLEAR_WORKGROUP_SIZE, 1, 1],
     [AUTO_EXPOSURE_HISTOGRAM_WORKGROUP_SIZE, 1, 1],
@@ -176,7 +174,7 @@ export function validateAutoExposureGraphPlan(
         pass.workgroupSize.some((value, dimension) => value !== expected[dimension])
       );
     })
-  ) {
+  )
     return err(
       new AutoExposureGraphError(
         'workgroupSize',
@@ -184,38 +182,24 @@ export function validateAutoExposureGraphPlan(
         expectedWorkgroupSizes.map((size) => size.join('x')).join(','),
       ),
     );
-  }
-  if (plan.histogramBytes !== 1024) {
-    return err(new AutoExposureGraphError('histogramBytes', String(plan.histogramBytes), '1024'));
-  }
-  if (plan.stateBytes !== 32) {
-    return err(new AutoExposureGraphError('stateBytes', String(plan.stateBytes), '32'));
-  }
-  if (plan.physicalPass !== AUTO_EXPOSURE_FUSED_GRAPH_PASS) {
-    return err(
-      new AutoExposureGraphError(
-        'physicalPass',
-        String(plan.physicalPass),
-        AUTO_EXPOSURE_FUSED_GRAPH_PASS,
-      ),
-    );
-  }
-  if (plan.physicalPassCount !== 1) {
-    return err(
-      new AutoExposureGraphError('physicalPassCount', String(plan.physicalPassCount), '1'),
-    );
-  }
-  if (plan.cpuReadbackCount !== 0 || plan.cpuUploadCount !== 0) {
-    return err(
-      new AutoExposureGraphError(
-        'cpuTransfers',
-        `${plan.cpuReadbackCount}/${plan.cpuUploadCount}`,
-        '0/0',
-      ),
-    );
-  }
-  if (!plan.candidateAvailableSameFrame) {
-    return err(new AutoExposureGraphError('candidateAvailableSameFrame', 'false', 'true'));
-  }
-  return ok(plan);
+  const checks: readonly [boolean, string, string, string][] = [
+    [plan.histogramBytes !== 1024, 'histogramBytes', String(plan.histogramBytes), '1024'],
+    [plan.stateBytes !== 32, 'stateBytes', String(plan.stateBytes), '32'],
+    [
+      plan.physicalPass !== AUTO_EXPOSURE_FUSED_GRAPH_PASS,
+      'physicalPass',
+      String(plan.physicalPass),
+      AUTO_EXPOSURE_FUSED_GRAPH_PASS,
+    ],
+    [plan.physicalPassCount !== 1, 'physicalPassCount', String(plan.physicalPassCount), '1'],
+    [
+      plan.cpuReadbackCount !== 0 || plan.cpuUploadCount !== 0,
+      'cpuTransfers',
+      `${plan.cpuReadbackCount}/${plan.cpuUploadCount}`,
+      '0/0',
+    ],
+    [!plan.candidateAvailableSameFrame, 'candidateAvailableSameFrame', 'false', 'true'],
+  ];
+  const failed = checks.find(([bad]) => bad);
+  return failed ? err(new AutoExposureGraphError(failed[1], failed[2], failed[3])) : ok(plan);
 }

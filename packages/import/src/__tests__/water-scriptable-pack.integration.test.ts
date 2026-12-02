@@ -12,6 +12,7 @@ import {
   buildScriptablePack,
   buildScriptablePackWorklist,
   type ScriptablePackBuildProduct,
+  waterPackReferenceKindFailure,
 } from '../scriptable-pack-build-core.js';
 import { packDefinition } from './fixtures/pack-definition.js';
 
@@ -66,6 +67,50 @@ function bodySource() {
 }
 
 describe('water ScriptablePack production', () => {
+  it('checks recognized Water body references in publication order before domain decoding', () => {
+    const invalid = 'bad-kind';
+    const knownKinds = new Map([[invalid, 'texture']]);
+    const check = (fields: Record<string, unknown>) =>
+      waterPackReferenceKindFailure(
+        'water.pack.ts',
+        'river/main',
+        { kind: 'water-body', ...fields } as Parameters<typeof waterPackReferenceKindFailure>[2],
+        knownKinds,
+      );
+    expect(check({})).toBeUndefined();
+    expect(
+      check({
+        collision: null,
+        visibleMeshGuid: false,
+        riverSegmentMeshGuids: { 0: invalid },
+        otherGuid: invalid,
+      }),
+    ).toBeUndefined();
+    const fields = {
+      surfaceMaterialGuid: invalid,
+      collision: { meshGuid: invalid },
+      waterInfoMeshGuid: invalid,
+      riverSegmentMeshGuids: [null, 7, invalid],
+      underwaterPostProcessMaterialGuid: invalid,
+    };
+    for (const [key, kind] of Object.entries({
+      surfaceMaterialGuid: 'material',
+      collision: 'mesh',
+      waterInfoMeshGuid: 'mesh',
+      riverSegmentMeshGuids: 'mesh',
+      underwaterPostProcessMaterialGuid: 'material',
+    })) {
+      expect(check(fields)?.detail).toMatchObject({
+        field: key === 'collision' ? 'collision.meshGuid' : key,
+        expectedKind: kind,
+        actualKind: 'texture',
+        guid: invalid,
+      });
+      Reflect.deleteProperty(fields, key);
+    }
+    expect(check(fields)).toBeUndefined();
+  });
+
   it('propagates missing Ocean authoring transforms as a structured Pack cook error', async () => {
     const point = (inputKey: number, x: number, z: number) => ({
       ...bodySource().spline.points[0],

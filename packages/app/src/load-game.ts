@@ -1,29 +1,7 @@
-// @forgeax/engine-app -- loadGame(slug, resolver) -> Result<Plugin, LoadGameError>
-//
-// Pure-function load helper that validates a dynamically-imported game
-// template module. The resolver is an injection point so loadGame is
-// independent of Vite / bundler specifics.
-//
-// Shape:
-//   1. Call resolver(slug). If resolver throws, distinguish module-not-found
-//      (slug in detail) from import-failed (cause in detail).
-//   2. Validate the module's `default` export as a Cordis plugin.
-//   3. On success, return that plugin without creating a parallel entry lifecycle.
-//
-// Constraints from upstream:
-//   - requirements D-3: loadGame does NOT depend on Vite specifics
-//   - requirements boundary-case table: module-not-found -> slug in detail;
-//     invalid-format -> exportKeys; import-failed -> cause
-//   - plan-strategy D-3: LoadGameError reuses codebase structured error pattern
-//
-// Charter awareness:
-//   - P3 explicit failure: all 3 error paths return structured Result.err
-//   - F1 context-limited: the function is one screen (no hidden state)
-
 import type { Plugin } from '@forgeax/engine-plugin';
 import { err, ok, type Result } from '@forgeax/engine-types';
 
-import { LOAD_GAME_ERROR_HINTS, LOAD_GAME_EXPECTED, LoadGameError } from './load-game-errors';
+import { type LoadGameError, makeLoadGameError } from './load-game-errors';
 
 /**
  * The shape of a module that the resolver returns.
@@ -79,36 +57,14 @@ export async function loadGame(
     // module was not found, e.g. Vite "Failed to load module" with the
     // slug path in the message). Otherwise treat it as import-failed
     // (generic network error, eval error, etc.).
-    if (thrown instanceof Error && thrown.message.includes(slug)) {
-      return err(
-        new LoadGameError({
-          code: 'module-not-found',
-          expected: LOAD_GAME_EXPECTED['module-not-found'],
-          hint: LOAD_GAME_ERROR_HINTS['module-not-found'],
-          detail: { slug },
-        }),
-      );
-    }
-    return err(
-      new LoadGameError({
-        code: 'import-failed',
-        expected: LOAD_GAME_EXPECTED['import-failed'],
-        hint: LOAD_GAME_ERROR_HINTS['import-failed'],
-        detail: { cause: thrown },
-      }),
-    );
+    if (thrown instanceof Error && thrown.message.includes(slug))
+      return err(makeLoadGameError('module-not-found', { slug }));
+    return err(makeLoadGameError('import-failed', { cause: thrown }));
   }
 
   if (!isPlugin(module.default)) {
     const exportKeys = Object.keys(module);
-    return err(
-      new LoadGameError({
-        code: 'invalid-format',
-        expected: LOAD_GAME_EXPECTED['invalid-format'],
-        hint: LOAD_GAME_ERROR_HINTS['invalid-format'],
-        detail: { exportKeys },
-      }),
-    );
+    return err(makeLoadGameError('invalid-format', { exportKeys }));
   }
 
   return ok(module.default);

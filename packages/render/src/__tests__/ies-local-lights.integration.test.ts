@@ -47,7 +47,7 @@ describe('IES on local lights', () => {
     for (const light of lights) {
       expect(light).toMatchObject({ iesProfileHandle: Number(handle), iesProfileSlice: 0 });
       const slot = packDirectLightSlot(light);
-      expect(slot.byteLength).toBe(96);
+      expect(slot.byteLength).toBe(112);
       expect(new Uint32Array(slot.buffer)[18]).toBe(0);
     }
     expect(publicationFrameDependencies(frame)).toContain(handle);

@@ -8,11 +8,9 @@ import {
   type RhiCanvasSurfacePresentationProof,
   type RhiDevice,
   RhiError,
-  type TextureFormat,
 } from '@forgeax/engine-rhi';
 import type { DeviceScope } from '../device/device-scope';
 import { inspectPipelineViewTextures } from '../environment/bindings';
-import { dofInspection } from '../features/depth-of-field/depth-of-field-assembly';
 import { emptyBloomInspection } from '../inspection-types';
 import type { IblBindingInspection } from '../mesh-material-bindings';
 import type { OutputColorSpaceReport } from '../output-color-space';
@@ -57,23 +55,12 @@ import {
 import { sharedFeatureGraphInspection } from '../world/feature-graph-systems';
 import type { ViewSettlementOwner } from '../world/view-settlement';
 
-/** Inputs owned by the renderer assembly for one detached output projection. */
-interface RendererOutputInspectionInput {
-  readonly graph: CompiledRenderGraphInfo | undefined;
-  readonly surfaceAvailable: boolean;
-  readonly surfaceStorage: TextureFormat;
-  readonly surfaceDisplay: TextureFormat;
-  readonly surfaceProfile?: 'dual-view' | 'raw-only';
-  readonly rgba16floatRenderable: boolean;
-  readonly colorSpace: OutputColorSpaceReport;
-  readonly presentationProof?: RhiCanvasSurfacePresentationProof | undefined;
-  readonly autoExposure?: AutoExposureInspection | undefined;
-  readonly standardLut?: StandardLutState | undefined;
-}
-
-function isSrgbFormat(format: TextureFormat): boolean {
-  return format === 'rgba8unorm-srgb' || format === 'bgra8unorm-srgb';
-}
+const OUTPUT_TRANSFORM_PASSES = new Set([
+  'output-transform',
+  'present',
+  'standard-encode',
+  'standard-final',
+]);
 
 function writesSurface(pass: CompiledRenderGraphInfo['passes'][number]): boolean {
   return pass.accesses.some(
@@ -95,21 +82,13 @@ export function projectIblBindingInspection(
   return receipt;
 }
 
-/**
- * Project output facts from the committed graph and physical surface only.
- * Profile fields are deliberately not consulted: a transform pass, a real
- * intermediate target, and the final endpoint/domain are graph facts.
- */
-function projectRendererOutputInspection(
-  input: RendererOutputInspectionInput,
-): RenderOutputInspection {
-  const graph = input.graph;
+function inspectOutputGraphFacts(
+  graph: CompiledRenderGraphInfo | undefined,
+  surfaceDisplay: string,
+) {
   const outputTransformPass = graph?.passes.find(
     (pass) =>
-      pass.name === 'output-transform' ||
-      pass.name === 'present' ||
-      pass.name === 'standard-encode' ||
-      pass.name === 'standard-final' ||
+      OUTPUT_TRANSFORM_PASSES.has(pass.name) ||
       (pass.name === 'standard-grade' && writesSurface(pass)),
   );
   const surfaceResource = graph?.resources.find(
@@ -119,48 +98,76 @@ function projectRendererOutputInspection(
   const surfaceDomain =
     surfaceResource?.descriptor?.kind === 'texture' ? surfaceResource.descriptor.domain : undefined;
   const directEncodedSurface =
-    writesFinalSurface && surfaceDomain === 'display-encoded' && isSrgbFormat(input.surfaceDisplay);
-  const displayEncoded =
-    input.surfaceAvailable &&
     writesFinalSurface &&
-    (outputTransformPass !== undefined || directEncodedSurface);
+    surfaceDomain === 'display-encoded' &&
+    (surfaceDisplay === 'rgba8unorm-srgb' || surfaceDisplay === 'bgra8unorm-srgb');
   const intermediate = graph?.resources.find(
     (resource) =>
       resource.kind === 'texture' &&
       (resource.label === 'standard-output-color' || resource.label === 'standard-grade-output') &&
       resource.descriptor?.kind === 'texture',
   );
+  const desc = intermediate?.descriptor?.kind === 'texture' ? intermediate.descriptor : undefined;
   const standardOutputColor: RenderStandardOutputColorInspection | undefined =
-    intermediate?.descriptor?.kind === 'texture'
-      ? {
-          format: intermediate.descriptor.format,
-          ...(intermediate.descriptor.domain === undefined
-            ? {}
-            : { domain: intermediate.descriptor.domain }),
-          width: intermediate.descriptor.width,
-          height: intermediate.descriptor.height,
-          sampleCount: intermediate.descriptor.sampleCount,
+    desc === undefined || intermediate === undefined
+      ? undefined
+      : {
+          format: desc.format,
+          ...(desc.domain === undefined ? {} : { domain: desc.domain }),
+          width: desc.width,
+          height: desc.height,
+          sampleCount: desc.sampleCount,
           usage: intermediate.derivedUsage,
-        }
-      : undefined;
-  const outputReady = input.surfaceAvailable && displayEncoded;
+        };
+  return {
+    outputTransformPass,
+    writesFinalSurface,
+    directEncodedSurface,
+    intermediateFormat: desc?.format,
+    standardOutputColor,
+  };
+}
 
+/** Assemble and project output inspection facts from the committed graph and live surface owner. */
+export function projectRendererOutputInspectionFromSurface(input: {
+  readonly graph: CompiledRenderGraphInfo | undefined;
+  readonly surfaceReleased: boolean;
+  readonly pipelineState: PipelineState | null;
+  readonly rgba16floatRenderable: boolean;
+  readonly colorSpace: OutputColorSpaceReport;
+  readonly presentationProof?: RhiCanvasSurfacePresentationProof | undefined;
+  readonly autoExposure?: AutoExposureInspection | undefined;
+  readonly standardLut?: StandardLutState | undefined;
+}): RenderOutputInspection {
+  const { graph, pipelineState } = input;
+  const surfaceAvailable = !input.surfaceReleased && pipelineState !== null;
+  const surfaceStorage = pipelineState?.format ?? 'rgba8unorm';
+  const surfaceDisplay = pipelineState?.colorAttachmentFormat ?? 'rgba8unorm';
+  const surfaceProfile = pipelineState?.surfaceProfile;
+  const facts = inspectOutputGraphFacts(graph, surfaceDisplay);
+  const displayEncoded =
+    surfaceAvailable &&
+    facts.writesFinalSurface &&
+    (facts.outputTransformPass !== undefined || facts.directEncodedSurface);
+  const outputReady = surfaceAvailable && displayEncoded;
   return {
     ...(input.autoExposure === undefined ? {} : { autoExposure: input.autoExposure }),
     ...(input.standardLut === undefined ? {} : { standardLut: input.standardLut }),
-    ...(outputTransformPass === undefined
+    ...(facts.outputTransformPass === undefined
       ? {}
       : { outputTransform: STANDARD_OUTPUT_TRANSFORM_FEATURE_ID }),
     displayEncoded,
-    ...(intermediate?.descriptor?.kind === 'texture'
-      ? { intermediateFormat: intermediate.descriptor.format }
-      : {}),
-    ...(input.surfaceProfile === undefined ? {} : { surfaceProfile: input.surfaceProfile }),
+    ...(facts.intermediateFormat === undefined
+      ? {}
+      : { intermediateFormat: facts.intermediateFormat }),
+    ...(surfaceProfile === undefined ? {} : { surfaceProfile }),
     colorSpace: input.colorSpace,
     graphPassNames: graph?.passes.map((pass) => pass.name) ?? [],
-    ...(standardOutputColor === undefined ? {} : { standardOutputColor }),
-    surfaceStorage: input.surfaceStorage,
-    surfaceDisplay: input.surfaceDisplay,
+    ...(facts.standardOutputColor === undefined
+      ? {}
+      : { standardOutputColor: facts.standardOutputColor }),
+    surfaceStorage,
+    surfaceDisplay,
     endpoint: 'surface.storage.raw',
     capability: outputReady
       ? input.rgba16floatRenderable
@@ -180,35 +187,6 @@ function projectRendererOutputInspection(
   };
 }
 
-/** Assemble output inspection inputs from the live surface owner. */
-export function projectRendererOutputInspectionFromSurface(input: {
-  readonly graph: CompiledRenderGraphInfo | undefined;
-  readonly surfaceReleased: boolean;
-  readonly pipelineState: PipelineState | null;
-  readonly rgba16floatRenderable: boolean;
-  readonly colorSpace: OutputColorSpaceReport;
-  readonly presentationProof?: RhiCanvasSurfacePresentationProof | undefined;
-  readonly autoExposure?: AutoExposureInspection | undefined;
-  readonly standardLut?: StandardLutState | undefined;
-}): RenderOutputInspection {
-  return projectRendererOutputInspection({
-    graph: input.graph,
-    surfaceAvailable: !input.surfaceReleased && input.pipelineState !== null,
-    surfaceStorage: input.pipelineState?.format ?? 'rgba8unorm',
-    surfaceDisplay: input.pipelineState?.colorAttachmentFormat ?? 'rgba8unorm',
-    ...(input.pipelineState?.surfaceProfile === undefined
-      ? {}
-      : { surfaceProfile: input.pipelineState.surfaceProfile }),
-    rgba16floatRenderable: input.rgba16floatRenderable,
-    colorSpace: input.colorSpace,
-    autoExposure: input.autoExposure,
-    standardLut: input.standardLut,
-    ...(input.presentationProof === undefined
-      ? {}
-      : { presentationProof: input.presentationProof }),
-  });
-}
-
 /** Whether an inspect() call selected a field; omission selects the full snapshot. */
 export function inspectionSelects(
   fields: readonly (keyof RenderInspection)[] | undefined,
@@ -218,26 +196,25 @@ export function inspectionSelects(
 }
 
 /** Detached facts from the active view owner; no renderer assembly state. */
-type ViewInspectionWant = (...names: readonly (keyof RenderInspection)[]) => boolean;
+type ViewInspectionWant = (field: keyof RenderInspection) => boolean;
 
 export function projectRenderViewInspection(
   inspected: ViewSettlementOwner,
   deviceLost: boolean,
   fields?: readonly (keyof RenderInspection)[],
 ) {
-  const want: ViewInspectionWant = (...names) => inspectionSelects(fields, ...names);
+  const want: ViewInspectionWant = (field) => fields === undefined || fields.includes(field);
   return {
-    ...projectViewGraphInspection(inspected, deviceLost, fields, want),
+    ...projectViewGraphInspection(inspected, deviceLost, want),
     ...projectViewLightingInspection(inspected, deviceLost, want),
-    ...projectViewShadowInspection(inspected, deviceLost, fields, want),
-    ...projectViewBindingInspection(inspected, fields, want),
+    ...projectViewShadowInspection(inspected, deviceLost, want),
+    ...projectViewBindingInspection(inspected, want),
   };
 }
 
 function projectViewGraphInspection(
   inspected: ViewSettlementOwner,
   deviceLost: boolean,
-  fields: readonly (keyof RenderInspection)[] | undefined,
   want: ViewInspectionWant,
 ) {
   const viewTargets = want('viewTargetAllocation')
@@ -253,35 +230,21 @@ function projectViewGraphInspection(
       ? undefined
       : viewGraphAllocation(inspected);
   const graph = deviceLost || !want('waterGraph') ? undefined : viewGraphInfo(inspected);
-  const projectWaterGraphInspection = (
-    graph: ReturnType<typeof viewGraphInfo>,
-    inspected: ViewSettlementOwner,
-    fields: readonly (keyof RenderInspection)[] | undefined,
-  ) =>
-    graph === undefined || fields?.includes('waterGraph') === false
-      ? {}
-      : {
-          waterGraph: inspectWaterRenderGraph(
-            graph,
-            inspected.internals.renderWorld === undefined
-              ? undefined
-              : sharedFeatureGraphInspection(inspected.internals.renderWorld),
-            inspectWaterInfoPublications(
-              inspected.internals.featureHost?.features.find(
-                (feature) => feature.identity === WATER_INFO_FEATURE_IDENTITY,
-              ),
-              inspected.internals.deviceGeneration ?? 0,
-            ),
-          ),
-        };
   return {
-    ...projectWaterGraphInspection(graph, inspected, fields),
+    ...(graph === undefined ? {} : { waterGraph: projectWaterGraph(inspected, graph) }),
     ...(want('featureGraph') ? { featureGraph: viewFeatureGraph(inspected) } : {}),
     ...(want('materialTextureSources')
       ? { materialTextureSources: inspected.recorded.materialTextureSources }
       : {}),
-    ...projectViewCounterInspection(inspected, fields),
-    ...projectInstanceCollectionInspection(inspected, fields),
+    ...(want('frustumStats')
+      ? { frustumStats: Object.freeze({ ...inspected.recorded.frustum }) }
+      : {}),
+    ...(want('visibilityStats')
+      ? { visibilityStats: Object.freeze({ ...inspected.recorded.visibility }) }
+      : {}),
+    ...(want('instanceCollections')
+      ? { instanceCollections: viewInstanceCollections(inspected) }
+      : {}),
     ...(want('renderScene') ? { renderScene: viewRenderScene(inspected) } : {}),
     ...(viewTargets === undefined ? {} : { viewTargetAllocation: viewTargets }),
     ...(graphResourceAllocation === undefined
@@ -291,6 +254,25 @@ function projectViewGraphInspection(
       ? {}
       : { renderGraphGenerationAllocation: graphGenerationAllocation }),
   };
+}
+
+function projectWaterGraph(
+  owner: ViewSettlementOwner,
+  graph: NonNullable<ReturnType<typeof viewGraphInfo>>,
+) {
+  const { internals } = owner;
+  return inspectWaterRenderGraph(
+    graph,
+    internals.renderWorld === undefined
+      ? undefined
+      : sharedFeatureGraphInspection(internals.renderWorld),
+    inspectWaterInfoPublications(
+      internals.featureHost?.features.find(
+        (feature) => feature.identity === WATER_INFO_FEATURE_IDENTITY,
+      ),
+      internals.deviceGeneration ?? 0,
+    ),
+  );
 }
 
 function projectViewLightingInspection(
@@ -331,7 +313,6 @@ function projectViewLightingInspection(
 function projectViewShadowInspection(
   inspected: ViewSettlementOwner,
   deviceLost: boolean,
-  fields: readonly (keyof RenderInspection)[] | undefined,
   want: ViewInspectionWant,
 ) {
   const submitted = inspected.frameState.submittedInspection;
@@ -339,29 +320,37 @@ function projectViewShadowInspection(
     !deviceLost && want('standardLighting') ? submitted?.standardLighting : undefined;
   const temporalTarget = want('temporalTarget') ? viewTemporalTarget(inspected) : undefined;
   const motionBlur = want('motionBlur') ? viewMotionBlur(inspected) : undefined;
+  const depthOfField = want('depthOfField') ? viewDepthOfField(inspected) : undefined;
   const transmission = want('transmission') ? viewTransmission(inspected) : undefined;
   return {
     ...(want('directionalShadow')
       ? { directionalShadow: projectDirectionalReceiver(inspected) }
       : {}),
-    ...(!deviceLost && want('viewConfiguration') && submitted?.viewConfiguration !== undefined
-      ? {
-          viewConfiguration: {
-            requested: { ...submitted.viewConfiguration.requested },
-            effective: { ...submitted.viewConfiguration.effective },
-          },
-        }
-      : {}),
+    ...(!deviceLost && want('viewConfiguration') ? projectViewConfiguration(inspected) : {}),
     ...(want('shadowRaster') ? { shadowRaster: inspected.frameState.shadowRaster.inspect() } : {}),
     ...(temporalTarget === undefined ? {} : { temporalTarget: Object.freeze(temporalTarget) }),
     ...(motionBlur === undefined ? {} : { motionBlur: Object.freeze(motionBlur) }),
-    ...(want('depthOfField') ? dofInspection(viewDepthOfField(inspected)) : {}),
-    ...projectLodInspection(inspected, fields),
+    ...(depthOfField === undefined ? {} : { depthOfField: Object.freeze(depthOfField) }),
+    ...(inspected.lod.cell !== undefined && want('lodOcclusion')
+      ? { lodOcclusion: Object.freeze(inspected.lod.cell.value()) }
+      : {}),
     ...(transmission === undefined ? {} : { transmission }),
     ...(standardLighting === undefined ? {} : { standardLighting }),
     ...(submitted?.capsuleShadow === undefined ? {} : { capsuleShadow: submitted.capsuleShadow }),
     ...(submitted?.transparency === undefined ? {} : { transparency: submitted.transparency }),
   };
+}
+
+function projectViewConfiguration(owner: ViewSettlementOwner) {
+  const config = owner.frameState.submittedInspection?.viewConfiguration;
+  return config === undefined
+    ? {}
+    : {
+        viewConfiguration: {
+          requested: { ...config.requested },
+          effective: { ...config.effective },
+        },
+      };
 }
 
 function projectDirectionalReceiver(inspected: ViewSettlementOwner) {
@@ -370,88 +359,10 @@ function projectDirectionalReceiver(inspected: ViewSettlementOwner) {
   return receiver === undefined ? shadow : { ...shadow, forwardReceiver: receiver };
 }
 
-function projectViewBindingInspection(
-  inspected: ViewSettlementOwner,
-  fields: readonly (keyof RenderInspection)[] | undefined,
-  want: ViewInspectionWant,
-) {
+function projectViewBindingInspection(inspected: ViewSettlementOwner, want: ViewInspectionWant) {
   return {
-    ...projectMaterialBindingInspection(inspected, fields),
-    ...(want('bindGroupCounts')
+    ...(want('meshMaterialBindings')
       ? {
-          bindGroupCounts: Object.freeze({
-            createBindGroup: inspected.recorded.bindGroups.createBindGroup,
-            keys: Object.freeze([...inspected.recorded.bindGroups.keys]),
-          }),
-        }
-      : {}),
-  };
-}
-
-function projectViewCounterInspection(
-  inspected: ViewSettlementOwner,
-  fields: readonly (keyof RenderInspection)[] | undefined,
-) {
-  return {
-    ...(fields?.includes('frustumStats') === false
-      ? {}
-      : { frustumStats: Object.freeze({ ...inspected.recorded.frustum }) }),
-    ...(fields?.includes('visibilityStats') === false
-      ? {}
-      : { visibilityStats: Object.freeze({ ...inspected.recorded.visibility }) }),
-  };
-}
-
-function projectInstanceCollectionInspection(
-  inspected: ViewSettlementOwner,
-  fields: readonly (keyof RenderInspection)[] | undefined,
-) {
-  return {
-    ...(fields !== undefined && !fields.includes('instanceCollections')
-      ? {}
-      : {
-          instanceCollections: Object.freeze(
-            viewInstanceCollections(inspected).map((collection) =>
-              Object.freeze({
-                ...collection,
-                uploadRanges: Object.freeze(
-                  collection.uploadRanges.map((range) => Object.freeze({ ...range })),
-                ),
-                ...(collection.error === undefined
-                  ? {}
-                  : {
-                      error: Object.freeze({
-                        ...collection.error,
-                        detail: Object.freeze({ ...collection.error.detail }),
-                      }),
-                    }),
-              }),
-            ),
-          ),
-        }),
-  };
-}
-
-function projectLodInspection(
-  inspected: ViewSettlementOwner,
-  fields: readonly (keyof RenderInspection)[] | undefined,
-) {
-  return {
-    ...(inspected.lod.cell === undefined ||
-    (fields !== undefined && !fields.includes('lodOcclusion'))
-      ? {}
-      : { lodOcclusion: Object.freeze(inspected.lod.cell.value()) }),
-  };
-}
-
-function projectMaterialBindingInspection(
-  inspected: ViewSettlementOwner,
-  fields: readonly (keyof RenderInspection)[] | undefined,
-) {
-  return {
-    ...(fields !== undefined && !fields.includes('meshMaterialBindings')
-      ? {}
-      : {
           meshMaterialBindings: Object.freeze(
             viewMeshMaterialBindings(inspected).map((observation) =>
               Object.freeze({
@@ -465,7 +376,16 @@ function projectMaterialBindingInspection(
               }),
             ),
           ),
-        }),
+        }
+      : {}),
+    ...(want('bindGroupCounts')
+      ? {
+          bindGroupCounts: Object.freeze({
+            createBindGroup: inspected.recorded.bindGroups.createBindGroup,
+            keys: Object.freeze([...inspected.recorded.bindGroups.keys]),
+          }),
+        }
+      : {}),
   };
 }
 
@@ -479,13 +399,16 @@ export function projectRendererOutputObservationInspection(input: {
   readonly resourceStats: NonNullable<RenderInspection['observation']['resourceStats']>;
 }) {
   const { observationId, frameId, outputInspection } = input;
+  const frozenColor =
+    outputInspection.standardOutputColor === undefined
+      ? {}
+      : { standardOutputColor: Object.freeze({ ...outputInspection.standardOutputColor }) };
+  const passNames = Object.freeze([...outputInspection.graphPassNames]);
   return {
     output: Object.freeze({
       ...outputInspection,
-      graphPassNames: Object.freeze([...outputInspection.graphPassNames]),
-      ...(outputInspection.standardOutputColor === undefined
-        ? {}
-        : { standardOutputColor: Object.freeze({ ...outputInspection.standardOutputColor }) }),
+      graphPassNames: passNames,
+      ...frozenColor,
     }),
     observation: Object.freeze({
       observationId,
@@ -495,18 +418,9 @@ export function projectRendererOutputObservationInspection(input: {
         ? {}
         : { surfaceProfile: outputInspection.surfaceProfile }),
       rgba16floatRenderable: input.rgba16floatRenderable,
-      passNames: Object.freeze([...outputInspection.graphPassNames]),
-      ...(outputInspection.standardOutputColor === undefined
-        ? {}
-        : { standardOutputColor: Object.freeze({ ...outputInspection.standardOutputColor }) }),
-      resourceStats: Object.freeze({
-        allocationCount: input.resourceStats.allocationCount,
-        liveCount: input.resourceStats.liveCount,
-        peakLiveCount: input.resourceStats.peakLiveCount,
-        mapCount: input.resourceStats.mapCount,
-        readbackCount: input.resourceStats.readbackCount,
-        liveByteLength: input.resourceStats.liveByteLength,
-      }),
+      passNames,
+      ...frozenColor,
+      resourceStats: Object.freeze({ ...input.resourceStats }),
     }),
   };
 }
@@ -527,11 +441,7 @@ export function projectRendererOutputFields(
 ) {
   return projectRendererOutputObservationInspection({
     observationId: `${STANDARD_OUTPUT_TRANSFORM_FEATURE_ID}:frame-${input.frameId}`,
-    frameId: input.frameId,
-    antialias: input.antialias,
-    outputInspection: input.outputInspection,
-    rgba16floatRenderable: input.rgba16floatRenderable,
-    resourceStats: input.resourceStats,
+    ...input,
   });
 }
 
@@ -589,11 +499,10 @@ export function createPipelineLibraryCollection(buildDevice: () => RhiDevice) {
         collection = undefined;
       } else if (requested === true && !active(device)) {
         if (device.pipelineLibrary?.collect === undefined)
-          throw new RhiError({
-            code: 'feature-not-enabled',
-            expected: 'pipeline library route collection',
-            hint: 'Use a backend supporting explicit route retention.',
-          });
+          throw RhiError.featureNotEnabled(
+            'pipeline library route collection',
+            'Use a backend supporting explicit route retention.',
+          );
         collection?.dispose();
         const retention = device.pipelineLibrary.collect();
         const child = deviceScope.createChild('pipeline-library-route');
@@ -641,11 +550,10 @@ export function exportPipelineLibraryForInspection(
     options.pipelineLibraryRequestedOnly === true ? { requestedOnly: true } : undefined,
   );
   if (exported === undefined)
-    throw new RhiError({
-      code: 'feature-not-enabled',
-      expected: 'backend pipeline library support',
-      hint: 'select WebGPU for pipeline recipe collection',
-    });
+    throw RhiError.featureNotEnabled(
+      'backend pipeline library support',
+      'select WebGPU for pipeline recipe collection',
+    );
   if (exported.ok === false) throw exported.error;
   return exported;
 }

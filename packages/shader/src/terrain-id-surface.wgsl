@@ -35,6 +35,11 @@ fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
       }
     }
   }
+  // ID-encoded layers share one repeat period.
+  let frequency = material.terrainLayerFrequencies.x;
+  let layerUv = input.positionOS.xz * frequency;
+  let ddx = dpdx(layerUv);
+  let ddy = dpdy(layerUv);
   var color = vec4<f32>(0.0);
   var normal = vec3<f32>(0.0);
   var orm = vec3<f32>(0.0);
@@ -47,7 +52,7 @@ fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
       normal += vec3<f32>(0.0,0.0,1.0)*weight;
       orm += vec3<f32>(1.0,0.5,0.0)*weight;
     } else {
-      let layer = terrain_layer(i32(ids[slot]),input);
+      let layer = terrain_layer(i32(ids[slot]), layerUv, ddx, ddy);
       color += layer.color*weight;
       normal += layer.normalHeight.xyz*weight;
       orm += layer.orm*weight;

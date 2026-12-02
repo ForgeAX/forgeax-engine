@@ -983,7 +983,7 @@ describe('SDK verifier template contract', () => {
     expect(importers).toContain('importers: readonly Importer[] = DEFAULT_IMPORTERS');
     expect(host).toContain('const importerSession = createSessionImporters();');
     expect(host).toContain('importers: [...importerSession.importers, ...cookerSession.importers]');
-    expect(host).toContain('await importerSession.dispose();');
+    expect(host).toContain('importerSession.dispose()');
     expect(host).toContain('disposePreparation = disposeSession;');
     expect(host).toContain('await disposeSession();');
     expect(importers).toContain("import { createUiImporter } from '@forgeax/engine-ui/importer';");

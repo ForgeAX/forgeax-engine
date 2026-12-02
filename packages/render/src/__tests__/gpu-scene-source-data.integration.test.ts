@@ -6,8 +6,8 @@ import {
   GPU_SCENE_PRIMITIVE_MOTION_INVALID,
   GPU_SCENE_PRIMITIVE_NO_SHADOW_RECEIVE,
   GpuScene,
+  PrimitiveAllocations,
 } from '../gpu-scene';
-import { PrimitiveAllocations } from '../gpu-scene-allocations';
 import type { GpuSceneCapacityPreparation } from '../gpu-scene-capacity';
 import type { GpuSceneInputPreparation } from '../gpu-scene-inputs';
 import { GPU_SCENE_LAYOUTS, gpuSceneFieldOffset } from '../gpu-scene-schema';

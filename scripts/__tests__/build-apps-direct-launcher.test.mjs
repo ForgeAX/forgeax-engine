@@ -112,7 +112,7 @@ test('rejects an app build script outside the canonical fleet contract', () => {
   assert.throws(
     () =>
       validateCanonicalAppBuild({ manifest: { name: '@fixture/app', scripts: { build: 'true' } } }),
-    /unsupported build script for @fixture\/app: expected "vite build" or "node \.\.\/\.\.\/\.\.\/scripts\/vite-app\.mjs build", received "true"/,
+    /unsupported build script for @fixture\/app: expected "vite build", "node \.\.\/\.\.\/\.\.\/scripts\/vite-app\.mjs build" or a ForgeAX project build, received "true"/,
   );
 });
 
@@ -162,6 +162,22 @@ test('launches the cloud project through its installed Engine CLI and preserves 
     invocation.options.env.FORGEAX_SHARED_APP_INPUTS_MANIFEST,
     '/tmp/shared/manifest.json',
   );
+});
+
+test('standard project builds inherit the caller worker policy and produce a full release', () => {
+  const app = appPackages(repoRoot).find(
+    ({ manifest }) => manifest.name === '@forgeax/app-showcase-tide-gate-09',
+  );
+  assert.ok(app);
+  assert.equal(appBuildOutputMode(app, true), 'full');
+  for (const baseEnv of [{}, { FORGEAX_EXECUTION_WORKERS: '{"render":true}' }]) {
+    const invocation = createAppBuildInvocation({ app, baseEnv });
+    assert.deepEqual(invocation.args.slice(1), ['project', 'build']);
+    assert.equal(
+      invocation.options.env.FORGEAX_EXECUTION_WORKERS,
+      baseEnv.FORGEAX_EXECUTION_WORKERS,
+    );
+  }
 });
 
 test('prebuild invocation preserves the package lifecycle before direct Vite builds', () => {

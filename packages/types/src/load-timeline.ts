@@ -13,7 +13,13 @@
  * marks; records never store a phase they could be assigned from their time.
  */
 
-import { type LoadChannel, loadChannelConstructor } from './load-channel.js';
+import {
+  isPageRealm,
+  type LoadChannel,
+  loadChannelConstructor,
+  openLoadChannel,
+  randomRealmId,
+} from './load-channel.js';
 import { loadProgressScope } from './load-progress.js';
 
 /** Stable record categories. `mark` is an instant; every other kind is a span. */
@@ -90,12 +96,8 @@ function now(): number {
   return performance === undefined ? Date.now() : performance.timeOrigin + performance.now();
 }
 
-function randomId(): string {
-  return Math.random().toString(36).slice(2, 10);
-}
-
 function defaultRealm(): string {
-  if (typeof (globalThis as { document?: unknown }).document === 'object') return 'main';
+  if (isPageRealm()) return 'main';
   const name = (globalThis as { name?: unknown }).name;
   return typeof name === 'string' && name.length > 0 ? name : 'worker';
 }
@@ -104,7 +106,7 @@ function buffer(): RealmBuffer {
   // One buffer per realm even when bundlers duplicate this module.
   let current = scope.__forgeaxLoadTimelineBuffer;
   if (current === undefined) {
-    current = { realm: defaultRealm(), id: randomId(), records: [], dropped: 0 };
+    current = { realm: defaultRealm(), id: randomRealmId(8), records: [], dropped: 0 };
     scope.__forgeaxLoadTimelineBuffer = current;
     // Inspection surface for browser automation and version-independent game marks.
     scope[GLOBAL_KEY] ??= {
@@ -124,25 +126,15 @@ function buffer(): RealmBuffer {
 }
 
 function listen(target: RealmBuffer, page: string): void {
-  const Channel = loadChannelConstructor();
-  if (Channel === undefined) return;
-  try {
-    const channel = new Channel(CHANNEL + page);
-    channel.unref?.();
-    channel.onmessage = (event) => {
-      const request = event.data as CollectRequest | undefined;
-      if (request?.type !== 'collect' || request.from === target.id) return;
-      const reply: CollectReply = {
-        type: 'snapshot',
-        id: request.id,
-        snapshot: snapshotLoadTimeline(),
-      };
-      channel.postMessage(reply);
-    };
-    target.channel = channel;
-  } catch {
-    // A realm without a usable channel still serves its own snapshot.
-  }
+  target.channel = openLoadChannel(CHANNEL + page, (data, channel) => {
+    const request = data as CollectRequest | undefined;
+    if (request?.type !== 'collect' || request.from === target.id) return;
+    channel.postMessage({
+      type: 'snapshot',
+      id: request.id,
+      snapshot: snapshotLoadTimeline(),
+    } satisfies CollectReply);
+  });
 }
 
 /** Append one completed record. Never throws; a full buffer counts drops. */
@@ -232,7 +224,7 @@ export async function collectLoadTimeline(
   const Channel = loadChannelConstructor();
   const page = buffer().scope;
   if (Channel !== undefined && page !== undefined && timeoutMs > 0) {
-    const id = randomId();
+    const id = randomRealmId(8);
     const channel = new Channel(CHANNEL + page);
     try {
       channel.onmessage = (event) => {

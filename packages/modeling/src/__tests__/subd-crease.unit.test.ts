@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { CREASE_INFINITE, edgeSharpness, flagSharpness, markCrease, withCrease } from '../crease';
+import { CREASE_INFINITE, edgeSharpness, flagSharpness, withCrease } from '../crease';
 import { EDGE_SHARP, type EditMesh } from '../mesh';
 import { model } from '../model';
-import { sel } from '../selectors';
+import { Selector, sel } from '../selectors';
 import { type LimitSurface, subdivisionLimit } from '../subd-limit';
 import { subdivide } from '../subdivide';
 
@@ -146,21 +146,21 @@ describe('authoring API', () => {
   it('quantizes to quarter steps, rejects negatives, clears with 0', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
-    const e = m.editMesh.edges().slice(0, 2);
-    const diag: never[] = [];
-    expect(markCrease(m.editMesh, e, 1.5, diag).ok).toBe(true);
-    expect(flagSharpness(m.editMesh.eFlags[e[0] as number] as number)).toBe(1.5);
-    expect(edgeSharpness(m.editMesh, e[0] as number)).toBe(1.5);
-    expect(markCrease(m.editMesh, e, -1, diag).ok).toBe(false);
-    expect(markCrease(m.editMesh, e, Number.NaN, diag).ok).toBe(false);
-    expect(markCrease(m.editMesh, e, 0, diag).ok).toBe(true);
-    expect(edgeSharpness(m.editMesh, e[0] as number)).toBe(0);
+    const pair = new Selector('edge', 'the first two edges', (mesh) => mesh.edges().slice(0, 2));
+    expect(m.markCrease(pair, 1.5).roles.edges).toBe(2);
+    const edge = m.editMesh.edges()[0] as number;
+    expect(flagSharpness(m.editMesh.eFlags[edge] as number)).toBe(1.5);
+    expect(edgeSharpness(m.editMesh, edge)).toBe(1.5);
+    expect(m.markCrease(pair, 0).status).toBe('ok');
+    expect(edgeSharpness(m.editMesh, edge)).toBe(0);
     expect(flagSharpness(withCrease(0, CREASE_INFINITE))).toBe(Infinity);
-    const r = m.markCrease(sel.edges.all(), 2);
-    expect(r.status).toBe('ok');
-    const clean = model();
-    clean.box({ size: [1, 1, 1] });
-    expect(clean.markCrease(sel.edges.all(), -2).error?.code).toBe('model-invalid-argument');
+    expect(m.markCrease(sel.edges.all(), 2).status).toBe('ok');
+    for (const invalid of [-1, Number.NaN, -2]) {
+      const clean = model();
+      clean.box({ size: [1, 1, 1] });
+      expect(clean.markCrease(sel.edges.all(), invalid).error?.code).toBe('model-invalid-argument');
+      clean.dispose();
+    }
     expect(m.markSharp(sel.edges.all(), false).status).toBe('ok');
     expect(m.editMesh.edges().map((x) => m.editMesh.eFlags[x])).toEqual(
       m.editMesh.edges().map(() => 0),

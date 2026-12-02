@@ -1,5 +1,6 @@
 import { readFile, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { AssetGuid, PackageId } from '@forgeax/engine-pack';
 import { startVitest } from 'vitest/node';
 import {
   createZip,
@@ -24,7 +25,6 @@ import {
 import { installedProjectSkillDirectories } from './skill-install.js';
 import { completeCommand, failCommand } from './types.js';
 
-export { assetGuidCommand } from './asset-guid.js';
 export {
   assetAddCommand,
   assetInspectCommand,
@@ -41,11 +41,7 @@ export {
   engineUnlinkCommand,
   engineUseLocalCommand,
 } from './engine-binding.js';
-export {
-  pluginCreateCommand,
-  pluginInspectCommand,
-  pluginRootCommand,
-} from './plugin-authoring.js';
+export * from './plugin-authoring.js';
 export { projectLintCommand } from './project/lint.js';
 export { createCliRhiDebugOperationContext } from './rhi-debug/cli-context.js';
 export { sdkInstallCommand } from './sdk-install.js';
@@ -97,18 +93,15 @@ function packageOutput(
       : `release/${releaseSlug(facts.name)}-web.zip`;
   const output = resolve(facts.root, options.output ?? defaultOutput);
   const expectedSuffix = format === 'single-html' ? '.html' : '.zip';
-  if (!output.toLowerCase().endsWith(expectedSuffix)) {
-    return packageOutputError(output, format);
-  }
+  if (!output.toLowerCase().endsWith(expectedSuffix)) return packageOutputError(output, format);
   const distRoot = resolve(facts.root, 'dist');
-  if (isFilesystemPathWithin(distRoot, output)) {
+  if (isFilesystemPathWithin(distRoot, output))
     return failCommand(
       'release-output-inside-dist',
       'the release artifact to live outside the derived dist directory',
       'Use --output release/<game>-web.zip or release/<game>-offline.html.',
       { output, distRoot, format },
     );
-  }
   return { ok: true, value: { format, output, distRoot } };
 }
 
@@ -127,25 +120,23 @@ function invalidPackageOptions(options: PackageOptions): CommandResult<never> | 
     options.signIdentity,
     options.notaryKeychainProfile,
   ];
-  if (options.format !== 'native' && nativeOptions.some((value) => value !== undefined)) {
+  if (options.format !== 'native' && nativeOptions.some((value) => value !== undefined))
     return failCommand(
       'package-options-invalid',
       'native installer options only with the native format',
       'Use --format native with --platform windows, macos, android, or ios.',
       {},
     );
-  }
   if (
     (options.format !== 'tauri' && options.prepareOnly !== undefined) ||
     (options.format !== 'tauri' && options.format !== 'native' && options.platform !== undefined)
-  ) {
+  )
     return failCommand(
       'package-options-invalid',
       'platform and prepareOnly only with the tauri format',
       'Use --format tauri --platform windows|macos|linux|android|ios.',
       {},
     );
-  }
   return undefined;
 }
 
@@ -293,24 +284,22 @@ export async function testCommand(
       undefined,
       { stdout: process.stderr, stderr: process.stderr },
     );
-    if (context === undefined) {
+    if (context === undefined)
       return failCommand(
         'test-runner-unavailable',
         'Vitest to create a project test context',
         'Inspect the project test configuration.',
         { root: facts.value.root },
       );
-    }
     const failed = context.state.getFiles().filter((file) => file.result?.state === 'fail');
     await context.close();
-    if (failed.length > 0) {
+    if (failed.length > 0)
       return failCommand(
         'project-tests-failed',
         'all project tests to pass',
         'Repair the failing game test before building a release.',
         { files: failed.map((file) => file.filepath) },
       );
-    }
     return { ok: true, value: { root: facts.value.root } };
   } catch (cause) {
     return { ok: false, error: commandError(cause, 'project-tests-failed') };
@@ -319,4 +308,44 @@ export async function testCommand(
 
 async function packageDocumentList(format: string, root: string) {
   return format === 'web-zip' ? readGamePackageDocuments(root) : { ok: true as const, value: [] };
+}
+
+/** Derive the stable AssetGuid of a Pack subject: UUIDv5 of sourceKey in packageId namespace. */
+export async function assetGuidCommand(
+  options: { readonly packageId?: string; readonly key?: string } & Record<string, unknown> = {},
+): Promise<CommandResult<{ packageId: string; key: string; guid: string }>> {
+  const { packageId, key } = options;
+  if (typeof packageId !== 'string' || typeof key !== 'string')
+    return failCommand(
+      'asset-guid-arguments-missing',
+      'forgeax asset guid <packageId> <key>',
+      'Pass the Pack package id (dash-form UUID) and the asset sourceKey, for example material/punk-smoke.',
+      {},
+    );
+  const parsed = PackageId.parse(packageId);
+  if (!parsed.ok)
+    return failCommand(
+      'asset-guid-package-id-invalid',
+      '36-char RFC 4122 dash-form package id',
+      'Copy packageId from the .pack.json or pack.ts definition.',
+      { packageId },
+    );
+  try {
+    return {
+      ok: true,
+      value: {
+        packageId: PackageId.format(parsed.value),
+        key,
+        guid: AssetGuid.format(AssetGuid.derive(parsed.value, key)),
+      },
+    };
+  } catch (cause) {
+    const f = cause as { code?: string; expected?: string; hint?: string };
+    return failCommand(
+      f.code ?? 'asset-guid-key-invalid',
+      f.expected ?? 'a lower-case "/"-separated sourceKey',
+      f.hint ?? 'Use lower-case segments of a-z, 0-9, ".", "_" or "-".',
+      { key },
+    );
+  }
 }

@@ -6,6 +6,7 @@ import {
   CULL_FLAG_INCLUDE_SHADOW_ONLY,
   type FrameSubmitReceipt,
   type KernelAssetApi,
+  type KernelCullParams,
   type KernelMaterialDesc,
   type KernelReadbackResult,
   type KernelSamplerDesc,
@@ -26,10 +27,8 @@ import type {
   BufferId,
   CullId,
   DynamicTextureId,
-  LightId,
   MaterialId,
   MeshId,
-  RenderObjectId,
   SamplerId,
   ShaderProgramId,
   TextureId,
@@ -40,25 +39,19 @@ import {
   RENDER_STATE_ADDITIVE_BLEND,
   RENDER_STATE_ALPHA_BLEND,
   RENDER_STATE_CULL_BACK,
+  RENDER_STATE_CULL_FRONT,
   RENDER_STATE_CULL_NONE,
   RENDER_STATE_DEPTH_LESS_EQUAL,
   RENDER_STATE_DEPTH_WRITE,
 } from '../pso-key.js';
+import { KernelScenePublication, SCENE_DELTA_HEADER_BYTES } from '../scene-delta.js';
+import { KernelSceneObjects, quantizeDistSqU16, sceneObjectFlags } from '../scene-objects.js';
 import {
-  DELTA_FLAG_BASELINE,
-  LIGHT_KIND_DIRECTIONAL,
-  LIGHT_KIND_POINT,
-  LIGHT_KIND_SPOT,
-  type LightInput,
-  OBJ_FLAG_CAST_SHADOW,
-  OBJ_FLAG_FRUSTUM_CULLED,
-  OBJ_FLAG_MASKED,
-  OBJ_FLAG_RECEIVE_SHADOW,
-  OBJ_FLAG_TRANSPARENT,
-  OBJ_FLAG_VISIBLE,
-  type SceneDeltaWriter,
-  type UpsertObjectInput,
-} from '../scene-delta.js';
+  type BloomBlurUboBank,
+  createBloomBlurUboBank,
+  updateBloomBlurStepSizes,
+} from './bloom-kernels.js';
+import { BuiltinResources, RENDER_ENTRY_POINTS } from './builtin-resources.js';
 import {
   computeInterleavedBounds,
   kernelMat4Invert,
@@ -67,6 +60,7 @@ import {
   kernelMat4Ortho,
   kernelMat4Perspective,
 } from './math.js';
+import { packTonemapOutputUbo, TONEMAP_OUTPUT_UBO_FLOATS } from './output-effects.js';
 import {
   KERNEL_VERTEX_LAYOUT_DEBUG_LINES,
   KERNEL_VERTEX_LAYOUT_SKINNED,
@@ -90,35 +84,41 @@ import {
   WGSL_KERNEL_TONEMAP_OUTPUT,
   WGSL_KERNEL_UI_LAYER_OVERLAY,
   WGSL_KERNEL_UI_OVERLAY,
+  WGSL_KERNEL_UI_OVERLAY_STRAIGHT,
   WGSL_KERNEL_UNIFORM_PBR,
 } from './shaders.js';
+import { fogModeToCode, KernelViewUniform, writeKernelMaterialUniform } from './shared-shaders.js';
 import {
   createKernelStandardPipeline,
   type KernelStandardGraphTopology,
 } from './standard-graph.js';
+import { KernelStandardRecoveryStore } from './standard-recovery.js';
 import type {
   KernelResourceKey,
   KernelStandardCameraInput,
   KernelStandardCustomShaderOptions,
   KernelStandardExternalSceneFrameInput,
-  KernelStandardFogInput,
   KernelStandardFrameInput,
+  KernelStandardIncrementalFrameInput,
   KernelStandardLightInput,
   KernelStandardMaterialInput,
   KernelStandardMeshInput,
   KernelStandardPipelineFrame,
+  KernelStandardPointShadowState,
   KernelStandardRendererOptions,
   KernelStandardRenderObjectInput,
   KernelStandardSceneStats,
   KernelStandardShadowAtlasState,
   KernelStandardTextureInput,
+  KernelStandardWitnessFrameResult,
   KernelTonemapMode,
   KernelUniformFallbackDraw,
 } from './types.js';
 
-const VIEW_UBO_BYTES = 560;
+const MAX_KERNEL_LIGHTS = 48;
+const VIEW_UBO_BYTES = 1392;
 const SHADOW_VIEW_UBO_BYTES = 128;
-const MATERIAL_UBO_FLOATS = 16;
+const MATERIAL_UBO_FLOATS = 24;
 const GPU_USAGE_VERTEX = 0x20;
 const GPU_USAGE_COPY_DST = 0x08;
 const GPU_TEX_COPY_DST = 0x02;
@@ -146,12 +146,15 @@ interface CachedMeshRecord {
     readonly firstVertex: number;
     readonly vertexCount: number;
   }[];
-  readonly boundsMin: readonly [number, number, number];
-  readonly boundsMax: readonly [number, number, number];
+  boundsMin: readonly [number, number, number];
+  boundsMax: readonly [number, number, number];
 }
 
 interface CachedMaterialRecord {
-  readonly materialId: MaterialId;
+  materialId: MaterialId;
+  skinnedMaterialId?: MaterialId | undefined;
+  input: KernelStandardMaterialInput;
+  params: Float32Array;
   readonly transparent: boolean;
   readonly masked: boolean;
   readonly unlit: boolean;
@@ -164,16 +167,11 @@ interface CachedMaterialRecord {
   readonly baseColorTexId: TextureId | undefined;
 }
 
-interface TrackedObjectState {
-  readonly objectId: RenderObjectId;
-  meshId: MeshId;
-  submeshIndex: number;
-  materialId: MaterialId;
-  layerMask: number;
-  flags: number;
-  queue: number;
-  skinSlot: number;
-  readonly worldMatrix: Float32Array;
+interface CachedCustomShaderRecord {
+  shaderId: ShaderProgramId;
+  readonly skinned: boolean;
+  code: string;
+  options: KernelStandardCustomShaderOptions;
 }
 
 function resolveSupportsScene4Bgl(kernel: RenderKernelExecutionTarget): boolean {
@@ -197,51 +195,144 @@ function tonemapModeToCode(mode: KernelTonemapMode | undefined): number {
   }
 }
 
-function fogModeToCode(mode: KernelStandardFogInput['mode'] | undefined): number {
-  if (mode === 'exp') return 1;
-  if (mode === 'exp2') return 2;
-  if (mode === 'linear') return 3;
-  return 0;
+const DEFAULT_SKY = [0.2, 0.22, 0.25] as const;
+const DEFAULT_GROUND = [0.1, 0.1, 0.12] as const;
+const MAX_SHADOW_SLOTS = 10;
+
+const POINT_CUBE_FACES: readonly {
+  readonly dir: readonly [number, number, number];
+  readonly up: readonly [number, number, number];
+}[] = [
+  { dir: [1, 0, 0], up: [0, 1, 0] },
+  { dir: [-1, 0, 0], up: [0, 1, 0] },
+  { dir: [0, 1, 0], up: [0, 0, 1] },
+  { dir: [0, -1, 0], up: [0, 0, -1] },
+  { dir: [0, 0, 1], up: [0, 1, 0] },
+  { dir: [0, 0, -1], up: [0, 1, 0] },
+];
+
+interface ShadowAtlasLayout {
+  readonly cols: number;
+  readonly rows: number;
+  readonly tileDim: number;
+  readonly width: number;
+  readonly height: number;
 }
 
-function writeMaterialUbo(
-  out: Float32Array,
-  input: KernelStandardMaterialInput,
-  hasNormalMap: boolean,
-): void {
-  const transparent =
-    input.transparent === true || input.alphaMode === 'blend' || input.additive === true;
-  const masked = input.alphaMode === 'mask';
-  const unlit = input.unlit === true;
-  const flipY = input.flipYBaseColor === true;
-  out[0] = input.baseColor[0];
-  out[1] = input.baseColor[1];
-  out[2] = input.baseColor[2];
-  out[3] = input.baseColor[3];
-  out[4] = input.roughness ?? 0.5;
-  out[5] = input.metallic ?? 0.0;
-  out[6] = input.alphaCutoff ?? 0.5;
-  out[7] =
-    (transparent ? 1 : 0) |
-    (masked ? 2 : 0) |
-    (hasNormalMap ? 4 : 0) |
-    (unlit ? 8 : 0) |
-    (flipY ? 16 : 0);
-  out[8] = input.emissive?.[0] ?? 0;
-  out[9] = input.emissive?.[1] ?? 0;
-  out[10] = input.emissive?.[2] ?? 0;
-  out[11] = input.occlusionStrength ?? 1.0;
-  out[12] = input.normalScale ?? 1.0;
-  out[13] = 0;
-  out[14] = 0;
-  out[15] = 0;
-}
-
-function matsDiffer(a: Float32Array, b: Float32Array): boolean {
-  for (let i = 0; i < 16; i++) {
-    if (a[i] !== b[i]) return true;
+function computeShadowAtlasLayout(
+  totalSlots: number,
+  hasPointShadow: boolean,
+  baseShadowMapSize: number,
+): ShadowAtlasLayout {
+  if (!hasPointShadow) {
+    if (totalSlots <= 1) {
+      return {
+        cols: 1,
+        rows: 1,
+        tileDim: baseShadowMapSize,
+        width: baseShadowMapSize,
+        height: baseShadowMapSize,
+      };
+    }
+    return {
+      cols: 2,
+      rows: 2,
+      tileDim: baseShadowMapSize,
+      width: baseShadowMapSize * 2,
+      height: baseShadowMapSize * 2,
+    };
   }
-  return false;
+  const tileDim = Math.min(baseShadowMapSize, 512);
+  if (totalSlots <= 6) {
+    return { cols: 3, rows: 2, tileDim, width: tileDim * 3, height: tileDim * 2 };
+  }
+  if (totalSlots <= 8) {
+    return { cols: 4, rows: 2, tileDim, width: tileDim * 4, height: tileDim * 2 };
+  }
+  return { cols: 4, rows: 3, tileDim, width: tileDim * 4, height: tileDim * 3 };
+}
+
+function packLightExtraUniforms(
+  f: Float32Array,
+  lights: readonly KernelStandardLightInput[],
+  pointShadow: KernelStandardPointShadowState | undefined,
+): void {
+  const lightCount = Math.min(lights.length, MAX_KERNEL_LIGHTS);
+  for (let i = 0; i < lightCount; i++) {
+    const l = lights[i] as KernelStandardLightInput;
+    const base = 140 + i * 4;
+    if (l.kind === 'point') {
+      if (pointShadow !== undefined && i === pointShadow.lightIndex) {
+        f[base] = pointShadow.baseSlot;
+        f[base + 1] = l.decay ?? 2.0;
+        f[base + 2] = pointShadow.near;
+        f[base + 3] = pointShadow.far;
+      } else {
+        f[base] = -1;
+        f[base + 1] = l.decay ?? 2.0;
+        f[base + 2] = 0;
+        f[base + 3] = 0;
+      }
+      continue;
+    }
+    const outerCos = l.outerConeCos ?? 0.5;
+    f[base] =
+      l.innerConeCos !== undefined
+        ? Math.max(outerCos, Math.min(1.0, l.innerConeCos))
+        : Math.min(1.0, outerCos + (1.0 - outerCos) * 0.35);
+    f[base + 1] = l.decay ?? 2.0;
+  }
+}
+
+function packViewTailUniforms(
+  f: Float32Array,
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  pointShadow: KernelStandardPointShadowState | undefined,
+): void {
+  const cp = input.camera.clippingPlane;
+  if (cp !== undefined) {
+    f[132] = cp[0];
+    f[133] = cp[1];
+    f[134] = cp[2];
+    f[135] = cp[3];
+  }
+  if (input.envCubeTextureId !== undefined) {
+    f[136] = Math.max(0, input.envCubeIntensity ?? 1.0);
+    f[137] = Math.max(0, (input.envCubeMipCount ?? 1) - 1);
+  }
+  packLightExtraUniforms(f, input.lights, pointShadow);
+  const viewMatOffset = 140 + MAX_KERNEL_LIGHTS * 4;
+  if (input.camera.view !== undefined && input.camera.view.length >= 16) {
+    f.set(input.camera.view.subarray(0, 16), viewMatOffset);
+  } else {
+    f[viewMatOffset] = 1;
+    f[viewMatOffset + 5] = 1;
+    f[viewMatOffset + 10] = 1;
+    f[viewMatOffset + 15] = 1;
+  }
+}
+
+function writeMaterialUvTransform(
+  out: Float32Array,
+  uv: KernelStandardMaterialInput['uvTransform'],
+): void {
+  if (uv === undefined) {
+    out[16] = 1;
+    out[17] = 0;
+    out[18] = 0;
+    out[19] = 1;
+    out[20] = 0;
+    out[21] = 0;
+  } else {
+    out[16] = uv[0];
+    out[17] = uv[1];
+    out[18] = uv[2];
+    out[19] = uv[3];
+    out[20] = uv[4];
+    out[21] = uv[5];
+  }
+  out[22] = 0;
+  out[23] = 0;
 }
 
 function encodeFeatureTopologyKey(
@@ -254,279 +345,135 @@ function encodeFeatureTopologyKey(
   return parts.join(',');
 }
 
-function registerStandardSceneShaders(
-  assets: KernelAssetApi,
-  supports4Bgl: boolean,
-  hdrFormat: GPUTextureFormat,
-): Result<
-  {
-    readonly pbr: ShaderProgramId;
-    readonly skinnedPbr: ShaderProgramId;
-    readonly shadow: ShaderProgramId;
-    readonly skinnedShadow: ShaderProgramId;
-    readonly uniformPbrOpaque: ShaderProgramId;
-    readonly uniformPbrTransparent: ShaderProgramId;
-  },
-  KernelError
-> {
-  const pbr = supports4Bgl
-    ? assets.registerShaderProgram({
-        code: WGSL_KERNEL_4BGL_PBR,
-        vertexEntryPoint: 'vs_main',
-        fragmentEntryPoint: 'fs_main',
-        layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
-        vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
-        colorFormats: [hdrFormat],
-        depthFormat: 'depth32float',
-        label: 'standard.4bgl-pbr',
-      })
-    : ok(0 as ShaderProgramId);
-  if (!pbr.ok) return pbr;
+function standardPrograms(
+  builtin: BuiltinResources,
+  supported: boolean,
+  hdr: GPUTextureFormat,
+  output: GPUTextureFormat,
+  uiOverlayStraight: boolean,
+) {
+  const scene = (
+    code: string,
+    label: string,
+    layout = KERNEL_VERTEX_LAYOUT_STANDARD,
+    shadow = false,
+  ) =>
+    supported
+      ? builtin.scene(code, layout, label, shadow ? undefined : hdr)
+      : (0 as ShaderProgramId);
+  const primitive = (topology: 'line-list' | 'line-strip' | 'point-list', label: string) =>
+    supported
+      ? builtin.scene(
+          WGSL_KERNEL_4BGL_UNLIT_PRIMITIVE,
+          KERNEL_VERTEX_LAYOUT_STANDARD,
+          label,
+          hdr,
+          topology,
+        )
+      : (0 as ShaderProgramId);
+  const screen = (
+    code: string,
+    format: GPUTextureFormat,
+    label: string,
+    blend?: 'alpha' | 'additive',
+  ) => builtin.fullscreen(code, format, label, RENDER_ENTRY_POINTS, blend);
 
-  const skinnedPbr = supports4Bgl
-    ? assets.registerShaderProgram({
-        code: WGSL_KERNEL_4BGL_PBR_SKINNED,
-        vertexEntryPoint: 'vs_main',
-        fragmentEntryPoint: 'fs_main',
-        layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
-        vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_SKINNED,
-        colorFormats: [hdrFormat],
-        depthFormat: 'depth32float',
-        label: 'standard.4bgl-pbr-skinned',
-      })
-    : ok(0 as ShaderProgramId);
-  if (!skinnedPbr.ok) return skinnedPbr;
-
-  const shadow = supports4Bgl
-    ? assets.registerShaderProgram({
-        code: WGSL_KERNEL_SHADOW_DEPTH,
-        vertexEntryPoint: 'vs_shadow',
-        layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
-        vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
-        colorFormats: [],
-        depthFormat: 'depth32float',
-        label: 'standard.shadow',
-      })
-    : ok(0 as ShaderProgramId);
-  if (!shadow.ok) return shadow;
-
-  const skinnedShadow = supports4Bgl
-    ? assets.registerShaderProgram({
-        code: WGSL_KERNEL_SHADOW_SKINNED,
-        vertexEntryPoint: 'vs_shadow',
-        layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
-        vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_SKINNED,
-        colorFormats: [],
-        depthFormat: 'depth32float',
-        label: 'standard.shadow-skinned',
-      })
-    : ok(0 as ShaderProgramId);
-  if (!skinnedShadow.ok) return skinnedShadow;
-
-  const uniformPbrOpaque = assets.registerShaderProgram({
+  const pbr = scene(WGSL_KERNEL_4BGL_PBR, 'standard.4bgl-pbr');
+  const skinnedPbr = scene(
+    WGSL_KERNEL_4BGL_PBR_SKINNED,
+    'standard.4bgl-pbr-skinned',
+    KERNEL_VERTEX_LAYOUT_SKINNED,
+  );
+  const shadow = scene(
+    WGSL_KERNEL_SHADOW_DEPTH,
+    'standard.shadow',
+    KERNEL_VERTEX_LAYOUT_STANDARD,
+    true,
+  );
+  const skinnedShadow = scene(
+    WGSL_KERNEL_SHADOW_SKINNED,
+    'standard.shadow-skinned',
+    KERNEL_VERTEX_LAYOUT_SKINNED,
+    true,
+  );
+  const uniform = {
     code: WGSL_KERNEL_UNIFORM_PBR,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
+    ...RENDER_ENTRY_POINTS,
     layoutFamilyId: 0,
     vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
-    colorFormats: [hdrFormat],
+  };
+  const alphaState = {
+    colorTargets: [{ format: hdr, blendMode: 'alpha' as const }],
+    depthStencil: {
+      format: 'depth32float' as const,
+      depthWriteEnabled: false,
+      depthCompare: 'less-equal' as const,
+    },
+  };
+  const uniformPbrOpaque = builtin.shader({
+    ...uniform,
+    colorFormats: [hdr],
     depthFormat: 'depth32float',
     cullMode: 'back',
     label: 'standard.uniform-pbr-opaque',
   });
-  if (!uniformPbrOpaque.ok) return uniformPbrOpaque;
-
-  const uniformPbrTransparent = assets.registerShaderProgram({
-    code: WGSL_KERNEL_UNIFORM_PBR,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
-    layoutFamilyId: 0,
-    vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
-    colorTargets: [{ format: hdrFormat, blendMode: 'alpha' }],
-    depthStencil: {
-      format: 'depth32float',
-      depthWriteEnabled: false,
-      depthCompare: 'less-equal',
-    },
+  const uniformPbrTransparent = builtin.shader({
+    ...uniform,
+    ...alphaState,
     label: 'standard.uniform-pbr-transparent',
   });
-  if (!uniformPbrTransparent.ok) return uniformPbrTransparent;
-
-  return ok({
-    pbr: pbr.value,
-    skinnedPbr: skinnedPbr.value,
-    shadow: shadow.value,
-    skinnedShadow: skinnedShadow.value,
-    uniformPbrOpaque: uniformPbrOpaque.value,
-    uniformPbrTransparent: uniformPbrTransparent.value,
-  });
-}
-
-function registerStandardPostShaders(
-  assets: KernelAssetApi,
-  hdrFormat: GPUTextureFormat,
-  outputFormat: GPUTextureFormat,
-): Result<
-  {
-    readonly skybox: ShaderProgramId;
-    readonly ssao: ShaderProgramId;
-    readonly ssaoMsaa: ShaderProgramId;
-    readonly bloomExtractH: ShaderProgramId;
-    readonly bloomBlurV: ShaderProgramId;
-    readonly bloomComposite: ShaderProgramId;
-    readonly tonemapLdr: ShaderProgramId;
-    readonly tonemapOutput: ShaderProgramId;
-    readonly fxaaOutput: ShaderProgramId;
-    readonly debugLines: ShaderProgramId;
-    readonly uiOverlayOutput: ShaderProgramId;
-    readonly uiLayerOutput: ShaderProgramId;
-  },
-  KernelError
-> {
-  const skybox = assets.registerShaderProgram({
-    code: WGSL_KERNEL_SKYBOX,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
-    layoutFamilyId: 0,
-    colorFormats: [hdrFormat],
-    label: 'standard.skybox',
-  });
-  if (!skybox.ok) return skybox;
-
-  const ssao = assets.registerShaderProgram({
-    code: WGSL_KERNEL_SSAO,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
-    layoutFamilyId: 0,
-    colorFormats: [hdrFormat],
-    label: 'standard.ssao',
-  });
-  if (!ssao.ok) return ssao;
-
-  const ssaoMsaa = assets.registerShaderProgram({
-    code: WGSL_KERNEL_SSAO_MSAA,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
-    layoutFamilyId: 0,
-    colorFormats: [hdrFormat],
-    label: 'standard.ssao-msaa',
-  });
-  if (!ssaoMsaa.ok) return ssaoMsaa;
-
-  const bloomExtractH = assets.registerShaderProgram({
-    code: WGSL_KERNEL_BLOOM_EXTRACT_H,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
-    layoutFamilyId: 0,
-    colorFormats: [hdrFormat],
-    label: 'standard.bloom-extract-h',
-  });
-  if (!bloomExtractH.ok) return bloomExtractH;
-
-  const bloomBlurV = assets.registerShaderProgram({
-    code: WGSL_KERNEL_BLOOM_BLUR_V,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
-    layoutFamilyId: 0,
-    colorFormats: [hdrFormat],
-    label: 'standard.bloom-blur-v',
-  });
-  if (!bloomBlurV.ok) return bloomBlurV;
-
-  const bloomComposite = assets.registerShaderProgram({
-    code: WGSL_KERNEL_BLOOM_COMPOSITE,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
-    layoutFamilyId: 0,
-    colorFormats: [hdrFormat],
-    blendMode: 'additive',
-    label: 'standard.bloom-composite',
-  });
-  if (!bloomComposite.ok) return bloomComposite;
-
-  const tonemapLdr = assets.registerShaderProgram({
-    code: WGSL_KERNEL_TONEMAP_OUTPUT,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
-    layoutFamilyId: 0,
-    colorFormats: ['rgba8unorm'],
-    label: 'standard.tonemap-ldr',
-  });
-  if (!tonemapLdr.ok) return tonemapLdr;
-
-  const tonemapOutput = assets.registerShaderProgram({
-    code: WGSL_KERNEL_TONEMAP_OUTPUT,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
-    layoutFamilyId: 0,
-    colorFormats: [outputFormat],
-    label: 'standard.tonemap-output',
-  });
-  if (!tonemapOutput.ok) return tonemapOutput;
-
-  const fxaaOutput = assets.registerShaderProgram({
-    code: WGSL_KERNEL_FXAA,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
-    layoutFamilyId: 0,
-    colorFormats: [outputFormat],
-    label: 'standard.fxaa-output',
-  });
-  if (!fxaaOutput.ok) return fxaaOutput;
-
-  const debugLines = assets.registerShaderProgram({
-    code: WGSL_KERNEL_DEBUG_LINES,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
-    layoutFamilyId: 0,
-    vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_DEBUG_LINES,
-    colorTargets: [{ format: hdrFormat, blendMode: 'alpha' }],
-    depthStencil: {
-      format: 'depth32float',
-      depthWriteEnabled: false,
-      depthCompare: 'less-equal',
-    },
-    primitiveTopology: 'line-list',
-    label: 'standard.debug-lines',
-  });
-  if (!debugLines.ok) return debugLines;
-
-  const uiOverlayOutput = assets.registerShaderProgram({
-    code: WGSL_KERNEL_UI_OVERLAY,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
-    layoutFamilyId: 0,
-    colorFormats: [outputFormat],
-    blendMode: 'alpha',
-    label: 'standard.ui-overlay',
-  });
-  if (!uiOverlayOutput.ok) return uiOverlayOutput;
-
-  const uiLayerOutput = assets.registerShaderProgram({
-    code: WGSL_KERNEL_UI_LAYER_OVERLAY,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
-    layoutFamilyId: 0,
-    colorFormats: [outputFormat],
-    blendMode: 'alpha',
-    label: 'standard.ui-layer-overlay',
-  });
-  if (!uiLayerOutput.ok) return uiLayerOutput;
-
-  return ok({
-    skybox: skybox.value,
-    ssao: ssao.value,
-    ssaoMsaa: ssaoMsaa.value,
-    bloomExtractH: bloomExtractH.value,
-    bloomBlurV: bloomBlurV.value,
-    bloomComposite: bloomComposite.value,
-    tonemapLdr: tonemapLdr.value,
-    tonemapOutput: tonemapOutput.value,
-    fxaaOutput: fxaaOutput.value,
-    debugLines: debugLines.value,
-    uiOverlayOutput: uiOverlayOutput.value,
-    uiLayerOutput: uiLayerOutput.value,
-  });
+  const materialPrograms = {
+    pbr,
+    skinnedPbr,
+    lineList: primitive('line-list', 'standard.4bgl-line-list'),
+    lineStrip: primitive('line-strip', 'standard.4bgl-line-strip'),
+    points: primitive('point-list', 'standard.4bgl-points'),
+  };
+  const shaders = {
+    shadow,
+    skinnedShadow,
+    uniformPbrOpaque,
+    uniformPbrTransparent,
+    normalOverride: scene(WGSL_KERNEL_4BGL_NORMAL, 'standard.4bgl-normal'),
+    depthOverride: scene(WGSL_KERNEL_4BGL_DEPTH, 'standard.4bgl-depth'),
+    envBackground: screen(WGSL_KERNEL_ENV_BACKGROUND, hdr, 'standard.env-background'),
+    skybox: screen(WGSL_KERNEL_SKYBOX, hdr, 'standard.skybox'),
+    ssao: screen(WGSL_KERNEL_SSAO, hdr, 'standard.ssao'),
+    ssaoMsaa: screen(WGSL_KERNEL_SSAO_MSAA, hdr, 'standard.ssao-msaa'),
+    bloomExtractH: screen(WGSL_KERNEL_BLOOM_EXTRACT_H, hdr, 'standard.bloom-extract-h'),
+    bloomBlurV: screen(WGSL_KERNEL_BLOOM_BLUR_V, hdr, 'standard.bloom-blur-v'),
+    bloomComposite: screen(
+      WGSL_KERNEL_BLOOM_COMPOSITE,
+      hdr,
+      'standard.bloom-composite',
+      'additive',
+    ),
+    tonemapLdr: screen(WGSL_KERNEL_TONEMAP_OUTPUT, 'rgba8unorm', 'standard.tonemap-ldr'),
+    tonemapOutput: screen(WGSL_KERNEL_TONEMAP_OUTPUT, output, 'standard.tonemap-output'),
+    fxaaOutput: screen(WGSL_KERNEL_FXAA, output, 'standard.fxaa-output'),
+    debugLines: builtin.shader({
+      code: WGSL_KERNEL_DEBUG_LINES,
+      ...RENDER_ENTRY_POINTS,
+      layoutFamilyId: 0,
+      vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_DEBUG_LINES,
+      ...alphaState,
+      primitiveTopology: 'line-list',
+      label: 'standard.debug-lines',
+    }),
+    uiOverlayOutput: screen(
+      uiOverlayStraight ? WGSL_KERNEL_UI_OVERLAY_STRAIGHT : WGSL_KERNEL_UI_OVERLAY,
+      output,
+      'standard.ui-overlay',
+      'alpha',
+    ),
+    uiLayerOutput: screen(
+      WGSL_KERNEL_UI_LAYER_OVERLAY,
+      output,
+      'standard.ui-layer-overlay',
+      'alpha',
+    ),
+  };
+  return { materialPrograms, shaders: Object.freeze(shaders) };
 }
 
 function updateCachedMaterialRecord(
@@ -564,7 +511,11 @@ function computeMaterialRenderStateBits(
       : 0;
   const depthWrite = input.depthWrite !== undefined ? input.depthWrite : !transparent;
   const cullBits =
-    input.doubleSided === true || masked ? RENDER_STATE_CULL_NONE : RENDER_STATE_CULL_BACK;
+    input.cullMode === 'none' || input.doubleSided === true || masked
+      ? RENDER_STATE_CULL_NONE
+      : input.cullMode === 'front'
+        ? RENDER_STATE_CULL_FRONT
+        : RENDER_STATE_CULL_BACK;
   return (
     RENDER_STATE_DEPTH_LESS_EQUAL |
     blendBits |
@@ -573,125 +524,16 @@ function computeMaterialRenderStateBits(
   );
 }
 
-function registerStandardPrimitiveShaders(
-  assets: KernelAssetApi,
-  supports4Bgl: boolean,
-  hdrFormat: GPUTextureFormat,
-): Result<
-  {
-    readonly lineList: ShaderProgramId;
-    readonly lineStrip: ShaderProgramId;
-    readonly points: ShaderProgramId;
-    readonly normalOverride: ShaderProgramId;
-    readonly depthOverride: ShaderProgramId;
-    readonly envBackground: ShaderProgramId;
-  },
-  KernelError
-> {
-  const zero = ok(0 as ShaderProgramId);
-  const lineList = supports4Bgl
-    ? assets.registerShaderProgram({
-        code: WGSL_KERNEL_4BGL_UNLIT_PRIMITIVE,
-        vertexEntryPoint: 'vs_main',
-        fragmentEntryPoint: 'fs_main',
-        layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
-        vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
-        colorFormats: [hdrFormat],
-        depthFormat: 'depth32float',
-        primitiveTopology: 'line-list',
-        label: 'standard.4bgl-line-list',
-      })
-    : zero;
-  if (!lineList.ok) return lineList;
-
-  const lineStrip = supports4Bgl
-    ? assets.registerShaderProgram({
-        code: WGSL_KERNEL_4BGL_UNLIT_PRIMITIVE,
-        vertexEntryPoint: 'vs_main',
-        fragmentEntryPoint: 'fs_main',
-        layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
-        vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
-        colorFormats: [hdrFormat],
-        depthFormat: 'depth32float',
-        primitiveTopology: 'line-strip',
-        label: 'standard.4bgl-line-strip',
-      })
-    : zero;
-  if (!lineStrip.ok) return lineStrip;
-
-  const points = supports4Bgl
-    ? assets.registerShaderProgram({
-        code: WGSL_KERNEL_4BGL_UNLIT_PRIMITIVE,
-        vertexEntryPoint: 'vs_main',
-        fragmentEntryPoint: 'fs_main',
-        layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
-        vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
-        colorFormats: [hdrFormat],
-        depthFormat: 'depth32float',
-        primitiveTopology: 'point-list',
-        label: 'standard.4bgl-points',
-      })
-    : zero;
-  if (!points.ok) return points;
-
-  const normalOverride = supports4Bgl
-    ? assets.registerShaderProgram({
-        code: WGSL_KERNEL_4BGL_NORMAL,
-        vertexEntryPoint: 'vs_main',
-        fragmentEntryPoint: 'fs_main',
-        layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
-        vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
-        colorFormats: [hdrFormat],
-        depthFormat: 'depth32float',
-        label: 'standard.4bgl-normal',
-      })
-    : zero;
-  if (!normalOverride.ok) return normalOverride;
-
-  const depthOverride = supports4Bgl
-    ? assets.registerShaderProgram({
-        code: WGSL_KERNEL_4BGL_DEPTH,
-        vertexEntryPoint: 'vs_main',
-        fragmentEntryPoint: 'fs_main',
-        layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
-        vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
-        colorFormats: [hdrFormat],
-        depthFormat: 'depth32float',
-        label: 'standard.4bgl-depth',
-      })
-    : zero;
-  if (!depthOverride.ok) return depthOverride;
-
-  const envBackground = assets.registerShaderProgram({
-    code: WGSL_KERNEL_ENV_BACKGROUND,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
-    layoutFamilyId: 0,
-    colorFormats: [hdrFormat],
-    label: 'standard.env-background',
-  });
-  if (!envBackground.ok) return envBackground;
-
-  return ok({
-    lineList: lineList.value,
-    lineStrip: lineStrip.value,
-    points: points.value,
-    normalOverride: normalOverride.value,
-    depthOverride: depthOverride.value,
-    envBackground: envBackground.value,
-  });
-}
+type MaterialPrograms = ReturnType<typeof standardPrograms>['materialPrograms'];
+type StandardResources = ReturnType<typeof standardPrograms> & {
+  readonly postSampler: SamplerId;
+  readonly defaultWhiteTexture: TextureId;
+};
 
 function resolveMaterialShaderProgram(
   input: KernelStandardMaterialInput,
   custom: { readonly shaderId: ShaderProgramId; readonly skinned: boolean } | undefined,
-  shaders: {
-    readonly pbr: ShaderProgramId;
-    readonly skinnedPbr: ShaderProgramId;
-    readonly lineList: ShaderProgramId;
-    readonly lineStrip: ShaderProgramId;
-    readonly points: ShaderProgramId;
-  },
+  shaders: MaterialPrograms,
 ): { readonly shaderProgramId: ShaderProgramId; readonly skinned: boolean } {
   if (custom !== undefined) return { shaderProgramId: custom.shaderId, skinned: custom.skinned };
   if (input.primitiveTopology === 'line-list' && shaders.lineList !== 0) {
@@ -715,13 +557,7 @@ function resolveNewMaterialSetup(
   >,
   textures: ReadonlyMap<KernelResourceKey, TextureId>,
   samplers: ReadonlyMap<KernelResourceKey, SamplerId>,
-  shaders: {
-    readonly pbr: ShaderProgramId;
-    readonly skinnedPbr: ShaderProgramId;
-    readonly lineList: ShaderProgramId;
-    readonly lineStrip: ShaderProgramId;
-    readonly points: ShaderProgramId;
-  },
+  shaders: MaterialPrograms,
 ): {
   readonly transparent: boolean;
   readonly masked: boolean;
@@ -762,72 +598,6 @@ function resolveNewMaterialSetup(
   return { transparent, masked, unlit, skinned, queue, baseColorTexId, desc };
 }
 
-function packCascadeViewUniforms(
-  f: Float32Array,
-  cascadeVps: readonly Float32Array[],
-  cascadeCount: number,
-  maxDist: number,
-): void {
-  for (let c = 0; c < 4; c++) {
-    f.set(cascadeVps[Math.min(c, cascadeCount - 1)] as Float32Array, 16 + c * 16);
-  }
-  f[80] = maxDist * 0.25;
-  f[81] = maxDist * 0.5;
-  f[82] = maxDist * 0.75;
-  f[83] = maxDist;
-  const isTiled = cascadeCount > 1;
-  for (let c = 0; c < 4; c++) {
-    const base = 84 + c * 4;
-    f[base] = isTiled ? (c & 1) * 0.5 : 0;
-    f[base + 1] = isTiled ? ((c >> 1) & 1) * 0.5 : 0;
-    f[base + 2] = isTiled ? 0.5 : 1;
-    f[base + 3] = isTiled ? 0.5 : 1;
-  }
-}
-
-function packSkylightAndShadowMetaUniforms(
-  f: Float32Array,
-  u: Uint32Array,
-  input: Omit<KernelStandardFrameInput, 'objects'>,
-  hasShadowLight: boolean,
-  shadowLightIdx: number,
-  cascadeCount: number,
-  shadowMapSize: number,
-): void {
-  const sky = input.skylight;
-  f[104] = sky?.skyColor[0] ?? 0.2;
-  f[105] = sky?.skyColor[1] ?? 0.22;
-  f[106] = sky?.skyColor[2] ?? 0.25;
-  f[107] = sky?.intensity ?? 0.35;
-  f[108] = sky?.groundColor?.[0] ?? sky?.skyColor[0] ?? 0.1;
-  f[109] = sky?.groundColor?.[1] ?? sky?.skyColor[1] ?? 0.1;
-  f[110] = sky?.groundColor?.[2] ?? sky?.skyColor[2] ?? 0.12;
-  f[111] = 0.0025;
-
-  u[112] = Math.min(input.lights.length, 16);
-  u[113] = hasShadowLight ? 1 : 0;
-  u[114] = shadowLightIdx >= 0 ? shadowLightIdx : 0xffff_ffff;
-  u[115] = cascadeCount;
-
-  const atlasDim = cascadeCount > 1 ? shadowMapSize * 2 : shadowMapSize;
-  f[116] = 1 / atlasDim;
-  f[117] = 1 / atlasDim;
-  f[118] = atlasDim;
-  f[119] = atlasDim;
-}
-
-function packFogUniforms(f: Float32Array, fog: KernelStandardFogInput | undefined): void {
-  f[120] = fog?.color[0] ?? 0;
-  f[121] = fog?.color[1] ?? 0;
-  f[122] = fog?.color[2] ?? 0;
-  f[123] = fogModeToCode(fog?.mode);
-  f[124] = fog?.density ?? 0.02;
-  f[125] = fog?.heightFalloff ?? 0;
-  f[126] = fog?.near ?? 10;
-  f[127] = fog?.far ?? 100;
-  f[128] = fog?.maxOpacity ?? 1;
-}
-
 function collectUniformFallbackDraws(
   objects: readonly KernelStandardRenderObjectInput[],
   meshes: ReadonlyMap<KernelResourceKey, CachedMeshRecord>,
@@ -848,6 +618,8 @@ function collectUniformFallbackDraws(
     const sub = mesh.submeshes[obj.submeshIndex ?? 0] ?? mesh.submeshes[0];
     if (sub === undefined) continue;
     fallbackDraws.push({
+      layerMask: obj.layerMask,
+      entityOrder: obj.entityId & 0xffff,
       meshId: mesh.meshId,
       indexCount: sub.indexCount,
       vertexCount: sub.vertexCount,
@@ -866,226 +638,6 @@ function collectUniformFallbackDraws(
     });
   }
   return { hasTransparent, skinnedCount: 0, fallbackDraws };
-}
-
-interface SceneObjectDiffResult {
-  readonly hasTransparent: boolean;
-  readonly skinnedCount: number;
-  readonly upserts: readonly UpsertObjectInput[];
-  readonly removed: readonly RenderObjectId[];
-  readonly dirtyTransforms: readonly {
-    readonly objectId: RenderObjectId;
-    readonly worldMatrix: Float32Array;
-  }[];
-  readonly dirtyDrawParams: readonly {
-    readonly objectId: RenderObjectId;
-    readonly params: Float32Array;
-  }[];
-}
-
-function computeObjectFlags(
-  obj: KernelStandardRenderObjectInput,
-  mat: CachedMaterialRecord,
-): number {
-  return (
-    (obj.visible === false ? 0 : OBJ_FLAG_VISIBLE) |
-    (obj.castShadow === false ? 0 : OBJ_FLAG_CAST_SHADOW) |
-    (obj.receiveShadow === false ? 0 : OBJ_FLAG_RECEIVE_SHADOW) |
-    (obj.frustumCulled === false ? 0 : OBJ_FLAG_FRUSTUM_CULLED) |
-    (mat.transparent ? OBJ_FLAG_TRANSPARENT : 0) |
-    (mat.masked ? OBJ_FLAG_MASKED : 0)
-  );
-}
-
-function trackedObjectNeedsUpsert(
-  prev: TrackedObjectState | undefined,
-  meshId: MeshId,
-  subIdx: number,
-  materialId: MaterialId,
-  layerMask: number,
-  flags: number,
-  queue: number,
-  skinSlot: number,
-): boolean {
-  return (
-    prev === undefined ||
-    prev.meshId !== meshId ||
-    prev.submeshIndex !== subIdx ||
-    prev.materialId !== materialId ||
-    prev.layerMask !== layerMask ||
-    prev.flags !== flags ||
-    prev.queue !== queue ||
-    prev.skinSlot !== skinSlot
-  );
-}
-
-function buildObjectDrawParams(
-  obj: KernelStandardRenderObjectInput,
-  skinSlot: number,
-): Float32Array {
-  const drawParams = new Float32Array(8);
-  if (obj.tint !== undefined) {
-    drawParams[0] = obj.tint[0];
-    drawParams[1] = obj.tint[1];
-    drawParams[2] = obj.tint[2];
-    drawParams[3] = obj.tint[3];
-  }
-  drawParams[6] = obj.skinInLocalSpace === true ? 1 : 0;
-  drawParams[7] = skinSlot;
-  return drawParams;
-}
-
-function diffTrackedSceneObjects(
-  objects: readonly KernelStandardRenderObjectInput[],
-  meshes: ReadonlyMap<KernelResourceKey, CachedMeshRecord>,
-  materials: ReadonlyMap<KernelResourceKey, CachedMaterialRecord>,
-  trackedObjects: Map<number, TrackedObjectState>,
-  idAlloc: { next: number },
-): SceneObjectDiffResult {
-  let hasTransparent = false;
-  let skinnedCount = 0;
-  const seen = new Set<number>();
-  const upserts: UpsertObjectInput[] = [];
-  const dirtyTransforms: {
-    readonly objectId: RenderObjectId;
-    readonly worldMatrix: Float32Array;
-  }[] = [];
-  const dirtyDrawParams: { readonly objectId: RenderObjectId; readonly params: Float32Array }[] =
-    [];
-
-  for (const obj of objects) {
-    const mesh = meshes.get(obj.meshKey);
-    const mat = materials.get(obj.materialKey);
-    if (mesh === undefined || mat === undefined) continue;
-    if (mat.transparent && obj.visible !== false) hasTransparent = true;
-    const skinSlot = obj.skinSlot ?? 0;
-    if (mesh.skinned && skinSlot > 0) skinnedCount += 1;
-
-    seen.add(obj.entityId);
-    const subIdx = obj.submeshIndex ?? 0;
-    const layerMask = (obj.layerMask ?? 0xffff_ffff) >>> 0;
-    const flags = computeObjectFlags(obj, mat);
-    const queue = mesh.skinned ? Math.max(2451, Math.min(2490, mat.queue)) : mat.queue;
-    const prev = trackedObjects.get(obj.entityId);
-
-    if (
-      trackedObjectNeedsUpsert(
-        prev,
-        mesh.meshId,
-        subIdx,
-        mat.materialId,
-        layerMask,
-        flags,
-        queue,
-        skinSlot,
-      )
-    ) {
-      const objectId = prev?.objectId ?? (idAlloc.next++ as RenderObjectId);
-      const storedWorld = prev?.worldMatrix ?? new Float32Array(16);
-      storedWorld.set(obj.worldMatrix.subarray(0, 16), 0);
-      trackedObjects.set(obj.entityId, {
-        objectId,
-        meshId: mesh.meshId,
-        submeshIndex: subIdx,
-        materialId: mat.materialId,
-        layerMask,
-        flags,
-        queue,
-        skinSlot,
-        worldMatrix: storedWorld,
-      });
-      upserts.push({
-        objectId,
-        meshId: mesh.meshId,
-        submeshStart: subIdx,
-        submeshCount: 1,
-        materialId: mat.materialId,
-        layerMask,
-        objFlags: flags,
-        queue,
-        entityOrder: obj.entityId & 0xffff,
-        localBoundsMin: mesh.boundsMin,
-        localBoundsMax: mesh.boundsMax,
-        skinSlot,
-      });
-      dirtyTransforms.push({ objectId, worldMatrix: storedWorld });
-      dirtyDrawParams.push({ objectId, params: buildObjectDrawParams(obj, skinSlot) });
-    } else if (prev !== undefined && matsDiffer(prev.worldMatrix, obj.worldMatrix)) {
-      prev.worldMatrix.set(obj.worldMatrix.subarray(0, 16), 0);
-      dirtyTransforms.push({ objectId: prev.objectId, worldMatrix: prev.worldMatrix });
-    }
-  }
-
-  const removed: RenderObjectId[] = [];
-  for (const [entityId, state] of trackedObjects) {
-    if (!seen.has(entityId)) {
-      removed.push(state.objectId);
-      trackedObjects.delete(entityId);
-    }
-  }
-  return { hasTransparent, skinnedCount, upserts, removed, dirtyTransforms, dirtyDrawParams };
-}
-
-function encodeSceneLightInputs(lights: readonly KernelStandardLightInput[]): LightInput[] {
-  return lights.map((l) => ({
-    lightId: l.id as LightId,
-    kind:
-      l.kind === 'directional'
-        ? LIGHT_KIND_DIRECTIONAL
-        : l.kind === 'point'
-          ? LIGHT_KIND_POINT
-          : LIGHT_KIND_SPOT,
-    position: l.position ?? [0, 0, 0],
-    direction: l.direction ?? [0, -1, 0],
-    color: l.color,
-    intensity: l.intensity,
-    range: l.range ?? 1e9,
-    outerConeCos: l.outerConeCos ?? 0.5,
-    castShadow: l.castShadow === true,
-    cascadeCount: l.cascadeCount ?? 1,
-    layerMask: 0xffff_ffff,
-  }));
-}
-
-function writeSceneDeltaOperations(
-  writer: SceneDeltaWriter,
-  sceneRevision: number,
-  prevRevision: number,
-  baselineCommitted: boolean,
-  diff: SceneObjectDiffResult,
-  lightInputs: readonly LightInput[],
-): void {
-  writer.reset(
-    1,
-    sceneRevision,
-    baselineCommitted ? prevRevision : 0,
-    baselineCommitted ? 0 : DELTA_FLAG_BASELINE,
-  );
-  if (diff.removed.length > 0) writer.removeObjects(diff.removed);
-  if (diff.upserts.length > 0) writer.upsertObjects(diff.upserts);
-  if (diff.dirtyTransforms.length > 0) {
-    const ids = new Uint32Array(diff.dirtyTransforms.length);
-    const mats = new Float32Array(diff.dirtyTransforms.length * 16);
-    for (let i = 0; i < diff.dirtyTransforms.length; i++) {
-      const entry = diff.dirtyTransforms[i];
-      if (entry === undefined) continue;
-      ids[i] = entry.objectId;
-      mats.set(entry.worldMatrix.subarray(0, 16), i * 16);
-    }
-    writer.setTransforms(ids, mats, diff.dirtyTransforms.length);
-  }
-  if (diff.dirtyDrawParams.length > 0) {
-    const ids = new Uint32Array(diff.dirtyDrawParams.length);
-    const flat = new Float32Array(diff.dirtyDrawParams.length * 8);
-    for (let i = 0; i < diff.dirtyDrawParams.length; i++) {
-      const entry = diff.dirtyDrawParams[i];
-      if (entry === undefined) continue;
-      ids[i] = entry.objectId;
-      flat.set(entry.params.subarray(0, 8), i * 8);
-    }
-    writer.setDrawParams(ids, flat, diff.dirtyDrawParams.length);
-  }
-  writer.setLights(lightInputs);
 }
 
 function resolveTextureUploadConfig(input: KernelStandardTextureInput): {
@@ -1111,10 +663,12 @@ function resolveTextureUploadConfig(input: KernelStandardTextureInput): {
   const arrayLayerCount = Math.max(1, input.arrayLayerCount ?? 1);
   const canMipGen =
     input.generateMips === true &&
-    arrayLayerCount === 1 &&
+    (arrayLayerCount === 1 || arrayLayerCount === 6) &&
     !isFloat32FormatCode(format) &&
     !isCompressedTextureFormat(format) &&
-    format !== TEXTURE_FORMAT_DEPTH32_FLOAT;
+    format !== TEXTURE_FORMAT_DEPTH32_FLOAT &&
+    format !== 14 &&
+    format !== 15;
   const maxMips = Math.floor(Math.log2(Math.max(width, height))) + 1;
   const mipLevelCount = Math.max(1, (input.mipLevelCount ?? (canMipGen ? maxMips : 1)) | 0);
   const shouldGenerateMips = canMipGen && mipLevelCount > 1;
@@ -1142,7 +696,7 @@ function resolveTextureUploadConfig(input: KernelStandardTextureInput): {
 }
 
 function isFloat32FormatCode(code: TextureFormatCode): boolean {
-  return code === 11 || code === 12 || code === 13;
+  return code === 12 || code === 13 || code === 17;
 }
 
 function shadowMatricesEqual(
@@ -1169,6 +723,7 @@ function buildStandardTopologyKey(
     readonly supportsScene4Bgl: boolean;
     readonly hasShadowLight: boolean;
     readonly shadowAtlasDim: number;
+    readonly shadowAtlasHeight: number;
     readonly hasTransparent: boolean;
     readonly hasDebugLines: boolean;
     readonly hasUiOverlay: boolean;
@@ -1201,7 +756,9 @@ function buildStandardTopologyKey(
     Number(base.hasExternalDepthTarget),
     Number(base.hasBackgroundTexture),
     Number(topology.supportsScene4Bgl),
-    topology.hasShadowLight ? topology.shadowAtlasDim : 0,
+    topology.hasShadowLight
+      ? `${topology.shadowAtlasDim}x${topology.shadowAtlasHeight ?? topology.shadowAtlasDim}`
+      : 0,
     Number(topology.hasSkybox),
     Number(topology.hasTransparent),
     sampleCount,
@@ -1284,73 +841,133 @@ function buildFallbackLightingPayload(input: Omit<KernelStandardFrameInput, 'obj
   };
 }
 
+function createStandardResources(
+  assets: KernelAssetApi,
+  supports4Bgl: boolean,
+  hdrFormat: GPUTextureFormat,
+  outputFormat: GPUTextureFormat,
+  uiOverlayStraight: boolean,
+): Result<StandardResources, KernelError> {
+  return BuiltinResources.create(assets, (builtin) => {
+    const postSampler = builtin.take(
+      assets.createSampler({
+        magFilter: 'linear',
+        minFilter: 'linear',
+        mipmapFilter: 'linear',
+        addressModeU: 'clamp-to-edge',
+        addressModeV: 'clamp-to-edge',
+        label: 'standard.post-sampler',
+      }),
+      (id) => assets.destroySampler(id),
+    );
+    const defaultWhiteTexture = builtin.take(
+      assets.createTexture(
+        {
+          width: 1,
+          height: 1,
+          format: TEXTURE_FORMAT_RGBA8_UNORM as TextureFormatCode,
+          label: 'standard.default-white',
+        },
+        new Uint8Array([255, 255, 255, 255]),
+      ),
+      (id) => assets.destroyTexture(id),
+    );
+    const programs = standardPrograms(
+      builtin,
+      supports4Bgl,
+      hdrFormat,
+      outputFormat,
+      uiOverlayStraight,
+    );
+    return { postSampler, defaultWhiteTexture, ...programs };
+  });
+}
+
+function packMaterialParams(input: KernelStandardMaterialInput, out: Float32Array): void {
+  const transparent =
+    input.transparent === true || input.alphaMode === 'blend' || input.additive === true;
+  const extraFlags =
+    (input.unlit === true ? 8 : 0) |
+    (input.flipYBaseColor === true ? 16 : 0) |
+    (input.vertexColors === true ? 32 : 0) |
+    (input.fog === false ? 64 : 0);
+  writeKernelMaterialUniform(
+    out,
+    input,
+    transparent,
+    input.normalTextureKey !== undefined,
+    extraFlags,
+  );
+  const nsX = input.normalScale ?? 1.0;
+  out[13] = input.normalScaleY ?? nsX;
+  out[14] = input.envMapIntensity ?? 1.0;
+  writeMaterialUvTransform(out, input.uvTransform);
+  if (input.extraParams !== undefined && input.extraParams.length > 0) {
+    out.set(input.extraParams, MATERIAL_UBO_FLOATS);
+  }
+}
+
+function floatArraysEqual(a: Float32Array, b: Float32Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 export class KernelStandardSceneRenderer {
   readonly kernel: RenderKernelExecutionTarget;
   readonly supportsScene4Bgl: boolean;
+  readonly headless: boolean;
   private readonly assets: KernelAssetApi;
   private readonly shadowMapSize: number;
   private readonly hdrFormat: GPUTextureFormat;
   private readonly outputFormat: GPUTextureFormat;
-  private readonly headless: boolean;
+  private readonly uiOverlayStraight: boolean;
   private readonly defaultClearColor: readonly [number, number, number, number];
+  private readonly defaultAmbientColor: readonly [number, number, number] | undefined;
 
-  private readonly postSampler: SamplerId;
-  private readonly defaultWhiteTexture: TextureId;
-  private readonly pbrShader: ShaderProgramId;
-  private readonly skinnedPbrShader: ShaderProgramId;
-  private readonly lineListShader: ShaderProgramId;
-  private readonly lineStripShader: ShaderProgramId;
-  private readonly pointsShader: ShaderProgramId;
-  private readonly normalOverrideShader: ShaderProgramId;
-  private readonly depthOverrideShader: ShaderProgramId;
-  private readonly envBackgroundShader: ShaderProgramId;
-  private readonly shadowShader: ShaderProgramId;
-  private readonly skinnedShadowShader: ShaderProgramId;
-  private readonly uniformPbrOpaqueShader: ShaderProgramId;
-  private readonly uniformPbrTransparentShader: ShaderProgramId;
-  private readonly skyboxShader: ShaderProgramId;
-  private readonly ssaoShader: ShaderProgramId;
-  private readonly ssaoMsaaShader: ShaderProgramId;
-  private readonly bloomExtractHShader: ShaderProgramId;
-  private readonly bloomBlurVShader: ShaderProgramId;
-  private readonly bloomCompositeShader: ShaderProgramId;
-  private readonly tonemapLdrShader: ShaderProgramId;
-  private readonly tonemapOutputShader: ShaderProgramId;
-  private readonly fxaaOutputShader: ShaderProgramId;
-  private readonly debugLinesShader: ShaderProgramId;
-  private readonly uiOverlayOutputShader: ShaderProgramId;
-  private readonly uiLayerOutputShader: ShaderProgramId;
+  private resources: StandardResources;
 
   private readonly meshes = new Map<KernelResourceKey, CachedMeshRecord>();
   private readonly textures = new Map<KernelResourceKey, TextureId>();
   private readonly externalTextureKeys = new Set<KernelResourceKey>();
   private readonly samplers = new Map<KernelResourceKey, SamplerId>();
   private readonly materials = new Map<KernelResourceKey, CachedMaterialRecord>();
-  private readonly customShaders = new Map<
+  private readonly customShaders = new Map<KernelResourceKey, CachedCustomShaderRecord>();
+  private readonly pendingMaterialRebinds = new Set<KernelResourceKey>();
+  private readonly skinPalettes = new Map<
     KernelResourceKey,
-    { readonly shaderId: ShaderProgramId; readonly skinned: boolean }
+    { offset: number; jointCount: number }
   >();
+  private nextSkinJointOffset = 0;
+  private readonly recovery: KernelStandardRecoveryStore;
   private readonly formatMatchedShaders = new Map<string, ShaderProgramId>();
   private readonly pendingMipGenTextures: TextureId[] = [];
-  private readonly trackedObjects = new Map<number, TrackedObjectState>();
+  private readonly visibleFallbackDraws: KernelUniformFallbackDraw[] = [];
+  private readonly transparentFallbackDraws: KernelUniformFallbackDraw[] = [];
+  private readonly objects = new KernelSceneObjects();
   private readonly features: KernelRenderFeature<KernelStandardPipelineFrame>[] = [];
   private readonly graphCache = new KernelGraphCache<KernelStandardPipelineFrame>();
 
   private cachedShadowTextureId: TextureId | undefined;
   private cachedShadowAtlasDim = 0;
+  private cachedShadowAtlasHeight = 0;
   private shadowCacheValid = false;
   private lastShadowCastersRevision = -1;
   private lastShadowCascadeCount = 0;
   private lastShadowLightIdx = -1;
-  private readonly lastShadowVps: readonly Float32Array[] = [
-    new Float32Array(16),
-    new Float32Array(16),
-    new Float32Array(16),
-    new Float32Array(16),
-  ];
+  private readonly lastShadowVps: readonly Float32Array[] = Array.from(
+    { length: MAX_SHADOW_SLOTS },
+    () => new Float32Array(16),
+  );
   private shadowCacheHits = 0;
   private shadowCacheMisses = 0;
   private internalShadowCastersRevision = 0;
+  private lastDirtyTransformCount = 0;
+  private lastUpsertCount = 0;
+  private lastRemoveCount = 0;
+  private nextWitnessTicketId = 0x7fff_0001;
 
   private uiDynamicTexId: DynamicTextureId | undefined;
   private uiRevision = 0;
@@ -1359,35 +976,24 @@ export class KernelStandardSceneRenderer {
   private debugLineCapacityBytes = 0;
   private debugLineVertexCount = 0;
 
-  private nextObjectId = 1;
   private framesSubmitted = 0;
-  private sceneRevision = 0;
-  private baselineCommitted = false;
+  private readonly publication = new KernelScenePublication();
   private disposed = false;
 
   // Persistent zero-alloc UBO scratch views
-  private readonly viewUboBuf = new ArrayBuffer(VIEW_UBO_BYTES);
-  private readonly viewUboF32 = new Float32Array(this.viewUboBuf);
-  private readonly viewUboU32 = new Uint32Array(this.viewUboBuf);
-  private readonly viewUboBytes = new Uint8Array(this.viewUboBuf);
-  private readonly cascadeVps: readonly Float32Array[] = [
-    new Float32Array(16),
-    new Float32Array(16),
-    new Float32Array(16),
-    new Float32Array(16),
-  ];
-  private readonly cascadeCamPositions: readonly [number, number, number][] = [
-    [0, 10, 0],
-    [0, 10, 0],
-    [0, 10, 0],
-    [0, 10, 0],
-  ];
-  private readonly cascadeViewUboF32: readonly Float32Array[] = [
-    new Float32Array(SHADOW_VIEW_UBO_BYTES / 4),
-    new Float32Array(SHADOW_VIEW_UBO_BYTES / 4),
-    new Float32Array(SHADOW_VIEW_UBO_BYTES / 4),
-    new Float32Array(SHADOW_VIEW_UBO_BYTES / 4),
-  ];
+  private readonly viewUniform = new KernelViewUniform(VIEW_UBO_BYTES);
+  private readonly cascadeVps: readonly Float32Array[] = Array.from(
+    { length: MAX_SHADOW_SLOTS },
+    () => new Float32Array(16),
+  );
+  private readonly cascadeCamPositions: readonly [number, number, number][] = Array.from(
+    { length: MAX_SHADOW_SLOTS },
+    () => [0, 10, 0] as [number, number, number],
+  );
+  private readonly cascadeViewUboF32: readonly Float32Array[] = Array.from(
+    { length: MAX_SHADOW_SLOTS },
+    () => new Float32Array(SHADOW_VIEW_UBO_BYTES / 4),
+  );
   private readonly cascadeViewUboBytes: readonly Uint8Array[];
   private readonly shadowViewScratch = new Float32Array(16);
   private readonly shadowOrthoScratch = new Float32Array(16);
@@ -1398,7 +1004,8 @@ export class KernelStandardSceneRenderer {
   private readonly aoUboBytes: Uint8Array;
   private readonly bloomUboF32 = new Float32Array(4);
   private readonly bloomUboBytes: Uint8Array;
-  private readonly tonemapUboF32 = new Float32Array(4);
+  private readonly bloomBlurBank: BloomBlurUboBank = createBloomBlurUboBank();
+  private readonly tonemapUboF32 = new Float32Array(TONEMAP_OUTPUT_UBO_FLOATS);
   private readonly tonemapUboBytes: Uint8Array;
   private readonly fxaaUboF32 = new Float32Array(4);
   private readonly fxaaUboBytes: Uint8Array;
@@ -1407,34 +1014,7 @@ export class KernelStandardSceneRenderer {
     kernel: RenderKernelExecutionTarget,
     assets: KernelAssetApi,
     options: KernelStandardRendererOptions,
-    shaders: {
-      readonly postSampler: SamplerId;
-      readonly defaultWhiteTexture: TextureId;
-      readonly pbr: ShaderProgramId;
-      readonly skinnedPbr: ShaderProgramId;
-      readonly lineList: ShaderProgramId;
-      readonly lineStrip: ShaderProgramId;
-      readonly points: ShaderProgramId;
-      readonly normalOverride: ShaderProgramId;
-      readonly depthOverride: ShaderProgramId;
-      readonly envBackground: ShaderProgramId;
-      readonly shadow: ShaderProgramId;
-      readonly skinnedShadow: ShaderProgramId;
-      readonly uniformPbrOpaque: ShaderProgramId;
-      readonly uniformPbrTransparent: ShaderProgramId;
-      readonly skybox: ShaderProgramId;
-      readonly ssao: ShaderProgramId;
-      readonly ssaoMsaa: ShaderProgramId;
-      readonly bloomExtractH: ShaderProgramId;
-      readonly bloomBlurV: ShaderProgramId;
-      readonly bloomComposite: ShaderProgramId;
-      readonly tonemapLdr: ShaderProgramId;
-      readonly tonemapOutput: ShaderProgramId;
-      readonly fxaaOutput: ShaderProgramId;
-      readonly debugLines: ShaderProgramId;
-      readonly uiOverlayOutput: ShaderProgramId;
-      readonly uiLayerOutput: ShaderProgramId;
-    },
+    resources: StandardResources,
     hdrFormat: GPUTextureFormat,
     outputFormat: GPUTextureFormat,
   ) {
@@ -1445,34 +1025,12 @@ export class KernelStandardSceneRenderer {
     this.hdrFormat = hdrFormat;
     this.outputFormat = outputFormat;
     this.headless = options.headless === true;
+    this.uiOverlayStraight = options.uiOverlayAlphaMode === 'straight';
     this.defaultClearColor = options.defaultClearColor ?? [0.05, 0.06, 0.08, 1];
+    this.defaultAmbientColor = options.defaultAmbientColor;
+    this.recovery = new KernelStandardRecoveryStore(options.retainForRecovery === true);
 
-    this.postSampler = shaders.postSampler;
-    this.defaultWhiteTexture = shaders.defaultWhiteTexture;
-    this.pbrShader = shaders.pbr;
-    this.skinnedPbrShader = shaders.skinnedPbr;
-    this.lineListShader = shaders.lineList;
-    this.lineStripShader = shaders.lineStrip;
-    this.pointsShader = shaders.points;
-    this.normalOverrideShader = shaders.normalOverride;
-    this.depthOverrideShader = shaders.depthOverride;
-    this.envBackgroundShader = shaders.envBackground;
-    this.shadowShader = shaders.shadow;
-    this.skinnedShadowShader = shaders.skinnedShadow;
-    this.uniformPbrOpaqueShader = shaders.uniformPbrOpaque;
-    this.uniformPbrTransparentShader = shaders.uniformPbrTransparent;
-    this.skyboxShader = shaders.skybox;
-    this.ssaoShader = shaders.ssao;
-    this.ssaoMsaaShader = shaders.ssaoMsaa;
-    this.bloomExtractHShader = shaders.bloomExtractH;
-    this.bloomBlurVShader = shaders.bloomBlurV;
-    this.bloomCompositeShader = shaders.bloomComposite;
-    this.tonemapLdrShader = shaders.tonemapLdr;
-    this.tonemapOutputShader = shaders.tonemapOutput;
-    this.fxaaOutputShader = shaders.fxaaOutput;
-    this.debugLinesShader = shaders.debugLines;
-    this.uiOverlayOutputShader = shaders.uiOverlayOutput;
-    this.uiLayerOutputShader = shaders.uiLayerOutput;
+    this.resources = resources;
 
     this.cascadeViewUboBytes = this.cascadeViewUboF32.map(
       (f) => new Uint8Array(f.buffer, f.byteOffset, f.byteLength),
@@ -1514,57 +1072,18 @@ export class KernelStandardSceneRenderer {
         'kernel-capability-unsupported',
         'KernelStandardSceneRenderer.create',
         'RenderKernelExecutionTarget with assets API',
-        'pass a NativeRenderKernel, WasmRenderKernel, TsRenderKernel, or WasmWgpuRenderKernel',
+        'pass a NativeRenderKernel, WasmRenderKernel, or WasmWgpuRenderKernel',
       );
     }
     const supports4Bgl = resolveSupportsScene4Bgl(kernel);
     const hdrFormat: GPUTextureFormat =
       options.hdrFormat ?? (supports4Bgl ? 'rgba16float' : 'rgba8unorm');
     const outputFormat: GPUTextureFormat = options.outputFormat ?? 'rgba8unorm';
-
-    const smpRes = assets.createSampler({
-      magFilter: 'linear',
-      minFilter: 'linear',
-      mipmapFilter: 'linear',
-      addressModeU: 'clamp-to-edge',
-      addressModeV: 'clamp-to-edge',
-      label: 'standard.post-sampler',
-    });
-    if (!smpRes.ok) return smpRes;
-
-    const whiteRes = assets.createTexture(
-      {
-        width: 1,
-        height: 1,
-        format: TEXTURE_FORMAT_RGBA8_UNORM as TextureFormatCode,
-        label: 'standard.default-white',
-      },
-      new Uint8Array([255, 255, 255, 255]),
-    );
-    if (!whiteRes.ok) return whiteRes;
-
-    const sceneShaders = registerStandardSceneShaders(assets, supports4Bgl, hdrFormat);
-    if (!sceneShaders.ok) return sceneShaders;
-    const primShaders = registerStandardPrimitiveShaders(assets, supports4Bgl, hdrFormat);
-    if (!primShaders.ok) return primShaders;
-    const postShaders = registerStandardPostShaders(assets, hdrFormat, outputFormat);
-    if (!postShaders.ok) return postShaders;
-
+    const uiStraight = options.uiOverlayAlphaMode === 'straight';
+    const res = createStandardResources(assets, supports4Bgl, hdrFormat, outputFormat, uiStraight);
+    if (!res.ok) return res;
     return ok(
-      new KernelStandardSceneRenderer(
-        kernel,
-        assets,
-        options,
-        {
-          postSampler: smpRes.value,
-          defaultWhiteTexture: whiteRes.value,
-          ...sceneShaders.value,
-          ...primShaders.value,
-          ...postShaders.value,
-        },
-        hdrFormat,
-        outputFormat,
-      ),
+      new KernelStandardSceneRenderer(kernel, assets, options, res.value, hdrFormat, outputFormat),
     );
   }
 
@@ -1618,7 +1137,7 @@ export class KernelStandardSceneRenderer {
     const existing = this.meshes.get(input.key);
     if (existing !== undefined) return ok(existing.meshId);
     const skinned = input.skinned === true;
-    const stride = skinned ? 20 : 12;
+    const stride = input.vertexStrideFloats ?? (skinned ? 20 : 12);
     const vertexCount = Math.floor(input.vertices.length / stride);
     const indexCount = input.indices?.length ?? 0;
     const isUint32Index = input.indices instanceof Uint32Array;
@@ -1670,6 +1189,7 @@ export class KernelStandardSceneRenderer {
       boundsMin: bounds.min,
       boundsMax: bounds.max,
     });
+    this.recovery.saveMesh(input);
     return res;
   }
 
@@ -1691,10 +1211,15 @@ export class KernelStandardSceneRenderer {
     );
     if (!res.ok) return res;
     this.textures.set(input.key, res.value);
+    this.recovery.saveTexture(input);
     if (cfg.shouldGenerateMips) {
       this.pendingMipGenTextures.push(res.value);
     }
     return res;
+  }
+
+  getSamplerId(key: KernelResourceKey): SamplerId | undefined {
+    return this.samplers.get(key);
   }
 
   ensureSampler(key: KernelResourceKey, desc: KernelSamplerDesc): Result<SamplerId, KernelError> {
@@ -1703,6 +1228,7 @@ export class KernelStandardSceneRenderer {
     const res = this.assets.createSampler(desc);
     if (!res.ok) return res;
     this.samplers.set(key, res.value);
+    this.recovery.saveSampler(key, desc);
     return res;
   }
 
@@ -1711,6 +1237,7 @@ export class KernelStandardSceneRenderer {
     if (id === undefined) return false;
     this.assets.destroySampler(id);
     this.samplers.delete(key);
+    this.recovery.deleteSampler(key);
     return true;
   }
 
@@ -1718,40 +1245,187 @@ export class KernelStandardSceneRenderer {
     this.shadowCacheValid = false;
   }
 
+  private compileCustomShader(
+    key: KernelResourceKey,
+    code: string,
+    options: KernelStandardCustomShaderOptions,
+  ): Result<ShaderProgramId, KernelError> {
+    const skinned = options.skinned === true;
+    return this.assets.registerShaderProgram({
+      code,
+      vertexEntryPoint: options.vertexEntryPoint ?? 'vs_main',
+      fragmentEntryPoint: options.fragmentEntryPoint ?? 'fs_main',
+      layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
+      vertexBufferLayouts: skinned ? KERNEL_VERTEX_LAYOUT_SKINNED : KERNEL_VERTEX_LAYOUT_STANDARD,
+      colorFormats: options.colorFormats ?? [this.hdrFormat],
+      depthFormat: 'depth32float',
+      ...(options.primitiveTopology === undefined
+        ? {}
+        : { primitiveTopology: options.primitiveTopology }),
+      ...(options.blendMode === undefined ? {} : { blendMode: options.blendMode }),
+      label: options.label ?? `standard.custom.${String(key)}`,
+    });
+  }
+
   registerCustomShader(
+    key: KernelResourceKey,
+    code: string,
+    options: KernelStandardCustomShaderOptions = {},
+  ): Result<ShaderProgramId, KernelError> {
+    const existing = this.customShaders.get(key);
+    if (existing !== undefined) {
+      if (existing.code === code) return ok(existing.shaderId);
+      return this.reloadCustomShader(key, code, options);
+    }
+    const res = this.compileCustomShader(key, code, options);
+    if (!res.ok) return res;
+    this.customShaders.set(key, {
+      shaderId: res.value,
+      skinned: options.skinned === true,
+      code,
+      options,
+    });
+    return res;
+  }
+
+  reloadCustomShader(
     key: KernelResourceKey,
     code: string,
     options?: KernelStandardCustomShaderOptions,
   ): Result<ShaderProgramId, KernelError> {
-    const skinned = options?.skinned === true;
-    const res = this.assets.registerShaderProgram({
-      code,
-      vertexEntryPoint: options?.vertexEntryPoint ?? 'vs_main',
-      fragmentEntryPoint: options?.fragmentEntryPoint ?? 'fs_main',
-      layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
-      vertexBufferLayouts: skinned ? KERNEL_VERTEX_LAYOUT_SKINNED : KERNEL_VERTEX_LAYOUT_STANDARD,
-      colorFormats: options?.colorFormats ?? [this.hdrFormat],
-      depthFormat: 'depth32float',
-      ...(options?.primitiveTopology === undefined
-        ? {}
-        : { primitiveTopology: options.primitiveTopology }),
-      ...(options?.blendMode === undefined ? {} : { blendMode: options.blendMode }),
-      label: options?.label ?? `standard.custom.${String(key)}`,
-    });
+    const existing = this.customShaders.get(key);
+    const mergedOpts = options ?? existing?.options ?? {};
+    const res = this.compileCustomShader(key, code, mergedOpts);
     if (!res.ok) return res;
-    this.customShaders.set(key, { shaderId: res.value, skinned });
+    const oldShaderId = existing?.shaderId;
+    this.customShaders.set(key, {
+      shaderId: res.value,
+      skinned: mergedOpts.skinned === true,
+      code,
+      options: mergedOpts,
+    });
+    for (const [matKey, matRec] of this.materials) {
+      if (matRec.input.customShaderKey !== key) continue;
+      this.rebuildMaterialRecord(matKey, matRec, matRec.input, matRec.params);
+    }
+    if (oldShaderId !== undefined) {
+      this.assets.destroyShaderProgram(oldShaderId);
+    }
     return res;
   }
 
-  ensureMaterial(input: KernelStandardMaterialInput): Result<MaterialId, KernelError> {
-    const existing = this.materials.get(input.key);
-    const params = new Float32Array(MATERIAL_UBO_FLOATS);
-    writeMaterialUbo(params, input, input.normalTextureKey !== undefined);
-    const paramBytes = new Uint8Array(params.buffer, params.byteOffset, params.byteLength);
+  private uploadExistingMaterialParams(materialId: MaterialId, paramBytes: Uint8Array): void {
+    if (this.assets.updateMaterialParams !== undefined) {
+      this.assets.updateMaterialParams(materialId, paramBytes);
+      return;
+    }
+    if (
+      this.supportsScene4Bgl &&
+      this.kernel.beginSceneDelta !== undefined &&
+      this.kernel.commitSceneDelta !== undefined
+    ) {
+      const writer = this.kernel.beginSceneDelta();
+      writer.updateMaterialParams(materialId, 0, paramBytes);
+      this.kernel.commitSceneDelta(writer);
+    }
+  }
 
+  private rebuildMaterialRecord(
+    key: KernelResourceKey,
+    existing: CachedMaterialRecord,
+    input: KernelStandardMaterialInput,
+    params: Float32Array,
+  ): Result<MaterialId, KernelError> {
+    const resolved = resolveNewMaterialSetup(
+      input,
+      this.customShaders,
+      this.textures,
+      this.samplers,
+      this.resources.materialPrograms,
+    );
+    const paramBytes = new Uint8Array(params.buffer, params.byteOffset, params.byteLength);
+    const rebuilt = this.supportsScene4Bgl
+      ? this.assets.createMaterial(resolved.desc, paramBytes)
+      : ok(existing.materialId);
+    if (!rebuilt.ok) return rebuilt;
+    const prevId = existing.materialId;
+    const prevSkinnedId = existing.skinnedMaterialId;
+    existing.materialId = rebuilt.value;
+    existing.skinnedMaterialId = undefined;
+    existing.input = input;
+    if (existing.params.length === params.length) {
+      existing.params.set(params);
+    } else {
+      existing.params = new Float32Array(params);
+    }
+    updateCachedMaterialRecord(existing, input);
+    this.recovery.updateMaterial(input, existing.params);
+    if (this.supportsScene4Bgl) {
+      if (prevId !== rebuilt.value) this.assets.destroyMaterial(prevId);
+      if (prevSkinnedId !== undefined) this.assets.destroyMaterial(prevSkinnedId);
+    }
+    this.pendingMaterialRebinds.add(key);
+    return rebuilt;
+  }
+
+  private resolveMaterialIdForMesh(mat: CachedMaterialRecord, meshSkinned: boolean): MaterialId {
+    if (!meshSkinned || mat.skinned || !this.supportsScene4Bgl) return mat.materialId;
+    if (mat.skinnedMaterialId !== undefined) return mat.skinnedMaterialId;
+    const skinnedInput: KernelStandardMaterialInput = {
+      ...mat.input,
+      skinned: true,
+      customShaderKey: undefined,
+      queue: mat.transparent ? mat.queue : 2460,
+    };
+    const resolved = resolveNewMaterialSetup(
+      skinnedInput,
+      this.customShaders,
+      this.textures,
+      this.samplers,
+      this.resources.materialPrograms,
+    );
+    const bytes = new Uint8Array(mat.params.buffer, mat.params.byteOffset, mat.params.byteLength);
+    const created = this.assets.createMaterial(resolved.desc, bytes);
+    if (!created.ok) return mat.materialId;
+    mat.skinnedMaterialId = created.value;
+    return created.value;
+  }
+
+  ensureMaterial(input: KernelStandardMaterialInput): Result<MaterialId, KernelError> {
+    const extraLen =
+      input.extraParams !== undefined ? Math.ceil(input.extraParams.length / 4) * 4 : 0;
+    const params = new Float32Array(MATERIAL_UBO_FLOATS + extraLen);
+    packMaterialParams(input, params);
+    return this.ensureMaterialWithParams(input, params);
+  }
+
+  ensureMaterialWithParams(
+    input: KernelStandardMaterialInput,
+    params: Float32Array,
+  ): Result<MaterialId, KernelError> {
+    const existing = this.materials.get(input.key);
     if (existing !== undefined) {
-      updateCachedMaterialRecord(existing, input);
-      this.assets.updateMaterialParams?.(existing.materialId, paramBytes);
+      if (
+        existing.input.customShaderKey !== input.customShaderKey ||
+        existing.params.length !== params.length
+      ) {
+        return this.rebuildMaterialRecord(input.key, existing, input, params);
+      }
+      if (!floatArraysEqual(existing.params, params)) {
+        existing.params.set(params);
+        existing.input = input;
+        updateCachedMaterialRecord(existing, input);
+        this.recovery.updateMaterial(input, existing.params);
+        const bytes = new Uint8Array(
+          existing.params.buffer,
+          existing.params.byteOffset,
+          existing.params.byteLength,
+        );
+        this.uploadExistingMaterialParams(existing.materialId, bytes);
+        if (existing.skinnedMaterialId !== undefined) {
+          this.uploadExistingMaterialParams(existing.skinnedMaterialId, bytes);
+        }
+      }
       return ok(existing.materialId);
     }
 
@@ -1760,14 +1434,11 @@ export class KernelStandardSceneRenderer {
       this.customShaders,
       this.textures,
       this.samplers,
-      {
-        pbr: this.pbrShader,
-        skinnedPbr: this.skinnedPbrShader,
-        lineList: this.lineListShader,
-        lineStrip: this.lineStripShader,
-        points: this.pointsShader,
-      },
+      this.resources.materialPrograms,
     );
+    const paramCopy = new Float32Array(params.length);
+    paramCopy.set(params);
+    const paramBytes = new Uint8Array(paramCopy.buffer, paramCopy.byteOffset, paramCopy.byteLength);
     const matIdRes = this.supportsScene4Bgl
       ? this.assets.createMaterial(resolved.desc, paramBytes)
       : ok((this.materials.size + 1) as MaterialId);
@@ -1775,6 +1446,8 @@ export class KernelStandardSceneRenderer {
 
     this.materials.set(input.key, {
       materialId: matIdRes.value,
+      input,
+      params: paramCopy,
       transparent: resolved.transparent,
       masked: resolved.masked,
       unlit: resolved.unlit,
@@ -1786,7 +1459,16 @@ export class KernelStandardSceneRenderer {
       metallic: input.metallic ?? 0.0,
       baseColorTexId: resolved.baseColorTexId,
     });
+    this.recovery.saveMaterial(input, paramCopy);
     return matIdRes;
+  }
+
+  get defaultWhiteTexture(): TextureId {
+    return this.resources.defaultWhiteTexture;
+  }
+
+  get postSampler(): SamplerId {
+    return this.resources.postSampler;
   }
 
   getMeshRecord(key: KernelResourceKey): Readonly<CachedMeshRecord> | undefined {
@@ -1801,12 +1483,20 @@ export class KernelStandardSceneRenderer {
     return this.textures.get(key);
   }
 
-  updateMeshVertices(key: KernelResourceKey, vertices: Float32Array): Result<boolean, KernelError> {
+  updateMeshVertices(
+    key: KernelResourceKey,
+    vertices: Float32Array,
+    bounds?: Pick<CachedMeshRecord, 'boundsMin' | 'boundsMax'>,
+  ): Result<boolean, KernelError> {
     const rec = this.meshes.get(key);
     if (rec === undefined || this.assets.updateMeshVertices === undefined) return ok(false);
     const bytes = new Uint8Array(vertices.buffer, vertices.byteOffset, vertices.byteLength);
     const res = this.assets.updateMeshVertices(rec.meshId, bytes);
     if (!res.ok) return res;
+    if (bounds !== undefined) {
+      rec.boundsMin = bounds.boundsMin;
+      rec.boundsMax = bounds.boundsMax;
+    }
     this.shadowCacheValid = false;
     return ok(true);
   }
@@ -1816,6 +1506,7 @@ export class KernelStandardSceneRenderer {
     if (rec === undefined) return false;
     this.assets.destroyMesh(rec.meshId);
     this.meshes.delete(key);
+    this.recovery.deleteMesh(key);
     return true;
   }
 
@@ -1826,6 +1517,7 @@ export class KernelStandardSceneRenderer {
       this.assets.destroyTexture(id);
     }
     this.textures.delete(key);
+    this.recovery.deleteTexture(key);
     return true;
   }
 
@@ -1844,8 +1536,12 @@ export class KernelStandardSceneRenderer {
   removeMaterial(key: KernelResourceKey): boolean {
     const rec = this.materials.get(key);
     if (rec === undefined) return false;
-    if (this.supportsScene4Bgl) this.assets.destroyMaterial(rec.materialId);
+    if (this.supportsScene4Bgl) {
+      this.assets.destroyMaterial(rec.materialId);
+      if (rec.skinnedMaterialId !== undefined) this.assets.destroyMaterial(rec.skinnedMaterialId);
+    }
     this.materials.delete(key);
+    this.recovery.deleteMaterial(key);
     return true;
   }
 
@@ -1855,11 +1551,32 @@ export class KernelStandardSceneRenderer {
     return this.assets.setSkinJoints(slotOffset, jointMatrices);
   }
 
+  /**
+   * Allocates or updates a named GPU skinning joint palette and returns its 1-based slot index
+   * (`0` means unskinned), usable via `obj.skinKey` or `obj.skinSlot`.
+   */
+  setSkinPalette(
+    skinKey: KernelResourceKey,
+    matrices: Float32Array,
+    jointCount = Math.floor(matrices.length / 16),
+  ): number {
+    if (jointCount <= 0) return 0;
+    let entry = this.skinPalettes.get(skinKey);
+    if (entry === undefined || entry.jointCount < jointCount) {
+      entry = { offset: this.nextSkinJointOffset, jointCount };
+      this.nextSkinJointOffset += jointCount;
+      this.skinPalettes.set(skinKey, entry);
+    }
+    this.setSkinJoints(entry.offset, matrices.subarray(0, jointCount * 16));
+    return entry.offset + 1;
+  }
+
   setUiOverlayRgba(
     width: number,
     height: number,
     rgbaBytes: Uint8Array,
-  ): Result<void, KernelError> {
+    revision?: number,
+  ): Result<boolean, KernelError> {
     const w = Math.max(1, width | 0);
     const h = Math.max(1, height | 0);
     if (this.uiDynamicTexId === undefined) {
@@ -1872,23 +1589,20 @@ export class KernelStandardSceneRenderer {
       if (!created.ok) return created;
       this.uiDynamicTexId = created.value;
     }
-    this.uiRevision += 1;
-    const up = this.assets.uploadDynamicTexture(
-      this.uiDynamicTexId,
-      this.uiRevision,
-      w,
-      h,
-      rgbaBytes,
-    );
+    const rev = revision ?? this.uiRevision + 1;
+    this.uiRevision = rev;
+    const up = this.assets.uploadDynamicTexture(this.uiDynamicTexId, rev, w, h, rgbaBytes);
     if (!up.ok) return up;
+    this.recovery.saveUiOverlay(w, h, rgbaBytes, rev);
     if (!this.uiOverlayActive) {
       this.uiOverlayActive = true;
       this.graphCache.invalidate();
     }
-    return ok(undefined);
+    return up;
   }
 
   clearUiOverlay(): void {
+    this.recovery.clearUiOverlay();
     if (this.uiOverlayActive) {
       this.uiOverlayActive = false;
       this.graphCache.invalidate();
@@ -1897,6 +1611,7 @@ export class KernelStandardSceneRenderer {
 
   setDebugLines(vertices: Float32Array | null): Result<void, KernelError> {
     if (vertices === null || vertices.length < 7) {
+      this.recovery.saveDebugLines(null);
       if (this.debugLineVertexCount > 0) {
         this.debugLineVertexCount = 0;
         this.graphCache.invalidate();
@@ -1918,6 +1633,7 @@ export class KernelStandardSceneRenderer {
       const w = this.assets.writeBuffer(this.debugLineBuffer, 0, bytes);
       if (!w.ok) return w;
     }
+    this.recovery.saveDebugLines(vertices);
     const hadLines = this.debugLineVertexCount > 0;
     this.debugLineVertexCount = Math.floor(vertices.length / 7);
     if (!hadLines && this.debugLineVertexCount > 0) this.graphCache.invalidate();
@@ -1925,6 +1641,7 @@ export class KernelStandardSceneRenderer {
   }
 
   clearDebugLines(): void {
+    this.recovery.saveDebugLines(null);
     if (this.debugLineVertexCount > 0) {
       this.debugLineVertexCount = 0;
       this.graphCache.invalidate();
@@ -2023,47 +1740,130 @@ export class KernelStandardSceneRenderer {
     cUbo.set(vpOut, 16);
   }
 
+  private computePointShadowFaces(
+    baseSlot: number,
+    camera: KernelStandardCameraInput,
+    light: KernelStandardLightInput,
+  ): {
+    readonly near: number;
+    readonly far: number;
+    readonly pos: readonly [number, number, number];
+  } {
+    const pos = light.position ?? [0, 2, 0];
+    const far = Math.max(
+      1,
+      light.shadowDistance ?? (light.range !== undefined && light.range < 1e7 ? light.range : 30),
+    );
+    const near = Math.max(0.05, Math.min(far * 0.5, light.shadowNear ?? 0.1));
+    kernelMat4Perspective(Math.PI * 0.5, 1.0, near, far, this.shadowOrthoScratch);
+    for (let f = 0; f < 6; f++) {
+      const slot = baseSlot + f;
+      const face = POINT_CUBE_FACES[f] as (typeof POINT_CUBE_FACES)[number];
+      const vpOut = this.cascadeVps[slot] as Float32Array;
+      const camPos = this.cascadeCamPositions[slot] as [number, number, number];
+      camPos[0] = pos[0];
+      camPos[1] = pos[1];
+      camPos[2] = pos[2];
+      const target: readonly [number, number, number] = [
+        pos[0] + face.dir[0],
+        pos[1] + face.dir[1],
+        pos[2] + face.dir[2],
+      ];
+      kernelMat4LookAt(pos, target, face.up, this.shadowViewScratch);
+      kernelMat4Multiply(this.shadowOrthoScratch, this.shadowViewScratch, vpOut);
+      const cUbo = this.cascadeViewUboF32[slot] as Float32Array;
+      cUbo.set(camera.viewProj, 0);
+      cUbo.set(vpOut, 16);
+    }
+    return { near, far, pos };
+  }
+
+  private computeShadowSlots(
+    camera: KernelStandardCameraInput,
+    lights: readonly KernelStandardLightInput[],
+  ): {
+    readonly dirIdx: number;
+    readonly dirCascadeCount: number;
+    readonly totalSlots: number;
+    readonly atlas: ShadowAtlasLayout;
+    readonly pointShadow: KernelStandardPointShadowState | undefined;
+  } {
+    const dirIdx = lights.findIndex(
+      (l) => l.kind === 'directional' && l.castShadow === true && l.intensity > 0,
+    );
+    let nonPointSlots = 0;
+    let dirCascadeCount = 1;
+    if (dirIdx >= 0) {
+      nonPointSlots = this.computeCascadeShadowMatrices(
+        camera,
+        lights[dirIdx] as KernelStandardLightInput,
+      );
+      dirCascadeCount = nonPointSlots;
+    }
+    for (let i = 0; i < lights.length && nonPointSlots < 4; i++) {
+      const l = lights[i] as KernelStandardLightInput;
+      if (l.castShadow !== true || l.kind !== 'spot' || l.intensity <= 0) continue;
+      const slot =
+        l.cascadeCount !== undefined && l.cascadeCount >= 1 && l.cascadeCount <= 4
+          ? l.cascadeCount - 1
+          : nonPointSlots;
+      if (slot < 4) {
+        this.computeSpotOrPointShadowMatrix(slot, camera, l);
+        if (slot + 1 > nonPointSlots) nonPointSlots = slot + 1;
+      }
+    }
+    let totalSlots = nonPointSlots;
+    let pointShadow: KernelStandardPointShadowState | undefined;
+    for (let i = 0; i < lights.length; i++) {
+      const l = lights[i] as KernelStandardLightInput;
+      if (l.castShadow !== true || l.kind !== 'point' || l.intensity <= 0) continue;
+      const baseSlot = totalSlots;
+      const { near, far, pos } = this.computePointShadowFaces(baseSlot, camera, l);
+      pointShadow = { lightIndex: i, baseSlot, position: pos, near, far };
+      totalSlots += 6;
+      break;
+    }
+    const atlas = computeShadowAtlasLayout(
+      Math.max(1, totalSlots),
+      pointShadow !== undefined,
+      this.shadowMapSize,
+    );
+    return { dirIdx, dirCascadeCount, totalSlots, atlas, pointShadow };
+  }
+
   private packViewUniforms(
     input: Omit<KernelStandardFrameInput, 'objects'>,
     hasShadowLight: boolean,
     shadowLightIdx: number,
-    cascadeCount: number,
+    dirCascadeCount: number,
+    atlas: ShadowAtlasLayout,
+    pointShadow: KernelStandardPointShadowState | undefined,
+    directTargetOutput: boolean,
   ): void {
-    const f = this.viewUboF32;
-    const u = this.viewUboU32;
-    f.fill(0);
-    f.set(input.camera.viewProj, 0);
-    packCascadeViewUniforms(
-      f,
-      this.cascadeVps,
-      cascadeCount,
-      Math.max(2, input.lights[shadowLightIdx]?.shadowDistance ?? 24),
+    const view = this.viewUniform;
+    const f = view.f32;
+    view.begin(input.camera);
+    f[103] = directTargetOutput ? (input.camera.exposure ?? 1.0) : 1.0;
+    for (let c = 0; c < 4; c++) view.cascade(c, this.cascadeVps[c]);
+    const maxDist = Math.max(2, input.lights[shadowLightIdx]?.shadowDistance ?? 24);
+    for (let c = 0; c < 4; c++) f[80 + c] = maxDist * ((c + 1) * 0.25);
+    view.atlasGrid(atlas.cols, atlas.rows, 1 / atlas.width, 1 / atlas.height);
+    const sky = input.skylight;
+    const ambient = input.ambientColor ?? this.defaultAmbientColor;
+    view.skylight(
+      sky?.skyColor ?? ambient ?? DEFAULT_SKY,
+      sky?.intensity ?? (ambient !== undefined ? 1.0 : 0.35),
+      sky?.groundColor ?? sky?.skyColor ?? ambient ?? DEFAULT_GROUND,
+      0.0025,
     );
-    f[100] = input.camera.position[0];
-    f[101] = input.camera.position[1];
-    f[102] = input.camera.position[2];
-    f[103] = input.camera.exposure ?? 1.0;
-    packSkylightAndShadowMetaUniforms(
-      f,
-      u,
-      input,
+    view.lights(
+      Math.min(input.lights.length, MAX_KERNEL_LIGHTS),
       hasShadowLight,
-      shadowLightIdx,
-      cascadeCount,
-      this.shadowMapSize,
+      shadowLightIdx >= 0 ? shadowLightIdx : 0xffff_ffff,
+      dirCascadeCount,
     );
-    packFogUniforms(f, input.fog);
-    const cp = input.camera.clippingPlane;
-    if (cp !== undefined) {
-      f[132] = cp[0];
-      f[133] = cp[1];
-      f[134] = cp[2];
-      f[135] = cp[3];
-    }
-    if (input.envCubeTextureId !== undefined) {
-      f[136] = Math.max(0, input.envCubeIntensity ?? 1.0);
-      f[137] = Math.max(0, (input.envCubeMipCount ?? 1) - 1);
-    }
+    view.fog(input.fog);
+    packViewTailUniforms(f, input, pointShadow);
   }
 
   private packPostUniforms(
@@ -2101,23 +1901,93 @@ export class KernelStandardSceneRenderer {
       this.aoUboF32[22] = width;
       this.aoUboF32[23] = height;
     }
-    const bw = Math.max(1, width >> 1);
-    const bh = Math.max(1, height >> 1);
     this.bloomUboF32[0] = input.camera.bloom?.threshold ?? 1.0;
     this.bloomUboF32[1] = input.camera.bloom?.intensity ?? 0.65;
-    this.bloomUboF32[2] = 1 / bw;
-    this.bloomUboF32[3] = 1 / bh;
+    this.bloomUboF32[2] = input.camera.bloom?.radius ?? 0.4;
+    this.bloomUboF32[3] = 0;
+    if (input.camera.bloom?.enabled === true) {
+      updateBloomBlurStepSizes(this.bloomBlurBank, width, height);
+    }
 
-    this.tonemapUboF32[0] = tonemapModeToCode(input.camera.tonemap);
-    this.tonemapUboF32[1] =
-      input.camera.vignette?.enabled === true ? (input.camera.vignette.intensity ?? 0.35) : 0;
-    this.tonemapUboF32[2] = input.camera.vignette?.smoothness ?? 0.45;
-    this.tonemapUboF32[3] = 1.0;
+    packTonemapOutputUbo(
+      this.tonemapUboF32,
+      input.camera,
+      tonemapModeToCode(input.camera.tonemap),
+      input.camera.tonemap,
+    );
 
     this.fxaaUboF32[0] = 1 / Math.max(1, width);
     this.fxaaUboF32[1] = 1 / Math.max(1, height);
     this.fxaaUboF32[2] = width;
     this.fxaaUboF32[3] = height;
+  }
+
+  private flushPendingMaterialRebinds(): void {
+    if (this.pendingMaterialRebinds.size === 0) return;
+    for (const tracked of this.objects.rows.values()) {
+      if (!this.pendingMaterialRebinds.has(tracked.materialKey)) continue;
+      const meshRec = this.meshes.get(tracked.meshKey);
+      const matRec = this.materials.get(tracked.materialKey);
+      if (meshRec === undefined || matRec === undefined) continue;
+      const nextMatId = this.resolveMaterialIdForMesh(matRec, meshRec.skinned);
+      if (tracked.materialId !== nextMatId) {
+        tracked.materialId = nextMatId;
+        this.objects.upserts.push(tracked);
+      }
+    }
+    this.pendingMaterialRebinds.clear();
+  }
+
+  private encodeSnapshotDelta(input: KernelStandardFrameInput) {
+    const scene = this.objects;
+    scene.begin();
+    for (const obj of input.objects) this.syncObject(obj);
+    scene.finishSnapshot();
+    this.pendingMaterialRebinds.clear();
+    return this.finishEncodedDelta(input);
+  }
+
+  private encodeIncrementalDelta(input: KernelStandardIncrementalFrameInput) {
+    const scene = this.objects;
+    scene.begin();
+    if (input.removedEntityIds !== undefined) {
+      for (const id of input.removedEntityIds) scene.remove(id);
+    }
+    if (input.upserts !== undefined) {
+      for (const obj of input.upserts) this.syncObject(obj);
+    }
+    const {
+      dirtyTransformEntityIds: ids,
+      dirtyTransformMatrices: mats,
+      dirtyTransformCount = 0,
+    } = input;
+    if (ids && mats) scene.moveBatch(ids, mats, dirtyTransformCount);
+    this.flushPendingMaterialRebinds();
+    return this.finishEncodedDelta(input);
+  }
+
+  private finishEncodedDelta(input: Omit<KernelStandardFrameInput, 'objects'>) {
+    const scene = this.objects;
+    this.lastDirtyTransformCount = scene.transforms.length;
+    this.lastUpsertCount = scene.upserts.length;
+    this.lastRemoveCount = scene.removed.length;
+    const writer = this.kernel.beginSceneDelta?.();
+    if (writer !== undefined) {
+      this.publication.begin(writer, input.elapsedSeconds, input.deltaSeconds);
+      scene.write(writer);
+      this.publication.lights(writer, input.lights);
+    }
+    return {
+      writer,
+      hasDelta: writer !== undefined && writer.byteLength > SCENE_DELTA_HEADER_BYTES,
+      hasTransparent: scene.transparent > 0,
+      skinnedCount: scene.skinned,
+      hasSceneEdits:
+        scene.upserts.length > 0 ||
+        scene.removed.length > 0 ||
+        scene.transforms.length > 0 ||
+        scene.skinned > 0,
+    };
   }
 
   private syncSceneDelta(input: KernelStandardFrameInput): Result<
@@ -2132,54 +2002,82 @@ export class KernelStandardSceneRenderer {
       return ok(collectUniformFallbackDraws(input.objects, this.meshes, this.materials));
     }
 
-    const beginDelta = this.kernel.beginSceneDelta?.bind(this.kernel);
-    const commitDelta = this.kernel.commitSceneDelta?.bind(this.kernel);
-    if (beginDelta === undefined || commitDelta === undefined) {
+    const kernel = this.kernel;
+    if (!kernel.beginSceneDelta || !kernel.commitSceneDelta) {
       return ok({ hasTransparent: false, skinnedCount: 0, fallbackDraws: [] });
     }
-
-    const idAlloc = { next: this.nextObjectId };
-    const diff = diffTrackedSceneObjects(
-      input.objects,
-      this.meshes,
-      this.materials,
-      this.trackedObjects,
-      idAlloc,
-    );
-    this.nextObjectId = idAlloc.next;
-
-    const writer: SceneDeltaWriter = beginDelta();
-    const prevRevision = this.sceneRevision;
-    this.sceneRevision += 1;
-    writeSceneDeltaOperations(
-      writer,
-      this.sceneRevision,
-      prevRevision,
-      this.baselineCommitted,
-      diff,
-      encodeSceneLightInputs(input.lights),
-    );
-
-    const commitRes = commitDelta(writer);
-    if (!commitRes.ok) return commitRes;
-    this.baselineCommitted = true;
-    if (
-      diff.upserts.length > 0 ||
-      diff.removed.length > 0 ||
-      diff.dirtyTransforms.length > 0 ||
-      diff.skinnedCount > 0
-    ) {
-      this.internalShadowCastersRevision += 1;
+    const retry = this.publication.retry(kernel);
+    if (retry) {
+      if (!retry.ok) return retry;
+      this.acceptObjectChanges();
     }
+    const encoded = this.encodeSnapshotDelta(input);
+    if (encoded.writer !== undefined && encoded.hasDelta) {
+      const committed = kernel.commitSceneDelta(encoded.writer);
+      if (!committed.ok) {
+        this.publication.reject(encoded.writer);
+        return committed;
+      }
+      this.publication.accept(encoded.writer);
+    }
+    this.acceptObjectChanges();
     return ok({
-      hasTransparent: diff.hasTransparent,
-      skinnedCount: diff.skinnedCount,
+      hasTransparent: encoded.hasTransparent,
+      skinnedCount: encoded.skinnedCount,
       fallbackDraws: [],
     });
   }
 
-  private ensurePersistentShadowTexture(atlasDim: number): Result<TextureId, KernelError> {
-    if (this.cachedShadowTextureId !== undefined && this.cachedShadowAtlasDim === atlasDim) {
+  private acceptObjectChanges(): void {
+    const scene = this.objects;
+    if (scene.upserts.length || scene.removed.length || scene.transforms.length || scene.skinned) {
+      this.internalShadowCastersRevision++;
+    }
+  }
+
+  private syncObject(obj: KernelStandardRenderObjectInput): void {
+    const mesh = this.meshes.get(obj.meshKey);
+    const mat = this.materials.get(obj.materialKey);
+    if (!mesh || !mat) return;
+    const namedSkin = obj.skinKey !== undefined ? this.skinPalettes.get(obj.skinKey) : undefined;
+    const skinSlot = obj.skinSlot ?? (namedSkin === undefined ? 0 : namedSkin.offset + 1);
+    const baseQueue = obj.queue ?? mat.queue;
+    const transparent = mat.transparent || baseQueue > 2500;
+    const queue =
+      mesh.skinned && !transparent ? Math.max(2451, Math.min(2490, baseQueue)) : baseQueue;
+    const materialId = this.resolveMaterialIdForMesh(mat, mesh.skinned);
+    const row = this.objects.update(
+      obj,
+      mesh.meshId,
+      materialId,
+      mesh,
+      sceneObjectFlags(obj, transparent, mat.masked, obj.castShadow !== false && !transparent),
+      queue,
+      skinSlot,
+      mesh.skinned && (skinSlot > 0 || queue === 2460),
+    );
+    const skinLocal = obj.skinInLocalSpace === true || obj.skinAffinePoint === true;
+    if (obj.drawParams !== undefined) {
+      this.objects.updateParams(
+        row,
+        obj.drawParams,
+        skinLocal ? 1 : (obj.drawParams[6] ?? 0),
+        skinSlot || (obj.drawParams[7] ?? 0),
+      );
+    } else {
+      this.objects.updateParams(row, obj.tint, skinLocal ? 1 : 0, skinSlot);
+    }
+  }
+
+  private ensurePersistentShadowTexture(
+    atlasWidth: number,
+    atlasHeight: number,
+  ): Result<TextureId, KernelError> {
+    if (
+      this.cachedShadowTextureId !== undefined &&
+      this.cachedShadowAtlasDim === atlasWidth &&
+      this.cachedShadowAtlasHeight === atlasHeight
+    ) {
       return ok(this.cachedShadowTextureId);
     }
     if (this.cachedShadowTextureId !== undefined) {
@@ -2188,15 +2086,16 @@ export class KernelStandardSceneRenderer {
       this.shadowCacheValid = false;
     }
     const created = this.assets.createTexture({
-      width: atlasDim,
-      height: atlasDim,
+      width: atlasWidth,
+      height: atlasHeight,
       format: TEXTURE_FORMAT_DEPTH32_FLOAT as TextureFormatCode,
       usage: GPU_TEX_TEXTURE_BINDING | GPU_TEX_RENDER_ATTACHMENT,
       label: 'standard.persistent-shadow-atlas',
     });
     if (!created.ok) return created;
     this.cachedShadowTextureId = created.value;
-    this.cachedShadowAtlasDim = atlasDim;
+    this.cachedShadowAtlasDim = atlasWidth;
+    this.cachedShadowAtlasHeight = atlasHeight;
     this.shadowCacheValid = false;
     return created;
   }
@@ -2205,15 +2104,28 @@ export class KernelStandardSceneRenderer {
     hasShadowLight: boolean,
     shadowLightIdx: number,
     cascadeCount: number,
-    shadowAtlasDim: number,
+    shadowAtlasWidth: number,
+    shadowAtlasHeight: number,
     externalRev: number | undefined,
+    skipShadowRender?: boolean,
   ): boolean {
     if (!hasShadowLight) return false;
+    if (
+      skipShadowRender === true &&
+      this.shadowCacheValid &&
+      this.cachedShadowTextureId !== undefined &&
+      this.cachedShadowAtlasDim === shadowAtlasWidth &&
+      this.cachedShadowAtlasHeight === shadowAtlasHeight
+    ) {
+      this.shadowCacheHits += 1;
+      return false;
+    }
     const effectiveRev = externalRev ?? this.internalShadowCastersRevision;
     const isHit =
       this.shadowCacheValid &&
       this.cachedShadowTextureId !== undefined &&
-      this.cachedShadowAtlasDim === shadowAtlasDim &&
+      this.cachedShadowAtlasDim === shadowAtlasWidth &&
+      this.cachedShadowAtlasHeight === shadowAtlasHeight &&
       this.lastShadowLightIdx === shadowLightIdx &&
       this.lastShadowCascadeCount === cascadeCount &&
       this.lastShadowCastersRevision === effectiveRev &&
@@ -2234,7 +2146,7 @@ export class KernelStandardSceneRenderer {
   }
 
   private getOrRegisterFormatShader(
-    kind: 'pbr' | 'normal' | 'depth' | 'envBg',
+    kind: 'pbr' | 'normal' | 'depth' | 'envBg' | 'fxaa' | 'uiOverlay',
     colorFormats: readonly GPUTextureFormat[],
   ): ShaderProgramId {
     const key = `${kind}:${colorFormats.join('+')}`;
@@ -2247,8 +2159,14 @@ export class KernelStandardSceneRenderer {
           ? WGSL_KERNEL_4BGL_DEPTH
           : kind === 'envBg'
             ? WGSL_KERNEL_ENV_BACKGROUND
-            : WGSL_KERNEL_4BGL_PBR;
-    const isScene4Bgl = kind !== 'envBg';
+            : kind === 'fxaa'
+              ? WGSL_KERNEL_FXAA
+              : kind === 'uiOverlay'
+                ? this.uiOverlayStraight
+                  ? WGSL_KERNEL_UI_OVERLAY_STRAIGHT
+                  : WGSL_KERNEL_UI_OVERLAY
+                : WGSL_KERNEL_4BGL_PBR;
+    const isScene4Bgl = kind === 'pbr' || kind === 'normal' || kind === 'depth';
     const res = this.assets.registerShaderProgram({
       code,
       vertexEntryPoint: 'vs_main',
@@ -2257,6 +2175,7 @@ export class KernelStandardSceneRenderer {
       ...(isScene4Bgl
         ? { vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD, depthFormat: 'depth32float' }
         : {}),
+      ...(kind === 'uiOverlay' ? { blendMode: 'alpha' as const } : {}),
       colorFormats: [...colorFormats],
       label: `standard.fmt.${key}`,
     });
@@ -2274,12 +2193,12 @@ export class KernelStandardSceneRenderer {
     const matchesHdr = colorFormats.length === 1 && colorFormats[0] === this.hdrFormat;
     if (overrideMode === 'normal') {
       return matchesHdr
-        ? this.normalOverrideShader
+        ? this.resources.shaders.normalOverride
         : this.getOrRegisterFormatShader('normal', colorFormats);
     }
     if (overrideMode === 'depth') {
       return matchesHdr
-        ? this.depthOverrideShader
+        ? this.resources.shaders.depthOverride
         : this.getOrRegisterFormatShader('depth', colorFormats);
     }
     if (directTargetOutput && !matchesHdr) {
@@ -2303,6 +2222,7 @@ export class KernelStandardSceneRenderer {
       input.camera.sampleCount === 4 ||
       input.camera.bloom?.enabled === true ||
       input.camera.fxaa === true ||
+      input.camera.outputEffects !== undefined ||
       input.skybox !== undefined
     );
   }
@@ -2391,6 +2311,18 @@ export class KernelStandardSceneRenderer {
     this.pendingMipGenTextures.length = 0;
   }
 
+  private emitPostMipGens(
+    rec: ReturnType<RenderKernelExecutionTarget['beginFrame']> extends Result<infer R, KernelError>
+      ? R
+      : never,
+    ids: readonly TextureId[] | undefined,
+  ): void {
+    if (ids === undefined || ids.length === 0) return;
+    for (let i = 0; i < ids.length; i++) {
+      rec.generateMips(ids[i] as TextureId);
+    }
+  }
+
   /**
    * Computes current-frame shadow matrices and ensures the persistent shadow atlas texture exists
    * so custom GLSL / hooked materials drawn in `standard-forward-opaque` can sample the same atlas.
@@ -2400,111 +2332,141 @@ export class KernelStandardSceneRenderer {
     lights: readonly KernelStandardLightInput[],
   ): KernelStandardShadowAtlasState | undefined {
     if (!this.supportsScene4Bgl) return undefined;
-    const dirIdx = lights.findIndex((l) => l.kind === 'directional' && l.castShadow === true);
-    let totalSlots = 0;
-    if (dirIdx >= 0) {
-      totalSlots = this.computeCascadeShadowMatrices(
-        camera,
-        lights[dirIdx] as KernelStandardLightInput,
-      );
-    }
-    for (let i = 0; i < lights.length && totalSlots < 4; i++) {
-      const l = lights[i] as KernelStandardLightInput;
-      if (l.castShadow !== true || l.kind === 'directional') continue;
-      const slot =
-        l.cascadeCount !== undefined && l.cascadeCount >= 1 && l.cascadeCount <= 4
-          ? l.cascadeCount - 1
-          : totalSlots;
-      if (slot < 4) {
-        this.computeSpotOrPointShadowMatrix(slot, camera, l);
-        if (slot + 1 > totalSlots) totalSlots = slot + 1;
-      }
-    }
-    if (totalSlots === 0) return undefined;
-    const cascadeCount = Math.max(1, totalSlots);
-    const atlasDim = cascadeCount > 1 ? this.shadowMapSize * 2 : this.shadowMapSize;
-    const shTex = this.ensurePersistentShadowTexture(atlasDim);
+    const plan = this.computeShadowSlots(camera, lights);
+    if (plan.totalSlots === 0) return undefined;
+    const shTex = this.ensurePersistentShadowTexture(plan.atlas.width, plan.atlas.height);
     if (!shTex.ok) return undefined;
-    return { textureId: shTex.value, cascadeCount, atlasDim, vps: this.cascadeVps };
+    return {
+      textureId: shTex.value,
+      cascadeCount: plan.totalSlots,
+      atlasDim: plan.atlas.width,
+      atlasWidth: plan.atlas.width,
+      atlasHeight: plan.atlas.height,
+      atlasCols: plan.atlas.cols,
+      atlasRows: plan.atlas.rows,
+      vps: this.cascadeVps,
+      pointShadow: plan.pointShadow,
+    };
   }
 
   private resolveShadowFrameSetup(input: Omit<KernelStandardFrameInput, 'objects'>): Result<
     {
       readonly shadowLightIdx: number;
+      readonly dirCascadeCount: number;
       readonly hasShadowLight: boolean;
       readonly cascadeCount: number;
-      readonly shadowAtlasDim: number;
+      readonly atlas: ShadowAtlasLayout;
+      readonly pointShadow: KernelStandardPointShadowState | undefined;
       readonly cachedShadowTextureId: TextureId | undefined;
       readonly renderShadowPass: boolean;
     },
     KernelError
   > {
+    const defaultAtlas = computeShadowAtlasLayout(1, false, this.shadowMapSize);
     if (!this.supportsScene4Bgl || input.skipScene4BglDraw === true) {
       return ok({
         shadowLightIdx: -1,
+        dirCascadeCount: 1,
         hasShadowLight: false,
         cascadeCount: 1,
-        shadowAtlasDim: this.shadowMapSize,
+        atlas: defaultAtlas,
+        pointShadow: undefined,
         cachedShadowTextureId: undefined,
         renderShadowPass: false,
       });
     }
-    const dirIdx = input.lights.findIndex((l) => l.kind === 'directional' && l.castShadow === true);
-    let totalSlots = 0;
-    if (dirIdx >= 0) {
-      totalSlots = this.computeCascadeShadowMatrices(
-        input.camera,
-        input.lights[dirIdx] as KernelStandardLightInput,
-      );
-    }
-    for (let i = 0; i < input.lights.length && totalSlots < 4; i++) {
-      const l = input.lights[i] as KernelStandardLightInput;
-      if (l.castShadow !== true || l.kind === 'directional') continue;
-      const slot =
-        l.cascadeCount !== undefined && l.cascadeCount >= 1 && l.cascadeCount <= 4
-          ? l.cascadeCount - 1
-          : totalSlots;
-      if (slot < 4) {
-        this.computeSpotOrPointShadowMatrix(slot, input.camera, l);
-        if (slot + 1 > totalSlots) totalSlots = slot + 1;
-      }
-    }
-    const hasShadowLight = totalSlots > 0;
-    const cascadeCount = Math.max(1, totalSlots);
-    const shadowAtlasDim = cascadeCount > 1 ? this.shadowMapSize * 2 : this.shadowMapSize;
+    const plan = this.computeShadowSlots(input.camera, input.lights);
+    const hasShadowLight = plan.totalSlots > 0;
+    const cascadeCount = Math.max(1, plan.totalSlots);
     let cachedShadowTextureId: TextureId | undefined;
     if (hasShadowLight) {
-      const shTex = this.ensurePersistentShadowTexture(shadowAtlasDim);
+      const shTex = this.ensurePersistentShadowTexture(plan.atlas.width, plan.atlas.height);
       if (!shTex.ok) return shTex;
       cachedShadowTextureId = shTex.value;
     }
     const renderShadowPass = this.evaluateShadowCache(
       hasShadowLight,
-      dirIdx,
+      plan.dirIdx,
       cascadeCount,
-      shadowAtlasDim,
+      plan.atlas.width,
+      plan.atlas.height,
       input.shadowCastersRevision,
+      input.skipShadowRender,
     );
     return ok({
-      shadowLightIdx: dirIdx,
+      shadowLightIdx: plan.dirIdx,
+      dirCascadeCount: plan.dirCascadeCount,
       hasShadowLight,
       cascadeCount,
-      shadowAtlasDim,
+      atlas: plan.atlas,
+      pointShadow: plan.pointShadow,
       cachedShadowTextureId,
       renderShadowPass,
     });
   }
 
-  private renderPreparedFrame(
-    input: Omit<KernelStandardFrameInput, 'objects'>,
-    hasTransparent: boolean,
-    skinnedObjectCount: number,
-    fallbackDraws: readonly KernelUniformFallbackDraw[],
-  ): Result<FrameSubmitReceipt, KernelError> {
-    const width = Math.max(1, input.width | 0);
-    const height = Math.max(1, input.height | 0);
+  private selectFallbackDraws(
+    draws: readonly KernelUniformFallbackDraw[],
+    camera: KernelStandardCameraInput,
+  ): void {
+    const visible = this.visibleFallbackDraws;
+    const transparent = this.transparentFallbackDraws;
+    visible.length = 0;
+    transparent.length = 0;
+    const mask = camera.cullMask ?? 0xffff_ffff;
+    for (const draw of draws) {
+      if (((draw.layerMask ?? 0xffff_ffff) & mask) === 0) continue;
+      (draw.transparent ? transparent : visible).push(draw);
+    }
+    const [x, y, z] = camera.position;
+    const depth = (draw: KernelUniformFallbackDraw) =>
+      quantizeDistSqU16(
+        (draw.worldMatrix[12] as number) - x,
+        (draw.worldMatrix[13] as number) - y,
+        (draw.worldMatrix[14] as number) - z,
+      );
+    transparent.sort((a, b) => depth(b) - depth(a) || (a.entityOrder ?? 0) - (b.entityOrder ?? 0));
+    for (const draw of transparent) visible.push(draw);
+  }
 
-    const shadowSetupRes = this.resolveShadowFrameSetup(input);
+  private resolveFrameShaders(
+    directTargetOutput: boolean,
+    activeSceneFormats: readonly GPUTextureFormat[],
+    forceWitnessRgba8: boolean,
+  ): KernelStandardPipelineFrame['shaders'] {
+    let shaders = this.resources.shaders;
+    if (directTargetOutput && activeSceneFormats[0] !== this.hdrFormat) {
+      shaders = {
+        ...shaders,
+        envBackground: this.getOrRegisterFormatShader('envBg', [
+          activeSceneFormats[0] ?? this.outputFormat,
+        ]),
+      };
+    }
+    if (forceWitnessRgba8 && this.outputFormat !== 'rgba8unorm') {
+      shaders = {
+        ...shaders,
+        tonemapOutput: shaders.tonemapLdr,
+        fxaaOutput: this.getOrRegisterFormatShader('fxaa', ['rgba8unorm']),
+        uiOverlayOutput: this.getOrRegisterFormatShader('uiOverlay', ['rgba8unorm']),
+      };
+    }
+    return shaders;
+  }
+
+  private prepareFrameGraph(
+    input: Omit<KernelStandardFrameInput, 'objects'>,
+    width: number,
+    height: number,
+    hasTransparent: boolean,
+    shadowRevOverride: number | undefined,
+    forceWitnessRgba8: boolean,
+  ) {
+    const shadowInput =
+      shadowRevOverride !== undefined && input.shadowCastersRevision === undefined
+        ? { ...input, shadowCastersRevision: shadowRevOverride }
+        : input;
+    const shadowSetupRes = this.resolveShadowFrameSetup(shadowInput);
     if (!shadowSetupRes.ok) return shadowSetupRes;
     const sh = shadowSetupRes.value;
 
@@ -2520,23 +2482,37 @@ export class KernelStandardSceneRenderer {
       directCfg.directTargetOutput,
       activeSceneFormats,
     );
-    const envBgShaderId =
-      directCfg.directTargetOutput && activeSceneFormats[0] !== this.hdrFormat
-        ? this.getOrRegisterFormatShader('envBg', [activeSceneFormats[0] ?? this.outputFormat])
-        : this.envBackgroundShader;
+    const shaders = this.resolveFrameShaders(
+      directCfg.directTargetOutput,
+      activeSceneFormats,
+      forceWitnessRgba8,
+    );
 
-    this.packViewUniforms(input, sh.hasShadowLight, sh.shadowLightIdx, sh.cascadeCount);
+    this.packViewUniforms(
+      input,
+      sh.hasShadowLight,
+      sh.shadowLightIdx,
+      sh.dirCascadeCount,
+      sh.atlas,
+      sh.pointShadow,
+      directCfg.directTargetOutput,
+    );
     this.packPostUniforms(input, width, height);
 
+    const effectiveOutputFormat: GPUTextureFormat = forceWitnessRgba8
+      ? 'rgba8unorm'
+      : this.outputFormat;
+    const effectiveHeadless = forceWitnessRgba8 || this.headless;
     const { topology, topoKey } = buildStandardTopologyKey(
       input,
       {
         hdrFormat: this.hdrFormat,
-        outputFormat: this.outputFormat,
-        headless: this.headless,
+        outputFormat: effectiveOutputFormat,
+        headless: effectiveHeadless,
         supportsScene4Bgl: this.supportsScene4Bgl,
         hasShadowLight: sh.hasShadowLight,
-        shadowAtlasDim: sh.shadowAtlasDim,
+        shadowAtlasDim: sh.atlas.width,
+        shadowAtlasHeight: sh.atlas.height,
         hasTransparent: effectiveHasTransparent,
         hasDebugLines: this.debugLineVertexCount > 0 && this.debugLineBuffer !== undefined,
         hasUiOverlay: this.uiOverlayActive && this.uiDynamicTexId !== undefined,
@@ -2559,6 +2535,119 @@ export class KernelStandardSceneRenderer {
     );
     if (!graphRes.ok) return graphRes;
 
+    return ok({
+      sh,
+      directCfg,
+      customOpaqueDraws,
+      customTransparentDraws,
+      effectiveHasTransparent,
+      overrideShaderId,
+      shaders,
+      topology,
+      graph: graphRes.value,
+    });
+  }
+
+  private buildPipelineFramePayload(
+    input: Omit<KernelStandardFrameInput, 'objects'>,
+    rec: import('../command-stream.js').FrameRecorder,
+    width: number,
+    height: number,
+    prepared: Extract<
+      ReturnType<KernelStandardSceneRenderer['prepareFrameGraph']>,
+      { ok: true }
+    >['value'],
+    mainCullId: CullId,
+    shadowCullIds: readonly CullId[],
+    skinnedObjectCount: number,
+    fallbackDraws: readonly KernelUniformFallbackDraw[],
+  ): KernelStandardPipelineFrame {
+    const vSlice = rec.writeUniform(this.viewUniform.bytes);
+    const fallbackLighting = buildFallbackLightingPayload(input);
+    return {
+      width,
+      height,
+      camera: input.camera,
+      skybox: input.skybox,
+      clearColor: input.camera.clearColor ?? this.defaultClearColor,
+      clearColorOp: input.camera.clearColorOp ?? 'clear',
+      clearDepthOp: input.camera.clearDepthOp ?? 'clear',
+      viewUniformOffset: vSlice.offset,
+      viewUniformLength: vSlice.length,
+      mainCullId,
+      shadowCullIds,
+      cascadeCount: prepared.sh.cascadeCount,
+      shadowMapSize: this.shadowMapSize,
+      shadowAtlasCols: prepared.sh.atlas.cols,
+      shadowAtlasRows: prepared.sh.atlas.rows,
+      shadowTileDim: prepared.sh.atlas.tileDim,
+      hasShadowLight: prepared.sh.hasShadowLight,
+      renderShadowPass: prepared.sh.renderShadowPass,
+      cachedShadowTextureId: prepared.sh.cachedShadowTextureId,
+      backgroundTextureId: input.backgroundTextureId,
+      envCubeTextureId: input.envCubeTextureId,
+      skipScene4BglDraw: input.skipScene4BglDraw === true,
+      sampleCount: prepared.topology.sampleCount ?? 1,
+      hasTransparent: prepared.effectiveHasTransparent,
+      skinnedObjectCount,
+      supportsScene4Bgl: this.supportsScene4Bgl,
+      postSampler: this.resources.postSampler,
+      overrideShaderId: prepared.overrideShaderId,
+      customOpaqueDraws: prepared.customOpaqueDraws,
+      customTransparentDraws: prepared.customTransparentDraws,
+      shaders: prepared.shaders,
+      defaultWhiteTexture: this.resources.defaultWhiteTexture,
+      uiOverlayTexId: this.uiDynamicTexId,
+      uiOverlayActive: this.uiOverlayActive,
+      debugLineBuffer: this.debugLineBuffer,
+      debugLineVertexCount: this.debugLineVertexCount,
+      readbackTicketId: input.readbackTicketId,
+      outputTextureId: prepared.directCfg.outputTextureIds[0],
+      outputTextureIds: prepared.directCfg.outputTextureIds,
+      outputColorLayer: input.outputColorLayer ?? 0,
+      outputDepthTextureId: input.outputDepthTextureId,
+      fallbackDraws,
+      ...fallbackLighting,
+      cascadeViewUboBytes: this.cascadeViewUboBytes,
+      skyboxUboBytes: this.skyboxUboBytes,
+      aoUboBytes: this.aoUboBytes,
+      bloomUboBytes: this.bloomUboBytes,
+      bloomBlurUboBytes: this.bloomBlurBank.bytes,
+      tonemapUboBytes: this.tonemapUboBytes,
+      fxaaUboBytes: this.fxaaUboBytes,
+      shadowBindSet: 0,
+      userData: input.userData,
+      recorder: rec,
+    };
+  }
+
+  private renderPreparedFrame(
+    input: Omit<KernelStandardFrameInput, 'objects'>,
+    hasTransparent: boolean,
+    skinnedObjectCount: number,
+    fallbackDraws: readonly KernelUniformFallbackDraw[],
+    forceWitnessRgba8 = false,
+  ): Result<FrameSubmitReceipt, KernelError> {
+    const width = Math.max(1, input.width | 0);
+    const height = Math.max(1, input.height | 0);
+
+    if (!this.supportsScene4Bgl) {
+      this.selectFallbackDraws(fallbackDraws, input.camera);
+      fallbackDraws = this.visibleFallbackDraws;
+      hasTransparent = this.transparentFallbackDraws.length > 0;
+    }
+
+    const prepRes = this.prepareFrameGraph(
+      input,
+      width,
+      height,
+      hasTransparent,
+      undefined,
+      forceWitnessRgba8,
+    );
+    if (!prepRes.ok) return prepRes;
+    const prepared = prepRes.value;
+
     const frameId = ++this.framesSubmitted;
     const recRes = this.kernel.beginFrame(frameId, width, height);
     if (!recRes.ok) return recRes;
@@ -2571,89 +2660,302 @@ export class KernelStandardSceneRenderer {
       : runStandardFrameCulls(
           this.kernel,
           this.supportsScene4Bgl,
-          sh.renderShadowPass,
-          sh.cascadeCount,
+          prepared.sh.renderShadowPass,
+          prepared.sh.cascadeCount,
           this.cascadeVps,
           this.cascadeCamPositions,
           input.camera,
         );
     if (!cullsRes.ok) return cullsRes;
 
-    const vSlice = rec.writeUniform(this.viewUboBytes);
-    const fallbackLighting = buildFallbackLightingPayload(input);
-    const framePayload: KernelStandardPipelineFrame = {
+    const framePayload = this.buildPipelineFramePayload(
+      input,
+      rec,
       width,
       height,
-      camera: input.camera,
-      skybox: input.skybox,
-      clearColor: input.camera.clearColor ?? this.defaultClearColor,
-      clearColorOp: input.camera.clearColorOp ?? 'clear',
-      clearDepthOp: input.camera.clearDepthOp ?? 'clear',
-      viewUniformOffset: vSlice.offset,
-      viewUniformLength: vSlice.length,
-      mainCullId: cullsRes.value.mainCullId,
-      shadowCullIds: cullsRes.value.shadowCullIds,
-      cascadeCount: sh.cascadeCount,
-      shadowMapSize: this.shadowMapSize,
-      hasShadowLight: sh.hasShadowLight,
-      renderShadowPass: sh.renderShadowPass,
-      cachedShadowTextureId: sh.cachedShadowTextureId,
-      backgroundTextureId: input.backgroundTextureId,
-      envCubeTextureId: input.envCubeTextureId,
-      skipScene4BglDraw: skip4Bgl,
-      sampleCount: topology.sampleCount ?? 1,
-      hasTransparent: effectiveHasTransparent,
+      prepared,
+      cullsRes.value.mainCullId,
+      cullsRes.value.shadowCullIds,
       skinnedObjectCount,
-      supportsScene4Bgl: this.supportsScene4Bgl,
-      postSampler: this.postSampler,
-      overrideShaderId,
-      customOpaqueDraws,
-      customTransparentDraws,
-      shaders: {
-        shadow: this.shadowShader,
-        skinnedShadow: this.skinnedShadowShader,
-        uniformPbrOpaque: this.uniformPbrOpaqueShader,
-        uniformPbrTransparent: this.uniformPbrTransparentShader,
-        skybox: this.skyboxShader,
-        envBackground: envBgShaderId,
-        normalOverride: this.normalOverrideShader,
-        depthOverride: this.depthOverrideShader,
-        ssao: this.ssaoShader,
-        ssaoMsaa: this.ssaoMsaaShader,
-        bloomExtractH: this.bloomExtractHShader,
-        bloomBlurV: this.bloomBlurVShader,
-        bloomComposite: this.bloomCompositeShader,
-        tonemapLdr: this.tonemapLdrShader,
-        tonemapOutput: this.tonemapOutputShader,
-        fxaaOutput: this.fxaaOutputShader,
-        debugLines: this.debugLinesShader,
-        uiOverlayOutput: this.uiOverlayOutputShader,
-        uiLayerOutput: this.uiLayerOutputShader,
-      },
-      defaultWhiteTexture: this.defaultWhiteTexture,
-      uiOverlayTexId: this.uiDynamicTexId,
-      uiOverlayActive: this.uiOverlayActive,
-      debugLineBuffer: this.debugLineBuffer,
-      debugLineVertexCount: this.debugLineVertexCount,
-      readbackTicketId: input.readbackTicketId,
-      outputTextureId: directCfg.outputTextureIds[0],
-      outputTextureIds: directCfg.outputTextureIds,
-      outputDepthTextureId: input.outputDepthTextureId,
       fallbackDraws,
-      ...fallbackLighting,
-      cascadeViewUboBytes: this.cascadeViewUboBytes,
-      skyboxUboBytes: this.skyboxUboBytes,
-      aoUboBytes: this.aoUboBytes,
-      bloomUboBytes: this.bloomUboBytes,
-      tonemapUboBytes: this.tonemapUboBytes,
-      fxaaUboBytes: this.fxaaUboBytes,
-      shadowBindSet: 0,
-      userData: input.userData,
-      recorder: rec,
-    };
-
-    graphRes.value.record(rec, framePayload);
+    );
+    prepared.graph.record(rec, framePayload);
+    this.emitPostMipGens(rec, input.postMipGenTextureIds);
     return this.kernel.submitFrame(rec);
+  }
+
+  private buildPipelinedCulls(
+    renderShadowPass: boolean,
+    cascadeCount: number,
+    camera: KernelStandardCameraInput,
+    skip4Bgl: boolean,
+  ): {
+    readonly culls: readonly KernelCullParams[];
+    readonly mainCullId: CullId;
+    readonly shadowCullIds: readonly CullId[];
+  } {
+    if (!this.supportsScene4Bgl || skip4Bgl) {
+      return { culls: [], mainCullId: 1 as CullId, shadowCullIds: [] };
+    }
+    const culls: KernelCullParams[] = [];
+    const shadowCullIds: CullId[] = [];
+    if (renderShadowPass) {
+      for (let c = 0; c < cascadeCount; c++) {
+        culls.push({
+          viewProj: this.cascadeVps[c] as Float32Array,
+          cameraPos: this.cascadeCamPositions[c] as readonly [number, number, number],
+          flags: CULL_FLAG_INCLUDE_SHADOW_ONLY,
+        });
+        shadowCullIds.push((c + 1) as CullId);
+      }
+    }
+    const mainCullId = (culls.length + 1) as CullId;
+    culls.push({
+      viewProj: camera.viewProj,
+      cameraPos: camera.position,
+      layerMask: camera.cullMask ?? 0xffff_ffff,
+      flags: 0,
+    });
+    return { culls, mainCullId, shadowCullIds };
+  }
+
+  private submitEncodedFrameAsync(
+    input: Omit<KernelStandardFrameInput, 'objects'>,
+    encoded: ReturnType<KernelStandardSceneRenderer['finishEncodedDelta']>,
+  ): Result<number, KernelError> {
+    const kernel = this.kernel;
+    if (!kernel.preparePipelinedRecorder || !kernel.submitPipelinedFrameAsync) {
+      if (encoded.writer !== undefined && encoded.hasDelta && kernel.commitSceneDelta) {
+        const committed = kernel.commitSceneDelta(encoded.writer);
+        if (!committed.ok) {
+          this.publication.reject(encoded.writer);
+          return committed;
+        }
+        this.publication.accept(encoded.writer);
+      }
+      this.acceptObjectChanges();
+      const rendered = this.renderPreparedFrame(
+        input,
+        encoded.hasTransparent,
+        encoded.skinnedCount,
+        [],
+      );
+      return rendered.ok ? ok(rendered.value.frameId) : rendered;
+    }
+
+    const width = Math.max(1, input.width | 0);
+    const height = Math.max(1, input.height | 0);
+    const shadowRev = this.internalShadowCastersRevision + (encoded.hasSceneEdits ? 1 : 0);
+    const prepRes = this.prepareFrameGraph(
+      input,
+      width,
+      height,
+      encoded.hasTransparent,
+      shadowRev,
+      false,
+    );
+    if (!prepRes.ok) {
+      if (encoded.writer !== undefined && encoded.hasDelta) this.publication.reject(encoded.writer);
+      return prepRes;
+    }
+    const prepared = prepRes.value;
+    const frameId = ++this.framesSubmitted;
+    const rec = kernel.preparePipelinedRecorder(frameId, width, height);
+    this.flushPendingMipGens(rec);
+
+    const { culls, mainCullId, shadowCullIds } = this.buildPipelinedCulls(
+      prepared.sh.renderShadowPass,
+      prepared.sh.cascadeCount,
+      input.camera,
+      input.skipScene4BglDraw === true,
+    );
+    const framePayload = this.buildPipelineFramePayload(
+      input,
+      rec,
+      width,
+      height,
+      prepared,
+      mainCullId,
+      shadowCullIds,
+      encoded.skinnedCount,
+      [],
+    );
+    prepared.graph.record(rec, framePayload);
+    this.emitPostMipGens(rec, input.postMipGenTextureIds);
+
+    const submitted = kernel.submitPipelinedFrameAsync(rec, {
+      ...(encoded.writer !== undefined && encoded.hasDelta ? { delta: encoded.writer } : {}),
+      culls,
+    });
+    if (!submitted.ok) {
+      if (encoded.writer !== undefined && encoded.hasDelta) this.publication.reject(encoded.writer);
+      return submitted;
+    }
+    if (encoded.writer !== undefined && encoded.hasDelta) this.publication.accept(encoded.writer);
+    this.acceptObjectChanges();
+    return submitted;
+  }
+
+  /**
+   * Non-blocking pipelined frame submission using a full snapshot object list (diffed incrementally
+   * into an FXK1 SceneDelta and executed on the render thread when supported).
+   */
+  submitFrameAsync(input: KernelStandardFrameInput): Result<number, KernelError> {
+    if (this.disposed) {
+      return kernelErr(
+        'kernel-disposed',
+        'KernelStandardSceneRenderer.submitFrameAsync',
+        'live renderer',
+        'renderer has been disposed',
+      );
+    }
+    if (!this.supportsScene4Bgl) {
+      const rendered = this.renderFrame(input);
+      return rendered.ok ? ok(rendered.value.frameId) : rendered;
+    }
+    const retry = this.publication.retry(this.kernel);
+    if (retry) {
+      if (!retry.ok) return retry;
+      this.acceptObjectChanges();
+    }
+    const encoded = this.encodeSnapshotDelta(input);
+    return this.submitEncodedFrameAsync(input, encoded);
+  }
+
+  /**
+   * Non-blocking pipelined frame submission from an incremental ECS delta (upserts, removals, and
+   * dirty transform matrices only), avoiding O(N) unchanged-entity scans on the main thread.
+   */
+  submitIncrementalFrameAsync(
+    input: KernelStandardIncrementalFrameInput,
+  ): Result<number, KernelError> {
+    if (this.disposed) {
+      return kernelErr(
+        'kernel-disposed',
+        'KernelStandardSceneRenderer.submitIncrementalFrameAsync',
+        'live renderer',
+        'renderer has been disposed',
+      );
+    }
+    const retry = this.publication.retry(this.kernel);
+    if (retry) {
+      if (!retry.ok) return retry;
+      this.acceptObjectChanges();
+    }
+    const encoded = this.encodeIncrementalDelta(input);
+    return this.submitEncodedFrameAsync(input, encoded);
+  }
+
+  /**
+   * Executes one deterministic synchronous frame to an `rgba8unorm` target and returns both the
+   * `FrameSubmitReceipt` and readback RGBA8 pixels for visual/pixel-witness verification.
+   */
+  renderWitnessFrame(
+    input: KernelStandardFrameInput,
+  ): Result<KernelStandardWitnessFrameResult, KernelError> {
+    if (this.disposed) {
+      return kernelErr(
+        'kernel-disposed',
+        'KernelStandardSceneRenderer.renderWitnessFrame',
+        'live renderer',
+        'renderer has been disposed',
+      );
+    }
+    if (this.kernel.readbackTicketSync === undefined) {
+      return kernelErr(
+        'kernel-capability-unsupported',
+        'KernelStandardSceneRenderer.renderWitnessFrame',
+        'kernel with synchronous readbackTicketSync support',
+        'use renderFrame({ readbackTicketId }) + await readbackTicket() on async WebGPU/WASM kernels',
+      );
+    }
+    const syncRes = this.syncSceneDelta(input);
+    if (!syncRes.ok) return syncRes;
+    const ticketId = this.nextWitnessTicketId++;
+    const receiptRes = this.renderPreparedFrame(
+      { ...input, readbackTicketId: ticketId },
+      syncRes.value.hasTransparent,
+      syncRes.value.skinnedCount,
+      syncRes.value.fallbackDraws,
+      true,
+    );
+    if (!receiptRes.ok) return receiptRes;
+    const imageRes = this.kernel.readbackTicketSync(ticketId);
+    if (!imageRes.ok) return imageRes;
+    return ok({ receipt: receiptRes.value, image: imageRes.value });
+  }
+
+  /**
+   * Recovers from GPU device loss: recreates the backend device, rebuilds builtin resources,
+   * clears GPU handles, and replays all retained assets (`retainForRecovery: true`).
+   */
+  recover(): Result<number, KernelError> {
+    if (this.disposed) {
+      return kernelErr(
+        'kernel-disposed',
+        'KernelStandardSceneRenderer.recover',
+        'live renderer',
+        'renderer has been disposed',
+      );
+    }
+    if (this.kernel.recoverDevice === undefined) {
+      return kernelErr(
+        'kernel-capability-unsupported',
+        'KernelStandardSceneRenderer.recover',
+        'kernel with recoverDevice support',
+        'backend does not expose recoverDevice',
+      );
+    }
+    const genRes = this.kernel.recoverDevice();
+    if (!genRes.ok) return genRes;
+
+    const builtinRes = createStandardResources(
+      this.assets,
+      this.supportsScene4Bgl,
+      this.hdrFormat,
+      this.outputFormat,
+      this.uiOverlayStraight,
+    );
+    if (!builtinRes.ok) return builtinRes;
+    this.resources = builtinRes.value;
+
+    const savedCustomShaders = new Map(this.customShaders);
+    const wasUiActive = this.uiOverlayActive;
+    this.meshes.clear();
+    this.textures.clear();
+    this.externalTextureKeys.clear();
+    this.samplers.clear();
+    this.materials.clear();
+    this.customShaders.clear();
+    this.pendingMaterialRebinds.clear();
+    this.formatMatchedShaders.clear();
+    this.skinPalettes.clear();
+    this.nextSkinJointOffset = 0;
+    this.objects.clear();
+    this.publication.clear();
+    this.pendingMipGenTextures.length = 0;
+    this.cachedShadowTextureId = undefined;
+    this.cachedShadowAtlasDim = 0;
+    this.cachedShadowAtlasHeight = 0;
+    this.shadowCacheValid = false;
+    this.uiDynamicTexId = undefined;
+    this.uiOverlayActive = false;
+    this.debugLineBuffer = undefined;
+    this.debugLineCapacityBytes = 0;
+    this.debugLineVertexCount = 0;
+    this.graphCache.invalidate();
+
+    const replayRes = this.recovery.replay(this, savedCustomShaders, wasUiActive);
+    if (!replayRes.ok) return replayRes;
+    return genRes;
+  }
+
+  flush(): Result<void, KernelError> {
+    return this.kernel.flush ? this.kernel.flush() : ok(undefined);
+  }
+
+  trimPoolTextures(): Result<number, KernelError> {
+    return this.kernel.trimPoolTextures ? this.kernel.trimPoolTextures() : ok(0);
   }
 
   readbackTicket(ticketId: number): Promise<Result<KernelReadbackResult, KernelError>> {
@@ -2682,7 +2984,7 @@ export class KernelStandardSceneRenderer {
       graphCompilations: cacheStats.compilations,
       graphCacheHits: cacheStats.cacheHits,
       installedFeatureCount: this.features.filter((f) => f.enabled !== false).length,
-      objectCount: this.trackedObjects.size,
+      objectCount: this.objects.rows.size,
       meshCount: this.meshes.size,
       materialCount: this.materials.size,
       textureCount: this.textures.size,
@@ -2690,7 +2992,10 @@ export class KernelStandardSceneRenderer {
       shadowCacheHits: this.shadowCacheHits,
       shadowCacheMisses: this.shadowCacheMisses,
       framesSubmitted: this.framesSubmitted,
-      sceneRevision: this.sceneRevision,
+      sceneRevision: this.publication.revision,
+      lastDirtyTransformCount: this.lastDirtyTransformCount,
+      lastUpsertCount: this.lastUpsertCount,
+      lastRemoveCount: this.lastRemoveCount,
     };
   }
 
@@ -2705,7 +3010,10 @@ export class KernelStandardSceneRenderer {
     for (const smp of this.samplers.values()) this.assets.destroySampler(smp);
     this.samplers.clear();
     if (this.supportsScene4Bgl) {
-      for (const mat of this.materials.values()) this.assets.destroyMaterial(mat.materialId);
+      for (const mat of this.materials.values()) {
+        this.assets.destroyMaterial(mat.materialId);
+        if (mat.skinnedMaterialId !== undefined) this.assets.destroyMaterial(mat.skinnedMaterialId);
+      }
     }
     for (const cs of this.customShaders.values()) this.assets.destroyShaderProgram(cs.shaderId);
     for (const fs of this.formatMatchedShaders.values()) this.assets.destroyShaderProgram(fs);
@@ -2716,14 +3024,22 @@ export class KernelStandardSceneRenderer {
     }
     if (this.uiDynamicTexId !== undefined) this.assets.destroyDynamicTexture(this.uiDynamicTexId);
     if (this.debugLineBuffer !== undefined) this.assets.destroyBuffer(this.debugLineBuffer);
-    this.assets.destroyTexture(this.defaultWhiteTexture);
-    this.assets.destroySampler(this.postSampler);
+    for (const programs of [this.resources.shaders, this.resources.materialPrograms])
+      for (const id of Object.values(programs)) if (id !== 0) this.assets.destroyShaderProgram(id);
+    this.assets.destroyTexture(this.resources.defaultWhiteTexture);
+    this.assets.destroySampler(this.resources.postSampler);
     this.meshes.clear();
     this.textures.clear();
     this.materials.clear();
     this.customShaders.clear();
-    this.trackedObjects.clear();
+    this.pendingMaterialRebinds.clear();
+    this.skinPalettes.clear();
+    this.recovery.clear();
+    this.objects.clear();
+    this.publication.clear();
     this.pendingMipGenTextures.length = 0;
+    this.visibleFallbackDraws.length = 0;
+    this.transparentFallbackDraws.length = 0;
     this.features.length = 0;
     this.graphCache.invalidate();
   }

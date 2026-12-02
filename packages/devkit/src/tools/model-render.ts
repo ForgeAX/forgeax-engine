@@ -12,24 +12,19 @@ import {
   ORTHO_VIEW_NAMES,
   ORTHO_VIEWS,
   type OrthoView,
-  OVERLAY_KINDS,
   type OverlayKind,
   surfaceField,
   zebraStripes,
 } from '@forgeax/engine-modeling';
 import {
-  CAPTURE_HEAP_ARG,
-  CAPTURE_TIMEOUT_ARG,
   type CaptureReport,
   type CaptureRequest,
   captureRequest,
   confineToRoot,
   HIGHLIGHT_SLOT,
-  POSE_ARGS,
   type RenderPayload,
   relativeSources,
   runCapture,
-  STEP_ARG,
   XRAY_SLOT,
 } from '@forgeax/engine-modeling/tools';
 import {
@@ -43,16 +38,7 @@ import {
 } from '@forgeax/engine-render';
 import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
 import { Transform } from '@forgeax/engine-scene';
-import {
-  type ArtifactRef,
-  defineCommand,
-  type JsonValue,
-  operationCommandPath,
-  type ToolContribution,
-  type ToolExecutor,
-  type ToolJsonSchema,
-  toolJsonSchema,
-} from '@forgeax/engine-tool-runtime';
+import type { ArtifactRef, JsonValue, ToolExecutionContext } from '@forgeax/engine-tool-runtime';
 import {
   type AssetHandle,
   isValidAssetGuidString,
@@ -63,6 +49,7 @@ import {
 import { nodeGpu } from '../node-gpu.js';
 import { completeCommand, rejectCommand } from '../types.js';
 import { publishPng, toolRunDirectory } from './evidence-image.js';
+import type { AnalysisMode, MaterialsMode } from './model-image-commands.js';
 import { offscreenTarget } from './model-render-target.js';
 import {
   drawGrid,
@@ -119,11 +106,10 @@ export function viewName(view: ModelRenderView): string {
 
 /** Why a view is malformed, or undefined when it is a named view or a well-formed camera. */
 export function viewProblem(view: unknown): string | undefined {
-  if (typeof view === 'string') {
+  if (typeof view === 'string')
     return Object.hasOwn(MODEL_RENDER_VIEWS, view)
       ? undefined
       : `a named view is one of ${Object.keys(MODEL_RENDER_VIEWS).join(', ')}`;
-  }
   if (view === null || typeof view !== 'object' || Array.isArray(view))
     return 'a view is a name or a { yaw, pitch } / { direction } camera';
   const v = view as Record<string, unknown>;
@@ -179,9 +165,6 @@ function checkViews(views: readonly unknown[]): Failure | undefined {
   return undefined;
 }
 
-const ANALYSIS_MODES = ['zebra', 'curvature-gaussian', 'curvature-mean'] as const;
-const MATERIALS_MODES = ['auto', 'palette'] as const;
-
 const FOV = Math.PI / 5;
 /** Share of each side an orthographic sheet keeps free for dimension lines. */
 const ORTHO_MARGIN = 0.14;
@@ -203,203 +186,6 @@ const ALPHA_BLEND = {
   alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
 } as const;
 
-const vec3 = { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 } as const;
-
-const commonArgs = {
-  source: {
-    type: 'string',
-    description: 'Project-relative .pack.ts path whose build() uses model()',
-  },
-  values: {
-    type: 'object',
-    description: 'Parameter overrides; defaults come from the Pack declaration',
-  },
-  session: {
-    type: 'integer',
-    minimum: 0,
-    description:
-      'Captured session; default is the only session, else the one whose finish() produced the output',
-  },
-  timeoutMs: CAPTURE_TIMEOUT_ARG,
-  heapMb: CAPTURE_HEAP_ARG,
-  projection: {
-    enum: ['orthographic', 'perspective'],
-    description:
-      'Camera lens (default orthographic: every view on one pixels-per-meter scale, true front/side/top drawings)',
-  },
-  scale: {
-    type: 'number',
-    exclusiveMinimum: 0,
-    description:
-      'Orthographic pixels per meter; default fits the subject (or --frame) into every view',
-  },
-  width: {
-    type: 'integer',
-    minimum: 64,
-    maximum: 2048,
-    description: 'Width of each view',
-  },
-  height: {
-    type: 'integer',
-    minimum: 64,
-    maximum: 2048,
-    description: 'Height of each view',
-  },
-  output: {
-    type: 'string',
-    description: 'Also copy the contact sheet PNG to this project-relative path',
-  },
-  frame: {
-    type: 'array',
-    items: { type: 'number' },
-    minItems: 6,
-    maxItems: 6,
-    description:
-      'Frame these bounds [minX, minY, minZ, maxX, maxY, maxZ] instead of the subject, so renders of different states or parameters share one camera',
-  },
-} as const;
-
-const argsSchema = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['source'],
-  properties: {
-    ...commonArgs,
-    checkpoint: {
-      type: 'string',
-      description: 'Name passed to m.checkpoint(); default is the final state',
-    },
-    step: STEP_ARG,
-    ...POSE_ARGS,
-    selector: {
-      type: 'string',
-      description:
-        'sel.* expression whose faces (edges: adjacent faces) render in the magenta highlight slot',
-    },
-    views: {
-      type: 'array',
-      items: { type: ['string', 'object'] },
-      minItems: 1,
-      uniqueItems: true,
-      description:
-        'Camera set, in sheet order (default front, right, top, iso): named views (front, back, left, right, top, bottom, iso) or free cameras { name?, yaw, pitch } (degrees: yaw about +Y from front, 90 = right; pitch = eye above the horizon, 90 = top) or { name?, direction: [x, y, z] } (subject to eye); orthographic cameras share the one pixels-per-meter scale',
-    },
-    materials: {
-      enum: [...MATERIALS_MODES],
-      description:
-        "Surface materials (default palette): palette colors every slot; auto binds the Pack's own material/<slotName> output to the slot of the same name (same-Pack textures included) and keeps the palette color for slots without one. The result lists materialBinding per slot (pack, palette or reserved for the highlight and xray slots)",
-    },
-    mode: {
-      enum: ['material', 'wireframe', ...ANALYSIS_MODES],
-      description:
-        "Display mode (default material): wireframe, or a surface-quality view: zebra (reflected parallel light stripes, view dependent), curvature-gaussian or curvature-mean (diverging blue-white-red shading). Surface views evaluate the session's NURBS patches exactly where render vertices lie on them and fall back to a quadric fit on the mesh elsewhere",
-    },
-    zebra: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        width: { type: 'number', exclusiveMinimum: 0, maximum: 90 },
-        orientation: { type: 'number' },
-        refine: { type: 'integer', minimum: 0, maximum: 6 },
-      },
-      description:
-        'Zebra stripes: angular stripe width in degrees (default 4), stripe direction in degrees from screen right (default 0), subdivision depth where stripes crowd (default 3)',
-    },
-    curvature: {
-      type: 'object',
-      additionalProperties: false,
-      properties: { range: { type: 'number', exclusiveMinimum: 0 } },
-      description:
-        'Curvature shading: value at the ends of the diverging map (1/m^2 Gaussian, 1/m mean); default the 95th percentile of |value| in the scene. Pass one range to compare renders',
-    },
-    combs: {
-      type: ['boolean', 'object'],
-      properties: {
-        scale: { type: 'number', exclusiveMinimum: 0 },
-        samples: { type: 'integer', minimum: 2, maximum: 1024 },
-      },
-      description:
-        'Curvature combs of the session feature lines (m.featureLine) as an overlay: true, or { scale (tooth meters per 1/m, default longest tooth 15 % of the line), samples (default 64) }',
-    },
-    overlays: {
-      type: 'array',
-      items: { enum: [...OVERLAY_KINDS] },
-      uniqueItems: true,
-      description:
-        'Diagnostic overlays drawn through the preview display (tags, roles, elementIds, sharp, seams, normals, edges). edges is V-wire: every n-gon edge over the shaded body; with --frame only the edges inside the close-up frame',
-    },
-    annotate: {
-      type: 'boolean',
-      description:
-        'Orthographic drawing sheet (default true): grid, scale bar, extent dimensions, design drawing curves and dimensions, extruded contours and --measure spans',
-    },
-    measure: {
-      type: 'array',
-      maxItems: 16,
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['from', 'to'],
-        properties: { from: vec3, to: vec3, label: { type: 'string', maxLength: 40 } },
-      },
-      description:
-        'World spans drawn as dimension lines in every orthographic view: true length in iso and for spans parallel to an axis view, else projected length with the 3D length',
-    },
-    xray: {
-      type: 'string',
-      description:
-        'sel.* expression of an outer shell drawn see-through, so inner parts stay visible',
-    },
-    explode: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['by', 'distance'],
-      properties: {
-        by: { enum: ['tag', 'label', 'material', 'island'] },
-        distance: { type: 'number', minimum: 0 },
-        directions: { type: 'object', additionalProperties: vec3 },
-      },
-      description:
-        'Exploded view: parts (faces grouped by tag, label, material or connected island) move apart by distance, along authored directions or away from the center',
-    },
-    section: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['point', 'normal'],
-      properties: {
-        point: vec3,
-        normal: vec3,
-        spacing: { type: 'number', exclusiveMinimum: 0 },
-        angle: { type: 'number' },
-      },
-      description:
-        'Section view: cut at the plane, keep the side opposite normal, cap the cut (even-odd, holes stay open) and hatch it; look from the normal side',
-    },
-  },
-} as const;
-
-const replaySchema = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['source'],
-  properties: {
-    ...commonArgs,
-    steps: {
-      type: 'array',
-      items: { type: 'integer', minimum: 0 },
-      minItems: 1,
-      maxItems: 64,
-      description:
-        'Operation indices (model.history opIndex) to show, in order; default every successful operation that leaves faces, sampled to 64',
-    },
-    view: {
-      type: ['string', 'object'],
-      description:
-        'Camera of every frame (default iso): a named view or a free camera { name?, yaw, pitch } / { name?, direction }',
-    },
-  },
-} as const;
-
 interface MeasureSpan {
   readonly from: Triple;
   readonly to: Triple;
@@ -415,11 +201,9 @@ interface CommonArgs {
   readonly frame?: Bounds;
 }
 
-type AnalysisMode = (typeof ANALYSIS_MODES)[number];
-
 interface RenderArgs extends CommonArgs {
   readonly views?: readonly ModelRenderView[];
-  readonly materials?: (typeof MATERIALS_MODES)[number];
+  readonly materials?: MaterialsMode;
   readonly mode?: 'material' | 'wireframe' | AnalysisMode;
   readonly zebra?: {
     readonly width?: number;
@@ -1531,43 +1315,6 @@ async function copyOutput(projectRoot: string, output: string | undefined, png: 
   await writeFile(target, png);
 }
 
-const RENDER_ERRORS = [
-  'tool-invalid-args',
-  'model-selection-empty',
-  'model-work-budget',
-  'model-capture-failed',
-  'model-op-no-effect',
-  'model-render-backend-unavailable',
-  'model-render-gpu-error',
-  'model-render-empty',
-  'model-render-material-load-failed',
-];
-
-function modelImageCommand(
-  id: 'model.render' | 'model.replay',
-  title: string,
-  summary: string,
-  schema: ToolJsonSchema,
-  execute: ToolExecutor<unknown, JsonValue>,
-): ToolContribution {
-  return defineCommand(
-    {
-      id,
-      path: operationCommandPath(id),
-      title,
-      summary,
-      realm: 'host',
-      argsSchema: toolJsonSchema(schema),
-      resultSchema: toolJsonSchema({ type: 'object' }),
-      evidence: ['png'],
-      capabilities: [],
-      errors: RENDER_ERRORS,
-      inputSchema: schema as JsonValue,
-    },
-    execute,
-  );
-}
-
 async function capture(
   projectRoot: string,
   args: Record<string, unknown>,
@@ -1607,313 +1354,317 @@ function renderTiming(captured: { value: CaptureReport; capturedAt: number }) {
   };
 }
 
-/**
- * `model.render`: re-run a modeling Pack build in the capture Worker, export the
- * selected session state (final, a checkpoint or a step) as a session-local
- * MeshAsset, and draw it with the real Engine Renderer through the preview display
- * from a closed camera set: orthographic drawings on one scale with a sheet layer
- * (grid, scale bar, dimensions, design drawing, contours), optionally exploded,
- * sectioned or X-rayed. Writes one PNG per view plus a contact sheet under
- * `.forgeax/tool-runs/<run>/` and returns their artifacts.
- */
-export function createModelRenderTool(projectRoot: string): ToolContribution {
-  return modelImageCommand(
-    'model.render',
-    'Modeling render',
-    'Renders a modeling Pack session state (final, --checkpoint or --step) with the real Engine Renderer from a fixed camera set (front/back/left/right/top/bottom/iso), orthographic on one scale by default with a drawing-sheet layer (grid, scale bar, extent dimensions, design drawing, contours, --measure spans); optional wireframe, --selector highlight, diagnostic overlays, --xray shell, --explode parts or --section plane; a rig posed with --u/--pose (parts in contact highlighted); returns per-view PNGs, a contact sheet and JSON facts.',
-    argsSchema as unknown as ToolJsonSchema,
-    async (rawArgs, context) => {
-      const args = rawArgs as Record<string, unknown> & RenderArgs;
-      const views = args.views ?? DEFAULT_VIEWS;
-      const malformed = checkViews(views);
-      if (malformed !== undefined) return malformed;
-      const width = args.width ?? 512;
-      const height = args.height ?? 512;
-      const projection = args.projection ?? 'orthographic';
-      const overlays = args.overlays ?? [];
-      const captured = await capture(
-        projectRoot,
-        args,
-        {
-          overlays,
-          ...(overlays.includes('edges') && args.frame !== undefined
-            ? { overlayBounds: args.frame }
-            : {}),
-          render: true,
-          ...(args.xray === undefined ? {} : { xray: args.xray }),
-          ...(args.explode === undefined ? {} : { explode: args.explode }),
-          ...(args.section === undefined ? {} : { section: args.section }),
-        },
-        context.signal,
-      );
-      if (!captured.ok) return captured;
-      const report = captured.value;
-      const payload = report.render;
-      if (payload === undefined)
-        return fail(
-          'model-capture-failed',
-          'the capture returns a render payload',
-          'inspect the capture',
-        );
-      const plan = planMaterials(
-        payload.mesh.materialSlots.map((slot) => slot.slotName),
-        args.materials === 'auto' ? report.materials : undefined,
-      );
-      if ('ok' in plan) return plan;
-      const gpu = await modelRenderGpu(projectRoot);
-      if (!gpu.ok) return gpu;
-      const mode = args.mode ?? 'material';
-      const analysis = analysisOf(args, payload);
-      if (analysis !== undefined && 'ok' in analysis) return analysis;
-      const combs = combsOf(args, payload);
-      if (combs !== undefined && 'ok' in combs) return combs;
-      const rendered = await renderStates(
-        gpu.value,
-        [
-          {
-            mesh: payload.mesh,
-            mode: mode === 'wireframe' ? 'wireframe' : 'material',
-            overlays: {
-              ...overlaysOf(report, payload),
-              ...(combs === undefined ? {} : { combs: combs.overlay }),
-            },
-            ...(analysis === undefined ? {} : { analysis: analysis.state }),
-          },
-        ],
-        {
-          views,
-          width,
-          height,
-          projection,
-          bounds: args.frame ?? payload.bounds,
-          ...(args.scale === undefined ? {} : { scale: args.scale }),
-        },
-        context.signal,
-        plan,
-      );
-      if (!rendered.ok) return rendered;
-      const out = await publisher(projectRoot, 'model-render');
-      const annotate = projection === 'orthographic' && args.annotate !== false;
-      const images = rendered.value.images[0] as Uint8Array[];
-      const facts = [];
-      for (const [index, view] of views.entries()) {
-        const image = images[index] as Uint8Array;
-        const placement = rendered.value.cameras[index] as PlacedCamera;
-        const annotation =
-          annotate && placement.mapping !== undefined
-            ? annotateView(
-                image,
-                rendered.value.background,
-                placement.mapping,
-                view,
-                payload.bounds,
-                payload.drawing,
-                args.measure ?? [],
-              )
-            : undefined;
-        facts.push({
-          view: viewName(view),
-          ...(typeof view === 'object' ? { direction: viewDirection(view) } : {}),
-          image: await out.publish(`view-${viewName(view)}.png`, encodePng(width, height, image)),
-          coverage: rendered.value.coverage[0]?.[index],
-          camera: {
-            eye: placement.eye.map((n) => Math.round(n * 1e4) / 1e4),
-            target: placement.target,
-            // Pixel (px, py) of an orthographic view lies on the world line through
-            // center + right * (px - width / 2) / pixelsPerMeter
-            //        + up * (height / 2 - py) / pixelsPerMeter, along target - eye.
-            ...(placement.mapping === undefined ? {} : { mapping: placement.mapping }),
-          },
-          ...(annotation === undefined ? {} : { annotation }),
-        });
-      }
-      const sheet = await out.sheet('sheet.png', images, width, height, args.output);
-      const session = report.sessions[payload.session];
-      return out.result({
-        source: args.source,
-        values: args.values ?? {},
-        session: payload.session,
-        ...(payload.checkpoint === undefined ? {} : { checkpoint: payload.checkpoint }),
-        ...(args.step === undefined ? {} : { step: args.step }),
-        mode,
-        projection,
-        materialBinding: rendered.value.materialBinding,
-        renderer: rendered.value.renderer,
-        ...(analysis === undefined ? {} : { analysis: analysis.facts }),
-        ...(combs === undefined ? {} : { combs: combs.facts }),
-        ...(report.selected === undefined ? {} : { selected: report.selected }),
-        overlays: (report.overlays ?? []).map((overlay) => ({
-          kind: overlay.kind,
-          legend: overlay.legend,
-        })),
-        mesh: {
-          faces: payload.faces,
-          triangles: payload.triangles,
-          gpuVertices: payload.gpuVertices,
-          bounds: payload.bounds,
-          materialSlots: payload.mesh.materialSlots.map((slot) => slot.slotName),
-          uvProjected: payload.uvProjected,
-        },
-        drawing: {
-          drawings: payload.drawing.drawings.map((d) => ({
-            name: d.name,
-            sources: d.sources,
-            views: d.views,
-            dimensions: d.dimensions,
-            curves: d.curves.map((c) => ({
-              id: c.id,
-              view: c.view,
-              role: c.role,
-              points: c.points.length,
-            })),
-          })),
-          contours: payload.drawing.contours.map((c) => ({
-            id: c.id,
-            view: c.view,
-            kind: c.kind,
-            points: c.points.length,
-            deviation: c.deviation,
-            tolerance: c.tolerance,
-            bounds: c.bounds,
-          })),
-        },
-        ...(payload.explode === undefined ? {} : { explode: payload.explode }),
-        ...(payload.section === undefined
-          ? {}
-          : {
-              section: {
-                point: payload.section.point,
-                normal: payload.section.normal,
-                area: payload.section.area,
-                spacing: payload.section.spacing,
-                capTriangles: payload.section.cap.length / 9,
-                hatchLines: payload.section.hatch.length / 6,
-              },
-            }),
-        ...(payload.xray === undefined ? {} : { xray: payload.xray }),
-        ...(session === undefined
-          ? {}
-          : { output: session.output ?? null, checkpoints: session.checkpoints }),
-        ...(report.pose === undefined ? {} : { pose: report.pose }),
-        frame: rendered.value.frame,
-        timing: renderTiming(captured),
-        sheet: sheet.info,
-        views: facts.map((fact, index) => ({ ...fact, tile: sheet.tiles[index] })),
-      });
+function modelCameras(
+  args: CommonArgs,
+  views: readonly ModelRenderView[],
+  bounds: Bounds,
+  size: number,
+): CameraSet {
+  return {
+    views,
+    width: args.width ?? size,
+    height: args.height ?? size,
+    projection: args.projection ?? 'orthographic',
+    bounds: args.frame ?? bounds,
+    ...(args.scale === undefined ? {} : { scale: args.scale }),
+  };
+}
+
+async function publishModelViews(
+  out: Awaited<ReturnType<typeof publisher>>,
+  args: RenderArgs,
+  payload: RenderPayload,
+  cameras: CameraSet,
+  rendered: Extract<Awaited<ReturnType<typeof renderStates>>, { ok: true }>['value'],
+) {
+  const { views, width, height, projection } = cameras;
+  const annotate = projection === 'orthographic' && args.annotate !== false;
+  const images = rendered.images[0] as Uint8Array[];
+  const facts = [];
+  for (const [index, view] of views.entries()) {
+    const image = images[index] as Uint8Array;
+    const placement = rendered.cameras[index] as PlacedCamera;
+    const annotation =
+      annotate && placement.mapping !== undefined
+        ? annotateView(
+            image,
+            rendered.background,
+            placement.mapping,
+            view,
+            payload.bounds,
+            payload.drawing,
+            args.measure ?? [],
+          )
+        : undefined;
+    facts.push({
+      view: viewName(view),
+      ...(typeof view === 'object' ? { direction: viewDirection(view) } : {}),
+      image: await out.publish(`view-${viewName(view)}.png`, encodePng(width, height, image)),
+      coverage: rendered.coverage[0]?.[index],
+      camera: {
+        eye: placement.eye.map((n) => Math.round(n * 1e4) / 1e4),
+        target: placement.target,
+        // Pixel (px, py) of an orthographic view lies on the world line through
+        // center + right * (px - width / 2) / pixelsPerMeter
+        //        + up * (height / 2 - py) / pixelsPerMeter, along target - eye.
+        ...(placement.mapping === undefined ? {} : { mapping: placement.mapping }),
+      },
+      ...(annotation === undefined ? {} : { annotation }),
+    });
+  }
+  const sheet = await out.sheet('sheet.png', images, width, height, args.output);
+  return { sheet, facts };
+}
+
+function captureModel(
+  projectRoot: string,
+  args: Record<string, unknown> & RenderArgs,
+  signal: AbortSignal,
+) {
+  const overlays = args.overlays ?? [];
+  return capture(
+    projectRoot,
+    args,
+    {
+      overlays,
+      ...(overlays.includes('edges') && args.frame !== undefined
+        ? { overlayBounds: args.frame }
+        : {}),
+      render: true,
+      ...(args.xray === undefined ? {} : { xray: args.xray }),
+      ...(args.explode === undefined ? {} : { explode: args.explode }),
+      ...(args.section === undefined ? {} : { section: args.section }),
     },
+    signal,
   );
 }
 
-/**
- * `model.replay`: rebuild a modeling Pack session step by step from its journal
- * (a step snapshot after every operation) and render each state with one camera
- * framing all of them, as numbered frames plus a strip sheet labeled with the
- * operation, its label and author source line.
- */
-export function createModelReplayTool(projectRoot: string): ToolContribution {
-  return modelImageCommand(
-    'model.replay',
-    'Modeling replay',
-    'Replays a modeling Pack session step by step: re-runs the build with a snapshot after every operation and renders the chosen --steps (default every operation that leaves faces, at most 64) with the real Engine Renderer from one fixed camera that frames every state; returns numbered frame PNGs, a labeled strip sheet and the operation, label and source line of each frame.',
-    replaySchema as unknown as ToolJsonSchema,
-    async (rawArgs, context) => {
-      const args = rawArgs as Record<string, unknown> & ReplayArgs;
-      const view = args.view ?? 'iso';
-      const malformed = checkViews([view]);
-      if (malformed !== undefined) return malformed;
-      const width = args.width ?? 320;
-      const height = args.height ?? 320;
-      const projection = args.projection ?? 'orthographic';
-      const captured = await capture(
-        projectRoot,
-        args,
-        { replay: args.steps ?? 'all' },
-        context.signal,
-      );
-      if (!captured.ok) return captured;
-      const replay = captured.value.replay;
-      if (replay === undefined || replay.frames.length === 0)
-        return fail(
-          'model-selection-empty',
-          'the session has steps with geometry',
-          'inspect model.history',
-        );
-      const union = replay.frames.reduce<number[]>(
-        (acc, frame) =>
-          [0, 1, 2, 3, 4, 5].map((k) =>
-            (k < 3 ? Math.min : Math.max)(acc[k] as number, frame.bounds[k] as number),
-          ),
-        [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity],
-      ) as unknown as Bounds;
-      const gpu = await modelRenderGpu(projectRoot);
-      if (!gpu.ok) return gpu;
-      const rendered = await renderStates(
-        gpu.value,
-        replay.frames.map((frame) => ({ mesh: frame.mesh, mode: 'material', overlays: {} })),
-        {
-          views: [view],
-          width,
-          height,
-          projection,
-          bounds: args.frame ?? union,
-          ...(args.scale === undefined ? {} : { scale: args.scale }),
-        },
-        context.signal,
-      );
-      if (!rendered.ok) return rendered;
-      const out = await publisher(projectRoot, 'model-replay');
-      const text = width >= 480 ? 2 : 1;
-      const frames = [];
-      const images: Uint8Array[] = [];
-      for (const [index, frame] of replay.frames.entries()) {
-        const image = rendered.value.images[index]?.[0] as Uint8Array;
-        const canvas = new SheetCanvas(width, height, image);
-        const caption = `${index + 1}/${replay.frames.length} #${frame.opIndex} ${frame.op}${frame.label === undefined ? '' : ` ${frame.label}`}`;
-        canvas.text(
-          caption.slice(0, Math.floor((width - 12) / (6 * text))),
-          6 * text,
-          6 * text,
-          SHEET_COLORS.text,
-          text,
-          [0.08, 0.09, 0.11, 0.8],
-        );
-        images.push(image);
-        frames.push({
-          opIndex: frame.opIndex,
-          op: frame.op,
-          ...(frame.label === undefined ? {} : { label: frame.label }),
-          ...(frame.source === undefined ? {} : { source: frame.source }),
-          faces: frame.faces,
-          triangles: frame.triangles,
-          bounds: frame.bounds,
-          coverage: rendered.value.coverage[index]?.[0],
-          image: await out.publish(
-            `step-${String(frame.opIndex).padStart(3, '0')}.png`,
-            encodePng(width, height, image),
-          ),
-        });
-      }
-      const sheet = await out.sheet(
-        'strip.png',
-        images,
-        width,
-        height,
-        args.output,
-        Math.min(images.length, Math.max(1, Math.round(Math.sqrt(images.length * 1.6)))),
-      );
-      return out.result({
-        source: args.source,
-        values: args.values ?? {},
-        session: replay.session,
-        operations: replay.operations,
-        stepsTruncated: replay.stepsTruncated,
-        view,
-        projection,
-        frame: rendered.value.frame,
-        timing: renderTiming(captured),
-        sheet: sheet.info,
-        frames: frames.map((frame, index) => ({ ...frame, tile: sheet.tiles[index] })),
-      });
+function modelDisplay(args: RenderArgs, report: CaptureReport, payload: RenderPayload) {
+  const mode = args.mode ?? 'material';
+  const analysis = analysisOf(args, payload);
+  if (analysis !== undefined && 'ok' in analysis) return analysis;
+  const combs = combsOf(args, payload);
+  if (combs !== undefined && 'ok' in combs) return combs;
+  const state: RenderState = {
+    mesh: payload.mesh,
+    mode: mode === 'wireframe' ? 'wireframe' : 'material',
+    overlays: {
+      ...overlaysOf(report, payload),
+      ...(combs === undefined ? {} : { combs: combs.overlay }),
     },
+    ...(analysis === undefined ? {} : { analysis: analysis.state }),
+  };
+  return { mode, state, analysis, combs };
+}
+
+function capturedModelFacts(
+  report: CaptureReport,
+  payload: RenderPayload,
+  slots: readonly string[],
+) {
+  const session = report.sessions[payload.session];
+  return {
+    ...(report.selected === undefined ? {} : { selected: report.selected }),
+    overlays: (report.overlays ?? []).map((overlay) => ({
+      kind: overlay.kind,
+      legend: overlay.legend,
+    })),
+    mesh: {
+      faces: payload.faces,
+      triangles: payload.triangles,
+      gpuVertices: payload.gpuVertices,
+      bounds: payload.bounds,
+      materialSlots: slots,
+      uvProjected: payload.uvProjected,
+    },
+    drawing: {
+      drawings: payload.drawing.drawings.map((d) => ({
+        name: d.name,
+        sources: d.sources,
+        views: d.views,
+        dimensions: d.dimensions,
+        curves: d.curves.map((c) => ({
+          id: c.id,
+          view: c.view,
+          role: c.role,
+          points: c.points.length,
+        })),
+      })),
+      contours: payload.drawing.contours.map((c) => ({
+        id: c.id,
+        view: c.view,
+        kind: c.kind,
+        points: c.points.length,
+        deviation: c.deviation,
+        tolerance: c.tolerance,
+        bounds: c.bounds,
+      })),
+    },
+    ...(payload.explode === undefined ? {} : { explode: payload.explode }),
+    ...(payload.section === undefined
+      ? {}
+      : {
+          section: {
+            point: payload.section.point,
+            normal: payload.section.normal,
+            area: payload.section.area,
+            spacing: payload.section.spacing,
+            capTriangles: payload.section.cap.length / 9,
+            hatchLines: payload.section.hatch.length / 6,
+          },
+        }),
+    ...(payload.xray === undefined ? {} : { xray: payload.xray }),
+    ...(session === undefined
+      ? {}
+      : { output: session.output ?? null, checkpoints: session.checkpoints }),
+    ...(report.pose === undefined ? {} : { pose: report.pose }),
+  };
+}
+
+export async function renderModel(
+  projectRoot: string,
+  rawArgs: unknown,
+  context: ToolExecutionContext,
+) {
+  const args = rawArgs as Record<string, unknown> & RenderArgs;
+  const views = args.views ?? DEFAULT_VIEWS;
+  const malformed = checkViews(views);
+  if (malformed !== undefined) return malformed;
+  const captured = await captureModel(projectRoot, args, context.signal);
+  if (!captured.ok) return captured;
+  const report = captured.value;
+  const payload = report.render;
+  if (payload === undefined)
+    return fail(
+      'model-capture-failed',
+      'the capture returns a render payload',
+      'inspect the capture',
+    );
+  const slots = payload.mesh.materialSlots.map((slot) => slot.slotName);
+  const plan = planMaterials(slots, args.materials === 'auto' ? report.materials : undefined);
+  if ('ok' in plan) return plan;
+  const gpu = await modelRenderGpu(projectRoot);
+  if (!gpu.ok) return gpu;
+  const display = modelDisplay(args, report, payload);
+  if ('ok' in display) return display;
+  const { mode, state, analysis, combs } = display;
+  const cameras = modelCameras(args, views, payload.bounds, 512);
+  const rendered = await renderStates(gpu.value, [state], cameras, context.signal, plan);
+  if (!rendered.ok) return rendered;
+  const out = await publisher(projectRoot, 'model-render');
+  const { sheet, facts } = await publishModelViews(out, args, payload, cameras, rendered.value);
+  return out.result({
+    source: args.source,
+    values: args.values ?? {},
+    session: payload.session,
+    ...(payload.checkpoint === undefined ? {} : { checkpoint: payload.checkpoint }),
+    ...(args.step === undefined ? {} : { step: args.step }),
+    mode,
+    projection: cameras.projection,
+    materialBinding: rendered.value.materialBinding,
+    renderer: rendered.value.renderer,
+    ...(analysis === undefined ? {} : { analysis: analysis.facts }),
+    ...(combs === undefined ? {} : { combs: combs.facts }),
+    ...capturedModelFacts(report, payload, slots),
+    frame: rendered.value.frame,
+    timing: renderTiming(captured),
+    sheet: sheet.info,
+    views: facts.map((fact, index) => ({ ...fact, tile: sheet.tiles[index] })),
+  });
+}
+
+export async function replayModel(
+  projectRoot: string,
+  rawArgs: unknown,
+  context: ToolExecutionContext,
+) {
+  const args = rawArgs as Record<string, unknown> & ReplayArgs;
+  const view = args.view ?? 'iso';
+  const malformed = checkViews([view]);
+  if (malformed !== undefined) return malformed;
+  const captured = await capture(
+    projectRoot,
+    args,
+    { replay: args.steps ?? 'all' },
+    context.signal,
   );
+  if (!captured.ok) return captured;
+  const replay = captured.value.replay;
+  if (replay === undefined || replay.frames.length === 0)
+    return fail(
+      'model-selection-empty',
+      'the session has steps with geometry',
+      'inspect model.history',
+    );
+  const union = replay.frames.reduce<number[]>(
+    (acc, frame) =>
+      [0, 1, 2, 3, 4, 5].map((k) =>
+        (k < 3 ? Math.min : Math.max)(acc[k] as number, frame.bounds[k] as number),
+      ),
+    [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity],
+  ) as unknown as Bounds;
+  const gpu = await modelRenderGpu(projectRoot);
+  if (!gpu.ok) return gpu;
+  const cameras = modelCameras(args, [view], union, 320);
+  const { width, height, projection } = cameras;
+  const rendered = await renderStates(
+    gpu.value,
+    replay.frames.map((frame) => ({ mesh: frame.mesh, mode: 'material', overlays: {} })),
+    cameras,
+    context.signal,
+  );
+  if (!rendered.ok) return rendered;
+  const out = await publisher(projectRoot, 'model-replay');
+  const text = width >= 480 ? 2 : 1;
+  const frames = [];
+  const images: Uint8Array[] = [];
+  for (const [index, frame] of replay.frames.entries()) {
+    const image = rendered.value.images[index]?.[0] as Uint8Array;
+    const canvas = new SheetCanvas(width, height, image);
+    const caption = `${index + 1}/${replay.frames.length} #${frame.opIndex} ${frame.op}${frame.label === undefined ? '' : ` ${frame.label}`}`;
+    canvas.text(
+      caption.slice(0, Math.floor((width - 12) / (6 * text))),
+      6 * text,
+      6 * text,
+      SHEET_COLORS.text,
+      text,
+      [0.08, 0.09, 0.11, 0.8],
+    );
+    images.push(image);
+    frames.push({
+      opIndex: frame.opIndex,
+      op: frame.op,
+      ...(frame.label === undefined ? {} : { label: frame.label }),
+      ...(frame.source === undefined ? {} : { source: frame.source }),
+      faces: frame.faces,
+      triangles: frame.triangles,
+      bounds: frame.bounds,
+      coverage: rendered.value.coverage[index]?.[0],
+      image: await out.publish(
+        `step-${String(frame.opIndex).padStart(3, '0')}.png`,
+        encodePng(width, height, image),
+      ),
+    });
+  }
+  const sheet = await out.sheet(
+    'strip.png',
+    images,
+    width,
+    height,
+    args.output,
+    Math.min(images.length, Math.max(1, Math.round(Math.sqrt(images.length * 1.6)))),
+  );
+  return out.result({
+    source: args.source,
+    values: args.values ?? {},
+    session: replay.session,
+    operations: replay.operations,
+    stepsTruncated: replay.stepsTruncated,
+    view,
+    projection,
+    frame: rendered.value.frame,
+    timing: renderTiming(captured),
+    sheet: sheet.info,
+    frames: frames.map((frame, index) => ({ ...frame, tile: sheet.tiles[index] })),
+  });
 }

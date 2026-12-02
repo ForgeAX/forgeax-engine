@@ -32,6 +32,7 @@ import {
 import {
   createFramebufferSnapshotQueue,
   type FramebufferSnapshotSource,
+  supportsFramebufferSnapshot,
 } from '../targets/framebuffer-snapshot';
 import {
   createRenderTargetMaterialSource,
@@ -124,15 +125,48 @@ function readbackInvalidated(
   });
 }
 
-function readbackCopyFailed(generation: number, cause: unknown): RenderTargetOperationFailedError {
-  return new RenderTargetOperationFailedError({
-    operation: 'readback',
-    stage: 'copy',
-    generation,
-    cause,
-    recovery: 'retry',
-  });
-}
+const stateInvalidErr = (
+  detail: ConstructorParameters<typeof RenderTargetStateInvalidError>[0],
+): RenderResult<never, RenderError> => ({
+  ok: false,
+  error: new RenderTargetStateInvalidError(detail),
+});
+
+const descriptorInvalidErr = (
+  field: string,
+  value: unknown,
+  expected: string,
+): RenderResult<never, RenderError> => ({
+  ok: false,
+  error: new RenderTargetDescriptorInvalidError({ field, value, expected }),
+});
+
+const capabilityMissingErr = (
+  operation: 'source' | 'readback',
+  capability: 'sampled' | 'readback',
+): RenderResult<never, RenderError> => ({
+  ok: false,
+  error: new RenderTargetCapabilityMissingError({
+    operation,
+    requested: `${capability}=true`,
+    capability,
+    actual: 'false',
+  }),
+});
+
+const opFailed = (
+  operation: 'create' | 'destroy' | 'readback',
+  stage: 'allocation' | 'copy' | 'retire' | 'submit',
+  generation: number,
+  cause: unknown,
+  recovery: 'recover' | 'retry' | 'retain-last-known-good',
+) => new RenderTargetOperationFailedError({ operation, stage, generation, cause, recovery });
+
+const readbackCopyFailed = (generation: number, cause: unknown) =>
+  opFailed('readback', 'copy', generation, cause, 'retry');
+
+const submitFailedError = (generation: number, cause: unknown) =>
+  opFailed('create', 'submit', generation, cause, 'retain-last-known-good');
 
 async function copyReadbackBytes(
   record: ReadbackRecord,
@@ -206,6 +240,10 @@ export interface RenderTargetHost
   > {
   /** The logical owner for every target lifecycle operation. */
   readonly owner: 'renderer';
+  /** @internal Create an engine-owned target that cannot receive user framebuffer snapshots. */
+  createInternalRenderTarget?(
+    descriptor: RenderTargetDescriptor,
+  ): RenderResult<RenderTarget, RenderError>;
   /** The current raw cube, matched either by six submitted faces or by GPU completion. */
   environmentTarget(
     target: RenderTarget,
@@ -241,7 +279,7 @@ export interface RenderTargetHost
   /** Encode pending copies from the matching captured output or the accepted target. */
   encodePendingReadbacks(encoder: RhiCommandEncoder): void;
   /** Begin the next encoding attempt. */
-  beginFrame(): void;
+  beginFrame(): boolean;
   /** Settle target writes against the frame's physical submission. */
   onFrameSubmitted(
     completed?: Promise<RenderResult<void, RenderError>>,
@@ -269,6 +307,7 @@ export function createRenderTargetHost(options: RenderTargetHostOptions = {}): R
     getGeneration: currentGeneration,
   });
   const targets = new Set<RenderTarget>();
+  const internalTargets = new Set<RenderTarget>();
   const staged = new Set<RenderTarget>();
   const activePhysical = new WeakMap<object, RenderTargetPhysical>();
   const candidatePhysical = new WeakMap<object, RenderTargetPhysical>();
@@ -343,13 +382,7 @@ export function createRenderTargetHost(options: RenderTargetHostOptions = {}): R
       delete record.allocation;
     } catch (cause) {
       failures.push(
-        new RenderTargetOperationFailedError({
-          operation: 'destroy',
-          stage: 'retire',
-          generation: record.ticket.deviceGeneration,
-          cause,
-          recovery: 'recover',
-        }),
+        opFailed('destroy', 'retire', record.ticket.deviceGeneration, cause, 'recover'),
       );
     }
   };
@@ -357,19 +390,18 @@ export function createRenderTargetHost(options: RenderTargetHostOptions = {}): R
     if (record.state.kind !== 'pending' || record.allocation === undefined) return;
     const layer = record.ticket.layer ?? 0;
     const pending = candidatePhysical.get(record.target);
-    let candidate: RenderTargetPhysical | undefined;
-    if (pending !== undefined && record.ticket.layer !== undefined)
-      for (const write of frameWrites) {
-        if (
-          write.target === record.target &&
-          write.physical === pending &&
-          write.layer === layer &&
-          (write.mipLevel ?? 0) === record.ticket.mipLevel
-        ) {
-          candidate = pending;
-          break;
-        }
-      }
+    const candidate =
+      pending !== undefined &&
+      record.ticket.layer !== undefined &&
+      frameWrites.some(
+        (w) =>
+          w.target === record.target &&
+          w.physical === pending &&
+          w.layer === layer &&
+          (w.mipLevel ?? 0) === record.ticket.mipLevel,
+      )
+        ? pending
+        : undefined;
     // A resize candidate cannot satisfy a ticket for the still-accepted extent.
     const physical =
       candidate !== undefined && readbackMatchesPhysical(record, candidate)
@@ -377,11 +409,9 @@ export function createRenderTargetHost(options: RenderTargetHostOptions = {}): R
         : (activePhysical.get(record.target as object) ?? candidate);
     if (physical === undefined) return;
     if (!readbackMatchesPhysical(record, physical)) {
-      const error = new RenderTargetOperationFailedError({
-        operation: 'readback',
-        stage: 'copy',
-        generation: record.ticket.deviceGeneration,
-        cause: new RenderTargetDescriptorInvalidError({
+      const error = readbackCopyFailed(
+        record.ticket.deviceGeneration,
+        new RenderTargetDescriptorInvalidError({
           field: 'readback',
           value: {
             requested: {
@@ -396,8 +426,7 @@ export function createRenderTargetHost(options: RenderTargetHostOptions = {}): R
           expected:
             'a physical target matching the requested readback format, extent, layer and generation',
         }),
-        recovery: 'retry',
-      });
+      );
       record.state = { kind: 'failed', error };
       const failures: RenderError[] = [];
       releaseReadback(record, failures);
@@ -455,13 +484,13 @@ export function createRenderTargetHost(options: RenderTargetHostOptions = {}): R
       ? { ok: true, value: undefined }
       : {
           ok: false,
-          error: new RenderTargetOperationFailedError({
-            operation: 'destroy',
-            stage: 'retire',
-            generation: currentGeneration(),
-            cause: new AggregateError(failures, 'Render target cleanup failed'),
-            recovery: 'recover',
-          }),
+          error: opFailed(
+            'destroy',
+            'retire',
+            currentGeneration(),
+            new AggregateError(failures, 'Render target cleanup failed'),
+            'recover',
+          ),
         };
   const stagePhysical = (
     target: RenderTarget,
@@ -539,21 +568,24 @@ export function createRenderTargetHost(options: RenderTargetHostOptions = {}): R
     createRenderTarget(
       descriptor: RenderTargetDescriptor,
     ): RenderResult<RenderTarget, RenderError> {
-      if (disposed) {
-        return {
-          ok: false,
-          error: new RenderTargetStateInvalidError({
-            operation: 'inspect',
-            reason: 'destroyed',
-            state: 'destroyed',
-            generation: currentGeneration(),
-          }),
-        };
-      }
+      if (disposed)
+        return stateInvalidErr({
+          operation: 'inspect',
+          reason: 'destroyed',
+          state: 'destroyed',
+          generation: currentGeneration(),
+        });
       const admitted = admitRenderTargetDescriptor(descriptor, limits);
       if (!admitted.ok) return admitted;
       const created = owner.create(admitted.value);
       if (created.ok) targets.add(created.value);
+      return created;
+    },
+    createInternalRenderTarget(
+      descriptor: RenderTargetDescriptor,
+    ): RenderResult<RenderTarget, RenderError> {
+      const created = this.createRenderTarget(descriptor);
+      if (created.ok) internalTargets.add(created.value);
       return created;
     },
     resizeRenderTarget(
@@ -561,8 +593,7 @@ export function createRenderTargetHost(options: RenderTargetHostOptions = {}): R
       descriptor: RenderTargetDescriptor,
     ): RenderResult<void, RenderError> {
       const admitted = admitRenderTargetDescriptor(descriptor, limits);
-      if (!admitted.ok) return admitted;
-      return stagePhysical(target, admitted.value);
+      return admitted.ok ? stagePhysical(target, admitted.value) : admitted;
     },
     createRenderTargetTextureSource(
       target: RenderTarget,
@@ -570,44 +601,27 @@ export function createRenderTargetHost(options: RenderTargetHostOptions = {}): R
     ): RenderResult<RenderTargetTextureSource, RenderError> {
       const inspected = owner.inspect(target);
       if (!inspected.ok) return inspected;
-      if (!inspected.value.descriptor.sampled) {
-        return {
-          ok: false,
-          error: new RenderTargetCapabilityMissingError({
-            operation: 'source',
-            requested: 'sampled=true',
-            capability: 'sampled',
-            actual: 'false',
-          }),
-        };
-      }
-      if (sourceOptions.dimension !== inspected.value.descriptor.shape) {
-        return {
-          ok: false,
-          error: new RenderTargetDescriptorInvalidError({
-            field: 'dimension',
-            value: sourceOptions.dimension,
-            expected: `dimension matches ${inspected.value.descriptor.shape}`,
-          }),
-        };
-      }
+      const { descriptor, generation } = inspected.value;
+      if (!descriptor.sampled) return capabilityMissingErr('source', 'sampled');
+      if (sourceOptions.dimension !== descriptor.shape)
+        return descriptorInvalidErr(
+          'dimension',
+          sourceOptions.dimension,
+          `dimension matches ${descriptor.shape}`,
+        );
       if (
         !Number.isInteger(sourceOptions.mipLevel) ||
         sourceOptions.mipLevel < 0 ||
-        (inspected.value.descriptor.mipLevels === 1 && sourceOptions.mipLevel !== 0)
-      ) {
-        return {
-          ok: false,
-          error: new RenderTargetDescriptorInvalidError({
-            field: 'mipLevel',
-            value: sourceOptions.mipLevel,
-            expected: 'an admitted mip level for the target',
-          }),
-        };
-      }
-      const binding = createRenderTargetMaterialSource(target, inspected.value.descriptor, {
+        (descriptor.mipLevels === 1 && sourceOptions.mipLevel !== 0)
+      )
+        return descriptorInvalidErr(
+          'mipLevel',
+          sourceOptions.mipLevel,
+          'an admitted mip level for the target',
+        );
+      const binding = createRenderTargetMaterialSource(target, descriptor, {
         ...sourceOptions,
-        generation: inspected.value.generation,
+        generation,
         source: Object.freeze({
           kind: 'render-texture-source',
           owner: sourceOwner,
@@ -615,14 +629,12 @@ export function createRenderTargetHost(options: RenderTargetHostOptions = {}): R
           source: 'target',
         }),
       });
-      if (!binding.ok) return binding;
-      return { ok: true, value: binding.value.source };
+      return binding.ok ? { ok: true, value: binding.value.source } : binding;
     },
     resolveRenderTargetTextureSource(source: RenderTargetTextureSource) {
       if (disposed || source.owner !== sourceOwner || source.source !== 'target') return undefined;
       const binding = resolveRenderTargetMaterialSource(source);
-      if (binding === undefined) return undefined;
-      if (!owner.inspect(binding.target).ok) return undefined;
+      if (binding === undefined || !owner.inspect(binding.target).ok) return undefined;
       const candidate = candidatePhysical.get(binding.target);
       const physical =
         candidate !== undefined &&
@@ -646,105 +658,62 @@ export function createRenderTargetHost(options: RenderTargetHostOptions = {}): R
     ): RenderResult<RenderTargetReadbackTicket, RenderError> {
       const inspected = owner.inspect(target);
       if (!inspected.ok) return inspected;
-      if (observationDeviceLost) {
-        return {
-          ok: false,
-          error: readbackInvalidated('generation-mismatch', inspected.value.generation),
-        };
-      }
-      if (!inspected.value.descriptor.readback) {
-        return {
-          ok: false,
-          error: new RenderTargetCapabilityMissingError({
-            operation: 'readback',
-            requested: 'readback=true',
-            capability: 'readback',
-            actual: 'false',
-          }),
-        };
-      }
-      if (!Number.isInteger(request.mipLevel) || request.mipLevel < 0) {
-        return {
-          ok: false,
-          error: new RenderTargetDescriptorInvalidError({
-            field: 'mipLevel',
-            value: request.mipLevel,
-            expected: 'a non-negative integer',
-          }),
-        };
-      }
-      const mipCount = renderTargetMipCount(inspected.value.descriptor);
-      if (request.mipLevel >= mipCount) {
-        return {
-          ok: false,
-          error: new RenderTargetDescriptorInvalidError({
-            field: 'mipLevel',
-            value: request.mipLevel,
-            expected: `mipLevel < ${mipCount}`,
-          }),
-        };
-      }
-      const layers = renderTargetLayerCount(inspected.value.descriptor);
+      const { descriptor, generation } = inspected.value;
+      if (observationDeviceLost)
+        return { ok: false, error: readbackInvalidated('generation-mismatch', generation) };
+      if (!descriptor.readback) return capabilityMissingErr('readback', 'readback');
+      if (!Number.isInteger(request.mipLevel) || request.mipLevel < 0)
+        return descriptorInvalidErr('mipLevel', request.mipLevel, 'a non-negative integer');
+      const mipCount = renderTargetMipCount(descriptor);
+      if (request.mipLevel >= mipCount)
+        return descriptorInvalidErr('mipLevel', request.mipLevel, `mipLevel < ${mipCount}`);
+      const layers = renderTargetLayerCount(descriptor);
       if (
         request.layer !== undefined &&
         (!Number.isInteger(request.layer) || request.layer < 0 || request.layer >= layers)
-      ) {
+      )
         return {
           ok: false,
           error: new RenderTargetLayerInvalidError({
             operation: 'readback',
             layer: request.layer,
-            shape: inspected.value.descriptor.shape,
+            shape: descriptor.shape,
             layerCount: layers,
           }),
         };
-      }
       const ticket = opaqueTicket();
-      const extent = resolveRenderTargetMipExtent(inspected.value.descriptor, request.mipLevel);
+      const extent = resolveRenderTargetMipExtent(descriptor, request.mipLevel);
+      const bytesPerPixel = textureFormatBlock(descriptor.format).bytesPerBlock;
       const device = options.getDevice?.();
       const buffer = device?.createBuffer({
         label: `render-target-readback.${request.mipLevel}.${request.layer ?? 0}`,
-        size:
-          Math.ceil(
-            (extent.width * textureFormatBlock(inspected.value.descriptor.format).bytesPerBlock) /
-              256,
-          ) *
-          256 *
-          extent.height,
+        size: Math.ceil((extent.width * bytesPerPixel) / 256) * 256 * extent.height,
         usage: GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_MAP_READ,
         mappedAtCreation: false,
       });
-      if (buffer !== undefined && !buffer.ok) {
+      if (buffer !== undefined && !buffer.ok)
         return {
           ok: false,
-          error: new RenderTargetOperationFailedError({
-            operation: 'readback',
-            stage: 'allocation',
-            generation: inspected.value.generation,
-            cause: buffer.error,
-            recovery: 'retry',
-          }),
+          error: opFailed('readback', 'allocation', generation, buffer.error, 'retry'),
         };
-      }
       const internalTicket = createRenderTargetReadbackTicket(target, {
-        deviceGeneration: inspected.value.generation,
+        deviceGeneration: generation,
         mipLevel: request.mipLevel,
         ...(request.layer === undefined ? {} : { layer: request.layer }),
         width: extent.width,
         height: extent.height,
-        bytesPerPixel: textureFormatBlock(inspected.value.descriptor.format).bytesPerBlock,
+        bytesPerPixel,
       });
       if (!internalTicket.ok) return internalTicket;
-      const record = {
+      readbacks.set(ticket, {
         target,
         ticket: internalTicket.value,
         ...(buffer === undefined || device === undefined
           ? {}
           : { allocation: { device, buffer: buffer.value } }),
-        format: inspected.value.descriptor.format,
+        format: descriptor.format,
         state: { kind: 'pending' },
-      } satisfies ReadbackRecord;
-      readbacks.set(ticket, record);
+      });
       return { ok: true, value: ticket };
     },
     async observeTargetReadbacks(
@@ -754,57 +723,44 @@ export function createRenderTargetHost(options: RenderTargetHostOptions = {}): R
       const results: RenderTargetReadbackData[] = [];
       for (const publicTicket of tickets) {
         const record = readbacks.get(publicTicket);
-        if (record === undefined) {
-          return {
-            ok: false,
-            error: new RenderTargetStateInvalidError({
-              operation: 'readback',
-              reason: 'foreign-renderer',
-              state: 'destroyed',
-              generation: receipt.deviceGeneration,
-            }),
-          };
-        }
+        if (record === undefined)
+          return stateInvalidErr({
+            operation: 'readback',
+            reason: 'foreign-renderer',
+            state: 'destroyed',
+            generation: receipt.deviceGeneration,
+          });
         if (record.state.kind === 'failed') {
           readbacks.delete(publicTicket);
           return { ok: false, error: record.state.error };
         }
         const inspected = owner.inspect(record.target);
         if (!inspected.ok) return inspected;
-        if (activePhysical.get(record.target) === undefined || record.state.kind !== 'submitted') {
-          return {
-            ok: false,
-            error: new RenderTargetStateInvalidError({
-              operation: 'readback',
-              reason: 'uninitialized',
-              state: inspected.value.state,
-              generation: inspected.value.generation,
-            }),
-          };
-        }
+        if (activePhysical.get(record.target) === undefined || record.state.kind !== 'submitted')
+          return stateInvalidErr({
+            operation: 'readback',
+            reason: 'uninitialized',
+            state: inspected.value.state,
+            generation: inspected.value.generation,
+          });
         if (
           inspected.value.generation !== receipt.deviceGeneration ||
           record.ticket.frameId !== receipt.frameId ||
           record.ticket.deviceGeneration !== receipt.deviceGeneration
-        ) {
-          return {
-            ok: false,
-            error: new RenderTargetStateInvalidError({
-              operation: 'readback',
-              reason: 'generation-mismatch',
-              state: inspected.value.state,
-              generation: inspected.value.generation,
-            }),
-          };
-        }
+        )
+          return stateInvalidErr({
+            operation: 'readback',
+            reason: 'generation-mismatch',
+            state: inspected.value.state,
+            generation: inspected.value.generation,
+          });
         const bytes = await copyReadbackBytes(record);
         if (!bytes.ok) return bytes;
-        if (readbacks.get(publicTicket) !== record) {
+        if (readbacks.get(publicTicket) !== record)
           return {
             ok: false,
             error: record.invalidated ?? readbackInvalidated('destroyed', receipt.deviceGeneration),
           };
-        }
         const completed = completeRenderTargetReadback(record.ticket, receipt, bytes.value);
         delete record.finishMapping;
         if (!completed.ok) return completed;
@@ -831,24 +787,21 @@ export function createRenderTargetHost(options: RenderTargetHostOptions = {}): R
       if (!destroyed.ok) return destroyed;
       const failures = releaseTarget(target, 'destroyed');
       targets.delete(target);
+      internalTargets.delete(target);
       return retirementResult(failures);
     },
     requestFramebufferSnapshot(
       target: RenderTarget,
       request: FramebufferSnapshotRequest,
     ): RenderResult<FramebufferSnapshotTicket, RenderError> {
-      if (observationDeviceLost) {
-        return {
-          ok: false,
-          error: new RenderTargetStateInvalidError({
+      return observationDeviceLost
+        ? stateInvalidErr({
             operation: 'snapshot',
             reason: 'generation-mismatch',
             state: 'rebuilding',
             generation: currentGeneration(),
-          }),
-        };
-      }
-      return snapshots.request(target, request);
+          })
+        : snapshots.request(target, request);
     },
     observeFramebufferSnapshots: snapshots.observe,
     onDeviceLost(): void {
@@ -863,24 +816,28 @@ export function createRenderTargetHost(options: RenderTargetHostOptions = {}): R
     encodeFramebufferSnapshots(encoder: RhiCommandEncoder, source: FramebufferSnapshotSource) {
       if (!disposed) snapshots.encode(encoder, source);
     },
-    beginFrame(): void {
-      if (disposed) return;
+    beginFrame(): boolean {
+      if (disposed) return false;
       frameWrites.length = 0;
       frameWriters.clear();
       snapshots.beginFrame();
+      let snapshotTarget = false;
       for (const record of readbacks.values())
         if (record.state.kind === 'encoded') record.state = { kind: 'pending' };
       for (const target of targets) {
         const inspected = owner.inspect(target);
-        if (
-          !inspected.ok ||
-          inspected.value.state === 'active' ||
-          inspected.value.state === 'candidate'
-        ) {
-          continue;
-        }
-        stagePhysical(target);
+        if (!inspected.ok) continue;
+        // A one-frame snapshot must be able to copy immediately on request.
+        // Bind RGBA scene pipelines while their possible destination is live.
+        snapshotTarget ||=
+          !internalTargets.has(target) &&
+          supportsFramebufferSnapshot(
+            inspected.value.candidate?.descriptor ?? inspected.value.descriptor,
+          );
+        if (inspected.value.state !== 'active' && inspected.value.state !== 'candidate')
+          stagePhysical(target);
       }
+      return snapshotTarget;
     },
     onFrameSubmitted(
       completed = Promise.resolve({ ok: true, value: undefined } as const),
@@ -921,23 +878,22 @@ export function createRenderTargetHost(options: RenderTargetHostOptions = {}): R
           if (candidatePhysical.get(target) !== submittedPhysical) continue;
           const candidate = owner.inspect(target);
           if (!candidate.ok || candidate.value.candidate === undefined) continue;
+          const pendingGeneration = candidate.value.candidate.generation;
+          const rejectCandidate = () => {
+            owner.rejectCandidate(target, pendingGeneration, 'submit');
+            candidatePhysical.delete(target);
+            releasePhysical(submittedPhysical, failures);
+          };
           try {
             if (!result.ok) {
-              owner.rejectCandidate(target, candidate.value.candidate.generation, 'submit');
-              candidatePhysical.delete(target);
-              releasePhysical(submittedPhysical, failures);
+              rejectCandidate();
               continue;
             }
-            // Keep progressive captures staged until their final matching face completes.
             if (options.canPromoteTarget?.(target) === false) {
               staged.add(target);
               continue;
             }
-            if (submittedPhysical === undefined) {
-              owner.rejectCandidate(target, candidate.value.candidate.generation, 'submit');
-              continue;
-            }
-            const promoted = owner.promote(target, candidate.value.candidate.generation);
+            const promoted = owner.promote(target, pendingGeneration);
             if (!promoted.ok) {
               failures.push(promoted.error);
               candidatePhysical.delete(target);
@@ -949,33 +905,14 @@ export function createRenderTargetHost(options: RenderTargetHostOptions = {}): R
             candidatePhysical.delete(target);
             releasePhysical(previous, failures);
           } catch (cause) {
-            owner.rejectCandidate(target, candidate.value.candidate.generation, 'submit');
-            candidatePhysical.delete(target);
-            releasePhysical(submittedPhysical, failures);
-            failures.push(
-              new RenderTargetOperationFailedError({
-                operation: 'create',
-                stage: 'submit',
-                generation,
-                cause,
-                recovery: 'retain-last-known-good',
-              }),
-            );
+            rejectCandidate();
+            failures.push(submitFailedError(generation, cause));
           }
         }
         for (const failure of failures) report(failure);
       };
       void completed.then(completeSubmission, (cause) =>
-        completeSubmission({
-          ok: false,
-          error: new RenderTargetOperationFailedError({
-            operation: 'create',
-            stage: 'submit',
-            generation,
-            cause,
-            recovery: 'retain-last-known-good',
-          }),
-        }),
+        completeSubmission({ ok: false, error: submitFailedError(generation, cause) }),
       );
     },
     markTargetSubmitted,
@@ -1018,6 +955,7 @@ export function createRenderTargetHost(options: RenderTargetHostOptions = {}): R
         if (!destroyed.ok) failures.push(destroyed.error);
       }
       targets.clear();
+      internalTargets.clear();
       staged.clear();
       readbacks.clear();
       frameWriters.clear();

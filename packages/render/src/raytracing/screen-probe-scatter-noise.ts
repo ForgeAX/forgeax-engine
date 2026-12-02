@@ -1,5 +1,5 @@
 import type { RhiDevice, RhiError, Texture, TextureView } from '@forgeax/engine-rhi';
-import { ok, type Result } from '@forgeax/engine-types';
+import { decodeBase64, ok, type Result } from '@forgeax/engine-types';
 import {
   GPU_TEXTURE_USAGE_COPY_DST,
   GPU_TEXTURE_USAGE_TEXTURE_BINDING,
@@ -23,9 +23,7 @@ export function createScreenProbeScatterNoise(
   device: RhiDevice,
 ): Result<ScreenProbeScatterNoise, RhiError> {
   const descriptor = SCREEN_PROBE_SCATTER_NOISE_DESCRIPTOR;
-  const bytes = Uint8Array.from(atob(SCREEN_PROBE_SCATTER_NOISE_BASE64), (byte) =>
-    byte.charCodeAt(0),
-  );
+  const bytes = decodeBase64(SCREEN_PROBE_SCATTER_NOISE_BASE64);
   const texture = device.createTexture(descriptor);
   if (!texture.ok) return texture;
   const uploaded = device.queue.writeTexture(

@@ -4,24 +4,39 @@ import type {
   GraphResourceResolver,
   GraphTextureView,
   RenderGraphBuilder,
+  RenderGraphError,
 } from '@forgeax/engine-render-graph';
 import {
   type BindGroupLayout,
   err,
   type RenderPipelineDescriptor,
   type Result,
+  type RhiCommandEncoder,
   type RhiDevice,
   RhiError,
   type RenderPipeline as RhiPipeline,
   type RhiRenderPassEncoder,
+  type ShaderModule,
   type TextureView,
 } from '@forgeax/engine-rhi';
 import {
+  type CompactGBufferLayout,
+  type MaterialGBufferLayout,
   ok,
   type ShaderReflection,
   type ShaderSource,
   shaderSourceDescriptor,
 } from '@forgeax/engine-types';
+import {
+  bgBuf,
+  bglBuf,
+  bglSamp,
+  bglTex,
+  bgSamp,
+  bgView,
+  getOrInit,
+  STAGE_F,
+} from '../assembly/bgl-helpers';
 import {
   buildCapsuleShadowFrame,
   capsuleTileTableWords,
@@ -71,24 +86,21 @@ import {
 } from './deferred-reflection-coverage';
 import type { StandardClusterGraphBuffers } from './standard-lighting/graph';
 
-/** Two vec4 lanes shared by the graph allocation and uniform binding layout. */
 export const DEFERRED_PCF_LIGHTING_FEATURE = 1 << 3;
 export const DEFERRED_SCREEN_AO_FEATURE = 1 << 4;
 export const DEFERRED_CAPSULE_SHADOW_FEATURE = 1 << 5;
-
 export const DEFERRED_LIGHTING_PARAMS_BYTES = 2 * 4 * Float32Array.BYTES_PER_ELEMENT;
 
 export interface StandardSceneShaderSources {
-  readonly gbuffer?: import('@forgeax/engine-types').MaterialGBufferLayout;
-  readonly compactGbuffer?: import('@forgeax/engine-types').CompactGBufferLayout;
-  /** An available supplier admits the projection; only the Pass calls it. */
+  readonly gbuffer?: MaterialGBufferLayout;
+  readonly compactGbuffer?: CompactGBufferLayout;
   readonly forwardDirectionalShadow?: string | ShaderSource | undefined;
-  readonly forwardScreenCompose?: string | import('@forgeax/engine-types').ShaderSource;
-  readonly forwardContact?: string | import('@forgeax/engine-types').ShaderSource;
+  readonly forwardScreenCompose?: string | ShaderSource;
+  readonly forwardContact?: string | ShaderSource;
   readonly compactDecals?: true;
-  readonly decalProject?: string | import('@forgeax/engine-types').ShaderSource;
-  readonly decalApply?: string | import('@forgeax/engine-types').ShaderSource;
-  readonly subsurface?: string | import('@forgeax/engine-types').ShaderSource;
+  readonly decalProject?: string | ShaderSource;
+  readonly decalApply?: string | ShaderSource;
+  readonly subsurface?: string | ShaderSource;
   readonly deferredReflections?: ReadonlyMap<ShaderSource, ShaderReflection>;
   readonly prepareDeferredLighting?: (
     clustered: boolean,
@@ -101,10 +113,10 @@ export interface StandardSceneShaderSources {
     features: number,
   ) => ShaderSource;
   readonly deferred?: {
-    readonly clustered: string | import('@forgeax/engine-types').ShaderSource;
-    readonly unclustered: string | import('@forgeax/engine-types').ShaderSource;
-    readonly clusteredLut?: string | import('@forgeax/engine-types').ShaderSource | undefined;
-    readonly unclusteredLut?: string | import('@forgeax/engine-types').ShaderSource | undefined;
+    readonly clustered: string | ShaderSource;
+    readonly unclustered: string | ShaderSource;
+    readonly clusteredLut?: string | ShaderSource | undefined;
+    readonly unclusteredLut?: string | ShaderSource | undefined;
   };
 }
 
@@ -119,7 +131,7 @@ interface DeferredLightingProgram {
   readonly scope: DeviceScope;
   readonly device: RhiDevice;
   readonly viewLayout: BindGroupLayout;
-  readonly source: string | import('@forgeax/engine-types').ShaderSource;
+  readonly source: string | ShaderSource;
   pipeline?: RhiPipeline;
   readonly overflow?: {
     readonly descriptor: RenderPipelineDescriptor;
@@ -148,11 +160,10 @@ function compileDeferredPipeline(
         compilation.result = err(
           cause instanceof RhiError
             ? cause
-            : new RhiError({
-                code: 'webgpu-runtime-error',
-                expected: 'deferred lighting native compilation completes',
-                hint: String(cause),
-              }),
+            : RhiError.runtimeFailure(
+                'deferred lighting native compilation completes',
+                String(cause),
+              ),
         );
       },
     );
@@ -167,32 +178,29 @@ function deferredLightingSource(
   features: number,
 ) {
   if (features !== 0) return sources?.specializedDeferredLighting?.(clustered, usesLut, features);
-  const deferred = sources?.deferred;
-  if (clustered) return usesLut ? deferred?.clusteredLut : deferred?.clustered;
-  return usesLut ? deferred?.unclusteredLut : deferred?.unclustered;
+  const d = sources?.deferred;
+  return clustered
+    ? usesLut
+      ? d?.clusteredLut
+      : d?.clustered
+    : usesLut
+      ? d?.unclusteredLut
+      : d?.unclustered;
 }
 
-// Graph targets and bind groups have graph lifetime. Immutable layouts/PSOs
-// survive graph replacement only inside their owning live device generation.
-function hasDeferredLightingDemand(internal: ScenePipelineSourceContext): boolean {
+const hasDeferredLightingDemand = (internal: ScenePipelineSourceContext): boolean => {
   const admission = internal.frameState?.standardSceneSurfaceAdmission;
   return (
     admission?.deferredGBufferEmpty !== true ||
     admission.deviceGeneration !== recordContext(internal.runtime).deviceScope.generation
   );
-}
+};
 
 const lightingPrograms = new WeakMap<
   DeviceScope,
   WeakMap<
     RhiDevice,
-    WeakMap<
-      BindGroupLayout,
-      Map<
-        string | import('@forgeax/engine-types').ShaderSource,
-        Map<string, DeferredLightingProgram>
-      >
-    >
+    WeakMap<BindGroupLayout, Map<string | ShaderSource, Map<string, DeferredLightingProgram>>>
   >
 >();
 
@@ -200,67 +208,18 @@ function programsFor(
   scope: DeviceScope,
   device: RhiDevice,
   view: BindGroupLayout,
-  source: string | import('@forgeax/engine-types').ShaderSource,
+  source: string | ShaderSource,
 ) {
-  let devices = lightingPrograms.get(scope);
-  if (devices === undefined) {
-    devices = new WeakMap();
-    lightingPrograms.set(scope, devices);
-    scope._adopt('pipeline', devices, () => {
+  const devices = getOrInit(lightingPrograms, scope, () => {
+    const map = new WeakMap();
+    scope._adopt('pipeline', map, () => {
       lightingPrograms.delete(scope);
     });
-  }
-  let views = devices.get(device);
-  if (views === undefined) {
-    views = new WeakMap();
-    devices.set(device, views);
-  }
-  let sources = views.get(view);
-  if (sources === undefined) {
-    sources = new Map();
-    views.set(view, sources);
-  }
-  let variants = sources.get(source);
-  if (variants === undefined) {
-    variants = new Map();
-    sources.set(source, variants);
-  }
-  return variants;
-}
-
-function importDeferredLightProbeRecords(
-  graph: RenderGraphBuilder<RenderPipelineFrame>,
-  lightProbes: boolean | undefined,
-) {
-  return lightProbes !== true
-    ? ok(undefined)
-    : graph.importBuffer(
-        'deferred-probe-records',
-        { size: 256, usage: GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST },
-        (frame) => {
-          const buffer = (frame as _InternalRenderPipelineContext).frameState
-            .probeBlendRecordBuffer;
-          if (buffer === undefined)
-            throw new RhiError({
-              code: 'rhi-not-available',
-              expected: 'prepared Standard probe records',
-              hint: 'prepare the deferred frame before recording lighting',
-            });
-          return buffer.handle;
-        },
-      );
-}
-
-function deferredAuxiliaryAccesses(
-  lightProbes: GraphBuffer | undefined,
-  diffuseGi: GraphBuffer | undefined,
-  arrayTable: GraphBuffer | undefined,
-): GraphAccess[] {
-  const accesses: GraphAccess[] = [];
-  if (arrayTable !== undefined) accesses.push({ resource: arrayTable, usage: 'uniform-read' });
-  if (lightProbes !== undefined) accesses.push({ resource: lightProbes, usage: 'storage-read' });
-  if (diffuseGi !== undefined) accesses.push({ resource: diffuseGi, usage: 'storage-write' });
-  return accesses;
+    return map;
+  });
+  const views = getOrInit(devices, device, () => new WeakMap());
+  const sources = getOrInit(views, view, () => new Map());
+  return getOrInit(sources, source, () => new Map());
 }
 
 function deferredAuxiliaryLayout(
@@ -273,47 +232,17 @@ function deferredAuxiliaryLayout(
   return device
     .createBindGroupLayout({
       entries: [
-        ...(!lightProbes
-          ? []
-          : [
-              {
-                binding: 0,
-                visibility: 2,
-                buffer: { type: 'read-only-storage' as const, minBindingSize: 256 },
-              },
-            ]),
-        ...(!diffuseGi
-          ? []
-          : [{ binding: 4, visibility: 2, buffer: { type: 'storage' as const } }]),
-        ...Array.from({ length: arrayCount }, (_, index) => ({
-          binding: index + 1,
-          visibility: 2,
-          texture: { sampleType: 'float' as const, viewDimension: '2d-array' as const },
-        })),
-        ...(arrayCount === 0
-          ? []
-          : [
-              {
-                binding: 3,
-                visibility: 2,
-                buffer: {
-                  type: 'uniform' as const,
-                  minBindingSize: DEFERRED_REFLECTION_TABLE_BYTES,
-                },
-              },
-            ]),
+        ...(lightProbes ? [bglBuf(0, STAGE_F, 'read-only-storage', undefined, 256)] : []),
+        ...(diffuseGi ? [bglBuf(4, STAGE_F, 'storage')] : []),
+        ...Array.from({ length: arrayCount }, (_, i) =>
+          bglTex(i + 1, STAGE_F, 'float', '2d-array'),
+        ),
+        ...(arrayCount > 0
+          ? [bglBuf(3, STAGE_F, 'uniform', undefined, DEFERRED_REFLECTION_TABLE_BYTES)]
+          : []),
       ],
     })
     .unwrap();
-}
-
-function deferredBindGroupLayouts(
-  view: BindGroupLayout,
-  material: BindGroupLayout,
-  cluster: BindGroupLayout,
-  auxiliary: BindGroupLayout | undefined,
-) {
-  return auxiliary === undefined ? [view, material, cluster] : [view, material, cluster, auxiliary];
 }
 
 function bindDeferredAuxiliaryGroup(
@@ -328,7 +257,6 @@ function bindDeferredAuxiliaryGroup(
 ) {
   if (state.probe === undefined) return;
   const layout = state.probe;
-  const device = state.device;
   const tableBuffer =
     arrays === undefined || arrayTable === undefined
       ? undefined
@@ -349,38 +277,14 @@ function bindDeferredAuxiliaryGroup(
       ],
       'deferred-probe',
       () =>
-        device
+        state.device
           .createBindGroup({
             layout,
             entries: [
-              ...(probeBuffer === undefined
-                ? []
-                : [
-                    {
-                      binding: 0,
-                      resource: { kind: 'buffer' as const, value: { buffer: probeBuffer } },
-                    },
-                  ]),
-              ...(baselineBuffer === undefined
-                ? []
-                : [
-                    {
-                      binding: 4,
-                      resource: { kind: 'buffer' as const, value: { buffer: baselineBuffer } },
-                    },
-                  ]),
-              ...pmremViews.map((value, index) => ({
-                binding: index + 1,
-                resource: { kind: 'textureView' as const, value },
-              })),
-              ...(tableBuffer === undefined
-                ? []
-                : [
-                    {
-                      binding: 3,
-                      resource: { kind: 'buffer' as const, value: { buffer: tableBuffer } },
-                    },
-                  ]),
+              ...(probeBuffer === undefined ? [] : [bgBuf(0, probeBuffer)]),
+              ...(baselineBuffer === undefined ? [] : [bgBuf(4, baselineBuffer)]),
+              ...pmremViews.map((value, i) => bgView(i + 1, value)),
+              ...(tableBuffer === undefined ? [] : [bgBuf(3, tableBuffer)]),
             ],
           })
           .unwrap(),
@@ -388,17 +292,6 @@ function bindDeferredAuxiliaryGroup(
     );
   pass.setBindGroup(3, probeGroup(arrays?.views ?? []));
   return probeGroup;
-}
-
-function deferredSunTable(environment: GraphEnvironment | undefined, perPixel?: boolean) {
-  return perPixel === false ? undefined : environment?.atmosphere?.transmittance;
-}
-
-function resolveDeferredSunTable(
-  resources: GraphResourceResolver,
-  table: GraphTextureView | undefined,
-) {
-  return table === undefined ? undefined : { transmittance: resources.textureView(table).unwrap() };
 }
 
 function createDeferredLightingInputLayout(
@@ -412,58 +305,18 @@ function createDeferredLightingInputLayout(
     .createBindGroupLayout({
       label: 'deferred-surface-environment',
       entries: [
-        ...Array.from({ length: 5 + Number(screenAo) }, (_, binding) => ({
-          binding,
-          visibility: 2,
-          texture: {
-            sampleType:
-              binding < 4
-                ? ('uint' as const)
-                : binding === 4
-                  ? ('depth' as const)
-                  : ('float' as const),
-            viewDimension: '2d' as const,
-          },
-        })),
-        { binding: 6, visibility: 2, sampler: { type: 'filtering' } },
-        {
-          binding: 7,
-          visibility: 2,
-          buffer: { type: 'uniform', minBindingSize: DEFERRED_LIGHTING_PARAMS_BYTES },
-        },
-        {
-          binding: 9,
-          visibility: 2,
-          texture: { sampleType: 'float', viewDimension: '2d' },
-        },
-        {
-          binding: 12,
-          visibility: 2,
-          buffer: { type: 'uniform', minBindingSize: SKYLIGHT_UNIFORM_BYTES },
-        },
-        ...Array.from({ length: capsuleBufferCount }, (_, index) => ({
-          binding: 13 + index,
-          visibility: 2,
-          buffer: { type: 'read-only-storage' as const },
-        })),
-        ...(!receiverGeometry
-          ? []
-          : [
-              {
-                binding: 15,
-                visibility: 2,
-                texture: { sampleType: 'uint' as const, viewDimension: '2d' as const },
-              },
-            ]),
-        ...(usesLut
-          ? [
-              {
-                binding: 16,
-                visibility: 2,
-                texture: { sampleType: 'float' as const, viewDimension: '2d' as const },
-              },
-            ]
-          : []),
+        ...Array.from({ length: 5 + Number(screenAo) }, (_, b) =>
+          bglTex(b, STAGE_F, b < 4 ? 'uint' : b === 4 ? 'depth' : 'float', '2d'),
+        ),
+        bglSamp(6, STAGE_F, 'filtering'),
+        bglBuf(7, STAGE_F, 'uniform', undefined, DEFERRED_LIGHTING_PARAMS_BYTES),
+        bglTex(9, STAGE_F, 'float', '2d'),
+        bglBuf(12, STAGE_F, 'uniform', undefined, SKYLIGHT_UNIFORM_BYTES),
+        ...Array.from({ length: capsuleBufferCount }, (_, i) =>
+          bglBuf(13 + i, STAGE_F, 'read-only-storage'),
+        ),
+        ...(receiverGeometry ? [bglTex(15, STAGE_F, 'uint', '2d')] : []),
+        ...(usesLut ? [bglTex(16, STAGE_F, 'float', '2d')] : []),
       ],
     })
     .unwrap();
@@ -478,10 +331,7 @@ function declareDeferredCapsules(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   size: { readonly width: number; readonly height: number },
   enabled: boolean,
-): Result<
-  readonly DeferredCapsuleInput[],
-  import('@forgeax/engine-render-graph').RenderGraphError
-> {
+): Result<readonly DeferredCapsuleInput[], RenderGraphError> {
   if (!enabled) return ok([]);
   const capsules = MAX_FRAME_CAPSULES * WORLD_CAPSULE_STRIDE * 4;
   const tiles = capsuleTileTableWords(size.width, size.height) * 4;
@@ -498,7 +348,7 @@ function declareDeferredCapsules(
 function writeDeferredCapsules(
   inputs: readonly DeferredCapsuleInput[],
   frame: ReturnType<typeof buildCapsuleShadowFrame> | undefined,
-  encoder: Pick<import('@forgeax/engine-rhi').RhiCommandEncoder, 'clearBuffer'>,
+  encoder: Pick<RhiCommandEncoder, 'clearBuffer'>,
   queue: RhiDevice['queue'],
   resources: GraphResourceResolver,
 ): void {
@@ -508,23 +358,105 @@ function writeDeferredCapsules(
     const data = populated ? (index === 0 ? frame?.capsules : frame?.tiles) : undefined;
     const buffer = resources.buffer(input.resource).unwrap();
     if (data !== undefined) queue.writeBuffer(buffer, 0, data).unwrap();
-    // Define graph-visible tails for replay; queue uploads precede submission.
     const used = data?.byteLength ?? 0;
     if (used < input.size) encoder.clearBuffer(buffer, used, input.size - used);
   }
 }
 
-/** Geometry initializes emissive; this pass adds deferred lighting radiance. */
-function deferredLightingOverrides(
-  projectedPcf: boolean,
-  subsurface: boolean,
-  composeReflection: boolean | undefined,
+function deferredFragmentEntry(
+  compact: boolean,
+  hasFallback: boolean,
+  hasDiffuse: boolean,
+  hasReceiverGeometry: boolean,
+  colorCount: number,
+): string {
+  if (compact) {
+    const mode = hasFallback ? '_reflections' : hasDiffuse ? '_subsurface' : '';
+    return `fs_standard_deferred_compact${mode}${hasReceiverGeometry ? '_channels' : ''}`;
+  }
+  if (hasDiffuse && !hasFallback) return 'fs_standard_deferred_subsurface';
+  return colorCount === 1 ? 'fs_standard_deferred' : 'fs_standard_deferred_reflections';
+}
+
+const DEFERRED_ADDITIVE_BLEND: GPUBlendState = {
+  color: { operation: 'add', srcFactor: 'one', dstFactor: 'one' },
+  alpha: { operation: 'add', srcFactor: 'zero', dstFactor: 'one' },
+};
+
+const shaderCompileErr = (expected: string, hint: string) =>
+  new RhiError({ code: 'shader-compile-failed', expected, hint });
+
+const markDeferredPending = (frameState: _InternalRenderPipelineContext['frameState']) =>
+  markPipelinePreparationPending(frameState, { code: 'scene-pipeline-preparation' });
+
+function resolveDeferredOverflowDescriptor(
+  descriptor: RenderPipelineDescriptor,
+  module: ShaderModule,
+  arrayCount: number,
+  hasReflectionFallback: boolean,
+  compact: boolean,
 ) {
+  if (arrayCount === 0) return undefined;
   return {
-    ...(projectedPcf ? { '64005': 1 } : {}),
-    ...(subsurface ? STANDARD_DEFERRED_SUBSURFACE_CONSTANTS : {}),
-    ...(composeReflection === true ? { '64007': 1 } : {}),
+    descriptor: {
+      ...descriptor,
+      label: 'standard-deferred-reflection-overflow',
+      vertex: { module, entryPoint: DEFERRED_REFLECTION_OVERFLOW_VERTEX, buffers: [] },
+      fragment: {
+        module,
+        entryPoint: deferredReflectionOverflowEntry(hasReflectionFallback, compact),
+        targets: Array.from(descriptor.fragment?.targets ?? [], (target, index) =>
+          target == null || index === 0 || (index === 1 && hasReflectionFallback)
+            ? target
+            : { ...target, writeMask: 0 },
+        ),
+      },
+    },
   };
+}
+
+function collectDeferredEnvironments(
+  sky: SkylightBindGroupResources,
+  rows: ReturnType<typeof referencedDeferredProbes>,
+  arrays: ReturnType<typeof prepareDeferredReflectionArrays>,
+): SkylightBindGroupResources[] {
+  const environments: SkylightBindGroupResources[] = [sky];
+  for (const row of arrays === undefined ? rows : []) {
+    if (row.index > DEFERRED_REFLECTION_MAX_PROBE_INDEX)
+      throw RhiError.invalidDescriptor(
+        'at most 255 deferred reflection environments',
+        'reduce the resident reflection-probe roster',
+      );
+    environments.push(reflectionProbeResources(sky, row));
+  }
+  return environments;
+}
+
+function validateDeferredSceneShaders(
+  shaders: StandardSceneShaderSources | undefined,
+  compact: boolean,
+  compactGbuffer: CompactGBufferLayout | undefined,
+  clustered: boolean,
+  usesLut: boolean,
+  features: number,
+): string | ShaderSource {
+  if (shaders?.gbuffer !== 'standard-gbuffer/2')
+    throw shaderCompileErr(
+      'standard-gbuffer/2 Deferred readers',
+      'Rebuild the Engine shader manifest for this GBuffer layout.',
+    );
+  if (compact && shaders.compactGbuffer !== compactGbuffer)
+    throw shaderCompileErr(
+      'standard-gbuffer/4 Deferred readers',
+      'Rebuild the Engine shader manifest for the compact layout.',
+    );
+  const source = deferredLightingSource(shaders, clustered, usesLut, features);
+  if (source === undefined)
+    throw shaderCompileErr(
+      'cooked Standard deferred lighting program',
+      'rebuild the Engine shader manifest and reinitialize the Renderer',
+    );
+  return source;
 }
 
 export function addStandardDeferredLighting(
@@ -533,7 +465,7 @@ export function addStandardDeferredLighting(
     readonly color: RenderPipelineTarget;
     readonly gbuffer: readonly RenderPipelineTarget[];
     readonly receiverGeometry?: RenderPipelineTarget;
-    readonly compactGbuffer?: import('@forgeax/engine-types').CompactGBufferLayout;
+    readonly compactGbuffer?: CompactGBufferLayout;
     readonly projectedDirectionalPcf?: boolean;
     readonly pcfLighting?: boolean;
     readonly depth: GraphTextureView;
@@ -554,7 +486,6 @@ export function addStandardDeferredLighting(
     readonly perPixelAtmosphereTransmittance?: boolean | undefined;
     readonly cluster: StandardClusterGraphBuffers | null;
     readonly extraAccesses: readonly GraphAccess[];
-    /** Lighting target extent; sizes the capsule shadow tile table. */
     readonly size: { readonly width: number; readonly height: number };
   },
 ) {
@@ -574,27 +505,37 @@ export function addStandardDeferredLighting(
     (Number(input.pcfLighting === true) * DEFERRED_PCF_LIGHTING_FEATURE) |
     (Number(input.ssao !== undefined) * DEFERRED_SCREEN_AO_FEATURE) |
     (Number(input.capsuleShadows === true) * DEFERRED_CAPSULE_SHADOW_FEATURE);
-  const probe = importDeferredLightProbeRecords(graph, input.lightProbes);
+  const probe =
+    input.lightProbes !== true
+      ? ok(undefined)
+      : graph.importBuffer(
+          'deferred-probe-records',
+          { size: 256, usage: GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST },
+          (frame) => {
+            const buffer = (frame as _InternalRenderPipelineContext).frameState
+              .probeBlendRecordBuffer;
+            if (buffer === undefined)
+              throw RhiError.unavailable(
+                'prepared Standard probe records',
+                'prepare the deferred frame before recording lighting',
+              );
+            return buffer.handle;
+          },
+        );
   if (!probe.ok) return probe;
   const colors = [
     input.color,
-    ...(input.reflectionFallback === undefined ? [] : [input.reflectionFallback]),
-    ...(input.response === undefined ? [] : [input.response]),
-    ...(input.diffuse === undefined ? [] : [input.diffuse]),
+    ...[input.reflectionFallback, input.response, input.diffuse].filter(
+      (t): t is RenderPipelineTarget => t !== undefined,
+    ),
   ];
-  const fragmentEntry = compact
-    ? 'fs_standard_deferred_compact' +
-      (input.reflectionFallback !== undefined
-        ? '_reflections'
-        : input.diffuse !== undefined
-          ? '_subsurface'
-          : '') +
-      (input.receiverGeometry === undefined ? '' : '_channels')
-    : input.diffuse !== undefined && input.reflectionFallback === undefined
-      ? 'fs_standard_deferred_subsurface'
-      : colors.length === 1
-        ? 'fs_standard_deferred'
-        : 'fs_standard_deferred_reflections';
+  const fragmentEntry = deferredFragmentEntry(
+    compact,
+    input.reflectionFallback !== undefined,
+    input.diffuse !== undefined,
+    input.receiverGeometry !== undefined,
+    colors.length,
+  );
   const table = input.localProbes
     ? graph.createBuffer('deferred-reflection-table', { size: DEFERRED_REFLECTION_TABLE_BYTES })
     : ok(undefined);
@@ -646,22 +587,19 @@ export function addStandardDeferredLighting(
       );
     if (overflowReads === undefined) return projectViewLayout(device, base, reads);
     const union = new Map(reads);
-    for (const [slot, visibility] of overflowReads)
-      union.set(slot, (union.get(slot) ?? 0) | visibility);
+    for (const [slot, vis] of overflowReads) union.set(slot, (union.get(slot) ?? 0) | vis);
     return projectViewLayout(device, base, union);
   };
   const lutDemand = new WeakMap<ScenePipelineSourceContext['validatedOrdered'], boolean>();
   const useDirectDfgLut = (rows: ScenePipelineSourceContext['validatedOrdered']) => {
     if (rows === undefined) return false;
-    const cached = lutDemand.get(rows);
-    if (cached !== undefined) return cached;
-    const usesLut = rows.some((entry) =>
-      entry.source.materials.some((material) =>
-        materialUsesDirectDfgLut(material.snapshot.materialParamSchema),
+    return getOrInit(lutDemand, rows, () =>
+      rows.some((entry) =>
+        entry.source.materials.some((m) =>
+          materialUsesDirectDfgLut(m.snapshot.materialParamSchema),
+        ),
       ),
     );
-    lutDemand.set(rows, usesLut);
-    return usesLut;
   };
   const prepareSource = (internal: ScenePipelineSourceContext) => {
     const shaders = internal.runtime.standardSceneShaders;
@@ -679,7 +617,7 @@ export function addStandardDeferredLighting(
     const usesLut = useDirectDfgLut(internal.validatedOrdered);
     const shaders = internal.runtime.standardSceneShaders;
     if (shaders?.prepareDeferredLighting?.(clustered, usesLut, features) === false) {
-      markPipelinePreparationPending(internal.frameState, { code: 'scene-pipeline-preparation' });
+      markDeferredPending(internal.frameState);
       return;
     }
     const rows = referencedDeferredProbes(internal.reflectionProbes);
@@ -729,12 +667,8 @@ export function addStandardDeferredLighting(
       const arrays = environmentPlan(internal)?.arrays;
       if (arrays !== undefined && arrayTable !== undefined)
         queue.writeBuffer(resources.buffer(arrayTable).unwrap(), 0, arrays.data).unwrap();
-      // Lane y rotates the contact-shadow noise only under temporal
-      // accumulation; without it a static pattern avoids visible crawl.
       const noiseFrame = (frame.camera.temporal?.temporalFrameIndex ?? 0) % 64;
       const light = capsuleBuffers.length === 0 ? undefined : internal.capsuleShadowLight;
-      // Capsule storage has its own budget; scene sources survive release of
-      // unused legacy geometry slots in the GPU-driven Shadow lane.
       const capsuleFrame =
         light === undefined
           ? undefined
@@ -748,11 +682,8 @@ export function addStandardDeferredLighting(
               input.size.height,
               internal.runtime.demandCapsuleShadow ?? (() => undefined),
             );
-      if (capsuleFrame !== undefined) {
-        // Auxiliary capture views shade their own tiles; inspection reports the display view.
-        if (frame.camera.captureProjection === undefined)
-          internal.frameState.capsuleShadowSubmission = capsuleFrame.submission;
-      }
+      if (capsuleFrame !== undefined && frame.camera.captureProjection === undefined)
+        internal.frameState.capsuleShadowSubmission = capsuleFrame.submission;
       writeDeferredCapsules(capsuleBuffers, capsuleFrame, encoder, queue, resources);
       queue
         .writeBuffer(
@@ -761,7 +692,6 @@ export function addStandardDeferredLighting(
           new Float32Array([
             input.ssao === undefined ? 0 : 1,
             noiseFrame,
-            // Lane z gates the capsule evaluation; lane w is the light cone half-angle.
             capsuleFrame?.submission.capsuleCount ?? 0,
             capsuleFrame?.coneHalfAngle ?? 0,
             0,
@@ -774,9 +704,12 @@ export function addStandardDeferredLighting(
     },
   });
   if (!upload.ok) return upload;
-  const solarTable = deferredSunTable(input.environment, input.perPixelAtmosphereTransmittance);
+  const solarTable =
+    input.perPixelAtmosphereTransmittance === false
+      ? undefined
+      : input.environment?.atmosphere?.transmittance;
   const sampled = [
-    ...input.gbuffer.map((target) => target.view),
+    ...input.gbuffer.map((t) => t.view),
     ...(input.receiverGeometry === undefined ? [] : [input.receiverGeometry.view]),
     input.depth,
     ...[
@@ -785,7 +718,7 @@ export function addStandardDeferredLighting(
       input.spotShadow,
       input.pointShadow,
       input.cloudShadow,
-    ].flatMap((target) => (target === undefined ? [] : [target.view])),
+    ].flatMap((t) => (t === undefined ? [] : [t.view])),
     ...(input.environment === undefined ? [] : [input.environment.prefilter]),
     ...(solarTable === undefined ? [] : [solarTable]),
   ];
@@ -797,9 +730,8 @@ export function addStandardDeferredLighting(
     }
   >();
   const subsurface = input.diffuse !== undefined;
-  const targetKey = JSON.stringify(colors.map((target) => target.format));
+  const targetKey = JSON.stringify(colors.map((t) => t.format));
   const prepareProgram = (internal: _InternalRenderPipelineContext) => {
-    // Complete current-device surface demand owns shader module preparation.
     const environment = environmentPlan(internal);
     if (environment === undefined) return;
     const device = internal.runtime.device;
@@ -809,38 +741,20 @@ export function addStandardDeferredLighting(
     const arrayCount = arrays?.views.length ?? 0;
     const entryPoint =
       arrayCount === 0 ? fragmentEntry : deferredReflectionArrayEntry(fragmentEntry, arrayCount);
-    if (internal.runtime.standardSceneShaders?.gbuffer !== 'standard-gbuffer/2')
-      throw new RhiError({
-        code: 'shader-compile-failed',
-        expected: 'standard-gbuffer/2 Deferred readers',
-        hint: 'Rebuild the Engine shader manifest for this GBuffer layout.',
-      });
-    if (compact && internal.runtime.standardSceneShaders.compactGbuffer !== input.compactGbuffer)
-      throw new RhiError({
-        code: 'shader-compile-failed',
-        expected: 'standard-gbuffer/4 Deferred readers',
-        hint: 'Rebuild the Engine shader manifest for the compact layout.',
-      });
-    const source = deferredLightingSource(
+    const source = validateDeferredSceneShaders(
       internal.runtime.standardSceneShaders,
-      input.cluster !== null,
+      compact,
+      input.compactGbuffer,
+      clustered,
       usesLut,
       features,
     );
-    if (source === undefined)
-      throw new RhiError({
-        code: 'shader-compile-failed',
-        expected: 'cooked Standard deferred lighting program',
-        hint: 'rebuild the Engine shader manifest and reinitialize the Renderer',
-      });
     const scope = recordContext(internal.runtime).deviceScope;
     if (!scope.isAlive())
-      throw new RhiError({
-        code: 'rhi-not-available',
-        expected: 'a live device scope for deferred lighting',
-        hint: 'recreate the Renderer after device retirement',
-      });
-
+      throw RhiError.unavailable(
+        'a live device scope for deferred lighting',
+        'recreate the Renderer after device retirement',
+      );
     const baseViewLayout = internal.pipelineState.viewBindGroupLayout;
     const stateKey = `${usesLut}:${arrayCount}`;
     let state = states.get(stateKey);
@@ -853,23 +767,20 @@ export function addStandardDeferredLighting(
     ) {
       const viewLayout = lightingViewLayout(internal, source, entryPoint, arrayCount > 0);
       const programs = programsFor(scope, device, viewLayout, source);
-      const key = `${input.cluster !== null}:${usesLut}:${entryPoint}:${projectedPcf}:${subsurface}:${targetKey}`;
+      const key = `${clustered}:${usesLut}:${entryPoint}:${projectedPcf}:${subsurface}:${targetKey}`;
       let program = programs.get(key);
       if (program === undefined) {
         const factory = internal.runtime.shaderModuleFactory;
         if (factory === undefined)
-          throw new RhiError({
-            code: 'rhi-not-available',
-            expected: 'deferred shader module factory',
-            hint: 'initialize the Renderer backend',
-          });
+          throw RhiError.unavailable(
+            'deferred shader module factory',
+            'initialize the Renderer backend',
+          );
         const moduleResult = factory.createShaderModule(
-          shaderSourceDescriptor(source, `standard_deferred_${input.cluster !== null}_${usesLut}`),
+          shaderSourceDescriptor(source, `standard_deferred_${clustered}_${usesLut}`),
         );
         if (!moduleResult.ok && factory.isPending?.(moduleResult.error) === true) {
-          markPipelinePreparationPending(internal.frameState, {
-            code: 'scene-pipeline-preparation',
-          });
+          markDeferredPending(internal.frameState);
           return;
         }
         const module = moduleResult.unwrap();
@@ -891,12 +802,12 @@ export function addStandardDeferredLighting(
             bindGroupLayouts:
               probeLayout === undefined
                 ? [viewLayout, material]
-                : deferredBindGroupLayouts(
+                : [
                     viewLayout,
                     material,
                     device.createBindGroupLayout({ entries: [] }).unwrap(),
                     probeLayout,
-                  ),
+                  ],
           })
           .unwrap();
         const descriptor: RenderPipelineDescriptor = {
@@ -906,53 +817,26 @@ export function addStandardDeferredLighting(
           fragment: {
             module,
             entryPoint,
-            constants: deferredLightingOverrides(projectedPcf, subsurface, input.composeReflection),
-            targets: colors.map((target, index) => ({
-              format: target.format,
-              ...(index === 0
-                ? {
-                    blend: {
-                      color: {
-                        operation: 'add' as const,
-                        srcFactor: 'one' as const,
-                        dstFactor: 'one' as const,
-                      },
-                      alpha: {
-                        operation: 'add' as const,
-                        srcFactor: 'zero' as const,
-                        dstFactor: 'one' as const,
-                      },
-                    },
-                  }
-                : {}),
-            })),
+            constants: {
+              ...(projectedPcf ? { '64005': 1 } : {}),
+              ...(subsurface ? STANDARD_DEFERRED_SUBSURFACE_CONSTANTS : {}),
+              ...(input.composeReflection === true ? { '64007': 1 } : {}),
+            },
+            targets: colors.map((target, index) =>
+              index === 0
+                ? { format: target.format, blend: DEFERRED_ADDITIVE_BLEND }
+                : { format: target.format },
+            ),
           },
           primitive: { topology: 'triangle-list', cullMode: 'none' },
         };
-        const overflow =
-          arrayCount === 0
-            ? undefined
-            : {
-                descriptor: {
-                  ...descriptor,
-                  label: 'standard-deferred-reflection-overflow',
-                  vertex: { module, entryPoint: DEFERRED_REFLECTION_OVERFLOW_VERTEX, buffers: [] },
-                  fragment: {
-                    module,
-                    entryPoint: deferredReflectionOverflowEntry(
-                      input.reflectionFallback !== undefined,
-                      compact,
-                    ),
-                    targets: Array.from(descriptor.fragment?.targets ?? [], (target, index) =>
-                      target == null ||
-                      index === 0 ||
-                      (index === 1 && input.reflectionFallback !== undefined)
-                        ? target
-                        : { ...target, writeMask: 0 },
-                    ),
-                  },
-                },
-              };
+        const overflow = resolveDeferredOverflowDescriptor(
+          descriptor,
+          module,
+          arrayCount,
+          input.reflectionFallback !== undefined,
+          compact,
+        );
         program = {
           usesLut,
           arrayCount,
@@ -968,7 +852,7 @@ export function addStandardDeferredLighting(
         programs.set(key, program);
       }
       if (program.compilation.result === undefined) {
-        markPipelinePreparationPending(internal.frameState, { code: 'scene-pipeline-preparation' });
+        markDeferredPending(internal.frameState);
         return undefined;
       }
       if (!program.compilation.result.ok) {
@@ -976,22 +860,22 @@ export function addStandardDeferredLighting(
         throw program.compilation.result.error;
       }
       program.pipeline = program.compilation.result.value;
-      state = { ...program, baseViewLayout, groups: new WeakMap() };
-      states.set(stateKey, state);
+      const created = { ...program, baseViewLayout, groups: new WeakMap() };
+      states.set(stateKey, created);
+      state = created;
     }
-
+    if (state === undefined) return undefined;
     if (arrays !== undefined && arrays.overflow.length > 0) {
       const overflow = state.overflow;
       if (overflow === undefined)
-        throw new RhiError({
-          code: 'shader-compile-failed',
-          expected: 'the matching Deferred reflection overflow program',
-          hint: 'rebuild the Engine shader manifest',
-        });
+        throw shaderCompileErr(
+          'the matching Deferred reflection overflow program',
+          'rebuild the Engine shader manifest',
+        );
       overflow.compilation ??= compileDeferredPipeline(device, overflow.descriptor);
       const result = overflow.compilation.result;
       if (result === undefined) {
-        markPipelinePreparationPending(internal.frameState, { code: 'scene-pipeline-preparation' });
+        markDeferredPending(internal.frameState);
         return;
       }
       if (!result.ok) {
@@ -1012,15 +896,6 @@ export function addStandardDeferredLighting(
     ),
     'utility',
   );
-  const publishDeferredShadowViews = (
-    outputs: import('../record/frame-snapshot').RenderFrameState['frameOutputs'] | undefined,
-    directionalShadow: TextureView | undefined,
-    spotShadow: TextureView | undefined,
-  ): void => {
-    if (outputs === undefined) return;
-    if (directionalShadow !== undefined) outputs.directionalShadowView = directionalShadow;
-    if (spotShadow !== undefined) outputs.spotShadowView = spotShadow;
-  };
   return graph.addRasterPass('lighting', {
     accesses: [
       ...(input.environment === undefined
@@ -1029,7 +904,15 @@ export function addStandardDeferredLighting(
       ...sampled.map((resource) => ({ resource, usage: 'sampled-read' as const })),
       ...colors.map((target) => ({ resource: target.view, usage: 'color-attachment' as const })),
       { resource: params.value, usage: 'uniform-read' },
-      ...deferredAuxiliaryAccesses(probe.value, diffuseGiBaseline, arrayTable),
+      ...(arrayTable === undefined
+        ? []
+        : [{ resource: arrayTable, usage: 'uniform-read' as const }]),
+      ...(probe.value === undefined
+        ? []
+        : [{ resource: probe.value, usage: 'storage-read' as const }]),
+      ...(diffuseGiBaseline === undefined
+        ? []
+        : [{ resource: diffuseGiBaseline, usage: 'storage-write' as const }]),
       ...capsuleBuffers.map(({ resource }) => ({ resource, usage: 'storage-read' as const })),
       ...input.extraAccesses,
     ],
@@ -1042,24 +925,19 @@ export function addStandardDeferredLighting(
     encodeDirect: (pass, frame, resources) => {
       const internal = frame as _InternalRenderPipelineContext;
       const state = prepareProgram(internal);
-      if (state === undefined || state.pipeline === undefined) {
-        // The shared frame seal rejects pending work; no partial lighting draw
-        // or surface submission may escape this existing preparation barrier.
-        return;
-      }
+      if (state === undefined || state.pipeline === undefined) return;
       const current = state;
-      const device = state.device;
-      const directDfgLut = state.usesLut
+      const device = current.device;
+      const directDfgLut = current.usesLut
         ? getOrCreateDirectDfgLut(device, recordContext(internal.runtime).deviceScope).unwrap()
         : undefined;
-      const view = (target: RenderPipelineTarget | undefined) =>
+      const viewOf = (target: RenderPipelineTarget | undefined) =>
         target === undefined ? undefined : resources.textureView(target.view).unwrap();
       if (input.cluster?.kind === 'texture')
-        throw new RhiError({
-          code: 'rhi-not-available',
-          expected: 'Deferred lighting requires storage-buffer capabilities',
-          hint: 'use the Standard Forward path on this device',
-        });
+        throw RhiError.unavailable(
+          'Deferred lighting requires storage-buffer capabilities',
+          'use the Standard Forward path on this device',
+        );
       const cluster: ClusterViewResources | undefined =
         input.cluster === null
           ? undefined
@@ -1070,7 +948,7 @@ export function addStandardDeferredLighting(
               lightIndexListBuffer: resources.buffer(input.cluster.lightIndexList).unwrap(),
               clusterUniformBuffer: resources.buffer(input.cluster.clusterUniform).unwrap(),
             };
-      const environment =
+      const sky = prepareMaterialSkylight(
         input.environment === undefined
           ? internal
           : {
@@ -1079,11 +957,15 @@ export function addStandardDeferredLighting(
                 skySh: resources.buffer(input.environment.skySh).unwrap(),
                 prefilter: resources.textureView(input.environment.prefilter).unwrap(),
               },
-            };
-      const sky = prepareMaterialSkylight(environment).skylightResources;
-      const directionalShadow = view(input.directionalShadow);
-      const spotShadow = view(input.spotShadow);
-      publishDeferredShadowViews(internal.frameState.frameOutputs, directionalShadow, spotShadow);
+            },
+      ).skylightResources;
+      const directionalShadow = viewOf(input.directionalShadow);
+      const spotShadow = viewOf(input.spotShadow);
+      if (internal.frameState.frameOutputs !== undefined) {
+        if (directionalShadow !== undefined)
+          internal.frameState.frameOutputs.directionalShadowView = directionalShadow;
+        if (spotShadow !== undefined) internal.frameState.frameOutputs.spotShadowView = spotShadow;
+      }
       const viewBindGroup = buildViewBindGroup(
         internal.runtime as RenderSystemInternals,
         internal.frameState,
@@ -1093,20 +975,22 @@ export function addStandardDeferredLighting(
           viewBindGroupLayout: state.viewLayout,
           sky,
           cluster,
-          atmosphere: resolveDeferredSunTable(resources, solarTable),
+          atmosphere:
+            solarTable === undefined
+              ? undefined
+              : { transmittance: resources.textureView(solarTable).unwrap() },
           directionalShadow,
           spotShadow,
-          cloudShadow: view(input.cloudShadow),
+          cloudShadow: viewOf(input.cloudShadow),
           projector: internal.spotLightProjector?.view,
           projectorSampler: internal.spotLightProjector?.sampler,
         },
       );
       if (viewBindGroup === null)
-        throw new RhiError({
-          code: 'rhi-not-available',
-          expected: 'Standard view/shadow resources',
-          hint: 'repair the frame lighting resources',
-        });
+        throw RhiError.unavailable(
+          'Standard view/shadow resources',
+          'repair the frame lighting resources',
+        );
       pass.setPipeline(state.pipeline);
       pass.setBindGroup(0, viewBindGroup, [0]);
       const reflectionPlan = environmentPlan(internal);
@@ -1122,92 +1006,44 @@ export function addStandardDeferredLighting(
         arrayTable,
         arrays,
       );
-      const environments: SkylightBindGroupResources[] = [sky];
-      for (const row of arrays === undefined ? rows : []) {
-        if (row.index > DEFERRED_REFLECTION_MAX_PROBE_INDEX)
-          throw new RhiError({
-            code: 'rhi-descriptor-invalid',
-            expected: 'at most 255 deferred reflection environments',
-            hint: 'reduce the resident reflection-probe roster',
-          });
-        environments.push(reflectionProbeResources(sky, row));
-      }
+      const environments = collectDeferredEnvironments(sky, rows, arrays);
       const surfaces = [
-        ...input.gbuffer.map((target) => resources.textureView(target.view).unwrap()),
+        ...input.gbuffer.map((t) => resources.textureView(t.view).unwrap()),
         resources.textureView(input.depth).unwrap(),
         ...(input.ssao === undefined ? [] : [resources.textureView(input.ssao.view).unwrap()]),
       ];
       const paramsBuffer = resources.buffer(params.value).unwrap();
-      const receiverView =
-        input.receiverGeometry === undefined
-          ? undefined
-          : resources.textureView(input.receiverGeometry.view).unwrap();
+      const receiverView = viewOf(input.receiverGeometry);
       const capsuleResources = capsuleBuffers.map(({ resource }) =>
         resources.buffer(resource).unwrap(),
       );
       for (const env of environments) {
-        const keys = [
-          ...surfaces,
-          ...(receiverView === undefined ? [] : [receiverView]),
-          env.irradianceSampler,
-          paramsBuffer,
-          ...capsuleResources,
-          env.prefilterView,
-          env.intensityBuffer,
-          ...(directDfgLut === undefined ? [] : [directDfgLut.view]),
-        ];
         const group = getOrCreateFromChain(
-          state.groups,
-          keys,
+          current.groups,
+          [
+            ...surfaces,
+            ...(receiverView === undefined ? [] : [receiverView]),
+            env.irradianceSampler,
+            paramsBuffer,
+            ...capsuleResources,
+            env.prefilterView,
+            env.intensityBuffer,
+            ...(directDfgLut === undefined ? [] : [directDfgLut.view]),
+          ],
           'deferred-environment',
           () =>
             device
               .createBindGroup({
                 layout: current.material,
                 entries: [
-                  ...(receiverView === undefined
-                    ? []
-                    : [
-                        {
-                          binding: 15,
-                          resource: {
-                            kind: 'textureView' as const,
-                            value: receiverView,
-                          },
-                        },
-                      ]),
-                  ...surfaces.map((resource, binding) => ({
-                    binding,
-                    resource: { kind: 'textureView' as const, value: resource },
-                  })),
-                  {
-                    binding: 6,
-                    resource: { kind: 'sampler' as const, value: env.irradianceSampler },
-                  },
-                  {
-                    binding: 7,
-                    resource: { kind: 'buffer' as const, value: { buffer: paramsBuffer } },
-                  },
-                  {
-                    binding: 9,
-                    resource: { kind: 'textureView' as const, value: env.prefilterView },
-                  },
-                  {
-                    binding: 12,
-                    resource: { kind: 'buffer' as const, value: { buffer: env.intensityBuffer } },
-                  },
-                  ...capsuleResources.map((buffer, index) => ({
-                    binding: 13 + index,
-                    resource: { kind: 'buffer' as const, value: { buffer } },
-                  })),
-                  ...(directDfgLut === undefined
-                    ? []
-                    : [
-                        {
-                          binding: 16,
-                          resource: { kind: 'textureView' as const, value: directDfgLut.view },
-                        },
-                      ]),
+                  ...(receiverView === undefined ? [] : [bgView(15, receiverView)]),
+                  ...surfaces.map((v, binding) => bgView(binding, v)),
+                  bgSamp(6, env.irradianceSampler),
+                  bgBuf(7, paramsBuffer),
+                  bgView(9, env.prefilterView),
+                  bgBuf(12, env.intensityBuffer),
+                  ...capsuleResources.map((b, i) => bgBuf(13 + i, b)),
+                  ...(directDfgLut === undefined ? [] : [bgView(16, directDfgLut.view)]),
                 ],
               })
               .unwrap(),
@@ -1226,8 +1062,10 @@ export function addStandardDeferredLighting(
         return;
       pass.setPipeline(overflowPipeline.value);
       for (const { view: pmrem, sizeClass } of arrays.overflow) {
-        const views = arrays.views[1] === undefined ? [pmrem] : [pmrem, arrays.views[1]];
-        pass.setBindGroup(3, probeGroup(views));
+        pass.setBindGroup(
+          3,
+          probeGroup(arrays.views[1] === undefined ? [pmrem] : [pmrem, arrays.views[1]]),
+        );
         pass.draw(3, 1, 0, sizeClass);
       }
     },

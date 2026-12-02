@@ -16,6 +16,7 @@ export const StandardOutputStage = {
   autoExposure: 1 << 10,
   whiteBalance: 1 << 11,
   colorLut: 1 << 12,
+  lightShafts: 1 << 13,
 } as const;
 
 function cameraOutputStages(camera: RenderPipelineTopology['camera']): number {
@@ -26,6 +27,7 @@ function cameraOutputStages(camera: RenderPipelineTopology['camera']): number {
     (camera.depthOfField === undefined ? 0 : stage.depthOfField) |
     (camera.chromaticAberration === true ? stage.chromaticAberration : 0) |
     (camera.lensFlare === true ? stage.lensFlare : 0) |
+    (camera.lightShafts === true ? stage.lightShafts : 0) |
     (camera.outline === true || typeof camera.outline === 'object' ? stage.outline : 0) |
     (camera.barrelDistortion === true ? stage.barrelDistortion : 0) |
     (camera.lensEffects === true ? stage.lensEffects : 0) |
@@ -59,11 +61,7 @@ export function standardAutoExposureMode(
 
 /** Grade reads the issuing camera and writes directly to a display-capable surface. */
 export function usesNativeGrade(topology: RenderPipelineTopology): boolean {
-  return (
-    topology.config?.outputContract === 'standard-output-v2' &&
-    topology.surface.profile?.kind !== 'raw-only' &&
-    !topology.clearOnly
-  );
+  return topology.config?.outputContract === 'standard-output-v2' && !topology.clearOnly;
 }
 
 /** These consumers require a separately addressable linear image after Grade. */

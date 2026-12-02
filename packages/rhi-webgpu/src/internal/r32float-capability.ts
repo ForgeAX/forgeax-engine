@@ -1,7 +1,5 @@
 import {
-  createUnavailableR32FloatReceipt,
   err,
-  ok,
   R32FLOAT_PROBE_STAGES,
   type Result,
   RhiError,
@@ -17,16 +15,15 @@ const COPY_DST = 0x02;
 const MAP_READ = 0x0001;
 const BUFFER_COPY_DST = 0x0008;
 
-type RawDevice = GPUDevice;
-
 /** Execute the complete real-device r32float profile without exposing raw handles. */
 export async function probeR32FloatCapability(
-  rawDevice: RawDevice,
+  rawDevice: GPUDevice,
   deviceGeneration: number,
 ): Promise<Result<RhiTextureFormatCapabilityReceipt, RhiError>> {
   let stage: RhiTextureFormatProbeStage = 'texture-create';
   let texture: GPUTexture | undefined;
   let readback: GPUBuffer | undefined;
+  let scopeOpen = true;
   rawDevice.pushErrorScope('validation');
   try {
     texture = rawDevice.createTexture({
@@ -99,15 +96,17 @@ export async function probeR32FloatCapability(
     rawDevice.queue.submit([commandBuffer]);
 
     stage = 'completion';
-    await rawDevice.queue.onSubmittedWorkDone();
-    const validationError = await rawDevice.popErrorScope();
+    const completion = rawDevice.queue.onSubmittedWorkDone();
+    const validation = rawDevice.popErrorScope();
+    scopeOpen = false;
+    const [, validationError] = await Promise.all([completion, validation]);
     if (validationError !== null) {
       throw new Error(`WebGPU validation: ${validationError.message}`);
     }
 
     stage = 'readback';
     await readback.mapAsync(MAP_READ);
-    const values = Array.from(new Float32Array(readback.getMappedRange(0, 4).slice(0)));
+    const values = Array.from(new Float32Array(readback.getMappedRange(0, 4)));
     readback.unmap();
     const receipt: RhiTextureFormatCapabilityReceipt = {
       profile: 'r32float-mip-sampled-storage',
@@ -124,16 +123,9 @@ export async function probeR32FloatCapability(
       readback: { byteLength: 4, values },
       probeExecutions: 1,
     };
-    const validated = validateR32FloatReceipt(receipt);
-    return validated.ok ? ok(validated.value) : validated;
+    return validateR32FloatReceipt(receipt);
   } catch (cause) {
     const message = cause instanceof Error ? cause.message : String(cause);
-    const receipt = createUnavailableR32FloatReceipt({
-      deviceGeneration,
-      failedStage: stage,
-      detail: message,
-    });
-    void receipt;
     return err(
       new RhiError({
         code: 'rhi-texture-format-capability-unavailable',
@@ -149,5 +141,6 @@ export async function probeR32FloatCapability(
   } finally {
     texture?.destroy();
     readback?.destroy();
+    if (scopeOpen) await rawDevice.popErrorScope().catch(() => undefined);
   }
 }

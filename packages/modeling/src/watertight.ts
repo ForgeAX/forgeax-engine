@@ -1,6 +1,6 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { pushAll } from './arrays';
-import { type ModelingError, modelingError } from './errors';
+import { invalidArgument, type ModelingError } from './errors';
 import { dot, faceNormal, length, sub, type Tuple3 } from './geom';
 import { type EditMesh, FACE_SURFACE_TRIM, NONE } from './mesh';
 import { regionGroups } from './ops';
@@ -406,11 +406,9 @@ export function checkWatertight(
 > {
   const radius = options.radius ?? RADIUS;
   if (!(Number.isFinite(radius) && radius > 0))
-    return err(
-      modelingError('model-invalid-argument', 'watertight.radius is a positive number of meters', {
-        radius,
-      }),
-    );
+    return invalidArgument('watertight.radius is a positive number of meters', {
+      radius,
+    });
   let open = new Set<number>();
   if (options.open !== undefined) {
     const ids = options.open.resolve(mesh);

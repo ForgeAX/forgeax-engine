@@ -68,9 +68,8 @@ function readDigest(bytes: Uint8Array): string {
 }
 
 export function writeMeshBinHeader(header: MeshBinHeader, out: Uint8Array): void {
-  if (out.byteLength < MESH_BIN_HEADER_BYTES) {
+  if (out.byteLength < MESH_BIN_HEADER_BYTES)
     throw new RangeError('mesh-bin header output is truncated');
-  }
   const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
   view.setUint32(0, header.version, true);
   view.setUint32(4, header.projectionVersion, true);
@@ -110,24 +109,22 @@ export function decodeMeshBinHeader(
   bytes: Uint8Array,
   sourceKey = '<unknown mesh source>',
 ): MeshBinHeaderResult {
-  if (bytes.byteLength < MESH_BIN_HEADER_BYTES) {
+  if (bytes.byteLength < MESH_BIN_HEADER_BYTES)
     return failure(
       'mesh-bin-header-truncated',
       sourceKey,
       `mesh-bin v4/v5/v6/v7 header (${MESH_BIN_HEADER_BYTES} bytes)`,
       `${bytes.byteLength} bytes`,
     );
-  }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const version = view.getUint32(0, true);
-  if (!isMeshBinVersion(version)) {
+  if (!isMeshBinVersion(version))
     return failure(
       'mesh-bin-version-unsupported',
       sourceKey,
       'mesh-bin v4, v5, v6 or v7',
       `version ${version}`,
     );
-  }
   const projectionVersion = view.getUint32(4, true);
   const mask = view.getUint32(8, true);
   const stride = view.getUint32(12, true);
@@ -149,14 +146,13 @@ export function decodeMeshBinHeader(
     indexBytes !== indexCount * indexWidth ||
     vertexBytes !== vertexCount * stride ||
     digest.length === 0
-  ) {
+  )
     return failure(
       'mesh-bin-header-invalid',
       sourceKey,
       'safe mesh projection, stride, cardinality, and payload byte lengths',
       `projection=${projectionVersion}; mask=${mask}; stride=${stride}; vertexBytes=${vertexBytes}; indexBytes=${indexBytes}; digest=${digest}`,
     );
-  }
   return {
     ok: true,
     value: {

@@ -79,14 +79,12 @@ export class MusicTransport {
   }
   private admit(command: MusicCommand): boolean {
     this.poll();
-    if (!Number.isSafeInteger(command.requestId) || command.requestId < 1) {
-      this.reject(
-        command.requestId,
-        'invalid-command',
-        'request ID must be a positive safe integer',
-      );
+    const fail = (code: MusicFailureCode, reason: string): false => {
+      this.reject(command.requestId, code, reason);
       return false;
-    }
+    };
+    if (!Number.isSafeInteger(command.requestId) || command.requestId < 1)
+      return fail('invalid-command', 'request ID must be a positive safe integer');
     if (command.requestId <= this.lastRequest) {
       // Preserve the original receipt; retry cannot overwrite a scheduled cancellation handle.
       if (!this.receipts.some((item) => item.requestId === command.requestId))
@@ -94,27 +92,41 @@ export class MusicTransport {
       return false;
     }
     this.lastRequest = command.requestId;
-    if (this.phase === 'closed' || !this.output() || this.output()?.context.state === 'closed') {
-      this.reject(command.requestId, 'context-closed', 'existing Host Context is closed');
-      return false;
-    }
-    if (command.kind !== 'prepare' && command.epoch !== this.epoch) {
-      this.reject(command.requestId, 'stale-epoch', 'request belongs to a retired transport epoch');
-      return false;
-    }
+    if (this.phase === 'closed' || !this.output() || this.output()?.context.state === 'closed')
+      return fail('context-closed', 'existing Host Context is closed');
+    if (command.kind !== 'prepare' && command.epoch !== this.epoch)
+      return fail('stale-epoch', 'request belongs to a retired transport epoch');
     return true;
   }
 
+  private resetEpoch(phase: MusicState['phase'], clearStems = true): void {
+    this.retire();
+    this.epoch++;
+    this.phase = phase;
+    if (clearStems) this.clearStems();
+  }
+  private failNative(requestId: number, cause: unknown): void {
+    this.resetEpoch('empty');
+    this.reject(requestId, 'native-failed', String(cause));
+  }
+  private sampleRate(): number {
+    return this.output()?.context.sampleRate ?? 48000;
+  }
+  private beatToTime(beat: number): number {
+    return this.round(
+      this.anchorTime + ((beat - this.anchorBeat) * 60) / (this.bpm * this.playbackScale),
+    );
+  }
+  private scheduleGain(param: AudioParam, target: number, time: number, end: number): void {
+    if (end > time) param.linearRampToValueAtTime(target, end);
+    else param.setValueAtTime(target, time);
+  }
   /** Returns a generation token; stale asynchronous decode never adopts its result. */
   beginPrepare(command: Extract<MusicCommand, { kind: 'prepare' }>): number | undefined {
     try {
       return this.prepare(command);
     } catch (cause) {
-      this.retire();
-      this.epoch++;
-      this.phase = 'empty';
-      this.clearStems();
-      this.reject(command.requestId, 'native-failed', String(cause));
+      this.failNative(command.requestId, cause);
       return undefined;
     }
   }
@@ -129,20 +141,14 @@ export class MusicTransport {
       );
       return undefined;
     }
-    this.retire();
-    this.epoch++;
-    this.phase = 'preparing';
-    this.clearStems();
+    this.resetEpoch('preparing');
     this.gains = [];
     this.anchorBeat = 0;
-    // The transport retains fixed native buffers and timing; assets stay with their owner.
     this.score = {
       bpm: score.bpm,
       beatsPerBar: score.beatsPerBar,
       loopBeats: score.loopBeats,
-      stems: score.stems.map((stem) => ({
-        offsetSeconds: stem.offsetSeconds ?? 0,
-      })),
+      stems: score.stems.map((stem) => ({ offsetSeconds: stem.offsetSeconds ?? 0 })),
     };
     this.bpm = score.bpm;
     this.receipt({ requestId: command.requestId, epoch: this.epoch, status: 'preparing' });
@@ -205,12 +211,9 @@ export class MusicTransport {
     this.reject(requestId, code, reason);
   }
   private round(time: number): number {
-    const rate = this.output()?.context.sampleRate ?? 48000;
+    const rate = this.sampleRate();
     const sample = Math.round(time * rate);
     const rounded = sample / rate;
-    // A quotient can multiply back just above its sample (32.02 * 48000).
-    // Native automation then lands on the following frame. Stay below that
-    // floating-point edge while retaining the same admitted integer sample.
     return rounded * rate > sample ? rounded - Number.EPSILON * rounded : rounded;
   }
   /** Rebase native envelopes and musical clock without discarding scheduled requests. */
@@ -342,10 +345,9 @@ export class MusicTransport {
       for (const event of this.events) {
         if (event.end <= now) continue;
         if (event.time >= now) param.setValueAtTime(gain, event.time);
-        if (event.end > event.time)
-          param.linearRampToValueAtTime(event.gains[index] ?? 0, event.end);
-        else param.setValueAtTime(event.gains[index] ?? 0, event.time);
-        gain = event.gains[index] ?? 0;
+        const target = event.gains[index] ?? 0;
+        this.scheduleGain(param, target, event.time, event.end);
+        gain = target;
       }
     }
   }
@@ -353,23 +355,21 @@ export class MusicTransport {
     try {
       if (this.admit(command)) this.apply(command);
     } catch (cause) {
-      this.retire();
-      this.epoch++;
-      this.phase = 'empty';
-      this.clearStems();
-      this.reject(command.requestId, 'native-failed', String(cause));
+      this.failNative(command.requestId, cause);
     }
   }
-  private apply(command: Exclude<MusicCommand, { kind: 'prepare' }>): void {
+  private apply(command: Exclude<MusicCommand, { kind: 'prepare' }>): undefined {
+    const rej = (code: MusicFailureCode, reason: string): undefined => {
+      this.reject(command.requestId, code, reason);
+      return undefined;
+    };
     if (
       !this.score ||
       this.stems.length === 0 ||
       this.phase === 'preparing' ||
       this.phase === 'empty'
-    ) {
-      this.reject(command.requestId, 'not-ready', 'prepare must finish before transport control');
-      return;
-    }
+    )
+      return rej('not-ready', 'prepare must finish before transport control');
     const now = this.output()?.context.currentTime ?? 0;
     if (command.kind === 'mix') {
       const fade = command.fadeBeats ?? 0;
@@ -381,70 +381,43 @@ export class MusicTransport {
         fade < 0 ||
         fade > 16 ||
         (command.atBeat !== undefined && (!Number.isFinite(command.atBeat) || command.atBeat < 0))
-      ) {
-        this.reject(
-          command.requestId,
-          'invalid-command',
-          'invalid complete weight vector, fade or paused transport',
-        );
-        return;
-      }
-      if (this.events.length >= MUSIC_LIMITS.pending) {
-        this.reject(command.requestId, 'capacity', '128 future commands already admitted');
-        return;
-      }
+      )
+        return rej('invalid-command', 'invalid complete weight vector, fade or paused transport');
+      if (this.events.length >= MUSIC_LIMITS.pending)
+        return rej('capacity', '128 future commands already admitted');
       const unit = command.boundary === 'bar' ? this.score.beatsPerBar : 1;
+      const rate = this.sampleRate();
       let beat =
         command.atBeat === undefined
           ? (Math.floor(this.beat(now) / unit) + 1) * unit
           : Math.ceil(command.atBeat / unit) * unit;
-      let time = this.round(
-        this.anchorTime + ((beat - this.anchorBeat) * 60) / (this.bpm * this.playbackScale),
-      );
+      let time = this.beatToTime(beat);
       let deferred = false;
-      if (time < now + LEAD - 0.5 / (this.output()?.context.sampleRate ?? 48000)) {
-        if (command.late === 'reject') {
-          this.reject(
-            command.requestId,
-            'missed-boundary',
-            'target has less than 20 ms native scheduling margin',
-          );
-          return;
-        }
+      if (time < now + LEAD - 0.5 / rate) {
+        if (command.late === 'reject')
+          return rej('missed-boundary', 'target has less than 20 ms native scheduling margin');
         beat =
           Math.ceil(
             (this.anchorBeat +
               ((now + LEAD - this.anchorTime) * this.bpm * this.playbackScale) / 60) /
               unit,
           ) * unit;
-        time = this.round(
-          this.anchorTime + ((beat - this.anchorBeat) * 60) / (this.bpm * this.playbackScale),
-        );
+        time = this.beatToTime(beat);
         deferred = true;
       }
       const end = this.round(time + (fade * 60) / (this.bpm * this.playbackScale));
-      const rate = this.output()?.context.sampleRate ?? 48000;
       if (
         !Number.isSafeInteger(Math.round(time * rate)) ||
         !Number.isSafeInteger(Math.round(end * rate))
-      ) {
-        this.reject(
-          command.requestId,
-          'invalid-command',
-          'native target must have a finite safe sample index',
-        );
-        return;
-      }
+      )
+        return rej('invalid-command', 'native target must have a finite safe sample index');
       if (
         this.events.some((event) => event.time === time || (time < event.end && end > event.time))
-      ) {
-        this.reject(
-          command.requestId,
+      )
+        return rej(
           'conflicting-envelope',
           'overlapping envelope or duplicate target; cancel earlier command first',
         );
-        return;
-      }
       const current = this.gainsAt(now);
       const previous = this.events.at(-1);
       const append = this.voices.length > 0 && (!previous || previous.end <= time);
@@ -459,8 +432,7 @@ export class MusicTransport {
         const before = previous?.gains ?? current;
         for (const [index, voice] of this.voices.entries()) {
           voice.gain.gain.setValueAtTime(before[index] ?? 0, time);
-          if (end > time) voice.gain.gain.linearRampToValueAtTime(command.gains[index] ?? 0, end);
-          else voice.gain.gain.setValueAtTime(command.gains[index] ?? 0, time);
+          this.scheduleGain(voice.gain.gain, command.gains[index] ?? 0, time, end);
         }
       } else this.automate(now, current);
       this.pendingHighWater = Math.max(this.pendingHighWater, this.events.length);
@@ -472,19 +444,13 @@ export class MusicTransport {
         targetBeat: beat,
         deferred,
       });
-      return;
+      return undefined;
     }
     if (command.kind === 'cancel') {
       const index = this.events.findIndex((event) => event.requestId === command.cancelRequestId);
       const event = this.events[index];
-      if (!event || event.time < now + LEAD) {
-        this.reject(
-          command.requestId,
-          'missed-boundary',
-          'cancellation requires an unstarted event and 20 ms margin',
-        );
-        return;
-      }
+      if (!event || event.time < now + LEAD)
+        return rej('missed-boundary', 'cancellation requires an unstarted event and 20 ms margin');
       const current = this.gainsAt(now);
       const last = index === this.events.length - 1;
       const previous = this.events[index - 1];
@@ -499,39 +465,33 @@ export class MusicTransport {
       const receipt = this.receipts.find((item) => item.requestId === event.requestId);
       if (receipt) this.receipt({ ...receipt, status: 'cancelled' });
       this.receipt({ requestId: command.requestId, epoch: this.epoch, status: 'applied' });
-      return;
+      return undefined;
     }
-    if (command.kind === 'tempo' && !validMusicBpm(command.bpm)) {
-      this.reject(command.requestId, 'invalid-command', 'BPM must be in [20,400]');
-      return;
-    }
+    if (command.kind === 'tempo' && !validMusicBpm(command.bpm))
+      return rej('invalid-command', 'BPM must be in [20,400]');
     if (
       (command.kind === 'pause' && this.phase === 'paused') ||
       (command.kind === 'resume' && this.phase !== 'paused')
-    ) {
-      this.reject(command.requestId, 'invalid-command', 'pause/resume requires its matching phase');
-      return;
-    }
+    )
+      return rej('invalid-command', 'pause/resume requires its matching phase');
     const beat = this.beat(now);
     const gains = this.gainsAt(now);
     const paused = this.phase === 'paused';
-    this.retire();
-    this.epoch++;
+    const nextPhase =
+      command.kind === 'pause' || (paused && command.kind === 'tempo') ? 'paused' : 'playing';
+    this.resetEpoch(nextPhase, false);
     this.anchorBeat = beat;
     this.gains = gains;
     if (command.kind === 'tempo') this.bpm = command.bpm;
     this.anchorTime = this.round(now + LEAD);
-    if (command.kind === 'pause' || (paused && command.kind === 'tempo')) this.phase = 'paused';
-    else {
-      this.start(this.anchorTime, beat);
-      this.phase = 'playing';
-    }
+    if (nextPhase === 'playing') this.start(this.anchorTime, beat);
     this.receipt({
       requestId: command.requestId,
       epoch: this.epoch,
-      status: this.phase === 'paused' ? 'applied' : 'scheduled',
-      ...(this.phase === 'paused' ? {} : { targetTime: this.anchorTime, targetBeat: beat }),
+      status: nextPhase === 'paused' ? 'applied' : 'scheduled',
+      ...(nextPhase === 'paused' ? {} : { targetTime: this.anchorTime, targetBeat: beat }),
     });
+    return undefined;
   }
   state(): MusicState {
     this.poll();
@@ -552,10 +512,7 @@ export class MusicTransport {
   }
   dispose(): void {
     if (this.phase === 'closed') return;
-    this.retire();
-    this.epoch++;
-    this.phase = 'closed';
-    this.clearStems();
+    this.resetEpoch('closed');
     this.score = undefined;
     this.gains = [];
   }

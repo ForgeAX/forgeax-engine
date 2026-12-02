@@ -20,6 +20,9 @@ import { CLUSTER_LIGHT_VIEW_SLOT } from '../../../render/src/environment/binding
 import { luminanceRgba16f } from './contact-shadow.fixture';
 import { CHANNEL_EPSILON, CHANNEL_SIZE } from './lighting-channels.fixture';
 
+/** common.wgsl DirectLightSlot: six rows plus the extended-source row. */
+const DIRECT_LIGHT_SLOT_BYTES = 112;
+
 function required<T>(value: T | undefined): T {
   if (value === undefined) throw new Error('missing channel replay record');
   return value;
@@ -174,7 +177,7 @@ export async function verifyChannelReplay(
         {
           resourceId: lightTable.resourceId,
           workIndex: lighting.workIndex,
-          subresource: { offset: 0, size: 96 * 3 },
+          subresource: { offset: 0, size: DIRECT_LIGHT_SLOT_BYTES * 3 },
         },
         { resourceId: receiver.resourceId, workIndex: geometry.workIndex },
         ...(receiverAttachment == null
@@ -197,7 +200,10 @@ export async function verifyChannelReplay(
           { name: 'directionalChannels', type: 'u32', offset: viewOffset + 76, components: 1 },
         ],
       },
-      { stride: 96, fields: [{ name: 'channels', type: 'u32', offset: 80, components: 1 }] },
+      {
+        stride: DIRECT_LIGHT_SLOT_BYTES,
+        fields: [{ name: 'channels', type: 'u32', offset: 80, components: 1 }],
+      },
       {
         stride: required(reads[2]).unwrap().bytes.byteLength,
         fields: [{ name: 'receiverChannels', type: 'u32', offset: receiverOffset, components: 1 }],

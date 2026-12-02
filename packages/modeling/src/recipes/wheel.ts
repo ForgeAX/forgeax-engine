@@ -1,12 +1,12 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { cos, sin } from '../dmath';
-import { type ModelingError, modelingError } from '../errors';
+import { invalidArgument, type ModelingError } from '../errors';
 import type { Tuple3 } from '../geom';
 import { model } from '../model';
 import type { Point2 } from '../primitives';
 import { sel } from '../selectors';
 import {
-  checkAll,
+  checkRanges,
   finishPart,
   inRange,
   type Range,
@@ -38,13 +38,10 @@ export const TYRE_SIZE_RANGES = {
 /** Parse an ISO metric tyre code such as `225/45R17` into meters. */
 export function tyreSize(code: string): Result<TyreSize, ModelingError> {
   const invalid = () =>
-    err(
-      modelingError(
-        'model-invalid-argument',
-        'an ISO metric tyre designation with a positive width, aspect ratio and rim diameter',
-        { code },
-        'use forms such as 225/45R17, P215/65R15 or 205/55ZR16 91W',
-      ),
+    invalidArgument(
+      'an ISO metric tyre designation with a positive width, aspect ratio and rim diameter',
+      { code },
+      'use forms such as 225/45R17, P215/65R15 or 205/55ZR16 91W',
     );
   if (typeof code !== 'string') return invalid();
   const normalized = code.trim().toUpperCase();
@@ -113,16 +110,14 @@ export const TYRE_RANGES = {
 function tyreDimensions(size: string | TyreDimensions): Result<TyreSize, ModelingError> {
   if (typeof size === 'string') return tyreSize(size);
   if (size === null || typeof size !== 'object') {
-    return err(
-      modelingError('model-invalid-argument', 'size is a tyre code or metric tyre dimensions', {
-        size,
-      }),
-    );
+    return invalidArgument('size is a tyre code or metric tyre dimensions', {
+      size,
+    });
   }
-  const checked = checkAll([
-    () => inRange('sectionWidth', size.sectionWidth, TYRE_SIZE_RANGES.sectionWidth),
-    () => inRange('aspectRatio', size.aspectRatio, TYRE_SIZE_RANGES.aspectRatio),
-    () => inRange('rimDiameter', size.rimDiameter, TYRE_SIZE_RANGES.rimDiameter),
+  const checked = checkRanges([
+    ['sectionWidth', size.sectionWidth, TYRE_SIZE_RANGES.sectionWidth],
+    ['aspectRatio', size.aspectRatio, TYRE_SIZE_RANGES.aspectRatio],
+    ['rimDiameter', size.rimDiameter, TYRE_SIZE_RANGES.rimDiameter],
   ]);
   if (!checked.ok) return checked;
   const sidewall = size.sectionWidth * size.aspectRatio;
@@ -169,33 +164,35 @@ export function tyre(options: TyreOptions): Result<RecipePart, ModelingError> {
     0.8 * (halfSection - halfTread),
   );
   const shoulderRadius = options.shoulderRadius ?? Math.min(0.012, maxShoulder);
-  const checked = checkAll([
-    () =>
-      inRange('treadWidth', treadWidth, [
-        TYRE_RANGES.treadFraction[0] * size.sectionWidth,
-        size.sectionWidth,
-      ]),
-    () => inRange('grooves', grooves, TYRE_RANGES.grooves, true),
-    () => inRange('grooveDepth', grooveDepth, TYRE_RANGES.grooveDepth),
-    () => inRange('grooveWidth', grooveWidth, TYRE_RANGES.grooveWidth),
-    () =>
-      inRange('rimWidth', rimWidth, [
+  const checked = checkRanges([
+    [
+      'treadWidth',
+      treadWidth,
+      [TYRE_RANGES.treadFraction[0] * size.sectionWidth, size.sectionWidth],
+    ],
+    ['grooves', grooves, TYRE_RANGES.grooves, true],
+    ['grooveDepth', grooveDepth, TYRE_RANGES.grooveDepth],
+    ['grooveWidth', grooveWidth, TYRE_RANGES.grooveWidth],
+    [
+      'rimWidth',
+      rimWidth,
+      [
         TYRE_RANGES.rimWidthFraction[0] * size.sectionWidth,
         TYRE_RANGES.rimWidthFraction[1] * size.sectionWidth,
-      ]),
-    () => inRange('shoulderRadius', shoulderRadius, [0, maxShoulder]),
-    () => inRange('segments', segments, TYRE_RANGES.segments, true),
+      ],
+    ],
+    ['shoulderRadius', shoulderRadius, [0, maxShoulder]],
+    ['segments', segments, TYRE_RANGES.segments, true],
   ]);
   if (!checked.ok) return checked;
   const groovePitch = treadWidth / (grooves + 1);
   if (grooves > 0 && grooveWidth >= groovePitch) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'circumferential grooves have a positive tread land between them',
-        { grooves, grooveWidth, groovePitch, treadWidth },
-      ),
-    );
+    return invalidArgument('circumferential grooves have a positive tread land between them', {
+      grooves,
+      grooveWidth,
+      groovePitch,
+      treadWidth,
+    });
   }
   const seatRadius = size.rimDiameter / 2;
   const crown = Math.min(0.0003, treadWidth * 0.001, size.sidewall * 0.003);
@@ -349,13 +346,6 @@ function circleInXZ(radius: number, n: number, centerX = 0, centerZ = 0, phase =
   });
 }
 
-function invalidRim(
-  expected: string,
-  detail: Record<string, unknown>,
-): Result<never, ModelingError> {
-  return err(modelingError('model-invalid-argument', expected, detail));
-}
-
 /**
  * One hollow revolved barrel, drilled hub and straight radial spokes about +Y. The
  * mounting face is at `offset`; positive Y is the outboard/street side, and `backspacing`
@@ -378,27 +368,27 @@ export function wheelRim(options: WheelRimOptions): Result<RecipePart, ModelingE
   const spokeInner = hubRadius - 0.003;
   const spokeWidth =
     options.spokeWidth ?? Math.min(0.025, 0.55 * 2 * spokeInner * sin(Math.PI / spokes));
-  const checks = checkAll([
-    () => inRange('diameter', diameter, WHEEL_RIM_RANGES.diameter),
-    () => inRange('width', width, WHEEL_RIM_RANGES.width),
-    () => inRange('offset', offset, [-0.25, 0.25]),
-    () => inRange('pcd', pcd, WHEEL_RIM_RANGES.pcd),
-    () => inRange('bolts', bolts, WHEEL_RIM_RANGES.bolts, true),
-    () => inRange('boltHole', boltHole, WHEEL_RIM_RANGES.boltHole),
-    () => inRange('centerBore', centerBore, WHEEL_RIM_RANGES.centerBore),
-    () => inRange('spokes', spokes, WHEEL_RIM_RANGES.spokes, true),
-    () => inRange('spokeWidth', spokeWidth, WHEEL_RIM_RANGES.spokeWidth),
-    () => inRange('hubDiameter', hubDiameter, WHEEL_RIM_RANGES.hubDiameter),
-    () => inRange('flangeHeight', flangeHeight, WHEEL_RIM_RANGES.flangeHeight),
-    () => inRange('barrelThickness', barrelThickness, WHEEL_RIM_RANGES.barrelThickness),
-    () => inRange('segments', segments, WHEEL_RIM_RANGES.segments, true),
+  const checks = checkRanges([
+    ['diameter', diameter, WHEEL_RIM_RANGES.diameter],
+    ['width', width, WHEEL_RIM_RANGES.width],
+    ['offset', offset, [-0.25, 0.25]],
+    ['pcd', pcd, WHEEL_RIM_RANGES.pcd],
+    ['bolts', bolts, WHEEL_RIM_RANGES.bolts, true],
+    ['boltHole', boltHole, WHEEL_RIM_RANGES.boltHole],
+    ['centerBore', centerBore, WHEEL_RIM_RANGES.centerBore],
+    ['spokes', spokes, WHEEL_RIM_RANGES.spokes, true],
+    ['spokeWidth', spokeWidth, WHEEL_RIM_RANGES.spokeWidth],
+    ['hubDiameter', hubDiameter, WHEEL_RIM_RANGES.hubDiameter],
+    ['flangeHeight', flangeHeight, WHEEL_RIM_RANGES.flangeHeight],
+    ['barrelThickness', barrelThickness, WHEEL_RIM_RANGES.barrelThickness],
+    ['segments', segments, WHEEL_RIM_RANGES.segments, true],
   ]);
   if (!checks.ok) return checks;
   if (width >= diameter * 0.8) {
-    return invalidRim('rim width is below 0.8 x its bead-seat diameter', { width, diameter });
+    return invalidArgument('rim width is below 0.8 x its bead-seat diameter', { width, diameter });
   }
   if (Math.abs(offset) > width / 2 - 0.001) {
-    return invalidRim('the hub mounting plane stays inside the rim flange faces', {
+    return invalidArgument('the hub mounting plane stays inside the rim flange faces', {
       offset,
       width,
       min: -width / 2 + 0.001,
@@ -410,7 +400,7 @@ export function wheelRim(options: WheelRimOptions): Result<RecipePart, ModelingE
   const boltCircleRadius = pcd / 2;
   const adjacentBoltDistance = 2 * boltCircleRadius * sin(Math.PI / bolts);
   if (boltCircleRadius - holeRadius <= boreRadius + 0.002) {
-    return invalidRim('bolt holes clear the center bore by at least 2 mm', {
+    return invalidArgument('bolt holes clear the center bore by at least 2 mm', {
       pcd,
       boltHole,
       centerBore,
@@ -418,7 +408,7 @@ export function wheelRim(options: WheelRimOptions): Result<RecipePart, ModelingE
     });
   }
   if (adjacentBoltDistance <= boltHole + 0.002) {
-    return invalidRim('adjacent bolt holes have at least 2 mm of material between them', {
+    return invalidArgument('adjacent bolt holes have at least 2 mm of material between them', {
       bolts,
       pcd,
       boltHole,
@@ -427,16 +417,19 @@ export function wheelRim(options: WheelRimOptions): Result<RecipePart, ModelingE
   }
   const hubWall = hubRadius - boltCircleRadius - holeRadius;
   if (hubWall < 0.004 || hubRadius <= boreRadius + 0.004) {
-    return invalidRim('the hub has at least 4 mm of material outside every bore and bolt hole', {
-      hubDiameter,
-      pcd,
-      boltHole,
-      centerBore,
-      hubWall,
-    });
+    return invalidArgument(
+      'the hub has at least 4 mm of material outside every bore and bolt hole',
+      {
+        hubDiameter,
+        pcd,
+        boltHole,
+        centerBore,
+        hubWall,
+      },
+    );
   }
   if (spokeInner <= 0 || spokeWidth >= 2 * spokeInner * sin(Math.PI / spokes)) {
-    return invalidRim('spoke width is less than the tangential gap at the hub', {
+    return invalidArgument('spoke width is less than the tangential gap at the hub', {
       spokes,
       spokeWidth,
       gap: 2 * spokeInner * sin(Math.PI / spokes),
@@ -444,7 +437,7 @@ export function wheelRim(options: WheelRimOptions): Result<RecipePart, ModelingE
     });
   }
   if (hubRadius + 0.006 >= radius - barrelThickness) {
-    return invalidRim('the hub leaves a radial gap for straight spokes to the barrel', {
+    return invalidArgument('the hub leaves a radial gap for straight spokes to the barrel', {
       hubDiameter,
       diameter,
       barrelThickness,

@@ -1,6 +1,7 @@
 import type { AmbientOcclusionData } from '@forgeax/engine-render';
+import type { KernelStandardOutputEffectsInput } from '@forgeax/engine-render-kernel';
 
-import type { Pass } from './addons/postprocessing/Pass';
+import type { Pass } from 'three/examples/jsm/postprocessing/Pass.js';
 import type { ThreeFullscreenEntry, ThreeFullscreenPass } from './fullscreen-pass';
 
 export const renderThreePostProcessing = Symbol('renderThreePostProcessing');
@@ -22,4 +23,6 @@ export interface ThreePostProcessing {
     readonly radius: number;
     readonly threshold: number;
   };
+  readonly fxaa?: boolean;
+  readonly outputEffects?: KernelStandardOutputEffectsInput;
 }

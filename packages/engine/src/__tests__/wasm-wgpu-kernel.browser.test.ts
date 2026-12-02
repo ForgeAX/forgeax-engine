@@ -6,6 +6,7 @@ import {
   type KernelRenderFeature,
   type KernelRenderPipeline,
   type KernelStandardPipelineFrame,
+  type KernelStandardRenderObjectInput,
   KernelStandardSceneRenderer,
   kernelMat4LookAt,
   kernelMat4Multiply,
@@ -842,6 +843,83 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
     expect(px[1]).toBeLessThan(px[0] * 0.65);
     expect(px[2]).toBeLessThan(px[0] * 0.55);
     expect(px[3]).toBe(255);
+  } finally {
+    renderer.dispose();
+    kernel.dispose();
+    ctx.unconfigure();
+    disposeDevice(device);
+    canvas.remove();
+  }
+});
+
+it('filters camera layers and blends transparent draws back to front on WebGL2', async () => {
+  const wasm = (await ensureReady()) as unknown as WasmWgpuKernelModule;
+  const canvas = createCanvas(64, 64);
+  const adapter = (await requestAdapter(undefined, canvas)).unwrap();
+  const device = (await adapter.requestDevice()).unwrap();
+  const ctx = rhi.acquireCanvasContext(canvas).unwrap();
+  ctx.configure({ device, format: 'rgba8unorm', usage: 0x10, alphaMode: 'opaque' }).unwrap();
+  const kernel = (await createRenderKernel({ device, wgpuWasmModule: wasm })).unwrap();
+  const renderer = KernelStandardSceneRenderer.create(kernel, {
+    outputFormat: 'rgba8unorm',
+  }).unwrap();
+  try {
+    expect(renderer.supportsScene4Bgl).toBe(false);
+    const vertices = packKernelMeshVertices(
+      [-1, -1, 0, 1, -1, 0, 0, 1, 0],
+      [0, 0, 1, 0, 0, 1, 0, 0, 1],
+      [0, 0, 1, 0, 0.5, 1],
+    );
+    renderer.ensureMesh({ key: 'tri', vertices, indices: new Uint16Array([0, 1, 2]) }).unwrap();
+    for (const [key, color, transparent] of [
+      ['solid', [1, 0, 0, 1], false],
+      ['red', [1, 0, 0, 0.5], true],
+      ['blue', [0, 0, 1, 0.5], true],
+    ] as const)
+      renderer.ensureMaterial({ key, baseColor: color, transparent, unlit: true }).unwrap();
+    const proj = kernelMat4Perspective(Math.PI / 3, 1, 0.1, 10, new Float32Array(16));
+    const view = kernelMat4LookAt([0, 0, 3], [0, 0, 0], [0, 1, 0], new Float32Array(16));
+    const viewProj = kernelMat4Multiply(proj, view, new Float32Array(16));
+    function object(entityId: number, materialKey: string, z: number) {
+      const worldMatrix = IDENTITY_VP.slice();
+      worldMatrix[14] = z;
+      return { entityId, materialKey, meshKey: 'tri', worldMatrix, layerMask: 1 };
+    }
+    async function pixel(objects: readonly KernelStandardRenderObjectInput[], cullMask: number) {
+      const tex = ctx.getCurrentTexture().unwrap();
+      kernel.assets.registerExternalSurface(
+        tex,
+        device.createTextureView(tex, {}).unwrap(),
+        64,
+        64,
+      );
+      renderer
+        .renderFrame({
+          width: 64,
+          height: 64,
+          objects,
+          lights: [],
+          camera: {
+            viewProj,
+            position: [0, 0, 3],
+            cullMask,
+            clearColor: [0, 0, 0, 1],
+            tonemap: 'none',
+          },
+        })
+        .unwrap();
+      await Promise.resolve();
+      return readCanvasCenterPixel(canvas);
+    }
+    const solid = object(1, 'solid', 0);
+    expect((await pixel([solid], 1))[0]).toBeGreaterThan(200);
+    expect.soft(await pixel([solid], 2)).toEqual([0, 0, 0, 255]);
+    const near = object(2, 'red', 0.3);
+    const far = object(3, 'blue', -0.3);
+    const blended = await pixel([near, far], 1);
+    expect.soft(blended).toEqual(await pixel([far, near], 1));
+    expect.soft(blended[0]).toBeGreaterThan(blended[2]);
+    expect(blended[2]).toBeGreaterThan(0);
   } finally {
     renderer.dispose();
     kernel.dispose();

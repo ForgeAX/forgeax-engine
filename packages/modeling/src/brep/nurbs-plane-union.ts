@@ -7,7 +7,7 @@ import { Copier } from './copier';
 import { curvePoint } from './curves';
 import { splitEdgeAt } from './edge-split';
 import { brepFail, type Coedge, type Curve, type Face, type Frame, type Shape } from './types';
-import { dist3, dot3, madd3, type P3, sub3 } from './vec';
+import { centroid, dist3, dot3, madd3, type P3, sub3 } from './vec';
 
 /**
  * S2b2: union of a NURBS wall with a planar plate, from the clipped section branches of one pairing.
@@ -128,13 +128,6 @@ function snapToVertices(c: NurbsCurve, shape: Shape, tol: number): NurbsCurve {
 
 function near(a: P3, b: P3, tol: number): boolean {
   return dist3(a, b) <= 10 * tol;
-}
-
-function nurbsLoopEdges(cp: Copier, shape: Shape, loop: number): LoopEdge[] {
-  return (shape.loops[loop]?.coedges ?? []).map((c) => {
-    const co = shape.coedges[c] as Coedge;
-    return { edge: cp.edge(co.edge), pcurve: co.pcurve };
-  });
 }
 
 /** One boundary item of a planar plate cycle: a copied plate edge, or a section chord. */
@@ -271,19 +264,6 @@ function inPolygon(frame: Frame, poly: readonly P3[], p: P3): boolean {
   return inside;
 }
 
-function centroid(pts: readonly P3[]): P3 {
-  let x = 0;
-  let y = 0;
-  let z = 0;
-  for (const q of pts) {
-    x += q[0];
-    y += q[1];
-    z += q[2];
-  }
-  const n = pts.length;
-  return [x / n, y / n, z / n];
-}
-
 /**
  * Give the pcurve ends that meet at one 3D joint a single (u, v). Marched sections meeting at a
  * corner carry ends that differ by solver noise, which the assembler's (u, v) chain test rejects.
@@ -299,7 +279,6 @@ function pinSharedEnds(
     const [a, b] = domain(pc);
     return [0, 1].map((w) => ({
       i,
-      w,
       key: keys[i] as number,
       p: (pts[i] as readonly [P3, P3])[w] as P3,
       uv: nurbsPoint(pc, w === 0 ? a : b),
@@ -313,18 +292,24 @@ function pinSharedEnds(
       target.set(k, closed);
       return;
     }
-    const group = ends.flatMap((f, j) => (f.key === e.key && near(f.p, e.p, tol) ? [j] : []));
-    const u =
-      group.reduce((acc, j) => acc + (ends[j] as (typeof ends)[number]).uv[0], 0) / group.length;
-    const v =
-      group.reduce((acc, j) => acc + (ends[j] as (typeof ends)[number]).uv[1], 0) / group.length;
-    for (const j of group) target.set(j, [u, v]);
+    const group: number[] = [];
+    let sumU = 0,
+      sumV = 0;
+    for (let j = 0; j < ends.length; j++) {
+      const f = ends[j] as (typeof ends)[number];
+      if (f.key !== e.key || !near(f.p, e.p, tol)) continue;
+      group.push(j);
+      sumU += f.uv[0];
+      sumV += f.uv[1];
+    }
+    const uv: [number, number] = [sumU / group.length, sumV / group.length];
+    for (const j of group) target.set(j, uv);
   });
   return pcs.map((pc, i) => {
     const points = pc.points.map((q) => [...q] as [number, number, number]);
     const last = points.length - 1;
     for (const w of [0, 1] as const) {
-      const j = ends.findIndex((e) => e.i === i && e.w === w);
+      const j = 2 * i + w;
       const uv = target.get(j) as [number, number];
       const at = w === 0 ? 0 : last;
       points[at] = [uv[0], uv[1], (points[at] as P3)[2]];
@@ -361,15 +346,15 @@ export function unionNurbsPlane(input: NurbsPlaneUnionInput): Result<Shape, Mode
   for (const s of sections) {
     const c3raw = subNurbs(s.curve, s.t0, s.t1);
     if (!c3raw.ok) return c3raw;
-    const c3 = ok(snapToVertices(c3raw.value, plate, tol));
+    const c3 = snapToVertices(c3raw.value, plate, tol);
     const w = subNurbs(s.onWall, s.t0, s.t1);
     if (!w.ok) return w;
     const p = subNurbs(s.onPlate, s.t0, s.t1);
     if (!p.ok) return p;
-    const curve: Curve = { kind: 'nurbs', curve: c3.value };
+    const curve: Curve = { kind: 'nurbs', curve: c3 };
     secEdge.push(out.edge(out.curve(curve), s.t0, s.t1));
     secCurve.push(curve);
-    secSpan.push([nurbsPoint(c3.value, s.t0), nurbsPoint(c3.value, s.t1)]);
+    secSpan.push([nurbsPoint(c3, s.t0), nurbsPoint(c3, s.t1)]);
     secWall.push(w.value);
     secPlate.push(p.value);
   }
@@ -393,22 +378,12 @@ export function unionNurbsPlane(input: NurbsPlaneUnionInput): Result<Shape, Mode
     const surf = cw.surface(face.surface);
     const mine = sections.flatMap((s, i) => (s.wallFace === f ? [i] : []));
     if (mine.length === 0) {
-      const corners = face.loops.flatMap((l) =>
-        (wall.loops[l]?.coedges ?? []).map((c) => {
-          const co = wall.coedges[c] as Coedge;
-          const e = wall.edges[co.edge];
-          return wall.vertices[co.reversed ? (e?.v1 ?? 0) : (e?.v0 ?? 0)]?.p ?? ([0, 0, 0] as P3);
-        }),
-      );
-      if (corners.length > 0 && inside(plateSide, centroid(corners)))
+      const center = cw.boundaryCenter(face);
+      if (center !== undefined && inside(plateSide, center))
         return refuse('wall-face-inside-plate', { face: f });
-      const ids: number[] = [];
-      for (const l of face.loops) {
-        const id = out.loop(surf, nurbsLoopEdges(cw, wall, l), wall.loops[l]?.outer ?? true);
-        if (!id.ok) return id;
-        ids.push(id.value);
-      }
-      faces.push(out.face(surf, ids, face.reversed, face.label, face.role));
+      const copy = cw.face(face, face.reversed, true);
+      if (!copy.ok) return copy;
+      faces.push(copy.value);
       continue;
     }
     if (face.loops.length !== 1) return refuse('section-on-multi-loop-wall', { face: f });
@@ -443,7 +418,7 @@ export function unionNurbsPlane(input: NurbsPlaneUnionInput): Result<Shape, Mode
           : (sections[pick] as NurbsSection).p0;
     }
     if (!near(cur, start, tol)) return refuse('hole-chain-open', { face: f });
-    const outer = out.loop(surf, nurbsLoopEdges(cw, wall, face.loops[0] as number), true);
+    const outer = out.loop(surf, cw.loopEdges(face.loops[0] as number, true), true);
     const holeId = out.loop(surf, hole, false);
     if (!outer.ok) return outer;
     if (!holeId.ok) return holeId;

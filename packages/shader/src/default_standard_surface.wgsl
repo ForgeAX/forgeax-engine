@@ -15,11 +15,11 @@ fn surfaceTriplanarNormal(samples : SurfaceTriplanarSamples, projection : Surfac
   let x = scaleTangentSpaceNormal(decodeTangentSpaceNormalRg(samples.x.rg), scale);
   let y = scaleTangentSpaceNormal(decodeTangentSpaceNormalRg(samples.y.rg), scale);
   let z = scaleTangentSpaceNormal(decodeTangentSpaceNormalRg(samples.z.rg), scale);
-  let tx = vec3<f32>(x.xy + n.yz, abs(x.z) * n.x);
+  let tx = vec3<f32>(x.xy + n.zy, abs(x.z) * n.x);
   let ty = vec3<f32>(y.xy + n.zx, abs(y.z) * n.y);
   let tz = vec3<f32>(z.xy + n.xy, abs(z.z) * n.z);
   let w = projection.weights;
-  return normalize(tx.zxy * w.x + ty.yzx * w.y + tz * w.z);
+  return normalize(tx.zyx * w.x + ty.yzx * w.y + tz * w.z);
 }
 
 // Object-to-world normal transform: cofactor(M) = det(M) * inverse(M)^T.

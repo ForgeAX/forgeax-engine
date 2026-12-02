@@ -19,6 +19,9 @@ interface BusNodes {
   readonly lowPass: Map<string, BiquadFilterNode>;
 }
 type LowPassControl = { readonly cutoffHz: number; readonly q: number };
+const isUnit = (v: number) => Number.isFinite(v) && v >= 0 && v <= 1;
+const isNonNegFloat = (v: number) =>
+  Number.isFinite(v) && Number.isFinite(Math.fround(v)) && v >= 0;
 function validLowPass(filter: LowPassControl | null): boolean {
   return (
     filter === null ||
@@ -29,6 +32,22 @@ function validLowPass(filter: LowPassControl | null): boolean {
       filter.q >= 0 &&
       filter.q <= 30)
   );
+}
+function createLowPassNode(ctx: BaseAudioContext, filter: LowPassControl): BiquadFilterNode {
+  const node = ctx.createBiquadFilter();
+  node.type = 'lowpass';
+  node.frequency.value = Math.min(filter.cutoffHz, ctx.sampleRate / 2);
+  node.Q.value = filter.q;
+  return node;
+}
+
+function connectChain(head: AudioNode, middle: Iterable<AudioNode>, tail: AudioNode): void {
+  let cursor = head;
+  for (const node of middle) {
+    cursor.connect(node);
+    cursor = node;
+  }
+  cursor.connect(tail);
 }
 
 interface BusState {
@@ -87,15 +106,10 @@ export class BusGraph {
       existing.Q.setTargetAtTime(filter.q, now, 0.01);
       return ok(undefined);
     }
-    // Build the new node before touching the audible chain. Controls also work
-    // before the lazy context exists and survive accepted graph replacement.
     let added: BiquadFilterNode | undefined;
     if (filter !== null && this.ctx) {
       try {
-        added = this.ctx.createBiquadFilter();
-        added.type = 'lowpass';
-        added.frequency.value = Math.min(filter.cutoffHz, this.ctx.sampleRate / 2);
-        added.Q.value = filter.q;
+        added = createLowPassNode(this.ctx, filter);
       } catch (cause) {
         return failure(String(cause));
       }
@@ -112,35 +126,27 @@ export class BusGraph {
     added: BiquadFilterNode | undefined,
   ): void {
     const nodes = bus.nodes;
-    if (nodes) {
-      for (const node of nodes.lowPass.values()) node.disconnect();
-      nodes.mix.disconnect();
-      if (filter === null) nodes.lowPass.delete(owner);
-      else if (added) nodes.lowPass.set(owner, added);
-      let tail: AudioNode = nodes.mix;
-      for (const node of nodes.lowPass.values()) {
-        tail.connect(node);
-        tail = node;
+    if (!nodes) return;
+    for (const node of nodes.lowPass.values()) node.disconnect();
+    nodes.mix.disconnect();
+    if (filter === null) nodes.lowPass.delete(owner);
+    else if (added) nodes.lowPass.set(owner, added);
+    connectChain(nodes.mix, nodes.lowPass.values(), nodes.fader);
+    // Pre-fader sends share the mix tap and must be reattached after rewiring.
+    (bus.definition.sends ?? []).forEach((send, index) => {
+      if (send.tap === 'pre-fader') {
+        const sendNode = nodes.sends[index];
+        if (!sendNode) throw new Error('Audio bus send graph is incomplete');
+        nodes.mix.connect(sendNode);
       }
-      tail.connect(nodes.fader);
-      // Pre-fader sends share the mix tap and must be reattached after rewiring.
-      (bus.definition.sends ?? []).forEach((send, index) => {
-        if (send.tap === 'pre-fader') {
-          const sendNode = nodes.sends[index];
-          if (!sendNode) throw new Error('Audio bus send graph is incomplete');
-          nodes.mix.connect(sendNode);
-        }
-      });
-    }
+    });
   }
   input(id: string): GainNode | undefined {
     return this.buses.get(id)?.nodes?.input;
   }
   owns(node: AudioNode): boolean {
-    for (const bus of this.buses.values()) {
-      const nodes = bus.nodes;
-      if (nodes && [...this.allNodes(nodes)].includes(node)) return true;
-    }
+    for (const bus of this.buses.values())
+      if (bus.nodes && this.allNodes(bus.nodes).includes(node)) return true;
     return false;
   }
   attach(ctx: BaseAudioContext): void {
@@ -220,21 +226,14 @@ export class BusGraph {
   }
   setWet(id: string, wet: number): Result<void, AudioError> {
     const bus = this.buses.get(id);
-    if (!bus?.effect || !Number.isFinite(wet) || wet < 0 || wet > 1)
-      return failure('missing effect bus or wet outside 0..1');
+    if (!bus?.effect || !isUnit(wet)) return failure('missing effect bus or wet outside 0..1');
     bus.effect.wet = wet;
     this.applyEnvironment(bus, false);
     return ok(undefined);
   }
   setSend(id: string, target: string, gain: number): Result<void, AudioError> {
     const bus = this.buses.get(id);
-    if (
-      !bus ||
-      !(bus.definition.sends ?? []).some((s) => s.bus === target) ||
-      !Number.isFinite(gain) ||
-      !Number.isFinite(Math.fround(gain)) ||
-      gain < 0
-    )
+    if (!bus || !(bus.definition.sends ?? []).some((s) => s.bus === target) || !isNonNegFloat(gain))
       return failure('missing send or gain outside finite non-negative native float range');
     bus.sendGains ??= new Map();
     bus.sendGains.set(target, gain);
@@ -276,8 +275,7 @@ export class BusGraph {
     reconnect: (input: (id: string) => GainNode | undefined) => void,
   ): Result<void, AudioError> {
     const bus = this.buses.get(id);
-    if (!bus || !Number.isFinite(wet) || wet < 0 || wet > 1)
-      return failure('missing bus or wet outside 0..1');
+    if (!bus || !isUnit(wet)) return failure('missing bus or wet outside 0..1');
     const previous = bus.effect;
     bus.effect = { build, wet };
     const result = this.replace(
@@ -293,8 +291,7 @@ export class BusGraph {
   }
   volume(id: string, volume: number): Result<void, AudioError> {
     const bus = this.buses.get(id);
-    if (!bus || !Number.isFinite(volume) || !Number.isFinite(Math.fround(volume)) || volume < 0)
-      return failure('missing bus or invalid volume');
+    if (!bus || !isNonNegFloat(volume)) return failure('missing bus or invalid volume');
     bus.volume = volume;
     bus.muted = false;
     if (bus.nodes) {
@@ -307,7 +304,6 @@ export class BusGraph {
     const bus = this.buses.get(id);
     if (!bus) return failure('missing bus');
     bus.muted = muted;
-    // Mute after effects too: shared effect tails and every send become silent.
     if (bus.nodes) this.ramp(bus.nodes.mix, muted ? 0 : 1);
     return ok(undefined);
   }
@@ -317,26 +313,13 @@ export class BusGraph {
   }
   private ramp(node: GainNode, target: number): void {
     const now = this.ctx?.currentTime ?? 0;
-    if (node.gain.cancelAndHoldAtTime) {
-      node.gain.cancelAndHoldAtTime(now);
-      // A new ramp starts at this control time, including after an earlier
-      // ramp has ended. Holding alone does not insert that start event.
-      node.gain.setValueAtTime(node.gain.value, now);
-    } else {
-      node.gain.cancelScheduledValues(now);
-      node.gain.setValueAtTime(node.gain.value, now);
-    }
+    if (node.gain.cancelAndHoldAtTime) node.gain.cancelAndHoldAtTime(now);
+    else node.gain.cancelScheduledValues(now);
+    node.gain.setValueAtTime(node.gain.value, now);
     node.gain.linearRampToValueAtTime(target, now + 0.01);
   }
-  private *allNodes(nodes: BusNodes): Iterable<AudioNode> {
-    yield nodes.input;
-    yield nodes.dry;
-    yield nodes.wet;
-    yield nodes.mix;
-    yield nodes.fader;
-    yield* nodes.effects;
-    yield* nodes.sends;
-    yield* nodes.lowPass.values();
+  private allNodes(n: BusNodes): readonly AudioNode[] {
+    return [n.input, n.dry, n.wet, n.mix, n.fader, ...n.effects, ...n.sends, ...n.lowPass.values()];
   }
   private disconnect(buses: Map<string, BusState>): void {
     for (const bus of buses.values()) {
@@ -376,24 +359,13 @@ export class BusGraph {
     fader.gain.value = bus.volume ?? bus.definition.volume ?? 1;
     input.connect(dry);
     dry.connect(mix);
-    if (effects[0]) {
-      input.connect(effects[0]);
-      effects.forEach((node, index) => {
-        node.connect(effects[index + 1] ?? wet);
-      });
+    if (effects.length > 0) {
+      connectChain(input, effects, wet);
       wet.connect(mix);
     }
-    let tail: AudioNode = mix;
-    for (const [owner, filter] of bus.lowPass ?? []) {
-      const node = ctx.createBiquadFilter();
-      node.type = 'lowpass';
-      node.frequency.value = Math.min(filter.cutoffHz, ctx.sampleRate / 2);
-      node.Q.value = filter.q;
-      lowPass.set(owner, node);
-      tail.connect(node);
-      tail = node;
-    }
-    tail.connect(fader);
+    for (const [owner, filter] of bus.lowPass ?? [])
+      lowPass.set(owner, createLowPassNode(ctx, filter));
+    connectChain(mix, lowPass.values(), fader);
   }
   private build(buses: Map<string, BusState>, ctx: BaseAudioContext): Result<void, AudioError> {
     const owned = new Set<AudioNode>();

@@ -83,11 +83,10 @@ export function holdPreparedViewGraph(
         frameState.compiledFrameGraphCandidate !== undefined
       )
         return err(
-          new RhiError({
-            code: 'rhi-descriptor-invalid',
-            expected: 'one idle original View graph owner',
-            hint: 'recompile the current Source demand outside recording',
-          }),
+          RhiError.invalidDescriptor(
+            'one idle original View graph owner',
+            'recompile the current Source demand outside recording',
+          ),
         );
       const stash = frameState.unsubmittedCompiledFrameGraph;
       if (previous !== installed) frameState.unsubmittedCompiledFrameGraph = installed;
@@ -96,11 +95,10 @@ export function holdPreparedViewGraph(
       return current()
         ? ok(undefined)
         : err(
-            new RhiError({
-              code: 'rhi-descriptor-invalid',
-              expected: 'the original prepared graph remains owned',
-              hint: 'reprepare the invalidated Source graph',
-            }),
+            RhiError.invalidDescriptor(
+              'the original prepared graph remains owned',
+              'reprepare the invalidated Source graph',
+            ),
           );
     },
     retire: () => {
@@ -302,15 +300,6 @@ function applyFeatureGraphMetrics(
   }
 }
 
-function fireGraphEffectError(
-  internals: RenderSystemInternals,
-  error: GraphEffectError | undefined,
-): void {
-  if (error === undefined) return;
-  if (error.route === 'feature') reportRenderFeatureGraphError(internals, error.error);
-  else internals.errorRegistry.fire(error.error);
-}
-
 /**
  * A second build in the same transaction supersedes only the unsubmitted
  * candidate; rollback must still reach the last accepted projection.
@@ -331,19 +320,6 @@ function stageCompiledFrameGraphCandidate(
     retire(frameState, superseded.installed.graph);
 }
 
-// View buffer replacement is safe to retire once the compiled graph owns
-// the new imports. Shadow cache publication remains submit-transactional
-// and is committed only by executeCompiledFrameGraph's onSubmitted hook.
-function commitGpuDrivenResourceReplacement(gpuDriven: PreparedGpuDrivenFrame | undefined): void {
-  if (gpuDriven?._commitGpuResourceReplacement !== undefined) {
-    gpuDriven._commitGpuResourceReplacement();
-  } else {
-    // Synthetic/internal prepared projections predating the split own no
-    // shadow cache; retain their original graph-promotion callback.
-    gpuDriven?._commitResourceReplacement();
-  }
-}
-
 /** Stage a promoted or freshly compiled graph as this frame's transactional candidate. */
 function installAdoptedGraph(
   frameState: RenderFrameState,
@@ -358,37 +334,44 @@ function installAdoptedGraph(
   stageCompiledFrameGraphCandidate(frameState, installed);
   frameState.graphGeneration += 1;
   frameState.compiledFrameGraph = installed;
-  commitGpuDrivenResourceReplacement(gpuReplacement);
+  // View buffer replacement is safe to retire once the compiled graph owns
+  // the new imports. Shadow cache publication remains submit-transactional
+  // and is committed only by executeCompiledFrameGraph's onSubmitted hook.
+  if (gpuReplacement?._commitGpuResourceReplacement !== undefined)
+    gpuReplacement._commitGpuResourceReplacement();
+  else gpuReplacement?._commitResourceReplacement();
 }
 
-function installedDisplay(frameState: RenderFrameState, graph: Graph): InstalledFrameGraph | null {
-  const installed = frameState.compiledFrameGraph;
-  return installed?.graph === graph ? installed : null;
-}
-
-/** Publish the plans used by encoding once their post chain is ready. */
-function settleFeatureCandidate(
+function acceptDisplayAdoption(
   internals: RenderSystemInternals,
   frameState: RenderFrameState,
   graph: Graph,
+  forwardDisplayReceiver: InstalledFrameGraph['forwardDirectionalShadow'],
   candidate: RenderFeatureGraphCandidate | undefined,
   work: ViewFeatureWork,
   postPending: boolean,
+  cloudFormat: GraphEffects['cloudHistoryFormat'],
 ): void {
-  if (candidate === undefined) return;
-  if (postPending) {
-    recordRenderFeatureCandidateEvent(internals, candidate, 'abandoned');
-    return;
+  frameState.barrelDistortionGraphResolution = 'accepted';
+  frameState.forwardDisplayReceiver = forwardDisplayReceiver;
+  if (candidate !== undefined) {
+    if (postPending) {
+      recordRenderFeatureCandidateEvent(internals, candidate, 'abandoned');
+    } else {
+      commitFeatureCandidate(internals, frameState, candidate, work);
+      frameState.featureGraphReceipt = {
+        kind: 'compiled',
+        graph,
+        frame: renderSubmission(renderWorldFor(internals)).frame,
+        generation: recordContext(internals).deviceScope?.generation ?? 0,
+        view: internals.viewEntity,
+        plans: work.plans,
+      };
+    }
   }
-  commitFeatureCandidate(internals, frameState, candidate, work);
-  frameState.featureGraphReceipt = {
-    kind: 'compiled',
-    graph,
-    frame: renderSubmission(renderWorldFor(internals)).frame,
-    generation: recordContext(internals).deviceScope?.generation ?? 0,
-    view: internals.viewEntity,
-    plans: work.plans,
-  };
+  frameState.pendingCloudHistoryActive = cloudFormat !== undefined;
+  if (cloudFormat === undefined) delete frameState.pendingCloudHistoryFormat;
+  else frameState.pendingCloudHistoryFormat = cloudFormat;
 }
 
 /** Move the chosen ordered binding into the existing submission transaction. */
@@ -430,17 +413,16 @@ export function adoptOrderedDisplay(
     }
     installAdoptedGraph(frameState, installed, display.gpuReplacement);
   }
-  frameState.barrelDistortionGraphResolution = 'accepted';
-  frameState.forwardDisplayReceiver = display.forwardDisplayReceiver;
-  settleFeatureCandidate(
+  acceptDisplayAdoption(
     internals,
     frameState,
     installed.graph,
+    display.forwardDisplayReceiver,
     featureCandidate,
     display.featureWork,
     false,
+    installed.displayPorts?.cloud?.format,
   );
-  setPendingCloudHistory(frameState, installed.displayPorts?.cloud?.format);
   return installed;
 }
 
@@ -471,11 +453,13 @@ export function adoptViewGraph(
   if (effects.retireStash !== undefined) retire(frameState, effects.retireStash.graph);
   if (outcome.kind === 'retained' || outcome.kind === 'rejected') {
     const rejectedGraph = effects.rejectedGraph;
-    if (rejectedGraph !== undefined) {
-      trackGraphGeneration(frameState, rejectedGraph);
-    }
+    if (rejectedGraph !== undefined) trackGraphGeneration(frameState, rejectedGraph);
     try {
-      fireGraphEffectError(internals, effects.error);
+      if (effects.error !== undefined) {
+        if (effects.error.route === 'feature')
+          reportRenderFeatureGraphError(internals, effects.error.error);
+        else internals.errorRegistry.fire(effects.error.error);
+      }
     } finally {
       if (rejectedGraph !== undefined) retire(frameState, rejectedGraph);
     }
@@ -486,33 +470,27 @@ export function adoptViewGraph(
     if (effects.featureCandidate !== undefined) {
       recordRenderFeatureCandidateEvent(internals, effects.featureCandidate, 'rejected');
     }
-    return outcome.kind === 'retained' ? installedDisplay(frameState, outcome.graph) : null;
+    return outcome.kind === 'retained' && frameState.compiledFrameGraph?.graph === outcome.graph
+      ? frameState.compiledFrameGraph
+      : null;
   }
   if (outcome.kind === 'promoted') {
     installAdoptedGraph(frameState, outcome.stash, effects.gpuReplacement);
   } else if (outcome.kind === 'compiled') {
     installAdoptedGraph(frameState, outcome.installed, effects.gpuReplacement);
   }
-  frameState.barrelDistortionGraphResolution = 'accepted';
-  frameState.forwardDisplayReceiver = effects.forwardDisplayReceiver;
-  settleFeatureCandidate(
+  acceptDisplayAdoption(
     internals,
     frameState,
     outcome.graph,
+    effects.forwardDisplayReceiver,
     effects.featureCandidate,
     effects.featureWork,
     effects.postPending,
+    effects.cloudHistoryFormat,
   );
-  setPendingCloudHistory(frameState, effects.cloudHistoryFormat);
   // The selected candidate owner retires the previous graph only after submit.
-  return installedDisplay(frameState, outcome.graph);
-}
-
-function setPendingCloudHistory(
-  frameState: RenderFrameState,
-  format: GraphEffects['cloudHistoryFormat'],
-): void {
-  frameState.pendingCloudHistoryActive = format !== undefined;
-  if (format === undefined) delete frameState.pendingCloudHistoryFormat;
-  else frameState.pendingCloudHistoryFormat = format;
+  return frameState.compiledFrameGraph?.graph === outcome.graph
+    ? frameState.compiledFrameGraph
+    : null;
 }

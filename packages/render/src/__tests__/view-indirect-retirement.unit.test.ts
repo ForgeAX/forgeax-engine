@@ -12,7 +12,7 @@ it('clears only exited commands, every LOD in both physical phases, and retains 
     first = source[0],
     kept = source[1];
   assert(first && kept);
-  const exited = { ...first, indirectOffset: 40, lod: { coverages: [1, 0.5, 0.2] } };
+  const exited = { ...first, indirectOffset: 40, lod: { screenSizes: [1, 0.5, 0.2] } };
   const previous: SubmissionPlan = { ...f.source, batches: [exited, kept] };
   const next: SubmissionPlan = { ...f.source, batches: [kept] };
   const buffer = device.createBuffer({ size: 1024, usage: 0x188 }).unwrap();

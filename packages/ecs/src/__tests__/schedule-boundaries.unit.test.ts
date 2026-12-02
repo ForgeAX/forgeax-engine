@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { FixedUpdate, Update, World } from '../index';
-import { defineSystem } from '../schedule';
+import { defineSystem, defineSystemSet, type SystemToken } from '../schedule';
 
 describe('schedule token boundaries', () => {
   it('brackets every fixed tick independently of registration order and catch-up', () => {
@@ -160,4 +160,30 @@ it('keeps the captured Update membership in rebuilt order after fixed-time regis
   trace.length = 0;
   world.update(1 / 60).unwrap();
   expect(trace).toEqual(['before', 'fixed', 'b', 'a', 'new']);
+});
+
+it('returns the ordered token cycle after excluding completed systems with the same name', () => {
+  const world = new World();
+  const last = defineSystemSet({ name: 'last' });
+  const completed = defineSystem({ name: 'same', queries: [], fn: () => {} });
+  world.addSystem(Update, completed).unwrap();
+  let previous: SystemToken | undefined;
+  const names: string[] = [];
+  for (let i = 0; i < 8192; i++) {
+    const name = i % 7 === 0 ? 'same' : String(i);
+    const system = defineSystem({
+      name,
+      queries: [],
+      fn: () => {},
+      after: previous === undefined ? [last, completed] : [previous],
+      ...(i === 8191 ? { sets: [last] } : {}),
+    });
+    world.addSystem(Update, system).unwrap();
+    previous = system;
+    names.push(name);
+  }
+  expect(world.update(0)).toMatchObject({
+    ok: false,
+    error: { code: 'cyclic-dependency', detail: { cycle: [...names, 'same'] } },
+  });
 });

@@ -1,5 +1,4 @@
 import type { World } from '@forgeax/engine-ecs';
-import { defineSystem } from '@forgeax/engine-ecs';
 import type { SubmissionPlan } from '../gpu-driven/batch-topology';
 import type { MaterialResource } from '../material-resource';
 import type { RenderableSnapshot } from '../render-system-extract';
@@ -9,6 +8,7 @@ import type { CompositionEntry } from '../scene/scene-composition';
 import { RenderScenePublishOrder } from '../system-order';
 import { RenderPrepare } from './render-world';
 import { sceneRowStep } from './scene-systems';
+import { addSimpleSystem } from './view-field';
 
 /*
  * Material adoption and the batch plan of the shared scene composition (E08).
@@ -88,29 +88,24 @@ export function sourcePlanOf(entry: CompositionEntry): SubmissionPlan {
 
 /** Register the composition's material and batch-plan RenderPrepare systems. */
 export function registerMaterialSystems(world: World): void {
-  const systemToken1 = defineSystem({
+  const adopt = addSimpleSystem(world, RenderPrepare, {
     name: RENDER_MATERIAL_ADOPT_SYSTEM,
-    queries: [],
     before: [RenderScenePublishOrder],
     fn: sceneRowStep(world, (stage) => adoptSceneMaterials(stage.entry, stage.change)),
   });
-  world.addSystem(RenderPrepare, systemToken1).unwrap();
-  const systemToken2 = defineSystem({
+  const after = adopt ? [adopt] : [];
+  addSimpleSystem(world, RenderPrepare, {
     name: RENDER_MATERIAL_PASSES_SYSTEM,
-    queries: [],
-    after: [systemToken1],
+    after,
     before: [RenderScenePublishOrder],
     fn: sceneRowStep(world, (stage, composition) => composition.queryMaterialPasses(stage.entry)),
   });
-  world.addSystem(RenderPrepare, systemToken2).unwrap();
-  const systemToken3 = defineSystem({
+  addSimpleSystem(world, RenderPrepare, {
     name: RENDER_BATCH_PLAN_SYSTEM,
-    queries: [],
-    after: [systemToken1],
+    after,
     before: [RenderScenePublishOrder],
     fn: sceneRowStep(world, (stage, composition) =>
       composition.acceptBatchPlan(stage.entry, sourcePlanOf(stage.entry)),
     ),
   });
-  world.addSystem(RenderPrepare, systemToken3).unwrap();
 }

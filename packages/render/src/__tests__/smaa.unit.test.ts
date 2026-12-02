@@ -9,9 +9,9 @@ import { withBuiltinRenderFeatures } from '../features/builtins';
 import { createRenderFeatureHost } from '../features/host';
 import { smaaLookupData } from '../features/smaa/lookup-data';
 import { SMAA_PROGRAMS } from '../features/smaa/shaders';
-import { createStandardOutputPlan } from '../pipeline/standard-output/graph';
 import { extractCameraSnapshots } from '../render-system-extract';
 import { abortFeatureFrame, prepareFeatureFrame } from './feature-frame-driver';
+import { createStandardOutputPlan } from './helpers/standard-output-graph';
 
 describe('SMAA authoring and production programs', () => {
   it('projects the public Camera mode without temporal jitter or history', () => {

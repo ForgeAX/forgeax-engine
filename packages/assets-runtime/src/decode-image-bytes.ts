@@ -87,7 +87,7 @@ export async function decodeImageBytes(
   mime: string,
   opts: { colorSpace?: 'srgb' | 'linear'; mipmap?: boolean } = {},
 ): Promise<Result<TextureAsset, ImageError>> {
-  if (!isSupportedMime(mime)) {
+  if (!isSupportedMime(mime))
     return err(
       imageError(
         {
@@ -97,16 +97,13 @@ export async function decodeImageBytes(
         "mime is one of ['image/png', 'image/jpeg', 'image/x-tga']; texture format <-> colorSpace family agrees",
       ),
     );
-  }
 
   const colorSpace = opts.colorSpace ?? 'srgb';
   const mipmap = opts.mipmap ?? true;
 
   const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   const decoded = await decodeImageInBrowser(u8, mime, { colorSpace, mipmap });
-  if (!decoded.ok) {
-    return err(decoded.error);
-  }
+  if (!decoded.ok) return err(decoded.error);
 
   const dec = decoded.value;
   const format: GPUTextureFormat = colorSpace === 'srgb' ? 'rgba8unorm-srgb' : 'rgba8unorm';

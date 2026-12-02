@@ -1,10 +1,16 @@
+#ifndef DOF_MSAA
 #define_import_path forgeax_view::depth_of_field
+#else
+#define_import_path forgeax_view::depth_of_field_msaa
+#endif
 
 #import forgeax_view::common::FullscreenOutput
 #import forgeax_view::common::fullscreen_triangle
 #import forgeax_view::depth_of_field_tiles::dofTileSides
+#ifndef DOF_MSAA
 #import forgeax_view::depth_of_field_tiles::dofTileRadius
 #import forgeax_view::depth_of_field_tiles::dofTileHasInfluence
+#endif
 
 // Four vec4 rows keep the runtime UBO fixed at 64 bytes. Row 0 is the
 // thin-lens camera, row 1 is image/quality policy, row 2 carries the active
@@ -20,7 +26,12 @@ struct DepthOfFieldParams {
 @group(1) @binding(0) var currentColor : texture_2d<f32>;
 @group(1) @binding(1) var linearSampler : sampler;
 @group(1) @binding(2) var<uniform> params : DepthOfFieldParams;
+#ifndef DOF_MSAA
 @group(1) @binding(3) var sceneDepth : texture_depth_2d;
+#else
+@group(1) @binding(3) var sceneDepth : texture_depth_multisampled_2d;
+@group(1) @binding(4) var depthSampler : sampler;
+#endif
 @group(1) @binding(5) var extra0 : texture_2d<f32>;
 @group(1) @binding(6) var extra1 : texture_2d<f32>;
 @group(1) @binding(7) var extra2 : texture_2d<f32>;
@@ -63,11 +74,40 @@ struct DepthSample {
 fn depthAndCoverageAt(uv : vec2<f32>) -> DepthSample {
   let size = vec2<i32>(textureDimensions(sceneDepth));
   let pixel = clamp(vec2<i32>(uv * vec2<f32>(size)), vec2<i32>(0), size - vec2<i32>(1));
+#ifndef DOF_MSAA
   let depth = linearDepth(textureLoad(sceneDepth, pixel, 0));
   let valid = depth > 0.0 && validNumber(depth);
   // Single-sample depth has one valid sample when the linearized value is
   // usable. This coverage travels with the CoC for silhouette-aware passes.
   return DepthSample(select(0.0, depth, valid), select(0.0, 1.0, valid));
+#else
+  var nearest = 0.0;
+  for (var sampleIndex = 0u; sampleIndex < 4u; sampleIndex += 1u) {
+    let raw = textureLoad(sceneDepth, pixel, sampleIndex);
+    if (validNumber(raw) && raw >= 0.0 && raw <= 1.0) {
+      nearest = max(nearest, raw);
+    }
+  }
+  let depth = linearDepth(nearest);
+  let layerTolerance = max(0.02, depth * 0.04);
+  var nearestSamples = 0u;
+  for (var sampleIndex = 0u; sampleIndex < 4u; sampleIndex += 1u) {
+    let raw = textureLoad(sceneDepth, pixel, sampleIndex);
+    if (validNumber(raw) && raw >= 0.0 && raw <= 1.0) {
+      let sampleDepth = linearDepth(raw);
+      if (sampleDepth > 0.0 && abs(sampleDepth - depth) <= layerTolerance) {
+        nearestSamples += 1u;
+      }
+    }
+  }
+  let valid = nearestSamples > 0u && depth > 0.0 && validNumber(depth);
+  // Preserve only the valid samples belonging to the conservative nearest
+  // layer. Farther geometry in the same pixel must not inflate its coverage.
+  return DepthSample(
+    select(0.0, depth, valid),
+    select(0.0, f32(nearestSamples) / 4.0, valid),
+  );
+#endif
 }
 
 fn depthAt(uv : vec2<f32>) -> f32 {
@@ -190,6 +230,7 @@ fn fs_coc(in : FullscreenOutput) -> @location(0) vec4<f32> {
   let coc = signedCoc(depthSample.depth);
   // The same two channels are used when the attachment needs an RGBA fallback.
   return vec4<f32>(coc, depthSample.coverage, 0.0, 0.0);
+#ifndef DOF_MSAA
 }
 
 @fragment
@@ -204,6 +245,7 @@ fn fs_tile_influence(in : FullscreenOutput) -> @location(0) vec4<f32> {
     currentColor, vec2<i32>(in.position.xy), outputExtent(), params.image.y,
   );
   return vec4<f32>(select(vec2<f32>(0.0), vec2<f32>(1.0), hasInfluence), 0.0, 0.0);
+#endif
 }
 
 struct PrefilterOutput {

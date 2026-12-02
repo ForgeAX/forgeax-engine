@@ -2,7 +2,8 @@ import { err, ok, type Result } from '@forgeax/engine-types';
 import { maxOf } from './arrays';
 import { TriangleBvh } from './compute/bvh';
 import { cos, hypot3, sin } from './dmath';
-import { type ModelingError, modelingError } from './errors';
+import { invalidArgument, type ModelingError, modelingError, modelingFailure } from './errors';
+import { occlusionFaces } from './face-triangles';
 import {
   type Axis,
   axisVector,
@@ -11,11 +12,11 @@ import {
   faceArea,
   faceCentroid,
   faceNormal,
+  facePoints,
   normalize,
   type SignedAxis,
   sub,
   type Tuple3,
-  triangulateLoop,
 } from './geom';
 import {
   EDGE_SEAM,
@@ -26,6 +27,7 @@ import {
   type PartRole,
   partRole,
 } from './mesh';
+import { faceVertexSet, indexRoot } from './mesh-topology';
 import { faceThickness } from './thickness';
 import { edgeLoop, edgeRing } from './walk';
 
@@ -422,20 +424,17 @@ function writeAstNode(w: ByteWriter, ast: SelectorAst): Result<void, ModelingErr
       return writeAstNode(w, ast.b);
     }
     case 'custom':
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'selector AST contains only serializable built-in operations',
-          { op: 'custom', description: ast.description },
-        ),
-      );
+      return invalidArgument('selector AST contains only serializable built-in operations', {
+        op: 'custom',
+        description: ast.description,
+      });
   }
 }
 
 function decodeError(reason: string): Result<never, ModelingError> {
-  return err(
-    modelingError('model-invalid-argument', `valid FXSL v1 selector bytes: ${reason}`, { reason }),
-  );
+  return invalidArgument(`valid FXSL v1 selector bytes: ${reason}`, {
+    reason,
+  });
 }
 
 function readAstNode(r: ByteReader): Result<SelectorAst, ModelingError> {
@@ -823,8 +822,7 @@ export function evaluateSelectorAst(mesh: EditMesh, ast: SelectorAst): number[] 
     }
     case 'toVerts': {
       const faces = new Set(evaluateSelectorAst(mesh, ast.src));
-      const out = new Set<number>();
-      for (const f of faces) for (const v of mesh.faceVertices(f)) out.add(v);
+      const out = faceVertexSet(mesh, faces);
       if (ast.include === 'contained') {
         for (const f of mesh.faces()) {
           if (faces.has(f)) continue;
@@ -1122,27 +1120,23 @@ export class Selector<D extends Domain> {
       }
     }
     if (ids.length === 0 && (c.kind === 'nonEmpty' || c.count > 0)) {
-      return err(
-        modelingError(
-          'model-selection-empty',
-          `selector ${this.description} matches at least one ${this.domain}`,
-          {
-            selector: this.description,
-            ...emptySelectionHints(mesh, this.description),
-          },
-        ),
+      return modelingFailure(
+        'model-selection-empty',
+        `selector ${this.description} matches at least one ${this.domain}`,
+        {
+          selector: this.description,
+          ...emptySelectionHints(mesh, this.description),
+        },
       );
     }
     if (
       (c.kind === 'exactly' && ids.length !== c.count) ||
       (c.kind === 'atLeast' && ids.length < c.count)
     ) {
-      return err(
-        modelingError(
-          'model-selection-cardinality',
-          `selector ${this.description} matches ${c.kind === 'exactly' ? 'exactly' : 'at least'} ${c.count}`,
-          { selector: this.description, matched: ids.length },
-        ),
+      return modelingFailure(
+        'model-selection-cardinality',
+        `selector ${this.description} matches ${c.kind === 'exactly' ? 'exactly' : 'at least'} ${c.count}`,
+        { selector: this.description, matched: ids.length },
       );
     }
     return ok(ids);
@@ -1293,7 +1287,7 @@ function emptySelectionHints(mesh: EditMesh, description: string): Record<string
 
 function hit(mesh: EditMesh, f: number, by: HitRule, test: (p: Tuple3) => boolean): boolean {
   if (by === 'centroid') return test(faceCentroid(mesh, f));
-  const points = mesh.faceVertices(f).map((v) => mesh.position(v));
+  const points = facePoints(mesh, f);
   return by === 'all' ? points.every(test) : points.some(test);
 }
 
@@ -1563,16 +1557,7 @@ export const edgeSel = {
   smallGroupBorder(maxFaces: number): EdgeSelector {
     return new Selector('edge', `smallGroupBorder(${maxFaces})`, (mesh) => {
       const parent = Array.from({ length: mesh.faceHighWater }, (_, i) => i);
-      const find = (a: number): number => {
-        let r = a;
-        while (parent[r] !== r) r = parent[r] as number;
-        for (let x = a; parent[x] !== r; ) {
-          const next = parent[x] as number;
-          parent[x] = r;
-          x = next;
-        }
-        return r;
-      };
+      const find = (a: number) => indexRoot(parent, a);
       const sharp = (e: number) => ((mesh.eFlags[e] as number) & EDGE_SHARP) !== 0;
       for (const e of mesh.edges()) {
         const f = mesh.hFace[e * 2] as number;
@@ -1629,25 +1614,8 @@ const OCCLUSION_FACING = 0.15;
 const OCCLUSION_LIFT = 1e-5;
 
 function hiddenFaces(mesh: EditMesh): number[] {
-  const positions: number[] = [];
-  const indices: number[] = [];
-  const lo: Tuple3 = [Infinity, Infinity, Infinity];
-  const hi: Tuple3 = [-Infinity, -Infinity, -Infinity];
   const faces = mesh.faces();
-  for (const f of faces) {
-    const points = mesh.faceVertices(f).map((v) => mesh.position(v));
-    const tri = triangulateLoop(points);
-    if (tri === undefined) continue;
-    const base = positions.length / 3;
-    for (const p of points) {
-      positions.push(p[0], p[1], p[2]);
-      for (let c = 0; c < 3; c++) {
-        lo[c] = Math.min(lo[c] as number, p[c] as number);
-        hi[c] = Math.max(hi[c] as number, p[c] as number);
-      }
-    }
-    for (const i of tri) indices.push(base + i);
-  }
+  const { positions, indices, lo, hi } = occlusionFaces(mesh, faces);
   if (indices.length === 0) return [];
   const lift = OCCLUSION_LIFT * Math.max(1e-9, hypot3(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]));
   const reach = 4 * (lift / OCCLUSION_LIFT) + 1;

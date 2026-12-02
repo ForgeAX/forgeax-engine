@@ -1,17 +1,19 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import type { AssetChange } from '@forgeax/engine-assets-runtime/internal';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { frustum, mat4 } from '@forgeax/engine-math';
-import { GlobalTransform, readPresentationWorldMatrix, Transform } from '@forgeax/engine-scene';
 import type { AssetHandle, MaterialAsset, MeshAsset, TilesetAsset } from '@forgeax/engine-types';
 import { Tilemap } from './components/tilemap';
+import {
+  derivedRenderableSnapshot,
+  ScopedRootCache,
+  visitDerivedSourceEntities,
+} from './glyph-source';
 import { MaterialResource } from './material-resource';
 import type { RenderResourceScope } from './publication/resource-scope';
 import { computeProjectionMatrix, computeViewMatrix } from './record/helpers';
 import {
   appendMaterialDispatchEntries,
   type DispatchEntry,
-  defaultMaterialSnapshot,
   type ExtractedFrame,
   prepareMaterialSnapshot,
   type RenderableSnapshot,
@@ -29,7 +31,6 @@ import {
   tilemapSource,
 } from './tilemap-geometry';
 
-const rootMaterial = MaterialResource.from({ ...defaultMaterialSnapshot(), passes: [] });
 const passes: NonNullable<MaterialAsset['passes']> = [
   {
     name: 'Forward',
@@ -66,21 +67,12 @@ interface TilesetContent {
 }
 
 /** One shared Tileset content per source scope. Adoption only touches changed handles. */
-export class TilemapSources {
-  private source: RenderResourceScope | undefined;
-  private readonly roots = new Map<number, TilesetContent>();
-  private rootsFor(source: RenderResourceScope): Map<number, TilesetContent> {
-    if (this.source !== source) {
-      this.clear();
-      this.source = source;
-    }
-    return this.roots;
-  }
+export class TilemapSources extends ScopedRootCache<TilesetContent> {
   private partitions = new WeakMap<TilemapRenderSource, readonly TilemapChunk[]>();
 
   content(world: RenderResourceScope, handle: AssetHandle<'tileset'>): TilesetContent {
     const roots = this.rootsFor(world);
-    let content = roots?.get(handle);
+    let content = roots.get(handle);
     if (content !== undefined) return content;
     const asset = structuredClone(world.resolveAsset<TilesetAsset>(handle).unwrap());
     let extent = 1;
@@ -104,10 +96,6 @@ export class TilemapSources {
       this.partitions.set(source, chunks);
     }
     return chunks;
-  }
-  adopt(world: RenderResourceScope, changes: readonly AssetChange[]): void {
-    const roots = this.rootsFor(world);
-    if (roots !== undefined) for (const change of changes) roots.delete(change.handle);
   }
   draws(
     source: TilemapRenderSource,
@@ -194,12 +182,8 @@ export class TilemapSources {
     content.materials.set(atlas, material);
     return material;
   }
-  detach(world: RenderResourceScope): void {
-    if (this.source === world) this.clear();
-  }
-  clear(): void {
-    this.roots.clear();
-    this.source = undefined;
+  override clear(): void {
+    super.clear();
     this.partitions = new WeakMap();
   }
 }
@@ -213,44 +197,23 @@ export function extractTilemapSources(
   retainHidden = false,
   hidden?: Set<number>,
 ): void {
-  const append = (entity: EntityHandle) => {
-    const source = tilemapSource(world, entity);
-    if (source === undefined) return;
-    const matrix = readPresentationWorldMatrix(world, entity);
-    if (matrix === undefined) return;
-    const visible = visibility?.effective(entity) !== 'hidden';
-    if (!visible) {
-      hidden?.add(entity);
-      if (!retainHidden) return;
-    }
-    renderables.push({
-      tilemap: source,
-      transform: { world: new Float32Array(matrix) },
-      entityKey: entity,
-      material: rootMaterial,
-      materials: [rootMaterial],
-      materialBindingSources: ['mesh-default'],
-      shadowCaster: false,
-      layer: source.layerOrder << 20,
-      ...(visible ? {} : { authorVisible: false }),
-    });
-  };
-  // The changed set spans every renderable kind; a component miss would allocate an error per entity.
-  if (selected !== undefined) {
-    for (const entity of selected)
-      if (world.hasComponent(entity as EntityHandle, Tilemap)) append(entity as EntityHandle);
-  } else
-    for (const querySpan of world
-      .query({ read: [Tilemap, Transform, GlobalTransform] })
-      .unwrap()
-      .spans()
-      .unwrap()) {
-      const queryEntities = querySpan.entities;
-      for (let queryIndex = 0; queryIndex < querySpan.length; queryIndex++) {
-        const queriedEntity = queryEntities[queryIndex] as EntityHandle;
-        append(queriedEntity);
-      }
-    }
+  visitDerivedSourceEntities(
+    world,
+    Tilemap,
+    selected,
+    visibility,
+    retainHidden,
+    hidden,
+    (entity, matrix, visible) => {
+      const source = tilemapSource(world, entity);
+      if (source === undefined) return;
+      renderables.push(
+        derivedRenderableSnapshot(entity, matrix, visible, source.layerOrder << 20, {
+          tilemap: source,
+        }),
+      );
+    },
+  );
 }
 
 /** Actual visible chunk work reads current shared content; asset changes never fan out to cells. */

@@ -4,9 +4,7 @@
 import { revolve } from '../../src/brep/build.ts';
 import { draftedPrism } from '../../src/brep/draft.ts';
 import { pipeElbow } from '../../src/brep/elbow.ts';
-import { filletBox } from '../../src/brep/fillet-box.ts';
-import { filletCylinder } from '../../src/brep/fillet-cylinder.ts';
-import { filletPrism } from '../../src/brep/fillet-prism.ts';
+import { filletBox, filletCylinder, filletPrism } from '../../src/brep/fillet.ts';
 import { housing } from '../../src/brep/housing.ts';
 import { revolveShell } from '../../src/brep/shell.ts';
 import { tub } from '../../src/brep/tub.ts';

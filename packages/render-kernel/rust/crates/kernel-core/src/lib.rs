@@ -16,7 +16,8 @@ use crate::handles::HandleError;
 use crate::planner::{plan_and_lower_frame, PlanError, PlanResultStats, TransientTexturePool};
 use crate::pso::PsoTable;
 use crate::scene::{
-    DeltaError, DynamicTextureMeta, MaterialMeta, MeshMeta, RetainedRenderScene,
+    DeltaError, DynamicTextureMeta, DynamicTextureUpdateOutcome, MaterialMeta, MeshMeta,
+    RetainedRenderScene,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +27,29 @@ pub enum KernelCoreError {
     Plan(PlanError),
     FrameNotActive,
     FrameAlreadyActive,
+}
+
+impl KernelCoreError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Handle(HandleError::Invalid)
+            | Self::Delta(DeltaError::InvalidHandle(_))
+            | Self::Plan(PlanError::InvalidCullHandle) => "kernel-handle-invalid",
+            Self::Handle(HandleError::StaleGeneration) => "kernel-handle-stale-generation",
+            Self::Handle(HandleError::AlreadyDestroyed) => "kernel-handle-already-destroyed",
+            Self::Handle(HandleError::CapacityExceeded) => "kernel-budget-exceeded",
+            Self::Delta(DeltaError::MalformedHeader | DeltaError::MalformedPayload) => {
+                "kernel-delta-malformed"
+            }
+            Self::Delta(DeltaError::VersionMismatch) => "kernel-protocol-version-mismatch",
+            Self::Delta(DeltaError::BaseMismatch) => "kernel-delta-base-mismatch",
+            Self::Plan(PlanError::MalformedStream)
+            | Self::FrameNotActive
+            | Self::FrameAlreadyActive => "kernel-command-stream-malformed",
+            Self::Plan(PlanError::PassResourceConflict) => "kernel-pass-resource-conflict",
+            Self::Plan(PlanError::TempTextureOutOfScope) => "kernel-temp-texture-out-of-scope",
+        }
+    }
 }
 
 impl From<HandleError> for KernelCoreError {
@@ -131,6 +155,18 @@ impl RenderKernelCore {
         Ok(self.scene.update_dynamic_texture(id, revision, width, height)?)
     }
 
+    pub fn update_dynamic_texture_outcome(
+        &mut self,
+        id: u32,
+        revision: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<DynamicTextureUpdateOutcome, KernelCoreError> {
+        Ok(self
+            .scene
+            .update_dynamic_texture_outcome(id, revision, width, height)?)
+    }
+
     pub fn destroy_dynamic_texture(&mut self, id: u32) -> Result<(), KernelCoreError> {
         self.scene.dynamic_textures.remove(id)?;
         Ok(())
@@ -138,6 +174,11 @@ impl RenderKernelCore {
 
     pub fn register_buffer(&mut self, byte_size: u32) -> Result<u32, KernelCoreError> {
         Ok(self.scene.buffers.insert(byte_size)?)
+    }
+
+    pub fn validate_buffer(&self, id: u32) -> Result<(), KernelCoreError> {
+        self.scene.buffers.get(id)?;
+        Ok(())
     }
 
     pub fn destroy_buffer(&mut self, id: u32) -> Result<(), KernelCoreError> {
@@ -491,6 +532,9 @@ mod tests {
         push_u32(&mut delta, 0);
         delta.extend_from_slice(&payload);
         assert_eq!(scene.apply_scene_delta(&delta).unwrap(), 1);
+        // Simulate GPU sync draining delta 1 before applying delta 2.
+        assert_eq!(scene.transform_dirty_rows, vec![0, 1, 2]);
+        scene.clear_dirty_rows();
 
         // Repeat OP_SET_TRANSFORMS for row 2 (id=30), then remove id=10 (row 0 swap-removes row 2 -> row 0).
         // Verify dedup and out-of-bounds removed tail filtering in merged_dirty_ranges.
@@ -538,5 +582,120 @@ mod tests {
         scene.clear_objects();
         assert_eq!(scene.object_count(), 0);
         assert!(scene.transform_dirty_rows.is_empty());
+    }
+
+    #[test]
+    fn consecutive_deltas_accumulate_dirty_rows_and_lights_until_drained() {
+        let mut core = RenderKernelCore::new();
+        let mesh_id = core
+            .register_mesh(MeshMeta {
+                vertex_layout_id: 1,
+                index_count: 3,
+                vertex_count: 3,
+                is_uint32_index: false,
+                topology: 3,
+                submeshes: Vec::new(),
+            })
+            .unwrap();
+        let shader_id = core.register_shader(1).unwrap();
+        let mat_id = core
+            .register_material(MaterialMeta {
+                shader_program_id: shader_id,
+                layout_family_id: 1,
+                render_state_bits: 0,
+                variant_flags: 0,
+                queue: 1000,
+                param_bytes: vec![0; 64],
+                param_dirty: false,
+                dynamic_tex_refs: Vec::new(),
+                bind_group_generation: 1,
+            })
+            .unwrap();
+
+        let make_delta = |rev: u32, base: u32, flags: u32, op_count: u32, payload: &[u8]| {
+            let mut d = Vec::with_capacity(64 + payload.len());
+            d.extend_from_slice(&SCENE_DELTA_MAGIC.to_le_bytes());
+            d.extend_from_slice(&SCENE_DELTA_VERSION.to_le_bytes());
+            d.extend_from_slice(&1u32.to_le_bytes());
+            d.extend_from_slice(&rev.to_le_bytes());
+            d.extend_from_slice(&base.to_le_bytes());
+            d.extend_from_slice(&flags.to_le_bytes());
+            d.extend_from_slice(&op_count.to_le_bytes());
+            d.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            d.extend_from_slice(&0.0f64.to_le_bytes());
+            d.extend_from_slice(&0.0f64.to_le_bytes());
+            d.extend_from_slice(&0.0f64.to_le_bytes());
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(payload);
+            d
+        };
+
+        // Delta 1: baseline with 2 objects + 1 light.
+        let mut p1 = Vec::new();
+        p1.extend_from_slice(&(OP_UPSERT_OBJECTS as u32).to_le_bytes());
+        p1.extend_from_slice(&2u32.to_le_bytes());
+        for id in [1u32, 2u32] {
+            p1.extend_from_slice(&id.to_le_bytes());
+            p1.extend_from_slice(&mesh_id.to_le_bytes());
+            p1.extend_from_slice(&1u32.to_le_bytes());
+            p1.extend_from_slice(&mat_id.to_le_bytes());
+            p1.extend_from_slice(&1u32.to_le_bytes());
+            p1.extend_from_slice(&OBJ_FLAG_VISIBLE.to_le_bytes());
+            p1.extend_from_slice(&0u32.to_le_bytes());
+            p1.extend_from_slice(&((1000u32 << 16) | id).to_le_bytes());
+            for v in [-1.0f32, -1.0, -1.0, 1.0, 1.0, 1.0] {
+                p1.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let d1 = make_delta(1, 0, DELTA_FLAG_BASELINE, 1, &p1);
+        core.commit_scene_delta(&d1).unwrap();
+        assert!(core.scene.lights_dirty);
+        assert_eq!(core.scene.transform_dirty_rows, vec![0, 1]);
+
+        // Delta 2: move only object 2 without draining GPU first.
+        let mut p2 = Vec::new();
+        p2.extend_from_slice(&(OP_SET_TRANSFORMS as u32).to_le_bytes());
+        p2.extend_from_slice(&1u32.to_le_bytes());
+        p2.extend_from_slice(&2u32.to_le_bytes());
+        for v in [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 3.0, 0.0, 0.0, 1.0,
+        ] {
+            p2.extend_from_slice(&v.to_le_bytes());
+        }
+        let d2 = make_delta(2, 1, 0, 1, &p2);
+        core.commit_scene_delta(&d2).unwrap();
+
+        // Both row 0 (from delta 1) and row 1 (from delta 1+2) plus lights_dirty remain pending!
+        assert!(core.scene.lights_dirty);
+        assert_eq!(core.scene.transform_dirty_rows, vec![0, 1]);
+
+        // Verify 3-state DynamicTextureUpdateOutcome.
+        let dt = core.register_dynamic_texture(32, 32, 1).unwrap();
+        assert_eq!(
+            core.update_dynamic_texture_outcome(dt, 1, 32, 32).unwrap(),
+            DynamicTextureUpdateOutcome::UpdatedInPlace
+        );
+        assert_eq!(
+            core.update_dynamic_texture_outcome(dt, 1, 32, 32).unwrap(),
+            DynamicTextureUpdateOutcome::Unchanged
+        );
+        assert_eq!(
+            core.update_dynamic_texture_outcome(dt, 2, 64, 64).unwrap(),
+            DynamicTextureUpdateOutcome::Reallocated
+        );
+
+        // Verify validate_buffer distinguishes valid vs stale/invalid handles.
+        let buf = core.register_buffer(64).unwrap();
+        assert!(core.validate_buffer(buf).is_ok());
+        assert!(matches!(
+            core.validate_buffer(0),
+            Err(KernelCoreError::Handle(HandleError::Invalid))
+        ));
+        core.destroy_buffer(buf).unwrap();
+        assert!(matches!(
+            core.validate_buffer(buf),
+            Err(KernelCoreError::Handle(HandleError::StaleGeneration))
+        ));
     }
 }

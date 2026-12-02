@@ -136,11 +136,25 @@ export function nurbsAnalyticSection(
 }
 
 /**
+ * NURBS x NURBS through the marched SSI route over both parameter boxes. Unlike the analytic
+ * pairing there is no covering window: both faces are bounded by their own knot domains.
+ */
+export function nurbsNurbsSection(
+  a: NurbsFace,
+  b: NurbsFace,
+  o: { readonly tol: number; readonly ids: readonly [number, number] },
+): Result<SurfaceIntersection, ModelingError> {
+  const r = intersectFaces({ surface: a }, { surface: b }, { tol: o.tol });
+  if (!r.ok) return r;
+  return ok(deepFreeze(sectionFromSsi(r.value, o.ids, true)));
+}
+
+/**
  * The public section of one SSI result whose first face is the NURBS face (`nurbsIsA` puts its
  * pcurve on `onA` of the caller's order). Any ssi `issue` is a partial with its code: tangent
  * contacts keep the tangent code and every other stop is unsupported, never dropped.
  */
-export function sectionFromSsi(
+function sectionFromSsi(
   r: SsiResult,
   ids: readonly [number, number],
   nurbsIsA: boolean,

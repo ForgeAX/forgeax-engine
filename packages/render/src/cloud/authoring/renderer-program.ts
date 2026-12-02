@@ -55,6 +55,25 @@ export function cloudRendererProgram(
     const parameter = parameters[name];
     return `${name}: ${parameter?.kind === 'vector' ? `vec${parameter.default.length}f` : 'f32'},`;
   });
+  const mode0Entries = [false, true].flatMap((ue) =>
+    [false, true].flatMap((air) =>
+      [false, true].map((depthRange) => {
+        const name = `fs_trace_mode_zero${air ? '_air' : ''}${depthRange ? '_depth_range' : ''}${ue ? '_ue' : ''}`;
+        const depth = depthRange
+          ? 'textureLoad(sceneDepthRange, vec2i(input.position.xy), 0).rg'
+          : 'vec2f(-1.0)';
+        const phase = ue
+          ? 'cloud_mode0_noise(cloudBlueNoise, input.position.xy, cloud.groundSolar.w, cloud.sampling.x)'
+          : '0.5';
+        const transport = air ? 'cloud_aerial_transport' : 'cloud_height_transport';
+        return `@fragment fn ${name}(input: FullscreenOutput) -> CloudRendererOutputs {
+  let traced = renderer_trace(input, true, ${depth}, ${phase});
+  return CloudRendererOutputs(${transport}(view, traced.farPosition, traced.result.composited),
+    ${transport}(view, traced.nearPosition, traced.result.lt), traced.result.depth);
+}`;
+      }),
+    ),
+  );
   return `
 #define ATMOSPHERE_AVAILABLE
 #import forgeax_view::common::{view, FullscreenOutput, fullscreen_triangle}
@@ -237,51 +256,7 @@ fn renderer_trace(input: FullscreenOutput, mode0: bool, depthRangeZ: vec2f, step
   return CloudRendererTrace(CloudRendererOutputs(vec4f(scene.rgb * transmittance + radiance, scene.a), vec4f(radiance, transmittance), vec4f(interval, sceneMeters, representative)), ray.origin, ray.origin);
 }
 @fragment fn fs_main(input: FullscreenOutput) -> CloudRendererOutputs { return renderer_trace(input, false, vec2f(-1.0), 0.5).result; }
-
-@fragment fn fs_trace_mode_zero_ue(input: FullscreenOutput) -> CloudRendererOutputs {
-  let traced = renderer_trace(input, true, vec2f(-1.0), cloud_mode0_noise(cloudBlueNoise, input.position.xy, cloud.groundSolar.w, cloud.sampling.x));
-  return CloudRendererOutputs(cloud_height_transport(view, traced.farPosition, traced.result.composited),
-    cloud_height_transport(view, traced.nearPosition, traced.result.lt), traced.result.depth);
-}
-
-@fragment fn fs_trace_mode_zero_depth_range_ue(input: FullscreenOutput) -> CloudRendererOutputs {
-  let traced = renderer_trace(input, true, textureLoad(sceneDepthRange, vec2i(input.position.xy), 0).rg, cloud_mode0_noise(cloudBlueNoise, input.position.xy, cloud.groundSolar.w, cloud.sampling.x));
-  return CloudRendererOutputs(cloud_height_transport(view, traced.farPosition, traced.result.composited),
-    cloud_height_transport(view, traced.nearPosition, traced.result.lt), traced.result.depth);
-}
-
-@fragment fn fs_trace_mode_zero_air_ue(input: FullscreenOutput) -> CloudRendererOutputs {
-  let traced = renderer_trace(input, true, vec2f(-1.0), cloud_mode0_noise(cloudBlueNoise, input.position.xy, cloud.groundSolar.w, cloud.sampling.x));
-  return CloudRendererOutputs(cloud_aerial_transport(view, traced.farPosition, traced.result.composited),
-    cloud_aerial_transport(view, traced.nearPosition, traced.result.lt), traced.result.depth);
-}
-
-@fragment fn fs_trace_mode_zero_air_depth_range_ue(input: FullscreenOutput) -> CloudRendererOutputs {
-  let traced = renderer_trace(input, true, textureLoad(sceneDepthRange, vec2i(input.position.xy), 0).rg, cloud_mode0_noise(cloudBlueNoise, input.position.xy, cloud.groundSolar.w, cloud.sampling.x));
-  return CloudRendererOutputs(cloud_aerial_transport(view, traced.farPosition, traced.result.composited),
-    cloud_aerial_transport(view, traced.nearPosition, traced.result.lt), traced.result.depth);
-}
-
-@fragment fn fs_trace_mode_zero(input: FullscreenOutput) -> CloudRendererOutputs {
-  let traced = renderer_trace(input, true, vec2f(-1.0), 0.5);
-  return CloudRendererOutputs(cloud_height_transport(view, traced.farPosition, traced.result.composited),
-    cloud_height_transport(view, traced.nearPosition, traced.result.lt), traced.result.depth);
-}
-@fragment fn fs_trace_mode_zero_depth_range(input: FullscreenOutput) -> CloudRendererOutputs {
-  let traced = renderer_trace(input, true, textureLoad(sceneDepthRange, vec2i(input.position.xy), 0).rg, 0.5);
-  return CloudRendererOutputs(cloud_height_transport(view, traced.farPosition, traced.result.composited),
-    cloud_height_transport(view, traced.nearPosition, traced.result.lt), traced.result.depth);
-}
-@fragment fn fs_trace_mode_zero_air(input: FullscreenOutput) -> CloudRendererOutputs {
-  let traced = renderer_trace(input, true, vec2f(-1.0), 0.5);
-  return CloudRendererOutputs(cloud_aerial_transport(view, traced.farPosition, traced.result.composited),
-    cloud_aerial_transport(view, traced.nearPosition, traced.result.lt), traced.result.depth);
-}
-@fragment fn fs_trace_mode_zero_air_depth_range(input: FullscreenOutput) -> CloudRendererOutputs {
-  let traced = renderer_trace(input, true, textureLoad(sceneDepthRange, vec2i(input.position.xy), 0).rg, 0.5);
-  return CloudRendererOutputs(cloud_aerial_transport(view, traced.farPosition, traced.result.composited),
-    cloud_aerial_transport(view, traced.nearPosition, traced.result.lt), traced.result.depth);
-}
+${mode0Entries.join('\n')}
 @fragment fn fs_shadow(input: FullscreenOutput) -> @location(0) vec4f {
   let origin = cloud.shadowOrigin.xyz + cloud.shadowAxisU.xyz * (input.uv.x * 2.0 - 1.0) + cloud.shadowAxisV.xyz * (input.uv.y * 2.0 - 1.0);
   let direction = normalize(cloud.shadowDirection.xyz);

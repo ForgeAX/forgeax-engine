@@ -17,6 +17,7 @@ import type {
 } from '../render-system-record';
 import type { RecordAttempt } from '../render-system-record-attempt';
 import { ViewSubmission } from './render-views';
+import { attachViewState } from './view-field';
 
 type ViewFacts = {
   readonly frame: ExtractedFrame;
@@ -78,10 +79,5 @@ export function adoptViewRecordAttempt(world: World, entity: EntityHandle): void
     prepared: undefined,
     outcome: undefined,
   };
-  world
-    .addComponent(entity, {
-      component: ViewRecordAttempt,
-      data: { state: world.allocUniqueRef('ViewRecordAttempt', state) },
-    })
-    .unwrap();
+  attachViewState(world, entity, ViewRecordAttempt, state);
 }

@@ -24,6 +24,45 @@ type ProgramEntry = MaterialShaderEntry & { readonly program: MaterialShaderProg
 
 export type { MaterialRenderPassProjection } from '@forgeax/engine-assets-runtime';
 
+function buildMaterialArtifact(
+  materialShaderId: string,
+  program: MaterialShaderProgram,
+  receipt: MaterialProgramAbi,
+  options: MaterialShaderArtifactRequest,
+  extra?: { readonly uvSetCount?: number; readonly includeShadowFragment?: boolean },
+): MaterialShaderArtifact {
+  return {
+    material: materialShaderId,
+    pass: options.pass ?? 'forward',
+    program,
+    layoutIdentity: receipt.reflection.layoutIdentity,
+    bindings: [],
+    deps: [],
+    ...(extra?.uvSetCount === undefined ? {} : { uvSetCount: extra.uvSetCount }),
+    ...(options.variantSet === undefined ? {} : { variantSet: options.variantSet }),
+    ...(options.reflectionFallback === undefined
+      ? {}
+      : { reflectionFallbackOutputAvailable: options.reflectionFallback }),
+    ...(options.address === undefined
+      ? {}
+      : {
+          vertexEntry:
+            options.address === 'scene-index' ? receipt.sceneIndexEntry : receipt.directEntry,
+        }),
+    ...(extra?.includeShadowFragment && options.pass === 'shadow'
+      ? { fragmentEntry: 'fs_shadow' }
+      : {}),
+    vertexInputs: receipt.vertexInputs.map(
+      (input): Readonly<Record<string, unknown>> => ({
+        semantic: input.semantic,
+        location: input.location,
+        format: input.format,
+      }),
+    ),
+    receipt,
+  };
+}
+
 /**
  * Assemble the one built-in Standard PBR artifact from the registry-owned entry.
  * Both rigid and skinned identifiers use this producer; unsupported identifiers
@@ -63,44 +102,18 @@ export function assembleStandardPbrArtifact(
     : shaderEntryOrProgram;
 
   const publishedReceipt = shaderEntry.receipt;
-  // The legacy no-request call remains source-compatible for the built-in
-  // Standard lane. Once a geometry fact is requested, however, the receipt
-  // must come from the producer-selected artifact; synthesising a different
-  // color layout here would let source, pipeline, and vertex ABI diverge.
   if (
     options.vertexColorAvailable !== undefined &&
     (publishedReceipt === undefined ||
       receiptHasVertexColor(publishedReceipt) !== options.vertexColorAvailable)
-  ) {
+  )
     return undefined;
-  }
-  const receipt = publishedReceipt ?? createStandardPbrArtifactReceipt(skinned);
-  return {
-    material: materialShaderId,
-    pass: options.pass ?? 'forward',
-    program: shaderEntry.program,
-    layoutIdentity: receipt.reflection.layoutIdentity,
-    bindings: [],
-    deps: [],
-    ...(options.variantSet === undefined ? {} : { variantSet: options.variantSet }),
-    ...(options.reflectionFallback === undefined
-      ? {}
-      : { reflectionFallbackOutputAvailable: options.reflectionFallback }),
-    ...(options.address === undefined
-      ? {}
-      : {
-          vertexEntry:
-            options.address === 'scene-index' ? receipt.sceneIndexEntry : receipt.directEntry,
-        }),
-    vertexInputs: receipt.vertexInputs.map(
-      (input): Readonly<Record<string, unknown>> => ({
-        semantic: input.semantic,
-        location: input.location,
-        format: input.format,
-      }),
-    ),
-    receipt,
-  };
+  return buildMaterialArtifact(
+    materialShaderId,
+    shaderEntry.program,
+    publishedReceipt ?? createStandardPbrArtifactReceipt(skinned),
+    options,
+  );
 }
 
 export interface MaterialShaderArtifactRequest {
@@ -175,31 +188,10 @@ function assemblePublishedArtifact(
 ): MaterialShaderArtifact | undefined {
   const receipt = materialReceiptForGeometry(shaderEntry.receipt, options);
   if (receipt === undefined) return undefined;
-  return {
-    material: materialShaderId,
-    pass: options.pass ?? 'forward',
-    program: shaderEntry.program,
-    layoutIdentity: receipt.reflection.layoutIdentity,
-    bindings: [],
-    deps: [],
+  return buildMaterialArtifact(materialShaderId, shaderEntry.program, receipt, options, {
     uvSetCount: reflectedUvSetCount ?? shaderEntry.program.uvSetCount ?? receiptUvSetCount(receipt),
-    ...(options.variantSet === undefined ? {} : { variantSet: options.variantSet }),
-    ...(options.address === undefined
-      ? {}
-      : {
-          vertexEntry:
-            options.address === 'scene-index' ? receipt.sceneIndexEntry : receipt.directEntry,
-        }),
-    ...(options.pass === 'shadow' ? { fragmentEntry: 'fs_shadow' } : {}),
-    vertexInputs: receipt.vertexInputs.map(
-      (input): Readonly<Record<string, unknown>> => ({
-        semantic: input.semantic,
-        location: input.location,
-        format: input.format,
-      }),
-    ),
-    receipt,
-  };
+    includeShadowFragment: true,
+  });
 }
 
 function selectedMaterialShaderEntry(

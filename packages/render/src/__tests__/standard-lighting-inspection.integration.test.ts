@@ -132,7 +132,7 @@ describe('Standard lighting inspection provenance', () => {
       occupied: selected.value.occupiedClusterCount,
       clusterGridBytes: preparedFrame.layout.clusterGridU32Length * 4,
       lightIndexListBytes: preparedFrame.membershipEntryCount * 4,
-      lightDataBytes: 33 * 96,
+      lightDataBytes: 33 * 112,
       lightBoundsBytes: preparedFrame.lightBounds.byteLength,
       grid: preparedFrame.layout.grid,
     });

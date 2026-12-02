@@ -1,3 +1,9 @@
+import { GTAOPass } from 'three/examples/jsm/postprocessing/GTAOPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import type { Pass } from 'three/examples/jsm/postprocessing/Pass.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import {
   HalfFloatType,
   Mesh,
@@ -16,12 +22,6 @@ import {
   type ThreePostProcessing,
 } from '../../post-processing';
 import type { WebGPURenderer } from '../../renderer';
-import { GTAOPass } from './GTAOPass';
-import { OutputPass } from './OutputPass';
-import type { Pass } from './Pass';
-import { RenderPass } from './RenderPass';
-import { ShaderPass } from './ShaderPass';
-import { UnrealBloomPass } from './UnrealBloomPass';
 
 function aoSettings(pass: GTAOPass, surfaceWidth: number): ThreePostProcessing['ao'] {
   const { defines, uniforms } = pass.gtaoMaterial;
@@ -54,7 +54,6 @@ function validateAoPass(pass: GTAOPass, render: RenderPass): void {
     );
 }
 
-/** r187 RenderPass state the native frame does not take from a leading scene pass. */
 function renderPassOverrides(pass: RenderPass): boolean {
   return (
     pass.overrideMaterial !== null ||
@@ -65,10 +64,6 @@ function renderPassOverrides(pass: RenderPass): boolean {
   );
 }
 
-/**
- * The native frame binds a ShaderPass's input texture alone; one that samples
- * any other texture, as LUTPass does, draws for itself.
- */
 function nativeShaderPass(pass: ShaderPass): boolean {
   return Object.entries(pass.uniforms).every(
     ([name, uniform]) =>
@@ -81,22 +76,14 @@ function nativeShaderPass(pass: ShaderPass): boolean {
   );
 }
 
-/** A fullscreen effect the native frame runs between its own stages. */
 function nativeFullscreenPass(pass: Pass): pass is ThreeFullscreenPass | ShaderPass {
   return isThreeFullscreenPass(pass) || (pass instanceof ShaderPass && nativeShaderPass(pass));
 }
 
-/** Native Bloom settings for r187's UnrealBloomPass. */
 function unrealBloomSettings(pass: UnrealBloomPass): NonNullable<ThreePostProcessing['bloom']> {
-  return {
-    // Three r187 composites with 3 * strength; native Bloom uses intensity / 3.
-    intensity: pass.strength * 9,
-    radius: pass.radius ?? 0,
-    threshold: pass.threshold ?? 0,
-  };
+  return { intensity: pass.strength * 9, radius: pass.radius ?? 0, threshold: pass.threshold ?? 0 };
 }
 
-/** A pass the native frame expresses itself: an effect on its color, not a draw of its own. */
 function nativePass(pass: Pass): boolean {
   return (
     nativeFullscreenPass(pass) ||
@@ -106,9 +93,7 @@ function nativePass(pass: Pass): boolean {
   );
 }
 
-/** The buffers and final draw of a chain whose leading passes render for themselves. */
 class ComposerBuffers {
-  /** r187 names: the pass being run writes `write` and reads `read`. */
   write: RenderTarget;
   read: RenderTarget;
   private readonly material = new MeshBasicMaterial({ fog: false });
@@ -129,7 +114,6 @@ class ComposerBuffers {
     [this.read, this.write] = [this.write, this.read];
   }
 
-  /** The quad that carries the leading passes' result into the native frame. */
   present(): Mesh {
     if (this.material.map !== this.read.texture) {
       this.material.map = this.read.texture;
@@ -146,11 +130,6 @@ class ComposerBuffers {
   }
 }
 
-/**
- * Run a Three pass sequence as one Forgeax display frame. Passes that draw for
- * themselves run as written into the composer's buffers; the passes after
- * them are effects of the native frame that presents the result.
- */
 export class EffectComposer {
   readonly passes: Pass[] = [];
   renderToScreen = true;
@@ -160,7 +139,6 @@ export class EffectComposer {
   private buffers: ComposerBuffers | undefined;
   private time = 0;
 
-  /** A supplied render target is r187's first buffer, and its clone the second. */
   constructor(
     readonly renderer: WebGPURenderer,
     private readonly renderTarget?: RenderTarget,
@@ -175,17 +153,13 @@ export class EffectComposer {
     this.insertPass(pass, this.passes.length);
   }
 
-  private pixelWidth(width = this.size.x): number {
-    return Math.max(1, Math.floor(width * this.pixelRatio));
-  }
-
-  private pixelHeight(height = this.size.y): number {
-    return Math.max(1, Math.floor(height * this.pixelRatio));
+  private pixelExtent(extent: number): number {
+    return Math.max(1, Math.floor(extent * this.pixelRatio));
   }
 
   insertPass(pass: Pass, index: number): void {
     this.passes.splice(index, 0, pass);
-    pass.setSize(this.pixelWidth(), this.pixelHeight());
+    pass.setSize(this.pixelExtent(this.size.x), this.pixelExtent(this.size.y));
   }
 
   removePass(pass: Pass): void {
@@ -197,8 +171,8 @@ export class EffectComposer {
     if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0)
       throw invalidError('EffectComposer.setSize');
     this.size.set(width, height);
-    const pw = this.pixelWidth(width);
-    const ph = this.pixelHeight(height);
+    const pw = this.pixelExtent(width),
+      ph = this.pixelExtent(height);
     this.buffers?.setSize(pw, ph);
     for (const pass of this.passes) pass.setSize(pw, ph);
   }
@@ -210,14 +184,12 @@ export class EffectComposer {
   }
 
   dispose(): void {
-    // The renderer owns GPU targets. As in Three, callers dispose their own passes.
     this.disposed = true;
     this.passes.length = 0;
     this.buffers?.dispose();
     this.buffers = undefined;
   }
 
-  /** r187 `readBuffer`: an offscreen composer's result, after `render`. */
   get readBuffer(): RenderTarget {
     return this.composerBuffers().read;
   }
@@ -233,7 +205,6 @@ export class EffectComposer {
     this.time = now;
     const first = this.passes.findIndex((pass) => pass.enabled);
     if (first < 0) throw unsupportedError('EffectComposer requires an enabled pass');
-    // Offscreen, every pass runs as r187 runs it and the result stays in readBuffer.
     if (!this.renderToScreen) {
       this.runPasses(first, this.passes.length, delta);
       return;
@@ -242,7 +213,6 @@ export class EffectComposer {
     const scene = this.passes[first];
     if (scene === undefined || last < 0)
       throw unsupportedError('EffectComposer requires an enabled scene pass and an OutputPass');
-    // A plain RenderPass leads a native frame; one with overrides draws for itself.
     const native = scene instanceof RenderPass && !renderPassOverrides(scene) ? scene : undefined;
     const { tail, post } = this.nativeTail(first, last, native);
     if (native !== undefined && tail === first + 1) {
@@ -258,12 +228,6 @@ export class EffectComposer {
     );
   }
 
-  /**
-   * The first pass of the native frame. Passes before it draw for themselves:
-   * a pass the frame cannot express, and any pass ahead of one in an order the
-   * frame does not have. Native ambient occlusion shades the scene the frame
-   * itself draws, so behind any other lead GTAOPass draws for itself too.
-   */
   private nativeTail(
     first: number,
     last: number,
@@ -293,24 +257,24 @@ export class EffectComposer {
   }
 
   private composerBuffers(): ComposerBuffers {
-    this.buffers ??= new ComposerBuffers(this.pixelWidth(), this.pixelHeight(), this.renderTarget);
+    this.buffers ??= new ComposerBuffers(
+      this.pixelExtent(this.size.x),
+      this.pixelExtent(this.size.y),
+      this.renderTarget,
+    );
     return this.buffers;
   }
 
-  /** Run passes `from..to` as r187 does, each into the composer's buffers. */
   private runPasses(from: number, to: number, delta: number): void {
     const buffers = this.composerBuffers();
     const { renderer } = this;
     const target = renderer.getRenderTarget();
-    // r187 passes restore the clear flags they change only when they return:
-    // a frame skipped while targets are prepared must leave them as they were.
     const { autoClear, autoClearColor, autoClearDepth, autoClearStencil } = renderer;
     try {
       for (let index = from; index < to; index++) {
         const pass = this.passes[index];
         if (!pass?.enabled) continue;
         pass.renderToScreen = false;
-        // The compatibility renderer stands in for r187's WebGLRenderer here.
         pass.render(renderer as never, buffers.write as never, buffers.read as never, delta, false);
         if (pass.needsSwap) buffers.swap();
       }
@@ -327,8 +291,6 @@ export class EffectComposer {
   ): ThreePostProcessing {
     let ao: ThreePostProcessing['ao'];
     let bloom: ThreePostProcessing['bloom'];
-    // Native order is AO, Bloom, linear fullscreen passes, the output transform,
-    // then display fullscreen passes; the composer order must agree with it.
     const fullscreen: ThreeFullscreenEntry[] = [];
     for (let i = first + 1; i < this.passes.length; i++) {
       const pass = this.passes[i];

@@ -23,19 +23,9 @@ import { writeFileAtomic } from '../filesystem-path.js';
 import { createDesktopRecordStore } from './desktop-storage.js';
 
 export { desktopDeviceFacts, validateDesktopStartup } from './desktop-configuration.js';
-export {
-  createNativeKernelDesktopHost,
-  type NativeKernelDesktopCanvas,
-  type NativeKernelDesktopHost,
-  type NativeKernelDesktopHostOptions,
-} from './desktop-native-host.js';
-export {
-  createForgeaxDesktopNativeRenderer,
-  ForgeaxDesktopNativeRenderer,
-  type ForgeaxDesktopNativeRendererOptions,
-} from './desktop-native-kernel.js';
-export { createDesktopRuntimePackCache } from './desktop-runtime-pack-cache.js';
-export { createDesktopFileStore } from './desktop-storage.js';
+export * from './desktop-native-host.js';
+export * from './desktop-native-kernel.js';
+export { createDesktopFileStore, createDesktopRuntimePackCache } from './desktop-storage.js';
 
 /** Submit authored Pack jobs through the installed game's Node Worker entry. */
 export function createDesktopRuntimePackTasks(url: string) {
@@ -111,12 +101,11 @@ async function readDesktopAsset(
     const match = range === undefined ? null : /^bytes=(\d+)-(\d*)$/.exec(range);
     const start = match === null ? 0 : Number(match[1]);
     const end = Math.min(info.size - 1, match?.[2] ? Number(match[2]) : info.size - 1);
-    if (range !== undefined && (match === null || !Number.isSafeInteger(start) || start > end)) {
+    if (range !== undefined && (match === null || !Number.isSafeInteger(start) || start > end))
       return new Response(null, {
         status: 416,
         headers: { 'Content-Range': `bytes */${info.size}` },
       });
-    }
     const length = end - start + 1;
     const headers = new Headers({ 'Content-Length': String(length), 'Accept-Ranges': 'bytes' });
     if (range !== undefined) headers.set('Content-Range', `bytes ${start}-${end}/${info.size}`);

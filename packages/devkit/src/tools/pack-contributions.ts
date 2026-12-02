@@ -75,9 +75,8 @@ function packOperationArgsSchema(
 
 const packAuthoringResultSchema: ToolSchema<PackAuthoringOperationResult> = {
   parse(value) {
-    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    if (value === null || typeof value !== 'object' || Array.isArray(value))
       return { ok: false, error: 'expected a Pack authoring result object' };
-    }
     return { ok: true, value: value as PackAuthoringOperationResult };
   },
   describe: '{"type":"object"}',

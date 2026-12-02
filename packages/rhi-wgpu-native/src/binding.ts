@@ -43,8 +43,11 @@ export interface NativeDevice {
   createQuerySet(descriptor: string): number;
   querySetDestroy(id: number): void;
   createBlas(descriptor: string): number;
+  prepareBlasCompaction?(id: number): boolean;
+  compactBlas?(id: number): number;
   createTlas(descriptor: string): number;
   finishEncoder(recording: string): number;
+  finishEncoderWithTlas?(recording: string, tlasData: Uint8Array): number;
   finishBundle(descriptor: string, recording: string): number;
   queueSubmit(ids: number[]): boolean;
   queueWriteBuffer(id: number, offset: number, data: Uint8Array): void;

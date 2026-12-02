@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
+import { groupMeshPrimitives } from '../mesh-primitives';
 import type { GltfDoc } from '../parse-gltf';
-import { deriveGltfShadowCapsules } from '../shadow-capsules';
+import { deriveGltfSkeletonGeometry } from '../skeleton-geometry';
+
+function deriveGltfShadowCapsules(doc: GltfDoc) {
+  return deriveGltfSkeletonGeometry(doc, groupMeshPrimitives(doc.meshes), new Map([[0, true]]));
+}
 
 function tube(rows = 12, around = 12, radius = 0.2) {
   const count = rows * around;
@@ -30,7 +35,16 @@ const skeleton = {
 function doc(meshes: readonly object[], skinIndex: number | null): GltfDoc {
   return {
     meshes: meshes.map((mesh) => ({ meshIndex: 0, ...mesh })),
-    nodes: [{ meshIndex: 0, skinIndex }],
+    nodes: [
+      {
+        meshIndex: 0,
+        skinIndex,
+        name: 'mesh',
+        children: [],
+        transform: { translation: [0, 0, 0], scale: [1, 1, 1], rotation: [0, 0, 0, 1] },
+      },
+    ],
+    animationClips: [],
     skeletons: [skeleton],
   } as unknown as GltfDoc;
 }

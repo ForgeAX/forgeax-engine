@@ -31,123 +31,218 @@ impl std::fmt::Display for NativeKernelError {
 
 impl std::error::Error for NativeKernelError {}
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NativeSubmeshDesc {
-    pub first_index: u32,
-    pub index_count: u32,
-    pub base_vertex: i32,
-    pub first_vertex: u32,
-    pub vertex_count: u32,
+mod wire_descriptors {
+    use serde::Deserialize;
+
+    fn default_queue() -> u16 {
+        2000
+    }
+
+    fn default_one() -> u32 {
+        1
+    }
+
+    #[derive(Debug, Clone, Copy, Default, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsSubmeshDesc {
+        #[serde(default)]
+        pub first_index: u32,
+        #[serde(default)]
+        pub index_count: u32,
+        #[serde(default)]
+        pub base_vertex: i32,
+        #[serde(default)]
+        pub first_vertex: u32,
+        #[serde(default)]
+        pub vertex_count: u32,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsMeshDesc {
+        pub vertex_layout_id: u32,
+        pub vertex_count: u32,
+        pub index_count: u32,
+        #[serde(default)]
+        pub is_uint32_index: bool,
+        #[serde(default)]
+        pub topology: u8,
+        #[serde(default)]
+        pub submeshes: Vec<JsSubmeshDesc>,
+        pub label: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsTextureDesc {
+        pub width: u32,
+        pub height: u32,
+        #[serde(rename = "format")]
+        pub format_code: u8,
+        #[serde(default)]
+        pub usage: u32,
+        #[serde(default = "default_one")]
+        pub mip_level_count: u32,
+        #[serde(default = "default_one")]
+        pub array_layer_count: u32,
+        #[serde(default = "default_one")]
+        pub sample_count: u32,
+        pub label: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsBufferDesc {
+        pub size: u32,
+        pub usage: u32,
+        pub label: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Default, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsSamplerDesc {
+        pub mag_filter: Option<String>,
+        pub min_filter: Option<String>,
+        pub mipmap_filter: Option<String>,
+        pub address_mode_u: Option<String>,
+        pub address_mode_v: Option<String>,
+        pub address_mode_w: Option<String>,
+        pub compare: Option<String>,
+        pub label: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsVertexAttribute {
+        pub format: String,
+        pub offset: u64,
+        pub shader_location: u32,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsVertexBufferLayout {
+        pub array_stride: u64,
+        pub step_mode: Option<String>,
+        pub attributes: Vec<JsVertexAttribute>,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsBlendComponent {
+        #[serde(default)]
+        pub operation: Option<String>,
+        #[serde(default)]
+        pub src_factor: Option<String>,
+        #[serde(default)]
+        pub dst_factor: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsBlendState {
+        pub color: JsBlendComponent,
+        pub alpha: JsBlendComponent,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsColorTargetDesc {
+        pub format: String,
+        #[serde(default)]
+        pub blend_mode: Option<String>,
+        #[serde(default)]
+        pub blend_state: Option<JsBlendState>,
+        #[serde(default)]
+        pub write_mask: Option<u32>,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsDepthStencilDesc {
+        pub format: String,
+        #[serde(default)]
+        pub depth_write_enabled: Option<bool>,
+        #[serde(default)]
+        pub depth_compare: Option<String>,
+        #[serde(default)]
+        pub depth_bias: Option<i32>,
+        #[serde(default)]
+        pub depth_bias_slope_scale: Option<f32>,
+        #[serde(default)]
+        pub depth_bias_clamp: Option<f32>,
+    }
+
+    #[derive(Debug, Clone, Default, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsShaderProgramDesc {
+        pub code: String,
+        pub vertex_entry_point: Option<String>,
+        pub fragment_entry_point: Option<String>,
+        pub compute_entry_point: Option<String>,
+        pub layout_family_id: u32,
+        #[serde(default)]
+        pub vertex_buffer_layouts: Vec<JsVertexBufferLayout>,
+        #[serde(default)]
+        pub color_formats: Vec<String>,
+        #[serde(default)]
+        pub color_targets: Vec<JsColorTargetDesc>,
+        pub depth_format: Option<String>,
+        #[serde(default)]
+        pub depth_stencil: Option<JsDepthStencilDesc>,
+        #[serde(default = "default_one")]
+        pub sample_count: u32,
+        #[serde(default)]
+        pub blend_mode: Option<String>,
+        #[serde(default)]
+        pub blend_state: Option<JsBlendState>,
+        #[serde(default)]
+        pub cull_mode: Option<String>,
+        #[serde(default)]
+        pub front_face: Option<String>,
+        #[serde(default)]
+        pub primitive_topology: Option<String>,
+        pub label: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsMaterialDesc {
+        pub shader_program_id: u32,
+        pub layout_family_id: u32,
+        pub render_state_bits: u32,
+        #[serde(default)]
+        pub variant_flags: u32,
+        #[serde(default = "default_queue")]
+        pub queue: u16,
+        #[serde(default)]
+        pub base_color_texture_id: Option<u32>,
+        #[serde(default)]
+        pub normal_texture_id: Option<u32>,
+        #[serde(default)]
+        pub metallic_roughness_texture_id: Option<u32>,
+        #[serde(default)]
+        pub emissive_texture_id: Option<u32>,
+        #[serde(default)]
+        pub occlusion_texture_id: Option<u32>,
+        #[serde(default)]
+        pub sampler_id: Option<u32>,
+        #[serde(default)]
+        pub dynamic_texture_ids: Vec<u32>,
+        pub label: Option<String>,
+    }
 }
 
-#[derive(Debug, Clone)]
-pub struct NativeMeshDesc {
-    pub vertex_layout_id: u32,
-    pub vertex_count: u32,
-    pub index_count: u32,
-    pub is_uint32_index: bool,
-    pub topology: u8,
-    pub submeshes: Vec<NativeSubmeshDesc>,
-    pub label: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct NativeTextureDesc {
-    pub width: u32,
-    pub height: u32,
-    pub format_code: u8,
-    pub usage: u32,
-    pub mip_level_count: u32,
-    pub array_layer_count: u32,
-    pub sample_count: u32,
-    pub label: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct NativeBufferDesc {
-    pub size: u32,
-    pub usage: u32,
-    pub label: Option<String>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct NativeSamplerDesc {
-    pub mag_filter: Option<String>,
-    pub min_filter: Option<String>,
-    pub mipmap_filter: Option<String>,
-    pub address_mode_u: Option<String>,
-    pub address_mode_v: Option<String>,
-    pub address_mode_w: Option<String>,
-    pub compare: Option<String>,
-    pub label: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct NativeVertexAttribute {
-    pub format: String,
-    pub offset: u64,
-    pub shader_location: u32,
-}
-
-#[derive(Debug, Clone)]
-pub struct NativeVertexBufferLayout {
-    pub array_stride: u64,
-    pub step_mode: Option<String>,
-    pub attributes: Vec<NativeVertexAttribute>,
-}
-
-#[derive(Debug, Clone)]
-pub struct NativeColorTargetDesc {
-    pub format: String,
-    pub blend_mode: Option<String>,
-    pub write_mask: Option<u32>,
-}
-
-#[derive(Debug, Clone)]
-pub struct NativeDepthStencilDesc {
-    pub format: String,
-    pub depth_write_enabled: Option<bool>,
-    pub depth_compare: Option<String>,
-    pub depth_bias: Option<i32>,
-    pub depth_bias_slope_scale: Option<f32>,
-    pub depth_bias_clamp: Option<f32>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct NativeShaderProgramDesc {
-    pub code: String,
-    pub vertex_entry_point: Option<String>,
-    pub fragment_entry_point: Option<String>,
-    pub compute_entry_point: Option<String>,
-    pub layout_family_id: u32,
-    pub vertex_buffer_layouts: Vec<NativeVertexBufferLayout>,
-    pub color_formats: Vec<String>,
-    pub color_targets: Vec<NativeColorTargetDesc>,
-    pub depth_format: Option<String>,
-    pub depth_stencil: Option<NativeDepthStencilDesc>,
-    pub sample_count: u32,
-    pub blend_mode: Option<String>,
-    pub cull_mode: Option<String>,
-    pub front_face: Option<String>,
-    pub primitive_topology: Option<String>,
-    pub label: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct NativeMaterialDesc {
-    pub shader_program_id: u32,
-    pub layout_family_id: u32,
-    pub render_state_bits: u32,
-    pub variant_flags: u32,
-    pub queue: u16,
-    pub base_color_texture_id: Option<u32>,
-    pub normal_texture_id: Option<u32>,
-    pub metallic_roughness_texture_id: Option<u32>,
-    pub emissive_texture_id: Option<u32>,
-    pub occlusion_texture_id: Option<u32>,
-    pub sampler_id: Option<u32>,
-    pub label: Option<String>,
-}
+// The JS wire names also appear in serde validation errors. Native callers use the same values.
+pub use wire_descriptors::{
+    JsBlendComponent as NativeBlendComponent, JsBlendState as NativeBlendState,
+    JsBufferDesc as NativeBufferDesc, JsColorTargetDesc as NativeColorTargetDesc,
+    JsDepthStencilDesc as NativeDepthStencilDesc, JsMaterialDesc as NativeMaterialDesc,
+    JsMeshDesc as NativeMeshDesc, JsSamplerDesc as NativeSamplerDesc,
+    JsShaderProgramDesc as NativeShaderProgramDesc, JsSubmeshDesc as NativeSubmeshDesc,
+    JsTextureDesc as NativeTextureDesc, JsVertexAttribute as NativeVertexAttribute,
+    JsVertexBufferLayout as NativeVertexBufferLayout,
+};
 
 #[derive(Debug, Clone)]
 pub struct NativeCullRequest {
@@ -317,6 +412,21 @@ pub fn format_to_webgpu_str(format: wgpu::TextureFormat) -> &'static str {
         wgpu::TextureFormat::Rg16Float => "rg16float",
         wgpu::TextureFormat::R32Float => "r32float",
         wgpu::TextureFormat::Rg32Float => "rg32float",
+        wgpu::TextureFormat::Bc7RgbaUnorm => "bc7-rgba-unorm",
+        wgpu::TextureFormat::Bc7RgbaUnormSrgb => "bc7-rgba-unorm-srgb",
+        wgpu::TextureFormat::Bc6hRgbUfloat => "bc6h-rgb-ufloat",
+        wgpu::TextureFormat::Bc5RgUnorm => "bc5-rg-unorm",
+        wgpu::TextureFormat::Bc4RUnorm => "bc4-r-unorm",
+        wgpu::TextureFormat::Etc2Rgb8Unorm => "etc2-rgb8unorm",
+        wgpu::TextureFormat::Etc2Rgb8UnormSrgb => "etc2-rgb8unorm-srgb",
+        wgpu::TextureFormat::Etc2Rgba8Unorm => "etc2-rgba8unorm",
+        wgpu::TextureFormat::Etc2Rgba8UnormSrgb => "etc2-rgba8unorm-srgb",
+        wgpu::TextureFormat::EacRg11Unorm => "eac-rg11unorm",
+        wgpu::TextureFormat::Astc {
+            channel: wgpu::AstcChannel::UnormSrgb,
+            ..
+        } => "astc-4x4-unorm-srgb",
+        wgpu::TextureFormat::Astc { .. } => "astc-4x4-unorm",
         _ => "rgba8unorm",
     }
 }
@@ -356,12 +466,26 @@ pub fn parse_vertex_format(name: &str) -> wgpu::VertexFormat {
         "sint32x2" => wgpu::VertexFormat::Sint32x2,
         "sint32x3" => wgpu::VertexFormat::Sint32x3,
         "sint32x4" => wgpu::VertexFormat::Sint32x4,
-        "unorm8x4" => wgpu::VertexFormat::Unorm8x4,
+        "uint8x2" => wgpu::VertexFormat::Uint8x2,
         "uint8x4" => wgpu::VertexFormat::Uint8x4,
+        "sint8x2" => wgpu::VertexFormat::Sint8x2,
+        "sint8x4" => wgpu::VertexFormat::Sint8x4,
+        "unorm8x2" => wgpu::VertexFormat::Unorm8x2,
+        "unorm8x4" => wgpu::VertexFormat::Unorm8x4,
+        "snorm8x2" => wgpu::VertexFormat::Snorm8x2,
+        "snorm8x4" => wgpu::VertexFormat::Snorm8x4,
+        "uint16x2" => wgpu::VertexFormat::Uint16x2,
+        "uint16x4" => wgpu::VertexFormat::Uint16x4,
+        "sint16x2" => wgpu::VertexFormat::Sint16x2,
+        "sint16x4" => wgpu::VertexFormat::Sint16x4,
         "unorm16x2" => wgpu::VertexFormat::Unorm16x2,
         "unorm16x4" => wgpu::VertexFormat::Unorm16x4,
+        "snorm16x2" => wgpu::VertexFormat::Snorm16x2,
+        "snorm16x4" => wgpu::VertexFormat::Snorm16x4,
         "float16x2" => wgpu::VertexFormat::Float16x2,
         "float16x4" => wgpu::VertexFormat::Float16x4,
+        "unorm10-10-10-2" => wgpu::VertexFormat::Unorm10_10_10_2,
+        "unorm8x4-bgra" => wgpu::VertexFormat::Unorm8x4Bgra,
         _ => wgpu::VertexFormat::Float32x3,
     }
 }

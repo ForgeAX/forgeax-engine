@@ -1,5 +1,9 @@
+import { RenderGraphBuilder } from '@forgeax/engine-render-graph';
 import type { DeviceCapabilities, DeviceLimits } from '@forgeax/engine-rhi';
-import { describe, expect, it } from 'vitest';
+import { ok } from '@forgeax/engine-types';
+import { describe, expect, it, vi } from 'vitest';
+import { DeviceScope } from '../../device/device-scope';
+import { createRenderPipelineTarget, type RenderPipelineFrame } from '../../render-pipeline';
 import {
   defaultViewportOutputInspection,
   isViewportOutputMode,
@@ -215,4 +219,71 @@ describe('viewport output extension contract and resolution', () => {
     expect(overviewNoAo.caveats).toContain('roughness-includes-specular-aa');
     expect(overviewNoAo.caveats).toContain('forward-only-omitted');
   });
+});
+
+it('retries the new lighting views after a physical bind-group allocation fails', () => {
+  const graph = new RenderGraphBuilder<RenderPipelineFrame>();
+  const target = (name: string) =>
+    createRenderPipelineTarget(graph, name, {
+      format: 'rgba16float',
+      size: { width: 2, height: 2 },
+    }).unwrap();
+  const draws: object[] = [];
+  let view = { version: 1 };
+  let rejectGroup = false;
+  let groupAttempts = 0;
+  const created = () => ok({});
+  const device = {
+    createBindGroupLayout: created,
+    createPipelineLayout: created,
+    createRenderPipeline: created,
+    createBuffer: created,
+    createBindGroup() {
+      groupAttempts++;
+      if (rejectGroup) throw new Error('injected group failure');
+      return ok({ view });
+    },
+    queue: { writeBuffer() {} },
+  };
+  const frame = {
+    runtime: {
+      device,
+      deviceScope: DeviceScope.create(1, 'viewport'),
+      shaderModuleFactory: { createShaderModule: created },
+    },
+  };
+  const encoder = {
+    setPipeline() {},
+    setBindGroup(_index: number, group: object) {
+      draws.push(group);
+    },
+    draw() {},
+  };
+  const resources = { textureView: () => ok(view) };
+  const register = vi.spyOn(graph, 'addRasterPass');
+  createViewportOutputExtension('lighting-only')
+    .addLightingOnlyOverridePass(graph, {
+      compact: true,
+      normalRoughness: target('normalRoughness'),
+      albedoMetallic: target('albedoMetallic'),
+      dielectricSpecular: target('dielectricSpecular'),
+      scene: target('scene'),
+      outScene: target('outScene'),
+      outAlbedoMetallic: target('outAlbedoMetallic'),
+      outDielectricSpecular: target('outDielectricSpecular'),
+    })
+    .unwrap();
+  const encode = register.mock.calls[0]?.[1].encodeDirect;
+  if (!encode) throw new Error('missing lighting-only pass');
+  const draw = () => encode(encoder as never, frame as never, resources as never);
+  draw();
+  view = { version: 2 };
+  rejectGroup = true;
+  expect(draw).toThrow('injected group failure');
+  rejectGroup = false;
+  draw();
+  draw();
+  expect(groupAttempts).toBe(3);
+  expect(draws[1]).toEqual({ view });
+  expect(draws[2]).toBe(draws[1]);
 });

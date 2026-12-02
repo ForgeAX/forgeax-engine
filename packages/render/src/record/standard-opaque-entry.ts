@@ -74,42 +74,6 @@ export function declaredFragmentEntry(
 
 /** Forward prepass entry that writes the Standard surface-data outputs. */
 export const SURFACE_DATA_FRAGMENT_ENTRY = 'fs_ao_input';
-const SURFACE_DATA_MSAA_FRAGMENT_ENTRY = 'fs_ao_input_msaa';
-const surfaceDataByProgram = new WeakMap<MaterialShaderProgram, number>();
-
-/**
- * Whether a draw of `materialShaderId` cannot serve the surface-data prepass
- * entry. Built-in Standard / Unlit programs and cooked Surfaces declare it;
- * hand-written WGSL that does not stays out of the prepass and is shaded by
- * the main pass over the seeded depth (UE DepthRendering.cpp: a material
- * without a depth-only path is rendered by the base pass).
- */
-export function lacksSurfaceDataEntry(
-  fragmentEntry: string | undefined,
-  materialShaderId: string | undefined,
-  program: MaterialShaderProgram | undefined,
-  builtIn: boolean,
-): boolean {
-  const bit =
-    fragmentEntry === SURFACE_DATA_FRAGMENT_ENTRY
-      ? 1
-      : fragmentEntry === SURFACE_DATA_MSAA_FRAGMENT_ENTRY
-        ? 2
-        : 0;
-  if (bit === 0) return false;
-  if (program === undefined) return !builtIn && materialShaderId !== undefined;
-  if (program.entryPoints !== undefined)
-    return findMaterialShaderEntry(program.entryPoints, fragmentEntry, 'fragment') === undefined;
-  let mask = surfaceDataByProgram.get(program);
-  if (mask === undefined) {
-    mask =
-      Number(program.source.includes(`fn ${SURFACE_DATA_FRAGMENT_ENTRY}(`)) |
-      (Number(program.source.includes(`fn ${SURFACE_DATA_MSAA_FRAGMENT_ENTRY}(`)) << 1);
-    surfaceDataByProgram.set(program, mask);
-  }
-  return (mask & bit) === 0;
-}
-
 /** A screen receiver overrides only the ordinary Standard entry, never authored shading. */
 export function selectStandardForwardScreenEntry(
   requested: string | undefined,

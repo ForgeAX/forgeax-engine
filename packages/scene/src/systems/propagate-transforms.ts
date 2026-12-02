@@ -21,8 +21,7 @@ import {
 } from '@forgeax/engine-ecs/internal';
 import { type RemovedComponentsCursor, worldRead } from '@forgeax/engine-ecs/world-read';
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { ChildOf } from '../components/child-of';
-import { Children } from '../components/children';
+import { ChildOf, Children } from '../components/children';
 import { GlobalTransform, Transform, TransformTreeChanged } from '../components/transform';
 import { SceneError } from '../errors';
 import { publishPresentationTransforms, registerTransformInterpolation } from '../presentation';
@@ -52,25 +51,7 @@ export interface TransformPropagationTrace {
 
 let propagationTrace: TransformPropagationTrace | undefined;
 
-export function beginTransformPropagationTrace(): void {
-  propagationTrace = {
-    hierarchyRootInvocations: 0,
-    hierarchyRootCursorReuses: 0,
-    hierarchyRootCursorAllocations: 0,
-    hierarchyEntityLookups: 0,
-    hierarchyRowsEvaluated: 0,
-    hierarchyEdgesVisited: 0,
-    hierarchyPublishedRows: 0,
-    hierarchyPublishedRuns: 0,
-    hierarchyResidualParentProbes: 0,
-    flatStructuralRootRows: 0,
-  };
-}
-
-export function endTransformPropagationTrace(): TransformPropagationTrace {
-  const trace = propagationTrace;
-  propagationTrace = undefined;
-  if (trace !== undefined) return trace;
+function emptyPropagationTrace(): TransformPropagationTrace {
   return {
     hierarchyRootInvocations: 0,
     hierarchyRootCursorReuses: 0,
@@ -85,12 +66,34 @@ export function endTransformPropagationTrace(): TransformPropagationTrace {
   };
 }
 
+export function beginTransformPropagationTrace(): void {
+  propagationTrace = emptyPropagationTrace();
+}
+
+export function endTransformPropagationTrace(): TransformPropagationTrace {
+  const trace = propagationTrace;
+  propagationTrace = undefined;
+  return trace ?? emptyPropagationTrace();
+}
+
+function growTypedArray<T extends Float64Array | Int32Array | Uint8Array>(
+  Ctor: { new (length: number): T },
+  prev: T,
+  capacity: number,
+): T {
+  const next = new Ctor(capacity);
+  next.set(prev);
+  return next;
+}
+
 // Grow the walk stamps to cover `slot` and mark it with this walk.
 function stampWalk(scratch: Scratch, slot: number, walkId: number): void {
   if (slot >= scratch.walkStamp.length) {
-    const grown = new Int32Array(Math.max(slot + 1, scratch.walkStamp.length * 2));
-    grown.set(scratch.walkStamp);
-    scratch.walkStamp = grown;
+    scratch.walkStamp = growTypedArray(
+      Int32Array,
+      scratch.walkStamp,
+      Math.max(slot + 1, scratch.walkStamp.length * 2),
+    );
   }
   scratch.walkStamp[slot] = walkId;
 }
@@ -150,9 +153,7 @@ class VisitOrder {
     // The query count normally covers the complete forest, including its roots.
     if (at === this.changed.length) {
       const capacity = Math.max(1, at * 2);
-      const rows = new Int32Array(capacity * 3);
-      rows.set(this.rows);
-      this.rows = rows;
+      this.rows = growTypedArray(Int32Array, this.rows, capacity * 3);
       this.changed = new Uint8Array(capacity);
     }
     const base = at * 3;
@@ -355,28 +356,26 @@ function ensureQueries(world: World, scratch: Scratch): Result<void, SceneError>
   return ok(undefined);
 }
 
+function firstSpanEntity(query: MissingGlobalQuery): EntityHandle | undefined {
+  for (const span of query.spans().unwrap()) {
+    if (span.length > 0) return span.entities[0] as EntityHandle;
+  }
+  return undefined;
+}
+
 function validateTransformPairs(world: World, scratch: Scratch): Result<void, SceneError> {
   const queryResult = ensureQueries(world, scratch);
   if (!queryResult.ok) return queryResult;
-  const missingGlobal = scratch.missingGlobalQuery;
-  const missingTransform = scratch.missingTransformQuery;
-  if (missingGlobal === undefined || missingTransform === undefined) {
+  const { missingGlobalQuery, missingTransformQuery } = scratch;
+  if (missingGlobalQuery === undefined || missingTransformQuery === undefined) {
     return pairError(0 as EntityHandle, 'valid Transform and GlobalTransform pair queries');
   }
-  for (const span of missingGlobal.spans().unwrap()) {
-    if (span.length > 0)
-      return pairError(
-        span.entities[0] as EntityHandle,
-        'each Transform entity to carry a GlobalTransform pair',
-      );
-  }
-  for (const span of missingTransform.spans().unwrap()) {
-    if (span.length > 0)
-      return pairError(
-        span.entities[0] as EntityHandle,
-        'each GlobalTransform entity to carry a Transform pair',
-      );
-  }
+  const noGlobal = firstSpanEntity(missingGlobalQuery);
+  if (noGlobal !== undefined)
+    return pairError(noGlobal, 'each Transform entity to carry a GlobalTransform pair');
+  const noTransform = firstSpanEntity(missingTransformQuery);
+  if (noTransform !== undefined)
+    return pairError(noTransform, 'each GlobalTransform entity to carry a Transform pair');
   return ok(undefined);
 }
 
@@ -977,12 +976,24 @@ function readRunInputs(world: World, scratch: Scratch): Result<void, SceneError>
 
 function setDetachedFlag(scratch: Scratch, slot: number, flag: 1 | 2): void {
   if (slot >= scratch.detachedFlags.length) {
-    const grown = new Uint8Array(Math.max(slot + 1, scratch.detachedFlags.length * 2));
-    grown.set(scratch.detachedFlags);
-    scratch.detachedFlags = grown;
+    scratch.detachedFlags = growTypedArray(
+      Uint8Array,
+      scratch.detachedFlags,
+      Math.max(slot + 1, scratch.detachedFlags.length * 2),
+    );
   }
   scratch.detachedFlags[slot] = flag;
   scratch.detachedSlots.push(slot);
+}
+
+function reserveTreeEpoch(
+  lookup: EntityLookup,
+  current: number,
+  bindingIndex: number,
+): Result<number, SceneError> {
+  if (current !== 0) return ok(current);
+  const reserved = lookup.nextEpoch();
+  return reserved.ok ? reserved : err(derivedWriteError(reserved.error, bindingIndex));
 }
 
 /** Flag every root once; the walk then enters each listed child. */
@@ -994,11 +1005,9 @@ function flagAllRoots(scratch: Scratch): SceneError | undefined {
       if (!lookup.get(span.entities[row] as EntityHandle)) continue;
       if (lookup.columns.changed[0] === undefined || lookup.columns.changed[3] === undefined)
         continue;
-      if (epoch === 0) {
-        const reserved = lookup.nextEpoch();
-        if (!reserved.ok) return derivedWriteError(reserved.error, -1);
-        epoch = reserved.value;
-      }
+      const reserved = reserveTreeEpoch(lookup, epoch, -1);
+      if (!reserved.ok) return reserved.error;
+      epoch = reserved.value;
       lookup.markChanged(0, epoch);
     }
   }
@@ -1129,14 +1138,12 @@ function markDirtyTrees(
         break;
       }
       if (changed > since && !((columns.added[0]?.[row] as number) > since)) break;
-      if (epoch === 0) {
-        const reserved = lookup.nextEpoch();
-        if (!reserved.ok) {
-          failure = derivedWriteError(reserved.error, -1);
-          return false;
-        }
-        epoch = reserved.value;
+      const reserved = reserveTreeEpoch(lookup, epoch, -1);
+      if (!reserved.ok) {
+        failure = reserved.error;
+        return false;
       }
+      epoch = reserved.value;
       lookup.markChanged(0, epoch);
       stampWalk(scratch, slot, walkId);
       steps += 1;
@@ -1227,21 +1234,23 @@ function markDirtyTrees(
 function growHierarchyStack(scratch: Scratch, needed: number): void {
   if (needed <= scratch.hierarchyStackRows.length) return;
   const capacity = Math.max(needed, scratch.hierarchyStackRows.length * 2);
-  const entities = new Float64Array(capacity);
-  entities.set(scratch.hierarchyStackEntities);
-  const bindings = new Int32Array(capacity);
-  bindings.set(scratch.hierarchyStackBindings);
-  const rows = new Int32Array(capacity);
-  rows.set(scratch.hierarchyStackRows);
-  const changed = new Uint8Array(capacity);
-  changed.set(scratch.hierarchyStackChanged);
-  scratch.hierarchyStackEntities = entities;
-  scratch.hierarchyStackBindings = bindings;
-  scratch.hierarchyStackRows = rows;
-  scratch.hierarchyStackChanged = changed;
-  const order = new Int32Array(capacity);
-  order.set(scratch.hierarchyStackOrder);
-  scratch.hierarchyStackOrder = order;
+  scratch.hierarchyStackEntities = growTypedArray(
+    Float64Array,
+    scratch.hierarchyStackEntities,
+    capacity,
+  );
+  scratch.hierarchyStackBindings = growTypedArray(
+    Int32Array,
+    scratch.hierarchyStackBindings,
+    capacity,
+  );
+  scratch.hierarchyStackRows = growTypedArray(Int32Array, scratch.hierarchyStackRows, capacity);
+  scratch.hierarchyStackChanged = growTypedArray(
+    Uint8Array,
+    scratch.hierarchyStackChanged,
+    capacity,
+  );
+  scratch.hierarchyStackOrder = growTypedArray(Int32Array, scratch.hierarchyStackOrder, capacity);
 }
 
 /** A row's own Transform, ChildOf, Children or GlobalTransform changed since `since`. */
@@ -1572,6 +1581,18 @@ export const PropagateTransformsFixed: System<readonly []> = defineSystem({
   },
 });
 
+function releaseRegistrationLease(world: World): void {
+  const lease = REGISTRATION_LEASES.get(world);
+  if (lease === undefined) return;
+  lease.refs -= 1;
+  if (lease.refs !== 0) return;
+  lease.releasePresentation();
+  world.removeSystem(FixedUpdate, PropagateTransformsFixed);
+  world.removeSystem(Update, PropagateTransforms);
+  REGISTRATION_LEASES.delete(world);
+  releaseScratch(world);
+}
+
 export function registerPropagateTransforms(
   world: World,
   options: { before?: import('@forgeax/engine-ecs').SystemOrderReference } = {},
@@ -1579,46 +1600,26 @@ export function registerPropagateTransforms(
   const existing = REGISTRATION_LEASES.get(world);
   if (existing !== undefined) {
     existing.refs += 1;
-    let active = true;
-    return () => {
-      if (!active) return;
-      active = false;
-      existing.refs -= 1;
-      if (existing.refs === 0) {
-        existing.releasePresentation();
-        world.removeSystem(FixedUpdate, PropagateTransformsFixed);
-        world.removeSystem(Update, PropagateTransforms);
-        REGISTRATION_LEASES.delete(world);
-        releaseScratch(world);
-      }
-    };
+  } else {
+    world.addSystems(Update, TransformSet, [PropagateTransforms]).unwrap();
+    if (options.before !== undefined)
+      world
+        .replaceSystem(Update, PropagateTransforms, {
+          ...PropagateTransforms,
+          before: [options.before],
+        })
+        .unwrap();
+    world.addSystems(FixedUpdate, TransformFixedSet, [PropagateTransformsFixed]).unwrap();
+    REGISTRATION_LEASES.set(world, {
+      refs: 1,
+      releasePresentation: registerTransformInterpolation(world),
+    });
   }
-  world.addSystems(Update, TransformSet, [PropagateTransforms]).unwrap();
-  if (options.before !== undefined)
-    world
-      .replaceSystem(Update, PropagateTransforms, {
-        ...PropagateTransforms,
-        before: [options.before],
-      })
-      .unwrap();
-  world.addSystems(FixedUpdate, TransformFixedSet, [PropagateTransformsFixed]).unwrap();
-  REGISTRATION_LEASES.set(world, {
-    refs: 1,
-    releasePresentation: registerTransformInterpolation(world),
-  });
   let active = true;
   return () => {
     if (!active) return;
     active = false;
-    const lease = REGISTRATION_LEASES.get(world);
-    if (lease === undefined) return;
-    lease.refs -= 1;
-    if (lease.refs !== 0) return;
-    lease.releasePresentation();
-    world.removeSystem(FixedUpdate, PropagateTransformsFixed);
-    world.removeSystem(Update, PropagateTransforms);
-    REGISTRATION_LEASES.delete(world);
-    releaseScratch(world);
+    releaseRegistrationLease(world);
   };
 }
 
@@ -1637,14 +1638,12 @@ function markReenabledTransforms(world: World, scratch: Scratch): Result<number,
       lookup.columns.changed[5] !== undefined
     )
       return;
-    if (epoch === 0) {
-      const reserved = lookup.nextEpoch();
-      if (!reserved.ok) {
-        failure = derivedWriteError(reserved.error, entity);
-        return;
-      }
-      epoch = reserved.value;
+    const reserved = reserveTreeEpoch(lookup, epoch, entity);
+    if (!reserved.ok) {
+      failure = reserved.error;
+      return;
     }
+    epoch = reserved.value;
     lookup.markChanged(0, epoch);
     scratch.reenabled.push(entity);
   });

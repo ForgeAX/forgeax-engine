@@ -1,7 +1,7 @@
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { defineSystem, Update } from '@forgeax/engine/ecs';
 import { INPUT_SNAPSHOT_RESOURCE_KEY } from '@forgeax/engine/input';
-import { captureModels, decodeSnapshot, model } from '@forgeax/engine/modeling';
+import { captureModels, decodeSnapshot, loadModelingKernel, model } from '@forgeax/engine/modeling';
 import { MeshFilter, MeshRenderer } from '@forgeax/engine/render';
 import type { AssetHandle, MeshAsset } from '@forgeax/engine/types';
 // Case C-105 (Modeling Studio) is the acceptance asset; the player replays its build.
@@ -71,6 +71,7 @@ export default defineFeature({
   expect:
     'ON: the body grows step by step, looping; the caption names the step, the operation and its label. OFF: the final car body with red paint, dark glass, trim-lined wheel arches and four black wheels.',
   async setup({ world, hud }) {
+    await loadModelingKernel();
     const sceneAssets = world.assets;
     if (!(sceneAssets instanceof AssetRegistry))
       throw new Error('Scene requires its runtime asset owner');

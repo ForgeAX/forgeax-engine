@@ -74,10 +74,12 @@ export function addTargetCoveragePass(
     colorTargets: [target.coverage],
     depth: target.depth,
     selector: COLOR_PASS_SELECTOR,
-    // Coverage is a generic Standard raster producer. Surface medium pixels
-    // are owned by the later paired nearest/color passes and have no raw-depth
-    // input at this point, so keep this attachment on the opaque lane.
-    recordMode: 'opaque',
+    // Coverage owns a freshly cleared depth attachment, so it must write and
+    // test depth like standard-depth-velocity; otherwise later opaque draws
+    // overwrite closer surfaces in draw order. Surface medium pixels are owned
+    // by the later paired nearest/color passes and have no raw-depth input yet.
+    recordMode: 'opaque-depth',
+    fragmentEntryPoint: 'fs_temporal_depth',
     passKind: 'temporal',
     clearColor: [0, 0, -1, 3],
     depthLoadOp: 'clear',

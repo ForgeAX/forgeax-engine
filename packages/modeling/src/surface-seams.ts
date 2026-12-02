@@ -1,12 +1,20 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { maxOf, minOf, pushAll } from './arrays';
 import type { Region2, Shape2 } from './compute/region-ts';
 import { hypot2 } from './dmath';
-import { type ModelingError, modelingError } from './errors';
+import { failedPrecondition, type ModelingError } from './errors';
 import { dot, length, sub, type Tuple3 } from './geom';
 import type { EditMesh } from './mesh';
-import { curveDerivatives, type NurbsCurve, surfaceDerivatives, surfacePoint } from './nurbs';
-import type { PatchSide } from './nurbs-surface';
+import { indexRoot } from './mesh-topology';
+import { pointSegmentDistance3 as segmentDistance } from './model-helpers';
+import {
+  curveDerivatives,
+  curvePoint,
+  type NurbsCurve,
+  surfaceDerivatives,
+  surfacePoint,
+} from './nurbs';
+import { PATCH_SIDES, type PatchSide } from './nurbs-surface';
 import type { Point2 } from './primitives';
 import { region2d } from './region2d';
 import type { Patch } from './surface';
@@ -27,10 +35,6 @@ import type { SurfaceSeam } from './surface-quality';
  * crossings exactly), emitting them with the band's vertex ids.
  */
 
-type Side = 's0' | 's1' | 't0' | 't1';
-const SIDES: readonly Side[] = ['s0', 's1', 't0', 't1'];
-const PUBLIC_SIDE: Readonly<Record<Side, PatchSide>> = { s0: 'u0', s1: 'u1', t0: 'v0', t1: 'v1' };
-const OWN_SIDE: Readonly<Record<PatchSide, Side>> = { u0: 's0', u1: 's1', v0: 't0', v1: 't1' };
 /** Two side parameters closer than this are one isoparm. */
 const SAME = 1e-9;
 
@@ -43,19 +47,12 @@ export function at(patch: Patch, s: number, t: number): Tuple3 {
 }
 
 /** The domain point of a side parameter. */
-function sidePoint(side: Side, x: number): Point2 {
-  return side === 's0' ? [0, x] : side === 's1' ? [1, x] : side === 't0' ? [x, 0] : [x, 1];
+export function unitSidePoint(side: PatchSide, x: number): Point2 {
+  return side === 'u0' ? [0, x] : side === 'u1' ? [1, x] : side === 'v0' ? [x, 0] : [x, 1];
 }
 
 function atClamped(patch: Patch, p: Point2): Tuple3 {
   return at(patch, Math.min(1, Math.max(0, p[0])), Math.min(1, Math.max(0, p[1])));
-}
-
-function segmentDistance(p: Tuple3, a: Tuple3, b: Tuple3): number {
-  const ab = sub(b, a);
-  const len2 = dot(ab, ab);
-  const t = len2 === 0 ? 0 : Math.max(0, Math.min(1, dot(sub(p, a), ab) / len2));
-  return length(sub(p, [a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + ab[2] * t]));
 }
 
 /** The domain point of patch `face` closest to `q` (Gauss-Newton from `guess`, in the domain). */
@@ -85,22 +82,22 @@ function inverse(face: Patch, q: Tuple3, guess: Point2): Point2 {
 }
 
 /** Every side a domain point lies on, with its parameter there (two at a corner). */
-export function sidesOf(p: Point2): { side: Side; x: number }[] {
+export function sidesOf(p: Point2): { side: PatchSide; x: number }[] {
   const e = 1e-12;
-  const out: { side: Side; x: number }[] = [];
-  if (Math.abs(p[0]) <= e) out.push({ side: 's0', x: p[1] });
-  if (Math.abs(p[0] - 1) <= e) out.push({ side: 's1', x: p[1] });
-  if (Math.abs(p[1]) <= e) out.push({ side: 't0', x: p[0] });
-  if (Math.abs(p[1] - 1) <= e) out.push({ side: 't1', x: p[0] });
+  const out: { side: PatchSide; x: number }[] = [];
+  if (Math.abs(p[0]) <= e) out.push({ side: 'u0', x: p[1] });
+  if (Math.abs(p[0] - 1) <= e) out.push({ side: 'u1', x: p[1] });
+  if (Math.abs(p[1]) <= e) out.push({ side: 'v0', x: p[0] });
+  if (Math.abs(p[1] - 1) <= e) out.push({ side: 'v1', x: p[0] });
   return out;
 }
 
-function listOf(patch: Patch, side: Side): number[] {
-  return side === 's0' || side === 's1' ? patch.t : patch.s;
+function listOf(patch: Patch, side: PatchSide): number[] {
+  return side === 'u0' || side === 'u1' ? patch.t : patch.s;
 }
 
-function setList(patch: Patch, side: Side, list: number[]): void {
-  if (side === 's0' || side === 's1') patch.t = list;
+function setList(patch: Patch, side: PatchSide, list: number[]): void {
+  if (side === 'u0' || side === 'u1') patch.t = list;
   else patch.s = list;
 }
 
@@ -111,15 +108,15 @@ function nearest(list: readonly number[], x: number): number {
 
 // ---- boundaries ------------------------------------------------------------------------
 
-function boundaryCurve(patch: Patch, side: Side): NurbsCurve {
+function boundaryCurve(patch: Patch, side: PatchSide): NurbsCurve {
   const s = patch.surface;
-  const pick = <T>(rows: readonly (readonly T[])[], which: Side): T[] =>
-    which === 's0'
+  const pick = <T>(rows: readonly (readonly T[])[], which: PatchSide): T[] =>
+    which === 'u0'
       ? [...(rows[0] as readonly T[])]
-      : which === 's1'
+      : which === 'u1'
         ? [...(rows[rows.length - 1] as readonly T[])]
-        : rows.map((r) => r[which === 't0' ? 0 : r.length - 1] as T);
-  const alongV = side === 's0' || side === 's1';
+        : rows.map((r) => r[which === 'v0' ? 0 : r.length - 1] as T);
+  const alongV = side === 'u0' || side === 'u1';
   const weights = s.weights === undefined ? undefined : pick(s.weights, side);
   return {
     degree: alongV ? s.degreeV : s.degreeU,
@@ -131,7 +128,7 @@ function boundaryCurve(patch: Patch, side: Side): NurbsCurve {
 
 interface Boundary {
   readonly patch: Patch;
-  readonly side: Side;
+  readonly side: PatchSide;
   readonly curve: NurbsCurve;
   readonly range: readonly [number, number];
   readonly samples: Tuple3[];
@@ -139,12 +136,11 @@ interface Boundary {
   readonly max: Tuple3;
 }
 
-function boundaryOf(patch: Patch, side: Side): Boundary {
+function boundaryOf(patch: Patch, side: PatchSide): Boundary {
   const curve = boundaryCurve(patch, side);
-  const range = side === 's0' || side === 's1' ? patch.v : patch.u;
-  const samples = Array.from(
-    { length: 33 },
-    (_, k) => curveDerivatives(curve, range[0] + ((range[1] - range[0]) * k) / 32, 0)[0] as Tuple3,
+  const range = side === 'u0' || side === 'u1' ? patch.v : patch.u;
+  const samples = Array.from({ length: 33 }, (_, k) =>
+    curvePoint(curve, range[0] + ((range[1] - range[0]) * k) / 32),
   );
   const min: Tuple3 = [Infinity, Infinity, Infinity];
   const max: Tuple3 = [-Infinity, -Infinity, -Infinity];
@@ -158,7 +154,7 @@ function boundaryOf(patch: Patch, side: Side): Boundary {
 }
 
 function boundaryPoint(b: Boundary, x: number): Tuple3 {
-  return curveDerivatives(b.curve, b.range[0] + x * (b.range[1] - b.range[0]), 0)[0] as Tuple3;
+  return curvePoint(b.curve, b.range[0] + x * (b.range[1] - b.range[0]));
 }
 
 /** Normalized parameter of the closest boundary point to `p`, with its distance. */
@@ -299,14 +295,14 @@ function presentRuns(range: [number, number], present: (x: number) => boolean): 
 
 // ---- the table --------------------------------------------------------------------------
 
-/** Side parameters inserted where a trim or imprint of another patch meets the seam. */
-export type SideSplits = Record<Side, number[]>;
+/** PatchSide parameters inserted where a trim or imprint of another patch meets the seam. */
+export type SideSplits = Record<PatchSide, number[]>;
 
 interface Seam {
   readonly owner: number;
-  readonly ownerSide: Side;
+  readonly ownerSide: PatchSide;
   readonly other: number;
-  readonly otherSide: Side;
+  readonly otherSide: PatchSide;
   readonly a: Boundary;
   readonly b: Boundary;
   /** The shared part of the owner's side and of the other side (side parameters, ascending). */
@@ -328,7 +324,7 @@ interface Seam {
  */
 interface TrimSeam {
   readonly band: number;
-  readonly side: Side;
+  readonly side: PatchSide;
   readonly bound: Boundary;
   readonly face: number;
   readonly trim: number;
@@ -475,9 +471,9 @@ export class SeamTable {
     /** Each patch's trims: a side part inside them is not there and shares nothing. */
     trims: readonly (readonly Region2[])[] = [],
   ): SeamTable {
-    const present = (patch: number, side: Side, x: number) =>
-      !(trims[patch] ?? []).some((r) => region2d.contains(r, sidePoint(side, x)));
-    const bounds = patches.map((p) => SIDES.map((side) => boundaryOf(p, side)));
+    const present = (patch: number, side: PatchSide, x: number) =>
+      !(trims[patch] ?? []).some((r) => region2d.contains(r, unitSidePoint(side, x)));
+    const bounds = patches.map((p) => PATCH_SIDES.map((side) => boundaryOf(p, side)));
     const found: { seam: Seam; distance: number }[] = [];
     const seen = new Set<string>();
     const tryPair = (i: number, si: number, j: number, sj: number) => {
@@ -493,16 +489,16 @@ export class SeamTable {
       const shared = overlap(a, b, reach);
       if (shared === undefined) return;
       const ranges = presentRuns(shared.range, (x) => {
-        if (!present(i, SIDES[si] as Side, x)) return false;
-        return present(j, SIDES[sj] as Side, closestOn(b, boundaryPoint(a, x)).x);
+        if (!present(i, PATCH_SIDES[si] as PatchSide, x)) return false;
+        return present(j, PATCH_SIDES[sj] as PatchSide, closestOn(b, boundaryPoint(a, x)).x);
       });
       for (const range of ranges) {
         const ys = range.map((x) => closestOn(b, boundaryPoint(a, x)).x);
         const seam: Seam = {
           owner: i,
-          ownerSide: SIDES[si] as Side,
+          ownerSide: PATCH_SIDES[si] as PatchSide,
           other: j,
-          otherSide: SIDES[sj] as Side,
+          otherSide: PATCH_SIDES[sj] as PatchSide,
           a,
           b,
           range,
@@ -517,8 +513,8 @@ export class SeamTable {
       }
     };
     for (const d of declared) {
-      const si = SIDES.indexOf(OWN_SIDE[d.sideA]);
-      const sj = SIDES.indexOf(OWN_SIDE[d.sideB]);
+      const si = PATCH_SIDES.indexOf(d.sideA);
+      const sj = PATCH_SIDES.indexOf(d.sideB);
       if (patches[d.a] !== undefined && patches[d.b] !== undefined && si >= 0 && sj >= 0)
         tryPair(d.a, si, d.b, sj);
     }
@@ -527,11 +523,11 @@ export class SeamTable {
         for (let j = i; j < patches.length; j++)
           for (let sj = j === i ? si + 1 : 0; sj < 4; sj++) tryPair(i, si, j, sj);
     const claims = new Map<string, (readonly [number, number])[]>();
-    const free = (patch: number, side: Side, r: readonly [number, number]) =>
+    const free = (patch: number, side: PatchSide, r: readonly [number, number]) =>
       (claims.get(`${patch}:${side}`) ?? []).every(
         (c) => Math.max(c[0], r[0]) >= Math.min(c[1], r[1]) - 1e-6,
       );
-    const claim = (patch: number, side: Side, r: readonly [number, number]) =>
+    const claim = (patch: number, side: PatchSide, r: readonly [number, number]) =>
       claims.set(`${patch}:${side}`, [...(claims.get(`${patch}:${side}`) ?? []), r]);
     const seams: Seam[] = [];
     for (const { seam } of found.sort((p, q) => p.distance - q.distance)) {
@@ -544,9 +540,9 @@ export class SeamTable {
     seams.sort(
       (p, q) =>
         p.owner - q.owner ||
-        SIDES.indexOf(p.ownerSide) - SIDES.indexOf(q.ownerSide) ||
+        PATCH_SIDES.indexOf(p.ownerSide) - PATCH_SIDES.indexOf(q.ownerSide) ||
         p.other - q.other ||
-        SIDES.indexOf(p.otherSide) - SIDES.indexOf(q.otherSide),
+        PATCH_SIDES.indexOf(p.otherSide) - PATCH_SIDES.indexOf(q.otherSide),
     );
     return new SeamTable(patches, seams, reach);
   }
@@ -577,7 +573,7 @@ export class SeamTable {
       const queue = [root];
       while (queue.length > 0) {
         const i = queue.shift() as number;
-        for (const side of SIDES)
+        for (const side of PATCH_SIDES)
           for (const { seam, owner } of this.touching.get(`${i}:${side}`) ?? []) {
             const to = owner ? seam.other : seam.owner;
             if (reached.has(to) || !whole(seam.range) || !whole(seam.otherRange)) continue;
@@ -672,7 +668,7 @@ export class SeamTable {
       const [y0, y1] = seam.otherRange;
       seam.params = listOf(owner, seam.ownerSide).filter((x) => x >= x0 - SAME && x <= x1 + SAME);
       seam.points = seam.params.map((x) => {
-        const p = sidePoint(seam.ownerSide, x);
+        const p = unitSidePoint(seam.ownerSide, x);
         return at(owner, p[0], p[1]);
       });
       seam.raw = seam.params.map((x) => this.toOther(seam, x));
@@ -703,7 +699,7 @@ export class SeamTable {
   private insert(seam: Seam, x: number, y: number): void {
     let k = 0;
     while (k < seam.params.length && (seam.params[k] as number) < x) k++;
-    const p = sidePoint(seam.ownerSide, x);
+    const p = unitSidePoint(seam.ownerSide, x);
     seam.params.splice(k, 0, x);
     seam.points.splice(k, 0, at(this.patch(seam.owner), p[0], p[1]));
     seam.mapped.splice(k, 0, y);
@@ -724,10 +720,10 @@ export class SeamTable {
     reach: number,
     chord: number,
   ): number {
-    const boundaries = this.patches.flatMap((p) => SIDES.map((side) => boundaryOf(p, side)));
+    const boundaries = this.patches.flatMap((p) => PATCH_SIDES.map((side) => boundaryOf(p, side)));
     const alive = boundaries.filter((b) => live(b, reach));
     const index = new Map(this.patches.map((p, i) => [p, i]));
-    const split = (patch: number, side: Side, x: number) => {
+    const split = (patch: number, side: PatchSide, x: number) => {
       const target = (splits[patch] as SideSplits)[side];
       if (nearest(listOf(this.patch(patch), side), x) < 0 && nearest(target, x) < 0) target.push(x);
     };
@@ -822,7 +818,8 @@ export class SeamTable {
     for (const [i, band] of this.patches.entries()) {
       if (band.spec.transition === undefined) continue;
       // A blend's contact sides are its v sides (u runs along the edge).
-      const sides: readonly Side[] = band.spec.transition.kind === 'blend' ? ['t0', 't1'] : SIDES;
+      const sides: readonly PatchSide[] =
+        band.spec.transition.kind === 'blend' ? ['v0', 'v1'] : PATCH_SIDES;
       for (const side of sides) {
         // The parts a side seam claims (a corner quad's side along a blend end) are not trim seams.
         const claimed = (this.touching.get(`${i}:${side}`) ?? []).map(({ seam, owner }) =>
@@ -1128,7 +1125,7 @@ export class SeamTable {
       seam.gap = [];
       seam.move = [];
       for (const x of candidates) {
-        const sp = sidePoint(seam.side, x);
+        const sp = unitSidePoint(seam.side, x);
         const q = at(band, sp[0], sp[1]);
         const own = inverse(face, q, guessAt(x)).map((c) =>
           Math.abs(c) <= 1e-9 ? 0 : Math.abs(c - 1) <= 1e-9 ? 1 : c,
@@ -1237,7 +1234,7 @@ export class SeamTable {
       let total = 0;
       for (const [k, point] of seam.points.entries()) {
         if (k > 0) total += length(sub(point, seam.points[k - 1] as Tuple3));
-        const p = sidePoint(seam.otherSide, seam.raw[k] as number);
+        const p = unitSidePoint(seam.otherSide, seam.raw[k] as number);
         const d = length(sub(at(other, p[0], p[1]), point));
         if (d > gap) {
           gap = d;
@@ -1262,7 +1259,7 @@ export class SeamTable {
   }
 
   private trimLabel(names: readonly string[], seam: TrimSeam): string {
-    return `${names[seam.band]}:${PUBLIC_SIDE[seam.side]}|${names[seam.face]}:trim${seam.trim}`;
+    return `${names[seam.band]}:${seam.side}|${names[seam.face]}:trim${seam.trim}`;
   }
 
   /**
@@ -1297,13 +1294,10 @@ export class SeamTable {
       else if (measured.gap > tolerance) tolerant.push(entry);
     }
     if (failing.length > 0)
-      return err(
-        modelingError(
-          'model-precondition',
-          'patch sides found shared meet within the sew tolerance',
-          { seams: failing, tolerance, ...(sew === undefined ? {} : { sew }) },
-          'match the sides of every listed seam (layout continuity, nurbs.match), or pass sew (m) to sew them as tolerant seams; it is capped at a tenth of the seam length',
-        ),
+      return failedPrecondition(
+        'patch sides found shared meet within the sew tolerance',
+        { seams: failing, tolerance, ...(sew === undefined ? {} : { sew }) },
+        'match the sides of every listed seam (layout continuity, nurbs.match), or pass sew (m) to sew them as tolerant seams; it is capped at a tenth of the seam length',
       );
     return ok(tolerant);
   }
@@ -1360,11 +1354,7 @@ export class SeamTable {
   link(tolerance: number, sew: number | undefined): void {
     const nodes: { seam: Owner; k: number; at: { patch: number; q: Tuple3 }[] }[] = [];
     const parent: number[] = [];
-    const find = (n: number): number => {
-      let r = n;
-      while (parent[r] !== r) r = parent[r] as number;
-      return r;
-    };
+    const find = (n: number) => indexRoot(parent, n);
     const first = new Map<string, number>();
     for (const seam of this.seams)
       for (let k = 0; k < seam.params.length; k++) {
@@ -1377,7 +1367,7 @@ export class SeamTable {
           [seam.other, seam.otherSide, seam.mapped[k] as number, false],
         ] as const) {
           if (!Number.isFinite(x)) continue;
-          const p = sidePoint(side, x);
+          const p = unitSidePoint(side, x);
           node.at.push({
             patch,
             q: owner ? (seam.points[k] as Tuple3) : at(this.patch(patch), p[0], p[1]),
@@ -1400,7 +1390,7 @@ export class SeamTable {
         parent.push(n);
         const uv = seam.uv[k] as Point2;
         for (const [patch, p, q] of [
-          [seam.band, sidePoint(seam.side, seam.params[k] as number), seam.points[k] as Tuple3],
+          [seam.band, unitSidePoint(seam.side, seam.params[k] as number), seam.points[k] as Tuple3],
           [seam.face, uv, at(this.patch(seam.face), uv[0], uv[1])],
         ] as const) {
           node.at.push({ patch, q });
@@ -1419,7 +1409,7 @@ export class SeamTable {
     this.chains.length = 0;
     const base = new Map<Owner, number>();
     for (const [n, node] of nodes.entries()) if (node.k === 0) base.set(node.seam, n);
-    const nodeAt = (patch: number, side: Side, x: number): number | undefined => {
+    const nodeAt = (patch: number, side: PatchSide, x: number): number | undefined => {
       for (const { seam, owner } of this.touching.get(`${patch}:${side}`) ?? []) {
         const k = nearest(owner ? seam.params : seam.mapped, x);
         if (k >= 0) return (base.get(seam) as number) + k;
@@ -1435,17 +1425,17 @@ export class SeamTable {
     for (const [b, band] of this.patches.entries()) {
       if (band.spec.transition?.kind !== 'blend') continue;
       for (const [sa, sb] of [
-        ['s0', 's1'],
-        ['t0', 't1'],
+        ['u0', 'u1'],
+        ['v0', 'v1'],
       ] as const) {
-        const joined = (side: Side) =>
+        const joined = (side: PatchSide) =>
           this.touching.has(`${b}:${side}`) ||
           this.trimSeams.some((t) => t.band === b && t.side === side);
         if (!joined(sa) || !joined(sb)) continue;
         const list = listOf(band, sa);
         const width = (x: number) => {
-          const p = sidePoint(sa, x);
-          const q = sidePoint(sb, x);
+          const p = unitSidePoint(sa, x);
+          const q = unitSidePoint(sb, x);
           return length(sub(at(band, p[0], p[1]), at(band, q[0], q[1])));
         };
         for (const order of [list, [...list].reverse()]) {
@@ -1590,7 +1580,7 @@ export class SeamTable {
       let move = welder.moves.get(pairKey(seam.owner, seam.other));
       const other = this.patch(seam.other);
       const own = (y: number) => {
-        const p = sidePoint(seam.otherSide, y);
+        const p = unitSidePoint(seam.otherSide, y);
         return at(other, p[0], p[1]);
       };
       for (const [j, point] of seam.points.entries()) {
@@ -1607,9 +1597,9 @@ export class SeamTable {
         owner: seam.owner,
         seam: {
           a: names[seam.owner] as string,
-          sideA: PUBLIC_SIDE[seam.ownerSide],
+          sideA: seam.ownerSide,
           b: names[seam.other] as string,
-          sideB: PUBLIC_SIDE[seam.otherSide],
+          sideB: seam.otherSide,
           gap: (gaps[k] as { gap: number }).gap,
           weldMove: move?.distance ?? 0,
           ...(move === undefined ? {} : { weldAt: move.at }),
@@ -1629,7 +1619,7 @@ export class SeamTable {
         owner: seam.band,
         seam: {
           a: names[seam.band] as string,
-          sideA: PUBLIC_SIDE[seam.side],
+          sideA: seam.side,
           b: names[seam.face] as string,
           sideB: `trim${seam.trim}` as const,
           gap: (trimGaps[k] as { gap: number }).gap,
@@ -1643,7 +1633,7 @@ export class SeamTable {
 }
 
 function label(names: readonly string[], seam: Seam): string {
-  return `${names[seam.owner]}:${PUBLIC_SIDE[seam.ownerSide]}|${names[seam.other]}:${PUBLIC_SIDE[seam.otherSide]}`;
+  return `${names[seam.owner]}:${seam.ownerSide}|${names[seam.other]}:${seam.otherSide}`;
 }
 
 function pairKey(a: number, b: number): string {

@@ -82,6 +82,8 @@ export interface MaterialShaderSelectionResult {
   readonly direct: MaterialShaderTemplateProgram;
   readonly sceneIndex?: MaterialShaderTemplateProgram;
   readonly rasterCoverage?: 'clipping' | 'clipping-and-lod';
+  /** The program has an inline-reflection sibling a forward colour draw may select. */
+  readonly inlineReflection?: true;
 }
 
 export interface PreparedMaterialShaderTemplate {
@@ -93,6 +95,7 @@ export interface PreparedMaterialShaderTemplate {
     | {
         readonly program: MaterialShaderTemplateProgram;
         readonly rasterCoverage?: MaterialShaderSelectionResult['rasterCoverage'];
+        readonly inlineReflection?: true;
       }
     | undefined,
     ShaderError

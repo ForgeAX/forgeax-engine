@@ -1,4 +1,4 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import {
   type ComputeBackend,
   type ComputePolicy,
@@ -10,10 +10,11 @@ import {
 import { subdividedFaceCount, tsSubdivideBackend } from './compute/subdivide-ts';
 import { append } from './connect';
 import { faceFolded } from './deform';
-import { type ModelingError, modelingError } from './errors';
-import { decodeSnapshot, encodeSnapshot } from './fxem';
+import { invalidArgument, type ModelingError, modelingFailure } from './errors';
+import { decodeSnapshot, encodeCompactedSnapshot } from './fxem';
 import { faceCentroid, facesArea, facesVolume } from './geom';
-import type { EditMesh } from './mesh';
+import { clearedMeshCopy, type EditMesh, takeMeshState } from './mesh';
+import { jobRunOptions } from './model-helpers';
 import { isClosed, type OpDiagnostic, type RoleCounts, requireSegments } from './ops';
 
 export interface SubdivideOptions {
@@ -80,24 +81,23 @@ export function subdivide(
   const scheme = options.scheme ?? 'catmullClark';
   const boundary = options.boundary ?? 'edgeAndCorner';
   if (!SCHEMES.includes(scheme)) {
-    return err(
-      modelingError('model-invalid-argument', `scheme is one of ${SCHEMES.join(', ')}`, { scheme }),
-    );
+    return invalidArgument(`scheme is one of ${SCHEMES.join(', ')}`, {
+      scheme,
+    });
   }
   if (!BOUNDARIES.includes(boundary)) {
-    return err(
-      modelingError('model-invalid-argument', `boundary is one of ${BOUNDARIES.join(', ')}`, {
-        boundary,
-      }),
-    );
+    return invalidArgument(`boundary is one of ${BOUNDARIES.join(', ')}`, {
+      boundary,
+    });
   }
   const sharpness = options.creaseSharpness ?? Infinity;
   if (typeof sharpness !== 'number' || Number.isNaN(sharpness) || sharpness <= 0) {
-    return err(
-      modelingError('model-invalid-argument', 'creaseSharpness is greater than 0', { sharpness }),
-    );
+    return invalidArgument('creaseSharpness is greater than 0', {
+      sharpness,
+    });
   }
-  const { faceMap } = mesh.compact();
+  const compacted = mesh.compact();
+  const { faceMap } = compacted;
   const selected = new Set(faces);
   const all = selected.size === mesh.faceCount;
   const indices = [...selected].map((f) => faceMap[f] as number).sort((a, b) => a - b);
@@ -106,23 +106,19 @@ export function subdivide(
   const untouched = mesh.faceCount - selected.size;
   const predicted = subdividedFaceCount(corners, untouched, levels.value, context.faceBudget);
   if (predicted > context.faceBudget) {
-    return err(
-      modelingError(
-        'model-work-budget',
-        `the subdivided mesh stays within ${context.faceBudget} faces`,
-        { levels: levels.value, corners, predicted },
-        'lower levels or subdivide fewer faces',
-      ),
+    return modelingFailure(
+      'model-work-budget',
+      `the subdivided mesh stays within ${context.faceBudget} faces`,
+      { levels: levels.value, corners, predicted },
+      'lower levels or subdivide fewer faces',
     );
   }
   const before = bounds(mesh);
   const closed = isClosed(mesh);
   const volumeBefore = closed ? facesVolume(mesh, mesh.faces()) : 0;
   const area = facesArea(mesh, mesh.faces());
-  const input = encodeSnapshot(mesh);
-  const source = decodeSnapshot(input);
-  if (!source.ok) return source;
-  const sourceFaces = source.value.faces();
+  const input = encodeCompactedSnapshot(compacted);
+  const source = compacted.mesh;
   const job = runComputeJob(
     {
       kind: 'subdivide',
@@ -136,14 +132,7 @@ export function subdivide(
       },
     },
     tsSubdivideBackend,
-    {
-      policy: options.compute ?? context.policy,
-      ...(context.native === undefined ? {} : { native: context.native }),
-      ...(context.signal === undefined ? {} : { signal: context.signal }),
-      ...((options.budget ?? context.budget) === undefined
-        ? {}
-        : { budget: (options.budget ?? context.budget) as number }),
-    },
+    jobRunOptions(context, options),
   );
   if (!job.ok) return job;
   const result = job.value;
@@ -154,34 +143,32 @@ export function subdivide(
   const origin = (result.provenance[0] as SourceFaceProvenance | undefined)?.face;
   // Hard assertion (design 7.4): the provenance maps every output face, and each
   // refined n-gon became n x 4^(levels-1) faces while every other face stayed one.
-  const chosen = new Set(all ? sourceFaces.map((_, i) => i) : indices);
-  const children = new Int32Array(sourceFaces.length);
+  const chosen = all ? undefined : new Set(indices);
+  const children = new Int32Array(source.faceCount);
   let unmapped = origin === undefined || origin.length !== outFaces.length ? outFaces.length : 0;
   if (unmapped === 0 && origin !== undefined) {
     for (const i of origin) {
-      if (i < 0 || i >= sourceFaces.length) unmapped++;
+      if (i < 0 || i >= source.faceCount) unmapped++;
       else children[i] = (children[i] as number) + 1;
     }
   }
   const scale = subdividedFaceCount(1, 0, levels.value, Infinity);
   const wrong: number[] = [];
-  for (const [i, f] of sourceFaces.entries()) {
-    const expected = chosen.has(i) ? (source.value.fLen[f] as number) * scale : 1;
+  for (let i = 0; i < children.length; i++) {
+    const expected = chosen === undefined || chosen.has(i) ? (source.fLen[i] as number) * scale : 1;
     if ((children[i] as number) !== expected && wrong.length < 32) wrong.push(i);
   }
   if (unmapped > 0 || wrong.length > 0) {
-    return err(
-      modelingError(
-        'model-op-no-effect',
-        'every selected n-gon is refined into n x 4^(levels-1) faces that map back to it',
-        {
-          backend: result.report.backend,
-          unmappedFaces: unmapped,
-          wrongFaces: wrong,
-          outputFaces: outFaces.length,
-        },
-        'the backend broke the subdivide contract; rerun with compute: ts to compare',
-      ),
+    return modelingFailure(
+      'model-op-no-effect',
+      'every selected n-gon is refined into n x 4^(levels-1) faces that map back to it',
+      {
+        backend: result.report.backend,
+        unmappedFaces: unmapped,
+        wrongFaces: wrong,
+        outputFaces: outFaces.length,
+      },
+      'the backend broke the subdivide contract; rerun with compute: ts to compare',
     );
   }
   const slack = context.tolerance * 10;
@@ -227,10 +214,8 @@ export function subdivide(
       },
     });
   }
-  const next = mesh.clone();
-  for (const f of next.faces()) next.removeFace(f);
-  for (const v of next.vertices()) next.removeVertex(v);
-  const written = append(next, out, {}, { label: 0, material: 0, tag: -1 });
+  const next = clearedMeshCopy(mesh);
+  const written = append(next, out);
   if (!written.ok) return written;
   const refinedFaces = outFaces.length - untouched;
   diagnostics.push({
@@ -250,6 +235,6 @@ export function subdivide(
       },
     },
   });
-  mesh.assign(next);
+  takeMeshState(mesh, next);
   return ok({ subdivided: refinedFaces });
 }

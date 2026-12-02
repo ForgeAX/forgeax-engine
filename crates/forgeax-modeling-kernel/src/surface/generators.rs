@@ -257,3 +257,89 @@ pub fn gen_wood(
     }
     Ok(buf)
 }
+
+#[inline]
+fn hash3(x: i32, y: i32, z: i32, seed: u32) -> u32 {
+    let mut h = (x as u32)
+        .wrapping_mul(374_761_393)
+        .wrapping_add((y as u32).wrapping_mul(668_265_263))
+        .wrapping_add((z as u32).wrapping_mul(2_147_483_629))
+        .wrapping_add(seed.wrapping_mul(1_442_695_041));
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h ^ (h >> 16)
+}
+
+/// The twelve edge directions of a cube: an isotropic gradient set that needs no trigonometry.
+const GRAD3: [[f32; 3]; 12] = [
+    [1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [1.0, -1.0, 0.0],
+    [-1.0, -1.0, 0.0],
+    [1.0, 0.0, 1.0],
+    [-1.0, 0.0, 1.0],
+    [1.0, 0.0, -1.0],
+    [-1.0, 0.0, -1.0],
+    [0.0, 1.0, 1.0],
+    [0.0, -1.0, 1.0],
+    [0.0, 1.0, -1.0],
+    [0.0, -1.0, -1.0],
+];
+
+fn grad_noise3(x: f32, y: f32, z: f32, seed: u32) -> f32 {
+    let x0 = x.floor();
+    let y0 = y.floor();
+    let z0 = z.floor();
+    let (fx, fy, fz) = (x - x0, y - y0, z - z0);
+    let (ix, iy, iz) = (x0 as i32, y0 as i32, z0 as i32);
+    let (ux, uy, uz) = (fade(fx), fade(fy), fade(fz));
+    let corner = |dx: i32, dy: i32, dz: i32| -> f32 {
+        let g = GRAD3[(hash3(ix.wrapping_add(dx), iy.wrapping_add(dy), iz.wrapping_add(dz), seed) % 12) as usize];
+        g[0] * (fx - dx as f32) + g[1] * (fy - dy as f32) + g[2] * (fz - dz as f32)
+    };
+    let x00 = lerp(corner(0, 0, 0), corner(1, 0, 0), ux);
+    let x10 = lerp(corner(0, 1, 0), corner(1, 1, 0), ux);
+    let x01 = lerp(corner(0, 0, 1), corner(1, 0, 1), ux);
+    let x11 = lerp(corner(0, 1, 1), corner(1, 1, 1), ux);
+    lerp(lerp(x00, x10, uy), lerp(x01, x11, uy), uz)
+}
+
+/// Multi-octave gradient fBm in `[0, 1]` evaluated at the 3D point each texel of `position`
+/// holds (a baked object-space position map), so the pattern is continuous across UV seams and
+/// islands. `frequency` is cycles per mesh unit on each axis: unequal values stretch the
+/// pattern, which is how runs and streaks along one axis are made.
+pub fn gen_fbm_at(
+    position: &ImageBuffer,
+    frequency: [f32; 3],
+    offset: [f32; 3],
+    octaves: u32,
+    persistence: f32,
+    seed: u32,
+) -> Result<ImageBuffer, KernelError> {
+    if position.channels != 3 {
+        return Err(KernelError::invalid_value(
+            "position",
+            "a 3-channel position map is required",
+        ));
+    }
+    let mut buf = ImageBuffer::new(position.width, position.height, 1, 0.0)?;
+    let octs = octaves.clamp(1, 10);
+    let pers = persistence.clamp(0.1, 0.95);
+    for i in 0..buf.pixel_count() {
+        let mut px = position.data[i * 3] * frequency[0] + offset[0];
+        let mut py = position.data[i * 3 + 1] * frequency[1] + offset[1];
+        let mut pz = position.data[i * 3 + 2] * frequency[2] + offset[2];
+        let mut sum = 0.0f32;
+        let mut amp = 1.0f32;
+        let mut norm = 0.0f32;
+        for o in 0..octs {
+            sum += grad_noise3(px, py, pz, seed.wrapping_add(o * 1013)) * amp;
+            norm += amp;
+            amp *= pers;
+            px *= 2.0;
+            py *= 2.0;
+            pz *= 2.0;
+        }
+        buf.data[i] = ((sum / norm) * 0.7 + 0.5).clamp(0.0, 1.0);
+    }
+    Ok(buf)
+}

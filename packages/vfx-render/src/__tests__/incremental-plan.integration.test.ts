@@ -20,6 +20,7 @@ import { createRenderFeatureHost } from '../../../render/src/features/host';
 import { createRenderFeatureGpuWorkOwner } from '../../../render/src/features/prepared-gpu-work';
 import type { RenderFeatureWork } from '../../../render/src/features/types';
 import { gpuParticleRenderFeature } from '../feature/gpu-particle-feature';
+import { reorderStreamTickBlocks } from '../feature/plan-order';
 
 type Camera = {
   position: Float32Array;
@@ -288,4 +289,16 @@ it('keeps live stream names while retiring departed players', async () => {
   } finally {
     await f.close();
   }
+});
+
+it('orders long switched-program tick blocks around other stream slots', () => {
+  const count = 150_000;
+  const passes = Array.from({ length: count + 3 }, (_, index) => index);
+  const ranges = [
+    { start: 1, end: count + 1, sequence: 2 },
+    { start: count + 2, end: count + 3, sequence: 1 },
+  ];
+  reorderStreamTickBlocks(passes, [{ ranges }]);
+  expect(passes.slice(0, 3)).toEqual([0, count + 2, count + 1]);
+  expect(passes.slice(3)).toEqual(Array.from({ length: count }, (_, index) => index + 1));
 });

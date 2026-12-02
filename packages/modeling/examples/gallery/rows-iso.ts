@@ -1,6 +1,6 @@
 // Rows 3 and 5: quad iso layout of planar holed faces and circular outer loops at current trunk, plus the
 // plate-with-hole reference against the merged holed faces (through-slot top, bracket end state).
-import { boxWithThroughHole } from '../../src/brep/boolean-hole.ts';
+import { boxWithThroughHole } from '../../src/brep/__tests__/boolean-hole-support.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import type { SheetCell } from '../brep-kit/sheet.ts';
 import { PATTERN_CASES } from '../brep-pattern/render.ts';

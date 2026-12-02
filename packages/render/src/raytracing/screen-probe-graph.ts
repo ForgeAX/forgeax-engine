@@ -7,6 +7,8 @@ import {
 } from '@forgeax/engine-render-graph';
 import type { Buffer } from '@forgeax/engine-rhi';
 import { err, ok } from '@forgeax/engine-types';
+import { hasValidAutoExposureState } from '../pipeline/standard-output/auto-exposure/gpu';
+import type { _InternalRenderPipelineContext } from '../record/render-context';
 import { VIEW_UNIFORM_BYTES } from '../record/view-ubo';
 import type { RenderPipelineFrame } from '../render-pipeline';
 import type { RayDiffuseTargets } from './diffuse-graph';
@@ -23,7 +25,8 @@ import {
   resolveKernelBinding,
 } from './kernel-graph-access';
 import { addRayDiffuseCompositePass } from './ray-graph-shared';
-import type { PreparedScreenProbe, ScreenProbeExtent } from './renderer-screen-probe';
+import type { PreparedScreenProbe } from './renderer-screen-probe';
+import type { ScreenProbeExtent } from './screen-probe-extent.js';
 import {
   SCREEN_PROBE_BINDINGS,
   SCREEN_PROBE_IRRADIANCE_SLOTS,
@@ -36,7 +39,7 @@ import {
   type ScreenProbeStage,
   type ScreenProbeTraceStage,
 } from './screen-probe-kernels';
-import { SCREEN_PROBE_TEXELS } from './screen-probe-plan';
+import { SCREEN_PROBE_EXPOSURE_BYTE_OFFSET, SCREEN_PROBE_TEXELS } from './screen-probe-plan';
 import { SCREEN_PROBE_SCATTER_NOISE_DESCRIPTOR } from './screen-probe-scatter-noise';
 
 /** Graph identity: field topology, view extent and the filter pass count. */
@@ -263,27 +266,6 @@ function importRoughHistory(
   };
 }
 
-function isWriteOnlyScreenProbeStage(
-  stage: ScreenProbeStage | ScreenProbeTraceStage | ScreenProbePreintegration,
-): boolean {
-  return (
-    stage === 'beginTraceResolve' ||
-    stage === 'scatterProbeTraces' ||
-    stage === 'scatterProbeTracesWithMotion' ||
-    stage === 'integrateScreenSpaceScreenProbesBent' ||
-    stage === 'integrateScreenSpaceScreenProbesWithMotion' ||
-    stage === 'integrateScreenSpaceScreenProbesBentWithMotion' ||
-    stage === 'integrateScreenSpaceScreenProbesWithRough' ||
-    stage === 'integrateScreenSpaceScreenProbesBentWithRough' ||
-    stage === 'integrateScreenSpaceScreenProbesWithMotionRough' ||
-    stage === 'integrateScreenSpaceScreenProbesBentWithMotionRough' ||
-    stage === 'resetTraceList' ||
-    stage === 'prepareScreenProbeReceiverMotion' ||
-    stage === 'computeScreenProbeShortRangeAo' ||
-    stage === 'packProbeDirectionalRadiance'
-  );
-}
-
 function selectScreenProbeTemporalStage(
   hasPixelMoving: boolean,
   hasMotionWithDepth: boolean,
@@ -316,25 +298,21 @@ function selectScreenProbeTemporalStage(
     : 'temporalScreenProbesWithVelocity';
 }
 
-function isTiledTemporalStage(stage: ScreenProbeStage | ScreenProbeTraceStage): boolean {
-  return (
-    stage === 'temporalScreenProbesWithAoAndVelocity' ||
-    stage === 'temporalScreenProbesWithAoAndMotion' ||
-    stage === 'temporalScreenProbesTileWithRough' ||
-    stage === 'temporalScreenProbesWithVelocityWithRough' ||
-    stage === 'temporalScreenProbesWithMotionWithRough' ||
-    stage === 'temporalScreenProbesWithAoWithRough' ||
-    stage === 'temporalScreenProbesWithAoAndVelocityWithRough' ||
-    stage === 'temporalScreenProbesWithAoAndMotionWithRough'
-  );
-}
-
 function createRoughSpecularTextures(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   layout: ScreenProbeExtent['layout'],
-  enabled: boolean,
+  screenSpace: boolean,
+  target: RayDiffuseTargets,
+  history: ReturnType<typeof importRoughHistory>,
+  prepared: PreparedScreenProbe,
 ) {
-  if (!enabled) return undefined;
+  if (
+    !screenSpace ||
+    target.reflection === undefined ||
+    history === undefined ||
+    prepared.kernels.packProbeDirectionalRadiance === undefined
+  )
+    return undefined;
   return {
     atlas: graph
       .view(
@@ -373,47 +351,6 @@ function roughIntegrateOverrides(
         roughAtlasIn: roughTextures.atlas,
         roughIntegratedOut: roughTextures.integrated,
       };
-}
-
-function canFuseRoughSpecular(
-  screenSpaceIntegrate: boolean,
-  target: RayDiffuseTargets,
-  roughHistory: ReturnType<typeof importRoughHistory>,
-  prepared: PreparedScreenProbe,
-): boolean {
-  return (
-    screenSpaceIntegrate &&
-    target.reflection !== undefined &&
-    roughHistory !== undefined &&
-    prepared.kernels.packProbeDirectionalRadiance !== undefined
-  );
-}
-
-function optionalPackRoughStep<T>(
-  roughTextures: ReturnType<typeof createRoughSpecularTextures>,
-  addPass: (atlas: GraphTextureView) => T,
-): readonly (() => T)[] {
-  return roughTextures === undefined ? [] : [() => addPass(roughTextures.atlas)];
-}
-
-function integratePassLabel(screenSpaceIntegrate: boolean): string {
-  return screenSpaceIntegrate ? 'integrate-screen-space' : 'integrate';
-}
-
-function integratePassWork(
-  screenSpaceIntegrate: boolean,
-  pixelTiles8: ProbeWork,
-  pixels: ProbeWork,
-): ProbeWork {
-  return screenSpaceIntegrate ? pixelTiles8 : pixels;
-}
-
-function roughTemporalWork(
-  temporalStage: ScreenProbeStage | ScreenProbeTraceStage,
-  pixelTiles8: ProbeWork,
-  pixels: ProbeWork,
-): ProbeWork {
-  return isTiledTemporalStage(temporalStage) ? pixelTiles8 : pixels;
 }
 
 function roughTemporalOverrides(
@@ -664,7 +601,7 @@ function addProbePasses(
     stage: ScreenProbeStage | ScreenProbeTraceStage | ScreenProbePreintegration,
     work: ProbeWork,
     overrides: Partial<Record<ScreenProbeSlot, Handle>> = {},
-    before?: (value: PreparedScreenProbe) => void,
+    before?: (value: PreparedScreenProbe, frame: RenderPipelineFrame) => void,
     farAtlasSource = false,
   ) => {
     const handles = { ...base, ...overrides };
@@ -683,7 +620,10 @@ function addProbePasses(
       (!isPreintegration &&
         (stage !== 'integrateScreenProbes' ||
           prepared.profile.probes.integration !== 'screen-space'));
-    const storage = isWriteOnlyScreenProbeStage(stage) ? 'storage-write' : 'storage-read-write';
+    const storage =
+      traceStage !== undefined && 'writesOnly' in traceStage
+        ? 'storage-write'
+        : 'storage-read-write';
     return graph.addComputePass(`screen-probe.${label}`, {
       accesses: [
         ...slots.map((slot) =>
@@ -694,9 +634,9 @@ function addProbePasses(
           ? []
           : [{ resource: work.args, usage: 'indirect-read' as const }]),
       ],
-      encodeDirect: (pass, _graphframe, resources) => {
+      encodeDirect: (pass, graphframe, resources) => {
         const value = current();
-        before?.(value);
+        before?.(value, graphframe);
         const kernel = value.kernels[stage];
         if (kernel === undefined) throw new Error('screen-probe irradiance kernel is not prepared');
         kernel
@@ -743,6 +683,29 @@ function addProbePasses(
         if (!packedFar.ok) return packedFar;
       }
     }
+    const autoExposureState = target.autoExposureState;
+    if (autoExposureState !== undefined && trace !== undefined) {
+      const synced = graph.addCopyPass('screen-probe.exposure-sync', {
+        accesses: [
+          { resource: autoExposureState, usage: 'copy-src' },
+          { resource: frame, usage: 'copy-dst' },
+        ],
+        encodeDirect(encoder, graphFrame, resources) {
+          const frameState = (graphFrame as _InternalRenderPipelineContext).frameState;
+          const auto =
+            frameState.pendingAutoExposureGpuResources ?? frameState.autoExposureGpuResources;
+          if (!hasValidAutoExposureState(auto)) return;
+          encoder.copyBufferToBuffer(
+            resources.buffer(autoExposureState).unwrap(),
+            0,
+            resources.buffer(frame).unwrap(),
+            SCREEN_PROBE_EXPOSURE_BYTE_OFFSET,
+            4,
+          );
+        },
+      });
+      if (!synced.ok) return synced;
+    }
     const steps: (() => ReturnType<typeof stagePass>)[] = [
       () =>
         stagePass(
@@ -750,8 +713,11 @@ function addProbePasses(
           'placeUniformProbes',
           (value) => value.extent().layout.uniformCount,
           {},
-          (value) =>
-            value.writeFrame(pixelMoving !== undefined && previousScreenDepth !== undefined),
+          (value, graphframe) =>
+            value.writeFrame(
+              pixelMoving !== undefined && previousScreenDepth !== undefined,
+              graphframe.camera.exposure,
+            ),
         ),
       () =>
         stagePass(
@@ -969,8 +935,15 @@ function addProbePasses(
   const accumulateAo =
     shortRangeAo !== undefined && prepared.profile.probes.history?.pixel !== false;
   const screenSpaceIntegrate = prepared.profile.probes.integration === 'screen-space';
-  const fuseRough = canFuseRoughSpecular(screenSpaceIntegrate, target, roughHistory, prepared);
-  const roughTextures = createRoughSpecularTextures(graph, layout, fuseRough);
+  const roughTextures = createRoughSpecularTextures(
+    graph,
+    layout,
+    screenSpaceIntegrate,
+    target,
+    roughHistory,
+    prepared,
+  );
+  const fuseRough = roughTextures !== undefined;
   const temporalStage = selectScreenProbeTemporalStage(
     pixelMoving !== undefined,
     target.motionWithDepth !== undefined,
@@ -982,30 +955,6 @@ function addProbePasses(
     aoMode === 'full-bent' && screenSpaceIntegrate,
     fuseRough,
   );
-  const integrateLabel = integratePassLabel(screenSpaceIntegrate);
-  const integrateWork = integratePassWork(screenSpaceIntegrate, pixelTiles8, pixels);
-  const later: (() => ReturnType<typeof stagePass>)[] = [
-    ...optionalPackRoughStep(roughTextures, (atlas) =>
-      stagePass('pack-rough-radiance', 'packProbeDirectionalRadiance', liveProbeWork, {
-        probeRadiance: filteredOctRadiance,
-        roughAtlasOut: atlas,
-      }),
-    ),
-    () =>
-      stagePass(
-        integrateLabel,
-        integrateStage,
-        integrateWork,
-        roughIntegrateOverrides(radiance, roughTextures),
-      ),
-    () =>
-      stagePass(
-        'temporal',
-        temporalStage,
-        roughTemporalWork(temporalStage, pixelTiles8, pixels),
-        roughTemporalOverrides(roughTextures, roughHistory),
-      ),
-  ];
   function addShortRangeAoPasses() {
     if (shortRangeAo === undefined) return ok(undefined);
     if (target.sceneHzb === undefined)
@@ -1025,10 +974,39 @@ function addProbePasses(
   }
   const ao = addShortRangeAoPasses();
   if (!ao.ok) return ao;
-  for (const step of later) {
-    const added = step();
-    if (!added.ok) return added;
+  function addIntegratedHistory() {
+    if (roughTextures !== undefined) {
+      const packed = stagePass(
+        'pack-rough-radiance',
+        'packProbeDirectionalRadiance',
+        liveProbeWork,
+        {
+          probeRadiance: filteredOctRadiance,
+          roughAtlasOut: roughTextures.atlas,
+        },
+      );
+      if (!packed.ok) return packed;
+    }
+    const integrated = stagePass(
+      screenSpaceIntegrate ? 'integrate-screen-space' : 'integrate',
+      integrateStage,
+      screenSpaceIntegrate ? pixelTiles8 : pixels,
+      roughIntegrateOverrides(radiance, roughTextures),
+    );
+    if (!integrated.ok) return integrated;
+    // The fused rough variants and motion-compensated AO temporal variants dispatch 8x8 tiles.
+    const tiled =
+      fuseRough ||
+      (accumulateAo && (pixelMoving !== undefined || target.motionWithDepth !== undefined));
+    return stagePass(
+      'temporal',
+      temporalStage,
+      tiled ? pixelTiles8 : pixels,
+      roughTemporalOverrides(roughTextures, roughHistory),
+    );
   }
+  const history = addIntegratedHistory();
+  if (!history.ok) return history;
   function addProbeOutput() {
     if (shortRangeAo !== undefined) {
       const stage = target.compactGbuffer

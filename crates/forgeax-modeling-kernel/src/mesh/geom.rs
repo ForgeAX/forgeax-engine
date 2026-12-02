@@ -133,11 +133,20 @@ pub fn is_closed(mesh: &EditMesh) -> bool {
 }
 
 pub fn volume_about(mesh: &EditMesh, pivot: Vec3) -> f64 {
+    faces_volume_about(
+        mesh,
+        (0..mesh.face_high_water).filter(|&f| mesh.is_face_alive(f)),
+        pivot,
+    )
+}
+
+pub(crate) fn faces_volume_about(
+    mesh: &EditMesh,
+    faces: impl IntoIterator<Item = i32>,
+    pivot: Vec3,
+) -> f64 {
     let mut vol = 0.0;
-    for f in 0..mesh.face_high_water {
-        if !mesh.is_face_alive(f) {
-            continue;
-        }
+    for f in faces {
         let verts = mesh.face_vertices(f);
         if verts.len() < 3 {
             continue;

@@ -83,26 +83,20 @@ export function currentDirectionalShadowPublication(
   }
 }
 
+type DirectionalShadowSource = Pick<
+  DirectionalShadowCache,
+  | 'sourceScope'
+  | 'worldStateToken'
+  | 'shadowMaterials'
+  | 'meshReads'
+  | 'lodSelection'
+  | 'casterContent'
+>;
+
 /** Source/asset replacement cannot be traded for bounded dynamic-caster lag. */
 export function directionalShadowSourceChanged(
-  previous: Pick<
-    DirectionalShadowCache,
-    | 'sourceScope'
-    | 'worldStateToken'
-    | 'shadowMaterials'
-    | 'meshReads'
-    | 'lodSelection'
-    | 'casterContent'
-  >,
-  next: Pick<
-    DirectionalShadowCache,
-    | 'sourceScope'
-    | 'worldStateToken'
-    | 'shadowMaterials'
-    | 'meshReads'
-    | 'lodSelection'
-    | 'casterContent'
-  >,
+  previous: DirectionalShadowSource,
+  next: DirectionalShadowSource,
 ): boolean {
   return (
     !sameShadowMaterialFrames(previous.casterContent?.materials, next.casterContent?.materials) ||

@@ -65,6 +65,7 @@ it.each([
       (selection) =>
         selection.context.pipeline !== 'ray' &&
         selection.context.lodCoverage !== true &&
+        selection.context.inlineReflection !== true &&
         selection.pass === 'forward' &&
         selection.context.backend === backend &&
         selection.context.capability === capability &&

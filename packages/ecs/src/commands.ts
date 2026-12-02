@@ -278,18 +278,22 @@ function commandFailure(
   return createCommandFailedError(buffer._systemName, buffer._scheduleName, index, kind, cause);
 }
 
+function getOrCreateInnerMap<K, V>(outer: Map<number, Map<K, V>>, key: number): Map<K, V> {
+  let inner = outer.get(key);
+  if (inner === undefined) {
+    inner = new Map();
+    outer.set(key, inner);
+  }
+  return inner;
+}
+
 function setOverlayTarget(
   overlay: Map<number, Map<number, EntityHandle | null>>,
   entity: EntityHandle,
   component: Component,
   target: EntityHandle | null,
 ): void {
-  let entries = overlay.get(entity as number);
-  if (entries === undefined) {
-    entries = new Map();
-    overlay.set(entity as number, entries);
-  }
-  entries.set(componentId(component), target);
+  getOrCreateInnerMap(overlay, entity as number).set(componentId(component), target);
 }
 
 /**
@@ -309,14 +313,8 @@ function preflightCommands(buffer: CommandBufferImpl, world: WorldForCommands, o
   const relationshipOverlay = new Map<number, Map<number, EntityHandle | null>>();
   const unavailableEntities = new Set<number>();
   const availablePendingEntities = new Set<number>();
-  const membershipFor = (entity: EntityHandle): Map<number, boolean> => {
-    let membership = shadows.get(entity);
-    if (membership === undefined) {
-      membership = new Map();
-      shadows.set(entity, membership);
-    }
-    return membership;
-  };
+  const membershipFor = (entity: EntityHandle): Map<number, boolean> =>
+    getOrCreateInnerMap(shadows, entity);
   const admitData = (
     holder: EntityHandle | null,
     componentData: ComponentData,

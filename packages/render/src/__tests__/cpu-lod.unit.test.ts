@@ -43,7 +43,7 @@ function source(overrides: Partial<RenderableSnapshot> = {}): RenderableSnapshot
     materials: [material],
     materialBindingSources: ['engine-default'],
     entityKey: 1,
-    lods: [{ mesh: LOD_MESH_GUID, screenCoverage: 0.5 }],
+    lods: [{ mesh: LOD_MESH_GUID, screenSize: 0.5 }],
     lodHysteresis: 0,
     ...overrides,
   };

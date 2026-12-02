@@ -124,6 +124,7 @@ Gap: <Engine 未覆盖的部分及最小手写内容>
 | 湖、波浪、水查询、浮力（显式 opt-in） | [Water](../forgeax-engine-render-pipeline/SKILL.zh-CN.md#water) | 添加交互前先在 completed browser frame 验证湖面。 |
 | 光照、阴影、天空、雾、AA、后处理、自定义 pass | Render Pipeline | 请求管线生效与真实 GPU/浏览器证据。 |
 | 可编程体积云、云材质实例、移动云影 | [体积云](../forgeax-engine-render-pipeline/SKILL.zh-CN.md#volumetric-clouds) | 材质 adoption 完成、云与阴影可见、时间运动及回退。 |
+| 按参考重做云形或烘焙新云纹理组 | [云纹理制作](../forgeax-engine-cloud-authoring/SKILL.zh-CN.md) | 核对四个槽位的硬件烘焙与 Cook 哈希，确认实际生效，并在相同运行设置下对比完成的硬件帧。 |
 | 雨雪火花尘火（`Points`、effects/particles-core.md）、GPU 粒子/轨迹/条带/光束 | VFX | 路径选择、cooked effect、运行时播放、浏览器像素。 |
 | Body、Collider、角色运动 | Physics | fixed-step/碰撞测试及可玩行为。 |
 | BGM、SFX、空间音频 | Audio | Host 播放、intent/cleanup 证据、用户手势处理。 |

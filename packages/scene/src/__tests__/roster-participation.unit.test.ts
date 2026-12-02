@@ -1,7 +1,7 @@
 import { Disabled, defineComponent, World } from '@forgeax/engine-ecs';
 import { createStateProjection } from '@forgeax/engine-ecs/projection';
 import { describe, expect, it, vi } from 'vitest';
-import { ChildOf } from '../components/child-of';
+import { ChildOf } from '../components/children';
 import { Transform } from '../components/transform';
 import {
   assertSceneRosterObservation,

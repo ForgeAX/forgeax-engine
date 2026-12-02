@@ -1,3 +1,4 @@
+import type { Worker } from 'node:worker_threads';
 import {
   computeTangentVec4,
   createMeshBuilder,
@@ -5,7 +6,8 @@ import {
   writeNormalPlaneTangent,
 } from '@forgeax/engine-geometry';
 import {
-  type AssetError,
+  AssetError,
+  err,
   type MeshAsset,
   ok,
   type Result,
@@ -19,7 +21,16 @@ import {
   MeshStandardMaterial,
   Object3D,
 } from 'three';
-import { formatFailure } from './errors.js';
+
+export function formatFailure(field: string, reason: string) {
+  return err(
+    new AssetError({
+      code: 'asset-parse-failed',
+      expected: 'a finite, bounded mesh supported by the requested interchange format',
+      detail: { field, value: reason, reason },
+    }),
+  );
+}
 
 export interface ImportedMesh {
   readonly name: string;
@@ -243,4 +254,28 @@ export function exportObject(
   }
   root.updateMatrixWorld(true);
   return ok(root);
+}
+
+/** Own one result, deadline and complete retirement for a short-lived format Worker. */
+export async function runMeshWorker<T>(
+  worker: Worker,
+  field: string,
+  timeoutMessage: string,
+  timeoutMs = 30_000,
+): Promise<Result<T, AssetError>> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await new Promise<Result<T, AssetError>>((resolve) => {
+      timer = setTimeout(() => resolve(formatFailure(field, timeoutMessage)), timeoutMs);
+      worker.once('message', (value: T) => resolve(ok(value)));
+      worker.once('error', (error) => resolve(formatFailure(field, error.message)));
+      worker.once('exit', (code) =>
+        resolve(formatFailure(field, `worker exited with ${code} before producing a result`)),
+      );
+    });
+  } finally {
+    clearTimeout(timer);
+    await worker.terminate();
+    worker.removeAllListeners();
+  }
 }

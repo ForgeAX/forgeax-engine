@@ -36,7 +36,8 @@ it('rasterizes the Default Lit, Subsurface Profile and Two Sided Foliage A-D wor
   let customData = select(compactSubsurfaceCustomData(subsurface, profiles),
     encodeSubsurfaceMaterial(vec3f(0.25, 1.0, 0.0), 0.5), position.x > 4.0);
   return encodeCompactStandardGBuffer(vec3f(0, 0, 1), 0.6,
-    vec3f(0.001, 0.18, 0.8), 0.2, 0.032, 0.4, vec3f(0), 1.0, vec4u(0xffffffffu, 0u, 0u, 0u), customData, select(1u, 3u, position.x > 1.0), model);
+    vec3f(0.001, 0.18, 0.8), 0.2, 0.032, 0.4, vec3f(0), 1.0, vec4u(0xffffffffu, 0u, 0u, 0u), customData, select(1u, 3u, position.x > 1.0), model,
+    select(vec4f(0), vec4f(0.25, 1.0, 0.0, 0.5), position.x > 2.0));
 }
 `,
       {
@@ -94,10 +95,10 @@ it('rasterizes the Default Lit, Subsurface Profile and Two Sided Foliage A-D wor
       0, // C: sRGB=(3,118,231), AO=102.
       0,
       0x80000002,
-      0,
+      0x8000ff80,
       0,
       0x8000ff80,
-      0, // D: Profile ID 2 in R and scattering opacity 128 in A.
+      0, // D: Profile ID 2 and opacity 128; foliage sqrt tint (128,255,0) and opacity 128; ordinary Subsurface colour and opacity.
     ]);
   } finally {
     readback.destroy();

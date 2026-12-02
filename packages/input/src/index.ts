@@ -23,13 +23,7 @@
 //     type InputBackend,
 //   } from '@forgeax/engine-input';
 
-export type {
-  ActionBinding,
-  ActionConfig,
-  ActionState,
-  GetVectorOptions,
-} from './action-state';
-export { deriveActionStates, getAxis, getVector } from './action-state';
+export * from './action-state';
 export {
   attachBrowserInputBackend,
   type BrowserInputBackendOptions,
@@ -83,6 +77,5 @@ export type {
   VirtualJoystickConfig,
 } from './input-snapshot';
 export { createInputSnapshot, snapshotFromSample } from './input-snapshot';
-export { inputBackendPlugin, ownedInputBackendPlugin } from './plugin-service';
 export * from './resources';
 export * from './ui-ownership';

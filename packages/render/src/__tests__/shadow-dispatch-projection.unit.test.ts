@@ -5,11 +5,7 @@ import { MaterialResource } from '../material-resource';
 import { MaterialBgAssemblyCache } from '../record/material-bg-assembly-cache';
 import { MESH_UBO_FULL_ARRAY_BYTES } from '../record/mesh-ssbo';
 import type { _InternalRenderPipelineContext } from '../record/render-context';
-import {
-  encodeDirectionalShadowPass,
-  encodePointShadowPass,
-  encodeSpotShadowPass,
-} from '../record/shadow-pass';
+import { encodeShadowPass } from '../record/shadow-pass';
 import { MaterialDispatch } from '../scene/material-dispatch';
 
 function frontDoors(paged = false, orderedSlots?: readonly number[]) {
@@ -150,9 +146,10 @@ function frontDoors(paged = false, orderedSlots?: readonly number[]) {
     setVertexBuffer: (...args: unknown[]) => trace.push(['vertex', args[0]]),
     draw: (...args: unknown[]) => trace.push(['draw', ...args]),
   } as unknown as RhiRenderPassEncoder;
-  for (let cascade = 0; cascade < 3; cascade++) encodeDirectionalShadowPass(c, pass, cascade);
-  for (let face = 0; face < 6; face++) encodePointShadowPass(c, pass, 0, face);
-  encodeSpotShadowPass(c, pass, 0);
+  for (let cascade = 0; cascade < 3; cascade++)
+    encodeShadowPass(c, pass, { kind: 'directional', index: cascade });
+  for (let face = 0; face < 6; face++) encodeShadowPass(c, pass, { kind: 'point', index: 0, face });
+  encodeShadowPass(c, pass, { kind: 'spot', index: 0 });
   return { trace, meshGroups, secondPage };
 }
 it('records an accepted caster for three directional cascades, six point faces and a spot', () => {
@@ -176,9 +173,9 @@ it('fails before recording when directional, point or spot bindings are unavaila
   } as unknown as _InternalRenderPipelineContext;
   const pass = {} as RhiRenderPassEncoder;
   for (const encode of [
-    () => encodeDirectionalShadowPass(c, pass, 0),
-    () => encodePointShadowPass(c, pass, 0, 0),
-    () => encodeSpotShadowPass(c, pass, 0),
+    () => encodeShadowPass(c, pass, { kind: 'directional', index: 0 }),
+    () => encodeShadowPass(c, pass, { kind: 'point', index: 0, face: 0 }),
+    () => encodeShadowPass(c, pass, { kind: 'spot', index: 0 }),
   ])
     expect(encode).toThrowError(RhiError);
 });

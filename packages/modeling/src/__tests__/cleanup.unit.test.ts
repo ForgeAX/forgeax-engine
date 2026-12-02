@@ -91,6 +91,38 @@ describe('split', () => {
   });
 });
 
+describe('native winding edits', () => {
+  it('retains seams and repairs winding at a large world offset', () => {
+    const m = model({ backend: 'ts' });
+    try {
+      m.box({ size: [1, 2, 3], center: [1e12, 2e12, 3e12], material: 'paint', tag: 'panel' });
+      m.markSeam(sel.edges.all());
+      expect(m.flip(sel.all()).roles).toEqual({ flipped: 6 });
+      expect(m.store.backend).toBe('rust');
+      expect(m.count(sel.edges.seam())).toBe(12);
+      expect(m.orient(sel.all()).roles).toEqual({ flipped: 6, openComponents: 0 });
+      expect(m.orient(sel.all()).roles).toEqual({ flipped: 0, openComponents: 0 });
+      expect(m.count(sel.edges.seam())).toBe(12);
+      expect(m.count(sel.material('paint').and(sel.tag('panel')))).toBe(6);
+      expect(m.validate().volume).toBe(6);
+    } finally {
+      m.dispose();
+    }
+  });
+
+  it('rejects flipping a partial connected shell before changing the mesh', () => {
+    const m = model();
+    try {
+      m.box({ size: [1, 1, 1] });
+      const before = m.snapshot();
+      expect(m.flip(sel.facing('+y')).error?.code).toBe('model-precondition');
+      expect(m.snapshot()).toEqual(before);
+    } finally {
+      m.dispose();
+    }
+  });
+});
+
 describe('orient', () => {
   it('flips inside-out closed components only', () => {
     const m = model();
@@ -125,6 +157,7 @@ describe('triangulate', () => {
     const before = triangleSet(exported(m));
     const op = m.triangulate(sel.all());
     expect(op.roles).toEqual({ triangulated: 10, triangles: 28 });
+    expect(m.store.backend).toBe('rust');
     expect(faceSizes(m.editMesh)).toEqual({ 3: 28 });
     expect(m.count(sel.tag('u'))).toBe(28);
     expect(triangleSet(exported(m))).toEqual(before);
@@ -143,7 +176,11 @@ describe('triangulate', () => {
         [7, 7, 0],
       ],
     });
-    expect(m.triangulate(sel.all()).error?.code).toBe('model-degenerate');
+    const before = m.snapshot();
+    const report = m.triangulate(sel.all());
+    expect(report.error?.code).toBe('model-degenerate');
+    expect(report.error?.detail?.face).toBe(0);
+    expect(m.snapshot()).toEqual(before);
   });
 });
 

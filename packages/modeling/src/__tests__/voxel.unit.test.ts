@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { computeCacheKey, runComputeJob, WorkMeter } from '../compute/job';
 import { tsProcessBackend } from '../compute/process-backend';
-import { decodeSdf, encodeSdf, surfaceNets } from '../compute/voxel-ts';
+import { buildField, decodeSdf, encodeSdf, surfaceNets } from '../compute/voxel-ts';
 import { meshVolume, type Tuple3 } from '../geom';
 import { debugValidate } from '../invariants';
+import { EditMesh } from '../mesh';
 import { type Model, model } from '../model';
 import { isClosed } from '../ops';
 import { sel } from '../selectors';
@@ -57,6 +58,31 @@ function metrics(m: Model): Record<string, number> {
   const info = m.journal.at(-1)?.diagnostics?.find((d) => d.severity === 'info');
   return (info?.detail as { metrics: Record<string, number> }).metrics;
 }
+
+it('bounds a selected live face by its own vertices after an earlier face was removed', () => {
+  const mesh = new EditMesh();
+  for (const x of [0, 10, 20]) {
+    const vertices = [
+      mesh.addVertex(x, 0, 0),
+      mesh.addVertex(x + 1, 0, 0),
+      mesh.addVertex(x, 1, 0),
+    ];
+    expect(mesh.addFace(vertices).ok).toBe(true);
+  }
+  const options = {
+    faces: [1],
+    voxelSize: 0.25,
+    band: 2,
+    sign: 'winding',
+    union: false,
+    radius: 0,
+    margin: 0,
+  } as const;
+  const original = buildField(mesh, options, new WorkMeter(1e6));
+  expect(original.ok).toBe(true);
+  mesh.removeFace(0);
+  expect(buildField(mesh, options, new WorkMeter(1e6))).toEqual(original);
+});
 
 describe('voxel job: narrow-band SDF and Surface Nets', () => {
   it('a sphere SDF matches the analytic distance and meshes within voxel tolerance', {

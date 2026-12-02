@@ -1005,7 +1005,7 @@ payload and root `refs[]`, and the lower row is present in the same package:
 ```json
 {
   "kind": "mesh",
-  "payload": { "lods": [{ "mesh": "<lod-guid>", "screenCoverage": 0.5 }] },
+  "payload": { "lods": [{ "mesh": "<lod-guid>", "screenSize": 0.5 }] },
   "refs": ["<lod-guid>"]
 }
 ```

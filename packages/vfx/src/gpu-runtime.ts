@@ -36,7 +36,7 @@ import {
 } from '@forgeax/engine-types';
 import type { ParticleEventSource } from './code-source.js';
 import type { VfxEffectContractError, VfxValue, VfxValueMap } from './effect-contract.js';
-import { createVfxEffectContract, type VfxEffectReflection } from './effect-contract.js';
+import { createVfxEffectContract } from './effect-contract.js';
 import {
   captureVfxFieldInputs,
   releaseVfxFieldInputs,
@@ -99,37 +99,26 @@ export interface VfxGpuRecoveryContext {
 }
 
 export interface VfxGpuTickIntent {
-  /** Prepared simulation input captured at this tick, including exact texture content. */
   readonly forceFields?: Result<readonly VfxFieldTexture[], VfxForceFieldError>;
   readonly sequence: number;
   readonly player: EntityHandle;
   readonly emitter: VfxGpuEmitterProgram;
-  /** Exact immutable definition; queued work survives asset replacement. */
   readonly effect: VfxGpuEffectAsset;
   readonly programFingerprint: string;
   readonly reset: boolean;
-  /** Managed reconstruction; observable GPU output must bind a non-publishing sink. */
   readonly recovering?: true;
   readonly recoveryContext?: VfxGpuRecoveryContext;
-  /** Simulated seconds of this dispatch: the Update frame delta times the player's timeScale. */
   readonly delta: number;
-  /** First dispatch delta in this play cycle, including zero-time admission. */
   readonly initialDelta: number;
-  /** Native pre-roll dispatch; never advances World time or repeats external channels. */
   readonly warmup?: boolean;
   readonly warmupSteps?: number;
-  /** Simulated seconds of this play cycle through this dispatch. */
   readonly elapsed: number;
-  /** World `Time.elapsed` at the Update frame that queued this dispatch (seconds, f64). */
   readonly worldElapsed: number;
-  /** Effect-relative dispatch, including initialization. Resets on replay and restart-on-visible. */
   readonly phaseTick: number;
-  /** Runtime update count when the intent was queued, retained for renderer correlation. */
   readonly tick: number;
   readonly seed: number;
   readonly playCycle: number;
   readonly spawnCount: number;
-  /** Immutable authored Water-grid input; independent of the rate/burst count above. */
   readonly waterGridEmission?: VfxGpuEmitterProgram['waterGridEmission'];
   readonly firstParticleId: number;
   readonly instanceGeneration: number;
@@ -145,9 +134,7 @@ export interface VfxGpuEmitterInspectSnapshot {
   readonly id: string;
   readonly module: string;
   readonly capacity: number;
-  /** Renderer-owned camera-frustum result. This is not an editor mute/isolate control. */
   readonly cameraVisible: boolean;
-  /** Session-only preview mask. False suppresses both simulation and retained rendering. */
   readonly sessionEnabled: boolean;
   readonly phaseTick: number | null;
   readonly tick: number | null;
@@ -167,13 +154,11 @@ export interface VfxGpuEmitterInspectSnapshot {
   readonly dataInterfaces: readonly string[];
 }
 
-/** Renderer-facing source view used to refresh culling without a queued tick. */
 export interface VfxGpuEmitterSource {
   readonly forceFields?: Result<readonly VfxFieldTexture[], VfxForceFieldError>;
   readonly instanceGeneration: number;
   readonly player: EntityHandle;
   readonly emitter: VfxGpuEmitterProgram;
-  /** Exact immutable definition; queued work survives asset replacement. */
   readonly effect: VfxGpuEffectAsset;
 }
 
@@ -293,6 +278,31 @@ function playerRestartRequested(
   );
 }
 
+const EMPTY_CHANNEL_COUNTERS: VfxChannelCounters = Object.freeze({
+  queued: 0,
+  produced: 0,
+  consumed: 0,
+  dropped: 0,
+  overflow: 0,
+  fanOut: 0,
+  recursionDepth: 0,
+  lastSequence: -1,
+});
+
+function setEmitterFlag(
+  table: Map<EntityHandle, Map<string, boolean>>,
+  player: EntityHandle,
+  emitterId: string,
+  value: boolean,
+): void {
+  let values = table.get(player);
+  if (values === undefined) {
+    values = new Map();
+    table.set(player, values);
+  }
+  values.set(emitterId, value);
+}
+
 function createPlayerState(
   input: VfxGpuPlayerInput,
   version: AssetVersion<VfxGpuEffectAsset>,
@@ -301,8 +311,9 @@ function createPlayerState(
   delta: number,
 ): PlayerState {
   const asset = version.value;
+  const count = asset.program.emitters.length;
   return {
-    fields: new Map<VfxGpuEmitterProgram, VfxFieldInputs>(),
+    fields: new Map(),
     effect: input.effect,
     asset,
     version,
@@ -311,15 +322,15 @@ function createPlayerState(
     seed: input.seed,
     playing: input.playing,
     playCycle,
-    elapsed: asset.program.emitters.map(() => 0),
-    rateRemainders: asset.program.emitters.map(() => 0),
-    nextParticleIds: asset.program.emitters.map(() => 0),
-    playCycles: asset.program.emitters.map(() => playCycle),
-    cameraVisible: asset.program.emitters.map(() => true),
-    phaseTicks: asset.program.emitters.map(() => 0),
-    initialDeltas: asset.program.emitters.map(() => delta * input.timeScale),
+    elapsed: new Array<number>(count).fill(0),
+    rateRemainders: new Array<number>(count).fill(0),
+    nextParticleIds: new Array<number>(count).fill(0),
+    playCycles: new Array<number>(count).fill(playCycle),
+    cameraVisible: new Array<boolean>(count).fill(true),
+    phaseTicks: new Array<number>(count).fill(0),
+    initialDeltas: new Array<number>(count).fill(delta * input.timeScale),
     hasCommitted: false,
-    pendingResets: asset.program.emitters.map(() => false),
+    pendingResets: new Array<boolean>(count).fill(false),
   };
 }
 
@@ -487,16 +498,6 @@ export class VfxGpuRuntime {
     return this.#diagnostics;
   }
 
-  /**
-   * Visit every live emitter source.  The renderer uses this on render frames
-   * where pause/restart culling has no pending simulation intent, so a camera
-   * move back into the bounds can refresh visibility before the next tick.
-   * World membership also retires removed players before rendering their last
-   * committed state or pending work; removal is not a simulation-clock event.
-   * New players prepare their authored time-zero state here so a render-only
-   * frame does not need a fabricated update. Existing players keep their
-   * patch and replay commits on the update boundary.
-   */
   forEachEmitterSource(world: World, visitor: (source: VfxGpuEmitterSource) => void): void {
     this.#refreshPlayers(world, true);
     for (const [player, state] of this.#players) {
@@ -523,7 +524,6 @@ export class VfxGpuRuntime {
       : undefined;
   }
 
-  /** Exact submitted author-input tape. Budgets fail closed, never truncate a live pool. */
   recoveryInputs(
     player: EntityHandle,
     emitterId: string,
@@ -535,21 +535,9 @@ export class VfxGpuRuntime {
     return this.#lastCommitted.get(player);
   }
 
-  /**
-   * Return the last submitted tick state for one emitter.  Renderers
-   * retain this projection between ticks; simulation intents are a
-   * queue, while a drawable emitter remains live until the player is reset.
-   */
   lastCommittedEmitter(player: EntityHandle, emitterId: string): VfxGpuTickIntent | undefined {
     return this.#lastCommittedByEmitter.get(player)?.get(emitterId);
   }
-
-  /**
-   * Rebuild the deterministic tick inputs needed to rehydrate one
-   * retained emitter on a replacement GPU device. This is a renderer-only
-   * projection: it does not enqueue work, advance World time, allocate a new
-   * play cycle, or publish channel/event counters.
-   */
 
   inspectPlayers(): readonly VfxGpuPlayerInspectSnapshot[] {
     return Object.freeze(
@@ -660,16 +648,8 @@ export class VfxGpuRuntime {
   eventCounters(player: EntityHandle): VfxChannelCounters {
     return (
       this.#eventCounters.get(player) ??
-      this.#lastCommitted.get(player)?.eventCounters ?? {
-        queued: 0,
-        produced: 0,
-        consumed: 0,
-        dropped: 0,
-        overflow: 0,
-        fanOut: 0,
-        recursionDepth: 0,
-        lastSequence: -1,
-      }
+      this.#lastCommitted.get(player)?.eventCounters ??
+      EMPTY_CHANNEL_COUNTERS
     );
   }
 
@@ -708,60 +688,34 @@ export class VfxGpuRuntime {
     return this.#instances.get(player);
   }
 
-  /**
-   * Return the typed instance for an admitted player, creating it lazily from
-   * that player's accepted reflected asset when render preparation has not
-   * needed one yet. This does not advance simulation or emit an Update intent.
-   */
   getOrCreateAcceptedInstance(player: EntityHandle): ParticleEffectInstance | undefined {
     const state = this.#players.get(player);
-    if (state === undefined) return undefined;
-    return this.#instances.get(player) ?? this.#createInstance(player, state.asset);
+    return state === undefined
+      ? undefined
+      : (this.#instances.get(player) ?? this.#createInstance(player, state.asset));
   }
 
   setEmitterCameraVisibility(player: EntityHandle, emitterId: string, visible: boolean): void {
-    let values = this.#cameraVisibility.get(player);
-    if (values === undefined) {
-      values = new Map();
-      this.#cameraVisibility.set(player, values);
-    }
-    values.set(emitterId, visible);
+    setEmitterFlag(this.#cameraVisibility, player, emitterId, visible);
   }
 
   setEmitterSessionEnabled(player: EntityHandle, emitterId: string, enabled: boolean): void {
-    let values = this.#sessionEnabled.get(player);
-    if (values === undefined) {
-      values = new Map();
-      this.#sessionEnabled.set(player, values);
-    }
-    values.set(emitterId, enabled);
+    setEmitterFlag(this.#sessionEnabled, player, emitterId, enabled);
   }
 
   isEmitterSessionEnabled(player: EntityHandle, emitterId: string): boolean {
     return this.#sessionEnabled.get(player)?.get(emitterId) ?? true;
   }
 
-  /** Restart from tick zero without changing authored `ParticleEffectPlayer.playing`. */
   replay(player: EntityHandle, input?: VfxReplayInput<VfxValueMap>): void {
     this.#discardQueuedIntents(player);
     this.#clearDiagnostics(player, 'vfx-intent-queue-overflow');
     this.#replayInputs.delete(player);
-    if (input === undefined) {
-      this.#instances.delete(player);
-    } else {
-      this.#replayInputs.set(player, input);
-    }
+    if (input === undefined) this.#instances.delete(player);
+    else this.#replayInputs.set(player, input);
     this.#replayRequests.add(player);
   }
 
-  /**
-   * Acknowledge queued intents. A scalar acknowledges the contiguous prefix;
-   * an array acknowledges only those terminal sequences, which lets unrelated
-   * player/emitter streams progress while another stream is deferred. When the
-   * renderer supplies `publishedSequences`, only intents that reached GPU
-   * submission update the retained last-committed projection; skipped intents
-   * are queue acknowledgements, not new GPU state.
-   */
   commit(
     sequence: number | readonly number[],
     publishedSequences?: readonly number[],
@@ -857,11 +811,6 @@ export class VfxGpuRuntime {
     this.#sessionEnabled.delete(player);
   }
 
-  /**
-   * Drop every generation-owned VFX runtime value after device recovery.
-   * Authored ParticleEffectPlayer state remains the restart source on the next
-   * update; no queued intent or stale instance crosses the boundary.
-   */
   recover(): void {
     this.#renderGeneration += 1;
     for (const player of this.#players.keys()) this.reset(player);
@@ -885,12 +834,25 @@ export class VfxGpuRuntime {
   }
 
   #report(diagnostic: VfxGpuRuntimeDiagnostic): void {
-    const alreadyActive = this.#diagnostics.some(
-      (prior) => prior.code === diagnostic.code && prior.detail.player === diagnostic.detail.player,
-    );
-    if (alreadyActive) return;
+    if (
+      this.#diagnostics.some(
+        (prior) =>
+          prior.code === diagnostic.code && prior.detail.player === diagnostic.detail.player,
+      )
+    )
+      return;
     if (this.#diagnostics.length === 64) this.#diagnostics.shift();
     this.#diagnostics.push(diagnostic);
+  }
+
+  #reportPlayer(
+    code: VfxGpuRuntimeDiagnostic['code'],
+    player: EntityHandle,
+    expected: string,
+    hint: string,
+    extra?: Omit<VfxGpuRuntimeDiagnostic['detail'], 'player'>,
+  ): void {
+    this.#report({ code, expected, hint, detail: { player, ...extra } });
   }
 
   #clearDiagnostics(player: EntityHandle, code?: VfxGpuRuntimeDiagnostic['code']): void {
@@ -964,11 +926,6 @@ export class VfxGpuRuntime {
     changes.accept();
   }
 
-  /**
-   * Advance every player by one Update frame. `delta` is the World frame
-   * delta (`Time.delta`, already bounded by `TimePolicy.maxDeltaSeconds`);
-   * each simulating emitter queues one intent carrying exactly that interval.
-   */
   #worldElapsed = 0;
   readonly #appliedParameters = new WeakMap<
     ParticleEffectInstance,
@@ -980,7 +937,6 @@ export class VfxGpuRuntime {
     this.#worldElapsed = world.hasResource(Time) ? world.getResource(Time).elapsed : 0;
     const tick = this.#updates;
     this.#refreshPlayers(world, false);
-    // Only changed paused controls and explicit replay requests need work.
     for (const player of this.#replayRequests) this.#changedControls.add(unpackSlot(player));
     for (const index of this.#changedControls) {
       const input = this.#controls.get(index);
@@ -999,12 +955,12 @@ export class VfxGpuRuntime {
     initializing: boolean,
   ): void {
     if (!Number.isFinite(input.timeScale) || input.timeScale < 0) {
-      this.#report({
-        code: 'vfx-player-invalid',
-        expected: 'a finite non-negative particle timeScale',
-        hint: 'repair ParticleEffectPlayer.timeScale and restart the player',
-        detail: { player: input.player },
-      });
+      this.#reportPlayer(
+        'vfx-player-invalid',
+        input.player,
+        'a finite non-negative particle timeScale',
+        'repair ParticleEffectPlayer.timeScale and restart the player',
+      );
       return;
     }
     this.#clearDiagnostics(input.player, 'vfx-player-invalid');
@@ -1017,12 +973,12 @@ export class VfxGpuRuntime {
       current.value.kind !== 'particle-effect' ||
       current.value.schemaVersion !== 3
     ) {
-      this.#report({
-        code: 'vfx-effect-unavailable',
-        expected: 'a loaded schemaVersion 3 GPU particle effect',
-        hint: 'bind a valid particle effect from this World asset owner',
-        detail: { player: input.player },
-      });
+      this.#reportPlayer(
+        'vfx-effect-unavailable',
+        input.player,
+        'a loaded schemaVersion 3 GPU particle effect',
+        'bind a valid particle effect from this World asset owner',
+      );
       return;
     }
     this.#clearDiagnostics(input.player, 'vfx-effect-unavailable');
@@ -1043,14 +999,9 @@ export class VfxGpuRuntime {
           )
         : previous;
     this.#players.set(input.player, state);
-    // Replay is a one-update request, not a second persistent play-state
-    // authority. Inspection always returns the authored player state after
-    // the requested reset intent has been emitted.
     state.playing = input.playing;
     if (!input.playing && !replayRequested) {
       if (restart) state.pendingResets.fill(true);
-      // A paused Player does not simulate, but its parameter text is still
-      // validated and applied now so errors surface and the values are ready.
       const existing = restart ? undefined : this.#instances.get(input.player);
       if (existing !== undefined) this.#applyPlayerParameters(input, existing);
       return;
@@ -1063,11 +1014,6 @@ export class VfxGpuRuntime {
     this.#queueEmitterTicks(world, input, tick, delta, state, restart, committed);
   }
 
-  /**
-   * The fixed definition version the player simulates. A definition change
-   * pins the new version and retires the previous one; `undefined` reports
-   * exhausted snapshot capacity.
-   */
   #definitionVersion(
     world: World,
     input: VfxGpuPlayerInput,
@@ -1082,12 +1028,12 @@ export class VfxGpuRuntime {
       return previous.version;
     const pinned = runtimeAssets(world.assets).pin<VfxGpuEffectAsset>(input.effect);
     if (!pinned.ok) {
-      this.#report({
-        code: 'vfx-effect-unavailable',
-        expected: 'available fixed asset version capacity',
-        hint: 'release completed work or increase the asset snapshot budget',
-        detail: { player: input.player },
-      });
+      this.#reportPlayer(
+        'vfx-effect-unavailable',
+        input.player,
+        'available fixed asset version capacity',
+        'release completed work or increase the asset snapshot budget',
+      );
       return undefined;
     }
     const version = pinned.value;
@@ -1099,10 +1045,6 @@ export class VfxGpuRuntime {
     return version;
   }
 
-  /**
-   * A definition change starts a new play cycle and rebuilds its reflected instance.
-   * Already queued work retains its exact definition and parameter bytes until ACK.
-   */
   #retireDefinition(
     player: EntityHandle,
     previous: PlayerState,
@@ -1125,11 +1067,6 @@ export class VfxGpuRuntime {
     else this.#lastCommitted.set(player, latest);
   }
 
-  /**
-   * The instance that may simulate this tick, or `undefined` when the intent
-   * queue is full, the instance cannot be built, or no emitter is active.
-   * Every refusal keeps a requested restart pending.
-   */
   #simulationInstance(
     player: EntityHandle,
     state: PlayerState,
@@ -1143,12 +1080,13 @@ export class VfxGpuRuntime {
     if (queuedForPlayer >= this.#maxQueuedTicks * Math.max(1, asset.program.emitters.length)) {
       if (restart) state.pendingResets.fill(true);
       if (state.hasCommitted) {
-        this.#report({
-          code: 'vfx-intent-queue-overflow',
-          expected: `at most ${this.#maxQueuedTicks} unconsumed simulation ticks`,
-          hint: 'recover or restart the renderer; VFX does not silently discard simulation ticks',
-          detail: { player, maxQueuedTicks: this.#maxQueuedTicks },
-        });
+        this.#reportPlayer(
+          'vfx-intent-queue-overflow',
+          player,
+          `at most ${this.#maxQueuedTicks} unconsumed simulation ticks`,
+          'recover or restart the renderer; VFX does not silently discard simulation ticks',
+          { maxQueuedTicks: this.#maxQueuedTicks },
+        );
       }
       return undefined;
     }
@@ -1172,12 +1110,6 @@ export class VfxGpuRuntime {
     return instance;
   }
 
-  /**
-   * Apply the Player's `parameters` overrides to its instance. Re-applied only
-   * when the text changes (or the instance is new); names dropped from the text
-   * revert to the effect default. An invalid text keeps the previous values and
-   * reports `vfx-parameters-invalid` with the offending name and the valid names.
-   */
   #applyPlayerParameters(input: VfxGpuPlayerInput, instance: ParticleEffectInstance): undefined {
     const applied = this.#appliedParameters.get(instance);
     if (applied === undefined ? input.parameters === '' : applied.text === input.parameters) {
@@ -1193,20 +1125,19 @@ export class VfxGpuRuntime {
         keys: applied?.keys ?? [],
         ok: false,
       });
-      this.#report({
-        code: 'vfx-parameters-invalid',
+      this.#reportPlayer(
+        'vfx-parameters-invalid',
+        input.player,
         expected,
-        hint:
-          validNames.length === 0
-            ? 'declare `parameters` on the particle effect source, or clear ParticleEffectPlayer.parameters'
-            : `use a JSON object keyed by the effect's declared parameters: ${validNames.join(', ')}`,
-        detail: {
-          player: input.player,
+        validNames.length === 0
+          ? 'declare `parameters` on the particle effect source, or clear ParticleEffectPlayer.parameters'
+          : `use a JSON object keyed by the effect's declared parameters: ${validNames.join(', ')}`,
+        {
           validNames,
           ...(parameter === undefined ? {} : { parameter }),
           ...(actual === undefined ? {} : { actual }),
         },
-      });
+      );
     };
     const checked = validateVfxPlayerParameters(input.parameters, fields);
     if (!checked.ok)
@@ -1232,10 +1163,6 @@ export class VfxGpuRuntime {
     this.#clearDiagnostics(input.player, 'vfx-parameters-invalid');
   }
 
-  /**
-   * Merge `values` into a running Player's parameters at the next update,
-   * without touching the component text. Rejects unknown names and mismatched types.
-   */
   patchParameters(
     player: EntityHandle,
     values: VfxValueMap,
@@ -1260,7 +1187,6 @@ export class VfxGpuRuntime {
     return instance.patch(values);
   }
 
-  /** Commit (or replay) the instance values for this tick; failure keeps a restart pending. */
   #commitInstance(
     input: VfxGpuPlayerInput,
     tick: number,
@@ -1276,12 +1202,12 @@ export class VfxGpuRuntime {
         : instance.replay(replayInput);
     if (committed.ok) return committed.value;
     if (restart) state.pendingResets.fill(true);
-    this.#report({
-      code: 'vfx-instance-commit-failed',
-      expected: 'the current typed instance values to pack into the reflected GPU block',
-      hint: 'repair the instance patch and retry at the next update',
-      detail: { player: input.player },
-    });
+    this.#reportPlayer(
+      'vfx-instance-commit-failed',
+      input.player,
+      'the current typed instance values to pack into the reflected GPU block',
+      'repair the instance patch and retry at the next update',
+    );
     return undefined;
   }
 
@@ -1309,13 +1235,14 @@ export class VfxGpuRuntime {
       const warmupSteps = particleWarmupSteps(emitter.schedule);
       const queueStep = (stepDelta: number, stepReset: boolean, warmup: boolean): void => {
         const previousElapsed = state.elapsed[index] ?? 0;
-        const scheduled = spawnCount(
-          emitter,
+        const scheduled = countParticleSchedule(
+          emitter.schedule,
+          emitter.id,
+          input.seed,
           previousElapsed,
           previousElapsed + stepDelta,
           stepReset,
           state.rateRemainders[index] ?? 0,
-          input.seed,
         );
         state.rateRemainders[index] = scheduled.remainder;
         const firstParticleId = state.nextParticleIds[index] ?? 0;
@@ -1371,8 +1298,6 @@ export class VfxGpuRuntime {
         state.phaseTicks[index] = phaseTick + 1;
       };
       if (reset && warmupSteps > 0) {
-        // A source-bounded pre-roll uses ordinary managed GPU ticks. No World
-        // update, CPU particle mirror, device work or fake analytic seed state.
         const step = (emitter.schedule.warmupSeconds ?? 0) / warmupSteps;
         for (let warmup = 0; warmup < warmupSteps; warmup++) queueStep(step, warmup === 0, true);
         queueStep(delta, false, false);
@@ -1382,11 +1307,6 @@ export class VfxGpuRuntime {
     }
   }
 
-  /**
-   * Whether this emitter's tick resets its simulation, or `undefined` when the
-   * emitter does not simulate (session-disabled or culled without `continue`).
-   * Becoming visible under `restart-on-visible` restarts the emitter's cycle.
-   */
   #emitterTickReset(
     player: EntityHandle,
     state: PlayerState,
@@ -1445,28 +1365,27 @@ export class VfxGpuRuntime {
       (emitter) => emitter.reflection.layout !== undefined,
     )?.reflection.layout;
     if (layout === undefined) {
-      this.#report({
-        code: 'vfx-effect-unavailable',
-        expected: 'a Program v3 emitter reflection layout',
-        hint: 'recook the effect with Program v3 reflection before starting the player',
-        detail: { player },
-      });
+      this.#reportPlayer(
+        'vfx-effect-unavailable',
+        player,
+        'a Program v3 emitter reflection layout',
+        'recook the effect with Program v3 reflection before starting the player',
+      );
       return undefined;
     }
-    const reflection: VfxEffectReflection = layout;
     try {
-      const instance = new ParticleEffectInstance(createVfxEffectContract(reflection), {
+      const instance = new ParticleEffectInstance(createVfxEffectContract(layout), {
         channels: effect.program.emitters.flatMap((emitter) => emitter.channels ?? []),
       });
       this.#instances.set(player, instance);
       return instance;
     } catch {
-      this.#report({
-        code: 'vfx-instance-commit-failed',
-        expected: 'a valid reflected VFX instance contract',
-        hint: 'recook the effect with a valid reflection layout before starting the player',
-        detail: { player },
-      });
+      this.#reportPlayer(
+        'vfx-instance-commit-failed',
+        player,
+        'a valid reflected VFX instance contract',
+        'recook the effect with a valid reflection layout before starting the player',
+      );
       return undefined;
     }
   }
@@ -1480,25 +1399,6 @@ export class VfxGpuRuntime {
     }
     return latest;
   }
-}
-
-function spawnCount(
-  emitter: VfxGpuEmitterProgram,
-  previous: number,
-  next: number,
-  firstTick: boolean,
-  priorRemainder: number,
-  seed = 0,
-): { readonly count: number; readonly remainder: number } {
-  return countParticleSchedule(
-    emitter.schedule,
-    emitter.id,
-    seed,
-    previous,
-    next,
-    firstTick,
-    priorRemainder,
-  );
 }
 
 export function vfxGpuRuntimePlugin(options: VfxGpuRuntimeOptions = {}): Plugin {
@@ -1523,7 +1423,6 @@ export function vfxGpuRuntimePlugin(options: VfxGpuRuntimeOptions = {}): Plugin 
           name: 'vfx-gpu-runtime',
           sets: [VfxGpuUpdate],
           queries: [],
-          // Players that this frame's simulation spawns or moves advance in the same frame.
           after: [FixedUpdate],
           fn: (world) => runtime.advance(world, world.getResource(Time).delta),
         });
@@ -1534,14 +1433,6 @@ export function vfxGpuRuntimePlugin(options: VfxGpuRuntimeOptions = {}): Plugin 
   };
 }
 
-/**
- * Reconstruct GPU inputs from submitted POD without owning World time or event
- * queues. Frame deltas vary, so recovery quantizes: it replays the same number
- * of dispatches over the same cycle time, keeping the exact initial delta and
- * splitting the rest of `elapsed` evenly. Dispatch count, cycle time, spawn
- * total and particle ids match the live cycle; motion integrates over the even
- * steps rather than the recorded frame partition.
- */
 export function buildVfxRecoveryIntents<T extends Omit<VfxGpuTickIntent, 'effect' | 'forceFields'>>(
   latest: T | undefined,
   exactInputs?: readonly T[],
@@ -1574,15 +1465,15 @@ export function buildVfxRecoveryIntents<T extends Omit<VfxGpuTickIntent, 'effect
         : phaseTick === 0
           ? latest.initialDelta
           : step;
-    // The last dispatch ends exactly at the recorded cycle time.
     const next = phaseTick === latest.phaseTick ? latest.elapsed : elapsed + delta;
-    const scheduled = spawnCount(
-      latest.emitter,
+    const scheduled = countParticleSchedule(
+      latest.emitter.schedule,
+      latest.emitter.id,
+      latest.seed,
       elapsed,
       next,
       phaseTick === 0,
       remainder,
-      latest.seed,
     );
     intents.push(
       Object.freeze({
@@ -1604,19 +1495,8 @@ export function buildVfxRecoveryIntents<T extends Omit<VfxGpuTickIntent, 'effect
           ? {}
           : { waterGridEmission: latest.waterGridEmission }),
         firstParticleId,
-        // Recovery restores GPU state from retained authored inputs. It
-        // never republishes the World-facing event/channel stream.
         channelInputs: Object.freeze([]),
-        eventCounters: Object.freeze({
-          queued: 0,
-          produced: 0,
-          consumed: 0,
-          dropped: 0,
-          overflow: 0,
-          fanOut: 0,
-          recursionDepth: 0,
-          lastSequence: -1,
-        }),
+        eventCounters: EMPTY_CHANNEL_COUNTERS,
       }),
     );
     elapsed = next;

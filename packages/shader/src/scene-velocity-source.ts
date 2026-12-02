@@ -47,7 +47,7 @@ export const MOTION_BLUR_SCENE_VELOCITY_WGSL = [
   motionBlur
     .replace(/^#(?:define_import_path|import).*$/gm, '')
     .replaceAll('@group(1)', '@group(0)')
-    .replace('flags : u32,', 'flags : u32,\n  jitterUv : vec2<f32>,')
+    .replace('flags : u32,', 'flags : u32,\n  @size(16) jitterUv : vec2<f32>,')
     .replace('var sceneTemporal : texture_2d<f32>;', 'var sceneTemporal : texture_2d<u32>;')
     .replace('floor(colorUv *', 'floor((colorUv + params.jitterUv) *')
     .replace(

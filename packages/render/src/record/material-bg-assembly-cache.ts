@@ -8,7 +8,8 @@ import {
   type Result,
   RhiError,
 } from '@forgeax/engine-rhi';
-import type { GpuViewInputPreparation } from '../gpu-driven/view-input-bindings';
+import { bgBuf, getOrInit } from '../assembly/bgl-helpers';
+import { type BindingReplacements, bindingPublication } from '../gpu-driven/view-input-bindings';
 import type { GpuSceneTableBindingTarget } from '../gpu-scene';
 import { materialResource } from '../material-resource';
 import type { MaterialFrame } from '../scene/material-dispatch';
@@ -18,6 +19,7 @@ import {
   graphBindingViewsCurrent,
   sameGraphBindingViews,
 } from './graph-binding-views';
+import { unwrapRhi } from './helpers';
 import type { RenderSystemRuntime } from './render-context';
 
 interface PhysicalGroups {
@@ -30,12 +32,7 @@ interface PhysicalGroups {
 
 function physicalChild(parent: PhysicalGroups, key: object): PhysicalGroups {
   parent.children ??= new Map();
-  let child = parent.children.get(key);
-  if (child === undefined) {
-    child = { parent, key };
-    parent.children.set(key, child);
-  }
-  return child;
+  return getOrInit(parent.children, key, () => ({ parent, key }));
 }
 
 type BindingRanges = (number | BindGroupEntry['resource']['kind'] | undefined)[];
@@ -128,15 +125,12 @@ type DiscardBinding = (
   key: GraphBindingViews | undefined,
 ) => boolean;
 
-export interface MaterialTableBindingPreparation extends GpuViewInputPreparation {
-  replacement(group: BindGroup): BindGroup | undefined;
-}
+export type MaterialTableBindingPreparation = BindingReplacements<BindGroup>;
 function stale(): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
-    expected: 'current actual material binding assemblies and exact Scene table target',
-    hint: 'release the private replacement and retry after source or material changes settle',
-  });
+  return RhiError.invalidDescriptor(
+    'current actual material binding assemblies and exact Scene table target',
+    'release the private replacement and retry after source or material changes settle',
+  );
 }
 
 /** The existing material binding owner, indexed by its scalar identities. */
@@ -201,16 +195,13 @@ export class MaterialBgAssemblyCache {
         return leaf.issued.group;
     }
     const ranges = leaf === undefined ? undefined : captureBindingRanges(entries);
-    const created = runtime.device.createBindGroup({
-      label: 'pbr-material-skylight-bg',
-      layout,
-      entries,
-    });
-    if (!created.ok) throw created.error;
+    const created = unwrapRhi(
+      runtime.device.createBindGroup({ label: 'pbr-material-skylight-bg', layout, entries }),
+    );
     if (leaf !== undefined && ranges !== undefined && this.recordingLeaves.has(leaf)) {
       if (leaf.issued !== undefined) this.groups.delete(leaf.issued.group);
-      leaf.issued = { ranges, group: created.value };
-      this.groups.set(created.value, leaf);
+      leaf.issued = { ranges, group: created };
+      this.groups.set(created, leaf);
     }
     counts.createBindGroup++;
     counts.keys.push(
@@ -222,7 +213,7 @@ export class MaterialBgAssemblyCache {
         )
         .join(',')}`,
     );
-    return created.value;
+    return created;
   }
 
   private preparation: MaterialTableBindingPreparation | undefined;
@@ -305,11 +296,7 @@ export class MaterialBgAssemblyCache {
       this.materials.clear();
       this.sourceIdentity = sourceIdentity;
     }
-    let selectors = this.materials.get(materialHandle);
-    if (selectors === undefined) {
-      selectors = [];
-      this.materials.set(materialHandle, selectors);
-    }
+    const selectors = getOrInit(this.materials, materialHandle, () => []);
     const shader = shaderId ?? '';
     const index = selectorIndex(selectors, shader, probeIndex, standardMaterialLayoutIndex);
     let selector = index < 0 ? undefined : selectors[index];
@@ -362,14 +349,6 @@ export class MaterialBgAssemblyCache {
     current: () => boolean,
   ): Result<MaterialTableBindingPreparation, RhiError> {
     if (this.preparation !== undefined) return err(stale());
-    let scope:
-      | {
-          owner: MaterialBgAssemblyCache;
-          runtime: RenderSystemRuntime;
-          target: GpuSceneTableBindingTarget;
-          current: () => boolean;
-        }
-      | undefined = { owner: this, runtime, target, current };
     const identity = this.sourceIdentity;
     const rows: {
       leaf: BindingSelector;
@@ -378,66 +357,36 @@ export class MaterialBgAssemblyCache {
       next?: MaterialBgAssemblyCacheEntry;
     }[] = [];
     const replacements = new Map<BindGroup, BindGroup>();
-    let observing = false;
     let ready = false;
-    const targetCurrent = () => {
-      const source = scope;
-      if (
-        source === undefined ||
-        source.owner.preparation !== api ||
-        source.owner.sourceIdentity !== identity ||
-        !source.current() ||
-        scope !== source ||
-        !source.target.owner.capacityTargetMatches(source.target)
-      )
-        return false;
-      return true;
-    };
+    const targetCurrent = () =>
+      this.preparation === api &&
+      this.sourceIdentity === identity &&
+      current() &&
+      this.preparation === api &&
+      target.owner.capacityTargetMatches(target);
     const rowCurrent = (row: (typeof rows)[number]) =>
       row.leaf.get(row.key) === row.entry &&
       row.entry.bindingsCurrent() &&
       row.leaf.get(row.key) === row.entry;
-    const live = () => {
-      if (!targetCurrent()) return false;
-      for (const row of rows) if (!rowCurrent(row)) return false;
-      return scope !== undefined;
-    };
-    const release = () => {
-      if (scope?.owner.preparation === api) scope.owner.preparation = undefined;
-      scope = undefined;
-      rows.length = 0;
-      replacements.clear();
-      ready = false;
-    };
-    const api: MaterialTableBindingPreparation = Object.freeze({
-      isCurrent: () => {
-        if (observing) return false;
-        observing = true;
-        try {
-          return ready && live();
-        } finally {
-          observing = false;
-        }
-      },
-      replacement: (group: BindGroup) =>
-        ready && scope !== undefined ? replacements.get(group) : undefined,
-      publish: () => {
-        if (observing) return err(stale());
-        observing = true;
-        try {
-          if (!ready || !live() || scope === undefined) return err(stale());
+    const live = () => targetCurrent() && rows.every(rowCurrent) && this.preparation === api;
+    const api: MaterialTableBindingPreparation = bindingPublication(
+      {
+        isCurrent: () => ready && live(),
+        replacement: (group: BindGroup) => (ready ? replacements.get(group) : undefined),
+        publish: () => {
+          if (!ready || !live()) return err(stale());
           for (const row of rows) {
             if (row.next === undefined) return err(stale());
             row.leaf.set(row.key, row.next);
           }
-          release();
           return ok(undefined);
-        } finally {
-          observing = false;
-        }
+        },
+        release: () => {
+          if (this.preparation === api) this.preparation = undefined;
+        },
       },
-      release,
-    });
+      stale,
+    );
     this.preparation = api;
     let accepted = false;
     try {
@@ -450,14 +399,13 @@ export class MaterialBgAssemblyCache {
       });
       if (!live()) return err(stale());
       for (const row of rows) {
-        if (!targetCurrent() || scope === undefined || !rowCurrent(row)) return err(stale());
-        const source: NonNullable<typeof scope> = scope;
-        const descriptor = replaceMaterialTable(row.entry, source.target);
+        if (!targetCurrent() || !rowCurrent(row) || this.preparation !== api) return err(stale());
+        const descriptor = replaceMaterialTable(row.entry, target);
         let group = replacements.get(row.entry.bindGroup);
         if (group === undefined) {
-          const created = source.runtime.device.createBindGroup(descriptor);
+          const created = runtime.device.createBindGroup(descriptor);
           if (!created.ok) return created;
-          if (scope !== source || !targetCurrent()) return err(stale());
+          if (!targetCurrent()) return err(stale());
           group = created.value;
           replacements.set(row.entry.bindGroup, group);
         }
@@ -466,7 +414,7 @@ export class MaterialBgAssemblyCache {
           descriptor,
           iblMaterial: undefined,
           bindGroup: group,
-          sceneMaterialBuffer: source.target.materialBuffer,
+          sceneMaterialBuffer: target.materialBuffer,
         };
       }
       // Device callbacks may retire a different row. Check the complete set once before exposure.
@@ -475,7 +423,7 @@ export class MaterialBgAssemblyCache {
       accepted = true;
       return ok(api);
     } finally {
-      if (!accepted) release();
+      if (!accepted) api.release();
     }
   }
 
@@ -555,17 +503,10 @@ function replaceMaterialTable(
 ) {
   return {
     ...entry.descriptor,
-    entries: [...entry.descriptor.entries].map((binding) =>
-      binding.resource.kind === 'buffer' &&
-      binding.resource.value.buffer === entry.sceneMaterialBuffer
-        ? {
-            ...binding,
-            resource: {
-              kind: 'buffer' as const,
-              value: { ...binding.resource.value, buffer: target.materialBuffer },
-            },
-          }
-        : binding,
+    entries: entry.descriptor.entries.map((b) =>
+      b.resource.kind === 'buffer' && b.resource.value.buffer === entry.sceneMaterialBuffer
+        ? bgBuf(b.binding, target.materialBuffer, b.resource.value.offset, b.resource.value.size)
+        : b,
     ),
   };
 }

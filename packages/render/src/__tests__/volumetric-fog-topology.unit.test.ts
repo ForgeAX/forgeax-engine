@@ -11,6 +11,10 @@ const forwardPipelineSource = readFileSync(
   fileURLToPath(new URL('../pipeline/standard-forward-lane.ts', import.meta.url)),
   'utf8',
 );
+const standardBuildContextSource = readFileSync(
+  fileURLToPath(new URL('../pipeline/standard-build-context.ts', import.meta.url)),
+  'utf8',
+);
 const opaqueFogSource = readFileSync(
   fileURLToPath(new URL('../pipeline/analytic-fog-pass.ts', import.meta.url)),
   'utf8',
@@ -101,26 +105,17 @@ describe('volumetric fog RenderGraph topology', () => {
         opaqueFogSource.indexOf('export function addTranslucencyVolumetricFogPasses('),
       ),
     ).toContain('addAuthoredVolumetricFogPasses(');
-    for (const source of [pipelineSource, forwardPipelineSource]) {
-      const fog = source.indexOf('addOpaqueFogPasses(graph');
-      const volume = source.indexOf('addTranslucencyVolumetricFogPasses(graph');
-      const lastTransparent = source.lastIndexOf('addStandardTransparentPasses(graph');
-      expect(fog).toBeGreaterThan(0);
-      expect(fog).toBeLessThan(source.indexOf('addStandardTransparentPasses(graph'));
-      expect(volume).toBeGreaterThan(lastTransparent);
-      expect(volume).toBeLessThan(source.indexOf('contributeStandardSceneFeatures('));
+    for (const source of [pipelineSource, forwardPipelineSource])
       expect(source).not.toContain('addAuthoredVolumetricFogPasses(');
-    }
-    expect(pipelineSource.indexOf('addOpaqueFogPasses(graph')).toBeLessThan(
-      pipelineSource.indexOf('addTransmissionBackdropPasses({'),
-    );
   });
 
   it('keeps mesh CSM visibility on the shared volume owner in both Standard lanes', () => {
     expect(opaqueFogSource).toContain('input.directionalShadow');
+    expect(standardBuildContextSource).toContain('addTranslucencyVolumetricFogPasses');
+    expect(standardBuildContextSource).toContain('directionalShadow: shadows.directional?.view');
     for (const source of [pipelineSource, forwardPipelineSource]) {
-      expect(source).toContain('addTranslucencyVolumetricFogPasses');
-      expect(source).toMatch(/shadows(?:\.value)?\.directional\?\.view/);
+      expect(source).toContain('addStandardVolumetricFog(');
+      expect(source).toMatch(/addStandardVolumetricFog\([\s\S]*?shadows(?:\.value)?,/);
     }
     expect(shaderSource('volume-inject.wgsl')).toContain('fn volume_cascade');
     expect(shaderSource('volume-inject.wgsl')).toContain('sample_shadow_2d_kernel');

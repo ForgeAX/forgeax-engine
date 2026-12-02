@@ -1,7 +1,8 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import type { ModelingError } from '../../errors';
+import { edgeFaces } from '../adjacency';
 import { surfaceInverse, surfaceNormal } from '../surfaces';
-import { brepError, type Coedge, type Face, type Shape, type Surface } from '../types';
+import { brepFail, type Face, type Shape, type Surface } from '../types';
 import { add3, dot3, type P3, scale3 } from '../vec';
 import type { Closest } from './distance';
 
@@ -17,18 +18,8 @@ function outwardNormal(shape: Shape, f: number, u: number, v: number): P3 {
   return face.reversed ? scale3(n, -1) : n;
 }
 
-function facesOfEdge(shape: Shape, edge: number): number[] {
-  const out: number[] = [];
-  shape.faces.forEach((face, f) => {
-    for (const l of face.loops)
-      for (const c of (shape.loops[l] as Shape['loops'][number]).coedges)
-        if ((shape.coedges[c] as Coedge).edge === edge) out.push(f);
-  });
-  return out;
-}
-
 const noNormal = (reason: string, expected: string): Result<never, ModelingError> =>
-  err(brepError('brep-tol-exceeded', expected, { reason }));
+  brepFail('brep-tol-exceeded', expected, { reason });
 
 /**
  * Whether `p` lies inside the closed shape, given its nearest point `near` on the surface: the sign
@@ -45,10 +36,10 @@ export function insideAt(shape: Shape, p: P3, near: Closest): Result<boolean, Mo
   const e = shape.edges[foot.id];
   if (e === undefined || e.curve < 0 || foot.t <= e.t0 || foot.t >= e.t1)
     return noNormal('containment-vertex-foot', wanted);
-  const adjacent = facesOfEdge(shape, foot.id);
-  if (adjacent.length !== 2)
+  const adjacent = edgeFaces(shape, foot.id);
+  if (adjacent === undefined)
     return noNormal('containment-open-edge', 'an edge shared by two faces');
-  const normals = adjacent.map((f) => {
+  const normals = adjacent.faces.map((f) => {
     const q = surfaceInverse(
       shape.surfaces[(shape.faces[f] as Face).surface] as Surface,
       foot.point,

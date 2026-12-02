@@ -1,7 +1,106 @@
-import type { CloudRgb } from '../contracts';
-import { sphereInterval } from '../tracing/geometry';
+import type { CloudRgb, CloudTracePolicy } from '../contracts';
+import type { ExtractedCloudLayer } from '../extract';
 import { ue5CloudShadowTraceSamples } from '../tracing/policy';
 import { cloudShadowSpatialLayout } from './shadow-spatial-layout';
+
+export const CLOUD_UNTRACED_DEPTH_METERS = 65_504_000;
+
+export interface CloudRay {
+  readonly cameraRelativeToPlanetMeters: CloudRgb;
+  readonly direction: CloudRgb;
+}
+
+export interface CloudShell {
+  readonly planetRadiusMeters: number;
+  readonly bottomMeters: number;
+  readonly thicknessMeters: number;
+}
+
+export interface CloudTraceClip {
+  readonly tracingStartMaxDistanceMeters: number;
+  readonly tracingMaxDistanceMeters: number;
+  readonly tracingMaxDistanceMode: CloudTracePolicy['tracingMaxDistanceMode'];
+  readonly tracingStartDistanceFromCameraMeters: number;
+  readonly sceneDistanceMeters: number;
+}
+
+export interface CloudInterval {
+  readonly entryMeters: number;
+  readonly exitMeters: number;
+}
+
+export function sphereInterval(
+  radialDistance: number,
+  projection: number,
+  radius: number,
+): CloudInterval | undefined {
+  const c = (radialDistance - radius) * (radialDistance + radius);
+  const discriminant = projection * projection - c;
+  if (discriminant <= 0) return undefined;
+  const q = -projection - (projection >= 0 ? 1 : -1) * Math.sqrt(discriminant);
+  const second = c / q;
+  return { entryMeters: Math.min(q, second), exitMeters: Math.max(q, second) };
+}
+
+function validCloudShell(
+  shell: CloudShell,
+  clip: CloudTraceClip,
+  radial: number,
+  projection: number,
+): boolean {
+  const { planetRadiusMeters, bottomMeters, thicknessMeters } = shell;
+  return (
+    Number.isFinite(radial) &&
+    Number.isFinite(projection) &&
+    Number.isFinite(planetRadiusMeters) &&
+    planetRadiusMeters > 0 &&
+    Number.isFinite(bottomMeters) &&
+    bottomMeters >= 0 &&
+    Number.isFinite(thicknessMeters) &&
+    thicknessMeters > 0 &&
+    clip.tracingStartMaxDistanceMeters >= 0 &&
+    clip.tracingMaxDistanceMeters > 0 &&
+    clip.tracingStartDistanceFromCameraMeters >= 0 &&
+    clip.sceneDistanceMeters >= 0 &&
+    radial >= planetRadiusMeters &&
+    (radial !== planetRadiusMeters || projection >= 0)
+  );
+}
+
+/** First continuous visible interval in the shell. Rays entering the planet terminate there. */
+export function cloudShellInterval(
+  ray: CloudRay,
+  shell: CloudShell,
+  clip: CloudTraceClip,
+): CloudInterval | undefined {
+  const { planetRadiusMeters, bottomMeters, thicknessMeters } = shell;
+  const origin = ray.cameraRelativeToPlanetMeters;
+  const direction = ray.direction;
+  const radial = Math.hypot(...origin);
+  const projection = origin[0] * direction[0] + origin[1] * direction[1] + origin[2] * direction[2];
+  if (!validCloudShell(shell, clip, radial, projection)) return undefined;
+  const innerRadius = planetRadiusMeters + bottomMeters;
+  const outer = sphereInterval(radial, projection, innerRadius + thicknessMeters);
+  if (outer === undefined || outer.exitMeters <= 0) return undefined;
+  let entryMeters = Math.max(0, outer.entryMeters);
+  let exitMeters = outer.exitMeters;
+  const inner = sphereInterval(radial, projection, innerRadius);
+  if (inner !== undefined && inner.exitMeters > entryMeters && inner.entryMeters < exitMeters) {
+    if (inner.entryMeters <= entryMeters) entryMeters = inner.exitMeters;
+    else exitMeters = inner.entryMeters;
+  }
+  if (entryMeters > clip.tracingStartMaxDistanceMeters) return undefined;
+  const ground = sphereInterval(radial, projection, planetRadiusMeters);
+  const groundDistance =
+    ground !== undefined && ground.exitMeters > 0 ? Math.max(0, ground.entryMeters) : Infinity;
+  const maxDistance =
+    clip.tracingMaxDistanceMode === 'from-layer-entry'
+      ? entryMeters + clip.tracingMaxDistanceMeters
+      : clip.tracingMaxDistanceMeters;
+  entryMeters = Math.max(entryMeters, clip.tracingStartDistanceFromCameraMeters);
+  exitMeters = Math.min(exitMeters, groundDistance, maxDistance, clip.sceneDistanceMeters);
+  return exitMeters > entryMeters ? { entryMeters, exitMeters } : undefined;
+}
 
 /** UE shadow near-plane rules, independent of camera clipping and planet visibility. */
 export function cloudBsmTraceInterval(
@@ -22,31 +121,37 @@ export function cloudBsmTraceInterval(
   }
   return [Math.max(0, outer.entryMeters), Math.max(0, outer.exitMeters)];
 }
+/** Derive the selected camera's shadow inputs without mutating its captured source layer. */
+export function prepareCloudShadowView(
+  layer: ExtractedCloudLayer | undefined,
+  cameraPosition: ArrayLike<number>,
+): ExtractedCloudLayer | undefined {
+  if (layer?.shadowSettings === undefined) return layer;
+  return { ...layer, shadowMap: viewCloudShadowProjection(layer.shadowSettings, cameraPosition) };
+}
+
 export interface CloudShadowProjection {
   readonly revision: number;
   readonly resolution: number;
   readonly range: number;
   readonly texelSize: number;
-  readonly center: readonly [number, number, number];
-  readonly origin: readonly [number, number, number];
-  readonly right: readonly [number, number, number];
-  readonly up: readonly [number, number, number];
-  readonly sunDirection: readonly [number, number, number];
+  readonly center: CloudRgb;
+  readonly origin: CloudRgb;
+  readonly right: CloudRgb;
+  readonly up: CloudRgb;
+  readonly sunDirection: CloudRgb;
   readonly lowSun: boolean;
 }
 
-function normalize(vector: ArrayLike<number>): readonly [number, number, number] {
-  const x = vector[0] ?? 0;
-  const y = vector[1] ?? 0;
-  const z = vector[2] ?? 0;
+function normalize(vector: ArrayLike<number>): CloudRgb {
+  const x = vector[0] ?? 0,
+    y = vector[1] ?? 0,
+    z = vector[2] ?? 0;
   const length = Math.hypot(x, y, z);
   return length <= 1e-8 ? [0, 1, 0] : [x / length, y / length, z / length];
 }
 
-function cross(
-  a: readonly [number, number, number],
-  b: readonly [number, number, number],
-): readonly [number, number, number] {
+function cross(a: CloudRgb, b: CloudRgb): CloudRgb {
   return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 }
 
@@ -54,19 +159,18 @@ function dot(a: ArrayLike<number>, b: ArrayLike<number>): number {
   return (a[0] ?? 0) * (b[0] ?? 0) + (a[1] ?? 0) * (b[1] ?? 0) + (a[2] ?? 0) * (b[2] ?? 0);
 }
 
-function stableRevision(input: {
-  readonly center: readonly [number, number, number];
-  readonly sunDirection: readonly [number, number, number];
-  readonly range: number;
-  readonly resolution: number;
-}): number {
+function offsetOrigin(origin: CloudRgb, direction: CloudRgb, distance: number): CloudRgb {
+  return [
+    origin[0] + direction[0] * distance,
+    origin[1] + direction[1] * distance,
+    origin[2] + direction[2] * distance,
+  ];
+}
+
+function stableRevision(values: readonly number[]): number {
   let hash = 2166136261;
-  const values = [...input.center, ...input.sunDirection, input.range, input.resolution];
-  for (const value of values) {
-    const bits = new Float32Array([value]);
-    const bytes = new Uint8Array(bits.buffer);
-    for (const byte of bytes) hash = Math.imul(hash ^ byte, 16777619);
-  }
+  const bits = new Float32Array(values);
+  for (const byte of new Uint8Array(bits.buffer)) hash = Math.imul(hash ^ byte, 16777619);
   return hash >>> 0;
 }
 
@@ -76,8 +180,8 @@ function stableRevision(input: {
  * one texel so camera motion cannot crawl the cloud shadow.
  */
 export function createCloudShadowProjection(input: {
-  readonly center: readonly [number, number, number];
-  readonly sunDirection: readonly [number, number, number];
+  readonly center: CloudRgb;
+  readonly sunDirection: CloudRgb;
   readonly range: number;
   readonly resolution?: number;
   readonly verticalBasisThreshold?: number;
@@ -87,26 +191,22 @@ export function createCloudShadowProjection(input: {
   const resolution = Math.max(1, Math.floor(input.resolution ?? 1024));
   const range = Math.max(1, input.range);
   const texelSize = range / resolution;
-  const reference =
-    Math.abs(sunDirection[1]) < (input.verticalBasisThreshold ?? 0.95)
-      ? ([0, 1, 0] as const)
-      : ([1, 0, 0] as const);
+  const reference: CloudRgb =
+    Math.abs(sunDirection[1]) < (input.verticalBasisThreshold ?? 0.95) ? [0, 1, 0] : [1, 0, 0];
   const snapTexelSize = input.snapTexelSize ?? texelSize;
   const right = normalize(cross(reference, sunDirection));
   const up = normalize(cross(sunDirection, right));
   const center = input.center;
-  const lightX = dot(center, right);
-  const lightY = dot(center, up);
+  const snappedX = Math.floor(dot(center, right) / snapTexelSize + 0.5) * snapTexelSize;
+  const snappedY = Math.floor(dot(center, up) / snapTexelSize + 0.5) * snapTexelSize;
   const lightZ = dot(center, sunDirection);
-  const snappedX = Math.floor(lightX / snapTexelSize + 0.5) * snapTexelSize;
-  const snappedY = Math.floor(lightY / snapTexelSize + 0.5) * snapTexelSize;
   const origin: [number, number, number] = [
     right[0] * snappedX + up[0] * snappedY + sunDirection[0] * lightZ,
     right[1] * snappedX + up[1] * snappedY + sunDirection[1] * lightZ,
     right[2] * snappedX + up[2] * snappedY + sunDirection[2] * lightZ,
   ];
   return Object.freeze({
-    revision: stableRevision({ center, sunDirection, range, resolution }),
+    revision: stableRevision([...center, ...sunDirection, range, resolution]),
     resolution,
     range,
     texelSize,
@@ -365,23 +465,18 @@ export function viewCloudShadowProjection(
     directionToLight: projection.sunDirection,
     right: projection.right,
     up: projection.up,
-    origin: [
-      projection.origin[0] + projection.sunDirection[0] * lightDistanceMeters,
-      projection.origin[1] + projection.sunDirection[1] * lightDistanceMeters,
-      projection.origin[2] + projection.sunDirection[2] * lightDistanceMeters,
-    ],
+    origin: offsetOrigin(projection.origin, projection.sunDirection, lightDistanceMeters),
   };
 }
 
 /** One detached projection feeds map production, cloud queries and ground queries. */
 export function cookedCloudShadowProjection(
-  input: Omit<CookedCloudShadow, 'origin' | 'right' | 'up' | 'traceSamples'>,
+  input: CloudShadowSettings,
   bottomMeters: number,
   thicknessMeters: number,
 ): CookedCloudShadow {
-  const center = [0, bottomMeters + thicknessMeters * 0.5, 0] as const;
   const projection = createCloudShadowProjection({
-    center,
+    center: [0, bottomMeters + thicknessMeters * 0.5, 0],
     sunDirection: input.directionToLight,
     range: input.extentMeters,
     resolution: input.resolution,
@@ -431,11 +526,7 @@ export function cookedCloudShadowProjection(
     directionToLight: projection.sunDirection,
     right: projection.right,
     up: projection.up,
-    origin: [
-      projection.origin[0] + projection.sunDirection[0] * near,
-      projection.origin[1] + projection.sunDirection[1] * near,
-      projection.origin[2] + projection.sunDirection[2] * near,
-    ],
+    origin: offsetOrigin(projection.origin, projection.sunDirection, near),
   };
 }
 

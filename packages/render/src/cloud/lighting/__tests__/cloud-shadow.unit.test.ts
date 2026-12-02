@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import { cloudShellInterval } from '../../tracing/geometry';
 import {
   buildCloudShadowSample,
   type CloudLightSettings,
@@ -10,6 +9,7 @@ import {
   cloudRayShadowTransmittance,
   cloudShadowOpticalDepth,
   cloudShadowSegment,
+  cloudShellInterval,
   cookedCloudShadowProjection,
   filterCloudShadowSamples,
   prepareCloudLight,

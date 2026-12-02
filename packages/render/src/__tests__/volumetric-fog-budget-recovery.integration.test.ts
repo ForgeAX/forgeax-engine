@@ -1017,7 +1017,7 @@ describe('volumetric fog budget and recovery contract', () => {
     expect(compositeDescriptors?.length).toBeGreaterThan(0);
     expect(
       compositeDescriptors?.every(
-        (descriptor) => descriptor.fragment?.targets[0]?.format === 'rgba16float',
+        (descriptor) => descriptor.fragment?.targets[0]?.format === 'rg11b10ufloat',
       ),
     ).toBe(true);
     expect(

@@ -384,9 +384,12 @@ pub(crate) fn build_acceleration_structures(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::device::{create_native_instance, request_native_device, select_native_adapter};
+    use crate::device::{
+        create_bind_group_entries, create_compute_pipeline_wgsl, create_native_instance,
+        create_storage_and_readback, map_readback_pod, request_native_device,
+        select_native_adapter,
+    };
     use glam::{Vec3, Vec4};
-    use std::sync::mpsc;
     use std::time::Duration;
     use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
@@ -628,48 +631,19 @@ struct Ray { origin: vec3f, mask: u32, direction: vec3f, t_max: f32 }
             usage: wgpu::BufferUsages::STORAGE,
         });
         let size = rays.len() as u64 * 16;
-        let output = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rq-test.hits"),
-            size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rq-test.readback"),
-            size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("rq-test"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("rq-test"),
-            layout: None,
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rq-test"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: tlas.binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: ray_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: output.as_entire_binding(),
-                },
+        let (output, readback) =
+            create_storage_and_readback(device, "rq-test.hits", "rq-test.readback", size);
+        let pipeline = create_compute_pipeline_wgsl(device, "rq-test", SHADER, "main");
+        let bindings = create_bind_group_entries(
+            device,
+            "rq-test",
+            &pipeline.get_bind_group_layout(0),
+            &[
+                (0, tlas.binding()),
+                (1, ray_buffer.as_entire_binding()),
+                (2, output.as_entire_binding()),
             ],
-        });
+        );
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -679,16 +653,7 @@ struct Ray { origin: vec3f, mask: u32, direction: vec3f, t_max: f32 }
         }
         encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, size);
         gpu.queue.submit([encoder.finish()]);
-        let (tx, rx) = mpsc::channel();
-        readback.map_async(wgpu::MapMode::Read, .., move |result| {
-            let _ = tx.send(result);
-        });
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
-        let hits =
-            bytemuck::cast_slice::<u8, [u32; 4]>(&readback.get_mapped_range(..).unwrap()).to_vec();
-        readback.unmap();
-        hits
+        map_readback_pod(device, &readback, "rq-test", None, Duration::from_secs(30)).unwrap()
     }
 
     fn assert_matches_oracle(
@@ -864,6 +829,26 @@ struct Ray { origin: vec3f, mask: u32, direction: vec3f, t_max: f32 }
                 .collect::<Vec<_>>()
         };
 
+        let rays = rays();
+        let build_and_verify = |tlas: &mut Tlas,
+                                blas_builds: &[BlasBuild],
+                                verts: &[[f32; 3]; 4],
+                                insts: &[OracleInstance]| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            build_acceleration_structures(
+                &mut encoder,
+                blas_builds,
+                &mut [TlasBuild {
+                    tlas,
+                    instances: instances(insts, &blas),
+                }],
+            )
+            .unwrap();
+            gpu.queue.submit([encoder.finish()]);
+            let hits = trace(&gpu, tlas, &rays);
+            assert_matches_oracle(&hits, &rays, verts, insts)
+        };
+
         // A TLAS cannot instance a BLAS that has never been built.
         let mut encoder = device.create_command_encoder(&Default::default());
         assert!(build_acceleration_structures(
@@ -871,28 +856,20 @@ struct Ray { origin: vec3f, mask: u32, direction: vec3f, t_max: f32 }
             &[],
             &mut [TlasBuild {
                 tlas: &mut tlas,
-                instances: instances(&oracle_instances, &blas),
+                instances: instances(&oracle_instances, &blas)
             }],
         )
         .is_err());
 
-        let mut encoder = device.create_command_encoder(&Default::default());
-        build_acceleration_structures(
-            &mut encoder,
+        let first = build_and_verify(
+            &mut tlas,
             &[BlasBuild {
                 blas: &blas,
                 geometries: vec![geometry()],
             }],
-            &mut [TlasBuild {
-                tlas: &mut tlas,
-                instances: instances(&oracle_instances, &blas),
-            }],
-        )
-        .unwrap();
-        gpu.queue.submit([encoder.finish()]);
-        let rays = rays();
-        let hits = trace(&gpu, &tlas, &rays);
-        let first = assert_matches_oracle(&hits, &rays, &vertices, &oracle_instances);
+            &vertices,
+            &oracle_instances,
+        );
         assert!(first > 50, "scene must produce hits, got {first}");
 
         // Refit: move the geometry and one instance; the same handles rebuild in place.
@@ -900,39 +877,20 @@ struct Ray { origin: vec3f, mask: u32, direction: vec3f, t_max: f32 }
         gpu.queue
             .write_buffer(&vertex_buffer, 0, bytemuck::cast_slice(&vertices));
         oracle_instances[0].transform = [1., 0., 0., -0.5, 0., 1., 0., 0.25, 0., 0., 1., 9.];
-        let mut encoder = device.create_command_encoder(&Default::default());
-        build_acceleration_structures(
-            &mut encoder,
+        let second = build_and_verify(
+            &mut tlas,
             &[BlasBuild {
                 blas: &blas,
                 geometries: vec![geometry()],
             }],
-            &mut [TlasBuild {
-                tlas: &mut tlas,
-                instances: instances(&oracle_instances, &blas),
-            }],
-        )
-        .unwrap();
-        gpu.queue.submit([encoder.finish()]);
-        let hits = trace(&gpu, &tlas, &rays);
-        let second = assert_matches_oracle(&hits, &rays, &vertices, &oracle_instances);
+            &vertices,
+            &oracle_instances,
+        );
         assert!(second > 50, "refit scene must produce hits, got {second}");
 
         // TLAS-only rebuild with one instance clears the remaining slots.
-        let mut encoder = device.create_command_encoder(&Default::default());
         oracle_instances.truncate(1);
-        build_acceleration_structures(
-            &mut encoder,
-            &[],
-            &mut [TlasBuild {
-                tlas: &mut tlas,
-                instances: instances(&oracle_instances, &blas),
-            }],
-        )
-        .unwrap();
-        gpu.queue.submit([encoder.finish()]);
-        let hits = trace(&gpu, &tlas, &rays);
-        assert_matches_oracle(&hits, &rays, &vertices, &oracle_instances);
+        build_and_verify(&mut tlas, &[], &vertices, &oracle_instances);
         if let Some(error) = pollster::block_on(scope.pop()) {
             panic!("wgpu validation error: {error}");
         }

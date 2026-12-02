@@ -17,7 +17,7 @@ type PlanarTargetConfig = Pick<
 /** Renderer-owned lifecycle operations for the engine-owned planar mirror target. */
 export type PlanarTargetHost = Pick<
   RenderTargetHost,
-  'createRenderTarget' | 'resizeRenderTarget' | 'destroyRenderTarget'
+  'createRenderTarget' | 'createInternalRenderTarget' | 'resizeRenderTarget' | 'destroyRenderTarget'
 >;
 
 /**
@@ -130,7 +130,10 @@ export class PlanarTargetLease {
     if (this.lease !== undefined && this.lease.host !== host) this.release();
     const descriptor = planarReflectionTargetDescriptor(extent, camera.planarReflection);
     if (this.lease === undefined) {
-      const created = host.createRenderTarget(descriptor);
+      const created =
+        host.createInternalRenderTarget === undefined
+          ? host.createRenderTarget(descriptor)
+          : host.createInternalRenderTarget(descriptor);
       if (!created.ok) throw created.error;
       this.lease = { host, target: created.value, descriptor };
       // Stage the physical now so this frame's capture can write it.

@@ -9,6 +9,7 @@ import type {
 } from '@forgeax/engine-rhi';
 import type { AssetHandle } from '@forgeax/engine-types';
 import { err, ok, type Result, type SampledTextureAsset } from '@forgeax/engine-types';
+import { bglSamp, bglTex, bgSamp, bgView, STAGE_F } from '../../assembly/bgl-helpers';
 import type { GpuResidencyCache, TextureGpuEntry } from '../../device/gpu-residency';
 import type { RenderResourceScope } from '../../publication/resource-scope';
 import type { RenderPipelineFrame, RenderPipelineTarget } from '../../render-pipeline';
@@ -221,10 +222,7 @@ export function prepareStandardLutGpu(
   const bindGroupLayout =
     abi === undefined
       ? input.device.createBindGroupLayout({
-          entries: [
-            { binding: 0, visibility: 2, texture: { sampleType: 'float', viewDimension: '3d' } },
-            { binding: 1, visibility: 2, sampler: { type: 'filtering' } },
-          ],
+          entries: [bglTex(0, STAGE_F, 'float', '3d'), bglSamp(1, STAGE_F)],
         })
       : ok(abi.bindGroupLayout);
   if (!bindGroupLayout.ok) {
@@ -239,10 +237,7 @@ export function prepareStandardLutGpu(
   try {
     liveBindGroup = input.device.createBindGroup({
       layout: bindGroupLayout.value,
-      entries: [
-        { binding: 0, resource: { kind: 'textureView', value: liveView.value } },
-        { binding: 1, resource: { kind: 'sampler', value: sampler.value } },
-      ],
+      entries: [bgView(0, liveView.value), bgSamp(1, sampler.value)],
     });
   } catch (cause) {
     return failure(

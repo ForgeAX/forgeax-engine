@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { mat4, vec3 } from '@forgeax/engine-math';
+import type { BindGroupDescriptor } from '@forgeax/engine-rhi';
+import { ok } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 import { resolveMaterialShaderVariantSet } from '../assembly/material-shader-policy';
 import { MaterialResource } from '../material-resource';
@@ -11,7 +13,7 @@ import {
   shadowCasterVariantSet,
 } from '../pbr-pipeline.js';
 import type { _InternalRenderPipelineContext } from '../record/render-context';
-import { prepareShadowMaterialPipelines } from '../record/shadow-pass.js';
+import { ensureTypedShadowViewBg, prepareShadowMaterialPipelines } from '../record/shadow-pass.js';
 import type { MaterialSnapshot } from '../render-system-extract';
 import { MaterialDispatch } from '../scene/material-dispatch';
 
@@ -95,18 +97,20 @@ describe('skinned shadow caster', () => {
       'utf8',
     );
     const singleton = record.slice(
-      record.indexOf('function ensureSpotShadowMaterialBg'),
-      record.indexOf('function ensureGpuDrivenAlphaMaskMaterialBg'),
+      record.indexOf('const ensureSpotShadowMaterialBg ='),
+      record.indexOf('function ensureGpuDrivenShadowMaterialBg'),
     );
     expect(singleton).toContain('if (runtime.device.caps.storageBuffer)');
-    expect(singleton).toContain('binding: 46');
-    const sceneMaterialEntry = singleton.slice(singleton.lastIndexOf('binding: 46'));
+    expect(singleton).toContain('bgBuf(46, sceneMaterialBuffer)');
+    const sceneMaterialEntry = singleton.slice(
+      singleton.lastIndexOf('bgBuf(46, sceneMaterialBuffer)'),
+    );
     expect(singleton).toContain('c.gpuDrivenStandardPbrFrameResources?.sceneMaterialBuffer');
-    expect(singleton).toContain('meshSsboBuffer(pipelineState.meshStorageBuffer, 0)');
+    expect(singleton).toContain('meshSsboBuffer(c.pipelineState.meshStorageBuffer, 0)');
     expect(singleton).not.toContain('pipelineState.meshStorageBuffer.buffer');
     expect(sceneMaterialEntry).not.toContain('pipelineState.materialUniformBuffer.buffer');
     expect(singleton.indexOf('if (runtime.device.caps.storageBuffer)')).toBeLessThan(
-      singleton.indexOf('binding: 46'),
+      singleton.indexOf('bgBuf(46, sceneMaterialBuffer)'),
     );
   });
 
@@ -168,45 +172,59 @@ describe('skinned shadow caster', () => {
     expect(pbrSkinMeshDynamicOffsets(256, task, false)).toEqual([256, 512, 768]);
   });
 
-  it('keeps low-limit shadow view bindings paired with the optional projector layout', () => {
-    const recordSource = readFileSync(
-      fileURLToPath(new URL('../record/shadow-pass.ts', import.meta.url)),
-      'utf8',
+  it.each([
+    false,
+    true,
+  ])('binds the actual projector and cloud slots on the shadow view (projector=%s)', (projectorAvailable) => {
+    const state = {
+      viewBindGroupLayout: {},
+      viewUniformBuffer: {},
+      defaultSampler: {},
+      defaultWhiteTextureView: {},
+      shadowArrayFallbackTextureView: {},
+      shadowAtlasFallbackTextureView: {},
+      shadowParamsBuffer: {},
+      shadowCasterCascadeBuffer: {},
+      perPassResources: { shadowSampler: {} },
+      projectorAvailable,
+      extendedLightingAvailable: false,
+    };
+    const descriptors: BindGroupDescriptor[] = [];
+    const context = {
+      pipelineState: state,
+      frameState: { viewBindGroupCache: new WeakMap() },
+      bindGroupCounts: { createBindGroup: 0, keys: [] },
+      runtime: {
+        device: {
+          caps: { storageBuffer: false },
+          createBindGroup: (desc: BindGroupDescriptor) => {
+            descriptors.push(desc);
+            return ok({});
+          },
+        },
+      },
+    } as unknown as _InternalRenderPipelineContext;
+    const first = ensureTypedShadowViewBg(context, 0, 256, 'test-shadow');
+    expect(first).not.toBeNull();
+    const bindings = new Map(
+      descriptors[0]?.entries.map((entry) => [entry.binding, entry.resource]),
     );
-
-    // A 16-sampled-texture device removes bindings 11/12 from pbr-view-bgl.
-    // The shadow-view helper must use the same capability bit as the main
-    // view helper or it recreates the browser-only bind-group mismatch.
-    expect(recordSource).toContain(
-      'const projectorAvailable = pipelineState.projectorAvailable !== false;',
+    expect(bindings.has(11)).toBe(projectorAvailable);
+    expect(bindings.has(12)).toBe(projectorAvailable);
+    expect(bindings.has(16)).toBe(projectorAvailable);
+    if (projectorAvailable) {
+      expect(bindings.get(11)?.value).toBe(state.defaultWhiteTextureView);
+      expect(bindings.get(12)?.value).toBe(state.defaultSampler);
+      expect(bindings.get(16)?.value).toBe(state.defaultWhiteTextureView);
+    }
+    expect(bindings.get(17)?.value).toBe(state.defaultSampler);
+    expect(ensureTypedShadowViewBg(context, 0, 256, 'test-shadow')).toBe(first);
+    // Slot 17 remains present on the minimum profile, even when projector and cloud are absent.
+    state.defaultSampler = {};
+    expect(ensureTypedShadowViewBg(context, 0, 256, 'test-shadow')).not.toBe(first);
+    expect(descriptors[1]?.entries.find((entry) => entry.binding === 17)?.resource.value).toBe(
+      state.defaultSampler,
     );
-    const bindingSource = readFileSync(
-      fileURLToPath(new URL('../record/shadow-view-resources.ts', import.meta.url)),
-      'utf8',
-    );
-    expect(bindingSource).toContain('const projector = state.projectorAvailable !== false;');
-    expect(bindingSource).toContain(
-      'else if (projector) keys.push(state.defaultWhiteTextureView, state.defaultSampler);',
-    );
-    expect(recordSource).toMatch(
-      /\.\.\.\(!extendedLighting && projectorAvailable\s*\? \[\s*\{\s*binding: 11,/,
-    );
-    expect(recordSource).toContain('binding: 12');
-  });
-
-  it('keeps shadow view bind groups complete when cloud transport extends the shared layout', () => {
-    const recordSource = readFileSync(
-      fileURLToPath(new URL('../record/shadow-pass.ts', import.meta.url)),
-      'utf8',
-    );
-    const shadowViewHelper = recordSource.slice(
-      recordSource.indexOf('function ensureTypedShadowViewBg'),
-      recordSource.indexOf('interface ShadowDispatch'),
-    );
-    expect(shadowViewHelper).toContain('binding: 16');
-    expect(shadowViewHelper).toContain('binding: 17');
-    expect(shadowViewHelper).toContain('pipelineState.defaultWhiteTextureView');
-    expect(shadowViewHelper).toContain('pipelineState.defaultSampler');
   });
 
   it('uses the visible scene index for multi-batch capable shadows', () => {
@@ -232,7 +250,7 @@ describe('skinned shadow caster', () => {
     expect(recordSource).toContain('for (const batch of viewSubmission.plan.batches)');
     const capableRecord = recordSource.slice(
       recordSource.indexOf('function recordGpuDrivenShadowIfPublished'),
-      recordSource.indexOf('export function encodeDirectionalShadowPass'),
+      recordSource.indexOf('export function encodeShadowPass'),
     );
     expect(capableRecord).not.toContain('validatedOrdered');
     expect(recordSource).toContain(
@@ -240,7 +258,7 @@ describe('skinned shadow caster', () => {
     );
     expect(recordSource).toContain('pass.drawIndexedIndirect(indirect, offset)');
     expect(recordSource).toContain("batch.key.admission === 'alpha-mask'");
-    expect(recordSource).toContain('ensureGpuDrivenAlphaMaskMaterialBg');
+    expect(recordSource).toContain('ensureGpuDrivenShadowMaterialBg');
     const shadowBootVariants = [
       {
         defines: {

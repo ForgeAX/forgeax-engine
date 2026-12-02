@@ -14,7 +14,7 @@ import type { ScenePipelineDemand } from '../record/scene-pipeline-preparation';
 import { type PrimitiveReflection, primitiveForPipeline } from '../reflection/primitive-bindings';
 import type { GpuDrivenDrawPhase } from '../render-pipeline';
 import type { PreparedRasterCounters, PreparedRasterPassCache } from './prepared-raster-bundle';
-import { rasterClassFor, selectRasterPipeline } from './production-raster-classes';
+import { rasterClassFor } from './production-raster-classes';
 import { IndirectPassBindings, preparedVisibleWindows } from './production-raster-encode';
 import type { ProjectedRasterGraph, RasterProjectionFrame } from './production-raster-frame';
 import { captureRasterMeshBinding } from './raster-mesh-bindings';
@@ -64,11 +64,10 @@ export function* prepareSourceRasterBundles(
   if (!demand.pass.gpu) return ok(undefined);
   const invalid = () =>
     err(
-      new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'current original GPU Pass native command preparation',
-        hint: 'prepare its actual bindings and physical native resources before display',
-      }),
+      RhiError.invalidDescriptor(
+        'current original GPU Pass native command preparation',
+        'prepare its actual bindings and physical native resources before display',
+      ),
     );
   const descriptor = demand.bundleDescriptor;
   const indirect = frame.view.indirectBuffer;
@@ -142,11 +141,10 @@ function prepareSourceBundleBatch(
   const { demand } = input;
   const invalid = () =>
     err(
-      new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'current original native batch command inputs',
-        hint: 'prepare the actual Pass bindings before display',
-      }),
+      RhiError.invalidDescriptor(
+        'current original native batch command inputs',
+        'prepare the actual Pass bindings before display',
+      ),
     );
   if (!current()) return invalid();
   const batch = rasterClassFor(
@@ -164,8 +162,7 @@ function prepareSourceBundleBatch(
       ? undefined
       : input.materials.get(material)?.get(live.materialBindingClass);
   if (materialBinding === undefined) return ok(undefined);
-  const pipeline = selectRasterPipeline(
-    batch,
+  const pipeline = batch.pipelines(
     demand.gpuFragmentEntryPoint,
     demand.coverageOnly,
     demand.seededDepth === true,

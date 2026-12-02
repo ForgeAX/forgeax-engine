@@ -1,10 +1,10 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { maxOf } from '../arrays';
 import { cos, sin } from '../dmath';
-import { type ModelingError, modelingError } from '../errors';
+import { invalidArgument, type ModelingError } from '../errors';
 import type { Tuple3 } from '../geom';
 import type { DesignedContact } from '../interference';
-import type { Model } from '../model';
+import { type Model, model } from '../model';
 import type { Point2 } from '../primitives';
 import { sel } from '../selectors';
 
@@ -45,27 +45,83 @@ export function inRange(
     value > max + Math.abs(max) * 1e-9 ||
     (integer && !Number.isInteger(value))
   ) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        `${name} is ${integer ? 'an integer' : 'a number'} within [${min}, ${max}]`,
-        { [name]: value, min, max },
-        'pass a value inside the declared range; dependent limits follow from the other parameters',
-      ),
+    return invalidArgument(
+      `${name} is ${integer ? 'an integer' : 'a number'} within [${min}, ${max}]`,
+      { [name]: value, min, max },
+      'pass a value inside the declared range; dependent limits follow from the other parameters',
     );
   }
   return ok(value);
 }
 
+/** One declarative parameter range check: `[name, value, range, integer?]`. */
+export type RangeCheck = readonly [name: string, value: number, range: Range, integer?: boolean];
+
 /** Check parameters in order; the first violation is the recipe's error. */
-export function checkAll(
-  checks: readonly (() => Result<number, ModelingError>)[],
+export function checkRanges(
+  entries: readonly (RangeCheck | false | undefined)[],
 ): Result<void, ModelingError> {
-  for (const check of checks) {
-    const done = check();
+  for (const entry of entries) {
+    if (!entry) continue;
+    const done = inRange(entry[0], entry[1], entry[2], entry[3]);
     if (!done.ok) return done;
   }
   return ok(undefined);
+}
+
+export function scaled(unit: number, [min, max]: Range): Range {
+  return [min * unit, max * unit];
+}
+
+export function polar(r: number, angle: number, center: Point2 = [0, 0]): Point2 {
+  return [center[0] + r * cos(angle), center[1] + r * sin(angle)];
+}
+
+export function arc2d(
+  radius: number,
+  from: number,
+  to: number,
+  steps: number,
+  center: Point2 = [0, 0],
+): Point2[] {
+  return Array.from({ length: steps + 1 }, (_, i) =>
+    polar(radius, from + ((to - from) * i) / steps, center),
+  );
+}
+
+/** Revolve `points` about +Y, assign `material`, and finish as a RecipePart. */
+export function revolvedPart(
+  name: string,
+  points: readonly Point2[],
+  segments: number,
+  material: string,
+  anchors: Record<string, Tuple3>,
+  dimensions: Record<string, number>,
+): Result<RecipePart, ModelingError> {
+  const m = model();
+  m.revolve({ points, segments, label: name });
+  m.assign(sel.all(), material);
+  return finishPart(m, name, anchors, dimensions);
+}
+
+/** Extrude `points` (with optional bore hole) along Z centred on z = 0 and finish as a RecipePart. */
+export function extrudedPart(
+  name: string,
+  points: readonly Point2[],
+  depth: number,
+  bore: number,
+  anchors: Record<string, Tuple3>,
+  dimensions: Record<string, number>,
+): Result<RecipePart, ModelingError> {
+  const m = model();
+  m.extrudePolygon({
+    points,
+    holes: bore > 0 ? [circle(bore / 2, 32)] : [],
+    depth,
+    label: name,
+  });
+  m.translate(sel.all(), [0, 0, -depth / 2]);
+  return finishPart(m, name, anchors, dimensions);
 }
 
 export function degrees(radians: number): number {
@@ -74,10 +130,7 @@ export function degrees(radians: number): number {
 
 /** `n` points of a circle, counter-clockwise from angle `phase` (radians). */
 export function circle(radius: number, n: number, center: Point2 = [0, 0], phase = 0): Point2[] {
-  return Array.from({ length: n }, (_, i) => {
-    const a = phase + (2 * Math.PI * i) / n;
-    return [center[0] + radius * cos(a), center[1] + radius * sin(a)] as Point2;
-  });
+  return Array.from({ length: n }, (_, i) => polar(radius, phase + (2 * Math.PI * i) / n, center));
 }
 
 /** Circle points in the order the revolve uses after an extrusion turned to +Y. */

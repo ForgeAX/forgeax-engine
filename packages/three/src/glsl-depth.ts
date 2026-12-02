@@ -5,14 +5,14 @@ import {
   type Texture,
 } from 'three/src/Three.Core.js';
 import { unsupportedError } from './compatibility-error';
+import { loadThreeShaderTools, type ThreeUniforms } from './glsl-stock';
 
-type Uniforms = Record<string, { value: unknown }>;
 interface DepthLibrary {
-  readonly uniforms: Uniforms;
+  readonly uniforms: ThreeUniforms;
   readonly vertexShader: string;
   readonly fragmentShader: string;
-  readonly cloneUniforms: (uniforms: Uniforms) => Uniforms;
-  readonly refresh: (uniforms: Uniforms, material: Material) => void;
+  readonly cloneUniforms: (uniforms: ThreeUniforms) => ThreeUniforms;
+  readonly refresh: (uniforms: ThreeUniforms, material: Material) => void;
 }
 
 let library: DepthLibrary | undefined;
@@ -24,35 +24,14 @@ function depthLibrary(): DepthLibrary | undefined {
   if (failure !== undefined) throw failure;
   if (library !== undefined || started) return library;
   started = true;
-  void Promise.all([
-    import('three/src/renderers/shaders/ShaderLib.js'),
-    import('three/src/renderers/shaders/UniformsUtils.js'),
-    // @ts-expect-error r187 ships no type declaration for this internal module.
-    import('three/src/renderers/webgl/WebGLMaterials.js') as Promise<{
-      WebGLMaterials: (
-        renderer: object,
-        properties: { get(material: Material): object },
-      ) => {
-        refreshMaterialUniforms(
-          uniforms: Uniforms,
-          material: Material,
-          pixelRatio: number,
-          height: number,
-          transmissionRenderTarget: null,
-        ): void;
-      };
-    }>,
-  ]).then(
-    ([{ ShaderLib }, { cloneUniforms }, { WebGLMaterials }]) => {
-      // r187's code writes a depth material's uniforms from the material alone.
-      const materials = WebGLMaterials({}, { get: () => ({}) });
+  void loadThreeShaderTools().then(
+    ({ ShaderLib, cloneUniforms, refresh }) => {
       library = {
-        uniforms: ShaderLib.depth.uniforms as Uniforms,
+        uniforms: ShaderLib.depth.uniforms as ThreeUniforms,
         vertexShader: ShaderLib.depth.vertexShader,
         fragmentShader: ShaderLib.depth.fragmentShader,
-        cloneUniforms: cloneUniforms as (uniforms: Uniforms) => Uniforms,
-        refresh: (uniforms, material) =>
-          materials.refreshMaterialUniforms(uniforms, material, 1, 1, null),
+        cloneUniforms,
+        refresh,
       };
     },
     (error: unknown) => {

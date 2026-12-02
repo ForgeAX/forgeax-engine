@@ -20,7 +20,6 @@ import type {
   RecordedTlasBuild,
   RhiCallEvent,
   RhiCapsRecorded,
-  Tape,
 } from '../types';
 import type { RecorderBootstrap } from './bootstrap';
 
@@ -513,17 +512,6 @@ function addSwapchainViewFormat(
   };
 }
 
-function reconcileSwapchainViewFormats(s: RecorderInternal): void {
-  const events = [...s.events, ...s.bootstrapCreates.values()];
-  for (const event of events) {
-    if (event.kind !== 'createTextureView' || event.desc.format === undefined) continue;
-    const source = s.bootstrapCreates.get(event.sourceHandleId);
-    if (source?.kind === 'createTexture' && source.origin === 'swapchain') {
-      addSwapchainViewFormat(source, event.desc.format);
-    }
-  }
-}
-
 function getHandleId(s: RecorderInternal, handle: object, kind: string): HandleId {
   const id = s.handleMap.get(handle)?.handleId;
   if (id !== undefined) return id;
@@ -536,27 +524,22 @@ function getHandleId(s: RecorderInternal, handle: object, kind: string): HandleI
 // Transitive closure — bootstrapCreates → self-contained tape prefix
 // ============================================================================
 
-/**
- * @internal
- * Collect all handleIds referenced by frame events in `s.events`.
- *
- * Scans events for ALL fields that reference resources — mirrors
- * the reference categories checked by findDanglingHandleId in
- * tape-format.ts to achieve producer/consumer convergence (D-2).
- *
- * Includes: buffer/texture/pipeline/bindGroup/sampler/textureView/
- * shaderModule handles (persistent), plus passHandleId and cmdHandleId
- * from pass/encoder events (per-frame transient). Transient handles
- * that are declared in-frame are excluded later by the inFrameHandleIds
- * filter in getTape().
- */
+/** Recorder-owned inputs borrowed until the current capture is encoded or released. */
+export interface RecordedFrame {
+  readonly bootstrapCreates: Pick<RecorderBootstrap, 'get'>;
+  readonly omittedSeeds: ReadonlySet<HandleId>;
+  readonly blobPool: ReadonlyMap<string, ArrayBuffer>;
+  readonly prefix: readonly RhiCallEvent[];
+  readonly events: readonly RhiCallEvent[];
+  readonly caps: RhiCapsRecorded;
+}
 
 export interface DebugRhiInstance extends RhiInstance {
   /** Pure lookup; never allocates an ID or changes the tape. */
   lookupPipeline(device: RhiDevice, pipeline: object): HandleId | undefined;
   arm(frames: number): Result<void, RhiDebugError>;
   onFrameEnd(): void;
-  getTape(): Tape | RhiDebugError | undefined;
+  readFrame(): RecordedFrame | RhiDebugError | undefined;
   getState(): string;
   getEvents(): readonly RhiCallEvent[];
   getBlobPool(): ReadonlyMap<string, ArrayBuffer>;
@@ -637,13 +620,11 @@ export interface DebugRhiInstance extends RhiInstance {
    * @internal
    * Return the number of entries in bootstrapCreates. Test-only accessor
    * so unit tests can verify bootstrapCreates write/retain semantics
-   * without going through getTape() closure computation (M2).
+   * without computing the capture prefix.
    */
   bootstrapCreatesSize(): number;
   /** @internal Return the create-event identities owned by the bootstrap registry. */
   bootstrapEvents(): readonly RhiCallEvent[];
-  /** @internal Live resources excluded from the current capture's seed scope. */
-  omittedSeeds(): ReadonlySet<HandleId>;
   /**
    * @internal
    * Read-only view of the descriptor registry keyed by handleId. Test-only
@@ -707,7 +688,6 @@ export {
   pushEvent,
   pushSnapshotEvent,
   RecorderState,
-  reconcileSwapchainViewFormats,
   registerHandle,
   retainsCaptureBootstrap,
   SNAPSHOT_TIMEOUT_MS,

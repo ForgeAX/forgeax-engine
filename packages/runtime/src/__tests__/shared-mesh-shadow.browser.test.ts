@@ -61,7 +61,7 @@ it.each([
     .build()
     .unwrap();
   const lowerHandle = assets.create(colored).unwrap();
-  const box = lod ? { ...colored, lods: [{ mesh: lowerHandle, screenCoverage: 0.25 }] } : colored;
+  const box = lod ? { ...colored, lods: [{ mesh: lowerHandle, screenSize: 0.25 }] } : colored;
   const shared = testAssets(world).create(box).unwrap();
   const floor = testAssets(world)
     .create(createBoxGeometry(24, 0.2, 24).unwrap())

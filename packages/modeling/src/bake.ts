@@ -8,18 +8,15 @@ import {
   type Result,
   type TextureAsset,
 } from '@forgeax/engine-types';
-import { getModelingKernelWasm } from '@forgeax/modeling-kernel';
+import {
+  dilateAtlasRust,
+  isModelingKernelExplicitlyInitialized,
+  type RustAnalyticOverride,
+  rustBakeCorrespondFull,
+  rustBakeEvalFull,
+} from '@forgeax/modeling-kernel';
 import { maxOf, minOf, pushAll } from './arrays';
 import { BAKE_CHECKS, type BakeCheck } from './bake-checks';
-import {
-  bakeCorrespondWithRustKernel,
-  dilateAtlasWithRustKernel,
-  evaluateBakeMapsWithRustKernel,
-  isRustBakeMapKind,
-  type RustBakeCorrespondenceState,
-  resolveBakeCagesWithRustKernel,
-  shouldUseRustBake,
-} from './bake-rust';
 import { fromBase64, toBase64 } from './base64';
 import {
   type AtlasBleedReport,
@@ -27,32 +24,31 @@ import {
   atlasBleedReport,
   type DilateAtlasOptions,
   type DilateAtlasResult,
-  dilate,
   prepareAtlasDilation,
 } from './compute/atlas-ts';
 import {
-  bakeCorrespondCpu,
-  type CpuCorrespondenceData,
-  evaluateBakeMapsCpu,
-  prepareEvalBake,
-} from './compute/bake-correspond-cpu';
-import {
   allRows,
+  assembleBakeOutput,
   BAKE_MAP_KINDS,
   type BakeRows,
   bakeRows,
+  buildRustBakeParams,
+  computeAnalyticOverrides,
   diagonalOf,
   emissiveScale,
   ensureGroupBvhs,
   finishBake,
   finishBakeWithFilter,
   gridOf,
+  mapRustBakeError,
+  type PreparedBake,
   prepareBake,
+  prepareEvalBake,
   resolveBakeCagePlan,
   tsBakeBackend,
+  unpackStackTuple,
 } from './compute/bake-ts';
-import { filterBakeTexture } from './compute/bake-webgpu';
-import { prepareBakeOcclusion } from './compute/bake-webgpu-ao';
+import { filterBakeTexture, prepareBakeOcclusion } from './compute/bake-webgpu';
 import {
   bakeCorrespondGpu,
   evaluateBakeMapsGpu,
@@ -165,55 +161,60 @@ function packDilatedTexture(
 }
 
 /**
- * Dilate 2D atlas `TextureAsset` buffers on CPU without re-running a 3D mesh bake.
- * Reuses the exact `dilate` and `mipBleed` primitives used by `bakeMaps`.
+ * Dilate 2D atlas `TextureAsset` buffers on CPU via the Rust kernel (`mk_atlas_dilate`).
  */
 export function dilateAtlas(options: DilateAtlasOptions): Result<DilateAtlasResult, ModelingError> {
-  if (shouldUseRustBake(options.backend, undefined)) {
-    return dilateAtlasWithRustKernel(options, packDilatedTexture);
-  }
   const prep = prepareAtlasDilation(options);
   if (!prep.ok) return prep;
   const { entries, grid, mask, owner, frame, gutter, protectMip, categorical } = prep.value;
   const texels = grid.w * grid.h;
-  const kinds = entries.map(([name]) =>
-    categorical.has(name) ? ('materialId' as BakeMapKind) : 'baseColor',
-  );
   const buffers = entries.map(([, tex]) => {
-    const out = new Float64Array(texels * 4);
+    const out = new Float32Array(texels * 4);
     if (tex.format === 'r16unorm') {
       const view = new Uint16Array(tex.data.buffer, tex.data.byteOffset, texels);
       for (let i = 0; i < texels; i++) {
-        out[i * 4] = (view[i] as number) / 65535;
+        out[i * 4] = (view[i] ?? 0) / 65535;
         out[i * 4 + 3] = 1;
       }
     } else {
       for (let i = 0; i < texels * 4; i++) {
-        out[i] = (tex.data[i] as number) / 255;
+        out[i] = (tex.data[i] ?? 0) / 255;
       }
     }
     return out;
   });
   const covered = Uint8Array.from(mask);
   const outOwner = Int32Array.from(owner);
-  dilate(kinds, buffers, covered, outOwner, frame, grid, gutter);
+  const res = dilateAtlasRust({
+    width: grid.w,
+    height: grid.h,
+    wrapU: grid.u,
+    wrapV: grid.v,
+    gutter,
+    protectMip,
+    buffers,
+    categorical: entries.map(([name]) => categorical.has(name)),
+    covered,
+    owner: outOwner,
+    frame,
+  });
+  if (!res.ok) {
+    return err(modelingError('model-internal', res.error.reason, { field: res.error.field }));
+  }
   const textures: Record<string, TextureAsset> = {};
-  for (const [k, [name, tex]] of entries.entries()) {
-    const packed = packDilatedTexture(
-      name,
-      tex,
-      Float32Array.from(buffers[k] as Float64Array),
-      grid,
-      options.mips,
-      options.alphaCutoff,
-    );
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const buf = buffers[i];
+    if (entry === undefined || buf === undefined) continue;
+    const [name, tex] = entry;
+    const packed = packDilatedTexture(name, tex, buf, grid, options.mips, options.alphaCutoff);
     if (!packed.ok) return packed;
     textures[name] = packed.value;
   }
   return ok({
     textures,
-    bleed: atlasBleedReport(outOwner, mask, grid, protectMip),
-    backend: 'ts',
+    bleed: res.value,
+    backend: 'rust',
   });
 }
 
@@ -730,48 +731,13 @@ const floats = (bytes: Uint8Array) =>
   new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
 
 /**
- * Bake `maps` from `detail` onto `base` in place (CPU, the TS `bake` job). The texture
+ * Bake `maps` from `detail` onto `base` in place (CPU Rust WASM `bake` job). The texture
  * target returns one texture per map, optionally stored through `texture`; the vertex
  * target returns per-corner colors and the base with the first map as vertex colors.
  */
 export function bakeMaps(options: BakeOptions): Result<BakeResult, ModelingError> {
   const request = bakeRequest(options);
   if (!request.ok) return request;
-  const p = request.value.params;
-  const canRust =
-    shouldUseRustBake(options.backend, options.compute) &&
-    options.native === undefined &&
-    options.budget === undefined &&
-    options.cache === undefined &&
-    p.target === 'texture' &&
-    p.analytic === undefined &&
-    p.maps.every(isRustBakeMapKind) &&
-    !(p.wrap && (typeof p.wrap.u === 'object' || typeof p.wrap.v === 'object'));
-  if (canRust) {
-    const work = new WorkMeter(DEFAULT_WORK_BUDGET, options.signal);
-    const prepared = prepareBake(request.value, work, { deferDetailBvh: true });
-    if (!prepared.ok) return prepared;
-    const rustCorr = bakeCorrespondWithRustKernel(prepared.value);
-    if (!rustCorr.ok) return rustCorr;
-    try {
-      const out = evaluateBakeMapsWithRustKernel(rustCorr.value, p);
-      if (!out.ok) return out;
-      const backendIdentity = `${tsBakeBackend.identity}/rust-wasm/1`;
-      const { metrics, ...rest } = out.value;
-      return bakeResult(options, request.value, {
-        ...rest,
-        report: {
-          backend: tsBakeBackend.name,
-          backendIdentity,
-          quality: tsBakeBackend.quality('bake'),
-          cacheKey: computeCacheKey(request.value, backendIdentity),
-          metrics: { ...metrics, work: work.units },
-        },
-      });
-    } finally {
-      rustCorr.value.corr.dispose();
-    }
-  }
   const job = runComputeJob(request.value, tsBakeBackend, {
     policy: options.compute ?? 'auto',
     ...(options.native === undefined ? {} : { native: options.native }),
@@ -796,7 +762,7 @@ export async function bakeMapsWithGpu(
   if (!request.ok) return request;
   const work = new WorkMeter(options.budget ?? DEFAULT_WORK_BUDGET, options.signal);
   const prepared = prepareBake(request.value, work, {
-    deferDetailBvh: options.budget === undefined && getModelingKernelWasm() !== undefined,
+    deferDetailBvh: options.budget === undefined && isModelingKernelExplicitlyInitialized(),
   });
   if (!prepared.ok) return prepared;
   if (options.budget === undefined) {
@@ -938,32 +904,36 @@ async function parallelBakeJob(
     );
   const prepared = prepareBake(request, work);
   if (!prepared.ok) return fail(prepared.error);
-  let parts: readonly BakeRows[] = [];
-  if (request.params.target === 'texture') {
-    const sampled = await executor(request, allRows(request.params), {
-      budget: budget - work.units,
-      ...(options.signal === undefined ? {} : { signal: options.signal }),
-    });
-    if (!sampled.ok) {
-      const f = sampled.failure;
-      return fail(modelingError(f.code, f.expected, { ...f.detail }, f.hint));
+  try {
+    let parts: readonly BakeRows[] = [];
+    if (request.params.target === 'texture') {
+      const sampled = await executor(request, allRows(request.params), {
+        budget: budget - work.units,
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      });
+      if (!sampled.ok) {
+        const f = sampled.failure;
+        return fail(modelingError(f.code, f.expected, { ...f.detail }, f.hint));
+      }
+      if (!work.spend(sampled.work)) return fail(work.failure as ModelingError);
+      parts = sampled.parts;
     }
-    if (!work.spend(sampled.work)) return fail(work.failure as ModelingError);
-    parts = sampled.parts;
+    const out = finishBake(prepared.value, parts, work);
+    if (!out.ok) return fail(out.error);
+    const { metrics, ...rest } = out.value;
+    return ok({
+      ...rest,
+      report: {
+        backend: tsBakeBackend.name,
+        backendIdentity: tsBakeBackend.identity,
+        quality: tsBakeBackend.quality('bake'),
+        cacheKey: computeCacheKey(request, tsBakeBackend.identity),
+        metrics: { ...metrics, work: work.units },
+      },
+    });
+  } finally {
+    prepared.value.baker.dispose();
   }
-  const out = finishBake(prepared.value, parts, work);
-  if (!out.ok) return fail(out.error);
-  const { metrics, ...rest } = out.value;
-  return ok({
-    ...rest,
-    report: {
-      backend: tsBakeBackend.name,
-      backendIdentity: tsBakeBackend.identity,
-      quality: tsBakeBackend.quality('bake'),
-      cacheKey: computeCacheKey(request, tsBakeBackend.identity),
-      metrics: { ...metrics, work: work.units },
-    },
-  });
 }
 
 /** `x` rounded up to three significant digits (a hint's number never undershoots the measurement). */
@@ -1630,15 +1600,11 @@ export function resolveBakeCages(options: BakeCageOptions): Result<BakeCagePlan,
   };
   const params = jobParams(synthSettings, [base.value, detail.value], undefined, undefined);
   if (!params.ok) return params;
-  let plan = resolveBakeCagePlan(
+  const plan = resolveBakeCagePlan(
     { kind: 'bake', inputs: [base.value, detail.value], params: params.value },
     { allowMissingUv: true },
   );
   if (!plan.ok) return plan;
-  if (shouldUseRustBake(options.backend, undefined)) {
-    plan = resolveBakeCagesWithRustKernel(base.value, detail.value, params.value, plan.value);
-    if (!plan.ok) return plan;
-  }
   const groups: BakeCageGroupPlan[] = plan.value.groups.map((g) => ({
     id: g.id,
     offset: g.offset,
@@ -1760,8 +1726,7 @@ export interface BakeCorrespondence {
     readonly sourceOptions: BakeOptions;
     readonly baseRequest: ComputeJobRequest<'bake'>;
     readonly workUnits: number;
-    readonly cpu?: CpuCorrespondenceData;
-    readonly rust?: RustBakeCorrespondenceState;
+    readonly rust?: PreparedBake;
     readonly gpu?: GpuCorrespondenceData;
     readonly seedJob: ComputeJobResult<'bake'>;
   };
@@ -1846,17 +1811,14 @@ function buildCorrespondenceHandle(
   workUnits: number,
   provenance: BakeProvenance,
   metrics: Readonly<Record<string, number>>,
-  cpu?: CpuCorrespondenceData,
   gpu?: GpuCorrespondenceData,
-  rust?: RustBakeCorrespondenceState,
+  rust?: PreparedBake,
 ): Result<BakeCorrespondence, ModelingError> {
   const { w, h } = gridOf(baseRequest.params);
   const backendIdentity =
     backend === 'webgpu'
       ? `${tsBakeBackend.identity}/webgpu-correspond-jfa/1`
-      : backend === 'rust'
-        ? `${tsBakeBackend.identity}/rust-wasm/1`
-        : tsBakeBackend.identity;
+      : tsBakeBackend.identity;
   const seedJob: ComputeJobResult<'bake'> = {
     status: 'ok',
     outputs: [new Uint8Array(0)],
@@ -1906,7 +1868,6 @@ function buildCorrespondenceHandle(
       sourceOptions,
       baseRequest,
       workUnits,
-      ...(cpu === undefined ? {} : { cpu }),
       ...(rust === undefined ? {} : { rust }),
       ...(gpu === undefined ? {} : { gpu }),
       seedJob,
@@ -1984,9 +1945,63 @@ function gpuCorrespondenceProvenance(gpu: GpuCorrespondenceData): {
   };
 }
 
+function runRustCorrespondPrepared(
+  prepared: PreparedBake,
+  bakeOpts: BakeOptions,
+  request: ComputeJobRequest<'bake'>,
+  work: WorkMeter,
+): Result<BakeCorrespondence, ModelingError> {
+  if (!work.spend(0)) return err(work.failure as ModelingError);
+  let overrides: readonly RustAnalyticOverride[] = [];
+  if (prepared.analytic !== undefined) {
+    const ov = computeAnalyticOverrides(prepared, allRows(request.params));
+    if (!ov.ok) return ov;
+    overrides = ov.value;
+  }
+  const remaining = Math.max(0, work.budget - work.units);
+  const res = rustBakeCorrespondFull(prepared.baker.handle, {
+    budgetLimit: remaining,
+    analyticEnabled: prepared.analytic !== undefined,
+    analyticNeedRay: prepared.analytic?.needRay === true,
+    overrides,
+  });
+  if (!res.ok) return err(modelingError('model-internal', res.error.reason));
+  if (!res.value.ok) return err(mapRustBakeError(res.value.error, work));
+  const out = res.value.value;
+  if (!work.spend(out.workUnits)) return err(work.failure as ModelingError);
+  const { stack, handedness } = unpackStackTuple(out.stack);
+  const seedOut = assembleBakeOutput({
+    params: request.params,
+    detailSlots: prepared.detailSlots,
+    detailTriangles: prepared.detailTriangles,
+    baseTriangles: prepared.atlas === undefined ? 0 : prepared.atlas.surface.indices.length / 3,
+    bvhNodes: prepared.baker.nodes,
+    hardEdges: prepared.hardEdgesCount,
+    heightRange: prepared.encoding.heightRange,
+    positionBounds: prepared.encoding.positionBounds,
+    values: [new Float32Array(0)],
+    covered: out.covered,
+    curvatureRange: 0,
+    bleed: [],
+    stack,
+    handedness,
+    groupReports: out.groups,
+  });
+  return buildCorrespondenceHandle(
+    'rust',
+    bakeOpts,
+    request,
+    work.units,
+    seedOut.provenance,
+    seedOut.metrics,
+    undefined,
+    prepared,
+  );
+}
+
 /**
- * Resolve base-to-detail primary correspondence once on CPU, producing an immutable
- * `BakeCorrespondence` reusable across any subsequent `evaluateBakeMaps` passes.
+ * Resolve base-to-detail primary correspondence once on CPU via the Rust kernel,
+ * producing an immutable `BakeCorrespondence` reusable across any `evaluateBakeMaps` passes.
  */
 export function bakeCorrespond(
   options: BakeCorrespondOptions,
@@ -2001,50 +2016,11 @@ export function bakeCorrespond(
   const request = bakeRequest(bakeOpts);
   if (!request.ok) return request;
   const work = new WorkMeter(options.budget ?? DEFAULT_WORK_BUDGET, options.signal);
-  const p = request.value.params;
-  const canRust =
-    shouldUseRustBake(options.backend, options.compute) &&
-    options.budget === undefined &&
-    p.target === 'texture' &&
-    p.analytic === undefined &&
-    !(p.wrap && (typeof p.wrap.u === 'object' || typeof p.wrap.v === 'object'));
-  const prepared = prepareBake(request.value, work, canRust ? { deferDetailBvh: true } : undefined);
+  const prepared = prepareBake(request.value, work);
   if (!prepared.ok) return prepared;
-  if (canRust) {
-    const rustCorr = bakeCorrespondWithRustKernel(prepared.value);
-    if (!rustCorr.ok) return rustCorr;
-    return buildCorrespondenceHandle(
-      'rust',
-      bakeOpts,
-      request.value,
-      work.units,
-      rustCorr.value.provenance,
-      rustCorr.value.metrics,
-      undefined,
-      undefined,
-      rustCorr.value,
-    );
-  }
-  const corr = bakeCorrespondCpu(prepared.value, work);
-  if (!corr.ok) return corr;
-  // Run light finishBake to obtain canonical group reports & audit metrics
-  const dummyWork = new WorkMeter(DEFAULT_WORK_BUDGET);
-  const seedOut = evaluateBakeMapsCpu(
-    corr.value,
-    { ...request.value.params, maps: ['height'], filter: 'none', gutter: 0 },
-    undefined,
-    dummyWork,
-  );
-  if (!seedOut.ok) return seedOut;
-  return buildCorrespondenceHandle(
-    'ts',
-    bakeOpts,
-    request.value,
-    work.units,
-    seedOut.value.provenance,
-    seedOut.value.metrics,
-    corr.value,
-  );
+  const res = runRustCorrespondPrepared(prepared.value, bakeOpts, request.value, work);
+  if (!res.ok) prepared.value.baker.dispose();
+  return res;
 }
 
 /**
@@ -2068,7 +2044,7 @@ export async function bakeCorrespondWithGpu(
   if (!request.ok) return request;
   const work = new WorkMeter(options.budget ?? DEFAULT_WORK_BUDGET, options.signal);
   const prepared = prepareBake(request.value, work, {
-    deferDetailBvh: options.budget === undefined && getModelingKernelWasm() !== undefined,
+    deferDetailBvh: options.budget === undefined && isModelingKernelExplicitlyInitialized(),
   });
   if (!prepared.ok) return prepared;
   if (options.budget === undefined) {
@@ -2083,31 +2059,14 @@ export async function bakeCorrespondWithGpu(
         work.units,
         provenance,
         metrics,
-        undefined,
         gpu,
+        undefined,
       );
     }
   }
-  ensureGroupBvhs(prepared.value);
-  const cpu = bakeCorrespondCpu(prepared.value, work);
-  if (!cpu.ok) return cpu;
-  const dummyWork = new WorkMeter(DEFAULT_WORK_BUDGET);
-  const seedOut = evaluateBakeMapsCpu(
-    cpu.value,
-    { ...request.value.params, maps: ['height'], filter: 'none', gutter: 0 },
-    undefined,
-    dummyWork,
-  );
-  if (!seedOut.ok) return seedOut;
-  return buildCorrespondenceHandle(
-    'ts',
-    bakeOpts,
-    request.value,
-    work.units,
-    seedOut.value.provenance,
-    seedOut.value.metrics,
-    cpu.value,
-  );
+  const res = runRustCorrespondPrepared(prepared.value, bakeOpts, request.value, work);
+  if (!res.ok) prepared.value.baker.dispose();
+  return res;
 }
 
 function buildEvalRequest(
@@ -2179,7 +2138,8 @@ function buildEvalRequest(
 
 /**
  * Evaluate arbitrary maps (`normal`, `ao`, `curvature`, `edgeWear`, `cavity`, `ormh`, `slots`, etc.)
- * on CPU from an existing `BakeCorrespondence` without repeating UV rasterization or primary raycasts.
+ * on CPU via the Rust kernel from an existing `BakeCorrespondence` without repeating UV rasterization
+ * or primary raycasts.
  */
 export function evaluateBakeMaps(
   correspondence: BakeCorrespondence,
@@ -2188,35 +2148,7 @@ export function evaluateBakeMaps(
   const built = buildEvalRequest(correspondence, options);
   if (!built.ok) return built;
   const rust = correspondence._state.rust;
-  if (
-    rust !== undefined &&
-    options.budget === undefined &&
-    built.value.request.params.maps.every(isRustBakeMapKind)
-  ) {
-    const out = evaluateBakeMapsWithRustKernel(rust, built.value.request.params);
-    if (!out.ok) return out;
-    const { metrics, ...rest } = out.value;
-    const backendIdentity = `${tsBakeBackend.identity}/rust-wasm/1`;
-    return bakeResult(built.value.evalOptions, built.value.request, {
-      ...rest,
-      report: {
-        backend: tsBakeBackend.name,
-        backendIdentity,
-        quality: tsBakeBackend.quality('bake'),
-        cacheKey: computeCacheKey(built.value.request, backendIdentity),
-        metrics: { ...metrics, work: 0 },
-      },
-    });
-  }
-  const work = new WorkMeter(options.budget ?? DEFAULT_WORK_BUDGET, options.signal);
-  let cpu = correspondence._state.cpu;
-  if (cpu === undefined && rust !== undefined) {
-    ensureGroupBvhs(rust.prepared);
-    const fallback = bakeCorrespondCpu(rust.prepared, work);
-    if (!fallback.ok) return fallback;
-    cpu = fallback.value;
-  }
-  if (cpu === undefined) {
+  if (rust === undefined) {
     return err(
       modelingError(
         'model-invalid-argument',
@@ -2226,9 +2158,38 @@ export function evaluateBakeMaps(
       ),
     );
   }
-  const out = evaluateBakeMapsCpu(cpu, built.value.request.params, built.value.resampleTex, work);
-  if (!out.ok) return out;
-  const { metrics, ...rest } = out.value;
+  const work = new WorkMeter(options.budget ?? DEFAULT_WORK_BUDGET, options.signal);
+  if (!work.spend(0)) return err(work.failure as ModelingError);
+  const evalParams = built.value.request.params;
+  const rustEvalParams = buildRustBakeParams(evalParams, rust.detailSlots, built.value.resampleTex);
+  const remaining = Math.max(0, work.budget - work.units);
+  const res = rustBakeEvalFull(rust.baker.handle, rustEvalParams, remaining);
+  if (!res.ok) return err(modelingError('model-internal', res.error.reason));
+  if (!res.value.ok) return err(mapRustBakeError(res.value.error, work));
+  const ev = res.value.value;
+  if (!work.spend(ev.workUnits)) return err(work.failure as ModelingError);
+  const { stack, handedness } = unpackStackTuple(ev.stack);
+  const out = assembleBakeOutput({
+    params: evalParams,
+    detailSlots: rust.detailSlots,
+    detailTriangles: rust.detailTriangles,
+    baseTriangles: rust.atlas === undefined ? 0 : rust.atlas.surface.indices.length / 3,
+    bvhNodes: rust.baker.nodes,
+    hardEdges: rust.hardEdgesCount,
+    heightRange: ev.heightRange,
+    positionBounds: {
+      min: [...ev.positionBounds.min] as Tuple3,
+      max: [...ev.positionBounds.max] as Tuple3,
+    },
+    values: ev.values,
+    covered: ev.covered,
+    curvatureRange: ev.curvatureRange,
+    bleed: ev.bleed,
+    stack,
+    handedness,
+    groupReports: ev.groups,
+  });
+  const { metrics, ...rest } = out;
   const backendIdentity = tsBakeBackend.identity;
   return bakeResult(built.value.evalOptions, built.value.request, {
     ...rest,
@@ -2257,11 +2218,7 @@ export async function evaluateBakeMapsWithGpu(
   const built = buildEvalRequest(correspondence, options);
   if (!built.ok) return built;
   const work = new WorkMeter(options.budget ?? DEFAULT_WORK_BUDGET, options.signal);
-  const evalPrepared = prepareEvalBake(
-    gpu.prepared,
-    built.value.request.params,
-    built.value.resampleTex,
-  );
+  const evalPrepared = prepareEvalBake(gpu.prepared, built.value.request.params);
   if (options.budget === undefined) {
     const gpuOut = await evaluateBakeMapsGpu(
       device,

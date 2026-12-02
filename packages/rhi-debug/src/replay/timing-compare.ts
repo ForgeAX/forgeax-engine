@@ -4,11 +4,12 @@ import type { TimedReplay, TimingHost } from './timing';
 import {
   type BenchmarkConvergence,
   benchmarkSettings,
+  convergenceCheck,
   coverage,
   enterRestore,
   type FrameBenchmark,
-  intervalsOf,
   type PassBenchmark,
+  pairedFrameDelta,
   passBenchmarks,
   type ReplayBenchmarkOptions,
   type ReplayRestore,
@@ -18,9 +19,9 @@ import {
   type TimestampCoverage,
   variantBenchmark,
 } from './timing-bench';
-import { type PairedDeltaVerdict, pairedDeltaVerdict } from './timing-confidence';
+import type { PairedDeltaVerdict } from './timing-confidence';
 import { DEFAULT_PIPELINE_DEPTH } from './timing-pipeline';
-import { frameTimes, type TimingStats, timingStats } from './timing-stats';
+import type { TimingStats } from './timing-stats';
 
 /** Options of `compareReplays`; a comparison times whole frames, so it takes no skip. */
 export type ReplayComparisonOptions = Omit<ReplayBenchmarkOptions, 'skip'>;
@@ -200,31 +201,11 @@ async function interleave(
     }
     turn += 1;
     if (runs.base.length < target) continue;
-    convergence = converge(options.ciTargetNanoseconds, runs);
+    convergence = convergenceCheck(options.ciTargetNanoseconds, runs.cand, runs.base);
     if (convergence !== undefined && !convergence.met)
       target = Math.min(plan.maxRepeat, target + EXTEND_CHUNKS * plan.chunk);
   }
   return ok({ runs, ...(convergence === undefined ? {} : { convergence }) });
-}
-
-function unionsOf(replays: readonly TimedReplay[]): number[] {
-  return replays.map((replay) => frameTimes(intervalsOf(replay)).union);
-}
-
-function converge(
-  target: number | undefined,
-  runs: { readonly base: readonly TimedReplay[]; readonly cand: readonly TimedReplay[] },
-): BenchmarkConvergence | undefined {
-  if (target === undefined) return undefined;
-  const base = unionsOf(runs.base);
-  const width = pairedDeltaVerdict(unionsOf(runs.cand).map((u, i) => u - (base[i] as number))).ci
-    .width;
-  return {
-    metric: 'delta-union-p50',
-    targetNanoseconds: target,
-    widthNanoseconds: width,
-    met: width <= target,
-  };
 }
 
 function compared(host: TimingHost, restore: ReplayRestore, replays: readonly TimedReplay[]) {
@@ -249,24 +230,11 @@ function summarize(
 > {
   const baseline = compared(baselineHost, baseRestore, runs.base);
   const candidate = compared(candidateHost, candRestore, runs.cand);
-  const deltas = (pick: (times: ReplayVariantBenchmark['samples'][number]) => number) =>
-    candidate.benchmark.samples.map(
-      (times, i) =>
-        pick(times) -
-        pick(baseline.benchmark.samples[i] as ReplayVariantBenchmark['samples'][number]),
-    );
-  const unionDeltas = deltas((times) => times.union);
-  const matched = matchPasses(baseline.passes, candidate.passes);
   return {
     baseline,
     candidate,
-    delta: {
-      sum: timingStats(deltas((times) => times.sum)),
-      union: timingStats(unionDeltas),
-      envelope: timingStats(deltas((times) => times.envelope)),
-    },
-    unionVerdict: pairedDeltaVerdict(unionDeltas),
-    ...matched,
+    ...pairedFrameDelta(candidate.benchmark.samples, baseline.benchmark.samples),
+    ...matchPasses(baseline.passes, candidate.passes),
   };
 }
 

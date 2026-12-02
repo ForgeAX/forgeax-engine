@@ -76,7 +76,7 @@ export interface VisibleSurfaceRange extends VisibleSurfaceIdentity {
 }
 
 function invalid(expected: string, hint: string): Result<never, RhiError> {
-  return err(new RhiError({ code: 'rhi-descriptor-invalid', expected, hint }));
+  return err(RhiError.invalidDescriptor(expected, hint));
 }
 
 type SurfaceRow = number | Result<never, RhiError>;

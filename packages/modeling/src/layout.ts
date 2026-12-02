@@ -3,7 +3,7 @@ import { maxOf, minOf } from './arrays';
 import type { SurfaceBlend, SurfaceCorner } from './blend';
 import { atan2 } from './dmath';
 import { type ModelingError, modelingError } from './errors';
-import type { Tuple3 } from './geom';
+import { cross, dot, length as norm, sub, type Tuple3 } from './geom';
 import {
   checkSurface,
   curvePoint,
@@ -15,7 +15,14 @@ import {
 } from './nurbs';
 import { type FitSurfaceOptions, fitSurface } from './nurbs-fit';
 import { type MatchLevel, matchSurfaces } from './nurbs-match';
-import { type PatchSide, surfaceSplit } from './nurbs-surface';
+import {
+  CONTINUITY_ORDER,
+  OPPOSITE_SIDE,
+  PATCH_SIDES,
+  type PatchSide,
+  sidePoint,
+  surfaceSplit,
+} from './nurbs-surface';
 import type { Issue } from './report';
 import type { SurfacePatch } from './surface';
 import {
@@ -163,9 +170,6 @@ export interface LayoutCheckOptions {
 }
 
 const ROLES: readonly PatchRole[] = ['primary', 'secondary', 'glass', 'transition', 'corner'];
-const SIDES: readonly PatchSide[] = ['u0', 'u1', 'v0', 'v1'];
-const LEVELS: Readonly<Record<MatchLevel, number>> = { G0: 0, G1: 1, G2: 2, G3: 3 };
-const OPPOSITE: Readonly<Record<PatchSide, PatchSide>> = { u0: 'u1', u1: 'u0', v0: 'v1', v1: 'v0' };
 const DEGREES = 180 / Math.PI;
 
 function invalid(expected: string, detail: Record<string, unknown> = {}): ModelingError {
@@ -176,7 +180,7 @@ function parseRef(ref: unknown): { id: string; side: PatchSide } | undefined {
   if (typeof ref !== 'string') return undefined;
   const at = ref.lastIndexOf(':');
   const side = ref.slice(at + 1) as PatchSide;
-  return at > 0 && SIDES.includes(side) ? { id: ref.slice(0, at), side } : undefined;
+  return at > 0 && PATCH_SIDES.includes(side) ? { id: ref.slice(0, at), side } : undefined;
 }
 
 /** Check a layout's structure: ids, roles, side declarations and references. */
@@ -238,7 +242,7 @@ export function resolveLayout(spec: PatchLayoutSpec): Result<ResolvedLayout, Mod
   for (const patch of spec.patches) {
     for (const [side, decl] of Object.entries(patch.sides ?? {}) as [PatchSide, LayoutSide][]) {
       const here = `${patch.id}:${side}`;
-      if (!SIDES.includes(side))
+      if (!PATCH_SIDES.includes(side))
         return err(
           invalid("sides are keyed by 'u0', 'u1', 'v0' or 'v1'", { patch: patch.id, side }),
         );
@@ -249,7 +253,7 @@ export function resolveLayout(spec: PatchLayoutSpec): Result<ResolvedLayout, Mod
           }),
         );
       if ('to' in decl) {
-        if (!(decl.continuity in LEVELS))
+        if (!(decl.continuity in CONTINUITY_ORDER))
           return err(
             invalid("continuity is 'G0' to 'G3'", { side: here, continuity: decl.continuity }),
           );
@@ -292,7 +296,7 @@ export function resolveLayout(spec: PatchLayoutSpec): Result<ResolvedLayout, Mod
       } else if ('mirror' in decl) {
         if (!['x', 'y', 'z'].includes(decl.mirror))
           return err(invalid("mirror is 'x', 'y' or 'z'", { side: here }));
-        if (decl.continuity !== undefined && !(decl.continuity in LEVELS))
+        if (decl.continuity !== undefined && !(decl.continuity in CONTINUITY_ORDER))
           return err(invalid("continuity is 'G0' to 'G3'", { side: here }));
       } else if (!('free' in decl && decl.free === true))
         return err(
@@ -358,11 +362,6 @@ function sidePiece(
   return ok(piece);
 }
 
-function sidePoint(s: NurbsSurface, side: PatchSide, f: number): Tuple3 {
-  const [u, v] = sideParameters(s, side, f);
-  return surfacePoint(s, u, v);
-}
-
 /**
  * Build the layout's patches: fit the ones given as points, then in role order hold each
  * mirror side and match each shared side to the patch built before it. Returns the
@@ -398,18 +397,18 @@ export function buildLayout(
     if (s === undefined) continue;
     // What each side must keep once it is matched: its level, or its position.
     const kept = new Map<PatchSide, MatchLevel | 'none'>();
-    for (const side of SIDES) {
+    for (const side of PATCH_SIDES) {
       const decl = patch.sides?.[side];
       kept.set(side, decl === undefined || 'free' in decl ? 'none' : 'G0');
     }
-    for (const side of SIDES) {
+    for (const side of PATCH_SIDES) {
       const decl = patch.sides?.[side];
       if (decl === undefined || !('mirror' in decl)) continue;
       const level = decl.continuity ?? 'G2';
       const m = matchSurfaces(s, side, mirrored(s, decl.mirror), side, {
         level,
         modify: 'both',
-        opposite: kept.get(OPPOSITE[side]) ?? 'G0',
+        opposite: kept.get(OPPOSITE_SIDE[side]) ?? 'G0',
       });
       if (!m.ok) return fail(patch.id, m.error);
       s = m.value.a;
@@ -423,7 +422,7 @@ export function buildLayout(
         (position.get(other) as number) < (position.get(patch.id) as number)
       );
     });
-    mine.sort((x, y) => LEVELS[x.continuity] - LEVELS[y.continuity]);
+    mine.sort((x, y) => CONTINUITY_ORDER[x.continuity] - CONTINUITY_ORDER[y.continuity]);
     for (const e of mine) {
       const here =
         e.a === patch.id
@@ -458,7 +457,7 @@ export function buildLayout(
       const fixedEnds = adjacent.every((a) => (kept.get(a) ?? 'none') !== 'none');
       const m = matchSurfaces(s, here.side, master, here.otherSide, {
         level: e.continuity,
-        opposite: kept.get(OPPOSITE[here.side]) ?? 'G0',
+        opposite: kept.get(OPPOSITE_SIDE[here.side]) ?? 'G0',
         scale: fixedEnds ? 'ends' : 'fit',
       });
       if (!m.ok) return fail(patch.id, m.error);
@@ -511,21 +510,13 @@ function need(layout: ResolvedLayout, patch: LayoutPatch, side: PatchSide): numb
   const shared = layout.edges.filter(
     (e) => (e.a === patch.id && e.sideA === side) || (e.b === patch.id && e.sideB === side),
   );
-  if (shared.length > 0) return 1 + maxOf(shared.map((e) => LEVELS[e.continuity]));
+  if (shared.length > 0) return 1 + maxOf(shared.map((e) => CONTINUITY_ORDER[e.continuity]));
   if (decl === undefined || 'free' in decl) return 1;
   if ('feature' in decl) return 2;
-  if ('mirror' in decl) return 1 + LEVELS[decl.continuity ?? 'G2'];
+  if ('mirror' in decl) return 1 + CONTINUITY_ORDER[decl.continuity ?? 'G2'];
   return 1;
 }
 
-const sub = (a: Tuple3, b: Tuple3): Tuple3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-const dot = (a: Tuple3, b: Tuple3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const norm = (a: Tuple3) => Math.sqrt(dot(a, a));
-const cross = (a: Tuple3, b: Tuple3): Tuple3 => [
-  a[1] * b[2] - a[2] * b[1],
-  a[2] * b[0] - a[0] * b[2],
-  a[0] * b[1] - a[1] * b[0],
-];
 const angle = (a: Tuple3, b: Tuple3) => atan2(norm(cross(a, b)), dot(a, b)) * DEGREES;
 
 function achieved(
@@ -742,7 +733,7 @@ export function checkLayout(
     for (const patch of layout.spec.patches) {
       const s = built.get(patch.id);
       if (s === undefined) continue;
-      for (const side of SIDES)
+      for (const side of PATCH_SIDES)
         if (featureOf(patch.sides?.[side]) === name)
           sides.push(Array.from({ length: 65 }, (_, k) => sidePoint(s, side, k / 64)));
     }
@@ -806,7 +797,7 @@ export function checkLayout(
       curvature: roles.includes('transition') ? transition : limits.curvature,
     };
     const got = achieved(r.value, l);
-    if ((got === 'none' ? -1 : LEVELS[got]) < LEVELS[e.continuity])
+    if ((got === 'none' ? -1 : CONTINUITY_ORDER[got]) < CONTINUITY_ORDER[e.continuity])
       issues.push({
         code: 'layout-continuity',
 
@@ -827,7 +818,7 @@ export function checkLayout(
       const r = measureEdge(q, 'u0', next, 'v0');
       if (!r.ok) continue;
       const got = achieved(r.value, { ...limits, curvature: transition });
-      if ((got === 'none' ? -1 : LEVELS[got]) < LEVELS.G1)
+      if ((got === 'none' ? -1 : CONTINUITY_ORDER[got]) < CONTINUITY_ORDER.G1)
         issues.push({
           code: 'layout-continuity',
           severity: 'warn',
@@ -842,14 +833,14 @@ export function checkLayout(
   for (const patch of layout.spec.patches) {
     const s = built.get(patch.id);
     if (s === undefined) continue;
-    for (const side of SIDES) {
+    for (const side of PATCH_SIDES) {
       const decl = patch.sides?.[side];
       if (decl !== undefined && 'mirror' in decl) {
         const level = decl.continuity ?? 'G2';
         const r = measureEdge(s, side, mirrored(s, decl.mirror), side);
         if (r.ok) {
           const got = achieved(r.value, limits);
-          if ((got === 'none' ? -1 : LEVELS[got]) < LEVELS[level])
+          if ((got === 'none' ? -1 : CONTINUITY_ORDER[got]) < CONTINUITY_ORDER[level])
             issues.push({
               code: 'layout-continuity',
 
@@ -894,7 +885,7 @@ export function checkLayout(
       // and trims define the bands themselves.
       const invisible = layout.edges.some(
         (e) =>
-          LEVELS[e.continuity] >= 1 &&
+          CONTINUITY_ORDER[e.continuity] >= 1 &&
           ((e.a === patch.id && e.sideA === side) || (e.b === patch.id && e.sideB === side)),
       );
       if (invisible && featureName === undefined && patch.role !== 'transition') {

@@ -1,5 +1,8 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { rustLeastSquaresCholesky, rustSolveSparseFull } from '@forgeax/modeling-kernel';
+import { fullOpErrorToModelingError } from '../bevel';
 import { type ModelingError, modelingError } from '../errors';
+import { kernelErrorToModelingError } from '../mesh-store-rust';
 import type { BackendOutput, SolveSparseParams, WorkMeter } from './job';
 
 /** Compressed sparse rows: columns ascend within each row and duplicates are summed. */
@@ -55,7 +58,6 @@ export class TripletList {
     const values: number[] = [];
     for (let i = 0; i < this.rows; i++) {
       const slice = Array.from(order.subarray(start[i] as number, start[i + 1] as number));
-      // Stable by column, then by insertion, so duplicate sums are history-defined.
       slice.sort((a, b) => (this.colsOf[a] as number) - (this.colsOf[b] as number) || a - b);
       for (const k of slice) {
         const c = this.colsOf[k] as number;
@@ -101,12 +103,6 @@ export function multiplyTransposed(a: CsrMatrix, x: Float64Array, y: Float64Arra
       y[c] = (y[c] as number) + (a.values[k] as number) * xi;
     }
   }
-}
-
-function dotOf(a: Float64Array, b: Float64Array): number {
-  let sum = 0;
-  for (let i = 0; i < a.length; i++) sum += (a[i] as number) * (b[i] as number);
-  return sum;
 }
 
 const CSR_MAGIC = 0x53435846; // "FXCS" little-endian
@@ -206,26 +202,19 @@ export interface SolveOutcome {
 
 export const DEFAULT_SOLVE_TOLERANCE = 1e-10;
 
-function diverged(
-  method: string,
-  iterations: number,
-  residual: number,
-  why: string,
-  hint: string,
-): ModelingError {
-  return modelingError(
-    'model-solver-diverged',
-    `the ${method} iteration converges (${why})`,
-    { method, iterations, residual },
-    hint,
-  );
+function checkNonFinite(a: CsrMatrix, b: Float64Array, initial?: Float64Array): string | undefined {
+  for (let i = 0; i < a.values.length; i++) if (!Number.isFinite(a.values[i])) return 'the matrix';
+  for (let i = 0; i < b.length; i++) if (!Number.isFinite(b[i])) return 'the right-hand side';
+  if (initial !== undefined) {
+    for (let i = 0; i < initial.length; i++)
+      if (!Number.isFinite(initial[i])) return 'the initial guess';
+  }
+  return undefined;
 }
 
 /**
- * Solve A x = b (SPD A) by conjugate gradients, optionally Jacobi-preconditioned,
- * or min ||A x - b|| by CGLS (CG on the normal equations without forming A^T A;
- * Jacobi scaling uses the column norms). Every iteration spends work units for its
- * matrix products; all sums run in a fixed order, so results are bit-reproducible.
+ * Solve A x = b (SPD A) by conjugate gradients / Jacobi-PCG, or min ||A x - b|| by CGLS,
+ * executed in the Rust WASM kernel with exact work-budget metering.
  */
 export function solveSparse(
   a: CsrMatrix,
@@ -234,7 +223,7 @@ export function solveSparse(
   work: WorkMeter,
   initial?: Float64Array,
 ): Result<SolveOutcome, ModelingError> {
-  const { method } = params;
+  if (!work.spend(0)) return err(work.failure as ModelingError);
   const tolerance = params.tolerance ?? DEFAULT_SOLVE_TOLERANCE;
   if (!(tolerance > 0 && tolerance < 1)) {
     return err(invalid('tolerance is in (0, 1)', { tolerance }));
@@ -244,255 +233,35 @@ export function solveSparse(
       invalid('the right-hand side has one value per row', { rows: a.rows, rhs: b.length }),
     );
   }
-  const square = method !== 'cgls';
+  const square = params.method !== 'cgls';
   if (square && a.rows !== a.cols) {
-    return err(invalid(`${method} takes a square matrix`, { rows: a.rows, cols: a.cols }));
+    return err(invalid(`${params.method} takes a square matrix`, { rows: a.rows, cols: a.cols }));
   }
   if (initial !== undefined && initial.length !== a.cols) {
     return err(invalid('the initial guess has one value per column', { cols: a.cols }));
   }
-  const bad = nonFinite(a, b, initial);
+  const bad = checkNonFinite(a, b, initial);
   if (bad !== undefined) return err(invalid(`${bad} holds only finite values`, { input: bad }));
   const maxIterations = params.maxIterations ?? Math.max(100, 4 * a.cols);
   if (!(Number.isInteger(maxIterations) && maxIterations >= 1)) {
     return err(invalid('maxIterations is an integer >= 1', { maxIterations }));
   }
-  return square
-    ? conjugateGradient(a, b, method === 'pcg-jacobi', tolerance, maxIterations, work, initial)
-    : cgls(a, b, params.precondition !== 'none', tolerance, maxIterations, work, initial);
-}
-
-function nonFinite(a: CsrMatrix, b: Float64Array, initial?: Float64Array): string | undefined {
-  const all = (v: ArrayLike<number>) => {
-    for (let i = 0; i < v.length; i++) if (!Number.isFinite(v[i] as number)) return false;
-    return true;
-  };
-  if (!all(a.values)) return 'the matrix';
-  if (!all(b)) return 'the right-hand side';
-  if (initial !== undefined && !all(initial)) return 'the initial guess';
-  return undefined;
-}
-
-function failed(work: WorkMeter): ModelingError {
-  return work.failure as ModelingError;
-}
-
-function conjugateGradient(
-  a: CsrMatrix,
-  b: Float64Array,
-  jacobi: boolean,
-  tolerance: number,
-  maxIterations: number,
-  work: WorkMeter,
-  initial?: Float64Array,
-): Result<SolveOutcome, ModelingError> {
-  const n = a.rows;
-  const method = jacobi ? 'pcg-jacobi' : 'cg';
-  const inverse = new Float64Array(n).fill(1);
-  if (jacobi) {
-    for (let i = 0; i < n; i++) {
-      let d = 0;
-      for (let k = a.rowPtr[i] as number; k < (a.rowPtr[i + 1] as number); k++) {
-        if (a.colIdx[k] === i) d += a.values[k] as number;
-      }
-      if (!(d > 0)) {
-        return err(
-          diverged(
-            method,
-            0,
-            Number.NaN,
-            `diagonal ${i} is positive`,
-            'the matrix is not positive definite; check the assembly',
-          ),
-        );
-      }
-      inverse[i] = 1 / d;
-    }
-  }
-  const x = initial === undefined ? new Float64Array(n) : initial.slice();
-  const r = new Float64Array(n);
-  const q = new Float64Array(n);
-  multiply(a, x, q);
-  for (let i = 0; i < n; i++) r[i] = (b[i] as number) - (q[i] as number);
-  const norm = Math.sqrt(dotOf(b, b));
-  if (norm === 0) return ok({ x: new Float64Array(n), iterations: 0, residual: 0 });
-  const z = new Float64Array(n);
-  for (let i = 0; i < n; i++) z[i] = (r[i] as number) * (inverse[i] as number);
-  const p = z.slice();
-  let rz = dotOf(r, z);
-  let residual = Math.sqrt(dotOf(r, r)) / norm;
-  let iterations = 0;
-  while (!(residual <= tolerance)) {
-    if (iterations >= maxIterations) {
-      return err(
-        diverged(
-          method,
-          iterations,
-          residual,
-          `relative residual <= ${tolerance} within ${maxIterations} iterations`,
-          'raise maxIterations or loosen tolerance; an ill-conditioned system may need the native backend',
-        ),
-      );
-    }
-    if (!work.spend(a.values.length + 4 * n)) return err(failed(work));
-    multiply(a, p, q);
-    const pq = dotOf(p, q);
-    if (!(pq > 0)) {
-      return err(
-        diverged(
-          method,
-          iterations,
-          residual,
-          'p^T A p stays positive',
-          'the matrix is not positive definite (or is singular); check the assembly and constraints',
-        ),
-      );
-    }
-    const alpha = rz / pq;
-    for (let i = 0; i < n; i++) {
-      x[i] = (x[i] as number) + alpha * (p[i] as number);
-      r[i] = (r[i] as number) - alpha * (q[i] as number);
-      z[i] = (r[i] as number) * (inverse[i] as number);
-    }
-    const next = dotOf(r, z);
-    const beta = next / rz;
-    rz = next;
-    for (let i = 0; i < n; i++) p[i] = (z[i] as number) + beta * (p[i] as number);
-    residual = Math.sqrt(dotOf(r, r)) / norm;
-    iterations++;
-    if (!Number.isFinite(residual)) {
-      return err(
-        diverged(
-          method,
-          iterations,
-          residual,
-          'the residual stays finite',
-          'check the assembly for NaN or huge values',
-        ),
-      );
-    }
-  }
-  return ok({ x, iterations, residual });
-}
-
-function cgls(
-  a: CsrMatrix,
-  b: Float64Array,
-  jacobi: boolean,
-  tolerance: number,
-  maxIterations: number,
-  work: WorkMeter,
-  initial?: Float64Array,
-): Result<SolveOutcome, ModelingError> {
-  const method = 'cgls';
-  const n = a.cols;
-  const m = a.rows;
-  // Column scaling D = diag(A^T A)^(-1/2): CGLS runs on A D, then x = D y.
-  const scale = new Float64Array(n).fill(1);
-  if (jacobi) {
-    const squares = new Float64Array(n);
-    for (let k = 0; k < a.values.length; k++) {
-      const c = a.colIdx[k] as number;
-      squares[c] = (squares[c] as number) + (a.values[k] as number) * (a.values[k] as number);
-    }
-    for (let c = 0; c < n; c++) {
-      const s = squares[c] as number;
-      if (!(s > 0)) {
-        return err(
-          diverged(
-            method,
-            0,
-            Number.NaN,
-            `column ${c} is not empty`,
-            'an unknown appears in no equation; the system is singular',
-          ),
-        );
-      }
-      scale[c] = 1 / Math.sqrt(s);
-    }
-  }
-  const y = new Float64Array(n);
-  if (initial !== undefined)
-    for (let c = 0; c < n; c++) y[c] = (initial[c] as number) / (scale[c] as number);
-  const scaled = new Float64Array(n);
-  const r = new Float64Array(m);
-  const q = new Float64Array(m);
-  const apply = (v: Float64Array, out: Float64Array) => {
-    for (let c = 0; c < n; c++) scaled[c] = (v[c] as number) * (scale[c] as number);
-    multiply(a, scaled, out);
-  };
-  const applyT = (v: Float64Array, out: Float64Array) => {
-    multiplyTransposed(a, v, out);
-    for (let c = 0; c < n; c++) out[c] = (out[c] as number) * (scale[c] as number);
-  };
-  apply(y, q);
-  for (let i = 0; i < m; i++) r[i] = (b[i] as number) - (q[i] as number);
-  const s = new Float64Array(n);
-  applyT(b, s);
-  const norm = Math.sqrt(dotOf(s, s));
-  const finish = (iterations: number, residual: number) => {
-    const x = new Float64Array(n);
-    for (let c = 0; c < n; c++) x[c] = (y[c] as number) * (scale[c] as number);
-    return ok({ x, iterations, residual });
-  };
-  if (norm === 0) {
-    y.fill(0);
-    return finish(0, 0);
-  }
-  applyT(r, s);
-  const p = s.slice();
-  let gamma = dotOf(s, s);
-  let residual = Math.sqrt(gamma) / norm;
-  let iterations = 0;
-  while (!(residual <= tolerance)) {
-    if (iterations >= maxIterations) {
-      return err(
-        diverged(
-          method,
-          iterations,
-          residual,
-          `relative normal residual <= ${tolerance} within ${maxIterations} iterations`,
-          'raise maxIterations or loosen tolerance; an ill-conditioned system may need the native backend',
-        ),
-      );
-    }
-    if (!work.spend(2 * a.values.length + 4 * (n + m))) return err(failed(work));
-    apply(p, q);
-    const qq = dotOf(q, q);
-    if (!(qq > 0)) {
-      return err(
-        diverged(
-          method,
-          iterations,
-          residual,
-          '||A p|| stays positive',
-          'the least-squares system is rank deficient; add constraints (pins)',
-        ),
-      );
-    }
-    const alpha = gamma / qq;
-    for (let c = 0; c < n; c++) y[c] = (y[c] as number) + alpha * (p[c] as number);
-    for (let i = 0; i < m; i++) r[i] = (r[i] as number) - alpha * (q[i] as number);
-    applyT(r, s);
-    const next = dotOf(s, s);
-    const beta = next / gamma;
-    gamma = next;
-    for (let c = 0; c < n; c++) p[c] = (s[c] as number) + beta * (p[c] as number);
-    residual = Math.sqrt(gamma) / norm;
-    iterations++;
-    if (!Number.isFinite(residual)) {
-      return err(
-        diverged(
-          method,
-          iterations,
-          residual,
-          'the residual stays finite',
-          'check the assembly for NaN or huge values',
-        ),
-      );
-    }
-  }
-  return finish(iterations, residual);
+  const res = rustSolveSparseFull(encodeCsr(a), encodeVector(b), {
+    method: params.method,
+    tolerance,
+    maxIterations,
+    ...(params.precondition === undefined ? {} : { precondition: params.precondition }),
+    ...(initial === undefined ? {} : { initialBytes: encodeVector(initial) }),
+    budget: Math.max(0, work.budget - work.units),
+  });
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
+  if (!res.value.ok) return err(fullOpErrorToModelingError(res.value.error));
+  if (!work.spend(res.value.value.workSpent)) return err(work.failure as ModelingError);
+  return ok({
+    x: res.value.value.solution,
+    iterations: res.value.value.iterations,
+    residual: res.value.value.residual,
+  });
 }
 
 /** Job entry: inputs [CSR, rhs, initial?]; output [solution]. */
@@ -501,6 +270,7 @@ export function runSolveJob(
   params: SolveSparseParams,
   work: WorkMeter,
 ): Result<BackendOutput<'solve.sparse'>, ModelingError> {
+  if (!work.spend(0)) return err(work.failure as ModelingError);
   if (inputs.length < 2 || inputs.length > 3) {
     return err(
       invalid('solve.sparse takes [CSR, rhs] or [CSR, rhs, initial]', { inputs: inputs.length }),
@@ -531,167 +301,33 @@ export function runSolveJob(
   });
 }
 
-/** Largest envelope (stored lower-triangle entries) the direct least-squares solve takes on. */
-const ENVELOPE_LIMIT = 16_000_000;
-/** A pivot below this fraction of its diagonal entry means a (numerically) singular system. */
-const PIVOT_FLOOR = 1e-14;
-
 /**
- * Direct least squares: Cholesky of the normal matrix A^T A in envelope (profile)
- * storage under a reverse Cuthill-McKee column order. Exact up to rounding where CGLS
- * on an ill-conditioned system (slivers next to large triangles) needs on the order
- * of n iterations. Returns undefined when the envelope exceeds ENVELOPE_LIMIT or a
- * pivot falls below PIVOT_FLOOR of its diagonal (the caller falls back to CGLS).
+ * Direct least squares: Cholesky of A^T A in envelope storage under RCM column order,
+ * executed in the Rust WASM kernel. Returns undefined when envelope exceeds limit or a pivot
+ * falls below floor (caller falls back to CGLS).
  */
 export function leastSquaresCholesky(
   a: CsrMatrix,
   b: Float64Array,
   work: WorkMeter,
 ): Result<SolveOutcome, ModelingError> | undefined {
-  const n = a.cols;
-  if (n === 0) return undefined;
-  // Column graph: columns that share a row.
-  const neighbors: number[][] = Array.from({ length: n }, () => []);
-  if (!work.spend(a.values.length * 4)) return err(failed(work));
-  for (let r = 0; r < a.rows; r++) {
-    for (let p = a.rowPtr[r] as number; p < (a.rowPtr[r + 1] as number); p++) {
-      for (let q = p + 1; q < (a.rowPtr[r + 1] as number); q++) {
-        (neighbors[a.colIdx[p] as number] as number[]).push(a.colIdx[q] as number);
-        (neighbors[a.colIdx[q] as number] as number[]).push(a.colIdx[p] as number);
-      }
-    }
+  if (!work.spend(0)) return err(work.failure as ModelingError);
+  if (a.cols === 0) return undefined;
+  const res = rustLeastSquaresCholesky(
+    encodeCsr(a),
+    encodeVector(b),
+    Math.max(0, work.budget - work.units),
+  );
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
+  if (!res.value.ok) return err(fullOpErrorToModelingError(res.value.error));
+  if ('fallback' in res.value.value) {
+    if (!work.spend(res.value.value.workSpent)) return err(work.failure as ModelingError);
+    return undefined;
   }
-  for (const [c, list] of neighbors.entries()) {
-    const unique = [...new Set(list)].sort((x, y) => x - y);
-    neighbors[c] = unique;
-  }
-  const order = reverseCuthillMcKee(neighbors);
-  const position = new Int32Array(n);
-  for (const [i, c] of order.entries()) position[c] = i;
-  const first = new Int32Array(n);
-  const offset = new Float64Array(n + 1);
-  for (let i = 0; i < n; i++) {
-    let f = i;
-    for (const c of neighbors[order[i] as number] as number[])
-      f = Math.min(f, position[c] as number);
-    first[i] = f;
-    offset[i + 1] = (offset[i] as number) + (i - f + 1);
-  }
-  const size = offset[n] as number;
-  if (size > ENVELOPE_LIMIT) return undefined;
-  // Row i holds columns first[i]..i at env[offset[i] + (j - first[i])].
-  const env = new Float64Array(size);
-  const at = (i: number, j: number) => (offset[i] as number) + j - (first[i] as number);
-  const rhs = new Float64Array(n);
-  for (let r = 0; r < a.rows; r++) {
-    const from = a.rowPtr[r] as number;
-    const to = a.rowPtr[r + 1] as number;
-    for (let p = from; p < to; p++) {
-      const i = position[a.colIdx[p] as number] as number;
-      const vp = a.values[p] as number;
-      rhs[i] = (rhs[i] as number) + vp * (b[r] as number);
-      for (let q = from; q < to; q++) {
-        const j = position[a.colIdx[q] as number] as number;
-        if (j > i) continue;
-        const k = at(i, j);
-        env[k] = (env[k] as number) + vp * (a.values[q] as number);
-      }
-    }
-  }
-  let norm = 0;
-  for (let i = 0; i < n; i++) norm += (rhs[i] as number) * (rhs[i] as number);
-  norm = Math.sqrt(norm);
-  for (let i = 0; i < n; i++) {
-    const fi = first[i] as number;
-    const oi = (offset[i] as number) - fi;
-    if (!work.spend(1 + ((i - fi) * (i - fi + 1)) / 2)) return err(failed(work));
-    for (let j = fi; j < i; j++) {
-      const fj = first[j] as number;
-      const oj = (offset[j] as number) - fj;
-      let s = env[oi + j] as number;
-      for (let k = Math.max(fi, fj); k < j; k++)
-        s -= (env[oi + k] as number) * (env[oj + k] as number);
-      env[oi + j] = s / (env[oj + j] as number);
-    }
-    const diagonal = env[oi + i] as number;
-    let d = diagonal;
-    for (let k = fi; k < i; k++) d -= (env[oi + k] as number) * (env[oi + k] as number);
-    if (!(d > PIVOT_FLOOR * diagonal) || !Number.isFinite(d)) return undefined;
-    env[oi + i] = Math.sqrt(d);
-  }
-  const y = rhs.slice();
-  for (let i = 0; i < n; i++) {
-    const fi = first[i] as number;
-    const oi = (offset[i] as number) - fi;
-    let s = y[i] as number;
-    for (let k = fi; k < i; k++) s -= (env[oi + k] as number) * (y[k] as number);
-    y[i] = s / (env[oi + i] as number);
-  }
-  for (let i = n - 1; i >= 0; i--) {
-    const fi = first[i] as number;
-    const oi = (offset[i] as number) - fi;
-    const v = (y[i] as number) / (env[oi + i] as number);
-    y[i] = v;
-    for (let k = fi; k < i; k++) y[k] = (y[k] as number) - (env[oi + k] as number) * v;
-  }
-  const x = new Float64Array(n);
-  for (let i = 0; i < n; i++) x[order[i] as number] = y[i] as number;
-  if (!work.spend(2 * size + 4 * a.values.length)) return err(failed(work));
-  // Normal residual ||A^T (b - A x)|| / ||A^T b||, as CGLS reports it.
-  const r = new Float64Array(a.rows);
-  multiply(a, x, r);
-  for (let i = 0; i < a.rows; i++) r[i] = (b[i] as number) - (r[i] as number);
-  const g = new Float64Array(n);
-  multiplyTransposed(a, r, g);
-  const residual = norm > 0 ? Math.sqrt(dotOf(g, g)) / norm : 0;
-  return ok({ x, iterations: 0, residual });
-}
-
-/** Reverse Cuthill-McKee order of a symmetric graph, each component from a low-degree peripheral node. */
-function reverseCuthillMcKee(neighbors: readonly (readonly number[])[]): number[] {
-  const n = neighbors.length;
-  const placed = new Uint8Array(n);
-  const order: number[] = [];
-  const degree = (v: number) => (neighbors[v] as readonly number[]).length;
-  const levels = (start: number, seen: Int32Array, stamp: number) => {
-    let frontier = [start];
-    seen[start] = stamp;
-    let last = frontier;
-    while (frontier.length > 0) {
-      last = frontier;
-      const next: number[] = [];
-      for (const v of frontier) {
-        for (const w of neighbors[v] as readonly number[]) {
-          if (seen[w] === stamp || placed[w] === 1) continue;
-          seen[w] = stamp;
-          next.push(w);
-        }
-      }
-      frontier = next;
-    }
-    let best = last[0] as number;
-    for (const v of last)
-      if (degree(v) < degree(best) || (degree(v) === degree(best) && v < best)) best = v;
-    return best;
-  };
-  const seen = new Int32Array(n).fill(-1);
-  let stamp = 0;
-  for (let s = 0; s < n; s++) {
-    if (placed[s] === 1) continue;
-    const start = levels(levels(s, seen, stamp++), seen, stamp++);
-    const queue = [start];
-    placed[start] = 1;
-    for (let head = 0; head < queue.length; head++) {
-      const v = queue[head] as number;
-      order.push(v);
-      const next = (neighbors[v] as readonly number[])
-        .filter((w) => placed[w] === 0)
-        .sort((x, y) => degree(x) - degree(y) || x - y);
-      for (const w of next) {
-        placed[w] = 1;
-        queue.push(w);
-      }
-    }
-  }
-  return order.reverse();
+  if (!work.spend(res.value.value.workSpent)) return err(work.failure as ModelingError);
+  return ok({
+    x: res.value.value.x,
+    iterations: res.value.value.iterations,
+    residual: res.value.value.residual,
+  });
 }

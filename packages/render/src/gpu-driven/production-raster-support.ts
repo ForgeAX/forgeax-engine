@@ -197,11 +197,10 @@ export function observeShadowArtifacts(
 
 export function rasterSampleCount(value: number): 1 | 4 {
   if (value === 1 || value === 4) return value;
-  throw new RhiError({
-    code: 'rhi-descriptor-invalid',
-    expected: 'one or four samples in a GPU raster pass',
-    hint: 'derive pipeline samples from the actual graph pass attachments',
-  });
+  throw RhiError.invalidDescriptor(
+    'one or four samples in a GPU raster pass',
+    'derive pipeline samples from the actual graph pass attachments',
+  );
 }
 
 function needsSurfacePreparation(artifact: MaterialShaderArtifact | undefined): boolean {

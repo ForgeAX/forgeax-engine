@@ -31,7 +31,6 @@ import type { GpuViewInputPreparation } from '../gpu-driven/view-input-bindings'
 import { GpuScene, type GpuSceneTableBindingTarget } from '../gpu-scene';
 import type { GpuSceneCapacityPreparation } from '../gpu-scene-capacity';
 import { GPU_MATERIAL_DESCRIPTOR, type GpuSceneInputPreparation } from '../gpu-scene-inputs';
-import { GPU_SCENE_LAYOUTS } from '../gpu-scene-schema';
 import { MaterialResource } from '../material-resource';
 import {
   buildGpuDrivenPbrInstancesBindGroupLayout,
@@ -132,7 +131,7 @@ async function fixture(mergedSources = false, inputWitness = false) {
       instances: { transforms, instanceCount: 8, cacheKey: index + 1, archVersion: 1 },
       ...(inputWitness ? { morph: { weights: new Float32Array([1]), targetCount: 1 } } : {}),
       ...(mergedSources
-        ? { lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenCoverage: 0.5 }] }
+        ? { lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenSize: 0.5 }] }
         : {}),
       gpuDrivenDraws: [
         {
@@ -734,7 +733,7 @@ describe('GPU-driven resident mesh epochs on native Dawn', () => {
       const draw = defined(source.gpuDrivenDraws?.[0]);
       const lodSource: RenderableSnapshot = {
         ...source,
-        lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenCoverage: 0.5 }],
+        lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenSize: 0.5 }],
         gpuDrivenDraws: [{ ...draw, lodRanges: [{ first: 0, count: 12, baseVertex: 0 }] }],
       };
       const lower = {
@@ -1423,17 +1422,7 @@ it.each([
       otherRead = other.inputs.capture();
       const buffer = otherRead.buffer().unwrap().buffer;
       otherRead.seal().unwrap();
-      raster.ensureSceneTables(
-        other.transformBuffer,
-        other.transformByteLength,
-        other.instanceBuffer,
-        other.rowCapacity * GPU_SCENE_LAYOUTS.instance.stride,
-        other.primitiveBuffer,
-        other.rowCapacity * GPU_SCENE_LAYOUTS.primitive.stride,
-        undefined,
-        buffer,
-        other.inputs,
-      );
+      raster.ensureSceneTables(other.tableBindings.geometry, undefined, buffer, other.inputs);
     }
     input = f.scene.inputs.prepareBuffer().unwrap();
     for (let step = 0; step < 10000; step++) if (input.step(64).unwrap().phase === 'current') break;
@@ -1931,9 +1920,9 @@ it.each([
       ).toHaveLength(0);
       if (tables !== undefined) {
         const targetBuffers = new Set([
-          tables.primitiveBuffer,
-          tables.instanceBuffer,
-          tables.transformBuffer,
+          tables.geometry.primitiveBuffer,
+          tables.geometry.instanceBuffer,
+          tables.geometry.transformBuffer,
           tables.materialBuffer,
         ]);
         expect(

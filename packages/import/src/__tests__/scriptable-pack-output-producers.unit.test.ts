@@ -1,5 +1,9 @@
 import { createBoxGeometry, decodeMeshBinary } from '@forgeax/engine-geometry';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
+import {
+  isScriptablePackAssetKind,
+  SCRIPTABLE_PACK_ASSET_KINDS,
+} from '@forgeax/engine-pack/source';
 import type { AssetGuid as AssetGuidType, MaterialAsset, MeshAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import {
@@ -67,6 +71,21 @@ it('normalizes previous Water labels before projecting the FFT noise reference',
 });
 
 describe('ScriptablePack standard output producers', () => {
+  it('keeps built-in producers independent of edits to the public Pack manifest', () => {
+    const kinds = SCRIPTABLE_PACK_ASSET_KINDS as unknown as string[];
+    const index = kinds.indexOf('font');
+    expect(index).toBeGreaterThanOrEqual(0);
+    try {
+      kinds[index] = 'project-kind';
+      expect(isScriptablePackAssetKind('project-kind')).toBe(true);
+      const registry = createAssetOutputProducerRegistry();
+      expect(registry.get('font')?.version).toBe('ordinary-pod/1');
+      expect(registry.get('project-kind')).toBeUndefined();
+    } finally {
+      kinds[index] = 'font';
+    }
+  });
+
   it.each([
     'target',
     'canvas',

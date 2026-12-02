@@ -11,9 +11,11 @@ import type {
   MaterialRootAsset,
   MaterialSceneDepth,
   MaterialStaticSwitches,
+  MaterialTextureValue,
   MaterialValue,
 } from '@forgeax/engine-types';
 import {
+  assertMaterialAsset,
   DEFAULT_SKIN_PROFILE,
   deriveStandardLayerPlan,
   MATERIAL_PARALLAX_HINTS,
@@ -30,17 +32,39 @@ import {
   DEFAULT_STANDARD_SURFACE_MODULE,
   projectStandardSurfacePasses,
 } from './assembly/material/surface-projection';
+import { definedProps } from './gpu-resource';
+import { cloud, postProcess } from './material-domains';
 import { shadowCasterRenderState } from './material-render-state';
 
 export type MaterialTransmissionValidationReason = 'non-finite' | 'range' | 'shape';
 
 export type MaterialAuthoringValidationReason = 'non-finite' | 'range' | 'shape' | 'conflict';
 
+const AUTHORING_HINTS: Partial<
+  Record<MaterialAuthoringContractError['detail']['parameter'], string>
+> = {
+  profileShapeMm: 'set profileShapeMm to three finite RGB support radii in [0, 12] millimetres',
+  scatterMask: 'set scatterMask to a finite number in [0, 1] before publishing the material',
+  normalScale: 'set normalScale to two finite numbers [x, y] before publishing the material',
+  triplanar:
+    "set triplanar to { space: 'world' | 'object', scale > 0, sharpness >= 1 } before publishing the material",
+  normalMapSpace: "set normalMapSpace to 'tangent' or 'object' before publishing the material",
+  displacementMode: "set displacementMode to 'vertex' or 'parallax' before publishing the material",
+  directMultiscattering:
+    "set directMultiscattering to 'fit' or 'lut' before publishing the material",
+  alphaCutoff: 'set alphaCutoff to a finite number in [0, 1] before publishing the material',
+};
+
 function materialAuthoringHint(
   parameter: MaterialAuthoringContractError['detail']['parameter'],
   reason: MaterialAuthoringValidationReason,
   actual?: unknown,
 ): string {
+  if (parameter === 'textureScroll') {
+    return reason === 'conflict'
+      ? 'remove coordinates.transform.scroll from displacementTexture; vertex displacement and its bounds do not move over time'
+      : 'set coordinates.transform.scroll to two finite numbers [u, v] in UV units per second';
+  }
   if (reason === 'conflict' && parameter === 'displacementMode') {
     return MATERIAL_PARALLAX_HINTS[
       actual === 'metallicTexture' ? 'metallicTexture' : 'normalTexture'
@@ -51,26 +75,10 @@ function materialAuthoringHint(
       ? `remove triplanar, normalMapSpace 'object', alpha masking (alphaCutoff, alphaHash) or the slots it cannot project (${TRIPLANAR_UNSUPPORTED_SLOTS.join(', ')}); depth, shadow and temporal coverage sample by UV`
       : 'remove normalMapSpace or bumpTexture; an object-space normal map replaces the height-derived normal';
   }
-  switch (parameter) {
-    case 'profileShapeMm':
-      return 'set profileShapeMm to three finite RGB support radii in [0, 12] millimetres';
-    case 'scatterMask':
-      return 'set scatterMask to a finite number in [0, 1] before publishing the material';
-    case 'normalScale':
-      return 'set normalScale to two finite numbers [x, y] before publishing the material';
-    case 'triplanar':
-      return "set triplanar to { space: 'world' | 'object', scale > 0, sharpness >= 1 } before publishing the material";
-    case 'normalMapSpace':
-      return "set normalMapSpace to 'tangent' or 'object' before publishing the material";
-    case 'displacementMode':
-      return "set displacementMode to 'vertex' or 'parallax' before publishing the material";
-    case 'directMultiscattering':
-      return "set directMultiscattering to 'fit' or 'lut' before publishing the material";
-    case 'alphaCutoff':
-      return 'set alphaCutoff to a finite number in [0, 1] before publishing the material';
-    default:
-      return `set ${parameter} to a finite number before publishing the material`;
-  }
+  return (
+    AUTHORING_HINTS[parameter] ??
+    `set ${parameter} to a finite number before publishing the material`
+  );
 }
 
 /**
@@ -97,7 +105,7 @@ const TRIPLANAR_UNSUPPORTED_SLOTS = [
   'diffuseTransmissionColorTexture',
 ] as const;
 
-/** Structured authoring failure for a built-in Standard material parameter. */
+/** Structured authoring failure for a built-in Standard or Unlit material parameter. */
 export class MaterialAuthoringContractError extends Error {
   readonly code = 'material-authoring-contract-invalid' as const;
   readonly expected =
@@ -105,7 +113,8 @@ export class MaterialAuthoringContractError extends Error {
   readonly hint: string;
   readonly detail: {
     readonly code: 'material-authoring-contract-invalid';
-    readonly material: 'Standard';
+    /** Unlit validates only its texture coordinates (`textureScroll`). */
+    readonly material: 'Standard' | 'Unlit';
     readonly parameter:
       | 'alphaClip'
       | 'alphaCutoff'
@@ -119,7 +128,8 @@ export class MaterialAuthoringContractError extends Error {
       | 'flatShading'
       | 'directMultiscattering'
       | 'profileShapeMm'
-      | 'scatterMask';
+      | 'scatterMask'
+      | 'textureScroll';
     readonly reason: MaterialAuthoringValidationReason;
     readonly actual?: unknown;
   };
@@ -128,13 +138,16 @@ export class MaterialAuthoringContractError extends Error {
     parameter: MaterialAuthoringContractError['detail']['parameter'],
     reason: MaterialAuthoringValidationReason,
     actual?: unknown,
+    material: 'Standard' | 'Unlit' = 'Standard',
   ) {
-    super(`Materials.standard: ${parameter} violates the authoring contract (${reason})`);
+    super(
+      `Materials.${material === 'Standard' ? 'standard' : 'unlit'}: ${parameter} violates the authoring contract (${reason})`,
+    );
     this.name = 'MaterialAuthoringContractError';
     this.hint = materialAuthoringHint(parameter, reason, actual);
     this.detail = {
       code: 'material-authoring-contract-invalid',
-      material: 'Standard',
+      material,
       parameter,
       reason,
       ...(actual === undefined ? {} : { actual }),
@@ -225,18 +238,28 @@ function linearColorFromInput(
   return [...input];
 }
 
+function convertColorTuple(
+  input: readonly number[],
+  space: string,
+  convert: (out: ReturnType<typeof color.create>, src: ReturnType<typeof color.create>) => unknown,
+): readonly number[] {
+  if (input.length !== 3 && input.length !== 4) {
+    throw new Error(
+      `${space} material color tuple must contain 3 or 4 channels, got ${input.length}`,
+    );
+  }
+  const parsed = color.create(input[0] ?? 0, input[1] ?? 0, input[2] ?? 0, input[3] ?? 1);
+  convert(parsed, parsed);
+  return input.length === 3
+    ? [parsed[0] as number, parsed[1] as number, parsed[2] as number]
+    : [parsed[0] as number, parsed[1] as number, parsed[2] as number, parsed[3] as number];
+}
+
 /** Convert an explicit sRGB numeric tuple into the linear tuple factories store. */
 export function srgb(input: MaterialColorTuple3): MaterialColorTuple3;
 export function srgb(input: MaterialColorTuple4): MaterialColorTuple4;
 export function srgb(input: readonly number[]): readonly number[] {
-  if (input.length !== 3 && input.length !== 4) {
-    throw new Error(`sRGB material color tuple must contain 3 or 4 channels, got ${input.length}`);
-  }
-  const parsed = color.create(input[0] ?? 0, input[1] ?? 0, input[2] ?? 0, input[3] ?? 1);
-  color.srgbToLinear(parsed, parsed);
-  return input.length === 3
-    ? [parsed[0] as number, parsed[1] as number, parsed[2] as number]
-    : [parsed[0] as number, parsed[1] as number, parsed[2] as number, parsed[3] as number];
+  return convertColorTuple(input, 'sRGB', color.srgbToLinear);
 }
 
 /**
@@ -247,16 +270,7 @@ export function srgb(input: readonly number[]): readonly number[] {
 export function displayP3(input: MaterialColorTuple3): MaterialColorTuple3;
 export function displayP3(input: MaterialColorTuple4): MaterialColorTuple4;
 export function displayP3(input: readonly number[]): readonly number[] {
-  if (input.length !== 3 && input.length !== 4) {
-    throw new Error(
-      `Display P3 material color tuple must contain 3 or 4 channels, got ${input.length}`,
-    );
-  }
-  const parsed = color.create(input[0] ?? 0, input[1] ?? 0, input[2] ?? 0, input[3] ?? 1);
-  color.displayP3ToLinear(parsed, parsed);
-  return input.length === 3
-    ? [parsed[0] as number, parsed[1] as number, parsed[2] as number]
-    : [parsed[0] as number, parsed[1] as number, parsed[2] as number, parsed[3] as number];
+  return convertColorTuple(input, 'Display P3', color.displayP3ToLinear);
 }
 
 function addStandardTextureNames(names: Set<string>, opts: StandardOpts): void {
@@ -276,77 +290,50 @@ function addStandardTextureNames(names: Set<string>, opts: StandardOpts): void {
   }
 }
 
+const PHYSICAL_LAYER_GROUPS: readonly {
+  readonly scalars: readonly (keyof StandardOpts)[];
+  readonly textures: readonly (keyof StandardOpts)[];
+}[] = [
+  {
+    scalars: ['clearcoat', 'clearcoatRoughness', 'clearcoatNormalScale'],
+    textures: ['clearcoatTexture', 'clearcoatRoughnessTexture', 'clearcoatNormalTexture'],
+  },
+  {
+    scalars: ['anisotropyStrength', 'anisotropyRotation'],
+    textures: ['anisotropyTexture'],
+  },
+  {
+    scalars: ['sheenColor', 'sheenRoughness'],
+    textures: ['sheenColorTexture', 'sheenRoughnessTexture'],
+  },
+  {
+    scalars: ['diffuseTransmission', 'diffuseTransmissionColor'],
+    textures: ['diffuseTransmissionTexture', 'diffuseTransmissionColorTexture'],
+  },
+  {
+    scalars: [
+      'iridescence',
+      'iridescenceIor',
+      'iridescenceThicknessMinimum',
+      'iridescenceThicknessMaximum',
+    ],
+    textures: ['iridescenceTexture', 'iridescenceThicknessTexture'],
+  },
+];
+
 function standardParameters(
   colorSpace: MaterialColorSpace,
   opts: StandardOpts,
 ): readonly MaterialParameter[] {
   const physicalNames = new Set<string>();
-  const addPhysical = (...names: readonly string[]) => {
-    for (const name of names) physicalNames.add(name);
-  };
-  if (
-    opts.clearcoat !== undefined ||
-    opts.clearcoatRoughness !== undefined ||
-    opts.clearcoatNormalScale !== undefined ||
-    opts.clearcoatTexture !== undefined ||
-    opts.clearcoatRoughnessTexture !== undefined ||
-    opts.clearcoatNormalTexture !== undefined
-  ) {
-    addPhysical(
-      'clearcoat',
-      'clearcoatRoughness',
-      'clearcoatNormalScale',
-      ...(opts.clearcoatTexture === undefined ? [] : ['clearcoatTexture']),
-      ...(opts.clearcoatRoughnessTexture === undefined ? [] : ['clearcoatRoughnessTexture']),
-      ...(opts.clearcoatNormalTexture === undefined ? [] : ['clearcoatNormalTexture']),
-    );
-  }
-  if (
-    opts.anisotropyStrength !== undefined ||
-    opts.anisotropyRotation !== undefined ||
-    opts.anisotropyTexture !== undefined
-  ) {
-    addPhysical('anisotropyStrength', 'anisotropyRotation');
-    if (opts.anisotropyTexture !== undefined) addPhysical('anisotropyTexture');
-  }
-  if (
-    opts.sheenColor !== undefined ||
-    opts.sheenRoughness !== undefined ||
-    opts.sheenColorTexture !== undefined ||
-    opts.sheenRoughnessTexture !== undefined
-  ) {
-    addPhysical('sheenColor', 'sheenRoughness');
-    if (opts.sheenColorTexture !== undefined) addPhysical('sheenColorTexture');
-    if (opts.sheenRoughnessTexture !== undefined) addPhysical('sheenRoughnessTexture');
-  }
-  if (
-    opts.diffuseTransmission !== undefined ||
-    opts.diffuseTransmissionColor !== undefined ||
-    opts.diffuseTransmissionTexture !== undefined ||
-    opts.diffuseTransmissionColorTexture !== undefined
-  ) {
-    addPhysical('diffuseTransmission', 'diffuseTransmissionColor');
-    if (opts.diffuseTransmissionTexture !== undefined) addPhysical('diffuseTransmissionTexture');
-    if (opts.diffuseTransmissionColorTexture !== undefined) {
-      addPhysical('diffuseTransmissionColorTexture');
+  for (const group of PHYSICAL_LAYER_GROUPS) {
+    if (
+      group.scalars.some((name) => opts[name] !== undefined) ||
+      group.textures.some((name) => opts[name] !== undefined)
+    ) {
+      for (const name of group.scalars) physicalNames.add(name);
+      for (const name of group.textures) if (opts[name] !== undefined) physicalNames.add(name);
     }
-  }
-  if (
-    opts.iridescence !== undefined ||
-    opts.iridescenceIor !== undefined ||
-    opts.iridescenceThicknessMinimum !== undefined ||
-    opts.iridescenceThicknessMaximum !== undefined ||
-    opts.iridescenceTexture !== undefined ||
-    opts.iridescenceThicknessTexture !== undefined
-  ) {
-    addPhysical(
-      'iridescence',
-      'iridescenceIor',
-      'iridescenceThicknessMinimum',
-      'iridescenceThicknessMaximum',
-      ...(opts.iridescenceTexture === undefined ? [] : ['iridescenceTexture']),
-      ...(opts.iridescenceThicknessTexture === undefined ? [] : ['iridescenceThicknessTexture']),
-    );
   }
   const baseNames = new Set([
     'baseColor',
@@ -387,24 +374,8 @@ function standardParameters(
   if (opts.directMultiscattering === 'lut') baseNames.add('directMultiscatteringLut');
   if (opts.planarReflection === true) baseNames.add('planarReflection');
   if (opts.specularColorTexture !== undefined) baseNames.add('specularColorTexture');
-  if (
-    opts.transmission !== undefined ||
-    opts.ior !== undefined ||
-    opts.thickness !== undefined ||
-    opts.transmissionTexture !== undefined ||
-    opts.thicknessTexture !== undefined ||
-    opts.attenuationColor !== undefined ||
-    opts.attenuationDistance !== undefined
-  ) {
-    for (const name of [
-      'transmission',
-      'ior',
-      'thickness',
-      'attenuationColor',
-      'attenuationDistance',
-    ]) {
-      baseNames.add(name);
-    }
+  if (TRANSMISSION_TRIGGER_KEYS.some((k) => opts[k] !== undefined)) {
+    for (const name of TRANSMISSION_PARAM_NAMES) baseNames.add(name);
   }
   addStandardTextureNames(baseNames, opts);
   // All Standard fields come from one root schema. Physical fields are
@@ -498,6 +469,16 @@ function unlit(rgba: MaterialColorInput4, opts?: UnlitOpts): MaterialRootAsset {
   return unlitMaterial('unlit', rgba, UNLIT_SHADING.color, opts);
 }
 
+function applyAlphaValues(
+  values: Record<string, MaterialValue>,
+  opts: Pick<UnlitOpts, 'alphaHash' | 'shadowAlphaMode' | 'alphaMode' | 'renderState'> | undefined,
+): void {
+  if (opts?.alphaHash !== undefined) values.alphaHash = Number(opts.alphaHash);
+  values.shadowAlphaMode = opts?.shadowAlphaMode === 'texture' ? 1 : 0;
+  values.alphaMode = opts?.alphaMode === 'opaque' ? 1 : opts?.alphaMode === 'premultiplied' ? 2 : 0;
+  values.alphaToCoverage = Number(opts?.renderState?.alphaToCoverageEnabled ?? false);
+}
+
 function unlitMaterial(
   factory: 'unlit' | 'matcap' | 'normal',
   rgba: MaterialColorInput4,
@@ -505,20 +486,17 @@ function unlitMaterial(
   authored?: UnlitOpts,
 ): MaterialRootAsset {
   const opts = authored?.blendMode === 'additive' ? additiveUnlitOpts(authored) : authored;
+  if (opts !== undefined) validateTextureScroll(opts, 'Unlit');
   if (opts?.alphaCutoff !== undefined && (opts.alphaCutoff < 0 || opts.alphaCutoff > 1)) {
     throw new Error(`Materials.${factory}: alphaCutoff must be in [0, 1], got ${opts.alphaCutoff}`);
   }
   const values: Record<string, MaterialValue> = { baseColor: linearColorFromInput(rgba, 4) };
   if (shading !== UNLIT_SHADING.color) values.shading = shading;
-  if (opts?.baseColorTexture !== undefined) values.baseColorTexture = opts.baseColorTexture;
-  if (opts?.alphaTexture !== undefined) values.alphaTexture = opts.alphaTexture;
   validateChannel('alphaChannel', opts?.alphaChannel);
-  if (opts?.alphaChannel !== undefined) values.alphaChannel = opts.alphaChannel;
-  values.shadowAlphaMode = opts?.shadowAlphaMode === 'texture' ? 1 : 0;
-  if (opts?.alphaCutoff !== undefined) values.alphaCutoff = opts.alphaCutoff;
-  if (opts?.alphaHash !== undefined) values.alphaHash = Number(opts.alphaHash);
-  values.alphaMode = opts?.alphaMode === 'opaque' ? 1 : opts?.alphaMode === 'premultiplied' ? 2 : 0;
-  values.alphaToCoverage = Number(opts?.renderState?.alphaToCoverageEnabled ?? false);
+  for (const key of ['baseColorTexture', 'alphaTexture', 'alphaChannel', 'alphaCutoff'] as const) {
+    if (opts?.[key] !== undefined) values[key] = opts[key];
+  }
+  applyAlphaValues(values, opts);
   const passes: [MaterialPass, ...MaterialPass[]] = [
     pass('forward', UNLIT_MODULE, opts?.renderState, undefined, opts?.queue),
   ];
@@ -526,6 +504,7 @@ function unlitMaterial(
   passes.push({ ...shadow, program: { ...shadow.program, vertexEntry: 'vs_shadow' } });
   return {
     kind: 'material',
+    domain: 'surface',
     colorSpace: 'linear',
     passes,
     parameters: unlitMaterialParameters('linear'),
@@ -719,8 +698,23 @@ export interface DefaultStandardOptions extends StandardOpts {
   readonly values?: never;
 }
 
+type CustomSurfaceForbiddenKey =
+  | Exclude<
+      keyof StandardOpts,
+      | 'staticSwitches'
+      | 'planarReflection'
+      | 'renderState'
+      | 'queue'
+      | 'flatShading'
+      | 'shadowAlphaMode'
+      | 'alphaMode'
+    >
+  | 'clothWeight';
+
 /** Import-first Standard Surface authoring; the root parameter contract stays caller-owned. */
-export interface CustomStandardSurfaceOptions {
+export type CustomStandardSurfaceOptions = {
+  readonly [K in CustomSurfaceForbiddenKey]?: never;
+} & {
   /** Explicit camera-depth input; this Surface shades forward only. */
   readonly sceneDepth?: MaterialSceneDepth;
   readonly staticSwitches?: MaterialStaticSwitches;
@@ -732,10 +726,6 @@ export interface CustomStandardSurfaceOptions {
   readonly colorSpace?: MaterialColorSpace;
   readonly renderState?: MaterialRenderState;
   readonly queue?: number;
-  readonly baseColor?: never;
-  readonly metallic?: never;
-  readonly roughness?: never;
-  readonly directMultiscattering?: never;
   /**
    * Opt this Surface into the display Camera's `PlanarReflection` capture, as the
    * built-in `planarReflection` does: the material gains the real u32 field and
@@ -747,79 +737,41 @@ export interface CustomStandardSurfaceOptions {
    * capture has `generateMipmaps` (wet-ground ripples and puddles).
    */
   readonly planarReflection?: boolean;
-  readonly profileShapeMm?: never;
-  readonly scatterMask?: never;
-  readonly metallicChannel?: never;
-  readonly roughnessChannel?: never;
-  readonly clearcoat?: never;
-  readonly clearcoatRoughness?: never;
-  readonly clearcoatTexture?: never;
-  readonly clearcoatRoughnessTexture?: never;
-  readonly clearcoatNormalTexture?: never;
-  readonly clearcoatNormalScale?: never;
-  readonly anisotropyStrength?: never;
-  readonly anisotropyRotation?: never;
-  readonly anisotropyTexture?: never;
-  readonly clothWeight?: never;
-  readonly sheenColor?: never;
-  readonly sheenRoughness?: never;
-  readonly sheenColorTexture?: never;
-  readonly sheenRoughnessTexture?: never;
-  readonly diffuseTransmission?: never;
-  readonly diffuseTransmissionColor?: never;
-  readonly diffuseTransmissionTexture?: never;
-  readonly diffuseTransmissionColorTexture?: never;
-  readonly iridescence?: never;
-  readonly iridescenceIor?: never;
-  readonly iridescenceThicknessMinimum?: never;
-  readonly iridescenceThicknessMaximum?: never;
-  readonly iridescenceTexture?: never;
-  readonly iridescenceThicknessTexture?: never;
-  readonly specular?: never;
-  readonly specularColor?: never;
-  readonly specularTexture?: never;
-  readonly specularColorTexture?: never;
-  readonly emissive?: never;
-  readonly emissiveIntensity?: never;
-  readonly emissiveTexture?: never;
-  readonly baseColorTexture?: never;
-  readonly metallicRoughnessTexture?: never;
-  readonly metallicTexture?: never;
-  readonly roughnessTexture?: never;
-  readonly alphaTexture?: never;
-  readonly alphaChannel?: never;
-  readonly normalTexture?: never;
-  readonly normalScale?: never;
-  readonly normalMapSpace?: never;
-  readonly triplanar?: never;
-  readonly bumpTexture?: never;
-  readonly bumpScale?: never;
-  readonly displacementTexture?: never;
-  readonly displacementScale?: never;
-  readonly displacementBias?: never;
-  readonly displacementMode?: never;
-  readonly occlusionTexture?: never;
-  readonly occlusionStrength?: never;
-  readonly alphaCutoff?: never;
-  readonly alphaHash?: never;
-  readonly transmission?: never;
-  readonly transmissionTexture?: never;
-  readonly ior?: never;
-  readonly thickness?: never;
-  readonly thicknessTexture?: never;
-  readonly attenuationColor?: never;
-  readonly attenuationDistance?: never;
-}
+};
 
 export type StandardOptions = DefaultStandardOptions | CustomStandardSurfaceOptions;
+
+const TRANSMISSION_PARAM_NAMES = [
+  'transmission',
+  'ior',
+  'thickness',
+  'attenuationColor',
+  'attenuationDistance',
+] as const;
+const TRANSMISSION_TRIGGER_KEYS = [
+  ...TRANSMISSION_PARAM_NAMES,
+  'transmissionTexture',
+  'thicknessTexture',
+] as const;
+
+function authoringErr(
+  parameter: MaterialAuthoringContractError['detail']['parameter'],
+  reason: MaterialAuthoringValidationReason,
+  actual?: unknown,
+): never {
+  throw new MaterialAuthoringContractError(parameter, reason, actual);
+}
+
+function assertUnit(value: number, message: string): void {
+  if (!Number.isFinite(value) || value < 0 || value > 1) throw new Error(message);
+}
 
 function validateChannel(
   name: 'metallicChannel' | 'roughnessChannel' | 'alphaChannel',
   value: number | undefined,
 ): void {
-  if (value !== undefined && (!Number.isInteger(value) || value < 0 || value > 3)) {
+  if (value !== undefined && (!Number.isInteger(value) || value < 0 || value > 3))
     throw new Error(`Materials.standard: ${name} must be an integer in [0, 3], got ${value}`);
-  }
 }
 
 function validateFiniteRange(
@@ -828,49 +780,33 @@ function validateFiniteRange(
   minimum: number,
   maximum?: number,
 ): void {
-  if (value === undefined || !Number.isFinite(value)) {
-    if (value === undefined) return;
+  if (value === undefined) return;
+  if (!Number.isFinite(value))
     throw new MaterialTransmissionContractError(name, 'non-finite', value);
-  }
-  if (value < minimum || (maximum !== undefined && value > maximum)) {
+  if (value < minimum || (maximum !== undefined && value > maximum))
     throw new MaterialTransmissionContractError(name, 'range', value);
-  }
 }
 
 function validateProjection(opts: StandardOpts): void {
   const normalSpace = opts.normalMapSpace;
-  if (normalSpace !== undefined && normalSpace !== 'tangent' && normalSpace !== 'object') {
-    throw new MaterialAuthoringContractError('normalMapSpace', 'range', normalSpace);
-  }
-  if (normalSpace === 'object' && opts.bumpTexture !== undefined) {
-    throw new MaterialAuthoringContractError('normalMapSpace', 'conflict', 'bumpTexture');
-  }
+  if (normalSpace !== undefined && normalSpace !== 'tangent' && normalSpace !== 'object')
+    authoringErr('normalMapSpace', 'range', normalSpace);
+  if (normalSpace === 'object' && opts.bumpTexture !== undefined)
+    authoringErr('normalMapSpace', 'conflict', 'bumpTexture');
   const triplanar = opts.triplanar;
   if (triplanar === undefined) return;
-  if (triplanar.space !== 'world' && triplanar.space !== 'object') {
-    throw new MaterialAuthoringContractError('triplanar', 'range', triplanar);
-  }
+  if (triplanar.space !== 'world' && triplanar.space !== 'object')
+    authoringErr('triplanar', 'range', triplanar);
   const scale = triplanar.scale ?? 1;
   const sharpness = triplanar.sharpness ?? 1;
-  if (!Number.isFinite(scale) || !Number.isFinite(sharpness)) {
-    throw new MaterialAuthoringContractError('triplanar', 'non-finite', triplanar);
-  }
-  if (scale <= 0 || sharpness < 1) {
-    throw new MaterialAuthoringContractError('triplanar', 'range', triplanar);
-  }
-  if (normalSpace === 'object') {
-    throw new MaterialAuthoringContractError('triplanar', 'conflict', 'normalMapSpace');
-  }
-  if ((opts.alphaCutoff ?? 0) > 0) {
-    throw new MaterialAuthoringContractError('triplanar', 'conflict', 'alphaCutoff');
-  }
-  if (opts.alphaHash === true) {
-    throw new MaterialAuthoringContractError('triplanar', 'conflict', 'alphaHash');
-  }
+  if (!Number.isFinite(scale) || !Number.isFinite(sharpness))
+    authoringErr('triplanar', 'non-finite', triplanar);
+  if (scale <= 0 || sharpness < 1) authoringErr('triplanar', 'range', triplanar);
+  if (normalSpace === 'object') authoringErr('triplanar', 'conflict', 'normalMapSpace');
+  if ((opts.alphaCutoff ?? 0) > 0) authoringErr('triplanar', 'conflict', 'alphaCutoff');
+  if (opts.alphaHash === true) authoringErr('triplanar', 'conflict', 'alphaHash');
   const conflict = TRIPLANAR_UNSUPPORTED_SLOTS.find((name) => opts[name] !== undefined);
-  if (conflict !== undefined) {
-    throw new MaterialAuthoringContractError('triplanar', 'conflict', conflict);
-  }
+  if (conflict !== undefined) authoringErr('triplanar', 'conflict', conflict);
 }
 
 function validateDirectMultiscattering(
@@ -880,13 +816,8 @@ function validateDirectMultiscattering(
     directMultiscattering !== undefined &&
     directMultiscattering !== 'fit' &&
     directMultiscattering !== 'lut'
-  ) {
-    throw new MaterialAuthoringContractError(
-      'directMultiscattering',
-      'range',
-      directMultiscattering,
-    );
-  }
+  )
+    authoringErr('directMultiscattering', 'range', directMultiscattering);
 }
 
 /** Authored scalars with their Standard defaults; validation and values share one resolution. */
@@ -904,54 +835,81 @@ function resolveStandardDefaults(opts: DefaultStandardOptions) {
 
 type ResolvedStandardDefaults = ReturnType<typeof resolveStandardDefaults>;
 
+function assertAuthoringRange(
+  parameter: MaterialAuthoringContractError['detail']['parameter'],
+  value: number,
+  min: number,
+  max: number,
+): void {
+  if (!Number.isFinite(value)) authoringErr(parameter, 'non-finite', value);
+  if (value < min || value > max) authoringErr(parameter, 'range', value);
+}
+
 function validateSubsurface(
   profileShapeMm: ResolvedStandardDefaults['profileShapeMm'],
   scatterMask: number,
 ): void {
-  if (!Array.isArray(profileShapeMm) || profileShapeMm.length !== 3) {
-    throw new MaterialAuthoringContractError('profileShapeMm', 'shape', profileShapeMm);
-  }
-  if (profileShapeMm.some((r) => !Number.isFinite(r))) {
-    throw new MaterialAuthoringContractError('profileShapeMm', 'non-finite', profileShapeMm);
-  }
-  if (profileShapeMm.some((r) => r < 0 || r > 12)) {
-    throw new MaterialAuthoringContractError('profileShapeMm', 'range', profileShapeMm);
-  }
-  if (!Number.isFinite(scatterMask)) {
-    throw new MaterialAuthoringContractError('scatterMask', 'non-finite', scatterMask);
-  }
-  if (scatterMask < 0 || scatterMask > 1) {
-    throw new MaterialAuthoringContractError('scatterMask', 'range', scatterMask);
-  }
+  if (!Array.isArray(profileShapeMm) || profileShapeMm.length !== 3)
+    authoringErr('profileShapeMm', 'shape', profileShapeMm);
+  if (profileShapeMm.some((r) => !Number.isFinite(r)))
+    authoringErr('profileShapeMm', 'non-finite', profileShapeMm);
+  if (profileShapeMm.some((r) => r < 0 || r > 12))
+    authoringErr('profileShapeMm', 'range', profileShapeMm);
+  assertAuthoringRange('scatterMask', scatterMask, 0, 1);
 }
 
 /** Occlusion, alpha cutoff, normal, bump and displacement scalar contracts. */
 function validateSurfaceScalars(opts: DefaultStandardOptions, occlusionStrength: number): void {
-  if (occlusionStrength < 0 || occlusionStrength > 1) {
+  if (occlusionStrength < 0 || occlusionStrength > 1)
     throw new Error(
       `Materials.standard: occlusionStrength must be in [0, 1], got ${occlusionStrength}`,
     );
-  }
-  if (opts.alphaCutoff !== undefined && !Number.isFinite(opts.alphaCutoff)) {
-    throw new MaterialAuthoringContractError('alphaCutoff', 'non-finite', opts.alphaCutoff);
-  }
-  if (opts.alphaCutoff !== undefined && (opts.alphaCutoff < 0 || opts.alphaCutoff > 1)) {
-    throw new MaterialAuthoringContractError('alphaCutoff', 'range', opts.alphaCutoff);
-  }
+  if (opts.alphaCutoff !== undefined) assertAuthoringRange('alphaCutoff', opts.alphaCutoff, 0, 1);
   if (opts.normalScale !== undefined) {
-    if (!Array.isArray(opts.normalScale) || opts.normalScale.length !== 2) {
-      throw new MaterialAuthoringContractError('normalScale', 'shape', opts.normalScale);
-    }
-    if (!Number.isFinite(opts.normalScale[0]) || !Number.isFinite(opts.normalScale[1])) {
-      throw new MaterialAuthoringContractError('normalScale', 'non-finite', opts.normalScale);
-    }
+    if (!Array.isArray(opts.normalScale) || opts.normalScale.length !== 2)
+      authoringErr('normalScale', 'shape', opts.normalScale);
+    if (!Number.isFinite(opts.normalScale[0]) || !Number.isFinite(opts.normalScale[1]))
+      authoringErr('normalScale', 'non-finite', opts.normalScale);
   }
-  if (opts.bumpScale !== undefined && !Number.isFinite(opts.bumpScale)) {
-    throw new MaterialAuthoringContractError('bumpScale', 'non-finite', opts.bumpScale);
+  for (const name of ['bumpScale', 'displacementScale', 'displacementBias'] as const) {
+    if (opts[name] !== undefined && !Number.isFinite(opts[name]))
+      authoringErr(name, 'non-finite', opts[name]);
   }
-  for (const name of ['displacementScale', 'displacementBias'] as const) {
-    if (opts[name] !== undefined && !Number.isFinite(opts[name])) {
-      throw new MaterialAuthoringContractError(name, 'non-finite', opts[name]);
+}
+
+/**
+ * `coordinates.transform.scroll` on any texture slot: two finite UV-per-second
+ * components. Vertex displacement samples a static height (its bounds are
+ * derived once), so it refuses a scroll instead of ignoring it.
+ */
+function validateTextureScroll(opts: object, material: 'Standard' | 'Unlit'): void {
+  for (const [slot, value] of Object.entries(opts)) {
+    if (!slot.endsWith('Texture') || typeof value !== 'object' || value === null) continue;
+    const scroll = (value as MaterialTextureValue).coordinates?.transform?.scroll;
+    if (scroll === undefined) continue;
+    if (!Array.isArray(scroll) || scroll.length !== 2) {
+      throw new MaterialAuthoringContractError(
+        'textureScroll',
+        'shape',
+        { slot, scroll },
+        material,
+      );
+    }
+    if (!scroll.every((component) => Number.isFinite(component))) {
+      throw new MaterialAuthoringContractError(
+        'textureScroll',
+        'non-finite',
+        { slot, scroll },
+        material,
+      );
+    }
+    if (slot === 'displacementTexture' && (scroll[0] !== 0 || scroll[1] !== 0)) {
+      throw new MaterialAuthoringContractError(
+        'textureScroll',
+        'conflict',
+        { slot, scroll },
+        material,
+      );
     }
   }
 }
@@ -973,95 +931,70 @@ function validateTransmission(
   }
 }
 
-function writeClearcoatValues(values: Record<string, MaterialValue>, opts: DefaultStandardOptions) {
-  if (opts.clearcoat !== undefined) values.clearcoat = opts.clearcoat;
-  if (opts.clearcoatRoughness !== undefined) values.clearcoatRoughness = opts.clearcoatRoughness;
-  if (opts.clearcoatTexture !== undefined) values.clearcoatTexture = opts.clearcoatTexture;
-  if (opts.clearcoatRoughnessTexture !== undefined) {
-    values.clearcoatRoughnessTexture = opts.clearcoatRoughnessTexture;
-  }
-  if (opts.clearcoatNormalTexture !== undefined) {
-    values.clearcoatNormalTexture = opts.clearcoatNormalTexture;
-  }
-  if (opts.clearcoatNormalScale !== undefined)
-    values.clearcoatNormalScale = opts.clearcoatNormalScale;
-}
+const DIRECT_STANDARD_OPT_KEYS = [
+  'metallicChannel',
+  'roughnessChannel',
+  'clearcoat',
+  'clearcoatRoughness',
+  'clearcoatTexture',
+  'clearcoatRoughnessTexture',
+  'clearcoatNormalTexture',
+  'clearcoatNormalScale',
+  'anisotropyStrength',
+  'anisotropyRotation',
+  'anisotropyTexture',
+  'sheenRoughness',
+  'sheenColorTexture',
+  'sheenRoughnessTexture',
+  'diffuseTransmission',
+  'diffuseTransmissionTexture',
+  'diffuseTransmissionColorTexture',
+  'iridescence',
+  'iridescenceIor',
+  'iridescenceThicknessMinimum',
+  'iridescenceThicknessMaximum',
+  'iridescenceTexture',
+  'iridescenceThicknessTexture',
+  'emissiveIntensity',
+  'emissiveTexture',
+  'baseColorTexture',
+  'metallicRoughnessTexture',
+  'metallicTexture',
+  'roughnessTexture',
+  'alphaTexture',
+  'alphaChannel',
+  'normalTexture',
+  'bumpTexture',
+  'bumpScale',
+  'displacementTexture',
+  'occlusionTexture',
+  'specularTexture',
+  'specularColorTexture',
+  'alphaCutoff',
+  'transmissionTexture',
+  'thicknessTexture',
+  'attenuationDistance',
+] as const satisfies readonly (keyof DefaultStandardOptions)[];
 
-function writeAnisotropyAndSheenValues(
+const LINEAR_COLOR3_OPT_KEYS = [
+  'sheenColor',
+  'diffuseTransmissionColor',
+  'emissive',
+] as const satisfies readonly (keyof DefaultStandardOptions)[];
+
+function applyOptionalStandardValues(
   values: Record<string, MaterialValue>,
   opts: DefaultStandardOptions,
-) {
-  if (opts.anisotropyStrength !== undefined) values.anisotropyStrength = opts.anisotropyStrength;
-  if (opts.anisotropyRotation !== undefined) values.anisotropyRotation = opts.anisotropyRotation;
-  if (opts.anisotropyTexture !== undefined) values.anisotropyTexture = opts.anisotropyTexture;
-  if (opts.sheenColor !== undefined) values.sheenColor = linearColorFromInput(opts.sheenColor, 3);
-  if (opts.sheenRoughness !== undefined) values.sheenRoughness = opts.sheenRoughness;
-  if (opts.sheenColorTexture !== undefined) values.sheenColorTexture = opts.sheenColorTexture;
-  if (opts.sheenRoughnessTexture !== undefined) {
-    values.sheenRoughnessTexture = opts.sheenRoughnessTexture;
+): void {
+  if (opts.flatShading !== undefined) values.flatShading = Number(opts.flatShading);
+  for (const key of DIRECT_STANDARD_OPT_KEYS) {
+    const value = opts[key];
+    if (value !== undefined) values[key] = value;
   }
-}
-
-function writeDiffuseTransmissionValues(
-  values: Record<string, MaterialValue>,
-  opts: DefaultStandardOptions,
-) {
-  if (opts.diffuseTransmission !== undefined) {
-    values.diffuseTransmission = opts.diffuseTransmission;
+  for (const key of LINEAR_COLOR3_OPT_KEYS) {
+    const value = opts[key];
+    if (value !== undefined) values[key] = linearColorFromInput(value, 3);
   }
-  if (opts.diffuseTransmissionColor !== undefined) {
-    values.diffuseTransmissionColor = linearColorFromInput(opts.diffuseTransmissionColor, 3);
-  }
-  if (opts.diffuseTransmissionTexture !== undefined) {
-    values.diffuseTransmissionTexture = opts.diffuseTransmissionTexture;
-  }
-  if (opts.diffuseTransmissionColorTexture !== undefined) {
-    values.diffuseTransmissionColorTexture = opts.diffuseTransmissionColorTexture;
-  }
-}
-
-function writeIridescenceValues(
-  values: Record<string, MaterialValue>,
-  opts: DefaultStandardOptions,
-) {
-  if (opts.iridescence !== undefined) values.iridescence = opts.iridescence;
-  if (opts.iridescenceIor !== undefined) values.iridescenceIor = opts.iridescenceIor;
-  if (opts.iridescenceThicknessMinimum !== undefined) {
-    values.iridescenceThicknessMinimum = opts.iridescenceThicknessMinimum;
-  }
-  if (opts.iridescenceThicknessMaximum !== undefined) {
-    values.iridescenceThicknessMaximum = opts.iridescenceThicknessMaximum;
-  }
-  if (opts.iridescenceTexture !== undefined) values.iridescenceTexture = opts.iridescenceTexture;
-  if (opts.iridescenceThicknessTexture !== undefined) {
-    values.iridescenceThicknessTexture = opts.iridescenceThicknessTexture;
-  }
-}
-
-/** Emissive, base color, metallic/roughness and alpha texture inputs. */
-function writeEmissiveAndBaseTextureValues(
-  values: Record<string, MaterialValue>,
-  opts: DefaultStandardOptions,
-) {
-  if (opts.emissive !== undefined) values.emissive = linearColorFromInput(opts.emissive, 3);
-  if (opts.emissiveIntensity !== undefined) values.emissiveIntensity = opts.emissiveIntensity;
-  if (opts.emissiveTexture !== undefined) values.emissiveTexture = opts.emissiveTexture;
-  if (opts.baseColorTexture !== undefined) values.baseColorTexture = opts.baseColorTexture;
-  if (opts.metallicRoughnessTexture !== undefined) {
-    values.metallicRoughnessTexture = opts.metallicRoughnessTexture;
-  }
-  if (opts.metallicTexture !== undefined) values.metallicTexture = opts.metallicTexture;
-  if (opts.roughnessTexture !== undefined) values.roughnessTexture = opts.roughnessTexture;
-  if (opts.alphaTexture !== undefined) values.alphaTexture = opts.alphaTexture;
-  if (opts.alphaChannel !== undefined) values.alphaChannel = opts.alphaChannel;
-}
-
-/** Normal-map, triplanar projection and bump inputs. */
-function writeNormalAndProjectionValues(
-  values: Record<string, MaterialValue>,
-  opts: DefaultStandardOptions,
-) {
-  if (opts.normalTexture !== undefined) values.normalTexture = opts.normalTexture;
   if (opts.normalScale !== undefined) values.normalScale = [...opts.normalScale];
   if (opts.normalMapSpace === 'object') values.normalMapSpace = 1;
   if (opts.triplanar !== undefined) {
@@ -1069,41 +1002,9 @@ function writeNormalAndProjectionValues(
     values.triplanarScale = opts.triplanar.scale ?? 1;
     values.triplanarSharpness = opts.triplanar.sharpness ?? 1;
   }
-  if (opts.bumpTexture !== undefined) values.bumpTexture = opts.bumpTexture;
-  if (opts.bumpScale !== undefined) values.bumpScale = opts.bumpScale;
-}
-
-/** Displacement, occlusion and specular texture inputs. */
-function writeDetailTextureValues(
-  values: Record<string, MaterialValue>,
-  opts: DefaultStandardOptions,
-) {
-  if (opts.displacementTexture !== undefined) values.displacementTexture = opts.displacementTexture;
-  if (opts.occlusionTexture !== undefined) values.occlusionTexture = opts.occlusionTexture;
-  if (opts.specularTexture !== undefined) values.specularTexture = opts.specularTexture;
-  if (opts.specularColorTexture !== undefined) {
-    values.specularColorTexture = opts.specularColorTexture;
-  }
-}
-
-/** Alpha clip/hash/blend, shadow alpha and multiscattering selection. */
-function writeAlphaModeValues(values: Record<string, MaterialValue>, opts: DefaultStandardOptions) {
-  if (opts.alphaCutoff !== undefined) values.alphaCutoff = opts.alphaCutoff;
-  if (opts.alphaHash !== undefined) values.alphaHash = Number(opts.alphaHash);
-  values.shadowAlphaMode = opts.shadowAlphaMode === 'texture' ? 1 : 0;
-  values.alphaMode = opts.alphaMode === 'opaque' ? 1 : opts.alphaMode === 'premultiplied' ? 2 : 0;
-  values.alphaToCoverage = Number(opts.renderState?.alphaToCoverageEnabled ?? false);
+  applyAlphaValues(values, opts);
   if (opts.directMultiscattering === 'lut') values.directMultiscatteringLut = 1;
   if (opts.planarReflection === true) values.planarReflection = 1;
-}
-
-function writeTransmissionTextureValues(
-  values: Record<string, MaterialValue>,
-  opts: DefaultStandardOptions,
-) {
-  if (opts.transmissionTexture !== undefined) values.transmissionTexture = opts.transmissionTexture;
-  if (opts.thicknessTexture !== undefined) values.thicknessTexture = opts.thicknessTexture;
-  if (opts.attenuationDistance !== undefined) values.attenuationDistance = opts.attenuationDistance;
 }
 
 /** Projects authored options onto material values in the Standard parameter order. */
@@ -1129,18 +1030,7 @@ function standardDefaultValues(
     thickness: resolved.thickness,
     attenuationColor: resolved.attenuationColor,
   };
-  if (opts.flatShading !== undefined) values.flatShading = Number(opts.flatShading);
-  if (opts.metallicChannel !== undefined) values.metallicChannel = opts.metallicChannel;
-  if (opts.roughnessChannel !== undefined) values.roughnessChannel = opts.roughnessChannel;
-  writeClearcoatValues(values, opts);
-  writeAnisotropyAndSheenValues(values, opts);
-  writeDiffuseTransmissionValues(values, opts);
-  writeIridescenceValues(values, opts);
-  writeEmissiveAndBaseTextureValues(values, opts);
-  writeNormalAndProjectionValues(values, opts);
-  writeDetailTextureValues(values, opts);
-  writeAlphaModeValues(values, opts);
-  writeTransmissionTextureValues(values, opts);
+  applyOptionalStandardValues(values, opts);
   return values;
 }
 
@@ -1149,15 +1039,16 @@ function standardDefault(opts: DefaultStandardOptions): MaterialRootAsset {
   const resolved = resolveStandardDefaults(opts);
   validateSubsurface(resolved.profileShapeMm, resolved.scatterMask);
   validateSurfaceScalars(opts, resolved.occlusionStrength);
+  validateTextureScroll(opts, 'Standard');
   if (
     opts.displacementMode !== undefined &&
     !Object.hasOwn(STANDARD_DISPLACEMENT_MODES, opts.displacementMode)
   )
-    throw new MaterialAuthoringContractError('displacementMode', 'range', opts.displacementMode);
+    authoringErr('displacementMode', 'range', opts.displacementMode);
   if (opts.displacementMode === 'parallax' && opts.normalTexture === undefined)
-    throw new MaterialAuthoringContractError('displacementMode', 'conflict', 'normalTexture');
+    authoringErr('displacementMode', 'conflict', 'normalTexture');
   if (opts.displacementMode === 'parallax' && opts.metallicTexture !== undefined)
-    throw new MaterialAuthoringContractError('displacementMode', 'conflict', 'metallicTexture');
+    authoringErr('displacementMode', 'conflict', 'metallicTexture');
   validateProjection(opts);
   validateChannel('metallicChannel', opts.metallicChannel);
   validateChannel('roughnessChannel', opts.roughnessChannel);
@@ -1177,13 +1068,15 @@ function standardDefault(opts: DefaultStandardOptions): MaterialRootAsset {
     undefined,
     standardMaterialStaticSwitches(opts.staticSwitches),
   );
-  const projected = projectStandardSurfacePasses({
-    surfaceModule: DEFAULT_STANDARD_SURFACE_MODULE,
-    values,
-    ...(forwardRenderState === undefined ? {} : { renderState: forwardRenderState }),
-    ...(opts.queue === undefined ? {} : { queue: opts.queue }),
-    layerPlan,
-  });
+  const projected = projectStandardSurfacePasses(
+    definedProps({
+      surfaceModule: DEFAULT_STANDARD_SURFACE_MODULE,
+      values,
+      renderState: forwardRenderState,
+      queue: opts.queue,
+      layerPlan,
+    }),
+  );
   // Transmission reads the opaque backdrop, so it shades forward. A planar
   // mirror keeps its Deferred pass: extraction routes it forward only while
   // its world publishes a PlanarReflection capture, and otherwise it is an
@@ -1191,14 +1084,15 @@ function standardDefault(opts: DefaultStandardOptions): MaterialRootAsset {
   const passes = (
     transmission > 0 ? projected.filter((entry) => entry.name !== 'deferred') : projected
   ) as [MaterialPass, ...MaterialPass[]];
-  return {
-    kind: 'material',
-    colorSpace: 'linear',
-    ...(opts.staticSwitches === undefined ? {} : { staticSwitches: opts.staticSwitches }),
+  return definedProps({
+    kind: 'material' as const,
+    domain: 'surface' as const,
+    colorSpace: 'linear' as const,
+    staticSwitches: opts.staticSwitches,
     passes,
     parameters,
     values,
-  };
+  });
 }
 
 function standardCustom(opts: CustomStandardSurfaceOptions): MaterialRootAsset {
@@ -1230,23 +1124,24 @@ function standardCustom(opts: CustomStandardSurfaceOptions): MaterialRootAsset {
     throw new Error(
       "Materials.standard: 'planarReflection' is engine-owned; pass planarReflection: true instead of declaring it",
     );
-  const projected = projectStandardSurfacePasses({
-    surfaceModule: opts.surfaceModule,
-    ...(opts.sceneDepth === undefined ? {} : { sceneDepth: opts.sceneDepth }),
-    values: opts.values,
-    ...(opts.renderState === undefined ? {} : { renderState: opts.renderState }),
-    ...(opts.queue === undefined ? {} : { queue: opts.queue }),
-    layerPlan,
-  });
+  const projected = projectStandardSurfacePasses(
+    definedProps({
+      surfaceModule: opts.surfaceModule,
+      sceneDepth: opts.sceneDepth,
+      values: opts.values,
+      renderState: opts.renderState,
+      queue: opts.queue,
+      layerPlan,
+    }),
+  );
   // A planar Surface keeps its Deferred pass; extraction routes it forward
   // only while a PlanarReflection capture is published (see planarRoutedPasses).
   const passes = projected as [MaterialPass, ...MaterialPass[]];
-  return {
-    kind: 'material',
+  return definedProps({
+    kind: 'material' as const,
+    domain: 'surface' as const,
     staticSwitches,
-    ...(opts.colorSpace === undefined || opts.colorSpace === 'srgb'
-      ? {}
-      : { colorSpace: opts.colorSpace }),
+    colorSpace: opts.colorSpace === 'srgb' ? undefined : opts.colorSpace,
     passes,
     parameters: standardSurfaceParameters(
       planar
@@ -1257,7 +1152,7 @@ function standardCustom(opts: CustomStandardSurfaceOptions): MaterialRootAsset {
         : opts.parameters,
     ),
     values: planar ? { ...opts.values, planarReflection: 1 } : opts.values,
-  };
+  });
 }
 
 export function standard(options: StandardOptions): MaterialRootAsset {
@@ -1413,6 +1308,37 @@ function modelParameters(
   return parameters;
 }
 
+function withModelInputs(
+  root: MaterialRootAsset,
+  inputs: Readonly<Record<string, MaterialValue>>,
+  model: ShadingModel,
+): MaterialRootAsset {
+  return {
+    ...root,
+    parameters: modelParameters(root.parameters ?? [], inputs, model),
+    values: { ...root.values, ...inputs },
+  };
+}
+
+function buildStandardSurface(
+  options: object & { readonly surfaceModule?: string },
+  extra: Record<string, unknown>,
+  defaultOverrides?: Record<string, unknown>,
+  customOverrides?: Partial<CustomStandardSurfaceOptions>,
+): MaterialRootAsset {
+  return options.surfaceModule !== undefined
+    ? standardCustom({
+        ...(options as CustomStandardSurfaceOptions),
+        ...extra,
+        ...customOverrides,
+      })
+    : standardDefault({
+        ...defaultOverrides,
+        ...(options as DefaultStandardOptions),
+        ...extra,
+      });
+}
+
 function physicalSurface(
   options: Extract<SurfaceMaterialOptions, { shadingModel: keyof typeof physicalSurfaceModels }>,
 ): MaterialRootAsset {
@@ -1439,23 +1365,17 @@ function physicalSurface(
   if (options.surfaceModule === undefined) {
     const root = standardDefault({ ...defaults, ...options, ...state });
     if (options.shadingModel !== 'cloth') return root;
-    return {
-      ...root,
-      parameters: [...(root.parameters ?? []), { name: 'clothWeight', type: 'f32' }],
-      values: {
-        ...root.values,
-        clothWeight: options.clothWeight ?? physicalSurfaceModels.cloth.defaults.clothWeight,
-      },
-    };
+    return withModelInputs(
+      root,
+      { clothWeight: options.clothWeight ?? physicalSurfaceModels.cloth.defaults.clothWeight },
+      'cloth',
+    );
   }
   return standardCustom({
     ...options,
     ...state,
     parameters: modelParameters(options.parameters, defaults, options.shadingModel),
-    values: {
-      ...defaults,
-      ...options.values,
-    },
+    values: { ...defaults, ...options.values },
   });
 }
 
@@ -1473,12 +1393,10 @@ function coloredSubsurface(
     subsurfaceOpacity:
       options.subsurfaceOpacity ?? (options.shadingModel === 'preintegrated-skin' ? 0.35 : 1),
   };
-  if (
-    !Number.isFinite(inputs.subsurfaceOpacity) ||
-    inputs.subsurfaceOpacity < 0 ||
-    inputs.subsurfaceOpacity > 1
-  )
-    throw new Error('Materials.surface: subsurfaceOpacity must be finite and in [0, 1]');
+  assertUnit(
+    inputs.subsurfaceOpacity,
+    'Materials.surface: subsurfaceOpacity must be finite and in [0, 1]',
+  );
   const staticSwitches = {
     ...options.staticSwitches,
     subsurfaceDiffusion: false,
@@ -1486,20 +1404,20 @@ function coloredSubsurface(
       ? { preintegratedSkin: true }
       : { subsurface: true }),
   };
-  if (options.surfaceModule !== undefined) {
-    return standardCustom({
-      ...options,
-      staticSwitches,
-      parameters: modelParameters(options.parameters, inputs, options.shadingModel),
-      values: { ...inputs, ...options.values },
-    });
-  }
-  const root = standardDefault({ ...options, staticSwitches });
-  return {
-    ...root,
-    parameters: modelParameters(root.parameters ?? [], inputs, options.shadingModel),
-    values: { ...root.values, ...inputs },
-  };
+  const root = buildStandardSurface(
+    options,
+    { staticSwitches },
+    undefined,
+    options.surfaceModule === undefined
+      ? undefined
+      : {
+          parameters: modelParameters(options.parameters, inputs, options.shadingModel),
+          values: { ...inputs, ...options.values },
+        },
+  );
+  return options.surfaceModule === undefined
+    ? withModelInputs(root, inputs, options.shadingModel)
+    : root;
 }
 
 function profileSurface(
@@ -1507,21 +1425,19 @@ function profileSurface(
 ): MaterialRootAsset {
   const shape = subsurfaceProfileShape(DEFAULT_SKIN_PROFILE);
   if (!shape) throw new Error('Invalid built-in skin diffusion profile');
-  const inputs = {
-    profileShapeMm: shape,
-    scatterMask: options.scatterMask ?? 1,
-  };
+  const inputs = { profileShapeMm: shape, scatterMask: options.scatterMask ?? 1 };
   validateSubsurface(inputs.profileShapeMm, inputs.scatterMask);
-  const staticSwitches = { ...options.staticSwitches, subsurfaceDiffusion: true };
-  const root =
+  const root = buildStandardSurface(
+    options,
+    { staticSwitches: { ...options.staticSwitches, subsurfaceDiffusion: true } },
+    { ...inputs, metallic: 0 },
     options.surfaceModule === undefined
-      ? standardDefault({ ...options, ...inputs, metallic: 0, staticSwitches })
-      : standardCustom({
-          ...options,
-          staticSwitches,
+      ? undefined
+      : {
           parameters: modelParameters(options.parameters, inputs, 'subsurface-profile'),
           values: { ...options.values, ...inputs },
-        });
+        },
+  );
   const maskTexture = options.scatterMaskTexture;
   return {
     ...root,
@@ -1543,46 +1459,30 @@ function eyeSurface(options: EyeOptions): MaterialRootAsset {
   const irisDepth = options.irisDepth ?? 0.35;
   if (!irisRegion.every(Number.isFinite) || irisRegion[2] <= 0)
     throw new Error('Materials.surface: irisRegion requires a finite center and positive radius');
-  if (!Number.isFinite(irisDepth) || irisDepth < 0 || irisDepth > 1)
-    throw new Error('Materials.surface: irisDepth must be in [0, 1]');
-  const state = { staticSwitches: { eye: true } };
-  const root =
-    'surfaceModule' in options
-      ? standardCustom({ ...options, ...state })
-      : standardDefault({
-          ...options,
-          baseColor: options.baseColor ?? [1, 1, 1, 1],
-          roughness: options.roughness ?? 0.16,
-          ior: options.ior ?? 1.336,
-          ...state,
-        });
-  const inputs = { irisDepth, irisRegion };
-  return {
-    ...root,
-    parameters: modelParameters(root.parameters ?? [], inputs, 'eye'),
-    values: { ...root.values, ...inputs },
-  };
+  assertUnit(irisDepth, 'Materials.surface: irisDepth must be in [0, 1]');
+  return withModelInputs(
+    buildStandardSurface(
+      options,
+      { staticSwitches: { eye: true } },
+      { baseColor: [1, 1, 1, 1], roughness: 0.16, ior: 1.336 },
+    ),
+    { irisDepth, irisRegion },
+    'eye',
+  );
 }
 
 function hairSurface(options: HairOptions): MaterialRootAsset {
   const backlit = options.backlit ?? 1;
-  if (!Number.isFinite(backlit) || backlit < 0 || backlit > 1)
-    throw new Error('Materials.surface: hair backlit must be finite and in [0, 1]');
-  const state = { staticSwitches: { hair: true }, renderState: { cullMode: 'none' as const } };
-  const root =
-    'surfaceModule' in options
-      ? standardCustom({ ...options, ...state })
-      : standardDefault({
-          ...options,
-          baseColor: options.baseColor ?? [0.12, 0.045, 0.018, 1],
-          roughness: options.roughness ?? 0.35,
-          ...state,
-        });
-  return {
-    ...root,
-    parameters: modelParameters(root.parameters ?? [], { backlit }, 'hair'),
-    values: { ...root.values, backlit },
-  };
+  assertUnit(backlit, 'Materials.surface: hair backlit must be finite and in [0, 1]');
+  return withModelInputs(
+    buildStandardSurface(
+      options,
+      { staticSwitches: { hair: true }, renderState: { cullMode: 'none' as const } },
+      { baseColor: [0.12, 0.045, 0.018, 1], roughness: 0.35 },
+    ),
+    { backlit },
+    'hair',
+  );
 }
 
 function thinSheetSurface(options: ThinSheetOptions): MaterialRootAsset {
@@ -1599,8 +1499,7 @@ function thinSheetSurface(options: ThinSheetOptions): MaterialRootAsset {
     inputs.surfaceCoverage,
     inputs.coatingOpacity,
   ]) {
-    if (!Number.isFinite(value) || value < 0 || value > 1)
-      throw new Error('Materials.surface: thin-sheet inputs must be finite and in [0, 1]');
+    assertUnit(value, 'Materials.surface: thin-sheet inputs must be finite and in [0, 1]');
   }
   if (inputs.transmittanceColor.length !== 3)
     throw new Error('Materials.surface: transmittanceColor requires three channels');
@@ -1609,28 +1508,18 @@ function thinSheetSurface(options: ThinSheetOptions): MaterialRootAsset {
     depthWriteEnabled: false,
     cullMode: options.renderState?.cullMode ?? 'none',
   } as const;
-  const keepAlpha = { operation: 'add', srcFactor: 'zero', dstFactor: 'one' } as const;
-  const filter = {
+  const filter: GPUBlendState = {
     color: { operation: 'add', srcFactor: 'zero', dstFactor: 'src' },
-    alpha: keepAlpha,
-  } as const;
-  const add = {
-    color: { operation: 'add', srcFactor: 'one', dstFactor: 'one' },
-    alpha: keepAlpha,
-  } as const;
+    alpha: ADDITIVE_BLEND.alpha,
+  };
   const queue = options.queue ?? 3000;
   if (!Number.isInteger(queue) || queue < 3000)
     throw new Error('Materials.surface: thin-translucent requires a transparent queue');
-  const common = { queue, renderState: { ...state, blend: filter } };
-  const root =
-    options.surfaceModule === undefined
-      ? standardDefault({
-          ...options,
-          baseColor: options.baseColor ?? [1, 1, 1, 1],
-          roughness: options.roughness ?? 0.14,
-          ...common,
-        })
-      : standardCustom({ ...options, ...common });
+  const root = buildStandardSurface(
+    options,
+    { queue, renderState: { ...state, blend: filter } },
+    { baseColor: [1, 1, 1, 1], roughness: 0.14 },
+  );
   const forward = root.passes?.[0];
   if (!forward) throw new Error('Materials.surface: missing Standard forward pass');
   const tags = forward.renderState?.tags as Record<string, string>;
@@ -1640,10 +1529,8 @@ function thinSheetSurface(options: ThinSheetOptions): MaterialRootAsset {
     renderState: { ...forward.renderState, blend, tags: { ...tags, ThinTranslucent: stage } },
   });
   return {
-    ...root,
-    parameters: modelParameters(root.parameters ?? [], inputs, 'thin-translucent'),
-    values: { ...root.values, ...inputs },
-    passes: [sheetPass('filter', filter), sheetPass('radiance', add)],
+    ...withModelInputs(root, inputs, 'thin-translucent'),
+    passes: [sheetPass('filter', filter), sheetPass('radiance', ADDITIVE_BLEND)],
   };
 }
 
@@ -1656,6 +1543,24 @@ const SURFACE_MODEL_SWITCHES = [
   ['twoSidedFoliage', 'foliage'],
   ['clearcoat', 'clearcoat'],
 ] as const satisfies readonly (readonly [keyof MaterialStaticSwitches, string])[];
+
+const SURFACE_HANDLERS: {
+  [K in ShadingModel]: (
+    options: Extract<SurfaceMaterialOptions, { shadingModel: K }>,
+  ) => MaterialRootAsset;
+} = {
+  eye: eyeSurface,
+  hair: hairSurface,
+  'thin-translucent': thinSheetSurface,
+  unlit: (options) => unlit(options.baseColor, options),
+  'preintegrated-skin': coloredSubsurface,
+  subsurface: coloredSubsurface,
+  'subsurface-profile': profileSurface,
+  'default-lit': standard,
+  'clear-coat': physicalSurface,
+  'two-sided-foliage': physicalSurface,
+  cloth: physicalSurface,
+};
 
 function surface(options: SurfaceMaterialOptions): MaterialRootAsset {
   if ('staticSwitches' in options) {
@@ -1670,30 +1575,11 @@ function surface(options: SurfaceMaterialOptions): MaterialRootAsset {
     Object.keys(options).some((key) => key.startsWith('clearcoat'))
   )
     throw new Error("Materials.surface: clearcoat inputs require shadingModel 'clear-coat'");
-  switch (options.shadingModel) {
-    case 'eye':
-      return eyeSurface(options);
-    case 'hair':
-      return hairSurface(options);
-    case 'thin-translucent':
-      return thinSheetSurface(options);
-    case 'unlit':
-      return unlit(options.baseColor, options);
-    case 'preintegrated-skin':
-    case 'subsurface':
-      return coloredSubsurface(options);
-    case 'subsurface-profile':
-      return profileSurface(options);
-    case 'default-lit':
-      return standard(options);
-    case 'clear-coat':
-    case 'two-sided-foliage':
-    case 'cloth': {
-      return physicalSurface(options);
-    }
-    default:
-      throw new Error('Materials.surface: unknown shadingModel');
-  }
+  const handler = SURFACE_HANDLERS[options.shadingModel] as
+    | ((input: SurfaceMaterialOptions) => MaterialRootAsset)
+    | undefined;
+  if (!handler) throw new Error('Materials.surface: unknown shadingModel');
+  return handler(options);
 }
 
 /** Diffuse-only authoring inputs; specular and physical layers stay Standard-owned. */
@@ -1731,6 +1617,66 @@ function lambert(options: LambertOptions): MaterialRootAsset {
   return standardDefault({ ...options, metallic: 0, roughness: 1, specular: 0 });
 }
 
-export const Materials = { surface, unlit, matcap, normal, lambert, standard, srgb } as const;
+export type DecalOptions = Partial<
+  Pick<
+    DefaultStandardOptions,
+    | 'baseColor'
+    | 'baseColorTexture'
+    | 'normalTexture'
+    | 'normalScale'
+    | 'roughness'
+    | 'roughnessTexture'
+    | 'roughnessChannel'
+    | 'alphaCutoff'
+  >
+>;
+
+function decal(options: DecalOptions): MaterialRootAsset {
+  const values: Record<string, MaterialValue> = {};
+  if (options.baseColor !== undefined)
+    values.baseColor = linearColorFromInput(options.baseColor, 4);
+  for (const field of [
+    'baseColorTexture',
+    'normalTexture',
+    'normalScale',
+    'roughness',
+    'roughnessTexture',
+    'roughnessChannel',
+    'alphaCutoff',
+  ] as const) {
+    const value = options[field];
+    if (value !== undefined) values[field] = value;
+  }
+  for (const key of Object.keys(options)) {
+    if (options[key as keyof DecalOptions] !== undefined && !Object.hasOwn(values, key))
+      throw new Error(`Materials.decal: unsupported field ${key}`);
+  }
+  const parameters = standardParameters('linear', {
+    ...options,
+    baseColor: options.baseColor ?? [1, 1, 1, 1],
+  }).filter((parameter) => Object.hasOwn(values, parameter.name));
+  const material: MaterialRootAsset = {
+    kind: 'material',
+    domain: 'decal',
+    colorSpace: 'linear',
+    parameters,
+    values,
+  };
+  assertMaterialAsset(material, 'Materials.decal');
+  return material;
+}
+
+export const Materials = {
+  decal,
+  volume: { cloud },
+  postProcess,
+  surface,
+  unlit,
+  matcap,
+  normal,
+  lambert,
+  standard,
+  srgb,
+} as const;
 
 export { SPRITE_MODULE };

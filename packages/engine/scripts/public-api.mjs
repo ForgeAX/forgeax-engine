@@ -17,6 +17,7 @@ import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import * as ts from 'typescript';
+import { upstreamThreeAddon } from '../../three/scripts/addon-source.mjs';
 import {
   engineApiTiers,
   publicEngineFacades,
@@ -40,7 +41,7 @@ function exportTarget(value) {
 }
 
 /** Maps a package export target such as `./dist/foo/index.d.ts` to its source module. */
-export function sourceModuleFor(packageRoot, target) {
+export function sourceModuleFor(packageRoot, target, packageName, exportKey) {
   const relative = target
     .replace(/^\.\/(?:dist|src)\//, '')
     .replace(/\.(?:d\.ts|d\.mts|mjs|js|cjs|ts|tsx)$/, '');
@@ -49,6 +50,13 @@ export function sourceModuleFor(packageRoot, target) {
     for (const candidate of [`src/${stem}.ts`, `src/${stem}.tsx`, `src/${stem}/index.ts`]) {
       const path = resolve(packageRoot, candidate);
       if (existsSync(path)) return path;
+    }
+  }
+  if (packageName === '@forgeax/engine-three' && exportKey !== undefined) {
+    const upstream = upstreamThreeAddon(exportKey);
+    if (upstream !== undefined) {
+      return ts.resolveModuleName(upstream, resolve(packageRoot, 'src/index.ts'),
+        { moduleResolution: ts.ModuleResolutionKind.Bundler }, ts.sys).resolvedModule?.resolvedFileName;
     }
   }
   return undefined;
@@ -68,7 +76,7 @@ function facadeSources(members) {
     sources.set(facade.subpath, {
       directory: member.directory,
       specifier: facade.source,
-      module: target === undefined ? undefined : sourceModuleFor(member.packageRoot, target),
+      module: target === undefined ? undefined : sourceModuleFor(member.packageRoot, target, packageName, exportKey),
     });
   }
   return sources;
@@ -98,7 +106,7 @@ function workspaceSourcePaths(repositoryRoot) {
     for (const [key, value] of Object.entries(exportMap)) {
       if (key === './package.json' || key.includes('*')) continue;
       const target = exportTarget(value);
-      const module = target === undefined ? undefined : sourceModuleFor(packageRoot, target);
+      const module = target === undefined ? undefined : sourceModuleFor(packageRoot, target, manifest.name, key);
       if (module !== undefined) paths[`${manifest.name}${key === '.' ? '' : key.slice(1)}`] = [module];
     }
   }

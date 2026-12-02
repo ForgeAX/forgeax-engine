@@ -25,6 +25,7 @@ import {
   type EngineWorkspacePreview,
   type EngineWorkspacePreviewDisplay,
   type EngineWorkspacePreviewOverlay,
+  requireWorkspaceCapability,
 } from './workspace';
 import { workspaceMeshTriangles } from './workspace-asset-facts';
 
@@ -56,18 +57,20 @@ function overlayMesh(key: string, value: EngineWorkspacePreviewOverlay): MeshAss
   const count = positions.length / 3;
   if (count > PREVIEW_OVERLAY_LIMITS.vertices)
     throw new TypeError(`Overlay ${key} exceeds ${PREVIEW_OVERLAY_LIMITS.vertices} vertices`);
-  const colors = value.colors ?? new Array<number>(count * 4).fill(1);
-  if (!Array.isArray(colors) || colors.length !== count * 4)
+  const colors = value.colors;
+  if (colors != null && (!Array.isArray(colors) || colors.length !== count * 4))
     throw new TypeError(`Overlay ${key} colors must hold one RGBA per vertex`);
-  if (![...positions, ...colors].every((n) => typeof n === 'number' && Number.isFinite(n)))
-    throw new TypeError(`Overlay ${key} values must be finite numbers`);
+  for (const values of [positions, colors ?? []])
+    for (const value of values)
+      if (!Number.isFinite(value))
+        throw new TypeError(`Overlay ${key} values must be finite numbers`);
   return createMeshBuilder({
     attributes: {
       position: new Float32Array(positions),
       normal: new Float32Array(count * 3),
       uv: new Float32Array(count * 2),
       tangent: new Float32Array(count * 4),
-      color: new Float32Array(colors),
+      color: colors == null ? new Float32Array(count * 4).fill(1) : new Float32Array(colors),
     },
     submeshes: [{ topology: value.topology, materialSlot: 0 }],
     materialSlots: [{ slotName: 'Overlay' }],
@@ -76,14 +79,31 @@ function overlayMesh(key: string, value: EngineWorkspacePreviewOverlay): MeshAss
     .unwrap();
 }
 
-function wireframe(mesh: MeshAsset): MeshAsset {
-  const triangles: number[] = [];
+function wireframeIndices(mesh: MeshAsset): Uint16Array | Uint32Array {
+  const section = mesh.submeshes.length === 1 ? mesh.submeshes[0] : undefined;
+  if (
+    mesh.indices &&
+    section?.topology === 'triangle-list' &&
+    section.indexOffset === 0 &&
+    section.indexCount === mesh.indices.length &&
+    section.indexCount % 3 === 0
+  )
+    return mesh.indices;
+  const triangles = new Uint32Array(workspaceMeshTriangles(mesh) * 3);
+  let offset = 0;
   workspaceMeshTriangles(mesh, (a, b, c) => {
-    triangles.push(a, b, c);
+    triangles[offset++] = a;
+    triangles[offset++] = b;
+    triangles[offset++] = c;
   });
+  return triangles;
+}
+
+function wireframe(mesh: MeshAsset): MeshAsset {
+  const triangles = wireframeIndices(mesh);
   return createWireframeGeometry({
     ...mesh,
-    indices: new Uint32Array(triangles),
+    indices: triangles,
     submeshes: [
       {
         indexOffset: 0,
@@ -186,11 +206,7 @@ export const workspaceMeshDisplayPlugin: Plugin.Object<Options> = {
       },
     };
     const assertAvailable = () => {
-      if (!available)
-        throw new EngineWorkspaceError(
-          'engine-workspace-capability-unavailable',
-          'A live preview display plugin',
-        );
+      requireWorkspaceCapability(available, 'A live preview display plugin');
     };
     ctx.effect(() => () => {
       available = false;
@@ -359,11 +375,7 @@ export const workspaceMeshDisplayPlugin: Plugin.Object<Options> = {
         const collision = next.collision
           ? carrier('collision', () => {
               const data = mesh.collision;
-              if (!data)
-                throw new EngineWorkspaceError(
-                  'engine-workspace-capability-unavailable',
-                  'An existing collision attachment',
-                );
+              requireWorkspaceCapability(data, 'An existing collision attachment');
               return wireframe({
                 kind: 'mesh',
                 vertices: data.positions,
@@ -384,11 +396,7 @@ export const workspaceMeshDisplayPlugin: Plugin.Object<Options> = {
           : undefined;
         const bounds = next.bounds
           ? carrier('bounds', () => {
-              if (!mesh.aabb)
-                throw new EngineWorkspaceError(
-                  'engine-workspace-capability-unavailable',
-                  'An existing mesh AABB',
-                );
+              requireWorkspaceCapability(mesh.aabb, 'An existing mesh AABB');
               return boundsMesh(Array.from(mesh.aabb));
             }, [1, 0.65, 0.05, 1])
           : undefined;
@@ -435,11 +443,7 @@ export async function createWorkspaceMeshDisplay(app: App, mesh: MeshAsset, enti
   const fiber = scope.plugin(workspaceMeshDisplayPlugin, { mesh, entity });
   await fiber.await();
   const display = fiber.ctx.get('engineWorkspacePreviewDisplay');
-  if (!display)
-    throw new EngineWorkspaceError(
-      'engine-workspace-capability-unavailable',
-      'The preview display service',
-    );
+  requireWorkspaceCapability(display, 'The preview display service');
   return {
     display,
     async close() {

@@ -128,6 +128,7 @@ async function run() {
     const canvas = panel.querySelector('canvas')!;
     const recorder = attachRecorder(webgpu).unwrap();
     const host = value(await constructRuntimeRendererHost(canvas, {
+      surfaceAlphaMode: 'premultiplied',
       gpuPassTiming: {},
       rhi: recorder.backend.rhi,
       rhiInstrumentation: { resolveSurfaceDevice: (device) => ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()) },

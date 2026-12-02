@@ -1,6 +1,6 @@
-import { err, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
+import { ok, type Result, type TextureAsset } from '@forgeax/engine-types';
 import { type WebGpuDeviceLike, WebGpuSurfaceAccelerator } from '@forgeax/modeling-kernel';
-import { type ModelingError, modelingError } from '../errors';
+import { invalidArgument, type ModelingError } from '../errors';
 import { MIP_POLICY, type MipChain, type MipChainOptions, mipChain } from '../texture';
 
 const acceleratorCache = new WeakMap<object, WebGpuSurfaceAccelerator>();
@@ -38,20 +38,16 @@ export async function mipChainWithGpu(
   }
   if (options.roughnessFromNormal !== undefined) {
     if (options.layout !== 'ormh') {
-      return err(
-        modelingError('model-invalid-argument', 'roughnessFromNormal belongs to an ormh layout', {
-          layout: options.layout,
-        }),
-      );
+      return invalidArgument('roughnessFromNormal belongs to an ormh layout', {
+        layout: options.layout,
+      });
     }
     const n = options.roughnessFromNormal.shape.extent;
     if (n.width !== width || n.height !== height) {
-      return err(
-        modelingError('model-invalid-argument', 'roughnessFromNormal has the ormh size', {
-          ormh: [width, height],
-          normal: [n.width, n.height],
-        }),
-      );
+      return invalidArgument('roughnessFromNormal has the ormh size', {
+        ormh: [width, height],
+        normal: [n.width, n.height],
+      });
     }
   }
   const srgb = options.layout === 'color' && texture.colorSpace === 'srgb';

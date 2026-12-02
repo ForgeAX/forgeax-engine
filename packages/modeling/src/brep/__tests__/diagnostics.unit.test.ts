@@ -10,7 +10,7 @@ import {
 import { checkSurfaceQuality, D09_CLASSES } from '../../surface-quality';
 import { box, cone, cylinder, sphere, torus } from '../build';
 import { shapeSurfaces } from '../diagnostics';
-import { filletBox } from '../fillet-box';
+import { filletBox } from '../fillet';
 import { surfaceInverse, surfacePoint } from '../surfaces';
 import type { Shape } from '../types';
 

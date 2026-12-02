@@ -152,20 +152,17 @@ export class NativeCookerRegistry {
   constructor(private readonly options: NativeCookerRegistryOptions = {}) {}
 
   register(cooker: NativeCooker): () => void {
-    if (typeof cooker.key !== 'string' || cooker.key.length === 0) {
+    if (typeof cooker.key !== 'string' || cooker.key.length === 0)
       throw new TypeError('NativeCookerRegistry.register: key must be a non-empty string');
-    }
-    if (typeof cooker.cook !== 'function') {
+    if (typeof cooker.cook !== 'function')
       throw new TypeError(`NativeCookerRegistry.register: cooker ${cooker.key} must expose cook`);
-    }
     if (
       cooker.timeoutMs !== undefined &&
       (!Number.isFinite(cooker.timeoutMs) || cooker.timeoutMs <= 0)
-    ) {
+    )
       throw new RangeError(
         `NativeCookerRegistry.register: cooker ${cooker.key} timeoutMs must be positive finite milliseconds`,
       );
-    }
     if (this.cookers.has(cooker.key)) throw new TypeError(`duplicate native cooker ${cooker.key}`);
     this.cookers.set(cooker.key, cooker);
     return () => {
@@ -190,9 +187,7 @@ export class NativeCookerRegistry {
     input: I,
   ): Promise<Result<NativeCookDraft<P>, AssetStageError>> {
     const cooker = this.cookers.get(key) as NativeCooker<P, I> | undefined;
-    if (cooker === undefined) {
-      return failure(key, { guid: 'unknown', producer: key });
-    }
+    if (cooker === undefined) return failure(key, { guid: 'unknown', producer: key });
     if (cooker.concurrency === 'parallel') return this.draft(key, cooker, input);
     const run = (exclusive.get(key) ?? Promise.resolve()).then(() =>
       this.draft(key, cooker, input),
@@ -243,12 +238,11 @@ export class NativeCookerRegistry {
           artifact.mediaType.length === 0 ||
           !(artifact.bytes instanceof Uint8Array),
       )
-    ) {
+    )
       return failure(key, {
         guid: typeof draft?.guid === 'string' && draft.guid.length > 0 ? draft.guid : 'unknown',
         producer: key,
       });
-    }
     return ok(draft);
   }
 
@@ -261,14 +255,13 @@ export class NativeCookerRegistry {
     const draft = draftResult.value;
     const digest = digestDraft(draft);
     const artifacts: Record<string, ArtifactDescriptor> = {};
-    for (const [path, artifact] of Object.entries(draft.artifacts)) {
+    for (const [path, artifact] of Object.entries(draft.artifacts))
       artifacts[path] = {
         path,
         mediaType: artifact.mediaType,
         ...(artifact.assetCodec === undefined ? {} : { assetCodec: artifact.assetCodec }),
         byteLength: artifact.bytes.byteLength,
       };
-    }
     const receipt = {
       guid: draft.guid,
       origin: 'authoredPack' as const,
@@ -291,19 +284,17 @@ export class NativeCookerRegistry {
     options: NativeCookTransactionOptions<P, I>,
   ): Promise<Result<NativeCookTransactionResult<P>, AssetStageError>> {
     const candidate = await this.runDraft<P, I>(options.key, options.input);
-    if (!candidate.ok) {
+    if (!candidate.ok)
       return options.previous === undefined
         ? candidate
         : ok(recovered(options.key, options.previous));
-    }
     const generation = (options.previous?.generation ?? 0) + 1;
     try {
       const invalidReason = options.validate?.(candidate.value);
-      if (invalidReason !== undefined) {
+      if (invalidReason !== undefined)
         return options.previous === undefined
           ? transactionFailure(options.key, invalidReason)
           : ok(recovered(options.key, options.previous));
-      }
       await options.publish?.(candidate.value, generation);
     } catch (error) {
       return options.previous === undefined

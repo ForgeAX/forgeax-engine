@@ -1,6 +1,6 @@
 import { createCatalogSource } from '@forgeax/engine-assets-runtime';
 import { stepRetainedBytes } from '@forgeax/engine-assets-runtime/internal';
-import { createAudioIntentBackend } from '@forgeax/engine-audio';
+import { type AudioIntent, createAudioIntentBackend } from '@forgeax/engine-audio';
 import {
   createWorldContext,
   SHARED_KERNEL_EXECUTOR_RESOURCE_KEY,
@@ -79,7 +79,7 @@ import {
   staleConfiguration,
 } from '../configuration-apply';
 import { freezeConfiguration } from '../configuration-data';
-import { APP_ERROR_HINTS, APP_EXPECTED, AppError } from '../errors';
+import { makeAppError } from '../errors';
 import {
   createRhiCapture,
   createRhiInstrumentation,
@@ -93,8 +93,6 @@ import { createLocalLevelOwner } from '../levels/local-app-levels';
 import { type AppObservation, createAppObservation } from '../observation';
 import { createRenderFeatureHost, type RenderFeatureHost } from '../renderer-plugin';
 import { APP_PHASE_CATALOG, type CanvasDrawingBufferSize } from '../types';
-import { commitAttachedWorld, SerializedRebuildQueue } from './attached-world-swap';
-import { AudioIntentQueue } from './audio-intent-queue';
 import {
   activateExecutionRoot,
   type ExecutionBootstrapHost,
@@ -102,6 +100,87 @@ import {
   type PreparedExecutionBootstrap,
   prepareBootstrapEntry,
 } from './bootstrap-entry';
+
+export class SerializedRebuildQueue {
+  private tail: Promise<void> = Promise.resolve();
+  enqueue(action: () => Promise<void>): Promise<void> {
+    const current = this.tail.then(action, action);
+    this.tail = current.catch(() => undefined);
+    return current;
+  }
+}
+
+export async function commitAttachedWorld(
+  renderer: Pick<Renderer, 'attach'>,
+  nextWorld: World,
+  initializeCandidate: (source: RenderWorldLease) => Promise<boolean>,
+): Promise<boolean> {
+  const attached = renderer.attach(nextWorld);
+  if (!attached.ok) throw attached.error;
+  try {
+    if (!(await initializeCandidate(attached.value))) {
+      attached.value.dispose();
+      return false;
+    }
+  } catch (cause) {
+    attached.value.dispose();
+    throw cause;
+  }
+  return true;
+}
+
+export class AudioIntentQueue {
+  private intents: AudioIntent[] = [];
+  private bytes = 0;
+
+  constructor(
+    private readonly maxBytes = 64 * 1024 * 1024,
+    private readonly maxIntents = 4096,
+  ) {}
+
+  push(intent: AudioIntent): void {
+    if (intent.kind === 'destroy') {
+      this.clear();
+      this.intents.push(intent);
+      return;
+    }
+    let bytes = 0;
+    const metadata = JSON.stringify(intent, (_key, value: unknown) => {
+      if (value instanceof Uint8Array) {
+        bytes += value.byteLength;
+        return null;
+      }
+      return value;
+    });
+    bytes += metadata.length * 2;
+    if (this.intents.length >= this.maxIntents || this.bytes + bytes > this.maxBytes)
+      throw new AudioError({
+        code: 'control-failed',
+        expected: 'bounded pending audio commands and bytes',
+        hint: 'reduce commands in one simulation frame or send them after the current frame completes',
+        detail: {
+          code: 'control-failed',
+          reason: 'audio frame publication queue capacity exceeded',
+        },
+      });
+    this.intents.push(intent);
+    this.bytes += bytes;
+  }
+
+  drain(): AudioIntent[] {
+    const intents = this.intents;
+    this.intents = [];
+    this.bytes = 0;
+    return intents;
+  }
+
+  clear(): void {
+    this.intents = [];
+    this.bytes = 0;
+  }
+}
+
+import { executionTaskKinds } from './browser-task-worker';
 import { installCarriedGpuStub } from './gpu-stub';
 import { createLocalHdrFrameObserver } from './hdr-frame-observation';
 import type {
@@ -117,6 +196,13 @@ import type {
   HostToEngineMessage,
   RetainedExecutionInit,
 } from './protocol';
+import {
+  createWorkerBundlerOptions,
+  REALM_RENDER_FIELDS,
+  rendererStartupFields,
+  withCompletedFrameEvidence,
+  withFrameReceiptEvidence,
+} from './protocol';
 import { browserRenderWorkerSource } from './render-worker-browser-channel';
 import type { RenderWorkerPreload } from './render-worker-preload';
 import { readRendererInspection, rendererInspectionFailure } from './renderer-inspection';
@@ -126,7 +212,6 @@ import {
   type SharedKernelSliceExecutor,
 } from './shared-kernel-slices';
 import { SourceRenderWorker } from './source-render-worker';
-import { executionTaskKinds } from './task-kinds';
 import type {
   ExecutionRendererInspectionOptions,
   ExecutionRendererInspectionResult,
@@ -521,16 +606,8 @@ function postFault(
 }
 
 function requestRecoveryCanvas(target: WorkerRealm, signal: AbortSignal): Promise<OffscreenCanvas> {
-  if (realm !== target || realmTransitions > 0 || target.canvas === undefined || signal.aborted) {
-    return Promise.reject(
-      new AppError({
-        code: 'app-not-started',
-        expected: APP_EXPECTED['app-not-started'],
-        hint: APP_ERROR_HINTS['app-not-started'],
-        detail: {},
-      }),
-    );
-  }
+  if (realm !== target || realmTransitions > 0 || target.canvas === undefined || signal.aborted)
+    return Promise.reject(makeAppError('app-not-started', {}));
   return new Promise((resolve, reject) => {
     const requestId = ++surfaceRequestId;
     const finish = (result: ExecutionSurfaceResultMessage['result']): void => {
@@ -542,30 +619,13 @@ function requestRecoveryCanvas(target: WorkerRealm, signal: AbortSignal): Promis
         return;
       }
       if (realm !== target || realmTransitions > 0) {
-        reject(
-          new AppError({
-            code: 'app-not-started',
-            expected: APP_EXPECTED['app-not-started'],
-            hint: APP_ERROR_HINTS['app-not-started'],
-            detail: {},
-          }),
-        );
+        reject(makeAppError('app-not-started', {}));
         return;
       }
       target.canvas = result.value;
       resolve(result.value);
     };
-    const cancel = (): void =>
-      finish(
-        err(
-          new AppError({
-            code: 'app-not-started',
-            expected: APP_EXPECTED['app-not-started'],
-            hint: APP_ERROR_HINTS['app-not-started'],
-            detail: {},
-          }),
-        ),
-      );
+    const cancel = (): void => finish(err(makeAppError('app-not-started', {})));
     // Renderer owns recovery single-flight; this slot only owns the native reply.
     target.pendingSurface?.cancel();
     target.pendingSurface = { requestId, complete: finish, cancel };
@@ -694,19 +754,10 @@ function releasePreviousSurface(previousRenderer: Renderer | undefined): boolean
 
 function realmBundlerOptions(init: ExecutionInitMessage): BundlerOptions | undefined {
   const runtimeBinding = init.assetCatalog?.runtimeBinding;
-  if (
-    init.shaderManifestUrl === undefined &&
-    init.build === undefined &&
-    runtimeBinding === undefined
-  )
-    return undefined;
-  return {
-    ...(init.shaderManifestUrl === undefined ? {} : { shaderManifestUrl: init.shaderManifestUrl }),
-    ...(init.build === undefined ? {} : { build: init.build }),
-    ...(runtimeBinding === undefined
-      ? {}
-      : { importTransport: createDevImportTransport(runtimeBinding) }),
-  };
+  return createWorkerBundlerOptions(
+    init,
+    runtimeBinding === undefined ? undefined : createDevImportTransport(runtimeBinding),
+  );
 }
 
 function realmRendererOptions(
@@ -728,35 +779,16 @@ function realmRendererOptions(
     ...(prepared.features === undefined ? {} : { features: prepared.features }),
     ...(prepared.ssrIdentity === undefined ? {} : { ssrIdentity: prepared.ssrIdentity }),
     ...(profiler === undefined ? {} : { profiler }),
-    ...(init.diagnostics?.shadowWorkload === true ? { shadowWorkload: true } : {}),
-    ...(init.diagnostics?.gpuPassTiming === undefined
-      ? {}
-      : { gpuPassTiming: init.diagnostics.gpuPassTiming }),
+    ...rendererStartupFields(init.diagnostics, ['shadowWorkload', 'gpuPassTiming']),
     ...(pipelineLibrary === undefined ? {} : { pipelineLibrary }),
     ...(backgroundPipelineLibrary === undefined ? {} : { backgroundPipelineLibrary }),
-    ...(init.viewportHitWarmup === true ? { viewportHitWarmup: true } : {}),
-    ...(init.backgroundPipelineLibraryConcurrency === undefined
-      ? {}
-      : { backgroundPipelineLibraryConcurrency: init.backgroundPipelineLibraryConcurrency }),
-    ...(init.outputColorSpace === undefined ? {} : { outputColorSpace: init.outputColorSpace }),
-    ...(init.renderBackend === undefined ? {} : { renderBackend: init.renderBackend }),
-    ...(init.staticShadowBudgetBytes === undefined
-      ? {}
-      : { staticShadowBudgetBytes: init.staticShadowBudgetBytes }),
-    ...(init.dynamicGeometryMeshBudgetBytes === undefined
-      ? {}
-      : { dynamicGeometryMeshBudgetBytes: init.dynamicGeometryMeshBudgetBytes }),
-    ...(init.assetBudgetBytes === undefined ? {} : { assetBudgetBytes: init.assetBudgetBytes }),
-    ...(init.textureMipSkip === undefined ? {} : { textureMipSkip: init.textureMipSkip }),
+    ...rendererStartupFields(init, REALM_RENDER_FIELDS),
     ...(init.startup === undefined
       ? {}
       : {
           standardProfile: init.startup.rendering.profile,
         }),
     ...(init.workers.render.enabled ? {} : { tasks: realmTaskPool(candidate) }),
-    ...(init.featureTextureReadbackBudgetBytes === undefined
-      ? {}
-      : { featureTextureReadbackBudgetBytes: init.featureTextureReadbackBudgetBytes }),
   };
 }
 
@@ -1057,9 +1089,8 @@ function adoptStagedRenderWorker(
   stagedRenderFailure: { readonly cause: unknown } | undefined,
 ): SourceRenderWorker {
   if (stagedRenderFailure !== undefined) throw stagedRenderFailure.cause;
-  if (stagedRenderWorker === undefined) {
+  if (stagedRenderWorker === undefined)
     throw new Error('Split renderer reached its start boundary without a staged Render Worker');
-  }
   candidate.renderWorker = stagedRenderWorker;
   return stagedRenderWorker;
 }
@@ -1514,24 +1545,21 @@ function isDeviceLostCompletion(failure: RenderError): boolean {
 }
 
 function postFrameSubmitted(world: World, frameId: number, receipt: FrameReceipt): void {
-  scope.postMessage({
-    kind: 'frame-submitted',
-    worldIdentity: world.identity,
-    frameId,
-    deviceGeneration: receipt.deviceGeneration,
-    presentation: receipt.presentation,
-    ...(receipt.editorAssistance === undefined
-      ? {}
-      : { editorAssistance: { ...receipt.editorAssistance, frameId: frameId } }),
-    ...(receipt.shadowWorkload === undefined ? {} : { shadowWorkload: receipt.shadowWorkload }),
-    ...(receipt.configurationRevision === undefined
-      ? {}
-      : { configurationRevision: receipt.configurationRevision }),
-    ...(receipt.graphGeneration === undefined ? {} : { graphGeneration: receipt.graphGeneration }),
-    ...(receipt.barrelDistortion === undefined
-      ? {}
-      : { barrelDistortion: receipt.barrelDistortion }),
-  });
+  scope.postMessage(
+    withFrameReceiptEvidence(
+      {
+        kind: 'frame-submitted',
+        worldIdentity: world.identity,
+        frameId,
+        deviceGeneration: receipt.deviceGeneration,
+        presentation: receipt.presentation,
+        ...(receipt.editorAssistance === undefined
+          ? {}
+          : { editorAssistance: { ...receipt.editorAssistance, frameId: frameId } }),
+      },
+      receipt,
+    ),
+  );
 }
 
 function postFrameComplete(
@@ -1541,28 +1569,22 @@ function postFrameComplete(
   simulation: FrameSimulationTiming,
 ): void {
   const audioIntents = activeRealm.pendingAudioIntents.drain();
-  scope.postMessage({
-    kind: 'frame-complete',
-    worldIdentity: activeRealm.world.identity,
-    frameId,
-    deviceGeneration: receipt.deviceGeneration,
-    ...(receipt.shadowWorkload === undefined ? {} : { shadowWorkload: receipt.shadowWorkload }),
-    ...(receipt.configurationRevision === undefined
-      ? {}
-      : { configurationRevision: receipt.configurationRevision }),
-    ...(receipt.graphGeneration === undefined ? {} : { graphGeneration: receipt.graphGeneration }),
-    ...(receipt.barrelDistortion === undefined
-      ? {}
-      : { barrelDistortion: receipt.barrelDistortion }),
+  scope.postMessage(
+    withCompletedFrameEvidence(
+      {
+        kind: 'frame-complete',
+        worldIdentity: activeRealm.world.identity,
+        frameId,
+        deviceGeneration: receipt.deviceGeneration,
 
-    presentation: receipt.presentation,
-    ...(receipt.presentation !== 'pending' || receipt.presentationPendingReason === undefined
-      ? {}
-      : { presentationPendingReason: receipt.presentationPendingReason }),
-    ...simulation,
-    ...(audioIntents.length > 0 ? { audioIntents } : {}),
-    feedbackIntents: activeRealm.feedback.drainIntents(),
-  });
+        presentation: receipt.presentation,
+        ...simulation,
+        ...(audioIntents.length > 0 ? { audioIntents } : {}),
+        feedbackIntents: activeRealm.feedback.drainIntents(),
+      },
+      receipt,
+    ),
+  );
 }
 
 async function renderFrame(
@@ -1767,7 +1789,7 @@ async function rebuild(message: ExecutionRebuildMessage): Promise<void> {
   const previousWorldIdentity = activeRealm.world.identity;
   try {
     const cancelled = inspectionQueue.splice(0, inspectionQueue.length);
-    for (const job of cancelled) {
+    for (const job of cancelled)
       scope.postMessage({
         kind: 'inspect-result',
         requestId: job.requestId,
@@ -1781,7 +1803,6 @@ async function rebuild(message: ExecutionRebuildMessage): Promise<void> {
           },
         },
       });
-    }
     const canvas = message.canvas ?? activeRealm.canvas;
     if (canvas === undefined) throw new Error('World rebuild requires a fresh rendering canvas');
     activeRealm.stoppingLevels = true;
@@ -1987,9 +2008,8 @@ function receiveProfileFinish(
       active !== undefined &&
       (message.worldIdentity === undefined || current?.world.identity === message.worldIdentity) &&
       (message.captureId === undefined || active.captureId === message.captureId)
-    ) {
+    )
       active.finish();
-    }
   } catch {
     // Diagnostic cleanup is best effort and never changes the Worker state.
   }

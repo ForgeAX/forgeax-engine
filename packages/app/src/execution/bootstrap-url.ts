@@ -1,5 +1,5 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { APP_ERROR_HINTS, APP_EXPECTED, AppError, type AppError as AppErrorType } from '../errors';
+import { type AppError as AppErrorType, makeAppError } from '../errors';
 import type { ExecutionBootstrapValue } from './types';
 
 /** Normalize a bootstrap module before any realm probing or worker startup. */
@@ -11,15 +11,10 @@ export function normalizeExecutionBootstrapUrl(
     return ok(new URL(bootstrap, globalThis.location?.href).href);
   } catch (cause) {
     return err(
-      new AppError({
-        code: 'app-execution-bootstrap-failed',
-        expected: APP_EXPECTED['app-execution-bootstrap-failed'],
-        hint: APP_ERROR_HINTS['app-execution-bootstrap-failed'],
-        detail: {
-          phase: 'prepare',
-          moduleUrl,
-          cause: cause instanceof TypeError ? cause : new TypeError(String(cause)),
-        },
+      makeAppError('app-execution-bootstrap-failed', {
+        phase: 'prepare',
+        moduleUrl,
+        cause: cause instanceof TypeError ? cause : new TypeError(String(cause)),
       }),
     );
   }
@@ -30,12 +25,7 @@ export function bootstrapError(
   moduleUrl: string,
   cause: unknown,
 ): AppErrorType {
-  return new AppError({
-    code: 'app-execution-bootstrap-failed',
-    expected: APP_EXPECTED['app-execution-bootstrap-failed'],
-    hint: APP_ERROR_HINTS['app-execution-bootstrap-failed'],
-    detail: { phase, moduleUrl, cause },
-  });
+  return makeAppError('app-execution-bootstrap-failed', { phase, moduleUrl, cause });
 }
 
 export function validateExecutionBootstrapData(

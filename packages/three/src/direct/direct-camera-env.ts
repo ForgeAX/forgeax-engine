@@ -15,6 +15,7 @@ import {
   type Camera,
   Color,
   CubeTexture,
+  DataUtils,
   type DirectionalLight,
   Fog,
   FogExp2,
@@ -96,9 +97,11 @@ export function mapThreeToneMapping(mode: ToneMapping): KernelTonemapMode {
 }
 
 const tempMat4 = new Matrix4();
+const tempProjMat4 = new Matrix4();
 const tempVecA = new Vector3();
 const tempVecB = new Vector3();
 const projScratch = new Float32Array(16);
+const viewScratch = new Float32Array(16);
 
 export function extractDirectCameraInput(
   camera: Camera,
@@ -118,20 +121,24 @@ export function extractDirectCameraInput(
     readonly ao?: KernelStandardCameraInput['ao'] | undefined;
     readonly bloom?: KernelStandardCameraInput['bloom'] | undefined;
     readonly fxaa?: boolean | undefined;
+    readonly outputEffects?: KernelStandardCameraInput['outputEffects'] | undefined;
     readonly isRenderTarget: boolean;
   },
 ): KernelStandardCameraInput {
-  if (camera.coordinateSystem !== WebGPUCoordinateSystem) {
-    camera.coordinateSystem = WebGPUCoordinateSystem;
-    if ('updateProjectionMatrix' in camera && typeof camera.updateProjectionMatrix === 'function') {
-      camera.updateProjectionMatrix();
-    }
-  }
   if (camera.parent === null) {
     camera.updateMatrixWorld();
   }
   camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
-  tempMat4.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+  projScratch.set(camera.projectionMatrix.elements, 0);
+  if (camera.coordinateSystem !== WebGPUCoordinateSystem) {
+    // Remap WebGL NDC Z [-1, 1] -> WebGPU [0, 1] without mutating the caller's camera.
+    projScratch[2] = 0.5 * (projScratch[2] as number) + 0.5 * (projScratch[3] as number);
+    projScratch[6] = 0.5 * (projScratch[6] as number) + 0.5 * (projScratch[7] as number);
+    projScratch[10] = 0.5 * (projScratch[10] as number) + 0.5 * (projScratch[11] as number);
+    projScratch[14] = 0.5 * (projScratch[14] as number) + 0.5 * (projScratch[15] as number);
+  }
+  tempProjMat4.fromArray(projScratch);
+  tempMat4.multiplyMatrices(tempProjMat4, camera.matrixWorldInverse);
   viewProjOut.set(tempMat4.elements, 0);
 
   tempVecA.setFromMatrixPosition(camera.matrixWorld);
@@ -146,9 +153,10 @@ export function extractDirectCameraInput(
     clearA = 1;
   }
 
-  projScratch.set(camera.projectionMatrix.elements, 0);
+  viewScratch.set(camera.matrixWorldInverse.elements, 0);
   return {
     viewProj: viewProjOut,
+    view: viewScratch,
     proj: projScratch,
     position: [tempVecA.x, tempVecA.y, tempVecA.z],
     clearColor: [clearR, clearG, clearB, clearA],
@@ -157,13 +165,17 @@ export function extractDirectCameraInput(
     ...(options.viewport === undefined ? {} : { viewport: options.viewport }),
     ...(options.scissor === undefined ? {} : { scissor: options.scissor }),
     ...(options.clippingPlane === undefined ? {} : { clippingPlane: options.clippingPlane }),
-    exposure: options.toneMapping === NoToneMapping ? 1.0 : options.toneMappingExposure,
+    exposure:
+      options.isRenderTarget || options.toneMapping === NoToneMapping
+        ? 1.0
+        : options.toneMappingExposure,
     tonemap: options.isRenderTarget ? 'none' : mapThreeToneMapping(options.toneMapping),
     cullMask: camera.layers.mask >>> 0,
     ...(options.sampleCount === undefined ? {} : { sampleCount: options.sampleCount }),
     ...(options.ao === undefined ? {} : { ao: options.ao }),
     ...(options.bloom === undefined ? {} : { bloom: options.bloom }),
     ...(options.fxaa === undefined ? {} : { fxaa: options.fxaa }),
+    ...(options.outputEffects === undefined ? {} : { outputEffects: options.outputEffects }),
   };
 }
 
@@ -246,21 +258,70 @@ function sampleDataTextureHemisphere(
   let gndN = 0;
   const halfH = height * 0.5;
   for (let y = 0; y < height; y += stepY) {
+    const wRow = Math.sin(((y + 0.5) / height) * Math.PI);
     for (let x = 0; x < width; x += stepX) {
       const idx = (y * width + x) * channels;
       const r = (data[idx] ?? 0) * scale;
       const g = (channels >= 2 ? (data[idx + 1] ?? 0) : (data[idx] ?? 0)) * scale;
       const b = (channels >= 3 ? (data[idx + 2] ?? 0) : (data[idx] ?? 0)) * scale;
+      if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) continue;
       if (y < halfH) {
-        skyR += r;
-        skyG += g;
-        skyB += b;
-        skyN += 1;
+        skyR += r * wRow;
+        skyG += g * wRow;
+        skyB += b * wRow;
+        skyN += wRow;
       } else {
-        gndR += r;
-        gndG += g;
-        gndB += b;
-        gndN += 1;
+        gndR += r * wRow;
+        gndG += g * wRow;
+        gndB += b * wRow;
+        gndN += wRow;
+      }
+    }
+  }
+  const sInv = skyN > 0 ? 1 / skyN : 0;
+  const gInv = gndN > 0 ? 1 / gndN : sInv;
+  return {
+    sky: [skyR * sInv, skyG * sInv, skyB * sInv],
+    ground: [gndR * gInv, gndG * gInv, gndB * gInv],
+  };
+}
+
+function sampleHalfFloatTextureHemisphere(
+  data: Uint16Array,
+  width: number,
+  height: number,
+): { readonly sky: [number, number, number]; readonly ground: [number, number, number] } {
+  const totalPx = width * height;
+  const channels = Math.max(1, Math.min(4, Math.floor(data.length / Math.max(1, totalPx))));
+  const stepX = Math.max(1, Math.floor(width / 16));
+  const stepY = Math.max(1, Math.floor(height / 8));
+  let skyR = 0;
+  let skyG = 0;
+  let skyB = 0;
+  let skyN = 0;
+  let gndR = 0;
+  let gndG = 0;
+  let gndB = 0;
+  let gndN = 0;
+  const halfH = height * 0.5;
+  for (let y = 0; y < height; y += stepY) {
+    const wRow = Math.sin(((y + 0.5) / height) * Math.PI);
+    for (let x = 0; x < width; x += stepX) {
+      const idx = (y * width + x) * channels;
+      const r = DataUtils.fromHalfFloat(data[idx] ?? 0);
+      const g = channels >= 2 ? DataUtils.fromHalfFloat(data[idx + 1] ?? 0) : r;
+      const b = channels >= 3 ? DataUtils.fromHalfFloat(data[idx + 2] ?? 0) : r;
+      if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) continue;
+      if (y < halfH) {
+        skyR += r * wRow;
+        skyG += g * wRow;
+        skyB += b * wRow;
+        skyN += wRow;
+      } else {
+        gndR += r * wRow;
+        gndG += g * wRow;
+        gndB += b * wRow;
+        gndN += wRow;
       }
     }
   }
@@ -293,6 +354,10 @@ function estimateEnvironmentIrradiance(env: Texture): CachedEnvIrradiance {
     const h = Math.max(1, Math.floor(img.height ?? 0));
     if (img.data instanceof Float32Array) {
       const s = sampleDataTextureHemisphere(img.data, w, h, 1);
+      sky = s.sky;
+      ground = s.ground;
+    } else if (img.data instanceof Uint16Array) {
+      const s = sampleHalfFloatTextureHemisphere(img.data, w, h);
       sky = s.sky;
       ground = s.ground;
     } else if (img.data instanceof Uint8Array || img.data instanceof Uint8ClampedArray) {
@@ -339,62 +404,148 @@ function appendDirectionalLights(
   }
 }
 
+interface RankedLocalLight {
+  readonly kind: 'point' | 'spot';
+  readonly castShadow: boolean;
+  readonly score: number;
+  readonly pt?: PointLight;
+  readonly sp?: SpotLight;
+}
+
+function scoreLocalLightForCamera(
+  px: number,
+  py: number,
+  pz: number,
+  intensity: number,
+  range: number,
+  cameraMatrixWorld: ArrayLike<number> | undefined,
+): number {
+  if (cameraMatrixWorld === undefined || cameraMatrixWorld.length < 15) return intensity;
+  const dx = px - (cameraMatrixWorld[12] as number);
+  const dy = py - (cameraMatrixWorld[13] as number);
+  const dz = pz - (cameraMatrixWorld[14] as number);
+  const distSq = dx * dx + dy * dy + dz * dz;
+  const base = intensity / Math.max(distSq, 1);
+  if (range > 0 && distSq > range * range * 2.25) return base * 0.01;
+  return base;
+}
+
+function pushPointLightInput(
+  pt: PointLight,
+  shadowMapEnabled: boolean,
+  lights: KernelStandardLightInput[],
+  state: { nextId: number; nextShadowSlot: number },
+): void {
+  tempVecA.setFromMatrixPosition(pt.matrixWorld);
+  const castShadow = shadowMapEnabled && pt.castShadow && pt.intensity > 0;
+  lights.push({
+    id: state.nextId++,
+    kind: 'point',
+    position: [tempVecA.x, tempVecA.y, tempVecA.z],
+    direction: [0, -1, 0],
+    color: [pt.color.r, pt.color.g, pt.color.b],
+    intensity: pt.intensity,
+    range: pt.distance > 0 ? pt.distance : 1e9,
+    decay: pt.decay,
+    castShadow,
+    cascadeCount: 0,
+    shadowNear: pt.shadow?.camera?.near,
+    shadowDistance: pt.shadow?.camera?.far ?? (pt.distance > 0 ? pt.distance : 30),
+  });
+}
+
+function pushSpotLightInput(
+  sp: SpotLight,
+  shadowMapEnabled: boolean,
+  lights: KernelStandardLightInput[],
+  state: { nextId: number; nextShadowSlot: number },
+): void {
+  sp.target.updateMatrixWorld();
+  tempVecA.setFromMatrixPosition(sp.matrixWorld);
+  tempVecB.setFromMatrixPosition(sp.target.matrixWorld);
+  const dx = tempVecB.x - tempVecA.x;
+  const dy = tempVecB.y - tempVecA.y;
+  const dz = tempVecB.z - tempVecA.z;
+  const len = Math.hypot(dx, dy, dz);
+  const castShadow =
+    shadowMapEnabled && sp.castShadow && sp.intensity > 0 && state.nextShadowSlot < 4;
+  const slotOneBased = castShadow ? ++state.nextShadowSlot : 0;
+  const outerCos = Math.cos(sp.angle);
+  const innerCos = Math.cos(sp.angle * (1 - sp.penumbra));
+  lights.push({
+    id: state.nextId++,
+    kind: 'spot',
+    position: [tempVecA.x, tempVecA.y, tempVecA.z],
+    direction: len > 1e-5 ? [dx / len, dy / len, dz / len] : [0, -1, 0],
+    color: [sp.color.r, sp.color.g, sp.color.b],
+    intensity: sp.intensity,
+    range: sp.distance > 0 ? sp.distance : 1e9,
+    outerConeCos: outerCos,
+    innerConeCos: innerCos,
+    decay: sp.decay,
+    castShadow,
+    cascadeCount: slotOneBased,
+    shadowNear: sp.shadow?.camera?.near,
+    shadowTarget: [tempVecB.x, tempVecB.y, tempVecB.z],
+    shadowDistance: sp.shadow?.camera?.far ?? (sp.distance > 0 ? sp.distance : 40),
+  });
+}
+
 function appendLocalLights(
   point: readonly PointLight[],
   spot: readonly SpotLight[],
   shadowMapEnabled: boolean,
   lights: KernelStandardLightInput[],
   state: { nextId: number; nextShadowSlot: number },
+  cameraMatrixWorld?: ArrayLike<number>,
 ): void {
+  const total = point.length + spot.length;
+  if (total === 0) return;
+  if (cameraMatrixWorld === undefined || total <= 1) {
+    for (const pt of point) pushPointLightInput(pt, shadowMapEnabled, lights, state);
+    for (const sp of spot) pushSpotLightInput(sp, shadowMapEnabled, lights, state);
+    return;
+  }
+  const ranked: RankedLocalLight[] = [];
   for (const pt of point) {
     tempVecA.setFromMatrixPosition(pt.matrixWorld);
-    const castShadow = shadowMapEnabled && pt.castShadow && state.nextShadowSlot < 4;
-    const slotOneBased = castShadow ? ++state.nextShadowSlot : 0;
-    lights.push({
-      id: state.nextId++,
+    ranked.push({
       kind: 'point',
-      position: [tempVecA.x, tempVecA.y, tempVecA.z],
-      direction: [0, -1, 0],
-      color: [pt.color.r, pt.color.g, pt.color.b],
-      intensity: pt.intensity,
-      range: pt.distance > 0 ? pt.distance : 1e9,
-      decay: pt.decay,
-      castShadow,
-      cascadeCount: slotOneBased,
-      shadowNear: pt.shadow?.camera?.near,
-      shadowDistance: pt.shadow?.camera?.far ?? (pt.distance > 0 ? pt.distance : 30),
+      castShadow: shadowMapEnabled && pt.castShadow,
+      score: scoreLocalLightForCamera(
+        tempVecA.x,
+        tempVecA.y,
+        tempVecA.z,
+        pt.intensity,
+        pt.distance,
+        cameraMatrixWorld,
+      ),
+      pt,
     });
   }
-
   for (const sp of spot) {
-    sp.target.updateMatrixWorld();
     tempVecA.setFromMatrixPosition(sp.matrixWorld);
-    tempVecB.setFromMatrixPosition(sp.target.matrixWorld);
-    const dx = tempVecB.x - tempVecA.x;
-    const dy = tempVecB.y - tempVecA.y;
-    const dz = tempVecB.z - tempVecA.z;
-    const len = Math.hypot(dx, dy, dz);
-    const castShadow = shadowMapEnabled && sp.castShadow && state.nextShadowSlot < 4;
-    const slotOneBased = castShadow ? ++state.nextShadowSlot : 0;
-    const outerCos = Math.cos(sp.angle);
-    const innerCos = Math.cos(sp.angle * (1 - sp.penumbra));
-    lights.push({
-      id: state.nextId++,
+    ranked.push({
       kind: 'spot',
-      position: [tempVecA.x, tempVecA.y, tempVecA.z],
-      direction: len > 1e-5 ? [dx / len, dy / len, dz / len] : [0, -1, 0],
-      color: [sp.color.r, sp.color.g, sp.color.b],
-      intensity: sp.intensity,
-      range: sp.distance > 0 ? sp.distance : 1e9,
-      outerConeCos: outerCos,
-      innerConeCos: innerCos,
-      decay: sp.decay,
-      castShadow,
-      cascadeCount: slotOneBased,
-      shadowNear: sp.shadow?.camera?.near,
-      shadowTarget: [tempVecB.x, tempVecB.y, tempVecB.z],
-      shadowDistance: sp.shadow?.camera?.far ?? (sp.distance > 0 ? sp.distance : 40),
+      castShadow: shadowMapEnabled && sp.castShadow,
+      score: scoreLocalLightForCamera(
+        tempVecA.x,
+        tempVecA.y,
+        tempVecA.z,
+        sp.intensity,
+        sp.distance,
+        cameraMatrixWorld,
+      ),
+      sp,
     });
+  }
+  ranked.sort((a, b) => Number(b.castShadow) - Number(a.castShadow) || b.score - a.score);
+  for (const item of ranked) {
+    if (item.kind === 'point' && item.pt !== undefined) {
+      pushPointLightInput(item.pt, shadowMapEnabled, lights, state);
+    } else if (item.sp !== undefined) {
+      pushSpotLightInput(item.sp, shadowMapEnabled, lights, state);
+    }
   }
 }
 
@@ -408,21 +559,24 @@ function extractDirectSkylight(
   let gndR = 0;
   let gndG = 0;
   let gndB = 0;
+  const invPi = 1 / Math.PI;
   for (const amb of collected.ambient) {
-    skyR += amb.color.r * amb.intensity;
-    skyG += amb.color.g * amb.intensity;
-    skyB += amb.color.b * amb.intensity;
-    gndR += amb.color.r * amb.intensity;
-    gndG += amb.color.g * amb.intensity;
-    gndB += amb.color.b * amb.intensity;
+    const s = amb.intensity * invPi;
+    skyR += amb.color.r * s;
+    skyG += amb.color.g * s;
+    skyB += amb.color.b * s;
+    gndR += amb.color.r * s;
+    gndG += amb.color.g * s;
+    gndB += amb.color.b * s;
   }
   for (const hemi of collected.hemisphere) {
-    skyR += hemi.color.r * hemi.intensity;
-    skyG += hemi.color.g * hemi.intensity;
-    skyB += hemi.color.b * hemi.intensity;
-    gndR += hemi.groundColor.r * hemi.intensity;
-    gndG += hemi.groundColor.g * hemi.intensity;
-    gndB += hemi.groundColor.b * hemi.intensity;
+    const s = hemi.intensity * invPi;
+    skyR += hemi.color.r * s;
+    skyG += hemi.color.g * s;
+    skyB += hemi.color.b * s;
+    gndR += hemi.groundColor.r * s;
+    gndG += hemi.groundColor.g * s;
+    gndB += hemi.groundColor.b * s;
   }
   let hasEnv = false;
   if (scene instanceof Scene && scene.environment != null) {
@@ -450,6 +604,7 @@ export function extractDirectLighting(
   collected: CollectedThreeLights,
   shadowMapEnabled: boolean,
   scene?: Object3D,
+  cameraMatrixWorld?: ArrayLike<number>,
 ): {
   readonly lights: readonly KernelStandardLightInput[];
   readonly skylight: KernelStandardSkylightInput;
@@ -457,6 +612,13 @@ export function extractDirectLighting(
   const lights: KernelStandardLightInput[] = [];
   const state = { nextId: 1, nextShadowSlot: 0 };
   appendDirectionalLights(collected.directional, shadowMapEnabled, lights, state);
-  appendLocalLights(collected.point, collected.spot, shadowMapEnabled, lights, state);
+  appendLocalLights(
+    collected.point,
+    collected.spot,
+    shadowMapEnabled,
+    lights,
+    state,
+    cameraMatrixWorld,
+  );
   return { lights, skylight: extractDirectSkylight(collected, scene) };
 }

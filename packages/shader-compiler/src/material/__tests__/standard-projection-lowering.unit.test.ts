@@ -4,6 +4,7 @@ import {
   STANDARD_PARALLAX_HEIGHT_DEFINE,
   STANDARD_PARALLAX_HEIGHT_PAIR,
   STANDARD_TRIPLANAR_PROJECTION_BIT,
+  standardProjectionMask,
   standardSharedTransmissionDefines,
 } from '@forgeax/engine-shader';
 import type { ParamSchemaEntry } from '@forgeax/engine-types';
@@ -50,6 +51,31 @@ describe('Standard projection lowering', () => {
       `fn standardUsesParallaxDisplacement() -> bool { return (standardTextureMask & ${STANDARD_PARALLAX_DISPLACEMENT_BIT}u) != 0u; }`,
     );
     expect(mask).toBeLessThan(STANDARD_PARALLAX_DISPLACEMENT_BIT);
+  });
+
+  it("selects the projection a cooked root's values choose, not what its schema declares", () => {
+    // A game Pack cooks its own root: there is no pipeline override to read, and
+    // without this the authored triplanar option sampled by mesh UV.
+    const selected = lowerStandardPhysicalBindings(
+      '',
+      STANDARD_MATERIAL_PARAM_SCHEMA,
+      false,
+      {},
+      standardProjectionMask((name) => ({ triplanarSpace: 2, normalMapSpace: 1 })[name]),
+    );
+    expect(selected).toContain('fn standardUsesTriplanarProjection() -> bool { return true; }');
+    expect(selected).toContain('fn standardUsesObjectSpaceNormal() -> bool { return true; }');
+    // The full schema declares both parameters; left at their defaults they select nothing.
+    // Treating the declaration as the choice tiled a UV atlas across every surface.
+    const defaults = lowerStandardPhysicalBindings(
+      '',
+      STANDARD_MATERIAL_PARAM_SCHEMA,
+      false,
+      {},
+      standardProjectionMask(() => undefined),
+    );
+    expect(defaults).toContain('fn standardUsesTriplanarProjection() -> bool { return false; }');
+    expect(defaults).toContain('fn standardUsesObjectSpaceNormal() -> bool { return false; }');
   });
 
   it('keeps the UV/tangent path for an unspecialized entry', () => {

@@ -1,14 +1,17 @@
-import { vec3 } from '@forgeax/engine-math';
 import {
-  type PhysicsBodyDynamics,
   PhysicsFixedError,
   type PhysicsSolverOutput,
   type PhysicsSolverParticipantInput,
   type PhysicsSolverStepContext,
   type PhysicsSolverTask,
-  type PhysicsVector,
 } from '@forgeax/engine-physics';
 import { err, ok } from '@forgeax/engine-types';
+import {
+  castNativeRay,
+  isolationKey,
+  readBodyDynamics,
+  toRapierVec3,
+} from './physics-entity-records.js';
 import { loadRapier3D } from './wasm-loader.js';
 
 export interface RapierSolverWorkerRequest {
@@ -36,6 +39,9 @@ export interface RapierSolverWorkerResponse {
   readonly collisions: readonly (readonly [number, number, boolean])[];
 }
 
+const failSolver = (entity: number, reason: string) =>
+  err(new PhysicsFixedError('fixed-step-stale', { entity, reason }));
+
 /** Install backend code inside a module Worker. The processor never receives a native object. */
 export async function runRapierSolverWorker(
   preSimulate: NonNullable<PhysicsSolverParticipantInput['preSimulate']>,
@@ -51,7 +57,6 @@ export async function runRapierSolverWorker(
     const raw = rapier.World.restoreSnapshot(request.snapshot);
     const queue = new rapier.EventQueue(true);
     const bodies = new Map(request.bodies.map((body) => [body.entity, body]));
-    const tuple = (v: { x: number; y: number; z: number }): PhysicsVector => [v.x, v.y, v.z];
     const nativeBody = (entity: number) => {
       const identity = bodies.get(entity);
       return identity === undefined ? undefined : raw.getRigidBody(identity.handle);
@@ -62,30 +67,21 @@ export async function runRapierSolverWorker(
     }
     let reading = true;
     let callbackSequence = 0;
-    const fail = (entity: number, reason: string) =>
-      err(new PhysicsFixedError('fixed-step-stale', { entity, reason }));
     const dynamics = (entity: number) => {
-      if (!reading) return fail(entity, 'solver callback read window has ended');
+      if (!reading) return failSolver(entity, 'solver callback read window has ended');
       const identity = bodies.get(entity),
         body = nativeBody(entity);
-      if (!identity || !body) return fail(entity, 'solver body is unavailable');
-      const q = body.rotation(),
-        iq = body.principalInertiaLocalFrame();
-      return ok<PhysicsBodyDynamics>({
-        entity,
-        generation: identity.generation,
-        completedStep: request.sourceStep,
-        nextFixedStep: request.solveStep,
-        massKg: body.mass(),
-        positionM: tuple(body.translation()),
-        rotation: [q.x, q.y, q.z, q.w],
-        centerOfMassM: tuple(body.worldCom()),
-        localCenterOfMassM: tuple(body.localCom()),
-        linearVelocityMps: tuple(body.linvel()),
-        angularVelocityRadps: tuple(body.angvel()),
-        principalInertiaKgM2: tuple(body.principalInertia()),
-        principalInertiaLocalRotation: [iq.x, iq.y, iq.z, iq.w],
-      });
+      return !identity || !body
+        ? failSolver(entity, 'solver body is unavailable')
+        : ok(
+            readBodyDynamics(
+              body,
+              entity,
+              identity.generation,
+              request.sourceStep,
+              request.solveStep,
+            ),
+          );
     };
     const admit = (input: { entity: number; generation: number; fixedStep: number }) => {
       if (!reading) return undefined;
@@ -100,68 +96,51 @@ export async function runRapierSolverWorker(
     const createContext = (): PhysicsSolverStepContext => {
       const callback = ++callbackSequence;
       const canRead = () => reading && callback === callbackSequence;
+      const applyAction = (
+        input: { entity: number; generation: number; fixedStep: number },
+        values: readonly number[],
+        label: string,
+        apply: (body: NonNullable<ReturnType<typeof nativeBody>>) => void,
+      ) => {
+        if (!canRead()) return failSolver(input.entity, 'solver callback read window has ended');
+        const body = admit(input);
+        if (!body || !values.every(Number.isFinite))
+          return failSolver(input.entity, `${label} does not match the current solver step`);
+        apply(body);
+        return ok(undefined);
+      };
       return {
         solveStep: request.solveStep,
         deltaSeconds: request.deltaSeconds,
         timestampSeconds: request.timestampSeconds,
         getBodyDynamics: (entity) =>
-          canRead() ? dynamics(entity) : fail(entity, 'solver callback read window has ended'),
-        applyForceAtPoint: (input) => {
-          if (!canRead()) return fail(input.entity, 'solver callback read window has ended');
-          const body = admit(input);
-          if (!body || ![...input.forceN, ...input.pointM].every(Number.isFinite))
-            return fail(input.entity, 'force does not match the current solver step');
-          body.addForceAtPoint(
-            { x: input.forceN[0], y: input.forceN[1], z: input.forceN[2] },
-            { x: input.pointM[0], y: input.pointM[1], z: input.pointM[2] },
-            true,
-          );
-          return ok(undefined);
-        },
-        applyTorque: (input) => {
-          if (!canRead()) return fail(input.entity, 'solver callback read window has ended');
-          const body = admit(input);
-          if (!body || !input.torqueNm.every(Number.isFinite))
-            return fail(input.entity, 'torque does not match the current solver step');
-          body.addTorque(
-            { x: input.torqueNm[0], y: input.torqueNm[1], z: input.torqueNm[2] },
-            true,
-          );
-          return ok(undefined);
-        },
-        raycast: (origin, direction, maxDistance, filterMask) => {
-          if (!canRead()) return undefined;
-          const ray = new rapier.Ray(
-            { x: origin[0], y: origin[1], z: origin[2] },
-            { x: direction[0], y: direction[1], z: direction[2] },
-          );
-          const hit = raw.castRayAndGetNormal(ray, maxDistance, true, undefined, filterMask);
-          if (!hit) return undefined;
-          const point = ray.pointAt(hit.timeOfImpact);
-          return {
-            entity: hit.collider.parent()?.userData ?? 0,
-            point: vec3.create(point.x, point.y, point.z),
-            normal: vec3.create(hit.normal.x, hit.normal.y, hit.normal.z),
-            timeOfImpact: hit.timeOfImpact,
-          };
-        },
+          canRead()
+            ? dynamics(entity)
+            : failSolver(entity, 'solver callback read window has ended'),
+        applyForceAtPoint: (input) =>
+          applyAction(input, [...input.forceN, ...input.pointM], 'force', (body) =>
+            body.addForceAtPoint(toRapierVec3(input.forceN), toRapierVec3(input.pointM), true),
+          ),
+        applyTorque: (input) =>
+          applyAction(input, input.torqueNm, 'torque', (body) =>
+            body.addTorque(toRapierVec3(input.torqueNm), true),
+          ),
+        raycast: (origin, direction, maxDistance, filterMask) =>
+          canRead()
+            ? castNativeRay(rapier, raw, origin, direction, maxDistance, filterMask)
+            : undefined,
         traceTerrainDown: (position, terrainEntities, maxDistance) => {
           if (!canRead() || !(maxDistance > 0) || !position.every(Number.isFinite))
             return undefined;
           const roster = new Set(terrainEntities);
-          const ray = new rapier.Ray(
-            { x: position[0], y: position[1], z: position[2] },
-            { x: 0, y: -1, z: 0 },
-          );
-          const hit = raw.castRay(
-            ray,
+          const hit = castNativeRay(
+            rapier,
+            raw,
+            position as unknown as import('@forgeax/engine-math').Vec3,
+            [0, -1, 0] as unknown as import('@forgeax/engine-math').Vec3,
             maxDistance,
-            true,
             undefined,
-            undefined,
-            undefined,
-            undefined,
-            (collider: import('../pkg/rapier.mjs').Collider) => {
+            (collider) => {
               const body = collider.parent();
               return (
                 !collider.isSensor() &&
@@ -186,13 +165,16 @@ export async function runRapierSolverWorker(
           !body.ok ||
           body.value.generation !== task.entityGeneration
         )
-          result = fail(task.entity, 'serialized input body/source/solve generation is stale');
+          result = failSolver(
+            task.entity,
+            'serialized input body/source/solve generation is stale',
+          );
         else {
           const context = createContext();
           try {
             result = preSimulate(task, context);
           } catch (cause) {
-            result = fail(task.entity, String(cause));
+            result = failSolver(task.entity, String(cause));
           } finally {
             callbackSequence++;
           }
@@ -208,18 +190,16 @@ export async function runRapierSolverWorker(
       }
       reading = false;
       raw.timestep = request.deltaSeconds;
-      const isolated = new Set(
-        request.isolatedBodyPairs.flatMap(([a, b]) => [`${a}:${b}`, `${b}:${a}`]),
-      );
+      const isolated = new Set(request.isolatedBodyPairs.map(([a, b]) => isolationKey(a, b)));
       raw.step(
         queue,
         isolated.size === 0
           ? undefined
           : {
               filterContactPair: (_a: number, _b: number, a: number, b: number) =>
-                isolated.has(`${a}:${b}`) ? null : rapier.SolverFlags.COMPUTE_IMPULSES,
+                isolated.has(isolationKey(a, b)) ? null : rapier.SolverFlags.COMPUTE_IMPULSES,
               filterIntersectionPair: (_a: number, _b: number, a: number, b: number) =>
-                !isolated.has(`${a}:${b}`),
+                !isolated.has(isolationKey(a, b)),
             },
       );
       raw.forEachRigidBody(
@@ -233,29 +213,24 @@ export async function runRapierSolverWorker(
         collisions.push([a, b, started]),
       );
       const snapshot: Uint8Array = raw.takeSnapshot();
-      const response: RapierSolverWorkerResponse = {
-        kind: 'completed',
-        sequence: request.sequence,
-        snapshot,
-        outputs,
-        collisions,
-      };
-      const wire = {
-        ...response,
-        outputs: outputs.map((output) => ({
-          ...output,
-          result: output.result.ok
-            ? output.result
-            : {
-                ok: false,
-                error: {
-                  code: output.result.error.code,
-                  detail: output.result.error.detail,
+      port.postMessage(
+        {
+          kind: 'completed',
+          sequence: request.sequence,
+          snapshot,
+          collisions,
+          outputs: outputs.map((output) => ({
+            ...output,
+            result: output.result.ok
+              ? output.result
+              : {
+                  ok: false,
+                  error: { code: output.result.error.code, detail: output.result.error.detail },
                 },
-              },
-        })),
-      };
-      port.postMessage(wire, [snapshot.buffer as ArrayBuffer]);
+          })),
+        },
+        [snapshot.buffer as ArrayBuffer],
+      );
     } catch (cause) {
       port.postMessage({ kind: 'failed', sequence: request.sequence, reason: String(cause) });
     } finally {

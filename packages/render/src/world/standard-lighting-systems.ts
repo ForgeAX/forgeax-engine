@@ -1,4 +1,4 @@
-import { defineComponent, defineSystem, type EntityHandle, type World } from '@forgeax/engine-ecs';
+import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { RendererOperationError } from '../errors/render';
 import { resetViewFeatures } from '../features/view-feature-work';
 import { deriveCameraStandardConfiguration } from '../pipeline/camera-standard-profile';
@@ -26,14 +26,25 @@ import {
   RenderStandardLightingOrder,
   RenderViewFrameOrder,
 } from '../system-order';
-
 import { viewLightsOf } from './render-lights';
 import { ViewRecorder } from './render-views';
 import { RenderPrepare, renderSubmission, renderWorldFor } from './render-world';
-import { readViewState, requireViewField } from './view-field';
-import { stagedViewInputs, ViewFrame, type ViewFrameState } from './view-frame-systems';
+import {
+  defineViewStateComponent,
+  registerViewOutcomeSystem,
+  requireViewState,
+  SKIP_VIEW_OUTCOME,
+  upsertViewOutcome,
+  type ViewFrameOutcome,
+} from './view-field';
+import {
+  currentViewState,
+  stagedViewInputs,
+  ViewFrame,
+  type ViewFrameState,
+} from './view-frame-systems';
 import { recordContext } from './view-record-context';
-import { ownerOf, type ViewSettlementOwner } from './view-settlement';
+import { requireViewOwner, type ViewSettlementOwner } from './view-settlement';
 
 export const RENDER_STANDARD_LIGHTING_SYSTEM = 'render-standard-lighting';
 
@@ -61,45 +72,25 @@ export type ViewStandardLightingOutcome =
   | { readonly kind: 'not-admitted' }
   | { readonly kind: 'failed'; readonly cause: unknown };
 
-interface ViewStandardLightingState {
-  frame: number;
-  outcome: ViewStandardLightingOutcome;
-}
+export const ViewStandardLighting = defineViewStateComponent('ViewStandardLighting');
 
-/** A recording view's RenderPrepare Standard lighting; written only by `render-standard-lighting`. */
-export const ViewStandardLighting = defineComponent('ViewStandardLighting', {
-  state: 'unique<ViewStandardLighting>',
-});
-
-/** The view's lighting prepared this renderer frame; undefined when the system did not run for it. */
 export function viewStandardLightingOf(
   world: World,
   entity: EntityHandle | undefined,
 ): ViewStandardLightingOutcome | undefined {
-  const state = readViewState<ViewStandardLightingState>(world, entity, ViewStandardLighting);
-  if (state === undefined) return undefined;
-  return state.frame === renderSubmission(world).frame ? state.outcome : undefined;
+  return currentViewState<ViewFrameOutcome<ViewStandardLightingOutcome>>(
+    world,
+    entity,
+    ViewStandardLighting,
+  )?.outcome;
 }
 
-/** Store `entity`'s Standard lighting outcome of the current renderer frame. */
 export function storeViewStandardLighting(
   world: World,
   entity: EntityHandle,
   outcome: ViewStandardLightingOutcome,
 ): void {
-  const frame = renderSubmission(world).frame;
-  if (!world.hasComponent(entity, ViewStandardLighting)) {
-    const state = world.allocUniqueRef('ViewStandardLighting', { frame, outcome });
-    world.addComponent(entity, { component: ViewStandardLighting, data: { state } }).unwrap();
-    return;
-  }
-  const state = world
-    .resolveUniqueRef<ViewStandardLightingState>(
-      requireViewField(world, entity, ViewStandardLighting, 'state'),
-    )
-    .unwrap();
-  state.frame = frame;
-  state.outcome = outcome;
+  upsertViewOutcome(world, entity, ViewStandardLighting, renderSubmission(world).frame, outcome);
 }
 
 /**
@@ -343,37 +334,19 @@ function prepareViewStandardLighting(
   }
 }
 
-/**
- * Register `render-standard-lighting` (RenderPrepare): each staged view whose
- * frame resolved admits its camera's Standard configuration (render path,
- * SSAO, Cluster grid) and prepares its Standard lighting from its
- * `render-cascade-fit` lights. A failure is stored, never thrown; the view's
- * recording rethrows it.
- */
 export function registerStandardLightingSystem(world: World): void {
-  const systemToken1 = defineSystem({
-    sets: [RenderStandardLightingOrder],
-    commands: 'none',
+  registerViewOutcomeSystem<ViewStandardLightingOutcome, 'ViewStandardLighting'>(world, {
+    schedule: RenderPrepare,
     name: RENDER_STANDARD_LIGHTING_SYSTEM,
+    set: RenderStandardLightingOrder,
     after: [RenderViewFrameOrder, RenderCascadeFitOrder, RenderEnvironmentAdmitOrder],
-    queries: [{ read: [ViewRecorder, ViewFrame], optional: [ViewStandardLighting] }],
-    fn: (world, [rows]) => {
-      const frame = renderSubmission(world).frame;
-      const prepared: [EntityHandle, ViewStandardLightingOutcome][] = [];
-
-      rows.forEach((row) => {
-        const entity = row.entity;
-
-        const staged = world
-          .resolveUniqueRef<ViewFrameState>(requireViewField(world, entity, ViewFrame, 'state'))
-          .unwrap();
-        if (staged.frame !== frame || staged.result?.ok !== true) return;
-        const owner = ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state'));
-        prepared.push([entity, prepareViewStandardLighting(world, owner, entity, staged)]);
-      });
-      // A view's first lighting attaches its component after the iteration.
-      for (const [entity, outcome] of prepared) storeViewStandardLighting(world, entity, outcome);
+    read: [ViewRecorder, ViewFrame],
+    component: ViewStandardLighting,
+    frameOf: (w) => renderSubmission(w).frame,
+    evaluate: (w, entity, frame) => {
+      const staged = requireViewState<ViewFrameState>(w, entity, ViewFrame);
+      if (staged.frame !== frame || staged.result?.ok !== true) return SKIP_VIEW_OUTCOME;
+      return prepareViewStandardLighting(w, requireViewOwner(w, entity), entity, staged);
     },
   });
-  world.addSystem(RenderPrepare, systemToken1).unwrap();
 }

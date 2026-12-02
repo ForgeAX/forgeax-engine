@@ -1,4 +1,4 @@
-// Complete public RenderKernel V1 contract shared identically by TsRenderKernel and WasmRenderKernel.
+// Complete public RenderKernel V1 contract backed by the unified Rust `kernel-core` state machine.
 
 import type {
   RhiCaps,
@@ -38,8 +38,8 @@ import type {
 } from './handles.js';
 import type { SceneDeltaWriter } from './scene-delta.js';
 
-export type KernelBackendMode = 'ts' | 'wasm';
-export type KernelBackendKind = 'ts-rhi' | 'rust-wasm-rhi' | 'rust-wgpu-wasm' | 'rust-wgpu-native';
+export type KernelBackendMode = 'wasm';
+export type KernelBackendKind = 'rust-wasm-rhi' | 'rust-wgpu-wasm' | 'rust-wgpu-native';
 
 export const CULL_FLAG_CULL_LIGHTS = 1 << 0;
 export const CULL_FLAG_COMPUTE_VISIBLE_BOUNDS = 1 << 1;
@@ -199,6 +199,7 @@ export interface FrameSubmitReceipt {
   readonly status: 'ready' | 'pending-pipelines' | 'failed';
   readonly submittedPassCount: number;
   readonly mergedPassCount: number;
+  readonly executedPasses?: number | undefined;
   readonly submittedDrawCount: number;
   readonly submittedIndirectCount: number;
   readonly pendingPipelineCount: number;
@@ -213,7 +214,8 @@ export interface FrameSubmitReceipt {
   readonly submittedBitmap: Uint32Array;
 }
 
-export interface KernelAssetApi {
+/** Resources created and owned by the kernel, including native desktop devices. */
+export interface KernelOwnedAssetApi {
   createMesh(
     desc: KernelMeshDesc,
     vertexBytes: Uint8Array,
@@ -253,8 +255,11 @@ export interface KernelAssetApi {
     desc: KernelMaterialDesc,
     initialParamBytes: Uint8Array,
   ): Result<MaterialId, KernelError>;
-  updateMaterialParams?(id: MaterialId, paramBytes: Uint8Array): Result<void, KernelError>;
   destroyMaterial(id: MaterialId): Result<void, KernelError>;
+}
+
+export interface KernelAssetApi extends KernelOwnedAssetApi {
+  updateMaterialParams?(id: MaterialId, paramBytes: Uint8Array): Result<void, KernelError>;
 
   /** Uploads GPU skeletal joint palette matrices (64B mat4 per slot) for skinned 4-BGL meshes. */
   setSkinJoints?(slotOffset: number, jointMatrices: Float32Array): Result<void, KernelError>;
@@ -280,6 +285,7 @@ export interface KernelDirectCustomDrawTexture {
   readonly slot: number;
   readonly textureId: TextureOrTempId;
   readonly depthAspect?: boolean | undefined;
+  readonly cubeView?: boolean | undefined;
   readonly samplerSlot?: number | undefined;
   readonly samplerId?: SamplerId | undefined;
 }
@@ -303,6 +309,8 @@ export interface KernelDirectCustomDrawDesc {
   readonly uniformSlot?: number | undefined;
   readonly uniformBytes?: Uint8Array | undefined;
   readonly textures: readonly KernelDirectCustomDrawTexture[];
+  /** When true, generates GPU mipmaps for any `colorTargets` allocated with `mipLevelCount > 1`. */
+  readonly generateMips?: boolean | undefined;
   readonly flush?: boolean | undefined;
 }
 
@@ -316,8 +324,8 @@ export interface KernelDirectClearDesc {
 }
 
 /**
- * Minimal cross-backend kernel execution surface shared by WebGPU/Dawn (`WasmRenderKernel`,
- * `TsRenderKernel`), Browser WebGL2 WASM closure (`WasmWgpuRenderKernel`), and Desktop Native
+ * Minimal cross-backend kernel execution surface shared by WebGPU/Dawn (`WasmRenderKernel`),
+ * Browser WebGL2 WASM closure (`WasmWgpuRenderKernel`), and Desktop Native
  * (`NativeRenderKernel`). Declarative `CompiledKernelGraph` executes identically on any target
  * implementing this interface without requiring a TS `RhiDevice`.
  */
@@ -335,7 +343,23 @@ export interface RenderKernelExecutionTarget {
   ): Result<FrameRecorder, KernelError>;
   cull(params: KernelCullParams): Result<KernelCullSummary, KernelError>;
   submitFrame(recorder: FrameRecorder): Result<FrameSubmitReceipt, KernelError>;
+  preparePipelinedRecorder?(
+    frameId: number,
+    surfaceWidth: number,
+    surfaceHeight: number,
+  ): FrameRecorder;
+  submitPipelinedFrameAsync?(
+    recorder: FrameRecorder,
+    payload?: {
+      readonly delta?: SceneDeltaWriter | undefined;
+      readonly culls?: readonly KernelCullParams[] | undefined;
+    },
+  ): Result<number, KernelError>;
   readbackTicket?(ticketId: number): Promise<Result<KernelReadbackResult, KernelError>>;
+  readbackTicketSync?(ticketId: number): Result<KernelReadbackResult, KernelError>;
+  recoverDevice?(): Result<number, KernelError>;
+  flush?(): Result<void, KernelError>;
+  trimPoolTextures?(): Result<number, KernelError>;
   /** Fast batched single-draw custom GLSL pass bypassing FrameRecorder & RenderGraph. */
   executeDirectCustomDraw?(desc: KernelDirectCustomDrawDesc): Result<void, KernelError>;
   /** Fast batched render-target clear pass bypassing FrameRecorder & RenderGraph. */

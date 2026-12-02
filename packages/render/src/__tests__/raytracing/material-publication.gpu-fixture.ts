@@ -53,7 +53,7 @@ export async function verifyPublishedRayMaterial(
       ),
     }),
   }).load({ guid: materialGuid, specializationKey: record.specializationKey ?? '' });
-  assert(ready.status === 'Ready', JSON.stringify(ready));
+  if (ready.status !== 'Ready') assert.fail(JSON.stringify(ready));
   const handle = (await loadMaterialFixture(assets, ready.record)).unwrap().handle;
   const world = new World({ assets });
   world

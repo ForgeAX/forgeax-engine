@@ -1,3 +1,5 @@
+import { RenderGraphError } from '@forgeax/engine-render-graph';
+import { type Antialias, isMultisampleAntialias } from '../components/camera';
 import type { GlobalSdfGrid } from '../raytracing/global-sdf';
 import type { GlobalSdfQueryOptions } from '../raytracing/global-sdf-query';
 import type { RenderPipelineTopology } from '../render-pipeline';
@@ -276,6 +278,10 @@ export interface StandardProfile {
   readonly outputContract?: StandardOutputContract;
   /** Merge ready native view raster passes whose shaders only read depth. */
   readonly featureReadOnlyDepthBatching?: boolean;
+  /** Run the shared camera depth prepass for Standard Forward. Defaults to true. */
+  readonly forwardPrepass?: boolean;
+  /** Draw Standard Forward directly to the display surface (1x write or 4x MSAA resolve) using per-fragment tone mapping and display encoding. Disables HDR/post-processing and screen-color consumers. Defaults to false. */
+  readonly directOutput?: boolean;
   /** Generate filtered scene color for rough transmission. Defaults to off. */
   readonly roughRefraction?: boolean;
   /** Explicit off/on diagnostic override of the production policy. */
@@ -320,6 +326,8 @@ export interface StandardProfile {
 }
 
 export const DEFAULT_STANDARD_PROFILE: StandardProfile = Object.freeze({
+  forwardPrepass: true,
+  directOutput: false,
   featureReadOnlyDepthBatching: true,
   roughRefraction: false,
   pipelineId: STANDARD_PIPELINE_ID,
@@ -341,6 +349,120 @@ export function resolveVolumetricFogProfile(
   return profile.volumetricFog ?? { quality: 'high', depth: 64, tileSize: 4 };
 }
 
+export function forwardDirectOutputActive(profile: StandardProfile | undefined): boolean {
+  return profile?.renderPath === 'forward' && profile.directOutput === true;
+}
+
+export function forwardPrepassDisabled(profile: StandardProfile | undefined): boolean {
+  return (
+    profile?.renderPath === 'forward' &&
+    (profile.forwardPrepass === false || profile.directOutput === true)
+  );
+}
+
+/** Project authored requests onto the direct-to-surface Forward contract. */
+export function admitForwardDirectOutput(topology: RenderPipelineTopology): RenderPipelineTopology {
+  if (!forwardDirectOutputActive(topology.standardProfile)) return topology;
+  const ao = topology.config?.ambientOcclusion;
+  const antialias = isMultisampleAntialias(topology.camera.antialias)
+    ? ('msaa' as const)
+    : ('none' as const);
+  const {
+    inlineSsr: _inline,
+    ssr: _ssr,
+    projectedDecals: _decals,
+    temporal: _temporal,
+    output: _output,
+    preTemporalEffects: _preTemporal,
+    hdrOutputEffects: _hdrOutput,
+    transmissionDemand: _transmission,
+    transparency: _transparency,
+    volumetricFog: _volumetricFog,
+    water: _water,
+    waterView: _waterView,
+    extent: _extent,
+    ...rest
+  } = topology;
+  const {
+    dynamicResolution: _drs,
+    depthOfField: _dof,
+    bloomQuality: _bq,
+    bloomPrefilter: _bp,
+    ...cameraRest
+  } = topology.camera;
+  return {
+    ...rest,
+    ...(topology.reflectionFallback === undefined
+      ? {}
+      : { reflectionFallback: { enabled: false } }),
+    camera: {
+      ...cameraRest,
+      postProcessing: false,
+      antialias,
+      bloom: 'off',
+      bloomIntensity: 0,
+      outline: false,
+      lensEffects: false,
+      chromaticAberration: false,
+      lensFlare: false,
+      barrelDistortion: false,
+    },
+    ...(topology.config === undefined
+      ? {}
+      : {
+          config: {
+            ...topology.config,
+            postEffects: [],
+            ...(ao === undefined ? {} : { ambientOcclusion: { ...ao, enabled: false } }),
+          },
+        }),
+    forwardContactShadows: false,
+    forwardCapsuleShadows: false,
+    singleLayerMedium: false,
+    atmosphere: false,
+    atmosphereBackgroundOnly: false,
+    ...(topology.forwardDirectionalShadow?.mode === 'screen'
+      ? { forwardDirectionalShadow: { mode: 'raw', reason: 'forward-direct-output' } }
+      : {}),
+  };
+}
+
+/** Project authored requests onto the inputs this Forward view will actually produce. */
+export function admitForwardPrepassConsumers(
+  topology: RenderPipelineTopology,
+): RenderPipelineTopology {
+  const direct = admitForwardDirectOutput(topology);
+  if (!forwardPrepassDisabled(direct.standardProfile)) return direct;
+  const ao = direct.config?.ambientOcclusion;
+  const disableBlur =
+    direct.temporal?.motionBlur === true && isMultisampleAntialias(direct.camera.antialias);
+  if (
+    !ao?.enabled &&
+    !direct.inlineSsr &&
+    direct.ssr?.status !== 'admitted' &&
+    !direct.forwardContactShadows &&
+    !direct.forwardCapsuleShadows &&
+    !direct.projectedDecals?.length &&
+    direct.forwardDirectionalShadow?.mode !== 'screen' &&
+    !disableBlur
+  )
+    return direct;
+  const { inlineSsr: _inline, projectedDecals: _decals, ...rest } = direct;
+  return {
+    ...rest,
+    ...(ao?.enabled
+      ? { config: { ...direct.config, ambientOcclusion: { ...ao, enabled: false } } }
+      : {}),
+    ...(direct.ssr?.status === 'admitted' ? { ssr: undefined } : {}),
+    forwardContactShadows: false,
+    forwardCapsuleShadows: false,
+    ...(direct.forwardDirectionalShadow?.mode === 'screen'
+      ? { forwardDirectionalShadow: { mode: 'raw', reason: 'forward-prepass-disabled' } }
+      : {}),
+    ...(disableBlur ? { temporal: { taa: direct.temporal?.taa === true, motionBlur: false } } : {}),
+  };
+}
+
 export function standardTopology(
   topology: RenderPipelineTopology,
   profile: StandardProfile = topology.standardProfile ?? DEFAULT_STANDARD_PROFILE,
@@ -350,15 +472,33 @@ export function standardTopology(
     topology.standardProfile === profile &&
     topology.config?.ambientOcclusion !== undefined
   )
-    return topology;
+    return admitForwardPrepassConsumers(topology);
   const config = {
     ...(topology.config ?? {}),
     ambientOcclusion: topology.config?.ambientOcclusion ?? profile.ambientOcclusion,
   };
-  return {
+  return admitForwardPrepassConsumers({
     ...topology,
     pipelineId: STANDARD_PIPELINE_ID,
     standardProfile: profile,
     config,
-  };
+  });
+}
+
+/** Shared by public view admission and direct Standard graph construction. */
+export function standardDeferredAntialiasError(
+  antialias: Antialias | undefined,
+): RenderGraphError | undefined {
+  if (!isMultisampleAntialias(antialias)) return undefined;
+  return new RenderGraphError({
+    code: 'resource-descriptor-invalid',
+    expected: 'Standard Deferred uses single-sample geometry',
+    hint: 'select Forward or auto for MSAA; select FXAA, SMAA, TAA or TSR for Deferred',
+    detail: {
+      resourceLabel: 'forgeax::standard',
+      field: 'camera.antialias',
+      expected: 'single-sample antialias mode for Deferred',
+      actual: antialias,
+    },
+  });
 }

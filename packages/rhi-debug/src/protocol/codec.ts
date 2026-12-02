@@ -276,14 +276,21 @@ function decodeLegacyVersion(bytes: Uint8Array): number | undefined {
   }
 }
 
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+function canonicalJson(value: unknown): string | undefined {
+  if (value === null || typeof value !== 'object' || value instanceof Date)
+    return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    const items: string[] = [];
+    for (const item of value) items.push(canonicalJson(item) ?? 'null');
+    return `[${items.join(',')}]`;
+  }
   const object = value as Record<string, unknown>;
-  return `{${Object.keys(object)
-    .sort()
-    .map((key) => `${JSON.stringify(key)}:${canonicalJson(object[key])}`)
-    .join(',')}}`;
+  const fields: string[] = [];
+  for (const key of Object.keys(object).sort()) {
+    const field = canonicalJson(object[key]);
+    if (field !== undefined) fields.push(`${JSON.stringify(key)}:${field}`);
+  }
+  return `{${fields.join(',')}}`;
 }
 
 interface NodeHash {

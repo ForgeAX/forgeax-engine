@@ -126,11 +126,18 @@ export function splineIKPlugin(
           if (!result.ok) report(entity, result.error);
         };
         const retire = (entity: EntityHandle, binding: Binding) => {
-          // Native Scene cleanup may precede this child contribution's detach.
-          // A surviving complete chain still receives its base; never write stale handles.
           if (binding.solver.joints.every((joint) => world.hasComponent(joint, Transform)))
             restore(entity, binding);
         };
+        const dropBinding = (entity: EntityHandle) => {
+          const previous = bindings.get(entity);
+          if (previous) retire(entity, previous);
+          bindings.delete(entity);
+        };
+        const curveMatrix = (curve: Curve, path: EntityHandle) =>
+          curve.pose.matrices[
+            curve.pose.indices.get(path) as number
+          ] as (typeof curve.pose.matrices)[number];
         const prepare = (entity: EntityHandle, matrix: Mat4) => {
           const result = preparePath(world.get(entity, Path).unwrap(), matrix);
           if (!result.ok)
@@ -164,15 +171,11 @@ export function splineIKPlugin(
               const configUpAxis = read.getFieldValue(entity, SplineIK, 'upAxis') as number;
               live.add(entity);
               if (!configEnabled) {
-                const previous = bindings.get(entity);
-                if (previous) retire(entity, previous);
-                bindings.delete(entity);
+                dropBinding(entity);
                 continue;
               }
               if (configRoot === ENTITY_NULL_RAW || configTip === ENTITY_NULL_RAW) {
-                const previous = bindings.get(entity);
-                if (previous) retire(entity, previous);
-                bindings.delete(entity);
+                dropBinding(entity);
                 report(
                   entity,
                   new SplineIKError('spline-ik-invalid', {
@@ -189,8 +192,7 @@ export function splineIKPlugin(
                   binding.forward !== configForwardAxis ||
                   binding.up !== configUpAxis)
               ) {
-                retire(entity, binding);
-                bindings.delete(entity);
+                dropBinding(entity);
                 binding = undefined;
               }
               if (!binding) {
@@ -301,9 +303,7 @@ export function splineIKPlugin(
                   dirty.delete(configPath);
                 } else {
                   curve.pose.read();
-                  const matrix = curve.pose.matrices[
-                    curve.pose.indices.get(configPath) as number
-                  ] as (typeof curve.pose.matrices)[number];
+                  const matrix = curveMatrix(curve, configPath);
                   let changed = dirty.has(configPath);
                   for (let i = 0; i < 12; i++) if (matrix[i] !== curve.linear[i]) changed = true;
                   if (changed) {
@@ -313,9 +313,7 @@ export function splineIKPlugin(
                   }
                 }
                 used.add(configPath);
-                const matrix = curve.pose.matrices[
-                  curve.pose.indices.get(configPath) as number
-                ] as (typeof curve.pose.matrices)[number];
+                const matrix = curveMatrix(curve, configPath);
                 binding.solver
                   .solve(curve.prepared, {
                     origin: matrix.subarray(12, 15),

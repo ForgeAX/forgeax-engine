@@ -22,11 +22,23 @@ import {
   worldAccelerationTableWords,
 } from './world-acceleration-coverage';
 
-/** Static triangle geometry of one `geometryId`; positions are object-space float32x3. */
+/** Static or dynamic triangle geometry of one `geometryId`; positions are object-space float32x3. */
 export interface WorldAccelerationGeometry {
   readonly geometryId: number;
   readonly positions: Float32Array;
   readonly indices?: Uint16Array | Uint32Array | undefined;
+  /** When true, builds the BLAS with `updateMode: 'refit'` so `refitGeometry` can update vertices in place. */
+  readonly dynamic?: boolean | undefined;
+  /** Optional object-space bounding sphere `[cx, cy, cz, radius]` for view distance/solid-angle TLAS culling. */
+  readonly boundingSphere?: readonly [number, number, number, number] | undefined;
+}
+
+/** Optional view-driven TLAS distance / solid-angle culling policy. */
+export interface WorldAccelerationViewCulling {
+  readonly origin: readonly [number, number, number];
+  readonly maxDistance: number;
+  /** Minimum projected solid angle (`radius / distance`); instances below this threshold leave the TLAS. */
+  readonly minSolidAngle?: number | undefined;
 }
 
 /** One traced instance: `transform` is the engine's column-major affine mat4. */
@@ -50,6 +62,8 @@ interface WorldAccelerationBudget {
   readonly maxTriangles: number;
   /** BLAS builds admitted per `update`; later geometries wait and their instances stay out. */
   readonly maxBlasBuildsPerFrame: number;
+  /** Optional per-frame triangle cap for BLAS streaming (at least one queued BLAS is always admitted). */
+  readonly maxBlasTrianglesPerFrame?: number | undefined;
 }
 
 /**
@@ -136,6 +150,10 @@ export interface WorldAcceleration {
   ): Result<void, RayReferenceError>;
   /** Replace one owned instance's transform; its BLAS and row stay. */
   move(instanceId: number, transform: ArrayLike<number>): Result<void, RayReferenceError>;
+  /** Update vertex positions of a `dynamic` geometry in place and schedule a BLAS refit. */
+  refitGeometry(geometryId: number, positions: Float32Array): Result<void, RayReferenceError>;
+  /** Set or clear optional view-driven distance / solid-angle TLAS culling. */
+  setViewCulling(culling: WorldAccelerationViewCulling | undefined): void;
   /** Replace only accepted material qualification; geometry and BLAS remain shared. */
   setCoverage(
     instanceId: number,
@@ -157,14 +175,17 @@ export interface WorldAcceleration {
 
 interface Resident {
   readonly blas: Blas;
+  readonly vertexBuffer: Buffer;
+  readonly indexBuffer: Buffer;
   readonly buffers: readonly Buffer[];
 }
 
 interface GeometryEntry {
-  readonly geometry: WorldAccelerationGeometry;
+  geometry: WorldAccelerationGeometry;
   readonly indices: Uint32Array;
   readonly faces: IndexRun;
   readonly bytes: number;
+  readonly dynamic: boolean;
   refs: number;
   resident: Resident | undefined;
   /** Waiting instances (by id) that join the TLAS once the BLAS is resident. */
@@ -174,10 +195,11 @@ interface GeometryEntry {
 interface OwnedInstance {
   readonly geometryId: number;
   mask: number;
-  transform: number[];
-  previousTransform: number[] | undefined;
-  /** 1-based TLAS row (its `customIndex`), or 0 while waiting for the BLAS. */
+  transform: Float32Array;
+  previousTransform: Float32Array | undefined;
+  /** 1-based TLAS row (its `customIndex`), or 0 while waiting for the BLAS or culled. */
   row: number;
+  culled: boolean;
   coverage: WorldAccelerationCoverage;
 }
 
@@ -392,6 +414,71 @@ export function tlasTransform(transform: ArrayLike<number>): number[] {
   ];
 }
 
+const TRANSFORM_SCRATCH = new Float32Array(12);
+const TRANSFORM_OFFSETS = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14] as const;
+
+function packTlasTransform(src: ArrayLike<number>, dst: Float32Array): boolean {
+  for (let i = 0; i < 12; i++) {
+    const v = src[TRANSFORM_OFFSETS[i] as number] ?? NaN;
+    if (!Number.isFinite(v)) return false;
+    dst[i] = v;
+  }
+  return true;
+}
+
+function sameTransform(a: ArrayLike<number>, b: ArrayLike<number>): boolean {
+  for (let i = 0; i < 12; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function atF32(a: Float32Array, index: number): number {
+  return a[index] as number;
+}
+
+function worldBoundingRadius(
+  transform: Float32Array,
+  sphere: readonly [number, number, number, number] | undefined,
+): number {
+  if (sphere === undefined || sphere[3] <= 0) return 0;
+  const sx = Math.hypot(atF32(transform, 0), atF32(transform, 4), atF32(transform, 8));
+  const sy = Math.hypot(atF32(transform, 1), atF32(transform, 5), atF32(transform, 9));
+  const sz = Math.hypot(atF32(transform, 2), atF32(transform, 6), atF32(transform, 10));
+  return sphere[3] * Math.max(sx, sy, sz);
+}
+
+function isInstanceCulled(
+  transform: Float32Array,
+  sphere: readonly [number, number, number, number] | undefined,
+  culling: WorldAccelerationViewCulling | undefined,
+): boolean {
+  if (culling === undefined) return false;
+  const cx = sphere !== undefined ? sphere[0] : 0;
+  const cy = sphere !== undefined ? sphere[1] : 0;
+  const cz = sphere !== undefined ? sphere[2] : 0;
+  const wx =
+    atF32(transform, 0) * cx +
+    atF32(transform, 1) * cy +
+    atF32(transform, 2) * cz +
+    atF32(transform, 3);
+  const wy =
+    atF32(transform, 4) * cx +
+    atF32(transform, 5) * cy +
+    atF32(transform, 6) * cz +
+    atF32(transform, 7);
+  const wz =
+    atF32(transform, 8) * cx +
+    atF32(transform, 9) * cy +
+    atF32(transform, 10) * cz +
+    atF32(transform, 11);
+  const dist = Math.hypot(wx - culling.origin[0], wy - culling.origin[1], wz - culling.origin[2]);
+  const radius = worldBoundingRadius(transform, sphere);
+  if (dist - radius > culling.maxDistance) return true;
+  const minAngle = culling.minSolidAngle ?? 0;
+  return minAngle > 0 && radius > 0 && dist > radius && radius / dist < minAngle;
+}
+
 export function createWorldAcceleration(
   device: RhiDevice,
   budget: WorldAccelerationBudget,
@@ -453,7 +540,7 @@ export function createWorldAcceleration(
   const motionStart = worldAccelerationMotionStart(budget.maxInstances, budget.maxTriangles);
   const motionRows = new Float32Array(table.buffer);
   const dirtyMotion = new Set<OwnedInstance>();
-  const encodedMotion = new Map<OwnedInstance, number[]>();
+  const encodedMotion = new Map<OwnedInstance, Float32Array>();
   const coverage = createWorldAccelerationCoverage(
     table,
     (budget.maxInstances + 1) * ROW_WORDS,
@@ -467,8 +554,12 @@ export function createWorldAcceleration(
   let uploadedPending = -1;
   let unknownPlacements = 0;
   let uploadedUnknown = -1;
+  let viewCulling: WorldAccelerationViewCulling | undefined;
+  const maxBlasTriangles = budget.maxBlasTrianglesPerFrame ?? Number.POSITIVE_INFINITY;
   /** Geometries whose BLAS is unbuilt, in reference order; released entries are skipped. */
   let queue: number[] = [];
+  /** Dynamic geometries queued for in-place BLAS refit on the next `update`. */
+  const refitQueue = new Set<number>();
   /** Released BLAS and face rows, retired with the next tracked submission. */
   let releasing: { readonly resident: Resident | undefined; readonly faces: IndexRun }[] = [];
   let inFlight: Promise<unknown> = Promise.resolve();
@@ -589,6 +680,7 @@ export function createWorldAcceleration(
       indices,
       faces: run,
       bytes: positions.byteLength + indices.byteLength,
+      dynamic: geometry.dynamic === true,
       refs: 0,
       resident: undefined,
       waiting: new Set(),
@@ -612,6 +704,7 @@ export function createWorldAcceleration(
     const positions = geometry.positions;
     const blas = device.createBlas({
       label: `world.blas.${geometry.geometryId}`,
+      ...(entry.dynamic ? { updateMode: 'refit' as const } : {}),
       geometries: [
         {
           vertexFormat: 'float32x3',
@@ -662,7 +755,12 @@ export function createWorldAcceleration(
       }
     }
     return ok({
-      resident: { blas: blas.value, buffers: [vertexBuffer.value, indexBuffer.value] },
+      resident: {
+        blas: blas.value,
+        vertexBuffer: vertexBuffer.value,
+        indexBuffer: indexBuffer.value,
+        buffers: [vertexBuffer.value, indexBuffer.value],
+      },
       build: {
         blas: blas.value,
         geometries: [
@@ -677,11 +775,86 @@ export function createWorldAcceleration(
     });
   };
 
-  const admitTransform = (transform: ArrayLike<number>): Result<number[], RayReferenceError> => {
-    const rows = tlasTransform(transform);
-    return rows.every(Number.isFinite)
+  const admitTransform = (
+    transform: ArrayLike<number>,
+  ): Result<Float32Array, RayReferenceError> => {
+    const rows = new Float32Array(12);
+    return packTlasTransform(transform, rows)
       ? ok(rows)
       : rayReferenceFailure('world acceleration requires finite instance transforms');
+  };
+
+  const syncInstanceVisibility = (id: number, instance: OwnedInstance, entry: GeometryEntry) => {
+    const culled = isInstanceCulled(instance.transform, entry.geometry.boundingSphere, viewCulling);
+    instance.culled = culled;
+    if (entry.resident === undefined) return;
+    if (culled && instance.row > 0) untrace(instance);
+    else if (!culled && instance.row === 0) trace(id, instance, entry);
+  };
+
+  const encodePendingRefits = (
+    builds: BlasBuildEntry[],
+  ): Result<{ readonly bytesBuilt: number; readonly bytesUploaded: number }, RhiError> => {
+    let bytesBuilt = 0;
+    let bytesUploaded = 0;
+    for (const geometryId of refitQueue) {
+      const entry = geometries.get(geometryId);
+      if (entry?.resident === undefined) continue;
+      const positions = entry.geometry.positions;
+      const normals = triangleFaceNormals(positions, entry.indices);
+      const wv = device.queue.writeBuffer(entry.resident.vertexBuffer, 0, positions);
+      if (!wv.ok) return wv;
+      const wn = device.queue.writeBuffer(gpu.normals, entry.faces.first * 16, normals);
+      if (!wn.ok) return wn;
+      builds.push({
+        blas: entry.resident.blas,
+        geometries: [
+          {
+            vertexBuffer: entry.resident.vertexBuffer,
+            vertexStride: 12,
+            index: { buffer: entry.resident.indexBuffer },
+          },
+        ],
+      });
+      bytesBuilt += positions.byteLength;
+      bytesUploaded += positions.byteLength + normals.byteLength;
+      tlasDirty = true;
+    }
+    refitQueue.clear();
+    return ok({ bytesBuilt, bytesUploaded });
+  };
+
+  const encodeQueuedBlasBuilds = (
+    builds: BlasBuildEntry[],
+  ): Result<
+    {
+      readonly built: GeometryEntry[];
+      readonly bytesBuilt: number;
+      readonly bytesUploaded: number;
+    },
+    RhiError
+  > => {
+    const built: GeometryEntry[] = [];
+    let bytesBuilt = 0;
+    let bytesUploaded = 0;
+    let trianglesBuilt = 0;
+    let consumed = 0;
+    for (; consumed < queue.length && builds.length < budget.maxBlasBuildsPerFrame; consumed++) {
+      const entry = geometries.get(queue[consumed] as number);
+      if (entry === undefined || entry.resident !== undefined) continue;
+      const triCount = entry.indices.length / 3;
+      if (builds.length > 0 && trianglesBuilt + triCount > maxBlasTriangles) break;
+      const made = build(entry);
+      if (!made.ok) return made;
+      entry.resident = made.value.resident;
+      builds.push(made.value.build);
+      built.push(entry);
+      trianglesBuilt += triCount;
+      bytesBuilt += entry.bytes;
+      bytesUploaded += made.value.bytes;
+    }
+    queue = consumed === queue.length ? [] : queue.slice(consumed);
+    return ok({ built, bytesBuilt, bytesUploaded });
   };
 
   const setCoverages = (changes: readonly WorldAccelerationCoverageChange[]) => {
@@ -748,8 +921,7 @@ export function createWorldAcceleration(
     for (const instance of motion) {
       const base = motionOffset(instance.row);
       const previous = instance.previousTransform;
-      const moved =
-        previous !== undefined && !previous.every((value, i) => value === instance.transform[i]);
+      const moved = previous !== undefined && !sameTransform(previous, instance.transform);
       if (moved) motionRows.set(previous, base);
       else motionRows.fill(0, base, base + 12);
       table[base + 12] = moved ? 2 : previous === undefined ? 0 : 1;
@@ -847,12 +1019,14 @@ export function createWorldAcceleration(
         transform: transform.value,
         previousTransform: undefined,
         row: 0,
+        culled: isInstanceCulled(transform.value, entry.geometry.boundingSphere, viewCulling),
         coverage: qualified.value,
       };
       if (next.coverage.mode !== 0) unknownPlacements++;
       owned.set(instance.instanceId, next);
-      if (entry.resident !== undefined) trace(instance.instanceId, next, entry);
-      else {
+      if (entry.resident !== undefined) {
+        if (!next.culled) trace(instance.instanceId, next, entry);
+      } else {
         entry.waiting.add(instance.instanceId);
         waiting++;
       }
@@ -865,38 +1039,54 @@ export function createWorldAcceleration(
     move(id, to) {
       const instance = owned.get(id);
       if (instance === undefined) return ok(undefined);
-      const transform = admitTransform(to);
-      if (!transform.ok) return transform;
-      if (!transform.value.every((value, i) => value === instance.transform[i]))
-        instance.transform = transform.value;
+      if (!packTlasTransform(to, TRANSFORM_SCRATCH))
+        return rayReferenceFailure('world acceleration requires finite instance transforms');
+      if (!sameTransform(TRANSFORM_SCRATCH, instance.transform)) {
+        if (encodedMotion.get(instance) === instance.transform) {
+          encodedMotion.set(instance, new Float32Array(instance.transform));
+        }
+        instance.transform.set(TRANSFORM_SCRATCH);
+      }
       const entry = geometries.get(instance.geometryId);
-      if (instance.row > 0 && entry !== undefined) writeRecord(instance.row, id, entry, instance);
+      if (entry !== undefined) {
+        const wasRow = instance.row;
+        syncInstanceVisibility(id, instance, entry);
+        if (wasRow > 0 && instance.row > 0) writeRecord(instance.row, id, entry, instance);
+      }
       return ok(undefined);
+    },
+    refitGeometry(geometryId, positions) {
+      const entry = geometries.get(geometryId);
+      if (entry === undefined) return ok(undefined);
+      if (!entry.dynamic)
+        return rayReferenceFailure('world acceleration refit requires a dynamic geometry');
+      if (positions.length !== entry.geometry.positions.length)
+        return rayReferenceFailure('world acceleration refit requires unchanged vertex count');
+      entry.geometry = { ...entry.geometry, positions };
+      if (entry.resident !== undefined) refitQueue.add(geometryId);
+      return ok(undefined);
+    },
+    setViewCulling(culling) {
+      viewCulling = culling;
+      for (const [id, instance] of owned) {
+        const entry = geometries.get(instance.geometryId);
+        if (entry !== undefined) syncInstanceVisibility(id, instance, entry);
+      }
     },
     remove: drop,
     update(encoder) {
       releaseOrphans();
       const builds: BlasBuildEntry[] = [];
-      let bytesBuilt = 0;
-      let bytesUploaded = 0;
-      const built: GeometryEntry[] = [];
-      let consumed = 0;
-      for (; consumed < queue.length && builds.length < budget.maxBlasBuildsPerFrame; consumed++) {
-        const entry = geometries.get(queue[consumed] as number);
-        if (entry === undefined || entry.resident !== undefined) continue;
-        const made = build(entry);
-        if (!made.ok) return made;
-        entry.resident = made.value.resident;
-        builds.push(made.value.build);
-        built.push(entry);
-        bytesBuilt += entry.bytes;
-        bytesUploaded += made.value.bytes;
-      }
-      queue = consumed === queue.length ? [] : queue.slice(consumed);
-      for (const entry of built) {
+      const queued = encodeQueuedBlasBuilds(builds);
+      if (!queued.ok) return queued;
+      const refitted = encodePendingRefits(builds);
+      if (!refitted.ok) return refitted;
+      let bytesBuilt = queued.value.bytesBuilt + refitted.value.bytesBuilt;
+      let bytesUploaded = queued.value.bytesUploaded + refitted.value.bytesUploaded;
+      for (const entry of queued.value.built) {
         for (const id of entry.waiting) {
           const instance = owned.get(id);
-          if (instance !== undefined) trace(id, instance, entry);
+          if (instance !== undefined && !instance.culled) trace(id, instance, entry);
         }
         waiting -= entry.waiting.size;
         entry.waiting.clear();
@@ -923,8 +1113,12 @@ export function createWorldAcceleration(
         bytesBuilt += traced.length * TLAS_INSTANCE_BYTES;
       }
       for (const instance of motion) {
-        if (instance.previousTransform !== instance.transform)
+        if (
+          instance.previousTransform === undefined ||
+          !sameTransform(instance.previousTransform, instance.transform)
+        ) {
           encodedMotion.set(instance, instance.transform);
+        }
       }
       dirtyMotion.clear();
       return ok({
@@ -940,7 +1134,11 @@ export function createWorldAcceleration(
     track(completed) {
       inFlight = completed;
       for (const [instance, transform] of encodedMotion) {
-        instance.previousTransform = transform;
+        if (instance.previousTransform === undefined) {
+          instance.previousTransform = new Float32Array(transform);
+        } else {
+          instance.previousTransform.set(transform);
+        }
         dirtyMotion.add(instance);
       }
       encodedMotion.clear();
@@ -985,6 +1183,7 @@ export function createWorldAcceleration(
       dirtyRows.clear();
       dirtyMotion.clear();
       encodedMotion.clear();
+      refitQueue.clear();
       uploadedPending = -1;
       uploadedUnknown = -1;
       coverage.recover();
@@ -1003,6 +1202,7 @@ export function createWorldAcceleration(
         if (released.resident !== undefined) destroyResident(released.resident);
       geometries.clear();
       owned.clear();
+      refitQueue.clear();
       releasing = [];
       destroyGpu(gpu);
     },

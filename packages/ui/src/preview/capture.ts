@@ -79,29 +79,35 @@ export interface UiPreviewCapture {
   readonly evidence: UiPreviewCaptureEvidence;
 }
 
-function notReady(unmet: readonly string[]): UiResult<never> {
-  const result = uiError('capture-not-ready', `capture readiness is unmet: ${unmet.join(', ')}`);
-  if (result.ok) return result;
-  return {
-    ok: false,
-    error: {
-      ...result.error,
-      detail: { message: result.error.detail.message, unmet },
-    } as Extract<UiError, { code: 'capture-not-ready' }>,
-  };
+function captureError<C extends 'capture-not-ready' | 'capture-failed'>(
+  code: C,
+  message: string,
+  extra: Record<string, unknown>,
+): UiResult<never> {
+  const result = uiError(code, message);
+  return result.ok
+    ? result
+    : {
+        ok: false,
+        error: { ...result.error, detail: { message, ...extra } } as Extract<UiError, { code: C }>,
+      };
 }
 
-function captureFailure(stage: string, message: string): UiResult<never> {
-  const result = uiError('capture-failed', message);
-  if (result.ok) return result;
-  return {
-    ok: false,
-    error: {
-      ...result.error,
-      detail: { message, stage },
-    } as Extract<UiError, { code: 'capture-failed' }>,
-  };
-}
+const notReady = (unmet: readonly string[]) =>
+  captureError('capture-not-ready', `capture readiness is unmet: ${unmet.join(', ')}`, { unmet });
+
+const captureFailure = (stage: string, message: string) =>
+  captureError('capture-failed', message, { stage });
+
+const READINESS_GATES = [
+  'viewport',
+  'deviceScale',
+  'fonts',
+  'resources',
+  'scenario',
+  'clock',
+] as const;
+const FAILURE_GATES = ['console', 'page', 'request'] as const;
 
 function errorMessage(value: unknown): string {
   return value instanceof Error ? value.message : String(value);
@@ -188,16 +194,10 @@ export async function captureUiPreview(
   } catch {
     return notReady(['clock']);
   }
-  const unmet: string[] = [];
-  if (!readiness.viewport) unmet.push('viewport');
-  if (!readiness.deviceScale) unmet.push('deviceScale');
-  if (!readiness.fonts) unmet.push('fonts');
-  if (!readiness.resources) unmet.push('resources');
-  if (!readiness.scenario) unmet.push('scenario');
-  if (!readiness.clock) unmet.push('clock');
-  if (readiness.failures.console.length > 0) unmet.push('console');
-  if (readiness.failures.page.length > 0) unmet.push('page');
-  if (readiness.failures.request.length > 0) unmet.push('request');
+  const unmet: string[] = [
+    ...READINESS_GATES.filter((gate) => !readiness[gate]),
+    ...FAILURE_GATES.filter((gate) => readiness.failures[gate].length > 0),
+  ];
   if (unmet.length > 0) return notReady(unmet);
   const png = await screenshotBytes(adapter.screenshot);
   if (!png.ok) return png;

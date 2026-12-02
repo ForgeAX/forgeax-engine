@@ -1,4 +1,4 @@
-import { defineComponent, defineSystem, type EntityHandle, type World } from '@forgeax/engine-ecs';
+import { defineComponent, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import type { RenderReadLease } from '@forgeax/engine-ecs/projection';
 import type { RecorderSession } from '@forgeax/engine-profiler';
 import { selectCaptureViewCamera } from '../capture/capture-view';
@@ -31,10 +31,17 @@ import {
 } from './render-views';
 import { RenderPrepare, renderSubmission } from './render-world';
 import { type RenderSceneAdoption, RenderSceneDelta, RenderSceneInput } from './scene-systems';
-import { readViewField, readViewState, requireViewField } from './view-field';
+import {
+  addSimpleSystem,
+  attachViewState,
+  readViewField,
+  readViewState,
+  requireViewState,
+  type ViewStateComponent,
+} from './view-field';
 import { adoptViewRecordAttempt } from './view-record-attempt';
 import { recordContext } from './view-record-context';
-import { ownerOf, type ViewSettlementOwner } from './view-settlement';
+import { requireViewOwner, type ViewSettlementOwner } from './view-settlement';
 
 /** System names other Render World systems order against. */
 export const RENDER_VIEW_RECORDERS_SYSTEM = 'render-view-recorders';
@@ -116,9 +123,7 @@ export function stageViewFrame(
   adoptViewRecordAttempt(world, entity);
   const frame = renderSubmission(world).frame;
   if (world.hasComponent(entity, ViewFrame)) {
-    const state = world
-      .resolveUniqueRef<ViewFrameState>(requireViewField(world, entity, ViewFrame, 'state'))
-      .unwrap();
+    const state = requireViewState<ViewFrameState>(world, entity, ViewFrame);
     state.frame = frame;
     state.opts = opts;
     state.mode = mode;
@@ -126,8 +131,18 @@ export function stageViewFrame(
     ViewFrameRecord.owned(world, state)?.reset();
     return;
   }
-  const state = world.allocUniqueRef('ViewFrame', new ViewFrameRecord(world, frame, opts, mode));
-  world.addComponent(entity, { component: ViewFrame, data: { state } }).unwrap();
+  attachViewState(world, entity, ViewFrame, new ViewFrameRecord(world, frame, opts, mode));
+}
+
+/** Read a view product only during the submission that prepared it. */
+export function currentViewState<T extends { readonly frame: number }>(
+  world: World,
+  entity: EntityHandle | undefined,
+  component: ViewStateComponent,
+): T | undefined {
+  const state = readViewState<T>(world, entity, component);
+  if (state === undefined) return undefined;
+  return state.frame === renderSubmission(world).frame ? state : undefined;
 }
 
 /** The view's frame staged for the current renderer frame; undefined when it does not record. */
@@ -135,9 +150,7 @@ export function viewFrameOf(
   world: World,
   entity: EntityHandle | undefined,
 ): ViewFrameState | undefined {
-  const state = readViewState<ViewFrameState>(world, entity, ViewFrame);
-  if (state === undefined) return undefined;
-  return state.frame === renderSubmission(world).frame ? state : undefined;
+  return currentViewState<ViewFrameState>(world, entity, ViewFrame);
 }
 
 /** The staged view's canonical composition and the resource scopes it records against. */
@@ -475,29 +488,22 @@ function prepareViewFrame(
  * recording recovers from (preparation barrier) or reports.
  */
 export function registerViewFrameSystem(world: World): void {
-  const systemToken1 = defineSystem({
-    sets: [RenderViewFrameOrder],
-    commands: 'none',
+  addSimpleSystem(world, RenderPrepare, {
+    set: RenderViewFrameOrder,
     name: RENDER_VIEW_FRAME_SYSTEM,
     after: [RenderScenePublishOrder],
     queries: [{ read: [ViewRecorder, ViewFrame] }],
-    fn: (world, [rows]) => {
-      if (!world.hasResource(RenderViewInput)) return;
-      const source = world.getResource(RenderViewInput);
-      const frame = renderSubmission(world).frame;
-
+    fn: (w, [rows]) => {
+      if (!w.hasResource(RenderViewInput)) return;
+      const source = w.getResource(RenderViewInput);
+      const frame = renderSubmission(w).frame;
       rows.forEach((row) => {
         const entity = row.entity;
-
-        const state = world
-          .resolveUniqueRef<ViewFrameState>(requireViewField(world, entity, ViewFrame, 'state'))
-          .unwrap();
+        const state = requireViewState<ViewFrameState>(w, entity, ViewFrame);
         if (state.frame !== frame) return;
-        const owner = ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state'));
-        state.result = prepareViewFrame(world, owner, entity, source, state);
+        state.result = prepareViewFrame(w, requireViewOwner(w, entity), entity, source, state);
       });
-      world.getResource(RenderSceneDelta).localFrame = undefined;
+      w.getResource(RenderSceneDelta).localFrame = undefined;
     },
   });
-  world.addSystem(RenderPrepare, systemToken1).unwrap();
 }

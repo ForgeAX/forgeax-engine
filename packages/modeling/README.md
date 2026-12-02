@@ -60,6 +60,24 @@ export default definePack({
 });
 ```
 
+## Modeling kernel initialization
+
+`box`, `plane`, `polygon`, `loopCut`, `flip`, `orient`, `markRole`, `markFloat`, `markSeam`, `markSharp`,
+`markCrease` and `uv.project` use a single Rust implementation through WASM. Remaining
+operators still honor their existing backend selection.
+
+Node authoring and ScriptablePack Workers load the packaged WASM on the first
+operation that needs it. In browser authoring or a browser Worker, prepare the
+kernel before running synchronous modeling operations.
+
+```ts
+import { loadModelingKernel, model } from '@forgeax/engine/modeling';
+
+await loadModelingKernel();
+const part = model();
+part.box({ size: [1, 0.25, 1] });
+```
+
 ## Build-time texture baking
 
 `bakeMaps` is the portable CPU path. Build hosts can pass an owned WebGPU device
@@ -139,13 +157,13 @@ Load only the file a task needs; each holds the full contract of its capability.
 | Shrinkwrap, layers, strands (hair cards), spherize, soft selection, knife | [artist-editing](reference/artist-editing.md) | [tunic](examples/tunic/) |
 | Voxels, simplification, low poly, remeshing | [voxels-remesh](reference/voxels-remesh.md) | [joint-boot](examples/joint-boot/) |
 | UV projection, unwrap, pack, automatic UVs, trim sheets, baking, bake checks and thin-hole (grille) cutouts | [uv-bake](reference/uv-bake.md) | [wheel-uv](examples/wheel-uv/), [armor-bake](examples/armor-bake/), [thin-vent](examples/thin-vent/) |
-| Procedural materials, textures, text, delivery mips | [materials](reference/materials.md) | [body-panels](examples/body-panels/) |
+| Procedural materials, textures, text, delivery mips; surface composition from baked maps, masks and layers (`composeSurface`) | [materials](reference/materials.md) | [body-panels](examples/body-panels/) |
 | Rigs, joints, limits, mimic, poses, paths, interference, skin weights | [rig](reference/rig.md) | [limb-choreography](examples/limb-choreography/), [transforming-limb](examples/transforming-limb/) |
 | Design drawings, contours, three-view blockouts, hidden lines, sheets, exploded views | [drawings](reference/drawings.md) | [body-blockout](examples/body-blockout/), [sheet-bracket](examples/sheet-bracket/) |
 | Exact B-rep shapes: `model({ exact })`, `brep.*` ops, `fromShape`, face selectors, `shapeSurfaces`, `validate`/`measure`/`tessellate` | [exact](reference/exact.md) | none yet |
 | Validation, effect assertions, determinism, journal and regeneration checks, surface deviation, sheet-forming and BOM reports, gate evidence | [validation](reference/validation.md) | [feature-bracket](examples/feature-bracket/) |
 | Export normals, `finish`, performance tiers, `MeshJob` cooking, reuse across Packs | [export](reference/export.md) | [joint-boot](examples/joint-boot/), [actuator](examples/actuator/) |
-| Delivery: `deliverAsset` from an exact source to a budgeted quad output (LODs, bake, atlas, byte budget) | [export](reference/export.md) and [game-asset-pipeline](knowledge/game-asset-pipeline.md) | [hero-asset](examples/hero-asset/) |
+| Delivery: `deliverAsset` from an exact source to a budgeted quad output (LODs, bake, atlas, byte budget) | [game-asset-pipeline](knowledge/game-asset-pipeline.md); types and refusals in `src/deliver.ts` | [hero-asset](examples/hero-asset/) |
 | The whole tool set at a glance: 122 tools with state (done or not), API, a drawing and a real render each | [tool-library](reference/tool-library.md) | [crate](examples/crate/) |
 | `forgeax model *` commands, inspection, overlays, budgets | [tools](reference/tools.md) | [crate](examples/crate/) |
 | Holding a render to a reference image: compare, feature microscope, turntable gate, correction-loop stop rule, level-by-part acceptance table | [tools](reference/tools.md) and [validation](reference/validation.md#visual-feedback-against-a-reference-image) | [crate](examples/crate/) |
@@ -235,11 +253,14 @@ measured drift and the one surviving mutation are recorded in `knowledge/notes/`
 
 ### Paired Engine CI
 
-Modeling PRs normally validate against Engine `main`. A change that needs a
-matching Engine candidate may declare `Engine-Revision: <full commit SHA>` in
-the PR body. CI checks out that exact revision from a branch of the Engine
-repository and installs its workspace with the frozen lockfile. Omit the
-declaration when Engine `main` contains the paired inputs.
+Modeling PRs normally validate against Engine `main`. To avoid bidirectional
+merge deadlocks when `@forgeax/modeling-kernel` adds new exports or methods,
+keep `packages/modeling` compilable against Engine `main` by routing newly added
+kernel capabilities through `src/kernel-capabilities.ts` (structural types plus
+runtime feature detection with a TypeScript fallback or explicit
+`model-capability-unavailable` error). Only declare `Engine-Revision: <full commit SHA>`
+when a change genuinely cannot compile or test against Engine `main`, and omit
+it once Engine `main` contains the paired inputs.
 
 ## Not in this version
 

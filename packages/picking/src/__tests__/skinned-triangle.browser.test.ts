@@ -17,7 +17,10 @@ it('matches live Browser WebGPU skin pixels to exact picks and fresh RHI replay'
   document.body.append(surface);
   const recorder = attachRecorder(webgpu).unwrap();
   const host = renderValue(
-    await constructRuntimeRendererHost(canvas, { rhi: recorder.backend.rhi }),
+    await constructRuntimeRendererHost(canvas, {
+      rhi: recorder.backend.rhi,
+      surfaceAlphaMode: 'premultiplied',
+    }),
   );
   const directory = 'artifacts/skinned-triangle-picking/browser';
   const save = async (name: string, bytes: Uint8Array) => {

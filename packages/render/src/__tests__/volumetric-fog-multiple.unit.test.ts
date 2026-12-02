@@ -66,10 +66,11 @@ describe('independent local volumetric fog owners', () => {
     expect(result.ok && result.value.status === 'available' && result.value.fogs.length).toBe(1);
     expect(extractVolumetricFog([])).toEqual({ ok: true, value: { status: 'off' } });
   });
-  it('rejects overflow explicitly instead of dropping visible owners', () => {
-    const result = extractVolumetricFog(Array.from({ length: 12 }, () => fog));
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.error.code).toBe('volume-owner-conflict');
+  it('keeps the budgeted owners over budget and reports the skipped ones', () => {
+    const result = extractVolumetricFog(Array.from({ length: 12 }, () => fog)).unwrap();
+    expect(result.status === 'available' && result.fogs.length).toBe(11);
+    if (result.status === 'available')
+      expect(result.budget?.code).toBe('volume-owner-budget-exceeded');
   });
   it('rejects unknown sampling modes in untyped input', () => {
     const result = extractVolumetricFog([

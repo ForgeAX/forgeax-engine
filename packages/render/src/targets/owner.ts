@@ -1,7 +1,11 @@
 import type { RenderError } from '../errors/render';
-import { RenderTargetOperationFailedError, RenderTargetStateInvalidError } from '../errors/render';
 import type { RenderResult } from '../render-contract';
-import type { RenderTarget, RenderTargetDescriptor } from './contracts';
+import {
+  invalidTargetState,
+  type RenderTarget,
+  type RenderTargetDescriptor,
+  targetOperationFailed,
+} from './contracts';
 
 type RenderTargetOwnerState = 'uninitialized' | 'candidate' | 'active' | 'rebuilding' | 'destroyed';
 
@@ -53,46 +57,39 @@ interface TargetState {
   retiredGenerations: Set<number>;
 }
 
-function frozenDescriptor(descriptor: RenderTargetDescriptor): RenderTargetDescriptor {
-  return Object.freeze({ ...descriptor });
-}
+const frozenDescriptor = (descriptor: RenderTargetDescriptor): RenderTargetDescriptor =>
+  Object.freeze({ ...descriptor });
 
-function invalid(
+const invalid = (
   operation: 'inspect' | 'resize' | 'source' | 'readback' | 'destroy',
   reason: 'foreign-renderer' | 'destroyed' | 'uninitialized' | 'generation-mismatch',
   state: RenderTargetOwnerState,
   generation: number,
-): RenderResult<never, RenderError> {
-  return {
-    ok: false,
-    error: new RenderTargetStateInvalidError({ operation, reason, state, generation }),
-  };
-}
-
-function token(): RenderTarget {
-  return Object.freeze({}) as RenderTarget;
-}
+) => invalidTargetState({ operation, reason, state, generation });
 
 export function createRenderTargetOwner(options: RenderTargetOwnerOptions): RenderTargetOwner {
   const targets = new WeakMap<object, TargetState>();
-  const requireTarget = (
+  const OK_VOID: RenderResult<void, RenderError> = { ok: true, value: undefined };
+  const mismatch = (state: TargetState) =>
+    invalid('resize', 'generation-mismatch', state.state, state.generation);
+  const withTarget = <T>(
     target: RenderTarget,
     operation: 'inspect' | 'resize' | 'source' | 'readback' | 'destroy',
-  ): RenderResult<TargetState, RenderError> => {
+    run: (state: TargetState) => RenderResult<T, RenderError>,
+    allowDestroyed = false,
+  ): RenderResult<T, RenderError> => {
     const state = targets.get(target as object);
     if (state === undefined) return invalid(operation, 'foreign-renderer', 'destroyed', 0);
-    if (state.rendererId !== options.rendererId) {
+    if (state.rendererId !== options.rendererId)
       return invalid(operation, 'foreign-renderer', state.state, state.generation);
-    }
-    if (state.state === 'destroyed') {
+    if (!allowDestroyed && state.state === 'destroyed')
       return invalid(operation, 'destroyed', state.state, state.generation);
-    }
-    return { ok: true, value: state };
+    return run(state);
   };
 
   return {
     create(descriptor) {
-      const target = token();
+      const target = Object.freeze({}) as RenderTarget;
       targets.set(target as object, {
         target,
         rendererId: options.rendererId,
@@ -105,104 +102,80 @@ export function createRenderTargetOwner(options: RenderTargetOwnerOptions): Rend
       });
       return { ok: true, value: target };
     },
-    stage(target, descriptor) {
-      const found = requireTarget(target, 'resize');
-      if (!found.ok) return found;
-      const state = found.value;
-      if (state.state === 'rebuilding') {
-        return invalid('resize', 'generation-mismatch', state.state, state.generation);
-      }
-      if (state.state !== 'candidate')
-        state.candidateBaseState = state.state === 'active' ? 'active' : 'uninitialized';
-      const candidate = Object.freeze({
-        generation: Math.max(options.getGeneration(), state.generation),
-        descriptor: frozenDescriptor(descriptor ?? state.descriptor),
-      });
-      state.candidate = candidate;
-      state.state = 'candidate';
-      return { ok: true, value: candidate };
-    },
-    promote(target, generation) {
-      const found = requireTarget(target, 'resize');
-      if (!found.ok) return found;
-      const state = found.value;
-      if (state.candidate?.generation !== generation) {
-        return invalid('resize', 'generation-mismatch', state.state, state.generation);
-      }
-      state.descriptor = state.candidate.descriptor;
-      state.generation = generation;
-      state.candidate = undefined;
-      state.state = 'active';
-      return { ok: true, value: undefined };
-    },
-    rejectCandidate(target, generation, stage) {
-      const found = requireTarget(target, 'resize');
-      if (!found.ok) return found;
-      const state = found.value;
-      if (state.candidate?.generation !== generation) {
-        return invalid('resize', 'generation-mismatch', state.state, state.generation);
-      }
-      state.candidate = undefined;
-      state.state = state.candidateBaseState;
-      return {
-        ok: false,
-        error: new RenderTargetOperationFailedError({
+    stage: (target, descriptor) =>
+      withTarget<RenderTargetPhysicalCandidate>(target, 'resize', (state) => {
+        if (state.state === 'rebuilding') return mismatch(state);
+        if (state.state !== 'candidate')
+          state.candidateBaseState = state.state === 'active' ? 'active' : 'uninitialized';
+        const candidate = Object.freeze({
+          generation: Math.max(options.getGeneration(), state.generation),
+          descriptor: frozenDescriptor(descriptor ?? state.descriptor),
+        });
+        state.candidate = candidate;
+        state.state = 'candidate';
+        return { ok: true, value: candidate };
+      }),
+    promote: (target, generation) =>
+      withTarget(target, 'resize', (state) => {
+        if (state.candidate?.generation !== generation) return mismatch(state);
+        state.descriptor = state.candidate.descriptor;
+        state.generation = generation;
+        state.candidate = undefined;
+        state.state = 'active';
+        return OK_VOID;
+      }),
+    rejectCandidate: (target, generation, stage) =>
+      withTarget(target, 'resize', (state) => {
+        if (state.candidate?.generation !== generation) return mismatch(state);
+        state.candidate = undefined;
+        state.state = state.candidateBaseState;
+        return targetOperationFailed({
           operation: 'resize',
           stage,
           generation,
           cause: new Error(`candidate ${generation} failed during ${stage}`),
           recovery: state.state === 'uninitialized' ? 'retry' : 'retain-last-known-good',
-        }),
-      };
-    },
-    beginRecovery(target, generation) {
-      const found = requireTarget(target, 'resize');
-      if (!found.ok) return found;
-      const state = found.value;
-      if (
-        state.state === 'rebuilding' ||
-        generation <= Math.max(state.generation, state.candidate?.generation ?? 0)
-      ) {
-        return invalid('resize', 'generation-mismatch', state.state, state.generation);
-      }
-      state.generation = generation;
-      state.descriptor = state.candidate?.descriptor ?? state.descriptor;
-      state.candidate = undefined;
-      state.state = 'rebuilding';
-      return { ok: true, value: undefined };
-    },
-    finishRecovery(target) {
-      const found = requireTarget(target, 'resize');
-      if (!found.ok) return found;
-      const state = found.value;
-      if (state.state !== 'rebuilding') {
-        return invalid('resize', 'generation-mismatch', state.state, state.generation);
-      }
-      state.state = 'uninitialized';
-      return { ok: true, value: undefined };
-    },
-    retire(target, generation) {
-      const found = requireTarget(target, 'destroy');
-      if (!found.ok) return found;
-      found.value.retiredGenerations.add(generation);
-      return { ok: true, value: undefined };
-    },
-    destroy(target) {
-      const state = targets.get(target as object);
-      if (state === undefined) return invalid('destroy', 'foreign-renderer', 'destroyed', 0);
-      if (state.rendererId !== options.rendererId) {
-        return invalid('destroy', 'foreign-renderer', state.state, state.generation);
-      }
-      if (state.state === 'destroyed') return { ok: true, value: undefined };
-      state.candidate = undefined;
-      state.state = 'destroyed';
-      return { ok: true, value: undefined };
-    },
-    inspect(target) {
-      const found = requireTarget(target, 'inspect');
-      if (!found.ok) return found;
-      const state = found.value;
-      return {
+        });
+      }),
+    beginRecovery: (target, generation) =>
+      withTarget(target, 'resize', (state) => {
+        if (
+          state.state === 'rebuilding' ||
+          generation <= Math.max(state.generation, state.candidate?.generation ?? 0)
+        )
+          return mismatch(state);
+        state.generation = generation;
+        state.descriptor = state.candidate?.descriptor ?? state.descriptor;
+        state.candidate = undefined;
+        state.state = 'rebuilding';
+        return OK_VOID;
+      }),
+    finishRecovery: (target) =>
+      withTarget(target, 'resize', (state) => {
+        if (state.state !== 'rebuilding') return mismatch(state);
+        state.state = 'uninitialized';
+        return OK_VOID;
+      }),
+    retire: (target, generation) =>
+      withTarget(target, 'destroy', (state) => {
+        state.retiredGenerations.add(generation);
+        return OK_VOID;
+      }),
+    destroy: (target) =>
+      withTarget(
+        target,
+        'destroy',
+        (state) => {
+          if (state.state !== 'destroyed') {
+            state.candidate = undefined;
+            state.state = 'destroyed';
+          }
+          return OK_VOID;
+        },
+        true,
+      ),
+    inspect: (target) =>
+      withTarget(target, 'inspect', (state) => ({
         ok: true,
         value: Object.freeze({
           token: state.target,
@@ -211,7 +184,6 @@ export function createRenderTargetOwner(options: RenderTargetOwnerOptions): Rend
           descriptor: state.descriptor,
           ...(state.candidate === undefined ? {} : { candidate: state.candidate }),
         }),
-      };
-    },
+      })),
   };
 }

@@ -1,4 +1,4 @@
-import { defineComponent, defineSystem, type EntityHandle, type World } from '@forgeax/engine-ecs';
+import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { makeZeroCameraFallbackSnapshot } from '../record/frame-snapshot';
 import type { RenderSystemInternals } from '../record/render-context';
 import {
@@ -16,25 +16,26 @@ import { viewLightsOf } from './render-lights';
 import { ViewRecorder } from './render-views';
 import { RenderPrepare, renderSubmission, renderWorldFor } from './render-world';
 import { viewStandardLightingOf } from './standard-lighting-systems';
-import { readViewField, readViewState, requireViewField } from './view-field';
-import { stagedViewInputs, ViewFrame, type ViewFrameState } from './view-frame-systems';
+import {
+  defineViewStateComponent,
+  registerViewOutcomeSystem,
+  requireViewState,
+  SKIP_VIEW_OUTCOME,
+  type ViewFrameOutcome,
+} from './view-field';
+import {
+  currentViewState,
+  stagedViewInputs,
+  ViewFrame,
+  type ViewFrameState,
+} from './view-frame-systems';
 import { recordContext } from './view-record-context';
-import { ownerOf, type ViewSettlementOwner } from './view-settlement';
+import { requireViewOwner, type ViewSettlementOwner } from './view-settlement';
 
 export type { ViewTopology, ViewTopologyFailureCode, ViewTopologyOutcome };
 
-/*
- * Per-view graph-topology inputs. `render-view-topology` (RenderPrepare) is
- * the only owner of a Render World view's shadow map size, terrain receivers,
- * cloud shadow projection, analytic fog activity and volumetric fog
- * projection. It stores a frame-stamped outcome; a failed step is data with a
- * closed code, never a thrown system error. Recording and graph compile read
- * the stored topology.
- */
-
 export const RENDER_VIEW_TOPOLOGY_SYSTEM = 'render-view-topology';
 
-/** Plan the staged view's topology inputs; never throws. */
 function prepareViewTopology(
   world: World,
   entity: EntityHandle,
@@ -56,14 +57,12 @@ function prepareViewTopology(
       cause: new Error('A view plans topology after render-cascade-fit'),
     };
   const { internals } = owner;
-  // Display media (volumes, cloud layers) never enter a capture view's raw scene.
   const displayMedia = mode !== 'capture' && recordContext(internals).captureView === undefined;
   return planViewTopology({
     internals,
     frameState: owner.frameState,
     world: resourceWorld,
     sourceScope: resourceWorld,
-    // No Camera records the internal fallback snapshot, as recording does.
     camera: cameras[0] ?? makeZeroCameraFallbackSnapshot(),
     lights,
     sourceRenderables:
@@ -75,32 +74,16 @@ function prepareViewTopology(
   });
 }
 
-interface ViewTopologyState {
-  frame: number;
-  outcome: ViewTopologyOutcome;
-}
+export const ViewTopologyInputs = defineViewStateComponent('ViewTopologyInputs');
 
-/** A recording view's RenderPrepare topology; written only by `render-view-topology`. */
-export const ViewTopologyInputs = defineComponent('ViewTopologyInputs', {
-  state: 'unique<ViewTopologyInputs>',
-});
-
-/** The view's topology planned this renderer frame; undefined when the system did not run for it. */
 export function viewTopologyOf(
   world: World,
   entity: EntityHandle | undefined,
 ): ViewTopologyOutcome | undefined {
-  const state = readViewState<ViewTopologyState>(world, entity, ViewTopologyInputs);
-  if (state === undefined) return undefined;
-  return state.frame === renderSubmission(world).frame ? state.outcome : undefined;
+  return currentViewState<ViewFrameOutcome<ViewTopologyOutcome>>(world, entity, ViewTopologyInputs)
+    ?.outcome;
 }
 
-/**
- * The topology this recording compiles and draws with. A Render World view
- * takes what `render-view-topology` planned and rethrows a stored failure
- * inside its own record recovery; a direct recorder outside a Render World
- * view plans through the same `planViewTopology` owner.
- */
 export function consumeViewTopology(
   internals: RenderSystemInternals,
   direct: () => ViewTopologyOutcome,
@@ -115,55 +98,20 @@ export function consumeViewTopology(
   return outcome.topology;
 }
 
-/**
- * Register `render-view-topology` (RenderPrepare): each staged view whose
- * frame resolved and whose Standard lighting was admitted plans its topology
- * inputs. A failure is stored with its closed code; the view's recording
- * rethrows it.
- */
 export function registerViewTopologySystem(world: World): void {
-  const systemToken1 = defineSystem({
-    sets: [RenderViewTopologyOrder],
-    commands: 'none',
+  registerViewOutcomeSystem<ViewTopologyOutcome, 'ViewTopologyInputs'>(world, {
+    schedule: RenderPrepare,
     name: RENDER_VIEW_TOPOLOGY_SYSTEM,
+    set: RenderViewTopologyOrder,
     after: [RenderViewFrameOrder, RenderStandardLightingOrder],
-    queries: [{ read: [ViewRecorder, ViewFrame], optional: [ViewTopologyInputs] }],
-    fn: (world, [rows]) => {
-      const frame = renderSubmission(world).frame;
-      const first: { entity: EntityHandle; state: ViewTopologyState }[] = [];
-
-      rows.forEach((row) => {
-        const entity = row.entity;
-
-        const staged = world
-          .resolveUniqueRef<ViewFrameState>(requireViewField(world, entity, ViewFrame, 'state'))
-          .unwrap();
-        if (staged.frame !== frame || staged.result?.ok !== true) return;
-        if (viewStandardLightingOf(world, entity)?.kind !== 'prepared') return;
-        const outcome = prepareViewTopology(
-          world,
-          entity,
-          staged,
-          ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state')),
-        );
-        const stored = readViewField(world, entity, ViewTopologyInputs, 'state');
-        if (stored === undefined) {
-          first.push({ entity: entity, state: { frame, outcome } });
-          return;
-        }
-        const state = world.resolveUniqueRef<ViewTopologyState>(stored).unwrap();
-        state.frame = frame;
-        state.outcome = outcome;
-      });
-      // A view's first topology attaches its component after the iteration.
-      for (const { entity, state } of first)
-        world
-          .addComponent(entity, {
-            component: ViewTopologyInputs,
-            data: { state: world.allocUniqueRef('ViewTopologyInputs', state) },
-          })
-          .unwrap();
+    read: [ViewRecorder, ViewFrame],
+    component: ViewTopologyInputs,
+    frameOf: (w) => renderSubmission(w).frame,
+    evaluate: (w, entity, frame) => {
+      const staged = requireViewState<ViewFrameState>(w, entity, ViewFrame);
+      if (staged.frame !== frame || staged.result?.ok !== true) return SKIP_VIEW_OUTCOME;
+      if (viewStandardLightingOf(w, entity)?.kind !== 'prepared') return SKIP_VIEW_OUTCOME;
+      return prepareViewTopology(w, entity, staged, requireViewOwner(w, entity));
     },
   });
-  world.addSystem(RenderPrepare, systemToken1).unwrap();
 }

@@ -137,7 +137,8 @@ fn encodeGrade(linear: vec3<f32>, alpha: f32, input: FullscreenOutput) -> vec4<f
     return vec4<f32>(ditherUnorm8(encoded.rgb, input.position.xy), encoded.a);
   }
   if (output.policy.w != 0u) {
-    encoded = unpack4x8unorm(pack4x8unorm(encoded));
+    // Match the UNORM8 store/load boundary on GLSL ES 3.00 as well.
+    encoded = floor(clamp(encoded, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0 + 0.5) / 255.0;
     encoded = vec4<f32>(finishNoise(encoded.rgb, input.position.xy), encoded.a);
   }
   if (output.bloom.w != 0.0) {

@@ -74,115 +74,89 @@ interface EntryMetadata {
   readonly integrity: EntryIntegrity;
 }
 
-function digest(value: string | Uint8Array): string {
-  return createHash('sha256').update(value).digest('hex');
-}
-
-function artifactFile(key: string): string {
-  if (/^[A-Za-z0-9._-]+$/.test(key)) return key;
-  return Buffer.from(key, 'utf8').toString('base64url');
-}
-
-function validateKey(key: string): void {
-  if (!/^[a-f0-9]{64}$/.test(key)) {
-    throw new DdcStoreError({ code: 'ddc-entry-invalid', detail: `invalid semantic key: ${key}` });
-  }
-}
-
-function errorCode(error: unknown): string | undefined {
-  if (error !== null && typeof error === 'object' && 'code' in error) {
-    const code = (error as { readonly code?: unknown }).code;
-    return typeof code === 'string' ? code : undefined;
-  }
-  return undefined;
-}
-
-function sortedArtifacts(entry: Pick<DdcEntry, 'artifacts'>): readonly [string, DdcArtifact][] {
-  return Object.entries(entry.artifacts).sort(([left], [right]) => left.localeCompare(right));
-}
+const rmDir = (path: string) => rm(path, { recursive: true, force: true });
+const digest = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
+const artifactFile = (key: string) =>
+  /^[A-Za-z0-9._-]+$/.test(key) ? key : Buffer.from(key, 'utf8').toString('base64url');
+const invalidEntry = (detail: string) => new DdcStoreError({ code: 'ddc-entry-invalid', detail });
+const validateKey = (key: string) => {
+  if (!/^[a-f0-9]{64}$/.test(key)) throw invalidEntry(`invalid semantic key: ${key}`);
+};
+const errorCode = (error: unknown): string | undefined => {
+  const code = (error as { readonly code?: unknown } | null)?.code;
+  return typeof code === 'string' ? code : undefined;
+};
+const sortedArtifacts = (entry: Pick<DdcEntry, 'artifacts'>) =>
+  Object.entries(entry.artifacts).sort(([a], [b]) => a.localeCompare(b));
+const mapArtifacts = <T>(
+  entry: Pick<DdcEntry, 'artifacts'>,
+  project: (artifact: DdcArtifact, key: string) => T,
+): Record<string, T> =>
+  Object.fromEntries(
+    sortedArtifacts(entry).map(([key, artifact]) => [key, project(artifact, key)]),
+  );
 
 /** The one output identity shared by receipt validation and DDC publication. */
-export function ddcOutputDigest(
+export const ddcOutputDigest = (
   entry: Pick<DdcEntry, 'guid' | 'payload' | 'refs' | 'artifacts'>,
-): string {
-  return `sha256:${canonicalDdcDigest(outputShape(entry))}`;
-}
+): string => `sha256:${canonicalDdcDigest(outputShape(entry))}`;
 
-function outputShape(entry: Pick<DdcEntry, 'guid' | 'payload' | 'refs' | 'artifacts'>) {
-  return {
-    guid: entry.guid,
-    payload: entry.payload,
-    refs: entry.refs,
-    artifacts: Object.fromEntries(
-      sortedArtifacts(entry).map(([key, artifact]) => [
-        key,
-        {
-          mediaType: artifact.mediaType,
-          bytes: artifact.bytes,
-        },
-      ]),
-    ),
-  };
-}
+const outputShape = ({
+  guid,
+  payload,
+  refs,
+  artifacts,
+}: Pick<DdcEntry, 'guid' | 'payload' | 'refs' | 'artifacts'>) => ({
+  guid,
+  payload,
+  refs,
+  artifacts: mapArtifacts({ artifacts }, ({ mediaType, bytes }) => ({ mediaType, bytes })),
+});
 
 function existingResult(
   existing: Pick<DdcEntry, 'key' | 'guid' | 'receipt'>,
   candidate: Pick<DdcEntry, 'key' | 'guid' | 'receipt'>,
   key: string,
 ): PublishDdcEntryResult {
-  const { publicationGeneration: _existingGeneration, ...existingReceipt } = existing.receipt;
-  const { publicationGeneration: _candidateGeneration, ...candidateReceipt } = candidate.receipt;
-  const sameImmutableContent =
-    existing.key === candidate.key &&
+  const { publicationGeneration: _a, ...er } = existing.receipt;
+  const { publicationGeneration: _b, ...cr } = candidate.receipt;
+  return existing.key === candidate.key &&
     existing.guid === candidate.guid &&
-    // Both entries passed readDirectory's complete content/integrity validation.
     existing.receipt.outputDigest === candidate.receipt.outputDigest &&
-    canonicalDdcJson(existingReceipt) === canonicalDdcJson(candidateReceipt);
-  return sameImmutableContent ? { result: 'existing', key } : { result: 'conflict', key };
+    canonicalDdcJson(er) === canonicalDdcJson(cr)
+    ? { result: 'existing', key }
+    : { result: 'conflict', key };
 }
 
-function entryShape(entry: DdcEntry): Record<string, unknown> {
-  return {
-    key: entry.key,
-    guid: entry.guid,
-    payload: entry.payload,
-    refs: entry.refs,
-    receipt: entry.receipt,
-    artifacts: Object.fromEntries(
-      sortedArtifacts(entry).map(([key, artifact]) => [
-        key,
-        { mediaType: artifact.mediaType, byteLength: artifact.bytes.byteLength },
-      ]),
-    ),
-  };
-}
+const entryShape = ({ key, guid, payload, refs, receipt, artifacts }: DdcEntry) => ({
+  key,
+  guid,
+  payload,
+  refs,
+  receipt,
+  artifacts: mapArtifacts({ artifacts }, ({ mediaType, bytes }) => ({
+    mediaType,
+    byteLength: bytes.byteLength,
+  })),
+});
 
-function integrityFor(
+const integrityFor = (
   entry: DdcEntry,
   readback: Pick<EntryIntegrity, 'payload' | 'entry'>,
-): EntryIntegrity {
-  const artifacts = Object.fromEntries(
-    sortedArtifacts(entry).map(([key, artifact]) => [
-      key,
-      {
-        mediaType: artifact.mediaType,
-        byteLength: artifact.bytes.byteLength,
-        digest: digest(artifact.bytes),
-      },
-    ]),
-  );
-  return {
-    payload: readback.payload,
-    refs: canonicalDdcDigest(entry.refs),
-    receipt: canonicalDdcDigest(entry.receipt),
-    artifacts,
-    entry: readback.entry,
-  };
-}
+): EntryIntegrity => ({
+  payload: readback.payload,
+  refs: canonicalDdcDigest(entry.refs),
+  receipt: canonicalDdcDigest(entry.receipt),
+  artifacts: mapArtifacts(entry, ({ mediaType, bytes }) => ({
+    mediaType,
+    byteLength: bytes.byteLength,
+    digest: digest(bytes),
+  })),
+  entry: readback.entry,
+});
 
-async function readJson<T>(path: string): Promise<T> {
-  return JSON.parse(await readFile(path, 'utf8')) as T;
-}
+const readJson = async <T>(path: string): Promise<T> =>
+  JSON.parse(await readFile(path, 'utf8')) as T;
 
 async function readEntryMetadata(path: string): Promise<EntryMetadata> {
   try {
@@ -218,12 +192,10 @@ function captureEntry(entry: DdcEntryInput): {
   readonly canonicalPayload: boolean;
 } {
   const { key, guid } = entry;
-  const artifacts = Object.fromEntries(
-    sortedArtifacts(entry).map(([name, artifact]) => [
-      name,
-      { mediaType: artifact.mediaType, bytes: new Uint8Array(artifact.bytes) },
-    ]),
-  );
+  const artifacts = mapArtifacts(entry, ({ mediaType, bytes }) => ({
+    mediaType,
+    bytes: new Uint8Array(bytes),
+  }));
   const captured = captureCanonicalDdcJson(entry.payload);
   const payloadJson = captured.json;
   const payload: unknown = JSON.parse(payloadJson);
@@ -259,12 +231,8 @@ export class DdcEntryStore {
     const captured = captureEntry(input);
     let entry = captured.entry;
     validateKey(entry.key);
-    if (entry.receipt?.key !== entry.key || entry.receipt.guid !== entry.guid) {
-      throw new DdcStoreError({
-        code: 'ddc-entry-invalid',
-        detail: 'receipt identity does not match entry',
-      });
-    }
+    if (entry.receipt?.key !== entry.key || entry.receipt.guid !== entry.guid)
+      throw invalidEntry('receipt identity does not match entry');
     // Canonical text and private buffers were captured synchronously above.
     // Do not traverse that same payload again or require producers to hash it first.
     let output: string;
@@ -279,22 +247,14 @@ export class DdcEntryStore {
         { payload: entry.payload, output: outputShape(entry), entry: entryShape(entry) },
         captured.payloadJson,
       );
-      if (checked.payload !== digest(captured.payloadJson)) {
-        throw new DdcStoreError({
-          code: 'ddc-entry-invalid',
-          detail: 'captured payload text is not canonical',
-        });
-      }
+      if (checked.payload !== digest(captured.payloadJson))
+        throw invalidEntry('captured payload text is not canonical');
       output = checked.output;
     }
     if (captured.deriveOutputDigest) {
       entry = { ...entry, receipt: { ...entry.receipt, outputDigest: `sha256:${output}` } };
-    } else if (entry.receipt.outputDigest !== `sha256:${output}`) {
-      throw new DdcStoreError({
-        code: 'ddc-entry-invalid',
-        detail: 'receipt output digest does not match entry',
-      });
-    }
+    } else if (entry.receipt.outputDigest !== `sha256:${output}`)
+      throw invalidEntry('receipt output digest does not match entry');
     const readback = {
       payload: digest(captured.payloadJson),
       output,
@@ -311,33 +271,34 @@ export class DdcEntryStore {
     const target = join(this.entries, entry.key);
     const { receipt } = (await readEntryMetadata(target).catch(() => undefined)) ?? {};
     if (
-      receipt !== null &&
+      receipt &&
       typeof receipt === 'object' &&
       existingResult({ key: receipt.key, guid: receipt.guid, receipt }, entry, entry.key).result ===
         'existing'
-    ) {
+    )
       return {
         key: entry.key,
         path: target,
         existing: { key: entry.key, guid: entry.guid, receipt: entry.receipt },
       };
-    }
     const path = join(this.staging, `${entry.key}-${randomUUID()}`);
     try {
       await mkdir(join(path, 'artifacts'), { recursive: true });
       await writeFile(join(path, 'payload.json'), captured.payloadJson);
       for (const [key, artifact] of sortedArtifacts(entry))
         await writeFile(join(path, 'artifacts', `${artifactFile(key)}.bin`), artifact.bytes);
-      const metadata: EntryMetadata = {
-        schemaVersion: 'forgeax-ddc-entry/2',
-        refs: entry.refs,
-        receipt: entry.receipt,
-        integrity: integrityFor(entry, readback),
-      };
-      await writeFile(join(path, 'entry.json'), canonicalDdcJson(metadata));
+      await writeFile(
+        join(path, 'entry.json'),
+        canonicalDdcJson({
+          schemaVersion: 'forgeax-ddc-entry/2',
+          refs: entry.refs,
+          receipt: entry.receipt,
+          integrity: integrityFor(entry, readback),
+        } satisfies EntryMetadata),
+      );
       return { key: entry.key, path };
     } catch (error) {
-      await rm(path, { recursive: true, force: true }).catch(() => {});
+      await rmDir(path).catch(() => {});
       throw error;
     }
   }
@@ -350,16 +311,13 @@ export class DdcEntryStore {
   /** Lifecycle calls this directly; no caller-supplied validation token is accepted. */
   public async publishForCommit(staged: StagedDdcEntry): Promise<DdcEntry | null> {
     const published = await this.publishValidated(staged);
-    if (published.result === 'conflict') {
+    if (published.result === 'conflict')
       throw new DdcStoreError({
         code: 'ddc-entry-conflict',
         detail: `immutable DDC entry ${published.key} conflicts with the staged candidate`,
         expected: 'the existing DDC entry to have the same validated output',
         actual: { key: published.key },
       });
-    }
-    // A cold rename gets its destination readback. An existing destination has
-    // just passed that exact read; carry it directly to the lifecycle fence.
     return published.result === 'published'
       ? this.readDirectory(join(this.entries, staged.key), false)
       : published.entry;
@@ -376,17 +334,16 @@ export class DdcEntryStore {
     }
     const candidate = await this.readDirectory(staged.path, true);
     await mkdir(this.entries, { recursive: true });
-    const useExisting = async (): Promise<PublishDdcEntryResult & { readonly entry: DdcEntry }> => {
+    const useExisting = async () => {
       const existing = await this.readDirectory(target, false);
-      await rm(staged.path, { recursive: true, force: true });
+      await rmDir(staged.path);
       return { ...existingResult(existing, candidate, staged.key), entry: existing };
     };
     try {
       await stat(target);
       return useExisting();
     } catch (error) {
-      if (error instanceof DdcStoreError) throw error;
-      if (errorCode(error) !== 'ENOENT') throw error;
+      if (error instanceof DdcStoreError || errorCode(error) !== 'ENOENT') throw error;
     }
     try {
       await rename(staged.path, target);
@@ -394,23 +351,18 @@ export class DdcEntryStore {
     } catch (error) {
       const code = errorCode(error);
       if (process.platform === 'win32' && code === 'EPERM') {
-        // Windows reports a concurrently published directory as EPERM. Keep
-        // genuine permission failures unless that destination now exists.
-        const existing = await stat(target).catch(() => null);
-        if (!existing?.isDirectory()) throw error;
+        if (!(await stat(target).catch(() => null))?.isDirectory()) throw error;
       } else if (!['EEXIST', 'ENOTEMPTY', 'EISDIR'].includes(code ?? '')) throw error;
       return useExisting();
     }
   }
 
   public async discard(staged: StagedDdcEntry): Promise<void> {
-    if (staged.existing !== undefined) return;
-    await rm(staged.path, { recursive: true, force: true });
+    if (staged.existing === undefined) await rmDir(staged.path);
   }
 
   public async write(entry: DdcEntry): Promise<PublishDdcEntryResult> {
-    const staged = await this.stage(entry);
-    return this.publish(staged);
+    return this.publish(await this.stage(entry));
   }
 
   public async read(key: string): Promise<DdcEntry | null> {
@@ -437,9 +389,6 @@ export class DdcEntryStore {
       if (
         receipt.key !== key ||
         typeof receipt.guid !== 'string' ||
-        // The normal writer stores canonical JSON. Matching its byte digest
-        // needs no second graph traversal; equivalent noncanonical JSON keeps
-        // the semantic fallback. Full entry admission remains at publication.
         (digest(payloadJson) !== integrity.payload &&
           canonicalDdcDigest(payload) !== integrity.payload) ||
         canonicalDdcDigest(receipt) !== integrity.receipt
@@ -452,8 +401,7 @@ export class DdcEntryStore {
   }
 
   public async listKeys(): Promise<readonly string[]> {
-    const entries = await readdir(this.entries, { withFileTypes: true }).catch(() => []);
-    return entries
+    return (await readdir(this.entries, { withFileTypes: true }).catch(() => []))
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)
       .sort();
@@ -473,26 +421,25 @@ export class DdcEntryStore {
   > {
     try {
       validateKey(key);
+      const dir = join(this.entries, key);
       try {
-        await stat(join(this.entries, key));
+        await stat(dir);
       } catch (error) {
         if (errorCode(error) === 'ENOENT') return { ok: true, value: null };
         throw error;
       }
       try {
-        return { ok: true, value: await this.readDirectory(join(this.entries, key), false) };
+        return { ok: true, value: await this.readDirectory(dir, false) };
       } catch (error) {
-        if (error instanceof DdcStoreError && error.code === 'ddc-entry-incomplete') {
+        if (error instanceof DdcStoreError && error.code === 'ddc-entry-incomplete')
           return { ok: true, value: null };
-        }
         throw error;
       }
     } catch (error) {
-      const normalized =
-        error instanceof DdcStoreError
-          ? error
-          : new DdcStoreError({ code: 'ddc-entry-invalid', detail: 'entry is unreadable' });
-      return { ok: false, error: normalized };
+      return {
+        ok: false,
+        error: error instanceof DdcStoreError ? error : invalidEntry('entry is unreadable'),
+      };
     }
   }
 
@@ -523,28 +470,16 @@ export class DdcEntryStore {
         { payload, output: outputShape(entry), entry: entryShape(entry) },
         payloadJson,
       );
-      const outputDigest = `sha256:${readback.output}`;
-      if (entry.receipt.outputDigest !== outputDigest) {
-        throw new DdcStoreError({
-          code: 'ddc-entry-invalid',
-          detail: 'receipt output digest does not match entry',
-        });
-      }
-      const actual = integrityFor(entry, readback);
-      if (canonicalDdcJson(actual) !== canonicalDdcJson(integrity)) {
-        throw new DdcStoreError({ code: 'ddc-entry-invalid', detail: 'entry integrity mismatch' });
-      }
+      if (entry.receipt.outputDigest !== `sha256:${readback.output}`)
+        throw invalidEntry('receipt output digest does not match entry');
+      if (canonicalDdcJson(integrityFor(entry, readback)) !== canonicalDdcJson(integrity))
+        throw invalidEntry('entry integrity mismatch');
       return entry;
     } catch (error) {
-      if (incompleteIsError) {
-        if (error instanceof DdcStoreError) throw error;
-        throw new DdcStoreError({
-          code: 'ddc-entry-incomplete',
-          detail: 'staged entry is incomplete',
-        });
-      }
       if (error instanceof DdcStoreError) throw error;
-      throw new DdcStoreError({ code: 'ddc-entry-invalid', detail: 'entry is unreadable' });
+      throw incompleteIsError
+        ? new DdcStoreError({ code: 'ddc-entry-incomplete', detail: 'staged entry is incomplete' })
+        : invalidEntry('entry is unreadable');
     }
   }
 }

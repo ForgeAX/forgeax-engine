@@ -1332,9 +1332,13 @@ it('routes capture results once, cancels the remote request, and settles it on r
     },
     () => {},
   );
-  await source.start(canvas);
+  const starting = source.start(canvas);
   const worker = CreditWorker.current;
   try {
+    const beforeReady = source.captureFrame();
+    expect(worker.controls.some((message) => message.kind === 'capture')).toBe(false);
+    expect(await beforeReady).toMatchObject({ ok: false, error: { code: 'capture-unavailable' } });
+    await starting;
     const first = source.captureFrame();
     expect((await source.captureFrame()).ok).toBe(false);
     const request = worker.controls.at(-1);

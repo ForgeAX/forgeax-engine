@@ -30,16 +30,8 @@ export interface FbxRawDocument {
   readonly meshes?: readonly FbxRawMesh[];
 }
 
-// feat-20260629-multi-uv-set-support m1-w6: TEXCOORD key prefix for attribute
-// naming. Used by both parse-mesh (de-index path) and to-asset-pack (consumer).
 const TEXCOORD_PREFIX = 'TEXCOORD_';
 
-// FBX maps positions per control-point but normals / UVs per polygon-vertex
-// (per index corner). When an attribute's element count equals the index count
-// (and not the position count), it is corner-mapped and must be de-indexed:
-// expand to one vertex per corner so positions / normals / uvs stay parallel
-// (the layout buildMeshAsset and the engine vertex buffer assume). A glTF-style
-// mesh (attributes already per-vertex) skips this path untouched.
 function isCornerMapped(
   attrLen: number,
   components: number,
@@ -67,91 +59,87 @@ function expandAttribute(
   return output;
 }
 
+type MorphLike = {
+  readonly position?: ArrayLike<number>;
+  readonly normal?: ArrayLike<number>;
+  readonly tangent?: ArrayLike<number>;
+};
+
+function mapMorphTarget(
+  target: MorphLike,
+  transform: (
+    key: 'position' | 'normal' | 'tangent',
+    values: ArrayLike<number>,
+    components: number,
+  ) => Float32Array,
+): MorphTarget {
+  const out: { position?: Float32Array; normal?: Float32Array; tangent?: Float32Array } = {};
+  for (const [key, components] of MORPH_COMPONENTS) {
+    const values = target[key];
+    if (values !== undefined) out[key] = transform(key, values, components);
+  }
+  return out;
+}
+
+function parseMorphTargets(raw: FbxRawMesh, posCount: number): MorphTarget[] {
+  const rawTargets = raw.morphTargets ?? [];
+  let attrCount = 0;
+  for (const target of rawTargets) {
+    const count = (target.position ? 1 : 0) + (target.normal ? 1 : 0) + (target.tangent ? 1 : 0);
+    if (count === 0) {
+      throw new Error('fbx-morph-invalid: every target must contain POSITION, NORMAL, or TANGENT');
+    }
+    attrCount += count;
+  }
+  if (rawTargets.length > MORPH_MAX_TARGETS || attrCount > MORPH_MAX_ATTRIBUTES) {
+    throw new Error('fbx-morph-invalid: morph target or attribute limit exceeded');
+  }
+  if (raw.morphWeights !== undefined && raw.morphWeights.length !== rawTargets.length) {
+    throw new Error('fbx-morph-invalid: default weight count does not match target count');
+  }
+  return rawTargets.map((target) =>
+    mapMorphTarget(target, (key, values, components) => {
+      if (values.length !== posCount * components) {
+        throw new Error(`fbx-morph-invalid: ${key} length does not match vertex count`);
+      }
+      return new Float32Array(values);
+    }),
+  );
+}
+
 export function parseMesh(raw: FbxRawMesh, sourceIndex: number): MeshPod {
   const rawIndices = raw.indices && raw.indices.length > 0 ? raw.indices : undefined;
   const posCount = raw.vertices.length / 3;
   const idxCount = rawIndices?.length ?? 0;
   const normal = raw.attributes.NORMAL;
-  const rawMorphTargets = raw.morphTargets ?? [];
-  const morphAttributeCount = rawMorphTargets.reduce(
-    (count, target) =>
-      count + (target.position ? 1 : 0) + (target.normal ? 1 : 0) + (target.tangent ? 1 : 0),
-    0,
-  );
-  if (rawMorphTargets.length > MORPH_MAX_TARGETS || morphAttributeCount > MORPH_MAX_ATTRIBUTES) {
-    throw new Error('fbx-morph-invalid: morph target or attribute limit exceeded');
-  }
-  if (
-    rawMorphTargets.some(
-      (target) =>
-        target.position === undefined &&
-        target.normal === undefined &&
-        target.tangent === undefined,
-    )
-  ) {
-    throw new Error('fbx-morph-invalid: every target must contain POSITION, NORMAL, or TANGENT');
-  }
-  let morphTargets = rawMorphTargets.map((target): MorphTarget => {
-    const out: {
-      position?: Float32Array;
-      normal?: Float32Array;
-      tangent?: Float32Array;
-    } = {};
-    for (const [key, components] of MORPH_COMPONENTS) {
-      const values = target[key];
-      if (values === undefined) continue;
-      if (values.length !== posCount * components) {
-        throw new Error(`fbx-morph-invalid: ${key} length does not match vertex count`);
-      }
-      out[key] = new Float32Array(values);
-    }
-    return out;
-  });
-  if (raw.morphWeights !== undefined && raw.morphWeights.length !== morphTargets.length) {
-    throw new Error('fbx-morph-invalid: default weight count does not match target count');
-  }
+  let morphTargets = parseMorphTargets(raw, posCount);
 
-  // Determine if any attribute is corner-mapped (NORMAL or any TEXCOORD_n).
   const normalCorner = normal !== undefined && isCornerMapped(normal.length, 3, posCount, idxCount);
-  const uvCornerMap = new Map<string, boolean>();
-  for (const key of Object.keys(raw.attributes)) {
-    if (key.startsWith(TEXCOORD_PREFIX)) {
-      const arr = raw.attributes[key];
-      if (arr !== undefined && isCornerMapped(arr.length, 2, posCount, idxCount)) {
-        uvCornerMap.set(key, true);
-      }
-    }
+  const uvEntries: [string, number[], boolean][] = [];
+  let anyUvCorner = false;
+  for (const [key, arr] of Object.entries(raw.attributes)) {
+    if (!key.startsWith(TEXCOORD_PREFIX)) continue;
+    const corner = isCornerMapped(arr.length, 2, posCount, idxCount);
+    if (corner) anyUvCorner = true;
+    uvEntries.push([key, arr, corner]);
   }
-  const hasAnyCorner = normalCorner || uvCornerMap.size > 0;
 
   let vertices: Float32Array;
   let indices: Uint16Array | Uint32Array | undefined;
   const attributes: Record<string, Float32Array> = {};
-  if (rawIndices !== undefined && hasAnyCorner) {
-    // Expand all channels into one corner domain; only NORMAL/TEXCOORD are
-    // admitted from corner-mapped source attributes on this path.
+  if (rawIndices !== undefined && (normalCorner || anyUvCorner)) {
     vertices = expandAttribute(raw.vertices, rawIndices, 3);
     if (normal !== undefined) {
       attributes.NORMAL = expandAttribute(normal, rawIndices, 3, normalCorner);
     }
-    for (const key of Object.keys(raw.attributes)) {
-      if (!key.startsWith(TEXCOORD_PREFIX)) continue;
-      attributes[key] = expandAttribute(
-        raw.attributes[key] ?? [],
-        rawIndices,
-        2,
-        uvCornerMap.has(key),
-      );
+    for (const [key, arr, corner] of uvEntries) {
+      attributes[key] = expandAttribute(arr, rawIndices, 2, corner);
     }
-    morphTargets = morphTargets.map((target): MorphTarget => {
-      const expanded: { position?: Float32Array; normal?: Float32Array; tangent?: Float32Array } =
-        {};
-      for (const [key, components] of MORPH_COMPONENTS) {
-        const values = target[key];
-        if (values !== undefined) expanded[key] = expandAttribute(values, rawIndices, components);
-      }
-      return expanded;
-    });
+    morphTargets = morphTargets.map((target) =>
+      mapMorphTarget(target, (_key, values, components) =>
+        expandAttribute(values, rawIndices, components),
+      ),
+    );
     indices = new Uint32Array(idxCount);
     for (let index = 0; index < idxCount; index++) indices[index] = index;
   } else {
@@ -162,24 +150,20 @@ export function parseMesh(raw: FbxRawMesh, sourceIndex: number): MeshPod {
     }
   }
 
-  const indexCount = indices?.length ?? 0;
-
-  const submeshes = [
-    {
-      topology: 'triangle-list' as const,
-      indexOffset: 0,
-      indexCount,
-      vertexCount: vertices.length / 3,
-      materialIndex: raw.materialIndex >= 0 ? raw.materialIndex : null,
-    },
-  ];
-
   return {
     ...(raw.name !== undefined ? { name: raw.name } : {}),
     vertices,
     ...(indices ? { indices } : {}),
     attributes,
-    submeshes,
+    submeshes: [
+      {
+        topology: 'triangle-list',
+        indexOffset: 0,
+        indexCount: indices?.length ?? 0,
+        vertexCount: vertices.length / 3,
+        materialIndex: raw.materialIndex >= 0 ? raw.materialIndex : null,
+      },
+    ],
     sourceIndex,
     ...(morphTargets.length === 0 ? {} : { morphTargets }),
     ...(raw.morphWeights === undefined ? {} : { morphWeights: new Float32Array(raw.morphWeights) }),

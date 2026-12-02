@@ -54,11 +54,10 @@ export function getOrCreateDirectDfgLut(
 ): Result<DirectDfgLut, RhiError> {
   const stale = () =>
     err(
-      new RhiError({
-        code: 'rhi-not-available',
-        expected: 'a live DeviceScope for the current DFG texture device',
-        hint: 'prepare the material again in the recovered renderer generation',
-      }),
+      RhiError.unavailable(
+        'a live DeviceScope for the current DFG texture device',
+        'prepare the material again in the recovered renderer generation',
+      ),
     );
   if (!scope.isAlive()) return stale();
   const cached = luts.get(scope);
@@ -83,14 +82,9 @@ export function getOrCreateDirectDfgLut(
     return result;
   };
   // All RHI backends accept a 256-byte row stride. The GPU texture itself remains 1024 bytes.
-  const bytes = directDfgLutBytes();
-  const upload = new Uint8Array(256 * DIRECT_DFG_LUT_SIZE);
-  for (let row = 0; row < DIRECT_DFG_LUT_SIZE; row += 1) {
-    upload.set(bytes.subarray(row * 64, (row + 1) * 64), row * 256);
-  }
   const written = device.queue.writeTexture(
     { texture: texture.value },
-    upload,
+    directDfgLutBytes(256),
     { bytesPerRow: 256, rowsPerImage: DIRECT_DFG_LUT_SIZE },
     DIRECT_DFG_LUT_DESCRIPTOR.size,
   );

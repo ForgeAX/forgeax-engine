@@ -1,4 +1,4 @@
-// Allocation-explicit 3D matrix and mesh-packing helpers for KernelStandardSceneRenderer.
+// Allocation-explicit matrix and mesh packing for the unified RenderKernel pipeline.
 // Follows AGENTS.md required-output convention (never defaults `out = new Float32Array(...)`).
 
 /** Column-major WebGPU [0, 1] NDC perspective projection matrix. */
@@ -62,10 +62,21 @@ export function kernelMat4LookAt(
   zx /= len;
   zy /= len;
   zz /= len;
+  return writeViewBasis(eye, up, out, zx, zy, zz);
+}
+
+function writeViewBasis(
+  eye: readonly [number, number, number],
+  up: readonly [number, number, number],
+  out: Float32Array,
+  zx: number,
+  zy: number,
+  zz: number,
+): Float32Array {
   let xx = up[1] * zz - up[2] * zy;
   let xy = up[2] * zx - up[0] * zz;
   let xz = up[0] * zy - up[1] * zx;
-  len = Math.hypot(xx, xy, xz);
+  const len = Math.hypot(xx, xy, xz);
   if (len < 1e-6) {
     xx = 1;
     xy = 0;
@@ -132,7 +143,7 @@ export function kernelMat4Multiply(
   return out;
 }
 
-/** Column-major 4x4 matrix inversion (`out = inv(m)`). */
+/** Column-major 4x4 matrix inversion; a singular input writes identity to the first 16 elements. */
 export function kernelMat4Invert(m: ArrayLike<number>, out: Float32Array): Float32Array {
   const m00 = m[0] as number;
   const m01 = m[1] as number;
@@ -274,4 +285,244 @@ export function computeInterleavedBounds(
     if (z > maxZ) maxZ = z;
   }
   return { min: [minX, minY, minZ], max: [maxX, maxY, maxZ] };
+}
+
+const DESKTOP_VERTEX_STRIDE_FLOATS = 12;
+const DESKTOP_SKINNED_VERTEX_STRIDE_FLOATS = 20;
+
+function writeFallbackTangent(
+  nx: number,
+  ny: number,
+  nz: number,
+  out: Float32Array,
+  offset: number,
+  packedRows: boolean,
+  floatNormals: boolean,
+): void {
+  out[offset] = 1;
+  out[offset + 1] = 0;
+  out[offset + 2] = 0;
+  if (Math.abs(ny) < 0.99) {
+    // Every finite float32 square and their sum fit in a double, including subnormal inputs.
+    const squared = nz * nz + nx * nx;
+    const len = floatNormals && Number.isFinite(squared) ? Math.sqrt(squared) : Math.hypot(nz, -nx);
+    if (packedRows || len > 1e-6) {
+      const divisor = len || 1;
+      out[offset] = nz / divisor;
+      out[offset + 2] = -nx / divisor;
+    }
+  }
+  out[offset + 3] = 1;
+}
+
+// Both public array packers also accept borrowed component windows. Their offsets and
+// strides are expressed in elements of the underlying typed array.
+interface DesktopVertexChannel {
+  readonly data: ArrayLike<number>;
+  readonly offset: number;
+  readonly stride: number;
+  readonly count: number;
+}
+
+type DesktopVertexInput = ArrayLike<number> | DesktopVertexChannel;
+
+function vertexChannel(input: DesktopVertexInput, width: number): DesktopVertexChannel {
+  if ('length' in input)
+    return { data: input, offset: 0, stride: width, count: Math.floor(input.length / width) };
+  return input;
+}
+
+function writeBaseVertexAttributes(
+  out: Float32Array,
+  base: number,
+  index: number,
+  px: number,
+  py: number,
+  pz: number,
+  normals: DesktopVertexChannel | undefined,
+  uvs: DesktopVertexChannel | undefined,
+  tangents: DesktopVertexChannel | undefined,
+  packedRows: boolean,
+  floatNormals: boolean,
+): void {
+  let nx = 0;
+  let ny = 1;
+  let nz = 0;
+  if (normals !== undefined) {
+    const start = normals.offset + index * normals.stride;
+    nx = (normals.data[start + 0] as number | undefined) ?? 0;
+    ny = (normals.data[start + 1] as number | undefined) ?? 1;
+    nz = (normals.data[start + 2] as number | undefined) ?? 0;
+  }
+  let u = 0;
+  let v = 0;
+  if (uvs !== undefined) {
+    const start = uvs.offset + index * uvs.stride;
+    u = (uvs.data[start + 0] as number | undefined) ?? 0;
+    v = (uvs.data[start + 1] as number | undefined) ?? 0;
+  }
+  out[base + 0] = px;
+  out[base + 1] = py;
+  out[base + 2] = pz;
+  out[base + 3] = nx;
+  out[base + 4] = ny;
+  out[base + 5] = nz;
+  out[base + 6] = u;
+  out[base + 7] = v;
+  if (tangents !== undefined && index < tangents.count) {
+    const start = tangents.offset + index * tangents.stride;
+    out[base + 8] = tangents.data[start + 0] as number;
+    out[base + 9] = tangents.data[start + 1] as number;
+    out[base + 10] = tangents.data[start + 2] as number;
+    out[base + 11] = tangents.data[start + 3] as number;
+  } else {
+    writeFallbackTangent(nx, ny, nz, out, base + 8, packedRows, floatNormals);
+  }
+}
+
+function writeSkinnedVertexAttributes(
+  out: Float32Array,
+  base: number,
+  index: number,
+  skinIndices: DesktopVertexChannel | undefined,
+  skinWeights: DesktopVertexChannel | undefined,
+): void {
+  if (skinIndices !== undefined) {
+    const start = skinIndices.offset + index * skinIndices.stride;
+    out[base + 12] = (skinIndices.data[start + 0] as number | undefined) ?? 0;
+    out[base + 13] = (skinIndices.data[start + 1] as number | undefined) ?? 0;
+    out[base + 14] = (skinIndices.data[start + 2] as number | undefined) ?? 0;
+    out[base + 15] = (skinIndices.data[start + 3] as number | undefined) ?? 0;
+  } else {
+    out[base + 12] = 0;
+    out[base + 13] = 0;
+    out[base + 14] = 0;
+    out[base + 15] = 0;
+  }
+  let w0 = 1;
+  let w1 = 0;
+  let w2 = 0;
+  let w3 = 0;
+  if (skinWeights !== undefined) {
+    const start = skinWeights.offset + index * skinWeights.stride;
+    w0 = (skinWeights.data[start + 0] as number | undefined) ?? 1;
+    w1 = (skinWeights.data[start + 1] as number | undefined) ?? 0;
+    w2 = (skinWeights.data[start + 2] as number | undefined) ?? 0;
+    w3 = (skinWeights.data[start + 3] as number | undefined) ?? 0;
+  }
+  const wSum = w0 + w1 + w2 + w3;
+  if (wSum > 1e-6) {
+    out[base + 16] = w0 / wSum;
+    out[base + 17] = w1 / wSum;
+    out[base + 18] = w2 / wSum;
+    out[base + 19] = w3 / wSum;
+  } else {
+    out[base + 16] = 1;
+    out[base + 17] = 0;
+    out[base + 18] = 0;
+    out[base + 19] = 0;
+  }
+}
+
+function packDesktopChannels(
+  stride: number,
+  positionInput: DesktopVertexInput,
+  normalInput?: DesktopVertexInput,
+  uvInput?: DesktopVertexInput,
+  tangentInput?: DesktopVertexInput,
+  indexInput?: DesktopVertexInput,
+  weightInput?: DesktopVertexInput,
+) {
+  const packedRows = !('length' in positionInput);
+  const positions = vertexChannel(positionInput, 3);
+  const normals = normalInput === undefined ? undefined : vertexChannel(normalInput, 3);
+  const uvs = uvInput === undefined ? undefined : vertexChannel(uvInput, 2);
+  const tangents = tangentInput === undefined ? undefined : vertexChannel(tangentInput, 4);
+  const indices = indexInput === undefined ? undefined : vertexChannel(indexInput, 4);
+  const weights = weightInput === undefined ? undefined : vertexChannel(weightInput, 4);
+  const floatNormals = normals?.data instanceof Float32Array;
+  const vertexCount = positions.count;
+  const vertices = new Float32Array(vertexCount * stride);
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let minZ = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  let maxZ = Number.NEGATIVE_INFINITY;
+
+  for (let i = 0; i < vertexCount; i++) {
+    const start = positions.offset + i * positions.stride;
+    const px = positions.data[start + 0] as number;
+    const py = positions.data[start + 1] as number;
+    const pz = positions.data[start + 2] as number;
+    if (px < minX) minX = px;
+    if (py < minY) minY = py;
+    if (pz < minZ) minZ = pz;
+    if (px > maxX) maxX = px;
+    if (py > maxY) maxY = py;
+    if (pz > maxZ) maxZ = pz;
+
+    const base = i * stride;
+    writeBaseVertexAttributes(
+      vertices,
+      base,
+      i,
+      px,
+      py,
+      pz,
+      normals,
+      uvs,
+      tangents,
+      packedRows,
+      floatNormals,
+    );
+    if (stride === DESKTOP_SKINNED_VERTEX_STRIDE_FLOATS) {
+      writeSkinnedVertexAttributes(vertices, base, i, indices, weights);
+    }
+  }
+
+  if (vertexCount === 0) {
+    return { vertices, boundsMin: [0, 0, 0] as const, boundsMax: [0, 0, 0] as const };
+  }
+  return {
+    vertices,
+    boundsMin: [minX, minY, minZ] as const,
+    boundsMax: [maxX, maxY, maxZ] as const,
+  };
+}
+
+export function packKernelMeshChannels(
+  positions: DesktopVertexInput,
+  normals?: DesktopVertexInput | undefined,
+  uvs?: DesktopVertexInput | undefined,
+  tangents?: DesktopVertexInput | undefined,
+): {
+  readonly vertices: Float32Array;
+  readonly boundsMin: readonly [number, number, number];
+  readonly boundsMax: readonly [number, number, number];
+} {
+  return packDesktopChannels(DESKTOP_VERTEX_STRIDE_FLOATS, positions, normals, uvs, tangents);
+}
+
+export function packKernelSkinnedMeshChannels(
+  positions: DesktopVertexInput,
+  normals?: DesktopVertexInput | undefined,
+  uvs?: DesktopVertexInput | undefined,
+  tangents?: DesktopVertexInput | undefined,
+  skinIndices?: DesktopVertexInput | undefined,
+  skinWeights?: DesktopVertexInput | undefined,
+): {
+  readonly vertices: Float32Array;
+  readonly boundsMin: readonly [number, number, number];
+  readonly boundsMax: readonly [number, number, number];
+} {
+  return packDesktopChannels(
+    DESKTOP_SKINNED_VERTEX_STRIDE_FLOATS,
+    positions,
+    normals,
+    uvs,
+    tangents,
+    skinIndices,
+    skinWeights,
+  );
 }

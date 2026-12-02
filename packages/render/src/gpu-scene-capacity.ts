@@ -29,7 +29,7 @@ interface Target {
   binding: GpuSceneTableResource | undefined;
   readonly dirty: Set<number>;
   copied: number;
-  readonly privateRanges: Map<number, { start: number; end: number }[]>;
+  privateRanges?: Map<number, number[]>;
 }
 export interface CapacityTableDemand {
   readonly name: CapacityTable;
@@ -43,15 +43,13 @@ const COPY_BYTES = 64 * 1024;
 export class GpuSceneCapacityPreparation {
   private readonly targets: Target[] = [];
   private next = 0;
-  private published = false;
+  private preparation: 'open' | 'published' | 'failed' = 'open';
   private transferred = 0;
   private dirtyCursor = 0;
-  private preparationFailure: { readonly cause: unknown } | undefined;
   private uploaded = 0;
   private privateWriteBytes = 0;
   private busy = false;
-  private retiring = false;
-  private retired = false;
+  private retirement: 'retiring' | 'retired' | undefined;
   private failure: { readonly cause: unknown } | undefined;
 
   constructor(
@@ -66,23 +64,15 @@ export class GpuSceneCapacityPreparation {
   ) {}
 
   planTables(demands: readonly CapacityTableDemand[]): void {
-    if (this.demands !== undefined || this.retiring || this.retired) throw stale();
+    if (this.demands !== undefined || this.retirement !== undefined) throw stale();
     this.demands = demands;
   }
 
   inspect(): GpuSceneCapacityStatus {
     return {
-      phase: this.retired
-        ? 'retired'
-        : this.retiring
-          ? 'retiring'
-          : this.published
-            ? 'published'
-            : this.preparationFailure !== undefined || this.failure !== undefined
-              ? 'failed'
-              : this.copied()
-                ? 'current'
-                : 'copying',
+      phase:
+        this.retirement ??
+        (this.preparation !== 'open' ? this.preparation : this.copied() ? 'current' : 'copying'),
       tables: this.targets.length,
       transferredTables: this.transferred,
       reservedBytes: this.targets.reduce(
@@ -117,20 +107,13 @@ export class GpuSceneCapacityPreparation {
     return this.observe(false);
   }
   private observe(requireCopied: boolean): boolean {
-    if (
-      this.busy ||
-      this.retiring ||
-      this.retired ||
-      this.failure !== undefined ||
-      this.preparationFailure !== undefined
-    )
-      return false;
+    if (this.busy || this.retirement !== undefined || this.preparation === 'failed') return false;
     this.busy = true;
     try {
       return (
         this.live?.() === true &&
-        !this.retiring &&
-        (!requireCopied || this.published || this.copied())
+        this.retirement === undefined &&
+        (!requireCopied || this.preparation === 'published' || this.copied())
       );
     } finally {
       this.busy = false;
@@ -138,7 +121,7 @@ export class GpuSceneCapacityPreparation {
   }
   /** The existing Scene's writes notify only private copies, never another authority. */
   dirty(name: CapacityTable, offset: number, size: number): void {
-    if (this.published || this.retiring || this.retired || size === 0) return;
+    if (this.preparation === 'published' || this.retirement !== undefined || size === 0) return;
     const target = this.targets.find((value) => value.name === name);
     if (target === undefined) return;
     const end = Math.min(offset + size, target.bytes.byteLength);
@@ -146,24 +129,27 @@ export class GpuSceneCapacityPreparation {
       target.dirty.add(chunk);
   }
   invalidate(): void {
-    this.retiring = true;
+    this.retirement ??= 'retiring';
+  }
+
+  private isOpen(): boolean {
+    return !this.busy && this.retirement === undefined && this.preparation === 'open';
+  }
+
+  private finishRetirement(): void {
+    this.retireRows = this.descriptorBytes = this.source = this.live = undefined;
+    this.retirement = 'retired';
+    const done = this.finished;
+    this.finished = undefined;
+    done?.();
   }
 
   step(): Result<GpuSceneCapacityStatus, RhiError> {
-    if (
-      this.busy ||
-      this.retiring ||
-      this.retired ||
-      this.published ||
-      this.failure !== undefined ||
-      this.preparationFailure !== undefined
-    )
-      return err(stale());
     const demands = this.demands;
-    if (demands === undefined) return err(stale());
+    if (!this.isOpen() || demands === undefined) return err(stale());
     this.busy = true;
     try {
-      if (this.live?.() !== true || this.retiring || this.retired) return err(stale());
+      if (this.live?.() !== true || this.retirement !== undefined) return err(stale());
       const demand = demands[this.next];
       if (demand !== undefined) {
         const bytes = new Uint8Array(demand.bytes);
@@ -180,12 +166,11 @@ export class GpuSceneCapacityPreparation {
               binding: undefined,
               dirty: new Set(),
               copied: 0,
-              privateRanges: new Map(),
             });
           },
         );
         if (!created.ok) {
-          this.preparationFailure = { cause: created.error };
+          this.preparation = 'failed';
           return created;
         }
         const held = this.targets.at(-1);
@@ -197,9 +182,11 @@ export class GpuSceneCapacityPreparation {
           this.targets.find((value) => value.copied < value.bytes.byteLength) ?? this.nextDirty();
         if (target !== undefined) this.copy(target).unwrap();
       }
-      return this.live?.() === true && !this.retiring ? ok(this.inspect()) : err(stale());
+      return this.live?.() === true && this.retirement === undefined
+        ? ok(this.inspect())
+        : err(stale());
     } catch (cause) {
-      this.preparationFailure = { cause };
+      this.preparation = 'failed';
       throw cause;
     } finally {
       this.busy = false;
@@ -226,14 +213,17 @@ export class GpuSceneCapacityPreparation {
     const current = this.source(target.name);
     let start = offset;
     const baseline = (from: number, to: number) => {
-      target.bytes.fill(0, from, to);
-      if (from < current.byteLength)
-        target.bytes.set(current.subarray(from, Math.min(to, current.byteLength)), from);
+      if (from >= to) return;
+      const available = Math.min(to, current.byteLength);
+      if (from < available) target.bytes.set(current.subarray(from, available), from);
+      if (available < to) target.bytes.fill(0, Math.max(from, available), to);
     };
-    for (const range of target.privateRanges.get(chunk) ?? []) {
-      baseline(start, range.start);
-      start = range.end;
-    }
+    const ranges = target.privateRanges?.get(chunk);
+    if (ranges !== undefined)
+      for (let i = 0; i < ranges.length; i += 2) {
+        baseline(start, ranges[i] as number);
+        start = ranges[i + 1] as number;
+      }
     baseline(start, end);
     const write = writeGpuSceneTable(
       this.device,
@@ -274,34 +264,23 @@ export class GpuSceneCapacityPreparation {
 
   /** Give an abandoned private copy to the owning device's ordinary fenced retirement. */
   abandon(retire: (storage: GpuSceneTableStorage) => void): void {
-    if (this.busy || this.published || this.retireRows !== undefined) throw stale();
+    if (this.busy || this.preparation === 'published' || this.retireRows !== undefined)
+      throw stale();
     for (const target of this.targets) retire(target.resource);
     this.targets.length = 0;
-    this.source = this.live = this.descriptorBytes = undefined;
-    this.retired = true;
-    const done = this.finished;
-    this.finished = undefined;
-    done?.();
+    this.finishRetirement();
   }
 
   /** Encode owned private rows without changing active bytes; catch-up preserves these intervals. */
   writeRows(name: CapacityTable, offset: number, bytes: Uint8Array): Result<void, RhiError> {
-    if (
-      this.busy ||
-      this.published ||
-      this.retiring ||
-      this.retired ||
-      this.failure !== undefined ||
-      this.preparationFailure !== undefined
-    )
-      return err(stale());
+    if (!this.isOpen()) return err(stale());
     this.busy = true;
     try {
       const target = this.targets.find((value) => value.name === name);
       if (
         target === undefined ||
         this.live?.() !== true ||
-        this.retiring ||
+        this.retirement !== undefined ||
         !Number.isSafeInteger(offset) ||
         offset < 0 ||
         offset % target.stride !== 0 ||
@@ -314,7 +293,7 @@ export class GpuSceneCapacityPreparation {
       target.bytes.set(bytes, offset);
       this.protectRows(target, offset, offset + bytes.byteLength);
       this.privateWriteBytes += bytes.byteLength;
-      return this.live?.() === true && !this.retiring ? ok(undefined) : err(stale());
+      return this.live?.() === true && this.retirement === undefined ? ok(undefined) : err(stale());
     } finally {
       this.busy = false;
     }
@@ -324,20 +303,10 @@ export class GpuSceneCapacityPreparation {
     for (let at = offset; at < end; ) {
       const chunk = Math.floor(at / COPY_BYTES);
       const stop = Math.min(end, (chunk + 1) * COPY_BYTES);
-      const ranges = target.privateRanges.get(chunk) ?? [];
-      let index = 0;
-      while (index < ranges.length && (ranges[index]?.end ?? 0) < at) index++;
-      let start = at,
-        finish = stop;
-      while (index < ranges.length && (ranges[index]?.start ?? Infinity) <= finish) {
-        const range = ranges.splice(index, 1)[0];
-        if (range !== undefined) {
-          start = Math.min(start, range.start);
-          finish = Math.max(finish, range.end);
-        }
-      }
-      ranges.splice(index, 0, { start, end: finish });
-      target.privateRanges.set(chunk, ranges);
+      target.privateRanges ??= new Map();
+      const runs = target.privateRanges.get(chunk);
+      if (runs === undefined) target.privateRanges.set(chunk, [at, stop]);
+      else protectInterval(runs, at, stop);
       target.dirty.add(chunk);
       at = stop;
     }
@@ -350,27 +319,33 @@ export class GpuSceneCapacityPreparation {
         readonly bytes: Uint8Array<ArrayBuffer>;
       }[]
     | undefined {
-    if (
-      this.busy ||
-      this.published ||
-      this.retiring ||
-      this.retired ||
-      this.preparationFailure !== undefined ||
-      !this.copied()
-    )
-      return undefined;
+    if (!this.hasPreparedTables()) return undefined;
     const values = [];
     for (const target of this.targets) {
-      if (target.binding === undefined) return undefined;
-      values.push({ name: target.name, resource: target.binding, bytes: target.bytes });
+      // A successful preparation qualifies every physical binding.
+      values.push({
+        name: target.name,
+        resource: target.binding as GpuSceneTableResource,
+        bytes: target.bytes,
+      });
     }
     return values;
   }
 
+  hasPreparedTables(): boolean {
+    return (
+      !this.busy &&
+      this.preparation === 'open' &&
+      this.retirement === undefined &&
+      this.copied() &&
+      this.targets.every((target) => target.binding !== undefined)
+    );
+  }
+
   /** Pure custody transfer after the aggregate's full preflight; no callback executes here. */
   transfer(current: () => boolean): Result<void, RhiError> {
-    if (this.preparedTables() === undefined) return err(stale());
-    this.published = true;
+    if (!this.hasPreparedTables()) return err(stale());
+    this.preparation = 'published';
     this.transferred = this.targets.length;
     this.targets.length = 0;
     this.source = undefined;
@@ -381,8 +356,8 @@ export class GpuSceneCapacityPreparation {
   /** Caller first fences all writes, then releases one exact private allocation per grant. */
   retireStep(): boolean {
     if (this.busy) throw stale();
-    if (this.retired) return true;
-    this.retiring = true;
+    if (this.retirement === 'retired') return true;
+    this.retirement ??= 'retiring';
     if (this.failure !== undefined) throw this.failure.cause;
     this.busy = true;
     try {
@@ -403,14 +378,7 @@ export class GpuSceneCapacityPreparation {
         this.failure = { cause };
         throw cause;
       }
-      this.retireRows = undefined;
-      this.descriptorBytes = undefined;
-      this.retired = true;
-      this.source = undefined;
-      this.live = undefined;
-      const done = this.finished;
-      this.finished = undefined;
-      done?.();
+      this.finishRetirement();
       return true;
     } finally {
       this.busy = false;
@@ -418,10 +386,41 @@ export class GpuSceneCapacityPreparation {
   }
 }
 
+/** One chunk's sorted pairs. Extending the latest authoring writes allocates no interval objects. */
+function protectInterval(runs: number[], start: number, end: number): void {
+  const last = runs.length - 2;
+  const lastStart = runs[last] as number,
+    lastEnd = runs[last + 1] as number;
+  if (start > lastEnd) {
+    runs.push(start, end);
+    return;
+  }
+  if (start >= lastStart) {
+    runs[last + 1] = Math.max(lastEnd, end);
+    return;
+  }
+  let low = 0,
+    high = runs.length / 2;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if ((runs[mid * 2 + 1] as number) < start) low = mid + 1;
+    else high = mid;
+  }
+  const first = low * 2;
+  if (end < (runs[first] as number)) {
+    runs.splice(first, 0, start, end);
+    return;
+  }
+  let next = first + 2;
+  while (next < runs.length && (runs[next] as number) <= end) next += 2;
+  runs[first] = Math.min(start, runs[first] as number);
+  runs[first + 1] = Math.max(end, runs[next - 1] as number);
+  if (next > first + 2) runs.splice(first + 2, next - first - 2);
+}
+
 function stale(): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
-    expected: 'the original live GPU Scene and its private table capacity copy',
-    hint: 'retain cleanup responsibility and restart after Scene storage changes',
-  });
+  return RhiError.invalidDescriptor(
+    'the original live GPU Scene and its private table capacity copy',
+    'retain cleanup responsibility and restart after Scene storage changes',
+  );
 }

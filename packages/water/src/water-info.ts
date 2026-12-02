@@ -9,40 +9,31 @@ export interface WaterInfoSliceReservation {
   readonly deviceGeneration: number;
   readonly reservationGeneration: number;
 }
-export interface WaterInfoContext {
+interface WaterInfoFrame {
   readonly zoneGuid: string;
   readonly viewId: string;
-  readonly slice: number;
   readonly centerXZ: Vec2;
-  readonly extentXZ: Vec2;
   readonly waterYMinM: number;
   readonly waterYMaxM: number;
   readonly groundYMinM: number;
   readonly maxVelocityMPerSec: number;
+  readonly zoneGeneration: number;
+  readonly deviceGeneration: number;
+  readonly frameGeneration: number;
+  readonly sourceDigest: string;
+}
+export interface WaterInfoContext extends WaterInfoFrame {
+  readonly slice: number;
+  readonly extentXZ: Vec2;
   readonly format: WaterInfoFormat;
   readonly widthPx: number;
   readonly heightPx: number;
   readonly blurRadius: number;
-  readonly zoneGeneration: number;
-  readonly deviceGeneration: number;
-  readonly frameGeneration: number;
   readonly graphResourceVersion: string;
-  readonly sourceDigest: string;
 }
-export interface WaterInfoContextInput {
-  readonly zoneGuid: string;
-  readonly viewId: string;
+export interface WaterInfoContextInput extends WaterInfoFrame {
   readonly zone: WaterZoneAsset;
-  readonly centerXZ: Vec2;
   readonly extentXZ?: Vec2;
-  readonly waterYMinM: number;
-  readonly waterYMaxM: number;
-  readonly groundYMinM: number;
-  readonly maxVelocityMPerSec: number;
-  readonly zoneGeneration: number;
-  readonly deviceGeneration: number;
-  readonly frameGeneration: number;
-  readonly sourceDigest: string;
 }
 export function waterInfoSliceReservationKey(
   reservation: Pick<
@@ -59,9 +50,25 @@ export function waterInfoSliceReservationKey(
 }
 interface WaterInfoReservationState extends WaterInfoSliceReservation {
   readonly resourceGroup: string;
-  readonly contextGeneration: number;
   completedFrameGeneration?: number;
   completedGraphResourceVersion?: string;
+}
+function reservationFacts({
+  zoneGuid,
+  viewId,
+  resourceGroup,
+  slice,
+  deviceGeneration,
+  reservationGeneration,
+}: WaterInfoReservationState): WaterInfoSliceReservation {
+  return Object.freeze({
+    zoneGuid,
+    viewId,
+    resourceGroup,
+    slice,
+    deviceGeneration,
+    reservationGeneration,
+  });
 }
 /**
  * Assigns stable array layers to a Zone/view/device epoch. A reservation only
@@ -70,7 +77,6 @@ interface WaterInfoReservationState extends WaterInfoSliceReservation {
 export class WaterInfoSliceAllocator {
   readonly #slots = new Map<string, WaterInfoReservationState>();
   #nextReservationGeneration = 0;
-  #contextGeneration = 0;
   constructor(readonly maxSlices: number) {
     if (!Number.isInteger(maxSlices) || maxSlices < 1)
       throw new RangeError('WaterInfo requires at least one array layer');
@@ -98,45 +104,25 @@ export class WaterInfoSliceAllocator {
       resourceGroup,
     });
     const existing = this.#slots.get(key);
-    if (existing)
-      return Object.freeze({
-        zoneGuid: existing.zoneGuid,
-        viewId: existing.viewId,
-        resourceGroup: existing.resourceGroup,
-        slice: existing.slice,
-        deviceGeneration: existing.deviceGeneration,
-        reservationGeneration: existing.reservationGeneration,
-      });
-    const occupied = new Set(
-      [...this.#slots.values()]
-        .filter(
-          (slot) =>
-            slot.deviceGeneration === input.deviceGeneration &&
-            slot.resourceGroup === resourceGroup,
-        )
-        .map((slot) => slot.slice),
-    );
+    if (existing) return reservationFacts(existing);
+    const occupied = new Set<number>();
+    for (const slot of this.#slots.values()) {
+      if (slot.deviceGeneration === input.deviceGeneration && slot.resourceGroup === resourceGroup)
+        occupied.add(slot.slice);
+    }
     let slice = 0;
     while (occupied.has(slice) && slice < this.maxSlices) slice++;
     if (slice >= this.maxSlices) return undefined;
-    const reservation = Object.freeze({
+    const reservation = {
       zoneGuid: input.zoneGuid,
       viewId,
       resourceGroup,
       slice,
       deviceGeneration: input.deviceGeneration,
       reservationGeneration: ++this.#nextReservationGeneration,
-      contextGeneration: ++this.#contextGeneration,
-    });
+    };
     this.#slots.set(key, reservation);
-    return Object.freeze({
-      zoneGuid: reservation.zoneGuid,
-      viewId: reservation.viewId,
-      resourceGroup: reservation.resourceGroup,
-      slice: reservation.slice,
-      deviceGeneration: reservation.deviceGeneration,
-      reservationGeneration: reservation.reservationGeneration,
-    });
+    return reservationFacts(reservation);
   }
   commit(
     reservation: WaterInfoSliceReservation,
@@ -155,11 +141,8 @@ export class WaterInfoSliceAllocator {
       !receipt.graphResourceVersion
     )
       return false;
-    this.#slots.set(key, {
-      ...current,
-      completedFrameGeneration: receipt.frameGeneration,
-      completedGraphResourceVersion: receipt.graphResourceVersion,
-    });
+    current.completedFrameGeneration = receipt.frameGeneration;
+    current.completedGraphResourceVersion = receipt.graphResourceVersion;
     return true;
   }
   /** Matches only an exact submitted context receipt; cross-frame target-content reuse is tracked by WaterInfo publication state. */
@@ -189,29 +172,14 @@ export class WaterInfoSliceAllocator {
       if (slot.zoneGuid === zoneGuid && slot.viewId === viewId) this.#slots.delete(key);
   }
   releaseExcept(reservations: ReadonlySet<string>): void {
-    for (const [key, slot] of this.#slots) {
-      const identity = waterInfoSliceReservationKey(slot);
-      if (!reservations.has(identity)) this.#slots.delete(key);
-    }
+    for (const key of this.#slots.keys()) if (!reservations.has(key)) this.#slots.delete(key);
   }
   invalidateDevice(deviceGeneration: number): void {
     for (const [key, slot] of this.#slots)
       if (slot.deviceGeneration !== deviceGeneration) this.#slots.delete(key);
   }
   snapshot(): readonly WaterInfoSliceReservation[] {
-    return Object.freeze(
-      [...this.#slots.values()].map(
-        ({ zoneGuid, viewId, resourceGroup, slice, deviceGeneration, reservationGeneration }) =>
-          Object.freeze({
-            zoneGuid,
-            viewId,
-            resourceGroup,
-            slice,
-            deviceGeneration,
-            reservationGeneration,
-          }),
-      ),
-    );
+    return Object.freeze(Array.from(this.#slots.values(), reservationFacts));
   }
 }
 function validWaterInfoPublicationNumbers(input: WaterInfoContextInput): boolean {

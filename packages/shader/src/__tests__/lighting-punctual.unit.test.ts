@@ -23,8 +23,9 @@ describe('direct punctual lighting shader contract', () => {
   it('exposes independent point and spot paths with explicit range and cone inputs', async () => {
     const source = await readFile(shaderPath, 'utf8');
 
-    expect(source).toContain('fn evalPoint(');
-    expect(source).toContain('fn evalSpot(');
+    expect(source).toContain('struct DirectSurface {');
+    expect(source).toContain('fn evalPointLobes(');
+    expect(source).toContain('fn evalSpotLobes(');
     expect(source).toContain('fn evalPointFlat(');
     expect(source).toContain('fn evalSpotFlat(');
     expect(source).toContain('invRangeSquared');
@@ -67,11 +68,10 @@ describe('direct punctual lighting shader contract', () => {
   });
 
   it('shares default Surface evaluation between CPU, GPU-driven and skinned Standard', async () => {
-    for (const name of ['default-standard-pbr.wgsl', 'default-standard-pbr-skin.wgsl']) {
-      const source = await readFile(join(dirname(shaderPath), name), 'utf8');
-      expect(source).toContain('slot::surface::{evaluate_surface, evaluate_standard_surface}');
-      expect(source).not.toContain('fn evaluateSelectedStandardSurface');
-    }
+    const pbr = await readFile(join(dirname(shaderPath), 'default-standard-pbr.wgsl'), 'utf8');
+    expect(pbr).toContain('slot::surface::{evaluate_surface, evaluate_standard_surface}');
+    expect(pbr).toContain('#ifdef SKINNING_ENABLED');
+    expect(pbr).not.toContain('fn evaluateSelectedStandardSurface');
     const source = await readFile(
       join(dirname(shaderPath), 'default_standard_surface.wgsl'),
       'utf8',
@@ -91,7 +91,7 @@ describe('direct punctual lighting shader contract', () => {
     expect(brdf).toContain('energyLoss * favg * favg + vec3<f32>(1e-6)');
     expect(brdf).not.toContain('energyLoss * favg + vec3<f32>(1e-6)');
     expect(source).toContain(
-      'standardOpaqueSpecularFromView(directAlpha, F0, ms, nDotL, nDotH, vDotH,',
+      'standardOpaqueSpecularFromView(directAlpha, surface.fresnelBase, surface.ms, specularNDotL, nDotH, vDotH,',
     );
     expect(brdf).toContain('directMultiScatter(sqrt(max(alpha, 0.0)), nDotV, nDotL, f0,');
     expect(brdf).toContain(
@@ -242,7 +242,6 @@ describe('exact-zero light reach gates', () => {
 
   it.each([
     'standard-cluster.wgsl',
-    'hdrp-cluster-forward.wgsl',
   ])('gates point and spot members in %s before any per-light shading', async (name) => {
     const source = await readFile(join(dirname(shaderPath), name), 'utf8');
     const body = source.slice(source.indexOf('fn evaluate_cluster_light('));

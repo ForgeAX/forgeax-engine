@@ -22,15 +22,9 @@ export interface MaterialSourceCatalogInput {
 
 const SLOT_RE = /^\s*#pragma\s+material_slot\s+([A-Za-z0-9_-]+)\s*$/gm;
 
-function moduleIdOf(source: MaterialSourceInput): string | undefined {
-  return shaderModuleId(source.source);
-}
-
-function slotsOf(source: MaterialSourceInput): readonly string[] {
-  return [...source.source.matchAll(SLOT_RE)]
-    .map((match) => match[1])
-    .filter((slot): slot is string => slot !== undefined)
-    .sort();
+function slotsOf(source: string): readonly string[] {
+  if (!source.includes('material_slot')) return [];
+  return Array.from(source.matchAll(SLOT_RE), (match) => match[1] ?? '').sort();
 }
 
 function slotError(source: string, slot: string, module: string): MaterialError {
@@ -79,22 +73,74 @@ function moduleIdError(
 }
 
 export class MaterialSourceCatalog {
-  readonly #modules: ReadonlyMap<string, MaterialSourceRecord>;
+  #modules: Map<string, MaterialSourceRecord>;
+  #additional?: readonly [string, MaterialSourceRecord];
   readonly roots: readonly string[];
 
   constructor(records: readonly MaterialSourceRecord[], roots: readonly string[] = []) {
-    this.#modules = new Map(records.map((record) => [record.moduleId, record]));
+    this.#modules = new Map();
+    for (const record of records) this.#modules.set(record.moduleId, record);
     this.roots = [...roots];
   }
 
+  static build(input: MaterialSourceCatalogInput): Result<MaterialSourceCatalog, MaterialError> {
+    const catalog = new MaterialSourceCatalog([], input.roots);
+    let duplicates: Map<string, string[]> | undefined;
+    for (const provenance of ['engine', 'project'] as const) {
+      for (const source of input[provenance]) {
+        const moduleId = shaderModuleId(source.source);
+        if (moduleId === undefined) return err(moduleIdError('shader-module-id-missing', source));
+        if (provenance === 'project' && moduleId.startsWith('forgeax_'))
+          return err(moduleIdError('shader-module-namespace-reserved', source, moduleId));
+        const previous = catalog.#modules.get(moduleId);
+        if (previous === undefined) {
+          catalog.#modules.set(moduleId, {
+            ...source,
+            moduleId,
+            provenance,
+            slots: slotsOf(source.source),
+          });
+        } else {
+          duplicates ??= new Map();
+          const paths = duplicates.get(moduleId);
+          if (paths === undefined) duplicates.set(moduleId, [previous.path, source.path]);
+          else paths.push(source.path);
+        }
+      }
+    }
+    // Report the first declared conflicting module, including every conflicting source.
+    if (duplicates !== undefined) {
+      for (const id of catalog.#modules.keys()) {
+        const paths = duplicates.get(id);
+        if (paths !== undefined) return err(duplicateModule(id, paths));
+      }
+    }
+    return ok(catalog);
+  }
+
+  /** Add a generated module without copying its admitted source library on each cook. */
+  withGeneratedSource(
+    moduleId: string,
+    generate: () => Omit<MaterialSourceRecord, 'moduleId'>,
+  ): MaterialSourceCatalog | undefined {
+    if (this.lookup(moduleId) !== undefined) return undefined;
+    const result = new MaterialSourceCatalog([], this.roots);
+    if (this.#additional === undefined) result.#modules = this.#modules;
+    else result.#modules = new Map(this.#modules).set(...this.#additional);
+    result.#additional = [moduleId, { ...generate(), moduleId }];
+    return result;
+  }
+
+  private lookup(moduleId: string) {
+    return this.#additional?.[0] === moduleId ? this.#additional[1] : this.#modules.get(moduleId);
+  }
+
   get(moduleId: string): Result<MaterialSourceRecord, MaterialError> {
-    const record = this.#modules.get(moduleId);
-    if (record !== undefined) return ok(record);
-    return missingModule(moduleId, moduleId);
+    return this.resolve(moduleId, moduleId);
   }
 
   resolve(moduleId: string, source: string): Result<MaterialSourceRecord, MaterialError> {
-    const record = this.#modules.get(moduleId);
+    const record = this.lookup(moduleId);
     if (record !== undefined) return ok(record);
     return missingModule(moduleId, source);
   }
@@ -104,12 +150,12 @@ export class MaterialSourceCatalog {
     slotName: string,
     moduleId: string,
   ): Result<MaterialSourceRecord, MaterialError> {
-    const source = this.#modules.get(sourceModuleId);
+    const source = this.lookup(sourceModuleId);
     if (source === undefined) return missingModule(sourceModuleId, sourceModuleId);
     if (!source.slots.includes(slotName)) {
       return err(slotError(sourceModuleId, slotName, moduleId));
     }
-    const selected = this.#modules.get(moduleId);
+    const selected = this.lookup(moduleId);
     if (selected === undefined) return missingModule(moduleId, sourceModuleId);
     if (!source.source.includes(`forgeax_material::slot::${slotName}`)) {
       return err(slotError(sourceModuleId, slotName, moduleId));
@@ -123,7 +169,7 @@ export class MaterialSourceCatalog {
     sourceModuleId: string,
     moduleId: string | undefined,
   ): Result<MaterialSourceRecord, MaterialError> {
-    const source = this.#modules.get(sourceModuleId);
+    const source = this.lookup(sourceModuleId);
     if (source === undefined || !source.slots.includes('surface')) {
       return err(
         createMaterialError('material-surface-slot-missing', {
@@ -145,7 +191,7 @@ export class MaterialSourceCatalog {
           : sourceModuleId === 'forgeax::single-layer-water'
             ? 'forgeax_material::default_single_layer_water_surface'
             : 'forgeax_material::default_standard_surface');
-    const selected = this.#modules.get(selectedId);
+    const selected = this.lookup(selectedId);
     if (selected === undefined) {
       return err(
         createMaterialError('material-surface-slot-missing', {
@@ -174,33 +220,14 @@ export class MaterialSourceCatalog {
   }
 
   entries(): readonly MaterialSourceRecord[] {
-    return [...this.#modules.values()];
+    const entries = [...this.#modules.values()];
+    if (this.#additional !== undefined) entries.push(this.#additional[1]);
+    return entries;
   }
 }
 
 export function buildMaterialSourceCatalog(
   input: MaterialSourceCatalogInput,
 ): Result<MaterialSourceCatalog, MaterialError> {
-  const records: MaterialSourceRecord[] = [];
-  const seen = new Map<string, string[]>();
-  for (const [provenance, sources] of [
-    ['engine', input.engine],
-    ['project', input.project],
-  ] as const) {
-    for (const source of sources) {
-      const moduleId = moduleIdOf(source);
-      if (moduleId === undefined) return err(moduleIdError('shader-module-id-missing', source));
-      if (provenance === 'project' && namespaceOf(moduleId).startsWith('forgeax_')) {
-        return err(moduleIdError('shader-module-namespace-reserved', source, moduleId));
-      }
-      const locations = seen.get(moduleId) ?? [];
-      locations.push(source.path);
-      seen.set(moduleId, locations);
-      records.push({ ...source, moduleId, provenance, slots: slotsOf(source) });
-    }
-  }
-  for (const [moduleId, sources] of seen) {
-    if (sources.length > 1) return err(duplicateModule(moduleId, sources));
-  }
-  return ok(new MaterialSourceCatalog(records, input.roots));
+  return MaterialSourceCatalog.build(input);
 }

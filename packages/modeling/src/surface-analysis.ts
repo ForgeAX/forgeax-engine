@@ -3,8 +3,8 @@ import { err, ok, type Result } from '@forgeax/engine-types';
 import { maxOf, minOf, pushAll } from './arrays';
 import { overlayMesh } from './diagnostics';
 import { atan2, cos, sin } from './dmath';
-import { type ModelingError, modelingError } from './errors';
-import type { Tuple3 } from './geom';
+import { failedPrecondition, type ModelingError, modelingError } from './errors';
+import { cross, dot, sub, type Tuple3, normalize as unit } from './geom';
 import {
   checkCurve,
   checkSurface,
@@ -15,6 +15,7 @@ import {
   surfaceCurvature,
   surfaceDerivatives,
   surfaceDomain,
+  surfacePoint,
 } from './nurbs';
 
 /**
@@ -60,18 +61,6 @@ export interface SurfaceFieldOptions {
   readonly domain?: 'uv1' | 'uv2' | 'uv3' | 'uv4' | 'uv5' | 'uv6' | 'uv7';
 }
 
-const sub = (a: Tuple3, b: Tuple3): Tuple3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-const dot = (a: Tuple3, b: Tuple3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const cross = (a: Tuple3, b: Tuple3): Tuple3 => [
-  a[1] * b[2] - a[2] * b[1],
-  a[2] * b[0] - a[0] * b[2],
-  a[0] * b[1] - a[1] * b[0],
-];
-const unit = (a: Tuple3): Tuple3 => {
-  const l = Math.sqrt(dot(a, a));
-  return l > 0 ? [a[0] / l, a[1] / l, a[2] / l] : [0, 0, 0];
-};
-
 function invalid(expected: string, detail: Record<string, unknown>): ModelingError {
   return modelingError('model-invalid-argument', expected, detail);
 }
@@ -84,7 +73,7 @@ function read3(data: ArrayLike<number>, i: number): Tuple3 {
 function meshTriangles(mesh: MeshAsset): Result<Uint32Array, ModelingError> {
   const position = mesh.attributes.position;
   if (!(position instanceof Float32Array) || position.length % 3 !== 0)
-    return err(modelingError('model-precondition', 'the mesh carries float32 xyz positions', {}));
+    return failedPrecondition('the mesh carries float32 xyz positions', {});
   const count = position.length / 3;
   const out: number[] = [];
   for (const submesh of mesh.submeshes) {
@@ -92,14 +81,11 @@ function meshTriangles(mesh: MeshAsset): Result<Uint32Array, ModelingError> {
     for (let i = submesh.indexOffset; i < submesh.indexOffset + submesh.indexCount; i++) {
       const r = mesh.indices === undefined ? i : (mesh.indices[i] as number);
       if (!(Number.isInteger(r) && r >= 0 && r < count))
-        return err(
-          modelingError('model-precondition', 'every index addresses a vertex', { at: i }),
-        );
+        return failedPrecondition('every index addresses a vertex', { at: i });
       out.push(r);
     }
   }
-  if (out.length === 0)
-    return err(modelingError('model-precondition', 'the mesh has triangles', {}));
+  if (out.length === 0) return failedPrecondition('the mesh has triangles', {});
   return ok(Uint32Array.from(out));
 }
 
@@ -218,7 +204,7 @@ export function surfaceField(
         const [[u0, u1], [v0, v1]] = box.domain;
         let u = u0 + (u1 - u0) * Math.min(1, Math.max(0, s));
         let w = v0 + (v1 - v0) * Math.min(1, Math.max(0, t));
-        const start = (surfaceDerivatives(surface, u, w, 0)[0] as Tuple3[])[0] as Tuple3;
+        const start = surfacePoint(surface, u, w);
         if (Math.sqrt(dot(sub(start, p), sub(start, p))) > tolerance) continue;
         // One Gauss-Newton step removes the float32 rounding of uv1.
         const d = surfaceDerivatives(surface, u, w, 1);

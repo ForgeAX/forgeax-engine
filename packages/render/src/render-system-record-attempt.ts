@@ -5,7 +5,6 @@ import { RhiError } from '@forgeax/engine-rhi';
 import { ShaderError } from '@forgeax/engine-shader';
 import { selectCloudShadowFormat } from './cloud/lighting/shadow-format';
 import { cloudMode0DepthFormat, cloudMode0TransportFormat } from './cloud/reconstruction/history';
-import { runtimeFailureDetails } from './errors/runtime-failure-details';
 import { BARREL_DISTORTION_FEATURE_IDENTITY } from './features/barrel-distortion';
 import { depthOfFieldGraphForParams } from './features/depth-of-field/depth-of-field-inspection';
 import { resolveDepthOfFieldFrameParams } from './features/depth-of-field/depth-of-field-params';
@@ -105,7 +104,8 @@ export function hasLiveStandardOutputState(
   );
 }
 
-function recordFailureDetail(cause: unknown) {
+/** Preserve structured producer failures across the recording boundary. */
+export function recordFailureDetail(cause: unknown) {
   if (cause instanceof PipelineSpecError || cause instanceof ShaderError)
     return {
       name: cause.name,
@@ -114,7 +114,28 @@ function recordFailureDetail(cause: unknown) {
       ...(cause.detail === undefined ? {} : { detail: cause.detail }),
     };
   if (cause instanceof RhiError) return cause;
-  if (cause instanceof Error) return runtimeFailureDetails(cause);
+  if (cause instanceof Error) {
+    const structured = cause as Error & {
+      readonly code?: unknown;
+      readonly expected?: unknown;
+      readonly hint?: unknown;
+      readonly detail?: unknown;
+    };
+    const detail =
+      typeof structured.detail === 'object' && structured.detail !== null
+        ? structured.detail
+        : structured.cause === undefined
+          ? undefined
+          : { cause: structured.cause };
+    return {
+      code: typeof structured.code === 'string' ? structured.code : 'unknown',
+      message: structured.message,
+      name: structured.name,
+      ...(typeof structured.expected === 'string' ? { expected: structured.expected } : {}),
+      ...(typeof structured.hint === 'string' ? { hint: structured.hint } : {}),
+      ...(detail === undefined ? {} : { detail }),
+    };
+  }
   if (
     typeof cause === 'object' &&
     cause !== null &&
@@ -218,12 +239,11 @@ export function discardUnsubmittedFrame(
 }
 
 export function recordFailureError(cause: unknown): RhiError {
-  return new RhiError({
-    code: 'webgpu-runtime-error',
-    expected: 'RenderSystem to record one frame without an internal exception',
-    hint: 'inspect detail.error for the underlying cause; next frame will retry',
-    detail: { error: recordFailureDetail(cause) },
-  });
+  return RhiError.runtimeFailure(
+    'RenderSystem to record one frame without an internal exception',
+    'inspect detail.error for the underlying cause; next frame will retry',
+    { error: recordFailureDetail(cause) },
+  );
 }
 
 /** Task, temporal and Skin roots retire independently; every cause is reported together. */

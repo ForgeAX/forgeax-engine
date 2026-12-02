@@ -6,22 +6,20 @@ import type {
   RenderGraphBuilder,
   RenderGraphError,
 } from '@forgeax/engine-render-graph';
-import type {
-  BindGroup,
-  BindGroupLayout,
-  Buffer,
-  RenderPipeline,
-  RhiDevice,
-  Sampler,
-  ShaderModule,
-  TextureView,
-} from '@forgeax/engine-rhi';
-import { ok, type Result, ShaderSource } from '@forgeax/engine-types';
+import type { BindGroup, BindGroupLayout, RhiDevice } from '@forgeax/engine-rhi';
+import { type Result, ShaderSource } from '@forgeax/engine-types';
 import type { DeviceScope } from '../../device/device-scope';
 import type { _InternalRenderPipelineContext } from '../../record/render-context';
 import type { RenderPipelineFrame, RenderPipelineTarget } from '../../render-pipeline';
 import { recordContext } from '../../world/view-record-context';
 import { bradfordAdaptD65 } from './auto-exposure/oracle';
+import {
+  COLOR_OUTPUT_INPUT,
+  getOrCreateOutputProgram,
+  OutputSourceBinding,
+  programsForScope,
+  type StandardOutputProgram,
+} from './program-cache';
 
 export const LINEAR_HDR_DOMAIN: ColorValueDomain = 'linear-hdr';
 export const LINEAR_LDR_DOMAIN: ColorValueDomain = 'linear-ldr';
@@ -155,38 +153,12 @@ interface StandardColorStageResources {
   ): { readonly layout: BindGroupLayout; readonly bindGroup: BindGroup };
 }
 
-interface ColorStageProgram {
-  readonly device: RhiDevice;
-  readonly factory: object;
-  readonly createModule: unknown;
-  readonly name: string;
-  readonly code: string;
-  readonly module: ShaderModule;
+interface ColorStageProgram extends StandardOutputProgram {
   readonly moduleDescriptor: ReturnType<ShaderSource['descriptor']>;
-  readonly format: string;
-  readonly sampleCount: number;
-  readonly stageLayout: BindGroupLayout | undefined;
-  readonly layout: BindGroupLayout;
-  readonly sampler: Sampler;
-  readonly pipeline: RenderPipeline;
 }
 
 const colorStagePrograms = new WeakMap<DeviceScope, ColorStageProgram[]>();
 const MAX_COLOR_STAGE_PROGRAMS = 16;
-
-function programsFor(scope: DeviceScope): ColorStageProgram[] {
-  let programs = colorStagePrograms.get(scope);
-  if (programs === undefined) {
-    programs = [];
-    colorStagePrograms.set(scope, programs);
-    const owned = programs;
-    scope._adopt('post-effect', programs, () => {
-      colorStagePrograms.delete(scope);
-      owned.length = 0;
-    });
-  }
-  return programs;
-}
 
 /**
  * Record one fullscreen Standard color stage. `fragmentWgsl` follows the
@@ -220,58 +192,10 @@ export function addStandardColorStagePass(
     },
   });
   if (!upload.ok) return upload;
-  let sourceBinding:
-    | {
-        program: ColorStageProgram;
-        view: TextureView;
-        glare: TextureView | undefined;
-        uniform: Buffer;
-        group: BindGroup;
-      }
-    | undefined;
+  let sourceBinding: OutputSourceBinding | undefined;
   let moduleDescriptor: ReturnType<ShaderSource['descriptor']> | undefined;
   let unscopedPrograms: ColorStageProgram[] | undefined;
-  const bindSource = (program: ColorStageProgram, resources: GraphResourceResolver) => {
-    const device = program.device;
-    const inputView = resources.textureView(input.view);
-    if (!inputView.ok) throw inputView.error;
-    const buffer = resources.buffer(uniformBuffer).unwrap();
-    const glareView = glare === undefined ? undefined : resources.textureView(glare.view).unwrap();
-    if (
-      sourceBinding?.program !== program ||
-      sourceBinding.view !== inputView.value ||
-      sourceBinding.glare !== glareView ||
-      sourceBinding.uniform !== buffer
-    ) {
-      const group = device
-        .createBindGroup({
-          layout: program.layout,
-          entries: [
-            { binding: 0, resource: { kind: 'textureView', value: inputView.value } },
-            { binding: 1, resource: { kind: 'sampler', value: program.sampler } },
-            { binding: 2, resource: { kind: 'buffer', value: { buffer } } },
-            ...(glareView === undefined
-              ? []
-              : [
-                  {
-                    binding: 3,
-                    resource: { kind: 'textureView' as const, value: glareView },
-                  },
-                ]),
-          ],
-        })
-        .unwrap();
-      sourceBinding = {
-        program,
-        view: inputView.value,
-        glare: glareView,
-        uniform: buffer,
-        group,
-      };
-    }
-    return sourceBinding.group;
-  };
-  const added = graph.addRasterPass(name, {
+  return graph.addRasterPass(name, {
     accesses: [
       { resource: input.view, usage: 'sampled-read' },
       ...(glare === undefined ? [] : [{ resource: glare.view, usage: 'sampled-read' as const }]),
@@ -295,10 +219,9 @@ export function addStandardColorStagePass(
       if (factory === undefined) throw new Error(`${name} shader factory unavailable`);
       const stageBinding = stage?.bind(device, resources, frame);
       if (scope === undefined) unscopedPrograms ??= [];
-      const programs =
-        scope === undefined ? unscopedPrograms : scope.isAlive() ? programsFor(scope) : undefined;
+      const programs = programsForScope(colorStagePrograms, scope, unscopedPrograms);
       moduleDescriptor ??= programs?.find(
-        (entry) => entry.name === name && entry.code === code,
+        (entry) => entry.variant === name && entry.source === code,
       )?.moduleDescriptor;
       if (moduleDescriptor === undefined) {
         const source = new ShaderSource([code]);
@@ -308,85 +231,37 @@ export function addStandardColorStagePass(
       // that does not replace its object or method.
       const source = factory.createShaderModule(moduleDescriptor);
       if (!source.ok) throw source.error;
-      let program = programs?.find(
-        (entry) =>
-          entry.device === device &&
-          entry.factory === factory &&
-          entry.createModule === factory.createShaderModule &&
-          entry.name === name &&
-          entry.code === code &&
-          entry.module === source.value &&
-          entry.format === output.format &&
-          entry.sampleCount === output.sampleCount &&
-          entry.stageLayout === stageBinding?.layout,
+      const program = getOrCreateOutputProgram<ColorStageProgram>({
+        programs,
+        scope,
+        capacity: MAX_COLOR_STAGE_PROGRAMS,
+        device,
+        factory,
+        module: source.value,
+        source: code,
+        variant: name,
+        label: name,
+        inputs: COLOR_OUTPUT_INPUT,
+        auxiliary: glare !== undefined,
+        target: output,
+        vertex: 'color_stage_vs',
+        fragment: 'color_stage_fs',
+        stageLayout: stageBinding?.layout,
+        bglLabel: `${name}.bgl`,
+        layoutLabel: `${name}.layout`,
+        extra: { moduleDescriptor },
+      });
+      sourceBinding ??= new OutputSourceBinding();
+      const sourceGroup = sourceBinding.bind(
+        program,
+        resources.textureView(input.view).unwrap(),
+        resources.buffer(uniformBuffer).unwrap(),
+        glare === undefined ? undefined : resources.textureView(glare.view).unwrap(),
       );
-      if (program === undefined) {
-        const createdLayout = device.createBindGroupLayout({
-          label: `${name}.bgl`,
-          entries: [
-            { binding: 0, visibility: 2, texture: { sampleType: 'float', viewDimension: '2d' } },
-            { binding: 1, visibility: 2, sampler: { type: 'filtering' } },
-            { binding: 2, visibility: 2, buffer: { type: 'uniform' } },
-            ...(glare === undefined
-              ? []
-              : [
-                  {
-                    binding: 3,
-                    visibility: 2,
-                    texture: { sampleType: 'float' as const, viewDimension: '2d' as const },
-                  },
-                ]),
-          ],
-        });
-        if (!createdLayout.ok) throw createdLayout.error;
-        const layout = createdLayout.value;
-        const createdSampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear' });
-        if (!createdSampler.ok) throw createdSampler.error;
-        const pipelineLayout = device.createPipelineLayout({
-          label: `${name}.layout`,
-          bindGroupLayouts: stageBinding === undefined ? [layout] : [layout, stageBinding.layout],
-        });
-        if (!pipelineLayout.ok) throw pipelineLayout.error;
-        const created = device.createRenderPipeline({
-          label: name,
-          layout: pipelineLayout.value,
-          vertex: { module: source.value, entryPoint: 'color_stage_vs', buffers: [] },
-          fragment: {
-            module: source.value,
-            entryPoint: 'color_stage_fs',
-            targets: [{ format: output.format as GPUTextureFormat }],
-          },
-          primitive: { topology: 'triangle-list' },
-        });
-        if (!created.ok) throw created.error;
-        program = {
-          device,
-          factory,
-          createModule: factory.createShaderModule,
-          name,
-          code,
-          module: source.value,
-          moduleDescriptor,
-          format: output.format,
-          sampleCount: output.sampleCount,
-          stageLayout: stageBinding?.layout,
-          layout,
-          sampler: createdSampler.value,
-          pipeline: created.value,
-        };
-        // Graph views/bind groups remain current; only immutable device objects
-        // survive a topology replacement. Failed creations never enter this list.
-        if (programs !== undefined && (scope === undefined || scope.isAlive())) {
-          if (programs.length === MAX_COLOR_STAGE_PROGRAMS) programs.shift();
-          programs.push(program);
-        }
-      }
-      const sourceGroup = bindSource(program, resources);
       pass.setPipeline(program.pipeline);
       pass.setBindGroup(0, sourceGroup);
       if (stageBinding !== undefined) pass.setBindGroup(1, stageBinding.bindGroup);
       pass.draw(3, 1, 0, 0);
     },
   });
-  return added.ok ? ok(undefined) : added;
 }

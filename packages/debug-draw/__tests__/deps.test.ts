@@ -5,7 +5,7 @@ import {
   INITIAL_VERTEX_CAPACITY,
   MAX_VERTEX_CAPACITY,
   VERTEX_STRIDE_BYTES,
-} from '../src/constants';
+} from '../src/source';
 
 const PKG_JSON_PATH = resolve(import.meta.dirname, '../package.json');
 

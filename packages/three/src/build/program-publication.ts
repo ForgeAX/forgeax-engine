@@ -1,7 +1,18 @@
 import { createHash } from 'node:crypto';
 import { compressZstd } from '@forgeax/engine-codec/encode';
-import type { CookedMaterialRecord } from '@forgeax/engine-pack';
+import { type CookedMaterialRecord, validateCookedMaterialRecord } from '@forgeax/engine-pack';
+import type { createMaterialPackCooker } from '@forgeax/engine-shader-compiler';
 import { MATERIAL_PUBLICATION_V1 } from '../program-publication';
+
+export async function cookMaterialRecord(
+  cooker: ReturnType<typeof createMaterialPackCooker>,
+  input: Parameters<ReturnType<typeof createMaterialPackCooker>['cook']>[0],
+) {
+  const { payload } = await cooker.cook(input);
+  if (payload === null || typeof payload !== 'object' || !('cooked' in payload))
+    throw new Error('Native Cook did not publish a material record');
+  return validateCookedMaterialRecord(payload.cooked).unwrap();
+}
 
 /** Store each validated artifact once, even when several passes or material recipes reference it. */
 export async function packMaterialPrograms(
@@ -36,5 +47,9 @@ export async function packMaterialPrograms(
   header.writeUInt32LE(metadata.length, 4);
   const packed = await compressZstd(Buffer.concat([header, metadata, ...chunks]));
   if (!packed.ok) throw packed.error;
-  return Buffer.from(packed.value).toString('base64');
+  return Buffer.from(
+    packed.value.buffer,
+    packed.value.byteOffset,
+    packed.value.byteLength,
+  ).toString('base64');
 }

@@ -12,9 +12,8 @@ export async function desktopAddon(platform: NodeJS.Platform, arch: string) {
   if (root !== undefined) {
     const owner = resolve(root, 'packages/rhi-wgpu-native');
     const addon = resolve(owner, 'native', fileName);
-    if (existsSync(addon)) {
+    if (existsSync(addon))
       return { fileName, module: resolve(owner, 'src/index.ts'), read: () => readFile(addon) };
-    }
   }
   const sdk = await findSdkContext();
   const relative = `native-player/${platform}-${arch}/${fileName}`;
@@ -58,14 +57,13 @@ export async function desktopRenderKernelAddon(
   if (root !== undefined) {
     const owner = resolve(root, 'packages/render-kernel');
     const addon = resolve(owner, 'native', fileName);
-    if (existsSync(addon)) {
+    if (existsSync(addon))
       return {
         fileName,
         path: addon,
         module: resolve(owner, 'src/desktop/index.ts'),
         read: () => readFile(addon),
       };
-    }
   }
   const sdk = await findSdkContext();
   const relative = `native-player/${platform}-${arch}/${fileName}`;
@@ -85,10 +83,9 @@ export async function desktopRenderKernelAddon(
       },
     };
   }
-  if (options?.required) {
+  if (options?.required)
     throw new Error(
       `Missing native RenderKernel desktop addon ${fileName}. Build it with: pnpm --filter @forgeax/engine-render-kernel build:native`,
     );
-  }
   return undefined;
 }

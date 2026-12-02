@@ -85,6 +85,28 @@ export class SharedAssets<Source extends object, Payload extends Asset, SourceDa
     private readonly storage?: SharedAssetStorage<Source, Payload>,
   ) {}
 
+  private assertActive(): void {
+    if (!this.active) throw new Error('resource preparation has not begun');
+  }
+
+  private lookup(source: Source, variant: string): Entry<Source, Payload, SourceData> | undefined {
+    return this.pending.get(source)?.get(variant) ?? this.entries.get(source)?.get(variant);
+  }
+
+  private removeFromSweep(entry: Entry<Source, Payload, SourceData>): void {
+    this.sweepable.delete(entry);
+    if (entry.seen === this.epoch) this.seen--;
+  }
+
+  private sweepUnseen(): void {
+    if (this.seen < this.sweepable.size) {
+      for (const entry of this.sweepable)
+        if (entry.seen !== this.epoch) this.removeCommitted(entry);
+    }
+    this.epoch++;
+    this.seen = 0;
+  }
+
   read(
     source: Source,
     values: readonly unknown[] | undefined,
@@ -98,7 +120,7 @@ export class SharedAssets<Source extends object, Payload extends Asset, SourceDa
         values: readonly unknown[];
       }
     | undefined {
-    const entry = this.pending.get(source)?.get(variant) ?? this.entries.get(source)?.get(variant);
+    const entry = this.lookup(source, variant);
     if (
       entry === undefined ||
       entry.dirty ||
@@ -114,14 +136,13 @@ export class SharedAssets<Source extends object, Payload extends Asset, SourceDa
     };
   }
 
-  /** Revalidate a prepared binding after other source callbacks without borrowing its payload again. */
   readHandle(
     source: Source,
     values: readonly unknown[],
     variant: string,
     accepted: readonly unknown[] | undefined,
   ): AssetHandle<Payload['kind']> | undefined {
-    const entry = this.pending.get(source)?.get(variant) ?? this.entries.get(source)?.get(variant);
+    const entry = this.lookup(source, variant);
     if (
       entry === undefined ||
       entry.dirty ||
@@ -132,20 +153,18 @@ export class SharedAssets<Source extends object, Payload extends Asset, SourceDa
     return entry.handle;
   }
 
-  /** Borrow a live candidate even when its source signature changed. */
   previous(
     source: Source,
     variant: string,
   ):
     | { readonly handle: AssetHandle<Payload['kind']>; readonly values: readonly unknown[] }
     | undefined {
-    const entry = this.pending.get(source)?.get(variant) ?? this.entries.get(source)?.get(variant);
+    const entry = this.lookup(source, variant);
     return entry?.dirty ? undefined : entry;
   }
 
-  /** An unchanged source derivation can outlive the published payload's revision. */
   sourceData(source: Source, variant: string): SourceData | undefined {
-    const entry = this.pending.get(source)?.get(variant) ?? this.entries.get(source)?.get(variant);
+    const entry = this.lookup(source, variant);
     return entry?.dirty ? undefined : entry?.sourceData;
   }
 
@@ -161,12 +180,11 @@ export class SharedAssets<Source extends object, Payload extends Asset, SourceDa
     payload: Payload;
     sourceData: SourceData | undefined;
   } {
-    if (!this.active) throw new Error('resource preparation has not begun');
+    this.assertActive();
     const committed = this.entries.get(source)?.get(variant);
     const pending = this.pending.get(source)?.get(variant);
     const previous = pending ?? committed;
     const current = previous?.dirty ? undefined : previous?.handle;
-    // Dispose invalidates this source even while a material still retains its old bytes.
     const alias = previous?.dirty ? undefined : this.storage?.find(source, payload, current);
     let handle: AssetHandle<Payload['kind']>;
     if (alias !== undefined) {
@@ -210,21 +228,20 @@ export class SharedAssets<Source extends object, Payload extends Asset, SourceDa
     return { handle, payload, sourceData };
   }
 
-  /** Record the source lanes of a content edit without replacing its lease. */
   editSignature(
     source: Source,
     variant: string,
     edits: ReadonlyMap<number, unknown> | readonly unknown[],
   ): void {
-    if (!this.active) throw new Error('resource preparation has not begun');
-    const entry = this.pending.get(source)?.get(variant) ?? this.entries.get(source)?.get(variant);
+    this.assertActive();
+    const entry = this.lookup(source, variant);
     if (entry === undefined || entry.dirty) throw new Error('resource signature has no live lease');
     this.observe(entry);
     this.signatureEdits.set(entry, edits);
   }
 
   private stage(source: Source, variant: string, entry: Entry<Source, Payload, SourceData>): void {
-    if (!this.active) throw new Error('resource preparation has not begun');
+    this.assertActive();
     let variants = this.pending.get(source);
     if (variants === undefined) {
       variants = new Map();
@@ -238,33 +255,25 @@ export class SharedAssets<Source extends object, Payload extends Asset, SourceDa
     this.active = true;
   }
 
-  /** Keep an existing source lease for a still-attached, temporarily unused draw. */
   markUsed(source: Source, variant = ''): SourceData | undefined {
-    const entry = this.pending.get(source)?.get(variant) ?? this.entries.get(source)?.get(variant);
+    const entry = this.lookup(source, variant);
     if (!this.active || entry === undefined || entry.dirty) return undefined;
     this.observe(entry);
     return entry.sourceData;
   }
 
-  /** Explicit init retains a source until dispose; ordinary frame discovery still sweeps unused leases. */
   retain(source: Source, variant = ''): void {
-    const entry = this.pending.get(source)?.get(variant) ?? this.entries.get(source)?.get(variant);
+    const entry = this.lookup(source, variant);
     if (entry === undefined || entry.retained || entry.dirty) return;
-    if (entry.pins === 0 && entry === this.entries.get(source)?.get(variant)) {
-      this.sweepable.delete(entry);
-      if (entry.seen === this.epoch) this.seen--;
-    }
+    if (entry.pins === 0 && entry === this.entries.get(source)?.get(variant))
+      this.removeFromSweep(entry);
     entry.retained = true;
   }
 
-  /** A resident projection holds this address across per-view resource sweeps. */
   pin(source: Source, variant: string): (() => void) | undefined {
     const entry = this.entries.get(source)?.get(variant);
     if (!entry || entry.dirty) return;
-    if (entry.pins++ === 0 && !entry.retained) {
-      this.sweepable.delete(entry);
-      if (entry.seen === this.epoch) this.seen--;
-    }
+    if (entry.pins++ === 0 && !entry.retained) this.removeFromSweep(entry);
     if (!entry.releasePin) {
       const release = () => {
         const current = this.entries.get(source)?.get(variant);
@@ -279,11 +288,8 @@ export class SharedAssets<Source extends object, Payload extends Asset, SourceDa
     return entry.releasePin;
   }
 
-  /** Unswept passes share usage until the next output/readback boundary. */
   commit(sweep = true): void {
-    if (!this.active) throw new Error('resource preparation has not begun');
-    // All committed leases were observed, or another view still owns the
-    // observation window. Only dirty leases or unseen output members need a sweep.
+    this.assertActive();
     for (const entry of this.invalidated) this.removeCommitted(entry);
     if (sweep && this.seen < this.sweepable.size) {
       for (const entry of this.sweepable)
@@ -320,15 +326,8 @@ export class SharedAssets<Source extends object, Payload extends Asset, SourceDa
     }
   }
 
-  /** Retire entries unseen since the last sweep after offscreen passes presented via another root. */
   sweepDeferred(): void {
-    if (this.active) return;
-    if (this.seen < this.sweepable.size) {
-      for (const entry of this.sweepable)
-        if (entry.seen !== this.epoch) this.removeCommitted(entry);
-    }
-    this.epoch++;
-    this.seen = 0;
+    if (!this.active) this.sweepUnseen();
   }
 
   private removeCommitted(entry: Entry<Source, Payload, SourceData>): void {
@@ -348,10 +347,7 @@ export class SharedAssets<Source extends object, Payload extends Asset, SourceDa
     this.invalidated.delete(entry);
     disposable(source)?.removeEventListener('dispose', entry.invalidate);
     if (replacement?.handle !== entry.handle) this.assets.release(entry.handle).unwrap();
-    if (!entry.retained && entry.pins === 0) {
-      this.sweepable.delete(entry);
-      if (entry.seen === this.epoch) this.seen--;
-    }
+    if (!entry.retained && entry.pins === 0) this.removeFromSweep(entry);
   }
 
   abort(preserveUsage = false): void {

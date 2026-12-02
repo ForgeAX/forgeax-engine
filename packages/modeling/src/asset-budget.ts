@@ -1,6 +1,7 @@
 import type { MeshAsset } from '@forgeax/engine-types';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { type ModelingError, modelingError } from './errors';
+import { polygonArea } from './polygon2d';
 import type { Issue } from './report';
 
 /** One exported mesh of an asset, identified by a stable part id. */
@@ -209,16 +210,6 @@ function isInside(p: Point, h: HalfPlane): boolean {
 function crossing(a: Point, b: Point, h: HalfPlane): Point {
   const t = (h.value - a[h.axis]) / (b[h.axis] - a[h.axis]);
   return [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
-}
-
-function polygonArea(poly: readonly Point[]): number {
-  let twice = 0;
-  for (let i = 0; i < poly.length; i++) {
-    const p = poly[i] as Point;
-    const q = poly[(i + 1) % poly.length] as Point;
-    twice += p[0] * q[1] - q[0] * p[1];
-  }
-  return Math.abs(twice) / 2;
 }
 
 /** Area of a UV triangle inside the unit square by Sutherland-Hodgman clipping. */

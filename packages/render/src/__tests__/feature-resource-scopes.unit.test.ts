@@ -102,7 +102,10 @@ function sharedViews(shared: number, views: number): RenderFeatureWork[] {
 }
 
 describe('prepared feature resource scopes', () => {
-  it('projects a retained material texture without a producer pass', async () => {
+  it.each([
+    'material',
+    'solver',
+  ] as const)('projects a retained %s texture without a producer pass', async (role) => {
     const f = await fixture(() => [
       {
         scope: { view: 'main' },
@@ -111,7 +114,9 @@ describe('prepared feature resource scopes', () => {
             kind: 'graph-texture',
             name: 'held-foam',
             allocationKey: 'held-foam',
-            materialSource: true,
+            ...(role === 'material'
+              ? { materialSource: true }
+              : { retainWhileUnused: true as const }),
             descriptor: {
               format: 'rgba16float',
               size: { width: 8, height: 8, depthOrArrayLayers: 1 },
@@ -136,19 +141,31 @@ describe('prepared feature resource scopes', () => {
       const state = createRenderFeatureGraphTextureTargets();
       prepareRenderFeatureGraphTextureTargets(builder, state, [execution]).unwrap();
       expect([...state.targets.keys()].map((target) => target.name)).toContain('held-foam');
-      const target = execution.materialTextureTargets?.[0];
+      const target = execution.retainedTextureTargets?.[0];
       if (!isRenderFeatureGraphTextureTarget(target))
         throw new Error('Missing retained material target');
+      expect(target.materialSource === true).toBe(role === 'material');
       expect(
         sameRenderFeatureNativeExecutionTopology(execution, {
           ...execution,
-          materialTextureTargets: [createRenderFeatureGraphTextureTarget({ ...target })],
+          retainedTextureTargets: [
+            createRenderFeatureGraphTextureTarget({
+              ...target,
+              materialSource: role !== 'material',
+            }),
+          ],
+        }),
+      ).toBe(false);
+      expect(
+        sameRenderFeatureNativeExecutionTopology(execution, {
+          ...execution,
+          retainedTextureTargets: [createRenderFeatureGraphTextureTarget({ ...target })],
         }),
       ).toBe(true);
       expect(
         sameRenderFeatureNativeExecutionTopology(execution, {
           ...execution,
-          materialTextureTargets: [
+          retainedTextureTargets: [
             createRenderFeatureGraphTextureTarget({ ...target, allocationKey: 'replacement-foam' }),
           ],
         }),
@@ -156,7 +173,7 @@ describe('prepared feature resource scopes', () => {
       expect(
         sameRenderFeatureNativeExecutionTopology(execution, {
           ...execution,
-          materialTextureTargets: [],
+          retainedTextureTargets: [],
         }),
       ).toBe(false);
     } finally {

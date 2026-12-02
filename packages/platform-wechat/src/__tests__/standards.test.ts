@@ -99,7 +99,7 @@ it('provides cancellation in a realm without DOM globals and retains the first r
 
 it('marks dependent signals before abort events and cannot suppress cancellation with propagation', async () => {
   const { RealmAbortController: Controller, RealmAbortSignal: Signal } = await import(
-    '../abort.js'
+    '../message-channel.js'
   );
   const source = new Controller();
   const other = new Controller();
@@ -125,7 +125,7 @@ it('marks dependent signals before abort events and cannot suppress cancellation
 });
 
 it('times out asynchronously with TimeoutError and validates timer bounds', async () => {
-  const { RealmAbortSignal: Signal } = await import('../abort.js');
+  const { RealmAbortSignal: Signal } = await import('../message-channel.js');
   const signal = Signal.timeout(0);
   expect(signal.aborted).toBe(false);
   await new Promise<void>((resolve) =>

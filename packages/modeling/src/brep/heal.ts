@@ -1,7 +1,8 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { maxOf } from '../arrays';
 import type { ModelingError } from '../errors';
-import { edgeUses } from './adjacency';
+import { UnionFind } from '../mesh-topology';
+import { edgeUses, groupMembers } from './adjacency';
 import { curvePoint, pcurvePoint } from './curves';
 import { mergeEdges, mergeFaces } from './edit';
 import { measure } from './measure';
@@ -17,7 +18,7 @@ import { structureError } from './structure';
 import { surfacePoint } from './surfaces';
 import { TOL_FLOOR } from './tolerance';
 import {
-  brepError,
+  brepFail,
   type Coedge,
   type Curve,
   type Edge,
@@ -293,7 +294,7 @@ function scan(shape: Shape, tol: number): Found {
 function resolveTol(shape: Shape, options: HealOptions): Result<number, ModelingError> {
   const tol = options.tol ?? shape.maxTol;
   if (!Number.isFinite(tol) || tol < TOL_FLOOR) {
-    return err(brepError('brep-bad-argument', 'finite tol >= 1e-9', { op: 'heal', tol }));
+    return brepFail('brep-bad-argument', 'finite tol >= 1e-9', { op: 'heal', tol });
   }
   return ok(tol);
 }
@@ -373,32 +374,19 @@ function raiseEdgeTolerance(s: State, nondegenerate: boolean): void {
   if (changed) rebuild(s, d);
 }
 
-function find(parent: number[], x: number): number {
-  let r = x;
-  while (parent[r] !== r) r = parent[r] as number;
-  for (let c = x; parent[c] !== r; ) {
-    const next = parent[c] as number;
-    parent[c] = r;
-    c = next;
-  }
-  return r;
-}
-
 function mergeVertices(s: State, tol: number): void {
   const pairs = duplicatePairs(s.shape, tol);
   if (pairs.length === 0) return;
   const shape = s.shape;
-  const parent = shape.vertices.map((_, i) => i);
+  const groups = new UnionFind(shape.vertices.length);
   for (const p of pairs) {
     if (p.kind !== 'duplicate-vertex') continue;
-    const a = find(parent, p.vertices[0]);
-    const b = find(parent, p.vertices[1]);
-    if (a !== b) parent[Math.max(a, b)] = Math.min(a, b);
+    groups.union(p.vertices[0], p.vertices[1]);
   }
   const clusters = new Map<number, number[]>();
   shape.vertices.forEach((_, v) => {
-    const r = find(parent, v);
-    clusters.set(r, [...(clusters.get(r) ?? []), v]);
+    const r = groups.find(v);
+    groupMembers(clusters, r).push(v);
   });
   const ends = endsByVertex(shape);
   const d = draftOf(shape);
@@ -472,7 +460,7 @@ function sewEdges(s: State, tol: number): void {
   for (const e of free) {
     const ed = s.shape.edges[e] as Edge;
     const key = `${ed.v0}:${ed.v1}`;
-    byKey.set(key, [...(byKey.get(key) ?? []), e]);
+    groupMembers(byKey, key).push(e);
   }
   let changed = false;
   for (const list of byKey.values()) {

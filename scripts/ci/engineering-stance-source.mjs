@@ -15,7 +15,8 @@ export function* walkSourceFiles(rootDir, exts, excludedFile) {
     }
     for (const dirent of entries) {
       const { name } = dirent;
-      if (name === 'dist' || name === 'node_modules' || name === '.git') continue;
+      if (name === 'dist' || name === 'node_modules' || name === '.git' || name === '.forgeax')
+        continue;
       const full = join(dir, name);
       let entry = dirent;
       if (dirent.isSymbolicLink()) {

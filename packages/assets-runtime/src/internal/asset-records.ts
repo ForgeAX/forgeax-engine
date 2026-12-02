@@ -5,7 +5,6 @@ import {
   meshAttributeLayout,
 } from '@forgeax/engine-geometry';
 import {
-  ASSET_ERROR_HINTS,
   type Asset,
   AssetError,
   type AssetErrorCode,
@@ -23,6 +22,7 @@ import {
   captureAssetDataAllocated,
   copyAssetData,
   copyAssetRows,
+  freezeRuntimePayload,
   takeAssetData,
 } from './asset-data';
 import type { MeshArtifactFailure, MeshArtifactStorage } from './asset-source';
@@ -81,6 +81,7 @@ interface AdoptionState {
   readonly edgeRoots: number[];
   readonly consumers: Map<number, number>;
   readonly check: (() => Result<void, AssetError>) | undefined;
+  readonly ranges: ClosureRanges<unknown> | undefined;
   phase: AssetAdoptionStatus['phase'];
   bytes: number;
   consumerReferences: number;
@@ -361,11 +362,6 @@ function cpuCaptureBytes(record: RecordEntry): number {
         attributes: meshAttributeLayout(mesh.attributes),
       }) +
         8 * record.dependencies.length;
-}
-
-interface Replacement {
-  readonly previous: RecordEntry;
-  readonly candidate: RecordEntry;
 }
 
 /** Validate all edited roots against the same candidate graph. Shared descendants
@@ -684,20 +680,8 @@ function objectFields(value: unknown): Record<string, unknown> {
   return isObjectFields(value) ? value : {};
 }
 
-function freezeFixedData<T>(value: T): T {
-  if (
-    value === null ||
-    typeof value !== 'object' ||
-    ArrayBuffer.isView(value) ||
-    value instanceof ArrayBuffer
-  )
-    return value;
-  for (const child of Object.values(value)) freezeFixedData(child);
-  return Object.freeze(value);
-}
-
 function failure(code: AssetErrorCode, expected: string): AssetError {
-  return new AssetError({ code, expected, hint: ASSET_ERROR_HINTS[code] });
+  return new AssetError({ code, expected });
 }
 
 function meshCpuUnavailable(
@@ -708,7 +692,6 @@ function meshCpuUnavailable(
   return new AssetError({
     code: 'asset-cpu-data-unavailable',
     expected: 'CPU geometry for this Mesh revision',
-    hint: ASSET_ERROR_HINTS['asset-cpu-data-unavailable'],
     detail: fields === undefined ? { handle, revision } : { handle, revision, fields },
   });
 }
@@ -794,6 +777,7 @@ export class AssetRecords implements AssetReferenceOwner {
   private readonly contentSnapshots = new Map<number, SharedContentSnapshot>();
   private readonly pendingAdoptions = new Set<AdoptionState>();
   private participatingAdoption: AdoptionState | undefined;
+  private activeClosure: AdoptionState | undefined;
   private adoptionBytes = 0;
   private adoptionIdentities = 0;
   private captureReservedBytes = 0;
@@ -807,11 +791,8 @@ export class AssetRecords implements AssetReferenceOwner {
   private observers = 0;
   private retiredPending = 0;
   private closed = false;
-  private staged: Set<number> | undefined;
   private preparingAdoption = false;
   private acceptingAdoption = false;
-  private replacements: Map<number, Replacement> | undefined;
-  private candidateBytes = 0;
   private scope: object | undefined;
 
   constructor(
@@ -892,19 +873,25 @@ export class AssetRecords implements AssetReferenceOwner {
   ): Result<AssetHandle<Target>, AssetError | E> {
     const conflict = this.mutationError();
     if (conflict !== undefined) return err(conflict);
-    if (replacing !== undefined && this.staged === undefined)
+    if (this.activeClosure !== undefined) {
+      const state = this.activeClosure;
+      return this.prepareAdoption(
+        state,
+        this.adoptionReader(state),
+        target,
+        input,
+        dependencies,
+        prepare,
+        replacing,
+        storage,
+      );
+    }
+    if (replacing !== undefined)
       return this.adoptClosure(() =>
         this.adopt(target, input, dependencies, prepare, replacing, storage),
       );
-    const admission = this.admissionError(replacing === undefined);
+    const admission = this.admissionError(true);
     if (admission !== undefined) return err(admission);
-    const previous = replacing === undefined ? undefined : this.records.get(replacing);
-    if (replacing !== undefined) {
-      if (previous === undefined || previous.target !== target)
-        return err(failure('asset-reference-invalid', 'a live source identity of the same kind'));
-      if (this.replacements === undefined || this.replacements.has(replacing))
-        return err(failure('asset-write-conflict', 'one replacement per atomic source adoption'));
-    }
     if (dependencies.length > this.limits.maxDependencies)
       return err(failure('asset-budget-exceeded', 'available dependency capacity'));
     const measured = this.measureInput(input);
@@ -913,22 +900,16 @@ export class AssetRecords implements AssetReferenceOwner {
       return err(failure('asset-budget-exceeded', 'available content bytes'));
     const captured = this.capture(input, storage);
     if (!captured.ok) return captured;
-    let prepared: Result<PreparedAssetContent, E>;
-    this.preparingAdoption = this.staged !== undefined;
-    try {
-      prepared = prepare?.(captured.value) ?? ok({ value: captured.value });
-    } finally {
-      this.preparingAdoption = false;
-    }
+    const prepared: Result<PreparedAssetContent, E> =
+      prepare?.(captured.value) ?? ok({ value: captured.value });
     if (!prepared.ok) return prepared;
     // Ordinary create preparation may accept a nested write. Its consumed
     // capacity must be observed before this outer candidate can commit.
-    const remaining = this.admissionError(replacing === undefined);
+    const remaining = this.admissionError(true);
     if (remaining !== undefined) return err(remaining);
-    const linked = prepared.value.dependencies ?? dependencies;
-    if (linked.length > this.limits.maxDependencies)
-      return err(failure('asset-budget-exceeded', 'available dependency capacity'));
-    const held = Object.freeze([...new Set(linked)]);
+    const heldResult = this.prepareHeldDependencies(prepared.value.dependencies ?? dependencies);
+    if (!heldResult.ok) return heldResult;
+    const held = heldResult.value;
     const value = prepared.value.value;
     const fieldBytes = new Map<string, number>();
     const bytes = assetDataBytes(value, fieldBytes) + held.length * 8;
@@ -938,27 +919,20 @@ export class AssetRecords implements AssetReferenceOwner {
       const found = this.entry(handle);
       if (!found.ok) return found;
     }
-    const handle = replacing ?? (++identities.reference as AssetHandle<Target>);
+    const handle = ++identities.reference as AssetHandle<Target>;
     for (const dependency of held) this.retain(dependency).unwrap();
-    const record: RecordEntry = {
+    this.records.set(handle, {
       target,
       meshCpuRetention: undefined,
       value,
       fieldBytes,
       dependencies: held,
-      revision: previous?.revision ?? ++this.revision,
+      revision: ++this.revision,
       holders: 1,
       bytes,
-    };
-    if (previous !== undefined) {
-      this.replacements?.set(handle, { previous, candidate: record });
-      this.candidateBytes += bytes;
-      return ok(handle);
-    }
-    this.records.set(handle, record);
+    });
     this.bytes += bytes;
-    if (this.staged !== undefined) this.staged.add(handle);
-    else this.changed(handle, [...fieldBytes.keys()]);
+    this.changed(handle, [...fieldBytes.keys()]);
     return ok(handle);
   }
 
@@ -969,98 +943,29 @@ export class AssetRecords implements AssetReferenceOwner {
   ): Result<T, AssetError | E> {
     const conflict = this.mutationError();
     if (conflict !== undefined) return err(conflict);
-    if (this.staged !== undefined)
+    if (this.activeClosure !== undefined)
       return err(failure('asset-write-conflict', 'one atomic asset adoption at a time'));
-    const staged = new Set<number>();
-    const revision = this.revision;
-    this.staged = staged;
-    const replacements = new Map<number, Replacement>();
-    this.replacements = replacements;
-    let committed = false;
+    const opened = this.openAdoptionState(
+      this.revision,
+      true,
+      undefined,
+      ranges as ClosureRanges<unknown> | undefined,
+    );
+    if (!opened.ok) return opened;
+    const { state, adoption } = opened.value;
+    this.activeClosure = state;
     try {
       const result = adopt();
       if (!result.ok) return result;
-      let changedEdges: number[] | undefined;
-      for (const [handle, { previous, candidate }] of replacements) {
-        if (this.records.get(handle) !== previous)
-          return err(
-            failure('asset-write-conflict', 'a live original for each staged replacement'),
-          );
-        // Value edits inherit the exact edge list and its existing holds. A cycle in
-        // the merged graph must contain at least one newly published edge.
-        if (candidate.dependencies !== previous.dependencies) {
-          changedEdges ??= [];
-          changedEdges.push(handle);
-        }
-      }
-      if (changedEdges !== undefined) {
-        const graph = validateAssetGraph(
-          changedEdges,
-          (handle) => this.entry(handle),
-          'an acyclic runtime dependency closure',
-        );
-        if (!graph.ok) return graph;
-      }
-      // Range inputs target existing content and participate only at the commit
-      // boundary after the complete candidate has passed validation.
-      const rangeCommits =
-        ranges === undefined ? undefined : this.prepareClosureRanges(ranges, staged, replacements);
-      if (rangeCommits?.ok === false) return rangeCommits;
-      if (replacements.size > 0 || rangeCommits?.value.updates.length) this.revision++;
-      for (const [handle, { previous, candidate: record }] of replacements) {
-        record.holders = previous.holders;
-        record.meshCpuRetention =
-          previous.meshCpuRetention?.kind === 'required' ? previous.meshCpuRetention : undefined;
-        record.revision = this.revision;
-        this.records.set(handle, record);
-        this.bytes += record.bytes - previous.bytes;
-        this.changed(
-          handle,
-          record.patchedField === undefined
-            ? [...new Set([...previous.fieldBytes.keys(), ...record.fieldBytes.keys()])]
-            : [record.patchedField],
-        );
-      }
-      for (const handle of staged) {
-        const record = this.records.get(handle);
-        if (record !== undefined) {
-          record.revision = this.revision;
-          this.changed(handle, Object.keys(objectFields(record.value)));
-        }
-      }
-      if (rangeCommits !== undefined) {
-        this.bytes += rangeCommits.value.totalDelta;
-        for (const update of rangeCommits.value.updates) this.commitRangeUpdate(update);
-      }
-      this.replacements = undefined;
-      this.candidateBytes = 0;
-      for (const { previous, candidate } of replacements.values()) {
-        previous.meshPresentation?.release();
-        if (candidate.dependencies !== previous.dependencies)
-          for (const dependency of previous.dependencies) this.release(dependency).unwrap();
-      }
-      committed = true;
-      return result;
+      const committed = adoption.commit();
+      return committed.ok ? result : committed;
     } finally {
-      if (!committed) {
-        this.replacements = undefined;
-        this.candidateBytes = 0;
-        for (const { previous, candidate } of replacements.values())
-          if (candidate.dependencies !== previous.dependencies)
-            for (const dependency of candidate.dependencies) this.release(dependency).unwrap();
-        for (const handle of [...staged].reverse()) this.release(handle).unwrap();
-        this.revision = revision; // No content or evidence escaped the private candidate.
-      }
-      this.staged = undefined;
-      this.replacements = undefined;
+      this.activeClosure = undefined;
+      adoption.stepRetirement(Number.MAX_SAFE_INTEGER).unwrap();
     }
   }
 
-  private prepareClosureRanges<Input>(
-    ranges: ClosureRanges<Input>,
-    staged: ReadonlySet<number>,
-    replacements: ReadonlyMap<number, Replacement>,
-  ) {
+  private prepareClosureRanges<Input>(ranges: ClosureRanges<Input>, state: AdoptionState) {
     this.preparingAdoption = true;
     try {
       const edits = ranges.edits();
@@ -1075,7 +980,7 @@ export class AssetRecords implements AssetReferenceOwner {
       if (!captured.ok) return captured;
       const updates: AssetRangeUpdate[] = [];
       for (const { handle, input } of captured.value) {
-        if (staged.has(handle) || replacements.has(handle))
+        if (state.values.has(handle))
           return err(failure('asset-write-conflict', 'one content edit per asset adoption'));
         const found = this.storedEntry(handle);
         if (!found.ok) return found;
@@ -1095,7 +1000,8 @@ export class AssetRecords implements AssetReferenceOwner {
     check?: () => Result<void, AssetError>,
     maximumInputRevision = this.revision,
   ): Result<AssetAdoption, AssetError> {
-    return this.openAdoption(maximumInputRevision, false, check);
+    const opened = this.openAdoptionState(maximumInputRevision, false, check);
+    return opened.ok ? ok(opened.value.adoption) : opened;
   }
 
   /** Editor acceptance uses the same private writes, with synchronous cleanup. */
@@ -1103,9 +1009,9 @@ export class AssetRecords implements AssetReferenceOwner {
     prepare: (adoption: AssetAdoption) => Result<T, E>,
     beforeCommit?: () => void,
   ): Result<T, AssetError | E> {
-    const opened = this.openAdoption(this.revision, true);
+    const opened = this.openAdoptionState(this.revision, true);
     if (!opened.ok) return opened;
-    const adoption = opened.value;
+    const { adoption } = opened.value;
     try {
       const candidate = prepare(adoption);
       if (!candidate.ok) return candidate;
@@ -1116,11 +1022,12 @@ export class AssetRecords implements AssetReferenceOwner {
     }
   }
 
-  private openAdoption(
+  private openAdoptionState(
     maximumInputRevision: number,
     synchronous: boolean,
     check?: () => Result<void, AssetError>,
-  ): Result<AssetAdoption, AssetError> {
+    ranges?: ClosureRanges<unknown>,
+  ): Result<{ readonly state: AdoptionState; readonly adoption: AssetAdoption }, AssetError> {
     const conflict = this.custodyConflict();
     if (conflict !== undefined) return err(conflict);
     if (this.closed) return err(failure('asset-owner-closed', this.identity));
@@ -1146,6 +1053,7 @@ export class AssetRecords implements AssetReferenceOwner {
       edgeRoots: [],
       consumers: new Map(),
       check,
+      ranges,
       phase: 'preparing',
       bytes: 0,
       consumerReferences: 0,
@@ -1155,39 +1063,42 @@ export class AssetRecords implements AssetReferenceOwner {
     this.pendingAdoptions.add(state);
     const reader = this.adoptionReader(state);
     return ok({
-      reader,
-      adopt: (target, input, dependencies = [], prepare, replacing, storage = 'copy') =>
-        this.prepareAdoption(
-          state,
-          reader,
-          target,
-          input,
-          dependencies,
-          prepare,
-          replacing,
-          storage,
-        ),
-      copyStagedMesh: (handle) => {
-        const checked = this.checkAdoption(state);
-        if (!checked.ok) return checked;
-        const record = state.values.get(handle);
-        if (record?.target !== 'mesh' || !state.newIdentities.has(handle))
-          return err(failure('asset-reference-invalid', 'a staged new Mesh'));
-        if (!this.fits(record.bytes))
-          return err(failure('asset-budget-exceeded', 'Mesh ingestion scratch capacity'));
-        const copied = this.capture(record.value);
-        if (!copied.ok) return copied;
-        record.value = copied.value;
-        return ok(undefined);
+      state,
+      adoption: {
+        reader,
+        adopt: (target, input, dependencies = [], prepare, replacing, storage = 'copy') =>
+          this.prepareAdoption(
+            state,
+            reader,
+            target,
+            input,
+            dependencies,
+            prepare,
+            replacing,
+            storage,
+          ),
+        copyStagedMesh: (handle) => {
+          const checked = this.checkAdoption(state);
+          if (!checked.ok) return checked;
+          const record = state.values.get(handle);
+          if (record?.target !== 'mesh' || !state.newIdentities.has(handle))
+            return err(failure('asset-reference-invalid', 'a staged new Mesh'));
+          if (!this.fits(record.bytes))
+            return err(failure('asset-budget-exceeded', 'Mesh ingestion scratch capacity'));
+          const copied = this.capture(record.value);
+          if (!copied.ok) return copied;
+          record.value = copied.value;
+          return ok(undefined);
+        },
+        commit: (beforeCommit) => this.commitAdoption(state, beforeCommit),
+        retire: () => {
+          const conflict = this.custodyConflict(state);
+          if (conflict !== undefined) throw conflict;
+          this.cancelAdoption(state);
+        },
+        stepRetirement: (maxWork) => this.stepAdoptionRetirement(state, maxWork),
+        inspect: () => this.inspectAdoption(state),
       },
-      commit: (beforeCommit) => this.commitAdoption(state, beforeCommit),
-      retire: () => {
-        const conflict = this.custodyConflict();
-        if (conflict !== undefined) throw conflict;
-        this.cancelAdoption(state);
-      },
-      stepRetirement: (maxWork) => this.stepAdoptionRetirement(state, maxWork),
-      inspect: () => this.inspectAdoption(state),
     });
   }
 
@@ -1217,7 +1128,7 @@ export class AssetRecords implements AssetReferenceOwner {
     if (state.phase !== 'preparing')
       return err(failure('asset-write-conflict', 'an active private ingestion candidate'));
     if (
-      this.staged !== undefined ||
+      (this.activeClosure !== undefined && this.activeClosure !== state) ||
       (this.acceptingAdoption && this.participatingAdoption !== state)
     )
       return err(failure('asset-write-conflict', 'candidate reads outside another adoption'));
@@ -1303,17 +1214,43 @@ export class AssetRecords implements AssetReferenceOwner {
     state: AdoptionState,
     roots: readonly number[],
   ): Result<ReadonlyMap<number, T>, AssetError> {
-    const values = new Map<number, T>();
-    const pending = [...roots];
-    while (pending.length > 0) {
-      const handle = pending.pop() as number;
-      if (values.has(handle)) continue;
-      const found = this.adoptionEntry(state, handle);
-      if (!found.ok) return found;
-      values.set(handle, found.value.value as T);
-      for (const dependency of found.value.dependencies) pending.push(dependency);
-    }
-    return ok(values);
+    return this.collectRecords(roots, (entry) => entry.value as T, state);
+  }
+
+  private adjustCustodyHold(handle: number, delta: number): void {
+    const next = (this.custodyHolds.get(handle) ?? 0) + delta;
+    if (next <= 0) this.custodyHolds.delete(handle);
+    else this.custodyHolds.set(handle, next);
+  }
+
+  private checkWorkBudget(budget: number, expected: string): AssetError | undefined {
+    return !Number.isSafeInteger(budget) || budget <= 0
+      ? failure('asset-invalid-value', expected)
+      : undefined;
+  }
+
+  private prepareHeldDependencies(
+    linked: readonly number[],
+  ): Result<readonly number[], AssetError> {
+    if (linked.length > this.limits.maxDependencies)
+      return err(failure('asset-budget-exceeded', 'available dependency capacity'));
+    return ok(Object.freeze([...new Set(linked)]));
+  }
+
+  private replaceRecordMeshPayload(
+    record: RecordEntry,
+    mesh: MeshAsset,
+    options?: { readonly fields?: Map<string, number> },
+  ): Result<void, AssetError> {
+    const fields = options?.fields ?? new Map<string, number>();
+    const bytes = assetDataBytes(mesh, fields) + 8 * record.dependencies.length;
+    if (!this.fits(bytes - record.bytes))
+      return err(failure('asset-budget-exceeded', 'restored Mesh CPU bytes'));
+    this.bytes += bytes - record.bytes;
+    record.bytes = bytes;
+    record.value = mesh;
+    for (const [field, size] of fields) record.fieldBytes.set(field, size);
+    return ok(undefined);
   }
 
   private protectAdoptionReference(handle: number, roots: number[]): Result<void, AssetError> {
@@ -1323,7 +1260,7 @@ export class AssetRecords implements AssetReferenceOwner {
     if (record.holders >= Number.MAX_SAFE_INTEGER)
       return err(failure('asset-budget-exceeded', 'available ingestion reference grants'));
     record.holders++;
-    this.custodyHolds.set(handle, (this.custodyHolds.get(handle) ?? 0) + 1);
+    this.adjustCustodyHold(handle, 1);
     roots.push(handle);
     return ok(undefined);
   }
@@ -1340,7 +1277,7 @@ export class AssetRecords implements AssetReferenceOwner {
     replacing: AssetHandle<K> | undefined,
     storage: 'copy' | 'take',
   ): Result<AssetHandle<K>, AssetError | E> {
-    const conflict = this.custodyConflict();
+    const conflict = this.custodyConflict(state);
     if (conflict !== undefined) return err(conflict);
     try {
       const result = this.prepareAdoptionValue(
@@ -1379,20 +1316,30 @@ export class AssetRecords implements AssetReferenceOwner {
     if (admission !== undefined) return err(admission);
     const replacement = this.adoptionReplacement(state, target, replacing);
     if (!replacement.ok) return replacement;
+    if (dependencies.length > this.limits.maxDependencies)
+      return err(failure('asset-budget-exceeded', 'available dependency capacity'));
     const measured = this.measureInput(input);
     if (!measured.ok) return measured;
     if (!this.fits(measured.value))
       return err(failure('asset-budget-exceeded', 'ingestion scratch capacity'));
     const capturedAllocation = captureAssetDataAllocated(input, storage);
+    if (
+      storage === 'copy' &&
+      input !== null &&
+      typeof input === 'object' &&
+      capturedAllocation.value !== null &&
+      typeof capturedAllocation.value === 'object'
+    )
+      this.onContentCopy?.(input, capturedAllocation.value);
     const scratchBytes = capturedAllocation.bytes;
     this.adoptionBytes += scratchBytes;
     state.bytes += scratchBytes;
     try {
-      const captured = ok(capturedAllocation.value);
       let prepared: Result<PreparedAssetContent, E>;
       this.preparingAdoption = true;
       try {
-        prepared = prepare?.(captured.value, reader) ?? ok({ value: captured.value });
+        prepared =
+          prepare?.(capturedAllocation.value, reader) ?? ok({ value: capturedAllocation.value });
       } finally {
         this.preparingAdoption = false;
       }
@@ -1435,28 +1382,11 @@ export class AssetRecords implements AssetReferenceOwner {
       : err(failure('asset-reference-invalid', 'a live source identity of the same kind'));
   }
 
-  private prepareAdoptionRecord(
+  private retainAdoptionEdges(
     state: AdoptionState,
-    target: string,
-    prepared: PreparedAssetContent,
-    dependencies: readonly number[],
-    reusedScratch: number,
-  ): Result<RecordEntry, AssetError> {
-    const linked = prepared.dependencies ?? dependencies;
-    if (linked.length > this.limits.maxDependencies)
-      return err(failure('asset-budget-exceeded', 'available dependency capacity'));
-    const held = Object.freeze([...new Set(linked)]);
-    const fieldBytes = new Map<string, number>();
-    const measured = this.measureInput(prepared.value, fieldBytes);
-    if (!measured.ok) return measured;
-    const bytes = measured.value + held.length * 8;
-    if (!this.fits(bytes - reusedScratch))
-      return err(failure('asset-budget-exceeded', 'prepared ingestion capacity'));
-    for (const handle of held) {
-      const found = this.adoptionEntry(state, handle);
-      if (!found.ok) return found;
-    }
-    for (const handle of held) {
+    handles: readonly number[],
+  ): Result<void, AssetError> {
+    for (const handle of handles) {
       if (state.newIdentities.has(handle)) {
         const child = state.values.get(handle) as RecordEntry;
         if (child.holders >= Number.MAX_SAFE_INTEGER)
@@ -1467,6 +1397,31 @@ export class AssetRecords implements AssetReferenceOwner {
         if (!retained.ok) return retained;
       }
     }
+    return ok(undefined);
+  }
+
+  private prepareAdoptionRecord(
+    state: AdoptionState,
+    target: string,
+    prepared: PreparedAssetContent,
+    dependencies: readonly number[],
+    reusedScratch: number,
+  ): Result<RecordEntry, AssetError> {
+    const heldResult = this.prepareHeldDependencies(prepared.dependencies ?? dependencies);
+    if (!heldResult.ok) return heldResult;
+    const held = heldResult.value;
+    const fieldBytes = new Map<string, number>();
+    const measured = this.measureInput(prepared.value, fieldBytes);
+    if (!measured.ok) return measured;
+    const bytes = measured.value + held.length * 8;
+    if (!this.fits(bytes - reusedScratch))
+      return err(failure('asset-budget-exceeded', 'prepared ingestion capacity'));
+    for (const handle of held) {
+      const found = this.adoptionEntry(state, handle);
+      if (!found.ok) return found;
+    }
+    const retained = this.retainAdoptionEdges(state, held);
+    if (!retained.ok) return retained;
     return ok({
       target,
       value: prepared.value,
@@ -1481,8 +1436,17 @@ export class AssetRecords implements AssetReferenceOwner {
 
   /** Final graph validation also guards nodes that were never payload preparation inputs. */
   private validateAdoptionGraph(state: AdoptionState): Result<void, AssetError> {
+    const roots = state.synchronous
+      ? [...state.values.entries()]
+          .filter(([handle, record]) => {
+            if (state.newIdentities.has(handle)) return false;
+            const previous = this.records.get(handle);
+            return previous === undefined || record.dependencies !== previous.dependencies;
+          })
+          .map(([handle]) => handle)
+      : state.values.keys();
     const graph = validateAssetGraph(
-      state.values.keys(),
+      roots,
       (handle) => this.trackAdoptionEntry(state, handle),
       'an acyclic merged ingestion graph',
       state.synchronous ? state.newIdentities : undefined,
@@ -1495,7 +1459,7 @@ export class AssetRecords implements AssetReferenceOwner {
     state: AdoptionState,
     beforeCommit?: () => void,
   ): Result<void, AssetError> {
-    const conflict = this.custodyConflict();
+    const conflict = this.custodyConflict(state);
     if (conflict !== undefined) return err(conflict);
     try {
       const current = this.checkAdoption(state);
@@ -1507,6 +1471,12 @@ export class AssetRecords implements AssetReferenceOwner {
       if (!graph.ok) {
         this.cancelAdoption(state);
         return graph;
+      }
+      const rangeCommits =
+        state.ranges === undefined ? undefined : this.prepareClosureRanges(state.ranges, state);
+      if (rangeCommits?.ok === false) {
+        this.cancelAdoption(state);
+        return rangeCommits;
       }
       this.acceptingAdoption = true;
       this.participatingAdoption = state;
@@ -1527,10 +1497,11 @@ export class AssetRecords implements AssetReferenceOwner {
         return err(admission);
       }
       try {
-        this.publishAdoption(state);
+        this.publishAdoption(state, rangeCommits?.value);
       } catch (cause) {
         // Publication has started: terminate this owner rather than pretending
         // a private rollback restored every already public fact.
+        if (this.activeClosure === state) this.activeClosure = undefined;
         this.dispose();
         throw cause;
       }
@@ -1542,34 +1513,42 @@ export class AssetRecords implements AssetReferenceOwner {
   }
 
   /** No extension code or payload preparation runs after this first public mutation. */
-  private publishAdoption(state: AdoptionState): void {
+  private publishAdoption(
+    state: AdoptionState,
+    rangeCommits?: { readonly updates: PreparedRangeUpdate[]; readonly totalDelta: number },
+  ): void {
     const oldRoots: number[] = [];
-    if (state.values.size > 0) this.revision++;
+    if (state.values.size > 0 || (rangeCommits?.updates.length ?? 0) > 0) this.revision++;
     for (const [handle, record] of state.values) {
       const previous = this.records.get(handle);
       if (previous !== undefined) {
         record.holders = previous.holders;
         record.meshCpuRetention =
           previous.meshCpuRetention?.kind === 'required' ? previous.meshCpuRetention : undefined;
-        for (const dependency of previous.dependencies) {
-          // Transfer the old graph's actual edge, without manufacturing a new grant.
-          this.custodyHolds.set(dependency, (this.custodyHolds.get(dependency) ?? 0) + 1);
-          oldRoots.push(dependency);
+        if (record.dependencies !== previous.dependencies) {
+          for (const dependency of previous.dependencies) {
+            // Transfer the old graph's actual edge, without manufacturing a new grant.
+            this.adjustCustodyHold(dependency, 1);
+            oldRoots.push(dependency);
+          }
         }
       }
       record.revision = this.revision;
       this.records.set(handle, record);
       if (previous !== record) previous?.meshPresentation?.release();
       this.bytes += record.bytes - (previous?.bytes ?? 0);
-      this.changed(handle, [
-        ...new Set([...(previous?.fieldBytes.keys() ?? []), ...record.fieldBytes.keys()]),
-      ]);
+      this.changed(
+        handle,
+        record.patchedField !== undefined
+          ? [record.patchedField]
+          : [...new Set([...(previous?.fieldBytes.keys() ?? []), ...record.fieldBytes.keys()])],
+      );
     }
-    for (const handle of state.edgeRoots) {
-      const count = this.custodyHolds.get(handle) as number;
-      if (count === 1) this.custodyHolds.delete(handle);
-      else this.custodyHolds.set(handle, count - 1);
+    if (rangeCommits !== undefined) {
+      this.bytes += rangeCommits.totalDelta;
+      for (const update of rangeCommits.updates) this.commitRangeUpdate(update);
     }
+    for (const handle of state.edgeRoots) this.adjustCustodyHold(handle, -1);
     this.adoptionBytes -= state.bytes;
     this.adoptionIdentities -= state.newIdentities.size;
     state.bytes = 0;
@@ -1595,11 +1574,12 @@ export class AssetRecords implements AssetReferenceOwner {
     state: AdoptionState,
     maxWork: number,
   ): Result<AssetAdoptionStatus, AssetError> {
-    if (!Number.isSafeInteger(maxWork) || maxWork <= 0)
-      return err(
-        failure('asset-invalid-value', 'a positive safe-integer ingestion retirement budget'),
-      );
-    const conflict = this.custodyConflict();
+    const budgetError = this.checkWorkBudget(
+      maxWork,
+      'a positive safe-integer ingestion retirement budget',
+    );
+    if (budgetError !== undefined) return err(budgetError);
+    const conflict = this.custodyConflict(state);
     if (conflict !== undefined) return err(conflict);
     if (state.phase === 'preparing') this.cancelAdoption(state);
     for (let work = 0; work < maxWork; work++) {
@@ -1829,13 +1809,7 @@ export class AssetRecords implements AssetReferenceOwner {
       mesh.vertices.length !== record.meshDraw?.value.vertexWordCount
     )
       return false;
-    const fields = new Map<string, number>();
-    const bytes = assetDataBytes(mesh, fields) + 8 * record.dependencies.length;
-    if (!this.fits(bytes - record.bytes)) return false;
-    this.bytes += bytes - record.bytes;
-    record.bytes = bytes;
-    for (const [field, size] of fields) record.fieldBytes.set(field, size);
-    record.value = mesh;
+    if (!this.replaceRecordMeshPayload(record, mesh).ok) return false;
     delete record.meshPresentation;
     presentation.release();
     return true;
@@ -1849,7 +1823,7 @@ export class AssetRecords implements AssetReferenceOwner {
   ): boolean {
     const record = this.records.get(handle);
     if (
-      this.staged !== undefined ||
+      this.activeClosure !== undefined ||
       record?.target !== 'mesh' ||
       record.revision !== revision ||
       record.meshCpuRetention?.kind === 'required' ||
@@ -1882,16 +1856,10 @@ export class AssetRecords implements AssetReferenceOwner {
     const record = this.records.get(handle) as RecordEntry;
     const captured = this.capture(restored.value, 'take');
     if (!captured.ok) return captured;
-    const bytes = assetDataBytes(captured.value) + 8 * record.dependencies.length;
-    if (!this.fits(bytes - record.bytes))
-      return err(failure('asset-budget-exceeded', 'restored Mesh CPU bytes'));
-    this.bytes += bytes - record.bytes;
-    record.bytes = bytes;
-    record.value = captured.value;
+    const replaced = this.replaceRecordMeshPayload(record, captured.value);
+    if (!replaced.ok) return replaced;
     record.meshCpuRetention = { kind: 'required', reason };
     delete record.meshPresentation;
-    for (const [field, value] of Object.entries(captured.value))
-      record.fieldBytes.set(field, assetFieldBytes(field, assetDataBytes(value)));
     presentation.release();
     return ok(undefined);
   }
@@ -1902,7 +1870,7 @@ export class AssetRecords implements AssetReferenceOwner {
     mesh: MeshAsset,
   ): Result<MeshAsset, AssetError> {
     const record = this.records.get(handle);
-    if (record?.meshPresentation !== presentation || this.staged !== undefined)
+    if (record?.meshPresentation !== presentation || this.activeClosure !== undefined)
       return err(failure('asset-write-conflict', 'the same presented Mesh revision'));
     // The fixed source contains author GUIDs. Restore the bound references
     // from this exact runtime revision, even after the Catalog was replaced.
@@ -1930,8 +1898,8 @@ export class AssetRecords implements AssetReferenceOwner {
 
   /** Internal lease-accounting evidence for atomic domain admission and rollback. */
   refcount(handle: number): number {
-    if (this.participatingAdoption?.newIdentities.has(handle))
-      return this.participatingAdoption.values.get(handle)?.holders ?? 0;
+    const participant = this.participatingAdoption ?? this.activeClosure;
+    if (participant?.newIdentities.has(handle)) return participant.values.get(handle)?.holders ?? 0;
     return this.records.get(handle)?.holders ?? 0;
   }
 
@@ -1955,6 +1923,34 @@ export class AssetRecords implements AssetReferenceOwner {
     return this.revision;
   }
 
+  private closureUpdateConflict(
+    closure: AdoptionState,
+    handle: number,
+    replace: boolean | undefined,
+    objectField: string | undefined,
+  ): AssetError | undefined {
+    const invalidScope = replace
+      ? objectField !== undefined
+      : objectField === undefined || objectField === 'kind';
+    if (!invalidScope && (closure.newIdentities.has(handle) || !closure.values.has(handle))) {
+      return undefined;
+    }
+    return failure(
+      'asset-write-conflict',
+      'one replacement or object field patch per asset adoption',
+    );
+  }
+
+  private isExpectedRecord(
+    closure: AdoptionState | undefined,
+    handle: number,
+    record: RecordEntry,
+    expectedRevision: number,
+  ): boolean {
+    const owner = closure?.newIdentities.has(handle) ? closure.values : this.records;
+    return owner.get(handle) === record && record.revision === expectedRevision;
+  }
+
   /** The domain validates a patch before this atomic capture/commit boundary. */
   update<E = never>(
     handle: number,
@@ -1976,16 +1972,16 @@ export class AssetRecords implements AssetReferenceOwner {
     const conflict = this.mutationError();
     if (conflict !== undefined) return err(conflict);
     const { prepare, field: objectField } = options;
-    if (
-      this.staged !== undefined &&
-      ((options.replace
-        ? objectField !== undefined
-        : objectField === undefined || objectField === 'kind') ||
-        this.replacements?.has(handle))
-    )
-      return err(
-        failure('asset-write-conflict', 'one replacement or object field patch per asset adoption'),
+    const closure = this.activeClosure;
+    if (closure !== undefined) {
+      const closureError = this.closureUpdateConflict(
+        closure,
+        handle,
+        options.replace,
+        objectField,
       );
+      if (closureError !== undefined) return err(closureError);
+    }
     let { dependencies } = options;
     const found = options.replace ? this.storedEntry(handle) : this.cpuEntry(handle);
     if (!found.ok) return found;
@@ -2005,7 +2001,7 @@ export class AssetRecords implements AssetReferenceOwner {
     if (!isObjectFields(current))
       return err(failure('asset-invalid-value', 'an existing object field'));
     let prepared: Result<PreparedAssetContent<Record<string, unknown>>, E>;
-    this.preparingAdoption = this.staged !== undefined;
+    this.preparingAdoption = closure !== undefined;
     try {
       prepared = prepare?.(current, captured.value) ?? ok({ value: captured.value });
     } finally {
@@ -2021,7 +2017,7 @@ export class AssetRecords implements AssetReferenceOwner {
     const nextDependencies =
       dependencies === undefined ? record.dependencies : Object.freeze([...new Set(dependencies)]);
     if (dependencies !== undefined) {
-      if (this.staged === undefined) {
+      if (closure === undefined) {
         const valid = this.validateDependencies(handle, nextDependencies);
         if (!valid.ok) return valid;
       } else {
@@ -2047,34 +2043,25 @@ export class AssetRecords implements AssetReferenceOwner {
     );
     const delta = contentDelta + (nextDependencies.length - record.dependencies.length) * 8;
     if (!this.fits(delta)) return err(failure('asset-budget-exceeded', 'available content bytes'));
-    if (this.records.get(handle) !== record || record.revision !== expectedRevision)
+    if (!this.isExpectedRecord(closure, handle, record, expectedRevision))
       return err(
         failure('asset-write-conflict', 'unchanged content during input capture and preparation'),
       );
-    if (this.replacements !== undefined) {
-      const bytes = record.bytes + delta;
-      if (!this.fits(bytes))
-        return err(failure('asset-budget-exceeded', 'available prepared content bytes'));
-      if (nextDependencies !== record.dependencies)
-        for (const dependency of nextDependencies) this.retain(dependency).unwrap();
-      const stagedFields = sizes ?? new Map(record.fieldBytes);
-      if (objectField !== undefined)
-        stagedFields.set(objectField, (record.fieldBytes.get(objectField) ?? 0) + contentDelta);
-      const candidate: RecordEntry = {
-        target: record.target,
-        meshCpuRetention: record.meshCpuRetention,
-        value:
-          objectField === undefined ? patch : { ...root, [objectField]: { ...current, ...patch } },
-        fieldBytes: stagedFields,
-        ...(objectField === undefined ? {} : { patchedField: objectField }),
-        dependencies: nextDependencies,
-        revision: record.revision,
-        holders: 1,
-        bytes,
-      };
-      this.replacements.set(handle, { previous: record, candidate });
-      this.candidateBytes += bytes;
-      return ok(undefined);
+    if (closure !== undefined) {
+      return this.stageOrUpdateClosure(
+        closure,
+        handle,
+        record,
+        root,
+        current,
+        patch,
+        fields,
+        objectField,
+        sizes,
+        contentDelta,
+        nextDependencies,
+        delta,
+      );
     }
     const priorDependencies = record.dependencies;
     if (dependencies !== undefined)
@@ -2087,6 +2074,127 @@ export class AssetRecords implements AssetReferenceOwner {
     this.changed(handle, objectField === undefined ? fields : [objectField]);
     if (dependencies !== undefined)
       for (const dependency of priorDependencies) this.release(dependency).unwrap();
+    return ok(undefined);
+  }
+
+  private stageOrUpdateClosure(
+    closure: AdoptionState,
+    handle: number,
+    record: RecordEntry,
+    root: Record<string, unknown>,
+    current: Record<string, unknown>,
+    patch: Record<string, unknown>,
+    fields: readonly string[],
+    objectField: string | undefined,
+    sizes: Map<string, number> | undefined,
+    contentDelta: number,
+    nextDependencies: readonly number[],
+    delta: number,
+  ): Result<void, AssetError> {
+    if (closure.newIdentities.has(handle)) {
+      return this.updateStagedNewRecord(
+        closure,
+        record,
+        current,
+        patch,
+        fields,
+        objectField,
+        sizes,
+        contentDelta,
+        nextDependencies,
+        delta,
+      );
+    }
+    return this.stageClosureUpdate(
+      closure,
+      handle,
+      record,
+      root,
+      current,
+      patch,
+      objectField,
+      sizes,
+      contentDelta,
+      nextDependencies,
+      delta,
+    );
+  }
+
+  private updateStagedNewRecord(
+    closure: AdoptionState,
+    record: RecordEntry,
+    current: Record<string, unknown>,
+    patch: Record<string, unknown>,
+    fields: readonly string[],
+    objectField: string | undefined,
+    sizes: Map<string, number> | undefined,
+    contentDelta: number,
+    nextDependencies: readonly number[],
+    delta: number,
+  ): Result<void, AssetError> {
+    if (nextDependencies !== record.dependencies) {
+      const added = nextDependencies.filter((dep) => !record.dependencies.includes(dep));
+      const retained = this.retainAdoptionEdges(closure, added);
+      if (!retained.ok) return retained;
+      for (const dep of record.dependencies) {
+        if (nextDependencies.includes(dep)) continue;
+        if (closure.newIdentities.has(dep)) {
+          (closure.values.get(dep) as RecordEntry).holders--;
+        } else {
+          const edgeIndex = closure.edgeRoots.indexOf(dep);
+          if (edgeIndex >= 0) closure.edgeRoots.splice(edgeIndex, 1);
+          this.adjustCustodyHold(dep, -1);
+          this.release(dep).unwrap();
+        }
+      }
+    }
+    applyOwnedFields(current, patch, fields, sizes, record.fieldBytes, objectField, contentDelta);
+    record.dependencies = nextDependencies;
+    record.bytes += delta;
+    closure.bytes += delta;
+    this.adoptionBytes += delta;
+    return ok(undefined);
+  }
+
+  private stageClosureUpdate(
+    closure: AdoptionState,
+    handle: number,
+    record: RecordEntry,
+    root: Record<string, unknown>,
+    current: Record<string, unknown>,
+    patch: Record<string, unknown>,
+    objectField: string | undefined,
+    sizes: Map<string, number> | undefined,
+    contentDelta: number,
+    nextDependencies: readonly number[],
+    delta: number,
+  ): Result<void, AssetError> {
+    const bytes = record.bytes + delta;
+    if (!this.fits(bytes))
+      return err(failure('asset-budget-exceeded', 'available prepared content bytes'));
+    const guarded = this.trackAdoptionEntry(closure, handle);
+    if (!guarded.ok) return guarded;
+    if (nextDependencies !== record.dependencies) {
+      const retained = this.retainAdoptionEdges(closure, nextDependencies);
+      if (!retained.ok) return retained;
+    }
+    const stagedFields = sizes ?? new Map(record.fieldBytes);
+    if (objectField !== undefined)
+      stagedFields.set(objectField, (record.fieldBytes.get(objectField) ?? 0) + contentDelta);
+    closure.values.set(handle, {
+      target: record.target,
+      meshCpuRetention: record.meshCpuRetention,
+      value:
+        objectField === undefined ? patch : { ...root, [objectField]: { ...current, ...patch } },
+      fieldBytes: stagedFields,
+      ...(objectField === undefined ? {} : { patchedField: objectField }),
+      dependencies: nextDependencies,
+      revision: record.revision,
+      holders: 1,
+      bytes,
+    });
+    closure.bytes += bytes;
+    this.adoptionBytes += bytes;
     return ok(undefined);
   }
 
@@ -2118,7 +2226,7 @@ export class AssetRecords implements AssetReferenceOwner {
   ): Result<void, AssetError | E> {
     const conflict = this.mutationError();
     if (conflict !== undefined) return err(conflict);
-    if (this.staged !== undefined)
+    if (this.activeClosure !== undefined)
       return err(failure('asset-write-conflict', 'range writes outside a closure replacement'));
     const found = this.storedEntry(handle);
     if (!found.ok) return found;
@@ -2302,7 +2410,7 @@ export class AssetRecords implements AssetReferenceOwner {
     if (conflict !== undefined) return err(conflict);
     const valid = this.validate(handle, target);
     if (!valid.ok || handle === 0) return valid;
-    const participant = this.participatingAdoption;
+    const participant = this.participatingAdoption ?? this.activeClosure;
     if (participant?.newIdentities.has(handle)) {
       const record = participant.values.get(handle) as RecordEntry;
       if (record.holders >= Number.MAX_SAFE_INTEGER)
@@ -2350,7 +2458,7 @@ export class AssetRecords implements AssetReferenceOwner {
       record.meshPresentation?.release();
       this.bytes -= record.bytes;
       this.revision++;
-      if (!this.staged?.has(retired)) this.changed(retired, []);
+      this.changed(retired, []);
       for (const dependency of record.dependencies) pending.push(dependency);
     }
     return ok(undefined);
@@ -2395,8 +2503,7 @@ export class AssetRecords implements AssetReferenceOwner {
       counts.set(handle, count);
       roots.push(handle);
     }
-    for (const [handle, count] of counts)
-      this.custodyHolds.set(handle, (this.custodyHolds.get(handle) ?? 0) + count);
+    for (const [handle, count] of counts) this.adjustCustodyHold(handle, count);
     return ok(this.createRetirement(roots));
   }
 
@@ -2443,7 +2550,7 @@ export class AssetRecords implements AssetReferenceOwner {
   > {
     const conflict = this.custodyConflict();
     if (conflict !== undefined) return err(conflict);
-    const selected = this.collectRecords([handle]);
+    const selected = this.collectRecords([handle], (entry) => entry);
     if (!selected.ok) return selected;
     const expected: ContentCaptureState['expected'] = new Map();
     const shared = this.currentContentSnapshot(handle);
@@ -2465,7 +2572,7 @@ export class AssetRecords implements AssetReferenceOwner {
     for (const reference of handles) {
       const record = this.records.get(reference) as RecordEntry;
       record.holders++;
-      this.custodyHolds.set(reference, (this.custodyHolds.get(reference) ?? 0) + 1);
+      this.adjustCustodyHold(reference, 1);
     }
     return ok({ handles, expected, bytes, shared });
   }
@@ -2474,8 +2581,11 @@ export class AssetRecords implements AssetReferenceOwner {
     capture: ContentCaptureState,
     maxAssets: number,
   ): Result<AssetContentLease | undefined, AssetError> {
-    if (!Number.isSafeInteger(maxAssets) || maxAssets <= 0)
-      return err(failure('asset-invalid-value', 'a positive safe-integer asset work budget'));
+    const budgetError = this.checkWorkBudget(
+      maxAssets,
+      'a positive safe-integer asset work budget',
+    );
+    if (budgetError !== undefined) return err(budgetError);
     const conflict = this.custodyConflict();
     if (conflict !== undefined) return err(conflict);
     if (this.closed) return err(failure('asset-owner-closed', this.identity));
@@ -2581,7 +2691,8 @@ export class AssetRecords implements AssetReferenceOwner {
         readable
           ? snapshot.version(reference)
           : err(failure('asset-reference-invalid', 'a live fixed content lease')),
-      matchesCurrent: () => readable && this.staged === undefined && snapshot.matchesCurrent(),
+      matchesCurrent: () =>
+        readable && this.activeClosure === undefined && snapshot.matchesCurrent(),
       retire: () => {
         if (retirement !== undefined) return ok(retirement);
         const conflict = this.custodyConflict();
@@ -2601,10 +2712,10 @@ export class AssetRecords implements AssetReferenceOwner {
     };
   }
 
-  private custodyConflict(): AssetError | undefined {
+  private custodyConflict(allowed?: AdoptionState): AssetError | undefined {
     return (
       this.mutationError() ??
-      (this.staged === undefined
+      (this.activeClosure === undefined || this.activeClosure === allowed
         ? undefined
         : failure('asset-write-conflict', 'reference custody outside an adoption transaction'))
     );
@@ -2638,10 +2749,11 @@ export class AssetRecords implements AssetReferenceOwner {
     return {
       inspect,
       step: (maxReferences) => {
-        if (!Number.isSafeInteger(maxReferences) || maxReferences <= 0)
-          return err(
-            failure('asset-invalid-value', 'a positive safe-integer reference work budget'),
-          );
+        const budgetError = this.checkWorkBudget(
+          maxReferences,
+          'a positive safe-integer reference work budget',
+        );
+        if (budgetError !== undefined) return err(budgetError);
         if (done) return ok(inspect());
         const conflict = this.custodyConflict();
         if (conflict !== undefined) return err(conflict);
@@ -2662,8 +2774,7 @@ export class AssetRecords implements AssetReferenceOwner {
               return err(
                 failure('asset-reference-invalid', 'an unconsumed reference custody token'),
               );
-            if (protectedCount === 1) this.custodyHolds.delete(reference);
-            else this.custodyHolds.set(reference, protectedCount - 1);
+            this.adjustCustodyHold(reference, -1);
             rootIndex++;
           } else if (++frame.index === frame.dependencies.length) frames.pop();
           pendingReferences--;
@@ -2690,18 +2801,15 @@ export class AssetRecords implements AssetReferenceOwner {
 
   /** Derive dependents from the authoritative held-reference graph. */
   dependentHandles(handle: number): readonly number[] {
+    const active = this.participatingAdoption ?? this.activeClosure;
     const found: number[] = [];
     for (const [key, record] of this.records) {
-      const candidate =
-        this.participatingAdoption?.values.get(key) ??
-        this.replacements?.get(key)?.candidate ??
-        record;
+      const candidate = active?.values.get(key) ?? record;
       if (candidate.dependencies.includes(handle)) found.push(key);
     }
-    if (this.participatingAdoption !== undefined)
-      for (const key of this.participatingAdoption.newIdentities)
-        if (this.participatingAdoption.values.get(key)?.dependencies.includes(handle))
-          found.push(key);
+    if (active !== undefined)
+      for (const key of active.newIdentities)
+        if (active.values.get(key)?.dependencies.includes(handle)) found.push(key);
     return found;
   }
 
@@ -2715,7 +2823,7 @@ export class AssetRecords implements AssetReferenceOwner {
     roots: readonly number[],
     target?: string,
   ): Result<ReadonlyMap<number, T>, AssetError> {
-    const selected = this.collectRecords(roots);
+    const selected = this.collectRecords(roots, (entry) => entry);
     if (!selected.ok) return selected;
     const values = new Map<number, T>();
     for (const [handle, record] of selected.value) {
@@ -2727,21 +2835,24 @@ export class AssetRecords implements AssetReferenceOwner {
     return ok(values);
   }
 
-  private collectRecords(
+  private collectRecords<T>(
     roots: readonly number[],
+    project: (record: RecordEntry) => T,
+    adoption?: AdoptionState,
     forbidden?: number,
-  ): Result<Map<number, RecordEntry>, AssetError> {
-    const selected = new Map<number, RecordEntry>();
+  ): Result<Map<number, T>, AssetError> {
+    const selected = new Map<number, T>();
     const pending = [...roots];
     while (pending.length > 0) {
       const handle = pending.pop() as number;
       if (handle === forbidden)
         return err(failure('asset-reference-invalid', 'an acyclic runtime dependency closure'));
       if (selected.has(handle)) continue;
-      const record = this.entry(handle);
+      const record =
+        adoption === undefined ? this.entry(handle) : this.adoptionEntry(adoption, handle);
       if (!record.ok) return record;
-      selected.set(handle, record.value);
-      pending.push(...record.value.dependencies);
+      selected.set(handle, project(record.value));
+      for (const dependency of record.value.dependencies) pending.push(dependency);
     }
     return ok(selected);
   }
@@ -2750,7 +2861,7 @@ export class AssetRecords implements AssetReferenceOwner {
     root: number,
     dependencies: readonly number[],
   ): Result<void, AssetError> {
-    const selected = this.collectRecords(dependencies, root);
+    const selected = this.collectRecords(dependencies, () => undefined, undefined, root);
     return selected.ok ? ok(undefined) : selected;
   }
 
@@ -2802,7 +2913,7 @@ export class AssetRecords implements AssetReferenceOwner {
       version?.snapshot.matchesCurrent();
       version = {
         snapshot: captured.value.snapshot,
-        value: freezeFixedData(captured.value.value),
+        value: freezeRuntimePayload(captured.value.value),
         revision: this.revision,
         ...(delta === undefined ? {} : { delta }),
         holds: 0,
@@ -2841,11 +2952,9 @@ export class AssetRecords implements AssetReferenceOwner {
   captureRevision(handle: number): Result<AssetRevisionGuard, AssetError> {
     const conflict = this.mutationError();
     if (conflict !== undefined) return err(conflict);
-    const closure = this.collectRecords([handle]);
+    const closure = this.collectRecords([handle], (entry) => ({ revision: entry.revision }));
     if (!closure.ok) return closure;
-    const versions = new Map<number, { revision: number }>();
-    for (const [reference, record] of closure.value)
-      versions.set(reference, { revision: record.revision });
+    const versions = closure.value;
     const guard = this.revisionGuard(versions);
     return ok({
       ...guard,
@@ -2896,7 +3005,7 @@ export class AssetRecords implements AssetReferenceOwner {
   private captureSnapshot(handle: number): Result<FixedSnapshotData, AssetError> {
     const conflict = this.mutationError();
     if (conflict !== undefined) return err(conflict);
-    const closure = this.collectRecords([handle]);
+    const closure = this.collectRecords([handle], (entry) => entry);
     if (!closure.ok) return closure;
     const selected = closure.value;
     let bytes = 0;
@@ -2926,7 +3035,6 @@ export class AssetRecords implements AssetReferenceOwner {
     bytes: number,
   ): FixedSnapshotData {
     let active = true;
-    const borrowed = new Set<number>();
     const guard = this.revisionGuard(values);
     const snapshot: CapturedSnapshot = {
       ...guard,
@@ -2943,7 +3051,6 @@ export class AssetRecords implements AssetReferenceOwner {
         active = false;
         guard.dispose();
         values.clear();
-        borrowed.clear();
         this.snapshots--;
         this.snapshotBytes -= bytes;
       },
@@ -2955,11 +3062,7 @@ export class AssetRecords implements AssetReferenceOwner {
         const retained = values.get(reference);
         if (!active || retained === undefined)
           return err(failure('asset-reference-invalid', 'a live captured dependency'));
-        if (!borrowed.has(reference)) {
-          freezeFixedData(retained.value);
-          borrowed.add(reference);
-        }
-        return ok(retained.value as T);
+        return ok(freezeRuntimePayload(retained.value) as T);
       },
     };
   }
@@ -3194,8 +3297,7 @@ export class AssetRecords implements AssetReferenceOwner {
 
   private visibleRecord(handle: number): RecordEntry | undefined {
     return (
-      this.participatingAdoption?.values.get(handle) ??
-      this.replacements?.get(handle)?.candidate ??
+      (this.participatingAdoption ?? this.activeClosure)?.values.get(handle) ??
       this.records.get(handle)
     );
   }
@@ -3211,11 +3313,7 @@ export class AssetRecords implements AssetReferenceOwner {
   private availableBytes(): number {
     return (
       this.limits.maxBytes -
-      (this.bytes +
-        this.snapshotBytes +
-        this.captureReservedBytes +
-        this.candidateBytes +
-        this.adoptionBytes)
+      (this.bytes + this.snapshotBytes + this.captureReservedBytes + this.adoptionBytes)
     );
   }
 

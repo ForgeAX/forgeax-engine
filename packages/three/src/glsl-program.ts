@@ -1,33 +1,14 @@
 import type { ShaderReflectionMember, ShaderReflectionTypeDescriptor } from '@forgeax/engine-types';
 import { invalid } from './errors';
 
-/**
- * The Three side of a GLSL program: the source r187 `WebGLProgram` would hand
- * to a GLSL ES 3.00 compiler, and Three uniform values written at the layout
- * the shader compiler reports. Parsing, binding and layout belong to the
- * compiler's WebGL dialect; nothing here interprets GLSL.
- */
-
 export interface ThreeGlslSource {
   readonly vertexShader: string;
   readonly fragmentShader: string;
   readonly defines?: Readonly<Record<string, unknown>> | undefined;
-  /** `RawShaderMaterial`: no built-in uniforms, attributes or color functions. */
   readonly raw?: boolean;
-  /** `THREE.GLSL3`: the source already declares its own fragment output. */
   readonly glsl3?: boolean;
   readonly name?: string;
-  /**
-   * A scene draw: the object's matrices come from the native draw, and the
-   * clip position is carried into the native view. A fullscreen pass keeps
-   * them as plain uniforms of its own camera.
-   */
   readonly mesh?: boolean;
-  /**
-   * A built-in material's program: its r187 material type, chunks that stand
-   * in for entries of ShaderChunk, and declarations added to each stage's
-   * interface.
-   */
   readonly stock?: {
     readonly type: string;
     readonly chunks: Readonly<Record<string, (chunk: string) => string>>;
@@ -36,34 +17,16 @@ export interface ThreeGlslSource {
   };
 }
 
-/** Vertex inputs a mesh program receives from the native draw instead of a buffer. */
 export const MESH_MODEL_MATRIX = 'modelMatrix';
 export const MESH_CLIP_FROM_WORLD = 'three_clipFromWorld';
-/** `inverse(projectionMatrix * viewMatrix)` of the matrices a mesh program was given. */
 export const MESH_WORLD_FROM_CLIP = 'three_worldFromClip';
 
 // r187 WebGLProgram: the default precision of every type a program may name.
-const PRECISION = [
-  'float',
-  'int',
-  'sampler2D',
-  'samplerCube',
-  'sampler3D',
-  'sampler2DArray',
-  'sampler2DShadow',
-  'samplerCubeShadow',
-  'sampler2DArrayShadow',
-  'isampler2D',
-  'isampler3D',
-  'isamplerCube',
-  'isampler2DArray',
-  'usampler2D',
-  'usampler3D',
-  'usamplerCube',
-  'usampler2DArray',
-]
-  .map((type) => `precision highp ${type};`)
-  .join('\n');
+const PRECISION =
+  'float int sampler2D samplerCube sampler3D sampler2DArray sampler2DShadow samplerCubeShadow sampler2DArrayShadow isampler2D isampler3D isamplerCube isampler2DArray usampler2D usampler3D usamplerCube usampler2DArray'
+    .split(' ')
+    .map((type) => `precision highp ${type};`)
+    .join('\n');
 
 const VERTEX_INTERFACE = `uniform mat4 modelMatrix;
 uniform mat4 modelViewMatrix;
@@ -89,15 +52,12 @@ attribute vec2 uv;
 
 const ATTRIBUTES = VERTEX_INTERFACE.slice(VERTEX_INTERFACE.indexOf('attribute'));
 
-// A scene draw's object matrices are per draw, so they are stage inputs the
-// native vertex entry supplies; r187 derives the other two from them the same way.
 const MESH_MATRICES = `uniform mat4 viewMatrix;
 uniform mat4 ${MESH_WORLD_FROM_CLIP};
 in mat4 ${MESH_MODEL_MATRIX};
 in mat4 ${MESH_CLIP_FROM_WORLD};
 mat4 modelViewMatrix;
 mat3 normalMatrix;`;
-// r187 prefixVertex: an InstancedMesh's program reads each instance's matrix.
 const INSTANCING = `#ifdef USE_INSTANCING
 	in mat4 instanceMatrix;
 #endif`;
@@ -108,15 +68,8 @@ ${MESH_MATRICES}
 ${INSTANCING}
 ${ATTRIBUTES}
 #define main three_main`;
-/**
- * The per-draw matrices a `RawShaderMaterial` declares as uniforms of its own:
- * the compiler reads each from the declaration above instead of the block.
- */
 export const MESH_HOST_UNIFORMS = [MESH_MODEL_MATRIX, 'modelViewMatrix', 'normalMatrix'];
 
-// The program wrote its clip position with the matrices it was given. Returning
-// through world space lands it in the native view whatever clip convention
-// those matrices use.
 const MESH_VERTEX_MAIN = `#undef main
 void main() {
 	modelViewMatrix = viewMatrix * ${MESH_MODEL_MATRIX};
@@ -136,8 +89,6 @@ const FRAGMENT_COMPATIBILITY = `#define gl_FragDepthEXT gl_FragDepth
 #define texture2DProjGradEXT textureProjGrad
 #define textureCubeGradEXT textureGrad`;
 
-// r187 getTexelEncodingFunction and getLuminanceFunction. The renderer encodes
-// the display image itself, so a program's output color stays linear.
 const FRAGMENT_COLOR = `vec4 linearToOutputTexel( vec4 value ) { return value; }
 float luminance( const in vec3 rgb ) { const vec3 weights = vec3( 0.2126, 0.7152, 0.0722 ); return dot( weights, rgb ); }`;
 
@@ -147,7 +98,6 @@ const UNROLL =
 
 type Chunks = Readonly<Record<string, string | undefined>>;
 
-/** r187 resolveIncludes: `#include <chunk>` names a ShaderChunk entry, recursively. */
 function resolveIncludes(source: string, chunks: Chunks): string {
   return source.replace(INCLUDE, (_match, name: string) => {
     const chunk = chunks[name];
@@ -156,7 +106,57 @@ function resolveIncludes(source: string, chunks: Chunks): string {
   });
 }
 
-/** r187 unrollLoops: a marked loop is expanded once per iteration. */
+function splitGlslCallArgs(
+  source: string,
+  openParen: number,
+): { readonly args: readonly string[]; readonly closeParen: number } | undefined {
+  const args: string[] = [];
+  let depth = 1;
+  let start = openParen + 1;
+  for (let i = openParen + 1; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) {
+        args.push(source.slice(start, i));
+        return { args, closeParen: i };
+      }
+    } else if (ch === ',' && depth === 1) {
+      args.push(source.slice(start, i));
+      start = i + 1;
+    }
+  }
+  return undefined;
+}
+
+export function flipGlslTexelFetchY(source: string, flippedSamplers: readonly string[]): string {
+  if (flippedSamplers.length === 0 || !source.includes('texelFetch')) return source;
+  const flipped = new Set(flippedSamplers);
+  const pattern = /\btexelFetch\s*\(/g;
+  let out = '';
+  let cursor = 0;
+  for (;;) {
+    pattern.lastIndex = cursor;
+    const match = pattern.exec(source);
+    if (match === null) break;
+    const parsed = splitGlslCallArgs(source, match.index + match[0].length - 1);
+    if (parsed === undefined) break;
+    const sampler = parsed.args[0]?.trim() ?? '';
+    if (parsed.args.length === 3 && flipped.has(sampler)) {
+      const coord = flipGlslTexelFetchY(parsed.args[1]?.trim() ?? '', flippedSamplers);
+      const lod = flipGlslTexelFetchY(parsed.args[2]?.trim() ?? '', flippedSamplers);
+      out += source.slice(cursor, match.index);
+      out += `texelFetch(${sampler}, ivec2((${coord}).x, textureSize(${sampler}, ${lod}).y - 1 - (${coord}).y), ${lod})`;
+      cursor = parsed.closeParen + 1;
+    } else {
+      out += source.slice(cursor, match.index + match[0].length);
+      cursor = match.index + match[0].length;
+    }
+  }
+  return cursor === 0 ? source : out + source.slice(cursor);
+}
+
 function unrollLoops(source: string): string {
   return source.replace(UNROLL, (_match, start: string, end: string, body: string) => {
     let unrolled = '';
@@ -168,16 +168,9 @@ function unrollLoops(source: string): string {
   });
 }
 
-/**
- * Assemble both stages as r187 `WebGLProgram` does for a `ShaderMaterial`:
- * its GLSL ES 3.00 compatibility macros, default precisions, the material's
- * defines, the built-in interface, then the source with its includes resolved
- * and marked loops unrolled.
- */
 export async function assembleThreeGlsl(
   source: ThreeGlslSource,
 ): Promise<{ readonly vertex: string; readonly fragment: string }> {
-  // The chunk library is large and only GLSL programs read it.
   const { ShaderChunk } = await import('three/src/renderers/shaders/ShaderChunk.js');
   const chunks: Chunks =
     source.stock === undefined
@@ -246,10 +239,36 @@ const VEC2_SCRATCH = [0, 0];
 const VEC3_SCRATCH = [0, 0, 0];
 const VEC4_SCRATCH = [0, 0, 0, 0];
 
-function allFiniteNumbers(arr: ArrayLike<unknown>): arr is ArrayLike<number> {
-  for (let i = 0; i < arr.length; i++) {
-    const c = arr[i];
-    if (typeof c !== 'number' || !Number.isFinite(c)) return false;
+function writeFloatContiguous(
+  f32: Float32Array,
+  wordOffset: number,
+  numbers: ArrayLike<number>,
+  len: number,
+): boolean {
+  for (let i = 0; i < len; i++) {
+    const v = numbers[i] as number;
+    if (typeof v !== 'number' || !Number.isFinite(v)) return false;
+    f32[wordOffset + i] = v;
+  }
+  return true;
+}
+
+function writeFloatStrided(
+  f32: Float32Array,
+  wordOffset: number,
+  rows: number,
+  columns: number,
+  colWordStride: number,
+  numbers: ArrayLike<number>,
+): boolean {
+  let src = 0;
+  for (let c = 0; c < columns; c++) {
+    const colBase = wordOffset + c * colWordStride;
+    for (let r = 0; r < rows; r++) {
+      const v = numbers[src++] as number;
+      if (typeof v !== 'number' || !Number.isFinite(v)) return false;
+      f32[colBase + r] = v;
+    }
   }
   return true;
 }
@@ -270,35 +289,35 @@ interface ThreeMathObject {
   toArray?: () => unknown;
 }
 
-function vectorComponents(obj: ThreeMathObject): ArrayLike<number> | undefined {
+function extractMathVector(obj: ThreeMathObject): ArrayLike<number> | undefined {
   if (obj.isVector2) {
     VEC2_SCRATCH[0] = obj.x as number;
     VEC2_SCRATCH[1] = obj.y as number;
-    return allFiniteNumbers(VEC2_SCRATCH) ? VEC2_SCRATCH : undefined;
+    return VEC2_SCRATCH;
   }
   if (obj.isVector3) {
     VEC3_SCRATCH[0] = obj.x as number;
     VEC3_SCRATCH[1] = obj.y as number;
     VEC3_SCRATCH[2] = obj.z as number;
-    return allFiniteNumbers(VEC3_SCRATCH) ? VEC3_SCRATCH : undefined;
+    return VEC3_SCRATCH;
   }
   if (obj.isVector4) {
     VEC4_SCRATCH[0] = obj.x as number;
     VEC4_SCRATCH[1] = obj.y as number;
     VEC4_SCRATCH[2] = obj.z as number;
     VEC4_SCRATCH[3] = obj.w as number;
-    return allFiniteNumbers(VEC4_SCRATCH) ? VEC4_SCRATCH : undefined;
+    return VEC4_SCRATCH;
   }
   if (obj.isColor) {
     VEC3_SCRATCH[0] = obj.r as number;
     VEC3_SCRATCH[1] = obj.g as number;
     VEC3_SCRATCH[2] = obj.b as number;
-    return allFiniteNumbers(VEC3_SCRATCH) ? VEC3_SCRATCH : undefined;
+    return VEC3_SCRATCH;
   }
   return undefined;
 }
 
-function components(value: unknown): ArrayLike<number> | undefined {
+function extractRawNumbers(value: unknown): ArrayLike<number> | undefined {
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) return undefined;
     SCALAR_SCRATCH[0] = value;
@@ -310,90 +329,163 @@ function components(value: unknown): ArrayLike<number> | undefined {
   }
   if (value === null || typeof value !== 'object') return undefined;
   if (Array.isArray(value) || ArrayBuffer.isView(value)) {
-    const arr = value as ArrayLike<unknown>;
-    return allFiniteNumbers(arr) ? arr : undefined;
+    return value as ArrayLike<number>;
   }
   const obj = value as ThreeMathObject;
-  if (obj.elements !== undefined) return allFiniteNumbers(obj.elements) ? obj.elements : undefined;
-  const vec = vectorComponents(obj);
+  if (obj.elements !== undefined) return obj.elements;
+  const vec = extractMathVector(obj);
   if (vec !== undefined) return vec;
   if (typeof obj.toArray === 'function') {
     const list = obj.toArray();
-    return Array.isArray(list) && allFiniteNumbers(list) ? list : undefined;
+    return Array.isArray(list) ? (list as ArrayLike<number>) : undefined;
   }
   return undefined;
 }
 
-function writeScalars(
+function writeScalarsView(
   view: DataView,
   offset: number,
   rows: number,
   columnStride: number,
   scalarKind: string | undefined,
   numbers: ArrayLike<number>,
-): void {
+): boolean {
   const len = numbers.length;
   for (let index = 0; index < len; index++) {
     const component = numbers[index] as number;
-    const at = offset + Math.floor(index / rows) * columnStride + (index % rows) * 4;
+    if (typeof component !== 'number' || !Number.isFinite(component)) return false;
+    const at =
+      columnStride === 0
+        ? offset + index * 4
+        : offset + Math.floor(index / rows) * columnStride + (index % rows) * 4;
     if (scalarKind === 'sint') view.setInt32(at, component, true);
     else if (scalarKind === 'uint') view.setUint32(at, component, true);
     else view.setFloat32(at, component, true);
+  }
+  return true;
+}
+
+interface UniformWriteContext {
+  readonly bytes: Uint8Array;
+  readonly f32: Float32Array | undefined;
+  view: DataView | undefined;
+}
+
+function ensureUniformDataView(ctx: UniformWriteContext): DataView {
+  ctx.view ??= new DataView(ctx.bytes.buffer, ctx.bytes.byteOffset, ctx.bytes.byteLength);
+  return ctx.view;
+}
+
+function formatUniformPath(baseName: string, suffix?: string | number): string {
+  if (suffix === undefined) return baseName;
+  return typeof suffix === 'number' ? `${baseName}[${suffix}]` : `${baseName}.${suffix}`;
+}
+
+function writeNumericUniform(
+  ctx: UniformWriteContext,
+  name: string,
+  type: Exclude<ShaderReflectionTypeDescriptor, { readonly kind: 'array' | 'struct' }>,
+  offset: number,
+  value: unknown,
+  slot: boolean,
+  suffix?: string | number,
+): void {
+  // A matrix is column-major with each column on its own stride.
+  const rows = type.kind === 'matrix' ? type.rows : type.kind === 'vector' ? type.components : 1;
+  const columns = type.kind === 'matrix' ? type.columns : 1;
+  const columnStride = type.kind === 'matrix' ? type.columnStride : 0;
+  const numbers = extractRawNumbers(value);
+  const expected = rows * columns;
+  const len = numbers === undefined ? -1 : numbers.length;
+  const fits = len === expected || (slot && type.kind === 'vector' && len > 0 && len < 3);
+  if (numbers === undefined || !fits) {
+    invalid(
+      `GLSL uniform ${formatUniformPath(name, suffix)}: ${expected} finite components`,
+    ).unwrap();
+    return;
+  }
+  const scalarKind = type.scalarKind;
+  const useFloatFast =
+    ctx.f32 !== undefined &&
+    (offset & 3) === 0 &&
+    (scalarKind === undefined || scalarKind === 'float');
+  const okWrite = useFloatFast
+    ? columnStride === 0 || columnStride === rows * 4
+      ? writeFloatContiguous(ctx.f32 as Float32Array, offset >>> 2, numbers, len)
+      : writeFloatStrided(
+          ctx.f32 as Float32Array,
+          offset >>> 2,
+          rows,
+          columns,
+          columnStride >>> 2,
+          numbers,
+        )
+    : writeScalarsView(ensureUniformDataView(ctx), offset, rows, columnStride, scalarKind, numbers);
+  if (!okWrite) {
+    invalid(
+      `GLSL uniform ${formatUniformPath(name, suffix)}: ${expected} finite components`,
+    ).unwrap();
   }
 }
 
 /** Write one Three value at the compiler-reported layout of its uniform. */
 function writeValue(
-  view: DataView,
+  ctx: UniformWriteContext,
   name: string,
   type: ShaderReflectionTypeDescriptor,
   offset: number,
   value: unknown,
   slot = false,
+  suffix?: string | number,
 ): void {
   if (type.kind === 'array') {
     const count = type.size.kind === 'constant' ? type.size.count : -1;
-    if (!Array.isArray(value) || value.length !== count)
-      return void invalid(`GLSL uniform ${name}: array of ${count}`).unwrap();
-    value.forEach((element, index) => {
+    if (!Array.isArray(value) || value.length !== count) {
+      invalid(`GLSL uniform ${formatUniformPath(name, suffix)}: array of ${count}`).unwrap();
+      return;
+    }
+    const elemType = type.element;
+    const stride = type.stride;
+    for (let index = 0; index < count; index++) {
       // The compiler stores a scalar or vec2 array element in the lead of a vec4 slot.
-      writeValue(
-        view,
-        `${name}[${index}]`,
-        type.element,
-        offset + index * type.stride,
-        element,
-        true,
-      );
-    });
+      writeValue(ctx, name, elemType, offset + index * stride, value[index], true, index);
+    }
     return;
   }
   if (type.kind === 'struct') {
-    if (value === null || typeof value !== 'object')
-      return void invalid(`GLSL uniform ${name}: struct value`).unwrap();
-    for (const member of type.members)
+    if (value === null || typeof value !== 'object') {
+      invalid(`GLSL uniform ${formatUniformPath(name, suffix)}: struct value`).unwrap();
+      return;
+    }
+    const rec = value as Record<string, unknown>;
+    const subMembers = type.members;
+    const structPath = suffix === undefined ? name : formatUniformPath(name, suffix);
+    for (let i = 0; i < subMembers.length; i++) {
+      const member = subMembers[i] as (typeof subMembers)[number];
       writeValue(
-        view,
-        `${name}.${member.name}`,
+        ctx,
+        structPath,
         member.typeDescriptor,
         offset + member.offset,
-        (value as Record<string, unknown>)[member.name],
+        rec[member.name],
+        false,
+        member.name,
       );
+    }
     return;
   }
-  // A matrix is column-major with each column on its own stride.
-  const rows = type.kind === 'matrix' ? type.rows : type.kind === 'vector' ? type.components : 1;
-  const columns = type.kind === 'matrix' ? type.columns : 1;
-  const columnStride = type.kind === 'matrix' ? type.columnStride : 0;
-  const numbers = components(value);
-  const fits =
-    numbers !== undefined &&
-    (numbers.length === rows * columns ||
-      (slot && type.kind === 'vector' && numbers.length < 3 && numbers.length > 0));
-  if (numbers === undefined || !fits)
-    return void invalid(`GLSL uniform ${name}: ${rows * columns} finite components`).unwrap();
-  writeScalars(view, offset, rows, columnStride, type.scalarKind, numbers);
+  writeNumericUniform(ctx, name, type, offset, value, slot, suffix);
 }
+
+const UNIFORM_CTX_SCRATCH: {
+  bytes: Uint8Array;
+  f32: Float32Array | undefined;
+  view: DataView | undefined;
+} = {
+  bytes: new Uint8Array(0),
+  f32: undefined,
+  view: undefined,
+};
 
 /**
  * Write a material's uniform values into the block a translated program
@@ -406,21 +498,28 @@ export function writeThreeUniforms(
   uniforms: Readonly<Record<string, { readonly value: unknown } | undefined>>,
   owned: Readonly<Record<string, unknown>> = {},
 ): void {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  for (const member of members)
+  const len = members.length;
+  if (len === 0) return;
+  UNIFORM_CTX_SCRATCH.bytes = bytes;
+  UNIFORM_CTX_SCRATCH.f32 =
+    (bytes.byteOffset & 3) === 0 && (bytes.byteLength & 3) === 0
+      ? new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >>> 2)
+      : undefined;
+  UNIFORM_CTX_SCRATCH.view = undefined;
+  for (let i = 0; i < len; i++) {
+    const member = members[i] as ShaderReflectionMember;
+    const key = member.name;
+    const ownedVal = owned[key];
     writeValue(
-      view,
-      member.name,
+      UNIFORM_CTX_SCRATCH,
+      key,
       member.typeDescriptor,
       member.offset,
-      member.name in owned ? owned[member.name] : uniforms[member.name]?.value,
+      ownedVal !== undefined || key in owned ? ownedVal : uniforms[key]?.value,
     );
+  }
+  UNIFORM_CTX_SCRATCH.f32 = undefined;
+  UNIFORM_CTX_SCRATCH.view = undefined;
 }
 
-/**
- * The directive a module translated from GLSL opens with. GLSL lets a
- * program sample a texture or take a derivative in non-uniform control flow,
- * as r187's SSAO and SSR passes do; WGSL rejects that unless the module turns
- * its uniformity diagnostic off, which composition keeps for the whole shader.
- */
 export const GLSL_UNIFORMITY_DIRECTIVE = 'diagnostic(off, derivative_uniformity);\n';

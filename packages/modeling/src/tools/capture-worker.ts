@@ -5,6 +5,7 @@ import * as modeling from '@forgeax/engine-modeling';
 import { AssetGuid, resolvePackParameterValues } from '@forgeax/engine-pack/source';
 import { loadScriptablePack } from '@forgeax/engine-pack/source-node';
 import { maxOf, minOf } from '../arrays';
+import { definedProps, pickDefined } from '../model-helpers';
 import { captureEnvironment } from './build-identity';
 import {
   type CaptureFailure,
@@ -39,8 +40,18 @@ import {
 import { parseSelectorExpression } from './selector-parse';
 
 function failure(code: string, expected: string, hint: string, detail?: unknown): CaptureFailure {
-  return { code, expected, hint, ...(detail === undefined ? {} : { detail: plain(detail) }) };
+  return definedProps({
+    code,
+    expected,
+    hint,
+    detail: detail === undefined ? undefined : plain(detail),
+  });
 }
+
+const isFailure = (x: unknown): x is CaptureFailure =>
+  x !== null && typeof x === 'object' && 'code' in x;
+
+const fail = (error: CaptureFailure): CaptureResponse => ({ ok: false, error });
 
 /** Structured-clone and JSON safe projection of arbitrary failure detail. */
 function plain(value: unknown): unknown {
@@ -82,13 +93,15 @@ function asFailure(error: unknown): CaptureFailure {
 }
 
 function checkpoints(model: modeling.Model): CheckpointSummary[] {
-  return model.diagnostics().checkpoints.map((c) => ({
-    name: c.name,
-    opIndex: c.opIndex,
-    faces: c.faces,
-    vertices: c.vertices,
-    ...(c.source === undefined ? {} : { source: c.source }),
-  }));
+  return model.diagnostics().checkpoints.map((c) =>
+    definedProps({
+      name: c.name,
+      opIndex: c.opIndex,
+      faces: c.faces,
+      vertices: c.vertices,
+      source: c.source,
+    }),
+  );
 }
 
 /**
@@ -137,13 +150,13 @@ function finding(
     code: issue.code,
     severity: issue.severity,
     certainty,
-    location: {
-      ...(faces.length === 0 ? {} : { faces }),
-      ...(vertices.length === 0 ? {} : { vertices }),
-      ...(point === undefined ? {} : { point }),
-      ...(label === '' ? {} : { createdBy: { label, role } }),
-      ...(producer?.source === undefined ? {} : { source: producer.source }),
-    },
+    location: definedProps({
+      faces: faces.length === 0 ? undefined : faces,
+      vertices: vertices.length === 0 ? undefined : vertices,
+      point,
+      createdBy: label === '' ? undefined : { label, role },
+      source: producer?.source,
+    }),
     detail: plain(issue.detail),
   };
 }
@@ -165,9 +178,9 @@ function summarize(
   const poisoned = d.inspection.poisoned;
   const site = (poisoned?.detail as { site?: { opIndex?: number } } | undefined)?.site;
   const poisonSource = site?.opIndex === undefined ? undefined : journal[site.opIndex]?.source;
-  return {
+  return definedProps({
     index,
-    ...(output === undefined ? {} : { output }),
+    output,
     faces: d.inspection.faces,
     edges: d.inspection.edges,
     vertices: d.inspection.vertices,
@@ -176,16 +189,12 @@ function summarize(
     materials: d.inspection.materials,
     checkpoints: checkpoints(model),
     operations: journal.length,
-    ...(poisoned === undefined
-      ? {}
-      : {
-          poisoned: {
-            ...asFailure(poisoned),
-            ...(poisonSource === undefined ? {} : { source: poisonSource }),
-          },
-        }),
-    ...(options === undefined ? {} : { validation: validation(model, options, timing) }),
-  };
+    poisoned:
+      poisoned === undefined
+        ? undefined
+        : definedProps({ ...asFailure(poisoned), source: poisonSource }),
+    validation: options === undefined ? undefined : validation(model, options, timing),
+  });
 }
 
 /**
@@ -210,42 +219,44 @@ function validation(
     issuesTruncated: validation.issues.length > ISSUE_LIMIT,
     operations: journal
       .filter((entry) => (entry.diagnostics?.length ?? 0) > 0)
-      .map((entry) => ({
-        opIndex: entry.opIndex,
-        op: entry.op,
-        ...(entry.label === undefined ? {} : { label: entry.label }),
-        ...(entry.source === undefined ? {} : { source: entry.source }),
-        diagnostics: plain(entry.diagnostics) as unknown[],
-      })),
+      .map((entry) =>
+        definedProps({
+          opIndex: entry.opIndex,
+          op: entry.op,
+          label: entry.label,
+          source: entry.source,
+          diagnostics: plain(entry.diagnostics) as unknown[],
+        }),
+      ),
   };
 }
 
 function history(index: number, model: modeling.Model): SessionHistory {
   const journal = model.journal;
-  const output = model.inspect().output;
-  return {
+  return definedProps({
     index,
-    ...(output === undefined ? {} : { output }),
-    steps: journal.slice(0, HISTORY_LIMIT).map((entry) => ({
-      opIndex: entry.opIndex,
-      op: entry.op,
-      ...(entry.label === undefined ? {} : { label: entry.label }),
-      args: plain(entry.args),
-      status: entry.status,
-      roles: entry.roles,
-      faces: entry.faces,
-      vertices: entry.vertices,
-      durationMs: Math.round(entry.durationMs * 1000) / 1000,
-      ...(entry.source === undefined ? {} : { source: entry.source }),
-      ...(entry.diagnostics === undefined
-        ? {}
-        : { diagnostics: plain(entry.diagnostics) as unknown[] }),
-      ...(entry.repair === undefined ? {} : { repair: entry.repair }),
-      ...(entry.error === undefined ? {} : { error: asFailure(entry.error) }),
-    })),
+    output: model.inspect().output,
+    steps: journal.slice(0, HISTORY_LIMIT).map((entry) =>
+      definedProps({
+        opIndex: entry.opIndex,
+        op: entry.op,
+        label: entry.label,
+        args: plain(entry.args),
+        status: entry.status,
+        roles: entry.roles,
+        faces: entry.faces,
+        vertices: entry.vertices,
+        durationMs: Math.round(entry.durationMs * 1000) / 1000,
+        source: entry.source,
+        diagnostics:
+          entry.diagnostics === undefined ? undefined : (plain(entry.diagnostics) as unknown[]),
+        repair: entry.repair,
+        error: entry.error === undefined ? undefined : asFailure(entry.error),
+      }),
+    ),
     stepsTruncated: journal.length > HISTORY_LIMIT,
     checkpoints: checkpoints(model),
-  };
+  });
 }
 
 /** The state right after operation `opIndex`: the last kept step snapshot at or before it. */
@@ -303,6 +314,45 @@ function meshAt(
   return decoded.ok ? decoded.value : asFailure(decoded.error);
 }
 
+function targetIndexed<T extends { readonly index: number; readonly output?: string }>(
+  items: readonly T[],
+  requested: number | undefined,
+  built: boolean,
+  cfg: {
+    readonly key: 'sessions' | 'rigs';
+    readonly flag: '--session' | '--rig';
+    readonly listed: readonly unknown[];
+    readonly outOfRange: string;
+    readonly emptyExpected: string;
+    readonly emptyHint: string;
+    readonly ambiguousExpected: string;
+    readonly ambiguousHint: string;
+  },
+): number | CaptureFailure {
+  if (requested !== undefined) {
+    if (Number.isInteger(requested) && requested >= 0 && requested < items.length) return requested;
+    return failure(
+      'model-selection-empty',
+      cfg.outOfRange,
+      `pass ${cfg.flag} with a listed index`,
+      {
+        [cfg.key]: cfg.listed,
+      },
+    );
+  }
+  if (items.length === 1) return 0;
+  // A failed build may have stopped before the main session's finish(): a helper that
+  // finished is then not "the output session".
+  const producing = items.filter((item) => item.output !== undefined);
+  if (built && producing.length === 1) return (producing[0] as T).index;
+  return failure(
+    'tool-invalid-args',
+    items.length === 0 ? cfg.emptyExpected : cfg.ambiguousExpected,
+    items.length === 0 ? cfg.emptyHint : cfg.ambiguousHint,
+    { [cfg.key]: cfg.listed },
+  );
+}
+
 /**
  * The session a selection or overlay targets: the requested index, else the only
  * session, else the single session whose finish() produced an output.
@@ -312,39 +362,19 @@ function targetSession(
   requested: number | undefined,
   built: boolean,
 ): number | CaptureFailure {
-  const listed = sessions.map((s) => ({
-    index: s.index,
-    output: s.output ?? null,
-    faces: s.faces,
-  }));
-  if (requested !== undefined) {
-    if (Number.isInteger(requested) && requested >= 0 && requested < sessions.length) {
-      return requested;
-    }
-    return failure(
-      'model-selection-empty',
-      `session ${requested} exists among the ${sessions.length} captured model() sessions`,
-      'pass --session with a listed index',
-      { sessions: listed },
-    );
-  }
-  if (sessions.length === 1) return 0;
-  // A failed build may have stopped before the main session's finish(): a helper that
-  // finished is then not "the output session".
-  const producing = sessions.filter((s) => s.output !== undefined);
-  if (built && producing.length === 1) return (producing[0] as SessionSummary).index;
-  return failure(
-    'tool-invalid-args',
-    sessions.length === 0
-      ? 'the Pack build creates a model() session'
-      : built
-        ? 'exactly one captured session produced the output, or --session names one'
-        : 'the build succeeds, or --session names the session to inspect',
-    sessions.length === 0
-      ? 'the Pack must create a session with model()'
-      : 'pass --session with an index from detail.sessions (output marks the session whose finish() produced it)',
-    { sessions: listed },
-  );
+  return targetIndexed(sessions, requested, built, {
+    key: 'sessions',
+    flag: '--session',
+    listed: sessions.map((s) => ({ index: s.index, output: s.output ?? null, faces: s.faces })),
+    outOfRange: `session ${requested} exists among the ${sessions.length} captured model() sessions`,
+    emptyExpected: 'the Pack build creates a model() session',
+    emptyHint: 'the Pack must create a session with model()',
+    ambiguousExpected: built
+      ? 'exactly one captured session produced the output, or --session names one'
+      : 'the build succeeds, or --session names the session to inspect',
+    ambiguousHint:
+      'pass --session with an index from detail.sessions (output marks the session whose finish() produced it)',
+  });
 }
 
 function parseSelector(expression: string): modeling.Selector<modeling.Domain> | CaptureFailure {
@@ -400,16 +430,16 @@ function select(
     if ('code' in overlay) return overlay;
     highlight = overlay;
   }
-  return {
+  return definedProps({
     session,
-    ...(request.checkpoint === undefined ? {} : { checkpoint: request.checkpoint }),
+    checkpoint: request.checkpoint,
     selector: expression,
     domain: selector.domain,
     count: ids.length,
     ids: ids.slice(0, ID_LIMIT),
-    ...(bounds === undefined ? {} : { bounds }),
-    ...(highlight === undefined ? {} : { highlight }),
-  };
+    bounds,
+    highlight,
+  });
 }
 
 const SELECTION_COLOR = [1, 0.62, 0.05, 1] as const;
@@ -498,17 +528,17 @@ function synthesis(
   const highlight = selectionOverlay(mesh, ids);
   if ('code' in highlight) return highlight;
   const { faceMap } = mesh.compact();
-  return {
+  return definedProps({
     session,
-    ...(request.checkpoint === undefined ? {} : { checkpoint: request.checkpoint }),
-    ...(request.step === undefined ? {} : { step: request.step }),
+    checkpoint: request.checkpoint,
+    step: request.step,
     picked: picked.value,
     synthesis: result.value,
     highlight,
     reference: modeling.encodeSnapshot(mesh),
     faces: picked.value.map((f) => faceMap[f] as number),
     parameters,
-  };
+  });
 }
 
 /** Score a selector on this build against picks carried over from the reference state. */
@@ -550,21 +580,23 @@ function summarizeRig(
   sessions: readonly modeling.Model[],
 ): RigSummary {
   const parts = rig.parts();
-  return {
+  return definedProps({
     index,
     session: sessions.indexOf(rig.source),
-    ...(rig.output === undefined ? {} : { output: rig.output }),
-    joints: rig.joints.map((j) => ({
-      name: j.name,
-      parent: j.parent,
-      kind: j.kind,
-      axis: j.axis,
-      ...(j.limits === undefined ? {} : { limits: j.limits }),
-    })),
+    output: rig.output,
+    joints: rig.joints.map((j) =>
+      definedProps({
+        name: j.name,
+        parent: j.parent,
+        kind: j.kind,
+        axis: j.axis,
+        limits: j.limits,
+      }),
+    ),
     parts: parts.ok ? parts.value : [],
-    ...(rig.path === undefined ? {} : { path: rig.path.keys.map((k) => k.u) }),
-    ...(parts.ok ? {} : { error: asFailure(parts.error) }),
-  };
+    path: rig.path?.keys.map((k) => k.u),
+    error: parts.ok ? undefined : asFailure(parts.error),
+  });
 }
 
 /** The rig a pose or scan targets: the requested index, else the only rig, else the one whose finish() ran. */
@@ -573,33 +605,16 @@ function targetRig(
   requested: number | undefined,
   built: boolean,
 ): number | CaptureFailure {
-  const listed = rigs.map((r) => ({
-    index: r.index,
-    session: r.session,
-    output: r.output ?? null,
-  }));
-  if (requested !== undefined) {
-    if (Number.isInteger(requested) && requested >= 0 && requested < rigs.length) return requested;
-    return failure(
-      'model-selection-empty',
-      `rig ${requested} exists among the ${rigs.length} captured rigs`,
-      'pass --rig with a listed index',
-      { rigs: listed },
-    );
-  }
-  if (rigs.length === 1) return 0;
-  const producing = rigs.filter((r) => r.output !== undefined);
-  if (built && producing.length === 1) return (producing[0] as RigSummary).index;
-  return failure(
-    'tool-invalid-args',
-    rigs.length === 0
-      ? 'the Pack build creates a rig with rig()'
-      : 'exactly one rig produced an output, or --rig names one',
-    rigs.length === 0
-      ? 'pose and scan need a rig(session, { joints }) in the Pack build'
-      : 'pass --rig with an index from detail.rigs',
-    { rigs: listed },
-  );
+  return targetIndexed(rigs, requested, built, {
+    key: 'rigs',
+    flag: '--rig',
+    listed: rigs.map((r) => ({ index: r.index, session: r.session, output: r.output ?? null })),
+    outOfRange: `rig ${requested} exists among the ${rigs.length} captured rigs`,
+    emptyExpected: 'the Pack build creates a rig with rig()',
+    emptyHint: 'pose and scan need a rig(session, { joints }) in the Pack build',
+    ambiguousExpected: 'exactly one rig produced an output, or --rig names one',
+    ambiguousHint: 'pass --rig with an index from detail.rigs',
+  });
 }
 
 function noPath(rig: number): CaptureFailure {
@@ -633,13 +648,10 @@ function poseOf(
     if (!sampled.ok) return asFailure(sampled.error);
     values = sampled.value;
   }
-  const limits = request.limits === undefined ? {} : { limits: request.limits };
+  const limits = pickDefined(request, ['limits']);
   const posed = rig.pose(values, limits);
   if (!posed.ok) return asFailure(posed.error);
-  const hit = rig.interference(values, {
-    ...limits,
-    ...(request.tolerance === undefined ? {} : { tolerance: request.tolerance }),
-  });
+  const hit = rig.interference(values, pickDefined(request, ['limits', 'tolerance']));
   if (!hit.ok) return asFailure(hit.error);
   const touching = [
     ...new Set(hit.value.pairs.filter((p) => p.status !== 'designed').flatMap((p) => p.parts)),
@@ -650,12 +662,12 @@ function poseOf(
     if (!faces.ok) return asFailure(faces.error);
     highlight = highlight === undefined ? faces.value : highlight.or(faces.value);
   }
-  return {
+  return definedProps({
     values,
-    report: {
+    report: definedProps({
       rig: index,
       session: -1,
-      ...(request.u === undefined ? {} : { u: request.u }),
+      u: request.u,
       values: Object.fromEntries(
         posed.value.joints.filter((j) => j.value !== null).map((j) => [j.name, j.value]),
       ),
@@ -663,12 +675,37 @@ function poseOf(
       joints: posed.value.joints.map((j) => ({ name: j.name, world: j.world })),
       interference: hit.value,
       highlighted: touching,
-    },
-    ...(highlight === undefined ? {} : { highlight }),
-  };
+    }),
+    highlight,
+  });
 }
 
 const round = (ms: number) => Math.round(ms * 10) / 10;
+
+function captureBuild(
+  definition: { readonly packageId: unknown; readonly build: unknown },
+  values: unknown,
+  steps = false,
+) {
+  return modeling.captureModels(
+    () =>
+      (definition.build as (context: unknown) => unknown)(
+        definedProps({
+          packageId: definition.packageId,
+          values,
+          readByGuid: async () =>
+            fail(
+              failure(
+                'model-capability-unavailable',
+                'a capture reads no other Pack outputs',
+                'inspect the upstream Pack directly',
+              ),
+            ),
+        }),
+      ),
+    steps ? { steps: true } : undefined,
+  );
+}
 
 async function run(request: CaptureRequest): Promise<CaptureResponse> {
   const started = performance.now();
@@ -717,23 +754,8 @@ async function run(request: CaptureRequest): Promise<CaptureResponse> {
   }
   const steps = request.step !== undefined || request.replay !== undefined;
   const loadMs = lap();
-  const captured = await modeling.captureModels(
-    () =>
-      (definition.build as (context: unknown) => unknown)({
-        packageId: definition.packageId,
-        ...(values === undefined ? {} : { values: values.value }),
-        readByGuid: async () => ({
-          ok: false,
-          error: failure(
-            'model-capability-unavailable',
-            'a capture reads no other Pack outputs',
-            'inspect the upstream Pack directly',
-          ),
-        }),
-      }),
-    { steps },
-  );
-  if (!captured.ok) return { ok: false, error: asFailure(captured.error) };
+  const captured = await captureBuild(definition, values?.value, steps);
+  if (!captured.ok) return fail(asFailure(captured.error));
   const built = (await captured.value.value) as {
     ok?: boolean;
     value?: Record<string, unknown>;
@@ -745,20 +767,7 @@ async function run(request: CaptureRequest): Promise<CaptureResponse> {
   if (request.timingRuns !== undefined) {
     const rebuild = async (value: unknown): Promise<number | CaptureFailure> => {
       const begun = performance.now();
-      const again = await modeling.captureModels(() =>
-        (definition.build as (context: unknown) => unknown)({
-          packageId: definition.packageId,
-          ...(value === undefined ? {} : { values: value }),
-          readByGuid: async () => ({
-            ok: false,
-            error: failure(
-              'model-capability-unavailable',
-              'a capture reads no other Pack outputs',
-              'inspect the upstream Pack directly',
-            ),
-          }),
-        }),
-      );
+      const again = await captureBuild(definition, value);
       if (!again.ok) return asFailure(again.error);
       await again.value.value;
       return round(performance.now() - begun);
@@ -768,9 +777,9 @@ async function run(request: CaptureRequest): Promise<CaptureResponse> {
       edit === undefined || !('parameters' in definition)
         ? undefined
         : resolvePackParameterValues(definition, { ...request.values, ...edit });
-    if (edited !== undefined && !edited.ok) return { ok: false, error: asFailure(edited.error) };
+    if (edited !== undefined && !edited.ok) return fail(asFailure(edited.error));
     const hot = await rebuild(values?.value);
-    if (typeof hot !== 'number') return { ok: false, error: hot };
+    if (typeof hot !== 'number') return fail(hot);
     const timed: { -readonly [K in keyof NonNullable<typeof runs>]: NonNullable<typeof runs>[K] } =
       {
         cold: round(buildMs),
@@ -779,9 +788,9 @@ async function run(request: CaptureRequest): Promise<CaptureResponse> {
       };
     if (edited !== undefined) {
       const local = await rebuild(edited.value);
-      if (typeof local !== 'number') return { ok: false, error: local };
+      if (typeof local !== 'number') return fail(local);
       const final = await rebuild(values?.value);
-      if (typeof final !== 'number') return { ok: false, error: final };
+      if (typeof final !== 'number') return fail(final);
       timed.local = local;
       timed.final = final;
     }
@@ -825,32 +834,22 @@ async function run(request: CaptureRequest): Promise<CaptureResponse> {
     if (request.scan !== undefined) {
       const path = rig.path;
       if (path === undefined) return { ok: false, error: noPath(which) };
-      const scanned = rig.scan(path, {
-        ...(request.scan.step === undefined ? {} : { step: request.scan.step }),
-        ...(request.scan.maxTravel === undefined ? {} : { maxTravel: request.scan.maxTravel }),
-        ...(request.scan.refine === undefined ? {} : { refine: request.scan.refine }),
-        ...(request.scan.tolerance === undefined ? {} : { tolerance: request.scan.tolerance }),
-        ...(request.scan.clearance === undefined ? {} : { clearance: request.scan.clearance }),
-      });
-      if (!scanned.ok) return { ok: false, error: asFailure(scanned.error) };
+      const scanned = rig.scan(
+        path,
+        pickDefined(request.scan, ['step', 'maxTravel', 'refine', 'tolerance', 'clearance']),
+      );
+      if (!scanned.ok) return fail(asFailure(scanned.error));
       report.scan = { rig: which, session, report: scanned.value };
     }
     if (request.pose !== undefined) {
       const pose = poseOf(rig, which, request.pose);
-      if ('code' in pose) return { ok: false, error: pose };
+      if (isFailure(pose)) return fail(pose);
       report.pose = { ...pose.report, session };
-      const snapshot = rig.posedSnapshot(
-        pose.values,
-        request.pose.limits === undefined ? {} : { limits: request.pose.limits },
-      );
-      if (!snapshot.ok) return { ok: false, error: asFailure(snapshot.error) };
+      const snapshot = rig.posedSnapshot(pose.values, pickDefined(request.pose, ['limits']));
+      if (!snapshot.ok) return fail(asFailure(snapshot.error));
       const decoded = modeling.decodeSnapshot(snapshot.value);
-      if (!decoded.ok) return { ok: false, error: asFailure(decoded.error) };
-      posed = {
-        mesh: decoded.value,
-        session,
-        ...(pose.highlight === undefined ? {} : { highlight: pose.highlight }),
-      };
+      if (!decoded.ok) return fail(asFailure(decoded.error));
+      posed = definedProps({ mesh: decoded.value, session, highlight: pose.highlight });
     }
   }
 
@@ -931,11 +930,11 @@ async function run(request: CaptureRequest): Promise<CaptureResponse> {
     if (packed !== undefined) report.materials = packed;
   }
   if (request.snapshot === true) {
-    report.state = {
+    report.state = definedProps({
       session: index,
-      ...(request.checkpoint === undefined ? {} : { checkpoint: request.checkpoint }),
+      checkpoint: request.checkpoint,
       snapshot: modeling.encodeSnapshot(mesh),
-    };
+    });
   }
   return finish();
 }
@@ -1165,9 +1164,9 @@ function renderPayload(
   if (!exported.ok) return asFailure(exported.error);
   const { mesh: asset, report } = exported.value;
   const diagnostics = model.diagnostics();
-  return {
+  return definedProps({
     session,
-    ...(request.checkpoint === undefined ? {} : { checkpoint: request.checkpoint }),
+    checkpoint: request.checkpoint,
     mesh: asset,
     faces: report.faces,
     triangles: report.triangles,
@@ -1180,10 +1179,10 @@ function renderPayload(
       surfaces: diagnostics.surfaces,
       featureLines: diagnostics.featureLines,
     },
-    ...(exploded === undefined ? {} : { explode: exploded }),
-    ...(sectioned === undefined ? {} : { section: sectioned }),
-    ...(request.xray === undefined ? {} : { xray: { selector: request.xray, faces: xrayFaces } }),
-  };
+    explode: exploded,
+    section: sectioned,
+    xray: request.xray === undefined ? undefined : { selector: request.xray, faces: xrayFaces },
+  });
 }
 
 /** Render payloads of the requested operation states, each right after its operation. */
@@ -1219,13 +1218,15 @@ function replayPayload(
     const rendered = renderPayload(state, session, model, {}, true);
     if ('code' in rendered) return rendered;
     const entry = journal[opIndex] as modeling.JournalEntry;
-    frames.push({
-      ...rendered,
-      opIndex,
-      op: entry.op,
-      ...(entry.label === undefined ? {} : { label: entry.label }),
-      ...(entry.source === undefined ? {} : { source: entry.source }),
-    });
+    frames.push(
+      definedProps({
+        ...rendered,
+        opIndex,
+        op: entry.op,
+        label: entry.label,
+        source: entry.source,
+      }),
+    );
   }
   return {
     session,

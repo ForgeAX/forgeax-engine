@@ -4,6 +4,7 @@ import {
   addAutoExposureExposurePass,
   addAutoExposureGraphPasses,
   createAutoExposureApplyWgsl,
+  hasValidAutoExposureState,
 } from '../gpu';
 
 describe('auto exposure GPU pass contract', () => {
@@ -128,5 +129,27 @@ describe('auto exposure GPU pass contract', () => {
     expect(manual).not.toContain('var<storage, read> candidate');
     expect(manual).toContain('let radiance = color.rgb');
     expect(manual).toContain('let exposed = radiance * 1.0');
+  });
+
+  it('reports valid GPU exposure state only for an active, matching submitted revision', () => {
+    expect(hasValidAutoExposureState(undefined)).toBe(false);
+    const key1 = { generation: 1, view: 'main', ue: true, fallback: 1, revision: 1 };
+    const key2 = { generation: 1, view: 'main', ue: true, fallback: 1, revision: 2 };
+    expect(hasValidAutoExposureState({ history: { retired: false } } as never)).toBe(false);
+    expect(
+      hasValidAutoExposureState({
+        history: { retired: false, submitted: key1, pending: key1 },
+      } as never),
+    ).toBe(true);
+    expect(
+      hasValidAutoExposureState({
+        history: { retired: false, submitted: key1, pending: key2 },
+      } as never),
+    ).toBe(false);
+    expect(
+      hasValidAutoExposureState({
+        history: { retired: true, submitted: key1, pending: key1 },
+      } as never),
+    ).toBe(false);
   });
 });

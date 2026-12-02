@@ -124,7 +124,7 @@ async function lodShadowFixture(extra: Partial<ShadowViewUpdateInput> = {}, coun
     if (draw === undefined) throw new Error('fixture draw missing');
     return {
       ...value,
-      lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenCoverage: 0.3 }],
+      lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenSize: 0.3 }],
       gpuDrivenDraws: [{ ...draw, lodRanges: [{ first: 0, count: 12, baseVertex: 0 }] }],
     };
   };

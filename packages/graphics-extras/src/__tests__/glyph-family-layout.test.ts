@@ -1,6 +1,6 @@
 import type { AssetHandle, FontAsset } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
-import { layoutGlyphFamilyText } from '../glyph-family-layout';
+import { layoutGlyphFamilyText } from '../glyph-layout';
 
 it('keeps the widest line across a long multiline fallback layout', () => {
   const font: FontAsset = {

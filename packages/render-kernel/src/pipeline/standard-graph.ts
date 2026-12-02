@@ -17,6 +17,7 @@ import { createPipelineTargets } from '../graph/builder.js';
 import type {
   KernelGraphFrameResources,
   KernelGraphRasterEncoder,
+  KernelGraphRasterPassDesc,
   KernelGraphTextureHandle,
   KernelRenderFeature,
   KernelRenderGraphBuilderLike,
@@ -47,6 +48,7 @@ export interface KernelStandardGraphTopology {
   readonly supportsScene4Bgl: boolean;
   readonly hasShadowLight: boolean;
   readonly shadowAtlasDim: number;
+  readonly shadowAtlasHeight?: number | undefined;
   readonly hasSkybox: boolean;
   readonly hasTransparent: boolean;
   readonly sampleCount?: 1 | 4 | undefined;
@@ -85,7 +87,9 @@ function prepareCustomDraws(
     if (textures !== undefined) {
       for (let t = 0; t < textures.length; t++) {
         const tex = textures[t] as NonNullable<KernelStandardCustomDraw['textures']>[number];
-        if (tex.depthAspect === true) {
+        if (tex.cubeView === true) {
+          b.bindTextureView(tex.slot, tex.textureId, { dimension: 'cube' });
+        } else if (tex.depthAspect === true) {
           b.bindTextureView(tex.slot, tex.textureId, { aspect: 'depth-only' });
         } else {
           b.bindTexture(tex.slot, tex.textureId);
@@ -103,19 +107,23 @@ function encodeCustomDraws(
   pass: KernelGraphRasterEncoder,
   draws: readonly KernelStandardCustomDraw[],
   bindings: readonly BindingSetId[],
+  negativeOnly: boolean,
 ): void {
   for (let i = 0; i < draws.length; i++) {
     const draw = draws[i] as KernelStandardCustomDraw;
+    const isNeg = (draw.renderOrder ?? 0) < 0;
+    if (isNeg !== negativeOnly) continue;
     pass.setShaderPipeline(draw.shader, draw.renderStateBits ?? 0, 2, draw.vertexLayoutId ?? 1);
     const bg = bindings[i];
     if (bg !== undefined) pass.setBindGroup(0, bg);
     pass.setVertexBuffer(0, draw.meshId);
     const instances = Math.max(1, draw.instanceCount ?? 1);
+    const firstInstance = draw.firstInstance ?? 0;
     if (draw.indexCount > 0) {
       pass.setIndexBuffer(draw.meshId, draw.isUint32Index);
-      pass.drawIndexed(draw.indexCount, instances, draw.firstIndex, draw.baseVertex, 0);
+      pass.drawIndexed(draw.indexCount, instances, draw.firstIndex, draw.baseVertex, firstInstance);
     } else {
-      pass.draw(draw.vertexCount, instances, draw.firstVertex, 0);
+      pass.draw(draw.vertexCount, instances, draw.firstVertex, firstInstance);
     }
   }
 }
@@ -126,7 +134,7 @@ function packUniformDrawScratch(
   out: Float32Array,
   frame: KernelStandardPipelineFrame,
   draw: KernelUniformFallbackDraw,
-): Uint8Array {
+): void {
   out.set(frame.camera.viewProj, 0);
   out.set(draw.worldMatrix, 16);
   out[32] = draw.baseColor[0];
@@ -161,7 +169,6 @@ function packUniformDrawScratch(
   out[61] = frame.fallbackFog1[1];
   out[62] = frame.fallbackFog1[2];
   out[63] = frame.fallbackFog1[3];
-  return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
 }
 
 function addShadowPass(
@@ -178,10 +185,12 @@ function addShadowPass(
       clearDepth: 1.0,
     },
     encode(pass, frame, res) {
-      const cascadeCount = Math.max(1, Math.min(4, frame.cascadeCount));
-      const isTiled = cascadeCount > 1;
-      const tileDim = frame.shadowMapSize;
-      for (let c = 0; c < cascadeCount; c++) {
+      const slotCount = Math.max(1, Math.min(10, frame.cascadeCount));
+      const cols = Math.max(1, frame.shadowAtlasCols);
+      const rows = Math.max(1, frame.shadowAtlasRows);
+      const isTiled = cols > 1 || rows > 1;
+      const tileDim = frame.shadowTileDim;
+      for (let c = 0; c < slotCount; c++) {
         let uOff = frame.viewUniformOffset;
         let uLen = frame.viewUniformLength;
         if (c > 0) {
@@ -193,8 +202,8 @@ function addShadowPass(
           }
         }
         if (isTiled) {
-          const tx = (c & 1) * tileDim;
-          const ty = ((c >> 1) & 1) * tileDim;
+          const tx = (c % cols) * tileDim;
+          const ty = Math.floor(c / cols) * tileDim;
           pass.setViewport(tx, ty, tileDim, tileDim, 0, 1);
           pass.setScissor(tx, ty, tileDim, tileDim);
         }
@@ -206,6 +215,18 @@ function addShadowPass(
           drawFlags: DRAW_FLAG_INSTANCING | DRAW_FLAG_SHADOW_CASTER_ONLY,
           queueMin: 0,
           queueMax: 2450,
+          viewUniformOffset: uOff,
+          viewUniformLength: uLen,
+          overrideShader: frame.shaders.shadow,
+          passAttachmentId: 1,
+        });
+        pass.drawRenderers({
+          cullId,
+          passTag: PASS_TAG_SHADOW_DEPTH,
+          sortMode: SORT_MATERIAL_PSO,
+          drawFlags: DRAW_FLAG_INSTANCING | DRAW_FLAG_SHADOW_CASTER_ONLY,
+          queueMin: 5050,
+          queueMax: 5050,
           viewUniformOffset: uOff,
           viewUniformLength: uLen,
           overrideShader: frame.shaders.shadow,
@@ -233,11 +254,20 @@ function addShadowPass(
 function addSkyboxPass(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   hdrColor: KernelGraphTextureHandle,
+  directOutput: boolean,
 ): Result<void, KernelError> {
   let skyBg = 0;
   return builder.addRasterPass('standard-skybox', {
     colorAttachments: [
-      { target: hdrColor, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+      {
+        target: hdrColor,
+        ...(directOutput
+          ? { arrayLayer: (frame: KernelStandardPipelineFrame) => frame.outputColorLayer }
+          : {}),
+        loadOp: 'clear',
+        storeOp: 'store',
+        clearColor: [0, 0, 0, 1],
+      },
     ],
     prepare(frame, res) {
       const slice = res.writeUniform(frame.skyboxUboBytes);
@@ -252,12 +282,21 @@ function addSkyboxPass(
 function addBackgroundTexturePass(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   hdrColor: KernelGraphTextureHandle,
+  directOutput: boolean,
 ): Result<void, KernelError> {
   let bgSet = 0;
   return builder.addRasterPass('standard-bg-texture', {
     when: (frame) => frame.backgroundTextureId !== undefined,
     colorAttachments: [
-      { target: hdrColor, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+      {
+        target: hdrColor,
+        ...(directOutput
+          ? { arrayLayer: (frame: KernelStandardPipelineFrame) => frame.outputColorLayer }
+          : {}),
+        loadOp: 'clear',
+        storeOp: 'store',
+        clearColor: [0, 0, 0, 1],
+      },
     ],
     prepare(frame, res) {
       if (frame.backgroundTextureId === undefined) {
@@ -278,6 +317,96 @@ function addBackgroundTexturePass(
   });
 }
 
+function sceneDrawCommands(
+  transparent: boolean,
+  shadowDepth: KernelGraphTextureHandle | undefined,
+): Pick<KernelGraphRasterPassDesc<KernelStandardPipelineFrame>, 'prepare' | 'encode'> {
+  let fallbackBytes: Uint8Array | undefined;
+  let fallbackScratch: Float32Array | undefined;
+  const fallbackBindings: BindingSetId[] = [];
+  const customBindings: BindingSetId[] = [];
+  return {
+    prepare(frame, res) {
+      prepareCustomDraws(
+        transparent ? frame.customTransparentDraws : frame.customOpaqueDraws,
+        res,
+        customBindings,
+      );
+      if (frame.supportsScene4Bgl) {
+        if (transparent) return;
+        if (shadowDepth !== undefined || frame.envCubeTextureId !== undefined) {
+          const b = res.beginBindingSet();
+          if (shadowDepth !== undefined) res.bindTexture(b, 0, shadowDepth);
+          if (frame.envCubeTextureId !== undefined) b.bindTexture(1, frame.envCubeTextureId);
+          frame.shadowBindSet = b.finish();
+        } else {
+          frame.shadowBindSet = 0;
+        }
+        return;
+      }
+      fallbackBindings.length = 0;
+      fallbackScratch ??= new Float32Array(FALLBACK_UBO_FLOATS);
+      fallbackBytes ??= new Uint8Array(fallbackScratch.buffer);
+      for (const draw of frame.fallbackDraws) {
+        if (draw.transparent !== transparent) continue;
+        packUniformDrawScratch(fallbackScratch, frame, draw);
+        const u = res.writeUniform(fallbackBytes);
+        const bs = res
+          .beginBindingSet()
+          .bindUniformSlice(0, u.offset, u.length)
+          .bindTexture(1, draw.baseColorTexId ?? frame.defaultWhiteTexture)
+          .bindSampler(2, frame.postSampler)
+          .finish();
+        fallbackBindings.push(bs);
+      }
+    },
+    encode(pass, frame) {
+      applyPassViewportScissor(pass, frame);
+      const customDraws = transparent ? frame.customTransparentDraws : frame.customOpaqueDraws;
+      encodeCustomDraws(pass, customDraws, customBindings, true);
+      if (frame.supportsScene4Bgl) {
+        if (!frame.skipScene4BglDraw) {
+          pass.drawRenderers({
+            cullId: frame.mainCullId,
+            passTag: transparent ? PASS_TAG_FORWARD_TRANSPARENT : PASS_TAG_FORWARD_OPAQUE,
+            sortMode: transparent ? SORT_BACK_TO_FRONT : SORT_MATERIAL_PSO,
+            drawFlags: transparent ? 0 : DRAW_FLAG_INSTANCING,
+            queueMin: transparent ? 2501 : 0,
+            queueMax: transparent ? 5000 : 2500,
+            layerMask: frame.camera.cullMask ?? 0xffff_ffff,
+            viewUniformOffset: frame.viewUniformOffset,
+            viewUniformLength: frame.viewUniformLength,
+            extraBindings: frame.shadowBindSet,
+            ...(frame.overrideShaderId !== 0 ? { overrideShader: frame.overrideShaderId } : {}),
+            passAttachmentId: 2,
+          });
+        }
+      } else {
+        pass.setShaderPipeline(
+          transparent ? frame.shaders.uniformPbrTransparent : frame.shaders.uniformPbrOpaque,
+          0,
+          2,
+          1,
+        );
+        let bIdx = 0;
+        for (const draw of frame.fallbackDraws) {
+          if (draw.transparent !== transparent) continue;
+          const bg = fallbackBindings[bIdx++];
+          if (bg !== undefined) pass.setBindGroup(0, bg);
+          pass.setVertexBuffer(0, draw.meshId);
+          if (draw.indexCount > 0) {
+            pass.setIndexBuffer(draw.meshId, draw.isUint32Index);
+            pass.drawIndexed(draw.indexCount, 1, draw.firstIndex, draw.baseVertex, 0);
+          } else {
+            pass.draw(draw.vertexCount, 1, draw.firstVertex, 0);
+          }
+        }
+      }
+      encodeCustomDraws(pass, customDraws, customBindings, false);
+    },
+  };
+}
+
 function addOpaqueScenePass(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   colorTargets: readonly KernelGraphTextureHandle[],
@@ -289,14 +418,14 @@ function addOpaqueScenePass(
   hasImportedColor: boolean,
   hasImportedDepth: boolean,
 ): Result<void, KernelError> {
-  const fallbackScratch = new Float32Array(FALLBACK_UBO_FLOATS);
-  let fallbackBindings: BindingSetId[] = [];
-  const customBindings: BindingSetId[] = [];
   return builder.addRasterPass('standard-forward-opaque', {
     reads: shadowDepth !== undefined ? [shadowDepth] : [],
     colorAttachments: colorTargets.map((target, idx) => ({
       target,
       ...(resolveTarget !== undefined && idx === 0 ? { resolveTarget } : {}),
+      ...(hasImportedColor
+        ? { arrayLayer: (frame: KernelStandardPipelineFrame) => frame.outputColorLayer }
+        : {}),
       loadOp:
         hasBackgroundPass && idx === 0
           ? 'load'
@@ -312,78 +441,7 @@ function addOpaqueScenePass(
       storeOp: 'store',
       clearDepth: 1.0,
     },
-    prepare(frame, res) {
-      if (frame.customOpaqueDraws.length > 0) {
-        prepareCustomDraws(frame.customOpaqueDraws, res, customBindings);
-      } else {
-        customBindings.length = 0;
-      }
-      if (frame.supportsScene4Bgl) {
-        if (shadowDepth !== undefined || frame.envCubeTextureId !== undefined) {
-          const b = res.beginBindingSet();
-          if (shadowDepth !== undefined) res.bindTexture(b, 0, shadowDepth);
-          if (frame.envCubeTextureId !== undefined) b.bindTexture(1, frame.envCubeTextureId);
-          frame.shadowBindSet = b.finish();
-        } else {
-          frame.shadowBindSet = 0;
-        }
-        return;
-      }
-      fallbackBindings = [];
-      for (const draw of frame.fallbackDraws) {
-        if (draw.transparent) continue;
-        const u = res.writeUniform(packUniformDrawScratch(fallbackScratch, frame, draw));
-        const bs = res
-          .beginBindingSet()
-          .bindUniformSlice(0, u.offset, u.length)
-          .bindTexture(1, draw.baseColorTexId ?? frame.defaultWhiteTexture)
-          .bindSampler(2, frame.postSampler)
-          .finish();
-        fallbackBindings.push(bs);
-      }
-    },
-    encode(pass, frame) {
-      applyPassViewportScissor(pass, frame);
-      if (frame.supportsScene4Bgl) {
-        if (!frame.skipScene4BglDraw) {
-          pass.drawRenderers({
-            cullId: frame.mainCullId,
-            passTag: PASS_TAG_FORWARD_OPAQUE,
-            sortMode: SORT_MATERIAL_PSO,
-            drawFlags: DRAW_FLAG_INSTANCING,
-            queueMin: 0,
-            queueMax: 2500,
-            layerMask: frame.camera.cullMask ?? 0xffff_ffff,
-            viewUniformOffset: frame.viewUniformOffset,
-            viewUniformLength: frame.viewUniformLength,
-            extraBindings: frame.shadowBindSet,
-            ...(frame.overrideShaderId !== 0 ? { overrideShader: frame.overrideShaderId } : {}),
-            passAttachmentId: 2,
-          });
-        }
-        if (frame.customOpaqueDraws.length > 0) {
-          encodeCustomDraws(pass, frame.customOpaqueDraws, customBindings);
-        }
-        return;
-      }
-      pass.setShaderPipeline(frame.shaders.uniformPbrOpaque, 0, 2, 1);
-      let bIdx = 0;
-      for (const draw of frame.fallbackDraws) {
-        if (draw.transparent) continue;
-        const bg = fallbackBindings[bIdx++];
-        if (bg !== undefined) pass.setBindGroup(0, bg);
-        pass.setVertexBuffer(0, draw.meshId);
-        if (draw.indexCount > 0) {
-          pass.setIndexBuffer(draw.meshId, draw.isUint32Index);
-          pass.drawIndexed(draw.indexCount, 1, draw.firstIndex, draw.baseVertex, 0);
-        } else {
-          pass.draw(draw.vertexCount, 1, draw.firstVertex, 0);
-        }
-      }
-      if (frame.customOpaqueDraws.length > 0) {
-        encodeCustomDraws(pass, frame.customOpaqueDraws, customBindings);
-      }
-    },
+    ...sceneDrawCommands(false, shadowDepth),
   });
 }
 
@@ -394,81 +452,21 @@ function addTransparentScenePass(
   keepMsaaStore: boolean,
   mainDepth: KernelGraphTextureHandle,
   shadowDepth: KernelGraphTextureHandle | undefined,
+  hasImportedColor: boolean,
 ): Result<void, KernelError> {
-  const fallbackScratch = new Float32Array(FALLBACK_UBO_FLOATS);
-  let fallbackBindings: BindingSetId[] = [];
-  const customBindings: BindingSetId[] = [];
   return builder.addRasterPass('standard-forward-transparent', {
     reads: shadowDepth !== undefined ? [shadowDepth] : [],
     colorAttachments: colorTargets.map((target, idx) => ({
       target,
       ...(resolveTarget !== undefined && idx === 0 ? { resolveTarget } : {}),
+      ...(hasImportedColor
+        ? { arrayLayer: (frame: KernelStandardPipelineFrame) => frame.outputColorLayer }
+        : {}),
       loadOp: 'load',
       storeOp: resolveTarget !== undefined && idx === 0 && !keepMsaaStore ? 'discard' : 'store',
     })),
     depthAttachment: { target: mainDepth, loadOp: 'load', storeOp: 'store' },
-    prepare(frame, res) {
-      if (frame.customTransparentDraws.length > 0) {
-        prepareCustomDraws(frame.customTransparentDraws, res, customBindings);
-      } else {
-        customBindings.length = 0;
-      }
-      if (frame.supportsScene4Bgl) return;
-      fallbackBindings = [];
-      for (const draw of frame.fallbackDraws) {
-        if (!draw.transparent) continue;
-        const u = res.writeUniform(packUniformDrawScratch(fallbackScratch, frame, draw));
-        const bs = res
-          .beginBindingSet()
-          .bindUniformSlice(0, u.offset, u.length)
-          .bindTexture(1, draw.baseColorTexId ?? frame.defaultWhiteTexture)
-          .bindSampler(2, frame.postSampler)
-          .finish();
-        fallbackBindings.push(bs);
-      }
-    },
-    encode(pass, frame) {
-      applyPassViewportScissor(pass, frame);
-      if (frame.supportsScene4Bgl) {
-        if (!frame.skipScene4BglDraw) {
-          pass.drawRenderers({
-            cullId: frame.mainCullId,
-            passTag: PASS_TAG_FORWARD_TRANSPARENT,
-            sortMode: SORT_BACK_TO_FRONT,
-            drawFlags: 0,
-            queueMin: 2501,
-            queueMax: 5000,
-            layerMask: frame.camera.cullMask ?? 0xffff_ffff,
-            viewUniformOffset: frame.viewUniformOffset,
-            viewUniformLength: frame.viewUniformLength,
-            extraBindings: frame.shadowBindSet,
-            ...(frame.overrideShaderId !== 0 ? { overrideShader: frame.overrideShaderId } : {}),
-            passAttachmentId: 2,
-          });
-        }
-        if (frame.customTransparentDraws.length > 0) {
-          encodeCustomDraws(pass, frame.customTransparentDraws, customBindings);
-        }
-        return;
-      }
-      pass.setShaderPipeline(frame.shaders.uniformPbrTransparent, 0, 2, 1);
-      let bIdx = 0;
-      for (const draw of frame.fallbackDraws) {
-        if (!draw.transparent) continue;
-        const bg = fallbackBindings[bIdx++];
-        if (bg !== undefined) pass.setBindGroup(0, bg);
-        pass.setVertexBuffer(0, draw.meshId);
-        if (draw.indexCount > 0) {
-          pass.setIndexBuffer(draw.meshId, draw.isUint32Index);
-          pass.drawIndexed(draw.indexCount, 1, draw.firstIndex, draw.baseVertex, 0);
-        } else {
-          pass.draw(draw.vertexCount, 1, draw.firstVertex, 0);
-        }
-      }
-      if (frame.customTransparentDraws.length > 0) {
-        encodeCustomDraws(pass, frame.customTransparentDraws, customBindings);
-      }
-    },
+    ...sceneDrawCommands(true, shadowDepth),
   });
 }
 
@@ -513,22 +511,49 @@ function addSsaoPass(
   return ok(undefined);
 }
 
+const BLOOM_MIP_SCALES = [0.5, 0.25, 0.125, 0.0625, 0.03125] as const;
+
+function addBloomBlurStep(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  name: string,
+  src: KernelGraphTextureHandle,
+  dst: KernelGraphTextureHandle,
+  uboIndex: number,
+): Result<void, KernelError> {
+  let bg = 0;
+  return builder.addRasterPass(name, {
+    reads: [src],
+    colorAttachments: [
+      { target: dst, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+    ],
+    prepare(frame, res) {
+      const bytes = frame.bloomBlurUboBytes[uboIndex] as Uint8Array;
+      const u = res.writeUniform(bytes);
+      const b = res.beginBindingSet();
+      res.bindTexture(b, 0, src);
+      b.bindSampler(1, frame.postSampler).bindUniformSlice(2, u.offset, u.length);
+      bg = b.finish();
+    },
+    encode(pass, frame) {
+      pass.drawFullscreen(frame.shaders.bloomBlurV, bg as BindingSetId);
+    },
+  });
+}
+
 function addBloomPasses(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   targets: MutableKernelPipelineTargets,
   hdrFormat: GPUTextureFormat,
 ): Result<void, KernelError> {
-  const bloomA = builder.createTexture('standard-bloom-a', { format: hdrFormat, scale: 0.5 });
-  if (!bloomA.ok) return bloomA;
-  const bloomB = builder.createTexture('standard-bloom-b', { format: hdrFormat, scale: 0.5 });
-  if (!bloomB.ok) return bloomB;
+  const bright = builder.createTexture('standard-bloom-bright', { format: hdrFormat, scale: 0.5 });
+  if (!bright.ok) return bright;
 
   const hdrIn = targets.currentColor;
   let bgExtract = 0;
-  const r1 = builder.addRasterPass('standard-bloom-extract-h', {
+  const rBright = builder.addRasterPass('standard-bloom-extract', {
     reads: [hdrIn],
     colorAttachments: [
-      { target: bloomA.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+      { target: bright.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
     ],
     prepare(frame, res) {
       const u = res.writeUniform(frame.bloomUboBytes);
@@ -541,36 +566,42 @@ function addBloomPasses(
       pass.drawFullscreen(frame.shaders.bloomExtractH, bgExtract as BindingSetId);
     },
   });
-  if (!r1.ok) return r1;
+  if (!rBright.ok) return rBright;
 
-  let bgBlurV = 0;
-  const r2 = builder.addRasterPass('standard-bloom-blur-v', {
-    reads: [bloomA.value],
-    colorAttachments: [
-      { target: bloomB.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
-    ],
-    prepare(frame, res) {
-      const u = res.writeUniform(frame.bloomUboBytes);
-      const b = res.beginBindingSet();
-      res.bindTexture(b, 0, bloomA.value);
-      b.bindSampler(1, frame.postSampler).bindUniformSlice(2, u.offset, u.length);
-      bgBlurV = b.finish();
-    },
-    encode(pass, frame) {
-      pass.drawFullscreen(frame.shaders.bloomBlurV, bgBlurV as BindingSetId);
-    },
-  });
-  if (!r2.ok) return r2;
+  const mipV: KernelGraphTextureHandle[] = [];
+  let prev = bright.value;
+  for (let i = 0; i < BLOOM_MIP_SCALES.length; i++) {
+    const scale = BLOOM_MIP_SCALES[i] as number;
+    const texH = builder.createTexture(`standard-bloom-h${i}`, { format: hdrFormat, scale });
+    if (!texH.ok) return texH;
+    const texV = builder.createTexture(`standard-bloom-v${i}`, { format: hdrFormat, scale });
+    if (!texV.ok) return texV;
+
+    const rH = addBloomBlurStep(builder, `standard-bloom-blur-h${i}`, prev, texH.value, i * 2);
+    if (!rH.ok) return rH;
+    const rV = addBloomBlurStep(
+      builder,
+      `standard-bloom-blur-v${i}`,
+      texH.value,
+      texV.value,
+      i * 2 + 1,
+    );
+    if (!rV.ok) return rV;
+    mipV.push(texV.value);
+    prev = texV.value;
+  }
 
   let bgComp = 0;
   return builder.addRasterPass('standard-bloom-composite', {
-    reads: [bloomB.value],
+    reads: mipV,
     colorAttachments: [{ target: hdrIn, loadOp: 'load', storeOp: 'store' }],
     prepare(frame, res) {
       const u = res.writeUniform(frame.bloomUboBytes);
       const b = res.beginBindingSet();
-      res.bindTexture(b, 0, bloomB.value);
-      b.bindSampler(1, frame.postSampler).bindUniformSlice(2, u.offset, u.length);
+      for (let i = 0; i < mipV.length; i++) {
+        res.bindTexture(b, i, mipV[i] as KernelGraphTextureHandle);
+      }
+      b.bindSampler(5, frame.postSampler).bindUniformSlice(6, u.offset, u.length);
       bgComp = b.finish();
     },
     encode(pass, frame) {
@@ -839,7 +870,7 @@ function allocateStandardTargets(
       {
         format: 'depth32float',
         width: topology.shadowAtlasDim,
-        height: topology.shadowAtlasDim,
+        height: topology.shadowAtlasHeight ?? topology.shadowAtlasDim,
       },
       (frame) => frame.cachedShadowTextureId ?? (0 as TextureOrTempId),
     );
@@ -897,11 +928,12 @@ function buildStandardShadowAndSkyPhase(
   ]);
   if (!mid.ok) return mid;
   const skyTarget = allocated.msaaColor ?? allocated.hdrColor;
+  const directOutput = topology.directTargetOutput === true;
   if (topology.hasBackgroundTexture) {
-    const bg = addBackgroundTexturePass(builder, skyTarget);
+    const bg = addBackgroundTexturePass(builder, skyTarget, directOutput);
     if (!bg.ok) return bg;
   } else if (topology.hasSkybox) {
-    const sky = addSkyboxPass(builder, skyTarget);
+    const sky = addSkyboxPass(builder, skyTarget, directOutput);
     if (!sky.ok) return sky;
   }
   return runFeatureStages(builder, features, allocated.targets, ['before-scene', 'before-opaque']);
@@ -949,6 +981,7 @@ function buildStandardGeometryPhase(
       topology.hasDebugLines,
       allocated.mainDepth,
       allocated.shadowDepth,
+      topology.directTargetOutput === true,
     );
     if (!transp.ok) return transp;
   }

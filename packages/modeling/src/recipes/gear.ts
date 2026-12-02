@@ -1,14 +1,15 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { atan, cos, sin } from '../dmath';
-import { type ModelingError, modelingError } from '../errors';
+import { degenerateGeometry, invalidArgument, type ModelingError } from '../errors';
 import { model } from '../model';
 import type { Point2 } from '../primitives';
 import { sel } from '../selectors';
 import {
-  checkAll,
+  checkRanges,
   circle,
   finishPart,
   inRange,
+  polar,
   type Range,
   type RecipeNaming,
   type RecipePart,
@@ -57,10 +58,6 @@ function involute(t: number): number {
   return t - atan(t);
 }
 
-function polar(r: number, a: number): Point2 {
-  return [r * cos(a), r * sin(a)];
-}
-
 /**
  * Involute spur gear outline (counter-clockwise): standard addendum m and dedendum
  * 1.25 m, radial flanks below the base circle, flat tip and root arcs.
@@ -92,13 +89,10 @@ export function gearOutline(
   const tRoot = root > base ? Math.sqrt((root / base) * (root / base) - 1) : 0;
   const tip = beta - involute(tTip);
   if (!(tip > 0.02 / teeth) || !(Math.PI / teeth - beta + involute(tRoot) > 0.02 / teeth)) {
-    return err(
-      modelingError(
-        'model-degenerate',
-        'gear teeth keep a tip land and a root gap',
-        { teeth, pressureAngle, tipHalfAngle: tip },
-        'raise the tooth count or lower the pressure angle',
-      ),
+    return degenerateGeometry(
+      'gear teeth keep a tip land and a root gap',
+      { teeth, pressureAngle, tipHalfAngle: tip },
+      'raise the tooth count or lower the pressure angle',
     );
   }
   const points: Point2[] = [];
@@ -123,6 +117,65 @@ export function gearOutline(
   return ok({ points, pitch, base, outer, root, tipLand: 2 * outer * sin(tip) });
 }
 
+function gearHoles(
+  m: number,
+  bore: number,
+  rim: number,
+  hubLength: number,
+  hubRadius: number,
+  webHoles: number,
+): Result<Point2[][], ModelingError> {
+  // The hub overlaps the web, so the union cuts clean circles into both faces.
+  const holes: Point2[][] = [circle(hubLength > 0 ? (bore / 2 + hubRadius) / 2 : bore / 2, 32)];
+  if (webHoles <= 0) return ok(holes);
+  const hub = Math.max(bore / 2 + Math.max(m, 0.2 * bore), hubLength > 0 ? hubRadius : 0);
+  const ring = (hub + rim) / 2;
+  const radius = Math.min((rim - hub) / 2 - 0.5 * m, ring * sin(Math.PI / webHoles) - 0.5 * m);
+  if (!(radius >= m)) {
+    return invalidArgument(
+      'the web between hub and rim has room for the lightening holes',
+      { webHoles, room: radius },
+      'reduce webHoles or the bore, or raise the tooth count',
+    );
+  }
+  for (let k = 0; k < webHoles; k++) {
+    const a = Math.PI / webHoles + (2 * Math.PI * k) / webHoles;
+    holes.push(circle(radius, 20, [ring * cos(a), ring * sin(a)]));
+  }
+  return ok(holes);
+}
+
+function chamferGear(
+  g: ReturnType<typeof model>,
+  name: string,
+  chamfer: number,
+  boreChamfer: number,
+  hubLength: number,
+): void {
+  if (!(chamfer > 0)) return;
+  const caps = sel.facing('+z').or(sel.facing('-z')).toEdges('touching');
+  g.bevel(sel.createdBy(name, 'side').toEdges('touching').and(caps), {
+    width: chamfer,
+    segments: 1,
+    label: `${name}-chamfer`,
+  });
+  // The 32 bore walls are the faces nearest the centre (caps lie at least width / 2 away).
+  const boreWall = sel.near([0, 0, 0], 32);
+  g.bevel(boreWall.toEdges('touching').and(caps), {
+    width: boreChamfer,
+    segments: 1,
+    label: `${name}-bore-chamfer`,
+  });
+  if (hubLength > 0) {
+    const ends = sel.extreme('+z').or(sel.extreme('-z')).toEdges('touching');
+    g.bevel(sel.createdBy(`${name}-hub`, 'side').toEdges('touching').and(ends), {
+      width: Math.min(boreChamfer, 0.15 * hubLength),
+      segments: 1,
+      label: `${name}-hub-chamfer`,
+    });
+  }
+}
+
 /**
  * Involute spur gear along +Z, centred on the origin: label `<name>` (roles `side`,
  * `hole`, `top`, `bottom`) and material slot `steel`. Tooth rims and the bore are
@@ -137,15 +190,15 @@ export function gear(options: GearOptions): Result<RecipePart, ModelingError> {
   const pressureAngle = options.pressureAngle ?? 20;
   const flankSegments = options.flankSegments ?? 4;
   const webHoles = options.webHoles ?? 0;
-  const checked = checkAll([
-    () => inRange('module', m, GEAR_RANGES.module),
-    () => inRange('teeth', options.teeth, GEAR_RANGES.teeth, true),
-    () => inRange('width', options.width, [m * 2, m * 30]),
-    () => inRange('pressureAngle', pressureAngle, GEAR_RANGES.pressureAngle),
-    () => inRange('webHoles', webHoles, GEAR_RANGES.webHoles, true),
-    () => inRange('flankSegments', flankSegments, GEAR_RANGES.flankSegments, true),
-    () => inRange('chamfer', options.chamfer ?? 0, [0, 0.25 * m]),
-    () => inRange('hubLength', options.hubLength ?? 0, [0, options.width]),
+  const checked = checkRanges([
+    ['module', m, GEAR_RANGES.module],
+    ['teeth', options.teeth, GEAR_RANGES.teeth, true],
+    ['width', options.width, [m * 2, m * 30]],
+    ['pressureAngle', pressureAngle, GEAR_RANGES.pressureAngle],
+    ['webHoles', webHoles, GEAR_RANGES.webHoles, true],
+    ['flankSegments', flankSegments, GEAR_RANGES.flankSegments, true],
+    ['chamfer', options.chamfer ?? 0, [0, 0.25 * m]],
+    ['hubLength', options.hubLength ?? 0, [0, options.width]],
   ]);
   if (!checked.ok) return checked;
   const outline = gearOutline(m, options.teeth, pressureAngle, flankSegments);
@@ -163,29 +216,10 @@ export function gear(options: GearOptions): Result<RecipePart, ModelingError> {
     const hubOk = inRange('hubDiameter', hubRadius * 2, [bore + 2 * 0.5 * m, 2 * web]);
     if (!hubOk.ok) return hubOk;
   }
-  // The hub overlaps the web, so the union cuts clean circles into both faces.
-  const holes: Point2[][] = [circle(hubLength > 0 ? (bore / 2 + hubRadius) / 2 : bore / 2, 32)];
-  if (webHoles > 0) {
-    const hub = Math.max(bore / 2 + Math.max(m, 0.2 * bore), hubLength > 0 ? hubRadius : 0);
-    const ring = (hub + rim) / 2;
-    const radius = Math.min((rim - hub) / 2 - 0.5 * m, ring * sin(Math.PI / webHoles) - 0.5 * m);
-    if (!(radius >= m)) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'the web between hub and rim has room for the lightening holes',
-          { webHoles, room: radius },
-          'reduce webHoles or the bore, or raise the tooth count',
-        ),
-      );
-    }
-    for (let k = 0; k < webHoles; k++) {
-      const a = Math.PI / webHoles + (2 * Math.PI * k) / webHoles;
-      holes.push(circle(radius, 20, [ring * cos(a), ring * sin(a)]));
-    }
-  }
+  const holes = gearHoles(m, bore, rim, hubLength, hubRadius, webHoles);
+  if (!holes.ok) return holes;
   const g = model();
-  g.extrudePolygon({ points, holes, depth: options.width, label: name });
+  g.extrudePolygon({ points, holes: holes.value, depth: options.width, label: name });
   g.translate(sel.all(), [0, 0, -options.width / 2]);
   const z = options.width / 2 + hubLength;
   if (hubLength > 0) {
@@ -199,31 +233,9 @@ export function gear(options: GearOptions): Result<RecipePart, ModelingError> {
     hub.translate(sel.all(), [0, 0, -z]);
     g.union(hub);
   }
-  const caps = sel.facing('+z').or(sel.facing('-z')).toEdges('touching');
   const chamfer = options.chamfer ?? Math.min(0.08 * m, 0.25 * tipLand, 0.15 * options.width);
   const boreChamfer = Math.min(chamfer, 0.08 * bore, 0.15 * z);
-  if (chamfer > 0) {
-    g.bevel(sel.createdBy(name, 'side').toEdges('touching').and(caps), {
-      width: chamfer,
-      segments: 1,
-      label: `${name}-chamfer`,
-    });
-    // The 32 bore walls are the faces nearest the centre (caps lie at least width / 2 away).
-    const boreWall = sel.near([0, 0, 0], 32);
-    g.bevel(boreWall.toEdges('touching').and(caps), {
-      width: boreChamfer,
-      segments: 1,
-      label: `${name}-bore-chamfer`,
-    });
-    if (hubLength > 0) {
-      const ends = sel.extreme('+z').or(sel.extreme('-z')).toEdges('touching');
-      g.bevel(sel.createdBy(`${name}-hub`, 'side').toEdges('touching').and(ends), {
-        width: Math.min(boreChamfer, 0.15 * hubLength),
-        segments: 1,
-        label: `${name}-hub-chamfer`,
-      });
-    }
-  }
+  chamferGear(g, name, chamfer, boreChamfer, hubLength);
   g.assign(sel.all(), 'steel');
   return finishPart(
     g,

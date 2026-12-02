@@ -1,13 +1,21 @@
+import { meshDiagonal, quadTopology, diagonalJacobian as scaledJacobian } from '../quad/quality';
+
+export { scaledJacobian };
+
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { pushAll } from '../arrays';
 import type { ModelingError } from '../errors';
 import { EditMesh } from '../mesh';
-import { curvePoint } from './curves';
+import { curveSpanLength } from './curves';
 import { faceLoops, type GridFace, type GridSide, gridOf } from './faces';
-import { type CountSolveResult, type RingConstraint, solveRowCounts } from './quad-count-solve';
-import { opposingEdgePairs } from './quad-counts';
-import { curveSpanLength } from './quad-curve-length';
-import { hexQuads } from './quad-hex';
+import {
+  type CountSolveResult,
+  opposingEdgePairs,
+  type RingConstraint,
+  solveRowCounts,
+  THIN_MIN_ROWS,
+  thinWallEdges,
+} from './quad-counts';
 import {
   isoFarEdges,
   isoHoleRaises,
@@ -16,14 +24,27 @@ import {
   isoQuadricFace,
 } from './quad-iso-quadric';
 import { analyzeRect, planRects, type RectPlan, rectQuads, settleRect } from './quad-rect';
-import { relaxSingleFaceVertices } from './quad-relax';
-import { roundRectArcEdges, roundRectPairs, roundRectQuads } from './quad-rrect';
-import { THIN_MIN_ROWS, thinWallEdges } from './quad-thin';
-import { triQuads, triRaises } from './quad-tri';
+import {
+  hexQuads,
+  quadLattice,
+  type RoundHost,
+  roundRectArcEdges,
+  roundRectPairs,
+  roundRectQuads,
+  triQuads,
+  triRaises,
+} from './quad-tri';
 import { quadrangulateTrimmed } from './quad-trimmed';
 import { structureError } from './structure';
 import { surfacePoint } from './surfaces';
-import { flagCreases, stampFaceNames } from './tessellate';
+import {
+  appendEdgeSamples,
+  type EdgeSampleMesh,
+  flagCreases,
+  meshVertex,
+  sampleMeshEdge,
+  stampFaceNames,
+} from './tessellate';
 import type { TrimRing } from './tessellate-trimmed';
 import {
   brepFail,
@@ -34,21 +55,8 @@ import {
   type Frame,
   type Shape,
   type Surface,
-  type Vertex,
 } from './types';
-import {
-  add3,
-  cross3,
-  dist3,
-  dot3,
-  len3,
-  type P2,
-  type P3,
-  scale3,
-  sub3,
-  TWO_PI,
-  unit3,
-} from './vec';
+import { add3, cross3, dist3, dot3, len3, type P2, type P3, scale3, sub3, TWO_PI } from './vec';
 
 export type QuadSource = 'analytic' | 'boolean' | 'cut' | 'trim' | 'merge';
 
@@ -138,13 +146,7 @@ const DEGENERATE_REL = 1e-12;
 /** Internal route result: the error is a reason string, attached to its face by `layoutFace`. */
 type Step<T> = Result<T, string>;
 
-interface Cx {
-  readonly shape: Shape;
-  readonly mesh: EditMesh;
-  readonly size: number;
-  readonly vertexIds: Map<number, number>;
-  /** Mesh vertex ids of each sampled edge, in parameter order; shared by both faces using the edge. */
-  readonly samples: Map<number, number[]>;
+interface Cx extends EdgeSampleMesh, RoundHost {
   readonly trimmed: boolean;
   readonly penalty: boolean;
   readonly dominant: boolean;
@@ -300,6 +302,9 @@ function laySurface(
     shape,
     mesh: new EditMesh(),
     size,
+    edgeSamples: (e) => edgeSamples(cx, e),
+    vertex: (p) => cx.mesh.addVertex(p[0], p[1], p[2]),
+    position: (id) => cx.mesh.position(id),
     vertexIds: new Map(),
     samples: new Map(),
     trimmed,
@@ -333,8 +338,7 @@ function laySurface(
     for (let f = lo; f < hi; f++) {
       if (!cx.mesh.isFaceAlive(f)) continue;
       const v = cx.mesh.faceVertices(f);
-      if (v.length === 4)
-        min = Math.min(min, scaledJacobian(v.map((x) => cx.mesh.position(x) as P3)));
+      if (v.length === 4) min = Math.min(min, scaledJacobian(v.map(cx.position)));
     }
     if (min !== Infinity) cx.faceQuality[k] = { ...row, minSj: min };
   }
@@ -348,7 +352,9 @@ function laySurface(
   });
 }
 
-function layoutFace(cx: Cx, f: number): Result<number[][], ModelingError> {
+type FaceLoops = readonly (readonly number[])[];
+
+function layoutFace(cx: Cx, f: number): Result<FaceLoops, ModelingError> {
   const r = layoutSteps(cx, f);
   if (r.ok) return r;
   const face = cx.shape.faces[f] as Face;
@@ -360,7 +366,7 @@ function layoutFace(cx: Cx, f: number): Result<number[][], ModelingError> {
   });
 }
 
-function layoutSteps(cx: Cx, f: number): Step<number[][]> {
+function layoutSteps(cx: Cx, f: number): Step<FaceLoops> {
   const { shape } = cx;
   const face = shape.faces[f] as Face;
   const surface = shape.surfaces[face.surface] as Surface;
@@ -387,49 +393,18 @@ function layoutSteps(cx: Cx, f: number): Step<number[][]> {
       return disk(cx, outer[0] as number);
     }
     if (cx.iso && outer.length === 3) {
-      const tri = triQuads(
-        {
-          shape,
-          edgeSamples: (e) => edgeSamples(cx, e),
-          position: (id) => cx.mesh.position(id) as P3,
-          vertex: (p) => newVertex(cx, p),
-        },
-        f,
-      );
+      const tri = triQuads(cx, f);
       if (tri.ok) return tri;
     }
     const plan = cx.rects.get(f);
     if (plan !== undefined) {
-      const quads = rectQuads(plan, {
-        shape,
-        edgeSamples: (e) => edgeSamples(cx, e),
-        vertex: (p) => newVertex(cx, p),
-      });
+      const quads = rectQuads(plan, cx);
       if (quads.ok) return quads;
     }
     if (cx.iso) {
-      const hex = hexQuads(
-        {
-          shape,
-          edgeSamples: (e) => edgeSamples(cx, e),
-          position: (id) => cx.mesh.position(id) as P3,
-          vertex: (p) => newVertex(cx, p),
-        },
-        f,
-        (ids) => scaledJacobian(ids.map((id) => cx.mesh.position(id) as P3)),
-        HEX_SJ_FLOOR,
-      );
+      const hex = hexQuads(cx, f, (ids) => scaledJacobian(ids.map(cx.position)), HEX_SJ_FLOOR);
       if (hex.ok) return hex;
-      const rounded = roundRectQuads(
-        {
-          shape,
-          size: cx.size,
-          edgeSamples: (e) => edgeSamples(cx, e),
-          position: (id) => cx.mesh.position(id) as P3,
-          vertex: (p) => newVertex(cx, p),
-        },
-        f,
-      );
+      const rounded = roundRectQuads(cx, f);
       if (rounded.ok) return rounded;
     }
     if (cx.trimmed && outerOnlyTrimmed(shape, f)) return trimmedPlane(cx, f, surface, outer, []);
@@ -456,18 +431,6 @@ function edgeOf(shape: Shape, c: number): Edge | undefined {
   return shape.edges[co.edge];
 }
 
-function newVertex(cx: Cx, p: P3): number {
-  return cx.mesh.addVertex(p[0], p[1], p[2]);
-}
-
-function brepVertex(cx: Cx, v: number): number {
-  const known = cx.vertexIds.get(v);
-  if (known !== undefined) return known;
-  const id = newVertex(cx, (cx.shape.vertices[v] as Vertex).p);
-  cx.vertexIds.set(v, id);
-  return id;
-}
-
 /** Sample counts per edge via the count-solve owner: opposite-side classes, then ring parity on trimmed faces. */
 function edgeCounts(
   shape: Shape,
@@ -484,15 +447,15 @@ function edgeCounts(
   const refined = curvedDensity !== 1 ? trimmedPlaneEdges(shape) : new Set<number>();
   const forced = shape.edges.map((e, i) => {
     if (e.curve < 0) return 0;
-    const count = edgeCount(size, e, shape.curves[e.curve] as Curve);
-    const base = count.ok ? count.value : 0;
+    const curve = shape.curves[e.curve] as Curve;
+    const base = supportsQuadCurve(curve) ? edgeCount(size, e, curve) : 0;
     return refined.has(i) && base > 0 ? base * curvedDensity : base;
   });
   if (iso) {
     for (const e of isoFarEdges(shape)) {
       const edge = shape.edges[e] as Edge;
-      const count = edgeCount(size * farRatio, edge, shape.curves[edge.curve] as Curve);
-      if (count.ok) forced[e] = count.value;
+      const curve = shape.curves[edge.curve] as Curve;
+      if (supportsQuadCurve(curve)) forced[e] = edgeCount(size * farRatio, edge, curve);
     }
   }
   if (iso) for (const e of roundRectArcEdges(shape)) forced[e] = Math.max(forced[e] as number, 2);
@@ -571,18 +534,22 @@ function ringConstraints(shape: Shape, iso: boolean): RingConstraint[] {
   return out;
 }
 
+type QuadCurve = Exclude<Curve, { kind: 'ellipse' }>;
+function supportsQuadCurve(curve: Curve): curve is QuadCurve {
+  return curve.kind === 'line' || curve.kind === 'nurbs' || curve.kind === 'circle';
+}
+
 /** Sample count of an edge, from the edge alone so both faces agree: lines by length, full circles in multiples of 4. */
-function edgeCount(size: number, e: Edge, curve: Curve): Step<number> {
+function edgeCount(size: number, e: Edge, curve: QuadCurve): number {
   const span = Math.abs(e.t1 - e.t0);
-  if (curve.kind === 'line') return ok(Math.max(1, Math.round((span * len3(curve.d)) / size)));
+  if (curve.kind === 'line') return Math.max(1, Math.round((span * len3(curve.d)) / size));
   if (curve.kind === 'nurbs') {
-    return ok(Math.max(1, Math.round(curveSpanLength(curve, e.t0, e.t1) / size)));
+    return Math.max(1, Math.round(curveSpanLength(curve, e.t0, e.t1) / size));
   }
-  if (curve.kind !== 'circle') return err('curve-kind');
   if (Math.abs(span - TWO_PI) > FULL_TURN_TOL) {
-    return ok(Math.max(1, Math.round((span * curve.radius) / size)));
+    return Math.max(1, Math.round((span * curve.radius) / size));
   }
-  return ok(4 * Math.max(1, Math.round((TWO_PI * curve.radius) / (4 * size))));
+  return 4 * Math.max(1, Math.round((TWO_PI * curve.radius) / (4 * size)));
 }
 
 function edgeSamples(cx: Cx, ei: number): Step<number[]> {
@@ -591,24 +558,8 @@ function edgeSamples(cx: Cx, ei: number): Step<number[]> {
   const e = cx.shape.edges[ei] as Edge;
   if (e.curve < 0) return err('degenerate-edge');
   const curve = cx.shape.curves[e.curve] as Curve;
-  const count = edgeCount(cx.size, e, curve);
-  if (!count.ok) return count;
-  const n = cx.counts.get(ei) ?? 0;
-  const planned = cx.fractions.get(ei);
-  const ids: number[] = [];
-  for (let k = 0; k <= n; k++) {
-    if (k === 0) ids.push(brepVertex(cx, e.v0));
-    else if (k === n) ids.push(brepVertex(cx, e.v1));
-    else {
-      const t =
-        planned === undefined
-          ? e.t0 + ((e.t1 - e.t0) * k) / n
-          : e.t0 + (e.t1 - e.t0) * (planned[k] as number);
-      ids.push(newVertex(cx, curvePoint(curve, t)));
-    }
-  }
-  cx.samples.set(ei, ids);
-  return ok(ids);
+  if (!supportsQuadCurve(curve)) return err('curve-kind');
+  return ok(sampleMeshEdge(cx, ei, cx.counts.get(ei) ?? 0, cx.fractions.get(ei)));
 }
 
 /** Mesh vertex ids of one side in traversal order; a multi-coedge side joins at shared vertices. */
@@ -620,12 +571,11 @@ function sideIds(cx: Cx, side: GridSide): Step<number[]> {
     const co = cx.shape.coedges[c] as Coedge;
     const sampled = edgeSamples(cx, co.edge);
     if (!sampled.ok) return sampled;
-    const seq = co.reversed ? sampled.value.slice().reverse() : sampled.value;
-    if (out.length === 0) pushAll(out, seq);
-    else {
-      if (out[out.length - 1] !== seq[0]) return err('side-discontinuous');
-      pushAll(out, seq.slice(1));
-    }
+    const ids = sampled.value;
+    const joined = out.length > 0;
+    if (joined && out[out.length - 1] !== ids[co.reversed ? ids.length - 1 : 0])
+      return err('side-discontinuous');
+    appendEdgeSamples(out, ids, co.reversed, joined);
   }
   return ok(out);
 }
@@ -647,31 +597,15 @@ function patch(s: Sides, interior: (i: number, j: number) => number): Step<numbe
   if (b0 !== s.left[0] || bu !== s.right[0] || rv !== tu || t0 !== lv) {
     return err('side-discontinuous');
   }
-  const at = (i: number, j: number): number => j * (nu + 1) + i;
-  const ids: number[] = new Array((nu + 1) * (nv + 1)).fill(-1);
-  for (let i = 0; i <= nu; i++) {
-    ids[at(i, 0)] = s.bottom[i] as number;
-    ids[at(i, nv)] = s.top[i] as number;
-  }
-  for (let j = 0; j <= nv; j++) {
-    ids[at(0, j)] = s.left[j] as number;
-    ids[at(nu, j)] = s.right[j] as number;
-  }
-  for (let i = 1; i < nu; i++) {
-    for (let j = 1; j < nv; j++) ids[at(i, j)] = interior(i, j);
-  }
-  const quads: number[][] = [];
-  for (let i = 0; i < nu; i++) {
-    for (let j = 0; j < nv; j++) {
-      quads.push([
-        ids[at(i, j)] as number,
-        ids[at(i + 1, j)] as number,
-        ids[at(i + 1, j + 1)] as number,
-        ids[at(i, j + 1)] as number,
-      ]);
-    }
-  }
-  return ok(quads);
+  return ok(
+    quadLattice(nu, nv, (i, j) => {
+      if (j === 0) return s.bottom[i] as number;
+      if (j === nv) return s.top[i] as number;
+      if (i === 0) return s.left[j] as number;
+      if (i === nu) return s.right[j] as number;
+      return interior(i, j);
+    }),
+  );
 }
 
 function gridPatch(cx: Cx, g: GridFace, surface: Surface): Step<number[][]> {
@@ -691,12 +625,11 @@ function gridPatch(cx: Cx, g: GridFace, surface: Surface): Step<number[][]> {
     {
       bottom: bottom.value,
       right: right.value,
-      top: top.value.slice().reverse(),
-      left: left.value.slice().reverse(),
+      top: top.value.reverse(),
+      left: left.value.reverse(),
     },
     (i, j) =>
-      newVertex(
-        cx,
+      cx.vertex(
         surfacePoint(surface, g.u0 + ((g.u1 - g.u0) * i) / nu, g.v0 + ((g.v1 - g.v0) * j) / nv),
       ),
   );
@@ -708,7 +641,7 @@ function gridPatch(cx: Cx, g: GridFace, surface: Surface): Step<number[][]> {
 function poleSide(cx: Cx, side: GridSide, count: number): Step<number[]> {
   const co = cx.shape.coedges[side.coedges[0] as number] as Coedge;
   const e = cx.shape.edges[co.edge] as Edge;
-  const pole = brepVertex(cx, co.reversed ? e.v0 : e.v1);
+  const pole = meshVertex(cx, co.reversed ? e.v0 : e.v1);
   return ok(new Array<number>(count).fill(pole));
 }
 
@@ -751,10 +684,10 @@ function quad4(cx: Cx, outer: readonly number[]): Step<number[][]> {
         add3(scale3(at(lat.bottom, i), 1 - v), scale3(at(lat.top, i), v)),
         add3(scale3(at(lat.left, j), 1 - u), scale3(at(lat.right, j), u)),
       );
-      return newVertex(cx, sub3(blend, bilinear(corners, u, v)));
+      return cx.vertex(sub3(blend, bilinear(corners, u, v)));
     });
   }
-  return patch(lat, (i, j) => newVertex(cx, bilinear(corners, i / nu, j / nv)));
+  return patch(lat, (i, j) => cx.vertex(bilinear(corners, i / nu, j / nv)));
 }
 
 /**
@@ -775,46 +708,27 @@ function disk(cx: Cx, c: number): Step<number[][]> {
   const centre = curve.frame.o;
   const ringPoint = (k: number): P3 => cx.mesh.position(ring.value[k] as number);
   const corner = (q: number): number =>
-    newVertex(cx, add3(centre, scale3(sub3(ringPoint(q * m), centre), Math.SQRT1_2)));
+    cx.vertex(add3(centre, scale3(sub3(ringPoint(q * m), centre), Math.SQRT1_2)));
   const corners: [number, number, number, number] = [corner(0), corner(1), corner(2), corner(3)];
-  const cornerPoints = corners.map((id): P3 => cx.mesh.position(id)) as [P3, P3, P3, P3];
+  const cornerPoints = corners.map(cx.position) as [P3, P3, P3, P3];
 
-  const at = (i: number, j: number): number => j * (m + 1) + i;
-  const block: number[] = new Array((m + 1) * (m + 1)).fill(-1);
-  block[at(0, 0)] = corners[0];
-  block[at(m, 0)] = corners[1];
-  block[at(m, m)] = corners[2];
-  block[at(0, m)] = corners[3];
-  for (let i = 0; i <= m; i++) {
-    for (let j = 0; j <= m; j++) {
-      if (block[at(i, j)] !== -1) continue;
-      block[at(i, j)] = newVertex(cx, bilinear(cornerPoints, i / m, j / m));
-    }
-  }
-  const perimeter = (k: number): number => {
-    const q = Math.floor(k / m);
-    const r = k % m;
-    const [i, j] = q === 0 ? [r, 0] : q === 1 ? [m, r] : q === 2 ? [m - r, m] : [0, m - r];
-    return block[at(i, j)] as number;
-  };
-
-  const quads: number[][] = [];
-  for (let i = 0; i < m; i++) {
-    for (let j = 0; j < m; j++) {
-      quads.push([
-        block[at(i, j)] as number,
-        block[at(i + 1, j)] as number,
-        block[at(i + 1, j + 1)] as number,
-        block[at(i, j + 1)] as number,
-      ]);
-    }
-  }
+  const inner = new Array<number>(n);
+  const quads = quadLattice(m, m, (i, j) => {
+    // Perimeter offsets follow the winding of the circle samples.
+    const k = j === 0 ? i : i === m ? m + j : j === m ? 3 * m - i : i === 0 ? n - j : -1;
+    const vertex =
+      k >= 0 && k % m === 0
+        ? (corners[k / m] as number)
+        : cx.vertex(bilinear(cornerPoints, i / m, j / m));
+    if (k >= 0) inner[k] = vertex;
+    return vertex;
+  });
   for (let k = 0; k < n; k++) {
     quads.push([
       ring.value[k] as number,
       ring.value[k + 1] as number,
-      perimeter((k + 1) % n),
-      perimeter(k),
+      inner[(k + 1) % n] as number,
+      inner[k] as number,
     ]);
   }
   return ok(quads);
@@ -889,9 +803,7 @@ function ringOf(cx: Cx, loop: readonly number[], frame: Frame): Step<TrimRing> {
     const co = cx.shape.coedges[c] as Coedge;
     const samples = edgeSamples(cx, co.edge);
     if (!samples.ok) return err(samples.error);
-    const seq = co.reversed ? samples.value.slice().reverse() : samples.value.slice();
-    seq.pop();
-    pushAll(ids, seq);
+    appendEdgeSamples(ids, samples.value, co.reversed, false, true);
   }
   return ok({
     ids,
@@ -905,7 +817,7 @@ function trimmedPlane(
   surface: Extract<Surface, { kind: 'plane' }>,
   outer: readonly number[],
   holes: readonly (readonly number[])[],
-): Step<number[][]> {
+): Step<FaceLoops> {
   const rings: TrimRing[] = [];
   for (const loop of [outer, ...holes]) {
     const ring = ringOf(cx, loop, surface.frame);
@@ -913,28 +825,22 @@ function trimmedPlane(
     rings.push(ring.value);
   }
   const rowFront = cx.rowFront || (!cx.penalty && !cx.dominant && holes.length > 0);
-  const built = quadrangulateTrimmed(
-    surface,
-    rings,
-    (id) => cx.mesh.position(id) as P3,
-    (p) => newVertex(cx, p),
-    {
-      angle: TRIM_ANGLE,
-      maxPoints: TRIM_MAX_POINTS,
-      maxTriangles: TRIM_MAX_TRIANGLES,
-      penalty: cx.penalty,
-      dominant: cx.dominant,
-      dominantSjFloor: cx.dominantSjFloor,
-      rowFront,
-      ...(cx.fallback === undefined ? {} : { fallback: cx.fallback }),
-    },
-  );
+  const built = quadrangulateTrimmed(surface, rings, cx.position, cx.vertex, {
+    angle: TRIM_ANGLE,
+    maxPoints: TRIM_MAX_POINTS,
+    maxTriangles: TRIM_MAX_TRIANGLES,
+    penalty: cx.penalty,
+    dominant: cx.dominant,
+    dominantSjFloor: cx.dominantSjFloor,
+    rowFront,
+    ...(cx.fallback === undefined ? {} : { fallback: cx.fallback }),
+  });
   if (!built.ok) return err(built.error.reason);
   if (rowFront && !cx.dominant && built.value.singles.length > 0) return err('row-front-odd-count');
   if (cx.penalty || cx.dominant || rowFront) {
     let minSj = Infinity;
     for (const q of built.value.quads) {
-      minSj = Math.min(minSj, scaledJacobian(q.map((v) => cx.mesh.position(v) as P3)));
+      minSj = Math.min(minSj, scaledJacobian(q.map(cx.position)));
     }
     cx.faceQuality.push({
       face: f,
@@ -949,17 +855,19 @@ function trimmedPlane(
       split3: built.value.split3,
     });
   }
-  return ok([...built.value.quads.map((q) => [...q]), ...built.value.singles.map((t) => [...t])]);
+  return ok(
+    built.value.singles.length ? [...built.value.quads, ...built.value.singles] : built.value.quads,
+  );
 }
 
-function isoQuadric(cx: Cx, f: number): Step<number[][]> {
+function isoQuadric(cx: Cx, f: number): Step<FaceLoops> {
   const iso = isoQuadricFace(
     {
       shape: cx.shape,
-      edgeSamples: (e) => edgeSamples(cx, e),
-      position: (id) => cx.mesh.position(id) as P3,
-      vertex: (v) => brepVertex(cx, v),
-      addVertex: (p) => newVertex(cx, p),
+      edgeSamples: cx.edgeSamples,
+      position: cx.position,
+      vertex: (v) => meshVertex(cx, v),
+      addVertex: cx.vertex,
       limits: { angle: TRIM_ANGLE, maxPoints: TRIM_MAX_POINTS, maxTriangles: TRIM_MAX_TRIANGLES },
     },
     f,
@@ -967,7 +875,7 @@ function isoQuadric(cx: Cx, f: number): Step<number[][]> {
   if (!iso.ok) return err(iso.error);
   let minSj = Infinity;
   for (const q of iso.value.quads) {
-    minSj = Math.min(minSj, scaledJacobian(q.map((v) => cx.mesh.position(v) as P3)));
+    minSj = Math.min(minSj, scaledJacobian(q.map(cx.position)));
   }
   cx.faceQuality.push({
     face: f,
@@ -981,14 +889,17 @@ function isoQuadric(cx: Cx, f: number): Step<number[][]> {
     rowQuads: iso.value.rowQuads,
     split3: false,
   });
-  return ok([...iso.value.quads.map((q) => [...q]), ...iso.value.triangles.map((t) => [...t])]);
+  return ok(
+    iso.value.triangles.length ? [...iso.value.quads, ...iso.value.triangles] : iso.value.quads,
+  );
 }
 
-function emitFace(cx: Cx, f: number, quads: readonly number[][]): Result<void, ModelingError> {
+function emitFace(cx: Cx, f: number, quads: FaceLoops): Result<void, ModelingError> {
   const face = cx.shape.faces[f] as Face;
   const surface = cx.shape.surfaces[face.surface] as Surface;
+  let previous: number | undefined;
   for (const quad of quads) {
-    const ordered = face.reversed ? quad.slice().reverse() : quad.slice();
+    const ordered = face.reversed ? quad.slice().reverse() : quad;
     const added = cx.mesh.addFace(ordered);
     if (!added.ok) {
       return brepFail<void>('brep-face-unsupported', 'a quad the mesh accepts', {
@@ -997,60 +908,25 @@ function emitFace(cx: Cx, f: number, quads: readonly number[][]): Result<void, M
         reason: 'mesh-rejected',
       });
     }
-    const stamped = stampFaceNames(cx.mesh, added.value, face, f);
+    const stamped = stampFaceNames(cx.mesh, added.value, face, f, previous);
     if (!stamped.ok) return stamped;
+    previous = added.value;
   }
   return ok(undefined);
 }
 
-/** Scaled Jacobian of one quad: min over corners of dot(cross(a, b), N) with unit edges and N from the diagonals. */
-export function scaledJacobian(p: readonly P3[]): number {
-  const n = cross3(sub3(p[2] as P3, p[0] as P3), sub3(p[3] as P3, p[1] as P3));
-  const length = len3(n);
-  if (length === 0) return 0;
-  const normal = scale3(n, 1 / length);
-  let min = Infinity;
-  for (let i = 0; i < 4; i++) {
-    const here = p[i] as P3;
-    const d1 = sub3(p[(i + 1) % 4] as P3, here);
-    const d2 = sub3(p[(i + 3) % 4] as P3, here);
-    if (len3(d1) === 0 || len3(d2) === 0) return 0;
-    min = Math.min(min, dot3(cross3(unit3(d1), unit3(d2)), normal));
-  }
-  return min;
-}
-
 function measure(mesh: EditMesh, faces: number): QuadReport {
-  const loops = mesh.faces().map((f) => mesh.faceVertices(f));
-  const lo: [number, number, number] = [Infinity, Infinity, Infinity];
-  const hi: [number, number, number] = [-Infinity, -Infinity, -Infinity];
-  for (const loop of loops) {
-    for (const v of loop) {
-      const p = mesh.position(v);
-      for (let k = 0; k < 3; k++) {
-        lo[k] = Math.min(lo[k] as number, p[k] as number);
-        hi[k] = Math.max(hi[k] as number, p[k] as number);
-      }
-    }
-  }
-  const diag = loops.length === 0 ? 0 : len3(sub3(hi, lo));
+  const diag = meshDiagonal(mesh, false);
   const minEdge = DEGENERATE_REL * diag;
   const areaFloor = DEGENERATE_REL * diag * diag;
 
   let degenerate = 0;
   let sjMin = Infinity;
   let sjSum = 0;
-  const undirected = new Map<string, { a: number; b: number; n: number }>();
-  const neighbours = new Map<number, Set<number>>();
-  const link = (a: number, b: number): void => {
-    let set = neighbours.get(a);
-    if (set === undefined) {
-      set = new Set();
-      neighbours.set(a, set);
-    }
-    set.add(b);
-  };
-  for (const loop of loops) {
+  let quads = 0;
+  for (let f = 0; f < mesh.faceHighWater; f++) {
+    if (!mesh.isFaceAlive(f)) continue;
+    const loop = mesh.faceVertices(f);
     const p = loop.map((v) => mesh.position(v));
     const n = loop.length;
     const area =
@@ -1059,47 +935,25 @@ function measure(mesh: EditMesh, faces: number): QuadReport {
         : 0.5 * len3(cross3(sub3(p[1] as P3, p[0] as P3), sub3(p[2] as P3, p[0] as P3)));
     let bad = area < areaFloor || new Set(loop).size !== loop.length;
     for (let k = 0; k < n; k++) {
-      const a = loop[k] as number;
-      const b = loop[(k + 1) % n] as number;
       if (dist3(p[k] as P3, p[(k + 1) % n] as P3) < minEdge) bad = true;
-      const key = a < b ? `${a}:${b}` : `${b}:${a}`;
-      const entry = undirected.get(key) ?? {
-        a: Math.min(a, b),
-        b: Math.max(a, b),
-        n: 0,
-      };
-      entry.n++;
-      undirected.set(key, entry);
-      link(a, b);
-      link(b, a);
     }
     if (bad) degenerate++;
     if (n !== 4) continue;
+    quads++;
     const sj = scaledJacobian(p);
     sjMin = Math.min(sjMin, sj);
     sjSum += sj;
   }
 
-  let openEdges = 0;
-  let nonManifoldEdges = 0;
-  const boundary = new Set<number>();
-  for (const entry of undirected.values()) {
-    if (entry.n === 1) {
-      openEdges++;
-      boundary.add(entry.a);
-      boundary.add(entry.b);
-    }
-    if (entry.n > 2) nonManifoldEdges++;
-  }
-  let singularities = 0;
-  for (const [v, nb] of neighbours) {
-    if (!boundary.has(v) && nb.size !== 4) singularities++;
-  }
-  const quads = loops.filter((l) => l.length === 4).length;
+  const {
+    boundaryEdges: openEdges,
+    nonManifoldEdges,
+    interiorNon4Valence: singularities,
+  } = quadTopology(mesh);
   return {
     faces,
     quads,
-    triangles: loops.length - quads,
+    triangles: mesh.faceCount - quads,
     degenerate,
     scaledJacobian: {
       min: quads === 0 ? 0 : sjMin,
@@ -1109,4 +963,114 @@ function measure(mesh: EditMesh, faces: number): QuadReport {
     nonManifoldEdges,
     singularities,
   };
+}
+
+/** Damping and sweeps for the owned-vertex Laplacian; fixed so the result is deterministic. */
+export const RELAX_WEIGHT = 0.5;
+export const RELAX_SWEEPS = 40;
+
+/** Fail-closed Laplacian relaxation of interior vertices owned by a single source face. */
+export function relaxOwned(
+  quads: readonly (readonly [number, number, number, number])[],
+  owned: readonly number[],
+  position: (id: number) => P3,
+  sj: (p: readonly P3[]) => number,
+): Map<number, P3> {
+  const ownedSet = new Set(owned);
+  const neighbours = new Map<number, Set<number>>();
+  const link = (x: number, y: number) => {
+    let set = neighbours.get(x);
+    if (set === undefined) {
+      set = new Set();
+      neighbours.set(x, set);
+    }
+    set.add(y);
+  };
+  for (const q of quads) {
+    for (let i = 0; i < 4; i++) {
+      const a = q[i] as number;
+      const b = q[(i + 1) % 4] as number;
+      link(a, b);
+      link(b, a);
+    }
+  }
+  const original = new Map<number, P3>();
+  for (const v of neighbours.keys()) original.set(v, position(v));
+  const current = new Map(original);
+  for (let sweep = 0; sweep < RELAX_SWEEPS; sweep++) {
+    const next = new Map(current);
+    for (const v of ownedSet) {
+      const ns = neighbours.get(v);
+      if (ns === undefined || ns.size === 0) continue;
+      let sx = 0,
+        sy = 0,
+        sz = 0;
+      for (const n of ns) {
+        const p = current.get(n) as P3;
+        sx += p[0];
+        sy += p[1];
+        sz += p[2];
+      }
+      const c = current.get(v) as P3;
+      const k = ns.size;
+      next.set(v, [
+        RELAX_WEIGHT * c[0] + (1 - RELAX_WEIGHT) * (sx / k),
+        RELAX_WEIGHT * c[1] + (1 - RELAX_WEIGHT) * (sy / k),
+        RELAX_WEIGHT * c[2] + (1 - RELAX_WEIGHT) * (sz / k),
+      ]);
+    }
+    for (const [v, p] of next) current.set(v, p);
+  }
+  const minSj = (pos: Map<number, P3>): number => {
+    let m = Infinity;
+    for (const q of quads) m = Math.min(m, sj(q.map((v) => pos.get(v) as P3)));
+    return m;
+  };
+  const before = minSj(original);
+  const after = minSj(current);
+  if (!(after > 0) || after < before) return new Map();
+  const moved = new Map<number, P3>();
+  for (const v of ownedSet) moved.set(v, current.get(v) as P3);
+  return moved;
+}
+
+function relaxSingleFaceVertices(
+  mesh: EditMesh,
+  faceRanges: readonly [number, number][],
+  sj: (p: readonly P3[]) => number,
+): void {
+  const boundaryVerts = new Set<number>();
+  for (const e of mesh.edges()) {
+    if (!mesh.isBoundaryEdge(e)) continue;
+    const [a, b] = mesh.edgeVertices(e) as [number, number];
+    boundaryVerts.add(a);
+    boundaryVerts.add(b);
+  }
+  const ownerOf = new Map<number, number>();
+  const shared = new Set<number>();
+  faceRanges.forEach(([lo, hi], k) => {
+    for (let f = lo; f < hi; f++) {
+      if (!mesh.isFaceAlive(f)) continue;
+      for (const v of mesh.faceVertices(f)) {
+        const prev = ownerOf.get(v);
+        if (prev === undefined) ownerOf.set(v, k);
+        else if (prev !== k) shared.add(v);
+      }
+    }
+  });
+  faceRanges.forEach(([lo, hi]) => {
+    const quads: [number, number, number, number][] = [];
+    for (let f = lo; f < hi; f++) {
+      if (!mesh.isFaceAlive(f)) continue;
+      const v = mesh.faceVertices(f);
+      if (v.length === 4) quads.push([v[0], v[1], v[2], v[3]] as [number, number, number, number]);
+    }
+    const owned = [...new Set(quads.flat())].filter(
+      (v) => !shared.has(v) && !boundaryVerts.has(v) && ownerOf.get(v) !== undefined,
+    );
+    if (quads.length === 0 || owned.length === 0) return;
+    for (const [id, p] of relaxOwned(quads, owned, (v) => mesh.position(v) as P3, sj)) {
+      mesh.setPosition(id, p[0], p[1], p[2]);
+    }
+  });
 }

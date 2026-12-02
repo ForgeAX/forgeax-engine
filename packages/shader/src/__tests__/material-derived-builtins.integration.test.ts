@@ -12,7 +12,7 @@ describe('material derived built-in integration contract', () => {
   it('routes every Standard lit consumer through the single Cluster accessor', () => {
     const sources = [
       readFileSync(resolve(import.meta.dirname, '../standard-surface.wgsl'), 'utf8'),
-      readFileSync(resolve(import.meta.dirname, '../default-standard-pbr-skin.wgsl'), 'utf8'),
+      readFileSync(resolve(import.meta.dirname, '../default-standard-pbr.wgsl'), 'utf8'),
     ];
 
     for (const source of sources) {
@@ -22,7 +22,7 @@ describe('material derived built-in integration contract', () => {
       expect(source).not.toContain('forgeax_urp');
     }
 
-    const sprite = readFileSync(resolve(import.meta.dirname, '../sprite-lit.wgsl'), 'utf8');
+    const sprite = readFileSync(resolve(import.meta.dirname, '../sprite.wgsl'), 'utf8');
     expect(sprite).toContain('evaluateStandardClusterLights');
     expect(sprite).toContain('CLUSTER_FORWARD_AVAILABLE');
     expect(sprite).toContain('ndc, pixel, viewZ, worldPos');

@@ -1,29 +1,59 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import type { ArrayOptions } from './array';
-import type { BooleanOperation } from './compute/job';
-import type { TaperOptions } from './deform';
-import { type ModelingError, modelingError } from './errors';
-import { type Axis, axisVector, type Tuple3 } from './geom';
-import type { EDGE_SEAM, EDGE_SHARP, EditMesh } from './mesh';
+import {
+  type RustMeshOpId,
+  rustExecMeshOpPacket,
+  rustExtArrayFacesPlacements,
+  rustExtArrayMeshPlacements,
+  rustExtExtrudeReport,
+  rustExtFillHolesReport,
+  rustExtOffsetReport,
+  rustExtProjectUv,
+  rustExtRevolveSurface,
+} from '@forgeax/modeling-kernel';
+import { type ArrayOptions, computeArrayPlacements } from './array';
+import { cos, sin } from './dmath';
+import { type ModelingError, type ModelingErrorCode, modelingError } from './errors';
+import {
+  type Axis,
+  axisVector,
+  rejectDerived,
+  resolveSegments,
+  segmentsFor,
+  type Tuple3,
+} from './geom';
+import type { EditMesh } from './mesh';
 import {
   kernelErrorToModelingError,
   type RustEditMeshStore,
+  resolveAuthorSelector,
   syncTsToRust,
 } from './mesh-store-rust';
-import type { Attribution, ProjectOptions, RegionMode, RoleCounts } from './ops';
-import type { PanelLineOptions } from './panel';
+import { poisonedOperand } from './model-helpers';
+import {
+  type Attribution,
+  type OpDiagnostic,
+  type ProjectOptions,
+  type RegionMode,
+  type RepairReport,
+  type RepairSink,
+  type RoleCounts,
+  requireFinite,
+  requirePositive,
+  requireRegionMode,
+  requireSegments,
+  uvProjectionReport,
+} from './ops';
 import type {
   BoxOptions,
+  ConeOptions,
   CylinderOptions,
   PlaneOptions,
+  Point2,
   RevolveOptions,
   SphereOptions,
   TorusOptions,
 } from './primitives';
-import type { EdgeSelector, FaceSelector } from './selectors';
-import type { SubdivideOptions } from './subdivide';
-import type { SweepOptions } from './sweep';
-import type { AutoUvOptions, PackOptions, UnwrapOptions } from './uv';
+import type { FaceSelector } from './selectors';
 
 export interface RustPeerMesh {
   readonly authority: 'ts' | 'rust';
@@ -32,27 +62,18 @@ export interface RustPeerMesh {
   readonly mesh: EditMesh;
 }
 
-/** Resolve active face ids from either an explicit AST selector or all live faces in `store`. */
+/** Resolve active face ids from either an explicit selector or all live faces in `store`. */
 export function resolveRustFaces(
   store: RustEditMeshStore,
   faces: FaceSelector | undefined,
 ): Result<number[], ModelingError> {
-  if (faces !== undefined) return store.resolveSelector(faces);
+  if (faces !== undefined) return resolveAuthorSelector(store, faces);
   const v = store.views();
   const ids: number[] = [];
   for (let f = 0; f < v.faceHighWater; f++) {
     if (((v.fGen[f] ?? 0) & 0x80000000) !== 0) ids.push(f);
   }
   return ok(ids);
-}
-
-/** Resolve numeric or mip-power UV padding, returning NaN when Rust fallback is required. */
-export function resolveRustMipPadding(padding: number | { readonly mips: number }): number {
-  if (typeof padding === 'number') return padding;
-  if (Number.isInteger(padding.mips) && padding.mips >= 0 && padding.mips <= 10) {
-    return 1 << (padding.mips + 1);
-  }
-  return Number.NaN;
 }
 
 function internRoles(store: RustEditMeshStore, attribution: Attribution, roles: readonly string[]) {
@@ -81,6 +102,12 @@ export function rustBox(
   attribution: Attribution,
   options: BoxOptions,
 ): Result<RoleCounts, ModelingError> {
+  const checked1 = requireSegments('segments[0]', options.segments?.[0] ?? 1, 1);
+  if (!checked1.ok) return checked1;
+  const checked2 = requireSegments('segments[1]', options.segments?.[1] ?? 1, 1);
+  if (!checked2.ok) return checked2;
+  const checked3 = requireSegments('segments[2]', options.segments?.[2] ?? 1, 1);
+  if (!checked3.ok) return checked3;
   internRoles(store, attribution, ['face']);
   const res = store.rustMesh.box({
     size: options.size,
@@ -98,6 +125,10 @@ export function rustPlane(
   attribution: Attribution,
   options: PlaneOptions,
 ): Result<RoleCounts, ModelingError> {
+  const checked1 = requireSegments('widthSegments', options.widthSegments ?? 1, 1);
+  if (!checked1.ok) return checked1;
+  const checked2 = requireSegments('heightSegments', options.heightSegments ?? 1, 1);
+  if (!checked2.ok) return checked2;
   internRoles(store, attribution, ['face']);
   const res = store.rustMesh.plane({
     width: options.width,
@@ -112,63 +143,257 @@ export function rustPlane(
   return res.ok ? ok({ face: res.value }) : err(kernelErrorToModelingError(res.error));
 }
 
+function checkMetricUv(uv: unknown): Result<boolean, ModelingError> {
+  if (uv !== undefined && uv !== 'metric') {
+    return err(modelingError('model-invalid-argument', "uv is omitted or 'metric'", { uv }));
+  }
+  return ok(uv === 'metric');
+}
+
+function checkRevolveAngle(value: number | undefined): Result<number, ModelingError> {
+  const angle = value ?? 360;
+  const finite = requireFinite('angle', angle);
+  if (!finite.ok) return finite;
+  if (angle <= 0 || angle > 360) {
+    return err(
+      modelingError('model-invalid-argument', 'angle is in degrees, within (0, 360]', { angle }),
+    );
+  }
+  return ok(angle);
+}
+
+function revolveRoleCounts(
+  report: { readonly side: number; readonly bottom: number; readonly top: number },
+  faceRole: boolean,
+): RoleCounts {
+  if (faceRole) {
+    return { face: report.side + report.bottom + report.top };
+  }
+  const counts: RoleCounts = {};
+  if (report.side > 0) counts.side = report.side;
+  if (report.bottom > 0) counts.bottom = report.bottom;
+  if (report.top > 0) counts.top = report.top;
+  return counts;
+}
+
 export function rustCylinder(
   store: RustEditMeshStore,
   attribution: Attribution,
-  options: CylinderOptions & { readonly radialSegments: number },
+  options: CylinderOptions,
 ): Result<RoleCounts, ModelingError> {
+  for (const name of ['radiusTop', 'radiusBottom'] as const) {
+    const checked = requireFinite(name, options[name]);
+    if (!checked.ok) return checked;
+    if (options[name] < 0) {
+      return err(
+        modelingError('model-invalid-argument', `${name} is >= 0`, { [name]: options[name] }),
+      );
+    }
+  }
+  if (options.radiusTop === 0 && options.radiusBottom === 0) {
+    return err(
+      modelingError('model-invalid-argument', 'radiusTop or radiusBottom is greater than 0', {
+        radiusTop: 0,
+        radiusBottom: 0,
+      }),
+    );
+  }
+  const height = requirePositive('height', options.height);
+  if (!height.ok) return height;
+  const rows = options.heightSegments ?? 1;
+  const checkedRows = requireSegments('heightSegments', rows, 1);
+  if (!checkedRows.ok) return checkedRows;
+  const radial = resolveSegments(
+    'radialSegments',
+    options.radialSegments,
+    options.tolerance,
+    Math.max(options.radiusTop, options.radiusBottom),
+    3,
+  );
+  if (!radial.ok) return radial;
+  const checkedRadial = requireSegments('radialSegments', radial.value, 3);
+  if (!checkedRadial.ok) return checkedRadial;
+  const uv = checkMetricUv(options.uv);
+  if (!uv.ok) return uv;
+  const { radiusTop: top, radiusBottom: bottom } = options;
+  const half = options.height / 2;
+  const profile: Point2[] = [];
+  const caps = !(options.openEnded ?? false);
+  if (caps && bottom > 0) profile.push([0, -half]);
+  for (let k = 0; k <= rows; k++) {
+    const t = k / rows;
+    const r = k === 0 ? bottom : k === rows ? top : bottom + (top - bottom) * t;
+    profile.push([r, k === rows ? half : -half + options.height * t]);
+  }
+  if (caps && top > 0) profile.push([0, half]);
   internRoles(store, attribution, ['side', 'bottom', 'top']);
-  const res = store.rustMesh.cylinder({
-    radiusTop: options.radiusTop,
-    radiusBottom: options.radiusBottom,
-    height: options.height,
-    radialSegments: options.radialSegments,
-    ...(options.heightSegments === undefined ? {} : { heightSegments: options.heightSegments }),
-    ...(options.openEnded === undefined ? {} : { openEnded: options.openEnded }),
-    ...(options.center === undefined ? {} : { center: options.center }),
-    label: attribution.label,
-    material: attribution.material,
-    tag: attribution.tag,
-  });
-  return res.ok ? ok({ side: res.value }) : err(kernelErrorToModelingError(res.error));
+  const res = rustExtRevolveSurface(
+    store.rustMesh,
+    profile,
+    {
+      segments: radial.value,
+      angle: 360,
+      startAngle: 0,
+      metricUv: uv.value,
+      ...(options.center === undefined ? {} : { center: options.center }),
+    },
+    attribution,
+  );
+  if (res.ok) return ok(revolveRoleCounts(res.value, false));
+  const failure = kernelErrorToModelingError(res.error);
+  if (failure.code === 'model-degenerate' && failure.detail?.field === 'volume') {
+    return err(
+      modelingError(
+        failure.code,
+        failure.expected,
+        { ...failure.detail, volume: -1 },
+        'list the profile from bottom to top (bottom-to-top order) and keep it free of self-crossings',
+      ),
+    );
+  }
+  return err(failure);
+}
+
+export function rustCone(
+  store: RustEditMeshStore,
+  attribution: Attribution,
+  options: ConeOptions,
+): Result<RoleCounts, ModelingError> {
+  const radius = requirePositive('radius', options.radius);
+  if (!radius.ok) return radius;
+  return rustCylinder(store, attribution, {
+    ...options,
+    radiusTop: 0,
+    radiusBottom: options.radius,
+  } as CylinderOptions);
 }
 
 export function rustSphere(
   store: RustEditMeshStore,
   attribution: Attribution,
-  options: SphereOptions & { readonly widthSegments: number; readonly heightSegments: number },
+  options: SphereOptions,
 ): Result<RoleCounts, ModelingError> {
+  const radius = requirePositive('radius', options.radius);
+  if (!radius.ok) return radius;
+  const width = resolveSegments(
+    'widthSegments',
+    options.widthSegments,
+    options.tolerance,
+    options.radius,
+    3,
+  );
+  if (!width.ok) return width;
+  const checkedWidth = requireSegments('widthSegments', width.value, 3);
+  if (!checkedWidth.ok) return checkedWidth;
+  const follows = rejectDerived(
+    'heightSegments',
+    options.heightSegments,
+    options.tolerance,
+    'half of widthSegments',
+  );
+  if (!follows.ok) return follows;
+  const derived = options.tolerance !== undefined;
+  const h = derived ? Math.max(2, Math.ceil(width.value / 2)) : (options.heightSegments as number);
+  const rows = requireSegments('heightSegments', h, 2);
+  if (!rows.ok) return rows;
+  const uv = checkMetricUv(options.uv);
+  if (!uv.ok) return uv;
+  const r = options.radius;
+  const profile: Point2[] = [[0, -r]];
+  for (let k = 1; k < h; k++) {
+    const theta = (Math.PI * k) / h;
+    profile.push([r * sin(theta), -r * cos(theta)]);
+  }
+  profile.push([0, r]);
   internRoles(store, attribution, ['face']);
-  const res = store.rustMesh.sphere({
-    radius: options.radius,
-    widthSegments: options.widthSegments,
-    heightSegments: options.heightSegments,
-    ...(options.center === undefined ? {} : { center: options.center }),
-    label: attribution.label,
-    material: attribution.material,
-    tag: attribution.tag,
-  });
-  return res.ok ? ok({ face: res.value }) : err(kernelErrorToModelingError(res.error));
+  const res = rustExtRevolveSurface(
+    store.rustMesh,
+    profile,
+    {
+      segments: width.value,
+      angle: 360,
+      startAngle: 0,
+      metricUv: uv.value,
+      faceRole: true,
+      ...(options.center === undefined ? {} : { center: options.center }),
+    },
+    attribution,
+  );
+  return res.ok
+    ? ok(revolveRoleCounts(res.value, true))
+    : err(kernelErrorToModelingError(res.error));
 }
 
 export function rustTorus(
   store: RustEditMeshStore,
   attribution: Attribution,
-  options: TorusOptions & { readonly radialSegments: number; readonly tubularSegments: number },
+  options: TorusOptions,
 ): Result<RoleCounts, ModelingError> {
+  for (const name of ['radius', 'tube'] as const) {
+    const checked = requirePositive(name, options[name]);
+    if (!checked.ok) return checked;
+  }
+  if (options.tube >= options.radius) {
+    return err(
+      modelingError('model-invalid-argument', 'tube is less than radius', {
+        radius: options.radius,
+        tube: options.tube,
+      }),
+    );
+  }
+  const sections = resolveSegments(
+    'radialSegments',
+    options.radialSegments,
+    options.tolerance,
+    options.tube,
+    3,
+  );
+  if (!sections.ok) return sections;
+  const checkedSections = requireSegments('radialSegments', sections.value, 3);
+  if (!checkedSections.ok) return checkedSections;
+  const angle = checkRevolveAngle(options.angle);
+  if (!angle.ok) return angle;
+  const follows = rejectDerived(
+    'tubularSegments',
+    options.tubularSegments,
+    options.tolerance,
+    'the outer ring radius, scaled by angle',
+  );
+  if (!follows.ok) return follows;
+  const derived = options.tolerance !== undefined;
+  const ring = derived
+    ? segmentsFor(options.radius + options.tube, options.tolerance as number, 3)
+    : ok(options.tubularSegments as number);
+  if (!ring.ok) return ring;
+  const tubular = derived ? Math.max(1, Math.ceil((ring.value * angle.value) / 360)) : ring.value;
+  const checkedTubular = requireSegments('tubularSegments', tubular, angle.value === 360 ? 3 : 1);
+  if (!checkedTubular.ok) return checkedTubular;
+  const uv = checkMetricUv(options.uv);
+  if (!uv.ok) return uv;
+  const profile: Point2[] = [];
+  for (let k = 0; k < sections.value; k++) {
+    const v = (2 * Math.PI * k) / sections.value;
+    profile.push([options.radius + options.tube * cos(v), options.tube * sin(v)]);
+  }
+  profile.push(profile[0] as Point2);
   internRoles(store, attribution, ['face']);
-  const res = store.rustMesh.torus({
-    radius: options.radius,
-    tube: options.tube,
-    radialSegments: options.radialSegments,
-    tubularSegments: options.tubularSegments,
-    ...(options.angle === undefined ? {} : { angle: options.angle }),
-    ...(options.center === undefined ? {} : { center: options.center }),
-    label: attribution.label,
-    material: attribution.material,
-    tag: attribution.tag,
-  });
-  return res.ok ? ok({ face: res.value }) : err(kernelErrorToModelingError(res.error));
+  const res = rustExtRevolveSurface(
+    store.rustMesh,
+    profile,
+    {
+      segments: checkedTubular.value,
+      angle: angle.value,
+      startAngle: 90,
+      metricUv: uv.value,
+      rotateYToZ: true,
+      faceRole: true,
+      ...(options.center === undefined ? {} : { center: options.center }),
+    },
+    attribution,
+  );
+  return res.ok
+    ? ok(revolveRoleCounts(res.value, true))
+    : err(kernelErrorToModelingError(res.error));
 }
 
 export function rustRevolve(
@@ -176,92 +401,152 @@ export function rustRevolve(
   attribution: Attribution,
   options: RevolveOptions,
 ): Result<RoleCounts, ModelingError> {
+  const angle = checkRevolveAngle(options.angle);
+  if (!angle.ok) return angle;
+  const checked = requireSegments('segments', options.segments, angle.value === 360 ? 3 : 1);
+  if (!checked.ok) return checked;
+  const uv = checkMetricUv(options.uv);
+  if (!uv.ok) return uv;
   internRoles(store, attribution, ['side', 'bottom', 'top']);
-  const res = store.rustMesh.revolve({
-    points: options.points,
-    segments: options.segments,
-    ...(options.angle === undefined ? {} : { angle: options.angle }),
-    label: attribution.label,
-    material: attribution.material,
-    tag: attribution.tag,
-  });
-  return res.ok ? ok({ side: res.value }) : err(kernelErrorToModelingError(res.error));
-}
-
-export function rustSweep(
-  store: RustEditMeshStore,
-  attribution: Attribution,
-  options: SweepOptions,
-): Result<RoleCounts, ModelingError> {
-  internRoles(store, attribution, ['side', 'start', 'end']);
-  const res = store.rustMesh.sweepPolyline({
-    profile: options.profile as readonly (readonly [number, number])[],
-    path: options.path as readonly (readonly [number, number, number])[],
-    ...(options.caps === undefined ? {} : { caps: options.caps }),
-    ...(options.sharpAngle === undefined ? {} : { sharpAngle: options.sharpAngle }),
-    ...(options.up === undefined ? {} : { up: options.up }),
-    label: attribution.label,
-    material: attribution.material,
-    tag: attribution.tag,
-  });
-  return res.ok ? ok({ side: res.value }) : err(kernelErrorToModelingError(res.error));
+  const res = rustExtRevolveSurface(
+    store.rustMesh,
+    options.points,
+    {
+      segments: checked.value,
+      angle: angle.value,
+      startAngle: 0,
+      metricUv: uv.value,
+    },
+    attribution,
+  );
+  if (res.ok) return ok(revolveRoleCounts(res.value, false));
+  const failure = kernelErrorToModelingError(res.error);
+  if (failure.code === 'model-degenerate' && failure.detail?.field === 'volume') {
+    return err(
+      modelingError(
+        failure.code,
+        failure.expected,
+        { ...failure.detail, volume: -1 },
+        'list the profile from bottom to top (bottom-to-top order) and keep it free of self-crossings',
+      ),
+    );
+  }
+  return err(failure);
 }
 
 export function rustExtrude(
   store: RustEditMeshStore,
+  ids: readonly number[],
   attribution: Attribution,
-  faces: FaceSelector,
   options: { readonly distance: number; readonly region: RegionMode },
+  tolerance: number,
+  diagnostics: OpDiagnostic[],
 ): Result<RoleCounts, ModelingError> {
-  const ids = store.resolveSelector(faces);
-  if (!ids.ok) return ids;
+  const distance = requireFinite('distance', options.distance);
+  if (!distance.ok) return distance;
+  if (options.distance === 0) {
+    return err(modelingError('model-invalid-argument', 'distance is non-zero', { distance: 0 }));
+  }
+  const region = requireRegionMode(options.region);
+  if (!region.ok) return region;
   internRoles(store, attribution, ['top', 'side']);
-  const res = store.rustMesh.extrude(ids.value, {
+  const res = rustExtExtrudeReport(store.rustMesh, ids, {
     distance: options.distance,
     region: options.region,
     label: attribution.label,
+    tolerance,
   });
-  return res.ok
-    ? ok({ top: res.value.top, side: res.value.side })
-    : err(kernelErrorToModelingError(res.error));
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
+  const { top, side, displacedGroupCount, displacedGroups, volumeWarn, volumeChange } = res.value;
+  if (displacedGroupCount > 0) {
+    diagnostics.push({
+      severity: 'warn',
+      message: `${displacedGroupCount} extruded group(s) moved by other than distance ${options.distance} along their normal`,
+      detail: { distance: options.distance, groups: displacedGroups },
+    });
+  }
+  if (volumeWarn) {
+    diagnostics.push({
+      severity: 'warn',
+      message: `the closed mesh volume changed by ${volumeChange}, against the sign of distance ${options.distance}; check for inverted faces or self-intersection`,
+      detail: { distance: options.distance, volumeChange },
+    });
+  }
+  const counts: RoleCounts = {};
+  if (top > 0) counts.top = top;
+  if (side > 0) counts.side = side;
+  return ok(counts);
 }
 
 export function rustInset(
   store: RustEditMeshStore,
+  ids: readonly number[],
   attribution: Attribution,
-  faces: FaceSelector,
   options: { readonly thickness: number; readonly region: RegionMode },
 ): Result<RoleCounts, ModelingError> {
-  const ids = store.resolveSelector(faces);
-  if (!ids.ok) return ids;
+  const thickness = requirePositive('thickness', options.thickness);
+  if (!thickness.ok) return thickness;
+  const region = requireRegionMode(options.region);
+  if (!region.ok) return region;
   internRoles(store, attribution, ['inner', 'rim']);
-  const res = store.rustMesh.inset(ids.value, {
+  const res = store.rustMesh.inset(ids, {
     thickness: options.thickness,
     region: options.region,
     label: attribution.label,
   });
-  return res.ok
-    ? ok({ inner: res.value.inner, rim: res.value.rim })
-    : err(kernelErrorToModelingError(res.error));
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
+  const counts: RoleCounts = {};
+  if (res.value.inner > 0) counts.inner = res.value.inner;
+  if (res.value.rim > 0) counts.rim = res.value.rim;
+  return ok(counts);
 }
+
+const OFFSET_MITER_LIMIT = 4;
 
 export function rustOffset(
   store: RustEditMeshStore,
+  ids: readonly number[],
   attribution: Attribution,
-  faces: FaceSelector,
   options: { readonly distance: number; readonly region: RegionMode },
+  tolerance: number,
+  diagnostics: OpDiagnostic[],
 ): Result<RoleCounts, ModelingError> {
-  const ids = store.resolveSelector(faces);
-  if (!ids.ok) return ids;
+  const distance = requireFinite('distance', options.distance);
+  if (!distance.ok) return distance;
+  if (options.distance === 0) {
+    return err(modelingError('model-invalid-argument', 'distance is non-zero', { distance: 0 }));
+  }
+  const region = requireRegionMode(options.region);
+  if (!region.ok) return region;
   internRoles(store, attribution, ['top', 'side']);
-  const res = store.rustMesh.offset(ids.value, {
+  const res = rustExtOffsetReport(store.rustMesh, ids, {
     distance: options.distance,
     region: options.region,
     label: attribution.label,
+    tolerance,
   });
-  return res.ok
-    ? ok({ top: res.value.top, side: res.value.side })
-    : err(kernelErrorToModelingError(res.error));
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
+  const { top, side, offFaces, clampedFaces, minMoved, maxMoved } = res.value;
+  if (offFaces > 0) {
+    diagnostics.push({
+      severity: 'warn',
+      message:
+        clampedFaces > 0
+          ? `${offFaces} face plane(s) moved by other than distance; ${clampedFaces} touch corners clamped at the miter limit of ${OFFSET_MITER_LIMIT} x distance`
+          : `${offFaces} face plane(s) moved by other than distance: their corners join more than three face directions (curved region)`,
+      detail: {
+        faces: offFaces,
+        clampedFaces,
+        distance: options.distance,
+        minMoved,
+        maxMoved,
+      },
+    });
+  }
+  const counts: RoleCounts = {};
+  if (top > 0) counts.top = top;
+  if (side > 0) counts.side = side;
+  return ok(counts);
 }
 
 export function rustAppend(
@@ -277,21 +562,37 @@ export function rustAppend(
     );
   }
   if (operand.poisoned !== undefined) {
-    return err(
-      modelingError(
-        'model-precondition',
-        'the operand session is not poisoned',
-        { cause: operand.poisoned.code },
-        'fix the operand session first; its first failure is in detail.cause',
-      ),
-    );
+    return err(poisonedOperand(operand.poisoned));
   }
   const borrowed = borrowPeerRustMesh(operand);
   if (!borrowed.ok) return borrowed;
   const { toolStore: srcStore, tempStore } = borrowed.value;
   try {
-    store.syncNameTablesFrom(srcStore);
-    internRoles(store, attribution, ['part']);
+    if (srcStore.faceCount === 0) {
+      return err(modelingError('model-op-no-effect', 'the appended mesh has faces', {}));
+    }
+    for (const name of srcStore.tagNames) store.internTag(name, true);
+    const v = srcStore.views();
+    for (let f = 0; f < v.faceHighWater; f++) {
+      if (((v.fGen[f] ?? 0) & 0x8000_0000) === 0 || (v.fHalf[f] ?? -1) < 0) continue;
+      const matName = srcStore.materialNames[v.fMaterial[f] ?? 0];
+      if (matName !== undefined && matName.length > 0) store.internMaterial(matName);
+      if (attribution.label === 0) {
+        const li = v.fLabel[f] ?? 0;
+        if (li > 0) {
+          const labelName = srcStore.labelNames[li];
+          if (labelName !== undefined && labelName.length > 0) store.internLabel(labelName);
+          const ri = v.fRole[f] ?? 0;
+          if (ri > 0) {
+            const roleName = srcStore.roleNames[ri];
+            if (roleName !== undefined && roleName.length > 0) store.internRole(roleName);
+          }
+        }
+      }
+    }
+    if (attribution.label !== 0) {
+      internRoles(store, attribution, ['part']);
+    }
     const res = store.rustMesh.appendMesh(srcStore.rustMesh, {
       ...(translate === undefined ? {} : { translate }),
       label: attribution.label,
@@ -303,269 +604,224 @@ export function rustAppend(
   }
 }
 
-export function rustBevel(
-  store: RustEditMeshStore,
-  attribution: Attribution,
-  edges: EdgeSelector,
-  width: number,
-  options: { readonly segments?: number; readonly material?: string },
-): Result<RoleCounts, ModelingError> {
-  const ids = store.resolveSelector(edges);
-  if (!ids.ok) return ids;
-  internRoles(store, attribution, ['bevel', 'corner']);
-  const res = store.rustMesh.bevel(ids.value, {
-    width,
-    segments: options.segments ?? 1,
-    ...(options.material === undefined ? {} : { material: attribution.material }),
-    label: attribution.label,
-    tag: attribution.tag,
-  });
-  return res.ok
-    ? ok({ bevel: res.value.bevel, ...(res.value.corner > 0 ? { corner: res.value.corner } : {}) })
-    : err(kernelErrorToModelingError(res.error));
-}
-
-export function rustPanelLine(
-  store: RustEditMeshStore,
-  attribution: Attribution,
-  faces: FaceSelector,
-  point: Tuple3,
-  normal: Tuple3,
-  options: PanelLineOptions & { readonly material?: string },
-  tolerance: number,
-): Result<RoleCounts, ModelingError> {
-  const ids = store.resolveSelector(faces);
-  if (!ids.ok) return ids;
-  internRoles(store, attribution, ['groove', 'lip', 'top', 'side']);
-  const res = store.rustMesh.panelLinePlane(ids.value, {
-    point,
-    normal,
-    width: options.width,
-    depth: options.depth,
-    ...(options.material === undefined ? {} : { material: attribution.material }),
-    label: attribution.label,
-    tag: attribution.tag,
-    tolerance,
-  });
-  return res.ok ? ok({ groove: res.value }) : err(kernelErrorToModelingError(res.error));
-}
-
 export function rustFillHoles(
   store: RustEditMeshStore,
   attribution: Attribution,
-  edges: EdgeSelector,
+  ids: readonly number[],
   material: string | undefined,
+  tolerance: number,
+  repair: RepairSink,
 ): Result<RoleCounts, ModelingError> {
-  const ids = store.resolveSelector(edges);
-  if (!ids.ok) return ids;
   internRoles(store, attribution, ['cap']);
-  const res = store.rustMesh.fillHoles(ids.value, {
+  const res = rustExtFillHolesReport(store.rustMesh, ids, {
     ...(material === undefined ? {} : { material: attribution.material }),
+    tolerance,
     label: attribution.label,
     tag: attribution.tag,
   });
-  return res.ok ? ok({ cap: res.value }) : err(kernelErrorToModelingError(res.error));
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
+  repair({
+    op: 'fillHoles',
+    changed: res.value.caps,
+    sites: res.value.sites.map((s) => ({
+      at: [s.at[0], s.at[1], s.at[2]] as Tuple3,
+      deviation: s.deviation,
+    })),
+    largestLoop: res.value.largestLoop,
+    nonplanar: res.value.nonplanar,
+  });
+  return ok({ cap: res.value.caps });
 }
 
-export function rustArray(
+export function rustArrayFaces(
   store: RustEditMeshStore,
+  ids: readonly number[],
   attribution: Attribution,
-  target: FaceSelector,
   options: ArrayOptions,
   prefix: string,
+  tolerance: number,
 ): Result<RoleCounts, ModelingError> {
-  const ids = store.resolveSelector(target);
-  if (!ids.ok) return ids;
-  if ('linear' in options) {
-    internRoles(store, attribution, ['copy']);
-    const count = options.linear.count;
-    if (Number.isInteger(count) && count >= 2 && count <= 10000) {
-      for (let i = 0; i < count; i++) store.internTag(`${prefix}:${i}`, true);
+  const placed = computeArrayPlacements(options, tolerance);
+  if (!placed.ok) return placed;
+  const count = placed.value.length / 12;
+  const res = rustExtArrayFacesPlacements(store.rustMesh, ids, placed.value, prefix, {
+    label: attribution.label,
+    tag: attribution.tag,
+  });
+  if (!res.ok) {
+    if (res.error.code === 'kernel-precondition' && res.error.field === 'sharedVertices') {
+      const sharedVertices = Number.parseInt(res.error.message, 10);
+      return err(
+        modelingError(
+          'model-precondition',
+          'the arrayed faces share no vertex with other faces (onCurve moves the original)',
+          { sharedVertices: Number.isFinite(sharedVertices) ? sharedVertices : 1 },
+          'select whole parts, or disconnect() the faces first',
+        ),
+      );
     }
-    const res = store.rustMesh.arrayFaces(ids.value, {
-      kind: 'linear',
-      count: options.linear.count,
-      offset: options.linear.offset,
-      prefix,
-      label: attribution.label,
-      tag: attribution.tag,
-    });
-    return res.ok ? ok({ copy: res.value }) : err(kernelErrorToModelingError(res.error));
+    return err(kernelErrorToModelingError(res.error));
   }
-  if ('radial' in options) {
-    internRoles(store, attribution, ['copy']);
-    const count = options.radial.count;
-    if (Number.isInteger(count) && count >= 2 && count <= 10000) {
-      for (let i = 0; i < count; i++) store.internTag(`${prefix}:${i}`, true);
-    }
-    const res = store.rustMesh.arrayFaces(ids.value, {
-      kind: 'radial',
-      count: options.radial.count,
-      axis:
-        typeof options.radial.axis === 'string'
-          ? axisVector(options.radial.axis)
-          : options.radial.axis,
-      ...(options.radial.angle === undefined ? {} : { angle: options.radial.angle }),
-      ...(options.radial.center === undefined ? {} : { center: options.radial.center }),
-      prefix,
-      label: attribution.label,
-      tag: attribution.tag,
-    });
-    return res.ok ? ok({ copy: res.value }) : err(kernelErrorToModelingError(res.error));
-  }
-  return err(modelingError('model-invalid-argument', 'linear or radial array options', {}));
+  internRoles(store, attribution, ['copy']);
+  for (let i = 0; i < count; i++) store.internTag(`${prefix}:${i}`, true);
+  const counts: RoleCounts = {};
+  if (res.value.moved > 0) counts.moved = res.value.moved;
+  if (res.value.copy > 0) counts.copy = res.value.copy;
+  return ok(counts);
 }
 
-export function rustSubdivide(
+export function rustArrayPeer(
   store: RustEditMeshStore,
-  faces: FaceSelector | undefined,
-  options: SubdivideOptions,
-  faceBudget: number,
-): Result<RoleCounts, ModelingError> {
-  const ids = resolveRustFaces(store, faces);
-  if (!ids.ok) return ids;
-  const res = store.rustMesh.subdivide(ids.value, {
-    levels: options.levels,
-    ...(options.scheme === undefined ? {} : { scheme: options.scheme }),
-    ...(options.boundary === undefined ? {} : { boundary: options.boundary }),
-    ...(options.creaseSharpness === undefined ? {} : { creaseSharpness: options.creaseSharpness }),
-    ...(Number.isFinite(faceBudget) ? { faceBudget } : {}),
-  });
-  return res.ok ? ok({ subdivided: res.value }) : err(kernelErrorToModelingError(res.error));
-}
-
-export function rustTaper(
-  store: RustEditMeshStore,
-  target: FaceSelector,
-  options: TaperOptions,
-): Result<RoleCounts, ModelingError> {
-  const ids = store.resolveSelector(target);
-  if (!ids.ok) return ids;
-  const res = store.rustMesh.taper(ids.value, {
-    axis: options.axis,
-    factor: options.factor,
-    ...(options.axes === undefined ? {} : { axes: options.axes }),
-    ...(options.range === undefined ? {} : { range: options.range }),
-    ...(options.origin === undefined ? {} : { origin: options.origin }),
-  });
-  return res.ok ? ok({ vertices: res.value }) : err(kernelErrorToModelingError(res.error));
-}
-
-export function rustMarkEdges(
-  store: RustEditMeshStore,
-  edges: EdgeSelector,
-  flag: typeof EDGE_SHARP | typeof EDGE_SEAM,
-  set: boolean,
-): Result<RoleCounts, ModelingError> {
-  const ids = store.resolveSelector(edges);
-  if (!ids.ok) return ids;
-  const res = store.rustMesh.markEdges(ids.value, flag, set);
-  return res.ok ? ok({ edges: ids.value.length }) : err(kernelErrorToModelingError(res.error));
-}
-
-export function rustUvProject(
-  store: RustEditMeshStore,
-  options: ProjectOptions & { readonly faces?: FaceSelector },
-): Result<RoleCounts, ModelingError> {
-  const ids = resolveRustFaces(store, options.faces);
-  if (!ids.ok) return ids;
-  const res = store.rustMesh.projectUv(ids.value, {
-    mode: options.mode,
-    ...(options.axis === undefined ? {} : { axis: options.axis }),
-    scale: options.scale,
-    ...(options.channel === undefined ? {} : { channel: options.channel }),
-  });
-  return res.ok ? ok({ projected: res.value }) : err(kernelErrorToModelingError(res.error));
-}
-
-export function rustUvUnwrap(
-  store: RustEditMeshStore,
-  options: UnwrapOptions & { readonly faces?: FaceSelector },
-): Result<RoleCounts, ModelingError> {
-  const ids = resolveRustFaces(store, options.faces);
-  if (!ids.ok) return ids;
-  const res = store.rustMesh.unwrapUv(ids.value, {
-    seams: options.seams === 'sharp' ? 'sharp' : 'marked',
-    ...(options.channel === undefined ? {} : { channel: options.channel }),
-  });
-  return res.ok ? ok({ islands: res.value }) : err(kernelErrorToModelingError(res.error));
-}
-
-export function rustUvPack(
-  store: RustEditMeshStore,
-  options: PackOptions & { readonly faces?: FaceSelector },
-  paddingTexels: number,
-): Result<RoleCounts, ModelingError> {
-  const ids = resolveRustFaces(store, options.faces);
-  if (!ids.ok) return ids;
-  const res = store.rustMesh.packUv(ids.value, {
-    resolution: options.resolution,
-    paddingTexels,
-    normalize: options.normalize !== false,
-    rotate: options.rotate !== false,
-    ...(options.channel === undefined ? {} : { channel: options.channel }),
-  });
-  return res.ok ? ok({ islands: res.value }) : err(kernelErrorToModelingError(res.error));
-}
-
-export function rustUvAuto(
-  store: RustEditMeshStore,
-  options: AutoUvOptions & { readonly faces?: FaceSelector },
-  paddingTexels: number,
-): Result<RoleCounts, ModelingError> {
-  const ids = resolveRustFaces(store, options.faces);
-  if (!ids.ok) return ids;
-  const res = store.rustMesh.autoUv(ids.value, {
-    ...(options.maxNormalDeviation === undefined
-      ? {}
-      : { maxNormalDeviation: options.maxNormalDeviation }),
-    ...(typeof options.respectSharp === 'boolean' ? { respectSharp: options.respectSharp } : {}),
-    resolution: options.resolution,
-    paddingTexels,
-    rotate: options.pack?.rotate !== false,
-    ...(options.channel === undefined ? {} : { channel: options.channel }),
-  });
-  return res.ok ? ok({ charts: res.value }) : err(kernelErrorToModelingError(res.error));
-}
-
-export function rustBoolean(
-  store: RustEditMeshStore,
-  operation: Exclude<BooleanOperation, 'split'>,
+  attribution: Attribution,
   isSelf: boolean,
   operand: RustPeerMesh,
+  options: ArrayOptions,
+  prefix: string,
   tolerance: number,
 ): Result<RoleCounts, ModelingError> {
   if (isSelf) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'the operand is another session, an FXEM snapshot or a selection',
-        {},
-      ),
-    );
+    return err(modelingError('model-invalid-argument', 'the operand is another session', {}));
   }
   if (operand.poisoned !== undefined) {
-    return err(
-      modelingError(
-        'model-precondition',
-        'the operand session is not poisoned',
-        { cause: operand.poisoned.code },
-        'fix the operand session first; its first failure is in detail.cause',
-      ),
-    );
+    return err(poisonedOperand(operand.poisoned));
   }
+  const placed = computeArrayPlacements(options, tolerance);
+  if (!placed.ok) return placed;
+  const count = placed.value.length / 12;
   const borrowed = borrowPeerRustMesh(operand);
   if (!borrowed.ok) return borrowed;
-  const { toolStore, tempStore } = borrowed.value;
+  const { toolStore: srcStore, tempStore } = borrowed.value;
   try {
-    store.syncNameTablesFrom(toolStore);
-    const res = store.rustMesh.booleanOp(toolStore.rustMesh, operation, tolerance);
-    return res.ok ? ok({ faces: res.value }) : err(kernelErrorToModelingError(res.error));
+    if (srcStore.faceCount === 0) {
+      return err(modelingError('model-op-no-effect', 'the appended mesh has faces', {}));
+    }
+    if (attribution.label === 0) {
+      store.syncNameTablesFrom(srcStore);
+    } else {
+      for (const name of srcStore.tagNames) store.internTag(name, true);
+      for (let i = 1; i < srcStore.materialNames.length; i++) {
+        store.internMaterial(srcStore.materialNames[i] ?? '');
+      }
+      internRoles(store, attribution, ['copy']);
+    }
+    for (let i = 0; i < count; i++) store.internTag(`${prefix}:${i}`, true);
+    const res = rustExtArrayMeshPlacements(
+      store.rustMesh,
+      srcStore.rustMesh,
+      placed.value,
+      prefix,
+      {
+        label: attribution.label,
+        tag: attribution.tag,
+      },
+    );
+    if (!res.ok) return err(kernelErrorToModelingError(res.error));
+    return ok({ copy: res.value.copy });
   } finally {
     tempStore?.dispose();
   }
 }
 
+export function rustUvProject(
+  store: RustEditMeshStore,
+  options: ProjectOptions & { readonly faces?: FaceSelector },
+  tolerance: number,
+  diagnostics: OpDiagnostic[],
+): Result<RoleCounts, ModelingError> {
+  const ids = resolveRustFaces(store, options.faces);
+  if (!ids.ok) return ids;
+  const result = rustExtProjectUv(store.rustMesh, ids.value, options, tolerance);
+  return result.ok
+    ? uvProjectionReport(ids.value.length, result.value, diagnostics)
+    : err(kernelErrorToModelingError(result.error));
+}
+
 export function axisVectorOrTuple(axis: Axis | Tuple3): Tuple3 {
   return typeof axis === 'string' ? axisVector(axis) : axis;
+}
+
+/** Execute a packet-dispatched Rust operator and map its structured response into Model contracts. */
+export function applyRustOpPacket(
+  store: RustEditMeshStore,
+  opId: RustMeshOpId | number,
+  payload: Uint8Array,
+  diagnostics?: OpDiagnostic[],
+  repair?: RepairSink,
+): Result<RoleCounts, ModelingError> {
+  const exec = rustExecMeshOpPacket(store.rustMesh, opId, payload);
+  if (!exec.ok) return err(kernelErrorToModelingError(exec.error));
+  const res = exec.value;
+  if (!res.ok) {
+    const e = res.error;
+    return err(
+      modelingError(
+        e.code as ModelingErrorCode,
+        e.expected,
+        e.detail ?? {},
+        e.hint === null || e.hint === undefined ? undefined : e.hint,
+      ),
+    );
+  }
+  if (res.newNames !== undefined) {
+    store.registerRustNames(res.newNames);
+  }
+  if (diagnostics !== undefined) {
+    for (const d of res.diagnostics) {
+      diagnostics.push(
+        d.detail === undefined
+          ? { severity: d.severity, message: d.message }
+          : { severity: d.severity, message: d.message, detail: d.detail },
+      );
+    }
+  }
+  if (repair !== undefined && res.repair !== undefined) {
+    repair(res.repair as unknown as RepairReport);
+  }
+  const counts: RoleCounts = {};
+  for (const [role, count] of Object.entries(res.roles)) {
+    if (count > 0) counts[role] = count;
+  }
+  return ok(counts);
+}
+
+/** Execute a packet-dispatched Rust operator and return its raw decoded `extra` payload. */
+export function execRustOpPacketWithExtra(
+  store: RustEditMeshStore,
+  opId: RustMeshOpId | number,
+  payload: Uint8Array,
+  diagnostics?: OpDiagnostic[],
+  repair?: RepairSink,
+): Result<{ readonly counts: RoleCounts; readonly extra: unknown }, ModelingError> {
+  const exec = rustExecMeshOpPacket(store.rustMesh, opId, payload);
+  if (!exec.ok) return err(kernelErrorToModelingError(exec.error));
+  const res = exec.value;
+  if (!res.ok) {
+    const e = res.error;
+    return err(
+      modelingError(
+        e.code as ModelingErrorCode,
+        e.expected,
+        e.detail ?? {},
+        e.hint === null || e.hint === undefined ? undefined : e.hint,
+      ),
+    );
+  }
+  if (res.newNames !== undefined) store.registerRustNames(res.newNames);
+  if (diagnostics !== undefined) {
+    for (const d of res.diagnostics) {
+      diagnostics.push(
+        d.detail === undefined
+          ? { severity: d.severity, message: d.message }
+          : { severity: d.severity, message: d.message, detail: d.detail },
+      );
+    }
+  }
+  if (repair !== undefined && res.repair !== undefined) {
+    repair(res.repair as unknown as RepairReport);
+  }
+  const counts: RoleCounts = {};
+  for (const [role, count] of Object.entries(res.roles)) {
+    if (count > 0) counts[role] = count;
+  }
+  return ok({ counts, extra: res.extra });
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { RenderDrawTiming, renderStallReason } from '../execution/render-draw-timing';
+import { RenderDrawTiming, renderStallReason } from '../execution/render-worker-runtime';
 
 describe('renderStallReason', () => {
   it('attributes the largest interval part', () => {

@@ -706,9 +706,8 @@ function stale(): GpuDrivenPreparationError {
 }
 
 function unavailable(): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
-    expected: 'one current owned inactive native contribution at an exclusive Filtered boundary',
-    hint: 'finish active recording, discard invalid work, or reset a failed owner before preparing again',
-  });
+  return RhiError.invalidDescriptor(
+    'one current owned inactive native contribution at an exclusive Filtered boundary',
+    'finish active recording, discard invalid work, or reset a failed owner before preparing again',
+  );
 }

@@ -1,9 +1,9 @@
-import { type Buffer, RhiError, type Sampler } from '@forgeax/engine-rhi';
+import type { Buffer, RhiError, Sampler } from '@forgeax/engine-rhi';
 import { materialShaderVariantsWithAxis } from '@forgeax/engine-shader';
 import { ok } from '@forgeax/engine-types';
 import type { RendererGenerationFence } from '../assembly/renderer-frame-transaction';
 import { ResidencyLifetime } from '../device/residency-lifetime';
-import type { StandardExactDiffuseGi } from '../pipeline/standard-profile';
+import type { StandardExactDiffuseGi, StandardLiteReflections } from '../pipeline/standard-profile';
 import type { RenderResourceScope } from '../publication/resource-scope';
 import type { RenderSystemInternals } from '../record/render-context';
 import type { LightSnapshot } from '../render-system-extract';
@@ -13,9 +13,10 @@ import { createRayDiffuseComposite } from './diffuse-composite';
 import { prepareSurfaceMaterialTextures } from './material-residency';
 import { packLights } from './path-input';
 import { createSubmittedRayPathTracer, RAY_PATH_STRIDE, type RayPathTracer } from './path-tracer';
+import { createOwnedBuffers, inspectRhiError, rayPreparationError } from './prepare-pipeline';
 import { requirePublishedKernel } from './published-kernel';
 import { createRasterRayGenerator } from './raster-source';
-import { type PreparedRayReflections, prepareRayReflections } from './reflections-prepare';
+import { createRayReflectionComposite } from './reflections-composite';
 import {
   prepareRendererDiffuseReconstruction,
   type RendererDiffuseReconstruction,
@@ -23,6 +24,20 @@ import {
 import { rayReferenceFailure } from './scene';
 import { type RaySceneEdit, RaySceneProjection } from './scene-retained';
 import type { VisibleSurfaceProjection } from './visible-surface';
+
+export interface PreparedRayReflections {
+  readonly settings: StandardLiteReflections;
+  readonly rays: Buffer;
+  readonly sample: Buffer;
+  readonly transport: RayPathTracer;
+  readonly generate: Extract<ReturnType<typeof createRasterRayGenerator>, { ok: true }>['value'];
+  readonly composite: Extract<
+    Awaited<ReturnType<typeof createRayReflectionComposite>>,
+    { ok: true }
+  >['value'];
+  readonly reconstruction?: RendererDiffuseReconstruction;
+  writeSample(): void;
+}
 
 type TexturePreparation = Extract<
   ReturnType<typeof prepareSurfaceMaterialTextures>,
@@ -113,16 +128,7 @@ export class RendererRayDiffuse {
       ...(this.ready?.reflections?.reconstruction === undefined
         ? {}
         : { reflectionReconstruction: this.ready.reflections.reconstruction.inspect() }),
-      ...(this.#error === undefined
-        ? {}
-        : {
-            error: {
-              code: this.#error.code,
-              expected: this.#error.expected,
-              hint: this.#error.hint,
-              detail: this.#error.detail,
-            },
-          }),
+      ...(this.#error === undefined ? {} : { error: inspectRhiError(this.#error) }),
     };
   }
 
@@ -230,18 +236,12 @@ export class RendererRayDiffuse {
     this.#ready?.retire();
     this.#ready = undefined;
     this.#scene.reset();
-    this.#error = new RhiError({
-      code: 'rhi-not-available',
-      expected: 'a complete, current rigid scene and published materials for reference diffuse GI',
-      hint: 'inspect the GI preparation cause and repair its producer before retrying the changed scene',
-      detail: {
-        error: {
-          code: 'ray-diffuse-preparation',
-          message: cause instanceof Error ? cause.message : JSON.stringify(cause),
-          ...(typeof cause === 'object' && cause !== null ? { detail: cause } : {}),
-        },
-      },
-    });
+    this.#error = rayPreparationError(
+      'a complete, current rigid scene and published materials for reference diffuse GI',
+      'inspect the GI preparation cause and repair its producer before retrying the changed scene',
+      'ray-diffuse-preparation',
+      cause,
+    );
     runtime.errorRegistry.fire(this.#error);
   }
 
@@ -291,21 +291,25 @@ export class RendererRayDiffuse {
       'standard-gbuffer/2',
     );
     const compositeSource = requirePublishedKernel(entries, 'fs_ray_diffuse', 'standard-gbuffer/2');
-    const owned: Buffer[] = [];
+    const buffers = createOwnedBuffers(device, '');
     const textures: TexturePreparation[] = [];
     let transport: RayPathTracer | undefined;
     let reflectionTransport: RayPathTracer | undefined;
     const destroy = () => {
       transport?.dispose();
       reflectionTransport?.dispose();
-      for (const buffer of owned) device.destroyBuffer(buffer);
+      buffers.destroy();
       for (const texture of textures) void texture.release();
     };
-    const buffer = (label: string, size: number, usage: number): Buffer => {
-      const result = device.createBuffer({ label, size, usage }).unwrap();
-      owned.push(result);
-      return result;
-    };
+    const buffer = (label: string, size: number, usage: number): Buffer =>
+      buffers.make(label, size, usage);
+    const compileKernel = async (label: string, entryPoint: string) =>
+      (
+        await compile(device, {
+          label,
+          code: requirePublishedKernel(entries, entryPoint, 'standard-gbuffer/2'),
+        })
+      ).unwrap();
     try {
       const recordBytes = projected.surfaces.records.byteLength;
       const records = buffer('ray-diffuse.records', recordBytes, 128 | 8);
@@ -377,39 +381,65 @@ export class RendererRayDiffuse {
           ? undefined
           : prepareRendererDiffuseReconstruction(
               device,
-              (
-                await compile(device, {
-                  label: 'ray-diffuse.reconstruct',
-                  code: requirePublishedKernel(entries, 'reconstructDiffuse', 'standard-gbuffer/2'),
-                })
-              ).unwrap(),
+              await compileKernel('ray-diffuse.reconstruct', 'reconstructDiffuse'),
               pixelCount,
               profile.reconstruction,
               buffer,
               () => samples,
             );
       const reflectionProfile = profile.reflections;
-      const reflections =
-        reflectionProfile === undefined
-          ? undefined
-          : await prepareRayReflections({
+      let reflections: PreparedRayReflections | undefined;
+      if (reflectionProfile !== undefined) {
+        const reflRays = buffer(
+          'ray-reflection.initial-rays',
+          pixelCount * RAY_PATH_STRIDE,
+          128 | 8,
+        );
+        const reflSample = buffer('ray-reflection.sample', 16, 64 | 8);
+        const reflSeed = (profile.seed ^ 0x9e3779b9) >>> 0;
+        const reflReconstruction =
+          profile.reconstruction === undefined
+            ? undefined
+            : prepareRendererDiffuseReconstruction(
+                device,
+                await compileKernel('ray-reflection.reconstruct', 'reconstructDiffuse'),
+                pixelCount,
+                profile.reconstruction,
+                buffer,
+                () => samples,
+                'ray-reflection',
+              );
+        reflectionTransport = await transportFor(reflRays, reflSeed);
+        const words = new Uint32Array(4);
+        new Float32Array(words.buffer, 8, 2).set([
+          reflectionProfile.maxRoughnessToTrace,
+          reflectionProfile.roughnessFadeLength,
+        ]);
+        reflections = {
+          settings: reflectionProfile,
+          rays: reflRays,
+          sample: reflSample,
+          transport: reflectionTransport,
+          generate: createRasterRayGenerator(
+            device,
+            await compileKernel('ray-reflection.generate', 'generateReflectionRays'),
+            'generateReflectionRays',
+          ).unwrap(),
+          composite: (
+            await createRayReflectionComposite(
               device,
-              profile: { ...profile, reflections: reflectionProfile },
-              pixelCount,
-              compile: async (label, entryPoint) =>
-                (
-                  await compile(device, {
-                    label,
-                    code: requirePublishedKernel(entries, entryPoint, 'standard-gbuffer/2'),
-                  })
-                ).unwrap(),
-              allocate: buffer,
-              transport: async (rayBuffer, seed) => {
-                reflectionTransport = await transportFor(rayBuffer, seed);
-                return reflectionTransport;
-              },
-              submittedSamples: () => samples,
-            });
+              await compileKernel('ray-reflection.composite', 'fs_ray_reflection'),
+              profile.reconstruction === undefined ? 'raw' : 'reconstructed',
+            )
+          ).unwrap(),
+          ...(reflReconstruction === undefined ? {} : { reconstruction: reflReconstruction }),
+          writeSample: () => {
+            words[0] = reflSeed;
+            words[1] = samples;
+            device.queue.writeBuffer(reflSample, 0, words).unwrap();
+          },
+        };
+      }
       const preparedTransport = transport;
       const prepared = (contentFence: RendererGenerationFence): PreparedRayDiffuse => ({
         generation: contentFence.capturedGeneration,

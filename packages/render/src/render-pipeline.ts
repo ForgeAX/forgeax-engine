@@ -25,6 +25,7 @@ import type {
   GraphTextureDescriptor,
   GraphTextureView,
   GraphTextureViewDescriptor,
+  ImportedTextureDescriptor,
   RenderGraphBuilder,
   RenderGraphError,
   RenderGraphFrame,
@@ -37,6 +38,7 @@ import type {
   RhiError,
   RhiRenderPassEncoder,
   RenderPipeline as RhiRenderPipeline,
+  Texture,
   TextureFormat,
   TextureView,
 } from '@forgeax/engine-rhi';
@@ -95,7 +97,8 @@ export interface DirectionalShadowBackendAdmission {
 export function resolveDirectionalShadowBackendAdmission(
   input: DirectionalShadowBackendAdmissionInput,
 ): DirectionalShadowBackendAdmission {
-  if (input.requested === 'off') {
+  const { requested, backendKind, candidate, lastKnownGood } = input;
+  if (requested === 'off')
     return {
       requested: 'off',
       effective: 'off',
@@ -103,42 +106,29 @@ export function resolveDirectionalShadowBackendAdmission(
       lastKnownGood: false,
       pixelEvidence: 'not-available',
     };
-  }
-  if (input.backendKind === 'null') {
+  if (backendKind === 'null')
     return {
-      requested: input.requested,
+      requested,
       effective: 'rhi-null-structural',
       status: 'fallback',
       fallbackReason: 'rhi-null-structural',
       lastKnownGood: false,
       pixelEvidence: 'not-available',
     };
-  }
-  if (input.candidate === 'accepted') {
+  if (candidate === 'accepted')
     return {
-      requested: input.requested,
-      effective: input.requested,
+      requested,
+      effective: requested,
       status: 'accepted',
       lastKnownGood: false,
       pixelEvidence: 'available',
     };
-  }
-  if (input.lastKnownGood !== undefined) {
-    return {
-      requested: input.requested,
-      effective: input.lastKnownGood,
-      status: 'rejected',
-      fallbackReason: 'candidate-failed',
-      lastKnownGood: true,
-      pixelEvidence: 'available',
-    };
-  }
   return {
-    requested: input.requested,
-    effective: input.requested,
+    requested,
+    effective: lastKnownGood ?? requested,
     status: 'rejected',
     fallbackReason: 'candidate-failed',
-    lastKnownGood: false,
+    lastKnownGood: lastKnownGood !== undefined,
     pixelEvidence: 'available',
   };
 }
@@ -185,23 +175,17 @@ export function resolvePostColorDomainContract(
  * selected curve in the fullscreen pass, then reach the encoded surface.
  */
 export function resolveToneOutputContract(tonemap: Tonemap): ToneOutputContract {
-  if (tonemap === 'none') {
-    return {
-      input: 'linearLdr',
-      toneMapped: false,
-      mapped: 'linearLdr',
-      finalCapture: 'displayEncoded',
-      exposureStage: 'none',
-    };
-  }
+  const toneMapped = tonemap !== 'none';
   return {
-    input: 'linearHdr',
-    toneMapped: true,
+    input: toneMapped ? 'linearHdr' : 'linearLdr',
+    toneMapped,
     mapped: 'linearLdr',
     finalCapture: 'displayEncoded',
-    exposureStage: 'linearHdr',
+    exposureStage: toneMapped ? 'linearHdr' : 'none',
   };
 }
+
+type VolumeExtent3D = { readonly width: number; readonly height: number; readonly depth: number };
 
 /** Stable facts that may change graph topology and therefore its compiled identity. */
 export interface RenderPipelineTopology {
@@ -287,6 +271,8 @@ export interface RenderPipelineTopology {
     /** Scene color fringe before Bloom and tone mapping. */
     readonly chromaticAberration?: boolean | undefined;
     readonly lensFlare?: boolean | undefined;
+    /** Sun shafts added to linear HDR before temporal resolve. */
+    readonly lightShafts?: boolean | undefined;
     /** True selects a screen-space silhouette. The HDR outline carries its largest jump. */
     readonly outline?:
       | boolean
@@ -345,7 +331,7 @@ export interface RenderPipelineTopology {
     readonly enabled: boolean;
     readonly additional?: readonly {
       readonly format: TextureFormat;
-      readonly extent: { readonly width: number; readonly height: number; readonly depth: number };
+      readonly extent: VolumeExtent3D;
     }[];
     readonly lightKind?: VolumetricFogLightKind | undefined;
     readonly lightEntity?: number | undefined;
@@ -359,29 +345,11 @@ export interface RenderPipelineTopology {
         }
       | undefined;
     readonly format?: TextureFormat | undefined;
-    readonly extent?:
-      | {
-          readonly width: number;
-          readonly height: number;
-          readonly depth: number;
-        }
-      | undefined;
+    readonly extent?: VolumeExtent3D | undefined;
     /** Renderer-owned froxel grid derived from the compiled surface extent. */
-    readonly froxelExtent?:
-      | {
-          readonly width: number;
-          readonly height: number;
-          readonly depth: number;
-        }
-      | undefined;
+    readonly froxelExtent?: VolumeExtent3D | undefined;
     /** Renderer-owned 2D resolve/history extent derived from the same profile. */
-    readonly resolvedExtent?:
-      | {
-          readonly width: number;
-          readonly height: number;
-          readonly depth: number;
-        }
-      | undefined;
+    readonly resolvedExtent?: VolumeExtent3D | undefined;
   };
   readonly lane: {
     readonly compute: boolean;
@@ -401,7 +369,10 @@ export interface RenderPipelineTopology {
   readonly deferredPcfLighting?: true;
   /** Internal graph fact; renderer callers do not configure transmission demand. */
   readonly transmissionDemand?: TransmissionDemand | undefined;
-  /** Full Deferred requires a second lighting-context word for per-pixel custom data. */
+  /**
+   * Full Deferred requires a second lighting-context word for per-pixel custom
+   * data: colored Subsurface or the Two-Sided Foliage diffuse-transmission tint.
+   */
   readonly extendedLightingContext?: true;
   /** Whether the extracted frame contains a single-layer medium Surface. */
   readonly singleLayerMedium?: boolean | undefined;
@@ -476,6 +447,29 @@ export function createRenderPipelineTarget(
   });
 }
 
+/** Import a single-sampled history surface. Both resolvers follow the frame's current slot. */
+export function importHistorySurface(
+  graph: RenderGraphBuilder<RenderPipelineFrame>,
+  label: string,
+  descriptor: Pick<ImportedTextureDescriptor, 'format' | 'size' | 'usage' | 'domain'>,
+  surface: (frame: RenderPipelineFrame) => {
+    readonly texture: Texture;
+    readonly view: TextureView;
+  },
+  viewLabel = `${label}.view`,
+): Result<RenderPipelineTarget, RenderGraphError> {
+  const texture = graph.importTexture(label, descriptor, (frame) => surface(frame).texture);
+  if (!texture.ok) return texture;
+  const view = graph.importView(
+    texture.value,
+    { dimension: '2d', label: viewLabel },
+    (frame) => surface(frame).view,
+  );
+  return view.ok
+    ? ok({ texture: texture.value, view: view.value, format: descriptor.format, sampleCount: 1 })
+    : view;
+}
+
 export function importRenderPipelineSurface(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   topology: RenderPipelineTopology,
@@ -525,25 +519,16 @@ export function importRenderPipelineSurface(
     },
   );
   if (!storage.ok) return storage;
+  const surfaceTarget = (view: GraphTextureView, format: TextureFormat): RenderPipelineTarget => ({
+    texture: texture.value,
+    view,
+    format,
+    sampleCount: 1,
+    domain: 'display-encoded',
+  });
   return ok({
-    ...(display === undefined
-      ? {}
-      : {
-          display: {
-            texture: texture.value,
-            view: display.value,
-            format: viewFormat,
-            sampleCount: 1 as const,
-            domain: 'display-encoded' as const,
-          },
-        }),
-    storage: {
-      texture: texture.value,
-      view: storage.value,
-      format: storageFormat,
-      sampleCount: 1,
-      domain: 'display-encoded',
-    },
+    ...(display === undefined ? {} : { display: surfaceTarget(display.value, viewFormat) }),
+    storage: surfaceTarget(storage.value, storageFormat),
   });
 }
 
@@ -920,14 +905,9 @@ export interface RenderPipelineBuildContext<FrameCtx extends RenderPipelineFrame
 }
 
 /** Project the six CloudLayer history attachments into feature target aliases. */
-export function renderPipelineCloudHistoryTargets(input: {
-  readonly currentRadiance: RenderPipelineTarget;
-  readonly previousRadiance: RenderPipelineTarget;
-  readonly currentTransmittance: RenderPipelineTarget;
-  readonly previousTransmittance: RenderPipelineTarget;
-  readonly currentDepth: RenderPipelineTarget;
-  readonly previousDepth: RenderPipelineTarget;
-}): readonly RenderPipelineFeatureTarget[] {
+export function renderPipelineCloudHistoryTargets(
+  input: NonNullable<RenderPipelineBuildContext<RenderPipelineFrame>['cloudHistory']>,
+): readonly RenderPipelineFeatureTarget[] {
   const entries: readonly (readonly [string, RenderPipelineTarget])[] = [
     ['cloud-history-radiance-previous', input.previousRadiance],
     ['cloud-history-radiance-current', input.currentRadiance],

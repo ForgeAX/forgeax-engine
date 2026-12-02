@@ -4,20 +4,7 @@ import { modelingError } from '../errors';
 import { domain, interpolate, loftSurface, type NurbsCurve, transpose } from '../nurbs';
 import type { LoopEdge, ShapeAssembler } from './assembler';
 import type { Frame, Shape } from './types';
-import { dist3, type P2, type P3, sub3, unit3 } from './vec';
-
-function lineEdge(asm: ShapeAssembler, a: P3, b: P3, cache: Map<string, number>): number {
-  const va = asm.vertex(a);
-  const vb = asm.vertex(b);
-  const key = va < vb ? `${va}:${vb}` : `${vb}:${va}`;
-  const known = cache.get(key);
-  if (known !== undefined) return known;
-  const length = dist3(a, b);
-  const curve = asm.curve({ kind: 'line', o: a, d: unit3(sub3(b, a)) });
-  const edge = asm.edge(curve, 0, length);
-  cache.set(key, edge);
-  return edge;
-}
+import { dist3, type P2, type P3 } from './vec';
 
 /** The point of the frame's plane at local coordinates (x, y). */
 export function placeOnFrame(frame: Frame, p: P2): P3 {
@@ -56,12 +43,11 @@ export function buildRailShell(input: RailShellInput): Result<Shape, ModelingErr
   const lastStationProfile = stationProfiles[
     stationProfiles.length - 1
   ] as readonly (readonly P3[])[];
-  const cache = new Map<string, number>();
   const profileEdges: number[][][] = [firstStationProfile, lastStationProfile].map((station) =>
     station.map((ring, ri) =>
       ring.map((p, i) => {
         const next = ring[(i + 1) % (ringSizes[ri] as number)] as P3;
-        return lineEdge(asm, p, next, cache);
+        return asm.line(p, next).edge;
       }),
     ),
   );

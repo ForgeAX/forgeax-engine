@@ -1,6 +1,12 @@
-import type { RenderGraphBuilder, RenderGraphError } from '@forgeax/engine-render-graph';
+import type {
+  GraphResourceResolver,
+  GraphTextureView,
+  RenderGraphBuilder,
+  RenderGraphError,
+} from '@forgeax/engine-render-graph';
 import {
   type BindGroup,
+  type BindGroupEntry,
   type BindGroupLayout,
   type Buffer,
   type RenderPipeline,
@@ -19,9 +25,9 @@ import {
   GPU_TEXTURE_USAGE_TEXTURE_BINDING,
 } from '../gpu-texture-usage';
 import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_UNIFORM } from '../gpu-usage';
-import { supportsStandardDeferred } from '../pipeline/standard-deferred-capability';
 import type { _InternalRenderPipelineContext } from '../record/render-context';
 import type { RenderPipelineFrame } from '../render-pipeline';
+import { supportsStandardDeferred } from '../standard-attachments';
 import {
   isViewportOutputMode,
   type ViewportOutputCaveat,
@@ -66,45 +72,29 @@ function topologyBucketForMode(mode: ViewportOutputMode): ViewportOutputTopology
   }
 }
 
-interface VisualizerGpuCache {
+interface DebugProgram {
   readonly layout: BindGroupLayout;
   readonly pipeline: RenderPipeline;
   readonly uniformBuffer: Buffer;
+  readonly boundViews: TextureView[];
+  readonly scratchViews: (TextureView | undefined)[];
+  lastBindGroup?: BindGroup;
+}
+
+interface VisualizerFallbacks {
   readonly sampler: Sampler;
   readonly dummyU32Texture: Texture;
   readonly dummyU32View: TextureView;
   readonly dummyWhiteTexture: Texture;
   readonly dummyWhiteView: TextureView;
-  readonly outputFormat: TextureFormat;
-  lastKey?: string;
-  lastBindGroup?: BindGroup;
 }
 
-interface LightingOnlyGpuCache {
-  readonly layout: BindGroupLayout;
-  readonly pipeline: RenderPipeline;
-  readonly uniformBuffer: Buffer;
-  readonly sceneFormat: TextureFormat;
-  readonly albedoFormat: TextureFormat;
-  readonly specularFormat: TextureFormat;
-  lastKey?: string;
-  lastBindGroup?: BindGroup;
+interface DebugResources {
+  readonly programs: Map<string, DebugProgram>;
+  fallbacks?: VisualizerFallbacks;
 }
 
-const visualizerCaches = new WeakMap<DeviceScope, Map<string, VisualizerGpuCache>>();
-const lightingOnlyCaches = new WeakMap<DeviceScope, Map<string, LightingOnlyGpuCache>>();
-const viewKeyIds = new WeakMap<object, number>();
-let nextViewKeyId = 1;
-
-function objectId(value: object): number {
-  let id = viewKeyIds.get(value);
-  if (id === undefined) {
-    id = nextViewKeyId++;
-    viewKeyIds.set(value, id);
-  }
-  return id;
-}
-
+const resourcesByScope = new WeakMap<DeviceScope, DebugResources>();
 type ShaderModuleFactoryLike = NonNullable<
   _InternalRenderPipelineContext['runtime']['shaderModuleFactory']
 >;
@@ -115,100 +105,116 @@ function requireShaderModuleFactory(
   const factory =
     internal.runtime.immediateShaderModuleFactory ?? internal.runtime.shaderModuleFactory;
   if (factory === undefined) {
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'a shader module factory for viewport debug visualization',
-      hint: 'construct the renderer through its backend pack',
-    });
+    throw RhiError.unavailable(
+      'a shader module factory for viewport debug visualization',
+      'construct the renderer through its backend pack',
+    );
   }
   return factory;
 }
 
-function getOrCreateVisualizerCache(
+function debugResources(device: RhiDevice, scope: DeviceScope): DebugResources {
+  const existing = resourcesByScope.get(scope);
+  if (existing) return existing;
+  const resources: DebugResources = { programs: new Map() };
+  scope._adopt('pipeline', resources, () => {
+    for (const program of resources.programs.values()) device.destroyBuffer(program.uniformBuffer);
+    if (resources.fallbacks) {
+      device.destroyTexture(resources.fallbacks.dummyU32Texture);
+      device.destroyTexture(resources.fallbacks.dummyWhiteTexture);
+    }
+    resourcesByScope.delete(scope);
+  });
+  resourcesByScope.set(scope, resources);
+  return resources;
+}
+
+/** Both debug programs read the same four GBuffer inputs in the same order. */
+function debugProgram(
   device: RhiDevice,
   factory: ShaderModuleFactoryLike,
-  scope: DeviceScope,
-  outputFormat: TextureFormat,
-): VisualizerGpuCache {
-  let byFormat = visualizerCaches.get(scope);
-  if (byFormat === undefined) {
-    const owned = new Map<string, VisualizerGpuCache>();
-    byFormat = owned;
-    visualizerCaches.set(scope, owned);
-    scope._adopt('pipeline', owned, () => {
-      for (const entry of owned.values()) {
-        device.destroyBuffer(entry.uniformBuffer);
-        device.destroyTexture(entry.dummyU32Texture);
-        device.destroyTexture(entry.dummyWhiteTexture);
-      }
-      visualizerCaches.delete(scope);
-    });
-  }
-  const existing = byFormat.get(outputFormat);
-  if (existing !== undefined) return existing;
-
+  resources: DebugResources,
+  sceneFormat: TextureFormat,
+  albedoFormat?: TextureFormat,
+  specularFormat?: TextureFormat,
+): DebugProgram {
+  const lighting = albedoFormat !== undefined && specularFormat !== undefined;
+  const key = lighting ? `${sceneFormat}:${albedoFormat}:${specularFormat}` : sceneFormat;
+  const existing = resources.programs.get(key);
+  if (existing) return existing;
+  const label = lighting ? 'viewport-debug-lighting-only' : 'viewport-debug-visualizer';
+  const size = lighting ? 16 : 48;
   const module = factory
     .createShaderModule({
-      label: 'viewport-debug-visualizer',
-      code: VIEWPORT_GBUFFER_VISUALIZER_WGSL,
+      label,
+      code: lighting ? VIEWPORT_LIGHTING_ONLY_OVERRIDE_WGSL : VIEWPORT_GBUFFER_VISUALIZER_WGSL,
     })
     .unwrap();
-
+  const sampled = (binding: number, sampleType: GPUTextureSampleType) => ({
+    binding,
+    visibility: 2,
+    texture: { sampleType, viewDimension: '2d' as const },
+  });
   const layout = device
     .createBindGroupLayout({
-      label: 'viewport-debug-visualizer-bgl',
+      label: `${label}-bgl`,
       entries: [
-        { binding: 0, visibility: 2, buffer: { type: 'uniform', minBindingSize: 48 } },
-        { binding: 1, visibility: 2, texture: { sampleType: 'uint', viewDimension: '2d' } },
-        { binding: 2, visibility: 2, texture: { sampleType: 'uint', viewDimension: '2d' } },
-        { binding: 3, visibility: 2, texture: { sampleType: 'uint', viewDimension: '2d' } },
-        {
-          binding: 4,
-          visibility: 2,
-          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-        },
-        { binding: 5, visibility: 2, texture: { sampleType: 'uint', viewDimension: '2d' } },
-        { binding: 6, visibility: 2, texture: { sampleType: 'depth', viewDimension: '2d' } },
-        { binding: 7, visibility: 2, texture: { sampleType: 'float', viewDimension: '2d' } },
-        { binding: 8, visibility: 2, sampler: { type: 'filtering' } },
-        {
-          binding: 9,
-          visibility: 2,
-          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-        },
+        { binding: 0, visibility: 2, buffer: { type: 'uniform', minBindingSize: size } },
+        sampled(1, 'uint'),
+        sampled(2, 'uint'),
+        sampled(3, 'uint'),
+        sampled(4, 'unfilterable-float'),
+        ...(lighting
+          ? []
+          : [
+              sampled(5, 'uint'),
+              sampled(6, 'depth'),
+              sampled(7, 'float'),
+              { binding: 8, visibility: 2, sampler: { type: 'filtering' as const } },
+              sampled(9, 'unfilterable-float'),
+            ]),
       ],
     })
     .unwrap();
-
   const pipelineLayout = device
-    .createPipelineLayout({
-      label: 'viewport-debug-visualizer-pl',
-      bindGroupLayouts: [layout],
-    })
+    .createPipelineLayout({ label: `${label}-pl`, bindGroupLayouts: [layout] })
     .unwrap();
-
   const pipeline = device
     .createRenderPipeline({
-      label: 'viewport-debug-visualizer-pso',
+      label: `${label}-pso`,
       layout: pipelineLayout,
       vertex: { module, entryPoint: 'vs_main', buffers: [] },
       fragment: {
         module,
         entryPoint: 'fs_main',
-        targets: [{ format: outputFormat }],
+        targets: lighting
+          ? [{ format: sceneFormat }, { format: albedoFormat }, { format: specularFormat }]
+          : [{ format: sceneFormat }],
       },
       primitive: { topology: 'triangle-list', cullMode: 'none' },
     })
     .unwrap();
-
   const uniformBuffer = device
     .createBuffer({
-      label: 'viewport-debug-visualizer-ubo',
-      size: 48,
+      label: `${label}-ubo`,
+      size,
       usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
     })
     .unwrap();
+  const program: DebugProgram = {
+    layout,
+    pipeline,
+    uniformBuffer,
+    boundViews: [],
+    scratchViews: [],
+  };
+  resources.programs.set(key, program);
+  return program;
+}
 
+/** Fallback texels and the filtering sampler are independent of the output format. */
+function visualizerFallbacks(device: RhiDevice, resources: DebugResources): VisualizerFallbacks {
+  if (resources.fallbacks) return resources.fallbacks;
   const sampler = device
     .createSampler({
       label: 'viewport-debug-visualizer-sampler',
@@ -218,135 +224,43 @@ function getOrCreateVisualizerCache(
       addressModeV: 'clamp-to-edge',
     })
     .unwrap();
-
-  const dummyU32Texture = device
-    .createTexture({
-      label: 'viewport-debug-dummy-u32',
-      size: { width: 1, height: 1, depthOrArrayLayers: 1 },
-      format: 'rg32uint',
-      usage: GPU_TEXTURE_USAGE_TEXTURE_BINDING | GPU_TEXTURE_USAGE_COPY_DST,
-    })
-    .unwrap();
-  const dummyU32View = device.createTextureView(dummyU32Texture, { dimension: '2d' }).unwrap();
-
-  const dummyWhiteTexture = device
-    .createTexture({
-      label: 'viewport-debug-dummy-white',
-      size: { width: 1, height: 1, depthOrArrayLayers: 1 },
-      format: 'rgba8unorm',
-      usage: GPU_TEXTURE_USAGE_TEXTURE_BINDING | GPU_TEXTURE_USAGE_COPY_DST,
-    })
-    .unwrap();
-  device.queue.writeTexture(
-    { texture: dummyWhiteTexture },
-    new Uint8Array([255, 255, 255, 255]),
-    { bytesPerRow: 256, rowsPerImage: 1 },
-    { width: 1, height: 1, depthOrArrayLayers: 1 },
-  );
-  const dummyWhiteView = device.createTextureView(dummyWhiteTexture, { dimension: '2d' }).unwrap();
-
-  const cache: VisualizerGpuCache = {
-    layout,
-    pipeline,
-    uniformBuffer,
-    sampler,
-    dummyU32Texture,
-    dummyU32View,
-    dummyWhiteTexture,
-    dummyWhiteView,
-    outputFormat,
-  };
-  byFormat.set(outputFormat, cache);
-  return cache;
-}
-
-function getOrCreateLightingOnlyCache(
-  device: RhiDevice,
-  factory: ShaderModuleFactoryLike,
-  scope: DeviceScope,
-  sceneFormat: TextureFormat,
-  albedoFormat: TextureFormat,
-  specularFormat: TextureFormat,
-): LightingOnlyGpuCache {
-  let byKey = lightingOnlyCaches.get(scope);
-  if (byKey === undefined) {
-    const owned = new Map<string, LightingOnlyGpuCache>();
-    byKey = owned;
-    lightingOnlyCaches.set(scope, owned);
-    scope._adopt('pipeline', owned, () => {
-      for (const entry of owned.values()) {
-        device.destroyBuffer(entry.uniformBuffer);
-      }
-      lightingOnlyCaches.delete(scope);
-    });
+  const size = { width: 1, height: 1, depthOrArrayLayers: 1 };
+  const texture = (label: string, format: TextureFormat) =>
+    device
+      .createTexture({
+        label,
+        format,
+        size,
+        usage: GPU_TEXTURE_USAGE_TEXTURE_BINDING | GPU_TEXTURE_USAGE_COPY_DST,
+      })
+      .unwrap();
+  const dummyU32Texture = texture('viewport-debug-dummy-u32', 'rg32uint');
+  let dummyWhiteTexture: Texture | undefined;
+  try {
+    const dummyU32View = device.createTextureView(dummyU32Texture, { dimension: '2d' }).unwrap();
+    dummyWhiteTexture = texture('viewport-debug-dummy-white', 'rgba8unorm');
+    device.queue.writeTexture(
+      { texture: dummyWhiteTexture },
+      new Uint8Array([255, 255, 255, 255]),
+      { bytesPerRow: 256, rowsPerImage: 1 },
+      size,
+    );
+    const dummyWhiteView = device
+      .createTextureView(dummyWhiteTexture, { dimension: '2d' })
+      .unwrap();
+    resources.fallbacks = {
+      sampler,
+      dummyU32Texture,
+      dummyU32View,
+      dummyWhiteTexture,
+      dummyWhiteView,
+    };
+    return resources.fallbacks;
+  } catch (error) {
+    if (dummyWhiteTexture) device.destroyTexture(dummyWhiteTexture);
+    device.destroyTexture(dummyU32Texture);
+    throw error;
   }
-  const cacheKey = `${sceneFormat}:${albedoFormat}:${specularFormat}`;
-  const existing = byKey.get(cacheKey);
-  if (existing !== undefined) return existing;
-
-  const module = factory
-    .createShaderModule({
-      label: 'viewport-debug-lighting-only',
-      code: VIEWPORT_LIGHTING_ONLY_OVERRIDE_WGSL,
-    })
-    .unwrap();
-
-  const layout = device
-    .createBindGroupLayout({
-      label: 'viewport-debug-lighting-only-bgl',
-      entries: [
-        { binding: 0, visibility: 2, buffer: { type: 'uniform', minBindingSize: 16 } },
-        { binding: 1, visibility: 2, texture: { sampleType: 'uint', viewDimension: '2d' } },
-        { binding: 2, visibility: 2, texture: { sampleType: 'uint', viewDimension: '2d' } },
-        { binding: 3, visibility: 2, texture: { sampleType: 'uint', viewDimension: '2d' } },
-        {
-          binding: 4,
-          visibility: 2,
-          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-        },
-      ],
-    })
-    .unwrap();
-
-  const pipelineLayout = device
-    .createPipelineLayout({
-      label: 'viewport-debug-lighting-only-pl',
-      bindGroupLayouts: [layout],
-    })
-    .unwrap();
-
-  const pipeline = device
-    .createRenderPipeline({
-      label: 'viewport-debug-lighting-only-pso',
-      layout: pipelineLayout,
-      vertex: { module, entryPoint: 'vs_main', buffers: [] },
-      fragment: {
-        module,
-        entryPoint: 'fs_main',
-        targets: [{ format: sceneFormat }, { format: albedoFormat }, { format: specularFormat }],
-      },
-      primitive: { topology: 'triangle-list', cullMode: 'none' },
-    })
-    .unwrap();
-
-  const uniformBuffer = device
-    .createBuffer({
-      label: 'viewport-debug-lighting-only-ubo',
-      size: 16,
-      usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-    })
-    .unwrap();
-
-  const cache: LightingOnlyGpuCache = {
-    layout,
-    pipeline,
-    uniformBuffer,
-    sceneFormat,
-    albedoFormat,
-    specularFormat,
-  };
-  byKey.set(cacheKey, cache);
-  return cache;
 }
 
 const SCRATCH_UBO_BYTES = new ArrayBuffer(48);
@@ -391,56 +305,50 @@ function writeVisualizerUniforms(
   device.queue.writeBuffer(uniformBuffer, 0, SCRATCH_UBO_BYTES);
 }
 
-function resolveVisualizerBindGroup(
+/** Commit resolved inputs only after the RHI accepts their complete group. */
+function bindViewportViews(
   device: RhiDevice,
-  cache: VisualizerGpuCache,
-  resources: Parameters<
-    NonNullable<
-      Parameters<RenderGraphBuilder<RenderPipelineFrame>['addRasterPass']>[1]['encodeDirect']
-    >
-  >[2],
-  input: ViewportOutputVisualizerInput,
+  program: DebugProgram,
+  resources: GraphResourceResolver,
+  inputs: readonly (GraphTextureView | undefined)[],
+  fallbacks?: VisualizerFallbacks,
 ): BindGroup {
-  const normalView = resources.textureView(input.normalRoughness.view).unwrap();
-  const albedoView = resources.textureView(input.albedoMetallic.view).unwrap();
-  const specView = resources.textureView(input.dielectricSpecular.view).unwrap();
-  const sceneView = resources.textureView(input.sceneColor.view).unwrap();
-  const receiverView =
-    input.receiverGeometry === undefined
-      ? cache.dummyU32View
-      : resources.textureView(input.receiverGeometry.view).unwrap();
-  const depthView = resources.textureView(input.depth).unwrap();
-  const screenAoView =
-    input.screenAo === undefined
-      ? cache.dummyWhiteView
-      : resources.textureView(input.screenAo.view).unwrap();
-  const emissiveView =
-    input.emissiveCopy === undefined
-      ? sceneView
-      : resources.textureView(input.emissiveCopy.view).unwrap();
-
-  const key = `${objectId(normalView)}:${objectId(albedoView)}:${objectId(specView)}:${objectId(sceneView)}:${objectId(receiverView)}:${objectId(depthView)}:${objectId(screenAoView)}:${objectId(emissiveView)}`;
-  if (cache.lastKey !== key || cache.lastBindGroup === undefined) {
-    cache.lastKey = key;
-    cache.lastBindGroup = device
-      .createBindGroup({
-        layout: cache.layout,
-        entries: [
-          { binding: 0, resource: { kind: 'buffer', value: { buffer: cache.uniformBuffer } } },
-          { binding: 1, resource: { kind: 'textureView', value: normalView } },
-          { binding: 2, resource: { kind: 'textureView', value: albedoView } },
-          { binding: 3, resource: { kind: 'textureView', value: specView } },
-          { binding: 4, resource: { kind: 'textureView', value: sceneView } },
-          { binding: 5, resource: { kind: 'textureView', value: receiverView } },
-          { binding: 6, resource: { kind: 'textureView', value: depthView } },
-          { binding: 7, resource: { kind: 'textureView', value: screenAoView } },
-          { binding: 8, resource: { kind: 'sampler', value: cache.sampler } },
-          { binding: 9, resource: { kind: 'textureView', value: emissiveView } },
-        ],
-      })
-      .unwrap();
+  const { boundViews, scratchViews } = program;
+  let unchanged = true;
+  try {
+    for (let i = 0; i < inputs.length; i++) {
+      const input = inputs[i];
+      const view =
+        input !== undefined
+          ? resources.textureView(input).unwrap()
+          : i === 4
+            ? fallbacks?.dummyU32View
+            : i === 6
+              ? fallbacks?.dummyWhiteView
+              : scratchViews[3];
+      if (!view) throw new Error(`Missing viewport debug input at binding ${i + 1}`);
+      scratchViews[i] = view;
+      if (view !== boundViews[i]) unchanged = false;
+    }
+    if (unchanged && program.lastBindGroup) return program.lastBindGroup;
+    const entries: BindGroupEntry[] = [
+      { binding: 0, resource: { kind: 'buffer', value: { buffer: program.uniformBuffer } } },
+    ];
+    for (const view of scratchViews) {
+      if (entries.length === 8 && fallbacks)
+        entries.push({ binding: 8, resource: { kind: 'sampler', value: fallbacks.sampler } });
+      entries.push({
+        binding: entries.length,
+        resource: { kind: 'textureView', value: view as TextureView },
+      });
+    }
+    const group = device.createBindGroup({ layout: program.layout, entries }).unwrap();
+    for (let i = 0; i < inputs.length; i++) boundViews[i] = scratchViews[i] as TextureView;
+    program.lastBindGroup = group;
+    return group;
+  } finally {
+    scratchViews.fill(undefined);
   }
-  return cache.lastBindGroup;
 }
 
 /**
@@ -533,6 +441,12 @@ export function createViewportOutputExtension(
       graph: RenderGraphBuilder<RenderPipelineFrame>,
       input: ViewportOutputLightingOnlyInput,
     ): Result<void, RenderGraphError> {
+      const views = [
+        input.normalRoughness.view,
+        input.albedoMetallic.view,
+        input.dielectricSpecular.view,
+        input.scene.view,
+      ];
       const pass = graph.addRasterPass('viewport-debug-lighting-only-override', {
         accesses: [
           { resource: input.normalRoughness.view, usage: 'sampled-read' },
@@ -566,11 +480,10 @@ export function createViewportOutputExtension(
         encodeDirect(encoder, frame, resources) {
           const internal = frame as _InternalRenderPipelineContext;
           const device = internal.runtime.device;
-          const scope = internal.runtime.deviceScope;
-          const cache = getOrCreateLightingOnlyCache(
+          const cache = debugProgram(
             device,
             requireShaderModuleFactory(internal),
-            scope,
+            debugResources(device, internal.runtime.deviceScope),
             input.outScene.format,
             input.outAlbedoMetallic.format,
             input.outDielectricSpecular.format,
@@ -581,32 +494,9 @@ export function createViewportOutputExtension(
           SCRATCH_OVERRIDE_U32[3] = 0;
           device.queue.writeBuffer(cache.uniformBuffer, 0, SCRATCH_OVERRIDE_U32);
 
-          const normalView = resources.textureView(input.normalRoughness.view).unwrap();
-          const albedoView = resources.textureView(input.albedoMetallic.view).unwrap();
-          const specView = resources.textureView(input.dielectricSpecular.view).unwrap();
-          const sceneView = resources.textureView(input.scene.view).unwrap();
-          const key = `${objectId(normalView)}:${objectId(albedoView)}:${objectId(specView)}:${objectId(sceneView)}`;
-          if (cache.lastKey !== key || cache.lastBindGroup === undefined) {
-            cache.lastKey = key;
-            cache.lastBindGroup = device
-              .createBindGroup({
-                layout: cache.layout,
-                entries: [
-                  {
-                    binding: 0,
-                    resource: { kind: 'buffer', value: { buffer: cache.uniformBuffer } },
-                  },
-                  { binding: 1, resource: { kind: 'textureView', value: normalView } },
-                  { binding: 2, resource: { kind: 'textureView', value: albedoView } },
-                  { binding: 3, resource: { kind: 'textureView', value: specView } },
-                  { binding: 4, resource: { kind: 'textureView', value: sceneView } },
-                ],
-              })
-              .unwrap();
-          }
-
+          const group = bindViewportViews(device, cache, resources, views);
           encoder.setPipeline(cache.pipeline);
-          encoder.setBindGroup(0, cache.lastBindGroup);
+          encoder.setBindGroup(0, group);
           encoder.draw(3);
         },
       });
@@ -635,6 +525,16 @@ export function createViewportOutputExtension(
         accesses.push({ resource: input.emissiveCopy.view, usage: 'sampled-read' });
       }
 
+      const views = [
+        input.normalRoughness.view,
+        input.albedoMetallic.view,
+        input.dielectricSpecular.view,
+        input.sceneColor.view,
+        input.receiverGeometry?.view,
+        input.depth,
+        input.screenAo?.view,
+        input.emissiveCopy?.view,
+      ];
       const pass = graph.addRasterPass('viewport-debug-visualizer', {
         accesses,
         colorAttachments: [
@@ -648,14 +548,16 @@ export function createViewportOutputExtension(
         encodeDirect(encoder, frame, resources) {
           const internal = frame as _InternalRenderPipelineContext;
           const device = internal.runtime.device;
-          const cache = getOrCreateVisualizerCache(
+          const owned = debugResources(device, internal.runtime.deviceScope);
+          const cache = debugProgram(
             device,
             requireShaderModuleFactory(internal),
-            internal.runtime.deviceScope,
+            owned,
             input.output.format,
           );
           writeVisualizerUniforms(device, cache.uniformBuffer, internal, currentMode, input);
-          const bindGroup = resolveVisualizerBindGroup(device, cache, resources, input);
+          const fallbacks = visualizerFallbacks(device, owned);
+          const bindGroup = bindViewportViews(device, cache, resources, views, fallbacks);
           encoder.setPipeline(cache.pipeline);
           encoder.setBindGroup(0, bindGroup);
           encoder.draw(3);

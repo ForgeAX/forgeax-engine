@@ -22,13 +22,20 @@ export class KernelError extends Error {
   readonly code: KernelErrorCode;
   readonly field: string;
   readonly reason: string;
+  readonly detail?: Readonly<Record<string, number>>;
 
-  constructor(code: KernelErrorCode, field: string, reason: string) {
+  constructor(
+    code: KernelErrorCode,
+    field: string,
+    reason: string,
+    detail?: Readonly<Record<string, number>>,
+  ) {
     super(`[KernelError ${code}] ${field}: ${reason}`);
     this.name = 'KernelError';
     this.code = code;
     this.field = field;
     this.reason = reason;
+    if (detail !== undefined) this.detail = detail;
   }
 }
 

@@ -2,11 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 const SHADER_ROOT = new URL('../', import.meta.url);
-const SOURCES = [
-  'default-standard-pbr.wgsl',
-  'default-standard-pbr-skin.wgsl',
-  'unlit.wgsl',
-] as const;
+const SOURCES = ['default-standard-pbr.wgsl', 'unlit.wgsl'] as const;
 
 function source(file: (typeof SOURCES)[number]): string {
   return readFileSync(new URL(file, SHADER_ROOT), 'utf8');
@@ -24,8 +20,6 @@ describe('M4 vertex-color shader contract', () => {
     );
     if (file === 'default-standard-pbr.wgsl') {
       expect(text).toMatch(/@location\(12\)\s+uvPair3\s*:\s*vec4<f32>/);
-    } else if (file === 'default-standard-pbr-skin.wgsl') {
-      expect(text).toMatch(/@location\(12\)\s+uv6And7\s*:\s*vec4<f32>/);
     }
   });
 

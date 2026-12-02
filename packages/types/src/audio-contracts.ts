@@ -17,6 +17,7 @@
 // - architecture-principles #1 SSOT (the closed literals + class shape + hints table
 //   live here once; engine-audio package references this module)
 
+import { DomainError } from './domain-error.js';
 /**
  * Closed `AudioErrorCode` union (plan-strategy D-7;
  * requirements S-8). Exhaustive `switch (err.code)` needs no default
@@ -129,15 +130,10 @@ export type AudioErrorDetail =
  * }
  * ```
  */
-export class AudioError extends Error {
+export class AudioError extends DomainError<AudioErrorCode, AudioErrorDetail> {
   static fromDetail(expected: string, detail: AudioErrorDetail, hint?: string): AudioError {
     return new AudioError({ code: detail.code, expected, detail, hint });
   }
-
-  readonly code: AudioErrorCode;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail?: AudioErrorDetail;
 
   constructor(args: {
     code: AudioErrorCode;
@@ -146,14 +142,7 @@ export class AudioError extends Error {
     detail?: AudioErrorDetail;
   }) {
     const hint = args.hint ?? AUDIO_ERROR_HINTS[args.code];
-    super(`[AudioError ${args.code}] expected: ${args.expected}; hint: ${hint}`);
-    this.name = 'AudioError';
-    this.code = args.code;
-    this.expected = args.expected;
-    this.hint = hint;
-    if (args.detail !== undefined) {
-      this.detail = args.detail;
-    }
+    super('AudioError', args.code, args.expected, hint, args.detail);
   }
 }
 

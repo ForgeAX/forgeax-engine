@@ -1,15 +1,8 @@
 import { err, type Result } from '@forgeax/engine-types';
-import { type ModelingError, modelingError } from '../errors';
+import { invalidArgument, type ModelingError } from '../errors';
 import { type Model, model } from '../model';
 import type { Point2 } from '../primitives';
-import {
-  checkAll,
-  finishPart,
-  inRange,
-  type Range,
-  type RecipeNaming,
-  type RecipePart,
-} from './common';
+import { checkRanges, finishPart, type Range, type RecipeNaming, type RecipePart } from './common';
 
 export type JuzheKind = 'pavilion' | 'hall';
 
@@ -93,19 +86,16 @@ export function juzheRoof(options: JuzheRoofOptions = {}): Result<RecipePart, Mo
   const spans = options.spans ?? 3;
   const length = options.length ?? 1.2;
   if (kind !== 'pavilion' && kind !== 'hall') {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'kind is pavilion or hall',
-        { kind: String(kind) },
-        'pass pavilion or hall',
-      ),
+    return invalidArgument(
+      'kind is pavilion or hall',
+      { kind: String(kind) },
+      'pass pavilion or hall',
     );
   }
-  const checked = checkAll([
-    () => inRange('run', run, JUZHE_ROOF_RANGES.run),
-    () => inRange('spans', spans, JUZHE_ROOF_RANGES.spans, true),
-    () => inRange('length', length, JUZHE_ROOF_RANGES.length),
+  const checked = checkRanges([
+    ['run', run, JUZHE_ROOF_RANGES.run],
+    ['spans', spans, JUZHE_ROOF_RANGES.spans, true],
+    ['length', length, JUZHE_ROOF_RANGES.length],
   ]);
   if (!checked.ok) return checked;
 

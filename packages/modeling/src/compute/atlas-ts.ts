@@ -1,9 +1,15 @@
 import { err, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
+import {
+  dilateAtlasRust,
+  rustAtlasBleedReport,
+  rustAtlasDilateF64,
+} from '@forgeax/modeling-kernel';
 import { type ModelingError, modelingError } from '../errors';
 
 /**
  * Shared 2D UV atlas operators: owner-aware chart dilation (nearest/ring gutter fill),
  * mip-bleed verification, and standalone TextureAsset atlas dilation.
+ * All dilation and mip-bleed math executes in the Rust kernel (`@forgeax/modeling-kernel`).
  */
 export interface AtlasGrid {
   readonly w: number;
@@ -31,40 +37,8 @@ export function atlasNeighbor(x: number, y: number, grid: AtlasGrid): number {
   return yi * grid.w + xi;
 }
 
-/** Most common frame among covered 8-neighbours of `i` (ties break by smallest index). */
-export function dominantSource(
-  i: number,
-  covered: Uint8Array,
-  source: Int32Array,
-  grid: AtlasGrid,
-): number {
-  const x = i % grid.w;
-  const y = (i - x) / grid.w;
-  let best = -1;
-  let count = 0;
-  const seen = new Map<number, number>();
-  for (let dy = -1; dy <= 1; dy++) {
-    for (let dx = -1; dx <= 1; dx++) {
-      const j = atlasNeighbor(x + dx, y + dy, grid);
-      if (j < 0 || covered[j] !== 1) continue;
-      const s = source[j] as number;
-      if (s < 0) continue;
-      const n = (seen.get(s) ?? 0) + 1;
-      seen.set(s, n);
-      if (n > count) {
-        best = s;
-        count = n;
-      }
-    }
-  }
-  return best;
-}
-
 /**
- * Dilate encoded texels into `gutter` rings of empty texels. Each texel takes the average
- * of the covered neighbours from its dominant source frame (exact value for categorical maps
- * such as `materialId`). `owner` tracks the chart owner (`MIXED` at chart boundaries) and
- * `frame` tracks the fine source frame (`triangle` / connected chart).
+ * Dilate encoded texels into `gutter` rings of empty texels via the Rust kernel.
  */
 export function dilate(
   kinds: readonly string[],
@@ -75,64 +49,43 @@ export function dilate(
   grid: AtlasGrid,
   gutter: number,
 ): void {
-  const texels = grid.w * grid.h;
-  const seen = new Int32Array(texels).fill(-1);
-  const source = Int32Array.from(frame);
-  let frontier: number[] = [];
-  for (let i = 0; i < texels; i++) if (covered[i] === 1) frontier.push(i);
-  for (let pass = 0; pass < gutter && frontier.length > 0; pass++) {
-    const fresh: number[] = [];
-    for (const i of frontier) {
-      const x = i % grid.w;
-      const y = (i - x) / grid.w;
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
-          const j = atlasNeighbor(x + dx, y + dy, grid);
-          if (j < 0 || covered[j] === 1 || seen[j] === pass) continue;
-          seen[j] = pass;
-          fresh.push(j);
-        }
-      }
-    }
-    fresh.sort((a, b) => a - b);
-    for (const i of fresh) {
-      const x = i % grid.w;
-      const y = (i - x) / grid.w;
-      let chart = UNOWNED;
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
-          const j = atlasNeighbor(x + dx, y + dy, grid);
-          if (j < 0 || covered[j] !== 1) continue;
-          const o = owner[j] as number;
-          chart = chart === UNOWNED ? o : chart === o ? chart : MIXED;
-        }
-      }
-      owner[i] = chart;
-    }
-    for (const i of fresh) source[i] = dominantSource(i, covered, source, grid);
-    for (const [k, v] of values.entries()) {
-      const categorical = kinds[k] === 'materialId';
-      for (const i of fresh) {
-        const x = i % grid.w;
-        const y = (i - x) / grid.w;
-        const acc = [0, 0, 0, 0];
-        let n = 0;
-        for (let dy = -1; dy <= 1; dy++) {
-          for (let dx = -1; dx <= 1; dx++) {
-            const j = atlasNeighbor(x + dx, y + dy, grid);
-            if (j < 0 || covered[j] !== 1 || source[j] !== source[i] || (categorical && n > 0))
-              continue;
-            n++;
-            for (let c = 0; c < 4; c++) acc[c] = (acc[c] as number) + (v[j * 4 + c] as number);
-          }
-        }
-        if (n > 0) {
-          for (let c = 0; c < 4; c++) v[i * 4 + c] = (acc[c] as number) / n;
-        }
-      }
-    }
-    for (const i of fresh) covered[i] = 1;
-    frontier = fresh;
+  if (grid.w <= 0 || grid.h <= 0 || gutter <= 0 || values.length === 0) return;
+  const categorical = kinds.map((k) => k === 'materialId');
+  const allF32 = values.every((v) => v instanceof Float32Array);
+  if (allF32) {
+    const res = dilateAtlasRust({
+      width: grid.w,
+      height: grid.h,
+      wrapU: grid.u,
+      wrapV: grid.v,
+      gutter,
+      buffers: values as readonly Float32Array[],
+      categorical,
+      covered,
+      owner,
+      frame,
+    });
+    if (!res.ok) throw new Error(res.error.reason);
+    return;
+  }
+  const f64Bufs = values.map((v) => (v instanceof Float64Array ? v : Float64Array.from(v)));
+  const res = rustAtlasDilateF64({
+    width: grid.w,
+    height: grid.h,
+    wrapU: grid.u,
+    wrapV: grid.v,
+    gutter,
+    categorical,
+    buffers: f64Bufs,
+    covered,
+    owner,
+    frame,
+  });
+  if (!res.ok) throw new Error(res.error.reason);
+  for (let i = 0; i < values.length; i++) {
+    const dst = values[i];
+    const src = f64Bufs[i];
+    if (dst !== undefined && src !== undefined && dst !== src) dst.set(src);
   }
 }
 
@@ -141,46 +94,9 @@ export function dilate(
  * chart texel and also a texel of another chart, a mixed gutter texel or background.
  */
 export function mipBleed(owner: Int32Array, chart: Uint8Array, grid: AtlasGrid): number[] {
-  const out: number[] = [];
-  let w = grid.w;
-  let h = grid.h;
-  let own = Int32Array.from(owner);
-  let has = Uint8Array.from(chart);
-  while (w > 1 || h > 1) {
-    const lw = Math.max(1, w >> 1);
-    const lh = Math.max(1, h >> 1);
-    const next = new Int32Array(lw * lh);
-    const nextHas = new Uint8Array(lw * lh);
-    let bleeding = 0;
-    for (let y = 0; y < lh; y++) {
-      for (let x = 0; x < lw; x++) {
-        let o: number | undefined;
-        let any = 0;
-        for (const [dx, dy] of [
-          [0, 0],
-          [1, 0],
-          [0, 1],
-          [1, 1],
-        ] as const) {
-          const sx = Math.min(w - 1, x * 2 + dx);
-          const sy = Math.min(h - 1, y * 2 + dy);
-          const value = own[sy * w + sx] as number;
-          o = o === undefined || o === value ? value : MIXED;
-          any |= has[sy * w + sx] as number;
-        }
-        const merged = (o as number) === UNOWNED && any === 1 ? MIXED : (o as number);
-        next[y * lw + x] = merged;
-        nextHas[y * lw + x] = any;
-        if (any === 1 && merged < 0) bleeding++;
-      }
-    }
-    out.push(bleeding);
-    own = next;
-    has = nextHas;
-    w = lw;
-    h = lh;
-  }
-  return out;
+  const res = rustAtlasBleedReport(owner, chart, grid.w, grid.h, grid.u, grid.v);
+  if (!res.ok) throw new Error(res.error.reason);
+  return [...res.value.levels];
 }
 
 export interface AtlasBleedReport {
@@ -210,7 +126,7 @@ export interface DilateAtlasOptions {
   readonly mips?: boolean;
   /** Alpha cutoff for opacity-style mip preservation (default unused). */
   readonly alphaCutoff?: number;
-  /** Execution backend selector ('auto' uses Rust WASM when initialized; 'ts' forces TS baseline). */
+  /** Execution backend selector (retained for API compatibility; CPU dilation runs in Rust). */
   readonly backend?: 'auto' | 'rust' | 'ts';
 }
 
@@ -226,15 +142,9 @@ export function atlasBleedReport(
   grid: AtlasGrid,
   protectMip?: number,
 ): AtlasBleedReport {
-  let pm = protectMip;
-  if (pm === undefined) {
-    const minSide = Math.min(grid.w, grid.h);
-    pm = 0;
-    while (minSide / (1 << (pm + 1)) >= 128) pm++;
-  }
-  const levels = mipBleed(owner, chart, grid);
-  const protectedBleed = levels.slice(0, pm).reduce((n, b) => n + b, 0);
-  return { levels, protectMip: pm, protectedBleed, pass: protectedBleed === 0 };
+  const res = rustAtlasBleedReport(owner, chart, grid.w, grid.h, grid.u, grid.v, protectMip);
+  if (!res.ok) throw new Error(res.error.reason);
+  return res.value;
 }
 
 /** Validate and normalize inputs for `dilateAtlas` / `dilateAtlasWithGpu`. */

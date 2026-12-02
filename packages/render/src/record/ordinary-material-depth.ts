@@ -104,21 +104,19 @@ export function ordinaryMaterialViewGroup(
 ): BindGroup | undefined {
   if (!materialUsesLitSceneInputs(c.runtime.shaderRegistry, shader)) return undefined;
   if (depth === undefined)
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'the ordinary material before-pass scene-depth snapshot',
-      hint: 'declare and execute the native sampled-depth producer before this Scene Pass',
-    });
+    throw RhiError.unavailable(
+      'the ordinary material before-pass scene-depth snapshot',
+      'declare and execute the native sampled-depth producer before this Scene Pass',
+    );
   const getLayout = (
     pipeline as RenderPipeline & { getBindGroupLayout?: (index: number) => BindGroupLayout }
   ).getBindGroupLayout;
   const layout = getLayout?.call(pipeline, 0);
   if (layout === undefined || getLayout === undefined)
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'the selected ordinary material full View/depth layout',
-      hint: 'retain the selected pipeline layout through recording',
-    });
+    throw RhiError.unavailable(
+      'the selected ordinary material full View/depth layout',
+      'retain the selected pipeline layout through recording',
+    );
   const result = buildViewBindGroup(
     c.runtime as RenderSystemInternals,
     c.frameState,
@@ -132,10 +130,9 @@ export function ordinaryMaterialViewGroup(
     },
   );
   if (result === null)
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'the ordinary material full View/depth bind group',
-      hint: 'prepare native frame lighting before ordinary geometry',
-    });
+    throw RhiError.unavailable(
+      'the ordinary material full View/depth bind group',
+      'prepare native frame lighting before ordinary geometry',
+    );
   return result;
 }

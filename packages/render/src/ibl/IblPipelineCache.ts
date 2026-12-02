@@ -56,6 +56,7 @@ import {
 } from '@forgeax/engine-rhi';
 import type { ManifestEntry } from '@forgeax/engine-types';
 import type { DeviceScope } from '../device/device-scope';
+import { tryResult, tryResultAsync } from '../gpu-resource';
 import { createIblKernelCache, type IblKernelCache } from './kernel-cache';
 
 export {
@@ -63,6 +64,15 @@ export {
   type IblKernelCache,
 } from './kernel-cache';
 
+import {
+  bgBuf,
+  bglBuf,
+  bglSamp,
+  bglTex,
+  bgSamp,
+  bgView,
+  createFullscreenRenderPipeline,
+} from '../assembly/bgl-helpers';
 import { GPU_SHADER_STAGE_FRAGMENT, GPU_SHADER_STAGE_VERTEX } from '../gpu-stage';
 import {
   GPU_TEXTURE_USAGE_COPY_DST,
@@ -220,6 +230,33 @@ export const CUBEMAP_FACE_VERTICES = new Float32Array([
   -1.0,
 ]);
 
+const CAPTURE_FACES: readonly (readonly [[number, number, number], [number, number, number]])[] = [
+  [
+    [1, 0, 0],
+    [0, -1, 0],
+  ],
+  [
+    [-1, 0, 0],
+    [0, -1, 0],
+  ],
+  [
+    [0, 1, 0],
+    [0, 0, 1],
+  ],
+  [
+    [0, -1, 0],
+    [0, 0, -1],
+  ],
+  [
+    [0, 0, 1],
+    [0, -1, 0],
+  ],
+  [
+    [0, 0, -1],
+    [0, -1, 0],
+  ],
+];
+
 // 6 capture view-projection matrices (right-handed, from origin).
 // Projection Y is negated for WebGPU top-left framebuffer origin.
 // Target directions: +X, -X, +Y, -Y, +Z, -Z.
@@ -227,37 +264,11 @@ export const CUBEMAP_FACE_VERTICES = new Float32Array([
 export const CAPTURE_VIEW_PROJS = buildCaptureViewProjs();
 
 function buildCaptureViewProjs(): Float32Array[] {
-  const targets: [number, number, number][] = [
-    [1, 0, 0],
-    [-1, 0, 0],
-    [0, 1, 0],
-    [0, -1, 0],
-    [0, 0, 1],
-    [0, 0, -1],
-  ];
-  const ups: [number, number, number][] = [
-    [0, -1, 0],
-    [0, -1, 0],
-    [0, 0, 1],
-    [0, 0, -1],
-    [0, -1, 0],
-    [0, -1, 0],
-  ];
-
-  const proj = cubemapCaptureProjection(Math.PI / 2, 0.1, 10.0);
-
-  return targets.map((_t, i) => {
-    const t = _t;
-    const u = ups[i] ?? [0, -1, 0];
-    const view = mat4.lookAt(mat4.create(), [0, 0, 0], t, u);
-    return mat4.multiply(mat4.create(), proj, view);
-  });
-}
-
-function cubemapCaptureProjection(fovy: number, near: number, far: number): Float32Array {
-  const projection = mat4.perspectiveReverseZ(mat4.create(), fovy, 1, near, far);
-  projection[5] = -(projection[5] ?? 0);
-  return projection;
+  const proj = mat4.perspectiveReverseZ(mat4.create(), Math.PI / 2, 1, 0.1, 10.0);
+  proj[5] = -(proj[5] ?? 0);
+  return CAPTURE_FACES.map(([t, u]) =>
+    mat4.multiply(mat4.create(), proj, mat4.lookAt(mat4.create(), [0, 0, 0], t, u)),
+  );
 }
 
 // ─── M3.5 t52: createIblPipelines (4 independent GPURenderPipelines) ─────────
@@ -276,13 +287,7 @@ export function prefilterSubpassIndex(mip: number, face: number): number {
 }
 
 function iblFaceUniformEntry(buffer: Buffer, face: number): BindGroupEntry {
-  return {
-    binding: 0,
-    resource: {
-      kind: 'buffer',
-      value: { buffer, offset: face * IBL_UNIFORM_SLOT_STRIDE, size: FACE_UNIFORM_BYTES },
-    },
-  };
+  return bgBuf(0, buffer, face * IBL_UNIFORM_SLOT_STRIDE, FACE_UNIFORM_BYTES);
 }
 
 export function iblPrefilterGroup0Entries(
@@ -291,26 +296,20 @@ export function iblPrefilterGroup0Entries(
   face: number,
 ): BindGroupEntry[] {
   return [
-    {
-      binding: 1,
-      resource: {
-        kind: 'buffer',
-        value: {
-          buffer: prefilterUniforms,
-          offset: prefilterSubpassIndex(mip, face) * IBL_UNIFORM_SLOT_STRIDE,
-          size: PREFILTER_UNIFORM_BYTES,
-        },
-      },
-    },
+    bgBuf(
+      1,
+      prefilterUniforms,
+      prefilterSubpassIndex(mip, face) * IBL_UNIFORM_SLOT_STRIDE,
+      PREFILTER_UNIFORM_BYTES,
+    ),
   ];
 }
 
 function retiredIblPreparation(): RhiError {
-  return new RhiError({
-    code: 'rhi-not-available',
-    expected: 'IBL pipeline preparation keeps its live device scope',
-    hint: 'discard retired preparation and retry on the current Renderer',
-  });
+  return RhiError.unavailable(
+    'IBL pipeline preparation keeps its live device scope',
+    'discard retired preparation and retry on the current Renderer',
+  );
 }
 
 /** Shader preparation may outlive its owner; revalidate before any device layout call. */
@@ -331,26 +330,17 @@ async function prepareIblShaderModules(
     entry === undefined
       ? { code: fallbackCode, label }
       : manifestShaderSource(entry).descriptor(label);
-  const modules = await Promise.all([
+  const results = await Promise.all([
     factory(device, descriptor(programs?.equirectToCube, 'ibl-equirect-to-cube')),
     factory(device, { code: SKY_SH_WGSL, label: 'sky-sh' }),
     factory(device, descriptor(programs?.prefilter, 'ibl-prefilter')),
     factory(device, descriptor(programs?.brdfLut, 'ibl-brdf-lut')),
   ]);
   if (!scope.isAlive()) return err(retiredIblPreparation());
-  for (const m of modules) {
-    if (!m.ok) return err(m.error);
-  }
-  const shaderModules = modules.flatMap((module) => (module.ok ? [module.value] : []));
-  if (shaderModules.length !== 4) {
-    return err(iblPipelineError('shader-modules', 'ibl-shader-module-missing'));
-  }
-  const [mEq, mIr, mPr, mBr] = shaderModules;
-  if (mEq === undefined || mIr === undefined || mPr === undefined || mBr === undefined) {
-    return err(iblPipelineError('shader-modules', 'ibl-shader-module-missing'));
-  }
-
-  return ok([mEq, mIr, mPr, mBr] as const);
+  for (const res of results) if (!res.ok) return res;
+  return ok(
+    results.map((res) => res.unwrap()) as [ShaderModule, ShaderModule, ShaderModule, ShaderModule],
+  );
 }
 
 /**
@@ -384,117 +374,94 @@ export async function createIblPipelines(
       brdfLutPipeline: cache.brdfLutPipeline,
     });
   }
-  // Keep the output format on the per-device cache so the four pipelines and
-  // their lazily-created side textures cannot drift. WebGL2 may need the
-  // renderable rgba8 fallback even when the source equirect remains float.
-  const outputFormat = cubeOutputFormat;
-  cache.outputFormat = outputFormat;
+  cache.outputFormat = cubeOutputFormat;
 
   const modules = await prepareIblShaderModules(scope, device, factory);
   if (!modules.ok) return modules;
   const [mEq, mIr, mPr, mBr] = modules.value;
 
-  // D-9: faceUniforms BGL shared across 3 pipelines (equirect / irradiance /
-  // prefilter). The prefilter additionally needs binding(1) for prefUniforms;
-  // we keep a separate BGL for the prefilter group(0) to honour the WGSL
-  // declaration in ibl-prefilter.wgsl.
-  const faceBgl = device.createBindGroupLayout({
-    label: 'ibl-face-uniforms-bgl',
-    entries: [{ binding: 0, visibility: GPU_SHADER_STAGE_VERTEX, buffer: { type: 'uniform' } }],
-  });
-  if (!faceBgl.ok) return err(faceBgl.error);
-  cache.faceUniformsBgl = faceBgl.value;
-
-  const equirectGroup1 = device.createBindGroupLayout({
-    label: 'ibl-equirect-group1-bgl',
-    entries: [
-      {
-        binding: 0,
-        visibility: GPU_SHADER_STAGE_FRAGMENT,
-        texture: { sampleType: 'float', viewDimension: '2d' },
-      },
-      {
-        binding: 1,
-        visibility: GPU_SHADER_STAGE_FRAGMENT,
-        sampler: { type: 'filtering' },
-      },
-    ],
-  });
-  if (!equirectGroup1.ok) return err(equirectGroup1.error);
-  cache.equirectGroup1Bgl = equirectGroup1.value;
-
-  // Pipeline layouts.
-  const equirectLayout = device.createPipelineLayout({
-    label: 'ibl-equirect-pipeline-layout',
-    bindGroupLayouts: [faceBgl.value, equirectGroup1.value],
-  });
-  if (!equirectLayout.ok) return err(equirectLayout.error);
-  const brdfLutLayout = device.createPipelineLayout({
-    label: 'ibl-brdf-lut-pipeline-layout',
-    bindGroupLayouts: [],
-  });
-  if (!brdfLutLayout.ok) return err(brdfLutLayout.error);
-
-  const vertexLayout3F = {
-    arrayStride: 12,
-    attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' as const }],
-  };
-
-  const pipeEquirect = device.createRenderPipeline({
-    label: 'ibl-equirect-to-cube-pipeline',
-    layout: equirectLayout.value,
-    vertex: { module: mEq, entryPoint: 'cubemap_vs', buffers: [vertexLayout3F] },
-    fragment: {
-      module: mEq,
-      entryPoint: 'equirectToCube_fs',
-      targets: [{ format: cubeOutputFormat }],
-    },
-    primitive: { topology: 'triangle-list', cullMode: 'none' },
-  });
-  if (!pipeEquirect.ok) return err(pipeEquirect.error);
-  cache.equirectToCubePipeline = pipeEquirect.value;
-
-  cache.skyShModule = mIr;
-
-  const pmrem = createPmremPipeline(device, mPr, cubeOutputFormat);
-  if (!pmrem.ok) return err(pmrem.error);
-  cache.prefilterPipeline = pmrem.value.pipeline;
-  cache.prefilterGroup0Bgl = pmrem.value.parametersLayout;
-  cache.prefilterGroup1Bgl = pmrem.value.inputLayout;
-
-  const pipeBrdfLut = device.createRenderPipeline({
-    label: 'ibl-brdf-lut-pipeline',
-    layout: brdfLutLayout.value,
-    vertex: { module: mBr, entryPoint: 'fullscreen_vs', buffers: [] },
-    fragment: {
-      module: mBr,
-      entryPoint: 'brdfLutBake_fs',
-      targets: [{ format: cubeOutputFormat }],
-    },
-    primitive: { topology: 'triangle-list', cullMode: 'none' },
-  });
-  if (!pipeBrdfLut.ok) return err(pipeBrdfLut.error);
-  cache.brdfLutPipeline = pipeBrdfLut.value;
-
-  return ok({
-    equirectToCubePipeline: pipeEquirect.value,
-    skyShModule: mIr,
-    prefilterPipeline: pmrem.value.pipeline,
-    brdfLutPipeline: pipeBrdfLut.value,
+  return tryResult<IblPipelineSet, RhiError>((u) => {
+    const faceBgl = u(
+      device.createBindGroupLayout({
+        label: 'ibl-face-uniforms-bgl',
+        entries: [bglBuf(0, GPU_SHADER_STAGE_VERTEX)],
+      }),
+    );
+    cache.faceUniformsBgl = faceBgl;
+    const equirectGroup1 = u(
+      device.createBindGroupLayout({
+        label: 'ibl-equirect-group1-bgl',
+        entries: [bglTex(0, GPU_SHADER_STAGE_FRAGMENT), bglSamp(1, GPU_SHADER_STAGE_FRAGMENT)],
+      }),
+    );
+    cache.equirectGroup1Bgl = equirectGroup1;
+    const equirectLayout = u(
+      device.createPipelineLayout({
+        label: 'ibl-equirect-pipeline-layout',
+        bindGroupLayouts: [faceBgl, equirectGroup1],
+      }),
+    );
+    const brdfLutLayout = u(
+      device.createPipelineLayout({ label: 'ibl-brdf-lut-pipeline-layout', bindGroupLayouts: [] }),
+    );
+    const equirectToCubePipeline = u(
+      device.createRenderPipeline({
+        label: 'ibl-equirect-to-cube-pipeline',
+        layout: equirectLayout,
+        vertex: {
+          module: mEq,
+          entryPoint: 'cubemap_vs',
+          buffers: [
+            {
+              arrayStride: 12,
+              attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
+            },
+          ],
+        },
+        fragment: {
+          module: mEq,
+          entryPoint: 'equirectToCube_fs',
+          targets: [{ format: cubeOutputFormat }],
+        },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+      }),
+    );
+    cache.equirectToCubePipeline = equirectToCubePipeline;
+    cache.skyShModule = mIr;
+    const pmrem = u(createPmremPipeline(device, mPr, cubeOutputFormat));
+    cache.prefilterPipeline = pmrem.pipeline;
+    cache.prefilterGroup0Bgl = pmrem.parametersLayout;
+    cache.prefilterGroup1Bgl = pmrem.inputLayout;
+    const brdfLutPipeline = u(
+      createFullscreenRenderPipeline(device, {
+        label: 'ibl-brdf-lut-pipeline',
+        layout: brdfLutLayout,
+        module: mBr,
+        vertexEntry: 'fullscreen_vs',
+        fragmentEntry: 'brdfLutBake_fs',
+        targets: [{ format: cubeOutputFormat }],
+      }),
+    );
+    cache.brdfLutPipeline = brdfLutPipeline;
+    return {
+      equirectToCubePipeline,
+      skyShModule: mIr,
+      prefilterPipeline: pmrem.pipeline,
+      brdfLutPipeline,
+    };
   });
 }
 
-function iblPipelineError(
-  stage: string,
-  code: IblPipelineError['code'],
-  cause?: RhiError,
-): IblPipelineError {
-  return {
-    code,
-    expected: `${stage} completed through the RHI Result contract`,
-    hint: `inspect the ${stage} RHI error before retrying IBL pipeline creation`,
-    detail: { stage, ...(cause === undefined ? {} : { rhiCode: cause.code }) },
-  };
+function beginIblColorPass(
+  encoder: RhiCommandEncoder,
+  label: string,
+  view: TextureView,
+  loadOp: 'clear' | 'load' = 'clear',
+): RhiRenderPassEncoder {
+  return encoder.beginRenderPass({
+    label,
+    colorAttachments: [{ view, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp, storeOp: 'store' }],
+  });
 }
 
 // ─── M3.5 t53: runIblPrecompute (4-pass dispatch + queue.submit) ─────────────
@@ -596,12 +563,6 @@ export async function runIblPrecompute(
   const cache = getOrCreateIblCache(opts.pipelineScope ?? scope);
   const outputFormat = cache.outputFormat ?? 'rgba16float';
   const generation = scope.generation;
-  const candidate: Partial<IblPrecomputeOutput> = {};
-  const fail = (stage: string, cause?: RhiError): Promise<Result<never, IblPrecomputeError>> => {
-    // Candidate textures are adopted by the DeviceScope immediately after
-    // allocation, so every failure is retired with the owning generation.
-    return Promise.resolve(err(badAlloc(stage, cause)));
-  };
 
   if (!hasIblPrecomputePipelines(cache)) {
     return err({
@@ -611,295 +572,251 @@ export async function runIblPrecompute(
       detail: { stage: 'pipeline-cache' },
     });
   }
+  const {
+    faceUniformsBgl,
+    equirectGroup1Bgl,
+    prefilterGroup0Bgl,
+    prefilterGroup1Bgl,
+    equirectToCubePipeline: equirectPipeline,
+    skyShModule,
+    prefilterPipeline,
+    brdfLutPipeline,
+  } = cache;
+  if (
+    !faceUniformsBgl ||
+    !equirectGroup1Bgl ||
+    !prefilterGroup0Bgl ||
+    !prefilterGroup1Bgl ||
+    !equirectPipeline ||
+    !skyShModule ||
+    !prefilterPipeline ||
+    !brdfLutPipeline
+  )
+    return err(badAlloc('ibl-cache-resources'));
 
-  const prefilter = createPmremAtlas(device, 'ibl-prefilter-atlas', PREFILTER_SIZE, outputFormat);
-  if (!prefilter.ok) return fail('prefilter-atlas', prefilter.error);
-  candidate.prefilterTexture = adoptIblTexture(scope, device, prefilter.value.texture);
-  candidate.prefilterView = prefilter.value.view;
-  candidate.prefilterLevelCount = PREFILTER_MIP_LEVELS;
-  const scratch = createPmremAtlas(device, 'ibl-prefilter-scratch', PREFILTER_SIZE, outputFormat);
-  if (!scratch.ok) return fail('prefilter-scratch', scratch.error);
-  const scratchScope = scope.createChild('ibl-prefilter-scratch');
-  adoptIblTexture(scratchScope, device, scratch.value.texture);
+  let scratchScope: DeviceScope | undefined;
   let needsRetirementFence = false;
   try {
-    {
-      const textureResult = device.createTexture({
-        label: 'ibl-brdf-lut',
-        size: { width: BRDF_LUT_SIZE, height: BRDF_LUT_SIZE, depthOrArrayLayers: 1 },
-        mipLevelCount: 1,
-        sampleCount: 1,
-        dimension: '2d',
-        format: outputFormat,
-        usage:
-          GPU_TEXTURE_USAGE_RENDER_ATTACHMENT_AND_TEXTURE_BINDING |
-          GPU_TEXTURE_USAGE_COPY_DST |
-          GPU_TEXTURE_USAGE_COPY_SRC,
-        viewFormats: [],
-        textureBindingViewDimension: undefined,
-      });
-      if (!textureResult.ok) return fail('brdf-lut-texture', textureResult.error);
-      candidate.brdfLutTexture = adoptIblTexture(scope, device, textureResult.value);
-      const viewResult = device.createTextureView(textureResult.value, {
-        label: 'ibl-brdf-lut-view',
-        dimension: '2d',
-      });
-      if (!viewResult.ok) return fail('brdf-lut-view', viewResult.error);
-      candidate.brdfLutView = viewResult.value;
-    }
+    return await tryResultAsync<IblPrecomputeOutput, IblPrecomputeError>(async (u) => {
+      const rhi = <V>(res: Result<V, RhiError>, stage: string): V =>
+        res.ok ? res.value : u(err(badAlloc(stage, res.error)));
+      const prefilter = rhi(
+        createPmremAtlas(device, 'ibl-prefilter-atlas', PREFILTER_SIZE, outputFormat),
+        'prefilter-atlas',
+      );
+      const prefilterTexture = adoptIblTexture(scope, device, prefilter.texture);
+      const scratch = rhi(
+        createPmremAtlas(device, 'ibl-prefilter-scratch', PREFILTER_SIZE, outputFormat),
+        'prefilter-scratch',
+      );
+      scratchScope = scope.createChild('ibl-prefilter-scratch');
+      adoptIblTexture(scratchScope, device, scratch.texture);
 
-    // Shared sampler (filtering, linear-linear).
-    // U=repeat because equirect wraps horizontally (atan2 seam at ±π);
-    // V=clamp because equirect poles are clamped vertically.
-    const samplerResult = device.createSampler({
-      label: 'ibl-precompute-sampler',
-      magFilter: 'linear',
-      minFilter: 'linear',
-      mipmapFilter: 'linear',
-      addressModeU: 'repeat',
-      addressModeV: 'clamp-to-edge',
-      addressModeW: 'clamp-to-edge',
-    });
-    if (!samplerResult.ok) return fail('sampler', samplerResult.error);
-    const sampler: Sampler = samplerResult.value;
-
-    let encoderResult = device.createCommandEncoder({
-      label: 'ibl-precompute-encoder-equirect-to-cube',
-    });
-    if (!encoderResult.ok) return fail('encoder-equirect-to-cube', encoderResult.error);
-    let encoder: RhiCommandEncoder = encoderResult.value;
-
-    const submitStage = async (stage: string, createNextEncoder: boolean) => {
-      if (!scope.isAlive() || scope.generation !== generation) {
-        return err(badAlloc(`${stage}-device-scope-generation`));
-      }
-      const finishRes = encoder.finish();
-      if (!finishRes.ok) return err(badAlloc(`${stage}-finish`, finishRes.error));
-      const submitRes = device.queue.submit([finishRes.value]);
-      if (!submitRes.ok) return err(badAlloc(`${stage}-submit`, submitRes.error));
-      needsRetirementFence = true;
-      // Immutable face/mip uniform slots and same-queue order preserve every
-      // dependency. Fence only the final submission before promoting outputs;
-      // avoid a CPU/GPU roundtrip for every face-sized submission.
-      if (!createNextEncoder) {
-        try {
-          await device.queue.onSubmittedWorkDone();
-        } catch {
-          return err(badAlloc(`${stage}-fence`));
-        } finally {
-          needsRetirementFence = false;
-        }
-      }
-      if (!scope.isAlive() || scope.generation !== generation) {
-        return err(badAlloc(`${stage}-device-scope-generation`));
-      }
-      if (createNextEncoder) {
-        encoderResult = device.createCommandEncoder({ label: `ibl-precompute-encoder-${stage}` });
-        if (!encoderResult.ok) return err(badAlloc(`${stage}-next-encoder`, encoderResult.error));
-        encoder = encoderResult.value;
-      }
-      return ok(true);
-    };
-
-    const yieldBetweenBatches = async (stage: string) => {
-      await yieldToRenderOpportunity();
-      if (!scope.isAlive() || scope.generation !== generation) {
-        return err(badAlloc(`${stage}-device-scope-generation`));
-      }
-      return ok(true);
-    };
-
-    const faceUniformsBgl = cache.faceUniformsBgl;
-    const equirectGroup1Bgl = cache.equirectGroup1Bgl;
-    const prefilterGroup0Bgl = cache.prefilterGroup0Bgl;
-    const equirectPipeline = cache.equirectToCubePipeline;
-    const skyShModule = cache.skyShModule;
-    const prefilterPipeline = cache.prefilterPipeline;
-    const brdfLutPipeline = cache.brdfLutPipeline;
-    const candidatePrefilterTexture = candidate.prefilterTexture;
-    const candidatePrefilterView = candidate.prefilterView;
-    const prefilterGroup1Bgl = cache.prefilterGroup1Bgl;
-    const candidateBrdfLutTexture = candidate.brdfLutTexture;
-    const brdfLutView = candidate.brdfLutView;
-    if (
-      faceUniformsBgl === undefined ||
-      equirectGroup1Bgl === undefined ||
-      prefilterGroup0Bgl === undefined ||
-      equirectPipeline === undefined ||
-      skyShModule === undefined ||
-      prefilterPipeline === undefined ||
-      brdfLutPipeline === undefined ||
-      candidatePrefilterTexture === undefined ||
-      candidatePrefilterView === undefined ||
-      prefilterGroup1Bgl === undefined ||
-      candidateBrdfLutTexture === undefined ||
-      brdfLutView === undefined
-    ) {
-      return fail('ibl-cache-resources');
-    }
-
-    if (opts.equirectView !== undefined) {
-      // Bind group: equirect group(1).
-      const equirectBgResult = device.createBindGroup({
-        label: 'ibl-equirect-bg',
-        layout: equirectGroup1Bgl,
-        entries: [
-          { binding: 0, resource: { kind: 'textureView', value: opts.equirectView } },
-          { binding: 1, resource: { kind: 'sampler', value: sampler } },
-        ],
-      });
-      if (!equirectBgResult.ok) return fail('equirect-bg', equirectBgResult.error);
-      const equirectBg: BindGroup = equirectBgResult.value;
-
-      // (a) equirect-to-cube: 6 face draws.
-      const cubeFaceViews = opts.cubeFaceViews;
-      for (let face = 0; face < 6; face++) {
-        const cubeFaceView = cubeFaceViews[face];
-        if (cubeFaceView === undefined) return fail('cube-face-view');
-        const pass: RhiRenderPassEncoder = encoder.beginRenderPass({
-          label: 'ibl-equirect-to-cube',
-          colorAttachments: [
-            {
-              view: cubeFaceView,
-              clearValue: { r: 0, g: 0, b: 0, a: 1 },
-              loadOp: 'clear',
-              storeOp: 'store',
-            },
-          ],
-        });
-        const faceBgResult = device.createBindGroup({
-          label: `ibl-face-bg-${face}`,
-          layout: faceUniformsBgl,
-          entries: [iblFaceUniformEntry(opts.faceUniformsBuffer, face)],
-        });
-        if (!faceBgResult.ok) return fail('face-bg', faceBgResult.error);
-        pass.setPipeline(equirectPipeline);
-        pass.setBindGroup(0, faceBgResult.value);
-        pass.setBindGroup(1, equirectBg);
-        pass.setVertexBuffer(0, opts.cubeVertexBuffer);
-        pass.draw(6, 1, face * 6, 0);
-        pass.end();
-      }
-
-      const cubeStage = await submitStage('equirect-to-cube', true);
-      if (!cubeStage.ok) return err(cubeStage.error);
-      const cubeOpportunity = await yieldBetweenBatches('equirect-to-cube');
-      if (!cubeOpportunity.ok) return err(cubeOpportunity.error);
-    }
-
-    let skySh: Buffer;
-    const projectionScope = scratchScope.createChild('sky-sh');
-    try {
-      const projection = prepareSkyShProjection(
-        device,
-        opts.pipelineScope ?? scope,
+      const brdfLutTexture = adoptIblTexture(
         scope,
-        projectionScope,
-        opts.cubeView,
-        sampler,
-        opts.equirectView === undefined,
-        skyShModule,
+        device,
+        rhi(
+          device.createTexture({
+            label: 'ibl-brdf-lut',
+            size: { width: BRDF_LUT_SIZE, height: BRDF_LUT_SIZE, depthOrArrayLayers: 1 },
+            mipLevelCount: 1,
+            sampleCount: 1,
+            dimension: '2d',
+            format: outputFormat,
+            usage:
+              GPU_TEXTURE_USAGE_RENDER_ATTACHMENT_AND_TEXTURE_BINDING |
+              GPU_TEXTURE_USAGE_COPY_DST |
+              GPU_TEXTURE_USAGE_COPY_SRC,
+            viewFormats: [],
+            textureBindingViewDimension: undefined,
+          }),
+          'brdf-lut-texture',
+        ),
       );
-      projection.record(encoder);
-      skySh = projection.coefficients;
-    } catch (error) {
-      return fail('sky-sh', error instanceof RhiError ? error : undefined);
-    }
+      const brdfLutView = rhi(
+        device.createTextureView(brdfLutTexture, { label: 'ibl-brdf-lut-view', dimension: '2d' }),
+        'brdf-lut-view',
+      );
+      // U=repeat because equirect wraps horizontally (atan2 seam at ±π); V=clamp at poles.
+      const sampler: Sampler = rhi(
+        device.createSampler({
+          label: 'ibl-precompute-sampler',
+          magFilter: 'linear',
+          minFilter: 'linear',
+          mipmapFilter: 'linear',
+          addressModeU: 'repeat',
+          addressModeV: 'clamp-to-edge',
+          addressModeW: 'clamp-to-edge',
+        }),
+        'sampler',
+      );
+      let encoder: RhiCommandEncoder = rhi(
+        device.createCommandEncoder({ label: 'ibl-precompute-encoder-equirect-to-cube' }),
+        'encoder-equirect-to-cube',
+      );
 
-    // (b) PMREM prefilter: progressive GGX levels into the CubeUV atlas.
-    const prefilterInputs = device.createBindGroup({
-      label: 'ibl-prefilter-inputs',
-      layout: prefilterGroup1Bgl,
-      entries: [
-        { binding: 0, resource: { kind: 'textureView', value: opts.cubeView } },
-        { binding: 1, resource: { kind: 'sampler', value: sampler } },
-        { binding: 2, resource: { kind: 'textureView', value: scratch.value.view } },
-      ],
-    });
-    if (!prefilterInputs.ok) return fail('prefilter-inputs', prefilterInputs.error);
-    for (let level = 0; level < PREFILTER_MIP_LEVELS; level++) {
-      for (let face = 0; face < 6; face++) {
-        const viewport = pmremViewport(PREFILTER_SIZE, level, face);
-        const pass = encoder.beginRenderPass({
-          label: 'ibl-prefilter',
-          colorAttachments: [
-            {
-              view: candidatePrefilterView,
-              loadOp: level === 0 && face === 0 ? 'clear' : 'load',
-              storeOp: 'store',
-              clearValue: { r: 0, g: 0, b: 0, a: 1 },
-            },
-          ],
-        });
-        const group = device.createBindGroup({
-          label: `ibl-prefilter-${level}-${face}`,
-          layout: prefilterGroup0Bgl,
-          entries: iblPrefilterGroup0Entries(opts.prefilterUniformsBuffer, level, face),
-        });
-        if (!group.ok) return fail('prefilter-uniforms', group.error);
-        pass.setPipeline(prefilterPipeline);
-        pass.setBindGroup(0, group.value);
-        pass.setBindGroup(1, prefilterInputs.value);
-        pass.setViewport(viewport.x, viewport.y, viewport.width, viewport.height, 0, 1);
-        pass.setScissorRect(viewport.x, viewport.y, viewport.width, viewport.height);
-        pass.draw(3);
-        pass.end();
-        encoder.copyTextureToTexture(
-          { texture: candidatePrefilterTexture, origin: [viewport.x, viewport.y, 0] },
-          { texture: scratch.value.texture, origin: [viewport.x, viewport.y, 0] },
-          { width: viewport.width, height: viewport.height, depthOrArrayLayers: 1 },
+      const checkAlive = (stage: string) => {
+        if (!scope.isAlive() || scope.generation !== generation)
+          u(err(badAlloc(`${stage}-device-scope-generation`)));
+      };
+      const submitStage = async (stage: string, createNextEncoder: boolean) => {
+        checkAlive(stage);
+        const cmd = rhi(encoder.finish(), `${stage}-finish`);
+        rhi(device.queue.submit([cmd]), `${stage}-submit`);
+        needsRetirementFence = true;
+        // Immutable face/mip uniform slots and same-queue order preserve every
+        // dependency. Fence only the final submission before promoting outputs.
+        if (!createNextEncoder) {
+          try {
+            await device.queue.onSubmittedWorkDone();
+          } catch {
+            u(err(badAlloc(`${stage}-fence`)));
+          } finally {
+            needsRetirementFence = false;
+          }
+        }
+        checkAlive(stage);
+        if (createNextEncoder) {
+          encoder = rhi(
+            device.createCommandEncoder({ label: `ibl-precompute-encoder-${stage}` }),
+            `${stage}-next-encoder`,
+          );
+        }
+      };
+      const yieldBetweenBatches = async (stage: string) => {
+        await yieldToRenderOpportunity();
+        checkAlive(stage);
+      };
+
+      if (opts.equirectView !== undefined) {
+        const equirectBg: BindGroup = rhi(
+          device.createBindGroup({
+            label: 'ibl-equirect-bg',
+            layout: equirectGroup1Bgl,
+            entries: [bgView(0, opts.equirectView), bgSamp(1, sampler)],
+          }),
+          'equirect-bg',
         );
-        const submitted = await submitStage(`prefilter-level-${level}-face-${face}`, true);
-        if (!submitted.ok) return err(submitted.error);
+        // (a) equirect-to-cube: 6 face draws.
+        for (let face = 0; face < 6; face++) {
+          const cubeFaceView = opts.cubeFaceViews[face];
+          if (cubeFaceView === undefined) return u(err(badAlloc('cube-face-view')));
+          const pass = beginIblColorPass(encoder, 'ibl-equirect-to-cube', cubeFaceView);
+          const faceBg = rhi(
+            device.createBindGroup({
+              label: `ibl-face-bg-${face}`,
+              layout: faceUniformsBgl,
+              entries: [iblFaceUniformEntry(opts.faceUniformsBuffer, face)],
+            }),
+            'face-bg',
+          );
+          pass.setPipeline(equirectPipeline);
+          pass.setBindGroup(0, faceBg);
+          pass.setBindGroup(1, equirectBg);
+          pass.setVertexBuffer(0, opts.cubeVertexBuffer);
+          pass.draw(6, 1, face * 6, 0);
+          pass.end();
+        }
+        await submitStage('equirect-to-cube', true);
+        await yieldBetweenBatches('equirect-to-cube');
       }
-      const yielded = await yieldBetweenBatches(`prefilter-level-${level}`);
-      if (!yielded.ok) return err(yielded.error);
-    }
 
-    // (d) brdf-lut: fullscreen triangle.
-    {
-      const pass: RhiRenderPassEncoder = encoder.beginRenderPass({
-        label: 'ibl-brdf-lut',
-        colorAttachments: [
-          {
-            view: brdfLutView,
-            clearValue: { r: 0, g: 0, b: 0, a: 1 },
-            loadOp: 'clear',
-            storeOp: 'store',
-          },
-        ],
-      });
-      pass.setPipeline(brdfLutPipeline);
-      pass.draw(3, 1, 0, 0);
-      pass.end();
-    }
+      let skySh: Buffer;
+      const projectionScope = scratchScope.createChild('sky-sh');
+      try {
+        const projection = prepareSkyShProjection(
+          device,
+          opts.pipelineScope ?? scope,
+          scope,
+          projectionScope,
+          opts.cubeView,
+          sampler,
+          opts.equirectView === undefined,
+          skyShModule,
+        );
+        projection.record(encoder);
+        skySh = projection.coefficients;
+      } catch (error) {
+        return u(err(badAlloc('sky-sh', error instanceof RhiError ? error : undefined)));
+      }
 
-    // The final stage is fenced before the candidate is promoted.
-    const brdfStage = await submitStage('brdf-lut', false);
-    if (!brdfStage.ok) return err(brdfStage.error);
-
-    const promoted: IblPrecomputeOutput = {
-      skySh,
-      prefilterTexture: candidatePrefilterTexture,
-      prefilterView: candidatePrefilterView,
-      prefilterLevelCount: PREFILTER_MIP_LEVELS,
-      brdfLutTexture: candidateBrdfLutTexture,
-      brdfLutView,
-    };
-    // POST-SUBMIT counter increments (AC-20).
-    cache.irradianceBakeCount += 1;
-    cache.prefilterBakeCount += 1;
-    cache.brdfLutBakeCount += 1;
-
-    return ok(promoted);
-  } finally {
-    if (needsRetirementFence && scope.isAlive()) {
-      void device.queue.onSubmittedWorkDone().then(
-        () => scratchScope.retire(),
-        () => scratchScope.retire(),
+      // (b) PMREM prefilter: progressive GGX levels into the CubeUV atlas.
+      const prefilterInputs = rhi(
+        device.createBindGroup({
+          label: 'ibl-prefilter-inputs',
+          layout: prefilterGroup1Bgl,
+          entries: [bgView(0, opts.cubeView), bgSamp(1, sampler), bgView(2, scratch.view)],
+        }),
+        'prefilter-inputs',
       );
-    } else {
-      scratchScope.retire();
+      for (let level = 0; level < PREFILTER_MIP_LEVELS; level++) {
+        for (let face = 0; face < 6; face++) {
+          const viewport = pmremViewport(PREFILTER_SIZE, level, face);
+          const pass = beginIblColorPass(
+            encoder,
+            'ibl-prefilter',
+            prefilter.view,
+            level === 0 && face === 0 ? 'clear' : 'load',
+          );
+          const group = rhi(
+            device.createBindGroup({
+              label: `ibl-prefilter-${level}-${face}`,
+              layout: prefilterGroup0Bgl,
+              entries: iblPrefilterGroup0Entries(opts.prefilterUniformsBuffer, level, face),
+            }),
+            'prefilter-uniforms',
+          );
+          pass.setPipeline(prefilterPipeline);
+          pass.setBindGroup(0, group);
+          pass.setBindGroup(1, prefilterInputs);
+          pass.setViewport(viewport.x, viewport.y, viewport.width, viewport.height, 0, 1);
+          pass.setScissorRect(viewport.x, viewport.y, viewport.width, viewport.height);
+          pass.draw(3);
+          pass.end();
+          encoder.copyTextureToTexture(
+            { texture: prefilterTexture, origin: [viewport.x, viewport.y, 0] },
+            { texture: scratch.texture, origin: [viewport.x, viewport.y, 0] },
+            { width: viewport.width, height: viewport.height, depthOrArrayLayers: 1 },
+          );
+          await submitStage(`prefilter-level-${level}-face-${face}`, true);
+        }
+        await yieldBetweenBatches(`prefilter-level-${level}`);
+      }
+
+      // (d) brdf-lut: fullscreen triangle.
+      const brdfPass = beginIblColorPass(encoder, 'ibl-brdf-lut', brdfLutView);
+      brdfPass.setPipeline(brdfLutPipeline);
+      brdfPass.draw(3, 1, 0, 0);
+      brdfPass.end();
+
+      // The final stage is fenced before the candidate is promoted.
+      await submitStage('brdf-lut', false);
+
+      const promoted: IblPrecomputeOutput = {
+        skySh,
+        prefilterTexture,
+        prefilterView: prefilter.view,
+        prefilterLevelCount: PREFILTER_MIP_LEVELS,
+        brdfLutTexture,
+        brdfLutView,
+      };
+      // POST-SUBMIT counter increments (AC-20).
+      cache.irradianceBakeCount += 1;
+      cache.prefilterBakeCount += 1;
+      cache.brdfLutBakeCount += 1;
+      return promoted;
+    });
+  } finally {
+    const activeScratch = scratchScope;
+    if (activeScratch !== undefined) {
+      if (needsRetirementFence && scope.isAlive()) {
+        void device.queue.onSubmittedWorkDone().then(
+          () => activeScratch.retire(),
+          () => activeScratch.retire(),
+        );
+      } else {
+        activeScratch.retire();
+      }
     }
   }
 }

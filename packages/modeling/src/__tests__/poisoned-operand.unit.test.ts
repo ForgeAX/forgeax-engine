@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { initModelingKernelWasmSync, modelingKernelWasmUrl } from '@forgeax/modeling-kernel';
 import { describe, expect, it } from 'vitest';
 import { bakeMaps } from '../bake';
 import { model } from '../model';
@@ -95,4 +97,37 @@ describe('a poisoned session gates its read paths (FR-D07 counter-example)', () 
     const b = m.bounds(sel.all());
     expect(b.ok).toBe(false);
   });
+});
+
+describe('an assembly of poisoned parts names the step that failed first (vault round 37)', () => {
+  // A part lying wholly on one side of the plane: the boundary of that side is empty.
+  const wholly = (backend: 'ts' | 'rust') => {
+    const part = model({ backend });
+    part.box({ size: [1, 1, 1], center: [5, 0.5, 0] });
+    part.markSeam(sel.side([0, 0, 0], [1, 0, 0]).boundary());
+    part.uv.unwrap({ seams: 'marked' });
+    return part;
+  };
+
+  for (const backend of ['ts', 'rust'] as const) {
+    it(`reports the operand's first failure through nested appends (${backend})`, () => {
+      if (backend === 'rust') initModelingKernelWasmSync(readFileSync(modelingKernelWasmUrl()));
+      const head = model({ backend });
+      head.box({ size: [1, 1, 1] });
+      head.append(wholly(backend));
+      const out = model({ backend });
+      const r = out.append(head);
+      expect(r.status).toBe('failed');
+      expect(r.error?.code).toBe('model-precondition');
+      expect(r.error?.detail).toMatchObject({
+        cause: 'model-precondition',
+        origin: {
+          code: 'model-selection-empty',
+          expected: 'selector side([0,0,0], [1,0,0], all).boundary() matches at least one edge',
+          selector: 'side([0,0,0], [1,0,0], all).boundary()',
+          site: { op: 'markSeam', opIndex: 1 },
+        },
+      });
+    });
+  }
 });

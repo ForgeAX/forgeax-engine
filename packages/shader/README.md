@@ -1181,7 +1181,11 @@ parameter declaration during cook; runtime does not add feature defines.
 ## Hashed alpha coverage
 
 `alpha-hash.wgsl` owns the derivative-scaled object-space threshold shared by
-Standard Surface, Unlit and temporal coverage. `alphaHash` is a default-zero
+Standard Surface, Unlit and temporal coverage. Raster entries of a display
+View stage `alphaHashTemporalSample` from `viewAlphaHashSample(position)`;
+under TAA/TSR it selects rotated interleaved gradient noise of the raster
+pixel instead, and unstaged shadow, capture and ray evaluation keep the fixed
+object-space threshold. `alphaHash` is a default-zero
 `f32` material value (`Materials` projects its boolean option to 0/1). Its
 Standard schema slot occupies the alignment gap before `specularColor`, so
 existing subsequent uniform offsets remain unchanged. The shader producer

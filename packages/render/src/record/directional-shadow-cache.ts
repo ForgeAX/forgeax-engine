@@ -11,7 +11,10 @@ import {
   type ShadowMaterialContent,
   sameShadowMaterialFrames,
 } from '../scene/material-shadow-content';
-import type { PersistentShadowCasterProjection } from '../scene/render-scene';
+import type {
+  PersistentShadowCasterProjection,
+  ShadowPublicationSource,
+} from '../scene/render-scene';
 import { terrainDrawSection } from '../terrain/source';
 import type { ViewLights } from '../world/render-lights';
 import {
@@ -122,7 +125,7 @@ function sameCasterContent(
   sourceScope: RenderResourceScope,
   lease: RenderReadLease | undefined,
   casters: PersistentShadowCasterProjection | undefined,
-  publicationSource?: import('../scene/render-scene').ShadowPublicationSource,
+  publicationSource?: ShadowPublicationSource,
 ): boolean {
   const previous = cached.casterContent;
   if (

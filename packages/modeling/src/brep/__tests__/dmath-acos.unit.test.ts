@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { acos } from '../dmath-acos';
+import { acos } from '../vec';
 
 const view = new DataView(new ArrayBuffer(8));
 function ordered(x: number): bigint {

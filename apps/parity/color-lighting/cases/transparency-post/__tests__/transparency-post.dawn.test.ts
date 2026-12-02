@@ -38,9 +38,13 @@ describe('transparency post Dawn GPU integration', () => {
     }> = [];
     for (const sceneCase of cases) {
       const surface = createDawnSurface(sceneCase.scene.width, sceneCase.scene.height);
-      const constructed = await constructRuntimeRendererHost(surface.canvas, {}, {
-        shaderManifestUrl: manifestUrl,
-      });
+      const constructed = await constructRuntimeRendererHost(
+        surface.canvas,
+        { surfaceAlphaMode: 'premultiplied' },
+        {
+          shaderManifestUrl: manifestUrl,
+        },
+      );
       expect(constructed.ok).toBe(true);
       if (!constructed.ok) throw constructed.error;
       const { renderer, debugDrawHost } = constructed.value;

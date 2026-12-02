@@ -1,4 +1,5 @@
 ﻿import type {
+  GraphAccess,
   GraphBuffer,
   GraphBufferAccess,
   GraphTexture,
@@ -11,6 +12,7 @@
 import type { Buffer, Texture } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { type RenderError, RenderFeatureStageFailedError } from '../errors/render';
+import { throwFeatureRecordingFailure } from './error-reporting';
 import { currentRenderFeaturePass } from './frame-execution';
 import type { RenderFeaturePlanExecutionPass } from './host';
 import {
@@ -22,7 +24,6 @@ import {
   encodeRenderFeatureGpuComputePass,
   type RenderFeatureResolvedGpuComputePass,
 } from './prepared-gpu-work';
-import { throwFeatureRecordingFailure } from './recording-failure';
 import { projectRenderFeatureCopies } from './render-graph-copy';
 import type { RenderFeatureGraphTargetResolver } from './render-graph-raster';
 import {
@@ -337,6 +338,40 @@ export class RenderFeatureComputeGraphProjection<FrameCtx extends RenderGraphFra
     });
   }
 
+  private importOwnedTextures(
+    logicalPasses: readonly RenderFeaturePlanExecutionPass[],
+    accesses: GraphAccess[],
+  ): Result<never, RenderGraphError> | undefined {
+    for (const logical of logicalPasses)
+      for (const resource of logical.resolvedGpuCompute?.textures ?? []) {
+        let target = this.ownedTextures.get(resource.owned.texture);
+        if (!target) {
+          const texture = this.builder.importTexture(
+            `feature-texture.${this.ownedTextures.size}.${resource.name}`,
+            resource.owned.graph,
+            () => resource.owned.texture,
+          );
+          if (!texture.ok) return texture;
+          const view = this.builder.view(texture.value, {
+            dimension: resource.owned.dimension,
+          });
+          if (!view.ok) return view;
+          target = { texture: texture.value, view: view.value };
+          this.ownedTextures.set(resource.owned.texture, target);
+        }
+        accesses.push({ resource: target.view, usage: resource.access });
+        if (resource.owned.consumer === 'material') {
+          const published = this.builder.publishConsumerRead(
+            'render-feature.scene',
+            target.view,
+            'sampled-read',
+          );
+          if (!published.ok) return published;
+        }
+      }
+    return undefined;
+  }
+
   private addPass(
     logicalPasses: readonly RenderFeaturePlanExecutionPass[],
     scope?: string,
@@ -348,46 +383,15 @@ export class RenderFeatureComputeGraphProjection<FrameCtx extends RenderGraphFra
     const work = first.resolvedGpuCompute;
     if (work === undefined)
       return err(new RenderFeatureStageFailedError(featureIdentity, order, 'plan', 'next-frame'));
-    const accesses = [];
+    const accesses: GraphAccess[] = [];
     const targets = new Map<
       RenderFeatureComputeTarget,
       NonNullable<ReturnType<RenderFeatureGraphTargetResolver>>
     >();
     const sampledTargets = new Set(work.sampledTargets ?? []);
     const storageTargets = new Set(work.storageTargets ?? []);
-    const importOwnedTextureAccesses = () => {
-      for (const logical of logicalPasses)
-        for (const resource of logical.resolvedGpuCompute?.textures ?? []) {
-          let target = this.ownedTextures.get(resource.owned.texture);
-          if (!target) {
-            const texture = this.builder.importTexture(
-              `feature-texture.${this.ownedTextures.size}.${resource.name}`,
-              resource.owned.graph,
-              () => resource.owned.texture,
-            );
-            if (!texture.ok) return texture;
-            const view = this.builder.view(texture.value, {
-              dimension: resource.owned.source.dimension ?? '2d',
-            });
-            if (!view.ok) return view;
-            target = { texture: texture.value, view: view.value };
-            this.ownedTextures.set(resource.owned.texture, target);
-          }
-          accesses.push({ resource: target.view, usage: resource.access });
-          if (resource.owned.source.consumer === 'material') {
-            const published = this.builder.publishConsumerRead(
-              'render-feature.scene',
-              target.view,
-              'sampled-read',
-            );
-            if (!published.ok) return published;
-          }
-        }
-
-      return undefined;
-    };
-    const textureFailure = importOwnedTextureAccesses();
-    if (textureFailure !== undefined) return textureFailure;
+    const ownedTextures = this.importOwnedTextures(logicalPasses, accesses);
+    if (ownedTextures !== undefined) return ownedTextures;
     for (const handle of [...sampledTargets, ...storageTargets]) {
       let target = this.resolveTarget?.(handle);
       if (target === undefined)

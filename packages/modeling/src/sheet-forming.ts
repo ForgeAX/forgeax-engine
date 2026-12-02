@@ -1,5 +1,5 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { type ModelingError, modelingError } from './errors';
+import { ok, type Result } from '@forgeax/engine-types';
+import { failedPrecondition, invalidArgument as invalid, type ModelingError } from './errors';
 import type { Point2 } from './primitives';
 import type { Issue } from './report';
 import { type SheetBend, type SheetMetalSpec, sheet } from './sheet';
@@ -104,9 +104,6 @@ interface HoleDistance {
   readonly point: Point2;
 }
 
-const invalid = (expected: string, detail: Record<string, unknown>) =>
-  err(modelingError('model-invalid-argument', expected, detail));
-
 function positiveFinite(value: number): boolean {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }
@@ -129,17 +126,15 @@ function toolRadiusFor(
   const xAtReleasedRadius =
     (radius / thickness) * (material.yieldStrength / material.youngsModulus);
   if (!Number.isFinite(xAtReleasedRadius) || xAtReleasedRadius >= 0.5) {
-    return err(
-      modelingError('model-precondition', 'springback relation applies only while x is below 0.5', {
-        bend: index,
-        xAtReleasedRadius,
-        maximumX: 0.5,
-        radius,
-        thickness,
-        youngsModulus: material.youngsModulus,
-        yieldStrength: material.yieldStrength,
-      }),
-    );
+    return failedPrecondition('springback relation applies only while x is below 0.5', {
+      bend: index,
+      xAtReleasedRadius,
+      maximumX: 0.5,
+      radius,
+      thickness,
+      youngsModulus: material.youngsModulus,
+      yieldStrength: material.yieldStrength,
+    });
   }
 
   let low = 0;
@@ -163,15 +158,13 @@ function toolRadiusFor(
     springback <= 0 ||
     springback > 1
   ) {
-    return err(
-      modelingError('model-precondition', 'springback relation has a finite physical solution', {
-        bend: index,
-        toolRadius,
-        springback,
-        relationRatio,
-        x,
-      }),
-    );
+    return failedPrecondition('springback relation has a finite physical solution', {
+      bend: index,
+      toolRadius,
+      springback,
+      relationRatio,
+      x,
+    });
   }
   return ok({ radius: toolRadius, ratio: springback });
 }
@@ -390,7 +383,9 @@ export function sheetForming(
     !nonNegativeFinite(holeClearance[0] as number) ||
     !nonNegativeFinite(holeClearance[1] as number)
   ) {
-    return invalid('holeClearance has two finite non-negative coefficients', { holeClearance });
+    return invalid('holeClearance has two finite non-negative coefficients', {
+      holeClearance,
+    });
   }
   if (!nonNegativeFinite(maxSpringback)) {
     return invalid('maxSpringback is finite and at least 0', { maxSpringback });

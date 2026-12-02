@@ -1,7 +1,15 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { maxOf, minOf, pushAll } from './arrays';
 import { atan2, cos, sin } from './dmath';
-import { type ModelingError, modelingError } from './errors';
+import {
+  degenerateGeometry,
+  failedPrecondition,
+  invalidArgument,
+  type ModelingError,
+  modelingError,
+  modelingFailure,
+} from './errors';
+import { signedArea } from './polygon2d';
 import type { Point2 } from './primitives';
 import { type Region2, region2d } from './region2d';
 import { analyze, jacobian, leastSquares } from './rig-loops';
@@ -77,7 +85,7 @@ const PULL = 1e-3;
 const TAU = 2 * Math.PI;
 
 const invalid = (option: string, value: unknown, expected: string) =>
-  err(modelingError('model-invalid-argument', expected, { option, value }));
+  invalidArgument(expected, { option, value });
 
 const coordinate = (x: readonly number[], i: number) => x[i] as number;
 const dir = (x: readonly number[], l: Line): [number, number] => [
@@ -262,16 +270,6 @@ function arcInterior(x: readonly number[], a: Arc, forward: boolean, chord: numb
   return out;
 }
 
-function signedArea(ring: readonly Point2[]): number {
-  let area = 0;
-  for (let i = 0; i < ring.length; i++) {
-    const p = ring[i] as Point2;
-    const q = ring[(i + 1) % ring.length] as Point2;
-    area += p[0] * q[1] - q[0] * p[1];
-  }
-  return area / 2;
-}
-
 function representatives(
   count: number,
   spec: SketchSpec,
@@ -306,12 +304,9 @@ function loops(
   }
   for (const [p, list] of incident) {
     if (list.length !== 2) {
-      return err(
-        modelingError(
-          'model-precondition',
-          'every curve end point joins exactly two curve ends (closed loops)',
-          { reason: 'profile-not-closed', point: names[p], ends: list.length },
-        ),
+      return failedPrecondition(
+        'every curve end point joins exactly two curve ends (closed loops)',
+        { reason: 'profile-not-closed', point: names[p], ends: list.length },
       );
     }
   }
@@ -350,9 +345,9 @@ function assemble(rings: readonly Point2[][]): Result<Region2, ModelingError> {
   const areas = rings.map((ring) => Math.abs(signedArea(ring)));
   const flat = areas.findIndex((a) => !(a > 0));
   if (flat >= 0) {
-    return err(
-      modelingError('model-degenerate', 'every closed profile loop encloses area', { loop: flat }),
-    );
+    return degenerateGeometry('every closed profile loop encloses area', {
+      loop: flat,
+    });
   }
   const shapes: { outer: readonly Point2[]; holes: (readonly Point2[])[] }[] = [];
   const owner = new Map<number, number>();
@@ -476,12 +471,10 @@ export const sketch = {
     }
     const fit = { x, residual: worst(x), iterations };
     if (!(fit.residual <= tolerance)) {
-      return err(
-        modelingError(
-          'model-solver-diverged',
-          'the sketch constraints are consistent and reachable from the starting coordinates',
-          { residual: fit.residual, iterations: fit.iterations },
-        ),
+      return modelingFailure(
+        'model-solver-diverged',
+        'the sketch constraints are consistent and reachable from the starting coordinates',
+        { residual: fit.residual, iterations: fit.iterations },
       );
     }
     const solved = toWorld(fit.x);

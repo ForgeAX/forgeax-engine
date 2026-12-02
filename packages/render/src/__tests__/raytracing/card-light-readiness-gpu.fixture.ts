@@ -116,6 +116,8 @@ interface ProducerCase {
   prior?: Rgb;
   historyEpoch?: number;
   sh?: number;
+  surfaceOffset?: Rgb;
+  surfaceNormal?: Rgb;
   bounce: Rgba;
   lit: Rgba;
   history?: Rgb;
@@ -171,6 +173,24 @@ const producerCases: readonly ProducerCase[] = [
     history: ZERO,
   },
   { name: 'nonfinite-direct', direct: [NaN, 0, 0, 1], bounce: UNKNOWN, lit: UNKNOWN },
+  {
+    name: 'curved-vault-supported',
+    sh: 1,
+    surfaceOffset: [1, 0, -0.25],
+    surfaceNormal: [Math.sin(0.5), 0, Math.cos(0.5)],
+    bounce: PRIOR,
+    lit: SH_LIT,
+    history: [C0, C0, C0],
+    tolerance: true,
+  },
+  {
+    name: 'steep-parallel-ledge-rejected',
+    sh: 1,
+    surfaceOffset: [0.2, 0, 1],
+    surfaceNormal: [0, 0, 1],
+    bounce: PRIOR,
+    lit: DIRECT,
+  },
 ];
 function producerInputs() {
   const n = producerCases.length;
@@ -184,7 +204,9 @@ function producerInputs() {
     links = new Uint8Array(n * 48);
   words(frame, 0, [1, 1, 1, 3, n, 9, n, 0, n, n, n, 1, 0, 0, 0, 0]);
   for (const [i, c] of producerCases.entries()) {
-    floats(surfaces, i * 64, [i * 3, 0, 0, 0, 0, 0, 1]);
+    const off = c.surfaceOffset ?? ZERO;
+    const nrm = c.surfaceNormal ?? [0, 0, 1];
+    floats(surfaces, i * 64, [i * 3 + off[0], off[1], off[2], 0, nrm[0], nrm[1], nrm[2]]);
     words(surfaces, i * 64 + 28, [c.valid ?? 1]);
     floats(surfaces, i * 64 + 32, ALBEDO);
     floats(direct, i * 16, c.direct ?? DIRECT);

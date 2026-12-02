@@ -136,12 +136,11 @@ export function validateQualitySelection(input: unknown): void {
     base === undefined ||
     base.kind === undefined ||
     (base.kind === 'preset' ? base.preset === undefined : base.preset !== undefined)
-  ) {
+  )
     invalid(
       'quality.base',
       'preset selections require a preset; device-default selections do not accept one',
     );
-  }
 }
 
 export function ownEngineConfiguration(input: unknown): EngineConfigurationDefinition {

@@ -15,7 +15,7 @@ import {
 import { derive, ok, STANDARD_MATERIAL_PARAM_SCHEMA } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { STANDARD_PHYSICAL_REQUIRED_SAMPLED_TEXTURES } from '../assembly/device-feature-admission';
-import { clusterViewLayoutEntries } from '../environment/bindings';
+import { clusterViewLayoutEntries, FORWARD_SSR_VIEW_LAYOUT_ENTRIES } from '../environment/bindings';
 import { Materials } from '../materials';
 import {
   buildBindGroupLayoutDescriptor,
@@ -156,7 +156,10 @@ it('fits the complete integer Cluster transport and Standard maps in WebGL2 sixt
     ...reflectionEntries,
   ];
   // GLES allocates one texture-slot namespace across both shader stages.
-  expect(entries.filter((entry) => entry.texture !== undefined)).toHaveLength(13);
+  const stockTextures = entries.filter((entry) => entry.texture !== undefined);
+  expect(stockTextures).toHaveLength(13);
+  // The portable Forward SSR pair shares the sixteen-slot GLES namespace.
+  expect(stockTextures.length + FORWARD_SSR_VIEW_LAYOUT_ENTRIES.length).toBeLessThanOrEqual(16);
   expect(
     entries.filter((entry) => entry.texture !== undefined && entry.visibility === 1),
   ).toHaveLength(1);

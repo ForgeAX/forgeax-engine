@@ -442,14 +442,12 @@ export interface FrameRecordingOutputs {
   observationSource: FrameObservationSource | undefined;
 }
 
-export function emptyFrameRecordingOutputs(): FrameRecordingOutputs {
-  return {
-    sceneSubmitted: false,
-    directionalShadowView: null,
-    spotShadowView: null,
-    observationSource: undefined,
-  };
-}
+export const emptyFrameRecordingOutputs = (): FrameRecordingOutputs => ({
+  sceneSubmitted: false,
+  directionalShadowView: null,
+  spotShadowView: null,
+  observationSource: undefined,
+});
 
 export function resetFrameRecordingOutputs(outputs: FrameRecordingOutputs): void {
   outputs.sceneSubmitted = false;
@@ -786,7 +784,9 @@ export interface RenderFrameState {
   viewFeatures?: import('../features/view-feature-work').AdmittedViewFeatures | undefined;
   previousViewFeatures?: import('../features/view-feature-work').AdmittedViewFeatures | undefined;
   /** Current compile provenance; only the successful graph encoder stages its consumption. */
-  featureGraphReceipt?: import('../features/graph-receipt').RenderFeatureGraphReceipt | undefined;
+  featureGraphReceipt?:
+    | import('../features/graphics-projection').RenderFeatureGraphReceipt
+    | undefined;
   /** Graph execution products owned by the Render World submission systems. */
   displaySubmission?: import('../world/display-submission-systems').DisplaySubmission | undefined;
   graphSubmission?: import('../world/graph-submission-systems').GraphSubmission | undefined;
@@ -846,6 +846,8 @@ export interface RenderFrameState {
   warnedStandardLocalLightCap: boolean;
   /** Once-warn latch for Cluster entries dropped under the per-cluster cap K. */
   warnedStandardClusterEntryCap: boolean;
+  /** The SSR admission failure last reported for a requesting camera; a new failure warns again. */
+  warnedSsrUnavailable?: string;
   /** feat-20260531-skybox-env-background M3 / w20: once-warn when camera
    * tonemap is 'none' but a SkyboxBackground entity exists. Skybox needs
    * the HDR render target allocated by the tonemap path; without it the

@@ -3479,11 +3479,11 @@ export class SceneProjection {
         ? cameraData
         : { ...cameraData, orderOpaqueByLayer },
     );
-    if (frame.cameraClipping !== undefined) {
-      this.ensure(cameraEntity, ClippingPlanes);
-      this.write(cameraEntity, ClippingPlanes, clippingPlanesData(frame.cameraClipping));
-    } else this.removeIfPresent(cameraEntity, ClippingPlanes);
-    // Skin admission can introduce separate joint entities after source poses are published.
+    this.syncComponent(
+      cameraEntity,
+      ClippingPlanes,
+      frame.cameraClipping !== undefined ? clippingPlanesData(frame.cameraClipping) : undefined,
+    );
     if (skinPoseUpdated && this.options.propagate !== false)
       propagateTransforms(this.world).unwrap();
     for (const texture of frame.lists.uploadedTextures) this.textureUpdates.add(texture);
@@ -3538,41 +3538,21 @@ export class SceneProjection {
   }
 
   private addRenderableComponents(entity: EntityHandle, object: Renderable): void {
-    this.world.addComponent(entity, { component: MeshFilter, data: {} }).unwrap();
-    if (object instanceof InstancedMesh)
-      this.world.addComponent(entity, { component: Instances, data: {} }).unwrap();
-    if (object instanceof Line)
-      this.world.addComponent(entity, { component: NativeLines, data: { width: 1 } }).unwrap();
-    if (object instanceof Points)
-      this.world.addComponent(entity, { component: NativePoints, data: { size: 1 } }).unwrap();
-    this.world.addComponent(entity, { component: MeshRenderer, data: {} }).unwrap();
-    this.world
-      .addComponent(entity, {
-        component: ShadowParticipation,
-        data: { cast: false, receive: false },
-      })
-      .unwrap();
+    this.add(entity, MeshFilter);
+    if (object instanceof InstancedMesh) this.add(entity, Instances);
+    if (object instanceof Line) this.add(entity, NativeLines, { width: 1 });
+    if (object instanceof Points) this.add(entity, NativePoints, { size: 1 });
+    this.add(entity, MeshRenderer);
+    this.add(entity, ShadowParticipation, { cast: false, receive: false });
   }
 
   private addLightComponents(entity: EntityHandle, object: Object3D): void {
     if (object instanceof DirectionalLight)
-      this.world
-        .addComponent(entity, {
-          component: NativeDirectionalLight,
-          data: { direction: [0, -1, 0], castShadow: false },
-        })
-        .unwrap();
-    if (object instanceof RectAreaLight)
-      this.world.addComponent(entity, { component: NativeRectAreaLight, data: {} }).unwrap();
-    if (object instanceof PointLight)
-      this.world.addComponent(entity, { component: NativePointLight, data: {} }).unwrap();
+      this.add(entity, NativeDirectionalLight, { direction: [0, -1, 0], castShadow: false });
+    if (object instanceof RectAreaLight) this.add(entity, NativeRectAreaLight);
+    if (object instanceof PointLight) this.add(entity, NativePointLight);
     if (object instanceof SpotLight)
-      this.world
-        .addComponent(entity, {
-          component: NativeSpotLight,
-          data: { direction: [0, -1, 0], castShadow: false },
-        })
-        .unwrap();
+      this.add(entity, NativeSpotLight, { direction: [0, -1, 0], castShadow: false });
   }
 
   private writeSceneLighting(
@@ -3582,40 +3562,44 @@ export class SceneProjection {
   ): void {
     const sceneEntity = this.nodes.get(scene)?.entity;
     if (sceneEntity === undefined) throw new Error('admitted scene missing its entity');
-    if (lighting.targetEnvironment !== undefined) {
-      this.ensure(sceneEntity, RenderTargetEnvironment);
-      this.write(sceneEntity, RenderTargetEnvironment, {
-        source: this.world.internSharedRef(
-          'RenderTargetEnvironmentSource',
-          lighting.targetEnvironment,
-        ),
-      });
-    } else this.removeIfPresent(sceneEntity, RenderTargetEnvironment);
-    this.ensure(sceneEntity, Skylight, { intensity: 0 });
-    this.write(sceneEntity, Skylight, {
-      ambientIrradiance: ambient.irradiance,
-      color: ambient.hemisphere?.sky ?? [1, 1, 1],
-      groundColor: ambient.hemisphere?.ground ?? [0, 0, 0],
-      equirect: lighting.lighting,
-      intensity:
-        hasLightingEnvironment(lighting) && scene instanceof Scene
-          ? scene.environmentIntensity
-          : ambient.hemisphere === undefined
-            ? 0
-            : 1,
-      rotation: lighting.lightingRotation,
-    });
-    if (lighting.background !== 0) {
-      this.ensure(sceneEntity, SkyboxBackground);
-      this.write(sceneEntity, SkyboxBackground, {
-        equirect: lighting.background,
-        rotation: lighting.backgroundRotation,
-      });
-    } else this.removeIfPresent(sceneEntity, SkyboxBackground);
-    if (lighting.fog !== undefined) {
-      this.ensure(sceneEntity, NativeFog);
-      this.write(sceneEntity, NativeFog, lighting.fog);
-    } else this.removeIfPresent(sceneEntity, NativeFog);
+    this.syncComponent(
+      sceneEntity,
+      RenderTargetEnvironment,
+      lighting.targetEnvironment !== undefined
+        ? {
+            source: this.world.internSharedRef(
+              'RenderTargetEnvironmentSource',
+              lighting.targetEnvironment,
+            ),
+          }
+        : undefined,
+    );
+    this.syncComponent(
+      sceneEntity,
+      Skylight,
+      {
+        ambientIrradiance: ambient.irradiance,
+        color: ambient.hemisphere?.sky ?? [1, 1, 1],
+        groundColor: ambient.hemisphere?.ground ?? [0, 0, 0],
+        equirect: lighting.lighting,
+        intensity:
+          hasLightingEnvironment(lighting) && scene instanceof Scene
+            ? scene.environmentIntensity
+            : ambient.hemisphere === undefined
+              ? 0
+              : 1,
+        rotation: lighting.lightingRotation,
+      },
+      { intensity: 0 },
+    );
+    this.syncComponent(
+      sceneEntity,
+      SkyboxBackground,
+      lighting.background !== 0
+        ? { equirect: lighting.background, rotation: lighting.backgroundRotation }
+        : undefined,
+    );
+    this.syncComponent(sceneEntity, NativeFog, lighting.fog);
   }
 
   private commitTransform(record: PoseRecord, transform: SourceTransform): void {
@@ -3718,19 +3702,23 @@ export class SceneProjection {
     }
   }
 
+  private despawnIfAlive(entity: EntityHandle): void {
+    if (this.world.componentsOf(entity).ok) this.world.despawn(entity).unwrap();
+  }
+
   private releaseNode(record: NodeRecord): void {
     releaseMeshCache(record);
     const source = record.sourcePose;
     this.poseOwners.delete(unpackSlot(source?.entity ?? record.entity));
-    if (source !== undefined && this.world.componentsOf(source.entity).ok)
-      this.world.despawn(source.entity).unwrap();
+    if (source !== undefined) this.despawnIfAlive(source.entity);
     this.nativeOwners?.delete(unpackSlot(record.entity));
     this.orderedDraws.delete(record.entity);
-    for (const joint of record.joints ?? []) this.nativeOwners?.delete(unpackSlot(joint));
     record.disposeSource?.();
-    for (const joint of record.joints ?? [])
-      if (this.world.componentsOf(joint).ok) this.world.despawn(joint).unwrap();
-    if (this.world.componentsOf(record.entity).ok) this.world.despawn(record.entity).unwrap();
+    for (const joint of record.joints ?? []) {
+      this.nativeOwners?.delete(unpackSlot(joint));
+      this.despawnIfAlive(joint);
+    }
+    this.despawnIfAlive(record.entity);
   }
 
   /**
@@ -3846,10 +3834,7 @@ export class SceneProjection {
     const layer =
       frame.lists.opaqueRanks.get(object) ?? frame.lists.transparentRanks.get(object) ?? 0;
     if (handle !== before?.mesh) this.write(entity, MeshFilter, { assetHandle: handle });
-    if (layer !== before?.layer) {
-      this.ensure(entity, Layer);
-      this.write(entity, Layer, { value: layer });
-    }
+    if (layer !== before?.layer) this.syncComponent(entity, Layer, { value: layer });
     if (
       before === undefined ||
       before.renderLayers !== renderLayers ||
@@ -3870,10 +3855,9 @@ export class SceneProjection {
       }
     }
     if (staysOrdinary) return;
-    if (plan.lineStyle !== undefined) {
-      this.ensure(entity, NativeLines, { width: 1 });
-      this.write(entity, NativeLines, plan.lineStyle);
-    } else if (!(object instanceof Line)) this.removeIfPresent(entity, NativeLines);
+    if (plan.lineStyle !== undefined)
+      this.syncComponent(entity, NativeLines, plan.lineStyle, { width: 1 });
+    else if (!(object instanceof Line)) this.removeIfPresent(entity, NativeLines);
     if (plan.pointStyle !== undefined) {
       this.write(entity, NativePoints, plan.pointStyle);
       const draw = frame.changes?.viewDraws.get(object);
@@ -3897,10 +3881,11 @@ export class SceneProjection {
     } else this.removeIfPresent(entity, Instances);
     if (plan.instanceValues !== undefined) record.instances = plan.instanceValues;
     this.writeSkin(object, record, plan.skin, !this.options.world || !!frame.changes);
-    if (plan.morphWeights !== undefined) {
-      this.ensure(entity, MorphWeights);
-      this.write(entity, MorphWeights, { weights: plan.morphWeights });
-    } else this.removeIfPresent(entity, MorphWeights);
+    this.syncComponent(
+      entity,
+      MorphWeights,
+      plan.morphWeights !== undefined ? { weights: plan.morphWeights } : undefined,
+    );
   }
 
   private writeSkin(
@@ -4005,13 +3990,32 @@ export class SceneProjection {
     record.jointVersion = undefined;
   }
 
+  private add<S extends ComponentSchema>(
+    entity: EntityHandle,
+    component: Component<string, S>,
+    data: Partial<InputShapeOf<S>> = {},
+  ): void {
+    this.world.addComponent(entity, { component, data }).unwrap();
+  }
+
   private ensure<S extends ComponentSchema>(
     entity: EntityHandle,
     component: Component<string, S>,
     data: Partial<InputShapeOf<S>> = {},
   ): void {
-    if (!this.world.hasComponent(entity, component))
-      this.world.addComponent(entity, { component, data }).unwrap();
+    if (!this.world.hasComponent(entity, component)) this.add(entity, component, data);
+  }
+
+  private syncComponent<S extends ComponentSchema>(
+    entity: EntityHandle,
+    component: Component<string, S>,
+    data: Partial<InputShapeOf<S>> | undefined,
+    init: Partial<InputShapeOf<S>> = {},
+  ): void {
+    if (data !== undefined) {
+      this.ensure(entity, component, init);
+      this.write(entity, component, data);
+    } else this.removeIfPresent(entity, component);
   }
 
   private removeIfPresent(entity: EntityHandle, component: Component): void {

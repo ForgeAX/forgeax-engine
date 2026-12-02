@@ -141,16 +141,7 @@ function packWaterMeshInstanceDraws(
   for (const { draw, offset } of entries) {
     bytes.set(draw.bytes, offset);
     bytes.set(draw.coverageBytes, offset + draw.bytes.byteLength);
-    const writes = transitionWrites?.get(draw);
-    if (writes === undefined || writes.length === 0) continue;
-    const data = new DataView(bytes.buffer, bytes.byteOffset + offset, draw.bytes.byteLength);
-    for (const write of writes)
-      data.setUint32(
-        write.instanceIndex * WATER_MESH_INSTANCE_STRIDE_BYTES +
-          WATER_MESH_INSTANCE_LAYOUT.offsets.transitionWaveIndexPlusOne,
-        write.bodyIndex + 1,
-        true,
-      );
+    applyTransitionWaveWrites(bytes, offset, draw.bytes.byteLength, transitionWrites?.get(draw));
   }
   const coverageByteLength = draws.reduce((sum, draw) => sum + draw.coverageBytes.byteLength, 0);
   const coverageBytes = new Uint8Array(coverageByteLength);
@@ -168,6 +159,28 @@ function packWaterMeshInstanceDraws(
     offsetAlignment: alignment,
     layout,
   });
+}
+
+function applyTransitionWaveWrites(
+  bytes: Uint8Array,
+  byteOffset: number,
+  byteLength: number,
+  writes: readonly WaterMeshTransitionWaveWrite[] | undefined,
+): void {
+  if (writes === undefined || writes.length === 0) return;
+  const data = new DataView(bytes.buffer, bytes.byteOffset + byteOffset, byteLength);
+  for (const write of writes)
+    data.setUint32(
+      write.instanceIndex * WATER_MESH_INSTANCE_STRIDE_BYTES +
+        WATER_MESH_INSTANCE_LAYOUT.offsets.transitionWaveIndexPlusOne,
+      write.bodyIndex + 1,
+      true,
+    );
+}
+
+function resolvePlanBody(plan: WaterWaveUploadPlan, guid: string) {
+  const bodyIndex = plan.bodyIndices.get(guid);
+  return { bodyIndex, body: bodyIndex === undefined ? undefined : plan.bodyData[bodyIndex] };
 }
 
 type WaterMeshTransitionWaveWrite = Readonly<{
@@ -199,8 +212,7 @@ function resolveTransitionWaveWrites(
         throw new RangeError(
           `WaterMesh draw ${draw.drawKey} has invalid or duplicate transition target metadata`,
         );
-      const bodyIndex = plan.bodyIndices.get(target.bodyGuid);
-      const body = bodyIndex === undefined ? undefined : plan.bodyData[bodyIndex];
+      const { bodyIndex, body } = resolvePlanBody(plan, target.bodyGuid);
       if (
         bodyIndex === undefined ||
         body === undefined ||
@@ -238,8 +250,7 @@ function resolveTransitionWaveWrites(
         true,
       ) >>> 4;
     if (target === undefined) continue;
-    const bodyIndex = plan.bodyIndices.get(target.bodyGuid);
-    const body = bodyIndex === undefined ? undefined : plan.bodyData[bodyIndex];
+    const { bodyIndex, body } = resolvePlanBody(plan, target.bodyGuid);
     if (
       bodyIndex === undefined ||
       body === undefined ||
@@ -249,8 +260,7 @@ function resolveTransitionWaveWrites(
         `WaterMesh draw ${draw.drawKey} transition height does not match target ${target.bodyGuid}`,
       );
     if (support !== 0) {
-      const sourceIndex = plan.bodyIndices.get(draw.bodyGuid);
-      const source = sourceIndex === undefined ? undefined : plan.bodyData[sourceIndex];
+      const { body: source } = resolvePlanBody(plan, draw.bodyGuid);
       const a = source?.heightSource,
         b = body.heightSource;
       if (
@@ -277,15 +287,12 @@ function resolveBorrowedTransitionWaveRows(
   validateWaterMeshInstanceDraw(draw);
   // Borrowed inputs keep the original detached-before-plan-read contract.
   const bytes = draw.bytes.slice();
-  const writes = resolveTransitionWaveWrites(draw, plan, bytes);
-  const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  for (const write of writes)
-    data.setUint32(
-      write.instanceIndex * WATER_MESH_INSTANCE_STRIDE_BYTES +
-        WATER_MESH_INSTANCE_LAYOUT.offsets.transitionWaveIndexPlusOne,
-      write.bodyIndex + 1,
-      true,
-    );
+  applyTransitionWaveWrites(
+    bytes,
+    0,
+    bytes.byteLength,
+    resolveTransitionWaveWrites(draw, plan, bytes),
+  );
   const layout = createWaterMeshLayoutReceipt(bytes, draw.coverageBytes);
   return Object.freeze({ ...draw, bytes, layout });
 }
@@ -497,129 +504,78 @@ export function uploadWaterMaterialFrame(
   device: Pick<RhiDevice, 'createBuffer' | 'destroyBuffer' | 'queue'>,
   upload: WaterMaterialFrameUpload,
 ): Result<WaterMaterialFrameGpuBuffers, RhiError> {
+  const specs: readonly (readonly [
+    keyof WaterMaterialFrameGpuBuffers,
+    string,
+    Uint8Array,
+    number,
+    number,
+  ])[] = [
+    [
+      'bodyDataBuffer',
+      'water-body-data',
+      upload.bodyData,
+      WATER_BODY_DATA_STRIDE_BYTES,
+      GPU_BUFFER_USAGE_STORAGE,
+    ],
+    ['waveDataBuffer', 'water-gerstner-waves', upload.waveData, 48, GPU_BUFFER_USAGE_STORAGE],
+    [
+      'drawDataBuffer',
+      'water-material-draw-data',
+      upload.drawData,
+      WATER_MATERIAL_DRAW_DATA_STRIDE_BYTES,
+      GPU_BUFFER_USAGE_UNIFORM,
+    ],
+    [
+      'waterInfoDescriptorBuffer',
+      'water-info-descriptors',
+      upload.waterInfoDescriptors,
+      WATER_MATERIAL_DRAW_DATA_STRIDE_BYTES,
+      GPU_BUFFER_USAGE_UNIFORM,
+    ],
+    [
+      'waterMeshInstanceBuffer',
+      'water-mesh-tile-instances',
+      upload.waterMeshInstances.bytes,
+      WATER_MESH_INSTANCE_STRIDE_BYTES,
+      GPU_BUFFER_USAGE_STORAGE,
+    ],
+    [
+      'bakedDescriptorBuffer',
+      'water-baked-descriptors',
+      upload.bakedDescriptors,
+      48,
+      GPU_BUFFER_USAGE_STORAGE,
+    ],
+    [
+      'bakedSamplesBuffer',
+      'water-baked-samples',
+      upload.bakedSamples,
+      16,
+      GPU_BUFFER_USAGE_STORAGE,
+    ],
+  ];
   const created: Buffer[] = [];
-  const allocate = (
-    label: string,
-    bytes: Uint8Array,
-    stride: number,
-    usage: number,
-  ): Result<Buffer, RhiError> => {
+  const buffers = {} as Record<keyof WaterMaterialFrameGpuBuffers, Buffer>;
+  const fail = (error: RhiError): Result<never, RhiError> => {
+    for (const buffer of created) device.destroyBuffer(buffer);
+    return err(error);
+  };
+  for (const [key, label, bytes, stride, usage] of specs) {
     const result = device.createBuffer({
       label,
       size: Math.max(stride, bytes.byteLength),
       usage: usage | GPU_BUFFER_USAGE_COPY_DST,
     });
-    if (!result.ok) return result;
+    if (!result.ok) return fail(result.error);
     created.push(result.value);
     if (bytes.byteLength > 0) {
       const written = device.queue.writeBuffer(result.value, 0, bytes);
-      if (!written.ok) return err(written.error);
+      if (!written.ok) return fail(written.error);
     }
-    return result;
-  };
-  const allocateWaterMaterialBuffers = () => {
-    const bodyData = allocate(
-      'water-body-data',
-      upload.bodyData,
-      WATER_BODY_DATA_STRIDE_BYTES,
-      GPU_BUFFER_USAGE_STORAGE,
-    );
-    const waveData = bodyData.ok
-      ? allocate('water-gerstner-waves', upload.waveData, 48, GPU_BUFFER_USAGE_STORAGE)
-      : bodyData;
-    const drawData = waveData.ok
-      ? allocate(
-          'water-material-draw-data',
-          upload.drawData,
-          WATER_MATERIAL_DRAW_DATA_STRIDE_BYTES,
-          GPU_BUFFER_USAGE_UNIFORM,
-        )
-      : waveData;
-    const waterInfo = drawData.ok
-      ? allocate(
-          'water-info-descriptors',
-          upload.waterInfoDescriptors,
-          WATER_MATERIAL_DRAW_DATA_STRIDE_BYTES,
-          GPU_BUFFER_USAGE_UNIFORM,
-        )
-      : drawData;
-    const waterMeshInstances = waterInfo.ok
-      ? allocate(
-          'water-mesh-tile-instances',
-          upload.waterMeshInstances.bytes,
-          WATER_MESH_INSTANCE_STRIDE_BYTES,
-          GPU_BUFFER_USAGE_STORAGE,
-        )
-      : waterInfo;
-    const bakedDescriptors = waterMeshInstances.ok
-      ? allocate('water-baked-descriptors', upload.bakedDescriptors, 48, GPU_BUFFER_USAGE_STORAGE)
-      : waterMeshInstances;
-    const bakedSamples = bakedDescriptors.ok
-      ? allocate('water-baked-samples', upload.bakedSamples, 16, GPU_BUFFER_USAGE_STORAGE)
-      : bakedDescriptors;
-    return {
-      bodyData,
-      waveData,
-      drawData,
-      waterInfo,
-      waterMeshInstances,
-      bakedDescriptors,
-      bakedSamples,
-    };
-  };
-  const {
-    bodyData,
-    waveData,
-    drawData,
-    waterInfo,
-    waterMeshInstances,
-    bakedDescriptors,
-    bakedSamples,
-  } = allocateWaterMaterialBuffers();
-  if (
-    !bodyData.ok ||
-    !waveData.ok ||
-    !drawData.ok ||
-    !waterInfo.ok ||
-    !waterMeshInstances.ok ||
-    !bakedDescriptors.ok ||
-    !bakedSamples.ok
-  ) {
-    for (const buffer of created) device.destroyBuffer(buffer);
-    const failure = !bodyData.ok
-      ? bodyData
-      : !waveData.ok
-        ? waveData
-        : !drawData.ok
-          ? drawData
-          : !waterInfo.ok
-            ? waterInfo
-            : !waterMeshInstances.ok
-              ? waterMeshInstances
-              : !bakedDescriptors.ok
-                ? bakedDescriptors
-                : bakedSamples;
-    if (failure.ok)
-      return err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'all Water material frame buffers allocate before publication',
-          hint: 'retry the frame after repairing the GPU resource allocation failure',
-        }),
-      );
-    return err(failure.error);
+    buffers[key] = result.value;
   }
-  return ok(
-    Object.freeze({
-      bodyDataBuffer: bodyData.value,
-      waveDataBuffer: waveData.value,
-      drawDataBuffer: drawData.value,
-      waterInfoDescriptorBuffer: waterInfo.value,
-      waterMeshInstanceBuffer: waterMeshInstances.value,
-      bakedDescriptorBuffer: bakedDescriptors.value,
-      bakedSamplesBuffer: bakedSamples.value,
-    }),
-  );
+  return ok(Object.freeze(buffers));
 }
 
 export interface WaterMaterialFrameBindingResources {
@@ -852,11 +808,10 @@ export function waterMaterialFrameBindGroupLayoutEntries(
   waterInfoAvailable = true,
 ): readonly BindGroupLayoutEntry[] {
   if (waterInfoFormat === undefined && waterMaterialEntryPointsUseWaterInfo(entryPoints))
-    throw new RhiError({
-      code: 'rhi-descriptor-invalid',
-      expected: 'a prepared WaterInfo format for the selected Water system resources',
-      hint: 'prepare the generation-qualified Water frame before requesting its layout',
-    });
+    throw RhiError.invalidDescriptor(
+      'a prepared WaterInfo format for the selected Water system resources',
+      'prepare the generation-qualified Water frame before requesting its layout',
+    );
   const binding = (index: number) => bindingBase + index;
   const entries: BindGroupLayoutEntry[] = [
     { binding: binding(0), visibility: 3, buffer: { type: 'read-only-storage' } },
@@ -928,9 +883,6 @@ export function waterMaterialFrameBindGroupLayoutEntries(
   );
 }
 
-export const WATER_MATERIAL_FRAME_BIND_GROUP_LAYOUT_ENTRIES: readonly BindGroupLayoutEntry[] =
-  waterMaterialFrameBindGroupLayoutEntries('rgba32float');
-
 export function requireWaterMaterialBakedSources(
   bindings: WaterMaterialFrameBindingResources,
   bodyIndices: readonly number[],
@@ -939,12 +891,10 @@ export function requireWaterMaterialBakedSources(
   if (!waterMaterialReadsBakedSource(inputs)) return;
   for (const bodyIndex of bodyIndices) {
     if (!isWaterBakedSourceAvailable(bindings.bakedDescriptorBytes, bodyIndex))
-      throw new RhiError({
-        code: 'rhi-not-available',
-        expected:
-          'an accepted Baked simulation grid for every Body sampled by the selected material',
-        hint: 'publish the current Body generation Baked grid before selecting the Baked material branch',
-      });
+      throw RhiError.unavailable(
+        'an accepted Baked simulation grid for every Body sampled by the selected material',
+        'publish the current Body generation Baked grid before selecting the Baked material branch',
+      );
   }
 }
 
@@ -1029,11 +979,10 @@ export function waterMaterialFrameBindGroupEntries(
   return required.map((entry) => {
     const value = entries.find((candidate) => candidate.binding === entry.binding);
     if (value === undefined)
-      throw new RhiError({
-        code: 'rhi-not-available',
-        expected: `published Water system binding ${entry.binding} required by the cooked entrypoint`,
-        hint: 'publish the real WaterInfo source or select an explicitly independent fixed/Baked material variant',
-      });
+      throw RhiError.unavailable(
+        `published Water system binding ${entry.binding} required by the cooked entrypoint`,
+        'publish the real WaterInfo source or select an explicitly independent fixed/Baked material variant',
+      );
     return value;
   });
 }
@@ -1131,22 +1080,11 @@ export function waterMaterialFrameDynamicOffsets(
     const offset =
       entry.binding === 4 ? offsets.waterInfo : entry.binding === 5 ? offsets.body : offsets.mesh;
     if (offset === undefined)
-      throw new RhiError({
-        code: 'rhi-not-available',
-        expected: 'a current dynamic offset for every reflected Water system binding',
-        hint: 'publish the real same-view WaterInfo descriptor before recording this material',
-      });
+      throw RhiError.unavailable(
+        'a current dynamic offset for every reflected Water system binding',
+        'publish the real same-view WaterInfo descriptor before recording this material',
+      );
     return [offset];
-  });
-}
-
-export function createWaterMaterialFrameBindGroupLayout(
-  device: Pick<RhiDevice, 'createBindGroupLayout'>,
-  waterInfoFormat: 'rgba16float' | 'rgba32float' = 'rgba32float',
-): Result<BindGroupLayout, RhiError> {
-  return device.createBindGroupLayout({
-    label: 'water-material-frame-layout',
-    entries: waterMaterialFrameBindGroupLayoutEntries(waterInfoFormat),
   });
 }
 
@@ -1187,11 +1125,10 @@ export function createWaterMaterialFrameBindings(
       )
     ) {
       return err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'same-generation water wave buffers, draw rows and WaterInfo descriptor',
-          hint: 'rebuild and publish one complete Water material frame before binding it',
-        }),
+        RhiError.invalidDescriptor(
+          'same-generation water wave buffers, draw rows and WaterInfo descriptor',
+          'rebuild and publish one complete Water material frame before binding it',
+        ),
       );
     }
     return undefined;
@@ -1213,12 +1150,10 @@ export function createWaterMaterialFrameBindings(
     )
   )
     return err(
-      new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected:
-          'WaterMesh buffer layout receipt matching the uploaded view records and dynamic bindings',
-        hint: 'rebuild the WaterMesh instance upload and layout receipt together',
-      }),
+      RhiError.invalidDescriptor(
+        'WaterMesh buffer layout receipt matching the uploaded view records and dynamic bindings',
+        'rebuild the WaterMesh instance upload and layout receipt together',
+      ),
     );
   const entries = waterMaterialFrameBindGroupEntries(resources);
   const result = device.createBindGroup({
@@ -1242,6 +1177,15 @@ export type WaterMaterialBindingError =
       readonly detail: Readonly<Record<string, unknown>>;
     };
 
+const bindingErr = (
+  code: WaterMaterialBindingError['code'],
+  expected: string,
+  detail: Readonly<Record<string, unknown>>,
+): Result<never, WaterMaterialBindingError> => err({ code, expected, detail });
+
+const isInvalidAlignedOffset = (offset: number | undefined, align: number): boolean =>
+  offset === undefined || !Number.isSafeInteger(offset) || offset < 0 || offset % align !== 0;
+
 export function waterMaterialBodyIndex(
   bindings: WaterMaterialFrameBindings,
   bodyGuid: string,
@@ -1257,11 +1201,11 @@ export function waterMaterialBodyIndex(
     bindings.viewIdentity !== expected.viewIdentity ||
     bindings.deviceGeneration !== expected.deviceGeneration ||
     bindings.frameGeneration !== expected.frameGeneration
-  ) {
-    return err({
-      code: 'water-material-binding-stale',
-      expected: 'wave/WaterInfo binding matching the current view, device and frame generations',
-      detail: {
+  )
+    return bindingErr(
+      'water-material-binding-stale',
+      'wave/WaterInfo binding matching the current view, device and frame generations',
+      {
         expected,
         actual: {
           viewIdentity: bindings.viewIdentity,
@@ -1269,39 +1213,37 @@ export function waterMaterialBodyIndex(
           frameGeneration: bindings.frameGeneration,
         },
       },
-    });
-  }
+    );
   const bodyIndex = bindings.bodyIndices.get(bodyGuid);
   if (bodyIndex === undefined)
-    return err({
-      code: 'water-material-binding-missing',
-      expected:
-        'generation-qualified WaterBody owner row in the submitted view WaveSet/WaterInfo closure',
-      detail: { bodyGuid, viewIdentity: bindings.viewIdentity },
-    });
+    return bindingErr(
+      'water-material-binding-missing',
+      'generation-qualified WaterBody owner row in the submitted view WaveSet/WaterInfo closure',
+      { bodyGuid, viewIdentity: bindings.viewIdentity },
+    );
   if (bindings.bodyZoneGenerations.get(bodyGuid) !== expected.zoneGeneration)
-    return err({
-      code: 'water-material-binding-stale',
-      expected: 'owner Zone generation matching the current water mesh draw',
-      detail: {
+    return bindingErr(
+      'water-material-binding-stale',
+      'owner Zone generation matching the current water mesh draw',
+      {
         bodyGuid,
         expectedZoneGeneration: expected.zoneGeneration,
         actualZoneGeneration: bindings.bodyZoneGenerations.get(bodyGuid),
       },
-    });
+    );
   if (
     expected.bodyGeneration !== undefined &&
     bindings.bodyGenerations.get(bodyGuid) !== expected.bodyGeneration
   )
-    return err({
-      code: 'water-material-binding-stale',
-      expected: 'owner body generation matching the current WaterMesh draw',
-      detail: {
+    return bindingErr(
+      'water-material-binding-stale',
+      'owner body generation matching the current WaterMesh draw',
+      {
         bodyGuid,
         expectedBodyGeneration: expected.bodyGeneration,
         actualBodyGeneration: bindings.bodyGenerations.get(bodyGuid),
       },
-    });
+    );
   return ok(bodyIndex);
 }
 
@@ -1325,6 +1267,122 @@ function selectWaterBodyBindings(
   return first;
 }
 
+function captureTransitionTargetIndices(
+  frameBindings: WaterMaterialFrameBindings,
+  transitionTargets: NonNullable<
+    ReturnType<WaterMaterialFrameBindings['waterMeshTransitionTargetsByDraw']['get']>
+  >,
+  waterMeshInstanceDynamicOffset: number,
+  expectedZoneGeneration: number,
+  drawKey: string | undefined,
+  sourceBodyIndices: number[],
+): Result<never, WaterMaterialBindingError> | undefined {
+  const meshWords = new DataView(
+    frameBindings.waterMeshInstanceBytes.buffer,
+    frameBindings.waterMeshInstanceBytes.byteOffset,
+    frameBindings.waterMeshInstanceBytes.byteLength,
+  );
+  for (const target of transitionTargets) {
+    const targetIndex = frameBindings.bodyIndices.get(target.bodyGuid);
+    const targetDataOffset =
+      targetIndex === undefined
+        ? undefined
+        : frameBindings.bodyIndexDynamicOffsets.get(target.bodyGuid);
+    const targetDescriptorOffset = frameBindings.waterInfoDescriptorDynamicOffsets.get(
+      target.bodyGuid,
+    );
+    const targetName = frameBindings.bodyTargetNames.get(target.bodyGuid);
+    if (
+      targetIndex === undefined ||
+      targetDataOffset === undefined ||
+      targetDescriptorOffset === undefined
+    )
+      return bindingErr(
+        'water-material-binding-missing',
+        'generation-qualified target WaterBody, WaveSet, and WaterInfo rows for transition draws',
+        { bodyGuid: target.bodyGuid, drawKey },
+      );
+    if (
+      frameBindings.bodyGenerations.get(target.bodyGuid) !== target.bodyGeneration ||
+      frameBindings.bodyZoneGenerations.get(target.bodyGuid) !== target.zoneGeneration ||
+      target.zoneGeneration !== expectedZoneGeneration ||
+      targetName !== frameBindings.waterInfoTargetName ||
+      frameBindings.bodyTargetFormats.get(target.bodyGuid) !== frameBindings.waterInfoFormat
+    )
+      return bindingErr(
+        'water-material-binding-stale',
+        'transition target WaveSet and WaterInfo target/format matching the owner draw Zone generation',
+        {
+          bodyGuid: target.bodyGuid,
+          drawKey,
+          targetName,
+          targetFormat: frameBindings.bodyTargetFormats.get(target.bodyGuid),
+          waterInfoTargetName: frameBindings.waterInfoTargetName,
+          waterInfoFormat: frameBindings.waterInfoFormat,
+        },
+      );
+    const encodedWaveIndex = meshWords.getUint32(
+      waterMeshInstanceDynamicOffset +
+        target.instanceIndex * WATER_MESH_INSTANCE_STRIDE_BYTES +
+        WATER_MESH_INSTANCE_LAYOUT.offsets.transitionWaveIndexPlusOne,
+      true,
+    );
+    if (encodedWaveIndex !== targetIndex + 1)
+      return bindingErr(
+        'water-material-binding-stale',
+        'transition record WaveParamIndex matching its generation-qualified target row',
+        { bodyGuid: target.bodyGuid, drawKey, encodedWaveIndex, targetIndex },
+      );
+    sourceBodyIndices.push(targetIndex);
+  }
+  return undefined;
+}
+
+function resolveWaterMaterialFrameBindings(
+  bindings: WaterMaterialFrameBindings | ReadonlyMap<string, WaterMaterialFrameBindings>,
+  bodyGuid: string,
+  targetName: string | undefined,
+  drawKey?: string,
+): Result<WaterMaterialFrameBindings, WaterMaterialBindingError> {
+  const frameBindings =
+    'bodyIndices' in bindings
+      ? bindings
+      : targetName !== undefined
+        ? bindings.get(targetName)
+        : selectWaterBodyBindings(bindings, bodyGuid, drawKey);
+  if (frameBindings === undefined)
+    return bindingErr(
+      'water-material-binding-missing',
+      'Water frame binding for the accepted Body source',
+      {
+        bodyGuid,
+        targetName,
+        availableTargets: 'bodyIndices' in bindings ? [] : [...bindings.keys()],
+      },
+    );
+  if (targetName !== undefined && frameBindings.waterInfoTargetName !== targetName)
+    return bindingErr(
+      'water-material-binding-stale',
+      'WaterInfo frame binding for the body target',
+      {
+        bodyGuid,
+        expectedTargetName: targetName,
+        actualTargetName: frameBindings.waterInfoTargetName,
+      },
+    );
+  if (targetName !== undefined && frameBindings.bodyTargetNames.get(bodyGuid) !== targetName)
+    return bindingErr(
+      'water-material-binding-stale',
+      'body target mapping from the accepted WaterInfo publication',
+      {
+        bodyGuid,
+        expectedTargetName: targetName,
+        actualTargetName: frameBindings.bodyTargetNames.get(bodyGuid),
+      },
+    );
+  return ok(frameBindings);
+}
+
 export function waterMaterialDrawBinding(
   bindings: WaterMaterialFrameBindings | ReadonlyMap<string, WaterMaterialFrameBindings>,
   bodyGuid: string,
@@ -1338,55 +1396,14 @@ export function waterMaterialDrawBinding(
   }>,
   drawKey?: string,
 ): Result<WaterMaterialDrawBinding, WaterMaterialBindingError> {
-  const frameBindings =
-    'bodyIndices' in bindings
-      ? bindings
-      : expected.targetName !== undefined
-        ? bindings.get(expected.targetName)
-        : selectWaterBodyBindings(bindings, bodyGuid, drawKey);
-  if (frameBindings === undefined)
-    return err({
-      code: 'water-material-binding-missing',
-      expected: 'Water frame binding for the accepted Body source',
-      detail: {
-        bodyGuid,
-        targetName: expected.targetName,
-        availableTargets: 'bodyIndices' in bindings ? [] : [...bindings.keys()],
-      },
-    });
-  const validateAcceptedWaterMaterialTarget = (
-    checkedBindings: WaterMaterialFrameBindings,
-  ): Result<never, WaterMaterialBindingError> | undefined => {
-    if (
-      expected.targetName !== undefined &&
-      checkedBindings.waterInfoTargetName !== expected.targetName
-    )
-      return err({
-        code: 'water-material-binding-stale',
-        expected: 'WaterInfo frame binding for the body target',
-        detail: {
-          bodyGuid,
-          expectedTargetName: expected.targetName,
-          actualTargetName: checkedBindings.waterInfoTargetName,
-        },
-      });
-    if (
-      expected.targetName !== undefined &&
-      checkedBindings.bodyTargetNames.get(bodyGuid) !== expected.targetName
-    )
-      return err({
-        code: 'water-material-binding-stale',
-        expected: 'body target mapping from the accepted WaterInfo publication',
-        detail: {
-          bodyGuid,
-          expectedTargetName: expected.targetName,
-          actualTargetName: checkedBindings.bodyTargetNames.get(bodyGuid),
-        },
-      });
-    return undefined;
-  };
-  const targetFailure = validateAcceptedWaterMaterialTarget(frameBindings);
-  if (targetFailure !== undefined) return targetFailure;
+  const resolvedBindings = resolveWaterMaterialFrameBindings(
+    bindings,
+    bodyGuid,
+    expected.targetName,
+    drawKey,
+  );
+  if (!resolvedBindings.ok) return resolvedBindings;
+  const frameBindings = resolvedBindings.value;
   const index = waterMaterialBodyIndex(frameBindings, bodyGuid, expected);
   if (!index.ok) return index;
   const sourceBodyIndices = [index.value];
@@ -1394,142 +1411,62 @@ export function waterMaterialDrawBinding(
   const waterInfoDynamicOffset = frameBindings.waterInfoDescriptorDynamicOffsets.get(bodyGuid);
   if (
     frameBindings.bodyTargetNames.has(bodyGuid) &&
-    (waterInfoDynamicOffset === undefined ||
-      !Number.isSafeInteger(waterInfoDynamicOffset) ||
-      waterInfoDynamicOffset < 0 ||
-      waterInfoDynamicOffset % WATER_MATERIAL_DRAW_DATA_STRIDE_BYTES !== 0)
-  ) {
-    return err({
-      code: 'water-material-binding-missing',
-      expected: `WaterInfo descriptor with ${WATER_MATERIAL_DRAW_DATA_STRIDE_BYTES}-byte aligned dynamic offsets`,
-      detail: { bodyGuid, waterInfoDynamicOffset },
-    });
-  }
+    isInvalidAlignedOffset(waterInfoDynamicOffset, WATER_MATERIAL_DRAW_DATA_STRIDE_BYTES)
+  )
+    return bindingErr(
+      'water-material-binding-missing',
+      `WaterInfo descriptor with ${WATER_MATERIAL_DRAW_DATA_STRIDE_BYTES}-byte aligned dynamic offsets`,
+      { bodyGuid, waterInfoDynamicOffset },
+    );
   if (
-    dynamicOffset === undefined ||
-    !Number.isSafeInteger(dynamicOffset) ||
-    dynamicOffset < 0 ||
-    dynamicOffset % WATER_MATERIAL_DRAW_DATA_STRIDE_BYTES !== 0
-  ) {
-    return err({
-      code: 'water-material-binding-missing',
-      expected: `body draw data with ${WATER_MATERIAL_DRAW_DATA_STRIDE_BYTES}-byte aligned dynamic offsets`,
-      detail: { bodyGuid, dynamicOffset },
-    });
-  }
-  const captureWaterMeshDrawBinding = (
-    frameBindings: WaterMaterialFrameBindings,
-    index: number,
-    dynamicOffset: number,
-  ): Result<WaterMaterialDrawBinding, WaterMaterialBindingError> => {
-    const waterMeshInstanceDynamicOffset =
-      drawKey === undefined ? 0 : frameBindings.waterMeshInstanceDynamicOffsets.get(drawKey);
-    if (
-      waterMeshInstanceDynamicOffset === undefined ||
-      !Number.isSafeInteger(waterMeshInstanceDynamicOffset) ||
-      waterMeshInstanceDynamicOffset < 0 ||
-      waterMeshInstanceDynamicOffset % frameBindings.waterMeshInstanceOffsetAlignment !== 0
-    )
-      return err({
-        code: 'water-material-binding-missing',
-        expected: `${frameBindings.waterMeshInstanceOffsetAlignment}-byte aligned WaterMesh storage range for this owner/bucket draw`,
-        detail: { bodyGuid, drawKey, waterMeshInstanceDynamicOffset },
-      });
-    const transitionTargets =
-      drawKey === undefined ? [] : frameBindings.waterMeshTransitionTargetsByDraw.get(drawKey);
-    if (transitionTargets === undefined)
-      return err({
-        code: 'water-material-binding-missing',
-        expected: 'transition WaveParam rows recorded for this WaterMesh draw',
-        detail: { bodyGuid, drawKey },
-      });
-    const meshWords = new DataView(
-      frameBindings.waterMeshInstanceBytes.buffer,
-      frameBindings.waterMeshInstanceBytes.byteOffset,
-      frameBindings.waterMeshInstanceBytes.byteLength,
+    isInvalidAlignedOffset(dynamicOffset, WATER_MATERIAL_DRAW_DATA_STRIDE_BYTES) ||
+    dynamicOffset === undefined
+  )
+    return bindingErr(
+      'water-material-binding-missing',
+      `body draw data with ${WATER_MATERIAL_DRAW_DATA_STRIDE_BYTES}-byte aligned dynamic offsets`,
+      { bodyGuid, dynamicOffset },
     );
-    const captureTransitionTargetIndices = (
-      frameBindings: WaterMaterialFrameBindings,
-      transitionTargets: NonNullable<
-        ReturnType<WaterMaterialFrameBindings['waterMeshTransitionTargetsByDraw']['get']>
-      >,
-      waterMeshInstanceDynamicOffset: number,
-    ): Result<never, WaterMaterialBindingError> | undefined => {
-      for (const target of transitionTargets) {
-        const targetIndex = frameBindings.bodyIndices.get(target.bodyGuid);
-        const targetDataOffset =
-          targetIndex === undefined
-            ? undefined
-            : frameBindings.bodyIndexDynamicOffsets.get(target.bodyGuid);
-        const targetDescriptorOffset = frameBindings.waterInfoDescriptorDynamicOffsets.get(
-          target.bodyGuid,
-        );
-        const targetName = frameBindings.bodyTargetNames.get(target.bodyGuid);
-        if (
-          targetIndex === undefined ||
-          targetDataOffset === undefined ||
-          targetDescriptorOffset === undefined
-        )
-          return err({
-            code: 'water-material-binding-missing',
-            expected:
-              'generation-qualified target WaterBody, WaveSet, and WaterInfo rows for transition draws',
-            detail: { bodyGuid: target.bodyGuid, drawKey },
-          });
-        if (
-          frameBindings.bodyGenerations.get(target.bodyGuid) !== target.bodyGeneration ||
-          frameBindings.bodyZoneGenerations.get(target.bodyGuid) !== target.zoneGeneration ||
-          target.zoneGeneration !== expected.zoneGeneration ||
-          targetName !== frameBindings.waterInfoTargetName ||
-          frameBindings.bodyTargetFormats.get(target.bodyGuid) !== frameBindings.waterInfoFormat
-        )
-          return err({
-            code: 'water-material-binding-stale',
-            expected:
-              'transition target WaveSet and WaterInfo target/format matching the owner draw Zone generation',
-            detail: {
-              bodyGuid: target.bodyGuid,
-              drawKey,
-              targetName,
-              targetFormat: frameBindings.bodyTargetFormats.get(target.bodyGuid),
-              waterInfoTargetName: frameBindings.waterInfoTargetName,
-              waterInfoFormat: frameBindings.waterInfoFormat,
-            },
-          });
-        const encodedWaveIndex = meshWords.getUint32(
-          waterMeshInstanceDynamicOffset +
-            target.instanceIndex * WATER_MESH_INSTANCE_STRIDE_BYTES +
-            WATER_MESH_INSTANCE_LAYOUT.offsets.transitionWaveIndexPlusOne,
-          true,
-        );
-        if (encodedWaveIndex !== targetIndex + 1)
-          return err({
-            code: 'water-material-binding-stale',
-            expected:
-              'transition record WaveParamIndex matching its generation-qualified target row',
-            detail: { bodyGuid: target.bodyGuid, drawKey, encodedWaveIndex, targetIndex },
-          });
-        sourceBodyIndices.push(targetIndex);
-      }
-      return undefined;
-    };
-    const transitionFailure = captureTransitionTargetIndices(
-      frameBindings,
-      transitionTargets,
+  const waterMeshInstanceDynamicOffset =
+    drawKey === undefined ? 0 : frameBindings.waterMeshInstanceDynamicOffsets.get(drawKey);
+  if (
+    isInvalidAlignedOffset(
       waterMeshInstanceDynamicOffset,
+      frameBindings.waterMeshInstanceOffsetAlignment,
+    ) ||
+    waterMeshInstanceDynamicOffset === undefined
+  )
+    return bindingErr(
+      'water-material-binding-missing',
+      `${frameBindings.waterMeshInstanceOffsetAlignment}-byte aligned WaterMesh storage range for this owner/bucket draw`,
+      { bodyGuid, drawKey, waterMeshInstanceDynamicOffset },
     );
-    if (transitionFailure !== undefined) return transitionFailure;
-    return ok(
-      Object.freeze({
-        bodyIndex: index,
-        sourceBodyIndices: Object.freeze(sourceBodyIndices),
-        ...(waterInfoDynamicOffset === undefined ? {} : { waterInfoDynamicOffset }),
-        dynamicOffset,
-        waterMeshInstanceDynamicOffset,
-        frameBindings,
-        bindGroup: frameBindings.bindGroup,
-      }),
+  const transitionTargets =
+    drawKey === undefined ? [] : frameBindings.waterMeshTransitionTargetsByDraw.get(drawKey);
+  if (transitionTargets === undefined)
+    return bindingErr(
+      'water-material-binding-missing',
+      'transition WaveParam rows recorded for this WaterMesh draw',
+      { bodyGuid, drawKey },
     );
-  };
-  return captureWaterMeshDrawBinding(frameBindings, index.value, dynamicOffset);
+  const transitionFailure = captureTransitionTargetIndices(
+    frameBindings,
+    transitionTargets,
+    waterMeshInstanceDynamicOffset,
+    expected.zoneGeneration,
+    drawKey,
+    sourceBodyIndices,
+  );
+  if (transitionFailure !== undefined) return transitionFailure;
+  return ok(
+    Object.freeze({
+      bodyIndex: index.value,
+      sourceBodyIndices: Object.freeze(sourceBodyIndices),
+      ...(waterInfoDynamicOffset === undefined ? {} : { waterInfoDynamicOffset }),
+      dynamicOffset,
+      waterMeshInstanceDynamicOffset,
+      frameBindings,
+      bindGroup: frameBindings.bindGroup,
+    }),
+  );
 }

@@ -370,7 +370,8 @@ export const ASSEMBLY_ROWS: readonly FalsifierRow[] = [
     },
   },
   {
-    check: 'Model.validateShutLines',
+    check: 'Model.validate',
+    variant: 'shutLines',
     expect: 'shut-line',
     pass: () => {
       const v = seam().validate({ shutLines: { table: [seamRow] } });
@@ -404,7 +405,8 @@ export const ASSEMBLY_ROWS: readonly FalsifierRow[] = [
     expect: 'layout-continuity',
   },
   {
-    check: 'Model.validateLayouts',
+    check: 'Model.validate',
+    variant: 'layouts',
     pass: () => {
       const m = model();
       m.patchLayout(layoutSpec('G1'));

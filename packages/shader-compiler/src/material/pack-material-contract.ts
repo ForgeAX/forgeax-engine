@@ -20,6 +20,23 @@ export function supportsMaterialViewClipping(module: string): boolean {
   );
 }
 
+/**
+ * Forward colour programs of the Standard root can trace reflections inline. The
+ * capabilities are those the permutation rules admit for FORWARD_INLINE_SSR (extended
+ * lighting); the visible-surface ABI has its own outputs and never combines with it.
+ */
+export function supportsMaterialInlineReflection(pass: MaterialCookedPass): boolean {
+  return (
+    isStandardRootModule(pass.module) &&
+    pass.context.pass === 'forward' &&
+    pass.context.pipeline === 'forward' &&
+    pass.context.visibleSurface !== true &&
+    (pass.context.capability === 'storage-buffer' ||
+      pass.context.capability === 'storage-buffer-atmosphere') &&
+    (pass.context.geometry === 'mesh' || pass.context.geometry === 'skinned')
+  );
+}
+
 export function supportsMaterialLodCoverage(
   pass: MaterialCookedPass,
   sceneIndexAvailable = pass.sceneCompile !== undefined,

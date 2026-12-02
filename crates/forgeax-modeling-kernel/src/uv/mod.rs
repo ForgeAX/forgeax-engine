@@ -2,13 +2,20 @@
 //! (sparse Jacobi-preconditioned Conjugate Gradient solver in pure Rust), and
 //! skyline UV atlas packing with exact texel padding.
 
+pub mod chart_full;
+pub mod fxem;
 pub mod ops;
+pub mod pack_full;
+pub mod slim_full;
+pub mod sparse_full;
+pub mod straighten_full;
+pub mod unwrap_full;
 
 use std::collections::{HashMap, HashSet};
 
 use crate::error::KernelError;
 use crate::mesh::geom::{
-    add, cross, dot, face_area, face_centroid, face_normal, length, normalize, scale, sub, Vec3,
+    add, cross, dot, face_area, face_normal, length, newell, normalize, scale, sub, Vec3,
 };
 use crate::mesh::{CornerChannelKind, EditMesh, EDGE_SEAM, EDGE_SHARP, NONE};
 
@@ -48,8 +55,139 @@ impl SeamSource {
     }
 }
 
-/// Write UVs by projecting positions (`box`, `planar`, `cylinder`), matching
-/// `@forgeax/engine-modeling`'s `projectUv` verbatim.
+pub struct UvProjection {
+    mode: ProjectionMode,
+    axis: usize,
+    scale: f64,
+}
+
+impl UvProjection {
+    pub fn new(mode: ProjectionMode, axis: u8, scale: f64) -> Result<Self, KernelError> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(KernelError::invalid_value(
+                "scale",
+                "scale must be finite and > 0",
+            ));
+        }
+        if axis > 2 {
+            return Err(KernelError::invalid_value(
+                "axis",
+                "axis must be 0, 1, or 2",
+            ));
+        }
+        Ok(Self {
+            mode,
+            axis: axis as usize,
+            scale,
+        })
+    }
+
+    /// Project one polygon and report near-zero unscaled UV area when requested.
+    pub fn project_loop(
+        &self,
+        points: &[Vec3],
+        tolerance: Option<f64>,
+        mut write: impl FnMut(usize, [f32; 2]),
+    ) -> bool {
+        let normal = normalize(newell(points));
+        let k = self.axis;
+        let uvs: Vec<[f64; 2]> = if self.mode == ProjectionMode::Cylinder
+            && normal[k].abs() < std::f64::consts::FRAC_1_SQRT_2
+        {
+            let u = (k + 2) % 3;
+            let w = (k + 1) % 3;
+            let center = points.iter().copied().fold([0.0; 3], add);
+            let inv_count = 1.0 / points.len() as f64;
+            let angle = projection_atan2(center[u] * inv_count, center[w] * inv_count);
+            let radius = points
+                .iter()
+                .map(|p| (p[u] * p[u] + p[w] * p[w]).sqrt())
+                .sum::<f64>()
+                / points.len() as f64;
+            points
+                .iter()
+                .map(|p| {
+                    let mut relative = projection_atan2(p[u], p[w]);
+                    while relative - angle > std::f64::consts::PI {
+                        relative -= std::f64::consts::TAU;
+                    }
+                    while angle - relative > std::f64::consts::PI {
+                        relative += std::f64::consts::TAU;
+                    }
+                    [relative * radius, p[k]]
+                })
+                .collect()
+        } else {
+            let dominant = if self.mode != ProjectionMode::Box {
+                k
+            } else if normal[0].abs() >= normal[1].abs() && normal[0].abs() >= normal[2].abs() {
+                0
+            } else if normal[1].abs() >= normal[2].abs() {
+                1
+            } else {
+                2
+            };
+            let sign = if self.mode == ProjectionMode::Box && normal[dominant] < 0.0 {
+                -1.0
+            } else {
+                1.0
+            };
+            points
+                .iter()
+                .map(|p| match dominant {
+                    0 => [-sign * p[2], p[1]],
+                    1 => [p[0], -sign * p[2]],
+                    _ => [sign * p[0], p[1]],
+                })
+                .collect()
+        };
+
+        for (i, uv) in uvs.iter().enumerate() {
+            write(
+                i,
+                [(uv[0] / self.scale) as f32, (uv[1] / self.scale) as f32],
+            );
+        }
+        let Some(tolerance) = tolerance else {
+            return false;
+        };
+        let area: f64 = uvs
+            .iter()
+            .zip(uvs.iter().cycle().skip(1))
+            .map(|(a, b)| a[0] * b[1] - b[0] * a[1])
+            .sum();
+        area.abs() / 2.0 <= tolerance * tolerance
+    }
+
+    /// Same projection for meshes that already live in the kernel.
+    pub fn project_mesh(
+        &self,
+        mesh: &mut EditMesh,
+        faces: &[i32],
+        channel: CornerChannelKind,
+        tolerance: Option<f64>,
+    ) -> usize {
+        let mut flat = 0;
+        for &face in faces {
+            if !mesh.is_face_alive(face) {
+                continue;
+            }
+            let halves = mesh.face_halves(face);
+            let points: Vec<Vec3> = halves
+                .iter()
+                .map(|&h| mesh.position(mesh.h_vert[h as usize]))
+                .collect();
+            if self.project_loop(&points, tolerance, |i, uv| {
+                mesh.set_corner(channel, halves[i], &uv)
+            }) {
+                flat += 1;
+            }
+        }
+        flat
+    }
+}
+
+/// Write UVs by projecting positions in the editable mesh.
 pub fn project_uv(
     mesh: &mut EditMesh,
     faces: &[i32],
@@ -58,90 +196,108 @@ pub fn project_uv(
     scale: f64,
     channel: CornerChannelKind,
 ) -> Result<usize, KernelError> {
-    if !scale.is_finite() || scale <= 0.0 {
-        return Err(KernelError::invalid_value(
-            "scale",
-            "scale must be finite and > 0",
-        ));
-    }
-    if axis > 2 {
-        return Err(KernelError::invalid_value(
-            "axis",
-            "axis must be 0, 1, or 2",
-        ));
-    }
-    let k0 = axis as usize;
-    let ku = (k0 + 2) % 3;
-    let kw = (k0 + 1) % 3;
-    let inv_scale = 1.0 / scale;
-
-    for &f in faces {
-        if !mesh.is_face_alive(f) {
-            continue;
-        }
-        let n = face_normal(mesh, f);
-        let halves = mesh.face_halves(f);
-        let points: Vec<Vec3> = halves
-            .iter()
-            .map(|&h| mesh.position(mesh.h_vert[h as usize]))
-            .collect();
-
-        let uvs: Vec<[f64; 2]> =
-            if mode == ProjectionMode::Cylinder && n[k0].abs() < std::f64::consts::FRAC_1_SQRT_2 {
-                let centroid = face_centroid(mesh, f);
-                let center = centroid[ku].atan2(centroid[kw]);
-                let radius =
-                    points.iter().map(|p| p[ku].hypot(p[kw])).sum::<f64>() / (points.len() as f64);
-                points
-                    .iter()
-                    .map(|p| {
-                        let mut angle = p[ku].atan2(p[kw]);
-                        while angle - center > std::f64::consts::PI {
-                            angle -= 2.0 * std::f64::consts::PI;
-                        }
-                        while center - angle > std::f64::consts::PI {
-                            angle += 2.0 * std::f64::consts::PI;
-                        }
-                        [angle * radius, p[k0]]
-                    })
-                    .collect()
-            } else {
-                let k = if mode != ProjectionMode::Box {
-                    k0
-                } else if n[0].abs() >= n[1].abs() && n[0].abs() >= n[2].abs() {
-                    0
-                } else if n[1].abs() >= n[2].abs() {
-                    1
-                } else {
-                    2
-                };
-                let sign = if mode == ProjectionMode::Box && n[k] < 0.0 {
-                    -1.0
-                } else {
-                    1.0
-                };
-                points
-                    .iter()
-                    .map(|p| match k {
-                        0 => [-sign * p[2], p[1]],
-                        1 => [p[0], -sign * p[2]],
-                        _ => [sign * p[0], p[1]],
-                    })
-                    .collect()
-            };
-
-        for (i, &h) in halves.iter().enumerate() {
-            mesh.set_corner(
-                channel,
-                h,
-                &[
-                    (uvs[i][0] * inv_scale) as f32,
-                    (uvs[i][1] * inv_scale) as f32,
-                ],
-            );
-        }
-    }
+    let projection = UvProjection::new(mode, axis, scale)?;
+    projection.project_mesh(mesh, faces, channel, None);
     Ok(faces.len())
+}
+
+// The same IEEE-only fdlibm approximation used by the authoring geometry math.
+fn projection_atan(input: f64) -> f64 {
+    const HI: [f64; 4] = [
+        0.4636476090008061,
+        0.7853981633974483,
+        0.982793723247329,
+        1.5707963267948966,
+    ];
+    const LO: [f64; 4] = [
+        2.2698777452961687e-17,
+        3.061616997868383e-17,
+        1.3903311031230998e-17,
+        6.123233995736766e-17,
+    ];
+    const AT: [f64; 11] = [
+        0.3333333333333293,
+        -0.19999999999876483,
+        0.14285714272503466,
+        -0.11111110405462356,
+        0.09090887133436507,
+        -0.0769187620504483,
+        0.06661073137387531,
+        -0.058335701337905735,
+        0.049768779946159324,
+        -0.036531572744216916,
+        0.016285820115365782,
+    ];
+    let abs = input.abs();
+    if abs >= 7.378697629483821e19 {
+        return (HI[3] + LO[3]).copysign(input);
+    }
+    if abs < 7.450580596923828e-9 {
+        return input;
+    }
+    let (period, x) = if abs < 0.4375 {
+        (None, abs)
+    } else if abs < 0.6875 {
+        (Some(0), (2.0 * abs - 1.0) / (2.0 + abs))
+    } else if abs < 1.1875 {
+        (Some(1), (abs - 1.0) / (abs + 1.0))
+    } else if abs < 2.4375 {
+        (Some(2), (abs - 1.5) / (1.0 + 1.5 * abs))
+    } else {
+        (Some(3), -1.0 / abs)
+    };
+    let z = x * x;
+    let w = z * z;
+    let s1 = z * (AT[0] + w * (AT[2] + w * (AT[4] + w * (AT[6] + w * (AT[8] + w * AT[10])))));
+    let s2 = w * (AT[1] + w * (AT[3] + w * (AT[5] + w * (AT[7] + w * AT[9]))));
+    let result = match period {
+        Some(i) => HI[i] - (x * (s1 + s2) - LO[i] - x),
+        None => x - x * (s1 + s2),
+    };
+    result.copysign(input)
+}
+
+fn projection_atan2(y: f64, x: f64) -> f64 {
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+    const PI_LO: f64 = 1.2246467991473532e-16;
+    if x.is_nan() || y.is_nan() {
+        return f64::NAN;
+    }
+    if y == 0.0 {
+        return if x.is_sign_negative() {
+            PI.copysign(y)
+        } else {
+            y
+        };
+    }
+    if x == 0.0 {
+        return FRAC_PI_2.copysign(y);
+    }
+    if x.is_infinite() {
+        let angle = if y.is_infinite() {
+            if x < 0.0 {
+                3.0 * FRAC_PI_4
+            } else {
+                FRAC_PI_4
+            }
+        } else if x < 0.0 {
+            PI
+        } else {
+            0.0
+        };
+        return angle.copysign(y);
+    }
+    if y.is_infinite() {
+        return FRAC_PI_2.copysign(y);
+    }
+    let z = projection_atan((y / x).abs());
+    if x > 0.0 {
+        z.copysign(y)
+    } else if y > 0.0 {
+        PI - (z - PI_LO)
+    } else {
+        z - PI_LO - PI
+    }
 }
 
 // ---- LSCM Conformal Unwrap ----------------------------------------------------------------
@@ -473,8 +629,42 @@ pub fn unwrap_uv_lscm(
         SeamSource::Sharp => EDGE_SEAM | EDGE_SHARP,
     };
     let islands = extract_seam_islands(mesh, faces, mask);
+    let mut cursor = 0.0;
     for island in &islands {
         unwrap_island_lscm(mesh, island, channel, 1e-9, 2000)?;
+        let mut area_3d = 0.0;
+        let mut area_uv = 0.0;
+        let mut min = [f64::INFINITY; 2];
+        let mut max_u = f64::NEG_INFINITY;
+        for &f in island {
+            area_3d += crate::mesh::geom::face_area(mesh, f);
+            let halves = mesh.face_halves(f);
+            for (&h, &next) in halves.iter().zip(halves.iter().cycle().skip(1)) {
+                let a = mesh.corner(channel, h).unwrap();
+                let b = mesh.corner(channel, next).unwrap();
+                min[0] = min[0].min(a[0] as f64);
+                min[1] = min[1].min(a[1] as f64);
+                max_u = max_u.max(a[0] as f64);
+                area_uv += (a[0] as f64) * (b[1] as f64) - (a[1] as f64) * (b[0] as f64);
+            }
+        }
+        if !(area_uv.abs() > 0.0 && area_3d > 0.0) {
+            return Err(KernelError::degenerate(
+                "uv",
+                "unwrapped island has nonzero area",
+            ));
+        }
+        let scale = (2.0 * area_3d / area_uv.abs()).sqrt();
+        for &f in island {
+            for h in mesh.face_halves(f) {
+                let uv = mesh.corner(channel, h).unwrap();
+                let u = cursor + ((uv[0] as f64) - min[0]) * scale;
+                let v = ((uv[1] as f64) - min[1]) * scale;
+                mesh.set_corner(channel, h, &[u as f32, v as f32]);
+            }
+        }
+        let width = (max_u - min[0]) * scale;
+        cursor += width + 0.05 * width.max(area_3d.sqrt());
     }
     Ok(islands.len())
 }

@@ -1,5 +1,6 @@
 import { ok, type Result } from '@forgeax/engine-types';
 import type { ModelingError } from '../errors';
+import { containsPoint as insideProjected } from '../polygon2d';
 import { brepFail } from './types';
 import { cross3, dist3, dot3, len3, type P2, type P3, sub3 } from './vec';
 
@@ -28,21 +29,6 @@ function signedArea(poly: readonly P3[], origin: P3, normal: P3): number {
     s += dot3(normal, cross3(p, q));
   }
   return s / 2;
-}
-
-/** 2D point-in-polygon by ray parity, in the plane spanned by `u` and `v` through `origin`. */
-function insideProjected(poly: readonly P2[], p: P2): boolean {
-  let inside = false;
-  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-    const a = poly[i] as P2;
-    const b = poly[j] as P2;
-    if (
-      a[1] > p[1] !== b[1] > p[1] &&
-      p[0] < ((b[0] - a[0]) * (p[1] - a[1])) / (b[1] - a[1]) + a[0]
-    )
-      inside = !inside;
-  }
-  return inside;
 }
 
 /**

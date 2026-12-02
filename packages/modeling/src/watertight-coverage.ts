@@ -1,9 +1,11 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { refineSoup, type Soup, sampleDistances, surfaceSampleAreas } from './compute/mesh-query';
-import { type ModelingError, modelingError } from './errors';
+import { invalidArgument, type ModelingError, modelingError } from './errors';
+import { sourceTriangles } from './face-triangles';
 import { decodeSnapshot } from './fxem';
-import { add, cross, dot, length, newell, scale, sub, type Tuple3, triangulateLoop } from './geom';
+import { add, cross, dot, facePoints, length, newell, scale, sub, type Tuple3 } from './geom';
 import { type EditMesh, FACE_EDGE_ROUND } from './mesh';
+import { faceVertexSet } from './mesh-topology';
 import type { Model } from './model';
 import type { Issue } from './report';
 import { DTS_ZONES, type DtsRow } from './shut-lines';
@@ -91,25 +93,6 @@ function point(p: ArrayLike<number>, i: number): Tuple3 {
   return [p[i * 3] as number, p[i * 3 + 1] as number, p[i * 3 + 2] as number];
 }
 
-function meshSoup(mesh: EditMesh, faces: readonly number[]): { soup: Soup; face: Int32Array } {
-  const corners: number[] = [];
-  const face: number[] = [];
-  for (const f of faces) {
-    const vs = mesh.faceVertices(f);
-    const local =
-      triangulateLoop(vs.map((v) => mesh.position(v))) ??
-      vs.slice(2).flatMap((_, i) => [0, i + 1, i + 2]);
-    for (let k = 0; k < local.length; k += 3) {
-      for (let j = 0; j < 3; j++) corners.push(vs[local[k + j] as number] as number);
-      face.push(f);
-    }
-  }
-  return {
-    soup: { points: mesh.pos, corners: Int32Array.from(corners) },
-    face: Int32Array.from(face),
-  };
-}
-
 function budget(spacing: number): ModelingError {
   return modelingError(
     'model-work-budget',
@@ -125,7 +108,7 @@ function referenceSoup(
 ): Result<Soup, ModelingError> {
   const mesh = surface instanceof Uint8Array ? decodeSnapshot(surface) : ok(surface.editMesh);
   if (!mesh.ok) return err(mesh.error);
-  const { soup } = meshSoup(mesh.value, mesh.value.faces());
+  const soup = sourceTriangles(mesh.value, mesh.value.faces());
   let triangles = 0;
   for (let t = 0; t < soup.corners.length / 3; t++) {
     let longest = 0;
@@ -187,17 +170,13 @@ export function checkCoverage(
     ['spacing', spacing],
   ] as const)
     if (!(Number.isFinite(value) && value > 0))
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          `watertight.reference.${name} is a positive number of meters`,
-          { [name]: value },
-        ),
-      );
+      return invalidArgument(`watertight.reference.${name} is a positive number of meters`, {
+        [name]: value,
+      });
   const ref = referenceSoup(reference.surface, spacing);
   if (!ref.ok) return err(ref.error);
-  const model = meshSoup(mesh, skin);
-  const sampled = sampleDistances(ref.value, model.soup);
+  const model = sourceTriangles(mesh, skin);
+  const sampled = sampleDistances(ref.value, model);
   const weight = surfaceSampleAreas(ref.value.points, ref.value.corners);
   const n = sampled.samples.length;
   const distance = Float64Array.from(sampled.distance, (d) =>
@@ -504,7 +483,7 @@ class BoundaryIndex {
     let out = this.normals.get(i);
     if (out !== undefined) return out;
     const e = this.edges[i] as CoverageEdge;
-    const ring = mesh.faceVertices(e.face).map((v) => mesh.position(v));
+    const ring = facePoints(mesh, e.face);
     const across = cross(sub(e.to, e.from), newell(ring));
     const centre = ring
       .reduce<Tuple3>((s, p) => [s[0] + p[0], s[1] + p[1], s[2] + p[2]], [0, 0, 0])
@@ -562,7 +541,7 @@ class RoundWidths {
         inside.add(g);
         region.push(g);
       }
-    const vertices = new Set(region.flatMap((g) => mesh.faceVertices(g)));
+    const vertices = faceVertexSet(mesh, region);
     let width = 0;
     for (const v of vertices) {
       const hit = this.boundary.nearest(mesh.position(v), this.radius);

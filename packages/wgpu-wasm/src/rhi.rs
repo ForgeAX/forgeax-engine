@@ -374,6 +374,7 @@ pub struct RhiWgpuAdapter {
 
 #[wasm_bindgen]
 pub struct RhiWgpuDevice {
+    requested_features: wgpu::Features,
     loss: std::rc::Rc<RefCell<DeviceLossState>>,
     #[cfg(target_arch = "wasm32")]
     context_loss_listener: RefCell<Option<ContextLossListener>>,
@@ -737,6 +738,25 @@ fn parse_requested_features(names: &[String]) -> Result<wgpu::Features, String> 
         })
 }
 
+// The GLES HAL exposes packed HDR through per-format capabilities. Report the
+// WebGPU feature only when the adapter supplies its full attachment contract.
+fn packed_hdr_format_supported(adapter: &wgpu::Adapter) -> bool {
+    use wgpu::{Features, TextureFormatFeatureFlags as Flags, TextureUsages as Usage};
+    if adapter.get_info().backend != wgpu::Backend::Gl
+        || !adapter
+            .features()
+            .contains(Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+    {
+        return false;
+    }
+    let caps = adapter.get_texture_format_features(wgpu::TextureFormat::Rg11b10Ufloat);
+    caps.allowed_usages.contains(
+        Usage::RENDER_ATTACHMENT | Usage::TEXTURE_BINDING | Usage::COPY_SRC | Usage::COPY_DST,
+    ) && caps.flags.contains(
+        Flags::FILTERABLE | Flags::BLENDABLE | Flags::MULTISAMPLE_X4 | Flags::MULTISAMPLE_RESOLVE,
+    )
+}
+
 // ============================================================================
 // RhiWgpuAdapter
 // ============================================================================
@@ -745,7 +765,13 @@ fn parse_requested_features(names: &[String]) -> Result<wgpu::Features, String> 
 impl RhiWgpuAdapter {
     #[wasm_bindgen(getter)]
     pub fn features(&self) -> js_sys::Set {
-        feature_names(self.inner.features())
+        let mut features = self.inner.features();
+        if !features.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
+            && packed_hdr_format_supported(&self.inner)
+        {
+            features.insert(wgpu::Features::RG11B10UFLOAT_RENDERABLE);
+        }
+        feature_names(features)
     }
 
     #[wasm_bindgen(js_name = requestDevice, catch)]
@@ -763,9 +789,20 @@ impl RhiWgpuAdapter {
         };
         let required_features = parse_requested_features(&request.required_features)
             .map_err(|name| JsValue::from_str(&format!("unsupported feature: {name}")))?;
+        let mut native_features = required_features;
+        if required_features.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
+            && !self
+                .inner
+                .features()
+                .contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
+            && packed_hdr_format_supported(&self.inner)
+        {
+            native_features.remove(wgpu::Features::RG11B10UFLOAT_RENDERABLE);
+            native_features.insert(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+        }
         let desc = wgpu::DeviceDescriptor {
             label: None,
-            required_features,
+            required_features: native_features,
             // Keep downlevel resource requirements, but admit presentation
             // extents from the real adapter (e.g. DPR3 2532×1170 canvases).
             required_limits: wgpu::Limits::downlevel_webgl2_defaults()
@@ -825,6 +862,7 @@ impl RhiWgpuAdapter {
             .flags
             .contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS);
         Ok(RhiWgpuDevice {
+            requested_features: required_features,
             loss,
             #[cfg(target_arch = "wasm32")]
             context_loss_listener,
@@ -843,7 +881,7 @@ impl RhiWgpuAdapter {
 impl RhiWgpuDevice {
     #[wasm_bindgen(getter)]
     pub fn features(&self) -> js_sys::Set {
-        feature_names(self.inner.features())
+        feature_names(self.requested_features)
     }
 
     #[wasm_bindgen(getter, js_name = forgeaxToken)]

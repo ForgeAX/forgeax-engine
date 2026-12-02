@@ -98,8 +98,41 @@ export type RhiDebugError = {
   [C in RhiDebugErrorCode]: RhiDebugErrorFor<C>;
 }[RhiDebugErrorCode];
 
-const VERSION_HINT =
-  'use the source revision/tool that produced this tape, or capture again on the current revision';
+const EXPECTED_CAPTURE = 'a capture capability that can complete one bounded frame';
+const EXPECTED_TAPE = 'a valid v7 RHI debug tape';
+const EXPECTED_REPLAY = 'a fresh replay session with a valid workIndex';
+const EXPECTED_READBACK = 'a supported readback target';
+
+const EXPECTED_BY_CODE: Readonly<Record<RhiDebugErrorCode, string>> = {
+  'capture-unavailable': EXPECTED_CAPTURE,
+  'capture-busy': EXPECTED_CAPTURE,
+  'capture-snapshot-failed': EXPECTED_CAPTURE,
+  'capture-timeout': EXPECTED_CAPTURE,
+  'tape-invalid': EXPECTED_TAPE,
+  'tape-version-unsupported': EXPECTED_TAPE,
+  'replay-capability-mismatch': EXPECTED_REPLAY,
+  'replay-event-failed': EXPECTED_REPLAY,
+  'replay-position-invalid': EXPECTED_REPLAY,
+  'readback-failed': EXPECTED_READBACK,
+  'readback-unsupported': EXPECTED_READBACK,
+};
+
+const HINT_BY_CODE: Readonly<Record<RhiDebugErrorCode, string>> = {
+  'capture-unavailable': 'enable the single RHI capture capability and retry',
+  'capture-busy': 'wait for the active capture to finish, then issue one new request',
+  'capture-snapshot-failed':
+    'inspect the snapshot stage and capture again after fixing the resource',
+  'capture-timeout': 'increase the bounded timeout or capture again after the device becomes idle',
+  'tape-invalid': 'obtain complete bytes and retry strict decoding; do not continue to replay',
+  'tape-version-unsupported':
+    'use the source revision/tool that produced this tape, or capture again on the current revision',
+  'replay-capability-mismatch': 'use a fresh device satisfying the recorded RHI capabilities',
+  'replay-event-failed': 'inspect eventIndex, kind, stage, and cause; later work is not valid',
+  'replay-position-invalid': 'choose a workIndex present in FrameModel.works',
+  'readback-failed': 'inspect the readback cause and retry on a live fresh replay session',
+  'readback-unsupported':
+    'inspect the descriptor or use a backend with the requested readback support',
+};
 
 export function createRhiDebugError<C extends RhiDebugErrorCode>(
   code: C,
@@ -107,8 +140,8 @@ export function createRhiDebugError<C extends RhiDebugErrorCode>(
 ): RhiDebugErrorFor<C> {
   return {
     code,
-    expected: expectedFor(code),
-    hint: recoveryHint(code),
+    expected: EXPECTED_BY_CODE[code],
+    hint: HINT_BY_CODE[code],
     detail,
   };
 }
@@ -122,51 +155,4 @@ export function debugFailure<C extends RhiDebugErrorCode>(
 
 export function invalidTape(cause: string) {
   return debugFailure('tape-invalid', { stage: 'validate', cause });
-}
-
-function expectedFor(code: RhiDebugErrorCode): string {
-  switch (code) {
-    case 'capture-unavailable':
-    case 'capture-busy':
-    case 'capture-snapshot-failed':
-    case 'capture-timeout':
-      return 'a capture capability that can complete one bounded frame';
-    case 'tape-invalid':
-    case 'tape-version-unsupported':
-      return 'a valid v7 RHI debug tape';
-    case 'replay-capability-mismatch':
-    case 'replay-event-failed':
-    case 'replay-position-invalid':
-      return 'a fresh replay session with a valid workIndex';
-    case 'readback-failed':
-    case 'readback-unsupported':
-      return 'a supported readback target';
-  }
-}
-
-function recoveryHint(code: RhiDebugErrorCode): string {
-  switch (code) {
-    case 'capture-unavailable':
-      return 'enable the single RHI capture capability and retry';
-    case 'capture-busy':
-      return 'wait for the active capture to finish, then issue one new request';
-    case 'capture-snapshot-failed':
-      return 'inspect the snapshot stage and capture again after fixing the resource';
-    case 'capture-timeout':
-      return 'increase the bounded timeout or capture again after the device becomes idle';
-    case 'tape-invalid':
-      return 'obtain complete bytes and retry strict decoding; do not continue to replay';
-    case 'tape-version-unsupported':
-      return VERSION_HINT;
-    case 'replay-capability-mismatch':
-      return 'use a fresh device satisfying the recorded RHI capabilities';
-    case 'replay-event-failed':
-      return 'inspect eventIndex, kind, stage, and cause; later work is not valid';
-    case 'replay-position-invalid':
-      return 'choose a workIndex present in FrameModel.works';
-    case 'readback-failed':
-      return 'inspect the readback cause and retry on a live fresh replay session';
-    case 'readback-unsupported':
-      return 'inspect the descriptor or use a backend with the requested readback support';
-  }
 }

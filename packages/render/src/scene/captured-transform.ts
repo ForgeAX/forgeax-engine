@@ -193,9 +193,12 @@ export class CapturedSceneTransform extends ScenePose implements TransformSnapsh
   }
 
   static writeStorage(out: Float32Array, at: number, storage: ArrayLike<number> | ScenePose): void {
-    if (storage instanceof ScenePose)
-      copyScenePose(out, at, storage.poseColumn, storage.poseOffset);
-    else copyScenePose(out, at, storage, 0);
+    copyScenePose(
+      out,
+      at,
+      CapturedSceneTransform.column(storage),
+      CapturedSceneTransform.offset(storage),
+    );
   }
 
   static reflected(source: TransformSnapshot): boolean {
@@ -203,8 +206,9 @@ export class CapturedSceneTransform extends ScenePose implements TransformSnapsh
   }
 
   static reflectedStorage(storage: ScenePoseStorage): boolean {
-    return storage instanceof ScenePose
-      ? isReflectedTransform(storage.poseColumn, storage.poseOffset)
-      : isReflectedTransform(storage);
+    return isReflectedTransform(
+      CapturedSceneTransform.column(storage),
+      CapturedSceneTransform.offset(storage),
+    );
   }
 }

@@ -1,12 +1,12 @@
 import type { AssetChange } from '@forgeax/engine-assets-runtime/internal';
 import type { RenderReadLease } from '@forgeax/engine-ecs/projection';
-import {
-  type BindGroup,
-  type Buffer,
-  type RhiCommandEncoder,
+import type {
+  BindGroup,
+  Buffer,
+  RhiCommandEncoder,
   RhiError,
-  type RhiRenderPassEncoder,
-  type ShaderModule,
+  RhiRenderPassEncoder,
+  ShaderModule,
 } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import type { RendererGenerationFence } from '../assembly/renderer-frame-transaction';
@@ -79,6 +79,7 @@ import {
   planIrradianceField,
 } from './irradiance-field-plan';
 import { onlyPrimaryDirectionalColorChanged, packLights } from './path-input';
+import { createOwnedBuffers, inspectRhiError, rayPreparationError } from './prepare-pipeline';
 import {
   type ProbeClipmapInspection,
   ProbeClipmapScheduler,
@@ -139,21 +140,13 @@ type FieldGatherPreparation =
   | { readonly state: 'failed'; readonly cause: RhiError };
 
 function fieldPreparationError(cause: unknown): RhiError {
-  return cause instanceof RhiError
-    ? cause
-    : new RhiError({
-        code: 'rhi-not-available',
-        expected:
-          'a complete current Global SDF region, cooked Card layouts and admitted analytic lights for irradiance-field GI',
-        hint: 'inspect the irradiance-field preparation cause and repair its producer before retrying the changed scene',
-        detail: {
-          error: {
-            code: 'irradiance-field-preparation',
-            message: cause instanceof Error ? cause.message : JSON.stringify(cause),
-            ...(typeof cause === 'object' && cause !== null ? { detail: cause } : {}),
-          },
-        },
-      });
+  return rayPreparationError(
+    'a complete current Global SDF region, cooked Card layouts and admitted analytic lights for irradiance-field GI',
+    'inspect the irradiance-field preparation cause and repair its producer before retrying the changed scene',
+    'irradiance-field-preparation',
+    cause,
+    true,
+  );
 }
 
 async function prepareFieldKernels(
@@ -763,16 +756,7 @@ export class RendererIrradianceField {
             share: { views: this.#input?.runtime.giBudget?.views ?? 1, ...ready.share() },
           }),
       ...(this.#excludedAreaLights === 0 ? {} : { excludedAreaLights: this.#excludedAreaLights }),
-      ...(error === undefined
-        ? {}
-        : {
-            error: {
-              code: error.code,
-              expected: error.expected,
-              hint: error.hint,
-              detail: error.detail,
-            },
-          }),
+      ...(error === undefined ? {} : { error: inspectRhiError(error) }),
     };
   }
 
@@ -1037,37 +1021,29 @@ export class RendererIrradianceField {
       input.focus,
       this.#fieldRows,
     );
-    const owned: Buffer[] = [];
+    const ownedBuffers = createOwnedBuffers(device, 'irradiance-field', storage);
     let extent: IrradianceFieldExtent | undefined;
     let acceleration: PreparedWorldAcceleration | undefined;
     let visibility: Awaited<ReturnType<typeof createGlobalSdfTexture>> | undefined;
     let canonical: Awaited<ReturnType<typeof createSdfSceneTextureProjection>> | undefined;
     const destroy = () => {
-      for (const buffer of owned) device.destroyBuffer(buffer);
+      ownedBuffers.destroy();
       if (visibility !== undefined) device.destroyTexture(visibility.texture);
       canonical?.dispose();
       acceleration?.dispose();
       region.lifetime.retire();
     };
+    const compileShader = async (label: string, code: string) =>
+      (await compile(device, { label: `irradiance-field.${label}`, code })).unwrap();
     try {
       visibility = await createGlobalSdfTexture(
         device,
-        (
-          await compile(device, {
-            code: GLOBAL_SDF_TEXTURE_WGSL,
-            label: 'irradiance-field.visibility',
-          })
-        ).unwrap(),
+        await compileShader('visibility', GLOBAL_SDF_TEXTURE_WGSL),
         region,
       );
       canonical = await createSdfSceneTextureProjection(
         device,
-        (
-          await compile(device, {
-            code: SDF_SCENE_TEXTURE_PROJECT_WGSL,
-            label: 'irradiance-field.canonical-projection',
-          })
-        ).unwrap(),
+        await compileShader('canonical-projection', SDF_SCENE_TEXTURE_PROJECT_WGSL),
         region.input,
         region.placement.current.instances.length,
         sceneFieldSourceEpoch(region.fieldRevision).unwrap(),
@@ -1083,15 +1059,10 @@ export class RendererIrradianceField {
       // Allocated atlas high-water mark (`tiles`); adds may raise it up to `capture.capacity`.
       const captureSchedule = cards.schedule;
       const atlasTexels = capture.width * capture.height;
-      const allocate = (label: string, size: number, usage = storage) => {
-        const buffer = device
-          .createBuffer({ label: `irradiance-field.${label}`, size, usage })
-          .unwrap();
-        owned.push(buffer);
-        // Newly created RHI/WebGPU buffers are zero-initialized by spec; avoid
-        // staging large JS zero arrays over writeBuffer on preparation/resize.
-        return { buffer, size };
-      };
+      const allocate = (label: string, size: number, usage = storage) => ({
+        buffer: ownedBuffers.make(label, size, usage),
+        size,
+      });
       const rays = plan.probeBudget * plan.raysPerProbe;
       const limit = device.limits.maxStorageBufferBindingSize;
       const buffers = {
@@ -1175,20 +1146,9 @@ export class RendererIrradianceField {
         (stage): stage is FieldKernelStage => stage !== 'traceReflections',
       );
       const modules = await Promise.all([
-        ...stages.map(async (stage) =>
-          (
-            await compile(device, {
-              label: `irradiance-field.${stage}`,
-              code: sources[stage],
-            })
-          ).unwrap(),
-        ),
-        (async () =>
-          (await compile(device, { label: 'irradiance-field.view', code: viewSource })).unwrap())(),
-        (async () =>
-          (
-            await compile(device, { label: 'irradiance-field.composite', code: compositeSource })
-          ).unwrap())(),
+        ...stages.map((stage) => compileShader(stage, sources[stage])),
+        compileShader('view', viewSource),
+        compileShader('composite', compositeSource),
       ]);
       const viewModule = modules[stages.length];
       const compositeModule = modules[stages.length + 1];
@@ -1516,32 +1476,17 @@ export class RendererIrradianceField {
           limit
         )
           throw new Error('irradiance field view buffers exceed the storage binding limit');
-        const created: Buffer[] = [];
-        const make = (label: string, size: number, extraUsage = 0) => {
-          const buffer = device
-            .createBuffer({
-              label: `irradiance-field.${label}`,
-              size,
-              usage: storage | extraUsage,
-            })
-            .unwrap();
-          created.push(buffer);
-          return buffer;
-        };
+        const extentBuffers = createOwnedBuffers(device, 'irradiance-field', storage);
+        const make = (label: string, size: number, extraUsage = 0) =>
+          extentBuffers.make(label, size, storage | extraUsage);
         extent?.lifetime.retire();
-        const history = reflections
-          ? ([0, 1] as const).map((index) =>
-              make(
-                `reflection-history-${index}`,
-                width * height * IRRADIANCE_FIELD_REFLECTION_HISTORY_BYTES,
-              ),
-            )
-          : [];
-        const moments = reflections
-          ? ([0, 1] as const).map((index) =>
-              make(`reflection-moments-${index}`, width * height * 4),
-            )
-          : [];
+        const pingPong = (name: string, bytes: number) => {
+          const buffers = [make(`${name}-0`, bytes), make(`${name}-1`, bytes)] as const;
+          return () => ({
+            previous: buffers[historyIndex] as Buffer,
+            current: buffers[1 - historyIndex] as Buffer,
+          });
+        };
         const roughSize = irradianceFieldReflectionRoughSize(width, height);
         extent = {
           width,
@@ -1565,25 +1510,14 @@ export class RendererIrradianceField {
                   device.caps.indirectDrawing ? 0x100 : 0,
                 ),
                 lists: make('reflection-lists', irradianceFieldReflectionListBytes(width, height)),
-                history: () => {
-                  const previous = history[historyIndex];
-                  const current = history[1 - historyIndex];
-                  if (previous === undefined || current === undefined)
-                    throw new Error('irradiance field lost its reflection history');
-                  return { previous, current };
-                },
-                moments: () => {
-                  const previous = moments[historyIndex];
-                  const current = moments[1 - historyIndex];
-                  if (previous === undefined || current === undefined)
-                    throw new Error('irradiance field lost its reflection moments');
-                  return { previous, current };
-                },
+                history: pingPong(
+                  'reflection-history',
+                  width * height * IRRADIANCE_FIELD_REFLECTION_HISTORY_BYTES,
+                ),
+                moments: pingPong('reflection-moments', width * height * 4),
               }
             : undefined,
-          lifetime: new ResidencyLifetime(() => {
-            for (const buffer of created) device.destroyBuffer(buffer);
-          }),
+          lifetime: new ResidencyLifetime(extentBuffers.destroy),
         };
         return extent;
       };

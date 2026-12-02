@@ -19,6 +19,7 @@ export interface InvariantViolation {
 export interface Generations {
   readonly vertices: Uint32Array;
   readonly faces: Uint32Array;
+  readonly replaceEpoch: number;
 }
 
 const LIMIT = 16;
@@ -28,7 +29,7 @@ export function generationsOf(mesh: EditMesh): Generations {
   const faces = new Uint32Array(mesh.faceHighWater);
   for (let v = 0; v < vertices.length; v++) vertices[v] = mesh.vertexGeneration(v);
   for (let f = 0; f < faces.length; f++) faces[f] = mesh.faceGeneration(f);
-  return { vertices, faces };
+  return { vertices, faces, replaceEpoch: mesh.replaceEpoch };
 }
 
 /**
@@ -154,7 +155,7 @@ export function debugValidate(mesh: EditMesh, since?: Generations): InvariantVio
   if (mesh.fTags.length < mesh.faceHighWater * mesh.tagWords) {
     report('corner-storage', { tags: mesh.fTags.length, faces: mesh.faceHighWater });
   }
-  if (since !== undefined) {
+  if (since !== undefined && since.replaceEpoch === mesh.replaceEpoch) {
     for (let v = 0; v < Math.min(since.vertices.length, mesh.vertexHighWater); v++) {
       if (mesh.vertexGeneration(v) < (since.vertices[v] as number)) {
         report('generation', { vertex: v });
@@ -184,4 +185,16 @@ export function checkInvariants(enabled: boolean): void {
 /** @internal */
 export function invariantChecksEnabled(): boolean {
   return checking;
+}
+
+/** Thrown only while `checkInvariants(true)`: an operation broke a kernel invariant. */
+export class InvariantError extends Error {
+  readonly violations: readonly InvariantViolation[];
+  constructor(op: string, violations: readonly InvariantViolation[]) {
+    super(
+      `[InvariantError] ${op} broke ${violations.map((v) => v.code).join(', ')}: ${JSON.stringify(violations)}`,
+    );
+    this.name = 'InvariantError';
+    this.violations = violations;
+  }
 }

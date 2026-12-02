@@ -19,7 +19,11 @@ export async function rasterReceiverPrograms() {
     'utf8',
   );
   const alpha = endpointFunction(standard, 'alphaTestSurface');
-  const rejected = endpointFunction(standard, 'standardSurfaceRejected');
+  const alphaHash = readFileSync(
+    new URL('../../../../shader/src/alpha-hash.wgsl', import.meta.url),
+    'utf8',
+  );
+  const rejected = endpointFunction(alphaHash, 'surfaceAlphaRejected');
   const raster = `
 struct SurfaceData { opacity:f32, alphaClipThreshold:f32 }
 ${rejected}

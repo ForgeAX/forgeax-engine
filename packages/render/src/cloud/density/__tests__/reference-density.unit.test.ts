@@ -5,7 +5,7 @@ import {
   evaluateReferenceConservative,
   evaluateReferenceMedium,
   type ReferenceCloudTextures,
-} from '../reference-model';
+} from '../../__tests__/helpers/reference-model';
 
 const point: CloudDensityPoint = {
   positionMeters: [2500, 5000, -10_000],

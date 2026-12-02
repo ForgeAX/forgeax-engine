@@ -503,25 +503,14 @@ function buildGamepadReader(
     dualRumble: slot?.dualRumble ?? false,
     connected: slot !== undefined,
     standardMapping: standard,
-    button(b: GamepadButtonIndex): boolean {
-      return standard && pressed.has(b);
-    },
-    buttonValue(b: GamepadButtonIndex): number {
-      return standard ? (buttonValues.get(b) ?? 0) : 0;
-    },
-    justPressed(b: GamepadButtonIndex): boolean {
-      return standard && justPressed.has(b);
-    },
-    justReleased(b: GamepadButtonIndex): boolean {
-      return standard && justReleased.has(b);
-    },
-    axis(a: GamepadAxisIndex): number {
-      return standard ? axes[a] : 0;
-    },
+    button: (b: GamepadButtonIndex) => standard && pressed.has(b),
+    buttonValue: (b: GamepadButtonIndex) => (standard ? (buttonValues.get(b) ?? 0) : 0),
+    justPressed: (b: GamepadButtonIndex) => standard && justPressed.has(b),
+    justReleased: (b: GamepadButtonIndex) => standard && justReleased.has(b),
+    axis: (a: GamepadAxisIndex) => (standard ? axes[a] : 0),
   });
 }
 
-// Immutable absence has no frame-owned data; real slots keep detached readers.
 const DISCONNECTED_GAMEPAD = buildGamepadReader(undefined);
 const EMPTY_ACTION: ReturnType<InputSnapshot['action']> = Object.freeze({
   isPressed: () => false,
@@ -529,48 +518,29 @@ const EMPTY_ACTION: ReturnType<InputSnapshot['action']> = Object.freeze({
   justReleased: () => false,
   strength: 0,
 });
+const EMPTY_AXIS = Object.freeze({ x: 0, y: 0 });
+const EMPTY_POINTER: PointerSample = Object.freeze({
+  active: false,
+  pointerId: -1,
+  x: 0,
+  y: 0,
+  pressure: 0,
+  pointerType: 'mouse' as PointerType,
+  delta: EMPTY_AXIS,
+});
 
-function snapshotVirtualAxes(samples: readonly VirtualAxisSample[]) {
-  let index: Map<string, VirtualAxisSample> | undefined;
+function indexBy<T, K, V>(
+  samples: readonly T[] | undefined,
+  keyOf: (item: T) => K,
+  mapOf: (item: T) => V,
+  keepFirst = false,
+): Map<K, V> | undefined {
+  if (!samples || samples.length === 0) return undefined;
+  const index = new Map<K, V>();
   for (const sample of samples) {
-    index ??= new Map();
-    index.set(sample.name, Object.freeze({ ...sample }));
-  }
-  return index;
-}
-
-function snapshotGamepadSlots(samples: readonly GamepadSlotSample[]) {
-  let index: Map<number, ReturnType<InputSnapshot['gamepad']>> | undefined;
-  for (const sample of samples) {
-    index ??= new Map();
-    index.set(sample.index, buildGamepadReader(sample));
-  }
-  return index;
-}
-
-function snapshotPointers(samples: readonly PointerSample[]) {
-  let index: Map<number, PointerSample> | undefined;
-  for (const sample of samples) {
-    if (index?.has(sample.pointerId) === true) continue;
-    index ??= new Map();
-    index.set(
-      sample.pointerId,
-      Object.freeze({
-        ...sample,
-        delta: Object.freeze({ ...sample.delta }),
-      }),
-    );
-  }
-  return index;
-}
-
-function snapshotActionIndex(samples: readonly ActionState[] | undefined) {
-  let index: Map<string, ActionState> | undefined;
-  if (samples) {
-    for (const sample of samples) {
-      index ??= new Map();
-      index.set(sample.action, sample);
-    }
+    const k = keyOf(sample);
+    if (keepFirst && index.has(k)) continue;
+    index.set(k, mapOf(sample));
   }
   return index;
 }
@@ -585,69 +555,70 @@ function snapshotActionIndex(samples: readonly ActionState[] | undefined) {
  *   (charter P3: false/0, never throws). AC-11: actionStates is frozen into
  *   the snapshot so same-frame re-reads return identical values.
  */
+function derivePressedSet(
+  held: ReadonlySet<string>,
+  provided: ReadonlySet<string> | undefined,
+  prev: InputSnapshot | undefined,
+  byCode: boolean,
+): Set<string> {
+  if (provided !== undefined) return new Set(provided);
+  const out = new Set<string>();
+  for (const k of held) {
+    const down = byCode ? prev?.keyboard.downCode(k) : prev?.keyboard.down(k);
+    if (!down) out.add(k);
+  }
+  return out;
+}
+
+function deriveButtonEdges(
+  buttons: readonly [boolean, boolean, boolean],
+  sample: InputBackendSample,
+  prev: InputSnapshot | undefined,
+): {
+  readonly pressed: readonly [boolean, boolean, boolean];
+  readonly released: readonly [boolean, boolean, boolean];
+} {
+  const b0 = prev?.mouse.button(0) === true;
+  const b1 = prev?.mouse.button(1) === true;
+  const b2 = prev?.mouse.button(2) === true;
+  const pressed: readonly [boolean, boolean, boolean] = sample.pressedButtons
+    ? [...sample.pressedButtons]
+    : [buttons[0] && !b0, buttons[1] && !b1, buttons[2] && !b2];
+  const released: readonly [boolean, boolean, boolean] = sample.releasedButtons
+    ? [...sample.releasedButtons]
+    : sample.focusReset === true
+      ? [false, false, false]
+      : [b0 && !buttons[0], b1 && !buttons[1], b2 && !buttons[2]];
+  return { pressed, released };
+}
+
 export function snapshotFromSample(
   sample: InputBackendSample,
   actionStates?: readonly ActionState[],
   previousSnapshot?: InputSnapshot,
 ): InputSnapshot {
-  // structuralCopy: copying into local sets isolates the snapshot from
-  // any later backend mutation (the browser backend reuses its internal
-  // Set across frames). architecture-principles #2 derive: a Snapshot is
-  // a derived view of the producer's state at one instant.
   const heldKeys = new Set<string>(sample.downKeys);
   const upEdges = new Set<string>(sample.upKeys);
-  // Do not capture previousSnapshot in a callback: V8 can share that
-  // context with the returned readers and retain the entire frame history.
-  const justPressedKeys = new Set<string>(sample.pressedKeys);
-  if (sample.pressedKeys === undefined) {
-    for (const key of heldKeys) {
-      if (!previousSnapshot?.keyboard.down(key)) justPressedKeys.add(key);
-    }
-  }
+  // Keep previousSnapshot out of any nested closure so V8 cannot retain frame history.
+  const justPressedKeys = derivePressedSet(heldKeys, sample.pressedKeys, previousSnapshot, false);
   const heldCodes = new Set<string>(sample.downCodes ?? []);
   const upCodeEdges = new Set<string>(sample.upCodes ?? []);
-  const justPressedCodes = new Set<string>(sample.pressedCodes);
-  if (sample.pressedCodes === undefined) {
-    for (const code of heldCodes) {
-      if (!previousSnapshot?.keyboard.downCode(code)) justPressedCodes.add(code);
-    }
-  }
-  const buttons: readonly [boolean, boolean, boolean] = [
-    sample.buttons[0],
-    sample.buttons[1],
-    sample.buttons[2],
-  ];
-  const justPressedButtons: readonly [boolean, boolean, boolean] =
-    sample.pressedButtons === undefined
-      ? [
-          buttons[0] && (previousSnapshot === undefined || !previousSnapshot.mouse.button(0)),
-          buttons[1] && (previousSnapshot === undefined || !previousSnapshot.mouse.button(1)),
-          buttons[2] && (previousSnapshot === undefined || !previousSnapshot.mouse.button(2)),
-        ]
-      : [sample.pressedButtons[0], sample.pressedButtons[1], sample.pressedButtons[2]];
-  const justReleasedButtons: readonly [boolean, boolean, boolean] =
-    sample.releasedButtons === undefined
-      ? [
-          sample.focusReset !== true && previousSnapshot?.mouse.button(0) === true && !buttons[0],
-          sample.focusReset !== true && previousSnapshot?.mouse.button(1) === true && !buttons[1],
-          sample.focusReset !== true && previousSnapshot?.mouse.button(2) === true && !buttons[2],
-        ]
-      : [sample.releasedButtons[0], sample.releasedButtons[1], sample.releasedButtons[2]];
+  const justPressedCodes = derivePressedSet(heldCodes, sample.pressedCodes, previousSnapshot, true);
+  const buttons: readonly [boolean, boolean, boolean] = [...sample.buttons];
+  const { pressed: justPressedButtons, released: justReleasedButtons } = deriveButtonEdges(
+    buttons,
+    sample,
+    previousSnapshot,
+  );
   const movementDelta = Object.freeze({ x: sample.movementX, y: sample.movementY });
   const mousePosition =
     sample.mouseX === undefined || sample.mouseY === undefined
       ? undefined
       : Object.freeze({ x: sample.mouseX, y: sample.mouseY });
-  const wheelDelta = sample.wheelDelta;
-
-  // D-9: use `??` empty-signal defaults for all new optional fields.
-  const gamepadSlots: readonly GamepadSlotSample[] = sample.gamepads ?? [];
   const caps = Object.freeze({ ...(sample.capabilities ?? { gamepad: false, pointer: false }) });
   const pointerEvts = Object.freeze(
     (sample.pointerEvents ?? []).map((event) => Object.freeze({ ...event })),
   );
-  // D-4 / AC-12: no active gesture -> identity empty signal; gesture events
-  // default to an empty one-frame queue (mirrors pointerEvents).
   const gesture = Object.freeze({ ...(sample.gestures ?? IDENTITY_GESTURE) });
   const gestureEvts = Object.freeze(
     (sample.gestureEvents ?? []).map((event) =>
@@ -658,100 +629,59 @@ export function snapshotFromSample(
       ),
     ),
   );
-  // virtualAxes: consumed by M3 virtualAxis reader; stored as local for
-  // the snapshot closure below.
-  const _virtualAxes: readonly VirtualAxisSample[] = sample.virtualAxes ?? [];
-
-  const virtualAxesMap = snapshotVirtualAxes(_virtualAxes);
-  const gamepadSlotMap = snapshotGamepadSlots(gamepadSlots);
-  const pointers = snapshotPointers(sample.pointers ?? []);
+  const virtualAxesMap = indexBy(
+    sample.virtualAxes,
+    (s) => s.name,
+    (s) => Object.freeze({ x: s.x, y: s.y }),
+  );
+  const gamepadSlotMap = indexBy(sample.gamepads, (s) => s.index, buildGamepadReader);
+  const pointers = indexBy(
+    sample.pointers,
+    (s) => s.pointerId,
+    (s) => Object.freeze({ ...s, delta: Object.freeze({ ...s.delta }) }),
+    true,
+  );
   const frozenActions = actionStates?.map((state) => Object.freeze({ ...state }));
-  const actionMap = snapshotActionIndex(frozenActions);
+  const actionMap = indexBy(
+    frozenActions,
+    (s) => s.action,
+    (s) =>
+      Object.freeze({
+        isPressed: () => s.pressed,
+        justPressed: () => s.justPressed,
+        justReleased: () => s.justReleased,
+        strength: s.strength,
+      }),
+  );
 
   const snapshot: InputSnapshot = {
     focused: sample.focused,
     focusReset: sample.focusReset === true,
     keyboard: {
-      down(key) {
-        return heldKeys.has(key);
-      },
-      justPressed(key) {
-        return justPressedKeys.has(key);
-      },
-      up(key) {
-        return upEdges.has(key);
-      },
-      downCode(code) {
-        return heldCodes.has(code);
-      },
-      justPressedCode(code) {
-        return justPressedCodes.has(code);
-      },
-      upCode(code) {
-        return upCodeEdges.has(code);
-      },
+      down: (key) => heldKeys.has(key),
+      justPressed: (key) => justPressedKeys.has(key),
+      up: (key) => upEdges.has(key),
+      downCode: (code) => heldCodes.has(code),
+      justPressedCode: (code) => justPressedCodes.has(code),
+      upCode: (code) => upCodeEdges.has(code),
     },
     mouse: {
       position: mousePosition,
       movementDelta,
       pointerLocked: sample.pointerLocked,
-      button(i) {
-        // i is narrowed to 0 | 1 | 2 by the type system; the runtime
-        // index is therefore guaranteed to land in `buttons` (charter P3
-        // -- no defensive fallback necessary because the type narrows the
-        // input domain to the legal slots).
-        return buttons[i] === true;
-      },
-      justPressed(i) {
-        return justPressedButtons[i] === true;
-      },
-      justReleased(i) {
-        return justReleasedButtons[i] === true;
-      },
-      wheelDelta,
+      button: (i) => buttons[i] === true,
+      justPressed: (i) => justPressedButtons[i] === true,
+      justReleased: (i) => justReleasedButtons[i] === true,
+      wheelDelta: sample.wheelDelta,
     },
-    gamepad(i) {
-      return gamepadSlotMap?.get(i) ?? DISCONNECTED_GAMEPAD;
-    },
+    gamepad: (i) => gamepadSlotMap?.get(i) ?? DISCONNECTED_GAMEPAD,
     capabilities: caps,
-    pointer(id) {
-      const entry = pointers?.get(id);
-      if (!entry) {
-        return Object.freeze({
-          active: false,
-          pointerId: -1,
-          x: 0,
-          y: 0,
-          pressure: 0,
-          pointerType: 'mouse' as PointerType,
-          delta: Object.freeze({ x: 0, y: 0 }),
-        });
-      }
-      return entry;
-    },
-    virtualAxis(name) {
-      const va = virtualAxesMap?.get(name);
-      if (!va) return Object.freeze({ x: 0, y: 0 });
-      return Object.freeze({ x: va.x, y: va.y });
-    },
-    action(name) {
-      const s = actionMap?.get(name);
-      if (!s) return EMPTY_ACTION;
-      return Object.freeze({
-        isPressed: () => s.pressed,
-        justPressed: () => s.justPressed,
-        justReleased: () => s.justReleased,
-        strength: s.strength,
-      });
-    },
-    getAxis(neg, pos) {
-      if (!frozenActions) return 0;
-      return getAxis(frozenActions, neg, pos);
-    },
-    getVector(negX, posX, negY, posY, opts) {
-      if (!frozenActions) return { x: 0, y: 0 };
-      return getVector(frozenActions, negX, posX, negY, posY, opts);
-    },
+    pointer: (id) => pointers?.get(id) ?? EMPTY_POINTER,
+    virtualAxis: (name) => virtualAxesMap?.get(name) ?? EMPTY_AXIS,
+    action: (name) => actionMap?.get(name) ?? EMPTY_ACTION,
+    getAxis: (neg, pos) => (frozenActions ? getAxis(frozenActions, neg, pos) : 0),
+    getVector: (negX, posX, negY, posY, opts) =>
+      frozenActions ? getVector(frozenActions, negX, posX, negY, posY, opts) : { x: 0, y: 0 },
     pointerEvents: pointerEvts,
     gesture,
     gestureEvents: gestureEvts,

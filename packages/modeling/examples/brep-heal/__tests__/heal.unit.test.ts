@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { box, cone, cylinder, sphere, torus } from '../../../src/brep/build.ts';
 import { pipeElbow } from '../../../src/brep/elbow.ts';
-import { filletBox } from '../../../src/brep/fillet-box.ts';
+import { filletBox } from '../../../src/brep/fillet.ts';
 import { findDefects, type HealResult, heal } from '../../../src/brep/heal.ts';
 import { measure } from '../../../src/brep/measure.ts';
 import type { Shape } from '../../../src/brep/types.ts';

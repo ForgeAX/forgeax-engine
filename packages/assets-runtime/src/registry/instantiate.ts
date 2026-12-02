@@ -91,7 +91,7 @@ export function validateKeyedScenePublication(
       const childEntry = registry.catalogEntry(childGuid);
       const childPublication = childEntry?.publication;
       const address = [...path, entityKey].join('/');
-      if (childPublication === undefined) {
+      if (childPublication === undefined)
         return err({
           code: 'asset-generation-fence-mismatch',
           phase: 'instantiate',
@@ -100,7 +100,6 @@ export function validateKeyedScenePublication(
           retryable: true,
           recoveryActions: ['continue-last-known-good', 'retry-rebuild', 'fresh-reopen'],
         });
-      }
       const compatible = compareNestedScenePublication(
         parentPublication,
         childPublication,

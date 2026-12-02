@@ -47,9 +47,9 @@ it('replays stable transparent instances and presents current instance matrices 
   }
 });
 
-it('writes equal-depth opaque surfaces once and restores the prepass on a material edit', {
+it.each([true, false])('preserves equal-depth opaque ordering with forwardPrepass=%s', {
   timeout: 120000,
-}, async () => {
+}, async (forwardPrepass) => {
   const target = offscreenCanvas(SIZE);
   const renderer = new THREE.WebGPURenderer({
     canvas: target.canvas as unknown as OffscreenCanvas,
@@ -57,6 +57,7 @@ it('writes equal-depth opaque surfaces once and restores the prepass on a materi
       renderer: {
         standardProfile: {
           ...DEFAULT_STANDARD_PROFILE,
+          forwardPrepass,
           ambientOcclusion: { enabled: false },
         },
       },
@@ -85,15 +86,17 @@ it('writes equal-depth opaque surfaces once and restores the prepass on a materi
       const rasters = tape.events.filter((event) => event.kind === 'beginRenderPass');
       const labels = rasters.map((event) => event.desc.label);
       const main = rasters.find((event) => event.desc.label === 'main');
-      expect(labels.includes('standard-scene-surface-data')).toBe(strict);
+      expect(labels.includes('standard-scene-surface-data')).toBe(forwardPrepass);
       expect(labels).not.toContain('skybox');
-      expect(main?.desc.depthStencilAttachment?.depthLoadOp).toBe(strict ? 'load' : 'clear');
-      expect(main?.desc.depthStencilAttachment?.stencilLoadOp).toBe(strict ? 'load' : 'clear');
+      expect(main?.desc.depthStencilAttachment?.depthLoadOp).toBe(
+        forwardPrepass ? 'load' : 'clear',
+      );
+      expect(main?.desc.depthStencilAttachment?.stencilLoadOp).toBe(
+        forwardPrepass ? 'load' : 'clear',
+      );
       expect(Array.from(main?.desc.colorAttachments ?? [])[0]?.loadOp).toBe('clear');
       const geometryDraws = tape.events.filter((event) => event.kind === 'drawIndexed');
-      expect(geometryDraws.length, strict ? 'separate depth' : 'color owns depth').toBe(
-        strict ? 4 : 2,
-      );
+      expect(geometryDraws).toHaveLength(forwardPrepass ? 4 : 2);
       const offset = (SIZE * (SIZE / 2) + SIZE / 2) * 4;
       const rgba = displayPixels(capture).subarray(offset, offset + 4);
       expect(rgba[2]).toBeGreaterThan(240);

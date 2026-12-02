@@ -118,6 +118,42 @@ function fail(
   });
 }
 
+type StridedStruct = {
+  readonly name: string;
+  readonly stride: number;
+  readonly size: number;
+  readonly alignment: number;
+  readonly fields: readonly Pick<
+    VfxReflectedField,
+    'name' | 'type' | 'offset' | 'size' | 'alignment'
+  >[];
+};
+
+function sameStructLayout(
+  actual: Partial<StridedStruct> | undefined,
+  expected: StridedStruct,
+): boolean {
+  return (
+    actual?.name === expected.name &&
+    actual.stride === expected.stride &&
+    actual.size === expected.size &&
+    actual.alignment === expected.alignment &&
+    Array.isArray(actual.fields) &&
+    actual.fields.length === expected.fields.length &&
+    expected.fields.every((f, i) => {
+      const c = actual.fields?.[i];
+      return (
+        c !== undefined &&
+        c.name === f.name &&
+        c.type === f.type &&
+        c.offset === f.offset &&
+        c.size === f.size &&
+        c.alignment === f.alignment
+      );
+    })
+  );
+}
+
 /** Validate the executable byte layout before any CPU pack or GPU allocation. */
 export function validateVfxEffectReflection(
   input: unknown,
@@ -180,27 +216,7 @@ export function validateVfxEffectReflection(
       end = field.offset + field.size;
     }
   }
-  const core = reflection.core,
-    expected = VFX_PARTICLE_CORE_LAYOUT;
-  if (
-    core?.name !== expected.name ||
-    core.stride !== expected.stride ||
-    core.size !== expected.size ||
-    core.alignment !== expected.alignment ||
-    !Array.isArray(core.fields) ||
-    core.fields.length !== expected.fields.length ||
-    core.fields.some((field, index) => {
-      const canonical = expected.fields[index];
-      return (
-        canonical === undefined ||
-        field.name !== canonical.name ||
-        field.type !== canonical.type ||
-        field.offset !== canonical.offset ||
-        field.size !== canonical.size ||
-        field.alignment !== canonical.alignment
-      );
-    })
-  )
+  if (!sameStructLayout(reflection.core, VFX_PARTICLE_CORE_LAYOUT))
     return invalid('reflection.core');
   let custom: ReturnType<typeof deriveVfxCustomLayout>;
   try {
@@ -209,24 +225,8 @@ export function validateVfxEffectReflection(
     return invalid('reflection.customLayout');
   }
   if (
-    reflection.customLayout?.name !== custom.name ||
-    reflection.customLayout.stride !== custom.stride ||
-    reflection.customLayout.lanes !== custom.lanes ||
-    reflection.customLayout.size !== custom.size ||
-    reflection.customLayout.alignment !== custom.alignment ||
-    !Array.isArray(reflection.customLayout.fields) ||
-    reflection.customLayout.fields.length !== custom.fields.length ||
-    custom.fields.some((field, index) => {
-      const actual = reflection.customLayout.fields[index];
-      return (
-        actual === undefined ||
-        actual.name !== field.name ||
-        actual.type !== field.type ||
-        actual.offset !== field.offset ||
-        actual.size !== field.size ||
-        actual.alignment !== field.alignment
-      );
-    })
+    reflection.customLayout?.lanes !== custom.lanes ||
+    !sameStructLayout(reflection.customLayout, custom)
   )
     return invalid('reflection.customLayout');
   return ok(reflection);

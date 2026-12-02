@@ -9,10 +9,15 @@ import { cloudForQuality } from '../quality';
 // `render-view-topology` (RenderPrepare) computes them for a Render World
 // view; recording and graph compile read the stored result.
 
+import { mat4 } from '@forgeax/engine-math';
 import { RhiError } from '@forgeax/engine-rhi';
 import type { ExtractedCloudLayer } from '../cloud/extract';
-import { type CloudShadowProjection, createCloudShadowProjection } from '../cloud/lighting/shadow';
-import { prepareCloudShadowView } from '../cloud/lighting/shadow-view';
+import {
+  type CloudShadowProjection,
+  createCloudShadowProjection,
+  prepareCloudShadowView,
+} from '../cloud/lighting/shadow';
+import { isTemporalAntialias } from '../components/camera';
 import { type FogFrame, fogIsActive } from '../extract/environment';
 import type { RenderResourceScope } from '../publication/resource-scope';
 import type {
@@ -24,14 +29,105 @@ import type { ExtractedVolumetricFog, RenderableSnapshot } from '../render-syste
 import type { FrameList } from '../scene/frame-list';
 import { type TerrainShadowReceiver, terrainShadowReceivers } from '../terrain/shadow-family';
 import { hasSelectedVolumeLight, hasVolumetricFogCapability } from '../volume/capability';
+import type { VolumeBounds } from '../volume/component';
 import type { ViewLights } from '../world/render-lights';
 import { recordContext } from '../world/view-record-context';
 import { clusterLocalLights } from './cluster-local-lights';
 import type { RenderFrameState } from './frame-snapshot';
 import { resolveShadowMapSize, resolveSpotShadowMapSize } from './frame-targets';
-import type { PipelineState, RenderSystemInternals } from './render-context';
+import { computeProjectionMatrix, computeViewMatrix } from './helpers';
+import type { RenderSystemInternals } from './render-context';
 import { prepareVolumetricFogFrame, stageVolumetricFogParams } from './volume-params';
-import { volumetricFogForView } from './volume-view';
+
+function boundsOutsidePlane(
+  bounds: VolumeBounds,
+  nx: number,
+  ny: number,
+  nz: number,
+  d: number,
+): boolean {
+  const px = nx >= 0 ? bounds.max[0] : bounds.min[0];
+  const py = ny >= 0 ? bounds.max[1] : bounds.min[1];
+  const pz = nz >= 0 ? bounds.max[2] : bounds.min[2];
+  const support = nx * px + ny * py + nz * pz + d;
+  const margin =
+    1e-5 * (Math.abs(nx * px) + Math.abs(ny * py) + Math.abs(nz * pz) + Math.abs(d) + 1);
+  return support < -margin;
+}
+
+function volumeBoundsVisible(
+  bounds: VolumeBounds,
+  cameraPos: CameraSnapshot['position'],
+  projection: Float32Array,
+  view: Float32Array,
+  padX: number,
+  padY: number,
+): boolean {
+  const m = (arr: Float32Array, i: number) => arr[i] ?? 0;
+  if (
+    !bounds.min.every(Number.isFinite) ||
+    !bounds.max.every(Number.isFinite) ||
+    bounds.max.some((value, axis) => value <= (bounds.min[axis] ?? value)) ||
+    (bounds.min.every((value, axis) => value <= (cameraPos[axis] ?? value)) &&
+      bounds.max.every((value, axis) => value >= (cameraPos[axis] ?? value)))
+  )
+    return true;
+  for (let row = 0; row < 2; row++) {
+    const pad = row === 0 ? padX : padY;
+    for (const sign of [-1, 1]) {
+      if (
+        boundsOutsidePlane(
+          bounds,
+          m(projection, 3) * pad + sign * m(projection, row),
+          m(projection, 7) * pad + sign * m(projection, row + 4),
+          m(projection, 11) * pad + sign * m(projection, row + 8),
+          m(projection, 15) * pad + sign * m(projection, row + 12),
+        )
+      )
+        return false;
+    }
+  }
+  return !boundsOutsidePlane(bounds, -m(view, 2), -m(view, 6), -m(view, 10), -m(view, 14));
+}
+
+/** A view gate after full source validation, before density residency/upload. */
+export function volumetricFogForView(
+  fog: ExtractedVolumetricFog | undefined,
+  camera: CameraSnapshot,
+  width: number,
+  height: number,
+): ExtractedVolumetricFog | undefined {
+  if (fog?.status !== 'available') return fog;
+  if (
+    isTemporalAntialias(camera.antialias) &&
+    (camera.dynamicResolution !== undefined ||
+      camera.target !== undefined ||
+      camera.view !== undefined)
+  )
+    return fog;
+  const sources = [fog, ...(fog.additional ?? [])];
+  if (
+    sources.some((source) => source.status !== 'available' || source.fog === undefined) ||
+    !(width > 0 && height > 0 && Number.isFinite(width) && Number.isFinite(height))
+  )
+    return fog;
+  const view = computeViewMatrix(camera, mat4.create());
+  const projection = mat4.multiply(
+    mat4.create(),
+    computeProjectionMatrix(camera, mat4.create()),
+    view,
+  );
+  if (!projection.every(Number.isFinite) || !view.every(Number.isFinite)) return fog;
+  const padX = 1 + 4 / width;
+  const padY = 1 + 4 / height;
+  return sources.some(
+    (source) =>
+      source.fog === undefined ||
+      volumeBoundsVisible(source.fog.bounds, camera.position, projection, view, padX, padY),
+  )
+    ? fog
+    : undefined;
+}
 
 /** Resolve the stable world-space projection shared by cloud and lighting. */
 export function cloudShadowProjectionFor(cloudLayer: ExtractedCloudLayer | undefined):
@@ -122,12 +218,11 @@ function prepareSpotLightProjectorFrame(
       internals.errorRegistry.fire(
         resident.error instanceof RhiError
           ? resident.error
-          : new RhiError({
-              code: 'webgpu-runtime-error',
-              expected: 'SpotLight projector residency to resolve a GPU texture',
-              hint: 'repair the authored projector TextureAsset payload and retry the next frame',
-              detail: { error: resident.error },
-            }),
+          : RhiError.runtimeFailure(
+              'SpotLight projector residency to resolve a GPU texture',
+              'repair the authored projector TextureAsset payload and retry the next frame',
+              { error: resident.error },
+            ),
       );
     }
     return undefined;
@@ -344,17 +439,6 @@ function step<T>(code: ViewTopologyFailureCode, run: () => T): T {
   }
 }
 
-/** The graph's shadow pass inputs, published beside the topology that sized them. */
-function publishShadowPassResources(
-  pipelineState: PipelineState,
-  lights: ViewLights,
-  graphShadowMapSize: number | undefined,
-): void {
-  const resources = pipelineState.perPassResources;
-  resources.shadowMapSize = graphShadowMapSize ?? 0;
-  resources.shadowCascadeCount = lights.cascades?.cascadeCount ?? 0;
-}
-
 /** The single owner of a view's topology inputs; the schedule and a direct recorder both call it. */
 export function planViewTopology(input: ViewTopologyInput): ViewTopologyOutcome {
   const { internals, lights } = input;
@@ -394,8 +478,10 @@ export function planViewTopology(input: ViewTopologyInput): ViewTopologyOutcome 
       ),
     };
     const pipelineState = recordContext(internals).getPipelineState();
-    if (pipelineState !== null)
-      publishShadowPassResources(pipelineState, lights, topology.shadowMapSize);
+    if (pipelineState !== null) {
+      pipelineState.perPassResources.shadowMapSize = topology.shadowMapSize ?? 0;
+      pipelineState.perPassResources.shadowCascadeCount = lights.cascades?.cascadeCount ?? 0;
+    }
     return { kind: 'planned', topology };
   } catch (failure) {
     if (failure instanceof TopologyStepFailure)

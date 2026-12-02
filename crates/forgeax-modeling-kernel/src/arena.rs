@@ -33,6 +33,15 @@ struct Slot<T> {
     value: Option<T>,
 }
 
+impl<T> Slot<T> {
+    fn get_mut(&mut self, handle: Handle) -> Option<&mut T> {
+        if self.generation != handle.generation() {
+            return None;
+        }
+        self.value.as_mut()
+    }
+}
+
 /// Slot-reusing generational arena. Freed slots increment generation so stale handles fail cleanly.
 pub struct Arena<T> {
     slots: Vec<Slot<T>>,
@@ -71,9 +80,6 @@ impl<T> Arena<T> {
     }
 
     pub fn get(&self, handle: Handle) -> Option<&T> {
-        if !handle.is_valid() {
-            return None;
-        }
         let slot = self.slots.get(handle.index())?;
         if slot.generation != handle.generation() {
             return None;
@@ -82,20 +88,19 @@ impl<T> Arena<T> {
     }
 
     pub fn get_mut(&mut self, handle: Handle) -> Option<&mut T> {
-        if !handle.is_valid() {
-            return None;
-        }
-        let slot = self.slots.get_mut(handle.index())?;
-        if slot.generation != handle.generation() {
-            return None;
-        }
-        slot.value.as_mut()
+        self.slots.get_mut(handle.index())?.get_mut(handle)
+    }
+
+    /// Borrow two live, differently indexed slots for operations with a read-only input.
+    pub fn get_mut_and_ref(&mut self, target: Handle, source: Handle) -> Option<(&mut T, &T)> {
+        let [dst, src] = self
+            .slots
+            .get_disjoint_mut([target.index(), source.index()])
+            .ok()?;
+        Some((dst.get_mut(target)?, src.get_mut(source)?))
     }
 
     pub fn remove(&mut self, handle: Handle) -> Option<T> {
-        if !handle.is_valid() {
-            return None;
-        }
         let index = handle.index();
         let slot = self.slots.get_mut(index)?;
         if slot.generation != handle.generation() {
@@ -116,6 +121,25 @@ impl<T> Arena<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_reads_reject_stale_or_overlapping_borrows() {
+        let mut arena = Arena::new();
+        let a = arena.insert(vec![10]);
+        let old_b = arena.insert(vec![20]);
+        arena.remove(old_b);
+        let b = arena.insert(vec![30]);
+        let (dst, src) = arena.get_mut_and_ref(b, a).unwrap();
+        dst.extend(src);
+        assert_eq!(arena.get(b).unwrap(), &[30, 10]);
+        assert!(arena.get_mut_and_ref(b, b).is_none());
+        for pair in [(old_b, a), (a, old_b), (b, old_b), (Handle::INVALID, a)] {
+            assert!(arena.get_mut_and_ref(pair.0, pair.1).is_none());
+        }
+        arena.get_mut(b).unwrap().push(2);
+        assert_eq!(arena.get(a).unwrap(), &[10]);
+        assert_eq!(arena.live_count(), 2);
+    }
 
     #[test]
     fn arena_rejects_stale_handles_after_removal_and_reuse() {

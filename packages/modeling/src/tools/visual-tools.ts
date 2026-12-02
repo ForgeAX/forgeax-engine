@@ -1,15 +1,9 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import {
-  defineCommand,
-  type JsonValue,
-  operationCommandPath,
-  type ToolContribution,
-  type ToolJsonSchema,
-  toolJsonSchema,
-} from '@forgeax/engine-tool-runtime';
+import type { JsonValue, ToolContribution } from '@forgeax/engine-tool-runtime';
 import { confineToRoot } from './confine';
 import { readPng } from './image-metrics';
+import { defineModelingCommand, objSchema, pickDefined } from './report';
 import { accept, type ContractEntry, checkAccept, type GateResult } from './visual-accept';
 import { type CompareOptions, checkCompareOptions, compareImages } from './visual-compare';
 import { type ConvergeEntry, checkConverge, converge } from './visual-converge';
@@ -85,247 +79,165 @@ function command(
   argsSchema: object,
   run: (args: Record<string, unknown>) => unknown,
 ): ToolContribution {
-  return defineCommand(
-    {
-      id,
-      path: operationCommandPath(id as never),
-      title,
-      summary,
-      realm: 'build',
-      argsSchema: toolJsonSchema(argsSchema as unknown as ToolJsonSchema),
-      resultSchema: toolJsonSchema({ type: 'object' } as ToolJsonSchema),
-      evidence: [],
-      capabilities: [],
-      errors: ['tool-invalid-args'],
-      inputSchema: argsSchema as unknown as JsonValue,
-    },
-    async (raw) => {
-      const result = run(raw as Record<string, unknown>);
-      return (isFailure(result) ? result : { ok: true, value: result }) as never;
+  return defineModelingCommand(
+    { id, title, summary, argsSchema, errors: ['tool-invalid-args'] },
+    (args) => {
+      const result = run(args);
+      return isFailure(result) ? result : { ok: true, value: result };
     },
   );
 }
 
-const compareSchema = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['reference', 'render'],
-  properties: {
-    reference: {
-      ...PNG_PATH,
-      description: 'Reference image (photo, concept art or earlier render)',
-    },
-    render: {
-      ...PNG_PATH,
-      description: 'The render to hold to the reference (model.render output)',
-    },
-    size: {
-      type: 'integer',
-      minimum: 64,
-      maximum: 512,
-      description: 'Aligned grid edge, a multiple of 32 (default 192)',
-    },
-    target: {
-      type: 'number',
-      exclusiveMinimum: 0,
-      maximum: 1,
-      description: 'Weighted fidelity the render must reach (default 0.7)',
-    },
-    minIoU: {
-      type: 'number',
-      exclusiveMinimum: 0,
-      maximum: 1,
-      description: 'Silhouette IoU the render must reach (default 0.85)',
-    },
-    maxScaleDelta: {
-      type: 'number',
-      exclusiveMinimum: 0,
-      maximum: 1,
-      description: 'Largest relative difference of the subject frame share (default 0.08)',
-    },
-    band: {
-      type: 'array',
-      items: { type: 'number' },
-      minItems: 2,
-      maxItems: 2,
-      description:
-        'Fractional [top, bottom] height band of the subject for the interior difference',
-    },
-    out: OUT_ARG,
-  },
-} as const;
+const unitNum = (description: string) => ({
+  type: 'number',
+  exclusiveMinimum: 0,
+  maximum: 1,
+  description,
+});
 
-const featureSchema = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['id', 'tier', 'roi'],
-  properties: {
-    id: { type: 'string' },
-    tier: { type: 'string', enum: ['critical', 'important', 'detail'] },
-    roi: {
-      type: 'array',
-      items: { type: 'number' },
-      minItems: 4,
-      maxItems: 4,
-      description: '[x0, y0, x1, y1] as fractions of the subject bbox',
-    },
-    minimumScore: { type: 'number', exclusiveMinimum: 0, maximum: 1 },
-    concave: { type: 'boolean', description: 'Cavity or recess: the color term is skipped' },
-    mask: {
-      ...PNG_PATH,
-      description: 'Visible-footprint mask PNG (white = compare), same size as the reference',
-    },
+const compareSchema = objSchema(['reference', 'render'], {
+  reference: { ...PNG_PATH, description: 'Reference image (photo, concept art or earlier render)' },
+  render: { ...PNG_PATH, description: 'The render to hold to the reference (model.render output)' },
+  size: {
+    type: 'integer',
+    minimum: 64,
+    maximum: 512,
+    description: 'Aligned grid edge, a multiple of 32 (default 192)',
   },
-} as const;
-
-const microscopeSchema = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['reference', 'render', 'features'],
-  properties: {
-    reference: PNG_PATH,
-    render: PNG_PATH,
-    size: {
-      type: 'integer',
-      minimum: 64,
-      maximum: 1024,
-      description: 'Aligned grid edge (default 256)',
-    },
-    maxShift: {
-      type: 'integer',
-      minimum: 0,
-      maximum: 32,
-      description:
-        'Largest per-feature registration shift in grid pixels (default 8; 0 disables it)',
-    },
-    features: { type: 'array', minItems: 1, items: featureSchema },
+  target: unitNum('Weighted fidelity the render must reach (default 0.7)'),
+  minIoU: unitNum('Silhouette IoU the render must reach (default 0.85)'),
+  maxScaleDelta: unitNum('Largest relative difference of the subject frame share (default 0.08)'),
+  band: {
+    type: 'array',
+    items: { type: 'number' },
+    minItems: 2,
+    maxItems: 2,
+    description: 'Fractional [top, bottom] height band of the subject for the interior difference',
   },
-} as const;
+  out: OUT_ARG,
+});
 
-const turntableSchema = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['captures'],
-  properties: {
-    captures: {
-      type: 'array',
-      minItems: 1,
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['azimuth', 'path'],
-        properties: { azimuth: { type: 'number' }, path: PNG_PATH },
+const featureSchema = objSchema(['id', 'tier', 'roi'], {
+  id: { type: 'string' },
+  tier: { type: 'string', enum: ['critical', 'important', 'detail'] },
+  roi: {
+    type: 'array',
+    items: { type: 'number' },
+    minItems: 4,
+    maxItems: 4,
+    description: '[x0, y0, x1, y1] as fractions of the subject bbox',
+  },
+  minimumScore: { type: 'number', exclusiveMinimum: 0, maximum: 1 },
+  concave: { type: 'boolean', description: 'Cavity or recess: the color term is skipped' },
+  mask: {
+    ...PNG_PATH,
+    description: 'Visible-footprint mask PNG (white = compare), same size as the reference',
+  },
+});
+
+const microscopeSchema = objSchema(['reference', 'render', 'features'], {
+  reference: PNG_PATH,
+  render: PNG_PATH,
+  size: {
+    type: 'integer',
+    minimum: 64,
+    maximum: 1024,
+    description: 'Aligned grid edge (default 256)',
+  },
+  maxShift: {
+    type: 'integer',
+    minimum: 0,
+    maximum: 32,
+    description: 'Largest per-feature registration shift in grid pixels (default 8; 0 disables it)',
+  },
+  features: { type: 'array', minItems: 1, items: featureSchema },
+});
+
+const turntableSchema = objSchema(['captures'], {
+  captures: {
+    type: 'array',
+    minItems: 1,
+    items: objSchema(['azimuth', 'path'], { azimuth: { type: 'number' }, path: PNG_PATH }),
+  },
+  required: {
+    type: 'array',
+    items: { type: 'number' },
+    description: 'Azimuths that must be present (default 0, 90, 180, 270)',
+  },
+  tolerance: {
+    type: 'number',
+    minimum: 0,
+    exclusiveMaximum: 45,
+    description: 'Degrees a capture may sit from a required azimuth (default 5)',
+  },
+  minAreaRatio: {
+    type: 'number',
+    exclusiveMinimum: 0,
+    exclusiveMaximum: 1,
+    description: 'Smallest silhouette area against the frontal view (default 0.15)',
+  },
+  allowHoles: { type: 'boolean', description: 'The subject legitimately has through-holes' },
+});
+
+const convergeSchema = objSchema(['history'], {
+  history: {
+    type: 'array',
+    items: objSchema(['fidelity', 'defectTags', 'reverted'], {
+      fidelity: { type: 'number', minimum: 0, maximum: 1 },
+      defectTags: { type: 'array', items: { type: 'string' } },
+      reverted: { type: 'boolean' },
+      hardGateFailures: { type: 'array', items: { type: 'string' } },
+      verdict: {
+        type: 'string',
+        description:
+          'model.compare verdict of the iteration; anything but pass keeps the review pending',
       },
-    },
-    required: {
-      type: 'array',
-      items: { type: 'number' },
-      description: 'Azimuths that must be present (default 0, 90, 180, 270)',
-    },
-    tolerance: {
-      type: 'number',
-      minimum: 0,
-      exclusiveMaximum: 45,
-      description: 'Degrees a capture may sit from a required azimuth (default 5)',
-    },
-    minAreaRatio: {
-      type: 'number',
-      exclusiveMinimum: 0,
-      exclusiveMaximum: 1,
-      description: 'Smallest silhouette area against the frontal view (default 0.15)',
-    },
-    allowHoles: { type: 'boolean', description: 'The subject legitimately has through-holes' },
+    }),
   },
-} as const;
-
-const convergeSchema = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['history'],
-  properties: {
-    history: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['fidelity', 'defectTags', 'reverted'],
-        properties: {
-          fidelity: { type: 'number', minimum: 0, maximum: 1 },
-          defectTags: { type: 'array', items: { type: 'string' } },
-          reverted: { type: 'boolean' },
-          hardGateFailures: { type: 'array', items: { type: 'string' } },
-          verdict: {
-            type: 'string',
-            description:
-              'model.compare verdict of the iteration; anything but pass keeps the review pending',
-          },
-        },
-      },
-    },
-    target: {
-      type: 'number',
-      minimum: 0,
-      maximum: 1,
-      description: 'Fidelity that ends the loop (default 0.85)',
-    },
-    maxIter: { type: 'integer', minimum: 1, description: 'Iteration ceiling (default 6)' },
-    minDelta: {
-      type: 'number',
-      minimum: 0,
-      description: 'Smallest fidelity gain that is not a plateau (default 0.02)',
-    },
+  target: {
+    type: 'number',
+    minimum: 0,
+    maximum: 1,
+    description: 'Fidelity that ends the loop (default 0.85)',
   },
-} as const;
+  maxIter: { type: 'integer', minimum: 1, description: 'Iteration ceiling (default 6)' },
+  minDelta: {
+    type: 'number',
+    minimum: 0,
+    description: 'Smallest fidelity gain that is not a plateau (default 0.02)',
+  },
+});
 
 const LEVEL_ARG = { type: 'string', enum: ['L0', 'L1', 'L2', 'L3', 'L4'] } as const;
 
-const acceptSchema = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['build', 'contract', 'results'],
-  properties: {
-    build: {
-      type: 'string',
-      description:
-        'Hash of the build every result must have been measured on (the git revision or a digest of source and parameters); a result on another build is stale',
-    },
-    contract: {
-      type: 'array',
-      description: 'Per level and part, the gates it must clear before the level passes',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['level', 'part', 'gates'],
-        properties: {
-          level: LEVEL_ARG,
-          part: { type: 'string' },
-          gates: { type: 'array', items: { type: 'string' } },
-        },
-      },
-    },
-    results: {
-      type: 'array',
-      description:
-        'Measured gates: the verdict of a validate, compare, microscope or turntable run',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['level', 'part', 'gate', 'pass', 'build'],
-        properties: {
-          level: LEVEL_ARG,
-          part: { type: 'string' },
-          gate: { type: 'string' },
-          pass: { type: 'boolean' },
-          build: { type: 'string' },
-          evidence: {
-            type: 'string',
-            description: 'Path of the report or image behind the verdict',
-          },
-        },
-      },
-    },
+const acceptSchema = objSchema(['build', 'contract', 'results'], {
+  build: {
+    type: 'string',
+    description:
+      'Hash of the build every result must have been measured on (the git revision or a digest of source and parameters); a result on another build is stale',
   },
-} as const;
+  contract: {
+    type: 'array',
+    description: 'Per level and part, the gates it must clear before the level passes',
+    items: objSchema(['level', 'part', 'gates'], {
+      level: LEVEL_ARG,
+      part: { type: 'string' },
+      gates: { type: 'array', items: { type: 'string' } },
+    }),
+  },
+  results: {
+    type: 'array',
+    description: 'Measured gates: the verdict of a validate, compare, microscope or turntable run',
+    items: objSchema(['level', 'part', 'gate', 'pass', 'build'], {
+      level: LEVEL_ARG,
+      part: { type: 'string' },
+      gate: { type: 'string' },
+      pass: { type: 'boolean' },
+      build: { type: 'string' },
+      evidence: { type: 'string', description: 'Path of the report or image behind the verdict' },
+    }),
+  },
+});
 
 /** The visual feedback operations; image paths are confined to `projectRoot`. */
 export function visualFeedbackTools(projectRoot: string): readonly ToolContribution[] {
@@ -341,15 +253,13 @@ export function visualFeedbackTools(projectRoot: string): readonly ToolContribut
         if (isFailure(reference)) return reference;
         const render = io.image(args.render, 'render');
         if (isFailure(render)) return render;
-        const options: CompareOptions = {
-          ...(args.size === undefined ? {} : { size: args.size as number }),
-          ...(args.target === undefined ? {} : { target: args.target as number }),
-          ...(args.minIoU === undefined ? {} : { minIoU: args.minIoU as number }),
-          ...(args.maxScaleDelta === undefined
-            ? {}
-            : { maxScaleDelta: args.maxScaleDelta as number }),
-          ...(args.band === undefined ? {} : { band: args.band as readonly [number, number] }),
-        };
+        const options = pickDefined<CompareOptions>(args, [
+          'size',
+          'target',
+          'minIoU',
+          'maxScaleDelta',
+          'band',
+        ]);
         const bad = checkCompareOptions(options);
         if (bad !== undefined) return invalid(bad, {});
         const { report, sheet, heatmap } = compareImages(reference, render, options);
@@ -414,12 +324,7 @@ export function visualFeedbackTools(projectRoot: string): readonly ToolContribut
           if (isFailure(decoded)) return decoded;
           captures.push({ azimuth: raw.azimuth, ...decoded });
         }
-        const options = {
-          ...(args.required === undefined ? {} : { required: args.required as number[] }),
-          ...(args.tolerance === undefined ? {} : { tolerance: args.tolerance as number }),
-          ...(args.minAreaRatio === undefined ? {} : { minAreaRatio: args.minAreaRatio as number }),
-          ...(args.allowHoles === undefined ? {} : { allowHoles: args.allowHoles as boolean }),
-        };
+        const options = pickDefined(args, ['required', 'tolerance', 'minAreaRatio', 'allowHoles']);
         const bad = checkTurntableOptions(captures, options);
         if (bad !== undefined) return invalid(bad, {});
         return evaluateTurntable(captures, options);
@@ -432,11 +337,7 @@ export function visualFeedbackTools(projectRoot: string): readonly ToolContribut
       convergeSchema,
       (args) => {
         const history = args.history as ConvergeEntry[];
-        const options = {
-          ...(args.target === undefined ? {} : { target: args.target as number }),
-          ...(args.maxIter === undefined ? {} : { maxIter: args.maxIter as number }),
-          ...(args.minDelta === undefined ? {} : { minDelta: args.minDelta as number }),
-        };
+        const options = pickDefined(args, ['target', 'maxIter', 'minDelta']);
         const bad = checkConverge(history, options);
         if (bad !== undefined) return invalid(bad, {});
         return converge(history, options);

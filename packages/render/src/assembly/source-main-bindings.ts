@@ -39,11 +39,10 @@ type NativeMain =
     ? T
     : never;
 function invalid(expected: string): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
+  return RhiError.invalidDescriptor(
     expected,
-    hint: 'reprepare the actual Source and its original main Pass bindings',
-  });
+    'reprepare the actual Source and its original main Pass bindings',
+  );
 }
 
 type BindingDemand = NonNullable<

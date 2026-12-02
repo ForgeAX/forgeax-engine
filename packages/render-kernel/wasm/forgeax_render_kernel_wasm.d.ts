@@ -8,9 +8,11 @@ export class WasmHotPathAccel {
     free(): void;
     [Symbol.dispose](): void;
     camera_vp_ptr(): number;
+    capacity(): number;
     ensure_capacity(count: number): void;
     ensure_frustum_cameras(camera_count: number): void;
     flags_ptr(): number;
+    frustum_camera_capacity(): number;
     frustum_planes_ptr(): number;
     layer_masks_ptr(): number;
     local_aabbs_ptr(): number;
@@ -59,7 +61,7 @@ export class WasmRenderKernel {
     constructor();
     object_count(): number;
     /**
-     * Packs only dirty scene object ranges from the latest `commit_scene_delta` into a compact
+     * Packs only dirty scene object ranges from accumulated `commit_scene_delta` calls into a compact
      * staging buffer. Returns the number of contiguous ranges; each range is encoded as 3 u32s
      * `[dst_byte_offset, byte_len, src_byte_offset]` at `dirty_ranges_ptr()`.
      */
@@ -98,6 +100,11 @@ export class WasmRenderKernel {
     submitted_bitmap_len(): number;
     submitted_bitmap_ptr(): number;
     update_dynamic_texture(id: number, revision: number, width: number, height: number): boolean;
+    /**
+     * 3-state DynamicTexture update: `0` = unchanged revision, `1` = same-size in-place, `2` = reallocated.
+     */
+    update_dynamic_texture_status(id: number, revision: number, width: number, height: number): number;
+    validate_buffer(id: number): void;
 }
 
 /**
@@ -113,9 +120,11 @@ export interface InitOutput {
     readonly __wbg_wasmrenderkernel_free: (a: number, b: number) => void;
     readonly wasm_memory: () => any;
     readonly wasmhotpathaccel_camera_vp_ptr: (a: number) => number;
+    readonly wasmhotpathaccel_capacity: (a: number) => number;
     readonly wasmhotpathaccel_ensure_capacity: (a: number, b: number) => void;
     readonly wasmhotpathaccel_ensure_frustum_cameras: (a: number, b: number) => void;
     readonly wasmhotpathaccel_flags_ptr: (a: number) => number;
+    readonly wasmhotpathaccel_frustum_camera_capacity: (a: number) => number;
     readonly wasmhotpathaccel_frustum_planes_ptr: (a: number) => number;
     readonly wasmhotpathaccel_layer_masks_ptr: (a: number) => number;
     readonly wasmhotpathaccel_local_aabbs_ptr: (a: number) => number;
@@ -177,6 +186,8 @@ export interface InitOutput {
     readonly wasmrenderkernel_submitted_bitmap_len: (a: number) => number;
     readonly wasmrenderkernel_submitted_bitmap_ptr: (a: number) => number;
     readonly wasmrenderkernel_update_dynamic_texture: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly wasmrenderkernel_update_dynamic_texture_status: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly wasmrenderkernel_validate_buffer: (a: number, b: number) => [number, number];
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __externref_table_dealloc: (a: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;

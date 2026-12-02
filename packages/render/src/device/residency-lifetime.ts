@@ -158,3 +158,28 @@ export class ResidencyLifetime {
     }
   }
 }
+
+/** Shared idempotent upload-completion handle that destroys staging buffers after GPU submission. */
+export function completeEncodedBuffers<T>(
+  device: {
+    readonly queue: { onSubmittedWorkDone(): Promise<unknown> };
+    destroyBuffer(buffer: T): void;
+  },
+  buffers: readonly T[],
+  onSubmitted: (done: Promise<unknown> | undefined) => void,
+): { complete(submitted: boolean): void } {
+  let completed = false;
+  return {
+    complete: (submitted) => {
+      if (completed) return;
+      completed = true;
+      const done = submitted ? device.queue.onSubmittedWorkDone() : undefined;
+      const cleanup = () => {
+        for (const buffer of buffers) device.destroyBuffer(buffer);
+      };
+      if (done === undefined) cleanup();
+      else void done.then(cleanup, cleanup);
+      if (submitted) onSubmitted(done);
+    },
+  };
+}

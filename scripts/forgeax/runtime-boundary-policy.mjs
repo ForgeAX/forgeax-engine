@@ -59,26 +59,15 @@ export const SOURCE_ASSET_PRODUCERS = new Map([
     'packages/render/src/terrain/layer-bake.ts',
     'Render tsup text loader owns Terrain WGSL inlining',
   ],
-  ['packages/shader/src/auto-exposure-source.ts', 'Shader tsup text loader owns WGSL inlining'],
-  [
-    'packages/shader/src/bloom-source.ts',
-    'Shader tsup text loader owns HDR post-process WGSL inlining',
-  ],
-  [
-    'packages/shader/src/depth-of-field-tiles-source.ts',
-    'Shader tsup text loader owns depth-of-field tile compute WGSL inlining',
-  ],
-  ['packages/shader/src/smaa-blend-source.ts', 'Shader tsup text loader owns SMAA WGSL inlining'],
-  ['packages/shader/src/sky-sh-source.ts', 'Shader tsup text loader owns Sky SH WGSL inlining'],
   [
     'packages/shader/src/scene-velocity-source.ts',
     'Shader tsup text loader owns velocity WGSL inlining',
   ],
-  ['packages/shader/src/tsr-source.ts', 'Shader tsup text loader owns TSR WGSL inlining'],
   [
-    'packages/shader/src/screen-probe-candidate-source.ts',
-    'Shader tsup text loader owns shared Screen candidate WGSL inlining',
+    'packages/shader/src/embedded-wgsl.ts',
+    'Shader tsup text loader embeds standalone runtime WGSL',
   ],
+  ['packages/shader/src/tsr-source.ts', 'Shader tsup text loader owns TSR WGSL inlining'],
 ]);
 
 export const TOOL_SOURCE_SCOPES = new Map([

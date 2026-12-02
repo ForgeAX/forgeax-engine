@@ -1,5 +1,9 @@
 import type { MeshAsset } from '@forgeax/engine-types';
-import { createPrimitiveAttributes, finishPrimitiveMesh } from './primitive-attributes';
+import {
+  createPrimitiveAttributes,
+  finishPrimitiveMesh,
+  primitiveMeshWithIndices,
+} from './primitive-attributes';
 
 /** One shared rule grid; all integer LODs retain the same vertex bytes. */
 export function createTerrainGrids(vertices: number): readonly MeshAsset[] {
@@ -20,7 +24,7 @@ export function createTerrainGrids(vertices: number): readonly MeshAsset[] {
       attributes.uv[i * 2] = x / (vertices - 1);
       attributes.uv[i * 2 + 1] = z / (vertices - 1);
     }
-  const grids: MeshAsset[] = [];
+  const grids: ReturnType<typeof primitiveMeshWithIndices>[] = [];
   for (let step = 1; step < vertices; step *= 2) {
     const n = vertices / step;
     const indices = new Uint32Array((n - 1) ** 2 * 6);
@@ -31,12 +35,25 @@ export function createTerrainGrids(vertices: number): readonly MeshAsset[] {
         const b = a + step;
         const c = a + step * vertices;
         const d = c + step;
-        indices.set([a, c, b, b, c, d], i);
-        i += 6;
+        indices[i++] = a;
+        indices[i++] = c;
+        indices[i++] = b;
+        indices[i++] = b;
+        indices[i++] = c;
+        indices[i++] = d;
       }
-    const mesh = finishPrimitiveMesh(attributes, indices).unwrap();
     const base = grids[0];
-    grids.push(base ? { ...mesh, vertices: base.vertices, attributes: base.attributes } : mesh);
+    grids.push(
+      base === undefined
+        ? finishPrimitiveMesh(attributes, indices).unwrap()
+        : primitiveMeshWithIndices(
+            base.vertices,
+            base.attributes,
+            vertices * vertices,
+            indices,
+            base.aabb.slice(),
+          ),
+    );
   }
   return grids;
 }

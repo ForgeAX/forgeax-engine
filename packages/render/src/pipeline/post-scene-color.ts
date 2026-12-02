@@ -1,5 +1,5 @@
 import type { RenderGraphBuilder } from '@forgeax/engine-render-graph';
-import { POST_SCENE_COLOR_HALF_WGSL } from '@forgeax/engine-shader';
+import { BLOOM_PREFILTER_WGSL, POST_SCENE_COLOR_HALF_WGSL } from '@forgeax/engine-shader';
 import {
   createRenderPipelineTarget,
   type RenderPipelineFrame,
@@ -12,6 +12,14 @@ export const POST_SCENE_COLOR_HALF_PROGRAM = {
   kind: 'fullscreen' as const,
   reads: ['input'] as const,
   source: POST_SCENE_COLOR_HALF_WGSL,
+};
+
+export const BLOOM_PREFILTER_PROGRAM = {
+  name: 'forgeax.bloom-prefilter',
+  kind: 'fullscreen' as const,
+  reads: ['input'] as const,
+  params: { byteSize: 16, defaultValue: new Uint8Array(16) },
+  source: BLOOM_PREFILTER_WGSL,
 };
 
 type Extent = { readonly width: number; readonly height: number };
@@ -33,14 +41,28 @@ export function addPostSceneColorHalf(
   extent: Extent,
   input: RenderPipelineTarget,
   label: string,
+  filter: 'box' | 'bloom-threshold' = 'box',
 ) {
   const target = declarePostSceneColorHalf(graph, extent, label);
   if (!target.ok) return target;
+  const values = filter === 'bloom-threshold' ? new Float32Array(4) : undefined;
+  const bytes = values === undefined ? undefined : new Uint8Array(values.buffer);
   const added = addTypedFullscreenPass(graph, {
     name: label,
-    shader: POST_SCENE_COLOR_HALF_PROGRAM.name,
+    shader:
+      filter === 'bloom-threshold'
+        ? BLOOM_PREFILTER_PROGRAM.name
+        : POST_SCENE_COLOR_HALF_PROGRAM.name,
     input,
     outputs: [target.value],
+    paramsTransform:
+      values === undefined
+        ? undefined
+        : (_previous, frame) => {
+            values[0] = frame.camera.bloomThreshold;
+            values[1] = frame.camera.bloomSmoothWidth;
+            return bytes;
+          },
   });
   return added.ok ? target : added;
 }

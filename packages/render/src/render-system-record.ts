@@ -8,15 +8,14 @@ import { ProjectedDecalInvalidError } from './decals/component';
 import { RenderFeatureInputUnavailableError } from './errors/render';
 import { reportPendingRenderFeatureErrors } from './features/error-reporting';
 import { EMPTY_GPU_DRAW_SELECTION, type GpuDrawSelection } from './gpu-driven/draw-selection';
+import { definedProps } from './gpu-resource';
 import { materialUsesLitSceneInputs } from './pbr-pipeline';
 import { hasForwardShadowCoverage } from './pipeline/forward-shadow-admission';
-import { premultipliedForwardOutput } from './pipeline/standard-forward-output';
 import { discardStandardOutputStates } from './pipeline/standard-output/resources';
 import { DEFAULT_STANDARD_PROFILE } from './pipeline/standard-profile';
 import { type RenderResourceScope, renderTime } from './publication/resource-scope';
 import { leanLightingFrame } from './record/directional-shadow-simple';
 import { createDrawObservation } from './record/draw-observation';
-import { forwardColorCanWriteDepth } from './record/forward-display-depth';
 import {
   type CubeCaptureFrameInput,
   type FrameRecordingInput,
@@ -326,6 +325,40 @@ export function admitRecordFeatures(
   );
 }
 
+type RenderRegistryError = Parameters<ViewSettlementOwner['internals']['errorRegistry']['fire']>[0];
+
+function consumePreparedOutcome<
+  T extends
+    | { readonly kind: 'failed'; readonly cause: unknown }
+    | {
+        readonly kind: 'unavailable' | 'incomplete' | 'rejected';
+        readonly error: RenderRegistryError;
+      }
+    | { readonly kind: string },
+>(
+  owner: ViewSettlementOwner,
+  outcome: T | undefined,
+  onMissing: () => RenderRegistryError,
+): Exclude<T, { readonly kind: 'failed' | 'unavailable' | 'incomplete' | 'rejected' }> | undefined {
+  if (outcome === undefined) {
+    owner.internals.errorRegistry.fire(onMissing());
+    return undefined;
+  }
+  if (outcome.kind === 'failed') throw (outcome as { readonly cause: unknown }).cause;
+  if (
+    outcome.kind === 'unavailable' ||
+    outcome.kind === 'incomplete' ||
+    outcome.kind === 'rejected'
+  ) {
+    owner.internals.errorRegistry.fire((outcome as { readonly error: RenderRegistryError }).error);
+    return undefined;
+  }
+  return outcome as Exclude<
+    T,
+    { readonly kind: 'failed' | 'unavailable' | 'incomplete' | 'rejected' }
+  >;
+}
+
 /**
  * The Feature frame input `render-feature-views` prepared for this view. An
  * unavailable input is reported and rejects the recording; a failure
@@ -336,22 +369,16 @@ export function consumeViewFeatureInput(
   mode: RecordAttempt['mode'],
   camera: CameraSnapshot | undefined,
 ): ViewFeatureFrameInput | undefined {
-  const outcome = viewFeatureInputOf(renderWorldFor(owner.internals), owner.internals.viewEntity);
-  if (outcome === undefined) {
-    owner.internals.errorRegistry.fire(
+  const outcome = consumePreparedOutcome(
+    owner,
+    viewFeatureInputOf(renderWorldFor(owner.internals), owner.internals.viewEntity),
+    () =>
       new RenderFeatureInputUnavailableError({
         view: featureViewIdentity(mode, camera),
         reason: 'not-prepared',
       }),
-    );
-    return undefined;
-  }
-  if (outcome.kind === 'failed') throw outcome.cause;
-  if (outcome.kind === 'unavailable') {
-    owner.internals.errorRegistry.fire(outcome.error);
-    return undefined;
-  }
-  return outcome.value;
+  );
+  return outcome?.value;
 }
 
 export function buildFrameBindGroups(
@@ -407,18 +434,12 @@ export function sealedViewFeatureResult(
   owner: ViewSettlementOwner,
   view: string,
 ): import('./features/host').RenderFeatureFrameResult | undefined {
-  const outcome = featureFrameOutcome(renderWorldFor(owner.internals));
-  if (outcome === undefined) {
-    owner.internals.errorRegistry.fire(
-      new RenderFeatureInputUnavailableError({ view, reason: 'not-prepared' }),
-    );
-    return undefined;
-  }
-  if (outcome.kind === 'failed') throw outcome.cause;
-  if (outcome.kind === 'incomplete') {
-    owner.internals.errorRegistry.fire(outcome.error);
-    return undefined;
-  }
+  const outcome = consumePreparedOutcome(
+    owner,
+    featureFrameOutcome(renderWorldFor(owner.internals)),
+    () => new RenderFeatureInputUnavailableError({ view, reason: 'not-prepared' }),
+  );
+  if (outcome === undefined) return undefined;
   const result = outcome.batch.views.get(view);
   if (result === undefined) throw new Error('Renderer Feature batch omitted a prepared view');
   return result;
@@ -434,18 +455,12 @@ export function admitViewFeaturePlan(
   owner: ViewSettlementOwner,
   featureFrame: import('./features/host').RenderFeatureFrameResult | undefined,
 ): ViewFeaturePlan | undefined {
-  const outcome = viewFeaturePlanOf(renderWorldFor(owner.internals), owner.internals.viewEntity);
-  if (outcome === undefined) {
-    owner.internals.errorRegistry.fire(
-      planMissingError({ code: 'feature-plan-missing', system: RENDER_FEATURE_PLAN_SYSTEM }),
-    );
-    return undefined;
-  }
-  if (outcome.kind === 'failed') throw outcome.cause;
-  if (outcome.kind === 'rejected') {
-    owner.internals.errorRegistry.fire(outcome.error);
-    return undefined;
-  }
+  const outcome = consumePreparedOutcome(
+    owner,
+    viewFeaturePlanOf(renderWorldFor(owner.internals), owner.internals.viewEntity),
+    () => planMissingError({ code: 'feature-plan-missing', system: RENDER_FEATURE_PLAN_SYSTEM }),
+  );
+  if (outcome === undefined) return undefined;
   if (recordContext(owner.internals).featureHost === undefined || featureFrame === undefined)
     return outcome.plan;
   if (featureFrame.preparationPending)
@@ -614,19 +629,15 @@ export function stageViewPassPlan(
       dispatch,
       retainEmptyForwardShadowGraph(owner.frameState, gpuDrivenScene),
     );
-  const forwardColorWritesDepth =
-    !materialSceneDepth &&
-    !cameraless &&
-    premultipliedForwardOutput(owner.frameState.activePipeline) !== undefined &&
-    shaderRegistry !== undefined &&
-    forwardColorCanWriteDepth(dispatch, materials, shaderRegistry);
   viewPassPlanQueue(world, entity).stage({
     requested: view.cameras[0]?.transparency ?? 'sorted',
     rgba16floatRenderable: owner.internals.device.caps.rgba16floatRenderable,
+    ...(profile.renderPath === 'forward' && profile.directOutput === true
+      ? { directOutput: true }
+      : {}),
     renderables,
     dispatch,
     ...(materialSceneDepth ? { materialSceneDepth: true } : {}),
-    ...(forwardColorWritesDepth ? { forwardColorWritesDepth: true } : {}),
     ...(forwardShadowCoverage ? { forwardShadowCoverage: true } : {}),
     phaseSorted: phaseSorted && !cameraless,
     materials,
@@ -637,10 +648,14 @@ export function stageViewPassPlan(
     gpuOcclusion: owner.frameState.installedPipelineConfig?.gpuOcclusion,
     clearOnly: cameraless,
     ssr: {
+      forwardPrepass: profile.forwardPrepass,
+      directOutput: profile.directOutput,
       camera,
       dependencies: scene.ssrDependencies,
       probeFallbackDemand: scene.reflectionProbes.fallbackDemand === true,
       capabilities: owner.internals.device.caps,
+      extendedLightingAvailable:
+        recordContext(owner.internals).getPipelineState()?.extendedLightingAvailable === true,
       sampledTextureLimit: owner.internals.device.limits.maxSampledTexturesPerShaderStage,
     },
     subsurface: subsurfaceAdmissionInput(
@@ -680,29 +695,23 @@ export function recordingGpuDrivenInput(
   return {
     owner: owner.gpuDriven,
     scene: gpuDrivenScene,
-    ...(sceneTextureTables === undefined ? {} : { sceneTextureTables }),
-    ...(projection === undefined
-      ? {}
-      : {
-          activeEntityKeys: projection.activeEntityKeys,
-          activeEntityRevision: projection.activeEntityRevision,
-        }),
-    visibleRasterRows: () => Math.max(0, frustumStats.total - frustumStats.culled),
-    ...(captureOnly || frame.cameraVisible === undefined
-      ? {}
-      : { cameraVisible: frame.cameraVisible }),
-    ...(captureOnly || frame.cameraAdmission === undefined
-      ? {}
-      : { cameraAdmission: frame.cameraAdmission }),
-    telemetryCandidateCount: scene.lodCandidateCount,
-    telemetrySubmit: {
-      frameId: scene.lodFrameId,
+    ...definedProps({
+      sceneTextureTables,
+      activeEntityKeys: projection?.activeEntityKeys,
+      activeEntityRevision: projection?.activeEntityRevision,
+      visibleRasterRows: () => Math.max(0, frustumStats.total - frustumStats.culled),
+      cameraVisible: captureOnly ? undefined : frame.cameraVisible,
+      cameraAdmission: captureOnly ? undefined : frame.cameraAdmission,
+      telemetryCandidateCount: scene.lodCandidateCount,
+      telemetrySubmit: {
+        frameId: scene.lodFrameId,
+        deviceGeneration: recordContext(owner.internals).deviceScope.generation,
+      },
+      frameTime: cameraFrameTime(attempt),
       deviceGeneration: recordContext(owner.internals).deviceScope.generation,
-    },
-    frameTime: cameraFrameTime(attempt),
-    deviceGeneration: recordContext(owner.internals).deviceScope.generation,
-    ...(surfaceDynamicInput === undefined ? {} : { surfaceDynamicInput }),
-    ...(attempt.opts.geometryLane === undefined ? {} : { geometryLane: attempt.opts.geometryLane }),
+      surfaceDynamicInput,
+      geometryLane: attempt.opts.geometryLane,
+    }),
   };
 }
 
@@ -761,15 +770,8 @@ export function presentedRenderableRecorder(
         const graphGeneration = owner.internals.observationGraphGeneration;
         viewReceipt.stageWaterBakedDraw(
           observationFrameId(owner),
-          {
-            ...receipt.waterBaked,
-            ...(materialWorldIdentity === undefined ? {} : { materialWorldIdentity }),
-          },
-          {
-            ...(viewIdentity === undefined ? {} : { viewIdentity }),
-            ...(deviceGeneration === undefined ? {} : { deviceGeneration }),
-            ...(graphGeneration === undefined ? {} : { graphGeneration }),
-          },
+          definedProps({ ...receipt.waterBaked, materialWorldIdentity }),
+          definedProps({ viewIdentity, deviceGeneration, graphGeneration }),
         );
       }
       const materialHandle = receipt?.material?.materialHandle;
@@ -884,10 +886,10 @@ export function prepareViewFrameInput(
     profilePhase: recordProfileRunner(attempt.profileSession),
     gpuDriven: {
       ...queued.gpuDriven,
-      ...(frame.gpuOwned === undefined ? {} : { gpuOwned: frame.gpuOwned }),
-      ...(draws.publishGpuSelection === undefined
-        ? {}
-        : { onSubmittedSelection: draws.publishGpuSelection }),
+      ...definedProps({
+        gpuOwned: frame.gpuOwned,
+        onSubmittedSelection: draws.publishGpuSelection,
+      }),
     },
     renderReadLease: attempt.readLease,
     cubeCapture: cubeCaptureFrameInput(owner, attempt, scene, captures),

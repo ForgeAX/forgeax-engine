@@ -1,63 +1,42 @@
 import type { ProfileResult, ProfileSource } from './types.js';
 
+type ProfilerFailure<Code extends string, Detail> = Readonly<{
+  code: Code;
+  expected: string;
+  hint: string;
+  detail: Detail;
+}>;
+
 /** Structured profiler failure with a code-specific detail payload. */
 export type ProfilerError =
-  | {
-      readonly code: 'capture-boundary-invalid';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: { readonly frameLimit: unknown; readonly eventLimit: unknown };
-    }
-  | {
-      readonly code: 'capture-already-active';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: { readonly captureId: string };
-    }
-  | {
-      readonly code: 'profiler-not-enabled';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: { readonly enabled: false };
-    }
-  | {
-      readonly code: 'phase-catalog-conflict';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: {
+  | ProfilerFailure<
+      'capture-boundary-invalid',
+      { readonly frameLimit: unknown; readonly eventLimit: unknown }
+    >
+  | ProfilerFailure<'capture-already-active', { readonly captureId: string }>
+  | ProfilerFailure<'profiler-not-enabled', { readonly enabled: false }>
+  | ProfilerFailure<
+      'phase-catalog-conflict',
+      {
         readonly source: ProfileSource;
         readonly expected: readonly string[];
         readonly actual: readonly string[];
-      };
-    }
-  | {
-      readonly code: 'phase-catalog-provider-failed';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: { readonly source: ProfileSource; readonly message: string };
-    }
-  | {
-      readonly code: 'profile-source-failed';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: {
+      }
+    >
+  | ProfilerFailure<
+      'phase-catalog-provider-failed',
+      { readonly source: ProfileSource; readonly message: string }
+    >
+  | ProfilerFailure<
+      'profile-source-failed',
+      {
         readonly source: string;
         readonly phase: string;
         readonly frameId: number;
-      };
-    }
-  | {
-      readonly code: 'profile-sink-failed';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: { readonly message: string };
-    }
-  | {
-      readonly code: 'capture-state-invalid';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: { readonly operation: string };
-    };
+      }
+    >
+  | ProfilerFailure<'profile-sink-failed', { readonly message: string }>
+  | ProfilerFailure<'capture-state-invalid', { readonly operation: string }>;
 
 /** Closed expected-failure vocabulary derived from the public profiler error owner. */
 export type ProfilerErrorCode = ProfilerError['code'];

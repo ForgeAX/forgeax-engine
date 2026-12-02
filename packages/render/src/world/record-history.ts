@@ -9,7 +9,7 @@ import type {
 } from '../render-contract';
 import type { RecordAttempt } from '../render-system-record-attempt';
 import type { SettledDirectionalShadow } from './directional-shadow-inspection';
-import { requireViewField } from './view-field';
+import { attachViewState, requireViewField } from './view-field';
 
 /** One record attempt, staged by its recording until `render-record-commit`/`-retire` settle it. */
 export interface StagedRecord {
@@ -70,8 +70,7 @@ export const ViewRecordHistory = defineComponent('ViewRecordHistory', {
 /** Give a view entity its record history; idempotent. */
 export function adoptViewRecordHistory(world: World, entity: EntityHandle): void {
   if (world.hasComponent(entity, ViewRecordHistory)) return;
-  const state = world.allocUniqueRef('RecordHistory', new RecordHistory());
-  world.addComponent(entity, { component: ViewRecordHistory, data: { state } }).unwrap();
+  attachViewState(world, entity, ViewRecordHistory, new RecordHistory(), 'RecordHistory');
 }
 
 /** The history of a view entity, or undefined when it has none (no view, or retired). */

@@ -11,7 +11,7 @@
 // Anchors: requirements integration points (engine-runtime); plan-tasks m0-t3.
 
 import { describe, expect, it } from 'vitest';
-import { decodeTileBits, encodeTileBits } from '../tile-bits';
+import { decodeTileBits, encodeTileBits } from '../tileset-decoder';
 
 const FLIP_VARIANTS: ReadonlyArray<readonly [boolean, boolean, boolean, boolean]> = [
   [false, false, false, false],

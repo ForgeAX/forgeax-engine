@@ -15,6 +15,7 @@ import type {
   TextureId,
   TextureOrTempId,
 } from '../handles.js';
+import type { KernelSceneObjectInput } from '../scene-objects.js';
 
 export type KernelResourceKey = string | number;
 
@@ -44,6 +45,8 @@ export interface KernelStandardMeshInput {
    */
   readonly vertices: Float32Array;
   readonly skinned?: boolean | undefined;
+  /** Optional custom float stride per vertex (defaults to 20 when skinned, 12 otherwise). */
+  readonly vertexStrideFloats?: number | undefined;
   readonly indices?: Uint16Array | Uint32Array | undefined;
   readonly topology?: KernelPrimitiveTopology | undefined;
   readonly submeshes?: readonly KernelStandardSubmeshInput[] | undefined;
@@ -80,7 +83,7 @@ export interface KernelStandardCustomShaderOptions {
   readonly label?: string | undefined;
 }
 
-export interface KernelStandardMaterialInput {
+export interface KernelSurfaceMaterialInput {
   readonly key: KernelResourceKey;
   /** Linear RGBA base color factor [r, g, b, a]. */
   readonly baseColor: readonly [number, number, number, number];
@@ -88,29 +91,44 @@ export interface KernelStandardMaterialInput {
   readonly metallic?: number | undefined;
   readonly emissive?: readonly [number, number, number] | undefined;
   readonly normalScale?: number | undefined;
+  readonly normalScaleY?: number | undefined;
   readonly occlusionStrength?: number | undefined;
+  readonly envMapIntensity?: number | undefined;
   readonly alphaMode?: 'opaque' | 'mask' | 'blend' | undefined;
   readonly alphaCutoff?: number | undefined;
   readonly queue?: number | undefined;
   readonly transparent?: boolean | undefined;
-  readonly additive?: boolean | undefined;
-  readonly unlit?: boolean | undefined;
-  readonly depthWrite?: boolean | undefined;
   readonly doubleSided?: boolean | undefined;
-  /** When true, binds the GPU skinning 4-BGL shader (`@group(2) @binding(4)` joint palette). */
-  readonly skinned?: boolean | undefined;
-  readonly primitiveTopology?: KernelPrimitiveTopology | undefined;
   readonly baseColorTextureKey?: KernelResourceKey | undefined;
   readonly normalTextureKey?: KernelResourceKey | undefined;
   readonly metallicRoughnessTextureKey?: KernelResourceKey | undefined;
   readonly emissiveTextureKey?: KernelResourceKey | undefined;
   readonly occlusionTextureKey?: KernelResourceKey | undefined;
+  /** Optional custom 4-BGL WGSL shader key registered via `registerCustomShader`. */
+  readonly customShaderKey?: KernelResourceKey | undefined;
+  readonly label?: string | undefined;
+}
+
+export interface KernelStandardMaterialInput extends KernelSurfaceMaterialInput {
+  readonly additive?: boolean | undefined;
+  readonly unlit?: boolean | undefined;
+  readonly fog?: boolean | undefined;
+  readonly vertexColors?: boolean | undefined;
+  readonly depthWrite?: boolean | undefined;
+  readonly cullMode?: 'back' | 'front' | 'none' | undefined;
+  /** 2D affine UV matrix `[m00, m10, m01, m11, m20, m21]` matching Three.js `Texture.matrix`. */
+  readonly uvTransform?: readonly [number, number, number, number, number, number] | undefined;
+  /** When true, binds the GPU skinning 4-BGL shader (`@group(2) @binding(4)` joint palette). */
+  readonly skinned?: boolean | undefined;
+  readonly primitiveTopology?: KernelPrimitiveTopology | undefined;
   /** Optional explicit sampler key registered via `ensureSampler`. */
   readonly samplerKey?: KernelResourceKey | undefined;
   /** Flip V coordinate (1 - uv.y) when sampling a top-left GPU RenderTarget as baseColorTexture. */
   readonly flipYBaseColor?: boolean | undefined;
   /** Optional custom 4-BGL WGSL shader key registered via `registerCustomShader`. */
   readonly customShaderKey?: KernelResourceKey | undefined;
+  /** Optional extra material uniform floats appended after the standard 24-float header (e.g. TSL NodeMaterial uniforms). */
+  readonly extraParams?: Float32Array | undefined;
   readonly label?: string | undefined;
 }
 
@@ -141,6 +159,7 @@ export interface KernelStandardBloomInput {
   readonly enabled: boolean;
   readonly threshold?: number | undefined;
   readonly intensity?: number | undefined;
+  readonly radius?: number | undefined;
 }
 
 export interface KernelStandardAoInput {
@@ -156,9 +175,31 @@ export interface KernelStandardVignetteInput {
   readonly smoothness?: number | undefined;
 }
 
+export interface KernelStandardOutputEffectsInput {
+  /** White-balance color temperature in Kelvin (default 6504 = D65 neutral). */
+  readonly temperature?: number | undefined;
+  /** White-balance green-magenta tint (default 0). */
+  readonly tint?: number | undefined;
+  /** Optional LDR shadow color tint offset `[r, g, b]` (default `[0, 0, 0]`). */
+  readonly shadowTint?: readonly [number, number, number] | undefined;
+  /** Optional LDR saturation multiplier (default 1.0). */
+  readonly saturation?: number | undefined;
+  /** Optional LDR S-curve contrast blend in `[0, 1]` (default 0.0). */
+  readonly contrast?: number | undefined;
+  readonly vignetteIntensity?: number | undefined;
+  readonly vignetteRadius?: number | undefined;
+  readonly vignetteSoftness?: number | undefined;
+  readonly vignetteColor?: readonly [number, number, number] | undefined;
+  readonly grainIntensity?: number | undefined;
+  readonly grainSize?: number | undefined;
+  readonly elapsedSeconds?: number | undefined;
+}
+
 export interface KernelStandardCameraInput {
   /** Column-major WebGPU [0, 1] NDC view-projection matrix (16 floats). */
   readonly viewProj: Float32Array;
+  /** Optional column-major view matrix (world-to-camera, 16 floats) for view-space normal passes. */
+  readonly view?: Float32Array | undefined;
   /** Optional column-major projection matrix (16 floats) used by native screen-space AO. */
   readonly proj?: Float32Array | undefined;
   readonly position: readonly [number, number, number];
@@ -178,6 +219,7 @@ export interface KernelStandardCameraInput {
   readonly bloom?: KernelStandardBloomInput | undefined;
   readonly fxaa?: boolean | undefined;
   readonly vignette?: KernelStandardVignetteInput | undefined;
+  readonly outputEffects?: KernelStandardOutputEffectsInput | undefined;
 }
 
 export interface KernelStandardLightInput {
@@ -199,28 +241,39 @@ export interface KernelStandardLightInput {
   readonly shadowViewProj?: Float32Array | undefined;
 }
 
+export interface KernelStandardPointShadowState {
+  readonly lightIndex: number;
+  readonly baseSlot: number;
+  readonly position: readonly [number, number, number];
+  readonly near: number;
+  readonly far: number;
+}
+
 export interface KernelStandardShadowAtlasState {
   readonly textureId: TextureId;
   readonly cascadeCount: number;
   readonly atlasDim: number;
+  readonly atlasWidth: number;
+  readonly atlasHeight: number;
+  readonly atlasCols: number;
+  readonly atlasRows: number;
   readonly vps: readonly Float32Array[];
+  readonly pointShadow?: KernelStandardPointShadowState | undefined;
 }
 
-export interface KernelStandardRenderObjectInput {
-  readonly entityId: number;
-  readonly meshKey: KernelResourceKey;
-  readonly submeshIndex?: number | undefined;
-  readonly materialKey: KernelResourceKey;
-  /** Column-major 4x4 world matrix (16 floats). */
+export interface KernelStandardRenderObjectInput extends KernelSceneObjectInput {
   readonly worldMatrix: Float32Array;
-  readonly visible?: boolean | undefined;
-  readonly castShadow?: boolean | undefined;
-  readonly receiveShadow?: boolean | undefined;
-  readonly frustumCulled?: boolean | undefined;
-  readonly layerMask?: number | undefined;
   readonly tint?: readonly [number, number, number, number] | undefined;
   readonly skinSlot?: number | undefined;
+  /** Optional named skin palette key registered via `setSkinPalette(skinKey, matrices)`. */
+  readonly skinKey?: KernelResourceKey | undefined;
   readonly skinInLocalSpace?: boolean | undefined;
+  /** Alias for `skinInLocalSpace` (left-multiplies blended vertex by `worldMatrix`). */
+  readonly skinAffinePoint?: boolean | undefined;
+  readonly queue?: number | undefined;
+  readonly drawParams?:
+    | readonly [number, number, number, number, number, number, number, number]
+    | undefined;
 }
 
 /** Custom non-4BGL mesh draw executed inside the opaque or transparent pass (e.g., Three.js ShaderMaterial). */
@@ -230,6 +283,7 @@ export interface KernelStandardCustomDrawTexture {
   readonly samplerSlot?: number | undefined;
   readonly samplerId?: SamplerId | undefined;
   readonly depthAspect?: boolean | undefined;
+  readonly cubeView?: boolean | undefined;
 }
 
 export interface KernelStandardCustomDraw {
@@ -239,9 +293,11 @@ export interface KernelStandardCustomDraw {
   readonly vertexCount: number;
   readonly isUint32Index: boolean;
   readonly firstIndex: number;
+  readonly renderOrder?: number | undefined;
   readonly baseVertex: number;
   readonly firstVertex: number;
   readonly instanceCount?: number | undefined;
+  readonly firstInstance?: number | undefined;
   readonly renderStateBits?: number | undefined;
   readonly vertexLayoutId?: number | undefined;
   readonly uniformSlot?: number | undefined;
@@ -253,6 +309,9 @@ export interface KernelStandardFrameInput {
   readonly width: number;
   readonly height: number;
   readonly camera: KernelStandardCameraInput;
+  readonly elapsedSeconds?: number | undefined;
+  readonly deltaSeconds?: number | undefined;
+  readonly ambientColor?: readonly [number, number, number] | undefined;
   readonly skylight?: KernelStandardSkylightInput | undefined;
   readonly fog?: KernelStandardFogInput | undefined;
   readonly skybox?: KernelStandardSkyboxInput | undefined;
@@ -276,13 +335,19 @@ export interface KernelStandardFrameInput {
   readonly outputTextureIds?: readonly TextureOrTempId[] | undefined;
   /** Explicit formats matching `outputTextureIds` or `outputTextureId` when rendering directly to targets. */
   readonly outputTextureFormats?: readonly GPUTextureFormat[] | undefined;
+  /** Optional target array layer (e.g., cubemap face `0..5`) when rendering directly to a layered color target. */
+  readonly outputColorLayer?: number | undefined;
   /** Optional persistent external depth texture (e.g., `RenderTarget.depthTexture` or partial-clear depth). */
   readonly outputDepthTextureId?: TextureOrTempId | undefined;
+  /** Optional external texture IDs whose GPU mip chains are generated immediately after rendering this frame. */
+  readonly postMipGenTextureIds?: readonly TextureId[] | undefined;
   /**
    * Revision counter advancing whenever shadow-casting geometry/transforms/skins change.
    * When unchanged along with shadow light parameters, the cached shadow atlas is reused without re-rasterizing.
    */
   readonly shadowCastersRevision?: number | undefined;
+  /** When true, reuse the cached shadow atlas without re-rasterizing even if transforms/revisions changed (e.g., `shadowMap.autoUpdate = false`). */
+  readonly skipShadowRender?: boolean | undefined;
   /** Optional scene-wide override shader mode ('normal' | 'depth') or custom shader key. */
   readonly overrideMode?: 'normal' | 'depth' | undefined;
   /** Optional custom 3D mesh draws (e.g., ShaderMaterial) executed in the opaque pass. */
@@ -305,6 +370,28 @@ export interface KernelStandardExternalSceneFrameInput
   readonly fallbackDraws?: readonly KernelUniformFallbackDraw[] | undefined;
 }
 
+/**
+ * Incremental frame delta input when the caller (e.g. ForgeAX ECS change-detection queries)
+ * already knows exactly which entities spawned, despawned, changed metadata, or moved.
+ */
+export interface KernelStandardIncrementalFrameInput
+  extends Omit<KernelStandardFrameInput, 'objects'> {
+  /** Newly spawned or metadata-changed entities (mesh/material/visibility/flags). */
+  readonly upserts?: readonly KernelStandardRenderObjectInput[] | undefined;
+  /** Entity IDs despawned or removed since the previous frame. */
+  readonly removedEntityIds?: readonly number[] | undefined;
+  /** Entity IDs whose 4x4 world matrix changed (`dirtyTransformCount` entries). */
+  readonly dirtyTransformEntityIds?: ArrayLike<number> | undefined;
+  /** Packed column-major 4x4 matrices (`dirtyTransformCount * 16` floats). */
+  readonly dirtyTransformMatrices?: Float32Array | undefined;
+  readonly dirtyTransformCount?: number | undefined;
+}
+
+export interface KernelStandardWitnessFrameResult {
+  readonly receipt: import('../contract.js').FrameSubmitReceipt;
+  readonly image: import('../contract.js').KernelReadbackResult;
+}
+
 export interface KernelStandardRendererOptions {
   readonly shadowMapSize?: number | undefined;
   readonly outputFormat?: GPUTextureFormat | undefined;
@@ -312,6 +399,11 @@ export interface KernelStandardRendererOptions {
   /** When true, final output writes to a transient readback-capable texture rather than swapchain. */
   readonly headless?: boolean | undefined;
   readonly defaultClearColor?: readonly [number, number, number, number] | undefined;
+  readonly defaultAmbientColor?: readonly [number, number, number] | undefined;
+  /** Alpha convention for `setUiOverlayRgba` pixels (`'premultiplied'` default; `'straight'` for Blitz/ECS RGBA). */
+  readonly uiOverlayAlphaMode?: 'premultiplied' | 'straight' | undefined;
+  /** When true, retains CPU asset inputs for lossless `recover()` replay after GPU device loss. */
+  readonly retainForRecovery?: boolean | undefined;
 }
 
 export interface KernelStandardSceneStats {
@@ -328,10 +420,15 @@ export interface KernelStandardSceneStats {
   readonly sceneRevision: number;
   readonly shadowCacheHits: number;
   readonly shadowCacheMisses: number;
+  readonly lastDirtyTransformCount: number;
+  readonly lastUpsertCount: number;
+  readonly lastRemoveCount: number;
 }
 
 /** Resolved draw item used on the WebGL2 uniform-buffer fallback path (when `supportsScene4Bgl == false`). */
 export interface KernelUniformFallbackDraw {
+  readonly layerMask?: number | undefined;
+  readonly entityOrder?: number | undefined;
   readonly meshId: MeshId;
   readonly indexCount: number;
   readonly vertexCount: number;
@@ -362,6 +459,9 @@ export interface KernelStandardPipelineFrame {
   readonly shadowCullIds: readonly CullId[];
   readonly cascadeCount: number;
   readonly shadowMapSize: number;
+  readonly shadowAtlasCols: number;
+  readonly shadowAtlasRows: number;
+  readonly shadowTileDim: number;
   readonly hasShadowLight: boolean;
   /** True when the shadow depth pass must re-rasterize this frame; false when reusing the cached shadow atlas. */
   readonly renderShadowPass: boolean;
@@ -404,6 +504,7 @@ export interface KernelStandardPipelineFrame {
   readonly readbackTicketId: number | undefined;
   readonly outputTextureId: TextureOrTempId | undefined;
   readonly outputTextureIds: readonly TextureOrTempId[];
+  readonly outputColorLayer: number;
   readonly outputDepthTextureId: TextureOrTempId | undefined;
   readonly clearColorOp: 'clear' | 'load';
   readonly clearDepthOp: 'clear' | 'load';
@@ -420,6 +521,7 @@ export interface KernelStandardPipelineFrame {
   readonly skyboxUboBytes: Uint8Array;
   readonly aoUboBytes: Uint8Array;
   readonly bloomUboBytes: Uint8Array;
+  readonly bloomBlurUboBytes: readonly Uint8Array[];
   readonly tonemapUboBytes: Uint8Array;
   readonly fxaaUboBytes: Uint8Array;
   /** Mutable scratch slot storing the shadow map binding set created after the shadow pass. */

@@ -10,37 +10,70 @@ import { featureScopeKey } from './frame-plan';
 import type { RenderFeaturePlanExecution } from './host';
 import type { RenderFeatureGraphTargetResolver } from './render-graph-raster';
 import { isRenderFeatureGraphTextureTarget, type RenderFeatureTargetHandle } from './targets';
-import { isRenderFeatureTextureReference } from './texture-source';
+import {
+  isRenderFeatureTextureReference,
+  type RenderFeatureTextureReference,
+} from './texture-source';
+
+interface ResolvedGraphTextureTarget {
+  readonly texture: GraphTexture;
+  readonly view: GraphTextureView;
+  readonly label: string;
+  readonly scope: string;
+}
 
 export interface RenderFeatureGraphTextureTargets {
   readonly textures: Map<string, GraphTexture>;
   readonly views: Map<string, GraphTextureView>;
   readonly descriptors: Map<string, string>;
-  readonly targets: Map<
-    RenderFeatureTargetHandle,
-    {
-      readonly texture: GraphTexture;
-      readonly view: GraphTextureView;
-      readonly label: string;
-      readonly scope: string;
-    }
-  >;
+  readonly targets: Map<RenderFeatureTargetHandle, ResolvedGraphTextureTarget>;
 }
 
 export function createRenderFeatureGraphTextureTargets(): RenderFeatureGraphTextureTargets {
   return { textures: new Map(), views: new Map(), descriptors: new Map(), targets: new Map() };
 }
 
+function graphTextureError(
+  target: RenderFeatureTargetHandle,
+  expected: string,
+  hint: string,
+  field: string,
+  detailExpected: string,
+  actual: string,
+): RenderGraphError {
+  return new RenderGraphError({
+    code: 'resource-descriptor-invalid',
+    expected,
+    hint,
+    detail: {
+      resourceLabel: target.name ?? 'feature-texture',
+      field,
+      expected: detailExpected,
+      actual,
+    },
+  });
+}
+
+function allocationDescriptorConflict(
+  target: RenderFeatureTargetHandle,
+  expected: string,
+  actual: string,
+): RenderGraphError {
+  return graphTextureError(
+    target,
+    'one immutable graph texture descriptor for each owner-scoped allocation key',
+    'use a distinct allocationKey when a feature needs another texture descriptor',
+    'descriptor',
+    expected,
+    actual,
+  );
+}
+
 /** Imported targets retain the same allocation/view route as locally created targets. */
 export function retainImportedGraphTextureTarget(
   state: RenderFeatureGraphTextureTargets,
   target: RenderFeatureTargetHandle,
-  resolved: {
-    readonly texture: GraphTexture;
-    readonly view: GraphTextureView;
-    readonly label: string;
-    readonly scope: string;
-  },
+  resolved: ResolvedGraphTextureTarget,
 ): void {
   const fingerprint = descriptorFingerprint(target);
   if (fingerprint === undefined) throw new Error('Shared graph target descriptor is invalid');
@@ -51,39 +84,18 @@ export function retainImportedGraphTextureTarget(
     throw allocationDescriptorConflict(target, previousFingerprint, fingerprint);
   const previousTexture = state.textures.get(allocationKey);
   if (previousTexture !== undefined && previousTexture !== resolved.texture)
-    throw new RenderGraphError({
-      code: 'resource-descriptor-invalid',
-      expected: 'one shared graph texture for each owner-scoped allocation key',
-      hint: 'use distinct allocation keys for distinct shared resources',
-      detail: {
-        resourceLabel: target.name ?? 'feature-texture',
-        field: 'allocationKey',
-        expected: 'one physical resource',
-        actual: 'multiple imports',
-      },
-    });
+    throw graphTextureError(
+      target,
+      'one shared graph texture for each owner-scoped allocation key',
+      'use distinct allocation keys for distinct shared resources',
+      'allocationKey',
+      'one physical resource',
+      'multiple imports',
+    );
   state.textures.set(allocationKey, resolved.texture);
   state.views.set(targetKey(scope, target), resolved.view);
   state.descriptors.set(allocationKey, fingerprint);
   state.targets.set(target, resolved);
-}
-
-function allocationDescriptorConflict(
-  target: RenderFeatureTargetHandle,
-  expected: string,
-  actual: string,
-): RenderGraphError {
-  return new RenderGraphError({
-    code: 'resource-descriptor-invalid',
-    expected: 'one immutable graph texture descriptor for each owner-scoped allocation key',
-    hint: 'use a distinct allocationKey when a feature needs another texture descriptor',
-    detail: {
-      resourceLabel: target.name ?? 'feature-texture',
-      field: 'descriptor',
-      expected,
-      actual,
-    },
-  });
 }
 
 function targetKey(scope: string, target: RenderFeatureTargetHandle): string {
@@ -103,14 +115,14 @@ function targetKey(scope: string, target: RenderFeatureTargetHandle): string {
 
 function collectTargets(
   executions: readonly RenderFeaturePlanExecution[],
-): Array<{ scope: string; target: RenderFeatureTargetHandle }> {
+): Map<RenderFeatureTargetHandle, string> {
   const result = new Map<RenderFeatureTargetHandle, string>();
   for (const execution of executions) {
-    for (const target of execution.materialTextureTargets ?? [])
+    for (const target of execution.retainedTextureTargets ?? [])
       if (isRenderFeatureGraphTextureTarget(target)) result.set(target, execution.scope ?? '');
     for (const pass of execution.passes) collectPassTargets(pass, execution.scope, result);
   }
-  return [...result].map(([target, scope]) => ({ target, scope }));
+  return result;
 }
 
 function descriptorFingerprint(target: RenderFeatureTargetHandle): string | undefined {
@@ -154,35 +166,29 @@ export function prepareRenderFeatureGraphTextureTargets<Frame extends RenderGrap
   state: RenderFeatureGraphTextureTargets,
   executions: readonly RenderFeaturePlanExecution[],
 ): Result<void, RenderGraphError> {
-  for (const { target, scope } of collectTargets(executions)) {
+  for (const [target, scope] of collectTargets(executions)) {
     const targetAllocationKey = target.allocationKey;
     if (targetAllocationKey === undefined)
       return err(
-        new RenderGraphError({
-          code: 'resource-descriptor-invalid',
-          expected: 'a graph texture target with an allocation key',
-          hint: 'declare a stable allocationKey for each graph texture target',
-          detail: {
-            resourceLabel: target.name ?? 'feature-texture',
-            field: 'allocationKey',
-            expected: 'string',
-            actual: 'missing',
-          },
-        }),
+        graphTextureError(
+          target,
+          'a graph texture target with an allocation key',
+          'declare a stable allocationKey for each graph texture target',
+          'allocationKey',
+          'string',
+          'missing',
+        ),
       );
     if (invalidGraphAllocationScope(target))
       return err(
-        new RenderGraphError({
-          code: 'resource-descriptor-invalid',
-          expected: 'a non-empty graph texture allocation scope override',
-          hint: 'use a stable feature resource owner scope for an explicit override',
-          detail: {
-            resourceLabel: target.name ?? 'feature-texture',
-            field: 'allocationScope',
-            expected: 'string',
-            actual: typeof target.allocationScope,
-          },
-        }),
+        graphTextureError(
+          target,
+          'a non-empty graph texture allocation scope override',
+          'use a stable feature resource owner scope for an explicit override',
+          'allocationScope',
+          'string',
+          typeof target.allocationScope,
+        ),
       );
     const key = targetKey(scope, target);
     if (state.targets.has(target)) continue;
@@ -191,18 +197,14 @@ export function prepareRenderFeatureGraphTextureTargets<Frame extends RenderGrap
     const fingerprint = descriptorFingerprint(target);
     if (fingerprint === undefined)
       return err(
-        new RenderGraphError({
-          code: 'resource-descriptor-invalid',
-          expected:
-            'a graph texture target descriptor and view range consistent with its format and sample count',
-          hint: 'declare a valid immutable texture descriptor and an in-bounds view',
-          detail: {
-            resourceLabel: target.name ?? 'feature-texture',
-            field: 'descriptor',
-            expected: 'valid',
-            actual: 'inconsistent',
-          },
-        }),
+        graphTextureError(
+          target,
+          'a graph texture target descriptor and view range consistent with its format and sample count',
+          'declare a valid immutable texture descriptor and an in-bounds view',
+          'descriptor',
+          'valid',
+          'inconsistent',
+        ),
       );
     const previousFingerprint = state.descriptors.get(allocationKey);
     if (previousFingerprint !== undefined && previousFingerprint !== fingerprint)
@@ -212,17 +214,14 @@ export function prepareRenderFeatureGraphTextureTargets<Frame extends RenderGrap
     if (texture === undefined) {
       if (target.descriptor === undefined)
         return err(
-          new RenderGraphError({
-            code: 'resource-descriptor-invalid',
-            expected: 'a graph texture target with an immutable texture descriptor',
-            hint: 'declare the graph-texture resource descriptor in the feature plan',
-            detail: {
-              resourceLabel: target.name ?? 'feature-texture',
-              field: 'descriptor',
-              expected: 'present',
-              actual: 'missing',
-            },
-          }),
+          graphTextureError(
+            target,
+            'a graph texture target with an immutable texture descriptor',
+            'declare the graph-texture resource descriptor in the feature plan',
+            'descriptor',
+            'present',
+            'missing',
+          ),
         );
       const created = builder.createTexture(label, target.descriptor);
       if (!created.ok) return created;
@@ -248,20 +247,7 @@ export function graphTextureTargetResolver(
 ): RenderFeatureGraphTargetResolver {
   return (target) => {
     if (isRenderFeatureTextureReference(target)) {
-      const matches = [...state.targets].filter(
-        ([handle, resolved]) =>
-          handle.producerIdentity === target.featureIdentity &&
-          handle.name === target.name &&
-          handle.format === target.format &&
-          resolved.scope === featureScopeKey({ view: target.viewIdentity }),
-      );
-      const first = matches[0]?.[1];
-      return first !== undefined &&
-        matches.every(
-          ([, resolved]) => resolved.texture === first.texture && resolved.view === first.view,
-        )
-        ? first
-        : undefined;
+      return scopedGraphTextureTarget(state, target.name, target.viewIdentity, target)?.[1];
     }
     if (typeof target === 'object' && isRenderFeatureGraphTextureTarget(target)) {
       const resolved = state.targets.get(target);
@@ -287,12 +273,21 @@ function validGraphTextureViewRange(target: RenderFeatureTargetHandle): boolean 
     view.arrayLayerCount ?? (descriptor.size.depthOrArrayLayers ?? 1) - baseArrayLayer;
   const baseMipLevel = view.baseMipLevel ?? 0;
   const mipLevelCount = view.mipLevelCount ?? (descriptor.mipLevelCount ?? 1) - baseMipLevel;
-  if (
-    invalidGraphTextureLayers(baseArrayLayer, arrayLayerCount, descriptor) ||
-    invalidGraphTextureMips(baseMipLevel, mipLevelCount, descriptor)
-  )
-    return false;
-  return true;
+  return (
+    validSubresourceRange(
+      baseArrayLayer,
+      arrayLayerCount,
+      descriptor.size.depthOrArrayLayers ?? 1,
+    ) && validSubresourceRange(baseMipLevel, mipLevelCount, descriptor.mipLevelCount ?? 1)
+  );
+}
+
+function addGraphTarget(
+  result: Map<RenderFeatureTargetHandle, string>,
+  candidate: unknown,
+  scope: string | undefined,
+): void {
+  if (isRenderFeatureGraphTextureTarget(candidate)) result.set(candidate, scope ?? '');
 }
 
 function collectPassTargets(
@@ -301,55 +296,32 @@ function collectPassTargets(
   result: Map<RenderFeatureTargetHandle, string>,
 ): void {
   for (const readback of pass.textureReadbacks ?? [])
-    if (isRenderFeatureGraphTextureTarget(readback.target))
-      result.set(readback.target, scope ?? '');
-  collectGraphicsAttachmentTargets(pass, scope, result);
+    addGraphTarget(result, readback.target, scope);
+  for (const attachment of pass.graphics?.attachments.colors ?? [])
+    addGraphTarget(result, attachment.resource, scope);
+  addGraphTarget(result, pass.graphics?.attachments.depthStencil?.resource, scope);
+  for (const target of pass.graphics?.sampledTargets ?? []) addGraphTarget(result, target, scope);
   for (const target of pass.resolvedGpuCompute?.sampledTargets ?? [])
-    if (isRenderFeatureGraphTextureTarget(target)) result.set(target, scope ?? '');
+    addGraphTarget(result, target, scope);
   for (const target of pass.resolvedGpuCompute?.storageTargets ?? [])
-    if (isRenderFeatureGraphTextureTarget(target)) result.set(target, scope ?? '');
-  collectGraphicsBindingTargets(pass, scope, result);
-}
-
-function invalidGraphTextureLayers(
-  baseArrayLayer: number,
-  arrayLayerCount: number,
-  descriptor: NonNullable<RenderFeatureTargetHandle['descriptor']>,
-): boolean {
-  return (
-    !Number.isSafeInteger(baseArrayLayer) ||
-    !Number.isSafeInteger(arrayLayerCount) ||
-    baseArrayLayer < 0 ||
-    arrayLayerCount < 1 ||
-    baseArrayLayer + arrayLayerCount > (descriptor.size.depthOrArrayLayers ?? 1)
-  );
-}
-function invalidGraphTextureMips(
-  baseMipLevel: number,
-  mipLevelCount: number,
-  descriptor: NonNullable<RenderFeatureTargetHandle['descriptor']>,
-): boolean {
-  return (
-    !Number.isSafeInteger(baseMipLevel) ||
-    !Number.isSafeInteger(mipLevelCount) ||
-    baseMipLevel < 0 ||
-    mipLevelCount < 1 ||
-    baseMipLevel + mipLevelCount > (descriptor.mipLevelCount ?? 1)
-  );
-}
-
-function collectGraphicsBindingTargets(
-  pass: RenderFeaturePlanExecution['passes'][number],
-  scope: string | undefined,
-  result: Map<RenderFeatureTargetHandle, string>,
-): void {
+    addGraphTarget(result, target, scope);
   for (const draw of pass.graphics?.draws ?? [])
     for (const reference of draw.bindings) {
       const binding = pass.resolvedGraphics?.resolve(reference);
       if (binding?.kind !== 'bindings') continue;
       for (const target of Object.values(binding.descriptor?.values ?? {}))
-        if (isRenderFeatureGraphTextureTarget(target)) result.set(target, scope ?? '');
+        addGraphTarget(result, target, scope);
     }
+}
+
+function validSubresourceRange(start: number, count: number, capacity: number): boolean {
+  return (
+    Number.isSafeInteger(start) &&
+    Number.isSafeInteger(count) &&
+    start >= 0 &&
+    count >= 1 &&
+    start + count <= capacity
+  );
 }
 
 function invalidGraphAllocationScope(target: RenderFeatureTargetHandle): boolean {
@@ -359,35 +331,49 @@ function invalidGraphAllocationScope(target: RenderFeatureTargetHandle): boolean
   );
 }
 
-function collectGraphicsAttachmentTargets(
-  pass: RenderFeaturePlanExecution['passes'][number],
-  scope: string | undefined,
-  result: Map<RenderFeatureTargetHandle, string>,
-): void {
-  for (const attachment of pass.graphics?.attachments.colors ?? [])
-    if (isRenderFeatureGraphTextureTarget(attachment.resource))
-      result.set(attachment.resource, scope ?? '');
-  const depth = pass.graphics?.attachments.depthStencil?.resource;
-  if (isRenderFeatureGraphTextureTarget(depth)) result.set(depth, scope ?? '');
-  for (const target of pass.graphics?.sampledTargets ?? [])
-    if (isRenderFeatureGraphTextureTarget(target)) result.set(target, scope ?? '');
-}
-
 /** Equal logical aliases resolve to the same physical view. */
 export function scopedGraphTextureTarget(
   state: RenderFeatureGraphTextureTargets,
   name: string,
   viewIdentity: string,
+  reference?: RenderFeatureTextureReference,
 ) {
   const scope = featureScopeKey({ view: viewIdentity });
-  const matches = [...state.targets].filter(
-    ([target, resolved]) => target.name === name && resolved.scope === scope,
-  );
-  const first = matches[0];
-  return first !== undefined &&
-    matches.every(
-      ([, resolved]) => resolved.texture === first[1].texture && resolved.view === first[1].view,
+  let first: [RenderFeatureTargetHandle, ResolvedGraphTextureTarget] | undefined;
+  for (const entry of state.targets) {
+    const [target, resolved] = entry;
+    if (target.name !== name || resolved.scope !== scope) continue;
+    if (
+      reference !== undefined &&
+      (target.producerIdentity !== reference.featureIdentity || target.format !== reference.format)
     )
-    ? first
-    : undefined;
+      continue;
+    if (first === undefined) first = entry;
+    else if (resolved.texture !== first[1].texture || resolved.view !== first[1].view)
+      return undefined;
+  }
+  return first;
+}
+
+/** A capture can retain a view only when all matching aliases name one resource. */
+export function viewGraphTextureAliases(
+  state: RenderFeatureGraphTextureTargets,
+  viewIdentity: string,
+  captureName: string | undefined,
+) {
+  const viewScope = featureScopeKey({ view: viewIdentity });
+  const aliases = new Map<string, string>();
+  let captureTarget: GraphTextureView | undefined;
+  let captureLabel: string | undefined;
+  let ambiguousCapture = false;
+  for (const [target, resolved] of state.targets) {
+    if (target.name === undefined || resolved.scope !== viewScope) continue;
+    aliases.set(target.name, resolved.label);
+    if (target.name === captureName) {
+      if (captureLabel !== undefined && resolved.label !== captureLabel) ambiguousCapture = true;
+      captureLabel = resolved.label;
+      captureTarget = resolved.view;
+    }
+  }
+  return { aliases, captureTarget: ambiguousCapture ? undefined : captureTarget };
 }

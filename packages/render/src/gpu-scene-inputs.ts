@@ -155,6 +155,8 @@ class ResourcePage {
 }
 type PrivateResourcePages = Map<GpuInputDescriptorReservation, ResourcePage | undefined>;
 const RESOURCE_PAGE_WORDS = 256;
+/** Leaves own descriptor words only. No leaf needs a child index. */
+const NO_RESOURCE_CHILDREN = new Map<number, ResourcePage>();
 const ABSENT_RESOURCE = 0xffffffff;
 
 interface GpuInputBuffer {
@@ -250,16 +252,24 @@ interface HeaderMemo {
 }
 
 function invalid(expected: string): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
+  return RhiError.invalidDescriptor(
     expected,
-    hint: 'prepare a current canonical member root with checked u32 addresses and weights',
-  });
+    'prepare a current canonical member root with checked u32 addresses and weights',
+  );
 }
 function u32(value: number): number {
   if (!Number.isSafeInteger(value) || value < 0 || value > 0xffffffff)
     throw invalid('shared GPU input values fit u32');
   return value;
+}
+function pushFailure(
+  current: AggregateError | undefined,
+  cause: unknown,
+  message: string,
+): AggregateError {
+  if (current === undefined) return new AggregateError([cause], message, { cause });
+  current.errors.push(cause);
+  return current;
 }
 
 /** One Scene-owned encoding of the existing source/member roots, shared by views. */
@@ -730,7 +740,7 @@ export class GpuSceneInputs {
     }
     if (leaf !== undefined) {
       const key = slot & 255;
-      const previous = this.resourceWord(leaf, key);
+      const previous = this.arena.readWord(leaf.address + key);
       if (previous === descriptor) return;
       // Readers retain the root. Sibling roots may still share a deeper page,
       // so a live edit needs exclusive ownership along the entire path.
@@ -760,58 +770,51 @@ export class GpuSceneInputs {
     return descriptor === ABSENT_RESOURCE ? undefined : descriptor;
   }
 
-  private resourceWord(page: ResourcePage, index: number): number {
-    return this.arena.readWord(page.address + index);
-  }
-
   private copyResourcePath(
     previous: ResourcePage | undefined,
     slot: number,
     descriptor: number,
     shift: number,
   ): ResourcePage | undefined {
+    const key = (slot >>> shift) & 255;
+    if (shift === 0) {
+      const old =
+        previous === undefined ? ABSENT_RESOURCE : this.arena.readWord(previous.address + key);
+      const occupied =
+        (previous?.occupied ?? 0) +
+        Number(descriptor !== ABSENT_RESOURCE) -
+        Number(old !== ABSENT_RESOURCE);
+      return occupied === 0
+        ? undefined
+        : this.writeResourcePage(previous, NO_RESOURCE_CHILDREN, occupied, key, descriptor);
+    }
     const children = new Map<number, ResourcePage>();
     try {
       if (previous !== undefined) {
-        for (const [key, child] of previous.children) {
-          children.set(key, child);
-          child.holders++;
+        for (const [index, sibling] of previous.children) {
+          if (index === key) continue;
+          children.set(index, sibling);
+          sibling.holders++;
         }
       }
-      const key = (slot >>> shift) & 255;
-      if (shift > 0) {
-        const child = this.copyResourcePath(
-          previous?.children.get(key),
-          slot,
-          descriptor,
-          shift - 8,
-        );
-        const old = children.get(key);
+      const child = this.copyResourcePath(previous?.children.get(key), slot, descriptor, shift - 8);
+      if (child !== undefined) {
         try {
-          if (child === undefined) children.delete(key);
-          else children.set(key, child);
+          children.set(key, child);
         } catch (cause) {
           this.releasePage(child);
           throw cause;
         }
-        this.releasePage(old);
       }
-      let occupied = children.size;
-      if (shift === 0) {
-        const old = previous === undefined ? ABSENT_RESOURCE : this.resourceWord(previous, key);
-        occupied =
-          (previous?.occupied ?? 0) +
-          Number(descriptor !== ABSENT_RESOURCE) -
-          Number(old !== ABSENT_RESOURCE);
-      }
-      if (occupied === 0) return undefined;
-      return this.writeResourcePage(
-        previous,
-        children,
-        occupied,
-        key,
-        shift === 0 ? descriptor : (children.get(key)?.address ?? ABSENT_RESOURCE),
-      );
+      return children.size === 0
+        ? undefined
+        : this.writeResourcePage(
+            previous,
+            children,
+            children.size,
+            key,
+            child?.address ?? ABSENT_RESOURCE,
+          );
     } catch (cause) {
       this.rollbackResourceChildren(children, cause);
     }
@@ -868,18 +871,11 @@ export class GpuSceneInputs {
     shift: number,
     pages: PrivateResourcePages,
   ): Generator<void, ResourcePage> {
-    const children = new Map(previous?.children);
-    const updates = new Map<number, number>();
-    let occupied = previous?.occupied ?? 0;
-    for (let index = first; index < end; ) {
-      const reservation = reservations[index] as GpuSceneResourceReservation;
-      const key = (reservation.logicalSlot >>> shift) & 255;
-      if (shift === 0) {
-        updates.set(key, reservation.descriptor);
-        if (previous === undefined || this.resourceWord(previous, key) === ABSENT_RESOURCE)
-          occupied++;
-        index++;
-      } else {
+    const children = shift === 0 ? NO_RESOURCE_CHILDREN : new Map(previous?.children);
+    if (shift > 0) {
+      for (let index = first; index < end; ) {
+        const key =
+          ((reservations[index] as GpuSceneResourceReservation).logicalSlot >>> shift) & 255;
         let next = index + 1;
         while (
           next < end &&
@@ -896,35 +892,35 @@ export class GpuSceneInputs {
           pages,
         );
         children.set(key, child);
-        updates.set(key, child.address);
         index = next;
       }
     }
     for (const child of children.values()) child.holders++;
     let page: ResourcePage;
     try {
+      let occupied = children.size;
       const descriptor = this.arena.reserveDescriptor(
         RESOURCE_PAGE_WORDS,
         (_address, target) => {
-          for (let index = 0; index < RESOURCE_PAGE_WORDS; index++)
-            target.setUint32(
-              index * 4,
-              previous === undefined ? ABSENT_RESOURCE : this.resourceWord(previous, index),
-              true,
-            );
-          for (const [index, word] of updates) target.setUint32(index * 4, word, true);
+          const words = new Uint32Array(target.buffer, target.byteOffset, RESOURCE_PAGE_WORDS);
+          if (shift > 0) {
+            words.fill(ABSENT_RESOURCE);
+            for (const [index, child] of children) words[index] = child.address;
+            return;
+          }
+          occupied = previous?.occupied ?? 0;
+          if (previous === undefined) words.fill(ABSENT_RESOURCE);
+          else this.arena.readWords(previous.address, words);
+          for (let index = first; index < end; index++) {
+            const reservation = reservations[index] as GpuSceneResourceReservation;
+            const key = reservation.logicalSlot & 255;
+            if (words[key] === ABSENT_RESOURCE) occupied++;
+            words[key] = reservation.descriptor;
+          }
         },
         (captured) => pages.set(captured, undefined),
       );
-      page = new ResourcePage(
-        descriptor.address,
-        children,
-        shift === 0 ? occupied : children.size,
-        {
-          descriptor,
-          pages,
-        },
-      );
+      page = new ResourcePage(descriptor.address, children, occupied, { descriptor, pages });
       pages.set(descriptor, page);
       this.resourcePagesWritten++;
     } catch (cause) {
@@ -1421,18 +1417,32 @@ export class GpuSceneInputs {
     }
   }
 
+  private createInputStorageBuffer(label: string, size: number) {
+    return this.device.createBuffer({
+      label,
+      size,
+      usage: GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_COPY_SRC,
+      mappedAtCreation: false,
+    });
+  }
+
+  private withBusyRole<T>(role: PreparingInputBuffer, body: () => T): T {
+    role.busy = true;
+    try {
+      return body();
+    } finally {
+      role.busy = false;
+      if (role.state === 'released') this.releasePreparedBuffer(role);
+    }
+  }
+
   private createPreparedBuffer(
     role: PreparingInputBuffer,
     descriptors?: readonly GpuInputDescriptorReservation[],
   ): Result<GpuSceneInputPreparation, RhiError> {
     if (!this.bufferPreparationLive(role) || role.api === undefined || role.bytes > this.byteLimit)
       return err(invalid('a live Inputs constructor with capacity within device limits'));
-    const created = this.device.createBuffer({
-      label: 'gpu-scene-prepared-inputs',
-      size: role.bytes,
-      usage: GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_COPY_SRC,
-      mappedAtCreation: false,
-    });
+    const created = this.createInputStorageBuffer('gpu-scene-prepared-inputs', role.bytes);
     if (!created.ok) return created;
     role.buffer = created.value;
     role.originalBuffer = created.value;
@@ -1484,14 +1494,10 @@ export class GpuSceneInputs {
   }
 
   private observePreparedBuffer(role: PreparingInputBuffer, requireCopied: boolean): boolean {
-    if (role.busy) return false;
-    role.busy = true;
-    try {
-      return this.bufferPreparationDataCurrent(role, requireCopied);
-    } finally {
-      role.busy = false;
-      if (role.state === 'released') this.releasePreparedBuffer(role);
-    }
+    return (
+      !role.busy &&
+      this.withBusyRole(role, () => this.bufferPreparationDataCurrent(role, requireCopied))
+    );
   }
 
   private bufferPreparationDataCurrent(role: PreparingInputBuffer, requireCopied = true): boolean {
@@ -1616,19 +1622,19 @@ export class GpuSceneInputs {
   ): Result<GpuInputPreparationStatus, RhiError> {
     if (role.busy || role.numeric === undefined)
       return err(invalid('an idle current Inputs preparation with sufficient native capacity'));
-    role.busy = true;
-    try {
-      if (!this.bufferPreparationDataCurrent(role, false))
-        return err(invalid('an idle current Inputs preparation with sufficient native capacity'));
-      const result = role.numeric.step(bytes);
-      if (!result.ok) return result;
-      if (!this.bufferPreparationLive(role) || this.arena.byteLength > role.bytes)
-        return err(invalid('unchanged Inputs ownership and sufficient capacity after writing'));
-    } finally {
-      role.busy = false;
-      if (role.state === 'released') this.releasePreparedBuffer(role);
-    }
-    return ok(inspect());
+    const failed = this.withBusyRole(
+      role,
+      (): Result<GpuInputPreparationStatus, RhiError> | undefined => {
+        if (!this.bufferPreparationDataCurrent(role, false))
+          return err(invalid('an idle current Inputs preparation with sufficient native capacity'));
+        const result = role.numeric?.step(bytes);
+        if (result !== undefined && !result.ok) return result;
+        if (!this.bufferPreparationLive(role) || this.arena.byteLength > role.bytes)
+          return err(invalid('unchanged Inputs ownership and sufficient capacity after writing'));
+        return undefined;
+      },
+    );
+    return failed ?? ok(inspect());
   }
 
   private commitPreparedBuffer(role: PreparingInputBuffer): Result<void, RhiError> {
@@ -1636,15 +1642,11 @@ export class GpuSceneInputs {
       buffer = role.buffer;
     if (role.busy || numeric === undefined || buffer === undefined)
       return err(invalid('the issuing current prepared Inputs buffer'));
-    role.busy = true;
-    try {
-      if (!this.resourcePublicationCurrent(role) || !this.bufferPreparationDataCurrent(role))
-        return err(invalid('the issuing current prepared Inputs buffer'));
-      return this.transferPreparedBuffer(role, numeric, buffer);
-    } finally {
-      role.busy = false;
-      if (role.state === 'released') this.releasePreparedBuffer(role);
-    }
+    return this.withBusyRole(role, () =>
+      !this.resourcePublicationCurrent(role) || !this.bufferPreparationDataCurrent(role)
+        ? err(invalid('the issuing current prepared Inputs buffer'))
+        : this.transferPreparedBuffer(role, numeric, buffer),
+    );
   }
 
   private transferPreparedBuffer(
@@ -1880,12 +1882,7 @@ export class GpuSceneInputs {
     if (this.preparingBuffer !== undefined) this.releasePreparedBuffer(this.preparingBuffer);
     if (!this.inputBufferCurrent(upload, previous))
       return err(invalid('live unchanged Inputs after cancelling the old preparation'));
-    const created = this.device.createBuffer({
-      label: 'gpu-scene-shared-inputs',
-      size: bytes,
-      usage: GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_COPY_SRC,
-      mappedAtCreation: false,
-    });
+    const created = this.createInputStorageBuffer('gpu-scene-shared-inputs', bytes);
     if (!created.ok) return created;
     let published = false;
     try {
@@ -2025,9 +2022,7 @@ export class GpuSceneInputs {
         resources = undefined;
         let failure: AggregateError | undefined;
         const failed = (cause: unknown) => {
-          if (failure === undefined)
-            failure = new AggregateError([cause], 'GPU read retirement failed', { cause });
-          else failure.errors.push(cause);
+          failure = pushFailure(failure, cause, 'GPU read retirement failed');
         };
         try {
           this.releasePage(held);
@@ -2096,9 +2091,7 @@ export class GpuSceneInputs {
       try {
         operation();
       } catch (cause) {
-        if (failure === undefined)
-          failure = new AggregateError([cause], 'GPU input retirement failed', { cause });
-        else failure.errors.push(cause);
+        failure = pushFailure(failure, cause, 'GPU input retirement failed');
       }
     };
     if (this.preparingBuffer !== undefined) {

@@ -1,8 +1,8 @@
 import {
   getModelingKernelWasm,
+  isModelingKernelExplicitlyInitialized,
   type ModelingKernelWasmExports,
 } from '@forgeax/modeling-kernel-wasm';
-import { readBuiltMesh } from './built-mesh';
 import {
   ATTRIBUTE_FORMATS,
   type AttributeFormat,
@@ -24,7 +24,12 @@ import {
   type VertexLayoutDeclaration,
 } from './layout';
 import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
-import { accumulateTriangleTangents, areaWeightedNormals } from './triangle-frames';
+import {
+  accumulateTriangleTangents,
+  areaWeightedNormals,
+  normalizeFrameNormal,
+} from './triangle-frames';
+import { readBuiltMesh } from './wasm-io';
 
 const builderLeakRegistry =
   typeof FinalizationRegistry !== 'undefined'
@@ -106,13 +111,19 @@ export interface KernelMeshBuilder {
   [Symbol.dispose](): void;
 }
 
+function invalidValue(field: string, reason: string): KernelResult<never> {
+  return err(new KernelError('kernel-invalid-value', field, reason));
+}
+
+function disposedBuilder(): KernelResult<never> {
+  return err(new KernelError('kernel-invalid-handle', 'handle', 'builder has been disposed'));
+}
+
 function normalizeDeclarations(
   layout: readonly (AttributeKey | VertexLayoutDeclaration)[],
 ): KernelResult<VertexLayoutDeclaration[]> {
   if (layout.length === 0) {
-    return err(
-      new KernelError('kernel-invalid-value', 'layout', 'at least one attribute is required'),
-    );
+    return invalidValue('layout', 'at least one attribute is required');
   }
   const seen = new Set<AttributeKey>();
   const out: VertexLayoutDeclaration[] = [];
@@ -120,10 +131,10 @@ function normalizeDeclarations(
     const key = typeof item === 'string' ? item : item.key;
     const format = typeof item === 'string' ? defaultFormatForKey(item) : item.format;
     if (!CANONICAL_ATTRIBUTE_KEYS.includes(key)) {
-      return err(new KernelError('kernel-invalid-value', 'layout', `unknown attribute key ${key}`));
+      return invalidValue('layout', `unknown attribute key ${key}`);
     }
     if (seen.has(key)) {
-      return err(new KernelError('kernel-invalid-value', key, 'duplicate attribute key'));
+      return invalidValue(key, 'duplicate attribute key');
     }
     seen.add(key);
     out.push({ key, format });
@@ -132,9 +143,7 @@ function normalizeDeclarations(
     (a, b) => CANONICAL_ATTRIBUTE_KEYS.indexOf(a.key) - CANONICAL_ATTRIBUTE_KEYS.indexOf(b.key),
   );
   if (!seen.has('position')) {
-    return err(
-      new KernelError('kernel-invalid-value', 'attributes.position', 'position is required'),
-    );
+    return invalidValue('attributes.position', 'position is required');
   }
   return ok(out);
 }
@@ -142,25 +151,13 @@ function normalizeDeclarations(
 function validateMaterialSlots(names: readonly string[] | undefined): KernelResult<string[]> {
   const slots = names === undefined ? ['Default'] : [...names];
   if (slots.length === 0) {
-    return err(
-      new KernelError(
-        'kernel-invalid-value',
-        'materialSlots',
-        'at least one material slot is required',
-      ),
-    );
+    return invalidValue('materialSlots', 'at least one material slot is required');
   }
   const seen = new Set<string>();
   for (let i = 0; i < slots.length; i++) {
     const trimmed = slots[i]?.trim() ?? '';
     if (trimmed.length === 0 || seen.has(trimmed)) {
-      return err(
-        new KernelError(
-          'kernel-invalid-value',
-          `materialSlots[${i}]`,
-          'must be non-empty and unique',
-        ),
-      );
+      return invalidValue(`materialSlots[${i}]`, 'must be non-empty and unique');
     }
     seen.add(trimmed);
   }
@@ -195,16 +192,10 @@ class RustKernelMeshBuilder implements KernelMeshBuilder {
 
   allocateVertices(count: number): KernelResult<AllocatedVertexViews> {
     if (this.isDisposed) {
-      return err(new KernelError('kernel-invalid-handle', 'handle', 'builder has been disposed'));
+      return disposedBuilder();
     }
     if (!Number.isInteger(count) || count <= 0) {
-      return err(
-        new KernelError(
-          'kernel-invalid-value',
-          'attributes.position',
-          'count must be an integer > 0',
-        ),
-      );
+      return invalidValue('attributes.position', 'count must be an integer > 0');
     }
     const scratchPtr = this.wasm.mk_scratch_ensure(this.declarations.length * 4);
     const baseVertex = this.wasm.mk_builder_alloc_verts(this.handle, count, scratchPtr);
@@ -225,12 +216,10 @@ class RustKernelMeshBuilder implements KernelMeshBuilder {
 
   allocateIndices(count: number): KernelResult<AllocatedIndexView> {
     if (this.isDisposed) {
-      return err(new KernelError('kernel-invalid-handle', 'handle', 'builder has been disposed'));
+      return disposedBuilder();
     }
     if (!Number.isInteger(count) || count < 0) {
-      return err(
-        new KernelError('kernel-invalid-value', 'indices', 'count must be an integer >= 0'),
-      );
+      return invalidValue('indices', 'count must be an integer >= 0');
     }
     const scratchPtr = this.wasm.mk_scratch_ensure(4);
     const indexOffset = this.wasm.mk_builder_alloc_indices(this.handle, count, scratchPtr);
@@ -248,7 +237,7 @@ class RustKernelMeshBuilder implements KernelMeshBuilder {
     sectionIndex: number,
   ): KernelResult<void> {
     if (this.isDisposed) {
-      return err(new KernelError('kernel-invalid-handle', 'handle', 'builder has been disposed'));
+      return disposedBuilder();
     }
     const status = this.wasm.mk_builder_rebase_section(
       this.handle,
@@ -263,14 +252,12 @@ class RustKernelMeshBuilder implements KernelMeshBuilder {
 
   addSubmesh(submesh: KernelSubmeshInput): KernelResult<void> {
     if (this.isDisposed) {
-      return err(new KernelError('kernel-invalid-handle', 'handle', 'builder has been disposed'));
+      return disposedBuilder();
     }
     const topology = submesh.topology ?? 'triangle-list';
     const topoId = PRIMITIVE_TOPOLOGIES.indexOf(topology);
     if (topoId < 0) {
-      return err(
-        new KernelError('kernel-invalid-value', 'submeshes.topology', 'invalid primitive topology'),
-      );
+      return invalidValue('submeshes.topology', 'invalid primitive topology');
     }
     const flags =
       (submesh.indexOffset !== undefined ? 1 : 0) |
@@ -291,7 +278,7 @@ class RustKernelMeshBuilder implements KernelMeshBuilder {
 
   build(options: KernelBuildOptions = {}): KernelResult<RawMeshData> {
     if (this.isDisposed) {
-      return err(new KernelError('kernel-invalid-handle', 'handle', 'builder has been disposed'));
+      return disposedBuilder();
     }
     const outputMode = options.outputMode ?? 'interleaved';
     const status = this.wasm.mk_builder_build(this.handle, outputModeCode(outputMode));
@@ -451,16 +438,10 @@ class TsKernelMeshBuilder implements KernelMeshBuilder {
 
   allocateVertices(count: number): KernelResult<AllocatedVertexViews> {
     if (this.isDisposed) {
-      return err(new KernelError('kernel-invalid-handle', 'handle', 'builder has been disposed'));
+      return disposedBuilder();
     }
     if (!Number.isInteger(count) || count <= 0) {
-      return err(
-        new KernelError(
-          'kernel-invalid-value',
-          'attributes.position',
-          'count must be an integer > 0',
-        ),
-      );
+      return invalidValue('attributes.position', 'count must be an integer > 0');
     }
     const baseVertex = this.vertexCount;
     const next = baseVertex + count;
@@ -483,12 +464,10 @@ class TsKernelMeshBuilder implements KernelMeshBuilder {
 
   allocateIndices(count: number): KernelResult<AllocatedIndexView> {
     if (this.isDisposed) {
-      return err(new KernelError('kernel-invalid-handle', 'handle', 'builder has been disposed'));
+      return disposedBuilder();
     }
     if (!Number.isInteger(count) || count < 0) {
-      return err(
-        new KernelError('kernel-invalid-value', 'indices', 'count must be an integer >= 0'),
-      );
+      return invalidValue('indices', 'count must be an integer >= 0');
     }
     const indexOffset = this.indexCount;
     const next = indexOffset + count;
@@ -511,17 +490,14 @@ class TsKernelMeshBuilder implements KernelMeshBuilder {
     sectionIndex: number,
   ): KernelResult<void> {
     if (this.isDisposed) {
-      return err(new KernelError('kernel-invalid-handle', 'handle', 'builder has been disposed'));
+      return disposedBuilder();
     }
     for (let i = 0; i < indexCount; i++) {
       const v = this.indexBuf[indexOffset + i] as number;
       if (v >= localVertexCount) {
-        return err(
-          new KernelError(
-            'kernel-invalid-value',
-            `sections[${sectionIndex}].indices[${i}]`,
-            `must reference one of this section's ${localVertexCount} vertices`,
-          ),
+        return invalidValue(
+          `sections[${sectionIndex}].indices[${i}]`,
+          `must reference one of this section's ${localVertexCount} vertices`,
         );
       }
       this.indexBuf[indexOffset + i] = v + baseVertex;
@@ -531,7 +507,7 @@ class TsKernelMeshBuilder implements KernelMeshBuilder {
 
   addSubmesh(submesh: KernelSubmeshInput): KernelResult<void> {
     if (this.isDisposed) {
-      return err(new KernelError('kernel-invalid-handle', 'handle', 'builder has been disposed'));
+      return disposedBuilder();
     }
     this.submeshes.push({ ...submesh });
     return ok(undefined);
@@ -542,13 +518,7 @@ class TsKernelMeshBuilder implements KernelMeshBuilder {
     for (let i = 0; i < this.indexCount; i++) {
       const idx = activeIndices[i] as number;
       if (idx >= vcount) {
-        return err(
-          new KernelError(
-            'kernel-invalid-value',
-            'indices',
-            `indices[${i}] must be less than vertexCount (${vcount})`,
-          ),
-        );
+        return invalidValue('indices', `indices[${i}] must be less than vertexCount (${vcount})`);
       }
       if (idx > maxIdx) maxIdx = idx;
     }
@@ -589,51 +559,24 @@ class TsKernelMeshBuilder implements KernelMeshBuilder {
     const topology = s.topology ?? 'triangle-list';
     const materialSlot = s.materialSlot ?? i;
     if (!PRIMITIVE_TOPOLOGIES.includes(topology)) {
-      return err(
-        new KernelError(
-          'kernel-invalid-value',
-          `submeshes[${i}].topology`,
-          'must be a WebGPU primitive topology',
-        ),
-      );
+      return invalidValue(`submeshes[${i}].topology`, 'must be a WebGPU primitive topology');
     }
     if (
       !this.hasValidSubmeshNumbers(indexOffset, subIndexCount, subVertexCount, materialSlot, vcount)
     ) {
-      return err(
-        new KernelError(
-          'kernel-invalid-value',
-          `submeshes[${i}]`,
-          'range and material slot are invalid',
-        ),
-      );
+      return invalidValue(`submeshes[${i}]`, 'range and material slot are invalid');
     }
     if (this.indexCount === 0 && (indexOffset !== 0 || subIndexCount !== 0)) {
-      return err(
-        new KernelError(
-          'kernel-invalid-value',
-          `submeshes[${i}]`,
-          'non-indexed meshes use indexOffset=0 and indexCount=0',
-        ),
+      return invalidValue(
+        `submeshes[${i}]`,
+        'non-indexed meshes use indexOffset=0 and indexCount=0',
       );
     }
     if (this.indexCount > 0 && indexOffset + subIndexCount > this.indexCount) {
-      return err(
-        new KernelError(
-          'kernel-invalid-value',
-          `submeshes[${i}]`,
-          'index range exceeds the accumulated index buffer',
-        ),
-      );
+      return invalidValue(`submeshes[${i}]`, 'index range exceeds the accumulated index buffer');
     }
     if (this.indexCount === 0 && (topology === 'line-strip' || topology === 'triangle-strip')) {
-      return err(
-        new KernelError(
-          'kernel-invalid-value',
-          `submeshes[${i}].topology`,
-          'strip topology requires an index buffer',
-        ),
-      );
+      return invalidValue(`submeshes[${i}].topology`, 'strip topology requires an index buffer');
     }
     return ok(
       Object.freeze({
@@ -669,8 +612,9 @@ class TsKernelMeshBuilder implements KernelMeshBuilder {
     return ok(submeshes);
   }
 
-  private copyValidatedChannels(
+  private validatedChannels(
     vcount: number,
+    own: boolean,
   ): KernelResult<Map<AttributeKey, { format: AttributeFormat; array: AttributeTypedArray }>> {
     const channels = new Map<
       AttributeKey,
@@ -679,11 +623,13 @@ class TsKernelMeshBuilder implements KernelMeshBuilder {
     for (const [key, entry] of this.buffers) {
       const Ctor = formatArrayCtor(entry.format);
       const byteLen = vcount * formatByteLength(entry.format);
-      const arr = new Ctor(entry.bytes.slice(0, byteLen).buffer);
+      // Interleaving consumes the staging bytes synchronously. Separate channels escape the builder.
+      const bytes = own ? entry.bytes.slice(0, byteLen) : entry.bytes;
+      const arr = new Ctor(bytes.buffer, bytes.byteOffset, byteLen / Ctor.BYTES_PER_ELEMENT);
       if (arr instanceof Float32Array) {
         for (let i = 0; i < arr.length; i++) {
           if (!Number.isFinite(arr[i])) {
-            return err(new KernelError('kernel-invalid-value', key, `${key}[${i}] must be finite`));
+            return invalidValue(key, `${key}[${i}] must be finite`);
           }
         }
       }
@@ -697,6 +643,10 @@ class TsKernelMeshBuilder implements KernelMeshBuilder {
     activeIndices: Uint32Array,
     vcount: number,
   ): Uint32Array {
+    if (this.indexCount && submeshes.length === 1 && submeshes[0]?.topology === 'triangle-list') {
+      const { indexCount, indexOffset } = submeshes[0];
+      return activeIndices.subarray(indexOffset, indexOffset + indexCount - (indexCount % 3));
+    }
     const tris: number[] = [];
     const at = (p: number) => (this.indexCount === 0 ? p : (activeIndices[p] as number));
     for (const s of submeshes) {
@@ -715,29 +665,25 @@ class TsKernelMeshBuilder implements KernelMeshBuilder {
 
   build(options: KernelBuildOptions = {}): KernelResult<RawMeshData> {
     if (this.isDisposed) {
-      return err(new KernelError('kernel-invalid-handle', 'handle', 'builder has been disposed'));
+      return disposedBuilder();
     }
     const outputMode = options.outputMode ?? 'interleaved';
     const vcount = this.vertexCount;
     if (vcount === 0) {
-      return err(
-        new KernelError('kernel-invalid-value', 'attributes', 'at least one vertex is required'),
-      );
+      return invalidValue('attributes', 'at least one vertex is required');
     }
     const activeIndices = this.indexBuf.subarray(0, this.indexCount);
     const maxIdxRes = this.validateIndices(activeIndices, vcount);
     if (!maxIdxRes.ok) return maxIdxRes;
     const submeshesRes = this.resolveSubmeshes(vcount);
     if (!submeshesRes.ok) return submeshesRes;
-    const channelsRes = this.copyValidatedChannels(vcount);
+    const channelsRes = this.validatedChannels(vcount, outputMode !== 'interleaved');
     if (!channelsRes.ok) return channelsRes;
 
     const channels = channelsRes.value;
     const posEntry = channels.get('position');
     if (posEntry === undefined) {
-      return err(
-        new KernelError('kernel-invalid-value', 'attributes.position', 'position is required'),
-      );
+      return invalidValue('attributes.position', 'position is required');
     }
     const positions = posEntry.array as Float32Array;
     const submeshes = submeshesRes.value;
@@ -805,7 +751,10 @@ export function createKernelMeshBuilder(
   if (!slots.ok) return slots;
 
   const policy = options.backend ?? 'auto';
-  const wasm = policy === 'ts' ? undefined : getModelingKernelWasm();
+  const wasm =
+    policy === 'rust' || (policy === 'auto' && isModelingKernelExplicitlyInitialized())
+      ? getModelingKernelWasm()
+      : undefined;
   if (policy === 'rust' && wasm === undefined) {
     return err(
       new KernelError(
@@ -890,39 +839,32 @@ function populateDerivedVertexFrames(
   vcount: number,
 ): void {
   const authoredNormal = channels.get('normal')?.array as Float32Array | undefined;
-  let unitNormals: Float32Array;
-  if (authoredNormal === undefined) {
-    unitNormals = areaWeightedNormals(positions, triArr);
-    channels.set('normal', { format: 'float32x3', array: unitNormals });
-  } else {
-    unitNormals = authoredNormal.slice();
-    let derived: Float32Array | undefined;
-    for (let o = 0; o < unitNormals.length; o += 3) {
-      const nx = unitNormals[o] as number;
-      const ny = unitNormals[o + 1] as number;
-      const nz = unitNormals[o + 2] as number;
-      const l = Math.hypot(nx, ny, nz);
-      if (l > 1e-12 && Number.isFinite(l)) {
-        unitNormals[o] = nx / l;
-        unitNormals[o + 1] = ny / l;
-        unitNormals[o + 2] = nz / l;
-      } else {
-        derived ??= areaWeightedNormals(positions, triArr);
-        unitNormals.set(derived.subarray(o, o + 3), o);
-      }
+  let normals = authoredNormal;
+  if (!normals) {
+    normals = areaWeightedNormals(positions, triArr);
+    channels.set('normal', { format: 'float32x3', array: normals });
+  }
+  let uv = channels.get('uv')?.array as Float32Array | undefined;
+  if (!uv) {
+    uv = new Float32Array(vcount * 2);
+    channels.set('uv', { format: 'float32x2', array: uv });
+  }
+  if (channels.has('tangent')) return;
+  if (authoredNormal) {
+    normals = authoredNormal.slice();
+    let fallback: Float32Array | undefined;
+    for (let i = 0; i < normals.length; i += 3) {
+      if (normalizeFrameNormal(normals, i)) continue;
+      fallback ??= areaWeightedNormals(positions, triArr);
+      normals[i] = fallback[i] as number;
+      normals[i + 1] = fallback[i + 1] as number;
+      normals[i + 2] = fallback[i + 2] as number;
     }
   }
-  let uvArr = channels.get('uv')?.array as Float32Array | undefined;
-  if (uvArr === undefined) {
-    uvArr = new Float32Array(vcount * 2);
-    channels.set('uv', { format: 'float32x2', array: uvArr });
-  }
-  if (!channels.has('tangent')) {
-    channels.set('tangent', {
-      format: 'float32x4',
-      array: computeTangentsTs(positions, unitNormals, uvArr, triArr),
-    });
-  }
+  channels.set('tangent', {
+    format: 'float32x4',
+    array: computeTangentsTs(positions, normals, uv, triArr),
+  });
 }
 
 function buildChannelLayoutMeta(
@@ -948,20 +890,22 @@ function packInterleavedChannels(
   vcount: number,
   stride: number,
 ): Float32Array {
-  const outBytes = new Uint8Array(vcount * stride);
+  // Every admitted attribute occupies whole 32-bit words, including byte colors and packed skin weights.
+  const wordsPerVertex = stride / 4;
+  const words = new Uint32Array(vcount * wordsPerVertex);
   let offset = 0;
-  for (const d of layout) {
-    const ch = channels.get(d.key);
-    if (ch === undefined) continue;
-    const arr = ch.array;
-    const srcBytes = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
-    const bLen = formatByteLength(d.format);
+  for (const { key, format } of layout) {
+    const { array } = channels.get(key) as { array: AttributeTypedArray };
+    const width = formatByteLength(format) / 4;
+    const src = new Uint32Array(array.buffer, array.byteOffset, array.byteLength / 4);
     for (let v = 0; v < vcount; v++) {
-      outBytes.set(srcBytes.subarray(v * bLen, (v + 1) * bLen), v * stride + offset);
+      const from = v * width,
+        to = v * wordsPerVertex + offset;
+      for (let c = 0; c < width; c++) words[to + c] = src[from + c] as number;
     }
-    offset += bLen;
+    offset += width;
   }
-  return new Float32Array(outBytes.buffer);
+  return new Float32Array(words.buffer);
 }
 
 function collectSeparateChannels(
@@ -1017,22 +961,10 @@ function inferSectionLayout(
     if (arr === undefined) continue;
     const fmt = inferAttributeFormat(k, arr);
     if (fmt === undefined) {
-      return err(
-        new KernelError(
-          'kernel-invalid-value',
-          `sections[${sectionIndex}].attributes.${k}`,
-          'invalid attribute storage',
-        ),
-      );
+      return invalidValue(`sections[${sectionIndex}].attributes.${k}`, 'invalid attribute storage');
     }
     if (arr.length !== vCount * formatComponentCount(fmt)) {
-      return err(
-        new KernelError(
-          'kernel-invalid-value',
-          `sections[${sectionIndex}].attributes.${k}`,
-          'attribute length mismatch',
-        ),
-      );
+      return invalidValue(`sections[${sectionIndex}].attributes.${k}`, 'attribute length mismatch');
     }
     secLayout.push({ key: k, format: fmt });
   }
@@ -1062,13 +994,7 @@ function planSingleSection(
     sec.materialSlot < 0 ||
     sec.materialSlot >= slotCount
   ) {
-    return err(
-      new KernelError(
-        'kernel-invalid-value',
-        `sections[${i}].materialSlot`,
-        'invalid material slot',
-      ),
-    );
+    return invalidValue(`sections[${i}].materialSlot`, 'invalid material slot');
   }
   if (sec.attributes === undefined && sec.indices === undefined) {
     return ok({
@@ -1081,22 +1007,16 @@ function planSingleSection(
     sec.indices.length === 0 ||
     sec.indices.length % 3 !== 0
   ) {
-    return err(
-      new KernelError(
-        'kernel-invalid-value',
-        `sections[${i}]`,
-        'geometry sections require attributes and a non-empty triangle list',
-      ),
+    return invalidValue(
+      `sections[${i}]`,
+      'geometry sections require attributes and a non-empty triangle list',
     );
   }
   const pos = sec.attributes.position;
   if (!(pos instanceof Float32Array) || pos.length === 0 || pos.length % 3 !== 0) {
-    return err(
-      new KernelError(
-        'kernel-invalid-value',
-        `sections[${i}].attributes.position`,
-        'position must be a non-empty Float32Array multiple of 3',
-      ),
+    return invalidValue(
+      `sections[${i}].attributes.position`,
+      'position must be a non-empty Float32Array multiple of 3',
     );
   }
   const vCount = pos.length / 3;
@@ -1147,12 +1067,9 @@ function appendPlannedSection(
   for (let k = 0; k < part.indexCount; k++) {
     const val = srcIdx[k];
     if (val === undefined || !Number.isInteger(val) || val < 0 || val > 0xffffffff) {
-      return err(
-        new KernelError(
-          'kernel-invalid-value',
-          `sections[${part.sectionIndex}].indices[${k}]`,
-          'index must be a non-negative integer',
-        ),
+      return invalidValue(
+        `sections[${part.sectionIndex}].indices[${k}]`,
+        'index must be a non-negative integer',
       );
     }
     idxs.value.indices[k] = val;
@@ -1183,9 +1100,7 @@ export function buildKernelMeshSections(
   const slots = validateMaterialSlots(options.materialSlotNames);
   if (!slots.ok) return slots;
   if (!Array.isArray(options.sections) || options.sections.length === 0) {
-    return err(
-      new KernelError('kernel-invalid-value', 'sections', 'at least one section is required'),
-    );
+    return invalidValue('sections', 'at least one section is required');
   }
 
   let layout: VertexLayoutDeclaration[] | undefined;
@@ -1203,12 +1118,9 @@ export function buildKernelMeshSections(
       if (layout === undefined) {
         layout = secLayout;
       } else if (!layoutsEqual(layout, secLayout)) {
-        return err(
-          new KernelError(
-            'kernel-invalid-value',
-            `sections[${i}].attributes`,
-            'all sections must share channels and formats',
-          ),
+        return invalidValue(
+          `sections[${i}].attributes`,
+          'all sections must share channels and formats',
         );
       }
     }
@@ -1218,13 +1130,7 @@ export function buildKernelMeshSections(
   }
 
   if (layout === undefined) {
-    return err(
-      new KernelError(
-        'kernel-invalid-value',
-        'sections',
-        'at least one section must contain geometry',
-      ),
-    );
+    return invalidValue('sections', 'at least one section must contain geometry');
   }
 
   const builderRes = createKernelMeshBuilder({

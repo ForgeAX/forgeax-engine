@@ -1,7 +1,7 @@
 // App contracts for explicit host assembly and browser construction.
 //
 // AI users: see packages/app/src/index.ts for the public surface and
-// packages/app/src/create-app.ts for the runtime implementation.
+// packages/app/src/app-assembly.ts for the runtime implementation.
 //
 // M1 (this milestone) ships the skeleton: interfaces are final-shape, but
 // start / stop / pause / resume / onError on the returned App are stubs

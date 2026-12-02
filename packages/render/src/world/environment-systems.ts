@@ -1,4 +1,4 @@
-import { defineComponent, defineSystem, type EntityHandle, type World } from '@forgeax/engine-ecs';
+import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import type { SelectedEnvironmentFrame } from '../environment/frame';
 import { releaseAtmosphere, settleAtmospherePublish } from '../environment/storage';
 import { commitSubmittedVolumetricFog } from '../record/volumetric-fog-commit';
@@ -14,30 +14,24 @@ import {
 import { ViewRecorder, ViewSubmission } from './render-views';
 import { RenderCleanup, RenderPrepare, renderSubmission } from './render-world';
 
-import { readViewField, readViewState, requireViewField } from './view-field';
-import { ViewFrame, type ViewFrameState } from './view-frame-systems';
+import {
+  addSimpleSystem,
+  defineViewStateComponent,
+  registerViewOutcomeSystem,
+  requireViewField,
+  requireViewState,
+  SKIP_VIEW_OUTCOME,
+  type ViewFrameOutcome,
+} from './view-field';
+import { currentViewState, ViewFrame, type ViewFrameState } from './view-frame-systems';
 import { recordContext } from './view-record-context';
 import {
-  ownerOf,
   RENDER_ENVIRONMENT_DISCARD_SYSTEM,
   registerViewCommit,
+  requireViewOwner,
   type ViewSettlementOwner,
 } from './view-settlement';
 
-/*
- * Environment lifecycle of a view: the staged environment generation, the
- * atmosphere storage publications, and the volumetric fog candidate. Recording
- * only stages them. Submitted atmosphere tables commit even while scene
- * pipelines prepare: queue order makes their contents reusable by the next
- * submission. Environment and fog history still require encoded scene work.
- * A rejected attempt drops them in RenderCleanup; a view that did not record keeps what it staged.
- */
-
-/**
- * Register the environment, atmosphere and fog commits and the rejection
- * cleanup on a Render World once. The commits chain in the order the old
- * submission settlement ran them.
- */
 export function registerEnvironmentSystems(world: World): void {
   registerViewCommit(
     world,
@@ -70,25 +64,17 @@ export function registerEnvironmentSystems(world: World): void {
     RenderAtmosphereCommitOrder,
     'scene',
   );
-  const systemToken1 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderCleanup, {
     name: RENDER_ENVIRONMENT_DISCARD_SYSTEM,
     queries: [{ read: [ViewRecorder, ViewSubmission] }],
     fn: (world, [views]) => {
       const frame = renderSubmission(world).frame;
-
       views.forEach((row) => {
         const entity = row.entity;
-
-        const { frameState } = ownerOf(
-          world,
-          requireViewField(world, entity, ViewRecorder, 'state'),
-        );
+        const { frameState } = requireViewOwner(world, entity);
         const stage = frameState.rejectedStage;
         frameState.rejectedStage = undefined;
-        // The candidate fog never outlives its frame.
         frameState.volumetricFogCandidate = undefined;
-
         if (
           requireViewField(world, entity, ViewSubmission, 'attempt') !== frame ||
           requireViewField(world, entity, ViewSubmission, 'accepted')
@@ -104,19 +90,10 @@ export function registerEnvironmentSystems(world: World): void {
       });
     },
   });
-  world.addSystem(RenderCleanup, systemToken1).unwrap();
 }
 
-/** RenderPrepare: the view's selected environment candidate and its rejection gate. */
 export const VIEW_ENVIRONMENT_ADMIT_SYSTEM = 'render-environment-admit';
 
-/**
- * `render-environment-admit` outcome. `admitted`: the view's environment
- * candidate is bound (or a camera-less view has none). `rejected`: a
- * camera-bearing frame without a usable environment, or a candidate that
- * failed to generate (its error was fired); the recording rejects the frame.
- * `failed`: the admission could not run; the recording rethrows `cause`.
- */
 export type ViewEnvironmentOutcome =
   | { readonly kind: 'admitted' | 'rejected' }
   | { readonly kind: 'failed'; readonly cause: unknown };
@@ -124,27 +101,16 @@ export type ViewEnvironmentOutcome =
 const ADMITTED = Object.freeze({ kind: 'admitted' } as const);
 const REJECTED = Object.freeze({ kind: 'rejected' } as const);
 
-interface ViewEnvironmentState {
-  frame: number;
-  outcome: ViewEnvironmentOutcome;
-}
+export const ViewEnvironment = defineViewStateComponent('ViewEnvironment');
 
-/** A recording view's environment admission; written only by `render-environment-admit`. */
-export const ViewEnvironment = defineComponent('ViewEnvironment', {
-  state: 'unique<ViewEnvironment>',
-});
-
-/** The view's admission written this renderer frame; undefined when the system did not run for it. */
 export function viewEnvironmentOf(
   world: World,
   entity: EntityHandle | undefined,
 ): ViewEnvironmentOutcome | undefined {
-  const state = readViewState<ViewEnvironmentState>(world, entity, ViewEnvironment);
-  if (state === undefined) return undefined;
-  return state.frame === renderSubmission(world).frame ? state.outcome : undefined;
+  return currentViewState<ViewFrameOutcome<ViewEnvironmentOutcome>>(world, entity, ViewEnvironment)
+    ?.outcome;
 }
 
-/** The recording takes its view's environment admission; a failed admission rethrows. */
 export function consumeViewEnvironment(
   world: World,
   entity: EntityHandle | undefined,
@@ -156,7 +122,6 @@ export function consumeViewEnvironment(
   return outcome.kind;
 }
 
-/** Bind the selected environment candidate; a rejected camera-bearing frame fails atomically. */
 function admitViewEnvironment(
   { frameState, internals }: ViewSettlementOwner,
   staged: ViewFrameState,
@@ -176,9 +141,6 @@ function admitViewEnvironment(
   if (frame.fogFailure !== undefined) lifecycle.recordSelectionFailure(frame.fogFailure);
   if (!frame.environmentReady || environment === undefined) {
     frameState.temporalView.discard();
-    // A world with no camera still has a valid clear-only render path: no
-    // environment candidate and no off/taa temporal state. Camera-bearing
-    // rejected extraction remains an atomic render failure.
     return cameraCount === 0 ? ADMITTED : REJECTED;
   }
   const candidate = lifecycle.ensure(environment);
@@ -191,56 +153,23 @@ function admitViewEnvironment(
   return ADMITTED;
 }
 
-/**
- * Register `render-environment-admit` (RenderPrepare): each staged view whose
- * frame resolved binds its environment candidate before its recording starts.
- * A failure is stored as the `rejected` outcome, never thrown.
- */
 export function registerEnvironmentAdmissionSystem(world: World): void {
-  const systemToken2 = defineSystem({
-    sets: [RenderEnvironmentAdmitOrder],
-    commands: 'none',
+  registerViewOutcomeSystem<ViewEnvironmentOutcome, 'ViewEnvironment'>(world, {
+    schedule: RenderPrepare,
     name: VIEW_ENVIRONMENT_ADMIT_SYSTEM,
+    set: RenderEnvironmentAdmitOrder,
     after: [RenderViewFrameOrder],
-    queries: [{ read: [ViewRecorder, ViewFrame], optional: [ViewEnvironment] }],
-    fn: (world, [rows]) => {
-      const frame = renderSubmission(world).frame;
-      const first: { entity: EntityHandle; state: ViewEnvironmentState }[] = [];
-
-      rows.forEach((row) => {
-        const entity = row.entity;
-
-        const staged = world
-          .resolveUniqueRef<ViewFrameState>(requireViewField(world, entity, ViewFrame, 'state'))
-          .unwrap();
-        if (staged.frame !== frame || staged.result?.ok !== true) return;
-        let outcome: ViewEnvironmentOutcome;
-        try {
-          outcome = admitViewEnvironment(
-            ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state')),
-            staged,
-          );
-        } catch (cause) {
-          outcome = { kind: 'failed', cause };
-        }
-        const stored = readViewField(world, entity, ViewEnvironment, 'state');
-        if (stored === undefined) {
-          first.push({ entity: entity, state: { frame, outcome } });
-          return;
-        }
-        const state = world.resolveUniqueRef<ViewEnvironmentState>(stored).unwrap();
-        state.frame = frame;
-        state.outcome = outcome;
-      });
-      // A view's first admission attaches its component after the iteration.
-      for (const { entity, state } of first)
-        world
-          .addComponent(entity, {
-            component: ViewEnvironment,
-            data: { state: world.allocUniqueRef('ViewEnvironment', state) },
-          })
-          .unwrap();
+    read: [ViewRecorder, ViewFrame],
+    component: ViewEnvironment,
+    frameOf: (w) => renderSubmission(w).frame,
+    evaluate: (w, entity, frame) => {
+      const staged = requireViewState<ViewFrameState>(w, entity, ViewFrame);
+      if (staged.frame !== frame || staged.result?.ok !== true) return SKIP_VIEW_OUTCOME;
+      try {
+        return admitViewEnvironment(requireViewOwner(w, entity), staged);
+      } catch (cause) {
+        return { kind: 'failed', cause };
+      }
     },
   });
-  world.addSystem(RenderPrepare, systemToken2).unwrap();
 }

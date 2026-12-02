@@ -1,15 +1,17 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { type ModelingError, modelingError } from './errors';
-import type { Tuple3 } from './geom';
+import { failedPrecondition, type ModelingError, modelingError } from './errors';
+import { add, dot, scale, sub, type Tuple3 } from './geom';
+import { checkSurface, clampH, type NurbsSurface, surfaceDomain, surfacePoint } from './nurbs';
 import {
-  checkSurface,
-  clampH,
-  type NurbsSurface,
-  surfaceDomain,
-  surfacePoint,
-  transpose,
-} from './nurbs';
-import { mapLines, type PatchSide, surfaceCompatible, surfaceReverse } from './nurbs-surface';
+  CONTINUITY_ORDER,
+  type Continuity,
+  frameSurface,
+  mapLines,
+  PATCH_SIDES,
+  type PatchSide,
+  surfaceCompatible,
+  surfaceReverse,
+} from './nurbs-surface';
 import { type EdgeResidual, measureEdge } from './surface-quality';
 
 /**
@@ -19,7 +21,7 @@ import { type EdgeResidual, measureEdge } from './surface-quality';
  * of `a` (counted from the edge) are set from `b`'s cross-edge derivatives under a
  * constant reparametrization chosen to move `a` least. No other control point changes.
  */
-export type MatchLevel = 'G0' | 'G1' | 'G2' | 'G3';
+export type MatchLevel = Continuity;
 
 export interface MatchOptions {
   readonly level: MatchLevel;
@@ -56,38 +58,8 @@ export interface MatchResult {
   readonly rows: number;
 }
 
-const LEVELS: Readonly<Record<MatchLevel, number>> = { G0: 0, G1: 1, G2: 2, G3: 3 };
-const SIDES: readonly PatchSide[] = ['u0', 'u1', 'v0', 'v1'];
-
 function invalid(expected: string, detail: Record<string, unknown> = {}): ModelingError {
   return modelingError('model-invalid-argument', expected, detail);
-}
-
-/** Reorient so `side` becomes u = u-min (row 0, running along v). */
-function toFrame(s: NurbsSurface, side: PatchSide): NurbsSurface {
-  switch (side) {
-    case 'u0':
-      return s;
-    case 'u1':
-      return surfaceReverse(s, 'u');
-    case 'v0':
-      return transpose(s);
-    case 'v1':
-      return surfaceReverse(transpose(s), 'u');
-  }
-}
-
-function fromFrame(s: NurbsSurface, side: PatchSide): NurbsSurface {
-  switch (side) {
-    case 'u0':
-      return s;
-    case 'u1':
-      return surfaceReverse(s, 'u');
-    case 'v0':
-      return transpose(s);
-    case 'v1':
-      return transpose(surfaceReverse(s, 'u'));
-  }
 }
 
 /**
@@ -113,11 +85,6 @@ function startDerivatives(p: number, knots: readonly number[], order: number): n
   }
   return out;
 }
-
-const add = (a: Tuple3, b: Tuple3): Tuple3 => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
-const scale = (a: Tuple3, s: number): Tuple3 => [a[0] * s, a[1] * s, a[2] * s];
-const dot = (a: Tuple3, b: Tuple3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const sub = (a: Tuple3, b: Tuple3): Tuple3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
 
 /** C^(k) at the edge for each column, from rows 0..k. */
 function derivative(rows: readonly (readonly Tuple3[])[], w: readonly number[]): Tuple3[] {
@@ -191,25 +158,22 @@ export function matchSurfaces(
     const c = checkSurface(s);
     if (!c.ok) return c;
     if (s.weights !== undefined)
-      return err(
-        modelingError(
-          'model-precondition',
-          'matched patches are non-rational',
-          {},
-          'refit the patch with nurbs.fitSurface',
-        ),
+      return failedPrecondition(
+        'matched patches are non-rational',
+        {},
+        'refit the patch with nurbs.fitSurface',
       );
   }
-  if (!SIDES.includes(sideA) || !SIDES.includes(sideB))
+  if (!PATCH_SIDES.includes(sideA) || !PATCH_SIDES.includes(sideB))
     return err(invalid("sides are 'u0', 'u1', 'v0' or 'v1'", { sideA, sideB }));
-  const level = LEVELS[options.level];
+  const level = CONTINUITY_ORDER[options.level];
   if (level === undefined)
     return err(invalid("level is 'G0', 'G1', 'G2' or 'G3'", { level: options.level }));
   const modify = options.modify ?? 'a';
   if (modify !== 'a' && modify !== 'both')
     return err(invalid("modify is 'a' or 'both'", { modify }));
   const opposite = options.opposite ?? 'G0';
-  const held = opposite === 'none' ? -1 : LEVELS[opposite];
+  const held = opposite === 'none' ? -1 : CONTINUITY_ORDER[opposite];
   if (held === undefined) return err(invalid("opposite is 'none' or 'G0' to 'G3'", { opposite }));
   const influence = options.influence ?? 0;
   if (!(Number.isFinite(influence) && influence >= 0 && influence <= 1))
@@ -221,8 +185,8 @@ export function matchSurfaces(
   const ends = fitAt === 'ends';
 
   // Canonical frames: each edge is row 0 (u = u-min), running along v.
-  let A = clampU(toFrame(a, sideA));
-  let B = clampU(toFrame(b, sideB));
+  let A = clampU(frameSurface(a, sideA, 'u'));
+  let B = clampU(frameSurface(b, sideB, 'u'));
   const [[ua0], [va0]] = surfaceDomain(A);
   const [[ub0], [vb0, vb1]] = surfaceDomain(B);
   const startA = surfacePoint(A, ua0, va0);
@@ -240,22 +204,16 @@ export function matchSurfaces(
   const needed = level + 1;
   const keep = held + 1;
   if (A.degreeU < level || needed + keep > na)
-    return err(
-      modelingError(
-        'model-precondition',
-        `patch a has ${needed} free control rows (degree >= ${level}) at the edge, besides the ${keep} the opposite side keeps`,
-        { level: options.level, rows: na, degree: A.degreeU, opposite },
-        'add spans across the edge (nurbs.surface.insertKnot) or raise the degree (nurbs.surface.elevate)',
-      ),
+    return failedPrecondition(
+      `patch a has ${needed} free control rows (degree >= ${level}) at the edge, besides the ${keep} the opposite side keeps`,
+      { level: options.level, rows: na, degree: A.degreeU, opposite },
+      'add spans across the edge (nurbs.surface.insertKnot) or raise the degree (nurbs.surface.elevate)',
     );
   if (modify === 'both' && (B.degreeU < level || needed > nb))
-    return err(
-      modelingError(
-        'model-precondition',
-        `patch b has ${needed} control rows (degree >= ${level}) at the edge`,
-        { level: options.level, rows: nb, degree: B.degreeU },
-        'add spans across the edge or raise the degree of b',
-      ),
+    return failedPrecondition(
+      `patch b has ${needed} control rows (degree >= ${level}) at the edge`,
+      { level: options.level, rows: nb, degree: B.degreeU },
+      'add spans across the edge or raise the degree of b',
     );
   const wA = startDerivatives(A.degreeU, A.knotsU, level);
   const wB = startDerivatives(B.degreeU, B.knotsU, Math.min(level, B.degreeU));
@@ -287,13 +245,10 @@ export function matchSurfaces(
     if (k === 1) {
       mu = -leastScalar(zero(), Db1, goal, ends);
       if (!(mu > 0))
-        return err(
-          modelingError(
-            'model-precondition',
-            "a's cross-edge tangent points away from b (the patches fold over at the edge)",
-            { mu },
-            'flip or reorder the patches so they lie on opposite sides of the edge',
-          ),
+        return failedPrecondition(
+          "a's cross-edge tangent points away from b (the patches fold over at the edge)",
+          { mu },
+          'flip or reorder the patches so they lie on opposite sides of the edge',
         );
       alpha = -mu;
       beta = zero();
@@ -343,8 +298,8 @@ export function matchSurfaces(
   let outA: NurbsSurface = { ...A, points: rowsA };
   let outB: NurbsSurface = modify === 'both' ? { ...B, points: rowsB } : B;
   if (reversedB) outB = surfaceReverse(outB, 'v');
-  outA = fromFrame(outA, sideA);
-  outB = modify === 'both' ? fromFrame(outB, sideB) : b;
+  outA = frameSurface(outA, sideA, 'u', true);
+  outB = modify === 'both' ? frameSurface(outB, sideB, 'u', true) : b;
   const residual = measureEdge(outA, sideA, outB, sideB, options.samples ?? 32);
   if (!residual.ok) return residual;
   return ok({ a: outA, b: outB, residual: residual.value, rows: lock ? level : level + 1 });

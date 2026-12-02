@@ -3,8 +3,8 @@ import { MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { GlobalTransform, propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { Skin } from '@forgeax/engine-skinning';
 import { describe, expect, it } from 'vitest';
+import { skinnedPositions } from '../current-positions';
 import { pickTriangle } from '../pick-triangle';
-import { skinnedPositions } from '../skinned-positions';
 import { skinScene } from './skin-scene.fixture';
 
 const posed = (scene: ReturnType<typeof skinScene>) =>

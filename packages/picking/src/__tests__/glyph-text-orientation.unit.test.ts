@@ -4,7 +4,7 @@ import { mat4 } from '@forgeax/engine-math';
 import { GlyphText } from '@forgeax/engine-render/authoring';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
-import { queryMeshMatrix } from '../query-mesh';
+import { queryMeshMatrix } from '../pick-core';
 
 function spawnLabel(worldOriented: boolean) {
   const assets = new AssetRegistry();

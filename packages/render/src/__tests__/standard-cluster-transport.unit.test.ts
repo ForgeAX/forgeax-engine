@@ -84,7 +84,7 @@ describe('Standard Cluster transport capability closure', () => {
     expect(f32[12]).toBe(0.75);
     expect(Array.from(f32.subarray(13, 16))).toEqual([0, 0, 0]);
     expect(f32[12]).not.toBe(f32[7]);
-    expect(Array.from(u32.subarray(16, 20))).toEqual([6, 6144, 6260, 1024]);
+    expect(Array.from(u32.subarray(16, 20))).toEqual([7, 6144, 6260, 1024]);
     expect(Array.from(u32.subarray(20, 24))).toEqual([2, 1, 0, 0]);
   });
 

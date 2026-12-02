@@ -1,4 +1,4 @@
-import { defineComponent, defineSystem, type EntityHandle, type World } from '@forgeax/engine-ecs';
+import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { isTemporalAntialias } from '../components/camera';
 import type { GpuDrawSelection } from '../gpu-driven/draw-selection';
 import type { SkinTaskBinding } from '../record/skin-tasks';
@@ -13,19 +13,30 @@ import {
   RenderSkinTrackOrder,
 } from '../system-order';
 import { standardSceneTemporalDemand } from '../temporal/standard-scene-data';
-
 import { viewRecordHistory } from './record-history';
 import { ViewRecorder, ViewSubmission } from './render-views';
 import { RenderCleanup, RenderQueue, renderSubmission } from './render-world';
 import { recordsCaptures, viewShadowCastersOf } from './shadow-caster-systems';
-
-import { readViewField, readViewState, requireViewField } from './view-field';
-import { ViewFrame, type ViewFrameState, viewFrameOf } from './view-frame-systems';
+import {
+  addSimpleSystem,
+  addViewEachSystem,
+  attachViewState,
+  defineViewStateComponent,
+  readViewState,
+  requireViewField,
+  requireViewState,
+} from './view-field';
+import {
+  currentViewState,
+  ViewFrame,
+  type ViewFrameState,
+  viewFrameOf,
+} from './view-frame-systems';
 import { recordContext } from './view-record-context';
 import {
-  ownerOf,
   RENDER_SKIN_COMPLETE_SYSTEM,
   registerViewCommit,
+  requireViewOwner,
   type ViewSettlementOwner,
 } from './view-settlement';
 
@@ -122,92 +133,54 @@ export interface ViewSkinDemandState {
 }
 
 /** Every recording view's CPU Skin demand; written by `render-skin-demand` in RenderQueue. */
-export const ViewSkinDemand = defineComponent('ViewSkinDemand', {
-  state: 'unique<ViewSkinDemand>',
-});
+export const ViewSkinDemand = defineViewStateComponent('ViewSkinDemand');
 
 /** The view's demand of the current renderer frame; undefined when it was not prepared. */
 export function viewSkinDemandOf(
   world: World,
   entity: EntityHandle | undefined,
 ): SkinDemandResult | undefined {
-  const state = readViewState<ViewSkinDemandState>(world, entity, ViewSkinDemand);
-  if (state === undefined) return undefined;
-  return state.frame === renderSubmission(world).frame ? state.result : undefined;
+  return currentViewState<ViewSkinDemandState>(world, entity, ViewSkinDemand)?.result;
 }
 
-/**
- * Register `render-skin-demand` (RenderQueue, after GPU preparation): each view whose
- * `render-view-frame` succeeded composes and uploads the palettes of the CPU
- * Skin rows its frame may draw: its main-view cull rows plus the
- * `render-shadow-casters` projection, less the rows the view's latest GPU
- * raster lane draws (candidate-set policy). Recording reads the set and a draw outside it is a
- * diagnostic. The system never throws; a failure is the view's result.
- */
 export function registerSkinDemandSystem(world: World): void {
-  const systemToken1 = defineSystem({
-    sets: [RenderSkinDemandOrder],
-    commands: 'none',
+  addSimpleSystem(world, RenderQueue, {
+    set: RenderSkinDemandOrder,
     name: RENDER_SKIN_DEMAND_SYSTEM,
     after: [RenderGpuDrivenPrepareOrder],
     queries: [{ read: [ViewRecorder, ViewFrame], optional: [ViewSkinDemand] }],
-    fn: (world, [rows]) => {
-      const frame = renderSubmission(world).frame;
+    fn: (w, [rows]) => {
+      const frame = renderSubmission(w).frame;
       const first: [EntityHandle, ViewSkinDemandState][] = [];
-
       rows.forEach((row) => {
         const entity = row.entity;
-
-        const view = world
-          .resolveUniqueRef<ViewFrameState>(requireViewField(world, entity, ViewFrame, 'state'))
-          .unwrap();
+        const view = requireViewState<ViewFrameState>(w, entity, ViewFrame);
         if (view.frame !== frame) return;
-        // A held view records nothing; its draws consume no palettes.
         let result: SkinDemandResult | undefined;
         if (view.mode !== false && view.result?.ok === true) {
           try {
-            const owner = ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state'));
+            const owner = requireViewOwner(w, entity);
             result = {
               ok: true,
-              value: owner.skin.prepareDemand(
-                skinDemandRows(world, entity, owner, view.result.value),
-              ),
+              value: owner.skin.prepareDemand(skinDemandRows(w, entity, owner, view.result.value)),
             };
           } catch (cause) {
             result = { ok: false, cause };
           }
         }
-        const slot = readViewField(world, entity, ViewSkinDemand, 'state');
-        if (slot === undefined) {
+        const demand = readViewState<ViewSkinDemandState>(w, entity, ViewSkinDemand);
+        if (demand === undefined) {
           first.push([entity, { frame, result }]);
           return;
         }
-        const demand = world.resolveUniqueRef<ViewSkinDemandState>(slot).unwrap();
         demand.frame = frame;
         demand.result = result;
       });
-      // A view's first demand attaches its component after the iteration.
-      for (const [entity, state] of first)
-        world
-          .addComponent(entity, {
-            component: ViewSkinDemand,
-            data: { state: world.allocUniqueRef('ViewSkinDemand', state) },
-          })
-          .unwrap();
+      for (const [entity, state] of first) attachViewState(w, entity, ViewSkinDemand, state);
     },
   });
-  world.addSystem(RenderQueue, systemToken1).unwrap();
 }
 
-/**
- * Register the Skin settlement systems on every Render World:
- * - `render-skin-track` (RenderCommit) pins a submitted view's task buffers and
- *   Scene roots to the submission's GPU completion;
- * - `render-skin-complete` (RenderCleanup, after `render-record-retire`)
- *   completes the view's recording lifecycle, advancing Scene roots only for an
- *   accepted scene submission and discarding them otherwise.
- * A failure never throws into the World; every cause is reported together.
- */
 export function registerSkinSettlement(world: World): void {
   registerViewCommit(
     world,
@@ -223,30 +196,20 @@ export function registerSkinSettlement(world: World): void {
     },
     RenderRecordCommitOrder,
   );
-  const systemToken2 = defineSystem({
-    commands: 'none',
+  addViewEachSystem(world, RenderCleanup, {
     name: RENDER_SKIN_COMPLETE_SYSTEM,
-    queries: [{ read: [ViewRecorder, ViewSubmission] }],
+    read: [ViewRecorder, ViewSubmission],
     after: [RenderRecordRetireOrder],
-    fn: (world, [views]) => {
-      const frame = renderSubmission(world).frame;
-
-      views.forEach((row) => {
-        const entity = row.entity;
-
-        if (requireViewField(world, entity, ViewSubmission, 'attempt') !== frame) return;
-        const { skin, internals } = ownerOf(
-          world,
-          requireViewField(world, entity, ViewRecorder, 'state'),
-        );
-        const failures = skin.complete(
-          requireViewField(world, entity, ViewSubmission, 'accepted') &&
-            requireViewField(world, entity, ViewSubmission, 'scene') &&
-            viewRecordHistory(world, entity)?.presentation === 'ready',
-        );
-        if (failures.length > 0) internals.errorRegistry.fire(recordRetirementError(failures));
-      });
+    each: (w, entity) => {
+      if (requireViewField(w, entity, ViewSubmission, 'attempt') !== renderSubmission(w).frame)
+        return;
+      const { skin, internals } = requireViewOwner(w, entity);
+      const failures = skin.complete(
+        requireViewField(w, entity, ViewSubmission, 'accepted') &&
+          requireViewField(w, entity, ViewSubmission, 'scene') &&
+          viewRecordHistory(w, entity)?.presentation === 'ready',
+      );
+      if (failures.length > 0) internals.errorRegistry.fire(recordRetirementError(failures));
     },
   });
-  world.addSystem(RenderCleanup, systemToken2).unwrap();
 }

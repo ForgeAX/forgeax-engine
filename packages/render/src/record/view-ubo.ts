@@ -418,6 +418,25 @@ export function indirectSpecularMode(
   return screenReflections || (gi?.gather !== 'baked' && gi?.reflections !== undefined) ? 1 : 3;
 }
 
+/** Copies the display view's last uploaded jittered `inverseViewProj` and `-lightDir` (to-light). */
+export function copyLastDisplayViewShadowBasis(
+  invViewProjOut: Float32Array,
+  toLightOut: [number, number, number],
+): boolean {
+  const payload = viewUboScratch?.payload;
+  if (payload === undefined) return false;
+  invViewProjOut.set(payload.subarray(44, 60), 0);
+  const lx = -(payload[16] ?? 0);
+  const ly = -(payload[17] ?? -1);
+  const lz = -(payload[18] ?? 0);
+  const len = Math.hypot(lx, ly, lz);
+  if (!(len > 1e-6)) return false;
+  toLightOut[0] = lx / len;
+  toLightOut[1] = ly / len;
+  toLightOut[2] = lz / len;
+  return true;
+}
+
 export function writeViewUbo(
   queue: RhiQueue,
   viewUniformBuffer: Buffer,

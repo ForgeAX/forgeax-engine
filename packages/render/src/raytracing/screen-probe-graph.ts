@@ -70,6 +70,10 @@ type WorldPassInstaller = (
 ) => ReturnType<RenderGraphBuilder<RenderPipelineFrame>['addComputePass']>;
 /** Optional stages remain part of the same graph, source tuple and request
  * lifetime. The ordinary World pass always follows their completed writes. */
+function screenProbeFilterStage(hasTrace: boolean) {
+  return hasTrace ? 'filterScatteredProbeRadiance' : 'filterProbeRadiance';
+}
+
 function addWorldPreparationPasses(prepared: PreparedScreenProbe, add: WorldPassInstaller) {
   if (prepared.receiver !== undefined) {
     const receiver = add(
@@ -271,20 +275,27 @@ function selectScreenProbeTemporalStage(
   hasMotionWithDepth: boolean,
   accumulateAo: boolean,
   fuseRough: boolean,
+  fuseAoApply: boolean,
 ) {
   if (fuseRough) {
     if (hasPixelMoving) {
       return accumulateAo
-        ? 'temporalScreenProbesWithAoAndMotionWithRough'
+        ? fuseAoApply
+          ? 'temporalScreenProbesWithAoAndMotionWithRoughOccluded'
+          : 'temporalScreenProbesWithAoAndMotionWithRough'
         : 'temporalScreenProbesWithMotionWithRough';
     }
     if (!hasMotionWithDepth) {
       return accumulateAo
-        ? 'temporalScreenProbesWithAoWithRough'
+        ? fuseAoApply
+          ? 'temporalScreenProbesWithAoWithRoughOccluded'
+          : 'temporalScreenProbesWithAoWithRough'
         : 'temporalScreenProbesTileWithRough';
     }
     return accumulateAo
-      ? 'temporalScreenProbesWithAoAndVelocityWithRough'
+      ? fuseAoApply
+        ? 'temporalScreenProbesWithAoAndVelocityWithRoughOccluded'
+        : 'temporalScreenProbesWithAoAndVelocityWithRough'
       : 'temporalScreenProbesWithVelocityWithRough';
   }
   if (hasPixelMoving) {
@@ -351,6 +362,20 @@ function roughIntegrateOverrides(
         roughAtlasIn: roughTextures.atlas,
         roughIntegratedOut: roughTextures.integrated,
       };
+}
+
+function canFuseScreenProbeAoApply(
+  accumulateAo: boolean,
+  fuseRough: boolean,
+  compactGbuffer: boolean,
+  prepared: PreparedScreenProbe,
+): boolean {
+  return (
+    accumulateAo &&
+    fuseRough &&
+    !compactGbuffer &&
+    prepared.kernels.temporalScreenProbesWithAoAndMotionWithRoughOccluded !== undefined
+  );
 }
 
 function roughTemporalOverrides(
@@ -908,9 +933,10 @@ function addProbePasses(
   const probeResolve = addProbeResolve();
   if (!probeResolve.ok) return probeResolve;
   let radiance = radianceB;
+  const filterStage = screenProbeFilterStage(trace !== undefined);
   for (let i = 0; i < prepared.profile.probes.filterPasses; i++) {
     const out = radiance === radianceA ? radianceB : radianceA;
-    const filtered = stagePass(`filter-${i}`, 'filterProbeRadiance', liveProbeWork, {
+    const filtered = stagePass(`filter-${i}`, filterStage, liveProbeWork, {
       radianceIn: radiance,
       radianceOut: out,
     });
@@ -926,7 +952,7 @@ function addProbePasses(
       preintegration,
       (value) =>
         probeCount(value) *
-        (value.profile.probes.irradiance === 'probe-sh3' ? 9 : SCREEN_PROBE_IRRADIANCE_TEXELS),
+        (value.profile.probes.irradiance === 'probe-sh3' ? 1 : SCREEN_PROBE_IRRADIANCE_TEXELS),
       { probeRadiance: radiance, radianceOut: scratch },
     );
     if (!projected.ok) return projected;
@@ -944,11 +970,18 @@ function addProbePasses(
     prepared,
   );
   const fuseRough = roughTextures !== undefined;
+  const fuseAoApply = canFuseScreenProbeAoApply(
+    accumulateAo,
+    fuseRough,
+    target.compactGbuffer === true,
+    prepared,
+  );
   const temporalStage = selectScreenProbeTemporalStage(
     pixelMoving !== undefined,
     target.motionWithDepth !== undefined,
     accumulateAo,
     fuseRough,
+    fuseAoApply,
   );
   const integrateStage = selectScreenProbeIntegrateStage(
     pixelMoving !== undefined,
@@ -968,7 +1001,11 @@ function addProbePasses(
       );
     const hzb = target.sceneHzb();
     if (!hzb.ok) return hzb;
-    return stagePass('short-range-ao', 'computeScreenProbeShortRangeAo', () => aoPixels, {
+    const aoTiles8 = (value: PreparedScreenProbe): readonly [number, number] => [
+      Math.ceil(Math.ceil(value.extent().layout.width / aoFactor) / 8),
+      Math.ceil(Math.ceil(value.extent().layout.height / aoFactor) / 8),
+    ];
+    return stagePass('short-range-ao', 'computeScreenProbeShortRangeAo', aoTiles8, {
       depthPyramid: hzb.value,
     });
   }
@@ -1008,7 +1045,7 @@ function addProbePasses(
   const history = addIntegratedHistory();
   if (!history.ok) return history;
   function addProbeOutput() {
-    if (shortRangeAo !== undefined) {
+    if (shortRangeAo !== undefined && !fuseAoApply) {
       const stage = target.compactGbuffer
         ? accumulateAo
           ? 'applyScreenProbeAoHistoryCompact'

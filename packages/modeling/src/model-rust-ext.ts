@@ -17,7 +17,6 @@ import {
   rustExtDissolveReport,
   rustExtDuplicate,
   rustExtExtrudePolygonFull,
-  rustExtHausdorff,
   rustExtImplicitSmoothReport,
   rustExtLatticeReport,
   rustExtLiftAsset,
@@ -25,10 +24,8 @@ import {
   rustExtOrientReport,
   rustExtPlaneCutReport,
   rustExtPolygon3,
-  rustExtQuality,
   rustExtResolveTJunctionsReport,
   rustExtShrinkwrapReport,
-  rustExtSkinBind,
   rustExtSmoothReport,
   rustExtSoftTransform,
   rustExtSpherizeFull,
@@ -37,7 +34,6 @@ import {
   rustExtTransformVerts,
   rustExtTriangulateReport,
   rustExtTwistReport,
-  rustExtUvOverlaps,
   rustExtWeldReport,
 } from '@forgeax/modeling-kernel';
 import { CREASE_INFINITE, CREASE_STEPS, flagSharpness } from './crease';
@@ -72,7 +68,7 @@ import {
   type Tuple3,
   triangulateLoop,
 } from './geom';
-import { type CornerChannelName, type EditMesh, NONE } from './mesh';
+import { type EditMesh, NONE } from './mesh';
 import type { EditMeshSoaViews } from './mesh-store';
 import {
   kernelErrorToModelingError,
@@ -90,7 +86,7 @@ import {
 } from './ops';
 import { convexPartition } from './polygon2d';
 import { type ExtrudePolygonOptions, type PolygonOptions, readExtrusionDomain } from './primitives';
-import { type FaceSelector, Selector, type VertSelector } from './selectors';
+import { type FaceSelector, Selector } from './selectors';
 import type { ShrinkwrapOptions } from './shrinkwrap';
 import { checkTransform, type SoftOptions, type WeightedTransform } from './soft';
 import type { SpherizeOptions } from './spherize';
@@ -114,36 +110,6 @@ function axisId(axis: Axis): number {
 function internRoles(store: RustEditMeshStore, attribution: Attribution, roles: readonly string[]) {
   if (attribution.label === 0) return;
   for (const role of roles) store.internRole(role);
-}
-
-export function resolveRustTargetVertices(
-  store: RustEditMeshStore,
-  target: FaceSelector | VertSelector | undefined,
-): Result<number[], ModelingError> {
-  const v = store.views();
-  if (target === undefined) {
-    const out: number[] = [];
-    for (let i = 0; i < v.vertexHighWater; i++) {
-      if (((v.vGen[i] ?? 0) & ALIVE) !== 0) out.push(i);
-    }
-    return ok(out);
-  }
-  if (target.domain === 'vert') {
-    return store.resolveSelector(target as VertSelector);
-  }
-  const fRes = store.resolveSelector(target as FaceSelector);
-  if (!fRes.ok) return fRes;
-  const seen = new Set<number>();
-  for (const f of fRes.value) {
-    const start = v.fHalf[f] ?? -1;
-    let h = start;
-    if (h < 0) continue;
-    do {
-      seen.add(v.hVert[h] ?? 0);
-      h = v.hNext[h] ?? -1;
-    } while (h >= 0 && h !== start);
-  }
-  return ok([...seen].sort((a, b) => a - b));
 }
 
 function appendSurfaceTriangles(positions: number[], indices: number[], loop: number[]): void {
@@ -2200,21 +2166,3 @@ export function rustShrinkwrap(
     diagnostics,
   );
 }
-
-export function rustMeshQualityCheck(store: RustEditMeshStore, faces: FaceSelector | undefined) {
-  const ids = resolveRustFaces(store, faces);
-  if (!ids.ok) return ids;
-  return rustExtQuality(store.rustMesh, ids.value);
-}
-
-export function rustUvOverlapPairs(
-  store: RustEditMeshStore,
-  faces: FaceSelector | undefined,
-  channel: CornerChannelName = 'uv0',
-) {
-  const ids = resolveRustFaces(store, faces);
-  if (!ids.ok) return ids;
-  return rustExtUvOverlaps(store.rustMesh, ids.value, channel);
-}
-
-export { rustExtHausdorff, rustExtSkinBind };

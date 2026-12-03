@@ -48,6 +48,28 @@ import {
   RigidBodyTypeValue,
   readCharacterController,
   rigidBodyTypeFromF32,
+  type SoftBodyClearKinematicTargetsDesc,
+  type SoftBodyClearKinematicTargetsInput,
+  type SoftBodyClothDesc,
+  type SoftBodyCreateResult,
+  type SoftBodyCuboidDesc,
+  type SoftBodyImpulseDesc,
+  type SoftBodyImpulseInput,
+  type SoftBodyKinematicTargetsDesc,
+  type SoftBodyKinematicTargetsInput,
+  type SoftBodyMaterialDesc,
+  type SoftBodyParticleHit,
+  type SoftBodyParticleImpulsesDesc,
+  type SoftBodyParticleImpulsesInput,
+  type SoftBodyParticlesResult,
+  type SoftBodyPickQuery,
+  type SoftBodyRef,
+  type SoftBodyShiftDesc,
+  type SoftBodyTearEventsResult,
+  type SoftBodyTetrahedraDesc,
+  type SoftBodyTopologyResult,
+  type SoftBodyTrimeshDesc,
+  type SoftBodyVoidResult,
   snapshotCollisionPairs,
   unitPhysicsQuaternion,
   validateAdditionalSolverIterations,
@@ -74,6 +96,7 @@ import {
   validateBodyAxes,
   writeNativeBodyMotion,
 } from './body-motion.js';
+import { isRigidDynamic } from './body-type.js';
 import {
   currentContactOwner,
   queryContactManifolds,
@@ -82,6 +105,7 @@ import {
   readContactObservation,
   readContactQuery,
 } from './contact-query.js';
+import { DeformableManager } from './deformable-manager.js';
 import { createManagedJointData } from './derived-admission-preflight.js';
 import { type DerivedBodyRecord, derivedShapeHandles } from './derived-candidate-records.js';
 import type { SourceOwnedTypeRejection } from './derived-collider.js';
@@ -122,6 +146,18 @@ import {
   samePhysicsValue,
 } from './physics-sync-descriptor.js';
 import { SharedCollisionGeometry } from './shared-collision-geometry.js';
+import {
+  applyCommonSoftBodyBuilderOptions,
+  runApplySoftBodyParticleImpulses,
+  runAttachSoftBodyParticle,
+  runDetachSoftBodyParticle,
+  runGetSoftBodyTopology,
+  runResetSoftBodyPlasticity,
+  runSetSoftBodyMaterial,
+  runSetSoftBodyVolumeFactor,
+  runTearSoftBodyEdge,
+  validateAnisotropicWeave,
+} from './soft-body-operations.js';
 import { SolverParticipants, SolverWorkerDriver } from './solver-participants.js';
 import {
   StaticPhysicsResidency,
@@ -150,6 +186,9 @@ const TIMING_FIELDS = [
 ] as const;
 
 const EMPTY_CONTACT_OBSERVATIONS: readonly PhysicsContactObservation[] = Object.freeze([]);
+
+// biome-ignore lint/suspicious/noExplicitAny: Rapier SoftBody tip API spans dynamic WASM bindings
+type NativeSoftBody = any;
 
 export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsWorld {
   /** Rapier 3D World instance owning all bodies, colliders, and pipeline. */
@@ -209,6 +248,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
   private readonly staticContactTransitions = new StaticContactTransitions((entity) =>
     this.bodyForEntity(entity),
   );
+  private readonly deformables: DeformableManager = new DeformableManager(this);
   protected readonly staticResidency = new StaticPhysicsResidency({
     check: () => this.assertActive('staticResidency'),
     exclusive: (run) => this.withNativeExecution(run),
@@ -587,6 +627,678 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
   getGravity(): Vec3 {
     const { x, y, z } = this.currentGravity;
     return vec3.create(x, y, z);
+  }
+
+  createClothSoftBody(desc: SoftBodyClothDesc): SoftBodyCreateResult {
+    this.assertActive('createClothSoftBody');
+    const invalid = (reason: string) =>
+      err(new ManagedPhysicsError('managed-joint-invalid', { index: -1, reason }));
+    if (!desc || typeof desc !== 'object') return invalid('cloth soft-body desc required');
+    if (
+      !finitePhysicsVector(desc.origin, 3) ||
+      !finitePhysicsVector(desc.du, 3) ||
+      !finitePhysicsVector(desc.dv, 3)
+    )
+      return invalid('finite origin/du/dv vectors required');
+    if (
+      !Number.isInteger(desc.nu) ||
+      !Number.isInteger(desc.nv) ||
+      desc.nu < 1 ||
+      desc.nv < 1 ||
+      desc.nu > 512 ||
+      desc.nv > 512
+    )
+      return invalid('nu/nv must be integers in [1, 512]');
+    if (!validateAnisotropicWeave(desc.anisotropic))
+      return invalid('valid positive anisotropic warp/weft/shear coefficients required');
+    try {
+      const SoftBodyDesc = this.rapierModule.SoftBodyDesc;
+      const origin = { x: desc.origin[0], y: desc.origin[1], z: desc.origin[2] };
+      const du = { x: desc.du[0], y: desc.du[1], z: desc.du[2] };
+      const dv = { x: desc.dv[0], y: desc.dv[1], z: desc.dv[2] };
+      const builder =
+        desc.anisotropic && typeof SoftBodyDesc.clothAnisotropic === 'function'
+          ? SoftBodyDesc.clothAnisotropic(
+              origin,
+              du,
+              dv,
+              desc.nu,
+              desc.nv,
+              { ...desc.anisotropic.warp },
+              { ...desc.anisotropic.weft },
+              { ...desc.anisotropic.shear },
+            )
+          : SoftBodyDesc.cloth(origin, du, dv, desc.nu, desc.nv);
+      return this.finishSoftBodyCreate(builder, desc, 'createClothSoftBody');
+    } catch (cause) {
+      return err(
+        new ManagedPhysicsError('managed-physics-failed', {
+          reason: cause instanceof Error ? cause.message : 'createClothSoftBody failed',
+          recovery: 'old-state-retained',
+        }),
+      );
+    }
+  }
+
+  createTrimeshSoftBody(desc: SoftBodyTrimeshDesc): SoftBodyCreateResult {
+    this.assertActive('createTrimeshSoftBody');
+    const invalid = (reason: string) =>
+      err(new ManagedPhysicsError('managed-joint-invalid', { index: -1, reason }));
+    if (!desc || typeof desc !== 'object') return invalid('trimesh soft-body desc required');
+    if (!(desc.vertices instanceof Float32Array) || desc.vertices.length < 9)
+      return invalid('vertices Float32Array with ≥3 positions required');
+    if (!(desc.indices instanceof Uint32Array) || desc.indices.length < 3)
+      return invalid('indices Uint32Array with ≥1 triangle required');
+    try {
+      const SoftBodyDesc = this.rapierModule.SoftBodyDesc;
+      const builder = SoftBodyDesc.trimesh(desc.vertices, desc.indices);
+      if (!builder) return invalid('SoftBodyDesc.trimesh rejected mesh');
+      if (desc.bendEdges && desc.bendEdges.length >= 2) builder.setBendEdges?.(desc.bendEdges);
+      if (desc.volumePreservation === true) builder.setVolumePreservation?.(true);
+      return this.finishSoftBodyCreate(builder, desc, 'createTrimeshSoftBody');
+    } catch (cause) {
+      return err(
+        new ManagedPhysicsError('managed-physics-failed', {
+          reason: cause instanceof Error ? cause.message : 'createTrimeshSoftBody failed',
+          recovery: 'old-state-retained',
+        }),
+      );
+    }
+  }
+
+  createTetrahedraSoftBody(desc: SoftBodyTetrahedraDesc): SoftBodyCreateResult {
+    this.assertActive('createTetrahedraSoftBody');
+    const invalid = (reason: string) =>
+      err(new ManagedPhysicsError('managed-joint-invalid', { index: -1, reason }));
+    if (!desc || typeof desc !== 'object') return invalid('tetrahedra soft-body desc required');
+    if (
+      !(desc.vertices instanceof Float32Array) ||
+      desc.vertices.length < 12 ||
+      desc.vertices.length % 3 !== 0
+    )
+      return invalid('vertices Float32Array with >= 4 positions required');
+    if (
+      !(desc.tetrahedra instanceof Uint32Array) ||
+      desc.tetrahedra.length < 4 ||
+      desc.tetrahedra.length % 4 !== 0
+    )
+      return invalid('tetrahedra Uint32Array with >= 1 tetrahedron required');
+    try {
+      const SoftBodyDesc = this.rapierModule.SoftBodyDesc;
+      const builder = new SoftBodyDesc(desc.vertices).setCells(desc.tetrahedra);
+      if (desc.volumePreservation === true) builder.setVolumePreservation?.(true);
+      return this.finishSoftBodyCreate(builder, desc, 'createTetrahedraSoftBody');
+    } catch (cause) {
+      return err(
+        new ManagedPhysicsError('managed-physics-failed', {
+          reason: cause instanceof Error ? cause.message : 'createTetrahedraSoftBody failed',
+          recovery: 'old-state-retained',
+        }),
+      );
+    }
+  }
+
+  createCuboidSoftBody(desc: SoftBodyCuboidDesc): SoftBodyCreateResult {
+    this.assertActive('createCuboidSoftBody');
+    const invalid = (reason: string) =>
+      err(new ManagedPhysicsError('managed-joint-invalid', { index: -1, reason }));
+    if (!desc || typeof desc !== 'object') return invalid('cuboid soft-body desc required');
+    if (!finitePhysicsVector(desc.center, 3) || !finitePhysicsVector(desc.halfExtents, 3))
+      return invalid('finite center/halfExtents required');
+    if (
+      !Number.isInteger(desc.nx) ||
+      !Number.isInteger(desc.ny) ||
+      !Number.isInteger(desc.nz) ||
+      desc.nx < 2 ||
+      desc.ny < 2 ||
+      desc.nz < 2 ||
+      desc.nx > 64 ||
+      desc.ny > 64 ||
+      desc.nz > 64
+    )
+      return invalid('nx/ny/nz must be integers in [2, 64]');
+    try {
+      const SoftBodyDesc = this.rapierModule.SoftBodyDesc;
+      const builder = SoftBodyDesc.cuboid(
+        { x: desc.center[0], y: desc.center[1], z: desc.center[2] },
+        { x: desc.halfExtents[0], y: desc.halfExtents[1], z: desc.halfExtents[2] },
+        desc.nx,
+        desc.ny,
+        desc.nz,
+      );
+      if (desc.volumePreservation === true) builder.setVolumePreservation(true);
+      return this.finishSoftBodyCreate(builder, desc, 'createCuboidSoftBody');
+    } catch (cause) {
+      return err(
+        new ManagedPhysicsError('managed-physics-failed', {
+          reason: cause instanceof Error ? cause.message : 'createCuboidSoftBody failed',
+          recovery: 'old-state-retained',
+        }),
+      );
+    }
+  }
+
+  applySoftBodyImpulse(desc: SoftBodyImpulseDesc): SoftBodyVoidResult {
+    this.assertActive('applySoftBodyImpulse');
+    if (!desc || typeof desc !== 'object' || typeof desc.body?.handle !== 'number')
+      return err(
+        new ManagedPhysicsError('managed-joint-invalid', {
+          index: -1,
+          reason: 'soft-body impulse desc with body handle required',
+        }),
+      );
+    if (!finitePhysicsVector(desc.impulse, 3))
+      return err(
+        new ManagedPhysicsError('managed-joint-invalid', {
+          index: -1,
+          reason: 'finite impulse vector required',
+        }),
+      );
+    try {
+      const soft =
+        this.raw.getSoftBody?.(desc.body.handle) ?? this.raw.softBodies?.get?.(desc.body.handle);
+      if (!soft || soft.isValid?.() === false)
+        return err(new ManagedPhysicsError('managed-body-missing', { entity: desc.body.handle }));
+      const impulse = { x: desc.impulse[0], y: desc.impulse[1], z: desc.impulse[2] };
+      if (desc.point !== undefined) {
+        if (!finitePhysicsVector(desc.point, 3))
+          return err(
+            new ManagedPhysicsError('managed-joint-invalid', {
+              index: -1,
+              reason: 'finite impulse point required',
+            }),
+          );
+        const falloff =
+          desc.falloffRadius !== undefined && Number.isFinite(desc.falloffRadius)
+            ? desc.falloffRadius
+            : 1.2;
+        soft.applyImpulseAtPoint(
+          impulse,
+          { x: desc.point[0], y: desc.point[1], z: desc.point[2] },
+          falloff,
+          true,
+        );
+      } else {
+        soft.applyImpulse(impulse, true);
+      }
+      return ok(undefined);
+    } catch (cause) {
+      return err(
+        new ManagedPhysicsError('managed-physics-failed', {
+          reason: cause instanceof Error ? cause.message : 'applySoftBodyImpulse failed',
+          recovery: 'old-state-retained',
+        }),
+      );
+    }
+  }
+
+  shiftSoftBody(desc: SoftBodyShiftDesc): SoftBodyVoidResult {
+    this.assertActive('shiftSoftBody');
+    if (!desc || typeof desc !== 'object' || typeof desc.body?.handle !== 'number')
+      return err(
+        new ManagedPhysicsError('managed-joint-invalid', {
+          index: -1,
+          reason: 'soft-body shift desc with body handle required',
+        }),
+      );
+    if (!finitePhysicsVector(desc.delta, 3))
+      return err(
+        new ManagedPhysicsError('managed-joint-invalid', {
+          index: -1,
+          reason: 'finite delta vector required',
+        }),
+      );
+    try {
+      const soft =
+        this.raw.getSoftBody?.(desc.body.handle) ?? this.raw.softBodies?.get?.(desc.body.handle);
+      if (!soft || soft.isValid?.() === false)
+        return err(new ManagedPhysicsError('managed-body-missing', { entity: desc.body.handle }));
+      const count = soft.numParticles();
+      const dx = desc.delta[0] ?? 0;
+      const dy = desc.delta[1] ?? 0;
+      const dz = desc.delta[2] ?? 0;
+      for (let i = 0; i < count; i++) {
+        const p = soft.particlePosition(i);
+        soft.setParticlePosition(i, { x: p.x + dx, y: p.y + dy, z: p.z + dz });
+        soft.setParticleVelocity?.(i, { x: 0, y: 0, z: 0 });
+      }
+      return ok(undefined);
+    } catch (cause) {
+      return err(
+        new ManagedPhysicsError('managed-physics-failed', {
+          reason: cause instanceof Error ? cause.message : 'shiftSoftBody failed',
+          recovery: 'old-state-retained',
+        }),
+      );
+    }
+  }
+
+  pickSoftBodyParticles(
+    body: SoftBodyRef,
+    point: PhysicsVector,
+    radius: number,
+  ): Result<readonly number[], ManagedPhysicsFailure> {
+    this.assertActive('pickSoftBodyParticles');
+    if (!body || typeof body.handle !== 'number')
+      return err(
+        new ManagedPhysicsError('managed-joint-invalid', {
+          index: -1,
+          reason: 'soft-body handle required',
+        }),
+      );
+    if (!finitePhysicsVector(point, 3))
+      return err(
+        new ManagedPhysicsError('managed-joint-invalid', {
+          index: -1,
+          reason: 'finite pick point required',
+        }),
+      );
+    if (!(radius > 0) || !Number.isFinite(radius))
+      return err(
+        new ManagedPhysicsError('managed-joint-invalid', {
+          index: -1,
+          reason: 'positive pick radius required',
+        }),
+      );
+    try {
+      const soft = this.raw.getSoftBody?.(body.handle) ?? this.raw.softBodies?.get?.(body.handle);
+      if (!soft || soft.isValid?.() === false)
+        return err(new ManagedPhysicsError('managed-body-missing', { entity: body.handle }));
+      const count = soft.numParticles();
+      const radius2 = radius * radius;
+      const px = point[0] ?? 0;
+      const py = point[1] ?? 0;
+      const pz = point[2] ?? 0;
+      const hits: { i: number; d2: number }[] = [];
+      for (let i = 0; i < count; i++) {
+        const p = soft.particlePosition(i);
+        const d2 = (p.x - px) ** 2 + (p.y - py) ** 2 + (p.z - pz) ** 2;
+        if (d2 <= radius2) hits.push({ i, d2 });
+      }
+      hits.sort((a, b) => a.d2 - b.d2);
+      // Cap cluster size so a drag stretches a local patch, not the whole mesh.
+      const maxCluster = Math.min(28, Math.max(4, hits.length));
+      return ok(hits.slice(0, maxCluster).map((h) => h.i));
+    } catch (cause) {
+      return err(
+        new ManagedPhysicsError('managed-physics-failed', {
+          reason: cause instanceof Error ? cause.message : 'pickSoftBodyParticles failed',
+          recovery: 'old-state-retained',
+        }),
+      );
+    }
+  }
+
+  private nativeSoftBody(handle: number): NativeSoftBody | undefined {
+    const soft = this.raw.getSoftBody?.(handle) ?? this.raw.softBodies?.get?.(handle);
+    if (!soft || soft.isValid?.() === false) return undefined;
+    return soft;
+  }
+
+  hasDeformable(entity: number): boolean {
+    if (this.disposed) return false;
+    return this.deformables.has(entity);
+  }
+
+  getDeformableParticles(entity: number): SoftBodyParticlesResult {
+    this.assertActive('getDeformableParticles');
+    return this.deformables.getParticles(entity);
+  }
+
+  pickDeformableParticles(
+    entity: number,
+    query: SoftBodyPickQuery,
+  ): Result<readonly SoftBodyParticleHit[], ManagedPhysicsFailure> {
+    this.assertActive('pickDeformableParticles');
+    return this.deformables.pickParticles(entity, query);
+  }
+
+  setDeformableKinematicTargets(
+    entity: number,
+    desc: SoftBodyKinematicTargetsInput,
+  ): SoftBodyVoidResult {
+    this.assertActive('setDeformableKinematicTargets');
+    return this.deformables.setKinematicTargets(entity, desc);
+  }
+
+  clearDeformableKinematicTargets(
+    entity: number,
+    desc?: SoftBodyClearKinematicTargetsInput,
+  ): SoftBodyVoidResult {
+    this.assertActive('clearDeformableKinematicTargets');
+    return this.deformables.clearKinematicTargets(entity, desc);
+  }
+
+  applyDeformableImpulse(entity: number, desc: SoftBodyImpulseInput): SoftBodyVoidResult {
+    this.assertActive('applyDeformableImpulse');
+    return this.deformables.applyImpulse(entity, desc);
+  }
+
+  applyDeformableParticleImpulses(
+    entity: number,
+    desc: SoftBodyParticleImpulsesInput,
+  ): SoftBodyVoidResult {
+    this.assertActive('applyDeformableParticleImpulses');
+    return this.deformables.applyParticleImpulses(entity, desc);
+  }
+
+  attachDeformableAnchor(
+    entity: number,
+    anchor: string | readonly number[],
+    rigidBodyEntity: number,
+  ): SoftBodyVoidResult {
+    this.assertActive('attachDeformableAnchor');
+    return this.deformables.attachAnchor(entity, anchor, rigidBodyEntity);
+  }
+
+  detachDeformableAnchor(entity: number, anchor?: string | readonly number[]): SoftBodyVoidResult {
+    this.assertActive('detachDeformableAnchor');
+    return this.deformables.detachAnchor(entity, anchor);
+  }
+
+  resetDeformableToRest(entity: number): SoftBodyVoidResult {
+    this.assertActive('resetDeformableToRest');
+    return this.deformables.resetToRest(entity);
+  }
+
+  resetDeformablePlasticity(entity: number): SoftBodyVoidResult {
+    this.assertActive('resetDeformablePlasticity');
+    return this.deformables.resetPlasticity(entity);
+  }
+
+  writebackDeformables(world: World, paused: boolean): void {
+    if (this.disposed) return;
+    this.deformables.writeback(world, paused);
+  }
+
+  setSoftBodyKinematicTargets(desc: SoftBodyKinematicTargetsDesc): SoftBodyVoidResult {
+    this.assertActive('setSoftBodyKinematicTargets');
+    const rejected = this.rejectKinematicTargets(desc);
+    if (rejected) return rejected;
+    try {
+      const soft = this.nativeSoftBody(desc.body.handle);
+      if (!soft)
+        return err(new ManagedPhysicsError('managed-body-missing', { entity: desc.body.handle }));
+      this.holdKinematicTargets(soft, desc);
+      return ok(undefined);
+    } catch (cause) {
+      return err(
+        new ManagedPhysicsError('managed-physics-failed', {
+          reason: cause instanceof Error ? cause.message : 'setSoftBodyKinematicTargets failed',
+          recovery: 'old-state-retained',
+        }),
+      );
+    }
+  }
+
+  private rejectKinematicTargets(
+    desc: SoftBodyKinematicTargetsDesc,
+  ): SoftBodyVoidResult | undefined {
+    if (!desc || typeof desc !== 'object' || typeof desc.body?.handle !== 'number')
+      return err(
+        new ManagedPhysicsError('managed-joint-invalid', {
+          index: -1,
+          reason: 'soft-body kinematic targets desc with body handle required',
+        }),
+      );
+    if (!Array.isArray(desc.indices) || !Array.isArray(desc.positions))
+      return err(
+        new ManagedPhysicsError('managed-joint-invalid', {
+          index: -1,
+          reason: 'indices and positions arrays required',
+        }),
+      );
+    if (desc.indices.length !== desc.positions.length)
+      return err(
+        new ManagedPhysicsError('managed-joint-invalid', {
+          index: -1,
+          reason: 'indices.length must equal positions.length',
+        }),
+      );
+    return undefined;
+  }
+
+  private holdKinematicTargets(soft: NativeSoftBody, desc: SoftBodyKinematicTargetsDesc): void {
+    const count = soft.numParticles();
+    for (let k = 0; k < desc.indices.length; k++) {
+      const i = (desc.indices[k] ?? 0) | 0;
+      if (i < 0 || i >= count) continue;
+      const pos = desc.positions[k];
+      if (!pos || !finitePhysicsVector(pos, 3)) continue;
+      this.pinKinematicParticle(soft, i, pos[0] ?? 0, pos[1] ?? 0, pos[2] ?? 0, desc.holdMode);
+    }
+  }
+
+  private pinKinematicParticle(
+    soft: NativeSoftBody,
+    i: number,
+    x: number,
+    y: number,
+    z: number,
+    holdMode: SoftBodyKinematicTargetsDesc['holdMode'],
+  ): void {
+    // Rapier ignores kinematic targets on free particles. Pin, then hold.
+    if (typeof soft.setParticlePinned === 'function') soft.setParticlePinned(i, true);
+    if (typeof soft.setParticleKinematicTarget === 'function') {
+      soft.setParticleKinematicTarget(i, { x, y, z });
+    }
+    if (holdMode === 'kinematic-only') return;
+    soft.setParticlePosition(i, { x, y, z });
+    soft.setParticleVelocity?.(i, { x: 0, y: 0, z: 0 });
+  }
+
+  clearSoftBodyKinematicTargets(desc: SoftBodyClearKinematicTargetsDesc): SoftBodyVoidResult {
+    this.assertActive('clearSoftBodyKinematicTargets');
+    if (!desc || typeof desc !== 'object' || typeof desc.body?.handle !== 'number')
+      return err(
+        new ManagedPhysicsError('managed-joint-invalid', {
+          index: -1,
+          reason: 'soft-body clear kinematic targets desc with body handle required',
+        }),
+      );
+    try {
+      const soft =
+        this.raw.getSoftBody?.(desc.body.handle) ?? this.raw.softBodies?.get?.(desc.body.handle);
+      if (!soft || soft.isValid?.() === false)
+        return err(new ManagedPhysicsError('managed-body-missing', { entity: desc.body.handle }));
+      const count = soft.numParticles();
+      const indices =
+        desc.indices && desc.indices.length > 0
+          ? desc.indices
+          : Array.from({ length: count }, (_, i) => i);
+      for (const rawIdx of indices) {
+        const i = rawIdx | 0;
+        if (i < 0 || i >= count) continue;
+        if (desc.unpin === true && typeof soft.setParticlePinned === 'function') {
+          soft.setParticlePinned(i, false);
+        }
+        if (typeof soft.clearParticleKinematicTarget === 'function') {
+          soft.clearParticleKinematicTarget(i);
+        } else if (typeof soft.setParticleKinematicTarget === 'function') {
+          const p = soft.particlePosition(i);
+          soft.setParticleKinematicTarget(i, { x: p.x, y: p.y, z: p.z });
+        }
+        soft.setParticleVelocity?.(i, { x: 0, y: 0, z: 0 });
+      }
+      return ok(undefined);
+    } catch (cause) {
+      return err(
+        new ManagedPhysicsError('managed-physics-failed', {
+          reason: cause instanceof Error ? cause.message : 'clearSoftBodyKinematicTargets failed',
+          recovery: 'old-state-retained',
+        }),
+      );
+    }
+  }
+
+  private finishSoftBodyCreate(
+    // biome-ignore lint/suspicious/noExplicitAny: SoftBodyDesc builder spans tip WASM bindings
+    builder: any,
+    desc: Parameters<typeof applyCommonSoftBodyBuilderOptions>[2] & {
+      pinnedParticles?: readonly number[];
+    },
+    op: string,
+  ): SoftBodyCreateResult {
+    const invalid = (reason: string) =>
+      err(new ManagedPhysicsError('managed-joint-invalid', { index: -1, reason }));
+    applyCommonSoftBodyBuilderOptions(this.rapierModule, builder, desc);
+    if (desc.pinnedParticles !== undefined) {
+      if (
+        !Array.isArray(desc.pinnedParticles) ||
+        desc.pinnedParticles.some((i) => !Number.isInteger(i) || i < 0)
+      )
+        return invalid('pinnedParticles must be nonnegative integers');
+      builder.setPinnedParticles?.(Uint32Array.from(desc.pinnedParticles));
+    }
+    try {
+      const body = this.raw.createSoftBody(builder);
+      if (!body || typeof body.handle !== 'number' || !Number.isFinite(body.handle))
+        return err(
+          new ManagedPhysicsError('managed-physics-failed', {
+            reason: 'native createSoftBody returned no handle',
+            recovery: 'old-state-retained',
+          }),
+        );
+      // Keep the native handle bit-pattern as-is (tip WASM may NaN-box SoftBody handles).
+      return ok({ handle: body.handle });
+    } catch (cause) {
+      return err(
+        new ManagedPhysicsError('managed-physics-failed', {
+          reason: cause instanceof Error ? cause.message : `${op} failed`,
+          recovery: 'old-state-retained',
+        }),
+      );
+    }
+  }
+
+  applySoftBodyParticleImpulses(desc: SoftBodyParticleImpulsesDesc): SoftBodyVoidResult {
+    this.assertActive('applySoftBodyParticleImpulses');
+    return runApplySoftBodyParticleImpulses(this.raw, desc);
+  }
+
+  setSoftBodyVolumeFactor(body: SoftBodyRef, factor: number): SoftBodyVoidResult {
+    this.assertActive('setSoftBodyVolumeFactor');
+    return runSetSoftBodyVolumeFactor(this.raw, body, factor);
+  }
+
+  resetSoftBodyPlasticity(body: SoftBodyRef): SoftBodyVoidResult {
+    this.assertActive('resetSoftBodyPlasticity');
+    return runResetSoftBodyPlasticity(this.raw, body);
+  }
+
+  setSoftBodyMaterial(body: SoftBodyRef, material: SoftBodyMaterialDesc): SoftBodyVoidResult {
+    this.assertActive('setSoftBodyMaterial');
+    return runSetSoftBodyMaterial(this.rapierModule, this.raw, body, material);
+  }
+
+  attachSoftBodyParticle(
+    body: SoftBodyRef,
+    particleIndex: number,
+    entity: number,
+  ): SoftBodyVoidResult {
+    this.assertActive('attachSoftBodyParticle');
+    return runAttachSoftBodyParticle(
+      this.raw,
+      body,
+      particleIndex,
+      this.bodyForEntity(entity),
+      entity,
+    );
+  }
+
+  detachSoftBodyParticle(body: SoftBodyRef, particleIndex: number): SoftBodyVoidResult {
+    this.assertActive('detachSoftBodyParticle');
+    return runDetachSoftBodyParticle(this.raw, body, particleIndex);
+  }
+
+  tearSoftBodyEdge(body: SoftBodyRef, edgeIndex: number): SoftBodyVoidResult {
+    this.assertActive('tearSoftBodyEdge');
+    return runTearSoftBodyEdge(this.raw, body, edgeIndex);
+  }
+
+  getSoftBodyTopology(body: SoftBodyRef): SoftBodyTopologyResult {
+    this.assertActive('getSoftBodyTopology');
+    return runGetSoftBodyTopology(this.raw, body);
+  }
+
+  removeSoftBody(body: SoftBodyRef): SoftBodyVoidResult {
+    this.assertActive('removeSoftBody');
+    if (!body || typeof body.handle !== 'number')
+      return err(
+        new ManagedPhysicsError('managed-joint-invalid', {
+          index: -1,
+          reason: 'soft-body handle required',
+        }),
+      );
+    try {
+      const soft = this.raw.getSoftBody?.(body.handle) ?? this.raw.softBodies?.get?.(body.handle);
+      if (!soft || soft.isValid?.() === false)
+        return err(new ManagedPhysicsError('managed-body-missing', { entity: body.handle }));
+      if (typeof this.raw.removeSoftBody === 'function') this.raw.removeSoftBody(soft);
+      else soft.remove?.();
+      return ok(undefined);
+    } catch (cause) {
+      return err(
+        new ManagedPhysicsError('managed-physics-failed', {
+          reason: cause instanceof Error ? cause.message : 'removeSoftBody failed',
+          recovery: 'old-state-retained',
+        }),
+      );
+    }
+  }
+
+  getSoftBodyParticles(body: SoftBodyRef): SoftBodyParticlesResult {
+    this.assertActive('getSoftBodyParticles');
+    if (!body || typeof body.handle !== 'number')
+      return err(
+        new ManagedPhysicsError('managed-joint-invalid', {
+          index: -1,
+          reason: 'soft-body handle required',
+        }),
+      );
+    try {
+      const soft = this.raw.getSoftBody?.(body.handle) ?? this.raw.softBodies?.get?.(body.handle);
+      if (!soft || soft.isValid?.() === false)
+        return err(new ManagedPhysicsError('managed-body-missing', { entity: body.handle }));
+      const positions = Float32Array.from(soft.particlePositions());
+      const velocities = Float32Array.from(soft.particleVelocities());
+      return ok({
+        count: soft.numParticles(),
+        positions,
+        velocities,
+      });
+    } catch (cause) {
+      return err(
+        new ManagedPhysicsError('managed-physics-failed', {
+          reason: cause instanceof Error ? cause.message : 'getSoftBodyParticles failed',
+          recovery: 'old-state-retained',
+        }),
+      );
+    }
+  }
+
+  drainSoftBodyTearEvents(): SoftBodyTearEventsResult {
+    this.assertActive('drainSoftBodyTearEvents');
+    try {
+      const events: { softBody: number; topologyVersion: number }[] = [];
+      const queue = this.eventQueue as {
+        drainSoftBodyTearEvents?: (
+          f: (event: { softBody(): number; free?(): void }) => void,
+        ) => void;
+      };
+      queue.drainSoftBodyTearEvents?.((event) => {
+        events.push({ softBody: event.softBody(), topologyVersion: 0 });
+        event.free?.();
+      });
+      return ok(events);
+    } catch (cause) {
+      return err(
+        new ManagedPhysicsError('managed-physics-failed', {
+          reason: cause instanceof Error ? cause.message : 'drainSoftBodyTearEvents failed',
+          recovery: 'old-state-retained',
+        }),
+      );
+    }
   }
 
   teleport(entity: number, position: Vec3): void {
@@ -1411,7 +2123,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     }
     this.assertActive(operation);
     return this.withManagedBody(entity, undefined, (body) => {
-      if (!body.isDynamic() || !valid) return ManagedPhysicsError.invalidMotion(invalidReason);
+      if (!isRigidDynamic(body) || !valid) return ManagedPhysicsError.invalidMotion(invalidReason);
       this.contactDeltaTime = 0;
       apply(body);
       this.motionReadback.notify(entity);
@@ -1464,6 +2176,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
   dispose(): void {
     if (this.disposed) return;
     this.assertCommittedReadable('dispose');
+    this.deformables.dispose();
     this.solverWorker?.dispose();
     this.solverParticipants.dispose();
     this.solverPending = false;
@@ -2127,6 +2840,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     }
     this.normalizeSourceOwnedTypeRejections(world, sourceOwnedTypeRejections);
     this.syncTerrain(world);
+    this.deformables.sync(world, globalTransformComponent);
   }
   /**
    * Remove an entity's cached KCC and unregister it from the Rapier world

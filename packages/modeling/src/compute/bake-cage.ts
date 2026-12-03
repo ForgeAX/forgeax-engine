@@ -1,18 +1,12 @@
 import { dot, length, normalize, sub, type Tuple3 } from '../geom';
 import { type EditMesh, FACE_FLOAT } from '../mesh';
-import type { BakeCage, BakeDirection, BakeJobParams } from './job';
+import type { BakeDirection } from './job';
 
 /**
  * Shared bake cage constants, direction-field interpolation (used by WebGPU rasterizer
  * and analytic verifier), and floater-face helper. Cage resolution, steep-wall estimation,
  * and hovering stray analysis live in the Rust kernel (`bake/full_cage.rs`).
  */
-
-export interface FaceGroups {
-  readonly ids: readonly string[];
-  /** Per FXEM face id: group index, NONE for dead faces. */
-  readonly face: Int32Array;
-}
 
 /** Floater faces of a detail: the floater tag's faces and floating detail shells. */
 export function floaterFaces(mesh: EditMesh, tag: string | undefined): Uint8Array {
@@ -169,30 +163,4 @@ export function averagedPart(
   if (direction === 'shading' || direction === 'face') return false;
   if ('face' in direction) return base.tagged[t] !== 1;
   return (hard as HardEdges).distance(p) < direction.blend;
-}
-
-/** Margin of the automatic cage over the largest measured deviation. */
-export const CAGE_MARGIN = 1.05;
-/** Smallest automatic offset and depth as a fraction of the group diagonal. */
-export const CAGE_FLOOR = 1e-3;
-/** Largest automatic offset or depth as a fraction of the group diagonal before it is an error. */
-export const CAGE_LIMIT = 0.2;
-/** Cosine below which a detail wall stands too close to the ray to be seen (75 degrees off the ray). */
-export const STEEP_COS = 0.2588190451025207;
-
-function settingsOf(params: BakeJobParams, id: string) {
-  const settings = params.groups;
-  return settings !== undefined && Object.hasOwn(settings, id) ? settings[id] : undefined;
-}
-
-export function cageOf(params: BakeJobParams, id: string): BakeCage {
-  const own = settingsOf(params, id)?.cage;
-  return {
-    offset: own?.offset ?? params.cage.offset,
-    maxRay: own?.maxRay ?? params.cage.maxRay,
-  };
-}
-
-export function directionOf(params: BakeJobParams, id: string): BakeDirection {
-  return settingsOf(params, id)?.direction ?? params.direction;
 }

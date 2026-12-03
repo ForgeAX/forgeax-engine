@@ -706,6 +706,62 @@ pub struct StoredCorrespondence {
     pub stack: [f64; 8],
 }
 
+/// UV-stack conflict diagnostics produced alongside WebGPU base-UV rasterization.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GpuRasterStack {
+    pub samples: u64,
+    pub conflicts: u64,
+    pub max_angle: f64,
+    pub max_height: f64,
+    pub face: i32,
+}
+
+/// Mixed tangent-handedness diagnostics produced alongside WebGPU base-UV rasterization.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GpuRasterHandedness {
+    pub samples: u64,
+    pub face: i32,
+}
+
+/// Exact flat buffers matching `bake-webgpu-correspond.ts:rasterizeBaseUv` and WGSL `ActiveTexel`.
+#[derive(Debug, Clone)]
+pub struct GpuRasterActiveOutput {
+    pub active_count: usize,
+    /// 20 `u32` words (80 bytes) per active texel in WGSL `ActiveTexel` bit layout:
+    /// `[pos.xyz (f32), group (i32), nrm.xyz (f32), averaged (u32), ray.xyz (f32), island (i32),
+    ///   tan.xyz (f32), hand (f32), texel (u32), 0, 0, 0]`.
+    pub active_words: Vec<u32>,
+    pub weight: Vec<f64>,
+    pub island: Vec<i32>,
+    pub stack: GpuRasterStack,
+    pub handedness: GpuRasterHandedness,
+}
+
+/// Base surface evaluation at a base triangle barycentric sample `(1 - u - v, u, v)`.
+#[derive(Debug, Clone, Copy)]
+pub struct BaseSurfaceSample {
+    pub group: usize,
+    pub pos: Vec3,
+    pub nrm: Vec3,
+    pub tan: Vec3,
+    pub hand: f64,
+    pub ray: Vec3,
+    pub face_normal: Vec3,
+    pub averaged: bool,
+}
+
+/// Flat stackless preorder solid-detail occlusion BVH buffers matching `bake-webgpu.ts:prepareBakeOcclusion`
+/// and `bvh.ts:_appendOcclusionTree`.
+#[derive(Debug, Clone)]
+pub struct GpuSolidOcclusionBvh {
+    /// 8 `u32` words (32 bytes) per node: `[low.xyz (f32), first (i32), high.xyz (f32), endAndCount (u32)]`.
+    pub nodes: Vec<u32>,
+    /// 12 `f32` values (48 bytes) per triangle: `[a.xyz, 0, e1.xyz, 0, e2.xyz, 0]`.
+    pub triangles: Vec<f32>,
+    /// Preorder root node index per bake group, or `-1` when the group has no solid triangles.
+    pub roots: Vec<i32>,
+}
+
 pub struct FullBakeSession {
     pub params: BakeParamsFull,
     pub base_mesh: EditMesh,
@@ -732,6 +788,7 @@ pub struct FullBakeSession {
     pub bvh_nodes: usize,
     pub init_work_units: u64,
     pub correspondence: Option<StoredCorrespondence>,
+    pub analytic: Option<super::analytic::AnalyticState>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1375,6 +1432,7 @@ impl FullBakeSession {
             bvh_nodes,
             init_work_units,
             correspondence: None,
+            analytic: None,
         })
     }
 
@@ -2074,7 +2132,12 @@ impl FullBakeSession {
         w[0] * a[i0 * width + c] + w[1] * a[i1 * width + c] + w[2] * a[i2 * width + c]
     }
 
-    fn base_surface_at(&self, b: &BakeSurfaceFull, t: usize, w: [f64; 3]) -> (usize, Vec3, Vec3, Vec3, f64, Vec3, bool) {
+    fn base_surface_at_weights(
+        &self,
+        b: &BakeSurfaceFull,
+        t: usize,
+        w: [f64; 3],
+    ) -> (usize, Vec3, Vec3, Vec3, f64, Vec3, bool) {
         let g = self.triangles.group[t] as usize;
         let direction = &self.groups[g].direction;
         let pos = [
@@ -2100,6 +2163,66 @@ impl FullBakeSession {
         };
         let averaged = averaged_part(&self.triangles, t, direction, pos, self.hard.as_ref());
         (g, pos, nrm, tan, hand, ray, averaged)
+    }
+
+    /// Evaluate base surface position, shading normal, tangent frame, cage ray direction,
+    /// geometric face normal, and averaged-cage flag on base triangle `tri` at barycentrics
+    /// `(1 - u - v, u, v)`.
+    pub fn base_surface_at(&self, tri: usize, u: f64, v: f64) -> Option<BaseSurfaceSample> {
+        let atlas = self.atlas.as_ref()?;
+        let b = &atlas.surface;
+        if tri >= b.indices.len() / 3 {
+            return None;
+        }
+        let g_i32 = *self.triangles.group.get(tri)?;
+        if g_i32 < 0 || (g_i32 as usize) >= self.groups.len() {
+            return None;
+        }
+        let (group, pos, nrm, tan, hand, ray, averaged) =
+            self.base_surface_at_weights(b, tri, [1.0 - u - v, u, v]);
+        let face_normal = [
+            self.triangles.face[tri * 3],
+            self.triangles.face[tri * 3 + 1],
+            self.triangles.face[tri * 3 + 2],
+        ];
+        Some(BaseSurfaceSample {
+            group,
+            pos,
+            nrm,
+            tan,
+            hand,
+            ray,
+            face_normal,
+            averaged,
+        })
+    }
+
+    /// Batch evaluation of `base_surface_at` for analytic verification (`samples` = `(tri, u, v)`).
+    pub fn base_rays_for_samples(
+        &self,
+        samples: &[(u32, f64, f64)],
+    ) -> Result<Vec<BaseSurfaceSample>, BakeError> {
+        let atlas = self.atlas.as_ref().ok_or_else(|| {
+            BakeError::invalid_arg(
+                "atlas required for base surface ray evaluation",
+                "{}".to_string(),
+                None,
+            )
+        })?;
+        let tri_count = atlas.surface.indices.len() / 3;
+        let mut out = Vec::with_capacity(samples.len());
+        for &(tri_u, u, v) in samples {
+            let tri = tri_u as usize;
+            let sample = self.base_surface_at(tri, u, v).ok_or_else(|| {
+                BakeError::invalid_arg(
+                    "base triangle index out of range",
+                    format!("{{\"triangle\":{tri},\"count\":{tri_count}}}"),
+                    None,
+                )
+            })?;
+            out.push(sample);
+        }
+        Ok(out)
     }
 
     #[inline]
@@ -2182,7 +2305,7 @@ impl FullBakeSession {
                                 let g = self.triangles.group[t] as usize;
                                 if active_groups.get(g).copied().unwrap_or(0) == 1 {
                                     let (_, pos, nrm, _, _, ray, averaged) =
-                                        self.base_surface_at(b, t, [w0, w1, w2]);
+                                        self.base_surface_at_weights(b, t, [w0, w1, w2]);
                                     out.push(AnalyticSubsampleQuery {
                                         tri: t as u32,
                                         w0,
@@ -2250,6 +2373,12 @@ impl FullBakeSession {
         let height_tolerance = STACK_HEIGHT * (self.height_range[1] - self.height_range[0]);
         let mut stack: [f64; 8] = [0.0, 0.0, 0.0, -1.0, -1.0, 0.0, 0.0, -1.0];
 
+        let auto_overrides = if analytic_enabled && analytic_overrides.is_empty() && self.analytic.is_some() {
+            self.solve_attached_analytic_rows(rows)?
+        } else {
+            Vec::new()
+        };
+        let analytic_overrides = if analytic_overrides.is_empty() { &auto_overrides[..] } else { analytic_overrides };
         let mut override_map: HashMap<(u32, u8), usize> =
             HashMap::with_capacity(analytic_overrides.len());
         for (idx, ov) in analytic_overrides.iter().enumerate() {
@@ -2323,7 +2452,7 @@ impl FullBakeSession {
                                                 - (px - q0[0]) * (q1[1] - q0[1]))
                                                 / ar;
                                             let (gg, pos, nrm, tan, hand, ray, avg) =
-                                                self.base_surface_at(b, tri, [1.0 - u1 - u2, u1, u2]);
+                                                self.base_surface_at_weights(b, tri, [1.0 - u1 - u2, u1, u2]);
                                             self.stack_sample(
                                                 pos, nrm, ray, tan, hand, gg, avg, visits,
                                             )
@@ -2359,7 +2488,7 @@ impl FullBakeSession {
                                     }
                                 }
                                 let (g, pos, nrm, tan, hand, ray, averaged) =
-                                    self.base_surface_at(b, t, [w0, w1, w2]);
+                                    self.base_surface_at_weights(b, t, [w0, w1, w2]);
                                 let exact = if analytic_enabled {
                                     override_map
                                         .get(&(texel as u32, s as u8))
@@ -2854,6 +2983,12 @@ impl FullBakeSession {
         let height_tolerance = STACK_HEIGHT * (self.height_range[1] - self.height_range[0]);
         let mut stack: [f64; 8] = [0.0, 0.0, 0.0, -1.0, -1.0, 0.0, 0.0, -1.0];
 
+        let auto_overrides = if analytic_enabled && analytic_overrides.is_empty() && self.analytic.is_some() {
+            self.solve_attached_analytic_all_rows()?
+        } else {
+            Vec::new()
+        };
+        let analytic_overrides = if analytic_overrides.is_empty() { &auto_overrides[..] } else { analytic_overrides };
         let mut override_map: HashMap<(u32, u8), usize> =
             HashMap::with_capacity(analytic_overrides.len());
         for (idx, ov) in analytic_overrides.iter().enumerate() {
@@ -2936,7 +3071,7 @@ impl FullBakeSession {
                                                 - (px - q0[0]) * (q1[1] - q0[1]))
                                                 / ar;
                                             let (gg, pos, nrm, tan, hand, ray, avg) =
-                                                self.base_surface_at(b, tri, [1.0 - u1 - u2, u1, u2]);
+                                                self.base_surface_at_weights(b, tri, [1.0 - u1 - u2, u1, u2]);
                                             self.stack_sample(
                                                 pos, nrm, ray, tan, hand, gg, avg, visits,
                                             )
@@ -2972,7 +3107,7 @@ impl FullBakeSession {
                                     }
                                 }
                                 let (g, pos, nrm, tan, hand, ray, averaged) =
-                                    self.base_surface_at(b, t, [w0, w1, w2]);
+                                    self.base_surface_at_weights(b, t, [w0, w1, w2]);
                                 let exact = if analytic_enabled {
                                     override_map
                                         .get(&(texel as u32, s as u8))
@@ -3230,5 +3365,651 @@ impl FullBakeSession {
             None,
         )?;
         Ok((finished, tracker.used, height_range, position_min, position_max))
+    }
+
+    /// Rasterize the base UV atlas into compact WGSL `ActiveTexel` descriptors matching
+    /// `bake-webgpu-correspond.ts:rasterizeBaseUv` byte-for-byte, including UV-stack conflict
+    /// detection and mixed tangent-handedness diagnostics.
+    pub fn raster_active_for_gpu(&self) -> Result<GpuRasterActiveOutput, BakeError> {
+        let atlas = self.atlas.as_ref().ok_or_else(|| {
+            BakeError::invalid_arg(
+                "atlas required for GPU base-UV rasterization",
+                "{}".to_string(),
+                None,
+            )
+        })?;
+        let b = &atlas.surface;
+        let width = self.params.width;
+        let height = self.params.height;
+        let texels = width * height;
+        let mut weight = vec![0.0f64; texels];
+        let mut island = vec![NONE; texels];
+        if width == 0 || height == 0 {
+            return Ok(GpuRasterActiveOutput {
+                active_count: 0,
+                active_words: Vec::new(),
+                weight,
+                island,
+                stack: GpuRasterStack {
+                    face: -1,
+                    ..GpuRasterStack::default()
+                },
+                handedness: GpuRasterHandedness { samples: 0, face: -1 },
+            });
+        }
+
+        let tile_width = width.min(BAKE_TILE);
+        let tile_height = height.min(BAKE_TILE);
+        let mut claimant = vec![0usize; tile_width * tile_height];
+        let height_tolerance = STACK_HEIGHT * (self.height_range[1] - self.height_range[0]);
+        let mut stack = GpuRasterStack {
+            samples: 0,
+            conflicts: 0,
+            max_angle: 0.0,
+            max_height: 0.0,
+            face: -1,
+        };
+        let mut handedness = GpuRasterHandedness { samples: 0, face: -1 };
+        let mut first_stack_texel: i32 = -1;
+
+        let occupied = atlas.bins.iter().filter(|bin| !bin.is_empty()).count();
+        let capacity = texels.min(occupied * BAKE_TILE * BAKE_TILE);
+        let mut active_words: Vec<u32> = Vec::with_capacity(capacity * 20);
+        let mut active_count: usize = 0;
+
+        let tile_rows = (height + BAKE_TILE - 1) / BAKE_TILE;
+        let wf = width as f64;
+        let hf = height as f64;
+        let mut stack_visits = 0u64;
+
+        let uv_coords = |t: usize| -> [f64; 6] {
+            let i0 = b.indices[t * 3] as usize;
+            let i1 = b.indices[t * 3 + 1] as usize;
+            let i2 = b.indices[t * 3 + 2] as usize;
+            [
+                b.uv[i0 * 2] * wf,
+                b.uv[i0 * 2 + 1] * hf,
+                b.uv[i1 * 2] * wf,
+                b.uv[i1 * 2 + 1] * hf,
+                b.uv[i2 * 2] * wf,
+                b.uv[i2 * 2 + 1] * hf,
+            ]
+        };
+
+        for ty in 0..tile_rows {
+            let y0 = ty * BAKE_TILE;
+            let y1 = height.min(y0 + BAKE_TILE);
+            for tx in 0..atlas.tiles {
+                let tile_left = tx * BAKE_TILE;
+                let tile_right_max = ((tx + 1) * BAKE_TILE - 1).min(width - 1) as isize;
+                for &t in &atlas.bins[ty * atlas.tiles + tx] {
+                    let [x0, y0u, x1, y1u, x2, y2u] = uv_coords(t);
+                    let area = (x1 - x0) * (y2u - y0u) - (x2 - x0) * (y1u - y0u);
+                    if area == 0.0 {
+                        continue;
+                    }
+                    let inv_area = 1.0 / area;
+                    let xa = (tile_left as isize).max(x0.min(x1).min(x2).floor() as isize);
+                    let xb = tile_right_max.min(x0.max(x1).max(x2).floor() as isize);
+                    let ya = (y0 as isize).max(y0u.min(y1u).min(y2u).floor() as isize);
+                    let yb = ((y1 - 1) as isize).min(y0u.max(y1u).max(y2u).floor() as isize);
+                    if xb < xa || yb < ya {
+                        continue;
+                    }
+
+                    let is_mixed = Self::mixed_handedness(b, t);
+                    let isl = atlas.islands[t];
+                    let face = b.triangle_face[t];
+
+                    for y in (ya as usize)..=(yb as usize) {
+                        let py = (y as f64) + 0.5;
+                        let tile_row_base = (y - y0) * tile_width;
+                        for x in (xa as usize)..=(xb as usize) {
+                            let px = (x as f64) + 0.5;
+                            let w1 = ((px - x0) * (y2u - y0u) - (x2 - x0) * (py - y0u)) * inv_area;
+                            let w2 = ((x1 - x0) * (py - y0u) - (px - x0) * (y1u - y0u)) * inv_area;
+                            let w0 = 1.0 - w1 - w2;
+                            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                                continue;
+                            }
+                            let texel = y * width + x;
+                            let claim_slot = tile_row_base + (x - tile_left);
+                            if weight[texel] != 0.0 {
+                                if w0 > 0.0 && w1 > 0.0 && w2 > 0.0 {
+                                    let first = claimant[claim_slot];
+                                    let [fx0, fy0, fx1, fy1, fx2, fy2] = uv_coords(first);
+                                    let fa =
+                                        (fx1 - fx0) * (fy2 - fy0) - (fx2 - fx0) * (fy1 - fy0);
+                                    let fw1 =
+                                        ((px - fx0) * (fy2 - fy0) - (fx2 - fx0) * (py - fy0)) / fa;
+                                    let fw2 =
+                                        ((fx1 - fx0) * (py - fy0) - (px - fx0) * (fy1 - fy0)) / fa;
+                                    let (ag, apos, anrm, atan, ahand, aray, aavg) = self
+                                        .base_surface_at_weights(b, first, [1.0 - fw1 - fw2, fw1, fw2]);
+                                    let (a_nrm, a_h) = self.stack_sample(
+                                        apos,
+                                        anrm,
+                                        aray,
+                                        atan,
+                                        ahand,
+                                        ag,
+                                        aavg,
+                                        &mut stack_visits,
+                                    );
+                                    let (cg, cpos, cnrm, ctan, chand, cray, cavg) =
+                                        self.base_surface_at_weights(b, t, [w0, w1, w2]);
+                                    let (c_nrm, c_h) = self.stack_sample(
+                                        cpos,
+                                        cnrm,
+                                        cray,
+                                        ctan,
+                                        chand,
+                                        cg,
+                                        cavg,
+                                        &mut stack_visits,
+                                    );
+                                    let angle =
+                                        (atan2(length(cross(a_nrm, c_nrm)), dot(a_nrm, c_nrm))
+                                            * 180.0)
+                                            / PI;
+                                    let gap = (a_h - c_h).abs();
+                                    stack.samples += 1;
+                                    if gap > stack.max_height {
+                                        stack.max_height = gap;
+                                    }
+                                    if angle > stack.max_angle {
+                                        stack.max_angle = angle;
+                                    }
+                                    if angle > STACK_ANGLE || gap > height_tolerance {
+                                        stack.conflicts += 1;
+                                        if first_stack_texel < 0 || (texel as i32) < first_stack_texel
+                                        {
+                                            first_stack_texel = texel as i32;
+                                            stack.face = face;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+
+                            claimant[claim_slot] = t;
+                            weight[texel] = 1.0;
+                            island[texel] = isl;
+                            if is_mixed {
+                                handedness.samples += 1;
+                                if handedness.face == -1 || face < handedness.face {
+                                    handedness.face = face;
+                                }
+                            }
+                            let (g, pos, nrm, tan, hand, ray, averaged) =
+                                self.base_surface_at_weights(b, t, [w0, w1, w2]);
+                            active_words.extend_from_slice(&[
+                                (pos[0] as f32).to_bits(),
+                                (pos[1] as f32).to_bits(),
+                                (pos[2] as f32).to_bits(),
+                                (g as i32) as u32,
+                                (nrm[0] as f32).to_bits(),
+                                (nrm[1] as f32).to_bits(),
+                                (nrm[2] as f32).to_bits(),
+                                if averaged { 1u32 } else { 0u32 },
+                                (ray[0] as f32).to_bits(),
+                                (ray[1] as f32).to_bits(),
+                                (ray[2] as f32).to_bits(),
+                                isl as u32,
+                                (tan[0] as f32).to_bits(),
+                                (tan[1] as f32).to_bits(),
+                                (tan[2] as f32).to_bits(),
+                                (hand as f32).to_bits(),
+                                texel as u32,
+                                0u32,
+                                0u32,
+                                0u32,
+                            ]);
+                            active_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(GpuRasterActiveOutput {
+            active_count,
+            active_words,
+            weight,
+            island,
+            stack,
+            handedness,
+        })
+    }
+
+    /// Build flat stackless preorder solid-detail occlusion BVH buffers for all bake groups,
+    /// matching `bake-webgpu.ts:prepareBakeOcclusion` and `bvh.ts:_appendOcclusionTree`.
+    pub fn build_solid_occlusion_bvh_groups(&self) -> GpuSolidOcclusionBvh {
+        let positions: Vec<f32> = self.detail_surface.position.iter().map(|&x| x as f32).collect();
+        let total_solid: usize = self.groups.iter().map(|g| g.solid_map.len()).sum();
+        let mut group_tris = Vec::with_capacity(total_solid);
+        let mut group_ranges = Vec::with_capacity(self.groups.len() * 4);
+        for g in &self.groups {
+            let start = group_tris.len() as u32;
+            group_tris.extend(g.solid_map.iter().map(|&t| t as u32));
+            let end = group_tris.len() as u32;
+            // Same range for all & solid slots so `build_gpu_bake_bvh_groups` builds one tree per group.
+            group_ranges.extend_from_slice(&[start, end, start, end]);
+        }
+        let pack = crate::mesh::bvh::build_gpu_bake_bvh_groups(
+            &positions,
+            &positions,
+            &self.detail_surface.indices,
+            &[],
+            &[],
+            &[],
+            &group_tris,
+            &group_ranges,
+        );
+        let tri_count = pack.tris.len() / 16;
+        let mut triangles = Vec::with_capacity(tri_count * 12);
+        for chunk in pack.tris.chunks_exact(16) {
+            triangles.extend_from_slice(&[
+                f32::from_bits(chunk[0]),
+                f32::from_bits(chunk[1]),
+                f32::from_bits(chunk[2]),
+                0.0,
+                f32::from_bits(chunk[4]),
+                f32::from_bits(chunk[5]),
+                f32::from_bits(chunk[6]),
+                0.0,
+                f32::from_bits(chunk[8]),
+                f32::from_bits(chunk[9]),
+                f32::from_bits(chunk[10]),
+                0.0,
+            ]);
+        }
+        let roots = pack.group_roots.chunks_exact(2).map(|r| r[0]).collect();
+        GpuSolidOcclusionBvh {
+            nodes: pack.nodes,
+            triangles,
+            roots,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bake::full_cage::{BakeCageSpecFull, BakeSurfaceFull, ResolvedSlotFull};
+    use crate::mesh::{CornerChannelKind, FACE_FLOAT};
+    use crate::ops::primitives::{append_box, Attribution};
+    use crate::query::export_mesh::{export_mesh, ExportMeshOptions};
+    use crate::uv::fxem::{encode_fxem, FxemNames};
+
+    fn make_planar_quad_mesh(y: f64, half: f64, uv_range: [f32; 4]) -> EditMesh {
+        let mut m = EditMesh::new();
+        let v0 = m.add_vertex(-half, y, -half).unwrap();
+        let v1 = m.add_vertex(-half, y, half).unwrap();
+        let v2 = m.add_vertex(half, y, half).unwrap();
+        let v3 = m.add_vertex(half, y, -half).unwrap();
+        let f = m.add_face(&[v0, v1, v2, v3], 0).unwrap();
+        let halves = m.face_halves(f);
+        let uvs = [
+            [uv_range[0], uv_range[1]],
+            [uv_range[0], uv_range[3]],
+            [uv_range[2], uv_range[3]],
+            [uv_range[2], uv_range[1]],
+        ];
+        for (h, uv) in halves.into_iter().zip(uvs) {
+            m.set_corner(CornerChannelKind::Uv0, h, &uv);
+        }
+        m
+    }
+
+    fn export_bake_surface(mesh: &EditMesh) -> BakeSurfaceFull {
+        let out = export_mesh(mesh, &ExportMeshOptions::default()).unwrap();
+        let uv0 = out.uvs[0].as_ref().expect("uv0 present");
+        let tri_slot = vec![0i32; out.sidecar.triangle_face.len()];
+        BakeSurfaceFull {
+            position: out.positions.iter().map(|&x| x as f64).collect(),
+            normal: out.normals.iter().map(|&x| x as f64).collect(),
+            tangent: out.tangents.iter().map(|&x| x as f64).collect(),
+            uv: uv0.iter().map(|&x| x as f64).collect(),
+            indices: out.indices_u32,
+            vertex_corner: out.sidecar.vertex_corner,
+            triangle_slot: tri_slot,
+            triangle_face: out.sidecar.triangle_face,
+        }
+    }
+
+    fn make_test_params(w: usize, h: usize) -> BakeParamsFull {
+        let slot = ResolvedSlotFull {
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            roughness: 0.5,
+            metallic: 0.0,
+            emissive: [0.0, 0.0, 0.0],
+            material_id: [0.9, 0.12, 0.1],
+        };
+        BakeParamsFull {
+            maps: vec![BakeMapKindFull::Normal, BakeMapKindFull::Height, BakeMapKindFull::Ao],
+            target_vertex: false,
+            width: w,
+            height: h,
+            wrap_u: WrapAxisFull::None,
+            wrap_v: WrapAxisFull::None,
+            cage: BakeCageSpecFull {
+                offset: Some(0.5),
+                max_ray: Some(1.0),
+            },
+            direction: BakeDirectionFull::Averaged,
+            group_prefix: None,
+            floater_tag: None,
+            group_overrides: Vec::new(),
+            gutter: Some(2),
+            protect_mip: 0,
+            samples: 1,
+            filter_bspline: false,
+            raw_cage: false,
+            ao_rays: 8,
+            ao_bias_deg: 0.0,
+            ao_distance: Some(1.0),
+            ao_scope_all: false,
+            ao_exclude: Vec::new(),
+            ao_linear: true,
+            ao_floor: None,
+            ao_denoise: 0,
+            height_range: Some([-0.5, 0.5]),
+            position_sphere: false,
+            thickness_rays: 8,
+            thickness_distance: None,
+            edge_wear_range: [0.0, 1.0],
+            edge_wear_noise_scale: 0.1,
+            edge_wear_noise_amount: 0.0,
+            edge_wear_noise_seed: 0,
+            cavity_range: [0.0, 1.0],
+            resolved_slots: vec![slot],
+            fallback_slot: slot,
+        }
+    }
+
+    /// Exact CPU simulation of `bake-webgpu.ts:traceDistance` over `GpuSolidOcclusionBvh`.
+    fn wgsl_trace_distance(
+        bvh: &GpuSolidOcclusionBvh,
+        root: i32,
+        o: [f32; 3],
+        d: [f32; 3],
+        reach: f32,
+    ) -> f32 {
+        if root < 0 {
+            return reach;
+        }
+        let mut limit = reach;
+        let mut i = root as usize;
+        let end = (bvh.nodes[i * 8 + 7] >> 4) as usize;
+        while i < end {
+            let base = i * 8;
+            let low = [
+                f32::from_bits(bvh.nodes[base]),
+                f32::from_bits(bvh.nodes[base + 1]),
+                f32::from_bits(bvh.nodes[base + 2]),
+            ];
+            let first = bvh.nodes[base + 3] as i32;
+            let high = [
+                f32::from_bits(bvh.nodes[base + 4]),
+                f32::from_bits(bvh.nodes[base + 5]),
+                f32::from_bits(bvh.nodes[base + 6]),
+            ];
+            let end_and_count = bvh.nodes[base + 7];
+
+            let mut near = 0.0f32;
+            let mut far = limit;
+            let mut hit_box = true;
+            for c in 0..3 {
+                if d[c].abs() <= 1e-20 {
+                    if o[c] < low[c] || o[c] > high[c] {
+                        hit_box = false;
+                        break;
+                    }
+                } else {
+                    let lo = (low[c] - o[c]) / d[c];
+                    let hi = (high[c] - o[c]) / d[c];
+                    near = near.max(lo.min(hi));
+                    far = far.min(lo.max(hi));
+                }
+            }
+            if !hit_box || near > far {
+                i = (end_and_count >> 4) as usize;
+                continue;
+            }
+            if first < 0 {
+                let start = (-1 - first) as usize;
+                let count = (end_and_count & 15) as usize;
+                for t in 0..count {
+                    let tb = (start + t) * 12;
+                    let a = [bvh.triangles[tb], bvh.triangles[tb + 1], bvh.triangles[tb + 2]];
+                    let e1 = [
+                        bvh.triangles[tb + 4],
+                        bvh.triangles[tb + 5],
+                        bvh.triangles[tb + 6],
+                    ];
+                    let e2 = [
+                        bvh.triangles[tb + 8],
+                        bvh.triangles[tb + 9],
+                        bvh.triangles[tb + 10],
+                    ];
+                    let p = [
+                        d[1] * e2[2] - d[2] * e2[1],
+                        d[2] * e2[0] - d[0] * e2[2],
+                        d[0] * e2[1] - d[1] * e2[0],
+                    ];
+                    let det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2];
+                    if det == 0.0 {
+                        continue;
+                    }
+                    let s = [o[0] - a[0], o[1] - a[1], o[2] - a[2]];
+                    let u = (s[0] * p[0] + s[1] * p[1] + s[2] * p[2]) / det;
+                    if u < 0.0 || u > 1.0 {
+                        continue;
+                    }
+                    let q = [
+                        s[1] * e1[2] - s[2] * e1[1],
+                        s[2] * e1[0] - s[0] * e1[2],
+                        s[0] * e1[1] - s[1] * e1[0],
+                    ];
+                    let v = (d[0] * q[0] + d[1] * q[1] + d[2] * q[2]) / det;
+                    if v < 0.0 || u + v > 1.0 {
+                        continue;
+                    }
+                    let dist = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) / det;
+                    if dist >= 0.0 && dist < limit {
+                        limit = dist;
+                    }
+                }
+            }
+            i += 1;
+        }
+        limit
+    }
+
+    #[test]
+    fn raster_active_for_gpu_and_base_rays_match_layout_and_surface() {
+        let base = make_planar_quad_mesh(0.0, 1.0, [0.125, 0.125, 0.875, 0.875]);
+        let detail = make_planar_quad_mesh(0.1, 1.0, [0.125, 0.125, 0.875, 0.875]);
+        let base_fxem = encode_fxem(&base, &FxemNames::from_mesh(&base));
+        let detail_fxem = encode_fxem(&detail, &FxemNames::from_mesh(&detail));
+        let base_surf = export_bake_surface(&base);
+        let detail_surf = export_bake_surface(&detail);
+        let params = make_test_params(16, 16);
+
+        let session = FullBakeSession::prepare(
+            &base_fxem,
+            &detail_fxem,
+            Some(base_surf),
+            detail_surf,
+            None,
+            params,
+            1_000_000,
+        )
+        .unwrap();
+
+        let raster = session.raster_active_for_gpu().unwrap();
+        // UV [0.125, 0.875] on 16x16 covers texels x in 2..14, y in 2..14 => 12 * 12 = 144 texels.
+        assert_eq!(raster.active_count, 144);
+        assert_eq!(raster.active_words.len(), 144 * 20);
+        assert_eq!(raster.weight.len(), 256);
+        assert_eq!(raster.island.len(), 256);
+        assert_eq!(raster.stack.samples, 0);
+        assert_eq!(raster.stack.conflicts, 0);
+        assert_eq!(raster.stack.face, -1);
+        assert_eq!(raster.handedness.samples, 0);
+        assert_eq!(raster.handedness.face, -1);
+
+        // Verify exact WGSL ActiveTexel bit layout on the first active texel.
+        let w = &raster.active_words[0..20];
+        let py = f32::from_bits(w[1]);
+        let group = w[3] as i32;
+        let ny = f32::from_bits(w[5]);
+        let averaged = w[7];
+        let ray_y = f32::from_bits(w[9]);
+        let isl = w[11] as i32;
+        let hand = f32::from_bits(w[15]);
+        let texel = w[16] as usize;
+        assert!(py.abs() < 1e-6);
+        assert_eq!(group, 0);
+        assert!((ny - 1.0).abs() < 1e-5);
+        assert_eq!(averaged, 1);
+        assert!((ray_y - 1.0).abs() < 1e-5);
+        assert_eq!(isl, 0);
+        assert!(hand.abs() > 0.5);
+        assert_eq!(raster.weight[texel], 1.0);
+        assert_eq!(raster.island[texel], 0);
+        assert_eq!((w[17], w[18], w[19]), (0, 0, 0));
+
+        // Verify base_surface_at & base_rays_for_samples.
+        let s0 = session.base_surface_at(0, 0.25, 0.25).unwrap();
+        assert_eq!(s0.group, 0);
+        assert!((s0.pos[1]).abs() < 1e-9);
+        assert!((s0.nrm[1] - 1.0).abs() < 1e-9);
+        assert!((s0.ray[1] - 1.0).abs() < 1e-9);
+        assert!((s0.face_normal[1] - 1.0).abs() < 1e-9);
+        assert!(s0.averaged);
+        assert!(session.base_surface_at(99, 0.0, 0.0).is_none());
+
+        let batch = session
+            .base_rays_for_samples(&[(0, 0.25, 0.25), (1, 0.3, 0.3)])
+            .unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].pos, s0.pos);
+        assert!(session.base_rays_for_samples(&[(99, 0.0, 0.0)]).is_err());
+    }
+
+    #[test]
+    fn build_solid_occlusion_bvh_groups_excludes_floaters_and_matches_wgsl_traversal() {
+        let base = make_planar_quad_mesh(0.0, 1.0, [0.1, 0.1, 0.9, 0.9]);
+        let mut detail = EditMesh::new();
+        // Solid box centered at (0, 0.5, 0) (12 triangles after export -> forces multi-level BVH)
+        let solid_faces = append_box(
+            &mut detail,
+            [1.0, 0.5, 1.0],
+            [2, 1, 2],
+            [0.0, 0.5, 0.0],
+            Attribution::default(),
+        )
+        .unwrap();
+        // Add a floater box at y = 2.0 that MUST be excluded from the solid occlusion BVH.
+        let floater_faces_ids = append_box(
+            &mut detail,
+            [1.0, 0.2, 1.0],
+            [1, 1, 1],
+            [0.0, 2.0, 0.0],
+            Attribution::default(),
+        )
+        .unwrap();
+        for f in &floater_faces_ids {
+            detail.f_flags[*f as usize] |= FACE_FLOAT;
+        }
+        // Populate planar uv0 on every detail face so export succeeds cleanly.
+        for f in detail.faces() {
+            for h in detail.face_halves(f) {
+                let p = detail.position(detail.h_vert[h as usize]);
+                detail.set_corner(CornerChannelKind::Uv0, h, &[p[0] as f32, p[2] as f32]);
+            }
+        }
+        assert!(!solid_faces.is_empty());
+
+        let base_fxem = encode_fxem(&base, &FxemNames::from_mesh(&base));
+        let detail_fxem = encode_fxem(&detail, &FxemNames::from_mesh(&detail));
+        let base_dec = decode_fxem(&base_fxem).unwrap();
+        let detail_dec = decode_fxem(&detail_fxem).unwrap();
+        let base_surf = export_bake_surface(&base_dec);
+        let detail_surf = export_bake_surface(&detail_dec);
+        let params = make_test_params(8, 8);
+
+        let session = FullBakeSession::prepare(
+            &base_fxem,
+            &detail_fxem,
+            Some(base_surf),
+            detail_surf,
+            None,
+            params,
+            1_000_000,
+        )
+        .unwrap();
+
+        let occ = session.build_solid_occlusion_bvh_groups();
+        assert_eq!(occ.roots.len(), 1);
+        assert_eq!(occ.roots[0], 0);
+        assert_eq!(occ.triangles.len() / 12, session.groups[0].solid_map.len());
+        assert!(session.groups[0].solid_map.len() < session.groups[0].map.len());
+        // Verify node alignment (8 u32s per node) and end pointer of root equals total node count.
+        let node_count = occ.nodes.len() / 8;
+        assert_eq!(occ.nodes.len(), node_count * 8);
+        assert_eq!((occ.nodes[7] >> 4) as usize, node_count);
+
+        // Ray straight up from (0, 0, 0): hits bottom of solid box at y = 0.25.
+        let hit_solid = wgsl_trace_distance(&occ, occ.roots[0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 5.0);
+        assert!((hit_solid - 0.25).abs() < 1e-4, "expected 0.25, got {hit_solid}");
+
+        // Ray straight down from (0, 3.0, 0): passes through floater at y = 2.0 and hits solid top at y = 0.75 (t = 2.25).
+        let hit_past_floater =
+            wgsl_trace_distance(&occ, occ.roots[0], [0.0, 3.0, 0.0], [0.0, -1.0, 0.0], 5.0);
+        assert!(
+            (hit_past_floater - 2.25).abs() < 1e-4,
+            "floater must be excluded; expected 2.25, got {hit_past_floater}"
+        );
+
+        // Miss ray returns reach unchanged.
+        let miss = wgsl_trace_distance(&occ, occ.roots[0], [10.0, 0.0, 0.0], [0.0, 1.0, 0.0], 3.5);
+        assert_eq!(miss, 3.5);
+    }
+
+    #[test]
+    fn raster_active_for_gpu_detects_uv_stack_conflicts() {
+        let mut base = EditMesh::new();
+        let mut detail = EditMesh::new();
+        // Two disjoint base quads sharing identical UV [0.25, 0.75]^2, backed by detail at y = 0.05 vs y = 0.30.
+        for &(x0, x1, dy) in &[(-1.0, -0.2, 0.05), (0.2, 1.0, 0.30)] {
+            for (m, y) in [(&mut base, 0.0), (&mut detail, dy)] {
+                let v0 = m.add_vertex(x0, y, -0.4).unwrap();
+                let v1 = m.add_vertex(x0, y, 0.4).unwrap();
+                let v2 = m.add_vertex(x1, y, 0.4).unwrap();
+                let v3 = m.add_vertex(x1, y, -0.4).unwrap();
+                let f = m.add_face(&[v0, v1, v2, v3], 0).unwrap();
+                for (h, uv) in m.face_halves(f).into_iter().zip([
+                    [0.25f32, 0.25], [0.25, 0.75], [0.75, 0.75], [0.75, 0.25],
+                ]) {
+                    m.set_corner(CornerChannelKind::Uv0, h, &uv);
+                }
+            }
+        }
+        let base_fxem = encode_fxem(&base, &FxemNames::from_mesh(&base));
+        let detail_fxem = encode_fxem(&detail, &FxemNames::from_mesh(&detail));
+        let base_surf = export_bake_surface(&decode_fxem(&base_fxem).unwrap());
+        let detail_surf = export_bake_surface(&decode_fxem(&detail_fxem).unwrap());
+        let session = FullBakeSession::prepare(
+            &base_fxem, &detail_fxem, Some(base_surf), detail_surf, None, make_test_params(8, 8), 1_000_000,
+        ).unwrap();
+        let raster = session.raster_active_for_gpu().unwrap();
+        assert_eq!(raster.active_count, 16);
+        assert!(raster.stack.samples > 0);
+        assert!(raster.stack.conflicts > 0);
+        assert!(raster.stack.max_height > 0.2);
+        assert!(raster.stack.face >= 0);
     }
 }

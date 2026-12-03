@@ -56,6 +56,30 @@ import type {
   SphereSweepQuery,
   SphereSweepResult,
 } from './shape-query.js';
+import type {
+  SoftBodyClearKinematicTargetsDesc,
+  SoftBodyClearKinematicTargetsInput,
+  SoftBodyClothDesc,
+  SoftBodyCreateResult,
+  SoftBodyCuboidDesc,
+  SoftBodyImpulseDesc,
+  SoftBodyImpulseInput,
+  SoftBodyKinematicTargetsDesc,
+  SoftBodyKinematicTargetsInput,
+  SoftBodyMaterialDesc,
+  SoftBodyParticleHit,
+  SoftBodyParticleImpulsesDesc,
+  SoftBodyParticleImpulsesInput,
+  SoftBodyParticlesResult,
+  SoftBodyPickQuery,
+  SoftBodyRef,
+  SoftBodyShiftDesc,
+  SoftBodyTearEventsResult,
+  SoftBodyTetrahedraDesc,
+  SoftBodyTopologyResult,
+  SoftBodyTrimeshDesc,
+  SoftBodyVoidResult,
+} from './soft-body.js';
 
 /**
  * Raycast hit result — returned by `PhysicsWorld.raycast()`.
@@ -284,6 +308,102 @@ export interface PhysicsWorld {
   acquirePairIsolation?: (
     input: PairIsolationInput,
   ) => Result<PairIsolationLease, PairIsolationError>;
+  /**
+   * Rapier 0.36 SoftBody cloth constructor. Optional — probe
+   * `inspectPhysicsCapabilities(...).softBody` before calling.
+   * Soft-body snapshots must not be used for deterministic rigid rollback
+   * (upstream soft-contact snapshot divergence; see Rapier issue #1038).
+   */
+  createClothSoftBody?: (desc: SoftBodyClothDesc) => SoftBodyCreateResult;
+  /** Triangle-mesh SoftBody whose particles match `vertices` 1:1. */
+  createTrimeshSoftBody?: (desc: SoftBodyTrimeshDesc) => SoftBodyCreateResult;
+  /** General tetrahedral SoftBody whose particles match `vertices` 1:1. */
+  createTetrahedraSoftBody?: (desc: SoftBodyTetrahedraDesc) => SoftBodyCreateResult;
+  /** Tetrahedral cuboid SoftBody lattice. */
+  createCuboidSoftBody?: (desc: SoftBodyCuboidDesc) => SoftBodyCreateResult;
+  /** Apply an impulse to a SoftBody (uniform or falloff around a point). */
+  applySoftBodyImpulse?: (desc: SoftBodyImpulseDesc) => SoftBodyVoidResult;
+  /** Apply per-particle impulses (wind or localized forces). */
+  applySoftBodyParticleImpulses?: (desc: SoftBodyParticleImpulsesDesc) => SoftBodyVoidResult;
+  /** Shift all SoftBody particles by a world-space delta. */
+  shiftSoftBody?: (desc: SoftBodyShiftDesc) => SoftBodyVoidResult;
+  /** Update target volume factor (>1 inflates, <1 deflates). */
+  setSoftBodyVolumeFactor?: (body: SoftBodyRef, factor: number) => SoftBodyVoidResult;
+  /** Reset accumulated plastic deformation back to initial rest shape. */
+  resetSoftBodyPlasticity?: (body: SoftBodyRef) => SoftBodyVoidResult;
+  /** Replace runtime soft-body material parameters (plasticity, tearing, softness). */
+  setSoftBodyMaterial?: (body: SoftBodyRef, material: SoftBodyMaterialDesc) => SoftBodyVoidResult;
+  /** Attach a soft-body particle to a synchronized rigid body entity (two-way coupled). */
+  attachSoftBodyParticle?: (
+    body: SoftBodyRef,
+    particleIndex: number,
+    entity: number,
+  ) => SoftBodyVoidResult;
+  /** Detach a soft-body particle from any attached rigid body. */
+  detachSoftBodyParticle?: (body: SoftBodyRef, particleIndex: number) => SoftBodyVoidResult;
+  /** Request an edge to tear on the next physics step (cutting tool). */
+  tearSoftBodyEdge?: (body: SoftBodyRef, edgeIndex: number) => SoftBodyVoidResult;
+  /** Read detached topology (boundary triangles, edges, stresses, cells, split pieces). */
+  getSoftBodyTopology?: (body: SoftBodyRef) => SoftBodyTopologyResult;
+  /** Primary SoftBody kinematic channel: set world targets for selected particles. */
+  setSoftBodyKinematicTargets?: (desc: SoftBodyKinematicTargetsDesc) => SoftBodyVoidResult;
+  /** Clear SoftBody kinematic targets so springs can settle. */
+  clearSoftBodyKinematicTargets?: (desc: SoftBodyClearKinematicTargetsDesc) => SoftBodyVoidResult;
+  /** Indices of particles currently within `radius` of a world-space point. */
+  pickSoftBodyParticles?: (
+    body: SoftBodyRef,
+    point: PhysicsVector,
+    radius: number,
+  ) => Result<readonly number[], ManagedPhysicsFailure>;
+  /** Remove a SoftBody created through this world. */
+  removeSoftBody?: (body: SoftBodyRef) => SoftBodyVoidResult;
+  /** Detached particle positions/velocities after the last completed step. */
+  getSoftBodyParticles?: (body: SoftBodyRef) => SoftBodyParticlesResult;
+  /** Drain SoftBody tear/cut events accumulated since the previous drain. */
+  drainSoftBodyTearEvents?: () => SoftBodyTearEventsResult;
+
+  // ── ECS-managed Deformable entity API (entity-keyed, no leaked native handles) ──
+  /** True when the entity carries a live synchronized native deformable body. */
+  hasDeformable?: (entity: number) => boolean;
+  /** Read detached world-space particle positions and velocities for an ECS deformable entity. */
+  getDeformableParticles?: (entity: number) => SoftBodyParticlesResult;
+  /** Pick particles near a world point or along a ray on an ECS deformable entity. */
+  pickDeformableParticles?: (
+    entity: number,
+    query: SoftBodyPickQuery,
+  ) => Result<readonly SoftBodyParticleHit[], ManagedPhysicsFailure>;
+  /** Set world-space kinematic particle targets on an ECS deformable entity. */
+  setDeformableKinematicTargets?: (
+    entity: number,
+    desc: SoftBodyKinematicTargetsInput,
+  ) => SoftBodyVoidResult;
+  /** Clear kinematic particle targets on an ECS deformable entity so springs can settle. */
+  clearDeformableKinematicTargets?: (
+    entity: number,
+    desc?: SoftBodyClearKinematicTargetsInput,
+  ) => SoftBodyVoidResult;
+  /** Apply a whole-body or point-falloff impulse to an ECS deformable entity. */
+  applyDeformableImpulse?: (entity: number, desc: SoftBodyImpulseInput) => SoftBodyVoidResult;
+  /** Apply per-particle impulses (such as aerodynamic wind) to an ECS deformable entity. */
+  applyDeformableParticleImpulses?: (
+    entity: number,
+    desc: SoftBodyParticleImpulsesInput,
+  ) => SoftBodyVoidResult;
+  /** Attach an authored anchor group or explicit node list to a synchronized RigidBody entity. */
+  attachDeformableAnchor?: (
+    entity: number,
+    anchor: string | readonly number[],
+    rigidBodyEntity: number,
+  ) => SoftBodyVoidResult;
+  /** Detach an authored anchor group, explicit node list, or all anchors on an ECS deformable entity. */
+  detachDeformableAnchor?: (
+    entity: number,
+    anchor?: string | readonly number[],
+  ) => SoftBodyVoidResult;
+  /** Reset an ECS deformable entity's particles to its rest pose under its current world transform. */
+  resetDeformableToRest?: (entity: number) => SoftBodyVoidResult;
+  /** Reset accumulated plastic deformation on an ECS deformable entity. */
+  resetDeformablePlasticity?: (entity: number) => SoftBodyVoidResult;
   /** Release backend-native resources. Called by the owning physics plugin. */
   dispose(): void;
   /** Set world gravity vector. */

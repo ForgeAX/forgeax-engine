@@ -3,6 +3,7 @@ import {
   getModelingKernelWasm,
   type ModelingKernelWasmExports,
 } from '@forgeax/modeling-kernel-wasm';
+import type { RustNurbsSurface } from './nurbs';
 import type { RustAtlasBleedReport } from './ops-ext';
 import type { RustFullOpError } from './ops-ext-jobs';
 import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
@@ -1592,4 +1593,431 @@ export function registerBakeSessionFinalizer(token: object, handle: bigint): voi
 /** Unregister a bake session handle once explicitly disposed. */
 export function unregisterBakeSessionFinalizer(token: object): void {
   bakeSessionRegistry?.unregister(token);
+}
+
+export interface RustBakeGpuRasterStack {
+  readonly samples: number;
+  readonly conflicts: number;
+  readonly maxAngle: number;
+  readonly maxHeight: number;
+  readonly face: number;
+}
+
+export interface RustBakeGpuRasterHandedness {
+  readonly samples: number;
+  readonly face: number;
+}
+
+export interface RustBakeRasterActiveResult {
+  readonly activeCount: number;
+  readonly activeWords: Uint32Array;
+  readonly weight: Float32Array;
+  readonly island: Int32Array;
+  readonly stack: RustBakeGpuRasterStack;
+  readonly handedness: RustBakeGpuRasterHandedness;
+}
+
+export function rustBakeRasterActiveFull(
+  handle: bigint,
+): KernelResult<
+  | { readonly ok: true; readonly value: RustBakeRasterActiveResult }
+  | { readonly ok: false; readonly error: RustFullOpError }
+> {
+  const wRes = requireWasm();
+  if (!wRes.ok) return wRes;
+  const wasm = wRes.value;
+  const rc = wasm.mk_bake_raster_active_full(handle);
+  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
+  if (rc !== 0) return err(readKernelError(wasm));
+  const len = wasm.mk_last_blob_len();
+  const ptr = wasm.mk_last_blob_ptr();
+  const raw = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const jsonLen = dv.getUint32(0, true);
+  type Meta = {
+    activeCount: number;
+    texels: number;
+    stack: RustBakeGpuRasterStack;
+    handedness: RustBakeGpuRasterHandedness;
+  };
+  const meta = JSON.parse(textDecoder.decode(raw.subarray(4, 4 + jsonLen)), reviveNumber) as Meta;
+  let off = (4 + jsonLen + 3) & ~3;
+  const activeWordCount = meta.activeCount * 20;
+  const activeWords = new Uint32Array(raw.buffer, off, activeWordCount).slice();
+  off += activeWordCount * 4;
+  const weight = new Float32Array(raw.buffer, off, meta.texels).slice();
+  off += meta.texels * 4;
+  const island = new Int32Array(raw.buffer, off, meta.texels).slice();
+  return ok({
+    ok: true,
+    value: {
+      activeCount: meta.activeCount,
+      activeWords,
+      weight,
+      island,
+      stack: meta.stack,
+      handedness: meta.handedness,
+    },
+  });
+}
+
+export interface RustBakeBaseRaySampleInput {
+  readonly tri: number;
+  readonly u: number;
+  readonly v: number;
+}
+
+export interface RustBakeBaseSurfaceSample {
+  readonly group: number;
+  readonly averaged: boolean;
+  readonly pos: [number, number, number];
+  readonly nrm: [number, number, number];
+  readonly tan: [number, number, number];
+  readonly hand: number;
+  readonly ray: [number, number, number];
+  readonly faceNormal: [number, number, number];
+}
+
+export function rustBakeBaseRaysFull(
+  handle: bigint,
+  samples: readonly RustBakeBaseRaySampleInput[],
+): KernelResult<
+  | { readonly ok: true; readonly value: readonly RustBakeBaseSurfaceSample[] }
+  | { readonly ok: false; readonly error: RustFullOpError }
+> {
+  const wRes = requireWasm();
+  if (!wRes.ok) return wRes;
+  const wasm = wRes.value;
+  const byteLen = samples.length * 24;
+  const base = allocScratch(wasm, align8(Math.max(8, byteLen)));
+  if (samples.length > 0) {
+    const dv = new DataView(wasm.memory.buffer, base, byteLen);
+    for (let i = 0; i < samples.length; i++) {
+      const s = samples[i] as RustBakeBaseRaySampleInput;
+      const o = i * 24;
+      dv.setUint32(o, s.tri >>> 0, true);
+      dv.setUint32(o + 4, 0, true);
+      dv.setFloat64(o + 8, s.u, true);
+      dv.setFloat64(o + 16, s.v, true);
+    }
+  }
+  const rc = wasm.mk_bake_base_rays_full(handle, base, samples.length);
+  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
+  if (rc !== 0) return err(readKernelError(wasm));
+  const len = wasm.mk_last_blob_len();
+  const ptr = wasm.mk_last_blob_ptr();
+  const raw = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const stride = 136;
+  const count = Math.floor(raw.byteLength / stride);
+  const out: RustBakeBaseSurfaceSample[] = [];
+  for (let i = 0; i < count; i++) {
+    const o = i * stride;
+    out.push({
+      group: dv.getInt32(o, true),
+      averaged: dv.getUint32(o + 4, true) !== 0,
+      pos: [dv.getFloat64(o + 8, true), dv.getFloat64(o + 16, true), dv.getFloat64(o + 24, true)],
+      nrm: [dv.getFloat64(o + 32, true), dv.getFloat64(o + 40, true), dv.getFloat64(o + 48, true)],
+      tan: [dv.getFloat64(o + 56, true), dv.getFloat64(o + 64, true), dv.getFloat64(o + 72, true)],
+      hand: dv.getFloat64(o + 80, true),
+      ray: [dv.getFloat64(o + 88, true), dv.getFloat64(o + 96, true), dv.getFloat64(o + 104, true)],
+      faceNormal: [
+        dv.getFloat64(o + 112, true),
+        dv.getFloat64(o + 120, true),
+        dv.getFloat64(o + 128, true),
+      ],
+    });
+  }
+  return ok({ ok: true, value: out });
+}
+
+export interface RustBakeSolidOcclusionBvh {
+  readonly nodes: Uint32Array;
+  readonly triangles: Float32Array;
+  readonly roots: Int32Array;
+}
+
+export function rustBakeSolidOcclusionBvhFull(
+  handle: bigint,
+): KernelResult<
+  | { readonly ok: true; readonly value: RustBakeSolidOcclusionBvh }
+  | { readonly ok: false; readonly error: RustFullOpError }
+> {
+  const wRes = requireWasm();
+  if (!wRes.ok) return wRes;
+  const wasm = wRes.value;
+  const rc = wasm.mk_bake_solid_occlusion_bvh_full(handle);
+  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
+  if (rc !== 0) return err(readKernelError(wasm));
+  const len = wasm.mk_last_blob_len();
+  const ptr = wasm.mk_last_blob_ptr();
+  const raw = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const nodeWords = dv.getUint32(0, true);
+  const triFloats = dv.getUint32(4, true);
+  const rootCount = dv.getUint32(8, true);
+  let off = 12;
+  const nodes = new Uint32Array(raw.buffer, off, nodeWords).slice();
+  off += nodeWords * 4;
+  const triangles = new Float32Array(raw.buffer, off, triFloats).slice();
+  off += triFloats * 4;
+  const roots = new Int32Array(raw.buffer, off, rootCount).slice();
+  return ok({ ok: true, value: { nodes, triangles, roots } });
+}
+
+// ---- Analytic NURBS Baking (Phase 4) ----
+
+export type RustAnalyticMap = 'height' | 'normal' | 'position';
+
+export type RustAnalyticFallback =
+  | 'no-patches'
+  | 'detail-not-patches'
+  | 'tiled-detail'
+  | 'detail-moved'
+  | 'mismatch';
+
+export type RustAnalyticVerifyMode = 'off' | 'sample' | 'all';
+
+export type RustAnalyticChannelName =
+  | 'uv0'
+  | 'uv1'
+  | 'uv2'
+  | 'uv3'
+  | 'uv4'
+  | 'uv5'
+  | 'uv6'
+  | 'uv7'
+  | 'color';
+
+export interface RustAnalyticPatchInput {
+  readonly name: string;
+  readonly surface: RustNurbsSurface;
+  readonly chord: number;
+  readonly angle: number;
+}
+
+export interface RustBakeAnalyticAttachInput {
+  readonly detailFxem: Uint8Array;
+  readonly domain: RustAnalyticChannelName;
+  readonly detailDomain: RustAnalyticChannelName;
+  readonly patches: readonly RustAnalyticPatchInput[];
+  readonly heightBits: number;
+  readonly verify: RustAnalyticVerifyMode;
+  readonly budgetLimit?: number;
+}
+
+export interface RustAnalyticSteps {
+  readonly height: number;
+  readonly position: number;
+  readonly normal: number;
+}
+
+export interface RustAnalyticLimits {
+  readonly position: number;
+  readonly normal: number;
+  readonly height: number;
+}
+
+export interface RustAnalyticMapReport {
+  readonly map: RustAnalyticMap;
+  readonly verified: number;
+  readonly max: number;
+  readonly p99: number;
+  readonly tolerance: number;
+}
+
+export interface RustAnalyticGroupInfo {
+  readonly id: string;
+  readonly patches: readonly string[];
+  readonly analytic: boolean;
+  readonly reason?: RustAnalyticFallback;
+  readonly verified: number;
+  readonly guarded: number;
+}
+
+export interface RustAnalyticMismatch {
+  readonly group: string;
+  readonly patch: string;
+  readonly map: RustAnalyticMap;
+  readonly worst: number;
+  readonly tolerance: number;
+  readonly count: number;
+}
+
+export interface RustBakeAnalyticAttachResult {
+  readonly verify: RustAnalyticVerifyMode;
+  readonly kinds: readonly RustAnalyticMap[];
+  readonly needRay: boolean;
+  readonly workUnits: number;
+  readonly active: readonly number[];
+  readonly turn: readonly number[];
+  readonly steps: RustAnalyticSteps;
+  readonly tolerance: RustAnalyticLimits;
+  readonly maps: readonly RustAnalyticMapReport[];
+  readonly groups: readonly RustAnalyticGroupInfo[];
+  readonly mismatches: readonly RustAnalyticMismatch[];
+}
+
+export type RustBakeAnalyticSolveInput =
+  | { readonly kind: 'rows'; readonly rows: readonly number[] }
+  | { readonly kind: 'samples'; readonly samples: readonly RustAnalyticSubsample[] };
+
+const ANALYTIC_VERIFY_CODES: Readonly<Record<RustAnalyticVerifyMode, number>> = {
+  off: 0,
+  sample: 1,
+  all: 2,
+};
+
+const ANALYTIC_CHANNEL_CODES: Readonly<Record<RustAnalyticChannelName, number>> = {
+  uv0: 0,
+  uv1: 1,
+  uv2: 2,
+  uv3: 3,
+  uv4: 4,
+  uv5: 5,
+  uv6: 6,
+  uv7: 7,
+  color: 8,
+};
+
+function writeAnalyticNurbsSurface(w: BinWriter, surface: RustNurbsSurface): void {
+  const nu = surface.points.length;
+  const nv = nu > 0 ? (surface.points[0]?.length ?? 0) : 0;
+  w.u32(surface.degreeU);
+  w.u32(surface.degreeV);
+  w.u32(nu);
+  w.u32(nv);
+  w.u32(surface.knotsU.length);
+  w.u32(surface.knotsV.length);
+  w.u8(surface.weights !== undefined ? 1 : 0);
+  for (const row of surface.points) {
+    for (const pt of row) {
+      w.f64(pt[0]);
+      w.f64(pt[1]);
+      w.f64(pt[2]);
+    }
+  }
+  if (surface.weights !== undefined) {
+    for (const row of surface.weights) {
+      for (const wt of row) w.f64(wt);
+    }
+  }
+  for (const k of surface.knotsU) w.f64(k);
+  for (const k of surface.knotsV) w.f64(k);
+}
+
+function encodeAnalyticAttachPayload(input: RustBakeAnalyticAttachInput): Uint8Array {
+  const w = new BinWriter();
+  w.u8(ANALYTIC_VERIFY_CODES[input.verify] ?? 255);
+  w.u8(ANALYTIC_CHANNEL_CODES[input.domain] ?? 255);
+  w.u8(ANALYTIC_CHANNEL_CODES[input.detailDomain] ?? 255);
+  w.u8(0);
+  w.u32(input.heightBits);
+  w.u32(clampBudget(input.budgetLimit));
+  w.u32(input.detailFxem.byteLength);
+  w.bytes(input.detailFxem);
+  w.u32(input.patches.length);
+  for (const patch of input.patches) {
+    w.str(patch.name);
+    w.f64(patch.chord);
+    w.f64(patch.angle);
+    writeAnalyticNurbsSurface(w, patch.surface);
+  }
+  return w.finish();
+}
+
+function encodeAnalyticSolvePayload(input: RustBakeAnalyticSolveInput): Uint8Array {
+  const w = new BinWriter();
+  if (input.kind === 'rows') {
+    w.u8(0);
+    w.u32(input.rows.length);
+    for (const row of input.rows) w.u32(row);
+    return w.finish();
+  }
+  w.u8(1);
+  w.u32(input.samples.length);
+  for (const s of input.samples) {
+    w.u32(s.tri);
+    w.i32(s.group);
+    w.u32(s.texel);
+    w.u8(s.subS);
+    w.u8(s.averaged ? 1 : 0);
+    w.u8(0);
+    w.u8(0);
+    w.f64(s.w[0]);
+    w.f64(s.w[1]);
+    w.f64(s.w[2]);
+    w.f64(s.pos[0]);
+    w.f64(s.pos[1]);
+    w.f64(s.pos[2]);
+    w.f64(s.nrm[0]);
+    w.f64(s.nrm[1]);
+    w.f64(s.nrm[2]);
+    w.f64(s.ray[0]);
+    w.f64(s.ray[1]);
+    w.f64(s.ray[2]);
+  }
+  return w.finish();
+}
+
+function decodeAnalyticOverridesPayload(
+  count: number,
+  payload: Uint8Array,
+): readonly RustAnalyticOverride[] {
+  const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const out: RustAnalyticOverride[] = [];
+  for (let i = 0; i < count; i++) {
+    const o = i * 64;
+    out.push({
+      texel: dv.getUint32(o, true),
+      subS: dv.getUint8(o + 4),
+      point: [dv.getFloat64(o + 8, true), dv.getFloat64(o + 16, true), dv.getFloat64(o + 24, true)],
+      normal: [
+        dv.getFloat64(o + 32, true),
+        dv.getFloat64(o + 40, true),
+        dv.getFloat64(o + 48, true),
+      ],
+      height: dv.getFloat64(o + 56, true),
+    });
+  }
+  return out;
+}
+
+export function rustBakeAnalyticAttachFull(
+  handle: bigint,
+  input: RustBakeAnalyticAttachInput,
+): KernelResult<
+  | { readonly ok: true; readonly value: RustBakeAnalyticAttachResult }
+  | { readonly ok: false; readonly error: RustFullOpError }
+> {
+  const wRes = requireWasm();
+  if (!wRes.ok) return wRes;
+  const wasm = wRes.value;
+  const bytes = encodeAnalyticAttachPayload(input);
+  const base = allocScratch(wasm, align8(Math.max(8, bytes.byteLength)));
+  writeBytes(wasm, base, bytes);
+  const rc = wasm.mk_bake_analytic_attach(handle, base, bytes.byteLength);
+  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
+  if (rc !== 0) return err(readKernelError(wasm));
+  return ok({ ok: true, value: readLastBlobJson<RustBakeAnalyticAttachResult>(wasm) });
+}
+
+export function rustBakeAnalyticSolveSamplesFull(
+  handle: bigint,
+  input: RustBakeAnalyticSolveInput,
+): KernelResult<
+  | { readonly ok: true; readonly value: readonly RustAnalyticOverride[] }
+  | { readonly ok: false; readonly error: RustFullOpError }
+> {
+  const wRes = requireWasm();
+  if (!wRes.ok) return wRes;
+  const wasm = wRes.value;
+  const bytes = encodeAnalyticSolvePayload(input);
+  const base = allocScratch(wasm, align8(Math.max(8, bytes.byteLength)));
+  writeBytes(wasm, base, bytes);
+  const rc = wasm.mk_bake_analytic_solve_samples(handle, base, bytes.byteLength);
+  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
+  if (rc !== 0) return err(readKernelError(wasm));
+  const { meta, payload } = readJsonAndPayload<{ count: number }>(wasm);
+  return ok({ ok: true, value: decodeAnalyticOverridesPayload(meta.count, payload) });
 }

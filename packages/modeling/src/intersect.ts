@@ -1,17 +1,8 @@
 import { maxOf, minOf } from './arrays';
 import { hypot2 } from './dmath';
-import {
-  add,
-  faceCentroid,
-  facePoints,
-  scale,
-  type Tuple3,
-  triangulateLoop,
-  windingNumber,
-} from './geom';
+import { faceCentroid, facePoints, type Tuple3, triangulateLoop, windingNumber } from './geom';
 import { type EditMesh, NONE } from './mesh';
 import { meshShells } from './mesh-topology';
-import type { OpDiagnostic } from './ops';
 import { orient2d, orient3d } from './predicates';
 
 /** `cross`: the triangles properly pierce each other; `touch`: they only meet in contact. */
@@ -862,55 +853,3 @@ export function faceContacts(
 
 /** @internal Order-free key of a face pair. */
 export const pairKey = (a: number, b: number): string => (a < b ? `${a},${b}` : `${b},${a}`);
-
-/**
- * @internal Face pairs (`pairKey`) of `faces` already in contact before an operation:
- * overlapping parts of an assembly may cross at any size, so only other crossings are the
- * operation's own.
- */
-export function contactPairs(
-  mesh: EditMesh,
-  faces: ReadonlySet<number>,
-  tolerance: number,
-): ReadonlySet<string> {
-  return new Set(
-    faceContacts(mesh, Number.MAX_SAFE_INTEGER, tolerance, faces).contacts.map((c) =>
-      pairKey(...c.faces),
-    ),
-  );
-}
-
-/** Pairs listed, and midpoints located, by a crossing diagnostic. */
-const CROSSING_PAIRS = 64;
-const CROSSING_POINTS = 16;
-
-/**
- * Crossings that involve a face the operation wrote are self-intersections it created:
- * a confirmed `warn` diagnostic with the pairs and their midpoints, or undefined.
- */
-export function crossingDiagnostic(
-  mesh: EditMesh,
-  written: ReadonlySet<number>,
-  tolerance: number,
-  op: string,
-  /** The crossing contacts of `written`, when the caller already has them. */
-  known?: readonly FaceContact[],
-): OpDiagnostic | undefined {
-  const crossing = (
-    known ?? faceContacts(mesh, Number.MAX_SAFE_INTEGER, tolerance, written).contacts
-  ).filter((c) => c.contact === 'cross');
-  if (crossing.length === 0) return undefined;
-  const pairs = crossing.slice(0, CROSSING_PAIRS).map((c) => c.faces);
-  return {
-    severity: 'warn',
-    message: `the ${op} self-intersects: ${crossing.length} face pair(s) cross (partial result); inspect detail.points`,
-    detail: {
-      certainty: 'confirmed',
-      total: crossing.length,
-      pairs,
-      points: pairs
-        .slice(0, CROSSING_POINTS)
-        .map(([a, b]) => scale(add(faceCentroid(mesh, a), faceCentroid(mesh, b)), 0.5)),
-    },
-  };
-}

@@ -271,8 +271,9 @@ function validateSurfaceQuality(
 export function runValidationChecks(
   inputs: ValidationInputs,
   options: ValidateOptions,
+  precomputedMeshReport?: ValidationReport,
 ): ValidationReport {
-  const mesh = validateMesh(inputs.mesh, inputs.tolerance, options);
+  const mesh = precomputedMeshReport ?? validateMesh(inputs.mesh, inputs.tolerance, options);
   const checks: SessionChecks = { ledger: new CoverageLedger(), issues: [], pass: mesh.pass };
   validateEdgeFlow(inputs, checks, options);
   validateLayouts(inputs, checks, options);

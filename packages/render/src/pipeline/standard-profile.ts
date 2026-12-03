@@ -2,6 +2,7 @@ import { RenderGraphError } from '@forgeax/engine-render-graph';
 import { type Antialias, isMultisampleAntialias } from '../components/camera';
 import type { GlobalSdfGrid } from '../raytracing/global-sdf';
 import type { GlobalSdfQueryOptions } from '../raytracing/global-sdf-query';
+import type { HwrtDirectionalShadowOptions } from '../raytracing/hwrt-shadow';
 import type { RenderPipelineTopology } from '../render-pipeline';
 import { type AmbientOcclusionSettings, DEFAULT_AMBIENT_OCCLUSION_METHOD } from '../ssao-config';
 import type { StandardOutputContract } from './standard-output/types';
@@ -91,6 +92,9 @@ export interface StandardCardCapture {
 export interface StandardIrradianceField {
   /** Allow native Ray Query when available; false forces software Global SDF. Default: true. */
   readonly hardwareRayTracing?: boolean;
+  /** Opt-in real-time HWRT directional direct shadows (soft area sun + MASK cutout + skinned BLAS)
+   * with automatic CSM fallback when hardware Ray Query is unavailable or warming up. Default: false. */
+  readonly hardwareRayTracedShadows?: boolean | HwrtDirectionalShadowOptions;
   readonly region: StandardGlobalSdfRegion;
   /** World distance between lattice probes (>= region spacing). */
   readonly probeSpacing: number;

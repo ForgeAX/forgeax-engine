@@ -4,6 +4,7 @@ use crate::async_pipeline::{
     ComputePipelineAdoption, ComputePipelineCompletion, ComputePipelineTask, ComputeSnapshot,
     PipelineOwner,
 };
+use crate::async_poll::{AsyncPollDriver, CompletedWaiter};
 use crate::desc::{self, Command, Id};
 use crate::errors::{ErrorKind, ErrorSink};
 use crate::limits;
@@ -273,6 +274,9 @@ pub struct NativeDevice {
     errors: ErrorSink,
     lost: Arc<Mutex<Option<(String, String)>>>,
     pipeline_owner: PipelineOwner,
+    poller: AsyncPollDriver,
+    last_submission: RefCell<Option<(u64, wgpu::SubmissionIndex)>>,
+    next_submission_seq: Cell<u64>,
 }
 
 impl NativeDevice {
@@ -325,6 +329,7 @@ impl NativeDevice {
                 slot.get_or_insert((reason.to_owned(), message));
             }
         });
+        let poller = AsyncPollDriver::new(device.clone(), pipeline_owner.clone());
         Self {
             device,
             queue,
@@ -333,6 +338,9 @@ impl NativeDevice {
             errors,
             lost,
             pipeline_owner,
+            poller,
+            last_submission: RefCell::new(None),
+            next_submission_seq: Cell::new(1),
         }
     }
 
@@ -959,6 +967,7 @@ impl NativeDevice {
     #[napi(catch_unwind)]
     pub fn destroy(&self) {
         self.pipeline_owner.store(false, Ordering::Release);
+        self.poller.shutdown();
         self.device.destroy();
         self.table.borrow_mut().clear();
     }
@@ -1526,7 +1535,10 @@ impl NativeDevice {
                     }
                 }
                 drop(table);
-                self.queue.submit(buffers);
+                let index = self.queue.submit(buffers);
+                let seq = self.next_submission_seq.get();
+                self.next_submission_seq.set(seq + 1);
+                *self.last_submission.borrow_mut() = Some((seq, index));
                 Ok(())
             })
         });
@@ -1570,5 +1582,64 @@ impl NativeDevice {
     #[napi(catch_unwind)]
     pub fn queue_wait(&self) {
         self.wait();
+    }
+
+    /// Register a weak JS wake callback invoked when background GPU polling completes a waiter.
+    #[napi(catch_unwind)]
+    pub fn set_poll_wake(&self, callback: Function<'_, (), ()>) -> Result<()> {
+        self.poller.set_wake(callback)
+    }
+
+    /// Non-blocking `queue.onSubmittedWorkDone()`: registers at the exact current submission
+    /// boundary on the JS thread and polls completion on the device's background poll thread.
+    #[napi(catch_unwind)]
+    pub fn queue_work_done_async(&self) -> u32 {
+        let slot: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
+        let done = slot.clone();
+        self.queue.on_submitted_work_done(move || {
+            if let Ok(mut guard) = done.lock() {
+                *guard = Some(None);
+            }
+        });
+        let submission = self.last_submission.borrow().clone();
+        self.poller.register(submission, slot)
+    }
+
+    /// Non-blocking `buffer.mapAsync()`: initiates mapping synchronously on the JS thread so
+    /// WebGPU queue ordering is preserved, then waits on the device's background poll thread.
+    #[napi(catch_unwind)]
+    pub fn buffer_map_async(&self, id: u32, mode: u32, offset: f64, size: f64) -> u32 {
+        let table = self.table.borrow();
+        let buf = match buffer(&table, id) {
+            Ok(buf) => buf.clone(),
+            Err(e) => return self.poller.register_immediate(Some(e)),
+        };
+        drop(table);
+        let mode = if mode & 0x1 != 0 {
+            wgpu::MapMode::Read
+        } else {
+            wgpu::MapMode::Write
+        };
+        let slot: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
+        let done = slot.clone();
+        let (start, end) = (offset as u64, offset as u64 + size as u64);
+        let mapped = catch_unwind(AssertUnwindSafe(|| {
+            buf.map_async(mode, start..end, move |r| {
+                if let Ok(mut guard) = done.lock() {
+                    *guard = Some(r.err().map(|e| e.to_string()));
+                }
+            });
+        }));
+        if let Err(payload) = mapped {
+            return self.poller.register_immediate(Some(panic_message(payload)));
+        }
+        let submission = self.last_submission.borrow().clone();
+        self.poller.register(submission, slot)
+    }
+
+    /// Drain all waiters completed on the background poll thread.
+    #[napi(catch_unwind)]
+    pub fn drain_completed_waiters(&self) -> Vec<CompletedWaiter> {
+        self.poller.drain_completed()
     }
 }

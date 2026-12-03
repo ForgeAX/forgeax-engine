@@ -53,7 +53,7 @@ describe('AnimationGraph POD in the Asset union (M2 / w12)', () => {
       const ordinaryAssetKind = a.kind;
       switch (ordinaryAssetKind) {
         case 'cloth':
-        case 'soft-body':
+        case 'flesh':
           return ordinaryAssetKind;
         case 'mesh':
           return 'mesh';

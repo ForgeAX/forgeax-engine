@@ -110,7 +110,7 @@ try {
   assert.equal(await initialize(host), RAPIER);
   assert.equal(reads, 1);
   assert.equal(instantiations, 1);
-  assert.equal(RAPIER.version(), '0.20.0');
+  assert.equal(RAPIER.version(), '0.21.0');
   const binding = await import(new URL('pkg/rapier-native.mjs', owner));
   assert.ok(Object.isFrozen(binding.artifact));
 

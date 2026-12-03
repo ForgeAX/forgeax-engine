@@ -2,11 +2,11 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
-import type { Asset, SoftBodyAsset } from '@forgeax/engine-types';
+import type { Asset, FleshAsset } from '@forgeax/engine-types';
 import { expect, it, vi } from 'vitest';
 import { MeshFilter } from '../components/mesh-filter';
-import { SoftBody } from '../deformation/component';
-import { createSoftBodyFeature } from '../deformation/feature';
+import { Flesh } from '../deformation/component';
+import { createFleshFeature } from '../deformation/feature';
 
 const guid = '019fb265-1819-7000-8000-00000000c107';
 // This fixture supplies the source GUID normally adopted by the Pack loader.
@@ -19,11 +19,11 @@ vi.mock('@forgeax/engine-assets-runtime/internal', async (load) => ({
 it('captures each static asset once per revision and retains the previous flight value', () => {
   const assets = new AssetRegistry();
   const world = new World({ assets });
-  world.components.register(SoftBody).unwrap();
+  world.components.register(Flesh).unwrap();
   world.components.register(MeshFilter).unwrap();
   const mesh = assets.create(createBoxGeometry(1, 1, 1).unwrap()).unwrap();
-  const value: SoftBodyAsset = {
-    kind: 'soft-body',
+  const value: FleshAsset = {
+    kind: 'flesh',
     version: 1,
     meshGuid: guid,
     meshSignature: '0'.repeat(64),
@@ -36,11 +36,11 @@ it('captures each static asset once per revision and retains the previous flight
     world
       .spawn(
         { component: MeshFilter, data: { assetHandle: mesh } },
-        { component: SoftBody, data: { asset: binding } },
+        { component: Flesh, data: { asset: binding } },
       )
       .unwrap();
   const snapshot = vi.spyOn(runtimeAssets(assets), 'snapshot');
-  const feature = createSoftBodyFeature();
+  const feature = createFleshFeature();
   function extract(frameNumber: number) {
     const flight = new Map<number, Asset>();
     feature

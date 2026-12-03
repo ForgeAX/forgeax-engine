@@ -29,6 +29,8 @@ import {
   TSR_MOIRE_WGSL,
   TSR_RECONSTRUCT_FRAGMENT_WGSL,
   TSR_RECONSTRUCT_HALF_WGSL,
+  TSR_RECONSTRUCT_LEAN_HALF_WGSL,
+  TSR_RECONSTRUCT_LEAN_WGSL,
   TSR_RECONSTRUCT_WGSL,
   TSR_REJECT_FRAGMENT_WGSL,
   TSR_REJECT_FUSED_WGSL,
@@ -297,6 +299,7 @@ export function createTsrProgram(
   stage: TsrStage,
   velocity = false,
   writeHalf = false,
+  leanReconstruct = false,
 ): TsrProgram {
   const factory = frame.runtime.immediateShaderModuleFactory ?? frame.runtime.shaderModuleFactory;
   if (factory === undefined) throw new Error('TSR requires the renderer shader module factory');
@@ -304,15 +307,22 @@ export function createTsrProgram(
   const entry = descriptor.entry;
   const scene = velocity ? descriptor.velocity : undefined;
   const emitHalf = stage === 'reconstruct' && writeHalf;
+  const reconstructCode = leanReconstruct
+    ? emitHalf
+      ? TSR_RECONSTRUCT_LEAN_HALF_WGSL
+      : TSR_RECONSTRUCT_LEAN_WGSL
+    : emitHalf
+      ? TSR_RECONSTRUCT_HALF_WGSL
+      : descriptor.compute;
   const shader = factory.createShaderModule({
     label: entry,
-    code: emitHalf ? TSR_RECONSTRUCT_HALF_WGSL : (scene?.compute ?? descriptor.compute),
+    code: stage === 'reconstruct' ? reconstructCode : (scene?.compute ?? descriptor.compute),
   });
   if (!shader.ok) throw shader.error;
   const storageStart = descriptor.sampled + 2;
-  const formats: readonly TextureFormat[] = emitHalf
-    ? [...descriptor.formats, HDR]
-    : descriptor.formats;
+  const baseFormats: readonly TextureFormat[] =
+    stage === 'reconstruct' && leanReconstruct ? [HDR, 'rgba8unorm'] : descriptor.formats;
+  const formats: readonly TextureFormat[] = emitHalf ? [...baseFormats, HDR] : baseFormats;
   const layout = frame.runtime.device.createBindGroupLayout({
     label: `${entry}.bindings`,
     entries: [

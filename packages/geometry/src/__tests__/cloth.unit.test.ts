@@ -54,4 +54,51 @@ describe('cloth surface binding', () => {
       ).ok,
     ).toBe(false);
   });
+  it('keeps a folded control surface when crease normals cancel', () => {
+    const quadRest = [0, 0, 0, 2, 0, 0, 0, 2, 0, 2, 2, 0];
+    const quad = createMeshBuilder({
+      attributes: {
+        position: Float32Array.from(quadRest),
+        normal: Float32Array.of(0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1),
+        tangent: Float32Array.of(1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1),
+        uv: Float32Array.of(0, 0, 1, 0, 0, 1, 1, 1),
+      },
+      indices: Uint16Array.of(0, 1, 2, 1, 3, 2),
+    })
+      .build()
+      .unwrap();
+    const asset = bakeClothSurface(guid, quad, quadRest, [0, 1, 2, 1, 3, 2]).unwrap();
+    const pose = [...quadRest];
+    pose[9] = 2;
+    pose[10] = -2;
+    const frame = clothNodeFrame(asset, pose).unwrap();
+    expect(frame[0]).toBe(0);
+    expect(frame[8]).toBe(0);
+    expect(Math.hypot(frame[3] ?? 0, frame[4] ?? 0, frame[5] ?? 0)).toBeCloseTo(1);
+    expect(Math.hypot(frame[9] ?? 0, frame[10] ?? 0, frame[11] ?? 0)).toBeCloseTo(1);
+  });
+  it('validates and normalizes pinnedNodes, anchors and cloth physics properties', () => {
+    const asset = bakeClothSurface(guid, mesh, rest, faces, {
+      pinnedNodes: [2, 0, 2],
+      anchors: { hoist: [0, 2, 0] },
+      physics: {
+        stretch: { naturalFrequency: 10, dampingRatio: 0.35 },
+        particleMass: 0.03,
+        tensionOnly: true,
+      },
+    }).unwrap();
+    expect(asset.pinnedNodes).toEqual([2, 0]);
+    expect(asset.anchors).toEqual({ hoist: [0, 2] });
+    expect(asset.physics?.stretch?.naturalFrequency).toBe(10);
+    expect(bakeClothSurface(guid, mesh, rest, faces, { pinnedNodes: [3] }).ok).toBe(false);
+    expect(bakeClothSurface(guid, mesh, rest, faces, { anchors: { '': [0] } }).ok).toBe(false);
+    expect(bakeClothSurface(guid, mesh, rest, faces, { physics: { particleMass: 0 } }).ok).toBe(
+      false,
+    );
+    expect(
+      bakeClothSurface(guid, mesh, rest, faces, {
+        physics: { stretch: { naturalFrequency: -1, dampingRatio: 0.2 } },
+      }).ok,
+    ).toBe(false);
+  });
 });

@@ -47,9 +47,12 @@ fn rrmRing18(lane: u32) -> vec2<i32> {
   if (lane < 52u) { return vec2<i32>(1, i32(lane) - 34); }
   return vec2<i32>(18, i32(lane) - 50);
 }
-fn rrmHasEnergy(pos: vec2<i32>) -> bool {
-  let e = tsrLoadIn(tsrClampEnergy, pos).rgb;
-  return max(e.x, max(e.y, e.z)) > TSR_QUANTIZATION_ERROR;
+// Exact two-bit zero-false-negative resurrection eligibility:
+// bit 0: minFactor < 0.5 (negative rawDelta.a) within +-4 px (necessary for blend.rejection < 0.5).
+// bit 1: sum_{3x3}(|in - hist|_1) > 1.33 (necessary for rjCooperativeCloser > 1.35).
+fn rrmBallotBits(pos: vec2<i32>) -> u32 {
+  let v = tsrLoadIn(tsrClampEnergy, pos).a;
+  return select(0u, 1u, v < 0.0) | select(0u, 2u, abs(v) > 1.33);
 }
 
 struct RrmStep1Core {
@@ -151,16 +154,16 @@ fn tsr_resurrect_measure(
 
   let groupOrigin = vec2<i32>(group.xy * 16u);
   let checkOrigin = groupOrigin - vec2<i32>(4);
-  var need = rrmHasEnergy(checkOrigin + rrmDivMod24(lane));
-  need = need || rrmHasEnergy(checkOrigin + rrmDivMod24(lane + 256u));
+  var flags = rrmBallotBits(checkOrigin + rrmDivMod24(lane));
+  flags |= rrmBallotBits(checkOrigin + rrmDivMod24(lane + 256u));
   if (lane < 64u) {
-    need = need || rrmHasEnergy(checkOrigin + rrmDivMod24(lane + 512u));
+    flags |= rrmBallotBits(checkOrigin + rrmDivMod24(lane + 512u));
   }
-  if (need) { atomicOr(&rrmAnyNeed, 1u); }
+  if (flags != 0u) { atomicOr(&rrmAnyNeed, flags); }
   workgroupBarrier();
   if (lane == 0u) { rrmDoWork = atomicLoad(&rrmAnyNeed); }
   workgroupBarrier();
-  if (workgroupUniformLoad(&rrmDoWork) == 0u) { return; }
+  if (workgroupUniformLoad(&rrmDoWork) != 3u) { return; }
 
   let tileOrigin = groupOrigin - vec2<i32>(2);
   let minL = max(vec2<i32>(0), -tileOrigin);

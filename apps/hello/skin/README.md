@@ -94,6 +94,8 @@ Run `pnpm --filter @forgeax/hello-skin dev --mode finish-flag` and open `/finish
 
 The Pack binds 2,145 display vertices to 153 control nodes. The game publishes complete mesh-local poses through `clothPoseWriter`. The renderer reconstructs positions and tangent frames on the GPU and reuses the output for drawing and shadows. WebGPU reads a storage buffer. WebGL 2 reads an integer texture and publishes the resulting vertex stream on the GPU.
 
+**Physics** enables the entity's `Deformable` component so Rapier simulates the `ClothAsset` control surface directly in the same fixed-step world as rigid bodies, and the pointer drags a patch of control nodes via `PhysicsWorld.setDeformableKinematicTargets`. **Script** or **Rest pose** disables `Deformable` and returns to the scripted wave. Control topology, hoist pins (`pinnedNodes` / `anchors.hoist`), and constitutive `ClothPhysics` properties all live in `assets/finish-flag.pack.ts`.
+
 With that server running, capture the fixed phases, real GPU vertex, buffer identities, independent instance and playback video from the repository root.
 
 ```bash
@@ -102,7 +104,9 @@ node apps/hello/skin/scripts/verify-finish-flag.mjs http://localhost:5173/finish
 
 ## Procedural jelly block
 
-Run `pnpm --filter @forgeax/hello-skin dev --mode jelly-block` and open `/jelly-block.html`. The Pack builds a rounded 3,750-vertex surface inside a 27-node cage with 48 tetrahedra. Compress and Rest pose expose fixed silhouettes. Play shows compression and a damped rebound driven by a game system. A SoftBody instance publishes local control positions through `softBodyPoseWriter`. The renderer rebuilds the tangent frame from the deformed cell and shares its output with ordinary mesh draws and shadows.
+Run `pnpm --filter @forgeax/hello-skin dev --mode jelly-block` and open `/jelly-block.html`. The Pack builds a rounded 3,750-vertex surface inside a 27-node cage with 48 tetrahedra. Compress and Rest pose expose fixed silhouettes. Play shows compression and a damped rebound driven by a game system. The render component is `Flesh` (`kind: 'flesh'`). It publishes local control positions through `fleshPoseWriter`. The Rapier solver object remains `SoftBody`. The renderer rebuilds the tangent frame from the deformed cell and shares its output with ordinary mesh draws and shadows.
+
+**Physics** enables the entity's `Deformable` component so Rapier simulates the `FleshAsset` tetrahedral cage directly (1:1 control-node indexing, no index remapping) against the scene's static floor `Collider`, and lets the pointer drag a patch of nodes. Control topology and constitutive `FleshPhysics` properties live directly on the baked `volume` (`flesh`) asset in `assets/jelly-block.pack.ts`. **Script** or **Rest pose** returns to the scripted squash.
 
 Run `node apps/hello/skin/scripts/verify-jelly-block.mjs URL OUTPUT BACKEND` with the preview URL, an external evidence directory and either `webgpu` or `webgl2`.
 

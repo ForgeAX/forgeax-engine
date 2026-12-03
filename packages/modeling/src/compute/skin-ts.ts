@@ -2,7 +2,7 @@ import { err, ok, type Result } from '@forgeax/engine-types';
 import { rustExtSkinBindReport } from '@forgeax/modeling-kernel';
 import { type ModelingError, modelingError } from '../errors';
 import { decodeSnapshot } from '../fxem';
-import { dot, length, sub, type Tuple3 } from '../geom';
+import type { Tuple3 } from '../geom';
 import { kernelErrorToModelingError, syncTsToRust } from '../mesh-store-rust';
 import { TS_BACKEND_IDENTITY } from './boolean-ts';
 import type {
@@ -12,32 +12,11 @@ import type {
   ComputeJobRequest,
   ComputeLocation,
   SkinBindJobParams,
-  SkinBone,
   WorkMeter,
 } from './job';
 
 /** Weights per vertex in the output (the Skinning kernel's four influences). */
 export const SKIN_INFLUENCES = 4;
-
-/** Distance from `p` to segment `a`-`b` (a point when they coincide). */
-function segmentDistance(p: Tuple3, a: Tuple3, b: Tuple3): number {
-  const m = sub(b, a);
-  const t = sub(p, a);
-  const c1 = dot(m, t);
-  if (c1 <= 0) return length(t);
-  const c2 = dot(m, m);
-  if (c2 <= c1) return length(sub(p, b));
-  const s = c1 / c2;
-  return length([t[0] - m[0] * s, t[1] - m[1] * s, t[2] - m[2] * s]);
-}
-
-/** Distance to a bone fan: the segments from its root to every tip, or the root alone. */
-export function boneDistance(bone: SkinBone, p: Tuple3): number {
-  if (bone.tips.length === 0) return length(sub(p, bone.root));
-  let best = Infinity;
-  for (const tip of bone.tips) best = Math.min(best, segmentDistance(p, bone.root, tip));
-  return best;
-}
 
 function rejectParams(expected: string, detail: Record<string, unknown>) {
   return err(modelingError('model-invalid-argument', expected, detail));

@@ -16,7 +16,7 @@ import { deformationRasterShader } from './shader';
 function createState(frame: RenderGraphFrame, volume: boolean) {
   const runtime = (frame as RenderPipelineFrame).runtime;
   const device = runtime.device;
-  const label = volume ? 'soft-body-texture-vertex' : 'cloth-texture-vertex';
+  const label = volume ? 'flesh-texture-vertex' : 'cloth-texture-vertex';
   const factory = runtime.immediateShaderModuleFactory ?? runtime.shaderModuleFactory;
   if (!factory) throw new Error('Cloth requires a renderer shader module factory');
   const module = factory

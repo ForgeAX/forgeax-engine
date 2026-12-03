@@ -31,6 +31,18 @@ pub mod skin;
 #[cfg(feature = "modeling")]
 pub mod query;
 
+#[cfg(feature = "modeling")]
+pub mod quad;
+
+#[cfg(feature = "modeling")]
+pub mod nurbs;
+
+#[cfg(feature = "modeling")]
+pub mod brep;
+
+#[cfg(feature = "modeling")]
+pub mod freeform;
+
 #[cfg(feature = "surface")]
 pub mod surface;
 

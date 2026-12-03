@@ -53,6 +53,10 @@ export interface NativeDevice {
   queueWriteBuffer(id: number, offset: number, data: Uint8Array): void;
   queueWriteTexture(descriptor: string, data: Uint8Array): void;
   queueWait(): void;
+  setPollWake?(callback: () => void): void;
+  queueWorkDoneAsync?(): number;
+  bufferMapAsync?(id: number, mode: number, offset: number, size: number): number;
+  drainCompletedWaiters?(): { id: number; error?: string | null }[];
 }
 
 export interface NativeAdapter {

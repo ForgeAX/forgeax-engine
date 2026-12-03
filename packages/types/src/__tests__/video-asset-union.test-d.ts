@@ -47,8 +47,8 @@ describe('VideoAsset POD shape (M1 baseline)', () => {
       switch (ordinaryAssetKind) {
         case 'cloth':
           return 'cloth';
-        case 'soft-body':
-          return 'soft-body';
+        case 'flesh':
+          return 'flesh';
         case 'mesh':
           return 'mesh';
         case 'texture':

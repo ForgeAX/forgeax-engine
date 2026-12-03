@@ -1,6 +1,11 @@
 import { expect, it } from 'vitest';
 import { packCardLookupProjections } from '../../raytracing/card-lookup';
-import { rebuildCardOwnerIndex, updateCardProjectionRows } from '../../raytracing/card-owner-index';
+import {
+  CARD_BVH_MAGIC,
+  cardProjectionBufferBytes,
+  rebuildCardOwnerIndex,
+  updateCardProjectionRows,
+} from '../../raytracing/card-owner-index';
 import type { SurfaceCapture } from '../../raytracing/surface-cards';
 
 function table(
@@ -173,4 +178,56 @@ it('publishes an owner-sorted directory without moving the physical Card tiles',
   expect([words[16], words[36], words[56]]).toEqual([9, 9, 1]);
   expect([words[18], words[38], words[58]]).toEqual([3, 1, 0]);
   expect([words[19], words[39], words[59]]).toEqual([2, 0, 0]);
+});
+
+it('builds, validates and invalidates a self-validating trailing per-owner Card BVH', () => {
+  const cap = 16;
+  const bytes = cardProjectionBufferBytes(cap);
+  const view = new DataView(bytes.buffer);
+  for (let tile = 0; tile < 12; tile++) {
+    const o = tile * 80;
+    view.setFloat32(o, tile * 2, true);
+    view.setFloat32(o + 4, 0, true);
+    view.setFloat32(o + 8, 0, true);
+    view.setFloat32(o + 16, 1, true);
+    view.setFloat32(o + 28, 1, true);
+    view.setFloat32(o + 36, 1, true);
+    view.setFloat32(o + 44, 1, true);
+    view.setFloat32(o + 56, 1, true);
+    view.setFloat32(o + 60, 0.5, true);
+    view.setUint32(o + 64, 7, true);
+    view.setUint32(o + 68, 1, true);
+  }
+  rebuildCardOwnerIndex(bytes, 12);
+  const trailer = cap * 4 * 80;
+  expect(view.getUint32(trailer + 64, true)).toBe(CARD_BVH_MAGIC);
+  expect(view.getUint32(trailer + 68, true)).toBe(cap);
+  expect(view.getUint32(trailer + 72, true)).toBe(0);
+  expect(view.getUint32(trailer + 76, true)).toBe(12);
+  // Every tail slot keeps ids.z = 0 so directory scans stay clean.
+  for (let slot = cap; slot <= cap * 4; slot++)
+    expect(view.getUint32(slot * 80 + 72, true)).toBe(0);
+  // Traverse the BVH for owner rank 0 and confirm all 12 tiles appear once.
+  const root = view.getUint32(cap * 80 + 64, true);
+  expect(root).toBeGreaterThanOrEqual(cap * 2);
+  const seen: number[] = [];
+  const stack = [root];
+  while (stack.length > 0) {
+    const idx = stack.pop();
+    if (idx === undefined) continue;
+    const o = idx * 80;
+    const isLeaf = view.getUint32(o + 76, true);
+    const left = view.getUint32(o + 68, true);
+    const right = Math.trunc(view.getFloat32(o + 60, true));
+    if (isLeaf > 0) {
+      seen.push(left);
+      if (isLeaf >= 2) seen.push(right);
+    } else {
+      stack.push(right, left);
+    }
+  }
+  expect(seen.sort((a, b) => a - b)).toEqual(Array.from({ length: 12 }, (_, i) => i));
+  // Updating a row marks the BVH dirty until the next rebuild.
+  updateCardProjectionRows(bytes, 0, bytes.slice(0, 80));
+  expect(view.getUint32(trailer + 64, true)).not.toBe(CARD_BVH_MAGIC);
 });

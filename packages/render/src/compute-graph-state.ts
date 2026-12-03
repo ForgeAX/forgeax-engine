@@ -210,6 +210,7 @@ export type GraphPassBinding =
       readonly buffer: GraphBuffer | undefined;
       /** The graph tracks this phase's use of the shader's read_write storage binding. */
       readonly storageAccess?: 'storage-write' | 'storage-read';
+      readonly readOnlyStorage?: true;
       readonly size?: number;
       readonly minBindingSize?: number;
     }
@@ -270,7 +271,11 @@ export class GraphPassBindings {
         return bglBuf(
           binding,
           visibility,
-          slot.storageAccess === undefined ? 'uniform' : 'storage',
+          slot.readOnlyStorage === true
+            ? 'read-only-storage'
+            : slot.storageAccess === undefined
+              ? 'uniform'
+              : 'storage',
           undefined,
           slot.minBindingSize,
         );

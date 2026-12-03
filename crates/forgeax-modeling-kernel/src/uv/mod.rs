@@ -7,7 +7,7 @@ pub mod fxem;
 pub mod ops;
 pub mod pack_full;
 pub mod slim_full;
-pub mod sparse_full;
+pub use crate::solve::sparse_full;
 pub mod straighten_full;
 pub mod unwrap_full;
 

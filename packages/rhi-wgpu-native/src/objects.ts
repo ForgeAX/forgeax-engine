@@ -94,7 +94,7 @@ export class NativeGPUBuffer extends DeviceChild {
   private mapMode = 0;
   private mapOffset = 0;
   private mapSize = 0;
-  private pending: { aborted: boolean } | undefined;
+  private pending: { aborted: boolean; nativeMapped?: boolean; abort?: () => void } | undefined;
   private ranges: { offset: number; data: ArrayBuffer }[] = [];
   private destroyed = false;
 
@@ -129,9 +129,43 @@ export class NativeGPUBuffer extends DeviceChild {
       this.device.touch();
       return Promise.reject(domError('OperationError', message));
     }
-    const ticket = { aborted: false };
+    const ticket: { aborted: boolean; nativeMapped?: boolean; abort?: () => void } = {
+      aborted: false,
+    };
     this.pending = ticket;
     this.mapState = 'pending';
+    if (typeof this.device.native.bufferMapAsync === 'function' && this.device.hasAsyncPoller()) {
+      ticket.nativeMapped = true;
+      const waiterId = this.device.native.bufferMapAsync(this.nativeId, mode, offset, rangeSize);
+      return new Promise((resolve, reject) => {
+        const cancel = this.device.registerWaiter(waiterId, (failure) => {
+          if (this.pending === ticket) this.pending = undefined;
+          if (ticket.aborted) {
+            reject(
+              domError('AbortError', 'buffer was unmapped or destroyed before mapAsync resolved'),
+            );
+            return;
+          }
+          this.device.touch();
+          if (failure !== null) {
+            this.mapState = 'unmapped';
+            reject(domError('OperationError', failure));
+            return;
+          }
+          this.mapState = 'mapped';
+          this.mapMode = mode;
+          this.mapOffset = offset;
+          this.mapSize = rangeSize;
+          resolve(undefined);
+        });
+        ticket.abort = () => {
+          cancel();
+          reject(
+            domError('AbortError', 'buffer was unmapped or destroyed before mapAsync resolved'),
+          );
+        };
+      });
+    }
     return new Promise((resolve, reject) => {
       setImmediate(() => {
         if (this.pending === ticket) this.pending = undefined;
@@ -187,9 +221,15 @@ export class NativeGPUBuffer extends DeviceChild {
 
   unmap(): void {
     if (this.pending !== undefined) {
-      this.pending.aborted = true;
+      const pending = this.pending;
+      pending.aborted = true;
       this.pending = undefined;
       this.mapState = 'unmapped';
+      if (pending.nativeMapped) {
+        this.device.native.bufferUnmap(this.nativeId);
+        this.device.touch();
+      }
+      pending.abort?.();
       return;
     }
     if (this.mapState !== 'mapped') return;

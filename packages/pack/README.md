@@ -394,12 +394,12 @@ The durable consumer matrix is the exported `SCRIPTABLE_PACK_ASSET_KINDS`:
 `plugin`, `mesh`, `material`, `scene`, `texture`, `texture-generator`,
 `gpu-texture`, `equirect`, `sampler`, `font`, `render-pipeline`, `tileset`,
 `video`, `skeleton`, `skin`, `animation-clip`, `animation-graph`, `audio`,
-`cloth`, `soft-body`, `particle-effect`, `ies-profile`, `subsurface-profile`, `terrain`, `navigation-mesh`, `water-body`,
+`cloth`, `flesh`, `particle-effect`, `ies-profile`, `subsurface-profile`, `terrain`, `navigation-mesh`, `water-body`,
 `water-zone`, `water-wave-set`, `water-brush-recipe`, and `water-simulation-recipe`.
 Water declarations retain the closed payload contracts in
 [Types](../types/README.md); Pack owns their cooked output references and geometry.
 
-A `cloth` asset binds display vertices to a triangular control surface. A `soft-body` asset embeds them in tetrahedra. Each Pack output references its display mesh through `meshGuid`.
+A `cloth` asset binds display vertices to a triangular control surface. A `flesh` asset embeds them in tetrahedra. Each Pack output references its display mesh through `meshGuid`.
 
 Every successful row keeps its `sourceKey` identity, dependency `refs`, and
 producer-owned `artifacts`. Audio keeps `mediaType` and bytes; particle effects

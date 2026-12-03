@@ -1,4 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
+index 06507e6..f8999e2 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -58,7 +58,7 @@ bytemuck = { version = "1", features = ["derive"] }
@@ -559,6 +560,7 @@ index 0000000..fcaa617
 +}
 diff --git a/crates/parry3d/tests/coalesced_voxel_ccd.rs b/crates/parry3d/tests/coalesced_voxel_ccd.rs
 new file mode 100644
+index 0000000..3adfd02
 --- /dev/null
 +++ b/crates/parry3d/tests/coalesced_voxel_ccd.rs
 @@ -0,0 +1,63 @@
@@ -876,6 +878,209 @@ index 0000000..f149723
 +            }
 +        }
 +    }
++}
+diff --git a/crates/parry3d/tests/rotating_voxel_sweep.rs b/crates/parry3d/tests/rotating_voxel_sweep.rs
+new file mode 100644
+index 0000000..6803251
+--- /dev/null
++++ b/crates/parry3d/tests/rotating_voxel_sweep.rs
+@@ -0,0 +1,197 @@
++use parry3d::math::{IVector, Pose, Real, Rotation, Vector};
++use parry3d::query::{
++    details::cast_shapes_nonlinear_voxels_shape, ClosestPoints, Contact, DefaultQueryDispatcher,
++    NonlinearRigidMotion, QueryDispatcher, ShapeCastHit, ShapeCastOptions, ShapeDistance,
++    ShapeIntersection, Unsupported,
++};
++use parry3d::shape::{Ball, Cuboid, Shape, Voxels};
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++#[derive(Default)]
++struct Counting(AtomicUsize);
++impl QueryDispatcher for Counting {
++    fn intersection_test(
++        &self,
++        p: &Pose,
++        a: &dyn Shape,
++        b: &dyn Shape,
++    ) -> Result<ShapeIntersection, Unsupported> {
++        DefaultQueryDispatcher.intersection_test(p, a, b)
++    }
++    fn distance(
++        &self,
++        p: &Pose,
++        a: &dyn Shape,
++        b: &dyn Shape,
++    ) -> Result<ShapeDistance, Unsupported> {
++        DefaultQueryDispatcher.distance(p, a, b)
++    }
++    fn contact(
++        &self,
++        p: &Pose,
++        a: &dyn Shape,
++        b: &dyn Shape,
++        d: Real,
++    ) -> Result<Option<Contact>, Unsupported> {
++        DefaultQueryDispatcher.contact(p, a, b, d)
++    }
++    fn closest_points(
++        &self,
++        p: &Pose,
++        a: &dyn Shape,
++        b: &dyn Shape,
++        d: Real,
++    ) -> Result<ClosestPoints, Unsupported> {
++        DefaultQueryDispatcher.closest_points(p, a, b, d)
++    }
++    fn cast_shapes(
++        &self,
++        p: &Pose,
++        v: Vector,
++        a: &dyn Shape,
++        b: &dyn Shape,
++        o: ShapeCastOptions,
++    ) -> Result<Option<ShapeCastHit>, Unsupported> {
++        DefaultQueryDispatcher.cast_shapes(p, v, a, b, o)
++    }
++    fn cast_shapes_nonlinear(
++        &self,
++        m: &NonlinearRigidMotion,
++        a: &dyn Shape,
++        n: &NonlinearRigidMotion,
++        b: &dyn Shape,
++        s: Real,
++        e: Real,
++        stop: bool,
++    ) -> Result<Option<ShapeCastHit>, Unsupported> {
++        self.0.fetch_add(1, Ordering::Relaxed);
++        DefaultQueryDispatcher.cast_shapes_nonlinear(m, a, n, b, s, e, stop)
++    }
++}
++
++#[test]
++fn a_separated_rotating_grid_does_not_dispatch_each_occupied_cell() {
++    let voxels = Voxels::from_regions(Vector::splat(0.1), &[[IVector::ZERO, IVector::splat(8)]]);
++    let grid =
++        NonlinearRigidMotion::new(Pose::IDENTITY, Vector::splat(0.4), Vector::ZERO, Vector::Y);
++    let other = NonlinearRigidMotion::constant_position(Pose::translation(4.0, 0.0, 0.0));
++    let count = Counting::default();
++    assert!(cast_shapes_nonlinear_voxels_shape(
++        &count,
++        &grid,
++        &voxels,
++        &other,
++        &Cuboid::new(Vector::splat(0.1)),
++        0.0,
++        0.05,
++        false
++    )
++    .is_none());
++    assert_eq!(count.0.load(Ordering::Relaxed), 0);
++}
++
++// Independent exhaustive occupied-cell reference retains the original motion,
++// iteration order, narrowing horizon and witness transform.
++fn unpruned(
++    v: &Voxels,
++    m: &NonlinearRigidMotion,
++    s: &dyn Shape,
++    n: &NonlinearRigidMotion,
++    start: Real,
++    end: Real,
++    stop: bool,
++) -> Option<ShapeCastHit> {
++    let cube = Cuboid::new(v.voxel_size() / 2.0);
++    let mut result = None;
++    let mut earliest = end;
++    for cell in v.voxels().filter(|x| !x.state.is_empty()) {
++        let center = v.voxel_center(cell.grid_coords);
++        if let Some(mut h) = DefaultQueryDispatcher
++            .cast_shapes_nonlinear(
++                &m.prepend_translation(center),
++                &cube,
++                n,
++                s,
++                start,
++                earliest,
++                stop,
++            )
++            .unwrap()
++        {
++            h.witness1 += center;
++            earliest = h.time_of_impact;
++            result = Some(h);
++        }
++    }
++    result
++}
++
++#[test]
++fn pruning_preserves_rotating_grid_hits_holes_and_nonzero_substeps() {
++    let cells: Vec<_> = (0..4)
++        .flat_map(|x| {
++            (0..3).flat_map(move |y| {
++                (0..4)
++                    .filter(move |&z| (x + y + z) % 3 != 0)
++                    .map(move |z| IVector::new(x, y, z))
++            })
++        })
++        .collect();
++    let grid = Voxels::new(Vector::new(0.1, 0.2, 0.15), &cells);
++    let cube = Cuboid::new(Vector::new(0.08, 0.15, 0.12));
++    let ball = Ball::new(0.13);
++    let mut cases = 0;
++    let mut hits = 0;
++    for shift in [Vector::ZERO, Vector::new(90.0, 14.0, 35.0)] {
++        for angular in [
++            Vector::Y * 0.2,
++            Vector::new(1.0, -3.0, 2.0),
++            Vector::Y * 80.0,
++        ] {
++            let m = NonlinearRigidMotion::new(
++                Pose::from_parts(shift, Rotation::from_rotation_x(0.31)),
++                Vector::new(0.19, 0.4, -0.1),
++                Vector::new(0.5, -0.1, 0.2),
++                angular,
++            );
++            for x in [-0.3, 0.0, 0.2, 0.55, 1.1] {
++                for velocity in [Vector::ZERO, Vector::new(-8.0, 0.4, 0.2)] {
++                    for target_angular in [Vector::ZERO, Vector::new(3.0, 1.0, -2.0)] {
++                        let n = NonlinearRigidMotion::new(
++                            Pose::from_parts(
++                                shift + Vector::new(x, 0.3, 0.3),
++                                Rotation::from_rotation_y(0.4),
++                            ),
++                            Vector::new(0.07, -0.02, 0.01),
++                            velocity,
++                            target_angular,
++                        );
++                        for s in [&cube as &dyn Shape, &ball as &dyn Shape] {
++                            for start in [0.0, 0.03] {
++                                for stop in [false, true] {
++                                    let expected =
++                                        unpruned(&grid, &m, s, &n, start, start + 0.05, stop);
++                                    let actual = cast_shapes_nonlinear_voxels_shape(
++                                        &DefaultQueryDispatcher,
++                                        &m,
++                                        &grid,
++                                        &n,
++                                        s,
++                                        start,
++                                        start + 0.05,
++                                        stop,
++                                    );
++                                    assert_eq!(format!("{actual:?}"),format!("{expected:?}"),"case {cases} shift={shift:?} angular={angular:?} x={x} velocity={velocity:?} targetAngular={target_angular:?} start={start} stop={stop}");
++                                    hits += actual.is_some() as usize;
++                                    cases += 1;
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++    assert_eq!(cases, 960);
++    assert!(hits > 100 && hits < cases);
 +}
 diff --git a/crates/parry3d/tests/temporal_voxel_rotation.rs b/crates/parry3d/tests/temporal_voxel_rotation.rs
 new file mode 100644
@@ -2123,10 +2328,10 @@ index 2daacb8..3fe251f 100644
 +#[cfg(feature = "alloc")]
 +mod contact_cuboid_capsule;
 diff --git a/src/query/contact_manifolds/contact_manifolds_composite_shape_composite_shape.rs b/src/query/contact_manifolds/contact_manifolds_composite_shape_composite_shape.rs
-index 7d9618c..b5eb9e5 100644
+index e6b57a0..303a72d 100644
 --- a/src/query/contact_manifolds/contact_manifolds_composite_shape_composite_shape.rs
 +++ b/src/query/contact_manifolds/contact_manifolds_composite_shape_composite_shape.rs
-@@ -116,7 +116,7 @@ pub fn contact_manifolds_composite_shape_composite_shape<'a, ManifoldData, Conta
+@@ -117,7 +117,7 @@ pub fn contact_manifolds_composite_shape_composite_shape<'a, ManifoldData, Conta
                          let sub_detector = match workspace.sub_detectors.entry(entry_key) {
                              Entry::Occupied(entry) => {
                                  let sub_detector = entry.into_mut();
@@ -2136,23 +2341,23 @@ index 7d9618c..b5eb9e5 100644
                                  sub_detector.timestamp = new_timestamp;
                                  manifolds.push(manifold);
 diff --git a/src/query/contact_manifolds/contact_manifolds_composite_shape_shape.rs b/src/query/contact_manifolds/contact_manifolds_composite_shape_shape.rs
-index 1ca6995..5c339d0 100644
+index 8d8d78d..05611f5 100644
 --- a/src/query/contact_manifolds/contact_manifolds_composite_shape_shape.rs
 +++ b/src/query/contact_manifolds/contact_manifolds_composite_shape_shape.rs
-@@ -88,7 +88,7 @@ pub fn contact_manifolds_composite_shape_shape<ManifoldData, ContactData>(
-             let sub_detector = match workspace.sub_detectors.entry(leaf1) {
+@@ -100,7 +100,7 @@ pub fn contact_manifolds_composite_shape_shape<ManifoldData, ContactData>(
+             match workspace.sub_detectors.entry(leaf1) {
                  Entry::Occupied(entry) => {
                      let sub_detector = entry.into_mut();
--                    let manifold = old_manifolds[sub_detector.manifold_id].take();
-+                    let manifold = core::mem::take(&mut old_manifolds[sub_detector.manifold_id]);
+-                    let mut manifold = old_manifolds[sub_detector.manifold_id].take();
++                    let mut manifold = core::mem::take(&mut old_manifolds[sub_detector.manifold_id]);
                      sub_detector.manifold_id = manifolds.len();
                      sub_detector.timestamp = new_timestamp;
-                     manifolds.push(manifold);
+                     if deformable {
 diff --git a/src/query/contact_manifolds/contact_manifolds_heightfield_composite_shape.rs b/src/query/contact_manifolds/contact_manifolds_heightfield_composite_shape.rs
-index 01749f4..deded73 100644
+index 3e1a961..a9872ff 100644
 --- a/src/query/contact_manifolds/contact_manifolds_heightfield_composite_shape.rs
 +++ b/src/query/contact_manifolds/contact_manifolds_heightfield_composite_shape.rs
-@@ -94,7 +94,7 @@ pub fn contact_manifolds_heightfield_composite_shape<ManifoldData, ContactData>(
+@@ -95,7 +95,7 @@ pub fn contact_manifolds_heightfield_composite_shape<ManifoldData, ContactData>(
                  let sub_detector = match workspace.sub_detectors.entry((leaf1, leaf2)) {
                      Entry::Occupied(entry) => {
                          let sub_detector = entry.into_mut();
@@ -2346,13 +2551,13 @@ index 0d61c74..76cbd35 100644
      manifold.match_contacts(&old_manifold_points);
  }
 diff --git a/src/query/contact_manifolds/contact_manifolds_voxels_composite_shape.rs b/src/query/contact_manifolds/contact_manifolds_voxels_composite_shape.rs
-index af948a0..8ce00b8 100644
+index 157da87..c83bc6e 100644
 --- a/src/query/contact_manifolds/contact_manifolds_voxels_composite_shape.rs
 +++ b/src/query/contact_manifolds/contact_manifolds_voxels_composite_shape.rs
-@@ -77,6 +77,10 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
-     // TODO: avoid reallocating the new `manifolds` vec at each step.
+@@ -78,6 +78,10 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
      let mut old_manifolds = core::mem::take(manifolds);
      let bvh2 = shape2.bvh();
+     let deformable = shape2.is_deformable();
 +    // Adjacent voxels often use the same canonical shape. Keep only the last
 +    // traversal, within this call, so geometry changes need no invalidation state.
 +    let mut previous_aabb = None;
@@ -2360,7 +2565,7 @@ index af948a0..8ce00b8 100644
  
      let radius1 = voxels1.voxel_size() / 2.0;
  
-@@ -96,10 +100,6 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
+@@ -97,10 +101,6 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
                  continue;
              }
  
@@ -2371,7 +2576,7 @@ index af948a0..8ce00b8 100644
              let canon1 = CanonicalVoxelShape::from_voxel(voxels1, &vox1);
              let (canonical_center1, canonical_shape1) = canon1.cuboid(voxels1, &vox1, domain2_1);
              let canonical_pose12 = Pose::from_translation(-canonical_center1) * pos12;
-@@ -115,7 +115,7 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
+@@ -116,7 +116,7 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
                              let sub_detector = entry.into_mut();
  
                              if sub_detector.timestamp != new_timestamp {
@@ -2380,7 +2585,7 @@ index af948a0..8ce00b8 100644
                                  *sub_detector = VoxelsShapeSubDetector {
                                      manifold_id: manifolds.len(),
                                      timestamp: new_timestamp,
-@@ -155,6 +155,33 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
+@@ -156,6 +156,33 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
                   * Update the contact manifold if needed.
                   */
                  let manifold = &mut manifolds[sub_detector.manifold_id];
@@ -2414,7 +2619,7 @@ index af948a0..8ce00b8 100644
  
                  shape2.map_part_at(leaf2, &mut |part_pos2, part_shape2, _| {
                      let relative_pos12 = part_pos2.prepend_to(&canonical_pose12);
-@@ -224,26 +251,44 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
+@@ -229,26 +256,44 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
                      /*
                       * Filter-out points that don’t belong to this block.
                       */
@@ -2468,7 +2673,7 @@ index af948a0..8ce00b8 100644
                              let keep = test_dist < pt.dist;
  
                              if !keep {
-@@ -253,20 +298,19 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
+@@ -258,20 +303,19 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
                              }
                          }
  
@@ -2602,17 +2807,10 @@ index 630ab3a..7e283dd 100644
                                  manifold_id: manifolds.len(),
                                  timestamp: new_timestamp,
 diff --git a/src/query/default_query_dispatcher.rs b/src/query/default_query_dispatcher.rs
-index 2c03f02..3ea98fa 100644
+index 2984bc7..5db8e72 100644
 --- a/src/query/default_query_dispatcher.rs
 +++ b/src/query/default_query_dispatcher.rs
-@@ -1,14 +1,14 @@
- use crate::math::{Pose, Real, Vector};
- use crate::query::details::ShapeCastOptions;
- use crate::query::{
--    self, details::NonlinearShapeCastMode, ClosestPoints, Contact, NonlinearRigidMotion,
--    QueryDispatcher, ShapeCastHit, Unsupported,
-+    self, ClosestPoints, Contact, NonlinearRigidMotion, QueryDispatcher, ShapeCastHit, Unsupported,
-+    details::NonlinearShapeCastMode,
+@@ -6,9 +6,9 @@ use crate::query::{
  };
  #[cfg(feature = "alloc")]
  use crate::query::{
@@ -2623,7 +2821,7 @@ index 2c03f02..3ea98fa 100644
  };
  use crate::shape::{HalfSpace, Segment, Shape};
  #[cfg(feature = "alloc")]
-@@ -339,6 +339,18 @@ impl QueryDispatcher for DefaultQueryDispatcher {
+@@ -319,6 +319,18 @@ impl QueryDispatcher for DefaultQueryDispatcher {
                  pos12, shape1, b2, prediction,
              ))
          } else {
@@ -2642,7 +2840,7 @@ index 2c03f02..3ea98fa 100644
              #[cfg(feature = "alloc")]
              if let (Some(s1), Some(s2)) = (shape1.as_support_map(), shape2.as_support_map()) {
                  return Ok(query::details::contact_support_map_support_map(
-@@ -498,6 +510,22 @@ impl QueryDispatcher for DefaultQueryDispatcher {
+@@ -478,6 +490,22 @@ impl QueryDispatcher for DefaultQueryDispatcher {
                      heightfield2,
                      options,
                  );
@@ -2823,10 +3021,10 @@ index a32b339..df84f74 100644
 +    }
 +}
 diff --git a/src/query/nonlinear_shape_cast/nonlinear_shape_cast_support_map_support_map.rs b/src/query/nonlinear_shape_cast/nonlinear_shape_cast_support_map_support_map.rs
-index 83b1e19..7079a1a 100644
+index 36f4025..cd4b5d6 100644
 --- a/src/query/nonlinear_shape_cast/nonlinear_shape_cast_support_map_support_map.rs
 +++ b/src/query/nonlinear_shape_cast/nonlinear_shape_cast_support_map_support_map.rs
-@@ -254,6 +254,173 @@ fn handle_penetration_at_start_time<D, SM1, SM2>(
+@@ -256,6 +256,173 @@ fn handle_penetration_at_start_time<D, SM1, SM2>(
      sum_linear_thickness: Real,
      max_angular_thickness: Real,
  ) -> Option<ShapeCastHit>
@@ -3000,7 +3198,7 @@ index 83b1e19..7079a1a 100644
  where
      D: ?Sized + QueryDispatcher,
      SM1: ?Sized + SupportMap,
-@@ -306,9 +473,29 @@ where
+@@ -308,9 +475,29 @@ where
  
      let mut next_time = start_time;
  
@@ -3030,7 +3228,7 @@ index 83b1e19..7079a1a 100644
          // dbg!("A");
          let pos1_at_next_time = motion1.position_at_time(next_time);
          let pos2_at_next_time = motion2.position_at_time(next_time);
-@@ -501,3 +688,222 @@ where
+@@ -505,3 +692,222 @@ where
  
      (range, niter)
  }
@@ -3254,6 +3452,7 @@ index 83b1e19..7079a1a 100644
 +    }
 +}
 diff --git a/src/query/nonlinear_shape_cast/nonlinear_shape_cast_voxels_shape.rs b/src/query/nonlinear_shape_cast/nonlinear_shape_cast_voxels_shape.rs
+index 123a8e3..1acd639 100644
 --- a/src/query/nonlinear_shape_cast/nonlinear_shape_cast_voxels_shape.rs
 +++ b/src/query/nonlinear_shape_cast/nonlinear_shape_cast_voxels_shape.rs
 @@ -1,3 +1,5 @@
@@ -3262,7 +3461,7 @@ diff --git a/src/query/nonlinear_shape_cast/nonlinear_shape_cast_voxels_shape.rs
  use crate::bounding_volume::BoundingVolume;
  use crate::math::{IVector, IVectorExt, Real, Vector, VectorExt};
  use crate::query::{NonlinearRigidMotion, QueryDispatcher, ShapeCastHit};
-@@ -19,16 +21,57 @@
+@@ -19,16 +21,57 @@ where
  {
      use num_traits::Bounded;
  
@@ -3325,7 +3524,7 @@ diff --git a/src/query/nonlinear_shape_cast/nonlinear_shape_cast_voxels_shape.rs
  
      // Search for the smallest time of impact.
      //
-@@ -47,41 +90,53 @@
+@@ -47,41 +90,53 @@ where
      let mut hit = None;
      let mut smallest_t = end_time;
  
@@ -3337,7 +3536,6 @@ diff --git a/src/query/nonlinear_shape_cast/nonlinear_shape_cast_voxels_shape.rs
 -    let start_aabb2_1 = g2
 -        .compute_aabb(&start_pos2_1)
 -        .merged(&g2.compute_aabb(&end_pos2_1));
--
 +    #[cfg(feature = "dim2")]
 +    let rotating2 = motion2.angvel != 0.0;
 +    #[cfg(feature = "dim3")]
@@ -3355,7 +3553,7 @@ diff --git a/src/query/nonlinear_shape_cast/nonlinear_shape_cast_voxels_shape.rs
 +    } else {
 +        g2.compute_aabb(&start_pos2_1)
 +    };
-+
+ 
 +    // Retain exact convex endpoints while sharing the solid-volume traversal.
 +    #[cfg(feature = "dim3")]
 +    let coalesce_boxes = g2.as_cuboid().is_some() || is_cartesian_box(g2);
@@ -3410,7 +3608,7 @@ diff --git a/src/query/nonlinear_shape_cast/nonlinear_shape_cast_voxels_shape.rs
          }
      };
  
-@@ -101,17 +156,17 @@
+@@ -101,17 +156,17 @@ where
          let ii = [0, 1, 2];
  
          let toi = ii.map(|i| {
@@ -3432,12 +3630,10 @@ diff --git a/src/query/nonlinear_shape_cast/nonlinear_shape_cast_voxels_shape.rs
                  if t < 0.0 {
                      (Real::max_value(), false)
                  } else {
-@@ -168,6 +223,47 @@
-     }
- 
+@@ -170,6 +225,47 @@ where
      hit
-+}
-+
+ }
+ 
 +
 +// The arclength of any point about the COM bounds its displacement from the
 +// start orientation. Linear translation remains covered by the existing DDA.
@@ -3477,10 +3673,12 @@ diff --git a/src/query/nonlinear_shape_cast/nonlinear_shape_cast_voxels_shape.rs
 +    if mins.is_finite() && maxs.is_finite() && (mins.cmple(maxs)).all() {
 +        Aabb::new(mins, maxs)
 +    } else { sphere_bound }
- }
- 
++}
++
  /// Time Of Impact of any shape with a composite shape, under a rigid motion (translation + rotation).
-@@ -196,3 +292,128 @@
+ pub fn cast_shapes_nonlinear_shape_voxels<D>(
+     dispatcher: &D,
+@@ -196,3 +292,128 @@ where
      )
      .map(|hit| hit.swapped())
  }
@@ -3715,10 +3913,10 @@ index 810e3e3..2dec8f1 100644
          let ac_ap = ac.dot(ap);
  
 diff --git a/src/query/point/point_voxels.rs b/src/query/point/point_voxels.rs
-index 87a5b14..f837430 100644
+index 45bf607..31ae80a 100644
 --- a/src/query/point/point_voxels.rs
 +++ b/src/query/point/point_voxels.rs
-@@ -1,17 +1,21 @@
+@@ -1,17 +1,26 @@
  use crate::math::{Real, Vector};
  use crate::query::{PointProjection, PointQuery};
 -use crate::shape::{Cuboid, FeatureId, Voxels, VoxelsChunkRef};
@@ -3732,7 +3930,7 @@ index 87a5b14..f837430 100644
 -                let chunk = self.chunk_ref(chunk_id);
 -                chunk
 -                    .project_local_point_and_get_vox_id(pt, solid)
--                    .map(|(proj, _)| proj)
+-                    .map(|(proj, vox)| proj.with_subshape(vox))
 -            })
 +            .find_best(
 +                Real::MAX,
@@ -3741,35 +3939,41 @@ index 87a5b14..f837430 100644
 +                    let chunk = self.chunk_ref(chunk_id);
 +                    chunk
 +                        .project_local_point_and_get_vox_id(pt, solid)
-+                        .map(|(proj, _)| (voxel_point_projection_cost(pt, &proj), proj))
++                        .map(|(proj, vox)| {
++                            (
++                                voxel_point_projection_cost(pt, &proj),
++                                proj.with_subshape(vox),
++                            )
++                        })
 +                },
 +            )
              .map(|res| res.1 .1)
              .unwrap_or(PointProjection::new(false, Vector::splat(Real::MAX)))
      }
-@@ -19,13 +23,22 @@ impl PointQuery for Voxels {
+@@ -19,13 +28,23 @@ impl PointQuery for Voxels {
      #[inline]
      fn project_local_point_and_get_feature(&self, pt: Vector) -> (PointProjection, FeatureId) {
          self.chunk_bvh()
 -            .project_point_and_get_feature(pt, Real::MAX, |chunk_id, _| {
 -                let chunk = self.chunk_ref(chunk_id);
--                // TODO: we need a way to return both the voxel id, and the feature on the voxel.
+-                // TODO: report the feature on the voxel; `subshape` already identifies the voxel.
 -                chunk
 -                    .project_local_point_and_get_vox_id(pt, false)
--                    .map(|(proj, vox)| (proj, FeatureId::Face(vox)))
+-                    .map(|(proj, vox)| (proj.with_subshape(vox), FeatureId::Unknown))
 -            })
 +            .find_best(
 +                Real::MAX,
 +                |node, _| node.aabb().distance_to_local_point(pt, true),
 +                |chunk_id, _| {
 +                    let chunk = self.chunk_ref(chunk_id);
-+                    // TODO: we need a way to return both the voxel id, and the feature on the voxel.
++                    // Prefer with_subshape for the voxel id; keep Face feature for callers
++                    // that still inspect FeatureId.
 +                    chunk
 +                        .project_local_point_and_get_vox_id(pt, false)
 +                        .map(|(proj, vox)| {
 +                            (
 +                                voxel_point_projection_cost(pt, &proj),
-+                                (proj, FeatureId::Face(vox)),
++                                (proj.with_subshape(vox), FeatureId::Face(vox)),
 +                            )
 +                        })
 +                },
@@ -3777,7 +3981,7 @@ index 87a5b14..f837430 100644
              .map(|res| res.1 .1)
              .unwrap_or((
                  PointProjection::new(false, Vector::splat(Real::MAX)),
-@@ -43,14 +56,20 @@ impl<'a> VoxelsChunkRef<'a> {
+@@ -43,14 +62,20 @@ impl<'a> VoxelsChunkRef<'a> {
      ) -> Option<(PointProjection, u32)> {
          // TODO: optimize this naive implementation that just iterates on all the voxels
          //       from this chunk.
@@ -3801,7 +4005,7 @@ index 87a5b14..f837430 100644
  
              let candidate_dist = (candidate.point - pt).length();
              if candidate_dist < smallest_dist {
-@@ -63,3 +82,14 @@ impl<'a> VoxelsChunkRef<'a> {
+@@ -63,3 +88,14 @@ impl<'a> VoxelsChunkRef<'a> {
          (smallest_dist < Real::MAX).then_some((result, result_vox_id as u32))
      }
  }
@@ -3838,7 +4042,7 @@ index 4dad80a..bdc5c81 100644
 +    cast_shapes_capsule_cuboid, cast_shapes_cuboid_capsule,
 +};
 diff --git a/src/query/shape_cast/shape_cast_support_map_support_map.rs b/src/query/shape_cast/shape_cast_support_map_support_map.rs
-index b965e7e..99e4714 100644
+index 9b16f0e..8343a3e 100644
 --- a/src/query/shape_cast/shape_cast_support_map_support_map.rs
 +++ b/src/query/shape_cast/shape_cast_support_map_support_map.rs
 @@ -17,6 +17,24 @@ pub fn cast_shapes_support_map_support_map<G1, G2>(
@@ -3875,7 +4079,7 @@ index b965e7e..99e4714 100644
              let normal_vel = contact.normal1.dot(vel12);
  
              if !options.stop_at_penetration && normal_vel >= 0.0 {
-@@ -71,7 +89,7 @@ where
+@@ -73,7 +91,7 @@ where
                      // A zero TOI means either a real penetration (or a start within the
                      // target distance) or a mere touching contact; only the former is
                      // `PenetratingOrWithinTargetDist`, as for ball-ball.
@@ -3884,7 +4088,7 @@ index b965e7e..99e4714 100644
                          Some(contact) if contact.dist >= options.target_distance => {
                              ShapeCastStatus::Converged
                          }
-@@ -84,3 +102,64 @@ where
+@@ -88,3 +106,66 @@ where
          }
      })
  }
@@ -3943,6 +4147,8 @@ index b965e7e..99e4714 100644
 +            } else {
 +                ShapeCastStatus::Converged
 +            },
++            subshape1: 0,
++            subshape2: 0,
 +        });
 +    }
 +    cast_shapes_support_map_support_map_with_contact(pos12, vel12, g1, g2, options, || {
@@ -4028,7 +4234,7 @@ index 7e13627..2a49e68 100644
      pub fn new(heights: Vec<Real>, scale: Vector) -> Self {
          assert!(
 diff --git a/src/shape/heightfield3.rs b/src/shape/heightfield3.rs
-index 4adfc7c..8e855e0 100644
+index 8b19a5d..2eccbbc 100644
 --- a/src/shape/heightfield3.rs
 +++ b/src/shape/heightfield3.rs
 @@ -1,3 +1,5 @@
@@ -4085,7 +4291,7 @@ index 4adfc7c..8e855e0 100644
  
          let mut p00 = Vector::new(x0, y00, z0);
          let mut p10 = Vector::new(x0, y10, z1);
-@@ -514,7 +517,7 @@ impl HeightField {
+@@ -515,7 +518,7 @@ impl HeightField {
  
      /// Set the status of the `(i, j)`-th cell.
      pub fn set_cell_status(&mut self, i: usize, j: usize, status: HeightFieldCellStatus) {
@@ -4094,7 +4300,7 @@ index 4adfc7c..8e855e0 100644
      }
  
      /// The statuses of all the cells of this heightfield.
-@@ -524,7 +527,7 @@ impl HeightField {
+@@ -525,7 +528,7 @@ impl HeightField {
  
      /// The mutable statuses of all the cells of this heightfield.
      pub fn cells_statuses_mut(&mut self) -> &mut Array2<HeightFieldCellStatus> {
@@ -4103,7 +4309,7 @@ index 4adfc7c..8e855e0 100644
      }
  
      /// The heightfield’s flags controlling internal-edges handling.
-@@ -538,10 +541,28 @@ impl HeightField {
+@@ -539,10 +542,28 @@ impl HeightField {
      }
  
      /// The heights of this heightfield.
@@ -4133,7 +4339,7 @@ index 4adfc7c..8e855e0 100644
      /// The scale factor applied to this heightfield.
      pub fn scale(&self) -> Vector {
          self.scale
-@@ -721,10 +742,7 @@ impl HeightField {
+@@ -722,10 +743,7 @@ impl HeightField {
                  let x0 = -0.5 + cell_width * (j as Real);
                  let x1 = x0 + cell_width;
  
@@ -4344,10 +4550,10 @@ index 0000000..53c4013
 +    }
 +}
 diff --git a/src/shape/mod.rs b/src/shape/mod.rs
-index dbb1ba2..7cc2fd5 100644
+index 00ad6ae..bc41cae 100644
 --- a/src/shape/mod.rs
 +++ b/src/shape/mod.rs
-@@ -114,6 +114,10 @@ mod cylinder;
+@@ -121,6 +121,10 @@ mod cylinder;
  #[cfg(feature = "dim3")]
  #[cfg(feature = "alloc")]
  mod heightfield3;
@@ -4359,10 +4565,10 @@ index dbb1ba2..7cc2fd5 100644
  mod polygonal_feature3d;
  mod polygonal_feature_map;
 diff --git a/src/shape/polyline.rs b/src/shape/polyline.rs
-index 37760f8..b49f3ef 100644
+index a0cec20..9fe59c7 100644
 --- a/src/shape/polyline.rs
 +++ b/src/shape/polyline.rs
-@@ -134,6 +134,19 @@ pub struct Polyline {
+@@ -139,6 +139,19 @@ pub struct Polyline {
  }
  
  impl Polyline {
@@ -4382,7 +4588,7 @@ index 37760f8..b49f3ef 100644
      /// Creates a new polyline from a vertex buffer and an optional index buffer.
      ///
      /// This is the main constructor for creating a polyline. If no indices are provided,
-@@ -915,20 +928,20 @@ impl Polyline {
+@@ -991,20 +1004,20 @@ impl Polyline {
          let normal1 = segment1.planar_normal(axis);
  
          if let Some(normal1) = normal1 {
@@ -4458,10 +4664,10 @@ index b83c477..0b566d7 100644
      ///
      /// This constructor accepts any type that implements the [`Shape`] trait and wraps it
 diff --git a/src/shape/trimesh.rs b/src/shape/trimesh.rs
-index ed97962..07e40bb 100644
+index 8215214..45fd107 100644
 --- a/src/shape/trimesh.rs
 +++ b/src/shape/trimesh.rs
-@@ -169,7 +169,9 @@ pub enum TopologyError {
+@@ -171,7 +171,9 @@ pub enum TopologyError {
      /// - Incorrectly constructed mesh from modeling software
      /// - Manual mesh construction with inconsistent winding
      /// - Merging separate meshes with different conventions
@@ -4472,7 +4678,7 @@ index ed97962..07e40bb 100644
      BadAdjacentTrianglesOrientation {
          /// The first triangle, with an orientation opposite to the second triangle.
          triangle1: u32,
-@@ -543,6 +545,29 @@ impl fmt::Debug for TriMesh {
+@@ -556,6 +558,29 @@ impl fmt::Debug for TriMesh {
  }
  
  impl TriMesh {
@@ -4856,199 +5062,3 @@ index daa3246..e784e4b 100644
      /// Creates an empty `VecMap`.
      ///
      /// # Examples
-diff --git a/crates/parry3d/tests/rotating_voxel_sweep.rs b/crates/parry3d/tests/rotating_voxel_sweep.rs
-new file mode 100644
---- /dev/null
-+++ b/crates/parry3d/tests/rotating_voxel_sweep.rs
-@@ -0,0 +1,191 @@
-+use parry3d::math::{IVector, Pose, Real, Rotation, Vector};
-+use parry3d::query::{
-+    details::cast_shapes_nonlinear_voxels_shape, ClosestPoints, Contact, DefaultQueryDispatcher,
-+    NonlinearRigidMotion, QueryDispatcher, ShapeCastHit, ShapeCastOptions, Unsupported,
-+};
-+use parry3d::shape::{Ball, Cuboid, Shape, Voxels};
-+use std::sync::atomic::{AtomicUsize, Ordering};
-+
-+#[derive(Default)]
-+struct Counting(AtomicUsize);
-+impl QueryDispatcher for Counting {
-+    fn intersection_test(
-+        &self,
-+        p: &Pose,
-+        a: &dyn Shape,
-+        b: &dyn Shape,
-+    ) -> Result<bool, Unsupported> {
-+        DefaultQueryDispatcher.intersection_test(p, a, b)
-+    }
-+    fn distance(&self, p: &Pose, a: &dyn Shape, b: &dyn Shape) -> Result<Real, Unsupported> {
-+        DefaultQueryDispatcher.distance(p, a, b)
-+    }
-+    fn contact(
-+        &self,
-+        p: &Pose,
-+        a: &dyn Shape,
-+        b: &dyn Shape,
-+        d: Real,
-+    ) -> Result<Option<Contact>, Unsupported> {
-+        DefaultQueryDispatcher.contact(p, a, b, d)
-+    }
-+    fn closest_points(
-+        &self,
-+        p: &Pose,
-+        a: &dyn Shape,
-+        b: &dyn Shape,
-+        d: Real,
-+    ) -> Result<ClosestPoints, Unsupported> {
-+        DefaultQueryDispatcher.closest_points(p, a, b, d)
-+    }
-+    fn cast_shapes(
-+        &self,
-+        p: &Pose,
-+        v: Vector,
-+        a: &dyn Shape,
-+        b: &dyn Shape,
-+        o: ShapeCastOptions,
-+    ) -> Result<Option<ShapeCastHit>, Unsupported> {
-+        DefaultQueryDispatcher.cast_shapes(p, v, a, b, o)
-+    }
-+    fn cast_shapes_nonlinear(
-+        &self,
-+        m: &NonlinearRigidMotion,
-+        a: &dyn Shape,
-+        n: &NonlinearRigidMotion,
-+        b: &dyn Shape,
-+        s: Real,
-+        e: Real,
-+        stop: bool,
-+    ) -> Result<Option<ShapeCastHit>, Unsupported> {
-+        self.0.fetch_add(1, Ordering::Relaxed);
-+        DefaultQueryDispatcher.cast_shapes_nonlinear(m, a, n, b, s, e, stop)
-+    }
-+}
-+
-+#[test]
-+fn a_separated_rotating_grid_does_not_dispatch_each_occupied_cell() {
-+    let voxels = Voxels::from_regions(Vector::splat(0.1), &[[IVector::ZERO, IVector::splat(8)]]);
-+    let grid =
-+        NonlinearRigidMotion::new(Pose::IDENTITY, Vector::splat(0.4), Vector::ZERO, Vector::Y);
-+    let other = NonlinearRigidMotion::constant_position(Pose::translation(4.0, 0.0, 0.0));
-+    let count = Counting::default();
-+    assert!(cast_shapes_nonlinear_voxels_shape(
-+        &count,
-+        &grid,
-+        &voxels,
-+        &other,
-+        &Cuboid::new(Vector::splat(0.1)),
-+        0.0,
-+        0.05,
-+        false
-+    )
-+    .is_none());
-+    assert_eq!(count.0.load(Ordering::Relaxed), 0);
-+}
-+
-+// Independent exhaustive occupied-cell reference retains the original motion,
-+// iteration order, narrowing horizon and witness transform.
-+fn unpruned(
-+    v: &Voxels,
-+    m: &NonlinearRigidMotion,
-+    s: &dyn Shape,
-+    n: &NonlinearRigidMotion,
-+    start: Real,
-+    end: Real,
-+    stop: bool,
-+) -> Option<ShapeCastHit> {
-+    let cube = Cuboid::new(v.voxel_size() / 2.0);
-+    let mut result = None;
-+    let mut earliest = end;
-+    for cell in v.voxels().filter(|x| !x.state.is_empty()) {
-+        let center = v.voxel_center(cell.grid_coords);
-+        if let Some(mut h) = DefaultQueryDispatcher
-+            .cast_shapes_nonlinear(
-+                &m.prepend_translation(center),
-+                &cube,
-+                n,
-+                s,
-+                start,
-+                earliest,
-+                stop,
-+            )
-+            .unwrap()
-+        {
-+            h.witness1 += center;
-+            earliest = h.time_of_impact;
-+            result = Some(h);
-+        }
-+    }
-+    result
-+}
-+
-+#[test]
-+fn pruning_preserves_rotating_grid_hits_holes_and_nonzero_substeps() {
-+    let cells: Vec<_> = (0..4)
-+        .flat_map(|x| {
-+            (0..3).flat_map(move |y| {
-+                (0..4)
-+                    .filter(move |&z| (x + y + z) % 3 != 0)
-+                    .map(move |z| IVector::new(x, y, z))
-+            })
-+        })
-+        .collect();
-+    let grid = Voxels::new(Vector::new(0.1, 0.2, 0.15), &cells);
-+    let cube = Cuboid::new(Vector::new(0.08, 0.15, 0.12));
-+    let ball = Ball::new(0.13);
-+    let mut cases = 0;
-+    let mut hits = 0;
-+    for shift in [Vector::ZERO, Vector::new(90.0, 14.0, 35.0)] {
-+        for angular in [
-+            Vector::Y * 0.2,
-+            Vector::new(1.0, -3.0, 2.0),
-+            Vector::Y * 80.0,
-+        ] {
-+            let m = NonlinearRigidMotion::new(
-+                Pose::from_parts(shift, Rotation::from_rotation_x(0.31)),
-+                Vector::new(0.19, 0.4, -0.1),
-+                Vector::new(0.5, -0.1, 0.2),
-+                angular,
-+            );
-+            for x in [-0.3, 0.0, 0.2, 0.55, 1.1] {
-+                for velocity in [Vector::ZERO, Vector::new(-8.0, 0.4, 0.2)] {
-+                    for target_angular in [Vector::ZERO, Vector::new(3.0, 1.0, -2.0)] {
-+                        let n = NonlinearRigidMotion::new(
-+                            Pose::from_parts(
-+                                shift + Vector::new(x, 0.3, 0.3),
-+                                Rotation::from_rotation_y(0.4),
-+                            ),
-+                            Vector::new(0.07, -0.02, 0.01),
-+                            velocity,
-+                            target_angular,
-+                        );
-+                        for s in [&cube as &dyn Shape, &ball as &dyn Shape] {
-+                            for start in [0.0, 0.03] {
-+                                for stop in [false, true] {
-+                                    let expected =
-+                                        unpruned(&grid, &m, s, &n, start, start + 0.05, stop);
-+                                    let actual = cast_shapes_nonlinear_voxels_shape(
-+                                        &DefaultQueryDispatcher,
-+                                        &m,
-+                                        &grid,
-+                                        &n,
-+                                        s,
-+                                        start,
-+                                        start + 0.05,
-+                                        stop,
-+                                    );
-+                                    assert_eq!(format!("{actual:?}"),format!("{expected:?}"),"case {cases} shift={shift:?} angular={angular:?} x={x} velocity={velocity:?} targetAngular={target_angular:?} start={start} stop={stop}");
-+                                    hits += actual.is_some() as usize;
-+                                    cases += 1;
-+                                }
-+                            }
-+                        }
-+                    }
-+                }
-+            }
-+        }
-+    }
-+    assert_eq!(cases, 960);
-+    assert!(hits > 100 && hits < cases);
-+}

@@ -130,3 +130,61 @@ it('retires native views with their presented texture even while JavaScript reta
   expect(release.mock.calls).toEqual([...views.map((view) => [view.nativeId]), [texture.nativeId]]);
   expect(() => texture.createView()).toThrow(/expired/);
 });
+
+describe('NativeGPUDevice async waiter dispatch', () => {
+  it('resolves work-done and map waiters through setPollWake and aborts on unmap or destroy', async () => {
+    let wake: (() => void) | undefined;
+    let nextWaiterId = 1;
+    let drained: Array<{ id: number; error: string | null }> = [];
+    const bufferUnmap = vi.fn();
+    const native = {
+      features: () => [],
+      limits: () => '{}',
+      drainErrors: () => '[]',
+      lostInfo: () => null,
+      release: vi.fn(),
+      destroy: vi.fn(),
+      createBuffer: () => 7,
+      bufferUnmap,
+      setPollWake: (cb: () => void) => {
+        wake = cb;
+      },
+      queueWorkDoneAsync: () => nextWaiterId++,
+      bufferMapAsync: () => nextWaiterId++,
+      drainCompletedWaiters: () => {
+        const out = drained;
+        drained = [];
+        return out;
+      },
+    } as unknown as NativeDevice;
+
+    const device = new NativeGPUDevice(native, {} as GPUAdapterInfo, undefined);
+    const triggerWake = wake as (() => void) | undefined;
+    expect(triggerWake).toBeDefined();
+
+    const w1 = device.queue.onSubmittedWorkDone();
+    const buf = device.createBuffer({ size: 16, usage: 0x0001 | 0x0008 });
+    const m1 = buf.mapAsync(0x0001);
+    const w2 = device.queue.onSubmittedWorkDone();
+
+    drained = [
+      { id: 1, error: null },
+      { id: 2, error: null },
+    ];
+    triggerWake?.();
+    await expect(w1).resolves.toBeUndefined();
+    await expect(m1).resolves.toBeUndefined();
+    expect(buf.mapState).toBe('mapped');
+    buf.unmap();
+    expect(bufferUnmap).toHaveBeenCalledWith(7);
+
+    // Unmapping while a mapAsync is still pending rejects the waiter immediately.
+    const m2 = buf.mapAsync(0x0001);
+    buf.unmap();
+    await expect(m2).rejects.toThrow(/unmapped/i);
+
+    // Destroying the device resolves remaining work-done waiters cleanly.
+    device.destroy();
+    await expect(w2).resolves.toBeUndefined();
+  });
+});

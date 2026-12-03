@@ -35,9 +35,8 @@ function value<T>(result: { ok: true; value: T } | { ok: false; error: unknown }
   return result.value;
 }
 
-// tsr_reconstruct writes colorOutput at binding 14 and temporalOutput (motion) at binding 15
-// (twelve sampled inputs, the sampler and the params buffer come first).
-const TSR_RECONSTRUCT_OUTPUT_BINDING = 14;
+// tsr_dilate writes dilated motion (rgba16float) at binding 3 (sampled input, sampler, params).
+const TSR_DILATE_OUTPUT_BINDING = 3;
 const temporalModes = [
   { antialias: ANTIALIAS_TAA, scale: 1, name: 'TAA' },
   { antialias: ANTIALIAS_TAA, scale: 0.75, name: 'TAAU' },
@@ -267,16 +266,15 @@ it.each([
           (shader.entryPoint === 'fs_main' || shader.entryPoint === 'tsr_reconstruct'),
       ),
     );
-    if (renderPath === 'deferred' && antialias === ANTIALIAS_TSR) {
-      const dilatedVelocity = model.works.find((work) =>
-        work.pipeline.shaders.some(
-          (shader) =>
-            shader.entryPoint === 'tsr_dilate' &&
-            shader.source?.includes('fn sceneTemporalFromVelocity'),
-        ),
-      );
+    const dilatedVelocity = model.works.find((work) =>
+      work.pipeline.shaders.some(
+        (shader) =>
+          shader.entryPoint === 'tsr_dilate' &&
+          (renderPath === 'forward' || shader.source?.includes('fn sceneTemporalFromVelocity')),
+      ),
+    );
+    if (renderPath === 'deferred' && antialias === ANTIALIAS_TSR)
       expect(dilatedVelocity).toBeDefined();
-    }
     expect(raw).toBeDefined();
     if (antialias !== ANTIALIAS_NONE) expect(resolved).toBeDefined();
     if (raw === undefined) throw new Error('Missing velocity writer');
@@ -288,13 +286,11 @@ it.each([
       await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })
     ).unwrap();
     try {
-      const read = async (work: typeof raw, location: number) => {
+      const read = async (work: typeof raw, location: number, computeBinding?: number) => {
         const id =
           work?.attachments?.colorViewHandleIds[location] ??
-          (antialias === ANTIALIAS_TSR
-            ? work?.bindings.find(
-                (binding) => binding.binding === TSR_RECONSTRUCT_OUTPUT_BINDING + location,
-              )?.resourceId
+          (computeBinding !== undefined
+            ? work?.bindings.find((binding) => binding.binding === computeBinding)?.resourceId
             : undefined);
         if (work === undefined || id === undefined) throw new Error('Missing velocity attachment');
         const attachment = (await replay.readResourceAtWork(id, work.workIndex)).unwrap();
@@ -332,7 +328,10 @@ it.each([
       expect(packedY(word)).toBe(32767);
       expect(Math.abs(packedX(word) - expectedX(0.1875))).toBeLessThanOrEqual(1);
       if (resolved !== undefined) {
-        const motion = await read(resolved, 1);
+        const motion =
+          antialias === ANTIALIAS_TSR
+            ? await read(dilatedVelocity, 0, TSR_DILATE_OUTPUT_BINDING)
+            : await read(resolved, 1);
         expect(motion(34, 0)).toBeCloseTo(-0.03125, 4);
         expect(motion(47, 0)).toBeCloseTo(0.09375, 4);
         expect(motion(5, 2)).toBe(-1);

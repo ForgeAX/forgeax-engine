@@ -11,8 +11,8 @@ import { audioContribution } from '@forgeax/engine-audio';
 import { fontContribution } from '@forgeax/engine-font';
 import {
   clothAssetContribution,
+  fleshAssetContribution,
   meshAssetContribution,
-  softBodyAssetContribution,
 } from '@forgeax/engine-geometry';
 import { tilesetContribution, videoContribution } from '@forgeax/engine-graphics-extras';
 import { equirectContribution, textureContribution } from '@forgeax/engine-image';
@@ -41,7 +41,7 @@ import { waterAssetDecoderContributions } from '@forgeax/engine-water';
  * it with kinds owned by the application or its plugins.
  */
 const typedDefaultAssetDecoderContributions = [
-  softBodyAssetContribution,
+  fleshAssetContribution,
   clothAssetContribution,
   meshAssetContribution,
   materialContribution,

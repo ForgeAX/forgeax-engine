@@ -245,11 +245,34 @@ export const CollidingEntities = defineComponent(
   { transient: true },
 );
 
+/**
+ * ECS Component: opt a `Cloth` or `Flesh` entity into soft-body physics simulation.
+ *
+ * Topology, anchors, pinned nodes and constitutive material properties live on the
+ * entity's `Cloth` / `Flesh` asset. This component carries per-instance runtime
+ * switches, multiplicative scale factors (1.0 = use asset property directly), and
+ * collision/solver group masks.
+ */
+export const Deformable = defineComponent('Deformable', {
+  enabled: { type: 'bool', default: true },
+  useAssetPins: { type: 'bool', default: true },
+  gravityScale: { type: 'f32', default: 1 },
+  volumeFactor: { type: 'f32', default: 1 },
+  stiffnessScale: { type: 'f32', default: 1 },
+  dampingScale: { type: 'f32', default: 1 },
+  collisionGroups: { type: 'u32', default: 0x0001_ffff },
+  solverGroups: { type: 'u32', default: 0xffff_ffff },
+});
+
+/** Read-side row of {@link Deformable}. */
+export type DeformableData = ShapeOf<SchemaOf<typeof Deformable>>;
+
 const PHYSICS_COMPONENTS: readonly Component[] = [
   TransformInterpolation,
   CharacterController,
   Collider,
   CollidingEntities,
+  Deformable,
   RigidBody,
 ];
 

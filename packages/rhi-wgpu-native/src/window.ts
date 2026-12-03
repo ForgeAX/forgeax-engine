@@ -5,6 +5,14 @@ import type { NativeWindowBinding } from './binding';
 import { NativeGPU, NativeGPUDevice } from './gpu';
 import { NativeGPUTexture } from './objects';
 
+export type NativePresentMode =
+  | 'fifo'
+  | 'fifo-relaxed'
+  | 'mailbox'
+  | 'immediate'
+  | 'auto-vsync'
+  | 'auto-no-vsync';
+
 export interface NativeWindowOptions {
   readonly title?: string;
   /** Absolute path to a native addon shipped with the player. */
@@ -12,6 +20,8 @@ export interface NativeWindowOptions {
   /** Initial physical pixel dimensions; subsequent facts come from the native window. */
   readonly width: number;
   readonly height: number;
+  /** Optional surface present mode; defaults to wgpu's platform default (usually fifo). */
+  readonly presentMode?: NativePresentMode;
 }
 
 export interface NativeWindowFacts {

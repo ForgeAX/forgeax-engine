@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  authHeaders,
   downloadAsset,
   extractTarball,
   getReleaseAsset,
@@ -283,5 +284,40 @@ describe('fetch-wasm native transport fallback', () => {
       }),
     ).rejects.toMatchObject({ code: 'E2_ASSET_NOT_FOUND' });
     expect(commandRunner).not.toHaveBeenCalled();
+  });
+
+  it('never extracts raw gh CLI tokens in authHeaders and skips gh during postinstall', async () => {
+    expect(authHeaders({})).toEqual({});
+    expect(authHeaders({ GH_TOKEN: 'explicit-gh' })).toEqual({
+      Authorization: 'Bearer explicit-gh',
+    });
+
+    const postinstallRunner = vi.fn();
+    await expect(
+      getReleaseByTag('ForgeAX', 'forgeax-engine', 'wasm-artifacts', {
+        pkgLabel: 'codec',
+        buildHint: 'build locally',
+        env: { npm_lifecycle_event: 'postinstall' },
+        fetchImpl: async () => ({ status: 404, ok: false, statusText: 'Not Found' }),
+        commandRunner: postinstallRunner,
+      }),
+    ).rejects.toMatchObject({ code: 'E2_ASSET_NOT_FOUND' });
+    expect(postinstallRunner).not.toHaveBeenCalled();
+
+    const explicitCalls = [];
+    const release = await getReleaseByTag('ForgeAX', 'forgeax-engine', 'wasm-artifacts', {
+      pkgLabel: 'codec',
+      buildHint: 'build locally',
+      env: {},
+      fetchImpl: async () => ({ status: 404, ok: false, statusText: 'Not Found' }),
+      commandRunner: (command, args) => {
+        explicitCalls.push({ command, args });
+        return { status: 0, stdout: JSON.stringify(RELEASE), stderr: '' };
+      },
+    });
+    expect(release).toEqual(RELEASE);
+    expect(explicitCalls).toHaveLength(1);
+    expect(explicitCalls[0].command).toBe('gh');
+    expect(explicitCalls[0].args[0]).toBe('api');
   });
 });

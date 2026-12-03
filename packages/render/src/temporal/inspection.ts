@@ -2,7 +2,10 @@ import { cloudHistoryExtent } from '../cloud/reconstruction/history';
 import { type Antialias, isTemporalAntialias } from '../components/camera';
 import type { DeviceScope, ResourceRef } from '../device/device-scope';
 import { ssrColorExtent } from '../ssr/scene-color-input';
-import { TSR_ANALYSIS_HISTORY_BYTES_PER_PIXEL } from '../tsr/layout';
+import {
+  TSR_ANALYSIS_HISTORY_BYTES_PER_PIXEL,
+  TSR_DILATED_HISTORY_BYTES_PER_PIXEL,
+} from '../tsr/layout';
 import {
   TSR_RESURRECTION_GUIDE_BYTES,
   TSR_RESURRECTION_OUTPUT_BYTES,
@@ -60,7 +63,10 @@ function gpuBytes(state: TemporalGpuState | undefined): number {
       : state.tsr === undefined
         ? createTemporalCoverage(state.width, state.height).bytes
         : 40 * state.width * state.height +
-          TSR_ANALYSIS_HISTORY_BYTES_PER_PIXEL * state.tsr.width * state.tsr.height +
+          (TSR_ANALYSIS_HISTORY_BYTES_PER_PIXEL +
+            (state.tsr.dilated !== undefined ? TSR_DILATED_HISTORY_BYTES_PER_PIXEL : 0)) *
+            state.tsr.width *
+            state.tsr.height +
           TSR_RESURRECTION_SLOTS *
             (TSR_RESURRECTION_GUIDE_BYTES * state.tsr.width * state.tsr.height +
               TSR_RESURRECTION_OUTPUT_BYTES * state.width * state.height);

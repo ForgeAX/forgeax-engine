@@ -102,7 +102,8 @@ and cannot be spread and read after iteration.
 | `CollidingEntities` | physics | Read-only component | Entities touching this entity in the current frame. |
 | `CharacterController` | physics | Component | Offset, slope, autostep, snap; angles in degrees; engine-written boolean `grounded`. |
 | `PhysicsWorld.moveAndSlide` | physics | Method (3D `Vec3` / 2D `Vec2`) | Collision-aware movement: resolve `desiredDelta`, then write `Transform` and `grounded`. |
-| `PhysicsWorld` | physics | 3D resource interface | Backend implements `step()` / `ensureBody` / `moveAndSlide` / `writebackDynamicBodies()` (awake dynamic bodies only; unchanged poses are not rewritten). |
+| `Deformable` | physics | Component | Opt-in ECS deformable physics paired with `Transform` and `Cloth` or `Flesh` (`@forgeax/engine/scene`); reads asset `pinnedNodes`/`anchors`/`physics` and writes local poses back in `physicsWriteback`. |
+| `PhysicsWorld` | physics | 3D resource interface | Backend implements `step()` / `ensureBody` / `moveAndSlide` / `writebackDynamicBodies()` (awake dynamic bodies only; unchanged poses are not rewritten). Rapier 0.36.1 optionally exposes ECS deformable interaction (`*Deformable*`; probe `inspectPhysicsCapabilities(...).deformable`) and direct SoftBody constructors (`inspectPhysicsCapabilities(...).softBody`). |
 | `PhysicsWorld2D` | physics | 2D resource interface | Equivalent 2D interface; `moveAndSlide` accepts and returns `Vec2`. |
 | `RigidBodyTypeValue` / `ColliderShapeValue` | physics | Enum constants and `*FromF32` narrowing helpers | Type-safe component enum values. |
 | `createRapier3DPhysicsWorld` | rapier3d | `async fn` | Construct a 3D PhysicsWorld manually; also used internally by `createApp`. |

@@ -1,6 +1,7 @@
 export { sceneAssetContribution } from './assets/scene-decoder';
 export { collectSubtree } from './collect-subtree';
 export { ChildOf, Children } from './components/children';
+export { Cloth, Flesh } from './components/deformation';
 export {
   Mobility,
   type MobilityKind,

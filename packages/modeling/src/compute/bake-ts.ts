@@ -36,7 +36,6 @@ import { decodeSnapshot, encodeSnapshot } from '../fxem';
 import { cross, length, newell, normalize, sub, type Tuple3 } from '../geom';
 import { type EditMesh, NONE } from '../mesh';
 import { decodeSrgb } from '../texture';
-import { dilate, MIXED, mipBleed, UNOWNED } from './atlas-ts';
 import {
   type AnalyticPlan,
   type AnalyticRules,
@@ -57,7 +56,6 @@ import {
   HardEdges,
   rayDirection,
 } from './bake-cage';
-import type { StrayPart } from './bake-findings';
 import { TS_BACKEND_IDENTITY } from './boolean-ts';
 import { TriangleBvh } from './bvh';
 import type {
@@ -65,6 +63,7 @@ import type {
   AnalyticPatch,
   BackendOutput,
   BakeAnalyticReport,
+  BakeBounds,
   BakeCage,
   BakeDirection,
   BakeGroupReport,
@@ -399,9 +398,6 @@ export function guided(params: BakeJobParams): boolean {
       (params.ao.denoise > 0 && (kind === 'ao' || kind === 'ormh')),
   );
 }
-
-export type { AtlasGrid } from './atlas-ts';
-export { dilate, MIXED, mipBleed, UNOWNED };
 
 export function diagonalOf(...positions: ArrayLike<number>[]): number {
   const lo = [Infinity, Infinity, Infinity];
@@ -759,6 +755,14 @@ export function mapRustBakeError(e: RustFullOpError, work?: WorkMeter): Modeling
     (e.detail ?? {}) as Record<string, unknown>,
     e.hint ?? undefined,
   );
+}
+
+/** A hovering detail part's static facts (audit A3). */
+export interface StrayPart {
+  readonly gap: number;
+  readonly bounds: BakeBounds;
+  /** Detail faces of the part, ascending. */
+  readonly faces: readonly number[];
 }
 
 /** One bake group's resolved cage, direction, and metadata (CPU BVH owned by Rust session). */

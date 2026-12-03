@@ -389,8 +389,8 @@ export function tsrFeedback(
       [moireUpdate, moireField, reprojectedMoire, historyGcs, dilateEdge],
       [inputGcs, historyGcs],
       [inputGcs, clampedInput, clampedHistory, moireError],
-      [inputGcs, resurrected, clampEnergy],
-      [inputGcs, resurrectedInput, resurrectedHistory, clampEnergy],
+      [inputGcs, resurrected, clampDelta],
+      [inputGcs, resurrectedInput, resurrectedHistory, clampDelta],
       [
         inputGcs,
         historyGcs,

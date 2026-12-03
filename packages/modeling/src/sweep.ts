@@ -1,5 +1,5 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { maxOf, pushAll } from './arrays';
+import { maxOf } from './arrays';
 import {
   type Frame,
   type FrameMode,
@@ -18,20 +18,9 @@ import {
 } from './errors';
 import { add, cross, dot, length, newell, normalize, scale, sub, type Tuple3 } from './geom';
 import { triangleContact } from './intersect';
-import { EDGE_SEAM, EDGE_SHARP, type EditMesh } from './mesh';
-import {
-  type Attribution,
-  addFaces,
-  flagEdge,
-  type OpDiagnostic,
-  type RoleCounts,
-  requireFinite,
-  requirePositive,
-  requireSegments,
-  setFaceUv,
-} from './ops';
+import { requireFinite, requirePositive, requireSegments } from './ops';
 import { signedArea as shoelace } from './polygon2d';
-import { type Point2, readOutline, requireOutwardShell, segmentsCross } from './primitives';
+import { type Point2, readOutline, segmentsCross } from './primitives';
 
 /** Fraction distance under which matched profile vertices count as the same position. */
 const MATCH_EPSILON = 1e-6;
@@ -220,7 +209,6 @@ export interface Tube {
   readonly capUv: (row: number, column: number) => readonly [number, number];
 }
 
-/** Build a quad tube with optional n-gon caps; roles `side`, `start` and `end`. */
 /**
  * The triangles a non-planar side quad is split into (along its shorter diagonal), or
  * undefined for a planar quad, which stays one face.
@@ -241,117 +229,6 @@ function sideSplit(points: readonly Tuple3[], tolerance: number): number[][] | u
         [0, 1, 2],
         [0, 2, 3],
       ];
-}
-
-export function emitTube(
-  mesh: EditMesh,
-  plan: Result<Tube, ModelingError>,
-  attribution: Attribution,
-  tolerance: number,
-  diagnostics: OpDiagnostic[],
-): Result<RoleCounts, ModelingError> {
-  if (!plan.ok) return plan;
-  return buildTube(mesh, plan.value, attribution, tolerance, diagnostics);
-}
-
-function buildTube(
-  mesh: EditMesh,
-  tube: Tube,
-  attribution: Attribution,
-  tolerance: number,
-  diagnostics: OpDiagnostic[],
-): Result<RoleCounts, ModelingError> {
-  const rows = tube.rows.length;
-  const n = (tube.rows[0] as readonly Tuple3[]).length;
-  const ids = tube.rows.map((row) => row.map((p) => mesh.addVertex(p[0], p[1], p[2])));
-  const id = (i: number, j: number) => (ids[i % rows] as number[])[j % n] as number;
-  const spans = tube.closed ? rows : rows - 1;
-  const counts: RoleCounts = {};
-  const faces: number[] = [];
-  const loops: number[][] = [];
-  const corners: [number, number][][] = [];
-  let split = 0;
-  for (let i = 0; i < spans; i++) {
-    for (let j = 0; j < n; j++) {
-      const quad = [id(i, j), id(i, j + 1), id(i + 1, j + 1), id(i + 1, j)];
-      const [u0, u1] = [tube.u[j] as number, tube.u[j + 1] as number];
-      const [v0, v1] = [tube.v[i] as number, tube.v[i + 1] as number];
-      const uv: [number, number][] = [
-        [u0, v0],
-        [u1, v0],
-        [u1, v1],
-        [u0, v1],
-      ];
-      const pick = sideSplit(
-        quad.map((q) => mesh.position(q)),
-        tolerance,
-      );
-      if (pick === undefined) {
-        loops.push(quad);
-        corners.push(uv);
-        continue;
-      }
-      split++;
-      for (const tri of pick) {
-        loops.push(tri.map((k) => quad[k] as number));
-        corners.push(tri.map((k) => uv[k] as [number, number]));
-      }
-    }
-  }
-  if (split > 0) {
-    diagnostics.push({
-      severity: 'info',
-      message: `${split} non-planar side quad(s) were split into triangles along their shorter diagonal`,
-      detail: { quads: split },
-    });
-  }
-  const side = addFaces(mesh, loops, attribution, 'side', counts);
-  if (!side.ok) return side;
-  pushAll(faces, side.value);
-  const capLoops: { role: string; loop: number[]; row: number; columns: number[] }[] = [];
-  if (tube.caps && !tube.closed) {
-    const startColumns = reversed(Array.from({ length: n }, (_, j) => j));
-    capLoops.push({
-      role: 'start',
-      loop: startColumns.map((j) => id(0, j)),
-      row: 0,
-      columns: startColumns,
-    });
-    const endColumns = Array.from({ length: n }, (_, j) => j);
-    capLoops.push({
-      role: 'end',
-      loop: endColumns.map((j) => id(rows - 1, j)),
-      row: rows - 1,
-      columns: endColumns,
-    });
-  }
-  for (const cap of capLoops) {
-    const added = addFaces(mesh, [cap.loop], attribution, cap.role, counts);
-    if (!added.ok) return added;
-    pushAll(faces, added.value);
-    corners.push(cap.columns.map((j) => [...tube.capUv(cap.row, j)] as [number, number]));
-    for (let j = 0; j < n; j++) flagEdge(mesh, id(cap.row, j), id(cap.row, j + 1), EDGE_SHARP);
-  }
-  setFaceUv(mesh, faces, corners);
-  for (let i = 0; i < rows; i++) {
-    for (let j = 0; j < n; j++) {
-      if (i < spans) {
-        if (tube.sharpColumn(i, j)) flagEdge(mesh, id(i, j), id(i + 1, j), EDGE_SHARP);
-        if (j === 0) flagEdge(mesh, id(i, j), id(i + 1, j), EDGE_SEAM);
-      }
-      if (tube.sharpRows[i] === true) flagEdge(mesh, id(i, j), id(i, j + 1), EDGE_SHARP);
-      if (tube.closed && i === 0) flagEdge(mesh, id(i, j), id(i, j + 1), EDGE_SEAM);
-    }
-  }
-  if (tube.closed || tube.caps) {
-    const outward = requireOutwardShell(
-      mesh,
-      faces,
-      'list profiles counter-clockwise or keep them free of self-crossings',
-    );
-    if (!outward.ok) return outward;
-  }
-  return ok(counts);
 }
 
 // ---- sweep ---------------------------------------------------------------------------

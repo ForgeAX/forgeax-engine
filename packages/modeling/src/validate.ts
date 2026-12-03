@@ -577,16 +577,25 @@ export function validateMesh(
   };
 }
 
+export type ValidationCounts = Pick<
+  ValidationReport,
+  'faces' | 'edges' | 'vertices' | 'boundaryEdges' | 'closed' | 'volume'
+>;
+
+function isValidationCounts(mesh: EditMesh | ValidationCounts): mesh is ValidationCounts {
+  return typeof mesh.faces === 'number';
+}
+
 /**
  * The report of a poisoned session: the partial mesh's counts (from the same `validateMesh`
  * count authority), one `session-poisoned` error first, and every code left out with that
  * reason. No check runs on the partial mesh.
  */
 export function poisonedReport(
-  mesh: EditMesh,
+  mesh: EditMesh | ValidationCounts,
   cause: { readonly code: string; readonly opIndex?: number },
 ): ValidationReport {
-  const counts = meshCounts(mesh);
+  const counts: ValidationCounts = isValidationCounts(mesh) ? mesh : meshCounts(mesh);
   const ledger = new CoverageLedger();
   for (const code of VALIDATION_CODES) ledger.off(code, 'session-poisoned');
   return {

@@ -1,20 +1,10 @@
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
-import { defineComponent, type EntityHandle, type World } from '@forgeax/engine-ecs';
-import { AssetError, type ClothAsset, err, ok, type SoftBodyAsset } from '@forgeax/engine-types';
+import type { EntityHandle, World } from '@forgeax/engine-ecs';
+import { Cloth, Flesh } from '@forgeax/engine-scene';
+import { AssetError, type ClothAsset, err, type FleshAsset, ok } from '@forgeax/engine-types';
 
-export const Cloth = defineComponent('Cloth', {
-  asset: { type: 'asset<cloth>' },
-  poseRevision: { type: 'u32', default: 0 },
-  sequence: { type: 'u32', default: 0 },
-  positions: { type: 'array<f32>' },
-});
-export const SoftBody = defineComponent('SoftBody', {
-  asset: { type: 'asset<soft-body>' },
-  poseRevision: { type: 'u32', default: 0 },
-  sequence: { type: 'u32', default: 0 },
-  positions: { type: 'array<f32>' },
-});
-export const SOFT_BODY_FEATURE = 'soft-body-volume';
+export { Cloth, Flesh };
+export const FLESH_FEATURE = 'flesh-volume';
 export const CLOTH_FEATURE = 'cloth-surface';
 export function deformationResource(world: string, entity: number) {
   return `cloth-${world}-${entity}`;
@@ -24,23 +14,23 @@ export function deformationResource(world: string, entity: number) {
 export function clothPoseWriter(world: World, entity: EntityHandle) {
   return poseWriter(world, entity, Cloth);
 }
-export function softBodyPoseWriter(world: World, entity: EntityHandle) {
-  return poseWriter(world, entity, SoftBody);
+export function fleshPoseWriter(world: World, entity: EntityHandle) {
+  return poseWriter(world, entity, Flesh);
 }
 function poseWriter(
   world: World,
   entity: EntityHandle,
-  componentType: typeof Cloth | typeof SoftBody,
+  componentType: typeof Cloth | typeof Flesh,
 ) {
   const read =
-    componentType === Cloth ? () => world.get(entity, Cloth) : () => world.get(entity, SoftBody);
+    componentType === Cloth ? () => world.get(entity, Cloth) : () => world.get(entity, Flesh);
   const component = read();
   if (!component.ok) return component;
   const handle = component.value.asset;
   const owner = runtimeAssets(world.assets);
   const revision = owner.version(handle);
   if (!revision.ok) return revision;
-  const payload = world.assets?.read<'cloth' | 'soft-body', ClothAsset | SoftBodyAsset>(handle);
+  const payload = world.assets?.read<'cloth' | 'flesh', ClothAsset | FleshAsset>(handle);
   if (!payload?.ok) return err(invalidPose('a live deformation asset'));
   const length = payload.value.rest.length;
   const version = revision.value;

@@ -78,9 +78,7 @@ export interface CutPlane {
   readonly normal: Tuple3;
 }
 
-export function readPlane(
-  options: CutPlane,
-): Result<{ point: Tuple3; normal: Tuple3 }, ModelingError> {
+function readPlane(options: CutPlane): Result<{ point: Tuple3; normal: Tuple3 }, ModelingError> {
   for (const c of [...options.point, ...options.normal]) {
     const checked = requireFinite('plane', c);
     if (!checked.ok) return checked;

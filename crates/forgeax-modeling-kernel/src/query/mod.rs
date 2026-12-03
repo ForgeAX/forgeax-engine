@@ -1,4 +1,13 @@
-//! Mesh geometric quality, Hausdorff deviation, and inter-part clearance queries.
+//! Mesh geometric quality, Hausdorff deviation, inter-part clearance, validation, visibility, and export queries.
+
+pub mod deviation;
+pub mod export_mesh;
+pub mod interference;
+pub mod quality_report;
+pub mod shut_lines;
+pub mod validate_core;
+pub mod visibility;
+pub mod watertight;
 
 use std::collections::HashSet;
 

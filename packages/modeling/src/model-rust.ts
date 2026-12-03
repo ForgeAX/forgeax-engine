@@ -13,14 +13,7 @@ import {
 import { type ArrayOptions, computeArrayPlacements } from './array';
 import { cos, sin } from './dmath';
 import { type ModelingError, type ModelingErrorCode, modelingError } from './errors';
-import {
-  type Axis,
-  axisVector,
-  rejectDerived,
-  resolveSegments,
-  segmentsFor,
-  type Tuple3,
-} from './geom';
+import { rejectDerived, resolveSegments, segmentsFor, type Tuple3 } from './geom';
 import type { EditMesh } from './mesh';
 import {
   kernelErrorToModelingError,
@@ -734,10 +727,6 @@ export function rustUvProject(
   return result.ok
     ? uvProjectionReport(ids.value.length, result.value, diagnostics)
     : err(kernelErrorToModelingError(result.error));
-}
-
-export function axisVectorOrTuple(axis: Axis | Tuple3): Tuple3 {
-  return typeof axis === 'string' ? axisVector(axis) : axis;
 }
 
 /** Execute a packet-dispatched Rust operator and map its structured response into Model contracts. */

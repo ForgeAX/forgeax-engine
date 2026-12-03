@@ -41,6 +41,16 @@ function value<T>(result: { ok: true; value: T } | { ok: false; error: unknown }
 type EvidenceWriter = (name: string, bytes: Uint8Array | string) => Promise<void>;
 const preview = (rgba: Uint8Array) => encodePng(64, 64, rgba);
 
+function findFusedHalfResourceId(model: ReturnType<typeof buildFrameModel>): number | undefined {
+  const bindings = model.works.find(({ pipeline }) =>
+    pipeline.shaders.some(({ entryPoint }) => entryPoint === 'tsr_reconstruct'),
+  )?.bindings;
+  return (
+    bindings?.find(({ groupIndex, binding }) => groupIndex === 0 && binding === 17) ??
+    bindings?.find(({ groupIndex, binding }) => groupIndex === 0 && binding === 16)
+  )?.resourceId;
+}
+
 function verifySeededTsrHistory(
   model: ReturnType<typeof buildFrameModel>,
   tape: ReturnType<ReturnType<typeof decodeTape>['unwrap']>,
@@ -64,6 +74,10 @@ function verifySeededTsrHistory(
 // 40 bytes of color, temporal and stability history plus two FP16 Guides, two FP16 Moire
 // histories and two persistent resurrection snapshots (FP16 guide + FP16 color + RGBA8 stability).
 const TSR_HISTORY_BYTES = 40 + 2 * (8 + 8) + 2 * (8 + 8 + 4);
+// Compute TSR adds two FP16 input-res dilated temporal histories for lean reconstruction.
+const TSR_COMPUTE_DILATED_BYTES = 2 * 8;
+const expectedTsrHistoryBytes = (raster: boolean) =>
+  TSR_HISTORY_BYTES + (raster ? 0 : TSR_COMPUTE_DILATED_BYTES);
 
 function expectedTsrEntries(raster: boolean): readonly string[] {
   const entries = [
@@ -227,7 +241,9 @@ export async function verifyTsrRenderer(
     expect(renderer.inspect().temporal.historyValid).toBe(true);
     scene.world.removeComponent(camera, DynamicResolution).unwrap();
     await scene.drawReady();
-    expect(renderer.inspect().temporal.resources.activeBytes).toBe(TSR_HISTORY_BYTES * 64 * 64);
+    expect(renderer.inspect().temporal.resources.activeBytes).toBe(
+      expectedTsrHistoryBytes(raster) * 64 * 64,
+    );
     scene.world.set(camera, Camera, { antialias: ANTIALIAS_TAA }).unwrap();
     await scene.drawReady();
     expect(renderer.inspect().temporal.mode).toBe('taa');
@@ -323,13 +339,10 @@ export async function verifyTsrRenderer(
       ({ label }) => label === 'post-scene-color-half' || label === 'post-scene-color-half-lens',
     );
     const halfDraw = flareModel.works.find(({ passIndex }) => passIndex === halfPass?.passIndex);
-    const fusedHalf = flareModel.works
-      .find(({ pipeline }) =>
-        pipeline.shaders.some(({ entryPoint }) => entryPoint === 'tsr_reconstruct'),
-      )
-      ?.bindings.find(({ groupIndex, binding }) => groupIndex === 0 && binding === 17);
     expect(flareSource).toBeDefined();
-    expect(flareSource).toBe(halfDraw?.attachments?.colorViewHandleIds[0] ?? fusedHalf?.resourceId);
+    expect(flareSource).toBe(
+      halfDraw?.attachments?.colorViewHandleIds[0] ?? findFusedHalfResourceId(flareModel),
+    );
     scene.world.removeComponent(camera, LensFlare).unwrap();
     scene.world.set(camera, Camera, { exposureMode: CAMERA_EXPOSURE_MODE_MANUAL }).unwrap();
     await scene.drawReady();
@@ -342,6 +355,7 @@ export async function verifyTsrRenderer(
       camera,
       save,
       raster ? 'tsr_reconstruct_fragment' : 'tsr_reconstruct',
+      raster,
     );
     expect(errors).toEqual([]);
   } catch (error) {
@@ -373,6 +387,7 @@ async function verifyTsrViews(
   camera: EntityHandle,
   save?: EvidenceWriter,
   reconstructEntry = 'tsr_reconstruct',
+  raster = false,
 ) {
   // One submission carries independent views: first TSR+TAA, then two TSRs.
   scene.world
@@ -417,8 +432,9 @@ async function verifyTsrViews(
   for (let i = 0; i < 60; i++) await scene.drawReady();
   const views = renderer.inspect().views;
   expect(views?.map((v) => v.temporal.mode)).toEqual(['tsr', 'tsr']);
+  const tsrViewHistoryBytes = expectedTsrHistoryBytes(raster);
   expect(
-    views?.every((v) => v.temporal.resources.activeBytes === (TSR_HISTORY_BYTES / 2) * 64 * 64),
+    views?.every((v) => v.temporal.resources.activeBytes === (tsrViewHistoryBytes / 2) * 64 * 64),
   ).toBe(true);
   const multiPending = recorder.captureFrame();
   (await recorder.frameBoundary()).unwrap();
@@ -506,7 +522,10 @@ async function verifyPostDownsampleReplay(
         : model.works.find(({ passIndex }) => passIndex === halfPass.passIndex);
     const half =
       filtered === undefined
-        ? result.outputs?.find(({ name }) => name === '@group(0)@binding(17)')?.result.unwrap()
+        ? (
+            result.outputs?.find(({ name }) => name === '@group(0)@binding(17)') ??
+            result.outputs?.find(({ name }) => name === '@group(0)@binding(16)')
+          )?.result.unwrap()
         : (await replay.inspectWork(filtered.workIndex, ['pixels'])).unwrap().attachment;
     expect(full?.width).toBe(width);
     expect(full?.height).toBe(height);
@@ -602,7 +621,7 @@ async function verifyTsrReplay(input: {
     // Unified 15-pass TSR shading + reconstruction sequence: measure_opaque, dilate, analyze,
     // resurrect_guide, moire_clamp, moire_measure, moire_update, moire_history, clamp, measure,
     // resurrect_clamp, resurrect_measure, reject, spatial, reconstruct.
-    const attachments = [1, 2, 4, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 1, 3];
+    const attachments = [1, 2, 4, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 1, input.raster ? 3 : 2];
     const inspections = [];
     for (const [index, work] of tsr.entries()) {
       const inspected = (

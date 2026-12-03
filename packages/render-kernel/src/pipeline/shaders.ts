@@ -950,3 +950,26 @@ export const WGSL_KERNEL_SSAO_MSAA = WGSL_KERNEL_SSAO.replace(
   'var t_depth: texture_depth_2d;',
   'var t_depth: texture_depth_multisampled_2d;',
 );
+
+export const WGSL_KERNEL_DEPTH_RESOLVE_MSAA = /* wgsl */ `
+@group(0) @binding(0) var t_depth_msaa: texture_depth_multisampled_2d;
+
+struct DepthResolveVsOut {
+  @builtin(position) pos: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> DepthResolveVsOut {
+  var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+  var o: DepthResolveVsOut;
+  o.pos = vec4<f32>(p[idx], 0.0, 1.0);
+  return o;
+}
+
+@fragment
+fn fs_main(in: DepthResolveVsOut) -> @builtin(frag_depth) f32 {
+  let dims = vec2<i32>(textureDimensions(t_depth_msaa));
+  let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), max(dims - vec2<i32>(1), vec2<i32>(0)));
+  return textureLoad(t_depth_msaa, px, 0);
+}
+`;

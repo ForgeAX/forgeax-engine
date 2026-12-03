@@ -3,13 +3,7 @@ import { type RustPanelLineFullReport, rustExtPanelLineFull } from '@forgeax/mod
 import { emitBevelDiagnostics, fullOpErrorToModelingError } from './bevel';
 import type { CutPlane } from './cut';
 import { type ModelingError, modelingError } from './errors';
-import { type EditMesh, NONE } from './mesh';
-import {
-  kernelErrorToModelingError,
-  type RustEditMeshStore,
-  syncRustToTs,
-  syncTsToRust,
-} from './mesh-store-rust';
+import { kernelErrorToModelingError, type RustEditMeshStore } from './mesh-store-rust';
 import { type Attribution, type OpDiagnostic, type RoleCounts, requirePositive } from './ops';
 
 /** Cross-section of a panel line: flat floor and walls, a V, or a rounded U. */
@@ -110,51 +104,4 @@ export function panelLineOnRustStore(
   if (!res.value.ok) return err(fullOpErrorToModelingError(res.value.error));
   emitPanelDiagnostics(res.value.report, options.depth, diagnostics);
   return ok({ ...res.value.report.counts });
-}
-
-/**
- * Cut a panel line (backed unconditionally by Rust `panel_line_full`).
- */
-export function panelLine(
-  mesh: EditMesh,
-  target: PanelTarget,
-  options: PanelLineOptions,
-  attribution: Attribution,
-  material: number | undefined,
-  tolerance: number,
-  diagnostics: OpDiagnostic[],
-): Result<RoleCounts, ModelingError> {
-  const idMap: number[] = [];
-  const domain = target.kind === 'edges' ? 'edge' : 'face';
-  const synced = syncTsToRust(mesh, { domain, ids: idMap });
-  if (!synced.ok) return synced;
-  const store = synced.value;
-  try {
-    const mappedTarget: PanelTarget =
-      target.kind === 'edges'
-        ? {
-            kind: 'edges',
-            edges: target.edges.map((e) => idMap[e] ?? NONE).filter((e) => e !== NONE),
-          }
-        : {
-            kind: 'plane',
-            faces: target.faces.map((f) => idMap[f] ?? NONE).filter((f) => f !== NONE),
-            plane: target.plane,
-          };
-    const done = panelLineOnRustStore(
-      store,
-      mappedTarget,
-      options,
-      attribution,
-      material,
-      tolerance,
-      diagnostics,
-    );
-    if (!done.ok) return done;
-    const written = syncRustToTs(store, mesh);
-    if (!written.ok) return written;
-    return ok(done.value);
-  } finally {
-    store.dispose();
-  }
 }

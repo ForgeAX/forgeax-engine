@@ -52,7 +52,7 @@ import { RenderFeatureEnvironment } from './components/render-feature-environmen
 import { RenderTargetEnvironment } from './components/render-target-environment';
 import { VolumetricCloudLayer } from './components/volumetric-cloud-layer';
 import { ProjectedDecal } from './decals/component';
-import { Cloth, SoftBody } from './deformation/component';
+import { Cloth, Flesh } from './deformation/component';
 import { VolumetricFog } from './volume/component';
 
 const RENDER_COMPONENTS: readonly Component[] = [
@@ -77,7 +77,7 @@ const RENDER_COMPONENTS: readonly Component[] = [
   DepthOfField,
   Fog,
   Cloth,
-  SoftBody,
+  Flesh,
   GpuMeshVertexSource,
   Instances,
   Layer,

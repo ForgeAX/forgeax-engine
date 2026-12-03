@@ -52,6 +52,7 @@ declare class RawColliderSet {
      */
     coCollisionGroups(handle: number): number;
     coCombineVoxelStates(handle1: number, handle2: number, shift_x: number, shift_y: number, shift_z: number): void;
+    coCompoundFlags(handle: number): number | undefined;
     coContactCollider(handle: number, collider2handle: number, prediction: number): RawShapeContact | undefined;
     /**
      * The total force magnitude beyond which a contact force event can be emitted.
@@ -122,6 +123,10 @@ declare class RawColliderSet {
     coIndices(handle: number): Uint32Array | undefined;
     coIntersectsRay(handle: number, rayOrig: RawVector, rayDir: RawVector, maxToi: number): boolean;
     coIntersectsShape(handle: number, shape2: RawShape, shapePos2: RawVector, shapeRot2: RawRotation): boolean;
+    /**
+     * Does this collider hold a soft body's deformable collision mesh?
+     */
+    coIsDeformable(handle: number): boolean;
     coIsEnabled(handle: number): boolean;
     /**
      * Is this collider a sensor?
@@ -135,6 +140,7 @@ declare class RawColliderSet {
      * The unique integer identifier of the collider this collider is attached to.
      */
     coParent(handle: number): number | undefined;
+    coPolylineFlags(handle: number): number | undefined;
     coProjectPoint(handle: number, point: RawVector, solid: boolean): RawPointProjection;
     coPropagateVoxelChange(handle1: number, handle2: number, ix: number, iy: number, iz: number, shift_x: number, shift_y: number, shift_z: number): void;
     /**
@@ -237,6 +243,10 @@ declare class RawColliderSet {
      */
     coShapeType(handle: number): RawShapeType;
     /**
+     * The soft body whose deformable collision mesh this collider holds, if any.
+     */
+    coSoftBody(handle: number): number | undefined;
+    /**
      * The solver groups of this collider.
      */
     coSolverGroups(handle: number): number;
@@ -273,6 +283,7 @@ declare class RawColliderSet {
     coVoxelSize(handle: number): RawVector | undefined;
     contains(handle: number): boolean;
     createCollider(enabled: boolean, shape: RawShape, translation: RawVector, rotation: RawRotation, massPropsMode: number, mass: number, centerOfMass: RawVector, principalAngularInertia: RawVector, angularInertiaFrame: RawRotation, density: number, friction: number, restitution: number, frictionCombineRule: number, restitutionCombineRule: number, isSensor: boolean, collisionGroups: number, solverGroups: number, activeCollisionTypes: number, activeHooks: number, activeEvents: number, contactForceEventThreshold: number, contactSkin: number, hasParent: boolean, parent: number, bodies: RawRigidBodySet): number | undefined;
+    createDeformableCollider(enabled: boolean, shape: RawShape, translation: RawVector, rotation: RawRotation, massPropsMode: number, mass: number, centerOfMass: RawVector, principalAngularInertia: RawVector, angularInertiaFrame: RawRotation, density: number, friction: number, restitution: number, frictionCombineRule: number, restitutionCombineRule: number, isSensor: boolean, collisionGroups: number, solverGroups: number, activeCollisionTypes: number, activeHooks: number, activeEvents: number, contactForceEventThreshold: number, contactSkin: number, bindingMode: RawSoftMeshBindingMode, bindingParticles: Uint32Array, bindingEps: number, bindingSelfContacts: boolean, parent: number, bodies: RawRigidBodySet, softBodies: RawSoftBodySet): number | undefined;
     /**
      * Create one immutable geometry root, independently of collider instances.
      */
@@ -293,7 +304,7 @@ declare class RawColliderSet {
     /**
      * Removes a collider from this set and wake-up the rigid-body it is attached to.
      */
-    remove(handle: number, islands: RawIslandManager, bodies: RawRigidBodySet, wakeUp: boolean): void;
+    remove(handle: number, islands: RawIslandManager, bodies: RawRigidBodySet, softBodies: RawSoftBodySet, wakeUp: boolean): void;
     /**
      * Retire a geometry only after its actual collider bindings have retired.
      */
@@ -413,7 +424,7 @@ declare class RawDebugRenderPipeline {
     [Symbol.dispose](): void;
     colors(): Float32Array;
     constructor();
-    render(bodies: RawRigidBodySet, colliders: RawColliderSet, impulse_joints: RawImpulseJointSet, multibody_joints: RawMultibodyJointSet, narrow_phase: RawNarrowPhase, filter_flags: number, filter_predicate: Function): void;
+    render(bodies: RawRigidBodySet, colliders: RawColliderSet, soft_bodies: RawSoftBodySet, impulse_joints: RawImpulseJointSet, multibody_joints: RawMultibodyJointSet, narrow_phase: RawNarrowPhase, filter_flags: number, filter_predicate: Function): void;
     vertices(): Float32Array;
 }
 
@@ -430,6 +441,7 @@ declare class RawDeserializedWorld {
     takeIslandManager(): RawIslandManager | undefined;
     takeMultibodyJoints(): RawMultibodyJointSet | undefined;
     takeNarrowPhase(): RawNarrowPhase | undefined;
+    takeSoftBodies(): RawSoftBodySet | undefined;
 }
 
 /**
@@ -455,6 +467,11 @@ declare class RawEventQueue {
      */
     drainCollisionEvents(f: Function): void;
     drainContactForceEvents(f: Function): void;
+    /**
+     * Applies the given javascript closure on each soft-body tear event of this collector,
+     * then clears the internal tear event buffer.
+     */
+    drainSoftBodyTearEvents(f: Function): void;
     /**
      * Creates a new event collector.
      *
@@ -652,6 +669,13 @@ declare class RawIntegrationParameters {
     numInternalPgsIterations: number;
     numSolverIterations: number;
     set contact_natural_frequency(value: number);
+    softBodiesContactStiffening: number;
+    softBodiesFemLinearTolerance: number;
+    softBodiesFemMaxDenseDofs: number;
+    softBodiesFemMaxLinearIterations: number;
+    softBodiesMaxExtraSubsteps: number;
+    softBodiesRecovery: RawSoftRecoverySettings;
+    softBodiesResweepStrain: number;
 }
 
 declare class RawIslandManager {
@@ -796,8 +820,8 @@ declare class RawPhysicsPipeline {
     is_profiler_enabled(): boolean;
     constructor();
     set_profiler_enabled(enabled: boolean): void;
-    step(gravity: RawVector, integrationParameters: RawIntegrationParameters, islands: RawIslandManager, broadPhase: RawBroadPhase, narrowPhase: RawNarrowPhase, bodies: RawRigidBodySet, colliders: RawColliderSet, joints: RawImpulseJointSet, articulations: RawMultibodyJointSet, ccd_solver: RawCCDSolver): void;
-    stepWithEvents(gravity: RawVector, integrationParameters: RawIntegrationParameters, islands: RawIslandManager, broadPhase: RawBroadPhase, narrowPhase: RawNarrowPhase, bodies: RawRigidBodySet, colliders: RawColliderSet, joints: RawImpulseJointSet, articulations: RawMultibodyJointSet, ccd_solver: RawCCDSolver, eventQueue: RawEventQueue, hookObject: object, hookFilterContactPair?: Function | null, hookFilterIntersectionPair?: Function | null): void;
+    step(gravity: RawVector, integrationParameters: RawIntegrationParameters, islands: RawIslandManager, broadPhase: RawBroadPhase, narrowPhase: RawNarrowPhase, bodies: RawRigidBodySet, colliders: RawColliderSet, softBodies: RawSoftBodySet, joints: RawImpulseJointSet, articulations: RawMultibodyJointSet, ccd_solver: RawCCDSolver): void;
+    stepWithEvents(gravity: RawVector, integrationParameters: RawIntegrationParameters, islands: RawIslandManager, broadPhase: RawBroadPhase, narrowPhase: RawNarrowPhase, bodies: RawRigidBodySet, colliders: RawColliderSet, softBodies: RawSoftBodySet, joints: RawImpulseJointSet, articulations: RawMultibodyJointSet, ccd_solver: RawCCDSolver, eventQueue: RawEventQueue, hookObject: object, hookFilterContactPair?: Function | null, hookFilterIntersectionPair?: Function | null): void;
     timing_broad_phase(): number;
     timing_ccd(): number;
     timing_ccd_broad_phase(): number;
@@ -883,7 +907,7 @@ declare class RawRigidBodySet {
      * Checks if a rigid-body with the given integer handle exists.
      */
     contains(handle: number): boolean;
-    createRigidBody(enabled: boolean, translation: RawVector, rotation: RawRotation, gravityScale: number, mass: number, massOnly: boolean, centerOfMass: RawVector, linvel: RawVector, angvel: RawVector, principalAngularInertia: RawVector, angularInertiaFrame: RawRotation, translationEnabledX: boolean, translationEnabledY: boolean, translationEnabledZ: boolean, rotationEnabledX: boolean, rotationEnabledY: boolean, rotationEnabledZ: boolean, linearDamping: number, angularDamping: number, rb_type: RawRigidBodyType, canSleep: boolean, sleeping: boolean, softCcdPrediction: number, ccdEnabled: boolean, dominanceGroup: number, additional_solver_iterations: number): number;
+    createRigidBody(enabled: boolean, translation: RawVector, rotation: RawRotation, gravityScale: number, mass: number, massOnly: boolean, centerOfMass: RawVector, linvel: RawVector, angvel: RawVector, principalAngularInertia: RawVector, angularInertiaFrame: RawRotation, translationEnabledX: boolean, translationEnabledY: boolean, translationEnabledZ: boolean, rotationEnabledX: boolean, rotationEnabledY: boolean, rotationEnabledZ: boolean, linearDamping: number, angularDamping: number, rb_type: RawRigidBodyType, canSleep: boolean, sleeping: boolean, softCcdPrediction: number, ccdEnabled: boolean, dominanceGroup: number, additional_solver_iterations: number, additional_pgs_iterations: number): number;
     /**
      * Applies the given JavaScript function to the integer handle of each rigid-body managed by this set.
      *
@@ -922,6 +946,7 @@ declare class RawRigidBodySet {
      * - `wakeUp`: should the rigid-body be automatically woken-up?
      */
     rbAddTorque(handle: number, torque: RawVector, wakeUp: boolean): void;
+    rbAdditionalPgsIterations(handle: number): number;
     rbAdditionalSolverIterations(handle: number): number;
     /**
      * The angular damping coefficient of this rigid-body.
@@ -1038,6 +1063,10 @@ declare class RawRigidBodySet {
      */
     rbIsSleeping(handle: number): boolean;
     /**
+     * Is this rigid-body the proxy of a soft-body cluster?
+     */
+    rbIsSoftFrame(handle: number): boolean;
+    /**
      * The linear damping coefficient of this rigid-body.
      */
     rbLinearDamping(handle: number): number;
@@ -1119,6 +1148,7 @@ declare class RawRigidBodySet {
     rbRotation(handle: number, scratch_buffer: Float32Array): void;
     rbSetAdditionalMass(handle: number, mass: number, wake_up: boolean): void;
     rbSetAdditionalMassProperties(handle: number, mass: number, centerOfMass: RawVector, principalAngularInertia: RawVector, angularInertiaFrame: RawRotation, wake_up: boolean): void;
+    rbSetAdditionalPgsIterations(handle: number, iters: number): void;
     rbSetAdditionalSolverIterations(handle: number, iters: number): void;
     rbSetAngularDamping(handle: number, factor: number): void;
     /**
@@ -1207,7 +1237,15 @@ declare class RawRigidBodySet {
      * Put the given rigid-body to sleep.
      */
     rbSleep(handle: number): void;
+    /**
+     * The soft body this rigid-body is a cluster proxy of, if any.
+     */
+    rbSoftBody(handle: number): number | undefined;
     rbSoftCcdPrediction(handle: number): number;
+    /**
+     * The index of the cluster this proxy stands for in its soft body, if any.
+     */
+    rbSoftCluster(handle: number): number | undefined;
     /**
      * The world-space translation of this rigid-body.
      *
@@ -1259,7 +1297,7 @@ declare class RawRigidBodySet {
      * - `scratch_buffer`: The array to be populated.
      */
     rbWorldCom(handle: number, scratch_buffer: Float32Array): void;
-    remove(handle: number, islands: RawIslandManager, colliders: RawColliderSet, joints: RawImpulseJointSet, articulations: RawMultibodyJointSet): void;
+    remove(handle: number, islands: RawIslandManager, colliders: RawColliderSet, softBodies: RawSoftBodySet, joints: RawImpulseJointSet, articulations: RawMultibodyJointSet): void;
 }
 
 declare enum RawRigidBodyType {
@@ -1267,6 +1305,7 @@ declare enum RawRigidBodyType {
     Fixed = 1,
     KinematicPositionBased = 2,
     KinematicVelocityBased = 3,
+    SoftFrame = 4,
 }
 
 /**
@@ -1313,7 +1352,7 @@ declare class RawSerializationPipeline {
     [Symbol.dispose](): void;
     deserializeAll(data: Uint8Array): RawDeserializedWorld | undefined;
     constructor();
-    serializeAll(gravity: RawVector, integrationParameters: RawIntegrationParameters, islands: RawIslandManager, broadPhase: RawBroadPhase, narrowPhase: RawNarrowPhase, bodies: RawRigidBodySet, colliders: RawColliderSet, impulse_joints: RawImpulseJointSet, multibody_joints: RawMultibodyJointSet): Uint8Array | undefined;
+    serializeAll(gravity: RawVector, integrationParameters: RawIntegrationParameters, islands: RawIslandManager, broadPhase: RawBroadPhase, narrowPhase: RawNarrowPhase, bodies: RawRigidBodySet, colliders: RawColliderSet, soft_bodies: RawSoftBodySet, impulse_joints: RawImpulseJointSet, multibody_joints: RawMultibodyJointSet): Uint8Array | undefined;
 }
 
 declare class RawShape {
@@ -1325,7 +1364,8 @@ declare class RawShape {
     castRay(shapePos: RawVector, shapeRot: RawRotation, rayOrig: RawVector, rayDir: RawVector, maxToi: number, solid: boolean): number;
     castRayAndGetNormal(shapePos: RawVector, shapeRot: RawRotation, rayOrig: RawVector, rayDir: RawVector, maxToi: number, solid: boolean): RawRayIntersection | undefined;
     castShape(shapePos1: RawVector, shapeRot1: RawRotation, shapeVel1: RawVector, shape2: RawShape, shapePos2: RawVector, shapeRot2: RawRotation, shapeVel2: RawVector, target_distance: number, maxToi: number, stop_at_penetration: boolean): RawShapeCastHit | undefined;
-    static compound(shapes: RawShape[], positions: Float32Array, rotations: Float32Array): RawShape;
+    static compound(shapes: RawShape[], positions: Float32Array, rotations: Float32Array, flags: number): RawShape;
+    compoundFlags(): number | undefined;
     compoundLen(): number | undefined;
     compoundRotation(index: number): RawRotation | undefined;
     compoundShape(index: number): RawShape | undefined;
@@ -1333,8 +1373,8 @@ declare class RawShape {
     static cone(halfHeight: number, radius: number): RawShape;
     contactShape(shapePos1: RawVector, shapeRot1: RawRotation, shape2: RawShape, shapePos2: RawVector, shapeRot2: RawRotation, prediction: number): RawShapeContact | undefined;
     containsPoint(shapePos: RawVector, shapeRot: RawRotation, point: RawVector): boolean;
-    static convexDecomposition(vertices: Float32Array, indices: Uint32Array): RawShape | undefined;
-    static convexDecompositionWithParams(vertices: Float32Array, indices: Uint32Array, params: RawVHACDParameters): RawShape | undefined;
+    static convexDecomposition(vertices: Float32Array, indices: Uint32Array, flags: number): RawShape | undefined;
+    static convexDecompositionWithParams(vertices: Float32Array, indices: Uint32Array, params: RawVHACDParameters, flags: number): RawShape | undefined;
     static convexHull(points: Float32Array): RawShape | undefined;
     static convexMesh(vertices: Float32Array, indices: Uint32Array): RawShape | undefined;
     /**
@@ -1361,7 +1401,8 @@ declare class RawShape {
     indices(): Uint32Array | undefined;
     intersectsRay(shapePos: RawVector, shapeRot: RawRotation, rayOrig: RawVector, rayDir: RawVector, maxToi: number): boolean;
     intersectsShape(shapePos1: RawVector, shapeRot1: RawRotation, shape2: RawShape, shapePos2: RawVector, shapeRot2: RawRotation): boolean;
-    static polyline(vertices: Float32Array, indices: Uint32Array): RawShape;
+    static polyline(vertices: Float32Array, indices: Uint32Array, flags: number): RawShape;
+    polylineFlags(): number | undefined;
     projectPoint(shapePos: RawVector, shapeRot: RawRotation, point: RawVector, solid: boolean): RawPointProjection;
     radius(): number | undefined;
     static roundCone(halfHeight: number, radius: number, borderRadius: number): RawShape;
@@ -1432,6 +1473,362 @@ declare enum RawShapeType {
     RoundConvexPolyhedron = 16,
     HalfSpace = 17,
     Voxels = 18,
+}
+
+declare class RawSoftBodyBuilder {
+    free(): void;
+    [Symbol.dispose](): void;
+    addEdges(edges: Uint32Array): void;
+    append(other: RawSoftBodyBuilder): void;
+    cellEdges(): Uint32Array;
+    static cloth(origin: RawVector, du: RawVector, dv: RawVector, nu: number, nv: number): RawSoftBodyBuilder;
+    static clothAnisotropic(origin: RawVector, du: RawVector, dv: RawVector, nu: number, nv: number, warp_frequency: number, warp_damping: number, weft_frequency: number, weft_damping: number, shear_frequency: number, shear_damping: number): RawSoftBodyBuilder;
+    static clothTube(origin: RawVector, axis: RawVector, radius_start: number, radius_end: number, num_around: number, num_along: number): RawSoftBodyBuilder;
+    static cuboid(center: RawVector, half_extents: RawVector, nx: number, ny: number, nz: number): RawSoftBodyBuilder;
+    material(): RawSoftBodyMaterial;
+    /**
+     * A builder over the given world-space particle positions (`DIM` floats per particle), with
+     * no element.
+     */
+    constructor(positions: Float32Array);
+    numParticles(): number;
+    particlePositions(): Float32Array;
+    static rope(start: RawVector, end: RawVector, num_particles: number): RawSoftBodyBuilder;
+    setAdditionalPgsIterations(iterations: number): void;
+    setAdditionalSolverIterations(iterations: number): void;
+    setBendEdges(edges: Uint32Array): void;
+    setCanSleep(can_sleep: boolean): void;
+    setCellModel(model: RawSoftBodyCellModel): void;
+    setCells(cells: Uint32Array): void;
+    setDihedrals(dihedrals: Uint32Array): void;
+    setDominanceGroup(group: number): void;
+    setEdgeSoftness(edges: Uint32Array, frequencies: Float32Array, dampings: Float32Array): void;
+    setEdgeTearResistance(edges: Uint32Array, resistances: Float32Array): void;
+    setEdges(edges: Uint32Array): void;
+    setGravityScale(scale: number): void;
+    setLinearDamping(damping: number): void;
+    setMass(mass: number): void;
+    setMasses(masses: Float32Array): void;
+    setMaterial(material: RawSoftBodyMaterial): void;
+    setNoSurfaceCollider(): void;
+    setOriented(oriented: boolean): void;
+    setParticleMass(mass: number): void;
+    setParticleRadius(radius: number): void;
+    setPinnedParticles(pinned: Uint32Array): void;
+    setPositions(positions: Float32Array): void;
+    setSelfContacts(enabled: boolean): void;
+    setShapeMatching(enabled: boolean): void;
+    setSkin(vertices: Float32Array, indices: Uint32Array): void;
+    setSkinCollision(enabled: boolean): void;
+    setSoftness(natural_frequency: number, damping_ratio: number): void;
+    setSolver(solver: RawSoftBodySolver): void;
+    setSurface(surface: Uint32Array): void;
+    /**
+     * The template of the body's colliders: its shape is replaced by the deformable surface,
+     * or by a ball of `particleRadius` for a body colliding through its particles.
+     */
+    setSurfaceCollider(friction: number, restitution: number, frictionCombineRule: number, restitutionCombineRule: number, isSensor: boolean, collisionGroups: number, solverGroups: number, activeCollisionTypes: number, activeHooks: number, activeEvents: number, contactForceEventThreshold: number, contactSkin: number): void;
+    setTensionOnly(): void;
+    setVolumeFactor(factor: number): void;
+    setVolumePreservation(enabled: boolean): void;
+    setWire(segments: Uint32Array): void;
+    static sphere(center: RawVector, radius: number, subdivisions: number): RawSoftBodyBuilder;
+    surfaceDihedrals(): Uint32Array;
+    surfaceEdges(): Uint32Array;
+    translated(translation: RawVector): void;
+    static trimesh(vertices: Float32Array, indices: Uint32Array): RawSoftBodyBuilder | undefined;
+    /**
+     * A volumetric body filling the closed surface (segments in 2D, triangles in 3D) with
+     * cells of the given size.
+     */
+    static volumetric(vertices: Float32Array, indices: Uint32Array, cell_size: number, skinned: boolean): RawSoftBodyBuilder | undefined;
+}
+
+declare enum RawSoftBodyCellModel {
+    Volume = 0,
+    Corotational = 1,
+    NeoHookean = 2,
+}
+
+declare class RawSoftBodyMaterial {
+    free(): void;
+    [Symbol.dispose](): void;
+    constructor();
+    tears(): boolean;
+    static uniform(natural_frequency: number, damping_ratio: number): RawSoftBodyMaterial;
+    bendDampingRatio: number;
+    bendFrequency: number;
+    deformationDamping: number;
+    edgeDampingRatio: number;
+    edgeFrequency: number;
+    edgePlasticCreep: number;
+    edgePlasticFlow: RawSoftEdgePlasticFlow;
+    edgePlasticMax: number;
+    edgePlasticYield: number;
+    elasticDampingRatio: number;
+    interiorStrength: number;
+    maxTearsPerStep: number;
+    get minPiece(): number | undefined;
+    set minPiece(value: number | null | undefined);
+    plasticCreep: number;
+    plasticMax: number;
+    plasticYield: number;
+    poissonRatio: number;
+    shapeMatchingDampingRatio: number;
+    shapeMatchingFrequency: number;
+    get tearForce(): number | undefined;
+    set tearForce(value: number | null | undefined);
+    tearSmoothing: number;
+    get tearStrain(): number | undefined;
+    set tearStrain(value: number | null | undefined);
+    volumeDampingRatio: number;
+    volumeFrequency: number;
+    youngModulus: number;
+}
+
+declare class RawSoftBodySet {
+    free(): void;
+    [Symbol.dispose](): void;
+    addCluster(handle: number, particles: Uint32Array, bodies: RawRigidBodySet, colliders: RawColliderSet): number | undefined;
+    /**
+     * Checks if a soft body with the given integer handle exists.
+     */
+    contains(handle: number): boolean;
+    /**
+     * Cuts a soft body along a blade: a segment (two points) in 2D, a triangle (three points)
+     * in 3D, given as `DIM` floats per point.
+     */
+    cut(handle: number, blade: Float32Array, islands: RawIslandManager, bodies: RawRigidBodySet, colliders: RawColliderSet, joints: RawImpulseJointSet, articulations: RawMultibodyJointSet): RawSoftBodyTearEvent | undefined;
+    /**
+     * Applies the given JavaScript function to the integer handle of each soft body managed by
+     * this set.
+     */
+    forEachSoftBodyHandle(f: Function): void;
+    /**
+     * Inserts the soft body described by the builder, creating its hidden root rigid body and
+     * its colliders.
+     */
+    insert(builder: RawSoftBodyBuilder, bodies: RawRigidBodySet, colliders: RawColliderSet): number;
+    /**
+     * The number of soft bodies on this set.
+     */
+    len(): number;
+    constructor();
+    remove(handle: number, islands: RawIslandManager, bodies: RawRigidBodySet, colliders: RawColliderSet, joints: RawImpulseJointSet, articulations: RawMultibodyJointSet): void;
+    removeCluster(handle: number, cluster: number, islands: RawIslandManager, bodies: RawRigidBodySet, colliders: RawColliderSet, joints: RawImpulseJointSet, articulations: RawMultibodyJointSet): boolean;
+    sbAddForce(handle: number, force: RawVector, wake_up: boolean): void;
+    sbAddParticleForce(handle: number, i: number, force: RawVector, wake_up: boolean): void;
+    sbApplyImpulse(handle: number, impulse: RawVector, wake_up: boolean): void;
+    sbApplyImpulseAtPoint(handle: number, impulse: RawVector, point: RawVector, falloff_radius: number, wake_up: boolean): void;
+    sbApplyParticleImpulse(handle: number, i: number, impulse: RawVector, wake_up: boolean): void;
+    sbApplyRadialImpulse(handle: number, center: RawVector, magnitude: number, falloff_radius: number, wake_up: boolean): void;
+    sbAttachParticle(handle: number, i: number, body: number, bodies: RawRigidBodySet): void;
+    sbAttachmentBody(handle: number, i: number): number;
+    sbAttachmentParticle(handle: number, i: number): number;
+    /**
+     * The boundary elements of the body (segments in 2D, triangles in 3D), `DIM` particle
+     * indices per element.
+     */
+    sbBoundary(handle: number): Uint32Array;
+    sbCellModel(handle: number): RawSoftBodyCellModel;
+    sbCellRestVolume(handle: number, i: number): number;
+    sbCellStiffnessScale(handle: number, i: number): number;
+    sbCellStress(handle: number, i: number): number;
+    sbCellTearResistance(handle: number, i: number): number;
+    /**
+     * The particles of every cell, `DIM + 1` indices per cell.
+     */
+    sbCells(handle: number): Uint32Array;
+    sbCenterOfMass(handle: number, scratch_buffer: Float32Array): void;
+    sbClusterParticles(handle: number, i: number): Uint32Array;
+    sbClusterProxy(handle: number, i: number): number | undefined;
+    sbClusterShapeMatchingEnabled(handle: number, i: number): boolean;
+    sbDetachParticle(handle: number, i: number): boolean;
+    sbDihedralRestAngle(handle: number, i: number): number;
+    /**
+     * The particles of every dihedral (3D), four indices per dihedral.
+     */
+    sbDihedrals(handle: number): Uint32Array;
+    sbEdgeImpulse(handle: number, i: number): number;
+    sbEdgeIsBend(handle: number, i: number): boolean;
+    sbEdgePlasticStrain(handle: number, i: number): number;
+    sbEdgeRestLength(handle: number, i: number): number;
+    sbEdgeStress(handle: number, i: number): number;
+    sbEdgeTearResistance(handle: number, i: number): number;
+    /**
+     * The particle pairs of every edge, two indices per edge.
+     */
+    sbEdges(handle: number): Uint32Array;
+    sbEnableClusterShapeMatching(handle: number, i: number, enabled: boolean): void;
+    sbEnableVolumePreservation(handle: number, enabled: boolean): void;
+    sbGravityScale(handle: number): number;
+    sbHasPendingTears(handle: number): boolean;
+    sbIsClusterLive(handle: number, i: number): boolean;
+    sbIsEnabled(handle: number): boolean;
+    sbIsParticleDamaged(handle: number, i: number): boolean;
+    sbIsParticleOnSurface(handle: number, i: number): boolean;
+    sbIsParticlePinned(handle: number, i: number): boolean;
+    sbIsSleeping(handle: number): boolean;
+    sbLinearDamping(handle: number): number;
+    sbMass(handle: number): number;
+    sbMaterial(handle: number): RawSoftBodyMaterial;
+    sbMeshCluster(handle: number, i: number): number | undefined;
+    sbMeshCollider(handle: number, i: number): number | undefined;
+    sbMeshCollisionEnabled(handle: number, i: number): boolean;
+    /**
+     * The elements of a collision mesh, `DIM` vertex indices per element.
+     */
+    sbMeshIndices(handle: number, i: number): Uint32Array;
+    sbMeshIsOriented(handle: number, i: number): boolean;
+    sbMeshIsSkinned(handle: number, i: number): boolean;
+    /**
+     * The index, in the body's mesh list, of the mesh a deformable collider holds.
+     */
+    sbMeshOfCollider(handle: number, collider: number): number | undefined;
+    /**
+     * The world-space vertex positions of a collision mesh, `DIM` floats per vertex.
+     */
+    sbMeshVertices(handle: number, i: number): Float32Array;
+    sbNumAttachments(handle: number): number;
+    sbNumCells(handle: number): number;
+    sbNumClusters(handle: number): number;
+    sbNumDihedrals(handle: number): number;
+    sbNumEdges(handle: number): number;
+    sbNumMeshes(handle: number): number;
+    sbNumParticles(handle: number): number;
+    sbOrigin(handle: number): number | undefined;
+    sbParticleMass(handle: number, i: number): number;
+    sbParticlePosition(handle: number, i: number, scratch_buffer: Float32Array): void;
+    sbParticlePositions(handle: number): Float32Array;
+    sbParticleRadius(handle: number): number;
+    sbParticleRestPosition(handle: number, i: number, scratch_buffer: Float32Array): void;
+    sbParticleVelocities(handle: number): Float32Array;
+    sbParticleVelocity(handle: number, i: number, scratch_buffer: Float32Array): void;
+    sbPieces(handle: number): Float64Array;
+    sbResetForces(handle: number, wake_up: boolean): void;
+    sbResetPlasticity(handle: number): void;
+    sbRestVolume(handle: number): number;
+    sbRootBody(handle: number): number;
+    sbSetAdditionalPgsIterations(handle: number, iterations: number): void;
+    sbSetClusterEdgeSoftness(handle: number, i: number, natural_frequency?: number | null, damping_ratio?: number | null): void;
+    sbSetClusterKinematicTarget(handle: number, i: number, translation: RawVector, rotation: RawRotation): void;
+    sbSetClusterPinned(handle: number, i: number, pinned: boolean): void;
+    sbSetClusterStiffnessScale(handle: number, i: number, scale: number): void;
+    sbSetClusterTearResistance(handle: number, i: number, resistance: number): void;
+    sbSetEnabled(handle: number, enabled: boolean): void;
+    sbSetMaterial(handle: number, material: RawSoftBodyMaterial): void;
+    sbSetParticleKinematicTarget(handle: number, i: number, position: RawVector): void;
+    sbSetParticlePinned(handle: number, i: number, pinned: boolean): void;
+    sbSetParticlePosition(handle: number, i: number, position: RawVector): void;
+    sbSetParticleVelocity(handle: number, i: number, velocity: RawVector): void;
+    sbSetSolver(handle: number, solver: RawSoftBodySolver): void;
+    sbSetUserData(handle: number, data: number): void;
+    sbSetVolumeFactor(handle: number, factor: number): void;
+    sbSolver(handle: number): RawSoftBodySolver;
+    sbTearCell(handle: number, i: number): void;
+    sbTearEdge(handle: number, i: number): void;
+    sbTopologyVersion(handle: number): number;
+    sbUserData(handle: number): number;
+    sbVolume(handle: number): number;
+    sbVolumeFactor(handle: number): number;
+    sbVolumePreservationEnabled(handle: number): boolean;
+    sbWakeUp(handle: number): void;
+    tear(handle: number, edges: Uint32Array, cells: Uint32Array, islands: RawIslandManager, bodies: RawRigidBodySet, colliders: RawColliderSet, joints: RawImpulseJointSet, articulations: RawMultibodyJointSet): RawSoftBodyTearEvent | undefined;
+    wakeUp(handle: number, bodies: RawRigidBodySet, strong: boolean): void;
+}
+
+/**
+ * Which soft-body solver holds the cells of a body together.
+ */
+declare enum RawSoftBodySolver {
+    Constraints = 0,
+    Fem = 1,
+}
+
+declare class RawSoftBodyTearEvent {
+    private constructor();
+    free(): void;
+    [Symbol.dispose](): void;
+    clusterSplitCluster(i: number): number;
+    clusterSplitKeepsProxy(i: number): boolean;
+    clusterSplitProxy(i: number): number;
+    clusterSplitSoftBody(i: number): number;
+    clusterSplitSource(i: number): number;
+    insertedParticles(): Uint32Array;
+    movedJoint(i: number): number;
+    movedJointFrom(i: number): number;
+    movedJointTo(i: number): number;
+    numClusterSplits(): number;
+    numMovedJoints(): number;
+    numPieces(): number;
+    particleDestinationBody(particle: number): number | undefined;
+    particleDestinationIndex(particle: number): number | undefined;
+    pieceClusters(i: number): Uint32Array;
+    pieceParticles(i: number): Uint32Array;
+    pieceSoftBody(i: number): number;
+    removedEdges(): Uint32Array;
+    seeds(): Uint32Array;
+    softBody(): number;
+    splitParticles(): Uint32Array;
+    tornCells(): Uint32Array;
+    tornEdges(): Uint32Array;
+}
+
+declare enum RawSoftEdgePlasticFlow {
+    Both = 0,
+    Compression = 1,
+    Tension = 2,
+}
+
+/**
+ * How a deformable collider's vertices follow the particles of its cluster.
+ */
+declare enum RawSoftMeshBindingMode {
+    Direct = 0,
+    DirectByPosition = 1,
+    Skinned = 2,
+}
+
+/**
+ * What the per-point constraints of the features a volume constraint acts on do.
+ */
+declare enum RawSoftPatchConstraints {
+    Keep = 0,
+    StandDown = 1,
+    AlongNormal = 2,
+}
+
+declare class RawSoftRecoverySettings {
+    free(): void;
+    [Symbol.dispose](): void;
+    constructor();
+    authoredVelocityMargin: boolean;
+    crossBodyDetection: boolean;
+    crossBodyExpelGate: boolean;
+    crossingRepulsion: boolean;
+    crossingRepulsionGuide: boolean;
+    crossingRepulsionSelfGuide: boolean;
+    detectionMotionGating: boolean;
+    edgeSpeculation: boolean;
+    edgeStandDown: boolean;
+    invertedCellDetection: boolean;
+    overlapConstraintPace: number;
+    overlapConstraints: boolean;
+    overlapEdgeStandDown: boolean;
+    overlapKeptDepth: number;
+    overlapMultiVolume: boolean;
+    overlapNormalPush: boolean;
+    overlapPatchConstraints: RawSoftPatchConstraints;
+    overlapPatience: number;
+    overlapProgressMargin: number;
+    overlapRigid: boolean;
+    overlapSelfRegions: boolean;
+    overlapSkinVolume: boolean;
+    overlapSkipSelfTangled: boolean;
+    overlapSplit: number;
+    recoveryPace: number;
+    selfCrossingDetection: boolean;
+    selfStandDown: boolean;
 }
 
 /**
@@ -1737,6 +2134,17 @@ declare class EventQueue {
      */
     drainContactForceEvents(f: (event: TempContactForceEvent) => void): void;
     /**
+     * Applies the given javascript closure on each soft-body tear event of this collector,
+     * then clears the internal tear event buffer.
+     *
+     * The pieces a tear split off are only wrapped once `World.mapNewSoftBodies` (called by
+     * `World.step` after draining) ran; the event itself is only valid inside the closure.
+     *
+     * @param f - JavaScript closure applied to each tear event. The closure must take one
+     *            `SoftBodyTearEvent` argument.
+     */
+    drainSoftBodyTearEvents(f: (event: SoftBodyTearEvent) => void): void;
+    /**
      * Removes all events contained by this collector
      */
     clear(): void;
@@ -1784,7 +2192,7 @@ declare class PhysicsPipeline {
     raw: RawPhysicsPipeline;
     free(): void;
     constructor(raw?: RawPhysicsPipeline);
-    step(gravity: Vector, integrationParameters: IntegrationParameters, islands: IslandManager, broadPhase: BroadPhase, narrowPhase: NarrowPhase, bodies: RigidBodySet, colliders: ColliderSet, impulseJoints: ImpulseJointSet, multibodyJoints: MultibodyJointSet, ccdSolver: CCDSolver, eventQueue?: EventQueue, hooks?: PhysicsHooks): void;
+    step(gravity: Vector, integrationParameters: IntegrationParameters, islands: IslandManager, broadPhase: BroadPhase, narrowPhase: NarrowPhase, bodies: RigidBodySet, colliders: ColliderSet, softBodies: SoftBodySet, impulseJoints: ImpulseJointSet, multibodyJoints: MultibodyJointSet, ccdSolver: CCDSolver, eventQueue?: EventQueue, hooks?: PhysicsHooks): void;
 }
 
 /**
@@ -1850,7 +2258,7 @@ declare class SerializationPipeline {
      * @param impulseJoints - The impulse joints taking part into the simulation.
      * @param multibodyJoints - The multibody joints taking part into the simulation.
      */
-    serializeAll(gravity: Vector, integrationParameters: IntegrationParameters, islands: IslandManager, broadPhase: BroadPhase, narrowPhase: NarrowPhase, bodies: RigidBodySet, colliders: ColliderSet, impulseJoints: ImpulseJointSet, multibodyJoints: MultibodyJointSet): Uint8Array;
+    serializeAll(gravity: Vector, integrationParameters: IntegrationParameters, islands: IslandManager, broadPhase: BroadPhase, narrowPhase: NarrowPhase, bodies: RigidBodySet, colliders: ColliderSet, softBodies: SoftBodySet, impulseJoints: ImpulseJointSet, multibodyJoints: MultibodyJointSet): Uint8Array;
     /**
      * Deserialize the complete physics state from a single byte array.
      *
@@ -1893,7 +2301,7 @@ declare class DebugRenderPipeline {
      */
     free(): void;
     constructor(raw?: RawDebugRenderPipeline);
-    render(bodies: RigidBodySet, colliders: ColliderSet, impulse_joints: ImpulseJointSet, multibody_joints: MultibodyJointSet, narrow_phase: NarrowPhase, filterFlags?: QueryFilterFlags, filterPredicate?: (collider: Collider) => boolean): void;
+    render(bodies: RigidBodySet, colliders: ColliderSet, soft_bodies: SoftBodySet, impulse_joints: ImpulseJointSet, multibody_joints: MultibodyJointSet, narrow_phase: NarrowPhase, filterFlags?: QueryFilterFlags, filterPredicate?: (collider: Collider) => boolean): void;
 }
 
 /**
@@ -1910,11 +2318,11 @@ declare class CharacterCollision {
     toi: number;
     /** The world-space contact point on the collider when the collision happens. */
     witness1: Vector;
-    /** The local-space contact point on the character when the collision happens. */
+    /** The world-space contact point on the character when the collision happens. */
     witness2: Vector;
     /** The world-space outward contact normal on the collider when the collision happens. */
     normal1: Vector;
-    /** The local-space outward contact normal on the character when the collision happens. */
+    /** The world-space outward contact normal on the character when the collision happens. */
     normal2: Vector;
 }
 /**
@@ -2423,6 +2831,7 @@ declare class World {
     colliders: ColliderSet;
     impulseJoints: ImpulseJointSet;
     multibodyJoints: MultibodyJointSet;
+    softBodies: SoftBodySet;
     ccdSolver: CCDSolver;
     physicsPipeline: PhysicsPipeline;
     serializationPipeline: SerializationPipeline;
@@ -2437,7 +2846,7 @@ declare class World {
      * so there is no need to call their `.free()` methods individually.
      */
     free(): void;
-    constructor(gravity: Vector, rawIntegrationParameters?: RawIntegrationParameters, rawIslands?: RawIslandManager, rawBroadPhase?: RawBroadPhase, rawNarrowPhase?: RawNarrowPhase, rawBodies?: RawRigidBodySet, rawColliders?: RawColliderSet, rawImpulseJoints?: RawImpulseJointSet, rawMultibodyJoints?: RawMultibodyJointSet, rawCCDSolver?: RawCCDSolver, rawPhysicsPipeline?: RawPhysicsPipeline, rawSerializationPipeline?: RawSerializationPipeline, rawDebugRenderPipeline?: RawDebugRenderPipeline);
+    constructor(gravity: Vector, rawIntegrationParameters?: RawIntegrationParameters, rawIslands?: RawIslandManager, rawBroadPhase?: RawBroadPhase, rawNarrowPhase?: RawNarrowPhase, rawBodies?: RawRigidBodySet, rawColliders?: RawColliderSet, rawSoftBodies?: RawSoftBodySet, rawImpulseJoints?: RawImpulseJointSet, rawMultibodyJoints?: RawMultibodyJointSet, rawCCDSolver?: RawCCDSolver, rawPhysicsPipeline?: RawPhysicsPipeline, rawSerializationPipeline?: RawSerializationPipeline, rawDebugRenderPipeline?: RawDebugRenderPipeline);
     static fromRaw(raw: RawDeserializedWorld): World;
     /**
      * Takes a snapshot of this world.
@@ -2469,6 +2878,12 @@ declare class World {
      *   events generated by the physics engine.
      */
     step(eventQueue?: EventQueue, hooks?: PhysicsHooks): void;
+    /**
+     * Wraps the soft bodies, rigid-body proxies and colliders the engine created on its own
+     * during the last step (the pieces tears split off), and drops the wrappers of what it
+     * removed. Called by `World.step`.
+     */
+    mapNewSoftBodies(): void;
     /**
      * Update colliders positions after rigid-bodies moved.
      *
@@ -2627,6 +3042,55 @@ declare class World {
      * the copied voxel shape. The source is never mutated, even on cancellation. */
     createColliderFromVoxelEdits(desc: ColliderDesc, source: Collider, removed: Int32Array, added: Int32Array, parent?: RigidBody): Collider;
     /**
+     * Creates a new soft body from the given description, with its hidden root rigid body
+     * and the colliders of its collision meshes.
+     *
+     * @param desc - The description of the soft body to create.
+     */
+    createSoftBody(desc: SoftBodyDesc): SoftBody;
+    /**
+     * Creates a collider holding a soft body's deformable collision mesh (a polyline in 2D or
+     * a triangle mesh in 3D built with the `DEFORMABLE` flag), bound to the cluster whose
+     * proxy is `parent` (see `SoftBody.rootBody` and `SoftBody.clusterProxy`).
+     *
+     * Returns `null` when the binding fails.
+     *
+     * @param desc - The description of the collider; its shape's vertices are given in the
+     *               collider's local frame relative to the proxy.
+     * @param binding - How the mesh's vertices follow the cluster's particles.
+     * @param parent - The cluster proxy the collider is attached to.
+     */
+    createDeformableCollider(desc: ColliderDesc, binding: SoftMeshBinding, parent: RigidBody): Collider | null;
+    /**
+     * Adds a cluster to a soft body: a rigid proxy over the given particles that joints and
+     * colliders can attach to. Returns the cluster's index, or `null` if no particle was
+     * valid.
+     */
+    addSoftBodyCluster(body: SoftBody, particles: Uint32Array | number[]): number | null;
+    /**
+     * Removes a cluster of a soft body, with its proxy, colliders and joints.
+     */
+    removeSoftBodyCluster(body: SoftBody, cluster: number): boolean;
+    /**
+     * Tears a soft body at once along the given edges and through the given cells (indices
+     * into `SoftBody.edges` and `SoftBody.cells`), without removing material. Pieces
+     * disconnected by the tear become soft bodies of their own.
+     *
+     * Returns the tear event (to be freed with `.free()`), or `null` when nothing changed.
+     */
+    tearSoftBody(body: SoftBody, edges: Uint32Array | number[], cells: Uint32Array | number[]): SoftBodyTearEvent | null;
+    /**
+     * Cuts a soft body along a blade: a segment (two points) in 2D, a triangle (three points)
+     * in 3D. Pieces disconnected by the cut become soft bodies of their own.
+     *
+     * Returns the tear event (to be freed with `.free()`), or `null` when nothing changed.
+     */
+    cutSoftBody(body: SoftBody, blade: Vector[]): SoftBodyTearEvent | null;
+    /**
+     * Wakes a soft body and everything it touches up.
+     */
+    wakeUpSoftBody(body: SoftBody, strong: boolean): void;
+    /**
      * Creates a new impulse joint from the given joint descriptor.
      *
      * @param params - The description of the joint to create.
@@ -2669,6 +3133,12 @@ declare class World {
      */
     getMultibodyJoint(handle: MultibodyJointHandle): MultibodyJoint;
     /**
+     * Retrieves a soft body from its handle.
+     *
+     * @param handle - The integer handle of the soft body to retrieve.
+     */
+    getSoftBody(handle: SoftBodyHandle): SoftBody;
+    /**
      * Removes the given rigid-body from this physics world.
      *
      * This will remove this rigid-body as well as all its attached colliders and joints.
@@ -2677,6 +3147,13 @@ declare class World {
      * @param body - The rigid-body to remove.
      */
     removeRigidBody(body: RigidBody): void;
+    /**
+     * Removes the given soft body from this physics world, with its proxies, colliders and
+     * attached joints.
+     *
+     * @param body - The soft body to remove.
+     */
+    removeSoftBody(body: SoftBody): void;
     /**
      * Removes the given collider from this physics world.
      *
@@ -2720,6 +3197,12 @@ declare class World {
      * @param f - The function to apply to each active rigid-body managed by this physics world. Called as `f(collider)`.
      */
     forEachActiveRigidBody(f: (body: RigidBody) => void): void;
+    /**
+     * Applies the given closure to each soft body managed by this physics world.
+     *
+     * @param f(body) - The function to apply to each soft body managed by this physics world.
+     */
+    forEachSoftBody(f: (body: SoftBody) => void): void;
     /**
      * Find the closest intersection between a ray and the physics world.
      *
@@ -2805,6 +3288,10 @@ declare class World {
      * Casts a shape at a constant linear velocity and retrieve the first collider it hits.
      * This is similar to ray-casting except that we are casting a whole shape instead of
      * just a point (the ray origin).
+     *
+     * In the returned hit, `witness1` and `normal1` lie on the hit collider and are expressed in
+     * world-space, while `witness2` and `normal2` lie on the cast shape and are expressed in its
+     * local-space (relative to `shapePos` and `shapeRot`).
      *
      * @param shapePos - The initial position of the shape to cast.
      * @param shapeRot - The initial rotation of the shape to cast.
@@ -3125,7 +3612,13 @@ declare class RayColliderHit {
 }
 
 /**
- * The intersection between a ray and a collider.
+ * The result of a shape-cast between two shapes, returned by the pairwise casts
+ * `Shape.castShape` and `Collider.castShape`.
+ *
+ * The first shape is the one the cast is called on (the shape or collider `this`), and the
+ * second shape is the `shape2` argument. Each witness point and normal is expressed in the
+ * local-space of its own shape, i.e., relative to that shape's pose (it does not depend on
+ * the shape's translation along the cast).
  */
 declare class ShapeCastHit {
     /**
@@ -3133,34 +3626,43 @@ declare class ShapeCastHit {
      */
     time_of_impact: number;
     /**
-     * The local-space contact point on the first shape, at
-     * the time of impact.
+     * The contact point on the first shape at the time of impact, expressed in the
+     * local-space of the first shape.
      */
     witness1: Vector;
     /**
-     * The local-space contact point on the second shape, at
-     * the time of impact.
+     * The contact point on the second shape at the time of impact, expressed in the
+     * local-space of the second shape.
      */
     witness2: Vector;
     /**
-     * The local-space normal on the first shape, at
-     * the time of impact.
+     * The outward normal on the first shape at the time of impact, expressed in the
+     * local-space of the first shape.
      */
     normal1: Vector;
     /**
-     * The local-space normal on the second shape, at
-     * the time of impact.
+     * The outward normal on the second shape at the time of impact, expressed in the
+     * local-space of the second shape.
      */
     normal2: Vector;
     constructor(time_of_impact: number, witness1: Vector, witness2: Vector, normal1: Vector, normal2: Vector);
     static fromBuffer(collider: Collider, buffer: Float32Array, target?: ShapeCastHit): ShapeCastHit;
 }
 /**
- * The intersection between a ray and a collider.
+ * The result of a shape-cast that hit a collider.
+ *
+ * The frames of the witness points and normals depend on the query that returned it:
+ * - `World.castShape` (and `BroadPhase.castShape`): `witness1` and `normal1` lie on the hit
+ *   `collider` and are expressed in world-space; `witness2` and `normal2` lie on the cast
+ *   shape and are expressed in its local-space (relative to its pose, so they do not depend
+ *   on its translation along the cast).
+ * - `Collider.castCollider`: `witness1` and `normal1` lie on the collider the cast is called
+ *   on and are expressed in its local-space; `witness2` and `normal2` lie on the hit
+ *   `collider` (the `collider2` argument) and are expressed in its local-space.
  */
 declare class ColliderShapeCastHit extends ShapeCastHit {
     /**
-     * The handle of the collider hit by the ray.
+     * The collider hit by the shape-cast.
      */
     collider: Collider;
     constructor(collider: Collider, time_of_impact: number, witness1: Vector, witness2: Vector, normal1: Vector, normal2: Vector);
@@ -3668,6 +4170,16 @@ declare class Collider {
      */
     parent(): RigidBody | null;
     /**
+     * The handle of the soft body whose deformable collision mesh this collider holds, if
+     * any.
+     */
+    softBody(): number | null;
+    /**
+     * Does this collider hold a soft body's deformable collision mesh? Its vertices then
+     * follow the soft body's particles: read them back with `SoftBody.meshVertices`.
+     */
+    isDeformable(): boolean;
+    /**
      * The friction coefficient of this collider.
      */
     friction(): number;
@@ -3723,6 +4235,10 @@ declare class Collider {
     /**
      * Computes the smallest time between this and the given shape under translational movement are separated by a distance smaller or equal to distance.
      *
+     * In the returned hit, `witness1` and `normal1` lie on this collider and are expressed in its
+     * local-space, while `witness2` and `normal2` lie on `shape2` and are expressed in its
+     * local-space (relative to `shape2Pos` and `shape2Rot`).
+     *
      * @param collider1Vel - The constant velocity of the current shape to cast (i.e. the cast direction).
      * @param shape2 - The shape to cast against.
      * @param shape2Pos - The position of the second shape.
@@ -3741,6 +4257,10 @@ declare class Collider {
     castShape(collider1Vel: Vector, shape2: Shape, shape2Pos: Vector, shape2Rot: Rotation, shape2Vel: Vector, targetDistance: number, maxToi: number, stopAtPenetration: boolean, target?: ShapeCastHit): ShapeCastHit | null;
     /**
      * Computes the smallest time between this and the given collider under translational movement are separated by a distance smaller or equal to distance.
+     *
+     * In the returned hit, `collider` is `collider2`; `witness1` and `normal1` lie on this collider
+     * and are expressed in its local-space, while `witness2` and `normal2` lie on `collider2` and
+     * are expressed in its local-space.
      *
      * @param collider1Vel - The constant velocity of the current collider to cast (i.e. the cast direction).
      * @param collider2 - The collider to cast against.
@@ -3886,7 +4406,7 @@ declare class ColliderDesc {
      * @param indices - The indices of the polyline's segments. If this is `undefined` or `null`,
      *    the vertices are assumed to describe a line strip.
      */
-    static polyline(vertices: Float32Array, indices?: Uint32Array | null): ColliderDesc;
+    static polyline(vertices: Float32Array, indices?: Uint32Array | null, flags?: PolylineFlags): ColliderDesc;
     /**
      * Creates a new collider descriptor with a shape made of voxels.
      *
@@ -4005,8 +4525,9 @@ declare class ColliderDesc {
      *                 not allowed).
      * @param positions - The array of positions for each shape (relative to the compound's origin).
      * @param rotations - The array of rotations for each shape (relative to the compound's orientation).
+     * @param flags - The compound flags.
      */
-    static compound(shapes: Shape[], positions: Vector[], rotations: Rotation[]): ColliderDesc;
+    static compound(shapes: Shape[], positions: Vector[], rotations: Rotation[], flags?: CompoundFlags): ColliderDesc;
     /**
      * Creates a new collider descriptor with a compound shape automatically created
      * from a convex decomposition of the given triangle mesh (in 3D) or polyline (in 2D).
@@ -4014,10 +4535,11 @@ declare class ColliderDesc {
      * @param vertices - The coordinates of the mesh's vertices.
      * @param indices - The indices of the mesh's triangles (in 3D) or segments (in 2D).
      * @param params - Optional VHACD parameters to control the decomposition.
+     * @param flags - The flags of the resulting compound shape.
      * @returns The collider descriptor, or `null` if the decomposition did not produce
      *          any convex part (e.g. if the input mesh is degenerate).
      */
-    static convexDecomposition(vertices: Float32Array, indices: Uint32Array, params?: VHACDParameters): ColliderDesc | null;
+    static convexDecomposition(vertices: Float32Array, indices: Uint32Array, params?: VHACDParameters, flags?: CompoundFlags): ColliderDesc | null;
     /**
      * Sets the position of the collider to be created relative to the rigid-body it is attached to.
      */
@@ -4231,6 +4753,11 @@ declare abstract class Shape {
     static fromRawShape(rawShape: RawShape): Shape;
     /**
      * Computes the time of impact between two moving shapes.
+     *
+     * In the returned hit, `witness1` and `normal1` lie on this shape and are expressed in its
+     * local-space (relative to `shapePos1` and `shapeRot1`), while `witness2` and `normal2` lie on
+     * `shape2` and are expressed in its local-space (relative to `shapePos2` and `shapeRot2`).
+     *
      * @param shapePos1 - The initial position of this shape.
      * @param shapeRot1 - The rotation of this shape.
      * @param shapeVel1 - The velocity of this shape.
@@ -4319,6 +4846,29 @@ declare enum HeightFieldFlags {
     FIX_INTERNAL_EDGES = 1
 }
 /**
+ * Flags controlling the behavior of a polyline.
+ */
+declare enum PolylineFlags {
+    /**
+     * The polyline is deformable: its vertices may be moved after its creation. Required
+     * for a polyline used as a soft body's collision mesh (see
+     * `World.createDeformableCollider`).
+     */
+    DEFORMABLE = 2
+}
+/**
+ * Flags controlling the behavior of a compound shape.
+ */
+declare enum CompoundFlags {
+    /**
+     * The edges (2D) or faces (3D) where two parts meet are treated as interior to the
+     * union, and contact normals are clamped to the surviving outline. This removes the
+     * ledge a body catches on when it slides across the cut between two parts of a convex
+     * decomposition. Costs a one-off pass over the parts' edges when set.
+     */
+    FIX_INTERNAL_EDGES = 1
+}
+/**
  * Flags controlling the behavior of the triangle mesh creation and of some
  * operations involving triangle meshes.
  */
@@ -4367,7 +4917,18 @@ declare enum TriMeshFlags {
      *
      * /!\ NOT SUPPORTED IN THE 2D VERSION OF RAPIER.
      */
-    FIX_INTERNAL_EDGES = 144
+    FIX_INTERNAL_EDGES = 144,
+    /**
+     * The mesh is deformable: its vertices may be moved after its creation. Required for a
+     * triangle mesh used as a soft body's collision mesh (see
+     * `World.createDeformableCollider`).
+     */
+    DEFORMABLE = 256,
+    /**
+     * Like `FIX_INTERNAL_EDGES`, but a contact coming from the back of a triangle is kept and
+     * its normal is constrained by the internal edges too.
+     */
+    FIX_INTERNAL_EDGES_TWO_SIDED = 656
 }
 /**
  * A shape that is a sphere in 3D and a circle in 2D.
@@ -4558,13 +5119,18 @@ declare class Polyline extends Shape {
      */
     indices: Uint32Array;
     /**
+     * The polyline flags.
+     */
+    flags: PolylineFlags;
+    /**
      * Creates a new polyline shape.
      *
      * @param vertices - The coordinates of the polyline's vertices.
      * @param indices - The indices of the polyline's segments. If this is `null` or not provided, then
      *    the vertices are assumed to form a line strip.
+     * @param flags - The polyline flags.
      */
-    constructor(vertices: Float32Array, indices?: Uint32Array);
+    constructor(vertices: Float32Array, indices?: Uint32Array, flags?: PolylineFlags);
     intoRaw(): RawShape;
 }
 /**
@@ -4617,6 +5183,10 @@ declare class Compound extends Shape {
      */
     rotations: Rotation[];
     /**
+     * The compound flags.
+     */
+    flags: CompoundFlags;
+    /**
      * Creates a new compound shape.
      *
      * @param shapes - The array of shapes composing this compound. Must not be empty,
@@ -4624,8 +5194,9 @@ declare class Compound extends Shape {
      *                 are not allowed).
      * @param positions - The array of positions for each shape.
      * @param rotations - The array of rotations for each shape.
+     * @param flags - The compound flags.
      */
-    constructor(shapes: Shape[], positions: Vector[], rotations: Rotation[]);
+    constructor(shapes: Shape[], positions: Vector[], rotations: Rotation[], flags?: CompoundFlags);
     /**
      * Reconstructs a compound shape from its raw representation.
      *
@@ -4888,13 +5459,39 @@ declare class ColliderSet {
         added: Int32Array;
     }): Collider;
     /**
+     * Creates a collider holding a soft body's deformable collision mesh: a polyline (2D) or a
+     * triangle mesh (3D) built with the `DEFORMABLE` flag, whose vertices follow the cluster
+     * of the parent proxy through `binding`.
+     *
+     * Returns `null` when the binding fails: the parent is not a live cluster proxy, the shape
+     * is not a deformable mesh, or a vertex could not be bound.
+     *
+     * @param bodies - The set of bodies where the parent proxy can be found.
+     * @param softBodies - The set of soft bodies owning the cluster.
+     * @param desc - The collider's description.
+     * @param binding - How the mesh follows the cluster.
+     * @param parentHandle - The handle of the cluster proxy (see `SoftBody.rootBody`,
+     *                       `SoftBody.clusterProxy`).
+     */
+    createDeformableCollider(bodies: RigidBodySet, softBodies: SoftBodySet, desc: ColliderDesc, binding: SoftMeshBinding, parentHandle: RigidBodyHandle): Collider | null;
+    /**
+     * Wraps the colliders the engine created on its own (the deformable collision meshes of
+     * soft bodies) that have no JavaScript wrapper yet.
+     */
+    mapNewColliders(bodies: RigidBodySet): void;
+    /**
+     * Drops the wrappers of the colliders the engine removed on its own (the colliders of
+     * removed soft bodies and clusters).
+     */
+    unmapRemovedColliders(): void;
+    /**
      * Remove a collider from this set.
      *
      * @param handle - The integer handle of the collider to remove.
      * @param bodies - The set of rigid-body containing the rigid-body the collider is attached to.
      * @param wakeUp - If `true`, the rigid-body the removed collider is attached to will be woken-up automatically.
      */
-    remove(handle: ColliderHandle, islands: IslandManager, bodies: RigidBodySet, wakeUp: boolean): void;
+    remove(handle: ColliderHandle, islands: IslandManager, bodies: RigidBodySet, softBodies: SoftBodySet, wakeUp: boolean): void;
     /**
      * Internal function, do not call directly.
      * @param handle
@@ -5182,6 +5779,10 @@ declare class BroadPhase {
      * This is similar to ray-casting except that we are casting a whole shape instead of
      * just a point (the ray origin).
      *
+     * In the returned hit, `witness1` and `normal1` lie on the hit collider and are expressed in
+     * world-space, while `witness2` and `normal2` lie on the cast shape and are expressed in its
+     * local-space (relative to `shapePos` and `shapeRot`).
+     *
      * @param colliders - The set of colliders taking part in this pipeline.
      * @param shapePos - The initial position of the shape to cast.
      * @param shapeRot - The initial rotation of the shape to cast.
@@ -5256,7 +5857,13 @@ declare enum RigidBodyType {
      * cannot be pushed by anything. In other words, the trajectory of a kinematic body can only be
      * modified by the user and is independent from any contact or joint it is involved in.
      */
-    KinematicVelocityBased = 3
+    KinematicVelocityBased = 3,
+    /**
+     * A `RigidBodyType::SoftFrame` body is the proxy of a soft-body cluster: it stands for the
+     * cluster in joints and islands, holds its colliders, and is moved by the cluster's
+     * particles. Its velocity and mass properties come from the cluster.
+     */
+    SoftFrame = 4
 }
 /**
  * A rigid-body.
@@ -5345,6 +5952,28 @@ declare class RigidBody {
      * through contacts or joints.
      */
     additionalSolverIterations(): number;
+    /**
+     * The additional number of internal PGS iterations run per substep for the island
+     * component containing this rigid-body (default: `0`).
+     */
+    additionalPgsIterations(): number;
+    /**
+     * Sets the additional number of internal PGS iterations run per substep for the island
+     * component containing this rigid-body; the component runs the largest request.
+     */
+    setAdditionalPgsIterations(iterations: number): void;
+    /**
+     * Is this rigid-body the proxy of a soft-body cluster?
+     */
+    isSoftFrame(): boolean;
+    /**
+     * The handle of the soft body this rigid-body is a cluster proxy of, if any.
+     */
+    softBody(): number | null;
+    /**
+     * The index of the cluster this proxy stands for in its soft body, if any.
+     */
+    softCluster(): number | null;
     /**
      * Sets the number of additional solver iterations that will be run for this
      * rigid-body and everything that interacts with it directly or indirectly
@@ -5806,6 +6435,7 @@ declare class RigidBodyDesc {
     softCcdPrediction: number;
     dominanceGroup: number;
     additionalSolverIterations: number;
+    additionalPgsIterations: number;
     userData?: unknown;
     constructor(status: RigidBodyType);
     /**
@@ -5861,6 +6491,13 @@ declare class RigidBodyDesc {
      * @param iters - The new number of additional solver iterations (default: 0).
      */
     setAdditionalSolverIterations(iters: number): RigidBodyDesc;
+    /**
+     * Sets the additional number of internal PGS iterations run per substep for the island
+     * component of this rigid-body (default: `0`).
+     *
+     * The component runs the largest request of its bodies; soft bodies ask for three.
+     */
+    setAdditionalPgsIterations(iters: number): RigidBodyDesc;
     /**
      * Sets whether the created rigid-body will be enabled or disabled.
      * @param enabled − If set to `false` the rigid-body will be disabled at creation.
@@ -6424,6 +7061,11 @@ declare class ImpulseJointSet {
      */
     unmap(handle: ImpulseJointHandle): void;
     /**
+     * Drops the wrappers of the joints the engine removed on its own (the joints of removed
+     * soft bodies and clusters).
+     */
+    unmapRemovedJoints(): void;
+    /**
      * The number of joints on this set.
      */
     len(): number;
@@ -6533,6 +7175,11 @@ declare class MultibodyJointSet {
      */
     unmap(handle: MultibodyJointHandle): void;
     /**
+     * Drops the wrappers of the joints the engine removed on its own (the joints of removed
+     * soft bodies and clusters).
+     */
+    unmapRemovedJoints(): void;
+    /**
      * The number of joints on this set.
      */
     len(): number;
@@ -6594,6 +7241,1304 @@ declare class IslandManager {
 }
 
 /**
+ * The integer identifier of a soft body added to a `SoftBodySet`.
+ */
+type SoftBodyHandle = number;
+/**
+ * The constitutive model of a soft body's cells (triangles in 2D, tetrahedra in 3D).
+ */
+declare enum SoftBodyCellModel {
+    /**
+     * Per-cell area/volume preservation constraints (the cell's shape is held by its edges).
+     */
+    Volume = 0,
+    /**
+     * Corotational linear elasticity: a linear material in the cell's rotated frame.
+     */
+    Corotational = 1,
+    /**
+     * Neo-Hookean hyperelasticity, which resists inversion and large compressions.
+     */
+    NeoHookean = 2
+}
+/**
+ * Which strains make a soft body's edge rest lengths flow plastically.
+ */
+declare enum SoftEdgePlasticFlow {
+    Both = 0,
+    Compression = 1,
+    Tension = 2
+}
+/**
+ * Which solver holds the cells of a soft body together.
+ */
+declare enum SoftBodySolver {
+    /**
+     * Every element of the lattice becomes a constraint, solved with the contacts and the
+     * joints of the scene.
+     */
+    Constraints = 0,
+    /**
+     * The elasticity of the whole body is assembled into one linear system, solved at each
+     * substep; the stiffness of the body no longer depends on the iteration count. Needs cells.
+     */
+    Fem = 1
+}
+/**
+ * What the per-point constraints of the features an intersection-volume constraint acts on do.
+ */
+declare enum SoftPatchConstraints {
+    /**
+     * Keep them as they are (they may fight the volume constraint).
+     */
+    Keep = 0,
+    /**
+     * Stand them down: the volume constraint alone acts on those features.
+     */
+    StandDown = 1,
+    /**
+     * Keep them, but along the volume constraint's normal, so they push the way it does.
+     */
+    AlongNormal = 2
+}
+/**
+ * The tangle detection and recovery settings shared by every soft body of a world.
+ *
+ * A plain JavaScript object; read it from `IntegrationParameters.softBodiesRecovery` and
+ * assign it back to apply it. Every mechanism switches off individually.
+ */
+declare class SoftRecoverySettings {
+    /**
+     * Raise the speculative contact margin from velocities authored between steps, so a fast fresh body does not tunnel (default: `true`).
+     */
+    authoredVelocityMargin: boolean;
+    /**
+     * Give the edge-vs-edge pass a speculative reach, so bodies crossing corner-first collide; on, those constraints leave pressed 3D piles crossed (default: `false`).
+     */
+    edgeSpeculation: boolean;
+    /**
+     * Detect inverted cells (material locally inside out) at each step; feeds the self stand-down (default: `true`).
+     */
+    invertedCellDetection: boolean;
+    /**
+     * Detect surface self-crossings at each step; feeds the self stand-down (default: `true`).
+     */
+    selfCrossingDetection: boolean;
+    /**
+     * Skip the self-crossing sweep while the surface could not have moved far enough to cross itself (default: `true`).
+     */
+    detectionMotionGating: boolean;
+    /**
+     * Detect boundary crossings between pairs of soft surfaces (default: `true`).
+     */
+    crossBodyDetection: boolean;
+    /**
+     * Self contacts of tangled features stand down, so the elasticity resolves the tangle instead of freezing it (default: `true`).
+     */
+    selfStandDown: boolean;
+    /**
+     * A vertex constraint touching a boundary crossing between two surfaces may only expel, never hold (default: `true`).
+     */
+    crossBodyExpelGate: boolean;
+    /**
+     * Edge constraints touching a cross-body boundary crossing stand down (default: `true`).
+     */
+    edgeStandDown: boolean;
+    /**
+     * Constraints on crossing-flagged features repel instead of standing down (default: `false`).
+     */
+    crossingRepulsion: boolean;
+    /**
+     * Guide the crossing repulsion by the pair's volume normal rather than the pierced element's plane normal; closed pairs only (default: `false`).
+     */
+    crossingRepulsionGuide: boolean;
+    /**
+     * Guide the self-crossing repulsion by the fold's volume normal; closed meshes only (default: `false`).
+     */
+    crossingRepulsionSelfGuide: boolean;
+    /**
+     * Intersection-volume contact for closed surfaces: one coupled constraint per overlapping pair, corrected by the intersection volume (default: `true`).
+     */
+    overlapConstraints: boolean;
+    /**
+     * Overlap constraints against rigid colliders too (default: `true`).
+     */
+    overlapRigid: boolean;
+    /**
+     * A self-crossed mesh takes no pair constraint, its volume gradient pointing the wrong way there (default: `true`).
+     */
+    overlapSkipSelfTangled: boolean;
+    /**
+     * The 3D closed-closed edge constraints stand down on a pair an overlap constraint owns (default: `true`).
+     */
+    overlapEdgeStandDown: boolean;
+    /**
+     * Measure the intersection volume on the contact skins instead of the geometric surfaces (default: `false`).
+     */
+    overlapSkinVolume: boolean;
+    /**
+     * Volume constraints on a body's self-overlaps between distinct surface regions; closed meshes only (default: `false`).
+     */
+    overlapSelfRegions: boolean;
+    /**
+     * Push along each constraint's normal instead of the volume gradients, so the whole patch separates along one axis (default: `true`).
+     */
+    overlapNormalPush: boolean;
+    /**
+     * Split each pair's patch into a grid of cells, each with its own constraint, so the pressure varies across the patch (default: `false`).
+     */
+    overlapMultiVolume: boolean;
+    /**
+     * Material recovery pace, in length units per second: the corrective rate allowed to deep recovery, demoted intruders and untangling pulls (default: `0.5`).
+     */
+    recoveryPace: number;
+    /**
+     * Bound on the velocity change the coupled constraint may hand any side per step, in multiples of `recoveryPace` (default: `1.0`).
+     */
+    overlapConstraintPace: number;
+    /**
+     * The skin overlap kept at rest, as a fraction of the pair's skins (default: `0.0`).
+     */
+    overlapKeptDepth: number;
+    /**
+     * Relative drop of the overlap estimate that counts as progress for `overlapPatience` (default: `0.02`).
+     */
+    overlapProgressMargin: number;
+    /**
+     * Cells per tangent axis of the multi-volume grid (default: `3`).
+     */
+    overlapSplit: number;
+    /**
+     * Steps without progress of a pair's volume estimate before its positional correction stands down (default: `240`).
+     */
+    overlapPatience: number;
+    /**
+     * What the per-point constraints of the features inside a volume constraint's patch do
+     * (default: `AlongNormal`).
+     */
+    overlapPatchConstraints: SoftPatchConstraints;
+    constructor();
+    /** @internal */
+    static fromRaw(raw: RawSoftRecoverySettings): SoftRecoverySettings;
+    /** @internal */
+    private static copyFromRaw;
+    /** @internal */
+    intoRaw(): RawSoftRecoverySettings;
+}
+/**
+ * How the vertices of a deformable collider follow the particles of its cluster.
+ */
+declare enum SoftMeshBindingMode {
+    /**
+     * Vertex `i` of the mesh follows the `i`-th particle of the binding's particle list.
+     */
+    Direct = 0,
+    /**
+     * Every vertex follows the particle of the cluster closest to it.
+     */
+    DirectByPosition = 1,
+    /**
+     * Every vertex is embedded in the cell of the cluster holding it (cage simulation).
+     */
+    Skinned = 2
+}
+/**
+ * Describes how a deformable collider is bound to the cluster of a soft body.
+ */
+declare class SoftMeshBinding {
+    mode: SoftMeshBindingMode;
+    /**
+     * For `SoftMeshBindingMode.Direct`: the particle followed by each vertex of the mesh.
+     */
+    particles: Uint32Array;
+    /**
+     * For `SoftMeshBindingMode.DirectByPosition`: the largest distance between a vertex and
+     * the particle it follows.
+     */
+    eps: number;
+    /**
+     * Whether the mesh collides with itself.
+     */
+    selfContacts: boolean;
+    constructor(mode: SoftMeshBindingMode);
+    /**
+     * Binds vertex `i` of the mesh to `particles[i]`, which must belong to the cluster.
+     */
+    static direct(particles: Uint32Array | number[]): SoftMeshBinding;
+    /**
+     * Binds every vertex to the particle of the cluster closest to it, within `eps`.
+     */
+    static directByPosition(eps: number): SoftMeshBinding;
+    /**
+     * Binds every vertex to the cell of the cluster holding it (cage simulation).
+     */
+    static skinned(): SoftMeshBinding;
+    /**
+     * Enables collisions of this mesh with itself.
+     */
+    setSelfContacts(enabled: boolean): SoftMeshBinding;
+    /** @internal */
+    rawMode(): RawSoftMeshBindingMode;
+}
+/**
+ * Spring coefficients of an elastic constraint: a natural frequency (Hz) and a damping ratio.
+ */
+interface SpringCoefficients {
+    naturalFrequency: number;
+    dampingRatio: number;
+}
+/**
+ * The material of a soft body: the softness of its constraints, its elasticity, plasticity
+ * and tearing thresholds.
+ *
+ * A material is a plain JavaScript object; pass it to `SoftBodyDesc.setMaterial` or
+ * `SoftBody.setMaterial` to apply it.
+ */
+declare class SoftBodyMaterial {
+    /**
+     * Softness of the structural edges.
+     */
+    edgeSoftness: SpringCoefficients;
+    /**
+     * Softness of the bending constraints (bend edges and dihedrals).
+     */
+    bendSoftness: SpringCoefficients;
+    /**
+     * Softness of the area/volume preservation constraints.
+     */
+    volumeSoftness: SpringCoefficients;
+    /**
+     * Softness of the shape-matching constraints.
+     */
+    shapeMatchingSoftness: SpringCoefficients;
+    /**
+     * Young's modulus of the elastic cells (Corotational and NeoHookean cell models).
+     */
+    youngModulus: number;
+    /**
+     * Poisson's ratio of the elastic cells.
+     */
+    poissonRatio: number;
+    /**
+     * Damping ratio of the elastic cells.
+     */
+    elasticDampingRatio: number;
+    /**
+     * Strain beyond which the rest shape of an elastic cell flows (`0` disables plasticity).
+     */
+    plasticYield: number;
+    /**
+     * Rate (per second) at which an elastic cell's rest shape follows its deformation past the
+     * yield.
+     */
+    plasticCreep: number;
+    /**
+     * Largest accumulated plastic deformation of an elastic cell.
+     */
+    plasticMax: number;
+    /**
+     * Damping of the deformation velocity of the elastic cells.
+     */
+    deformationDamping: number;
+    /**
+     * Strain beyond which the rest length of an edge flows (`0` disables edge plasticity).
+     */
+    edgePlasticYield: number;
+    /**
+     * Rate (per second) at which an edge's rest length follows its stretch past the yield.
+     */
+    edgePlasticCreep: number;
+    /**
+     * Largest relative change of an edge's rest length.
+     */
+    edgePlasticMax: number;
+    /**
+     * Which strains make the edge rest lengths flow.
+     */
+    edgePlasticFlow: SoftEdgePlasticFlow;
+    /**
+     * Strain beyond which an element tears, or `null` for no strain-based tearing.
+     */
+    tearStrain: number | null;
+    /**
+     * Force beyond which an element tears, or `null` for no force-based tearing.
+     */
+    tearForce: number | null;
+    /**
+     * Time constant (seconds) of the smoothing applied to the load before comparing it to
+     * `tearForce`.
+     */
+    tearSmoothing: number;
+    /**
+     * Multiplier of the tear thresholds for the interior elements (relative to the surface).
+     */
+    interiorStrength: number;
+    /**
+     * Largest number of elements torn per step.
+     */
+    maxTearsPerStep: number;
+    /**
+     * Smallest piece (in elements) a tear may split off, or `null` for the default.
+     */
+    minPiece: number | null;
+    constructor();
+    /**
+     * A material whose edge, bend, volume and shape-matching softness all take the same value.
+     */
+    static uniform(naturalFrequency: number, dampingRatio: number): SoftBodyMaterial;
+    /** @internal */
+    static fromRaw(raw: RawSoftBodyMaterial): SoftBodyMaterial;
+    /** @internal */
+    private static copyFromRaw;
+    /** @internal */
+    intoRaw(): RawSoftBodyMaterial;
+}
+/**
+ * A soft body: particles linked by elastic constraints (edges, bending constraints and
+ * cells), simulated together with the rigid bodies, contacts and joints of the world.
+ *
+ * A soft body lives in a `SoftBodySet` and is referenced by its integer `handle`. Its hidden
+ * root rigid body (`rootBody()`) stands for the whole body in joints and islands; its clusters
+ * add more rigid-body proxies that joints and colliders can attach to.
+ */
+declare class SoftBody {
+    private rawSet;
+    private bodies;
+    private colliders;
+    readonly handle: SoftBodyHandle;
+    /**
+     * An arbitrary user-defined object associated with this soft body.
+     */
+    userData?: unknown;
+    constructor(rawSet: RawSoftBodySet, bodies: RigidBodySet, colliders: ColliderSet, handle: SoftBodyHandle);
+    /** @internal */
+    finalizeDeserialization(bodies: RigidBodySet, colliders: ColliderSet): void;
+    /**
+     * Checks if this soft body is still valid (i.e. that it has not been deleted from the
+     * soft-body set yet).
+     */
+    isValid(): boolean;
+    /**
+     * A counter incremented by every change of the body's topology (tears, cuts, splits).
+     */
+    topologyVersion(): number;
+    /**
+     * The number of particles of this soft body.
+     */
+    numParticles(): number;
+    /**
+     * The world-space position of the `i`-th particle.
+     */
+    particlePosition(i: number, target?: Vector): Vector;
+    /**
+     * The world-space positions of every particle, flattened (two or three floats per
+     * particle).
+     */
+    particlePositions(): Float32Array;
+    /**
+     * The velocity of the `i`-th particle.
+     */
+    particleVelocity(i: number, target?: Vector): Vector;
+    /**
+     * The velocities of every particle, flattened (two or three floats per particle).
+     */
+    particleVelocities(): Float32Array;
+    /**
+     * The rest position of the `i`-th particle (the position its constraints hold it at).
+     */
+    particleRestPosition(i: number, target?: Vector): Vector;
+    /**
+     * The mass of the `i`-th particle.
+     */
+    particleMass(i: number): number;
+    /**
+     * Is the `i`-th particle pinned (held in place)?
+     */
+    isParticlePinned(i: number): boolean;
+    /**
+     * Does the `i`-th particle lie on the body's surface?
+     */
+    isParticleOnSurface(i: number): boolean;
+    /**
+     * Has an element of the `i`-th particle torn?
+     */
+    isParticleDamaged(i: number): boolean;
+    /**
+     * Sets the world-space position of the `i`-th particle.
+     */
+    setParticlePosition(i: number, position: Vector): void;
+    /**
+     * Sets the velocity of the `i`-th particle.
+     */
+    setParticleVelocity(i: number, velocity: Vector): void;
+    /**
+     * Moves the pinned `i`-th particle to `position` over the next step, like a
+     * position-based kinematic body (it pushes what it meets), then holds it there.
+     * Ignored for a free particle.
+     */
+    setParticleKinematicTarget(i: number, position: Vector): void;
+    /**
+     * Pins (or releases) the `i`-th particle.
+     */
+    setParticlePinned(i: number, pinned: boolean): void;
+    /**
+     * Attaches the `i`-th particle to a rigid body, at the particle's current position.
+     */
+    attachParticle(i: number, body: RigidBody): void;
+    /**
+     * Detaches the `i`-th particle from the rigid body it was attached to.
+     *
+     * Returns `false` if the particle was not attached.
+     */
+    detachParticle(i: number): boolean;
+    /**
+     * The number of particles attached to rigid bodies.
+     */
+    numAttachments(): number;
+    /**
+     * The particle of the `i`-th attachment.
+     */
+    attachmentParticle(i: number): number;
+    /**
+     * The rigid body of the `i`-th attachment.
+     */
+    attachmentBody(i: number): RigidBody;
+    /**
+     * The number of edges (structural and bending) of this soft body.
+     */
+    numEdges(): number;
+    /**
+     * The particle pairs of every edge, flattened (two indices per edge).
+     */
+    edges(): Uint32Array;
+    /**
+     * The rest length of the `i`-th edge.
+     */
+    edgeRestLength(i: number): number;
+    /**
+     * Is the `i`-th edge a bending edge (rather than a structural one)?
+     */
+    isEdgeBend(i: number): boolean;
+    /**
+     * The impulse applied by the `i`-th edge during the last step.
+     */
+    edgeImpulse(i: number): number;
+    /**
+     * The load of the `i`-th edge relative to its tear threshold (`1` tears it).
+     */
+    edgeStress(i: number): number;
+    /**
+     * The relative change of the `i`-th edge's rest length due to plastic flow.
+     */
+    edgePlasticStrain(i: number): number;
+    /**
+     * The multiplier of the tear thresholds of the `i`-th edge.
+     */
+    edgeTearResistance(i: number): number;
+    /**
+     * The number of cells (triangles in 2D, tetrahedra in 3D) of this soft body.
+     */
+    numCells(): number;
+    /**
+     * The particles of every cell, flattened (three indices per cell in 2D, four in 3D).
+     */
+    cells(): Uint32Array;
+    /**
+     * The rest area/volume of the `i`-th cell.
+     */
+    cellRestVolume(i: number): number;
+    /**
+     * The load of the `i`-th cell relative to its tear threshold (`1` tears it).
+     */
+    cellStress(i: number): number;
+    /**
+     * The stiffness multiplier of the `i`-th cell.
+     */
+    cellStiffnessScale(i: number): number;
+    /**
+     * The multiplier of the tear thresholds of the `i`-th cell.
+     */
+    cellTearResistance(i: number): number;
+    /**
+     * The number of dihedral bending constraints of this soft body.
+     */
+    numDihedrals(): number;
+    /**
+     * The particles of every dihedral, flattened (four indices per dihedral: the shared edge,
+     * then the two opposite vertices).
+     */
+    dihedrals(): Uint32Array;
+    /**
+     * The rest angle of the `i`-th dihedral.
+     */
+    dihedralRestAngle(i: number): number;
+    /**
+     * The boundary elements of this soft body (segments in 2D, triangles in 3D), flattened
+     * (two or three particle indices per element), oriented outward.
+     */
+    boundary(): Uint32Array;
+    /**
+     * A copy of this soft body's material.
+     */
+    material(): SoftBodyMaterial;
+    /**
+     * Replaces this soft body's material.
+     */
+    setMaterial(material: SoftBodyMaterial): void;
+    /**
+     * The constitutive model of this soft body's cells.
+     */
+    cellModel(): SoftBodyCellModel;
+    /**
+     * The solver holding the cells of this soft body together.
+     */
+    solver(): SoftBodySolver;
+    /**
+     * Sets the solver holding the cells of this soft body together.
+     */
+    setSolver(solver: SoftBodySolver): void;
+    /**
+     * Is the global area/volume preservation of this soft body enabled?
+     */
+    volumePreservationEnabled(): boolean;
+    /**
+     * Enables or disables the global area/volume preservation of this soft body.
+     */
+    enableVolumePreservation(enabled: boolean): void;
+    /**
+     * The rest area/volume enclosed by this soft body's closed surfaces.
+     */
+    restVolume(): number;
+    /**
+     * The current area/volume enclosed by this soft body's closed surfaces.
+     */
+    volume(): number;
+    /**
+     * The target volume multiplier of the volume preservation (`> 1` inflates the body).
+     */
+    volumeFactor(): number;
+    /**
+     * Sets the target volume multiplier of the volume preservation (`> 1` inflates the body).
+     */
+    setVolumeFactor(factor: number): void;
+    /**
+     * The thickness of this soft body's particles.
+     */
+    particleRadius(): number;
+    /**
+     * Forgets every plastic deformation: the rest shapes return to their initial values.
+     */
+    resetPlasticity(): void;
+    /**
+     * The hidden rigid body standing for this soft body in joints and islands.
+     */
+    rootBody(): RigidBody;
+    /**
+     * The soft body this one was split off from by a tear, if any.
+     */
+    origin(): SoftBodyHandle | null;
+    /**
+     * The handles of the soft bodies that tears split off from this one.
+     */
+    pieces(): SoftBodyHandle[];
+    /**
+     * The center of mass of this soft body's particles.
+     */
+    centerOfMass(target?: Vector): Vector;
+    /**
+     * The total mass of this soft body's particles.
+     */
+    mass(): number;
+    /**
+     * Is this soft body sleeping?
+     */
+    isSleeping(): boolean;
+    /**
+     * Wakes this soft body up.
+     */
+    wakeUp(): void;
+    /**
+     * Is this soft body enabled (simulated)?
+     */
+    isEnabled(): boolean;
+    /**
+     * Enables or disables this soft body.
+     */
+    setEnabled(enabled: boolean): void;
+    /**
+     * Sets the extra internal PGS iterations run per substep for this soft body and
+     * everything it touches.
+     */
+    setAdditionalPgsIterations(iterations: number): void;
+    /**
+     * The linear damping of this soft body's particles.
+     */
+    linearDamping(): number;
+    /**
+     * The gravity scale of this soft body's particles.
+     */
+    gravityScale(): number;
+    /**
+     * Adds a force to every particle of this soft body (spread by mass).
+     */
+    addForce(force: Vector, wakeUp: boolean): void;
+    /**
+     * Adds a force to the `i`-th particle of this soft body.
+     */
+    addParticleForce(i: number, force: Vector, wakeUp: boolean): void;
+    /**
+     * Resets the user forces applied to this soft body's particles.
+     */
+    resetForces(wakeUp: boolean): void;
+    /**
+     * Applies an impulse to every particle of this soft body (spread by mass).
+     */
+    applyImpulse(impulse: Vector, wakeUp: boolean): void;
+    /**
+     * Applies an impulse to the `i`-th particle of this soft body.
+     */
+    applyParticleImpulse(i: number, impulse: Vector, wakeUp: boolean): void;
+    /**
+     * Applies an impulse to the particles within `falloffRadius` of `point`, scaled down
+     * linearly with their distance to it (`falloffRadius <= 0` applies it to every particle).
+     */
+    applyImpulseAtPoint(impulse: Vector, point: Vector, falloffRadius: number, wakeUp: boolean): void;
+    /**
+     * Applies an impulse of the given magnitude pushing the particles away from `center`
+     * (a blast), scaled down linearly up to `falloffRadius`.
+     */
+    applyRadialImpulse(center: Vector, magnitude: number, falloffRadius: number, wakeUp: boolean): void;
+    /**
+     * Requests the `i`-th edge to tear at the end of the next step.
+     */
+    tearEdge(i: number): void;
+    /**
+     * Requests the `i`-th cell to tear at the end of the next step.
+     */
+    tearCell(i: number): void;
+    /**
+     * Are there tears requested for the next step?
+     */
+    hasPendingTears(): boolean;
+    /**
+     * The number of cluster slots of this soft body (some may have been removed: see
+     * `isClusterLive`).
+     */
+    numClusters(): number;
+    /**
+     * Does the `i`-th cluster still exist?
+     */
+    isClusterLive(i: number): boolean;
+    /**
+     * The rigid body standing for the `i`-th cluster: joints and colliders attach to it.
+     */
+    clusterProxy(i: number): RigidBody | null;
+    /**
+     * The particles of the `i`-th cluster.
+     */
+    clusterParticles(i: number): Uint32Array;
+    /**
+     * Does the `i`-th cluster hold its shape by shape matching?
+     */
+    clusterShapeMatchingEnabled(i: number): boolean;
+    /**
+     * Enables or disables shape matching on the `i`-th cluster.
+     */
+    enableClusterShapeMatching(i: number, enabled: boolean): void;
+    /**
+     * Scales the stiffness of the elements of the `i`-th cluster.
+     */
+    setClusterStiffnessScale(i: number, scale: number): void;
+    /**
+     * Overrides the softness of the edges of the `i`-th cluster (`null` restores the
+     * material's).
+     */
+    setClusterEdgeSoftness(i: number, softness: SpringCoefficients | null): void;
+    /**
+     * Scales the tear thresholds of the elements of the `i`-th cluster.
+     */
+    setClusterTearResistance(i: number, resistance: number): void;
+    /**
+     * Pins (or releases) every particle of the `i`-th cluster.
+     */
+    setClusterPinned(i: number, pinned: boolean): void;
+    /**
+     * Moves the `i`-th cluster rigidly to the given pose over the next step.
+     */
+    setClusterKinematicTarget(i: number, translation: Vector, rotation: Rotation): void;
+    /**
+     * The number of collision meshes held by this soft body's clusters (its own deformable
+     * surface included).
+     */
+    numMeshes(): number;
+    /**
+     * The cluster holding the `i`-th collision mesh.
+     */
+    meshCluster(i: number): number | null;
+    /**
+     * The collider holding the `i`-th collision mesh.
+     */
+    meshCollider(i: number): Collider | null;
+    /**
+     * Is the `i`-th collision mesh skinned (embedded in the cells) rather than bound
+     * vertex-to-particle?
+     */
+    isMeshSkinned(i: number): boolean;
+    /**
+     * Does the `i`-th collision mesh collide?
+     */
+    meshCollisionEnabled(i: number): boolean;
+    /**
+     * Does the shape of the `i`-th collision mesh carry the `ORIENTED` flag (see
+     * `SoftBodyDesc.setOriented`)?
+     */
+    isMeshOriented(i: number): boolean;
+    /**
+     * The world-space vertex positions of the `i`-th collision mesh, flattened.
+     */
+    meshVertices(i: number): Float32Array;
+    /**
+     * The elements of the `i`-th collision mesh, flattened (two vertex indices per segment in
+     * 2D, three per triangle in 3D).
+     */
+    meshIndices(i: number): Uint32Array;
+    /**
+     * The index of the collision mesh held by a deformable collider of this soft body.
+     */
+    meshOfCollider(collider: Collider): number | null;
+}
+/**
+ * The description of a soft body to create.
+ *
+ * Start from one of the generators (`SoftBodyDesc.rope`, `cloth`, `cuboid`, `sphere`,
+ * `trimesh`, `volumetric` in 3D; `rope`, `polygon`, `disk`, `grid`, `polyline`, `volumetric`
+ * in 2D) or from raw particle positions, then tune it with the chainable setters. The
+ * description holds no WASM memory: it is applied when the soft body is created.
+ */
+declare class SoftBodyDesc {
+    private generator;
+    private setters;
+    /**
+     * The material of the soft body, or `null` to keep the default one (with `softness`
+     * applied on top when set).
+     */
+    material: SoftBodyMaterial | null;
+    /**
+     * A uniform softness applied to every constraint of the material, or `null`.
+     */
+    softness: SpringCoefficients | null;
+    /**
+     * The uniform mass of the particles (ignored when `masses` is set).
+     */
+    particleMass: number;
+    /**
+     * The total mass of the body, spread over its particles, or `null` to use `particleMass`.
+     */
+    mass: number | null;
+    /**
+     * Per-particle masses, or `null` for uniform masses.
+     */
+    masses: Float32Array | null;
+    /**
+     * The indices of the pinned particles.
+     */
+    pinnedParticles: Uint32Array;
+    /**
+     * The constitutive model of the cells.
+     */
+    cellModel: SoftBodyCellModel;
+    /**
+     * The solver holding the cells together.
+     */
+    solver: SoftBodySolver;
+    /**
+     * Whether the area/volume enclosed by the body's closed surfaces is preserved (`null`:
+     * what the generator chose, off for raw positions).
+     */
+    volumePreservation: boolean | null;
+    /**
+     * The target volume multiplier of the volume preservation (`> 1` inflates the body).
+     */
+    volumeFactor: number;
+    /**
+     * Whether shape matching holds the body's shape (`null`: what the generator chose, off for
+     * raw positions).
+     */
+    shapeMatching: boolean | null;
+    /**
+     * Whether the body's surface collides with itself.
+     */
+    selfContacts: boolean;
+    /**
+     * Whether the shape of the body's collision surface is built with the `ORIENTED` flag
+     * (`null`: whenever the surface is closed).
+     */
+    oriented: boolean | null;
+    /**
+     * The thickness of the particles (`null`: what the generator chose).
+     */
+    particleRadius: number | null;
+    /**
+     * The template of the body's colliders (their shape is replaced by the body's deformable
+     * surface), or `null` for a body without collisions.
+     */
+    surfaceCollider: ColliderDesc | null;
+    /**
+     * Whether the body collides through its skin rather than through its cells' boundary.
+     */
+    skinCollision: boolean;
+    /**
+     * A translation applied to every particle.
+     */
+    translation: Vector | null;
+    /**
+     * Linear damping of the particles.
+     */
+    linearDamping: number;
+    /**
+     * Gravity scale of the particles.
+     */
+    gravityScale: number;
+    /**
+     * Extra solver substeps requested for the body and everything it touches.
+     */
+    additionalSolverIterations: number;
+    /**
+     * Extra internal PGS iterations per substep for the body and everything it touches.
+     */
+    additionalPgsIterations: number;
+    /**
+     * Whether the body may fall asleep.
+     */
+    canSleep: boolean;
+    /**
+     * The dominance group of the body.
+     */
+    dominanceGroup: number;
+    /**
+     * An arbitrary user-defined object associated with the soft body.
+     */
+    userData?: unknown;
+    /**
+     * A description over raw world-space particle positions (flattened), with no element:
+     * add edges, cells and a surface with the setters.
+     */
+    constructor(positions?: Float32Array | number[]);
+    private static withGenerator;
+    /**
+     * A rope of `numParticles` particles from `start` to `end`.
+     */
+    static rope(start: Vector, end: Vector, numParticles: number): SoftBodyDesc;
+    /**
+     * A body filling the closed surface (segments in 2D, triangles in 3D) with cells of the
+     * given size; `skinned` keeps the surface as a skin embedded in the cells. Returns
+     * `null` if the surface cannot be meshed.
+     *
+     * @param vertices - The flattened world-space vertices of the surface.
+     * @param indices - The flattened elements of the surface.
+     */
+    static volumetric(vertices: Float32Array, indices: Uint32Array, cellSize: number, skinned?: boolean): SoftBodyDesc | null;
+    /**
+     * A triangle-mesh body without cells: the vertices are particles, the triangles the
+     * surface, held by dihedral bending and shape matching. Returns `null` if the mesh is
+     * empty.
+     */
+    static trimesh(vertices: Float32Array, indices: Uint32Array): SoftBodyDesc | null;
+    /**
+     * A cloth of `nu` by `nv` particles: particle `(i, j)` is at `origin + i * du + j * dv`.
+     */
+    static cloth(origin: Vector, du: Vector, dv: Vector, nu: number, nv: number): SoftBodyDesc;
+    /**
+     * A tube of cloth around `axis`, from `radiusStart` at `origin` to `radiusEnd` at its
+     * other end, with `numAround` particles per ring and `numAlong` rings.
+     */
+    static clothTube(origin: Vector, axis: Vector, radiusStart: number, radiusEnd: number, numAround: number, numAlong: number): SoftBodyDesc;
+    /**
+     * A cloth with different softness along `du` (warp), along `dv` (weft) and across the
+     * diagonals (shear).
+     */
+    static clothAnisotropic(origin: Vector, du: Vector, dv: Vector, nu: number, nv: number, warp: SpringCoefficients, weft: SpringCoefficients, shear: SpringCoefficients): SoftBodyDesc;
+    /**
+     * A box of `nx` by `ny` by `nz` particles filled with tetrahedral cells.
+     */
+    static cuboid(center: Vector, halfExtents: Vector, nx: number, ny: number, nz: number): SoftBodyDesc;
+    /**
+     * A hollow sphere: an icosphere surface with `subdivisions` refinement levels, holding
+     * its volume (a balloon).
+     */
+    static sphere(center: Vector, radius: number, subdivisions: number): SoftBodyDesc;
+    /**
+     * Sets the material of the soft body.
+     */
+    setMaterial(material: SoftBodyMaterial): SoftBodyDesc;
+    /**
+     * Sets a uniform softness for every constraint of the material.
+     */
+    setSoftness(naturalFrequency: number, dampingRatio: number): SoftBodyDesc;
+    /**
+     * Sets the uniform mass of the particles.
+     */
+    setParticleMass(mass: number): SoftBodyDesc;
+    /**
+     * Sets the total mass of the body, spread over its particles.
+     */
+    setMass(mass: number): SoftBodyDesc;
+    /**
+     * Sets per-particle masses.
+     */
+    setMasses(masses: Float32Array | number[]): SoftBodyDesc;
+    /**
+     * Pins the given particles in place.
+     */
+    setPinnedParticles(pinned: Uint32Array | number[]): SoftBodyDesc;
+    /**
+     * Replaces the structural edges (flattened particle pairs).
+     */
+    setEdges(edges: Uint32Array | number[]): SoftBodyDesc;
+    /**
+     * Adds structural edges (flattened particle pairs).
+     */
+    addEdges(edges: Uint32Array | number[]): SoftBodyDesc;
+    /**
+     * Replaces the bending edges (flattened particle pairs).
+     */
+    setBendEdges(edges: Uint32Array | number[]): SoftBodyDesc;
+    /**
+     * Makes every edge resist stretching only (a rope or a net that folds freely).
+     */
+    setTensionOnly(): SoftBodyDesc;
+    /**
+     * Replaces the dihedral bending constraints (flattened quadruplets: the shared edge, then
+     * the two opposite vertices).
+     */
+    setDihedrals(dihedrals: Uint32Array | number[]): SoftBodyDesc;
+    /**
+     * Sets the segments a body without surface collides through (a wire).
+     */
+    setWire(segments: Uint32Array | number[]): SoftBodyDesc;
+    /**
+     * Replaces the cells (flattened triangles in 2D, tetrahedra in 3D).
+     */
+    setCells(cells: Uint32Array | number[]): SoftBodyDesc;
+    /**
+     * Replaces the boundary elements (flattened segments in 2D, triangles in 3D), oriented
+     * outward.
+     */
+    setSurface(surface: Uint32Array | number[]): SoftBodyDesc;
+    /**
+     * Sets a skin: a finer mesh (flattened world-space vertices and elements) embedded in the
+     * cells, which follows them.
+     */
+    setSkin(vertices: Float32Array | number[], indices: Uint32Array | number[]): SoftBodyDesc;
+    /**
+     * Makes the body collide through its skin rather than through its cells' boundary.
+     */
+    setSkinCollision(enabled: boolean): SoftBodyDesc;
+    /**
+     * Overrides the softness of the given edges.
+     */
+    setEdgeSoftness(edges: Uint32Array | number[], softness: SpringCoefficients[]): SoftBodyDesc;
+    /**
+     * Multiplies the tear thresholds of the given edges.
+     */
+    setEdgeTearResistance(edges: Uint32Array | number[], resistances: Float32Array | number[]): SoftBodyDesc;
+    /**
+     * Sets the constitutive model of the cells.
+     */
+    setCellModel(model: SoftBodyCellModel): SoftBodyDesc;
+    /**
+     * Sets the solver holding the cells together (`SoftBodySolver.Fem` needs cells).
+     */
+    setSolver(solver: SoftBodySolver): SoftBodyDesc;
+    /**
+     * Enables the preservation of the area/volume enclosed by the body's closed surfaces.
+     */
+    setVolumePreservation(enabled: boolean): SoftBodyDesc;
+    /**
+     * Sets the target volume multiplier (`> 1` inflates the body); this also enables the
+     * volume preservation.
+     */
+    setVolumeFactor(factor: number): SoftBodyDesc;
+    /**
+     * Holds the body's shape by shape matching.
+     */
+    setShapeMatching(enabled: boolean): SoftBodyDesc;
+    /**
+     * Makes the body's surface collide with itself.
+     */
+    setSelfContacts(enabled: boolean): SoftBodyDesc;
+    /**
+     * Sets whether the shape of the body's collision surface is built with the `ORIENTED`
+     * flag, like a polyline or mesh. Left unset, it is whenever the surface is closed, which
+     * is what a solid body wants: an oriented closed surface encloses matter, so nothing is
+     * held inside it. Set it to `false` for a shell, whose inner side holds the bodies inside
+     * it.
+     */
+    setOriented(oriented: boolean): SoftBodyDesc;
+    /**
+     * Sets the thickness of the particles.
+     */
+    setParticleRadius(radius: number): SoftBodyDesc;
+    /**
+     * Sets the template of the body's colliders: its friction, restitution, groups, events
+     * and other settings are kept, its shape is replaced by the body's deformable surface.
+     */
+    setSurfaceCollider(collider: ColliderDesc): SoftBodyDesc;
+    /**
+     * Removes the body's colliders: it will not collide with anything.
+     */
+    setNoSurfaceCollider(): SoftBodyDesc;
+    /**
+     * Translates every particle.
+     */
+    setTranslation(translation: Vector): SoftBodyDesc;
+    /**
+     * Sets the linear damping of the particles.
+     */
+    setLinearDamping(damping: number): SoftBodyDesc;
+    /**
+     * Sets the gravity scale of the particles.
+     */
+    setGravityScale(scale: number): SoftBodyDesc;
+    /**
+     * Sets the extra solver substeps requested for the body and everything it touches.
+     */
+    setAdditionalSolverIterations(iterations: number): SoftBodyDesc;
+    /**
+     * Sets the extra internal PGS iterations per substep for the body and everything it
+     * touches (default: `3`).
+     */
+    setAdditionalPgsIterations(iterations: number): SoftBodyDesc;
+    /**
+     * Sets whether the body may fall asleep.
+     */
+    setCanSleep(canSleep: boolean): SoftBodyDesc;
+    /**
+     * Sets the dominance group of the body.
+     */
+    setDominanceGroup(group: number): SoftBodyDesc;
+    /**
+     * Sets the user data associated with the soft body.
+     */
+    setUserData(data: unknown): SoftBodyDesc;
+    /**
+     * Appends the particles and elements of another description to this one.
+     */
+    append(other: SoftBodyDesc): SoftBodyDesc;
+    /**
+     * Builds the WASM-side builder this description stands for. The result must be freed.
+     * @internal
+     */
+    intoRaw(): RawSoftBodyBuilder;
+    /**
+     * The number of particles the description currently generates.
+     */
+    numParticles(): number;
+    /**
+     * The flattened world-space positions of the particles the description generates.
+     */
+    particlePositions(): Float32Array;
+}
+/**
+ * The record of a soft body tearing: the elements it lost, the particles the tear split,
+ * the pieces the tear separated into soft bodies of their own, and the clusters and joints
+ * that moved with them.
+ *
+ * Events drained from an `EventQueue` are only valid inside the draining closure; events
+ * returned by `World.tearSoftBody` and `World.cutSoftBody` must be freed with `.free()`.
+ */
+declare class SoftBodyTearEvent {
+    raw: RawSoftBodyTearEvent;
+    constructor(raw?: RawSoftBodyTearEvent);
+    free(): void;
+    /**
+     * The soft body that tore.
+     */
+    softBody(): SoftBodyHandle;
+    /**
+     * The particle pairs of the edges that tore, flattened.
+     */
+    tornEdges(): Uint32Array;
+    /**
+     * The particles of the cells that tore, flattened.
+     */
+    tornCells(): Uint32Array;
+    /**
+     * The particle pairs of the edges the tear removed, flattened.
+     */
+    removedEdges(): Uint32Array;
+    /**
+     * The particles the tear split, flattened as `(original, copy)` pairs.
+     */
+    splitParticles(): Uint32Array;
+    /**
+     * The particles the tear inserted.
+     */
+    insertedParticles(): Uint32Array;
+    /**
+     * The particle pairs (flattened) the tear started from.
+     */
+    seeds(): Uint32Array;
+    /**
+     * The number of pieces the tear split off into soft bodies of their own.
+     */
+    numPieces(): number;
+    /**
+     * The soft body the `i`-th piece became.
+     */
+    pieceSoftBody(i: number): SoftBodyHandle;
+    /**
+     * The particles (indices in the torn body) that went into the `i`-th piece.
+     */
+    pieceParticles(i: number): Uint32Array;
+    /**
+     * The clusters that moved into the `i`-th piece, flattened as `(source, destination)`
+     * index pairs.
+     */
+    pieceClusters(i: number): Uint32Array;
+    /**
+     * The number of clusters the tear split.
+     */
+    numClusterSplits(): number;
+    /**
+     * The cluster of the torn body the `i`-th split came from.
+     */
+    clusterSplitSource(i: number): number;
+    /**
+     * The soft body holding the cluster the `i`-th split created.
+     */
+    clusterSplitSoftBody(i: number): SoftBodyHandle;
+    /**
+     * The index of the cluster the `i`-th split created.
+     */
+    clusterSplitCluster(i: number): number;
+    /**
+     * The proxy rigid body of the cluster the `i`-th split created.
+     */
+    clusterSplitProxy(i: number): RigidBodyHandle;
+    /**
+     * Does the cluster the `i`-th split created keep the source cluster's proxy?
+     */
+    clusterSplitKeepsProxy(i: number): boolean;
+    /**
+     * The number of impulse joints the tear moved to another proxy.
+     */
+    numMovedJoints(): number;
+    /**
+     * The `i`-th moved impulse joint.
+     */
+    movedJoint(i: number): number;
+    /**
+     * The proxy the `i`-th moved joint was attached to before the tear.
+     */
+    movedJointFrom(i: number): RigidBodyHandle;
+    /**
+     * The proxy the `i`-th moved joint is attached to after the tear.
+     */
+    movedJointTo(i: number): RigidBodyHandle;
+    /**
+     * Where a particle of the torn body is after the tear: its soft body and index there, or
+     * `null` if the particle was removed.
+     */
+    particleDestination(particle: number): {
+        softBody: SoftBodyHandle;
+        particle: number;
+    } | null;
+}
+
+/**
+ * A set of soft bodies that can be handled by a physics pipeline.
+ *
+ * To avoid leaking WASM resources, this MUST be freed manually with `softBodySet.free()`
+ * once you are done using it (and all the soft bodies it created).
+ */
+declare class SoftBodySet {
+    raw: RawSoftBodySet;
+    private map;
+    /**
+     * Release the WASM memory occupied by this soft-body set.
+     */
+    free(): void;
+    constructor(raw?: RawSoftBodySet);
+    /**
+     * Internal method, do not call this explicitly.
+     */
+    finalizeDeserialization(bodies: RigidBodySet, colliders: ColliderSet): void;
+    /**
+     * Creates a new soft body, its hidden root rigid body and its colliders, and returns it.
+     *
+     * @param bodies - The set of rigid bodies receiving the body's proxies.
+     * @param colliders - The set of colliders receiving the body's colliders.
+     * @param desc - The description of the soft body to create.
+     */
+    createSoftBody(bodies: RigidBodySet, colliders: ColliderSet, desc: SoftBodyDesc): SoftBody;
+    /**
+     * Removes a soft body from this set, with its proxies, colliders and attached joints.
+     */
+    remove(handle: SoftBodyHandle, islands: IslandManager, bodies: RigidBodySet, colliders: ColliderSet, impulseJoints: ImpulseJointSet, multibodyJoints: MultibodyJointSet): void;
+    /**
+     * Adds a cluster over the given particles: a rigid proxy that joints and colliders can
+     * attach to. Returns the cluster's index, or `null` if no particle was valid.
+     */
+    addCluster(handle: SoftBodyHandle, particles: Uint32Array | number[], bodies: RigidBodySet, colliders: ColliderSet): number | null;
+    /**
+     * Removes a cluster with its proxy, colliders and joints. Returns `false` if the cluster
+     * did not exist.
+     */
+    removeCluster(handle: SoftBodyHandle, cluster: number, islands: IslandManager, bodies: RigidBodySet, colliders: ColliderSet, impulseJoints: ImpulseJointSet, multibodyJoints: MultibodyJointSet): boolean;
+    /**
+     * Tears a soft body at once along the given edges and through the given cells, without
+     * removing material. Pieces disconnected by the tear become soft bodies of their own.
+     *
+     * Returns the tear event (which must be freed), or `null` when nothing changed.
+     */
+    tear(handle: SoftBodyHandle, edges: Uint32Array | number[], cells: Uint32Array | number[], islands: IslandManager, bodies: RigidBodySet, colliders: ColliderSet, impulseJoints: ImpulseJointSet, multibodyJoints: MultibodyJointSet): SoftBodyTearEvent | null;
+    /**
+     * Cuts a soft body along a blade: a segment (two points) in 2D, a triangle (three points)
+     * in 3D. Pieces disconnected by the cut become soft bodies of their own.
+     *
+     * Returns the tear event (which must be freed), or `null` when nothing changed.
+     */
+    cut(handle: SoftBodyHandle, blade: Vector[], islands: IslandManager, bodies: RigidBodySet, colliders: ColliderSet, impulseJoints: ImpulseJointSet, multibodyJoints: MultibodyJointSet): SoftBodyTearEvent | null;
+    /**
+     * Maps the soft bodies, proxies and colliders a topology change created, and unmaps what
+     * it removed.
+     */
+    private finishTopologyChange;
+    /**
+     * Wraps the soft bodies the engine created (the pieces a tear split off) that have no
+     * JavaScript wrapper yet; the pieces of a tear event are only reachable after this.
+     */
+    mapNewSoftBodies(bodies: RigidBodySet, colliders: ColliderSet): void;
+    /**
+     * Wakes a soft body and everything it touches up.
+     *
+     * @param strong - If `true` the bodies stay awake for a while even if they are at rest.
+     */
+    wakeUp(handle: SoftBodyHandle, bodies: RigidBodySet, strong: boolean): void;
+    /**
+     * The number of soft bodies on this set.
+     */
+    len(): number;
+    /**
+     * Does this set contain a soft body with the given handle?
+     */
+    contains(handle: SoftBodyHandle): boolean;
+    /**
+     * Gets the soft body with the given handle.
+     */
+    get(handle: SoftBodyHandle): SoftBody | null;
+    /**
+     * Applies the given closure to each soft body contained by this set.
+     */
+    forEach(f: (body: SoftBody) => void): void;
+    /**
+     * Gets all soft bodies in the list.
+     */
+    getAll(): SoftBody[];
+}
+
+/**
  * A set of rigid bodies that can be handled by a physics pipeline.
  *
  * To avoid leaking WASM resources, this MUST be freed manually with `rigidBodySet.free()`
@@ -6624,10 +8569,21 @@ declare class RigidBodySet {
      *
      * @param handle - The integer handle of the rigid-body to remove.
      * @param colliders - The set of colliders that may contain colliders attached to the removed rigid-body.
+     * @param softBodies - The set of soft bodies: removing a cluster proxy removes its cluster.
      * @param impulseJoints - The set of impulse joints that may contain joints attached to the removed rigid-body.
      * @param multibodyJoints - The set of multibody joints that may contain joints attached to the removed rigid-body.
      */
-    remove(handle: RigidBodyHandle, islands: IslandManager, colliders: ColliderSet, impulseJoints: ImpulseJointSet, multibodyJoints: MultibodyJointSet): void;
+    remove(handle: RigidBodyHandle, islands: IslandManager, colliders: ColliderSet, softBodies: SoftBodySet, impulseJoints: ImpulseJointSet, multibodyJoints: MultibodyJointSet): void;
+    /**
+     * Wraps the rigid-bodies the engine created on its own (the proxies of soft bodies and
+     * their clusters) that have no JavaScript wrapper yet.
+     */
+    mapNewBodies(colliders: ColliderSet): void;
+    /**
+     * Drops the wrappers of the rigid-bodies the engine removed on its own (the proxies of
+     * removed soft bodies and clusters).
+     */
+    unmapRemovedBodies(): void;
     /**
      * The number of rigid-bodies on this set.
      */
@@ -6690,7 +8646,7 @@ declare class IntegrationParameters {
      */
     get normalizedAllowedLinearError(): number;
     /**
-     * The maximal normalized distance separating two objects that will generate predictive contacts (default: `0.002`).
+     * The maximal normalized distance separating two objects that will generate predictive contacts (default: `0.02`).
      *
      * This threshold considered by the physics engine is this value multiplied by the `lengthUnit`.
      */
@@ -6707,7 +8663,50 @@ declare class IntegrationParameters {
      * Maximum number of substeps performed by the  solver (default: `1`).
      */
     get maxCcdSubsteps(): number;
+    /**
+     * Strain beyond which a soft-body constraint is re-solved after the contacts inside every
+     * substep, so a light body buried under heavier ones is not torn (default: `0.75`).
+     */
+    get softBodiesResweepStrain(): number;
+    /**
+     * Maximum number of extra substeps a soft body requests for its island while it is hit
+     * fast (default: `4`; `0` disables the impact-adaptive substeps).
+     */
+    get softBodiesMaxExtraSubsteps(): number;
+    /**
+     * Factor applied to the contact softness natural frequencies for the soft-body contacts
+     * (default: `4.0`).
+     */
+    get softBodiesContactStiffening(): number;
+    /**
+     * The tangle detection and recovery settings shared by every soft body of the world.
+     *
+     * This gives back a copy: change it and assign it back to apply it.
+     */
+    get softBodiesRecovery(): SoftRecoverySettings;
+    /**
+     * Relative residual at which the conjugate gradient of the FEM soft-body solver stops
+     * (default: `1.0e-5`).
+     */
+    get softBodiesFemLinearTolerance(): number;
+    /**
+     * Hard cap on the conjugate-gradient iterations of the FEM soft-body solver, whatever the
+     * residual (default: `20`).
+     */
+    get softBodiesFemMaxLinearIterations(): number;
+    /**
+     * Largest number of degrees of freedom for which a FEM soft body is factorized directly
+     * (default: `600`); the larger ones rely on the conjugate gradient.
+     */
+    get softBodiesFemMaxDenseDofs(): number;
     set dt(value: number);
+    set softBodiesResweepStrain(value: number);
+    set softBodiesMaxExtraSubsteps(value: number);
+    set softBodiesContactStiffening(value: number);
+    set softBodiesRecovery(value: SoftRecoverySettings);
+    set softBodiesFemLinearTolerance(value: number);
+    set softBodiesFemMaxLinearIterations(value: number);
+    set softBodiesFemMaxDenseDofs(value: number);
     set contact_natural_frequency(value: number);
     set lengthUnit(value: number);
     set normalizedAllowedLinearError(value: number);
@@ -6786,6 +8785,8 @@ type RAPIER_ColliderShapeCastHit = ColliderShapeCastHit;
 declare const RAPIER_ColliderShapeCastHit: typeof ColliderShapeCastHit;
 type RAPIER_Compound = Compound;
 declare const RAPIER_Compound: typeof Compound;
+type RAPIER_CompoundFlags = CompoundFlags;
+declare const RAPIER_CompoundFlags: typeof CompoundFlags;
 type RAPIER_Cone = Cone;
 declare const RAPIER_Cone: typeof Cone;
 type RAPIER_ConvexPolyhedron = ConvexPolyhedron;
@@ -6860,6 +8861,8 @@ type RAPIER_PointProjection = PointProjection;
 declare const RAPIER_PointProjection: typeof PointProjection;
 type RAPIER_Polyline = Polyline;
 declare const RAPIER_Polyline: typeof Polyline;
+type RAPIER_PolylineFlags = PolylineFlags;
+declare const RAPIER_PolylineFlags: typeof PolylineFlags;
 type RAPIER_PrismaticImpulseJoint = PrismaticImpulseJoint;
 declare const RAPIER_PrismaticImpulseJoint: typeof PrismaticImpulseJoint;
 type RAPIER_PrismaticMultibodyJoint = PrismaticMultibodyJoint;
@@ -6921,12 +8924,38 @@ declare const RAPIER_ShapeContact: typeof ShapeContact;
 type RAPIER_ShapeType = ShapeType;
 declare const RAPIER_ShapeType: typeof ShapeType;
 type RAPIER_SharedColliderGeometry = SharedColliderGeometry;
+type RAPIER_SoftBody = SoftBody;
+declare const RAPIER_SoftBody: typeof SoftBody;
+type RAPIER_SoftBodyCellModel = SoftBodyCellModel;
+declare const RAPIER_SoftBodyCellModel: typeof SoftBodyCellModel;
+type RAPIER_SoftBodyDesc = SoftBodyDesc;
+declare const RAPIER_SoftBodyDesc: typeof SoftBodyDesc;
+type RAPIER_SoftBodyHandle = SoftBodyHandle;
+type RAPIER_SoftBodyMaterial = SoftBodyMaterial;
+declare const RAPIER_SoftBodyMaterial: typeof SoftBodyMaterial;
+type RAPIER_SoftBodySet = SoftBodySet;
+declare const RAPIER_SoftBodySet: typeof SoftBodySet;
+type RAPIER_SoftBodySolver = SoftBodySolver;
+declare const RAPIER_SoftBodySolver: typeof SoftBodySolver;
+type RAPIER_SoftBodyTearEvent = SoftBodyTearEvent;
+declare const RAPIER_SoftBodyTearEvent: typeof SoftBodyTearEvent;
+type RAPIER_SoftEdgePlasticFlow = SoftEdgePlasticFlow;
+declare const RAPIER_SoftEdgePlasticFlow: typeof SoftEdgePlasticFlow;
+type RAPIER_SoftMeshBinding = SoftMeshBinding;
+declare const RAPIER_SoftMeshBinding: typeof SoftMeshBinding;
+type RAPIER_SoftMeshBindingMode = SoftMeshBindingMode;
+declare const RAPIER_SoftMeshBindingMode: typeof SoftMeshBindingMode;
+type RAPIER_SoftPatchConstraints = SoftPatchConstraints;
+declare const RAPIER_SoftPatchConstraints: typeof SoftPatchConstraints;
+type RAPIER_SoftRecoverySettings = SoftRecoverySettings;
+declare const RAPIER_SoftRecoverySettings: typeof SoftRecoverySettings;
 type RAPIER_SolverFlags = SolverFlags;
 declare const RAPIER_SolverFlags: typeof SolverFlags;
 type RAPIER_SphericalImpulseJoint = SphericalImpulseJoint;
 declare const RAPIER_SphericalImpulseJoint: typeof SphericalImpulseJoint;
 type RAPIER_SphericalMultibodyJoint = SphericalMultibodyJoint;
 declare const RAPIER_SphericalMultibodyJoint: typeof SphericalMultibodyJoint;
+type RAPIER_SpringCoefficients = SpringCoefficients;
 type RAPIER_SpringImpulseJoint = SpringImpulseJoint;
 declare const RAPIER_SpringImpulseJoint: typeof SpringImpulseJoint;
 type RAPIER_TempContactForceEvent = TempContactForceEvent;
@@ -6958,9 +8987,9 @@ declare const RAPIER_reserveMemory: typeof reserveMemory;
 declare const RAPIER_scratchBuffer: typeof scratchBuffer;
 declare const RAPIER_version: typeof version;
 declare namespace RAPIER {
-  export { RAPIER_ActiveCollisionTypes as ActiveCollisionTypes, RAPIER_ActiveEvents as ActiveEvents, RAPIER_ActiveHooks as ActiveHooks, RAPIER_Ball as Ball, RAPIER_BroadPhase as BroadPhase, RAPIER_CCDSolver as CCDSolver, RAPIER_Capsule as Capsule, RAPIER_CharacterCollision as CharacterCollision, RAPIER_CoefficientCombineRule as CoefficientCombineRule, RAPIER_Collider as Collider, RAPIER_ColliderDesc as ColliderDesc, RAPIER_ColliderSet as ColliderSet, RAPIER_ColliderShapeCastHit as ColliderShapeCastHit, RAPIER_Compound as Compound, RAPIER_Cone as Cone, RAPIER_ConvexPolyhedron as ConvexPolyhedron, RAPIER_Cuboid as Cuboid, RAPIER_Cylinder as Cylinder, RAPIER_DebugRenderBuffers as DebugRenderBuffers, RAPIER_DebugRenderPipeline as DebugRenderPipeline, RAPIER_DynamicRayCastVehicleController as DynamicRayCastVehicleController, RAPIER_EventQueue as EventQueue, RAPIER_FeatureType as FeatureType, RAPIER_FixedImpulseJoint as FixedImpulseJoint, RAPIER_FixedMultibodyJoint as FixedMultibodyJoint, RAPIER_GenericImpulseJoint as GenericImpulseJoint, RAPIER_HalfSpace as HalfSpace, RAPIER_HeightFieldFlags as HeightFieldFlags, RAPIER_Heightfield as Heightfield, RAPIER_ImpulseJoint as ImpulseJoint, RAPIER_ImpulseJointSet as ImpulseJointSet, RAPIER_IntegrationParameters as IntegrationParameters, RAPIER_IslandManager as IslandManager, RAPIER_JointAxesMask as JointAxesMask, RAPIER_JointAxis as JointAxis, RAPIER_JointData as JointData, RAPIER_JointType as JointType, RAPIER_KinematicCharacterController as KinematicCharacterController, RAPIER_MassPropsMode as MassPropsMode, RAPIER_MotorModel as MotorModel, RAPIER_MultibodyJoint as MultibodyJoint, RAPIER_MultibodyJointSet as MultibodyJointSet, RAPIER_NarrowPhase as NarrowPhase, RAPIER_PhysicsPipeline as PhysicsPipeline, RAPIER_PidAxesMask as PidAxesMask, RAPIER_PidController as PidController, RAPIER_PointColliderProjection as PointColliderProjection, RAPIER_PointProjection as PointProjection, RAPIER_Polyline as Polyline, RAPIER_PrismaticImpulseJoint as PrismaticImpulseJoint, RAPIER_PrismaticMultibodyJoint as PrismaticMultibodyJoint, RAPIER_Quaternion as Quaternion, RAPIER_QueryFilterFlags as QueryFilterFlags, RAPIER_Ray as Ray, RAPIER_RayColliderHit as RayColliderHit, RAPIER_RayColliderIntersection as RayColliderIntersection, RAPIER_RayIntersection as RayIntersection, RAPIER_RevoluteImpulseJoint as RevoluteImpulseJoint, RAPIER_RevoluteMultibodyJoint as RevoluteMultibodyJoint, RAPIER_RigidBody as RigidBody, RAPIER_RigidBodyDesc as RigidBodyDesc, RAPIER_RigidBodySet as RigidBodySet, RAPIER_RigidBodyType as RigidBodyType, RAPIER_RopeImpulseJoint as RopeImpulseJoint, RAPIER_RotationOps as RotationOps, RAPIER_RoundCone as RoundCone, RAPIER_RoundConvexPolyhedron as RoundConvexPolyhedron, RAPIER_RoundCuboid as RoundCuboid, RAPIER_RoundCylinder as RoundCylinder, RAPIER_RoundTriangle as RoundTriangle, RAPIER_SdpMatrix3 as SdpMatrix3, RAPIER_SdpMatrix3Ops as SdpMatrix3Ops, RAPIER_Segment as Segment, RAPIER_SerializationPipeline as SerializationPipeline, RAPIER_Shape as Shape, RAPIER_ShapeCastHit as ShapeCastHit, RAPIER_ShapeContact as ShapeContact, RAPIER_ShapeType as ShapeType, RAPIER_SolverFlags as SolverFlags, RAPIER_SphericalImpulseJoint as SphericalImpulseJoint, RAPIER_SphericalMultibodyJoint as SphericalMultibodyJoint, RAPIER_SpringImpulseJoint as SpringImpulseJoint, RAPIER_TempContactForceEvent as TempContactForceEvent, RAPIER_TempContactManifold as TempContactManifold, RAPIER_TriMesh as TriMesh, RAPIER_TriMeshFlags as TriMeshFlags, RAPIER_Triangle as Triangle, RAPIER_UnitImpulseJoint as UnitImpulseJoint, RAPIER_UnitMultibodyJoint as UnitMultibodyJoint, RAPIER_Vector3 as Vector3, RAPIER_VectorOps as VectorOps, RAPIER_Voxels as Voxels, RAPIER_World as World, RAPIER_init as init, RAPIER_reserveMemory as reserveMemory, RAPIER_scratchBuffer as scratchBuffer, RAPIER_version as version };
-  export type { RAPIER_ColliderHandle as ColliderHandle, RAPIER_ImpulseJointHandle as ImpulseJointHandle, RAPIER_InteractionGroups as InteractionGroups, RAPIER_MultibodyJointHandle as MultibodyJointHandle, RAPIER_PhysicsHooks as PhysicsHooks, RAPIER_RigidBodyHandle as RigidBodyHandle, RAPIER_Rotation as Rotation, RAPIER_SharedColliderGeometry as SharedColliderGeometry, RAPIER_VHACDParameters as VHACDParameters, RAPIER_Vector as Vector };
+  export { RAPIER_ActiveCollisionTypes as ActiveCollisionTypes, RAPIER_ActiveEvents as ActiveEvents, RAPIER_ActiveHooks as ActiveHooks, RAPIER_Ball as Ball, RAPIER_BroadPhase as BroadPhase, RAPIER_CCDSolver as CCDSolver, RAPIER_Capsule as Capsule, RAPIER_CharacterCollision as CharacterCollision, RAPIER_CoefficientCombineRule as CoefficientCombineRule, RAPIER_Collider as Collider, RAPIER_ColliderDesc as ColliderDesc, RAPIER_ColliderSet as ColliderSet, RAPIER_ColliderShapeCastHit as ColliderShapeCastHit, RAPIER_Compound as Compound, RAPIER_CompoundFlags as CompoundFlags, RAPIER_Cone as Cone, RAPIER_ConvexPolyhedron as ConvexPolyhedron, RAPIER_Cuboid as Cuboid, RAPIER_Cylinder as Cylinder, RAPIER_DebugRenderBuffers as DebugRenderBuffers, RAPIER_DebugRenderPipeline as DebugRenderPipeline, RAPIER_DynamicRayCastVehicleController as DynamicRayCastVehicleController, RAPIER_EventQueue as EventQueue, RAPIER_FeatureType as FeatureType, RAPIER_FixedImpulseJoint as FixedImpulseJoint, RAPIER_FixedMultibodyJoint as FixedMultibodyJoint, RAPIER_GenericImpulseJoint as GenericImpulseJoint, RAPIER_HalfSpace as HalfSpace, RAPIER_HeightFieldFlags as HeightFieldFlags, RAPIER_Heightfield as Heightfield, RAPIER_ImpulseJoint as ImpulseJoint, RAPIER_ImpulseJointSet as ImpulseJointSet, RAPIER_IntegrationParameters as IntegrationParameters, RAPIER_IslandManager as IslandManager, RAPIER_JointAxesMask as JointAxesMask, RAPIER_JointAxis as JointAxis, RAPIER_JointData as JointData, RAPIER_JointType as JointType, RAPIER_KinematicCharacterController as KinematicCharacterController, RAPIER_MassPropsMode as MassPropsMode, RAPIER_MotorModel as MotorModel, RAPIER_MultibodyJoint as MultibodyJoint, RAPIER_MultibodyJointSet as MultibodyJointSet, RAPIER_NarrowPhase as NarrowPhase, RAPIER_PhysicsPipeline as PhysicsPipeline, RAPIER_PidAxesMask as PidAxesMask, RAPIER_PidController as PidController, RAPIER_PointColliderProjection as PointColliderProjection, RAPIER_PointProjection as PointProjection, RAPIER_Polyline as Polyline, RAPIER_PolylineFlags as PolylineFlags, RAPIER_PrismaticImpulseJoint as PrismaticImpulseJoint, RAPIER_PrismaticMultibodyJoint as PrismaticMultibodyJoint, RAPIER_Quaternion as Quaternion, RAPIER_QueryFilterFlags as QueryFilterFlags, RAPIER_Ray as Ray, RAPIER_RayColliderHit as RayColliderHit, RAPIER_RayColliderIntersection as RayColliderIntersection, RAPIER_RayIntersection as RayIntersection, RAPIER_RevoluteImpulseJoint as RevoluteImpulseJoint, RAPIER_RevoluteMultibodyJoint as RevoluteMultibodyJoint, RAPIER_RigidBody as RigidBody, RAPIER_RigidBodyDesc as RigidBodyDesc, RAPIER_RigidBodySet as RigidBodySet, RAPIER_RigidBodyType as RigidBodyType, RAPIER_RopeImpulseJoint as RopeImpulseJoint, RAPIER_RotationOps as RotationOps, RAPIER_RoundCone as RoundCone, RAPIER_RoundConvexPolyhedron as RoundConvexPolyhedron, RAPIER_RoundCuboid as RoundCuboid, RAPIER_RoundCylinder as RoundCylinder, RAPIER_RoundTriangle as RoundTriangle, RAPIER_SdpMatrix3 as SdpMatrix3, RAPIER_SdpMatrix3Ops as SdpMatrix3Ops, RAPIER_Segment as Segment, RAPIER_SerializationPipeline as SerializationPipeline, RAPIER_Shape as Shape, RAPIER_ShapeCastHit as ShapeCastHit, RAPIER_ShapeContact as ShapeContact, RAPIER_ShapeType as ShapeType, RAPIER_SoftBody as SoftBody, RAPIER_SoftBodyCellModel as SoftBodyCellModel, RAPIER_SoftBodyDesc as SoftBodyDesc, RAPIER_SoftBodyMaterial as SoftBodyMaterial, RAPIER_SoftBodySet as SoftBodySet, RAPIER_SoftBodySolver as SoftBodySolver, RAPIER_SoftBodyTearEvent as SoftBodyTearEvent, RAPIER_SoftEdgePlasticFlow as SoftEdgePlasticFlow, RAPIER_SoftMeshBinding as SoftMeshBinding, RAPIER_SoftMeshBindingMode as SoftMeshBindingMode, RAPIER_SoftPatchConstraints as SoftPatchConstraints, RAPIER_SoftRecoverySettings as SoftRecoverySettings, RAPIER_SolverFlags as SolverFlags, RAPIER_SphericalImpulseJoint as SphericalImpulseJoint, RAPIER_SphericalMultibodyJoint as SphericalMultibodyJoint, RAPIER_SpringImpulseJoint as SpringImpulseJoint, RAPIER_TempContactForceEvent as TempContactForceEvent, RAPIER_TempContactManifold as TempContactManifold, RAPIER_TriMesh as TriMesh, RAPIER_TriMeshFlags as TriMeshFlags, RAPIER_Triangle as Triangle, RAPIER_UnitImpulseJoint as UnitImpulseJoint, RAPIER_UnitMultibodyJoint as UnitMultibodyJoint, RAPIER_Vector3 as Vector3, RAPIER_VectorOps as VectorOps, RAPIER_Voxels as Voxels, RAPIER_World as World, RAPIER_init as init, RAPIER_reserveMemory as reserveMemory, RAPIER_scratchBuffer as scratchBuffer, RAPIER_version as version };
+  export type { RAPIER_ColliderHandle as ColliderHandle, RAPIER_ImpulseJointHandle as ImpulseJointHandle, RAPIER_InteractionGroups as InteractionGroups, RAPIER_MultibodyJointHandle as MultibodyJointHandle, RAPIER_PhysicsHooks as PhysicsHooks, RAPIER_RigidBodyHandle as RigidBodyHandle, RAPIER_Rotation as Rotation, RAPIER_SharedColliderGeometry as SharedColliderGeometry, RAPIER_SoftBodyHandle as SoftBodyHandle, RAPIER_SpringCoefficients as SpringCoefficients, RAPIER_VHACDParameters as VHACDParameters, RAPIER_Vector as Vector };
 }
 
-export { ActiveCollisionTypes, ActiveEvents, ActiveHooks, Ball, BroadPhase, CCDSolver, Capsule, CharacterCollision, CoefficientCombineRule, Collider, ColliderDesc, ColliderSet, ColliderShapeCastHit, Compound, Cone, ConvexPolyhedron, Cuboid, Cylinder, DebugRenderBuffers, DebugRenderPipeline, DynamicRayCastVehicleController, EventQueue, FeatureType, FixedImpulseJoint, FixedMultibodyJoint, GenericImpulseJoint, HalfSpace, HeightFieldFlags, Heightfield, ImpulseJoint, ImpulseJointSet, IntegrationParameters, IslandManager, JointAxesMask, JointAxis, JointData, JointType, KinematicCharacterController, MassPropsMode, MotorModel, MultibodyJoint, MultibodyJointSet, NarrowPhase, PhysicsPipeline, PidAxesMask, PidController, PointColliderProjection, PointProjection, Polyline, PrismaticImpulseJoint, PrismaticMultibodyJoint, Quaternion, QueryFilterFlags, Ray, RayColliderHit, RayColliderIntersection, RayIntersection, RevoluteImpulseJoint, RevoluteMultibodyJoint, RigidBody, RigidBodyDesc, RigidBodySet, RigidBodyType, RopeImpulseJoint, RotationOps, RoundCone, RoundConvexPolyhedron, RoundCuboid, RoundCylinder, RoundTriangle, SdpMatrix3, SdpMatrix3Ops, Segment, SerializationPipeline, Shape, ShapeCastHit, ShapeContact, ShapeType, SolverFlags, SphericalImpulseJoint, SphericalMultibodyJoint, SpringImpulseJoint, TempContactForceEvent, TempContactManifold, TriMesh, TriMeshFlags, Triangle, UnitImpulseJoint, UnitMultibodyJoint, Vector3, VectorOps, Voxels, World, RAPIER as default, init, reserveMemory, scratchBuffer, version };
-export type { ColliderHandle, ImpulseJointHandle, InteractionGroups, MultibodyJointHandle, PhysicsHooks, RigidBodyHandle, Rotation, SharedColliderGeometry, VHACDParameters, Vector };
+export { ActiveCollisionTypes, ActiveEvents, ActiveHooks, Ball, BroadPhase, CCDSolver, Capsule, CharacterCollision, CoefficientCombineRule, Collider, ColliderDesc, ColliderSet, ColliderShapeCastHit, Compound, CompoundFlags, Cone, ConvexPolyhedron, Cuboid, Cylinder, DebugRenderBuffers, DebugRenderPipeline, DynamicRayCastVehicleController, EventQueue, FeatureType, FixedImpulseJoint, FixedMultibodyJoint, GenericImpulseJoint, HalfSpace, HeightFieldFlags, Heightfield, ImpulseJoint, ImpulseJointSet, IntegrationParameters, IslandManager, JointAxesMask, JointAxis, JointData, JointType, KinematicCharacterController, MassPropsMode, MotorModel, MultibodyJoint, MultibodyJointSet, NarrowPhase, PhysicsPipeline, PidAxesMask, PidController, PointColliderProjection, PointProjection, Polyline, PolylineFlags, PrismaticImpulseJoint, PrismaticMultibodyJoint, Quaternion, QueryFilterFlags, Ray, RayColliderHit, RayColliderIntersection, RayIntersection, RevoluteImpulseJoint, RevoluteMultibodyJoint, RigidBody, RigidBodyDesc, RigidBodySet, RigidBodyType, RopeImpulseJoint, RotationOps, RoundCone, RoundConvexPolyhedron, RoundCuboid, RoundCylinder, RoundTriangle, SdpMatrix3, SdpMatrix3Ops, Segment, SerializationPipeline, Shape, ShapeCastHit, ShapeContact, ShapeType, SoftBody, SoftBodyCellModel, SoftBodyDesc, SoftBodyMaterial, SoftBodySet, SoftBodySolver, SoftBodyTearEvent, SoftEdgePlasticFlow, SoftMeshBinding, SoftMeshBindingMode, SoftPatchConstraints, SoftRecoverySettings, SolverFlags, SphericalImpulseJoint, SphericalMultibodyJoint, SpringImpulseJoint, TempContactForceEvent, TempContactManifold, TriMesh, TriMeshFlags, Triangle, UnitImpulseJoint, UnitMultibodyJoint, Vector3, VectorOps, Voxels, World, RAPIER as default, init, reserveMemory, scratchBuffer, version };
+export type { ColliderHandle, ImpulseJointHandle, InteractionGroups, MultibodyJointHandle, PhysicsHooks, RigidBodyHandle, Rotation, SharedColliderGeometry, SoftBodyHandle, SpringCoefficients, VHACDParameters, Vector };

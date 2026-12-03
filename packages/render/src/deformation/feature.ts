@@ -10,9 +10,9 @@ import {
   type Asset,
   type ClothAsset,
   err,
+  type FleshAsset,
   type MeshAsset,
   ok,
-  type SoftBodyAsset,
 } from '@forgeax/engine-types';
 import { MeshFilter } from '../components/mesh-filter';
 import { RenderFeatureStageFailedError } from '../errors/render';
@@ -24,13 +24,7 @@ import type {
 } from '../features/plan';
 import { captureFeatureSourceAssetVersion } from '../features/source';
 import type { RenderFeature } from '../features/types';
-import {
-  CLOTH_FEATURE,
-  Cloth,
-  deformationResource,
-  SOFT_BODY_FEATURE,
-  SoftBody,
-} from './component';
+import { CLOTH_FEATURE, Cloth, deformationResource, FLESH_FEATURE, Flesh } from './component';
 import { deformationRasterBindings, deformationRasterExtent } from './raster-layout';
 import { deformationComputeShader } from './shader';
 
@@ -42,7 +36,7 @@ interface Surface {
   readonly meshRevision: number;
   readonly positions: Float32Array;
 }
-function bakeBuffers(asset: ClothAsset | SoftBodyAsset, mesh: MeshAsset, compute: boolean) {
+function bakeBuffers(asset: ClothAsset | FleshAsset, mesh: MeshAsset, compute: boolean) {
   const vertices = interleavedMesh(mesh).vertices;
   if (
     deformationMeshSignature(mesh) !== asset.meshSignature ||
@@ -53,7 +47,7 @@ function bakeBuffers(asset: ClothAsset | SoftBodyAsset, mesh: MeshAsset, compute
     Object.keys(mesh.attributes).length !== 4
   )
     return undefined;
-  const volume = asset.kind === 'soft-body';
+  const volume = asset.kind === 'flesh';
   const stride = volume ? 13 : 12;
   const cells = volume ? asset.tetrahedra : asset.triangles;
   const bindings = new Float32Array((vertices.length / 12) * stride);
@@ -83,18 +77,18 @@ interface DeformationOptions {
 export function createClothFeature(options?: DeformationOptions) {
   return createDeformationFeature(false, options);
 }
-export function createSoftBodyFeature(options?: DeformationOptions) {
+export function createFleshFeature(options?: DeformationOptions) {
   return createDeformationFeature(true, options);
 }
 function createDeformationFeature(
   volume: boolean,
   options?: DeformationOptions,
 ): RenderFeature<readonly Surface[]> {
-  const identity = volume ? SOFT_BODY_FEATURE : CLOTH_FEATURE;
+  const identity = volume ? FLESH_FEATURE : CLOTH_FEATURE;
   const fail = (expected: string) =>
     err(new RenderFeatureStageFailedError(identity, -1, 'plan', 'next-frame', { expected }));
-  const component = volume ? SoftBody : Cloth;
-  const kind = volume ? 'soft-body' : 'cloth';
+  const component = volume ? Flesh : Cloth;
+  const kind = volume ? 'flesh' : 'cloth';
   const shader = deformationComputeShader(volume);
   // A snapshot is an isolated copy of the asset. Keep the live revisions here
   // and still register their exact values with each submitted frame.
@@ -128,7 +122,7 @@ function createDeformationFeature(
         if (version.ok) nextVersions.set(handle, version.value);
         return version;
       }
-      const otherComponent = volume ? Cloth : SoftBody;
+      const otherComponent = volume ? Cloth : Flesh;
       const read = context.world[worldRead];
       const query = context.world.query({ with: [component, MeshFilter] }).unwrap();
       for (const span of query.spans().unwrap()) {
@@ -308,11 +302,7 @@ function createDeformationFeature(
     },
   };
 }
-function resolveBoundSurface(
-  ctx: RenderFeaturePlanContext,
-  row: Surface,
-  kind: 'cloth' | 'soft-body',
-) {
+function resolveBoundSurface(ctx: RenderFeaturePlanContext, row: Surface, kind: 'cloth' | 'flesh') {
   const binding = ctx.resolveAsset?.(row.binding, row.bindingRevision);
   const mesh = ctx.resolveAsset?.(row.mesh, row.meshRevision);
   if (!binding?.ok || binding.value.kind !== kind || !mesh?.ok || mesh.value.kind !== 'mesh')
@@ -322,7 +312,7 @@ function resolveBoundSurface(
 
 function controlTableLayout(
   ctx: RenderFeaturePlanContext,
-  asset: ClothAsset | SoftBodyAsset,
+  asset: ClothAsset | FleshAsset,
   compute: boolean,
 ) {
   const nodes = asset.rest.length / 3;
@@ -338,7 +328,7 @@ function controlTableLayout(
 }
 
 function changedPose(
-  asset: ClothAsset | SoftBodyAsset,
+  asset: ClothAsset | FleshAsset,
   current: Float32Array,
   domain: string,
   previous: { key: string; positions: Float32Array } | undefined,
@@ -353,7 +343,7 @@ function changedPose(
   const positions = current.length ? current : asset.rest;
   if (positions.length !== asset.rest.length || !positions.every(Number.isFinite))
     return err('finite complete control positions');
-  if (asset.kind === 'soft-body') return ok(volumePositions(positions, compute));
+  if (asset.kind === 'flesh') return ok(volumePositions(positions, compute));
   const pose = clothNodeFrame(asset, positions, compute ? 3 : 4);
   return pose.ok ? ok(pose.value) : err(pose.error.expected);
 }

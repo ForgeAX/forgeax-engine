@@ -113,7 +113,7 @@ describe('SSR built-in shader binding contract', () => {
     const value = await compile('trace');
     const reflected = entries(value);
     expect(reflected.map((entry) => entry.binding)).toEqual([
-      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
     ]);
     expect(reflected[14]).toMatchObject({
       binding: 14,

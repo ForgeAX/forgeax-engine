@@ -221,8 +221,13 @@ function probeTemporalStage(options: {
   ao?: true;
   motion?: 'velocity' | 'receiver';
   rough?: true;
+  applyAo?: true;
 }) {
-  const slots: ScreenProbeSlot[] = [...SCREEN_PROBE_STAGES.temporalScreenProbes.slots];
+  const slots: ScreenProbeSlot[] = options.applyAo
+    ? SCREEN_PROBE_STAGES.temporalScreenProbes.slots.map((slot) =>
+        slot === 'integrated' ? 'integratedOut' : slot,
+      )
+    : [...SCREEN_PROBE_STAGES.temporalScreenProbes.slots];
   let requires = SCREEN_SPACE;
   if (options.ao) {
     slots.push('shortRangeAoIn');
@@ -235,6 +240,7 @@ function probeTemporalStage(options: {
   }
   if (options.rough)
     slots.push('roughIntegratedIn', 'roughHistoryTexIn', 'roughHistoryTexOut', 'roughBufferOut');
+  if (options.applyAo) slots.push('albedo');
   return { slots, field: false, requires };
 }
 
@@ -330,6 +336,23 @@ export const SCREEN_PROBE_TRACE_STAGES = {
     ao: true,
     motion: 'receiver',
     rough: true,
+  }),
+  temporalScreenProbesWithAoWithRoughOccluded: probeTemporalStage({
+    ao: true,
+    rough: true,
+    applyAo: true,
+  }),
+  temporalScreenProbesWithAoAndVelocityWithRoughOccluded: probeTemporalStage({
+    ao: true,
+    motion: 'velocity',
+    rough: true,
+    applyAo: true,
+  }),
+  temporalScreenProbesWithAoAndMotionWithRoughOccluded: probeTemporalStage({
+    ao: true,
+    motion: 'receiver',
+    rough: true,
+    applyAo: true,
   }),
   generateHistoryProbeRays: {
     slots: [
@@ -452,6 +475,11 @@ export const SCREEN_PROBE_TRACE_STAGES = {
       'probeHistoryOut',
       'traceCellsIn',
     ],
+    requires: COMPACT_TRACE,
+    field: true,
+  },
+  filterScatteredProbeRadiance: {
+    slots: ['frame', 'view', 'probesIn', 'adaptiveCountIn', 'radianceIn', 'radianceOut'],
     requires: COMPACT_TRACE,
     field: true,
   },
@@ -675,7 +703,8 @@ export async function createScreenProbeKernels(
     stage === 'generateHardwareCacheProbeRays' ||
     stage === 'packRadianceAtlas' ||
     stage === 'packProbeDirectionalRadiance' ||
-    stage === 'temporalTraceRadiance';
+    stage === 'temporalTraceRadiance' ||
+    stage === 'filterScatteredProbeRadiance';
   const prepareTraceStages = () => {
     for (const stage of Object.keys(SCREEN_PROBE_TRACE_STAGES) as ScreenProbeTraceStage[]) {
       const spec = SCREEN_PROBE_TRACE_STAGES[stage];

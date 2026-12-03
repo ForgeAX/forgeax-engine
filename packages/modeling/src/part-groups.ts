@@ -1,7 +1,18 @@
 import { err, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
 import { failedPrecondition, invalidArgument, type ModelingError } from './errors';
-import type { CornerChannelName, EditMesh, PartRole } from './mesh';
-import { partRole } from './mesh';
+import {
+  type CornerChannelName,
+  type EditMesh,
+  FACE_ROLE_MASK,
+  FACE_ROLE_SHIFT,
+  PART_ROLES,
+  type PartRole,
+} from './mesh';
+import {
+  kernelErrorToModelingError,
+  type RustEditMeshStore,
+  resolveAuthorSelector,
+} from './mesh-store-rust';
 import type { OpDiagnostic, RoleCounts } from './ops';
 import type { FaceSelector } from './selectors';
 import { checkSize, faceOwners, texture } from './uv-textures';
@@ -50,11 +61,12 @@ export interface IdMap {
 }
 
 /**
- * Tag the faces of `ids` with `<prefix><group>` by the ordered part map. A face that already
- * carries a group tag keeps it (explicit tagging wins over the map), so the call is idempotent.
+ * Tag the faces of `ids` on a `RustEditMeshStore` with `<prefix><group>` by the ordered part map.
+ * A face that already carries a group tag keeps it (explicit tagging wins over the map), so the
+ * call is idempotent.
  */
-export function assignBakeGroups(
-  mesh: EditMesh,
+export function assignBakeGroupsOnRustStore(
+  store: RustEditMeshStore,
   ids: readonly number[],
   options: BakeGroupsOptions,
   diagnostics: OpDiagnostic[],
@@ -72,39 +84,59 @@ export function assignBakeGroups(
     const part = typeof entry === 'string' ? { tag: entry } : entry;
     let where: Set<number> | undefined;
     if (part.where !== undefined) {
-      const resolved = part.where.resolve(mesh);
+      const resolved = part.where.isPureAst()
+        ? store.resolveSelector(part.where)
+        : resolveAuthorSelector(store, part.where);
       if (!resolved.ok) return resolved;
       where = new Set(resolved.value);
     }
     parts.push({
-      tag: mesh.tagIndex(part.tag, false),
+      tag: store.internTag(part.tag, false),
       name: part.tag,
       group: part.group ?? part.tag,
       where,
     });
   }
-  const grouped = new Set<number>();
-  for (const [t, name] of mesh.tagNames.entries()) if (name.startsWith(prefix)) grouped.add(t);
+  const grouped: number[] = [];
+  for (const [t, name] of store.tagNames.entries()) if (name.startsWith(prefix)) grouped.push(t);
+  const v = store.views();
+  const hasTag = (f: number, t: number): boolean =>
+    t >= 0 &&
+    t >> 5 < v.tagWords &&
+    (((v.fTags[f * v.tagWords + (t >> 5)] ?? 0) >>> (t & 31)) & 1) !== 0;
   const counts: RoleCounts = {};
+  const byGroup = new Map<string, number[]>();
   const empty = new Set(parts.map((p) => p.name));
   let kept = 0;
   let untagged = 0;
   for (const f of ids) {
-    if (!roles.includes(partRole(mesh, f))) continue;
-    if ([...grouped].some((t) => mesh.hasTag(f, t))) {
+    const role = PART_ROLES[((v.fFlags[f] ?? 0) & FACE_ROLE_MASK) >> FACE_ROLE_SHIFT] ?? 'form';
+    if (!roles.includes(role)) continue;
+    if (grouped.some((t) => hasTag(f, t))) {
       kept++;
       continue;
     }
     const part = parts.find(
-      (p) => p.tag >= 0 && mesh.hasTag(f, p.tag) && (p.where === undefined || p.where.has(f)),
+      (p) => p.tag >= 0 && hasTag(f, p.tag) && (p.where === undefined || p.where.has(f)),
     );
     if (part === undefined) {
       untagged++;
       continue;
     }
     empty.delete(part.name);
-    mesh.addTag(f, mesh.tagIndex(prefix + part.group, true));
+    let list = byGroup.get(part.group);
+    if (list === undefined) {
+      list = [];
+      byGroup.set(part.group, list);
+    }
+    list.push(f);
     counts[part.group] = (counts[part.group] ?? 0) + 1;
+  }
+  for (const [group, groupFaces] of byGroup) {
+    const tagName = prefix + group;
+    const res = store.rustMesh.tagFaces(groupFaces, tagName);
+    if (!res.ok) return err(kernelErrorToModelingError(res.error));
+    store.internTag(tagName, true);
   }
   if (empty.size > 0 || untagged > 0 || kept > 0) {
     diagnostics.push({

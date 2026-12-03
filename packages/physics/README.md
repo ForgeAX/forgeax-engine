@@ -253,9 +253,16 @@ calls are unaffected. The application owns this resource and its lifecycle.
 
 Optional `PhysicsWorld` capabilities support ordinary rigs independently of derived
 geometry publications. Consumers test capability presence; Rapier3D implements them.
+Probe SoftBody with `inspectPhysicsCapabilities(world).softBody` before calling
+direct soft-body constructors, and probe `inspectPhysicsCapabilities(world).deformable`
+for ECS `Deformable` simulation (`Transform + Cloth|Flesh + Deformable`).
 
 | Capability | Contract |
 |:--|:--|
+| `Deformable` component | Opt-in ECS physics driver paired with `Transform` and either `Cloth` or `Flesh` (from `@forgeax/engine/scene`). Asset `pinnedNodes`, `anchors` and `physics` (`ClothPhysics`/`FleshPhysics`) provide authoritative defaults; per-instance `enabled`, `useAssetPins`, `gravityScale`, `volumeFactor`, `stiffnessScale`, `dampingScale`, `collisionGroups`, and `solverGroups` configure each instance. Mutually exclusive with `RigidBody` and with simultaneous `Cloth` + `Flesh`. |
+| `*Deformable*` entity methods (`hasDeformable`, `getDeformableParticles`, `pickDeformableParticles`, `setDeformableKinematicTargets`, `clearDeformableKinematicTargets`, `applyDeformableImpulse`, `attachDeformableAnchor`, `detachDeformableAnchor`, `resetDeformable`) | Entity-keyed runtime interaction for ECS-managed deformables. Native Rapier handles remain private to the backend. |
+| `createClothSoftBody(desc)` / `createTetrahedraSoftBody(desc)` | Optional Rapier 0.36+ direct SoftBody constructors. Returns a handle Result; soft-contact snapshots are not used for deterministic rigid rollback. |
+| `getSoftBodyParticles(body)` / `removeSoftBody(body)` / `drainSoftBodyTearEvents()` | Optional direct SoftBody particle readout, retirement, and tear-event drain. |
 | `createManagedJoints(inputs)` | Validate an entire array of at most 256 fixed/hinge joint objects and every body endpoint before native allocation; malformed JSON returns a structured failure. Distinct nonnegative body pairs, finite local anchors, normalized frames/axes, ordered [-π,π] hinge limits and an optional boolean contact flag are required. Default connected-body contacts are disabled. |
 | `ManagedJointBinding.dispose()` | Idempotently retire the owned native constraints without exposing handles. Failed native retirement throws a structured managed failure requiring backend rebuild. |
 | `getBodyMotion(entity)` | Return a detached world-space pose, linear/angular velocity and sleeping state through Result. |

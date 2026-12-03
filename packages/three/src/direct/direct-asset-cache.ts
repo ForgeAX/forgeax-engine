@@ -807,7 +807,15 @@ function buildSamplerSpecForTexture(texture: Texture): {
   const magFilter = mapThreeFilterMode(Number(texture.magFilter));
   const minFilter = mapThreeFilterMode(Number(texture.minFilter));
   const mipmapFilter = mapThreeMipmapFilterMode(Number(texture.minFilter));
-  const key = `three-smp:${addressModeU}:${addressModeV}:${magFilter}:${minFilter}:${mipmapFilter}`;
+  const rawAniso = Math.floor(Number(texture.anisotropy) || 1);
+  const maxAnisotropy =
+    magFilter === 'linear' && minFilter === 'linear' && mipmapFilter === 'linear'
+      ? Math.max(1, Math.min(16, rawAniso))
+      : 1;
+  const key =
+    maxAnisotropy > 1
+      ? `three-smp:${addressModeU}:${addressModeV}:${magFilter}:${minFilter}:${mipmapFilter}:a${maxAnisotropy}`
+      : `three-smp:${addressModeU}:${addressModeV}:${magFilter}:${minFilter}:${mipmapFilter}`;
   return {
     key,
     desc: {
@@ -817,6 +825,7 @@ function buildSamplerSpecForTexture(texture: Texture): {
       magFilter,
       minFilter,
       mipmapFilter,
+      ...(maxAnisotropy > 1 ? { maxAnisotropy } : {}),
       label: key,
     },
   };

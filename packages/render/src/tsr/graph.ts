@@ -68,7 +68,7 @@ function stateOf(frame: RenderPipelineFrame): TemporalGpuState {
 
 function analysisTarget(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
-  kind: 'guide' | 'moire',
+  kind: 'guide' | 'moire' | 'dilated',
   role: 'read' | 'write',
   size: { readonly width: number; readonly height: number },
   compute: boolean,
@@ -76,8 +76,9 @@ function analysisTarget(
   const label = `tsr-${kind}-${role}`;
   const surface = (frame: RenderPipelineFrame) => {
     const state = stateOf(frame);
-    if (state.tsr === undefined) throw new Error('TSR analysis history is not admitted');
-    return state.tsr[kind][role === 'read' ? temporalReadIndex(state) : temporalWriteIndex(state)];
+    const pair = state.tsr?.[kind];
+    if (pair === undefined) throw new Error(`TSR ${kind} history is not admitted`);
+    return pair[role === 'read' ? temporalReadIndex(state) : temporalWriteIndex(state)];
   };
   return importHistorySurface(
     graph,
@@ -378,6 +379,7 @@ function parameters(
   state: TemporalGpuState,
   hasSecondary: boolean,
   hasCoverage: boolean,
+  dilatedTemporal = false,
 ) {
   const buffer = getTemporalParamsBuffer(state);
   const scratch = state.tsr?.paramsScratch;
@@ -414,6 +416,7 @@ function parameters(
   writeFlickerTerms(floats, frame, state, previous?.sampleTimeSeconds, width);
   writeClipTerms(floats, active, view, projection);
   writeResurrectionTerms(floats, words, active, view, state, { width, height });
+  words[78] = Number(dilatedTemporal);
   const written = frame.runtime.device.queue.writeBuffer(buffer, 0, u8);
   if (!written.ok) throw written.error;
   if (scratch !== undefined) {
@@ -498,6 +501,8 @@ function addTsrStage(
   let native: ReturnType<typeof createTsrProgram> | undefined;
   let raster: ReturnType<typeof createTsrRasterProgram> | undefined;
   const cached: { readonly keys: readonly unknown[]; readonly value: BindGroup }[] = [];
+  const leanTemporal =
+    compute && targets.coverage === undefined && targets.secondaryReactivity === undefined;
   const prepare = (
     frame: RenderPipelineFrame,
     resources: GraphResourceResolver,
@@ -509,6 +514,7 @@ function addTsrStage(
       state,
       targets.secondaryReactivity !== undefined,
       targets.coverage !== undefined,
+      leanTemporal,
     );
     const views = [...stage.reads, ...(compute ? stage.writes.map((t) => t.view) : [])].map(
       (view) => resources.textureView(view).unwrap(),
@@ -585,6 +591,7 @@ function addTsrStage(
       usage: compute ? ('storage-write' as const) : ('color-attachment' as const),
     })),
   ];
+  const leanReconstruct = stage.stage === 'reconstruct' && leanTemporal;
   const added = compute
     ? graph.addComputePass(stage.name, {
         accesses,
@@ -594,14 +601,17 @@ function addTsrStage(
             frame,
             stage.stage,
             sceneVelocity !== undefined,
-            stage.stage === 'reconstruct' && stage.writes.length > 3,
+            stage.stage === 'reconstruct' && stage.writes.length > (leanReconstruct ? 2 : 3),
+            leanReconstruct,
           );
           const ready = prepare(frame, resources, native);
           pass.setPipeline(native.pipeline);
           pass.setBindGroup(0, ready.group);
+          const wgX = leanReconstruct ? 16 : wgSize;
+          const wgY = leanReconstruct ? 8 : wgSize;
           pass.dispatchWorkgroups(
-            Math.ceil((inputDomain ? ready.params.width : frame.targetW) / wgSize),
-            Math.ceil((inputDomain ? ready.params.height : frame.targetH) / wgSize),
+            Math.ceil((inputDomain ? ready.params.width : frame.targetW) / wgX),
+            Math.ceil((inputDomain ? ready.params.height : frame.targetH) / wgY),
             1,
           );
           complete(frame, ready);
@@ -696,7 +706,7 @@ function buildShadingStages(
     {
       name: 'tsr-resurrect-clamp',
       stage: 'resurrectClamp',
-      reads: [core.inputGcs.view, core.resurrected.view, shading.clampEnergy.view],
+      reads: [core.inputGcs.view, core.resurrected.view, shading.clampDelta.view],
       writes: [shading.resurrectedInput, shading.resurrectedHistory],
       executeIf: resurrects,
     },
@@ -707,7 +717,7 @@ function buildShadingStages(
         core.inputGcs.view,
         shading.resurrectedInput.view,
         shading.resurrectedHistory.view,
-        shading.clampEnergy.view,
+        shading.clampDelta.view,
       ],
       writes: [shading.resurrectedEnergy, shading.resurrectedDelta],
       executeIf: resurrects,
@@ -744,6 +754,14 @@ function declareAnalysisAndResurrection(
   if (!moireRead.ok) return moireRead;
   const moireWrite = analysisTarget(graph, 'moire', 'write', capacity, compute);
   if (!moireWrite.ok) return moireWrite;
+  const dilatedRead = compute
+    ? analysisTarget(graph, 'dilated', 'read', capacity, compute)
+    : ok(undefined);
+  if (!dilatedRead.ok) return dilatedRead;
+  const dilatedWrite = compute
+    ? analysisTarget(graph, 'dilated', 'write', capacity, compute)
+    : ok(undefined);
+  if (!dilatedWrite.ok) return dilatedWrite;
   const decision = createRenderPipelineTarget(graph, 'tsr-rejection', {
     format: TSR_ANALYSIS_FORMATS.decision,
     size: capacity,
@@ -778,11 +796,27 @@ function declareAnalysisAndResurrection(
     guideWrite: guideWrite.value,
     moireRead: moireRead.value,
     moireWrite: moireWrite.value,
+    dilatedRead: dilatedRead.value,
+    dilatedWrite: dilatedWrite.value,
     decision: decision.value,
     resurrectionGuide: resurrectionGuide.value,
     resurrectedColor: resurrectedColor.value,
     resurrectedStability: resurrectedStability.value,
   });
+}
+
+function resolveTemporalHistoryTargets(
+  leanTemporal: boolean,
+  dilatedWrite: RenderPipelineTarget | undefined,
+  dilatedRead: RenderPipelineTarget | undefined,
+  coreDilated: RenderPipelineTarget,
+  historyTemporal: RenderPipelineTarget,
+) {
+  const useDilated = leanTemporal && dilatedWrite !== undefined && dilatedRead !== undefined;
+  return {
+    dilatedCurrent: useDilated ? dilatedWrite : coreDilated,
+    previousTemporal: useDilated ? dilatedRead : historyTemporal,
+  };
 }
 
 /** Declare independent input-domain analysis and output-domain reconstruction in one graph. */
@@ -802,11 +836,15 @@ export function addTsrPasses(
     guideWrite,
     moireRead,
     moireWrite,
+    dilatedRead,
+    dilatedWrite,
     decision,
     resurrectionGuide,
     resurrectedColor,
     resurrectedStability,
   } = persistent.value;
+  const leanTemporal =
+    compute && targets.coverage === undefined && targets.secondaryReactivity === undefined;
   let paramsGraphBuffer: GraphBuffer | undefined;
   if (autoExposureState !== undefined) {
     const imported = graph.importBuffer(
@@ -832,6 +870,7 @@ export function addTsrPasses(
           state,
           targets.secondaryReactivity !== undefined,
           targets.coverage !== undefined,
+          leanTemporal,
         );
         const frameState = (frame as _InternalRenderPipelineContext).frameState;
         const auto =
@@ -883,25 +922,32 @@ export function addTsrPasses(
     decision,
     resurrects,
   );
+  const { dilatedCurrent, previousTemporal } = resolveTemporalHistoryTargets(
+    leanTemporal,
+    dilatedWrite,
+    dilatedRead,
+    core.dilated,
+    targets.historyTemporal,
+  );
   const { sceneVelocity } = targets;
   const temporalPlaceholder =
-    sceneVelocity === undefined ? targets.currentTemporal : targets.historyTemporal;
+    sceneVelocity === undefined ? targets.currentTemporal : previousTemporal;
   const stages: TsrStageDeclaration[] = [
     {
       name: 'tsr-dilate',
       stage: 'dilate',
       reads: [targets.currentTemporal.view],
-      writes: [core.dilated, core.dilateEdge],
+      writes: [dilatedCurrent, core.dilateEdge],
     },
     {
       name: 'tsr-analyze',
       stage: 'analyze',
       reads: [
         targets.scene.view,
-        core.dilated.view,
+        dilatedCurrent.view,
         guideRead.view,
         moireRead.view,
-        targets.historyTemporal.view,
+        previousTemporal.view,
         (targets.coverage ?? temporalPlaceholder).view,
         core.dilateEdge.view,
       ],
@@ -910,7 +956,7 @@ export function addTsrPasses(
     {
       name: 'tsr-resurrect-guide',
       stage: 'resurrectGuide',
-      reads: [core.dilated.view, resurrectionGuide.view],
+      reads: [dilatedCurrent.view, resurrectionGuide.view],
       writes: [core.resurrected],
       executeIf: resurrects,
     },
@@ -926,9 +972,9 @@ export function addTsrPasses(
       stage: 'reconstruct',
       reads: [
         targets.scene.view,
-        core.dilated.view,
+        dilatedCurrent.view,
         targets.historyColor.view,
-        targets.historyTemporal.view,
+        previousTemporal.view,
         targets.historyStability.view,
         decision.view,
         targets.secondaryReactivity?.view ?? temporalPlaceholder.view,
@@ -940,7 +986,7 @@ export function addTsrPasses(
       ],
       writes: [
         targets.writeColor,
-        targets.writeTemporal,
+        ...(leanTemporal ? [] : [targets.writeTemporal]),
         targets.writeStability,
         ...(compute && writeHalf !== undefined ? [writeHalf] : []),
       ],

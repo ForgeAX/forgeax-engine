@@ -131,7 +131,7 @@ export function createModelUvOps(host: ModelUvHost) {
   return {
     project: (options: ProjectOptions & { readonly faces?: FaceSelector }): OpReport => {
       const faces = options.faces;
-      if (host.hasRustMesh() && !host.hasSurfaces()) {
+      if (!host.hasSurfaces()) {
         return host.runRust('uv.project', options, {}, (store, _attr, diagnostics) =>
           rustUvProject(store, options, host.getTolerance(), diagnostics),
         );

@@ -131,6 +131,7 @@ fn tsr_clamp(
   inLo = min(inLo, a); inHi = max(inHi, a); hiLo = min(hiLo, b); hiHi = max(hiHi, b);
 
   let pixel = vec2<i32>(id.xy);
+  let smcsDiff = dot(abs(ownA - ownB), vec3<f32>(1.0));
   textureStore(clampedInput, pixel, vec4<f32>(tsrFastClamp(ownA, inLo, inHi), 1.0));
-  textureStore(clampedHistory, pixel, vec4<f32>(tsrFastClamp(ownB, hiLo, hiHi), 1.0));
+  textureStore(clampedHistory, pixel, vec4<f32>(tsrFastClamp(ownB, hiLo, hiHi), smcsDiff));
 }

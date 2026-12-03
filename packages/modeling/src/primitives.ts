@@ -1,7 +1,7 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { pushAll } from './arrays';
 import { mergeFlags } from './crease';
-import { cos, hypot2, sin } from './dmath';
+import { hypot2 } from './dmath';
 import { type ModelingError, modelingError } from './errors';
 import { facesVolume, orient2d, type SegmentsOrTolerance, type Tuple3 } from './geom';
 import { EDGE_SEAM, EDGE_SHARP, type EditMesh, NONE } from './mesh';
@@ -38,23 +38,6 @@ function requireMetricUv(uv: unknown): Result<boolean, ModelingError> {
     return err(modelingError('model-invalid-argument', "uv is omitted or 'metric'", { uv }));
   }
   return ok(uv === 'metric');
-}
-
-function offsetBy(center: Tuple3 | undefined): Place {
-  const [cx, cy, cz] = center ?? [0, 0, 0];
-  return (x, y, z) => [x + cx, y + cy, z + cz];
-}
-
-function requireAngle(value: number | undefined): Result<number, ModelingError> {
-  const angle = value ?? 360;
-  const finite = requireFinite('angle', angle);
-  if (!finite.ok) return finite;
-  if (angle <= 0 || angle > 360) {
-    return err(
-      modelingError('model-invalid-argument', 'angle is in degrees, within (0, 360]', { angle }),
-    );
-  }
-  return ok(angle);
 }
 
 function samePoint(a: Point2, b: Point2): boolean {
@@ -103,7 +86,7 @@ export function readOutline(
  * Effect assertion of closed generators: the new faces enclose a positive volume.
  * A non-positive volume means the outline runs the wrong way or crosses itself.
  */
-export function requireOutwardShell(
+function requireOutwardShell(
   mesh: EditMesh,
   faces: readonly number[],
   hint: string,
@@ -118,213 +101,6 @@ export function requireOutwardShell(
       hint,
     ),
   );
-}
-
-// ---- revolve kernel ------------------------------------------------------------
-
-interface Sweep {
-  /** Author parameter name of `segments`, for error details. */
-  readonly name: string;
-  readonly segments: number;
-  /** Degrees. */
-  readonly angle: number;
-  /** Degrees; 0 starts at +Z and the sweep turns toward +X (right-handed about +Y). */
-  readonly startAngle: number;
-  /** Write the metric uv0 (the seam is the meridian at `startAngle`). */
-  readonly uv?: MetricUv['uv'];
-}
-
-interface SurfaceRoles {
-  readonly side: string;
-  readonly start: string;
-  readonly end: string;
-}
-
-/**
- * Revolve a `[radius, y]` profile about +Y. The surface faces the right-hand side of
- * the profile direction, so a profile listed bottom to top faces outward. Profile
- * ends on the axis become poles; an end segment that also lies perpendicular to
- * the axis becomes one n-gon cap with a sharp rim instead of a triangle fan.
- */
-function revolveSurface(
-  mesh: EditMesh,
-  points: readonly Point2[],
-  sweep: Sweep,
-  roles: SurfaceRoles,
-  attribution: Attribution,
-  place: Place,
-): Result<{ counts: RoleCounts; faces: number[]; closed: boolean }, ModelingError> {
-  const outline = readOutline('points', points, 2);
-  if (!outline.ok) return outline;
-  const { points: profile, closed: loop } = outline.value;
-  const m = profile.length;
-  for (const [j, p] of profile.entries()) {
-    const onAxis = p[0] === 0;
-    if (p[0] < 0 || (onAxis && (loop || (j > 0 && j < m - 1)))) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'profile radii are >= 0 and only the first and last points of an open profile lie on the axis',
-          { index: j, point: p },
-        ),
-      );
-    }
-  }
-  if (!loop && m === 2 && profile.every((p) => p[0] === 0)) {
-    return err(
-      modelingError('model-degenerate', 'the profile has a point off the axis', {
-        points: profile,
-      }),
-    );
-  }
-  const full = sweep.angle === 360;
-  const segments = requireSegments(sweep.name, sweep.segments, full ? 3 : 1);
-  if (!segments.ok) return segments;
-  const n = sweep.segments;
-  const checkedUv = requireMetricUv(sweep.uv);
-  if (!checkedUv.ok) return checkedUv;
-  const metric = checkedUv.value;
-  const columns = full ? n : n + 1;
-  const ids = profile.map((p) => {
-    const count = p[0] === 0 ? 1 : columns;
-    return Array.from({ length: count }, (_, i) => {
-      const phi = ((sweep.startAngle + (i * sweep.angle) / n) * Math.PI) / 180;
-      return mesh.addVertex(...place(p[0] * sin(phi), p[1], p[0] * cos(phi)));
-    });
-  });
-  const at = (j: number, i: number): number => {
-    const ring = ids[j] as number[];
-    return ring.length === 1 ? (ring[0] as number) : (ring[i % columns] as number);
-  };
-  const isCap = (j: number, k: number, axisEnd: number): boolean =>
-    !loop &&
-    (profile[axisEnd] as Point2)[0] === 0 &&
-    (profile[j] as Point2)[1] === (profile[k] as Point2)[1];
-  const spans = loop ? m : m - 1;
-  const capOf = (j: number): 'start' | 'end' | undefined =>
-    j === 0 && isCap(j, 1, 0)
-      ? 'start'
-      : j + 1 === m - 1 && !loop && isCap(j, j + 1, j + 1)
-        ? 'end'
-        : undefined;
-  // Meters along the profile, measured on the side surface only: an end cap span adds nothing.
-  const profileV: number[] = [0];
-  for (let j = 0; j < spans; j++) {
-    const a = profile[j] as Point2;
-    const b = profile[(j + 1) % m] as Point2;
-    profileV.push(
-      (profileV[j] as number) + (capOf(j) === undefined ? hypot2(b[0] - a[0], b[1] - a[1]) : 0),
-    );
-  }
-  const dPhi = (sweep.angle * Math.PI) / 180 / n;
-  const uAt = (j: number, i: number): number => (profile[j] as Point2)[0] * i * dPhi;
-  const local = new Map<number, Point2>();
-  if (metric) {
-    for (const [j, ring] of ids.entries()) {
-      for (const [i, v] of ring.entries()) {
-        const phi = ((sweep.startAngle + (i * sweep.angle) / n) * Math.PI) / 180;
-        const r = (profile[j] as Point2)[0];
-        local.set(v, [r * sin(phi), r * cos(phi)]);
-      }
-    }
-  }
-
-  const sides: number[][] = [];
-  const sideUv: [number, number][][] = [];
-  const caps: { role: string; loop: number[]; rim: number }[] = [];
-  for (let j = 0; j < spans; j++) {
-    const k = (j + 1) % m;
-    const cap = capOf(j);
-    if (cap === 'start') {
-      const rim = Array.from({ length: columns }, (_, i) => at(k, columns - 1 - i));
-      caps.push({ role: roles.start, loop: full ? rim : [at(j, 0), ...rim], rim: k });
-      if (full) mesh.removeVertex(at(j, 0));
-      continue;
-    }
-    if (cap === 'end') {
-      const rim = Array.from({ length: columns }, (_, i) => at(j, i));
-      caps.push({ role: roles.end, loop: full ? rim : [...rim, at(k, 0)], rim: j });
-      if (full) mesh.removeVertex(at(k, 0));
-      continue;
-    }
-    const jAxis = (profile[j] as Point2)[0] === 0;
-    const kAxis = (profile[k] as Point2)[0] === 0;
-    const [vj, vk] = [profileV[j] as number, profileV[j + 1] as number];
-    for (let i = 0; i < n; i++) {
-      const a = at(j, i);
-      const b = at(j, i + 1);
-      const c = at(k, i + 1);
-      const d = at(k, i);
-      sides.push(jAxis ? [a, c, d] : kAxis ? [a, b, c] : [a, b, c, d]);
-      if (metric) {
-        const [ua0, ua1, uk0, uk1] = [uAt(j, i), uAt(j, i + 1), uAt(k, i), uAt(k, i + 1)];
-        sideUv.push(
-          jAxis
-            ? [
-                [(uk0 + uk1) / 2, vj],
-                [uk1, vk],
-                [uk0, vk],
-              ]
-            : kAxis
-              ? [
-                  [ua0, vj],
-                  [ua1, vj],
-                  [(ua0 + ua1) / 2, vk],
-                ]
-              : [
-                  [ua0, vj],
-                  [ua1, vj],
-                  [uk1, vk],
-                  [uk0, vk],
-                ],
-        );
-      }
-    }
-  }
-  const counts: RoleCounts = {};
-  const faces: number[] = [];
-  const added = addFaces(mesh, sides, attribution, roles.side, counts);
-  if (!added.ok) return added;
-  pushAll(faces, added.value);
-  const uvFaces = [...faces];
-  for (const cap of caps) {
-    const capFace = addFaces(mesh, [cap.loop], attribution, cap.role, counts);
-    if (!capFace.ok) return capFace;
-    pushAll(faces, capFace.value);
-    if (metric) {
-      pushAll(uvFaces, capFace.value);
-      sideUv.push(planarCapUv(cap.loop.map((v) => local.get(v) as Point2)));
-    }
-    for (let i = 0; i < (full ? columns : columns - 1); i++) {
-      const h = mesh.findHalf(at(cap.rim, i), at(cap.rim, i + 1));
-      if (h !== NONE) mesh.eFlags[h >> 1] = mergeFlags(mesh.eFlags[h >> 1] as number, EDGE_SHARP);
-    }
-  }
-  if (metric) {
-    setFaceUv(mesh, uvFaces, sideUv);
-    if (full) {
-      for (let j = 0; j < spans; j++) {
-        if (capOf(j) === undefined) flagEdge(mesh, at(j, 0), at((j + 1) % m, 0), EDGE_SEAM);
-      }
-      if (loop) for (let i = 0; i < n; i++) flagEdge(mesh, at(0, i), at(0, i + 1), EDGE_SEAM);
-    }
-  }
-  const closed =
-    full && (loop || ((profile[0] as Point2)[0] === 0 && (profile[m - 1] as Point2)[0] === 0));
-  return ok({ counts, faces, closed });
-}
-
-function closedShellRoles(
-  mesh: EditMesh,
-  surface: Result<{ counts: RoleCounts; faces: number[]; closed: boolean }, ModelingError>,
-  hint: string,
-): Result<RoleCounts, ModelingError> {
-  if (!surface.ok) return surface;
-  if (surface.value.closed) {
-    const outward = requireOutwardShell(mesh, surface.value.faces, hint);
-    if (!outward.ok) return outward;
-  }
-  return ok(surface.value.counts);
 }
 
 // ---- box, plane, polygon --------------------------------------------------------------
@@ -358,34 +134,6 @@ export interface RevolveOptions extends MetricUv {
   readonly segments: number;
   /** Swept angle in degrees (default 360). */
   readonly angle?: number;
-}
-
-/** Revolve about +Y; roles `side`, plus `bottom`/`top` for flat end caps. */
-export function appendRevolve(
-  mesh: EditMesh,
-  options: RevolveOptions,
-  attribution: Attribution,
-): Result<RoleCounts, ModelingError> {
-  const angle = requireAngle(options.angle);
-  if (!angle.ok) return angle;
-  return closedShellRoles(
-    mesh,
-    revolveSurface(
-      mesh,
-      options.points,
-      {
-        name: 'segments',
-        segments: options.segments,
-        angle: angle.value,
-        startAngle: 0,
-        uv: options.uv,
-      },
-      { side: 'side', start: 'bottom', end: 'top' },
-      attribution,
-      offsetBy(undefined),
-    ),
-    'list the profile from bottom to top (bottom-to-top order) and keep it free of self-crossings',
-  );
 }
 
 export type CylinderOptions = {

@@ -122,7 +122,7 @@ export interface AssetTagMap {
   audio: 'AudioClipAsset';
   /** feat-20260523-skin-skeleton-animation M0 */
   cloth: 'ClothAsset';
-  'soft-body': 'SoftBodyAsset';
+  flesh: 'FleshAsset';
   skin: 'SkinAsset';
   /** feat-20260523-skin-skeleton-animation M0 */
   skeleton: 'SkeletonAsset';

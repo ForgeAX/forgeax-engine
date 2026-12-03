@@ -185,6 +185,12 @@ const COMPACT_PREINTEGRATED_SKIN : u32 = 3u;
 const STANDARD_GBUFFER_PREINTEGRATED_SKIN_BIT : u32 = 1u << 19u;
 const COMPACT_SUBSURFACE_PROFILE : u32 = 5u;
 const COMPACT_TWO_SIDED_FOLIAGE : u32 = 6u;
+const COMPACT_SINGLE_LAYER_WATER : u32 = 10u;
+const COMPACT_WATER_FLAG_REFLECTIONS : u32 = 1u;
+const COMPACT_WATER_FLAG_SSR : u32 = 2u;
+const STANDARD_GBUFFER_SINGLE_LAYER_WATER_BIT : u32 = 1u << 20u;
+const STANDARD_GBUFFER_WATER_REFLECTIONS_BIT : u32 = 1u << 21u;
+const STANDARD_GBUFFER_WATER_SSR_BIT : u32 = 1u << 22u;
 const COMPACT_SKIP_PRECOMPUTED_SHADOW : u32 = 32u;
 const COMPACT_SKIP_VELOCITY : u32 = 128u;
 
@@ -194,6 +200,41 @@ fn encodeCompactGBuffer(normal : vec3<f32>, metallic : f32, dielectricF0 : f32,
   let modelAndMask = model | COMPACT_SKIP_PRECOMPUTED_SHADOW | COMPACT_SKIP_VELOCITY;
   let b = pack4x8unorm(vec4<f32>(metallic, dielectricF0 / 0.08, roughness, f32(modelAndMask) / 255.0));
   return vec3<u32>(a, b, encodeCompactBaseColor(baseColor, ao));
+}
+
+// UE 5.8 SingleLayerWater ShadingModel ID 10 in Compact GBuffer A + B.
+// GBuffer A bits 30..31 carry reflection/SSR admission flags; GBuffer B byte 0 carries coverage.
+fn encodeCompactWaterGBuffer(normal : vec3<f32>, coverage : f32, dielectricF0 : f32,
+  roughness : f32, waterFlags : u32) -> vec2<u32> {
+  let a = (encodeStandardGBufferNormal(normal, 0.0, 0.0, false).x & 0x3fffffffu) | ((waterFlags & 3u) << 30u);
+  let modelAndMask = COMPACT_SINGLE_LAYER_WATER | COMPACT_SKIP_PRECOMPUTED_SHADOW | COMPACT_SKIP_VELOCITY;
+  let b = pack4x8unorm(vec4<f32>(
+    clamp(coverage, 0.0, 1.0),
+    clamp(dielectricF0 / 0.08, 0.0, 1.0),
+    clamp(roughness, 0.0, 1.0),
+    f32(modelAndMask) / 255.0,
+  ));
+  return vec2<u32>(a, b);
+}
+
+fn compactGBufferSingleLayerWater(word : u32) -> bool {
+  return ((word >> 24u) & 15u) == COMPACT_SINGLE_LAYER_WATER;
+}
+
+fn encodeFullWaterGBufferNormal(normal : vec3<f32>, roughness : f32, coverage : f32, waterFlags : u32) -> vec2<u32> {
+  let base = encodeStandardGBufferNormal(normal, roughness, coverage, false);
+  let flagBits = STANDARD_GBUFFER_SINGLE_LAYER_WATER_BIT
+    | select(0u, STANDARD_GBUFFER_WATER_REFLECTIONS_BIT, (waterFlags & COMPACT_WATER_FLAG_REFLECTIONS) != 0u)
+    | select(0u, STANDARD_GBUFFER_WATER_SSR_BIT, (waterFlags & COMPACT_WATER_FLAG_SSR) != 0u);
+  return vec2<u32>(base.x, base.y | flagBits);
+}
+
+fn encodeFullWaterGBufferSpecular(dielectricF0 : f32, coverage : f32) -> u32 {
+  return pack4x8unorm(vec4<f32>(clamp(dielectricF0 / 0.08, 0.0, 1.0), 0.0, 0.0, clamp(coverage, 0.0, 1.0)));
+}
+
+fn fullGBufferSingleLayerWater(packed : vec2<u32>) -> bool {
+  return (packed.y & STANDARD_GBUFFER_SINGLE_LAYER_WATER_BIT) != 0u;
 }
 
 fn encodeCompactBaseColor(baseColor : vec3<f32>, ao : f32) -> u32 {

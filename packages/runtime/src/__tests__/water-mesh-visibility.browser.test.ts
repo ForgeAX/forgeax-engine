@@ -92,14 +92,17 @@ function expectWaterTopology(
   const topology = binding?.topology;
   if (compact) {
     expect(topology?.compactGbuffer).toBe('standard-gbuffer/4');
+    expect(waterPasses).not.toContain('water-depth-prepass');
+    expect(waterPasses).toContain('water-tile-reset');
+    expect(waterPasses).toContain('water-tile-classify');
     expect(waterPasses.includes('water-ssr-trace')).toBe(ssr);
     if (ssr) {
       expect(inspection.ssr?.status, JSON.stringify(inspection.ssr?.failure)).toBe('admitted');
     } else {
-      const prepass = inspection.waterGraph?.passes.find(
-        ({ name }) => name === 'water-depth-prepass',
+      const innerColor = inspection.waterGraph?.passes.find(
+        ({ name }) => name === 'water-slw-inner-color',
       );
-      expect(prepass?.accesses).toContainEqual({
+      expect(innerColor?.accesses).toContainEqual({
         resource: 'scene-velocity',
         usage: 'color-attachment',
       });
@@ -107,6 +110,8 @@ function expectWaterTopology(
       expect(inspection.perFramePassNames).not.toContain('standard-scene-data');
     }
   } else {
+    expect(waterPasses).not.toContain('water-depth-prepass');
+    expect(waterPasses).not.toContain('water-depth-copy');
     expect(waterPasses).not.toContain('water-ssr-trace');
     expect(waterPasses).not.toContain('water-slw-current-scene');
   }
@@ -524,7 +529,7 @@ it.each([
       const frame = buildFrameModel(value(decodeTape(value(await pending).bytes)));
       const passes = summarizePasses(frame);
       const dof = passes.find((pass) => pass.label === 'dof-coc');
-      const waterDepth = passes.find((pass) => pass.label === 'water-depth-prepass')?.depthTarget;
+      const waterDepth = passes.find((pass) => pass.label === 'water-slw-inner-color')?.depthTarget;
       const binding =
         dof?.workRange === null || dof === undefined
           ? undefined
@@ -532,7 +537,7 @@ it.each([
               (read) => read.groupIndex === 1 && read.binding === 3,
             );
       const view = frame.resources.find((resource) => resource.resourceId === binding?.resourceId);
-      expect(waterDepth?.label).toBe('water-prepass-depth');
+      expect(waterDepth?.label).toBe('hdrp-depth');
       expect(view?.descriptor).toMatchObject({
         kind: 'createTextureView',
         sourceHandleId: waterDepth?.textureId,

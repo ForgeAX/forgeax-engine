@@ -208,8 +208,8 @@ export { SortKey } from './components/sort-key.js';
 export { SpotLight } from './components/spot-light.js';
 export * from './components/visibility.js';
 export { ProjectedDecal, ProjectedDecalInvalidError } from './decals/component';
-export { Cloth, clothPoseWriter, SoftBody, softBodyPoseWriter } from './deformation/component';
-export { createClothFeature, createSoftBodyFeature } from './deformation/feature';
+export { clothPoseWriter, fleshPoseWriter } from './deformation/component';
+export { createClothFeature, createFleshFeature } from './deformation/feature';
 export {
   installRenderAblationDevtools,
   parseRenderAblation,

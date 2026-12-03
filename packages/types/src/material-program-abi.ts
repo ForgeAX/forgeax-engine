@@ -134,8 +134,27 @@ export type MaterialSurfacePassKind =
   | 'forward-color'
   | 'forward-color-temporal'
   | 'forward-color-velocity'
+  | 'deferred-compact'
+  | 'deferred-compact-velocity'
+  | 'deferred-compact-temporal'
+  | 'deferred-full'
+  | 'deferred-full-velocity'
+  | 'deferred-full-temporal'
   | 'shadow'
   | 'velocity';
+
+const WATER_DIRECT_SCENE_BLEND: GPUBlendState = Object.freeze({
+  color: Object.freeze({
+    operation: 'add' as const,
+    srcFactor: 'src-alpha' as const,
+    dstFactor: 'one-minus-src-alpha' as const,
+  }),
+  alpha: Object.freeze({
+    operation: 'add' as const,
+    srcFactor: 'zero' as const,
+    dstFactor: 'one' as const,
+  }),
+});
 
 /** The versioned Water template owns these outputs in WGSL location order. */
 export const SINGLE_LAYER_WATER_PASS_OUTPUTS: Readonly<
@@ -163,6 +182,40 @@ export const SINGLE_LAYER_WATER_PASS_OUTPUTS: Readonly<
   'forward-color-velocity': Object.freeze([
     { name: 'color', format: 'rgba16float' as const },
     { name: 'velocity', format: 'r32uint' as const },
+  ]),
+  'deferred-compact': Object.freeze([
+    { name: 'color', format: 'rgba16float' as const, blend: WATER_DIRECT_SCENE_BLEND },
+    { name: 'gbufferA', format: 'r32uint' as const },
+    { name: 'gbufferB', format: 'r32uint' as const },
+  ]),
+  'deferred-compact-velocity': Object.freeze([
+    { name: 'color', format: 'rgba16float' as const, blend: WATER_DIRECT_SCENE_BLEND },
+    { name: 'gbufferA', format: 'r32uint' as const },
+    { name: 'gbufferB', format: 'r32uint' as const },
+    { name: 'velocity', format: 'r32uint' as const },
+  ]),
+  'deferred-compact-temporal': Object.freeze([
+    { name: 'color', format: 'rgba16float' as const, blend: WATER_DIRECT_SCENE_BLEND },
+    { name: 'gbufferA', format: 'r32uint' as const },
+    { name: 'gbufferB', format: 'r32uint' as const },
+    { name: 'temporal', format: 'rgba16float' as const },
+  ]),
+  'deferred-full': Object.freeze([
+    { name: 'color', format: 'rgba16float' as const, blend: WATER_DIRECT_SCENE_BLEND },
+    { name: 'gbufferA', format: 'rg32uint' as const },
+    { name: 'gbufferB', format: 'r32uint' as const },
+  ]),
+  'deferred-full-velocity': Object.freeze([
+    { name: 'color', format: 'rgba16float' as const, blend: WATER_DIRECT_SCENE_BLEND },
+    { name: 'gbufferA', format: 'rg32uint' as const },
+    { name: 'gbufferB', format: 'r32uint' as const },
+    { name: 'velocity', format: 'r32uint' as const },
+  ]),
+  'deferred-full-temporal': Object.freeze([
+    { name: 'color', format: 'rgba16float' as const, blend: WATER_DIRECT_SCENE_BLEND },
+    { name: 'gbufferA', format: 'rg32uint' as const },
+    { name: 'gbufferB', format: 'r32uint' as const },
+    { name: 'temporal', format: 'rgba16float' as const },
   ]),
   color: Object.freeze([
     { name: 'color', format: 'rgba16float' as const },

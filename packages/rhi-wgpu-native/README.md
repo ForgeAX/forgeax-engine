@@ -104,7 +104,11 @@ test roster could not run unchanged over it.
 - Command encoders and render bundles record in TypeScript and replay in one N-API call per
   `finish()`, so there are no per-draw crossings.
 - `queue.submit` takes the finished ids.
-- `mapAsync` and `onSubmittedWorkDone` resolve after a device poll.
+- `mapAsync` and `onSubmittedWorkDone` register waiters synchronously at the W3C call boundary and
+  settle through a per-device background poll thread (`PollType::Poll` then bounded 2 ms
+  `PollType::Wait` slices on the earliest pending submission) that wakes JavaScript via one weak
+  `ThreadsafeFunction`. The JS thread never blocks in `device.poll`, allowing bounded multi-frame
+  pipelining while preserving submission order and `unmap()` / `device.destroy()` cleanup.
 - Uncaptured errors and device loss are drained on `setImmediate` after each mutating call.
 - GPU objects serialize to `{}` like W3C objects, because RHI Debug snapshots descriptors
   with `JSON.stringify`.
@@ -231,8 +235,10 @@ Known differences from Dawn are listed below. Each is visible as data, never as 
 
 ## Native window and TypeScript Renderer
 
-`createNativeWindow({ width, height, title? })` returns a `Result<NativeWindow,
-RhiError>`. Call it on Node's main thread. It creates a real winit window and
+`createNativeWindow({ width, height, title?, presentMode? })` returns a `Result<NativeWindow,
+RhiError>`. Call it on Node's main thread. `presentMode` optionally selects a wgpu surface
+presentation mode (`fifo`, `fifo-relaxed`, `mailbox`, `immediate`, `auto-vsync`, `auto-no-vsync`);
+when omitted, the surface uses the platform default. It creates a real winit window and
 wgpu Surface; `window.gpu` requests only Surface-compatible adapters and
 `window.rhi` uses the existing WebGPU shim. Install `window.gpu` with
 `installNavigatorGpu(window.gpu)` before constructing a Renderer over `window.canvas`.

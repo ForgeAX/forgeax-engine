@@ -11,6 +11,7 @@ import {
   createComputeStatePreparation,
   type GraphPassBinding,
   GraphPassBindings,
+  resolvedGraphBuffer,
 } from '../compute-graph-state';
 import type { DepthPyramid } from '../depth-pyramid/graph';
 import { GPU_SHADER_STAGE_COMPUTE } from '../gpu-stage';
@@ -65,13 +66,26 @@ export interface SsrSpatialGraphInputs extends SsrGBufferInput {
   readonly execution?: 'compute' | 'fragment';
   readonly label?: string;
   /** Independent displaced receiver; hit admission still reads the opaque scene. */
-  readonly origin?: Readonly<{
-    depth: GraphTextureView;
-    normal: GraphTextureView;
-    coverage: GraphTextureView;
-    inputParams?: GraphBuffer;
-    sceneColorHistory?: GraphTextureView;
-  }>;
+  readonly origin?:
+    | Readonly<{
+        readonly kind?: 'legacy';
+        depth: GraphTextureView;
+        normal: GraphTextureView;
+        coverage: GraphTextureView;
+        inputParams?: GraphBuffer;
+        sceneColorHistory?: GraphTextureView;
+      }>
+    | Readonly<{
+        readonly kind: 'gbuffer';
+        depth: GraphTextureView;
+        opaqueRawDepth: GraphTextureView;
+        inputParams?: GraphBuffer;
+        sceneColorHistory?: GraphTextureView;
+        tiles?: Readonly<{
+          tileList: GraphBuffer;
+          indirect: GraphBuffer;
+        }>;
+      }>;
   readonly admission: SsrSpatialAdmission;
   readonly width: number;
   readonly height: number;
@@ -162,13 +176,16 @@ function shaderSource(
  * queue submission, public handle, or second renderer.
  */
 function requiredSsrInputs(input: SsrSpatialGraphInputs) {
-  const { depth, normal, scene, fallback, currentTemporal, depthPyramid } = input;
+  const { depth, normal, scene, fallback, currentTemporal, depthPyramid, origin } = input;
   if (scene === undefined) return missingInput('scene');
   if (depthPyramid === undefined) return missingInput('depthPyramid');
-  if (depth === undefined) return missingInput('depth');
   if (normal === undefined) return missingInput('normal');
-  if (fallback === undefined) return missingInput('fallback');
   if (currentTemporal === undefined) return missingInput('currentTemporal');
+  if (origin?.kind === 'gbuffer') {
+    return ok({ scene, depthPyramid, depth, normal, fallback, currentTemporal });
+  }
+  if (depth === undefined) return missingInput('depth');
+  if (fallback === undefined) return missingInput('fallback');
   return ok({ scene, depthPyramid, depth, normal, fallback, currentTemporal });
 }
 
@@ -219,14 +236,43 @@ function traceInputs(
   required: Extract<ReturnType<typeof requiredSsrInputs>, { ok: true }>['value'],
 ): GraphPassBinding[] {
   const { origin, compactMaterial } = input;
+  if (origin?.kind === 'gbuffer') {
+    const slots: GraphPassBinding[] = [
+      { binding: 1, view: required.normal, sampleType: 'uint' },
+      { binding: 2, view: required.scene, sampleType: 'unfilterable-float' },
+      { binding: 3, view: required.depthPyramid.pyramid, sampleType: 'unfilterable-float' },
+      { binding: 7, view: required.currentTemporal, sampleType: 'unfilterable-float' },
+      { binding: 9, view: origin.depth, sampleType: 'depth' },
+      { binding: 12, buffer: origin.inputParams },
+      {
+        binding: 13,
+        view: origin.sceneColorHistory ?? input.sceneColorHistory ?? required.scene,
+        sampleType: 'unfilterable-float',
+      },
+      { binding: 16, view: origin.opaqueRawDepth, sampleType: 'unfilterable-float' },
+      { binding: 5, buffer: input.view, size: VIEW_UNIFORM_BYTES },
+    ];
+    if (compactMaterial !== undefined)
+      slots.push({ binding: 14, view: compactMaterial, sampleType: 'uint' });
+    if (origin.tiles !== undefined)
+      slots.push({
+        binding: 15,
+        buffer: origin.tiles.tileList,
+        storageAccess: 'storage-read',
+        readOnlyStorage: true,
+      });
+    return slots;
+  }
   const slots: GraphPassBinding[] = [
-    { binding: 0, view: required.depth, sampleType: 'depth' },
     { binding: 1, view: required.normal, sampleType: 'uint' },
     { binding: 2, view: required.scene, sampleType: 'unfilterable-float' },
     { binding: 3, view: required.depthPyramid.pyramid, sampleType: 'unfilterable-float' },
-    { binding: 6, view: required.fallback, sampleType: 'unfilterable-float' },
     { binding: 7, view: required.currentTemporal, sampleType: 'unfilterable-float' },
   ];
+  if (required.depth !== undefined)
+    slots.unshift({ binding: 0, view: required.depth, sampleType: 'depth' });
+  if (required.fallback !== undefined)
+    slots.push({ binding: 6, view: required.fallback, sampleType: 'unfilterable-float' });
   if (compactMaterial !== undefined)
     slots.push({ binding: 14, view: compactMaterial, sampleType: 'uint' });
   if (origin !== undefined)
@@ -245,6 +291,81 @@ function traceInputs(
     { binding: 5, buffer: input.view, size: VIEW_UNIFORM_BYTES },
   );
   return slots;
+}
+
+function ssrComputeEntryPoint(
+  origin: SsrSpatialGraphInputs['origin'],
+  compactMaterial: GraphTextureView | undefined,
+): string {
+  if (origin === undefined) {
+    return compactMaterial === undefined ? 'ssr_trace' : 'ssr_trace_compact';
+  }
+  if (origin.kind === 'gbuffer') {
+    const layout = compactMaterial !== undefined ? 'compact' : 'full';
+    const tiled = origin.tiles !== undefined ? '_tiled' : '';
+    const history = origin.sceneColorHistory !== undefined ? '_history' : '';
+    return `ssr_water_trace_gbuffer_${layout}${tiled}${history}`;
+  }
+  return origin.sceneColorHistory === undefined ? 'ssr_water_trace' : 'ssr_water_trace_history';
+}
+
+function addSsrComputeTracePass<FrameCtx extends RenderGraphFrame>(
+  graph: RenderGraphBuilder<FrameCtx>,
+  input: SsrSpatialGraphInputs,
+  name: string,
+  slots: GraphPassBinding[],
+  resources: SsrSpatialResources,
+): Result<void, RenderGraphError> {
+  const { trace, hitReactivity } = resources;
+  const { origin, compactMaterial } = input;
+  slots.push({ binding: 4, view: trace.view, storageFormat: 'rgba16float' });
+  if (hitReactivity !== undefined) {
+    slots.push({ binding: 8, view: hitReactivity, storageFormat: 'r32float' });
+  }
+  const bindings = new GraphPassBindings(slots);
+  const traceEntryPoint = ssrComputeEntryPoint(origin, compactMaterial);
+  const hasOriginParams = origin === undefined || origin.inputParams !== undefined;
+  const prepareTrace = createComputeStatePreparation(
+    (frame) =>
+      input.view === undefined || !hasOriginParams ? undefined : shaderSource(frame, input),
+    'ssr_trace',
+    bindings.layout(GPU_SHADER_STAGE_COMPUTE),
+    traceEntryPoint,
+    ssrGBufferConstants(input),
+  );
+  registerScenePipelinePreparation(
+    graph as unknown as RenderGraphBuilder<RenderPipelineFrame>,
+    (frame) => {
+      prepareTrace(frame);
+      return false;
+    },
+    'utility',
+  );
+  const indirectBuffer = origin?.kind === 'gbuffer' ? origin.tiles?.indirect : undefined;
+  return graph.addComputePass(name, {
+    accesses: [
+      ...bindings.accesses(),
+      ...(indirectBuffer === undefined
+        ? []
+        : [{ resource: indirectBuffer, usage: 'indirect-read' as const }]),
+    ],
+    encode({ pass, frame, resources: resolver }) {
+      // Structural inspection may omit the View; physical dispatch requires its current UBO.
+      if (input.view === undefined || !hasOriginParams) {
+        shaderSource(frame, input);
+        return;
+      }
+      const state = prepareTrace(frame);
+      if (state === undefined) return;
+      pass.setPipeline(state.pipeline);
+      pass.setBindGroup(0, bindings.bind(frame, resolver, state));
+      if (indirectBuffer !== undefined) {
+        pass.dispatchWorkgroupsIndirect(resolvedGraphBuffer(resolver, indirectBuffer), 0);
+      } else {
+        pass.dispatchWorkgroups(Math.ceil(trace.width / 8), Math.ceil(trace.height / 8), 1);
+      }
+    },
+  });
 }
 
 export function addSsrSpatialPasses<FrameCtx extends RenderGraphFrame>(
@@ -271,7 +392,6 @@ export function addSsrSpatialPasses<FrameCtx extends RenderGraphFrame>(
   const compactMaterial = input.compactMaterial;
   if (compactMaterial !== undefined && input.gbufferV2 !== true)
     return missingInput('Default GBuffer B with its matching normal layout');
-  const gbuffer = input;
   if (depthPyramid.reduction !== 'furthest')
     return missingInput('furthest depthPyramid', depthPyramid.reduction);
 
@@ -318,52 +438,7 @@ export function addSsrSpatialPasses<FrameCtx extends RenderGraphFrame>(
       },
     );
   } else {
-    slots.push({ binding: 4, view: trace.view, storageFormat: 'rgba16float' });
-    if (hitReactivity !== undefined)
-      slots.push({ binding: 8, view: hitReactivity, storageFormat: 'r32float' });
-    const bindings = new GraphPassBindings(slots);
-    const prepareTrace = createComputeStatePreparation(
-      (frame) =>
-        input.view === undefined || (origin !== undefined && origin.inputParams === undefined)
-          ? undefined
-          : shaderSource(frame, gbuffer),
-      'ssr_trace',
-      bindings.layout(GPU_SHADER_STAGE_COMPUTE),
-      origin === undefined
-        ? compactMaterial === undefined
-          ? 'ssr_trace'
-          : 'ssr_trace_compact'
-        : origin.sceneColorHistory === undefined
-          ? 'ssr_water_trace'
-          : 'ssr_water_trace_history',
-      ssrGBufferConstants(gbuffer),
-    );
-    registerScenePipelinePreparation(
-      graph as unknown as RenderGraphBuilder<RenderPipelineFrame>,
-      (frame) => {
-        prepareTrace(frame);
-        return false;
-      },
-      'utility',
-    );
-    added = graph.addComputePass(name, {
-      accesses: bindings.accesses(),
-      encode({ pass, frame, resources: resolver }) {
-        // Structural inspection may omit the View; physical dispatch requires its current UBO.
-        if (
-          input.view === undefined ||
-          (origin !== undefined && origin.inputParams === undefined)
-        ) {
-          shaderSource(frame, gbuffer);
-          return;
-        }
-        const state = prepareTrace(frame);
-        if (state === undefined) return;
-        pass.setPipeline(state.pipeline);
-        pass.setBindGroup(0, bindings.bind(frame, resolver, state));
-        pass.dispatchWorkgroups(Math.ceil(trace.width / 8), Math.ceil(trace.height / 8), 1);
-      },
-    });
+    added = addSsrComputeTracePass(graph, input, name, slots, resources.value);
   }
   if (!added.ok) return added;
   return ok({

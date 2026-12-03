@@ -8,6 +8,7 @@ import {
 } from '@forgeax/engine-ecs';
 import type { Plugin } from '@forgeax/engine-plugin';
 import { ChildOf, Children } from './components/children';
+import { Cloth, Flesh } from './components/deformation';
 import { Mobility, MobilityKindValue } from './components/mobility';
 import { MorphWeights, Name } from './components/name';
 import { GlobalTransform, Transform } from './components/transform';
@@ -72,6 +73,8 @@ function registerMobilityStaticMoved(world: World): () => void {
 const SCENE_COMPONENTS: readonly Component[] = [
   ChildOf,
   Children,
+  Cloth,
+  Flesh,
   Mobility,
   MorphWeights,
   Name,

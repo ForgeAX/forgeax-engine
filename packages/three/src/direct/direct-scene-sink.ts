@@ -98,9 +98,13 @@ export interface DirectGlslDrawCandidate {
   readonly transparent: boolean;
   readonly pointsMesh?: DirectPointsMeshEntry | undefined;
   readonly customLayout?: DirectCustomAttrMeshEntry | undefined;
+  readonly instancedMesh?: InstancedMesh | undefined;
+  readonly castCustomShadow?: boolean | undefined;
 }
 
 const MAX_DENSE_OBJECT_ID = 262_144;
+const HIBERNATE_GRACE_FRAMES = 16;
+const MAX_HIBERNATED_ROWS = 2048;
 
 interface TrackedRow extends KernelSceneMatrixSlot<Float64Array> {
   meshId: MeshId;
@@ -118,6 +122,7 @@ interface TrackedRow extends KernelSceneMatrixSlot<Float64Array> {
 interface TrackedMeshState {
   readonly threeId: number;
   lastEpoch: number;
+  hiddenFrames: number;
   rows: TrackedRow[];
   params?: SceneInstanceParams;
   instances?: {
@@ -370,6 +375,8 @@ export class ThreeDirectSceneSink {
   private frameEpoch = 0;
   private readonly publication = new KernelScenePublication();
   private shadowCastersRevision = 0;
+  private frameCustomShadowHash = 0;
+  private prevCustomShadowHash = 0;
   private activeCameraMatrixWorld: ArrayLike<number> | undefined;
   private activeCameraLayerMask = 0xffff_ffff;
   private activeShadowAutoUpdate = true;
@@ -453,6 +460,7 @@ export class ThreeDirectSceneSink {
     this.liveObjectCount = 0;
     this.liveTriangleCount = 0;
     this.live4BglCount = 0;
+    this.frameCustomShadowHash = 2166136261;
     this.activeCameraMatrixWorld = options.cameraMatrixWorld;
     this.activeCameraLayerMask = options.cameraLayerMask ?? 0xffff_ffff;
     this.activeShadowAutoUpdate = options.shadowMapAutoUpdate !== false;
@@ -514,6 +522,10 @@ export class ThreeDirectSceneSink {
     if (!preserveRetainedScene) {
       this.retainedSceneRoot = scene;
       this.despawnUnvisitedStates();
+      if (this.activeShadowAutoUpdate && this.frameCustomShadowHash !== this.prevCustomShadowHash) {
+        this.prevCustomShadowHash = this.frameCustomShadowHash;
+        this.shadowCastersRevision += 1;
+      }
       if (supports4Bgl) {
         const commitErr = this.commitDeltaIfNeeded(lighting.lights);
         if (commitErr !== undefined) return commitErr;
@@ -568,31 +580,74 @@ export class ThreeDirectSceneSink {
     return undefined;
   }
 
+  private hideTrackedStateRows(state: TrackedMeshState): void {
+    const rows = state.rows;
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r] as TrackedRow;
+      if (row.objFlags === 0 && row.layerMask === 0) continue;
+      if ((row.objFlags & OBJ_FLAG_CAST_SHADOW) !== 0 && this.activeShadowAutoUpdate) {
+        this.shadowCastersRevision += 1;
+      }
+      row.objFlags = 0;
+      row.layerMask = 0;
+      this.upserts.push(row);
+      this.stageTransform(row);
+    }
+  }
+
+  private removeTrackedStateAt(index: number, state: TrackedMeshState): void {
+    const rows = state.rows;
+    for (let r = 0; r < rows.length; r++) {
+      this.freeRow(rows[r] as TrackedRow);
+    }
+    rows.length = 0;
+    const id = state.threeId;
+    if (id >= 0 && id < MAX_DENSE_OBJECT_ID) {
+      this.stateById[id] = undefined;
+    } else {
+      this.overflowStates.delete(id);
+    }
+    const lastIdx = this.liveStates.length - 1;
+    if (index !== lastIdx) {
+      this.liveStates[index] = this.liveStates[lastIdx] as TrackedMeshState;
+    }
+    this.liveStates.length = lastIdx;
+  }
+
   private despawnUnvisitedStates(): void {
     const live = this.liveStates;
     const epoch = this.frameEpoch;
+    const isSecondaryPass = this.activeOverrideMaterial === null && !this.activeShadowAutoUpdate;
+    let hibernatedRows = 0;
     let i = live.length;
     while (i > 0) {
       i -= 1;
       const state = live[i] as TrackedMeshState;
-      if (state.lastEpoch !== epoch) {
-        const rows = state.rows;
-        for (let r = 0; r < rows.length; r++) {
-          this.freeRow(rows[r] as TrackedRow);
-        }
-        rows.length = 0;
-        const id = state.threeId;
-        if (id >= 0 && id < MAX_DENSE_OBJECT_ID) {
-          this.stateById[id] = undefined;
-        } else {
-          this.overflowStates.delete(id);
-        }
-        const lastIdx = live.length - 1;
-        if (i !== lastIdx) {
-          live[i] = live[lastIdx] as TrackedMeshState;
-        }
-        live.length = lastIdx;
+      if (state.lastEpoch === epoch) {
+        state.hiddenFrames = 0;
+        continue;
       }
+      const rows = state.rows;
+      const firstRow = rows[0];
+      if (
+        isSecondaryPass &&
+        firstRow !== undefined &&
+        (firstRow.layerMask & this.activeCameraLayerMask) === 0
+      ) {
+        continue;
+      }
+      if (
+        state.instances !== undefined &&
+        rows.length > 1 &&
+        state.hiddenFrames < HIBERNATE_GRACE_FRAMES &&
+        hibernatedRows + rows.length <= MAX_HIBERNATED_ROWS
+      ) {
+        state.hiddenFrames += 1;
+        hibernatedRows += rows.length;
+        if (state.hiddenFrames === 1) this.hideTrackedStateRows(state);
+        continue;
+      }
+      this.removeTrackedStateAt(i, state);
     }
   }
 
@@ -823,6 +878,7 @@ export class ThreeDirectSceneSink {
       state = {
         threeId,
         lastEpoch: this.frameEpoch,
+        hiddenFrames: 0,
         rows: [],
         lastGeometry: undefined,
         lastMeshEntry: undefined,
@@ -1155,6 +1211,59 @@ export class ThreeDirectSceneSink {
     state.rows.length = count;
   }
 
+  private syncInstancedGlslMesh(
+    mesh: InstancedMesh,
+    geometry: BufferGeometry,
+    threeMat: Material,
+    count: number,
+  ): void {
+    const customLayout = hasCustomVertexAttributes(geometry)
+      ? this.assets.ensureCustomAttributeMesh(geometry, false)
+      : undefined;
+    const meshEntry =
+      customLayout !== undefined
+        ? customLayout.meshEntry
+        : this.assets.ensureMesh(geometry, false, false);
+    if (meshEntry === undefined) return;
+    const transparent =
+      threeMat.transparent === true ||
+      threeMat.blending === AdditiveBlending ||
+      threeMat.blending === MultiplyBlending ||
+      threeMat.blending === SubtractiveBlending ||
+      threeMat.blending === CustomBlending;
+    if (transparent) this.hasTransparent = true;
+    this.liveObjectCount += 1;
+    const sub = meshEntry.record.submeshes[0];
+    const vertsOrIdx =
+      (sub?.indexCount ?? meshEntry.record.indexCount) ||
+      (sub?.vertexCount ?? meshEntry.record.vertexCount);
+    this.liveTriangleCount += Math.floor(vertsOrIdx / 3) * count;
+    const castCustomShadow = !transparent && mesh.castShadow;
+    const world = mesh.matrixWorld.elements;
+    if (castCustomShadow) {
+      let h = this.frameCustomShadowHash;
+      h = Math.imul(h ^ mesh.id, 16777619);
+      h = Math.imul(h ^ count, 16777619);
+      h = Math.imul(h ^ (mesh.instanceMatrix.version | 0), 16777619);
+      h = Math.imul(h ^ Math.round((world[12] as number) * 10), 16777619);
+      h = Math.imul(h ^ Math.round((world[13] as number) * 10), 16777619);
+      h = Math.imul(h ^ Math.round((world[14] as number) * 10), 16777619);
+      this.frameCustomShadowHash = h >>> 0;
+    }
+    this.customGlslDraws.push({
+      mesh,
+      geometry,
+      material: threeMat,
+      meshEntry,
+      submeshIndex: 0,
+      worldMatrix: world,
+      transparent,
+      ...(customLayout !== undefined ? { customLayout } : {}),
+      instancedMesh: mesh,
+      ...(castCustomShadow ? { castCustomShadow: true } : {}),
+    });
+  }
+
   private syncInstancedMesh(mesh: InstancedMesh): void {
     if (this.shouldSkipNonCameraLayer(mesh)) return;
     const geometry = mesh.geometry as BufferGeometry | undefined;
@@ -1163,6 +1272,10 @@ export class ThreeDirectSceneSink {
     const rawMat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
     const threeMat = this.activeOverrideMaterial ?? rawMat;
     if (threeMat === undefined) return;
+    if (this.activeOverrideMode === undefined && isGlslMaterial(threeMat)) {
+      this.syncInstancedGlslMesh(mesh, geometry, threeMat, count);
+      return;
+    }
     const meshEntry = this.assets.ensureMesh(geometry, false);
     const matEntry = this.assets.ensureMaterial(threeMat, false);
     if (meshEntry === undefined || matEntry === undefined) return;

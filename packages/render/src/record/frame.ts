@@ -2559,6 +2559,7 @@ function prepareViewCommands(
     prepared.sourceRenderables,
   );
   frameState.capsuleShadowSubmission = undefined;
+  frameState.hwrtDirectionalShadowActive = false;
   const splitLdrSprite = computeSplitLdrSprite(validatedOrdered, tonemapActive, sceneDispatch);
   const meshRows = validatedOrdered.length + shadowValidatedOrdered.length > 0;
   const vertexHeightFog = frameUsesVertexHeightFog(prepared);

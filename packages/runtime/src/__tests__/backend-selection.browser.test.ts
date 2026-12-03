@@ -100,6 +100,8 @@ it.each([
       receipt = renderer.draw({ source: lease }).unwrap();
       (await receipt.completed).unwrap();
       if (receipt.presentation === 'ready') completed++;
+      else if (receipt.preparationCompleted !== undefined)
+        (await receipt.preparationCompleted).unwrap();
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
     expect(completed).toBe(60);

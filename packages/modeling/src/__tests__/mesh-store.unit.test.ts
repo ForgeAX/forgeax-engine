@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { checkInvariants, invariantChecksEnabled } from '../invariants';
 import { EditMesh } from '../mesh';
 import { TsEditMeshStore } from '../mesh-store';
+import { RustEditMeshStore } from '../mesh-store-rust';
 import { model } from '../model';
 import { sel } from '../selectors';
 
@@ -30,10 +31,12 @@ describe('EditMeshStore and zero-clone production run path', () => {
     store.dispose();
   });
 
-  it('avoids per-operation EditMesh.clone() when invariant checks are off, while m.try() still snapshots', () => {
+  it('avoids EditMesh.clone() on Rust authority including m.try(), while TS fallback still clones', () => {
     const prev = invariantChecksEnabled();
     checkInvariants(false);
     const cloneSpy = vi.spyOn(EditMesh.prototype, 'clone');
+    const rustTakeSpy = vi.spyOn(RustEditMeshStore.prototype, 'takeSnapshot');
+    const rustRestoreSpy = vi.spyOn(RustEditMeshStore.prototype, 'restoreSnapshot');
     try {
       const m = model();
       m.box({ size: [1, 1, 1], tag: 'shell' });
@@ -44,6 +47,7 @@ describe('EditMeshStore and zero-clone production run path', () => {
       });
       m.extrude(sel.createdBy('v', 'inner'), { distance: -0.05, region: 'merged' });
       m.uv.project({ mode: 'box', scale: 1 });
+      expect(m.store.backend).toBe('rust');
       expect(cloneSpy).not.toHaveBeenCalled();
 
       const before = m.snapshot();
@@ -51,11 +55,26 @@ describe('EditMeshStore and zero-clone production run path', () => {
         inner.extrude(sel.tag('missing'), { distance: 0.1, region: 'merged' });
       });
       expect(attempt.ok).toBe(false);
-      // Rollback consumes the snapshot captured on entry.
-      expect(cloneSpy).toHaveBeenCalledTimes(1);
+      // Rust-authority rollback uses RustEditMeshStore snapshots with zero TS EditMesh.clone().
+      expect(cloneSpy).toHaveBeenCalledTimes(0);
+      expect(rustTakeSpy).toHaveBeenCalledTimes(1);
+      expect(rustRestoreSpy).toHaveBeenCalledTimes(1);
       expect(m.snapshot()).toEqual(before);
+
+      // Touching m.editMesh switches to TS authority; m.try() falls back to EditMesh.clone().
+      void m.editMesh;
+      expect(m.store.backend).toBe('ts');
+      const beforeTs = m.snapshot();
+      const attemptTs = m.try((inner) => {
+        inner.extrude(sel.tag('missing'), { distance: 0.1, region: 'merged' });
+      });
+      expect(attemptTs.ok).toBe(false);
+      expect(cloneSpy).toHaveBeenCalledTimes(1);
+      expect(m.snapshot()).toEqual(beforeTs);
       expect(m.finish({ key: 'test' }).ok).toBe(true);
     } finally {
+      rustRestoreSpy.mockRestore();
+      rustTakeSpy.mockRestore();
       cloneSpy.mockRestore();
       checkInvariants(prev);
     }

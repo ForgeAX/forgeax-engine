@@ -42,7 +42,8 @@ Socket 引用必须为存活后代且排除 root。world force center 保留 hie
 | `CollidingEntities` | physics | 只读组件 | 当前帧接触该实体的实体。 |
 | `CharacterController` | physics | 组件 | offset、slope、autostep、snap；角度为度，`grounded` 为 Engine 写入的布尔值。 |
 | `PhysicsWorld.moveAndSlide` | physics | 方法，3D `Vec3` / 2D `Vec2` | 解析 `desiredDelta` 碰撞，再写 `Transform`、`grounded`。 |
-| `PhysicsWorld` | physics | 3D resource 接口 | 后端实现 `step()`、`ensureBody`、`moveAndSlide`、`writebackDynamicBodies()`；只写醒着的 dynamic body，姿态不变不重写。 |
+| `Deformable` | physics | 组件 | 与 `Transform` 和 `Cloth`/`Flesh`（`@forgeax/engine/scene`）配合的可选 ECS 变形物理组件；消费资产上的 `pinnedNodes`/`anchors`/`physics` 并在 `physicsWriteback` 回写局部姿态。 |
+| `PhysicsWorld` | physics | 3D resource 接口 | 后端实现 `step()`、`ensureBody`、`moveAndSlide`、`writebackDynamicBodies()`；只写醒着的 dynamic body，姿态不变不重写。Rapier 0.36.1 可选暴露 ECS 变形体交互（`*Deformable*`，探测 `inspectPhysicsCapabilities(...).deformable`）与底层 SoftBody 构造（探测 `.softBody`）。 |
 | `PhysicsWorld2D` | physics | 2D resource 接口 | 等价 2D 接口；`moveAndSlide` 接受并返回 `Vec2`。 |
 | `RigidBodyTypeValue` / `ColliderShapeValue` | physics | 枚举常量和 `*FromF32` 缩窄函数 | 类型安全组件枚举。 |
 | `createRapier3DPhysicsWorld` | rapier3d | 异步函数 | 手动构建 3D PhysicsWorld，`createApp` 内部也使用。 |

@@ -8,14 +8,27 @@ export {
   type ModelingKernelWasmExports,
   modelingKernelWasmUrl,
 } from '@forgeax/modeling-kernel-wasm';
+export * from './analysis';
 export * from './bake-bvh';
 export * from './bake-jobs';
+export * from './brep';
+export * from './brep-ops';
+export * from './brep-quad';
+export * from './brep-query';
+export * from './compute-jobs';
 export * from './edit-mesh';
+export * from './freeform-blend';
+export * from './freeform-eval';
+export * from './freeform-tess';
 export * from './layout';
 export * from './mesh-builder';
+export * from './mesh-intersect';
 export * from './mesh-ops';
+export * from './nurbs';
 export * from './ops-ext';
 export * from './ops-ext-jobs';
+export * from './quad';
+export * from './query-export';
 export {
   err,
   errorCodeFromId,

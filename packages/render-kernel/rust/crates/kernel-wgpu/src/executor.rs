@@ -3376,10 +3376,16 @@ impl WgpuKernelExecutor {
                                     }
                                 }
                                 PHYS_SET_VB => {
-                                    let slot = phys_cmds[cursor + 1];
+                                    let raw_slot = phys_cmds[cursor + 1];
+                                    let is_buf = (raw_slot & 0x8000_0000) != 0;
+                                    let slot = raw_slot & 0x7fff_ffff;
                                     let mesh_or_buf = phys_cmds[cursor + 2];
                                     let off = phys_cmds[cursor + 3] as u64;
-                                    if let Some(mesh) = self.meshes.get(&mesh_or_buf) {
+                                    if is_buf {
+                                        if let Some(buf) = self.buffers.get(&mesh_or_buf) {
+                                            rpass.set_vertex_buffer(slot, buf.slice(off..));
+                                        }
+                                    } else if let Some(mesh) = self.meshes.get(&mesh_or_buf) {
                                         rpass.set_vertex_buffer(slot, mesh.vb.slice(off..));
                                     } else if let Some(buf) = self.buffers.get(&mesh_or_buf) {
                                         rpass.set_vertex_buffer(slot, buf.slice(off..));

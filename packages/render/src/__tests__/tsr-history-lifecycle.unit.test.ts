@@ -15,6 +15,7 @@ import { inspectTemporal } from '../temporal/inspection';
 import { createTemporalView } from '../temporal/view';
 import {
   TSR_ANALYSIS_HISTORY_BYTES_PER_PIXEL,
+  TSR_DILATED_HISTORY_BYTES_PER_PIXEL,
   TSR_RASTER_ATTACHMENT_BYTES_PER_SAMPLE,
 } from '../tsr/layout';
 import { TSR_RESURRECTION_SLOTS } from '../tsr/resurrection';
@@ -40,7 +41,7 @@ it.each([
   try {
     const analysis = state.tsr;
     if (!analysis) throw new Error('missing raster TSR state');
-    // 16 history textures + 1 GPU tsr-exposure-history buffer for tsr-exposure-sync.
+    // 16 history textures + 1 GPU tsr-exposure-history buffer (raster TSR omits compute dilated history).
     expect(state.childScope.resourceDelta()).toBe(17);
     expect(textures.mock.calls.every(([descriptor]) => ((descriptor.usage ?? 0) & 8) === 0)).toBe(
       true,
@@ -65,12 +66,12 @@ it('keeps TSR histories on input-only DRS changes and publishes analysis extents
   } as CameraSnapshot;
   const state = getTemporalGpuState(frame, device, scope, 64, 64, false, camera);
   try {
-    // 16 history textures + 1 GPU tsr-exposure-history buffer for tsr-exposure-sync.
-    expect(state.childScope.resourceDelta()).toBe(17);
-    // Guide and Moire histories are FP16 (UE GCS guide), then the two resurrection snapshots (guide,
-    // color, RGBA8 stability each), then color, temporal and the RGBA8 stability.
+    // 18 history textures + 1 GPU tsr-exposure-history buffer for tsr-exposure-sync.
+    expect(state.childScope.resourceDelta()).toBe(19);
+    // Guide, Moire and Dilated temporal histories are FP16, then the two resurrection snapshots
+    // (guide, color, RGBA8 stability each), then color, temporal and the RGBA8 stability.
     expect(textures.mock.calls.map(([d]) => d.format)).toEqual([
-      ...Array(4).fill('rgba16float'),
+      ...Array(6).fill('rgba16float'),
       ...Array(2).fill(['rgba16float', 'rgba16float', 'rgba8unorm']).flat(),
       ...Array(4).fill('rgba16float'),
       'rgba8unorm',
@@ -106,9 +107,14 @@ it('keeps TSR histories on input-only DRS changes and publishes analysis extents
     );
     // Two resurrection snapshots hold an FP16 guide, FP16 color and RGBA8 stability per pixel each.
     expect(inspected.historyBytes).toBe(
-      (40 + TSR_ANALYSIS_HISTORY_BYTES_PER_PIXEL + TSR_RESURRECTION_SLOTS * 20) * 64 * 64,
+      (40 +
+        TSR_ANALYSIS_HISTORY_BYTES_PER_PIXEL +
+        TSR_DILATED_HISTORY_BYTES_PER_PIXEL +
+        TSR_RESURRECTION_SLOTS * 20) *
+        64 *
+        64,
     );
-    expect(inspected.resources.active).toBe(17);
+    expect(inspected.resources.active).toBe(19);
     expect(
       getTemporalGpuState(frame, device, scope, 64, 64, false, { ...camera, antialias: 'taa' }),
     ).not.toBe(state);
@@ -161,7 +167,7 @@ it('isolates two TSR views and a TAA view, including an aborted write and owner 
     expect(b.readIndex).toBe(1);
     expect(c.readIndex).toBe(0);
     retireTemporalGpuState(a);
-    expect(b.childScope.resourceDelta()).toBe(17);
+    expect(b.childScope.resourceDelta()).toBe(19);
     // TAA adds the flickering history pair; TSR does not allocate it.
     expect(c.childScope.resourceDelta()).toBe(8);
   } finally {

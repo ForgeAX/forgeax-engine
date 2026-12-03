@@ -184,7 +184,7 @@ export type Asset =
   | SceneAsset
   | SkeletonAsset
   | import('./core-contracts.js').ClothAsset
-  | import('./core-contracts.js').SoftBodyAsset
+  | import('./core-contracts.js').FleshAsset
   | SkinAsset
   | AnimationClip
   // === 1 new variant (feat-20260713-animation-state-machine-plugin M2 / w13) ===

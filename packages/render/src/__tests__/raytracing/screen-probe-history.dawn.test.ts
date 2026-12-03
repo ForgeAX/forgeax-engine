@@ -353,11 +353,12 @@ it('reprojects only geometrically supported Screen Probe history taps', async ()
     expect(red('pixel-owned-confidence')).toBeCloseTo(5.2, 5);
     expect(red('pixel-owned-weak-footprint')).toBe(2);
     expect(controls['pixel-owned-weak-footprint']?.[0]?.meta[2]).toBe(1);
-    // At 2% support a cap of 15 admits 0.3 frames. Flat current radiance
-    // still clips the bright donor; a matching neighbor exposes the age cap.
-    expect(red('pixel-owned-valid-footprint')).toBeCloseTo(12 - 10 / (1 + 0.02 * 15), 5);
-    expect(controls['pixel-owned-valid-footprint']?.[0]?.meta[2]).toBe(1);
-    expect(red('pixel-owned-flat-footprint')).toBe(2);
+    // Above the 1% minimum tap weight (2% support), pixel-owned history retains
+    // the surviving donor's full reprojected age (4 -> 5 frames) without non-UE
+    // footprint-age capping or neighborhood history clamping (mix(12, 2, 1/5) = 10).
+    expect(red('pixel-owned-valid-footprint')).toBeCloseTo(10, 5);
+    expect(controls['pixel-owned-valid-footprint']?.[0]?.meta[2]).toBe(5);
+    expect(red('pixel-owned-flat-footprint')).toBeCloseTo(10, 5);
     expect(red('pixel-owned-invalid-history')).toBeCloseTo(3.6, 5);
     expect(red('pixel-owned-missing-current')).toBeCloseTo(6 * (1 - 1 / 17), 5);
     expect(controls['pixel-owned-missing-current']?.[0]?.output[3]).toBe(2.4375);
@@ -548,14 +549,15 @@ it('reprojects only geometrically supported Screen Probe history taps', async ()
           expect(result.output[3], name).toBe(2.25);
         }
         // A single fully confident donor covers one quarter of this footprint.
-        // With ten historical frames allowed, partial support admits 2.5.
+        // Without the non-UE partial-support age cap, the donor retains the
+        // full ten historical frames (alpha = 1 / (1 + 4 * 10) = 1 / 41).
         const singleDonor = new Float32Array(16);
         singleDonor.set([12, 12, 12, 3]);
         device.queue.writeBuffer(historyIn, 0, singleDonor);
         frameWords[11] = 10;
         device.queue.writeBuffer(frame, 0, frameData);
         const sparse = await sample(motionPipeline, motionGroup);
-        expect(sparse.output[0]).toBeCloseTo(12 * (10 / 11), 5);
+        expect(sparse.output[0]).toBeCloseTo(12 * (40 / 41), 5);
         expect(sparse.output[3]).toBe(2.25);
         controls['missing-current:partial-support'] = [sparse];
         frameWords[11] = 15;

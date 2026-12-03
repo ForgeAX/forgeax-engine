@@ -43,7 +43,7 @@ type ViewKernels = PreparedIrradianceField['view'];
 type FieldKernelStage = keyof PreparedIrradianceField['kernels'];
 
 type ViewRecordInput = 'reflectionRays' | 'reflectionSignal' | 'reflectionLists';
-type RayQueryInput = 'tlas' | 'traversalInstances' | 'faceNormals';
+type RayQueryInput = 'tlas' | 'alphaMeta' | 'alphaAtlas' | 'traversalInstances' | 'faceNormals';
 /** Field-scoped handles; per-view reflection records are bound by their own passes.
  * The Ray Query handles exist exactly when the field selected that traversal. */
 export type IrradianceFieldGraphHandles = Readonly<
@@ -559,6 +559,32 @@ export function addWorldAccelerationPass<FrameCtx extends RenderGraphFrame>(
         () => frameResources()[name],
       )
       .unwrap();
+  const alphaMeta = graph
+    .importView(
+      graph
+        .importTexture(
+          'irradiance-field.world.alpha-meta',
+          { format: 'rgba32uint', size: { width: 1, height: 1 }, usage: 4 | 2 },
+          () => frameResources().alphaMetaTexture,
+        )
+        .unwrap(),
+      { dimension: '2d' },
+      () => frameResources().alphaMeta,
+    )
+    .unwrap();
+  const alphaAtlas = graph
+    .importView(
+      graph
+        .importTexture(
+          'irradiance-field.world.alpha-atlas',
+          { format: 'r8unorm', size: { width: 1, height: 1 }, usage: 4 | 2 },
+          () => frameResources().alphaAtlasTexture,
+        )
+        .unwrap(),
+      { dimension: '2d' },
+      () => frameResources().alphaAtlas,
+    )
+    .unwrap();
   const traversalInstances = table(
     'traversalInstances',
     'traversal-instances',
@@ -570,6 +596,8 @@ export function addWorldAccelerationPass<FrameCtx extends RenderGraphFrame>(
       { resource: tlas, usage: 'acceleration-structure-build' },
       { resource: traversalInstances, usage: 'copy-dst' },
       { resource: faceNormals, usage: 'copy-dst' },
+      { resource: alphaMeta, usage: 'copy-dst' },
+      { resource: alphaAtlas, usage: 'copy-dst' },
     ],
     executeIf: () => !live().settled(),
     encodeDirect: (encoder, _graphframe, _graphresources) => live().record(encoder).unwrap(),
@@ -598,7 +626,7 @@ export function addWorldAccelerationPass<FrameCtx extends RenderGraphFrame>(
     });
     if (!covered.ok) return covered;
   }
-  return ok({ tlas, traversalInstances, faceNormals });
+  return ok({ tlas, alphaMeta, alphaAtlas, traversalInstances, faceNormals });
 }
 interface ViewScope {
   readonly graph: RenderGraphBuilder<RenderPipelineFrame>;

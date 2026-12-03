@@ -21,6 +21,64 @@ fn worldRayQueryOpaque(instance:u32, primitive:u32) -> bool {
  if(row.w<first || word<row.w || word-first>=count || word/4u>=arrayLength(&traversalInstances)){return false;}
  return ((traversalInstances[word/4u][word&3u]>>(primitive&31u))&1u)!=0u;
 }
+
+@group(0) @binding(1) var alphaMeta: texture_2d<u32>;
+@group(0) @binding(4) var alphaAtlas: texture_2d<f32>;
+fn worldAlphaMetaLoad(index: u32) -> vec4u {
+ let dims=textureDimensions(alphaMeta);
+ let x=index%dims.x;let y=index/dims.x;
+ if(y>=dims.y){return vec4u(0u);}
+ return textureLoad(alphaMeta,vec2i(i32(x),i32(y)),0);
+}
+fn worldAlphaWrap(v: f32, mode: u32) -> f32 {
+ if(mode==1u){return clamp(v,0.0,1.0);}
+ if(mode==2u){let t=fract(v*0.5)*2.0;return select(t,2.0-t,t>1.0);}
+ return fract(v);
+}
+fn worldRayQueryHasUnprovedUnknown() -> bool {
+ let header=worldAlphaMetaLoad(0u);
+ if(header.x!=1296126795u){return true;}
+ return header.w!=0u;
+}
+// Returns 1u (solid/confirmed hit), 0u (MASK cutout miss), or 2u (unproved unknown).
+fn worldRayQueryCandidateCoverage(instance: u32, primitive: u32, bary: vec2f) -> u32 {
+ if(worldRayQueryOpaque(instance,primitive)){return 1u;}
+ let header=worldAlphaMetaLoad(0u);
+ if(header.x!=1296126795u){return 2u;}
+ let inst=worldAlphaMetaLoad(header.y+instance);
+ if(inst.x==0xffffffffu || primitive>=inst.z){return 2u;}
+ let triBase=inst.x+primitive*2u;
+ let t0=worldAlphaMetaLoad(triBase);
+ let t1=worldAlphaMetaLoad(triBase+1u);
+ let matIdx=select(inst.y,t1.z,(inst.w&1u)!=0u);
+ if(matIdx==0xffffffffu){return 2u;}
+ let matBase=header.z+matIdx*3u;
+ let m0=bitcast<vec4f>(worldAlphaMetaLoad(matBase));
+ let m1=bitcast<vec4f>(worldAlphaMetaLoad(matBase+1u));
+ let m2=worldAlphaMetaLoad(matBase+2u);
+ let cutoff=bitcast<f32>(m2.x);
+ let alphaFactor=bitcast<f32>(m2.y);
+ var alpha=alphaFactor;
+ if(m1.z>0.0 && m1.w>0.0){
+  let w1=bary.x;let w2=bary.y;let w0=1.0-w1-w2;
+  let uv=bitcast<vec2f>(t0.xy)*w0+bitcast<vec2f>(t0.zw)*w1+bitcast<vec2f>(t1.xy)*w2;
+  let scaled=uv*m0.zw;
+  let cs=unpack2x16float(m2.w);
+  let xform=vec2f(scaled.x*cs.x-scaled.y*cs.y,scaled.x*cs.y+scaled.y*cs.x)+m0.xy;
+  let wrapped=vec2f(worldAlphaWrap(xform.x,m2.z&3u),worldAlphaWrap(xform.y,(m2.z>>2u)&3u));
+  let local=clamp(wrapped*m1.zw-vec2f(0.5),vec2f(0.0),m1.zw-vec2f(1.0));
+  let lo=vec2i(floor(local));let hi=min(lo+vec2i(1),vec2i(m1.zw)-vec2i(1));
+  let f=fract(local);let origin=vec2i(m1.xy);
+  let a00=textureLoad(alphaAtlas,origin+lo,0).r;
+  let a10=textureLoad(alphaAtlas,origin+vec2i(hi.x,lo.y),0).r;
+  let a01=textureLoad(alphaAtlas,origin+vec2i(lo.x,hi.y),0).r;
+  let a11=textureLoad(alphaAtlas,origin+hi,0).r;
+  let texAlpha=mix(mix(a00,a10,f.x),mix(a01,a11,f.x),f.y);
+  alpha*=texAlpha;
+ }
+ return select(0u,1u,alpha>cutoff);
+}
+
 fn traceWorldRayQuery(ray: Ray, maxSteps: u32, opaqueOccluderIsEnough: bool) -> Hit {
  var result=Hit(vec4u(0u,0u,0u,0xffffffffu),vec4f(ray.tMax,0,0,0),vec4f(ray.origin+ray.direction*ray.tMax,1),vec4f(0));
  if(ray.mask.x==0u){return result;}
@@ -57,10 +115,11 @@ fn traceWorldRayQuery(ray: Ray, maxSteps: u32, opaqueOccluderIsEnough: bool) -> 
   }
   let candidate=rayQueryGetCandidateIntersection(&query);
   if(candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE && candidate.t>=ray.tMin && candidate.t<=ray.tMax){
-   if(candidate.geometry_index==0u && worldRayQueryOpaque(candidate.instance_custom_data,candidate.primitive_index)){
+   let coverage=select(2u,worldRayQueryCandidateCoverage(candidate.instance_custom_data,candidate.primitive_index,candidate.barycentrics),candidate.geometry_index==0u);
+   if(coverage==1u){
     rayQueryConfirmIntersection(&query);
     if(opaqueOccluderIsEnough){rayQueryTerminate(&query);}
-   }else{
+   }else if(coverage==2u){
     sawUnknown=true;
     minUnknownT=min(minUnknownT,candidate.t);
    }
@@ -68,12 +127,12 @@ fn traceWorldRayQuery(ray: Ray, maxSteps: u32, opaqueOccluderIsEnough: bool) -> 
  }
  let c=rayQueryGetCommittedIntersection(&query);
  result.state.z=steps;
- // A shadow needs existence, not the closest hit. A qualified opaque hit
- // already proves zero visibility, even if a nearer MASK candidate is unknown.
+ // A shadow needs existence, not the closest hit. A qualified solid hit
+ // already proves zero visibility, even if a nearer unproved candidate is unknown.
  if(!allOpaque && !(opaqueOccluderIsEnough && c.kind==RAY_QUERY_INTERSECTION_TRIANGLE)){
   // Query 1 visited every non-opaque candidate strictly nearer than any
-  // committed opaque hit (and every candidate in [tMin, tMax] on a miss).
-  // Only an exact closest-hit tie at c.t can be culled after confirming c.t.
+  // committed solid hit (and every candidate in [tMin, tMax] on a miss).
+  // Only an exact closest-hit tie at c.t can hide an unproved unknown after confirming c.t.
   if(c.kind!=RAY_QUERY_INTERSECTION_TRIANGLE){
    if(sawUnknown){
     result.state.x=4u;
@@ -84,7 +143,7 @@ fn traceWorldRayQuery(ray: Ray, maxSteps: u32, opaqueOccluderIsEnough: bool) -> 
    result.state.x=4u;
    result.metrics.x=minUnknownT;
    return result;
-  }else{
+  }else if(worldRayQueryHasUnprovedUnknown()){
    let tieMin=select(first,max(first,bitcast<f32>(bitcast<u32>(c.t)-1u)),c.t>0.0);
    let tieMax=bitcast<f32>(bitcast<u32>(c.t)+1u);
    var unresolved: ray_query;
@@ -94,10 +153,13 @@ fn traceWorldRayQuery(ray: Ray, maxSteps: u32, opaqueOccluderIsEnough: bool) -> 
     steps++;
     if(!rayQueryProceed(&unresolved)){break;}
     let candidate=rayQueryGetCandidateIntersection(&unresolved);
-    if(candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE && candidate.t>=ray.tMin && candidate.t<=c.t && (candidate.geometry_index!=0u || !worldRayQueryOpaque(candidate.instance_custom_data,candidate.primitive_index))){
-     result.state.x=4u;
-     result.metrics.x=candidate.t;
-     return result;
+    if(candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE && candidate.t>=ray.tMin && candidate.t<=c.t){
+     let coverage=select(2u,worldRayQueryCandidateCoverage(candidate.instance_custom_data,candidate.primitive_index,candidate.barycentrics),candidate.geometry_index==0u);
+     if(coverage==2u){
+      result.state.x=4u;
+      result.metrics.x=candidate.t;
+      return result;
+     }
     }
    }
   }
@@ -165,125 +227,177 @@ struct Card { origin: vec4f, u: vec4f, v: vec4f, n: vec4f, ids: vec4u }
 struct Lookup { state: vec4u, albedoRoughness: vec4f, normalDepth: vec4f, emissionMetallic: vec4f, f0: vec4f, texels: vec4u, weights: vec4f }
 struct CardTexelLookup { state: vec4u, texels: vec4u, weights: vec4f }
 
-fn firstOwnerCard(instanceId: u32, count: u32) -> u32 {
+fn firstOwnerCardRank(instanceId: u32, count: u32) -> u32 {
  var lo=0u;var hi=count;
  while(lo<hi){
   let mid=lo+(hi-lo)/2u;let head=cards[mid].ids.z;
   if(head==0u){hi=mid;continue;}
-  if(head>count){return 0u;}
+  if(head>count){return 0xffffffffu;}
   if(cards[head-1u].ids.x<instanceId){lo=mid+1u;}else{hi=mid;}
  }
- if(lo>=count){return 0u;}
+ if(lo>=count){return 0xffffffffu;}
  let head=cards[lo].ids.z;
- if(head==0u||head>count){return 0u;}
- return select(0u,head,cards[head-1u].ids.x==instanceId&&instanceId!=0xffffffffu);
+ if(head==0u||head>count){return 0xffffffffu;}
+ return select(0xffffffffu,lo,cards[head-1u].ids.x==instanceId&&instanceId!=0xffffffffu);
+}
+fn firstOwnerCard(instanceId: u32, count: u32) -> u32 {
+ let rank=firstOwnerCardRank(instanceId,count);
+ return select(cards[rank].ids.z,0u,rank==0xffffffffu);
 }
 
-// Radiance-only card lookup: single owner-index walk & bilinear tap selection,
-// skipping albedo + emission textureLoads when callers only need atlas texels.
+// Evaluate one candidate Card tile against a surface point; depth-box culling
+// skips texture loads whenever the projected depth falls outside [0, 1] +- tol.
+fn evalCardCandidate(
+ i: u32, card: Card, position: vec3f, hitNormal: vec3f, projectionMargin: f32,
+ queryStatus: u32, resolution: u32, atlasWidth: u32, tilesPerRow: u32, maxLocal: vec2u,
+ best: ptr<function, f32>, out: ptr<function, CardTexelLookup>,
+) {
+ if(card.ids.y!=1u){(*out).state.x=3u;return;}
+ let alignment=dot(hitNormal,card.n.xyz);if(alignment<0.5||alignment<*best){return;}
+ let rel=position-card.origin.xyz;
+ let depth=-dot(rel,card.n.xyz)/card.n.w;
+ let pixelRadius=0.5*length(vec2f(card.u.w,card.v.w))/f32(resolution);
+ let tolerance=projectionMargin+pixelRadius+card.n.w/1024.0;
+ let depthMargin=tolerance/max(card.n.w,1e-8);
+ if(depth<-depthMargin||depth>1.0+depthMargin){return;}
+ let uv=vec2f(dot(rel,card.u.xyz)/card.u.w,dot(rel,card.v.xyz)/card.v.w);
+ if(any(uv<vec2f(0))||any(uv>vec2f(1))){
+  let edge=clamp(uv,vec2f(0),vec2f(1));
+  if(length((uv-edge)*vec2f(card.u.w,card.v.w))>projectionMargin){return;}
+ }
+ let xy=clamp(uv*f32(resolution)-vec2f(0.5),vec2f(0),vec2f(f32(resolution-1u)));
+ let base=vec2u(floor(xy));let fraction=fract(xy);let invFrac=vec2f(1)-fraction;
+ let tile=vec2u(i%tilesPerRow,i/tilesPerRow)*resolution;
+ var tx0=0xffffffffu;var tx1=0xffffffffu;var tx2=0xffffffffu;var tx3=0xffffffffu;
+ var tw0=0.0;var tw1=0.0;var tw2=0.0;var tw3=0.0;
+ var n=vec3f(0);var error=0.0;
+ {
+  let weight=invFrac.x*invFrac.y;
+  if(weight>0.0){
+   let pixel=vec2i(tile+min(base,maxLocal));
+   let material=textureLoad(f0,pixel,0);
+   if((u32(material.w)&3u)==1u){
+    let frame=textureLoad(normal,pixel,0);
+    if(cardGeoAligned(frame,hitNormal)){
+     let sampleDepth=textureLoad(cardDepth,pixel,0);let delta=abs(depth-sampleDepth)*card.n.w;
+     if(delta<=tolerance){
+      tx0=u32(pixel.y)*atlasWidth+u32(pixel.x);tw0=weight;
+      n+=decodeCardNormal(frame.xy)*weight;error+=delta*weight;
+     }
+    }
+   }
+  }
+ }
+ {
+  let weight=fraction.x*invFrac.y;
+  if(weight>0.0){
+   let pixel=vec2i(tile+min(base+vec2u(1u,0u),maxLocal));
+   let material=textureLoad(f0,pixel,0);
+   if((u32(material.w)&3u)==1u){
+    let frame=textureLoad(normal,pixel,0);
+    if(cardGeoAligned(frame,hitNormal)){
+     let sampleDepth=textureLoad(cardDepth,pixel,0);let delta=abs(depth-sampleDepth)*card.n.w;
+     if(delta<=tolerance){
+      tx1=u32(pixel.y)*atlasWidth+u32(pixel.x);tw1=weight;
+      n+=decodeCardNormal(frame.xy)*weight;error+=delta*weight;
+     }
+    }
+   }
+  }
+ }
+ {
+  let weight=invFrac.x*fraction.y;
+  if(weight>0.0){
+   let pixel=vec2i(tile+min(base+vec2u(0u,1u),maxLocal));
+   let material=textureLoad(f0,pixel,0);
+   if((u32(material.w)&3u)==1u){
+    let frame=textureLoad(normal,pixel,0);
+    if(cardGeoAligned(frame,hitNormal)){
+     let sampleDepth=textureLoad(cardDepth,pixel,0);let delta=abs(depth-sampleDepth)*card.n.w;
+     if(delta<=tolerance){
+      tx2=u32(pixel.y)*atlasWidth+u32(pixel.x);tw2=weight;
+      n+=decodeCardNormal(frame.xy)*weight;error+=delta*weight;
+     }
+    }
+   }
+  }
+ }
+ {
+  let weight=fraction.x*fraction.y;
+  if(weight>0.0){
+   let pixel=vec2i(tile+min(base+vec2u(1u,1u),maxLocal));
+   let material=textureLoad(f0,pixel,0);
+   if((u32(material.w)&3u)==1u){
+    let frame=textureLoad(normal,pixel,0);
+    if(cardGeoAligned(frame,hitNormal)){
+     let sampleDepth=textureLoad(cardDepth,pixel,0);let delta=abs(depth-sampleDepth)*card.n.w;
+     if(delta<=tolerance){
+      tx3=u32(pixel.y)*atlasWidth+u32(pixel.x);tw3=weight;
+      n+=decodeCardNormal(frame.xy)*weight;error+=delta*weight;
+     }
+    }
+   }
+  }
+ }
+ let support=tw0+tw1+tw2+tw3;if(support<=0.0||length(n)<1e-10){return;}
+ let score=alignment-error/support/max(tolerance,1e-8)*0.1;
+ if(score>*best||(score==*best&&i<(*out).state.z)){
+  *best=score;
+  *out=CardTexelLookup(vec4u(1u,queryStatus,i,card.ids.x),vec4u(tx0,tx1,tx2,tx3),vec4f(tw0,tw1,tw2,tw3)/support);
+ }
+}
+// Radiance-only card lookup: uses the self-validating trailing per-owner BVH
+// when present, falling back to the physical owner linked list otherwise.
 fn lookupCardTexels(position: vec3f, hitNormal: vec3f, instanceId: u32, projectionMargin: f32, queryStatus: u32, cardCount: u32, resolution: u32) -> CardTexelLookup {
  var out=CardTexelLookup(vec4u(2u,queryStatus,0xffffffffu,instanceId),vec4u(0xffffffffu),vec4f(0));
  var best=-1.0;
- let count=min(cardCount,arrayLength(&cards));
+ let totalSlots=arrayLength(&cards);
+ let count=min(cardCount,totalSlots);
  let atlasWidth=textureDimensions(f0).x;
  if((atlasWidth|textureDimensions(albedo).x|textureDimensions(emission).x)==0u){return out;}
  let tilesPerRow=atlasWidth/resolution;
  let maxLocal=vec2u(resolution-1u);
- var cursor=firstOwnerCard(instanceId,count);var previous=0u;
+ let rank=firstOwnerCardRank(instanceId,count);
+ if(rank==0xffffffffu){return out;}
+ if(totalSlots>=5u&&((totalSlots-1u)&3u)==0u){
+  let cap=(totalSlots-1u)>>2u;
+  let trailer=cards[totalSlots-1u].ids;
+  if(trailer.x==1128420936u&&trailer.y==cap&&trailer.w==count){
+   let ownerEntry=cards[cap+rank].ids;
+   if(ownerEntry.x>=cap*2u&&ownerEntry.x<totalSlots-1u){
+    var stack:array<u32,16>;
+    var sp=1u;
+    stack[0]=ownerEntry.x;
+    let invRes=1.0/f32(resolution);
+    while(sp>0u){
+     sp-=1u;
+     let node=cards[stack[sp]];
+     let pad=projectionMargin+node.origin.w*invRes+node.u.w;
+     if(any(position<node.origin.xyz-vec3f(pad))||any(position>node.u.xyz+vec3f(pad))){continue;}
+     let maxAlign=max(hitNormal.x*node.v.x,hitNormal.x*node.n.x)
+      +max(hitNormal.y*node.v.y,hitNormal.y*node.n.y)
+      +max(hitNormal.z*node.v.z,hitNormal.z*node.n.z);
+     if(maxAlign<0.5||maxAlign<best){continue;}
+     if(node.ids.w!=0u){
+      let c0=node.ids.y;
+      if(c0<count){evalCardCandidate(c0,cards[c0],position,hitNormal,projectionMargin,queryStatus,resolution,atlasWidth,tilesPerRow,maxLocal,&best,&out);}
+      let c1=u32(node.n.w);
+      if(node.ids.w>=2u&&c1<count){evalCardCandidate(c1,cards[c1],position,hitNormal,projectionMargin,queryStatus,resolution,atlasWidth,tilesPerRow,maxLocal,&best,&out);}
+     }else if(sp+2u<=16u){
+      stack[sp]=u32(node.n.w);sp+=1u;
+      stack[sp]=node.ids.y;sp+=1u;
+     }
+    }
+    if(ownerEntry.y!=0u&&(out.state.x==2u||(out.state.x==1u&&ownerEntry.y>out.state.z+1u))){out.state.x=3u;}
+    return out;
+   }
+  }
+ }
+ var cursor=cards[rank].ids.z;var previous=0u;
  while(cursor!=0u){
   let i=cursor-1u;if(i>=count||cursor<=previous){break;}previous=cursor;
   let card=cards[i];cursor=card.ids.w;if(card.ids.x!=instanceId){break;}
-  if(card.ids.y!=1u){out.state.x=3u;continue;}
-  let alignment=dot(hitNormal,card.n.xyz);if(alignment<0.5){continue;}
-  let rel=position-card.origin.xyz;let uv=vec2f(dot(rel,card.u.xyz)/card.u.w,dot(rel,card.v.xyz)/card.v.w);
-  // The caller owns the world-space projection margin and its approximation.
-  // Preserve depth/orientation tests when admitting a point outside the silhouette.
-  // Interior points have exact zero edge distance. Keep that decision separate
-  // from GPU distance arithmetic, especially for zero-allowance visibility hits.
-  if(any(uv<vec2f(0))||any(uv>vec2f(1))){
-   let edge=clamp(uv,vec2f(0),vec2f(1));
-   if(length((uv-edge)*vec2f(card.u.w,card.v.w))>projectionMargin){continue;}
-  }
-  let depth=-dot(rel,card.n.xyz)/card.n.w;
-  let pixelRadius=0.5*length(vec2f(card.u.w,card.v.w))/f32(resolution);
-  let tolerance=projectionMargin+pixelRadius+card.n.w/1024.0;
-  let xy=clamp(uv*f32(resolution)-vec2f(0.5),vec2f(0),vec2f(f32(resolution-1u)));
-  let base=vec2u(floor(xy));let fraction=fract(xy);let invFrac=vec2f(1)-fraction;
-  let tile=vec2u(i%tilesPerRow,i/tilesPerRow)*resolution;
-  var tx0=0xffffffffu;var tx1=0xffffffffu;var tx2=0xffffffffu;var tx3=0xffffffffu;
-  var tw0=0.0;var tw1=0.0;var tw2=0.0;var tw3=0.0;
-  var n=vec3f(0);var error=0.0;
-  {
-   let weight=invFrac.x*invFrac.y;
-   if(weight>0.0){
-    let pixel=vec2i(tile+min(base,maxLocal));
-    let material=textureLoad(f0,pixel,0);
-    if((u32(material.w)&3u)==1u){
-     let frame=textureLoad(normal,pixel,0);
-     if(cardGeoAligned(frame,hitNormal)){
-      let sampleDepth=textureLoad(cardDepth,pixel,0);let delta=abs(depth-sampleDepth)*card.n.w;
-      if(delta<=tolerance){
-       tx0=u32(pixel.y)*atlasWidth+u32(pixel.x);tw0=weight;
-       n+=decodeCardNormal(frame.xy)*weight;error+=delta*weight;
-      }
-     }
-    }
-   }
-  }
-  {
-   let weight=fraction.x*invFrac.y;
-   if(weight>0.0){
-    let pixel=vec2i(tile+min(base+vec2u(1u,0u),maxLocal));
-    let material=textureLoad(f0,pixel,0);
-    if((u32(material.w)&3u)==1u){
-     let frame=textureLoad(normal,pixel,0);
-     if(cardGeoAligned(frame,hitNormal)){
-      let sampleDepth=textureLoad(cardDepth,pixel,0);let delta=abs(depth-sampleDepth)*card.n.w;
-      if(delta<=tolerance){
-       tx1=u32(pixel.y)*atlasWidth+u32(pixel.x);tw1=weight;
-       n+=decodeCardNormal(frame.xy)*weight;error+=delta*weight;
-      }
-     }
-    }
-   }
-  }
-  {
-   let weight=invFrac.x*fraction.y;
-   if(weight>0.0){
-    let pixel=vec2i(tile+min(base+vec2u(0u,1u),maxLocal));
-    let material=textureLoad(f0,pixel,0);
-    if((u32(material.w)&3u)==1u){
-     let frame=textureLoad(normal,pixel,0);
-     if(cardGeoAligned(frame,hitNormal)){
-      let sampleDepth=textureLoad(cardDepth,pixel,0);let delta=abs(depth-sampleDepth)*card.n.w;
-      if(delta<=tolerance){
-       tx2=u32(pixel.y)*atlasWidth+u32(pixel.x);tw2=weight;
-       n+=decodeCardNormal(frame.xy)*weight;error+=delta*weight;
-      }
-     }
-    }
-   }
-  }
-  {
-   let weight=fraction.x*fraction.y;
-   if(weight>0.0){
-    let pixel=vec2i(tile+min(base+vec2u(1u,1u),maxLocal));
-    let material=textureLoad(f0,pixel,0);
-    if((u32(material.w)&3u)==1u){
-     let frame=textureLoad(normal,pixel,0);
-     if(cardGeoAligned(frame,hitNormal)){
-      let sampleDepth=textureLoad(cardDepth,pixel,0);let delta=abs(depth-sampleDepth)*card.n.w;
-      if(delta<=tolerance){
-       tx3=u32(pixel.y)*atlasWidth+u32(pixel.x);tw3=weight;
-       n+=decodeCardNormal(frame.xy)*weight;error+=delta*weight;
-      }
-     }
-    }
-   }
-  }
-  let support=tw0+tw1+tw2+tw3;if(support<=0.0||length(n)<1e-10){continue;}
-  let score=alignment-error/support/max(tolerance,1e-8)*0.1;
-  if(score>best){best=score;out=CardTexelLookup(vec4u(1u,queryStatus,i,instanceId),vec4u(tx0,tx1,tx2,tx3),vec4f(tw0,tw1,tw2,tw3)/support);}
+  evalCardCandidate(i,card,position,hitNormal,projectionMargin,queryStatus,resolution,atlasWidth,tilesPerRow,maxLocal,&best,&out);
  }
  return out;
 }

@@ -298,10 +298,29 @@ export interface KernelStandardCustomDraw {
   readonly firstVertex: number;
   readonly instanceCount?: number | undefined;
   readonly firstInstance?: number | undefined;
+  readonly instanceBufferId?: BufferId | undefined;
   readonly renderStateBits?: number | undefined;
   readonly vertexLayoutId?: number | undefined;
   readonly uniformSlot?: number | undefined;
   readonly uniformBytes?: Uint8Array | undefined;
+  readonly textures?: readonly KernelStandardCustomDrawTexture[] | undefined;
+}
+
+/** Custom non-4BGL mesh draw executed inside the shadow depth pass per cascade (e.g., instanced foliage). */
+export interface KernelStandardCustomShadowDraw {
+  readonly shader: ShaderProgramId;
+  readonly meshId: MeshId;
+  readonly indexCount: number;
+  readonly vertexCount: number;
+  readonly isUint32Index: boolean;
+  readonly firstIndex: number;
+  readonly baseVertex: number;
+  readonly firstVertex: number;
+  readonly instanceCount?: number | undefined;
+  readonly firstInstance?: number | undefined;
+  readonly instanceBufferId?: BufferId | undefined;
+  readonly worldMatrix: ArrayLike<number>;
+  readonly params?: readonly [number, number, number, number] | undefined;
   readonly textures?: readonly KernelStandardCustomDrawTexture[] | undefined;
 }
 
@@ -354,6 +373,8 @@ export interface KernelStandardFrameInput {
   readonly customOpaqueDraws?: readonly KernelStandardCustomDraw[] | undefined;
   /** Optional custom 3D mesh draws (e.g., ShaderMaterial) executed in the transparent pass. */
   readonly customTransparentDraws?: readonly KernelStandardCustomDraw[] | undefined;
+  /** Optional custom 3D mesh draws executed in the shadow depth pass per cascade. */
+  readonly customShadowDraws?: readonly KernelStandardCustomShadowDraw[] | undefined;
   /** Arbitrary user payload forwarded into installed `KernelRenderFeature` callbacks. */
   readonly userData?: unknown;
 }
@@ -482,6 +503,7 @@ export interface KernelStandardPipelineFrame {
     readonly depthOverride: ShaderProgramId;
     readonly ssao: ShaderProgramId;
     readonly ssaoMsaa: ShaderProgramId;
+    readonly depthResolveMsaa: ShaderProgramId;
     readonly bloomExtractH: ShaderProgramId;
     readonly bloomBlurV: ShaderProgramId;
     readonly bloomComposite: ShaderProgramId;
@@ -511,12 +533,14 @@ export interface KernelStandardPipelineFrame {
   readonly overrideShaderId: ShaderProgramId | 0;
   readonly customOpaqueDraws: readonly KernelStandardCustomDraw[];
   readonly customTransparentDraws: readonly KernelStandardCustomDraw[];
+  readonly customShadowDraws: readonly KernelStandardCustomShadowDraw[];
   readonly fallbackDraws: readonly KernelUniformFallbackDraw[];
   readonly fallbackLightDir: readonly [number, number, number];
   readonly fallbackLightColorIntensity: readonly [number, number, number, number];
   readonly fallbackAmbient: readonly [number, number, number, number];
   readonly fallbackFog0: readonly [number, number, number, number];
   readonly fallbackFog1: readonly [number, number, number, number];
+  readonly cascadeVps: readonly Float32Array[];
   readonly cascadeViewUboBytes: readonly Uint8Array[];
   readonly skyboxUboBytes: Uint8Array;
   readonly aoUboBytes: Uint8Array;

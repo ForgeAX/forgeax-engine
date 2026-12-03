@@ -298,6 +298,31 @@ function buildRhiPrimitiveState(
   };
 }
 
+function resolveAlphaBlendDesc(
+  desc: KernelShaderProgramDesc,
+  renderStateBits: number,
+): KernelShaderProgramDesc {
+  if (desc.blendMode !== undefined || desc.blendState !== undefined) return desc;
+  if ((renderStateBits & RENDER_STATE_ADDITIVE_BLEND) !== 0) {
+    return { ...desc, blendMode: 'additive' as const };
+  }
+  if ((renderStateBits & RENDER_STATE_ALPHA_BLEND) !== 0) {
+    return { ...desc, blendMode: 'alpha' as const };
+  }
+  return desc;
+}
+
+function buildRhiMultisampleState(
+  desc: KernelShaderProgramDesc,
+  sampleCountOverride?: 1 | 4,
+): GPUMultisampleState {
+  const count = desc.sampleCount ?? sampleCountOverride ?? 1;
+  return {
+    count,
+    ...(count > 1 && desc.alphaToCoverage === true ? { alphaToCoverageEnabled: true } : {}),
+  };
+}
+
 function buildRhiRenderPipelineDesc(
   shader: { desc: KernelShaderProgramDesc; module: ShaderModule },
   slotId: number,
@@ -318,15 +343,7 @@ function buildRhiRenderPipelineDesc(
     rawDepthStencil !== undefined && depthOnly && desc.depthStencil === undefined
       ? { ...rawDepthStencil, depthBias: 2, depthBiasSlopeScale: 2.0, depthBiasClamp: 0.0 }
       : rawDepthStencil;
-  const alphaBlendDesc =
-    desc.blendMode !== undefined || desc.blendState !== undefined
-      ? desc
-      : (renderStateBits & RENDER_STATE_ADDITIVE_BLEND) !== 0
-        ? { ...desc, blendMode: 'additive' as const }
-        : (renderStateBits & RENDER_STATE_ALPHA_BLEND) !== 0
-          ? { ...desc, blendMode: 'alpha' as const }
-          : desc;
-  const effectiveSamples = desc.sampleCount ?? sampleCountOverride ?? 1;
+  const alphaBlendDesc = resolveAlphaBlendDesc(desc, renderStateBits);
   const label = desc.label ? `${desc.label}.pso.${slotId}` : `kernel.pso.${slotId}`;
   return {
     label,
@@ -347,7 +364,7 @@ function buildRhiRenderPipelineDesc(
         }),
     primitive: buildRhiPrimitiveState(desc, renderStateBits),
     ...(depthStencil === undefined ? {} : { depthStencil }),
-    multisample: { count: effectiveSamples },
+    multisample: buildRhiMultisampleState(desc, sampleCountOverride),
   };
 }
 
@@ -953,6 +970,15 @@ export class RhiPhysicalExecutor {
   }
 
   createSampler(id: number, desc: KernelSamplerDesc): Result<void, KernelError> {
+    const canAniso =
+      desc.maxAnisotropy !== undefined &&
+      desc.maxAnisotropy > 1 &&
+      desc.magFilter === 'linear' &&
+      desc.minFilter === 'linear' &&
+      desc.mipmapFilter === 'linear';
+    const maxAnisotropy = canAniso
+      ? Math.max(1, Math.min(16, Math.floor(desc.maxAnisotropy as number)))
+      : undefined;
     const res = this.device.createSampler({
       label: desc.label ?? 'kernel.sampler',
       ...(desc.magFilter === undefined ? {} : { magFilter: desc.magFilter }),
@@ -962,6 +988,7 @@ export class RhiPhysicalExecutor {
       ...(desc.addressModeV === undefined ? {} : { addressModeV: desc.addressModeV }),
       ...(desc.addressModeW === undefined ? {} : { addressModeW: desc.addressModeW }),
       ...(desc.compare === undefined ? {} : { compare: desc.compare }),
+      ...(maxAnisotropy === undefined ? {} : { maxAnisotropy }),
     });
     if (!res.ok) {
       return kernelErr(
@@ -1536,7 +1563,9 @@ export class RhiPhysicalExecutor {
           pass.setPipeline(entry.pipeline);
           this.activeRenderPipeline = entry.pipeline;
           this.activePsoIs4Bgl = entry.is4Bgl;
-          if (entry.is4Bgl && !this.boundScene4BglGroups) {
+          if (!entry.is4Bgl) {
+            this.boundScene4BglGroups = false;
+          } else if (!this.boundScene4BglGroups) {
             this.bindScene4BglPassGroups(pass, physCmds);
           }
         }
@@ -1982,15 +2011,22 @@ export class RhiPhysicalExecutor {
       return true;
     }
     if (opcode === PHYS_SET_VB) {
+      const rawSlot = physCmds[cursor + 1] as number;
       const meshOrBuf = physCmds[cursor + 2] as number;
-      const slot = meshOrBuf & HANDLE_SLOT_MASK;
-      const mesh = this.meshIdBySlot[slot] === meshOrBuf ? this.meshBySlot[slot] : undefined;
-      const buf =
-        mesh !== undefined
-          ? mesh.vb
-          : (this.meshes.get(meshOrBuf)?.vb ?? this.buffers.get(meshOrBuf));
+      const vbSlot = rawSlot & 0x7fff_ffff;
+      let buf: Buffer | undefined;
+      if ((rawSlot & 0x8000_0000) !== 0) {
+        buf = this.buffers.get(meshOrBuf);
+      } else {
+        const slot = meshOrBuf & HANDLE_SLOT_MASK;
+        const mesh = this.meshIdBySlot[slot] === meshOrBuf ? this.meshBySlot[slot] : undefined;
+        buf =
+          mesh !== undefined
+            ? mesh.vb
+            : (this.meshes.get(meshOrBuf)?.vb ?? this.buffers.get(meshOrBuf));
+      }
       if (buf !== undefined) {
-        pass.setVertexBuffer(physCmds[cursor + 1] as number, buf, physCmds[cursor + 3] as number);
+        pass.setVertexBuffer(vbSlot, buf, physCmds[cursor + 3] as number);
       }
       return true;
     }

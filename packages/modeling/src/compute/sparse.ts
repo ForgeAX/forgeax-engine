@@ -92,19 +92,6 @@ export function multiply(a: CsrMatrix, x: Float64Array, y: Float64Array): void {
   }
 }
 
-/** y = A^T x */
-export function multiplyTransposed(a: CsrMatrix, x: Float64Array, y: Float64Array): void {
-  y.fill(0);
-  for (let i = 0; i < a.rows; i++) {
-    const xi = x[i] as number;
-    if (xi === 0) continue;
-    for (let k = a.rowPtr[i] as number; k < (a.rowPtr[i + 1] as number); k++) {
-      const c = a.colIdx[k] as number;
-      y[c] = (y[c] as number) + (a.values[k] as number) * xi;
-    }
-  }
-}
-
 const CSR_MAGIC = 0x53435846; // "FXCS" little-endian
 const CSR_HEADER = 16;
 

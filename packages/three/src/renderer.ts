@@ -1497,6 +1497,13 @@ export class WebGPURenderer {
       updateMatrices: true,
       renderTarget: this.renderTarget,
       activeCubeFace: this.activeCubeFace,
+      sampleCount: (this.renderTarget !== null
+        ? this.renderTarget.samples > 1
+          ? 4
+          : 1
+        : this.samples === 4
+          ? 4
+          : 1) as 1 | 4,
       fxaa: post?.fxaa ?? camFx?.fxaa,
       outputEffects: mergeDirectOutputEffects(
         camFx,
@@ -1507,7 +1514,6 @@ export class WebGPURenderer {
       ...(post === undefined
         ? {}
         : {
-            sampleCount: (this.samples === 4 ? 4 : 1) as 1 | 4,
             ao: post.ao && {
               enabled: true,
               radius: post.ao.radius,
@@ -1529,10 +1535,7 @@ export class WebGPURenderer {
     const host = this.readyDirect();
     this.ensureDisplayCanvas();
     this.sceneCallback(scene, camera, 'onBeforeRender');
-    host.render(scene, camera, {
-      ...this.buildDirectRenderOptions(host, scene, camera, post),
-      sampleCount: this.samples === 4 ? 4 : 1,
-    });
+    host.render(scene, camera, this.buildDirectRenderOptions(host, scene, camera, post));
     if (this.shadowMap.needsUpdate) this.shadowMap.needsUpdate = false;
     this.recordRenderCallInfo();
     const frameId = host.framesSubmitted;

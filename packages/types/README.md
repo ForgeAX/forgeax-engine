@@ -270,7 +270,7 @@ The ScriptablePack consumer matrix follows `SCRIPTABLE_PACK_ASSET_KINDS`:
 `plugin`, `mesh`, `material`, `scene`, `texture`, `texture-generator`,
 `gpu-texture`, `equirect`, `sampler`, `font`, `render-pipeline`, `tileset`,
 `video`, `skeleton`, `skin`, `animation-clip`, `animation-graph`, `audio`,
-`cloth`, `soft-body`, `particle-effect`, `ies-profile`, `subsurface-profile`, `terrain`, `navigation-mesh`, `water-body`,
+`cloth`, `flesh`, `particle-effect`, `ies-profile`, `subsurface-profile`, `terrain`, `navigation-mesh`, `water-body`,
 `water-zone`, `water-wave-set`, `water-brush-recipe`, and
 `water-simulation-recipe`. The source list is authoritative; this paragraph is a discovery index.
 

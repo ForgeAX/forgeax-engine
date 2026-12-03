@@ -94,8 +94,8 @@ describe('TilesetAsset POD shape (M0 baseline)', () => {
       switch (ordinaryAssetKind) {
         case 'cloth':
           return 'cloth';
-        case 'soft-body':
-          return 'soft-body';
+        case 'flesh':
+          return 'flesh';
         case 'mesh':
           return 'mesh';
         case 'texture':

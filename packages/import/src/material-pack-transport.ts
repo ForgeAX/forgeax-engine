@@ -1,7 +1,9 @@
 import { createMaterialArtifactDigest, encodeMaterialProgramWire } from '@forgeax/engine-pack';
-import { isRecord } from './pack-value.js';
 
-const object = (value: unknown) => (isRecord(value) ? value : undefined);
+const object = (value: unknown): Record<string, unknown> | undefined =>
+  value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
 
 /** Native bodies and published descriptors prove the same external byte fact. */
 function matchesExternalBytes(inline: unknown, externalValue: unknown): boolean {

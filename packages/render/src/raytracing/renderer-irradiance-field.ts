@@ -4,9 +4,11 @@ import type {
   BindGroup,
   Buffer,
   RhiCommandEncoder,
+  RhiComputePassEncoder,
   RhiError,
   RhiRenderPassEncoder,
   ShaderModule,
+  TextureView,
 } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import type { RendererGenerationFence } from '../assembly/renderer-frame-transaction';
@@ -43,6 +45,12 @@ import {
 } from './field-receiver';
 import { globalSdfEditBox, packGlobalSdfEditBox } from './global-sdf';
 import { createGlobalSdfTexture, GLOBAL_SDF_TEXTURE_WGSL } from './global-sdf-texture';
+import {
+  createHwrtDirectionalShadow,
+  HWRT_DIRECTIONAL_SHADOW_WGSL,
+  type HwrtDirectionalShadowOptions,
+  type HwrtDirectionalShadowOwner,
+} from './hwrt-shadow';
 import {
   createIrradianceFieldKernel,
   createIrradianceFieldViewKernels,
@@ -106,6 +114,10 @@ import {
   SDF_SCENE_TEXTURE_PROJECT_WGSL,
 } from './sdf-scene-texture';
 import type { VisibleSurfaceProjection } from './visible-surface';
+import {
+  createLazyWorldSkinnedTracker,
+  type WorldSkinnedAccelerationTracker,
+} from './world-acceleration-skin';
 import type { WorldTraversal } from './world-traversal';
 
 type Kernel = Extract<
@@ -138,6 +150,16 @@ type FieldReflectionPreparation =
 type FieldGatherPreparation =
   | { readonly state: 'unrequested' | 'preparing' | 'ready' }
   | { readonly state: 'failed'; readonly cause: RhiError };
+
+async function maybeCreateHwrtShadowOwner(
+  device: RenderSystemInternals['device'],
+  compileShader: (label: string, code: string) => Promise<ShaderModule>,
+  enabled: boolean | HwrtDirectionalShadowOptions | undefined,
+): Promise<HwrtDirectionalShadowOwner | undefined> {
+  if (enabled === undefined || enabled === false) return undefined;
+  const shadowModule = await compileShader('hwrt-shadow', HWRT_DIRECTIONAL_SHADOW_WGSL);
+  return createHwrtDirectionalShadow(device, shadowModule).unwrap();
+}
 
 function fieldPreparationError(cause: unknown): RhiError {
   return rayPreparationError(
@@ -513,6 +535,24 @@ export interface PreparedIrradianceField {
   extent(): IrradianceFieldExtent;
   /** Upload this attempt's schedule/lights. Failed submits do not advance offsets. */
   writeFrame(): void;
+  /** Synchronize animated skinned meshes into dynamic BLAS entries (no-op when empty). */
+  syncSkinned(scene: PersistentGpuDrivenState, sourceScope: RenderResourceScope): void;
+  /** Record opt-in HWRT directional direct shadow stage on a RenderGraph compute pass. */
+  recordDirectionalShadowPass(
+    pass: RhiComputePassEncoder,
+    stage: 'trace' | 'denoise',
+    passIndex: number,
+    totalPasses: number,
+    input: {
+      readonly width: number;
+      readonly height: number;
+      readonly invViewProj: Float32Array;
+      readonly toLight: readonly [number, number, number];
+      readonly sceneDepth?: TextureView;
+      readonly normalRoughness: TextureView;
+      readonly diffuseGiBaseline?: Buffer;
+    },
+  ): boolean;
   markEncoded(stage: 'compose' | 'canonical'): void;
   track(completed: Promise<unknown>): void;
   commit(): void;
@@ -849,6 +889,7 @@ export class RendererIrradianceField {
       try {
         current.prepareGather(input.gatherView);
         current.prepareReflections(input.profile.reflections !== undefined);
+        current.syncSkinned(input.scene, input.sourceScope);
         current.allocate(
           (total) => budget?.share(this, total) ?? total,
           budget?.focuses() ?? [input.focus],
@@ -1024,12 +1065,16 @@ export class RendererIrradianceField {
     const ownedBuffers = createOwnedBuffers(device, 'irradiance-field', storage);
     let extent: IrradianceFieldExtent | undefined;
     let acceleration: PreparedWorldAcceleration | undefined;
+    let skinnedTracker: WorldSkinnedAccelerationTracker | undefined;
+    let hwrtShadow: HwrtDirectionalShadowOwner | undefined;
     let visibility: Awaited<ReturnType<typeof createGlobalSdfTexture>> | undefined;
     let canonical: Awaited<ReturnType<typeof createSdfSceneTextureProjection>> | undefined;
     const destroy = () => {
       ownedBuffers.destroy();
       if (visibility !== undefined) device.destroyTexture(visibility.texture);
       canonical?.dispose();
+      hwrtShadow?.dispose();
+      skinnedTracker?.dispose();
       acceleration?.dispose();
       region.lifetime.retire();
     };
@@ -1129,7 +1174,7 @@ export class RendererIrradianceField {
       );
       const traversal = selection.traversal;
       publishSelection(traversal);
-      if (traversal === 'ray-query')
+      if (traversal === 'ray-query') {
         acceleration = prepareWorldAcceleration(
           device,
           roster,
@@ -1141,6 +1186,13 @@ export class RendererIrradianceField {
                 triangles: WORLD_ACCELERATION_TRIANGLE_HEADROOM,
               },
         ).unwrap();
+        skinnedTracker = createLazyWorldSkinnedTracker(device, acceleration, compileShader);
+        hwrtShadow = await maybeCreateHwrtShadowOwner(
+          device,
+          compileShader,
+          input.profile.field.hardwareRayTracedShadows,
+        );
+      }
       const sources = irradianceFieldKernelWgsl(traversal);
       const stages = (Object.keys(sources) as IrradianceFieldKernelStage[]).filter(
         (stage): stage is FieldKernelStage => stage !== 'traceReflections',
@@ -1834,6 +1886,36 @@ export class RendererIrradianceField {
               }),
             )
             .unwrap();
+        },
+        syncSkinned: (scene, sourceScope) => {
+          skinnedTracker?.sync({
+            deforming: this.#fieldRows.deformingSources(),
+            slotAt: scene.slotAt,
+            skin: scene.skin,
+            sourceScope,
+          });
+        },
+        recordDirectionalShadowPass: (pass, stage, passIndex, totalPasses, shadowInput) => {
+          if (
+            hwrtShadow === undefined ||
+            acceleration === undefined ||
+            !acceleration.hasBuiltTlas()
+          )
+            return false;
+          const cfg = (this.#input ?? input).profile.field.hardwareRayTracedShadows;
+          if (cfg === undefined || cfg === false) return false;
+          const options: HwrtDirectionalShadowOptions | undefined = cfg === true ? undefined : cfg;
+          const payload = {
+            ...shadowInput,
+            frameIndex,
+            acceleration: acceleration.current(),
+            ...(options === undefined ? {} : { options }),
+          };
+          const recorded =
+            stage === 'trace'
+              ? hwrtShadow.recordTracePass(pass, payload)
+              : hwrtShadow.recordDenoisePass(pass, passIndex, totalPasses, payload);
+          return recorded.ok;
         },
         // Compose encodes before `writeFrame` opens this frame's attempt.
         markEncoded: (stage) => {

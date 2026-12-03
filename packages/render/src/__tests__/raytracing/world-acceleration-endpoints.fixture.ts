@@ -348,6 +348,8 @@ export function executeHardwareQueryControl(
       last,
     }),
     worldRayQueryOpaque: () => true,
+    worldRayQueryCandidateCoverage: () => 1,
+    worldRayQueryHasUnprovedUnknown: () => false,
     asFloat: bitsFloat,
     asBits: floatBits,
     min: Math.min,

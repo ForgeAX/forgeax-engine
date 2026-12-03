@@ -556,7 +556,7 @@ export function simplifyFaces(
   return ok({ simplified: processed });
 }
 
-export function remeshSettings(options: RemeshOptions): Result<
+function remeshSettings(options: RemeshOptions): Result<
   {
     readonly targetEdgeLength: number;
     readonly iterations: number;

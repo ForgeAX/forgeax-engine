@@ -244,16 +244,16 @@ pub fn compute_tangent_vec4(
         valid_triangles += 1;
 
         let sign_det = if det >= 0.0 { 1.0 } else { -1.0 };
-        let signed_weight = (face_area * sign_det) as f32;
-        let wx = (tx * face_area) as f32;
-        let wy = (ty * face_area) as f32;
-        let wz = (tz * face_area) as f32;
+        let signed_weight = face_area * sign_det;
+        let wx = tx * face_area;
+        let wy = ty * face_area;
+        let wz = tz * face_area;
 
         for idx_v in [i0, i1, i2] {
-            accum_t[idx_v * 3] += wx;
-            accum_t[idx_v * 3 + 1] += wy;
-            accum_t[idx_v * 3 + 2] += wz;
-            accum_sign[idx_v] += signed_weight;
+            accum_t[idx_v * 3] = (accum_t[idx_v * 3] as f64 + wx) as f32;
+            accum_t[idx_v * 3 + 1] = (accum_t[idx_v * 3 + 1] as f64 + wy) as f32;
+            accum_t[idx_v * 3 + 2] = (accum_t[idx_v * 3 + 2] as f64 + wz) as f32;
+            accum_sign[idx_v] = (accum_sign[idx_v] as f64 + signed_weight) as f32;
         }
     }
 

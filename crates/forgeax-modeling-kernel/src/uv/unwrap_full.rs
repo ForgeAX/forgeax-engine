@@ -965,6 +965,22 @@ pub fn orientation(points: &[Uv]) -> Uv {
     }
 }
 
+/// Unit direction `[dx, dy]` of the minimal-area bounding rectangle for flat `[u0, v0, u1, v1, ...]` points.
+pub fn orientation_2d_vec(points_uv: &[f64]) -> [f64; 2] {
+    let pts: Vec<Uv> = points_uv
+        .chunks_exact(2)
+        .map(|pair| [pair[0], pair[1]])
+        .collect();
+    orientation(&pts)
+}
+
+/// Angle in radians (`atan2(dy, dx)`) of the minimal-area bounding rectangle for flat
+/// `[u0, v0, u1, v1, ...]` points, wrapping `orientation` for `projectUv(..., 'longest')`.
+pub fn orientation_2d(points_uv: &[f64]) -> f64 {
+    let d = orientation_2d_vec(points_uv);
+    atan2(d[1], d[0])
+}
+
 fn turned_area(points: &[Uv], d: Uv) -> f64 {
     let mut x0 = f64::INFINITY;
     let mut x1 = f64::NEG_INFINITY;
@@ -1143,6 +1159,140 @@ pub fn channel_islands(
         work,
         None,
     )
+}
+
+/// Compact UV island partition for seam visibility auditing (`seam-visibility.ts`),
+/// skipping ear-clipping triangulation and corner-element Union-Find.
+#[derive(Debug, Clone)]
+pub struct ChannelIslandsCompact {
+    /// Length `mesh.face_high_water`: island index `0..islands` for alive faces, `NONE` otherwise.
+    pub face_island: Vec<i32>,
+    /// Per-island boundary half-edges (seam, island change, or mesh boundary) in canonical face/loop order.
+    pub boundary_halves: Vec<Vec<i32>>,
+    /// Number of faces belonging to each island.
+    pub island_face_counts: Vec<u32>,
+    /// Per-island UV bounds `[u_min, v_min, u_max, v_max]`.
+    pub island_uv_bounds: Vec<[f64; 4]>,
+}
+
+/// Partition `mesh` into UV islands where adjacent faces share bit-identical corner values
+/// on `channel`, without performing ear-clipping triangulation.
+pub fn channel_islands_for_seams(
+    mesh: &EditMesh,
+    channel: CornerChannelKind,
+) -> Result<ChannelIslandsCompact, BevelError> {
+    let faces = mesh.faces();
+    for &f in &faces {
+        for h in mesh.face_halves(f) {
+            if mesh.corner(channel, h).is_none() {
+                return Err(BevelError {
+                    code: "model-precondition",
+                    message: format!("every face has {}", channel.name()),
+                    detail_json: format!("{{\"face\":{f},\"channel\":\"{}\"}}", channel.name()),
+                    hint: Some(
+                        "unwrap (m.uv.unwrap) or project (m.uv.project) the faces first".to_string(),
+                    ),
+                });
+            }
+        }
+    }
+
+    let same = |a: i32, b: i32| -> bool {
+        let x = mesh.corner(channel, a).unwrap();
+        let y = mesh.corner(channel, b).unwrap();
+        x[0] == y[0] && x[1] == y[1]
+    };
+    let joined = |h: i32| -> bool {
+        let t = h ^ 1;
+        same(h, mesh.h_next[t as usize]) && same(mesh.h_next[h as usize], t)
+    };
+
+    let fhw = mesh.face_high_water as usize;
+    let mut face_local = vec![NONE; fhw];
+    for (local_i, &f) in faces.iter().enumerate() {
+        face_local[f as usize] = local_i as i32;
+    }
+
+    let mut face_sets = UnionFind::new(faces.len());
+    for (fi, &f) in faces.iter().enumerate() {
+        for h in mesh.face_halves(f) {
+            let tf = mesh.h_face[(h ^ 1) as usize];
+            if tf == NONE {
+                continue;
+            }
+            let gi = face_local[tf as usize];
+            if gi == NONE || !joined(h) {
+                continue;
+            }
+            face_sets.union(fi, gi as usize);
+        }
+    }
+
+    let mut root_to_island = vec![NONE; faces.len()];
+    let mut face_island = vec![NONE; fhw];
+    let mut island_faces: Vec<Vec<i32>> = Vec::new();
+    let mut island_uv_bounds: Vec<[f64; 4]> = Vec::new();
+
+    for (fi, &f) in faces.iter().enumerate() {
+        let root = face_sets.find(fi);
+        let idx = if root_to_island[root] != NONE {
+            root_to_island[root] as usize
+        } else {
+            let next = island_faces.len();
+            root_to_island[root] = next as i32;
+            island_faces.push(Vec::new());
+            island_uv_bounds.push([
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ]);
+            next
+        };
+        face_island[f as usize] = idx as i32;
+        island_faces[idx].push(f);
+        let b = &mut island_uv_bounds[idx];
+        for h in mesh.face_halves(f) {
+            let uv = mesh.corner(channel, h).unwrap();
+            let u = uv[0] as f64;
+            let v = uv[1] as f64;
+            if u < b[0] {
+                b[0] = u;
+            }
+            if v < b[1] {
+                b[1] = v;
+            }
+            if u > b[2] {
+                b[2] = u;
+            }
+            if v > b[3] {
+                b[3] = v;
+            }
+        }
+    }
+
+    let island_face_counts: Vec<u32> = island_faces.iter().map(|fs| fs.len() as u32).collect();
+    let mut boundary_halves: Vec<Vec<i32>> = Vec::with_capacity(island_faces.len());
+    for fs in &island_faces {
+        let mut boundary = Vec::new();
+        for &f in fs {
+            let fi_island = face_island[f as usize];
+            for h in mesh.face_halves(f) {
+                let g = mesh.h_face[(h ^ 1) as usize];
+                if g == NONE || !joined(h) || face_island[g as usize] != fi_island {
+                    boundary.push(h);
+                }
+            }
+        }
+        boundary_halves.push(boundary);
+    }
+
+    Ok(ChannelIslandsCompact {
+        face_island,
+        boundary_halves,
+        island_face_counts,
+        island_uv_bounds,
+    })
 }
 
 pub struct UvMeasurementReport {
@@ -1809,4 +1959,120 @@ pub fn run_unwrap_job_full(
         metrics_json,
         work_spent: work.units,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dmath::{cos as dcos, sin as dsin};
+    use crate::ops::primitives::{append_box, Attribution};
+
+    #[test]
+    fn channel_islands_for_seams_matches_full_channel_islands_on_seamed_mesh_and_holes() {
+        let mut mesh = EditMesh::new();
+        // Build a 2x1 strip of two quads sharing an interior edge, then split UVs along that edge
+        // on one test and share UVs on another.
+        let v0 = mesh.add_vertex(0.0, 0.0, 0.0).unwrap();
+        let v1 = mesh.add_vertex(1.0, 0.0, 0.0).unwrap();
+        let v2 = mesh.add_vertex(1.0, 1.0, 0.0).unwrap();
+        let v3 = mesh.add_vertex(0.0, 1.0, 0.0).unwrap();
+        let v4 = mesh.add_vertex(2.0, 0.0, 0.0).unwrap();
+        let v5 = mesh.add_vertex(2.0, 1.0, 0.0).unwrap();
+        let v6 = mesh.add_vertex(3.0, 0.0, 0.0).unwrap();
+        let v7 = mesh.add_vertex(3.0, 1.0, 0.0).unwrap();
+
+        let f0 = mesh.add_face(&[v0, v1, v2, v3], 0).unwrap();
+        let f_hole = mesh.add_face(&[v1, v4, v5, v2], 0).unwrap();
+        let f2 = mesh.add_face(&[v4, v6, v7, v5], 0).unwrap();
+        // Delete middle face and re-add to create a free-list hole in face IDs.
+        mesh.remove_face(f_hole);
+        let f1 = mesh.add_face(&[v1, v4, v5, v2], 0).unwrap();
+        let _ = f1;
+
+        // Island 0: f0 and f1 share UVs along v1-v2.
+        for (h, uv) in mesh.face_halves(f0).into_iter().zip([
+            [0.0f32, 0.0],
+            [0.25, 0.0],
+            [0.25, 0.5],
+            [0.0, 0.5],
+        ]) {
+            mesh.set_corner(CornerChannelKind::Uv0, h, &uv);
+        }
+        for (h, uv) in mesh.face_halves(f1).into_iter().zip([
+            [0.25f32, 0.0],
+            [0.5, 0.0],
+            [0.5, 0.5],
+            [0.25, 0.5],
+        ]) {
+            mesh.set_corner(CornerChannelKind::Uv0, h, &uv);
+        }
+        // Island 1: f2 has disconnected UVs (shifted to [0.6, 0.9] x [0.1, 0.6]), creating a seam along v4-v5.
+        for (h, uv) in mesh.face_halves(f2).into_iter().zip([
+            [0.6f32, 0.1],
+            [0.9, 0.1],
+            [0.9, 0.6],
+            [0.6, 0.6],
+        ]) {
+            mesh.set_corner(CornerChannelKind::Uv0, h, &uv);
+        }
+
+        let compact = channel_islands_for_seams(&mesh, CornerChannelKind::Uv0).unwrap();
+        let mut work = WorkBudget::unlimited();
+        let full = channel_islands(&mesh, CornerChannelKind::Uv0, &mut work).unwrap();
+
+        assert_eq!(compact.face_island, full.face_island);
+        assert_eq!(compact.boundary_halves.len(), full.islands.len());
+        assert_eq!(compact.boundary_halves.len(), 2);
+        for i in 0..full.islands.len() {
+            assert_eq!(compact.boundary_halves[i], full.islands[i].boundary);
+            assert_eq!(compact.island_face_counts[i] as usize, full.islands[i].faces.len());
+        }
+        assert_eq!(compact.island_face_counts, vec![2, 1]);
+        assert!((compact.island_uv_bounds[0][0] - 0.0).abs() < 1e-6);
+        assert!((compact.island_uv_bounds[0][2] - 0.5).abs() < 1e-6);
+        assert!((compact.island_uv_bounds[1][0] - 0.6).abs() < 1e-6);
+        assert!((compact.island_uv_bounds[1][3] - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn channel_islands_for_seams_rejects_missing_uv_channel() {
+        let mut mesh = EditMesh::new();
+        append_box(
+            &mut mesh,
+            [1.0, 1.0, 1.0],
+            [1, 1, 1],
+            [0.0, 0.0, 0.0],
+            Attribution::default(),
+        )
+        .unwrap();
+        let err = channel_islands_for_seams(&mesh, CornerChannelKind::Uv0).unwrap_err();
+        assert_eq!(err.code, "model-precondition");
+        assert_eq!(err.message, "every face has uv0");
+        assert!(err.detail_json.contains("\"channel\":\"uv0\""));
+    }
+
+    #[test]
+    fn orientation_2d_finds_longest_axis_and_handles_degenerate_inputs() {
+        // 4x1 rectangle rotated by +30 degrees (pi/6).
+        let theta = std::f64::consts::FRAC_PI_6;
+        let (ct, st) = (dcos(theta), dsin(theta));
+        let rect = [(-2.0, -0.5), (2.0, -0.5), (2.0, 0.5), (-2.0, 0.5)];
+        let mut flat = Vec::with_capacity(8);
+        for &(x, y) in &rect {
+            flat.push(x * ct - y * st);
+            flat.push(x * st + y * ct);
+        }
+        let dir = orientation_2d_vec(&flat);
+        let angle = orientation_2d(&flat);
+        assert!((dcos(angle) - dir[0]).abs() < 1e-12);
+        assert!((dsin(angle) - dir[1]).abs() < 1e-12);
+        // Unit direction is parallel to (ct, st) (up to 180 deg sign flip).
+        let align = (dir[0] * ct + dir[1] * st).abs();
+        assert!((align - 1.0).abs() < 1e-9, "expected alignment ~1, got {align}");
+
+        // Degenerate / empty inputs return +u (angle 0).
+        assert_eq!(orientation_2d_vec(&[]), [1.0, 0.0]);
+        assert_eq!(orientation_2d(&[]), 0.0);
+        assert_eq!(orientation_2d(&[1.0, 2.0]), 0.0);
+    }
 }

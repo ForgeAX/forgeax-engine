@@ -830,6 +830,8 @@ export interface RenderFrameState {
   capsuleShadowSubmission?:
     | import('../capsule-shadow/inspection').CapsuleShadowSubmission
     | undefined;
+  /** True when the HWRT directional shadow pass wrote visibility into `diffuseGiBaseline` this frame. */
+  hwrtDirectionalShadowActive?: boolean;
   transientInstanceBuffers: InstanceBufferCacheEntry[];
   warnedZeroLightStandard: boolean;
   /**

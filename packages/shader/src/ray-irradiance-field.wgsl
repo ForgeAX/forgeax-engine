@@ -826,8 +826,8 @@ fn reflectionHistoryUv(position: vec3f, distance: f32, currentUv: vec2f, surface
       i >= arrayLength(&reflectionHistory) || i >= arrayLength(&reflectionTraced)) { return; }
   reflectionDenoised[i] = reflectionTraced[i];
   // 4-byte history invalidation (sameReflector checks position.w == 1.0 first),
-  // avoiding a 52-byte zero write per inactive rough/sky pixel.
-  reflectionHistory[i].position.w = 0.0;
+  // avoiding a 52-byte zero write and skipping dirty RFO writebacks when already clear.
+  if (reflectionHistory[i].position.w != 0.0) { reflectionHistory[i].position.w = 0.0; }
 }
 
 // 12x12 workgroup LDS cache (UE SHARED_TILE_BORDER = 2, LumenReflectionDenoiserTemporal.usf:68-111)

@@ -151,7 +151,7 @@ if (process.argv.includes('--test-native')) {
   });
   process.exit(0);
 }
-const bindings = join(rapier, 'typescript');
+const bindings = join(rapier, 'bindings/typescript');
 await writeFile(
   join(bindings, 'Cargo.toml'),
   `[workspace]
@@ -161,9 +161,9 @@ members = ["builds/rapier${dimension}"]
 codegen-units = 1
 strip = true
 [patch.crates-io]
-rapier3d = {path = "../crates/rapier3d"}
-rapier2d = {path = "../crates/rapier2d"}
-parry${dimension} = {path = "../../parry/crates/parry${dimension}"}
+rapier3d = {path = "../../crates/rapier3d"}
+rapier2d = {path = "../../crates/rapier2d"}
+parry${dimension} = {path = "../../../parry/crates/parry${dimension}"}
 `,
 );
 await mkdir(join(bindings, `builds/rapier${dimension}`), { recursive: true });
@@ -192,7 +192,18 @@ async function copyTypescript(from, to) {
     else
       await writeFile(
         b,
-        (await readFile(a, 'utf8')).replace(new RegExp(`//\\s*#if DIM${dimension === '2d' ? 3 : 2}[\\s\\S]*?//\\s*#endif`, 'g'), ''),
+        // Strip the opposite-dimension block. Trailing commas after `#endif` are
+        // kept by some upstream TS files (`// #endif,`) and must be removed with
+        // the block or they become orphaned `,` tokens after preprocessing.
+        (await readFile(a, 'utf8'))
+          .replace(
+            new RegExp(
+              `//\\s*#if DIM${dimension === '2d' ? 3 : 2}[\\s\\S]*?//\\s*#endif,?`,
+              'g',
+            ),
+            '',
+          )
+          .replace(/\/\/\s*#endif,/g, '// #endif'),
       );
   }
 }

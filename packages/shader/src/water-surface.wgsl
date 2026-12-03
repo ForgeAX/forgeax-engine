@@ -195,11 +195,20 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
 #endif
  #if WATER_SHALLOW_SIMULATION == true
   if(shallowInside(advancedUv)){
-    #if WATER_SHALLOW_ADDITIVE == true
-    geometricNormal=shallowComposeNormal(advancedUv,0,shallowResidualHeight(shallowGrid(advancedUv).x,0,waterBodyData[bodyIndex].tileMeta.z),geometricNormal);
-    #else
-    geometricNormal = normalize(mix(geometricNormal, shallowSurfaceNormal(advancedUv), shallowWeight));
+    var shallowBaseNormal = geometricNormal;
+    #if WATER_ENABLE_WAVES == false
+    #if WATER_TRANSITION_AVAILABLE == false
+    #if WATER_OCEAN_PATCH == false
+    shallowBaseNormal = originalNormal;
     #endif
+    #endif
+    #endif
+    #if WATER_SHALLOW_ADDITIVE == true
+    let shallowResidual = shallowResidualHeight(shallowGrid(advancedUv).x, 0, waterBodyData[bodyIndex].tileMeta.z);
+    #else
+    let shallowResidual = shallowGrid(advancedUv).x - heightDepth.x;
+    #endif
+    geometricNormal = shallowComposeNormal(advancedUv, 0, shallowResidual, shallowBaseNormal);
   }
  #endif
   var tangentNormal = transpose(tangentToWorld) * geometricNormal;

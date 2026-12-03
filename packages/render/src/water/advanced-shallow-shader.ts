@@ -309,9 +309,10 @@ ${
     }
     value.y=max(0.0,value.y-dtOverDx.x*(faces.y*right.z-faces.x*value.z)-dtOverDx.y*(faces.w*up.w-faces.z*value.w));
     if(p[9].z>0.0){value.y-=dt*p[9].w*(1.0-smoothstep(0.0,p[9].z,value.y));}
-    let inside=max(0.0,p[2].y-bed.x-bubbles.z);
+    let restHeight=select(p[2].y,bed.y,bed.z>0.5);
+    let inside=max(0.0,restHeight-bed.x-bubbles.z);
     value.y=clamp(mix(value.y,select(inside,value.y,p[11].z>0.5),collision.y),0.0,p[11].y);
-    if(p[11].w>0.5){let radius=2.0*length((vec2<f32>(index)+0.5)/vec2<f32>(size())-0.5);value.y=clamp(mix(value.y,p[2].y-bed.x,smoothstep(0.5,1.0,radius)),0.0,p[11].y);}
+    if(p[11].w>0.5){let radius=2.0*length((vec2<f32>(index)+0.5)/vec2<f32>(size())-0.5);value.y=clamp(mix(value.y,max(0.0,restHeight-bed.x),smoothstep(0.5,1.0,radius)),0.0,p[11].y);}
     value.x=bed.x+value.y;bubbles.y=value.y;
   }
   if(stageId==12u){

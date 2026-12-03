@@ -18,6 +18,7 @@ import moireUpdate from './tsr-moire-update.wgsl?raw';
 import opaque from './tsr-opaque.wgsl?raw';
 import reconstruct from './tsr-reconstruct.wgsl?raw';
 import reconstructCommon from './tsr-reconstruct-common.wgsl?raw';
+import reconstructLean from './tsr-reconstruct-lean.wgsl?raw';
 import reject from './tsr-reject.wgsl?raw';
 import rejectCommon from './tsr-reject-common.wgsl?raw';
 import rejectFused from './tsr-reject-fused.wgsl?raw';
@@ -126,6 +127,10 @@ const reconstructFragment = tsrFragmentStage(
   `fn tsrCachedScene(p: vec2<i32>, origin: vec2<i32>) -> vec4<f32> {
   return textureLoad(scene, p, 0);
 }
+fn tsrLoadInputDecision(p: vec2<i32>) -> vec4<f32> { return textureLoad(decision, p, 0); }
+fn tsrLoadInputDilated(p: vec2<i32>) -> vec4<f32> { return textureLoad(dilated, p, 0); }
+fn tsrLoadInputDilatedEdgeB(p: vec2<i32>) -> f32 { return textureLoad(dilatedEdge, p, 0).b; }
+fn tsrLoadInputSpatial(p: vec2<i32>) -> vec4<f32> { return textureLoad(spatial, p, 0); }
 fn tsrCoverageGeometry(center: vec2<i32>, radius: i32, origin: vec2<i32>, column: u32) -> TsrGeometry {
   return tsrClosestTemporalAt(coverage, center, radius);
 }
@@ -280,8 +285,40 @@ fn tsrPublishHalf(pixel: vec2<u32>, lane: u32, size: vec2<u32>, color: vec4<f32>
 }
 `;
 
+const halfOutputLean = /* wgsl */ `
+@group(0) @binding(16) var halfColorOutput: texture_storage_2d<rgba16float, write>;
+var<workgroup> tileColor: array<vec2<u32>, 128>;
+fn tsrPublishHalf(pixel: vec2<u32>, lane: u32, size: vec2<u32>, color: vec4<f32>) {
+  tileColor[lane] = vec2<u32>(pack2x16float(color.xy), pack2x16float(color.zw));
+  workgroupBarrier();
+  if (all(pixel < size) && all(pixel % 2u == vec2<u32>(0u))) {
+    let a = tileColor[lane];
+    let b = tileColor[lane + 1u];
+    let c = tileColor[lane + 16u];
+    let d = tileColor[lane + 17u];
+    let xy = (unpack2x16float(a.x) + unpack2x16float(b.x) + unpack2x16float(c.x) + unpack2x16float(d.x)) * 0.25;
+    let zw = (unpack2x16float(a.y) + unpack2x16float(b.y) + unpack2x16float(c.y) + unpack2x16float(d.y)) * 0.25;
+    textureStore(halfColorOutput, vec2<i32>(pixel / 2u), vec4<f32>(xy, zw));
+  }
+}
+`;
+
+const fullReconstructCaps = /* wgsl */ `
+const TSR_RECONSTRUCT_HAS_COVERAGE: bool = true;
+const TSR_RECONSTRUCT_HAS_SECONDARY: bool = true;
+`;
+
+const leanReconstructCaps = /* wgsl */ `
+const TSR_RECONSTRUCT_HAS_COVERAGE: bool = false;
+const TSR_RECONSTRUCT_HAS_SECONDARY: bool = false;
+`;
+
 // The half-output program needs every lane to reach the box filter barrier.
 const guardedReconstruct = reconstruct.replace(
+  '// TSR_RECONSTRUCTION_EDGE_GUARD',
+  'if (!inside) { return; }',
+);
+const guardedReconstructLean = reconstructLean.replace(
   '// TSR_RECONSTRUCTION_EDGE_GUARD',
   'if (!inside) { return; }',
 );
@@ -292,10 +329,18 @@ export const TSR_DILATE_VELOCITY_WGSL = tsrSource(dilate, dilateCommon, true);
 export const TSR_DILATE_FRAGMENT_WGSL = tsrSource(dilateFragment, dilateCommon, false);
 export const TSR_DILATE_FRAGMENT_VELOCITY_WGSL = tsrSource(dilateFragment, dilateCommon, true);
 // Reconstruct consumes pre-dilated tuples from tsr-dilate, never raw scene velocity.
-const reconstructSource = (stage: string) =>
-  [sceneData, common, stage, reconstructCommon].join('\n');
+const reconstructSource = (stage: string, caps = fullReconstructCaps) =>
+  [sceneData, common, caps, stage, reconstructCommon].join('\n');
 export const TSR_RECONSTRUCT_WGSL = reconstructSource(noHalfOutput + guardedReconstruct);
 export const TSR_RECONSTRUCT_HALF_WGSL = reconstructSource(halfOutput + reconstruct);
+export const TSR_RECONSTRUCT_LEAN_WGSL = reconstructSource(
+  noHalfOutput + guardedReconstructLean,
+  leanReconstructCaps,
+);
+export const TSR_RECONSTRUCT_LEAN_HALF_WGSL = reconstructSource(
+  halfOutputLean + reconstructLean,
+  leanReconstructCaps,
+);
 export const TSR_OPAQUE_WGSL = `${sceneData}\n${common}\n${opaque}`;
 export const TSR_ANALYZE_FRAGMENT_WGSL = analysisSource(analyzeFragment);
 export const TSR_RECONSTRUCT_FRAGMENT_WGSL = reconstructSource(reconstructFragment);

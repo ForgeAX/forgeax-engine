@@ -10,13 +10,7 @@ import {
   syncRustToTs,
   syncTsToRust,
 } from '../mesh-store-rust';
-import type {
-  BackendOutput,
-  ComputeJobRequest,
-  SourceFaceProvenance,
-  VoxelSign,
-  WorkMeter,
-} from './job';
+import type { BackendOutput, ComputeJobRequest, SourceFaceProvenance, WorkMeter } from './job';
 
 const AXES = [0, 1, 2] as const;
 
@@ -115,20 +109,6 @@ export function sampleSdf(grid: SdfData, p: Tuple3): number {
   return (x00 * (1 - v) + x10 * v) * (1 - w) + (x01 * (1 - v) + x11 * v) * w;
 }
 
-export interface SurfaceOptions {
-  readonly iso: number;
-  readonly smooth: number;
-  readonly sharp: boolean;
-}
-
-export interface Surface {
-  readonly mesh: EditMesh;
-  /** Per face id of `mesh`: the nearest source face, or -1. */
-  readonly source: Int32Array;
-  /** Cell vertices placed on a feature (dual contouring rank >= 2). */
-  readonly features: number;
-}
-
 function mapVoxelKernelError(
   error: { readonly code: string; readonly field: string; readonly message: string },
   voxelSize: number,
@@ -158,94 +138,6 @@ function mapVoxelKernelError(
     });
   }
   return kernelErrorToModelingError(error as Parameters<typeof kernelErrorToModelingError>[0]);
-}
-
-export interface FieldOptions {
-  readonly faces: readonly number[];
-  readonly voxelSize: number;
-  readonly band: number;
-  readonly sign: VoxelSign;
-  readonly union: boolean;
-  readonly radius: number;
-  readonly margin: number;
-}
-
-/** Build a narrow-band SDF grid through the Rust voxel kernel, remapping sparse face IDs. */
-export function buildField(
-  mesh: EditMesh,
-  options: FieldOptions,
-  work: WorkMeter,
-): Result<SdfData & { readonly parts: number }, ModelingError> {
-  const faceMap = new Array<number>(mesh.faceHighWater).fill(-1);
-  const synced = syncTsToRust(mesh, { domain: 'face', ids: faceMap });
-  if (!synced.ok) return synced;
-  const srcStore = synced.value;
-  try {
-    const rustFaces: number[] = [];
-    const rustToTs = new Int32Array(srcStore.rustMesh.views().faceHighWater).fill(-1);
-    for (let sf = 0; sf < faceMap.length; sf++) {
-      const df = faceMap[sf] as number;
-      if (df >= 0) rustToTs[df] = sf;
-    }
-    for (const sf of options.faces) {
-      const df = sf >= 0 && sf < faceMap.length ? (faceMap[sf] as number) : -1;
-      if (df >= 0) rustFaces.push(df);
-    }
-    const remaining = Math.max(0, work.budget - work.units);
-    const fieldRes = rustExtVoxelBuildField(srcStore.rustMesh, rustFaces, {
-      voxelSize: options.voxelSize,
-      band: options.band,
-      sign: options.sign,
-      isUnion: options.union,
-      radius: options.radius,
-      margin: options.margin,
-      workBudget: remaining,
-    });
-    if (!fieldRes.ok) return err(mapVoxelKernelError(fieldRes.error, options.voxelSize, work));
-    if (!work.spend(fieldRes.value.workSpent)) return err(work.failure as ModelingError);
-    const decoded = decodeSdf(fieldRes.value.bytes);
-    if (!decoded.ok) return decoded;
-    const { nearest } = decoded.value;
-    for (let i = 0; i < nearest.length; i++) {
-      const df = nearest[i] as number;
-      if (df >= 0) nearest[i] = rustToTs[df] ?? -1;
-    }
-    return ok({ ...decoded.value, parts: fieldRes.value.parts });
-  } finally {
-    srcStore.dispose();
-  }
-}
-
-/** Iso surface of a grid by Rust multi-sheet manifold Surface Nets. */
-export function surfaceNets(
-  grid: SdfData,
-  options: SurfaceOptions,
-  work: WorkMeter,
-): Result<Surface, ModelingError> {
-  const bytes = encodeSdf(grid);
-  const outRes = syncTsToRust(new EditMesh());
-  if (!outRes.ok) return outRes;
-  const outStore = outRes.value;
-  try {
-    const remaining = Math.max(0, work.budget - work.units);
-    const res = rustExtVoxelSurfaceNets(bytes, outStore.rustMesh, {
-      iso: options.iso,
-      smooth: options.smooth,
-      sharp: options.sharp,
-      workBudget: remaining,
-    });
-    if (!res.ok) return err(mapVoxelKernelError(res.error, grid.voxelSize, work));
-    if (!work.spend(res.value.workSpent)) return err(work.failure as ModelingError);
-    const mesh = new EditMesh();
-    syncRustToTs(outStore, mesh);
-    return ok({
-      mesh,
-      source: res.value.sourceFaces,
-      features: res.value.features,
-    });
-  } finally {
-    outStore.dispose();
-  }
 }
 
 function surfaceOutput(

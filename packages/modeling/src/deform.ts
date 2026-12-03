@@ -6,8 +6,6 @@ import {
   type Axis,
   cross,
   dot,
-  faceCentroid,
-  facesVolume,
   length,
   newell,
   type SignedAxis,
@@ -17,7 +15,7 @@ import {
   triangulateLoop,
 } from './geom';
 import type { EditMesh } from './mesh';
-import { isClosed, type OpDiagnostic, type RoleCounts, requireSegments } from './ops';
+import { requireSegments } from './ops';
 
 /** Axis-aligned box `{ min, max }` in meters. */
 export interface DeformBounds {
@@ -102,23 +100,8 @@ export interface SmoothOptions {
   readonly pin?: { readonly boundary?: boolean; readonly sharp?: boolean };
 }
 
-const MAX_REPORTED = 32;
-
 function invalid(expected: string, detail: Record<string, unknown>): Result<never, ModelingError> {
   return err(modelingError('model-invalid-argument', expected, detail));
-}
-
-function boundsOf(mesh: EditMesh, vertices: readonly number[]): DeformBounds {
-  const min: Tuple3 = [Infinity, Infinity, Infinity];
-  const max: Tuple3 = [-Infinity, -Infinity, -Infinity];
-  for (const v of vertices) {
-    const p = mesh.position(v);
-    for (let k = 0; k < 3; k++) {
-      min[k] = Math.min(min[k] as number, p[k] as number);
-      max[k] = Math.max(max[k] as number, p[k] as number);
-    }
-  }
-  return { min, max };
 }
 
 /**
@@ -139,149 +122,6 @@ export function faceFolded(mesh: EditMesh, f: number): boolean {
     if (dot(cross(sub(b, a), sub(c, a)), n) <= 0) return true;
   }
   return false;
-}
-
-/** Sign of the Jacobian determinant of a point map at p (central differences). */
-function jacobianSign(map: (p: Tuple3) => Tuple3, p: Tuple3, h: number): number {
-  const columns = [0, 1, 2].map((k) => {
-    const a: Tuple3 = [...p];
-    const b: Tuple3 = [...p];
-    a[k] = (a[k] as number) + h;
-    b[k] = (b[k] as number) - h;
-    return sub(map(a), map(b));
-  }) as [Tuple3, Tuple3, Tuple3];
-  return Math.sign(dot(columns[0], cross(columns[1], columns[2])));
-}
-
-/** How a deformer moves vertices: a point map, or per-vertex positions (smoothing). */
-export type Deformation =
-  | { readonly kind: 'field'; readonly map: (p: Tuple3) => Tuple3 }
-  | {
-      readonly kind: 'positions';
-      readonly position: (v: number) => Tuple3;
-      /**
-       * The direction a face normal should keep after the move (default: the normal
-       * before), for solvers that rotate regions on purpose.
-       */
-      readonly orient?: (face: number, normal: Tuple3) => Tuple3;
-    };
-
-/**
- * Apply new positions to vertices, assert the effect and report it: the largest move
- * (`model-op-no-effect` when nothing moves farther than the tolerance), and as a
- * warning the faces turned inside out (a point map whose Jacobian determinant is not
- * positive at a face vertex; for per-vertex positions, a face normal that turns against
- * its `orient` direction, by default its direction before),
- * collapsed or folded so export would reject them.
- */
-export function applyDeformation(
-  mesh: EditMesh,
-  op: string,
-  vertices: readonly number[],
-  deformation: Deformation,
-  tolerance: number,
-  diagnostics: OpDiagnostic[],
-  /** Facts gathered while computing the new positions, added to the report. */
-  facts: () => Readonly<Record<string, unknown>> = () => ({}),
-): Result<RoleCounts, ModelingError> {
-  const moved = new Map<number, Tuple3>();
-  let maxDisplacement = 0;
-  let maxVertex = -1;
-  for (const v of vertices) {
-    const p = mesh.position(v);
-    const q = deformation.kind === 'field' ? deformation.map(p) : deformation.position(v);
-    if (!q.every(Number.isFinite)) {
-      return err(
-        modelingError('model-degenerate', `${op} yields finite positions`, {
-          vertex: v,
-          position: q,
-        }),
-      );
-    }
-    const d = length(sub(q, p));
-    if (d > 0) moved.set(v, q);
-    if (d > maxDisplacement) {
-      maxDisplacement = d;
-      maxVertex = v;
-    }
-  }
-  const extra = facts();
-  if (maxDisplacement <= tolerance) {
-    return err(
-      modelingError(
-        'model-op-no-effect',
-        `${op} moves at least one vertex farther than the tolerance`,
-        { maxDisplacement, tolerance, vertices: vertices.length, ...extra },
-        'check that the deformation range, offsets or angle reach the selected vertices',
-      ),
-    );
-  }
-  const touched = new Set<number>();
-  for (const f of mesh.faces()) {
-    if (mesh.faceVertices(f).some((v) => moved.has(v))) touched.add(f);
-  }
-  const reversed = new Set<number>();
-  if (deformation.kind === 'field') {
-    const box = boundsOf(mesh, vertices);
-    const h = Math.max(tolerance, length(sub(box.max, box.min)) * 1e-5);
-    for (const v of moved.keys()) {
-      if (jacobianSign(deformation.map, mesh.position(v), h) <= 0) reversed.add(v);
-    }
-  }
-  const before = new Map<number, Tuple3>();
-  const foldedBefore = new Set<number>();
-  for (const f of touched) {
-    before.set(f, newell(mesh.faceVertices(f).map((v) => mesh.position(v))));
-    if (faceFolded(mesh, f)) foldedBefore.add(f);
-  }
-  const closed = isClosed(mesh);
-  const volumeBefore = closed ? facesVolume(mesh, mesh.faces()) : 0;
-  for (const [v, q] of moved) mesh.setPosition(v, ...q);
-  const inverted: number[] = [];
-  const collapsed: number[] = [];
-  const folded: number[] = [];
-  for (const f of touched) {
-    const n1 = newell(mesh.faceVertices(f).map((v) => mesh.position(v)));
-    if (length(n1) / 2 <= tolerance * tolerance) collapsed.push(f);
-    else if (
-      deformation.kind === 'field'
-        ? mesh.faceVertices(f).some((v) => reversed.has(v))
-        : dot(
-            deformation.orient === undefined
-              ? (before.get(f) as Tuple3)
-              : deformation.orient(f, before.get(f) as Tuple3),
-            n1,
-          ) <= 0
-    )
-      inverted.push(f);
-    else if (!foldedBefore.has(f) && faceFolded(mesh, f)) folded.push(f);
-  }
-  diagnostics.push({
-    severity: 'info',
-    message: `${op} moved ${moved.size} vertices by up to ${maxDisplacement.toPrecision(4)} m`,
-    detail: {
-      maxDisplacement,
-      at: mesh.position(maxVertex),
-      movedVertices: moved.size,
-      faces: touched.size,
-      ...(closed ? { volumeBefore, volumeAfter: facesVolume(mesh, mesh.faces()) } : {}),
-      ...extra,
-    },
-  });
-  if (inverted.length + collapsed.length + folded.length > 0) {
-    const flagged = [...inverted, ...collapsed, ...folded];
-    diagnostics.push({
-      severity: 'warn',
-      message: `${op} inverted ${inverted.length}, collapsed ${collapsed.length} and folded ${folded.length} face(s)`,
-      detail: {
-        invertedFaces: inverted.slice(0, MAX_REPORTED),
-        collapsedFaces: collapsed.slice(0, MAX_REPORTED),
-        foldedFaces: folded.slice(0, MAX_REPORTED),
-        at: flagged.slice(0, MAX_REPORTED).map((f) => faceCentroid(mesh, f)),
-      },
-    });
-  }
-  return ok({ moved: touched.size });
 }
 
 // ---- cage (mean value coordinates) ---------------------------------------------------

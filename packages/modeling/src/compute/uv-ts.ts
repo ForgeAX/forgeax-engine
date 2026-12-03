@@ -8,7 +8,7 @@ import {
 import { fullOpErrorToModelingError } from '../bevel';
 import { type ModelingError, modelingError } from '../errors';
 import { encodeDenseSnapshotWithMaps } from '../fxem';
-import { cross, dot, length, sub, type Tuple3, triangulateLoop } from '../geom';
+import { triangulateLoop } from '../geom';
 import { type CornerChannelName, type EditMesh, NONE } from '../mesh';
 import { kernelErrorToModelingError } from '../mesh-store-rust';
 import { UnionFind } from '../mesh-topology';
@@ -36,23 +36,9 @@ const CHANNEL_IDS: Readonly<Record<CornerChannelName, number>> = {
   color: 8,
 };
 
-const DISTORTION_CLIP = 100;
 const MAX_TILES = 64;
 
-/** Corner UVs of every face in face order, corners in loop order, as little-endian f32 pairs. */
-export function encodeCornerUvs(mesh: EditMesh, uv: (h: number) => readonly number[]): Uint8Array {
-  const halves = mesh.faces().flatMap((f) => mesh.faceHalves(f));
-  const bytes = new Uint8Array(halves.length * 8);
-  const view = new DataView(bytes.buffer);
-  for (const [i, h] of halves.entries()) {
-    const value = uv(h);
-    view.setFloat32(i * 8, value[0] as number, true);
-    view.setFloat32(i * 8 + 4, value[1] as number, true);
-  }
-  return bytes;
-}
-
-/** Inverse of encodeCornerUvs: half-edge -> value for the same mesh. */
+/** Decode corner UVs of every face in face order, corners in loop order, as little-endian f32 pairs. */
 export function decodeCornerUvs(mesh: EditMesh, bytes: Uint8Array): Map<number, Uv> {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const out = new Map<number, Uv>();
@@ -77,115 +63,6 @@ export interface Island {
   readonly triangles: number[];
   /** Halves whose edge bounds the island (seam, island change or mesh boundary). */
   readonly boundary: number[];
-}
-
-/** Per-triangle facts shared by UV metrics and straighten rejection tests. */
-export interface TriangleSample {
-  readonly area3d: number;
-  readonly areaUv: number;
-  readonly l2: number;
-  readonly linf: number;
-}
-
-function signedArea(a: readonly number[], b: readonly number[], c: readonly number[]): number {
-  return (
-    (((b[0] as number) - (a[0] as number)) * ((c[1] as number) - (a[1] as number)) -
-      ((c[0] as number) - (a[0] as number)) * ((b[1] as number) - (a[1] as number))) /
-    2
-  );
-}
-
-function sampleTriangle(q: readonly Tuple3[], p: readonly (readonly number[])[]): TriangleSample {
-  const [q0, q1, q2] = q as [Tuple3, Tuple3, Tuple3];
-  const [p0, p1, p2] = p as [readonly number[], readonly number[], readonly number[]];
-  const area3d = length(cross(sub(q1, q0), sub(q2, q0))) / 2;
-  const areaUv = signedArea(p0, p1, p2);
-  if (!(areaUv > 0)) return { area3d, areaUv, l2: Infinity, linf: Infinity };
-  const [s0, s1, s2] = [p0[0], p1[0], p2[0]] as [number, number, number];
-  const [t0, t1, t2] = [p0[1], p1[1], p2[1]] as [number, number, number];
-  const ss = [0, 1, 2].map(
-    (c) =>
-      ((q0[c] as number) * (t1 - t2) +
-        (q1[c] as number) * (t2 - t0) +
-        (q2[c] as number) * (t0 - t1)) /
-      (2 * areaUv),
-  ) as Tuple3;
-  const st = [0, 1, 2].map(
-    (c) =>
-      ((q0[c] as number) * (s2 - s1) +
-        (q1[c] as number) * (s0 - s2) +
-        (q2[c] as number) * (s1 - s0)) /
-      (2 * areaUv),
-  ) as Tuple3;
-  const a = dot(ss, ss);
-  const b = dot(ss, st);
-  const c = dot(st, st);
-  const root = Math.sqrt((a - c) * (a - c) + 4 * b * b);
-  return { area3d, areaUv, l2: Math.sqrt((a + c) / 2), linf: Math.sqrt((a + c + root) / 2) };
-}
-
-/** Sander stretch and relative-area distortion of one island, normalized for its scale. */
-export function metricsOf(
-  samples: readonly TriangleSample[],
-): Omit<UvIslandMetrics, 'faces' | 'iterations' | 'residual'> {
-  let area3d = 0;
-  let areaUv = 0;
-  for (const s of samples) {
-    area3d += s.area3d;
-    areaUv += Math.max(0, s.areaUv);
-  }
-  const norm = area3d > 0 ? Math.sqrt(areaUv / area3d) : 0;
-  let l2 = 0;
-  let weight = 0;
-  let linf = 0;
-  let distortion = 1;
-  let flipped = 0;
-  let zeroArea = 0;
-  for (const s of samples) {
-    if (!(s.areaUv > 0)) {
-      if (s.areaUv < 0) flipped++;
-      else zeroArea++;
-      if (s.area3d > 0) distortion = DISTORTION_CLIP;
-      continue;
-    }
-    l2 += s.l2 * s.l2 * s.area3d;
-    weight += s.area3d;
-    linf = Math.max(linf, s.linf * norm);
-    if (s.area3d > 0) {
-      const rho = s.areaUv / areaUv / (s.area3d / area3d);
-      distortion = Math.max(distortion, Math.min(DISTORTION_CLIP, Math.max(rho, 1 / rho)));
-    } else {
-      distortion = DISTORTION_CLIP;
-    }
-  }
-  return {
-    area3d,
-    areaUv,
-    stretchL2: weight > 0 ? Math.sqrt(l2 / weight) * norm : Infinity,
-    stretchLinf: linf,
-    areaDistortion: distortion,
-    flipped,
-    zeroArea,
-  };
-}
-
-export function samplesOf(
-  mesh: EditMesh,
-  island: Island,
-  uv: readonly (readonly number[])[],
-): TriangleSample[] {
-  const out: TriangleSample[] = [];
-  const tris = island.triangles;
-  for (let t = 0; t < tris.length; t += 3) {
-    const ids = [0, 1, 2].map((j) => tris[t + j] as number);
-    out.push(
-      sampleTriangle(
-        ids.map((k) => mesh.position(island.vertexOf[k] as number)),
-        ids.map((k) => uv[k] as readonly number[]),
-      ),
-    );
-  }
-  return out;
 }
 
 /** Islands of a complete UV channel: faces joined where both corner values match bit for bit. */

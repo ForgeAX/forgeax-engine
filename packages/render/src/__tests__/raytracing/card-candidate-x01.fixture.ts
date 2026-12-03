@@ -271,12 +271,17 @@ export function x01OwnerVisits(bytes: Uint8Array, owner: number) {
     '(hi-lo)/2u',
     'half(hi-lo)',
   );
-  const first = executable<number>(source, 'firstOwnerCard', 'instanceId,count', {
+  const firstOwnerCardRank = executable<number>(source, 'firstOwnerCardRank', 'instanceId,count', {
     cards,
     step: () => {
       directorySteps++;
     },
     half: (value: number) => Math.floor(value / 2),
+    select: (a: number, b: number, condition: boolean) => (condition ? b : a),
+  });
+  const first = executable<number>(source, 'firstOwnerCard', 'instanceId,count', {
+    cards,
+    firstOwnerCardRank,
     select: (a: number, b: number, condition: boolean) => (condition ? b : a),
   });
   let cursor = first(owner, count),

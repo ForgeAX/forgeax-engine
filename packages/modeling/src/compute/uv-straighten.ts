@@ -2,49 +2,8 @@ import { err, ok, type Result } from '@forgeax/engine-types';
 import { rustUvStraightenJob } from '@forgeax/modeling-kernel';
 import { fullOpErrorToModelingError } from '../bevel';
 import { type ModelingError, modelingError } from '../errors';
-import type { EditMesh } from '../mesh';
 import { kernelErrorToModelingError } from '../mesh-store-rust';
-import type {
-  BackendOutput,
-  ComputeJobRequest,
-  UvStraightenIsland,
-  UvStraightenStatus,
-  WorkMeter,
-} from './job';
-import { overlapPairs } from './uv-slim';
-import { type Island, metricsOf, samplesOf } from './uv-ts';
-
-type Uv = [number, number];
-
-/**
- * Why a straightened island must be discarded, or undefined when it may be kept: a flipped or
- * zero-area triangle, max stretch above `maxStretch` times the stretch before, or more
- * overlapping triangle pairs than before.
- * @internal
- */
-export function rejection(
-  mesh: EditMesh,
-  island: Island,
-  before: readonly Uv[],
-  candidate: readonly Uv[],
-  maxStretch: number,
-): UvStraightenStatus | undefined {
-  const was = metricsOf(samplesOf(mesh, island, before as Uv[]));
-  const after = metricsOf(samplesOf(mesh, island, candidate as Uv[]));
-  if (after.flipped + after.zeroArea > 0) return 'flipped';
-  if (!(after.stretchLinf <= was.stretchLinf * maxStretch)) return 'stretch';
-  const flat = (points: readonly Uv[]) => {
-    const out = new Float64Array(2 * points.length);
-    for (const [k, p] of points.entries()) out.set(p, 2 * k);
-    return out;
-  };
-  if (
-    overlapPairs(island.triangles, flat(candidate)) > overlapPairs(island.triangles, flat(before))
-  ) {
-    return 'overlap';
-  }
-  return undefined;
-}
+import type { BackendOutput, ComputeJobRequest, UvStraightenIsland, WorkMeter } from './job';
 
 /**
  * uv.straighten: per uv0 island, boundary chains between corners are placed on their chords

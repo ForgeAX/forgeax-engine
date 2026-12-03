@@ -536,10 +536,28 @@ fn hitSpotAttenuation(light: Light, pos: vec3f) -> f32 {
  let cone=select(smoothstep(light.cone.y,light.cone.x,c),step(light.cone.y,c),light.cone.x<=light.cone.y);
  return dist*cone;
 }
-// UE 5.8 LumenReflections Hit Lighting: evaluate direct analytic lights with
-// 1-hit hardware visibility at the exact HWRT hit point for crisp glossy hits,
-// combining with the Surface Cache indirect bounce (cardLit - cardDirect) plus
-// emission. Single call site avoids duplicating lookupCardPoint registers.
+// UE 5.8 LumenReflections Hit Lighting: evaluate full Cook-Torrance GGX direct
+// specular + energy-conserving diffuse with 1-hit hardware visibility at the exact
+// HWRT hit point for glossy hits, combining with the Surface Cache multi-bounce
+// indirect (cardLit - cardDirect) plus emission. Single call site avoids duplicating
+// lookupCardPoint registers.
+fn hitGgxBrdf(
+ n: vec3f, v: vec3f, l: vec3f, baseColor: vec3f, f0Color: vec3f, metallic: f32, a2: f32, ndv: f32, ndl: f32,
+) -> vec3f {
+ let h=normalize(v+l);
+ let ndh=max(dot(n,h),0.0);
+ let vdh=max(dot(v,h),0.0);
+ let dDenom=ndh*ndh*(a2-1.0)+1.0;
+ let dTerm=a2*HIT_INV_PI/max(dDenom*dDenom,1e-7);
+ let visV=ndl*sqrt(ndv*ndv*(1.0-a2)+a2);
+ let visL=ndv*sqrt(ndl*ndl*(1.0-a2)+a2);
+ let vis=0.5/max(visV+visL,1e-5);
+ let om=clamp(1.0-vdh,0.0,1.0);
+ let om2=om*om;
+ let fresnel=f0Color+(vec3f(1.0)-f0Color)*(om2*om2*om);
+ let kd=(vec3f(1.0)-fresnel)*(1.0-metallic);
+ return min(kd*baseColor*HIT_INV_PI+(dTerm*vis)*fresnel,vec3f(64.0));
+}
 fn worldReflectionHitRadiance(hit: Hit, projectionMargin: f32, ray: Ray, hitLight: bool) -> vec4f {
  let candidates=worldHitCandidates(hit);
  if(candidates.state.y!=0u||candidates.state.x==0u){return vec4f(0);}
@@ -572,10 +590,16 @@ ${(['y', 'z', 'w'] as const)
  let material=textureLoad(f0,pixel,0);
  let cardShading=decodeCardNormal(textureLoad(normal,pixel,0).xy);
  let shading=select(hit.normal.xyz,cardShading,dot(cardShading,hit.normal.xyz)>0.2);
- let rho=authoredAlbedo.xyz*(1.0-authoredEmission.w)+0.45*material.xyz;
+ let baseColor=max(authoredAlbedo.xyz,vec3f(0.0));
+ let roughness=clamp(authoredAlbedo.w,0.045,1.0);
+ let metallic=clamp(authoredEmission.w,0.0,1.0);
+ let f0Color=clamp(material.xyz,vec3f(0.0),vec3f(1.0));
+ let a=roughness*roughness;let a2=max(a*a,1e-6);
+ let viewDir=normalize(-ray.direction);
+ let ndv=max(dot(shading,viewDir),1e-4);
  let origin=worldSurfaceOrigin(hit.position.xyz,hit.normal.xyz,frame.trace.y);
  let bias=length(origin-hit.position.xyz);
- var directIrr=vec3f(0);var complete=true;
+ var directRad=vec3f(0);var complete=true;
  for(var l=0u;l<frame.cards.w;l++){
   let light=lights[l];let kind=u32(light.positionKind.w);
   if(kind==0u||all(light.radiance.xyz==vec3f(0))){continue;}
@@ -598,11 +622,12 @@ ${(['y', 'z', 'w'] as const)
    if(vis.state.x==${GlobalSdfQueryStatus.hit}u||vis.state.x==${GlobalSdfQueryStatus.negativeStart}u){continue;}
    if(vis.state.x!=${GlobalSdfQueryStatus.miss}u){complete=false;break;}
   }
-  directIrr+=light.radiance.xyz*(scale*ndl);
+  let brdf=hitGgxBrdf(shading,viewDir,incoming,baseColor,f0Color,metallic,a2,ndv,ndl);
+  directRad+=brdf*light.radiance.xyz*(scale*ndl);
  }
  if(!complete){return vec4f(litVal,1.0);}
  let indirect=max(litVal-directVal,vec3f(0));
- return vec4f(rho*directIrr*HIT_INV_PI+authoredEmission.xyz+indirect,1.0);
+ return vec4f(directRad+authoredEmission.xyz+indirect,1.0);
 }
 `;
 
@@ -644,7 +669,7 @@ const irradianceFieldReflectionWgsl = (traversal: WorldTraversal) => {
  } else if(status==${GlobalSdfQueryStatus.hit}u){
   distance=max(hit.metrics.x,1e-4);
   if(!worldHitBackface(hit,queryRay)){
-   let card=${compacted ? 'worldReflectionHitRadiance(hit,frame.trace.w,queryRay,weight>=0.85&&distance<10.0)' : 'worldCardRadiance(hit,frame.trace.w,false,queryRay)'};
+   let card=${compacted ? 'worldReflectionHitRadiance(hit,frame.trace.w,queryRay,weight>=0.5&&distance<40.0)' : 'worldCardRadiance(hit,frame.trace.w,false,queryRay)'};
    if(card.w==1.0){radiance=card.xyz;resolved=true;}
   }
  }

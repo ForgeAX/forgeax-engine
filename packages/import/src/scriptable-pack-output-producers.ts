@@ -666,7 +666,7 @@ function ordinaryPodProduct(input: AssetOutputInput): AssetOutputProduct {
   const asset = input.asset;
   switch (asset.kind) {
     case 'cloth':
-    case 'soft-body':
+    case 'flesh':
       return {
         payload: asset,
         refs: [ref(parseAssetGuid(asset.meshGuid), 'meshGuid')],

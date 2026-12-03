@@ -63,24 +63,6 @@ function writeGpuInteger(
   else words[offset] = value;
 }
 
-/** Use the source indices for an identity subset and preserve local triangle order otherwise. */
-export function subsetBvh(
-  surface: { readonly position: ArrayLike<number>; readonly indices: ArrayLike<number> },
-  triangles: ArrayLike<number>,
-): TriangleBvh {
-  if (surface.indices instanceof Uint32Array && triangles.length * 3 === surface.indices.length) {
-    let t = 0;
-    while (t < triangles.length && triangles[t] === t) t++;
-    if (t === triangles.length) return new TriangleBvh(surface.position, surface.indices);
-  }
-  const local = new Uint32Array(triangles.length * 3);
-  for (let i = 0; i < triangles.length; i++) {
-    const t = triangles[i] as number;
-    for (let k = 0; k < 3; k++) local[i * 3 + k] = surface.indices[t * 3 + k] as number;
-  }
-  return new TriangleBvh(surface.position, local);
-}
-
 export class TriangleBvh {
   /** Node boxes: six values per node (min xyz, max xyz). */
   private readonly box: Float64Array;

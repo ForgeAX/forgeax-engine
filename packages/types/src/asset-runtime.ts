@@ -26,7 +26,7 @@ export function builtinAssetKinds() {
     'video',
     'skeleton',
     'cloth',
-    'soft-body',
+    'flesh',
     'skin',
     'animation-clip',
     'animation-graph',

@@ -88,6 +88,7 @@ export interface KernelSamplerDesc {
   readonly addressModeV?: GPUAddressMode;
   readonly addressModeW?: GPUAddressMode;
   readonly compare?: GPUCompareFunction;
+  readonly maxAnisotropy?: number;
   readonly label?: string;
 }
 
@@ -129,6 +130,7 @@ export interface KernelShaderProgramDesc {
   /** Explicit depth-stencil pipeline state (overrides `depthFormat` defaults when present). */
   readonly depthStencil?: KernelDepthStencilDesc;
   readonly sampleCount?: 1 | 4;
+  readonly alphaToCoverage?: boolean;
   readonly blendMode?: KernelBlendMode;
   readonly blendState?: GPUBlendState;
   readonly cullMode?: GPUCullMode;

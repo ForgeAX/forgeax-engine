@@ -58,18 +58,6 @@ export interface BakedMeshMapSet {
   dispose(): void;
 }
 
-export interface BevelInDomainOptions {
-  readonly width: number;
-  readonly segments: number;
-  readonly material?: number;
-  readonly tolerance: number;
-}
-
-export interface KernelBevelOptions extends BevelInDomainOptions {
-  readonly label?: number;
-  readonly tag?: number;
-}
-
 export interface ImageFbmAtOptions {
   readonly frequency: number | readonly [number, number, number];
   readonly offset?: readonly [number, number, number];
@@ -84,17 +72,6 @@ interface KernelBakeHost {
     mesh: RustEditMesh,
     options: BakeMeshMapsOptions,
   ) => KernelResult<BakedMeshMapSet>;
-}
-
-interface BevelCapabilityMesh {
-  readonly bevelInDomain?: (
-    edges: ArrayLike<number>,
-    options: BevelInDomainOptions,
-  ) => KernelResult<boolean>;
-  readonly bevel: (
-    edges: ArrayLike<number>,
-    options: KernelBevelOptions,
-  ) => KernelResult<{ readonly bevel: number; readonly corner: number }>;
 }
 
 interface ExtendedImageBuffer {
@@ -115,33 +92,6 @@ function capabilityUnavailable(capability: string): Result<never, ModelingError>
       { capability },
     ),
   );
-}
-
-/** Whether the host `RustEditMesh` exposes the bevel-domain probe. */
-export function hasKernelBevelInDomain(mesh: RustEditMesh): boolean {
-  const capable: BevelCapabilityMesh = mesh;
-  return typeof capable.bevelInDomain === 'function';
-}
-
-/** Probe whether `mesh.bevel` reproduces the TypeScript reference; returns `undefined` if unsupported. */
-export function kernelBevelInDomain(
-  mesh: RustEditMesh,
-  edges: ArrayLike<number>,
-  options: BevelInDomainOptions,
-): KernelResult<boolean> | undefined {
-  const capable: BevelCapabilityMesh = mesh;
-  if (typeof capable.bevelInDomain !== 'function') return undefined;
-  return capable.bevelInDomain(edges, options);
-}
-
-/** Invoke `RustEditMesh.bevel` with the extended tolerance option. */
-export function kernelBevel(
-  mesh: RustEditMesh,
-  edges: ArrayLike<number>,
-  options: KernelBevelOptions,
-): KernelResult<{ readonly bevel: number; readonly corner: number }> {
-  const capable: BevelCapabilityMesh = mesh;
-  return capable.bevel(edges, options);
 }
 
 /** Invoke `@forgeax/modeling-kernel`'s `bakeMeshMaps` when exported by the host kernel. */

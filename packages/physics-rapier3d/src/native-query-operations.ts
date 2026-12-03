@@ -43,6 +43,7 @@ import type {
   Shape,
   ShapeType,
 } from '../pkg/rapier.mjs';
+import { isRigidDynamic } from './body-type.js';
 import type { DerivedCandidateRecord } from './derived-candidate-records.js';
 import {
   castNativeRay,
@@ -834,7 +835,7 @@ export abstract class RapierNativeQueries {
         input.fixedStep !== step || input.fixedStep <= this.fixedStep,
       );
     if (stale) return stale;
-    if (!body.isDynamic())
+    if (!isRigidDynamic(body))
       return fixedFailure(
         input.entity,
         'fixed-input-invalid',

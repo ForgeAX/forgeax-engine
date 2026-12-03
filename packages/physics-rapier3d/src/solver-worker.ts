@@ -6,6 +6,7 @@ import {
   type PhysicsSolverTask,
 } from '@forgeax/engine-physics';
 import { err, ok } from '@forgeax/engine-types';
+import { isRigidDynamic } from './body-type.js';
 import {
   castNativeRay,
   isolationKey,
@@ -87,7 +88,8 @@ export async function runRapierSolverWorker(
       if (!reading) return undefined;
       const body = nativeBody(input.entity),
         identity = bodies.get(input.entity);
-      return body?.isDynamic() &&
+      return body &&
+        isRigidDynamic(body) &&
         identity?.generation === input.generation &&
         input.fixedStep === request.solveStep
         ? body

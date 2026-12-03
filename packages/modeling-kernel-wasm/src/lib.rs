@@ -17,6 +17,32 @@ mod uv_jobs;
 pub use uv_jobs::*;
 mod bake_jobs;
 pub use bake_jobs::*;
+mod query_export;
+pub use query_export::*;
+mod quad;
+pub use quad::*;
+mod compute_jobs;
+pub use compute_jobs::*;
+mod analysis;
+pub use analysis::*;
+mod nurbs;
+pub use nurbs::*;
+mod brep;
+pub use brep::*;
+mod brep_query;
+pub use brep_query::*;
+mod brep_ops;
+pub use brep_ops::*;
+mod brep_quad;
+pub use brep_quad::*;
+mod freeform_eval;
+pub use freeform_eval::*;
+mod mesh_intersect;
+pub use mesh_intersect::*;
+mod freeform_tess;
+pub use freeform_tess::*;
+mod freeform_blend;
+pub use freeform_blend::*;
 
 use forgeax_modeling_kernel::arena::{Arena, Handle};
 use forgeax_modeling_kernel::bake::correspond::BakeCorrespondenceData;
@@ -44,9 +70,9 @@ use forgeax_modeling_kernel::ops::sweep::{panel_line_plane, sweep_polyline};
 use forgeax_modeling_kernel::ops::wave2::{delete_faces, flip_faces, mirror, offset, weld};
 use forgeax_modeling_kernel::selector::{decode_fxsl, eval_node, resolve_fxsl};
 use forgeax_modeling_kernel::surface::{
-    blend, blur_gaussian, gen_brick, gen_brushed, gen_fbm_at, gen_perlin_fbm, gen_wood,
-    gen_worley, height_to_normal, invert, levels, project_axis, resize_bilinear, BlendMode,
-    ImageBuffer, PbrSurfaceStack, WorleyMode,
+    blend, blur_gaussian, gen_brick, gen_brushed, gen_fbm_at, gen_perlin_fbm, gen_wood, gen_worley,
+    height_to_normal, invert, levels, project_axis, resize_bilinear, BlendMode, ImageBuffer,
+    PbrSurfaceStack, WorleyMode,
 };
 use forgeax_modeling_kernel::uv::{
     auto_uv, pack_uv_skyline, project_uv, unwrap_uv_lscm, ProjectionMode, SeamSource,
@@ -2337,7 +2363,11 @@ pub extern "C" fn mk_mesh_bevel_in_domain(
             attribution: Attribution::default(),
             tolerance,
         };
-        Ok(i32::from(bevel_in_domain(rt.mesh(handle)?, &edges, &params)))
+        Ok(i32::from(bevel_in_domain(
+            rt.mesh(handle)?,
+            &edges,
+            &params,
+        )))
     })
 }
 

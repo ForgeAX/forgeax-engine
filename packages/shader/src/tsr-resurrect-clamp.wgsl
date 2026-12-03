@@ -34,9 +34,12 @@ fn rrcRing18(lane: u32) -> vec2<i32> {
   if (lane < 52u) { return vec2<i32>(1, i32(lane) - 34); }
   return vec2<i32>(18, i32(lane) - 50);
 }
-fn rrcHasEnergy(pos: vec2<i32>) -> bool {
-  let e = tsrLoadIn(tsrClampEnergy, pos).rgb;
-  return max(e.x, max(e.y, e.z)) > TSR_QUANTIZATION_ERROR;
+// Exact two-bit zero-false-negative resurrection eligibility:
+// bit 0: minFactor < 0.5 (negative rawDelta.a) within +-6 px (necessary for blend.rejection < 0.5).
+// bit 1: sum_{3x3}(|in - hist|_1) > 1.33 (necessary for rjCooperativeCloser > 1.35).
+fn rrcBallotBits(pos: vec2<i32>) -> u32 {
+  let v = tsrLoadIn(tsrClampEnergy, pos).a;
+  return select(0u, 1u, v < 0.0) | select(0u, 2u, abs(v) > 1.33);
 }
 
 struct RrcPair {
@@ -88,17 +91,17 @@ fn tsr_clamp(
 
   let groupOrigin = vec2<i32>(group.xy * 16u);
   let checkOrigin = groupOrigin - vec2<i32>(6);
-  var need = rrcHasEnergy(checkOrigin + rrcDivMod28(lane));
-  need = need || rrcHasEnergy(checkOrigin + rrcDivMod28(lane + 256u));
-  need = need || rrcHasEnergy(checkOrigin + rrcDivMod28(lane + 512u));
+  var flags = rrcBallotBits(checkOrigin + rrcDivMod28(lane));
+  flags |= rrcBallotBits(checkOrigin + rrcDivMod28(lane + 256u));
+  flags |= rrcBallotBits(checkOrigin + rrcDivMod28(lane + 512u));
   if (lane < 16u) {
-    need = need || rrcHasEnergy(checkOrigin + rrcDivMod28(lane + 768u));
+    flags |= rrcBallotBits(checkOrigin + rrcDivMod28(lane + 768u));
   }
-  if (need) { atomicOr(&rrcAnyNeed, 1u); }
+  if (flags != 0u) { atomicOr(&rrcAnyNeed, flags); }
   workgroupBarrier();
   if (lane == 0u) { rrcDoWork = atomicLoad(&rrcAnyNeed); }
   workgroupBarrier();
-  if (workgroupUniformLoad(&rrcDoWork) == 0u) { return; }
+  if (workgroupUniformLoad(&rrcDoWork) != 3u) { return; }
 
   let tileOrigin = groupOrigin - vec2<i32>(2);
   let minL = max(vec2<i32>(0), -tileOrigin);

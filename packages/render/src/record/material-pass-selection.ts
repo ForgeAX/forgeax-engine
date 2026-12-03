@@ -14,6 +14,18 @@ const WATER_RECORD_PASSES = {
   'water-forward-color': ['forward-color', 'fs_water_forward_color'],
   'water-forward-color-temporal': ['forward-color-temporal', 'fs_water_forward_color_temporal'],
   'water-forward-color-velocity': ['forward-color-velocity', 'fs_water_forward_color_velocity'],
+  'water-deferred-compact': ['deferred-compact', 'fs_water_deferred_compact'],
+  'water-deferred-compact-velocity': [
+    'deferred-compact-velocity',
+    'fs_water_deferred_compact_velocity',
+  ],
+  'water-deferred-compact-temporal': [
+    'deferred-compact-temporal',
+    'fs_water_deferred_compact_temporal',
+  ],
+  'water-deferred-full': ['deferred-full', 'fs_water_deferred_full'],
+  'water-deferred-full-velocity': ['deferred-full-velocity', 'fs_water_deferred_full_velocity'],
+  'water-deferred-full-temporal': ['deferred-full-temporal', 'fs_water_deferred_full_temporal'],
   'water-shadow': ['shadow', 'fs_water_shadow'],
   'water-velocity': ['velocity', 'fs_water_velocity'],
 } as const satisfies Record<string, readonly [MaterialSurfacePassKind, string]>;

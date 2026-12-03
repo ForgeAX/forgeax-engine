@@ -108,6 +108,7 @@ export interface TsrGpuAnalysis {
   readonly height: number;
   readonly guide: [TemporalSurface, TemporalSurface];
   readonly moire: [TemporalSurface, TemporalSurface];
+  readonly dilated: [TemporalSurface, TemporalSurface] | undefined;
   readonly resurrection: TsrResurrection;
   readonly paramsScratch: TsrParamsScratch;
   /** 4x f32 GPU exposure slots: [guide0, guide1, resurrection0, resurrection1]. */
@@ -284,6 +285,15 @@ function createState(
               TSR_ANALYSIS_FORMATS.moire,
               storage,
             ),
+            dilated: storage
+              ? surfacePair(
+                  'tsr-history-dilated',
+                  guideWidth,
+                  guideHeight,
+                  TSR_ANALYSIS_FORMATS.dilated,
+                  storage,
+                )
+              : undefined,
             resurrection: {
               slots: [resurrectionSlot('a'), resurrectionSlot('b')],
               frame: 0,

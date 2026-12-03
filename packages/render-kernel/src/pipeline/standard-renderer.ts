@@ -74,6 +74,7 @@ import {
   WGSL_KERNEL_BLOOM_COMPOSITE,
   WGSL_KERNEL_BLOOM_EXTRACT_H,
   WGSL_KERNEL_DEBUG_LINES,
+  WGSL_KERNEL_DEPTH_RESOLVE_MSAA,
   WGSL_KERNEL_ENV_BACKGROUND,
   WGSL_KERNEL_FXAA,
   WGSL_KERNEL_SHADOW_DEPTH,
@@ -440,6 +441,18 @@ function standardPrograms(
     skybox: screen(WGSL_KERNEL_SKYBOX, hdr, 'standard.skybox'),
     ssao: screen(WGSL_KERNEL_SSAO, hdr, 'standard.ssao'),
     ssaoMsaa: screen(WGSL_KERNEL_SSAO_MSAA, hdr, 'standard.ssao-msaa'),
+    depthResolveMsaa: builtin.shader({
+      code: WGSL_KERNEL_DEPTH_RESOLVE_MSAA,
+      ...RENDER_ENTRY_POINTS,
+      layoutFamilyId: 0,
+      colorFormats: [],
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: true,
+        depthCompare: 'always',
+      },
+      label: 'standard.depth-resolve-msaa',
+    }),
     bloomExtractH: screen(WGSL_KERNEL_BLOOM_EXTRACT_H, hdr, 'standard.bloom-extract-h'),
     bloomBlurV: screen(WGSL_KERNEL_BLOOM_BLUR_V, hdr, 'standard.bloom-blur-v'),
     bloomComposite: screen(
@@ -714,6 +727,27 @@ function shadowMatricesEqual(
   return true;
 }
 
+function isMsaaSupportedColorFormat(format: GPUTextureFormat): boolean {
+  return format !== 'rgba32float' && format !== 'rg32float' && format !== 'r32float';
+}
+
+function resolveStandardSampleCount(
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  directTargetOutput: boolean,
+  outputColorFormats: readonly GPUTextureFormat[],
+): 1 | 4 {
+  if (input.camera.sampleCount !== 4) return 1;
+  if (!directTargetOutput) return 4;
+  if (
+    input.outputColorLayer !== undefined ||
+    input.camera.clearColorOp === 'load' ||
+    input.camera.clearDepthOp === 'load'
+  ) {
+    return 1;
+  }
+  return outputColorFormats.every(isMsaaSupportedColorFormat) ? 4 : 1;
+}
+
 function buildStandardTopologyKey(
   input: Omit<KernelStandardFrameInput, 'objects'>,
   base: {
@@ -735,7 +769,11 @@ function buildStandardTopologyKey(
   },
   features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
 ): { readonly topology: KernelStandardGraphTopology; readonly topoKey: string } {
-  const sampleCount: 1 | 4 = !base.directTargetOutput && input.camera.sampleCount === 4 ? 4 : 1;
+  const sampleCount = resolveStandardSampleCount(
+    input,
+    base.directTargetOutput,
+    base.outputColorFormats,
+  );
   const aoEnabled = !base.directTargetOutput && input.camera.ao?.enabled === true;
   const topology: KernelStandardGraphTopology = {
     ...base,
@@ -2595,6 +2633,7 @@ export class KernelStandardSceneRenderer {
       overrideShaderId: prepared.overrideShaderId,
       customOpaqueDraws: prepared.customOpaqueDraws,
       customTransparentDraws: prepared.customTransparentDraws,
+      customShadowDraws: input.customShadowDraws ?? [],
       shaders: prepared.shaders,
       defaultWhiteTexture: this.resources.defaultWhiteTexture,
       uiOverlayTexId: this.uiDynamicTexId,
@@ -2608,6 +2647,7 @@ export class KernelStandardSceneRenderer {
       outputDepthTextureId: input.outputDepthTextureId,
       fallbackDraws,
       ...fallbackLighting,
+      cascadeVps: this.cascadeVps,
       cascadeViewUboBytes: this.cascadeViewUboBytes,
       skyboxUboBytes: this.skyboxUboBytes,
       aoUboBytes: this.aoUboBytes,

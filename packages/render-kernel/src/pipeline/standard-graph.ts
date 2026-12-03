@@ -30,8 +30,10 @@ import {
   PASS_TAG_FORWARD_TRANSPARENT,
   PASS_TAG_SHADOW_DEPTH,
 } from '../pso-key.js';
+import { kernelMat4Multiply } from './math.js';
 import type {
   KernelStandardCustomDraw,
+  KernelStandardCustomShadowDraw,
   KernelStandardPipelineFrame,
   KernelUniformFallbackDraw,
 } from './types.js';
@@ -103,6 +105,8 @@ function prepareCustomDraws(
   }
 }
 
+const VB_SLOT_BUFFER_FLAG = 0x8000_0000;
+
 function encodeCustomDraws(
   pass: KernelGraphRasterEncoder,
   draws: readonly KernelStandardCustomDraw[],
@@ -117,6 +121,9 @@ function encodeCustomDraws(
     const bg = bindings[i];
     if (bg !== undefined) pass.setBindGroup(0, bg);
     pass.setVertexBuffer(0, draw.meshId);
+    if (draw.instanceBufferId !== undefined) {
+      pass.setVertexBuffer((1 | VB_SLOT_BUFFER_FLAG) >>> 0, draw.instanceBufferId);
+    }
     const instances = Math.max(1, draw.instanceCount ?? 1);
     const firstInstance = draw.firstInstance ?? 0;
     if (draw.indexCount > 0) {
@@ -171,10 +178,90 @@ function packUniformDrawScratch(
   out[63] = frame.fallbackFog1[3];
 }
 
+const SHADOW_DRAW_UBO_FLOATS = 20;
+
+function prepareCustomShadowDraws(
+  frame: KernelStandardPipelineFrame,
+  res: KernelGraphFrameResources,
+  scratchF32: Float32Array,
+  scratchBytes: Uint8Array,
+  outBindings: BindingSetId[],
+): void {
+  outBindings.length = 0;
+  const draws = frame.customShadowDraws;
+  if (draws.length === 0) return;
+  const slotCount = Math.max(1, Math.min(10, frame.cascadeCount));
+  for (let c = 0; c < slotCount; c++) {
+    const vp = frame.cascadeVps[c];
+    if (vp === undefined) continue;
+    for (let i = 0; i < draws.length; i++) {
+      const draw = draws[i] as KernelStandardCustomShadowDraw;
+      kernelMat4Multiply(vp, draw.worldMatrix, scratchF32);
+      const p = draw.params;
+      scratchF32[16] = p !== undefined ? p[0] : 0;
+      scratchF32[17] = p !== undefined ? p[1] : 0;
+      scratchF32[18] = p !== undefined ? p[2] : 0;
+      scratchF32[19] = p !== undefined ? p[3] : 0;
+      const slice = res.writeUniform(scratchBytes);
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, slice.offset, slice.length);
+      const textures = draw.textures;
+      if (textures !== undefined) {
+        for (let t = 0; t < textures.length; t++) {
+          const tex = textures[t] as NonNullable<
+            KernelStandardCustomShadowDraw['textures']
+          >[number];
+          b.bindTexture(tex.slot, tex.textureId);
+          if (tex.samplerSlot !== undefined && tex.samplerId !== undefined) {
+            b.bindSampler(tex.samplerSlot, tex.samplerId);
+          }
+        }
+      }
+      outBindings.push(b.finish());
+    }
+  }
+}
+
+function encodeCustomShadowDraws(
+  pass: KernelGraphRasterEncoder,
+  draws: readonly KernelStandardCustomShadowDraw[],
+  bindings: readonly BindingSetId[],
+  cascadeIndex: number,
+): void {
+  const count = draws.length;
+  if (count === 0) return;
+  const base = cascadeIndex * count;
+  for (let i = 0; i < count; i++) {
+    const draw = draws[i] as KernelStandardCustomShadowDraw;
+    pass.setShaderPipeline(draw.shader, 0, 1, 1);
+    const bg = bindings[base + i];
+    if (bg !== undefined) pass.setBindGroup(0, bg);
+    pass.setVertexBuffer(0, draw.meshId);
+    if (draw.instanceBufferId !== undefined) {
+      pass.setVertexBuffer((1 | VB_SLOT_BUFFER_FLAG) >>> 0, draw.instanceBufferId);
+    }
+    const instances = Math.max(1, draw.instanceCount ?? 1);
+    const firstInstance = draw.firstInstance ?? 0;
+    if (draw.indexCount > 0) {
+      pass.setIndexBuffer(draw.meshId, draw.isUint32Index);
+      pass.drawIndexed(draw.indexCount, instances, draw.firstIndex, draw.baseVertex, firstInstance);
+    } else {
+      pass.draw(draw.vertexCount, instances, draw.firstVertex, firstInstance);
+    }
+  }
+}
+
 function addShadowPass(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   shadowDepth: KernelGraphTextureHandle,
 ): Result<void, KernelError> {
+  const shadowUboF32 = new Float32Array(SHADOW_DRAW_UBO_FLOATS);
+  const shadowUboBytes = new Uint8Array(
+    shadowUboF32.buffer,
+    shadowUboF32.byteOffset,
+    shadowUboF32.byteLength,
+  );
+  const customShadowBgs: BindingSetId[] = [];
   return builder.addRasterPass('standard-shadow-depth', {
     when: (frame) => frame.renderShadowPass,
     colorAttachments: [],
@@ -183,6 +270,9 @@ function addShadowPass(
       loadOp: 'clear',
       storeOp: 'store',
       clearDepth: 1.0,
+    },
+    prepare(frame, res) {
+      prepareCustomShadowDraws(frame, res, shadowUboF32, shadowUboBytes, customShadowBgs);
     },
     encode(pass, frame, res) {
       const slotCount = Math.max(1, Math.min(10, frame.cascadeCount));
@@ -246,6 +336,7 @@ function addShadowPass(
             passAttachmentId: 1,
           });
         }
+        encodeCustomShadowDraws(pass, frame.customShadowDraws, customShadowBgs, c);
       }
     },
   });
@@ -410,34 +501,39 @@ function sceneDrawCommands(
 function addOpaqueScenePass(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   colorTargets: readonly KernelGraphTextureHandle[],
-  resolveTarget: KernelGraphTextureHandle | undefined,
+  resolveTargets: readonly KernelGraphTextureHandle[] | undefined,
   keepMsaaStore: boolean,
   mainDepth: KernelGraphTextureHandle,
   shadowDepth: KernelGraphTextureHandle | undefined,
   hasBackgroundPass: boolean,
   hasImportedColor: boolean,
   hasImportedDepth: boolean,
+  isMsaa: boolean,
 ): Result<void, KernelError> {
+  const directImportedColor = hasImportedColor && !isMsaa;
   return builder.addRasterPass('standard-forward-opaque', {
     reads: shadowDepth !== undefined ? [shadowDepth] : [],
-    colorAttachments: colorTargets.map((target, idx) => ({
-      target,
-      ...(resolveTarget !== undefined && idx === 0 ? { resolveTarget } : {}),
-      ...(hasImportedColor
-        ? { arrayLayer: (frame: KernelStandardPipelineFrame) => frame.outputColorLayer }
-        : {}),
-      loadOp:
-        hasBackgroundPass && idx === 0
-          ? 'load'
-          : hasImportedColor
-            ? (frame) => frame.clearColorOp
-            : 'clear',
-      storeOp: resolveTarget !== undefined && idx === 0 && !keepMsaaStore ? 'discard' : 'store',
-      clearColor: (frame) => frame.clearColor,
-    })),
+    colorAttachments: colorTargets.map((target, idx) => {
+      const resolveTarget = resolveTargets?.[idx];
+      return {
+        target,
+        ...(resolveTarget !== undefined ? { resolveTarget } : {}),
+        ...(directImportedColor
+          ? { arrayLayer: (frame: KernelStandardPipelineFrame) => frame.outputColorLayer }
+          : {}),
+        loadOp:
+          hasBackgroundPass && idx === 0
+            ? 'load'
+            : directImportedColor
+              ? (frame) => frame.clearColorOp
+              : 'clear',
+        storeOp: resolveTarget !== undefined && !keepMsaaStore ? 'discard' : 'store',
+        clearColor: (frame) => frame.clearColor,
+      };
+    }),
     depthAttachment: {
       target: mainDepth,
-      loadOp: hasImportedDepth ? (frame) => frame.clearDepthOp : 'clear',
+      loadOp: hasImportedDepth && !isMsaa ? (frame) => frame.clearDepthOp : 'clear',
       storeOp: 'store',
       clearDepth: 1.0,
     },
@@ -448,25 +544,57 @@ function addOpaqueScenePass(
 function addTransparentScenePass(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   colorTargets: readonly KernelGraphTextureHandle[],
-  resolveTarget: KernelGraphTextureHandle | undefined,
+  resolveTargets: readonly KernelGraphTextureHandle[] | undefined,
   keepMsaaStore: boolean,
   mainDepth: KernelGraphTextureHandle,
   shadowDepth: KernelGraphTextureHandle | undefined,
   hasImportedColor: boolean,
+  isMsaa: boolean,
 ): Result<void, KernelError> {
+  const directImportedColor = hasImportedColor && !isMsaa;
   return builder.addRasterPass('standard-forward-transparent', {
     reads: shadowDepth !== undefined ? [shadowDepth] : [],
-    colorAttachments: colorTargets.map((target, idx) => ({
-      target,
-      ...(resolveTarget !== undefined && idx === 0 ? { resolveTarget } : {}),
-      ...(hasImportedColor
-        ? { arrayLayer: (frame: KernelStandardPipelineFrame) => frame.outputColorLayer }
-        : {}),
-      loadOp: 'load',
-      storeOp: resolveTarget !== undefined && idx === 0 && !keepMsaaStore ? 'discard' : 'store',
-    })),
+    colorAttachments: colorTargets.map((target, idx) => {
+      const resolveTarget = resolveTargets?.[idx];
+      return {
+        target,
+        ...(resolveTarget !== undefined ? { resolveTarget } : {}),
+        ...(directImportedColor
+          ? { arrayLayer: (frame: KernelStandardPipelineFrame) => frame.outputColorLayer }
+          : {}),
+        loadOp: 'load',
+        storeOp: resolveTarget !== undefined && !keepMsaaStore ? 'discard' : 'store',
+      };
+    }),
     depthAttachment: { target: mainDepth, loadOp: 'load', storeOp: 'store' },
     ...sceneDrawCommands(true, shadowDepth),
+  });
+}
+
+function addDepthResolvePass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  msaaDepth: KernelGraphTextureHandle,
+  externalDepth: KernelGraphTextureHandle,
+): Result<void, KernelError> {
+  const depthView = builder.view(msaaDepth, { aspect: 'depth-only' });
+  let bg = 0;
+  return builder.addRasterPass('standard-depth-resolve', {
+    reads: [depthView],
+    colorAttachments: [],
+    depthAttachment: {
+      target: externalDepth,
+      loadOp: 'clear',
+      storeOp: 'store',
+      clearDepth: 1.0,
+    },
+    prepare(_frame, res) {
+      const b = res.beginBindingSet();
+      res.bindTexture(b, 0, depthView);
+      bg = b.finish();
+    },
+    encode(pass, frame) {
+      pass.drawFullscreen(frame.shaders.depthResolveMsaa, bg as BindingSetId);
+    },
   });
 }
 
@@ -685,7 +813,7 @@ function addDebugAndUiOverlayPasses(
         if (frame.debugLineBuffer === undefined || frame.debugLineVertexCount <= 0) return;
         pass.setShaderPipeline(frame.shaders.debugLines, 0, 2, 1);
         pass.setBindGroup(0, dbgBg as BindingSetId);
-        pass.setVertexBuffer(0, frame.debugLineBuffer);
+        pass.setVertexBuffer((0 | VB_SLOT_BUFFER_FLAG) >>> 0, frame.debugLineBuffer);
         pass.draw(frame.debugLineVertexCount, 1, 0, 0);
       },
     });
@@ -730,7 +858,9 @@ interface StandardGraphTargets {
   readonly hdrColor: KernelGraphTextureHandle;
   readonly msaaColor: KernelGraphTextureHandle | undefined;
   readonly sceneColorTargets: readonly KernelGraphTextureHandle[];
+  readonly resolveColorTargets: readonly KernelGraphTextureHandle[] | undefined;
   readonly mainDepth: KernelGraphTextureHandle;
+  readonly externalDepth: KernelGraphTextureHandle | undefined;
   readonly shadowDepth: KernelGraphTextureHandle | undefined;
   readonly ldrColor: KernelGraphTextureHandle | undefined;
   readonly outputTarget: KernelGraphTextureHandle;
@@ -827,41 +957,107 @@ function allocateHdrAndOutputTargets(
   return ok({ hdrColor, msaaColor, sceneColorTargets, outputTarget: outRes.value });
 }
 
-function allocateStandardTargets(
+function allocateDirectMsaaTargets(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   topology: KernelStandardGraphTopology,
-  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
-): Result<StandardGraphTargets, KernelError> {
-  const directOutput = topology.directTargetOutput === true;
-  const sampleCount: 1 | 4 = !directOutput && topology.sampleCount === 4 ? 4 : 1;
-  let hdrColor: KernelGraphTextureHandle;
-  let msaaColor: KernelGraphTextureHandle | undefined;
-  let sceneColorTargets: readonly KernelGraphTextureHandle[];
-  let outputTarget: KernelGraphTextureHandle;
-
-  if (directOutput) {
-    const directRes = importDirectSceneTargets(builder, topology);
-    if (!directRes.ok) return directRes;
-    sceneColorTargets = directRes.value;
-    hdrColor = sceneColorTargets[0] as KernelGraphTextureHandle;
-    outputTarget = hdrColor;
-  } else {
-    const allocRes = allocateHdrAndOutputTargets(builder, topology, sampleCount);
-    if (!allocRes.ok) return allocRes;
-    hdrColor = allocRes.value.hdrColor;
-    msaaColor = allocRes.value.msaaColor;
-    sceneColorTargets = allocRes.value.sceneColorTargets;
-    outputTarget = allocRes.value.outputTarget;
+  targetCount: number,
+): Result<readonly KernelGraphTextureHandle[], KernelError> {
+  const formats =
+    topology.outputColorFormats !== undefined && topology.outputColorFormats.length > 0
+      ? topology.outputColorFormats
+      : [topology.outputFormat];
+  const handles: KernelGraphTextureHandle[] = [];
+  for (let i = 0; i < targetCount; i++) {
+    const fmt = (formats[i] ?? topology.outputFormat) as GPUTextureFormat;
+    const msaaRes = builder.createTexture(`standard-direct-msaa-${i}`, {
+      format: fmt,
+      sampleCount: 4,
+    });
+    if (!msaaRes.ok) return msaaRes;
+    handles.push(msaaRes.value);
   }
+  return ok(handles);
+}
 
+function allocateStandardDepthTargets(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  sampleCount: 1 | 4,
+): Result<
+  {
+    readonly mainDepth: KernelGraphTextureHandle;
+    readonly externalDepth: KernelGraphTextureHandle | undefined;
+  },
+  KernelError
+> {
+  if (sampleCount === 4) {
+    const msaaDepth = builder.createTexture('standard-scene-depth', {
+      format: 'depth32float',
+      sampleCount: 4,
+    });
+    if (!msaaDepth.ok) return msaaDepth;
+    if (!topology.hasExternalDepthTarget) {
+      return ok({ mainDepth: msaaDepth.value, externalDepth: undefined });
+    }
+    const extDepth = builder.importTexture(
+      'standard-external-depth',
+      { format: 'depth32float' },
+      (frame) => frame.outputDepthTextureId ?? (0 as TextureOrTempId),
+    );
+    if (!extDepth.ok) return extDepth;
+    return ok({ mainDepth: msaaDepth.value, externalDepth: extDepth.value });
+  }
   const mainDepth = topology.hasExternalDepthTarget
     ? builder.importTexture(
         'standard-external-depth',
         { format: 'depth32float' },
         (frame) => frame.outputDepthTextureId ?? (0 as TextureOrTempId),
       )
-    : builder.createTexture('standard-scene-depth', { format: 'depth32float', sampleCount });
+    : builder.createTexture('standard-scene-depth', { format: 'depth32float', sampleCount: 1 });
   if (!mainDepth.ok) return mainDepth;
+  return ok({ mainDepth: mainDepth.value, externalDepth: undefined });
+}
+
+function allocateStandardTargets(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+): Result<StandardGraphTargets, KernelError> {
+  const directOutput = topology.directTargetOutput === true;
+  const sampleCount: 1 | 4 = topology.sampleCount === 4 ? 4 : 1;
+  let hdrColor: KernelGraphTextureHandle;
+  let msaaColor: KernelGraphTextureHandle | undefined;
+  let sceneColorTargets: readonly KernelGraphTextureHandle[];
+  let resolveColorTargets: readonly KernelGraphTextureHandle[] | undefined;
+  let outputTarget: KernelGraphTextureHandle;
+
+  if (directOutput) {
+    const directRes = importDirectSceneTargets(builder, topology);
+    if (!directRes.ok) return directRes;
+    hdrColor = directRes.value[0] as KernelGraphTextureHandle;
+    outputTarget = hdrColor;
+    if (sampleCount === 4) {
+      const msaaRes = allocateDirectMsaaTargets(builder, topology, directRes.value.length);
+      if (!msaaRes.ok) return msaaRes;
+      sceneColorTargets = msaaRes.value;
+      resolveColorTargets = directRes.value;
+      msaaColor = msaaRes.value[0];
+    } else {
+      sceneColorTargets = directRes.value;
+    }
+  } else {
+    const allocRes = allocateHdrAndOutputTargets(builder, topology, sampleCount);
+    if (!allocRes.ok) return allocRes;
+    hdrColor = allocRes.value.hdrColor;
+    msaaColor = allocRes.value.msaaColor;
+    sceneColorTargets = allocRes.value.sceneColorTargets;
+    resolveColorTargets = sampleCount === 4 ? [hdrColor] : undefined;
+    outputTarget = allocRes.value.outputTarget;
+  }
+
+  const depthRes = allocateStandardDepthTargets(builder, topology, sampleCount);
+  if (!depthRes.ok) return depthRes;
+  const { mainDepth, externalDepth } = depthRes.value;
 
   let shadowDepth: KernelGraphTextureHandle | undefined;
   if (topology.hasShadowLight && topology.supportsScene4Bgl) {
@@ -893,7 +1089,7 @@ function allocateStandardTargets(
 
   const targets = createPipelineTargets({
     sceneColor: hdrColor,
-    sceneDepth: mainDepth.value,
+    sceneDepth: mainDepth,
     ...(shadowDepth === undefined ? {} : { shadowMap: shadowDepth }),
     ...(ldrColor === undefined ? {} : { ldrColor }),
     outputTarget,
@@ -902,7 +1098,9 @@ function allocateStandardTargets(
     hdrColor,
     msaaColor,
     sceneColorTargets,
-    mainDepth: mainDepth.value,
+    resolveColorTargets,
+    mainDepth,
+    externalDepth,
     shadowDepth,
     ldrColor,
     outputTarget,
@@ -939,6 +1137,32 @@ function buildStandardShadowAndSkyPhase(
   return runFeatureStages(builder, features, allocated.targets, ['before-scene', 'before-opaque']);
 }
 
+function addGeometryPostSubpasses(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  allocated: StandardGraphTargets,
+  isMsaa: boolean,
+): Result<void, KernelError> {
+  if (topology.hasDebugLines) {
+    const dbg = addDebugAndUiOverlayPasses(
+      builder,
+      { ...topology, hasUiOverlay: false },
+      isMsaa ? allocated.hdrColor : allocated.targets.currentColor,
+      allocated.mainDepth,
+      allocated.outputTarget,
+    );
+    if (!dbg.ok) return dbg;
+  }
+  if (isMsaa && allocated.externalDepth !== undefined) {
+    const resolveDepth = addDepthResolvePass(builder, allocated.mainDepth, allocated.externalDepth);
+    if (!resolveDepth.ok) return resolveDepth;
+  }
+  if (topology.aoEnabled === true && topology.directTargetOutput !== true) {
+    return addSsaoPass(builder, allocated.targets, allocated.mainDepth, topology.hdrFormat, isMsaa);
+  }
+  return ok(undefined);
+}
+
 function buildStandardGeometryPhase(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   topology: KernelStandardGraphTopology,
@@ -946,7 +1170,8 @@ function buildStandardGeometryPhase(
   allocated: StandardGraphTargets,
 ): Result<void, KernelError> {
   const isMsaa = allocated.msaaColor !== undefined;
-  const opaqueResolve = isMsaa && !topology.hasTransparent ? allocated.hdrColor : undefined;
+  const opaqueResolve =
+    isMsaa && !topology.hasTransparent ? allocated.resolveColorTargets : undefined;
   const opaque = addOpaqueScenePass(
     builder,
     allocated.sceneColorTargets,
@@ -957,6 +1182,7 @@ function buildStandardGeometryPhase(
     topology.hasSkybox || topology.hasBackgroundTexture === true,
     topology.directTargetOutput === true,
     topology.hasExternalDepthTarget === true,
+    isMsaa,
   );
   if (!opaque.ok) return opaque;
 
@@ -973,7 +1199,7 @@ function buildStandardGeometryPhase(
       allocated.sceneColorTargets.length > 1 || isMsaa
         ? allocated.sceneColorTargets
         : [allocated.targets.currentColor];
-    const transpResolve = isMsaa ? allocated.hdrColor : undefined;
+    const transpResolve = isMsaa ? allocated.resolveColorTargets : undefined;
     const transp = addTransparentScenePass(
       builder,
       transpTargets,
@@ -982,31 +1208,13 @@ function buildStandardGeometryPhase(
       allocated.mainDepth,
       allocated.shadowDepth,
       topology.directTargetOutput === true,
+      isMsaa,
     );
     if (!transp.ok) return transp;
   }
 
-  if (topology.hasDebugLines) {
-    const dbg = addDebugAndUiOverlayPasses(
-      builder,
-      { ...topology, hasUiOverlay: false },
-      isMsaa ? allocated.hdrColor : allocated.targets.currentColor,
-      allocated.mainDepth,
-      allocated.outputTarget,
-    );
-    if (!dbg.ok) return dbg;
-  }
-
-  if (topology.aoEnabled === true && topology.directTargetOutput !== true) {
-    const aoRes = addSsaoPass(
-      builder,
-      allocated.targets,
-      allocated.mainDepth,
-      topology.hdrFormat,
-      isMsaa,
-    );
-    if (!aoRes.ok) return aoRes;
-  }
+  const postSub = addGeometryPostSubpasses(builder, topology, allocated, isMsaa);
+  if (!postSub.ok) return postSub;
 
   return runFeatureStages(builder, features, allocated.targets, [
     'after-transparent',

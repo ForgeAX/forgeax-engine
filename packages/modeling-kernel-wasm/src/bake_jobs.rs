@@ -6,15 +6,20 @@ use std::cell::RefCell;
 
 use crate::kernel_status;
 use forgeax_modeling_kernel::arena::{Arena, Handle};
+use forgeax_modeling_kernel::bake::analytic::{
+    AnalyticAttachInput, AnalyticPatch, AnalyticVerifyMode, AnalyticVerifyReport,
+};
 use forgeax_modeling_kernel::bake::full::{
-    encode_maps_f32, AnalyticOverride, EncodeParams, FullBakeSession, ProbeQuery,
-    ResampleTextureFull, GROUP_COUNTERS,
+    encode_maps_f32, AnalyticOverride, AnalyticSubsampleQuery, EncodeParams, FullBakeSession,
+    ProbeQuery, ResampleTextureFull, GROUP_COUNTERS,
 };
 use forgeax_modeling_kernel::bake::full_cage::{
     clip_clusters_full, json_escape, merge_findings_full, miss_clusters_full, stray_clusters_full,
     BakeCageSpecFull, BakeDirectionFull, BakeError, BakeGroupOverrideFull, BakeMapKindFull,
     BakeParamsFull, BakeSurfaceFull, ResolvedSlotFull, StrayPartFull, WrapAxisFull, BAKE_TILE,
 };
+use forgeax_modeling_kernel::mesh::CornerChannelKind;
+use forgeax_modeling_kernel::nurbs::types::NurbsSurface;
 use forgeax_modeling_kernel::surface::atlas::{
     atlas_bleed_report, dilate_atlas_f64, AtlasBufferF64Mut, AtlasGrid,
 };
@@ -957,6 +962,59 @@ pub extern "C" fn mk_bake_set_base_tangent_full(
     })
 }
 
+fn run_bake_rows_full(
+    handle: u64,
+    rows: &[u32],
+    budget_limit: u64,
+    analytic_enabled: bool,
+    analytic_need_ray: bool,
+    ov_bytes: &[u8],
+    want_occlusion_groups: bool,
+) -> Result<Vec<u8>, BakeError> {
+    BAKE_SESSIONS.with(|s| -> Result<Vec<u8>, BakeError> {
+        let borrow = s.borrow();
+        let session = borrow.get(Handle(handle)).ok_or_else(|| {
+            BakeError::invalid_arg("invalid bake session handle", "{}".to_string(), None)
+        })?;
+        let overrides = decode_overrides(ov_bytes)?;
+        let out = session.bake_rows(
+            rows,
+            budget_limit,
+            analytic_enabled,
+            analytic_need_ray,
+            &overrides,
+            want_occlusion_groups,
+        )?;
+        let texels = out.weight.len();
+        let mut payload = Vec::new();
+        for sum in &out.sums {
+            push_f64s(&mut payload, sum);
+        }
+        push_f64s(&mut payload, &out.weight);
+        push_i32s(&mut payload, &out.island);
+        push_f64s(&mut payload, &out.point);
+        push_f64s(&mut payload, &out.normal);
+        push_f64s(&mut payload, &out.hits);
+        push_f64s(&mut payload, &out.counts);
+        push_f64s(&mut payload, &out.findings);
+        push_i32s(&mut payload, &out.occlusion_groups);
+        let json = format!(
+            "{{\"texels\":{},\"mapCount\":{},\"pointLen\":{},\"normalLen\":{},\"hitsLen\":{},\"countsLen\":{},\"findingsLen\":{},\"occLen\":{},\"stack\":{},\"workUnits\":{}}}",
+            texels,
+            out.sums.len(),
+            out.point.len(),
+            out.normal.len(),
+            out.hits.len(),
+            out.counts.len(),
+            out.findings.len(),
+            out.occlusion_groups.len(),
+            fmt_f64_array(&out.stack),
+            out.work_units
+        );
+        Ok(pack_json_and_payload(&json, &payload))
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn mk_bake_rows_full(
     handle: u64,
@@ -973,48 +1031,15 @@ pub extern "C" fn mk_bake_rows_full(
         rt.clear_error();
         let rows = unsafe { read_u32_slice(rows_ptr, rows_len) };
         let ov_bytes = unsafe { read_u8_slice(overrides_ptr, overrides_len) };
-        let res = BAKE_SESSIONS.with(|s| -> Result<Vec<u8>, BakeError> {
-            let borrow = s.borrow();
-            let session = borrow.get(Handle(handle)).ok_or_else(|| {
-                BakeError::invalid_arg("invalid bake session handle", "{}".to_string(), None)
-            })?;
-            let overrides = decode_overrides(ov_bytes)?;
-            let out = session.bake_rows(
-                rows,
-                budget_limit as u64,
-                analytic_enabled != 0,
-                analytic_need_ray != 0,
-                &overrides,
-                want_occlusion_groups != 0,
-            )?;
-            let texels = out.weight.len();
-            let mut payload = Vec::new();
-            for sum in &out.sums {
-                push_f64s(&mut payload, sum);
-            }
-            push_f64s(&mut payload, &out.weight);
-            push_i32s(&mut payload, &out.island);
-            push_f64s(&mut payload, &out.point);
-            push_f64s(&mut payload, &out.normal);
-            push_f64s(&mut payload, &out.hits);
-            push_f64s(&mut payload, &out.counts);
-            push_f64s(&mut payload, &out.findings);
-            push_i32s(&mut payload, &out.occlusion_groups);
-            let json = format!(
-                "{{\"texels\":{},\"mapCount\":{},\"pointLen\":{},\"normalLen\":{},\"hitsLen\":{},\"countsLen\":{},\"findingsLen\":{},\"occLen\":{},\"stack\":{},\"workUnits\":{}}}",
-                texels,
-                out.sums.len(),
-                out.point.len(),
-                out.normal.len(),
-                out.hits.len(),
-                out.counts.len(),
-                out.findings.len(),
-                out.occlusion_groups.len(),
-                fmt_f64_array(&out.stack),
-                out.work_units
-            );
-            Ok(pack_json_and_payload(&json, &payload))
-        });
+        let res = run_bake_rows_full(
+            handle,
+            rows,
+            budget_limit as u64,
+            analytic_enabled != 0,
+            analytic_need_ray != 0,
+            ov_bytes,
+            want_occlusion_groups != 0,
+        );
         match res {
             Ok(blob) => {
                 rt.last_blob = blob;
@@ -1638,4 +1663,680 @@ pub extern "C" fn mk_bake_run_full(
             }
         }
     })
+}
+
+#[no_mangle]
+pub extern "C" fn mk_bake_raster_active_full(session_handle: u64) -> i32 {
+    kernel_status(|rt| {
+        rt.clear_error();
+        let res = BAKE_SESSIONS.with(|s| -> Result<Vec<u8>, BakeError> {
+            let borrow = s.borrow();
+            let session = borrow.get(Handle(session_handle)).ok_or_else(|| {
+                BakeError::invalid_arg("invalid bake session handle", "{}".to_string(), None)
+            })?;
+            let out = session.raster_active_for_gpu()?;
+            let texels = out.weight.len();
+            let json = format!(
+                "{{\"activeCount\":{},\"texels\":{},\"stack\":{{\"samples\":{},\"conflicts\":{},\"maxAngle\":{},\"maxHeight\":{},\"face\":{}}},\"handedness\":{{\"samples\":{},\"face\":{}}}}}",
+                out.active_count,
+                texels,
+                out.stack.samples,
+                out.stack.conflicts,
+                json_f64(out.stack.max_angle),
+                json_f64(out.stack.max_height),
+                out.stack.face,
+                out.handedness.samples,
+                out.handedness.face,
+            );
+            let jb = json.as_bytes();
+            let pad = (4 - (jb.len() & 3)) & 3;
+            let payload_bytes = out.active_words.len() * 4 + texels * 4 + out.island.len() * 4;
+            let mut blob = Vec::with_capacity(4 + jb.len() + pad + payload_bytes);
+            blob.extend_from_slice(&(jb.len() as u32).to_le_bytes());
+            blob.extend_from_slice(jb);
+            blob.resize(blob.len() + pad, 0);
+            for &w in &out.active_words {
+                blob.extend_from_slice(&w.to_le_bytes());
+            }
+            for &w in &out.weight {
+                blob.extend_from_slice(&(w as f32).to_le_bytes());
+            }
+            push_i32s(&mut blob, &out.island);
+            Ok(blob)
+        });
+        match res {
+            Ok(blob) => {
+                rt.last_blob = blob;
+                Ok(0)
+            }
+            Err(be) => {
+                rt.last_blob = serialize_err(&be);
+                Ok(1)
+            }
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mk_bake_base_rays_full(
+    session_handle: u64,
+    samples_ptr: u32,
+    sample_count: u32,
+) -> i32 {
+    kernel_status(|rt| {
+        rt.clear_error();
+        let count = sample_count as usize;
+        let bytes = unsafe { read_u8_slice(samples_ptr, sample_count.saturating_mul(24)) };
+        let res = BAKE_SESSIONS.with(|s| -> Result<Vec<u8>, BakeError> {
+            let borrow = s.borrow();
+            let session = borrow.get(Handle(session_handle)).ok_or_else(|| {
+                BakeError::invalid_arg("invalid bake session handle", "{}".to_string(), None)
+            })?;
+            let mut r = BinReader::new(bytes);
+            let mut samples = Vec::with_capacity(count);
+            for _ in 0..count {
+                let tri = r.u32()?;
+                let _pad = r.u32()?;
+                let u = r.f64()?;
+                let v = r.f64()?;
+                samples.push((tri, u, v));
+            }
+            let out_samples = session.base_rays_for_samples(&samples)?;
+            // Stride: 136 bytes per sample:
+            // [group i32][averaged u32][pos f64*3][nrm f64*3][tan f64*3][hand f64][ray f64*3][face_normal f64*3]
+            let mut blob = Vec::with_capacity(out_samples.len() * 136);
+            for item in &out_samples {
+                blob.extend_from_slice(&(item.group as i32).to_le_bytes());
+                blob.extend_from_slice(&(if item.averaged { 1u32 } else { 0u32 }).to_le_bytes());
+                push_f64s(&mut blob, &item.pos);
+                push_f64s(&mut blob, &item.nrm);
+                push_f64s(&mut blob, &item.tan);
+                blob.extend_from_slice(&item.hand.to_le_bytes());
+                push_f64s(&mut blob, &item.ray);
+                push_f64s(&mut blob, &item.face_normal);
+            }
+            Ok(blob)
+        });
+        match res {
+            Ok(blob) => {
+                rt.last_blob = blob;
+                Ok(0)
+            }
+            Err(be) => {
+                rt.last_blob = serialize_err(&be);
+                Ok(1)
+            }
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mk_bake_solid_occlusion_bvh_full(session_handle: u64) -> i32 {
+    kernel_status(|rt| {
+        rt.clear_error();
+        let res = BAKE_SESSIONS.with(|s| -> Result<Vec<u8>, BakeError> {
+            let borrow = s.borrow();
+            let session = borrow.get(Handle(session_handle)).ok_or_else(|| {
+                BakeError::invalid_arg("invalid bake session handle", "{}".to_string(), None)
+            })?;
+            let bvh = session.build_solid_occlusion_bvh_groups();
+            let mut blob = Vec::with_capacity(
+                12 + bvh.nodes.len() * 4 + bvh.triangles.len() * 4 + bvh.roots.len() * 4,
+            );
+            blob.extend_from_slice(&(bvh.nodes.len() as u32).to_le_bytes());
+            blob.extend_from_slice(&(bvh.triangles.len() as u32).to_le_bytes());
+            blob.extend_from_slice(&(bvh.roots.len() as u32).to_le_bytes());
+            for &w in &bvh.nodes {
+                blob.extend_from_slice(&w.to_le_bytes());
+            }
+            push_f32s(&mut blob, &bvh.triangles);
+            push_i32s(&mut blob, &bvh.roots);
+            Ok(blob)
+        });
+        match res {
+            Ok(blob) => {
+                rt.last_blob = blob;
+                Ok(0)
+            }
+            Err(be) => {
+                rt.last_blob = serialize_err(&be);
+                Ok(1)
+            }
+        }
+    })
+}
+
+// ---- Analytic NURBS Baking (Phase 4) ----
+
+fn decode_analytic_nurbs_surface(r: &mut BinReader<'_>) -> Result<NurbsSurface, BakeError> {
+    let degree_u = r.u32()? as usize;
+    let degree_v = r.u32()? as usize;
+    let nu = r.u32()? as usize;
+    let nv = r.u32()? as usize;
+    let knots_u_len = r.u32()? as usize;
+    let knots_v_len = r.u32()? as usize;
+    let has_weights = r.u8()? != 0;
+    let count = nu.checked_mul(nv).ok_or_else(|| {
+        BakeError::invalid_arg("NURBS surface control grid overflow", "{}".to_string(), None)
+    })?;
+    if nu == 0
+        || nv == 0
+        || knots_u_len != nu.saturating_add(degree_u).saturating_add(1)
+        || knots_v_len != nv.saturating_add(degree_v).saturating_add(1)
+    {
+        return Err(BakeError::invalid_arg(
+            "invalid NURBS surface dimensions or knot counts",
+            format!(
+                "{{\"degreeU\":{degree_u},\"degreeV\":{degree_v},\"nu\":{nu},\"nv\":{nv},\"knotsU\":{knots_u_len},\"knotsV\":{knots_v_len}}}"
+            ),
+            None,
+        ));
+    }
+    let flat_pts = r.f64_vec(count * 3)?;
+    let mut points = Vec::with_capacity(count);
+    for ch in flat_pts.chunks_exact(3) {
+        points.push([ch[0], ch[1], ch[2]]);
+    }
+    let weights = if has_weights {
+        Some(r.f64_vec(count)?)
+    } else {
+        None
+    };
+    let knots_u = r.f64_vec(knots_u_len)?;
+    let knots_v = r.f64_vec(knots_v_len)?;
+    Ok(NurbsSurface {
+        degree_u,
+        degree_v,
+        nu,
+        nv,
+        points,
+        weights,
+        knots_u,
+        knots_v,
+    })
+}
+
+fn fmt_analytic_attach_json(
+    report: &AnalyticVerifyReport,
+    active: &[u8],
+    turn: &[f64],
+) -> String {
+    let kinds_json: Vec<String> = report
+        .kinds
+        .iter()
+        .map(|k| json_escape(k.as_str()))
+        .collect();
+    let active_json: Vec<String> = active.iter().map(|a| a.to_string()).collect();
+    let maps_json: Vec<String> = report
+        .maps
+        .iter()
+        .map(|m| {
+            format!(
+                "{{\"map\":{},\"verified\":{},\"max\":{},\"p99\":{},\"tolerance\":{}}}",
+                json_escape(m.map.as_str()),
+                m.verified,
+                json_f64(m.max),
+                json_f64(m.p99),
+                json_f64(m.tolerance),
+            )
+        })
+        .collect();
+    let groups_json: Vec<String> = report
+        .groups
+        .iter()
+        .map(|g| {
+            let patch_names: Vec<String> = g.patches.iter().map(|p| json_escape(p)).collect();
+            let reason_field = match g.reason {
+                Some(reason) => format!(",\"reason\":{}", json_escape(reason.as_str())),
+                None => String::new(),
+            };
+            format!(
+                "{{\"id\":{},\"patches\":[{}],\"analytic\":{}{},\"verified\":{},\"guarded\":{}}}",
+                json_escape(&g.id),
+                patch_names.join(","),
+                if g.analytic { "true" } else { "false" },
+                reason_field,
+                g.verified,
+                g.guarded,
+            )
+        })
+        .collect();
+    let mismatches_json: Vec<String> = report
+        .mismatches
+        .iter()
+        .map(|mm| {
+            format!(
+                "{{\"group\":{},\"patch\":{},\"map\":{},\"worst\":{},\"tolerance\":{},\"count\":{}}}",
+                json_escape(&mm.group),
+                json_escape(&mm.patch),
+                json_escape(mm.map.as_str()),
+                json_f64(mm.worst),
+                json_f64(mm.tolerance),
+                mm.count,
+            )
+        })
+        .collect();
+    format!(
+        "{{\"verify\":{},\"kinds\":[{}],\"needRay\":{},\"workUnits\":{},\"active\":[{}],\"turn\":{},\"steps\":{{\"height\":{},\"position\":{},\"normal\":{}}},\"tolerance\":{{\"position\":{},\"normal\":{},\"height\":{}}},\"maps\":[{}],\"groups\":[{}],\"mismatches\":[{}]}}",
+        json_escape(report.verify.as_str()),
+        kinds_json.join(","),
+        if report.need_ray { "true" } else { "false" },
+        report.work_units,
+        active_json.join(","),
+        fmt_f64_array(turn),
+        json_f64(report.steps.height),
+        json_f64(report.steps.position),
+        json_f64(report.steps.normal),
+        json_f64(report.tolerance.position),
+        json_f64(report.tolerance.normal),
+        json_f64(report.tolerance.height),
+        maps_json.join(","),
+        groups_json.join(","),
+        mismatches_json.join(","),
+    )
+}
+
+fn run_bake_analytic_attach(session_handle: u64, bytes: &[u8]) -> Result<Vec<u8>, BakeError> {
+    let mut r = BinReader::new(bytes);
+    let verify = match r.u8()? {
+        0 => AnalyticVerifyMode::Off,
+        1 => AnalyticVerifyMode::Sample,
+        2 => AnalyticVerifyMode::All,
+        k => {
+            return Err(BakeError::invalid_arg(
+                "invalid analytic verify mode",
+                format!("{{\"mode\":{k}}}"),
+                None,
+            ));
+        }
+    };
+    let dom_id = r.u8()?;
+    let domain = CornerChannelKind::from_id(dom_id).ok_or_else(|| {
+        BakeError::invalid_arg(
+            "invalid domain channel",
+            format!("{{\"channel\":{dom_id}}}"),
+            None,
+        )
+    })?;
+    let det_dom_id = r.u8()?;
+    let detail_domain = CornerChannelKind::from_id(det_dom_id).ok_or_else(|| {
+        BakeError::invalid_arg(
+            "invalid detail domain channel",
+            format!("{{\"channel\":{det_dom_id}}}"),
+            None,
+        )
+    })?;
+    let _pad = r.u8()?;
+    let height_bits = r.u32()?;
+    let budget_limit = r.u32()? as u64;
+    let detail_fxem_len = r.u32()? as usize;
+    let detail_fxem = r.take(detail_fxem_len)?;
+    let patch_count = r.u32()? as usize;
+    let mut patches = Vec::with_capacity(patch_count);
+    for _ in 0..patch_count {
+        let name = r.str()?;
+        let chord = r.f64()?;
+        let angle = r.f64()?;
+        let surface = decode_analytic_nurbs_surface(&mut r)?;
+        patches.push(AnalyticPatch {
+            name,
+            surface,
+            chord,
+            angle,
+        });
+    }
+    BAKE_SESSIONS.with(|s| -> Result<Vec<u8>, BakeError> {
+        let mut borrow = s.borrow_mut();
+        let session = borrow.get_mut(Handle(session_handle)).ok_or_else(|| {
+            BakeError::invalid_arg("invalid bake session handle", "{}".to_string(), None)
+        })?;
+        let report = session.attach_analytic(AnalyticAttachInput {
+            detail_fxem,
+            domain,
+            detail_domain,
+            patches,
+            height_bits,
+            verify,
+            budget_limit,
+        })?;
+        let state = session.analytic.as_ref().unwrap();
+        let json = fmt_analytic_attach_json(&report, &state.plan.active, &state.plan.turn);
+        Ok(json.into_bytes())
+    })
+}
+
+fn run_bake_analytic_solve_samples(
+    session_handle: u64,
+    bytes: &[u8],
+) -> Result<Vec<u8>, BakeError> {
+    let mut r = BinReader::new(bytes);
+    let mode = r.u8()?;
+    let overrides = BAKE_SESSIONS.with(|s| -> Result<Vec<AnalyticOverride>, BakeError> {
+        let borrow = s.borrow();
+        let session = borrow.get(Handle(session_handle)).ok_or_else(|| {
+            BakeError::invalid_arg("invalid bake session handle", "{}".to_string(), None)
+        })?;
+        match mode {
+            0 => {
+                let row_count = r.u32()? as usize;
+                let rows = r.u32_vec(row_count)?;
+                session.solve_attached_analytic_rows(&rows)
+            }
+            1 => {
+                let sample_count = r.u32()? as usize;
+                let mut samples = Vec::with_capacity(sample_count);
+                for _ in 0..sample_count {
+                    let tri = r.u32()?;
+                    let group = r.i32()?;
+                    let texel = r.u32()?;
+                    let sub_s = r.u8()?;
+                    let averaged = r.u8()? != 0;
+                    let _pad = r.take(2)?;
+                    let w0 = r.f64()?;
+                    let w1 = r.f64()?;
+                    let w2 = r.f64()?;
+                    let pos = [r.f64()?, r.f64()?, r.f64()?];
+                    let nrm = [r.f64()?, r.f64()?, r.f64()?];
+                    let ray = [r.f64()?, r.f64()?, r.f64()?];
+                    samples.push(AnalyticSubsampleQuery {
+                        tri,
+                        group,
+                        texel,
+                        sub_s,
+                        averaged,
+                        w0,
+                        w1,
+                        w2,
+                        pos,
+                        nrm,
+                        ray,
+                    });
+                }
+                session.solve_attached_analytic_samples(&samples)
+            }
+            other => Err(BakeError::invalid_arg(
+                "invalid analytic solve mode",
+                format!("{{\"mode\":{other}}}"),
+                None,
+            )),
+        }
+    })?;
+    // 64 bytes per AnalyticOverride: [texel u32][sub_s u8][pad u8*3][point f64*3][normal f64*3][height f64]
+    let mut payload = Vec::with_capacity(overrides.len() * 64);
+    for ov in &overrides {
+        payload.extend_from_slice(&ov.texel.to_le_bytes());
+        payload.push(ov.sub_s);
+        payload.extend_from_slice(&[0u8; 3]);
+        push_f64s(&mut payload, &ov.point);
+        push_f64s(&mut payload, &ov.normal);
+        payload.extend_from_slice(&ov.height.to_le_bytes());
+    }
+    let json = format!("{{\"count\":{}}}", overrides.len());
+    Ok(pack_json_and_payload(&json, &payload))
+}
+
+#[no_mangle]
+pub extern "C" fn mk_bake_analytic_attach(
+    session_handle: u64,
+    payload_ptr: u32,
+    payload_len: u32,
+) -> i32 {
+    kernel_status(|rt| {
+        rt.clear_error();
+        let bytes = unsafe { read_u8_slice(payload_ptr, payload_len) };
+        match run_bake_analytic_attach(session_handle, bytes) {
+            Ok(blob) => {
+                rt.last_blob = blob;
+                Ok(0)
+            }
+            Err(be) => {
+                rt.last_blob = serialize_err(&be);
+                Ok(1)
+            }
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mk_bake_analytic_solve_samples(
+    session_handle: u64,
+    payload_ptr: u32,
+    payload_len: u32,
+) -> i32 {
+    kernel_status(|rt| {
+        rt.clear_error();
+        let bytes = unsafe { read_u8_slice(payload_ptr, payload_len) };
+        match run_bake_analytic_solve_samples(session_handle, bytes) {
+            Ok(blob) => {
+                rt.last_blob = blob;
+                Ok(0)
+            }
+            Err(be) => {
+                rt.last_blob = serialize_err(&be);
+                Ok(1)
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forgeax_modeling_kernel::mesh::EditMesh;
+    use forgeax_modeling_kernel::query::export_mesh::{export_mesh, ExportMeshOptions};
+    use forgeax_modeling_kernel::uv::fxem::{encode_fxem, FxemNames};
+
+    fn make_quad_mesh(y: f64, tag_name: &str) -> EditMesh {
+        let mut m = EditMesh::new();
+        let v0 = m.add_vertex(-1.0, y, 1.0).unwrap();
+        let v1 = m.add_vertex(1.0, y, 1.0).unwrap();
+        let v2 = m.add_vertex(1.0, y, -1.0).unwrap();
+        let v3 = m.add_vertex(-1.0, y, -1.0).unwrap();
+        let f = m.add_face(&[v0, v1, v2, v3], 0).unwrap();
+        let tag = m.tag_index(tag_name, true);
+        m.add_tag(f, tag);
+        let halves = m.face_halves(f);
+        let uv0s = [[0.125f32, 0.125], [0.875, 0.125], [0.875, 0.875], [0.125, 0.875]];
+        let uv1s = [[0.0f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        for (k, h) in halves.into_iter().enumerate() {
+            m.set_corner(CornerChannelKind::Uv0, h, &uv0s[k]);
+            m.set_corner(CornerChannelKind::Uv1, h, &uv1s[k]);
+        }
+        m
+    }
+
+    fn export_bake_surface(mesh: &EditMesh) -> BakeSurfaceFull {
+        let out = export_mesh(mesh, &ExportMeshOptions::default()).unwrap();
+        let uv0 = out.uvs[0].as_ref().expect("uv0");
+        BakeSurfaceFull {
+            position: out.positions.iter().map(|&x| x as f64).collect(),
+            normal: out.normals.iter().map(|&x| x as f64).collect(),
+            tangent: out.tangents.iter().map(|&x| x as f64).collect(),
+            uv: uv0.iter().map(|&x| x as f64).collect(),
+            indices: out.indices_u32,
+            vertex_corner: out.sidecar.vertex_corner,
+            triangle_slot: vec![0; out.sidecar.triangle_face.len()],
+            triangle_face: out.sidecar.triangle_face,
+        }
+    }
+
+    fn make_params(w: usize, h: usize) -> BakeParamsFull {
+        let slot = ResolvedSlotFull {
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            roughness: 0.5,
+            metallic: 0.0,
+            emissive: [0.0, 0.0, 0.0],
+            material_id: [0.9, 0.12, 0.1],
+        };
+        BakeParamsFull {
+            maps: vec![
+                BakeMapKindFull::Normal,
+                BakeMapKindFull::Position,
+                BakeMapKindFull::Height,
+            ],
+            target_vertex: false,
+            width: w,
+            height: h,
+            wrap_u: WrapAxisFull::None,
+            wrap_v: WrapAxisFull::None,
+            cage: BakeCageSpecFull {
+                offset: Some(0.5),
+                max_ray: Some(1.0),
+            },
+            direction: BakeDirectionFull::Averaged,
+            group_prefix: None,
+            floater_tag: None,
+            group_overrides: Vec::new(),
+            gutter: Some(2),
+            protect_mip: 0,
+            samples: 1,
+            filter_bspline: false,
+            raw_cage: false,
+            ao_rays: 8,
+            ao_bias_deg: 0.0,
+            ao_distance: Some(1.0),
+            ao_scope_all: false,
+            ao_exclude: Vec::new(),
+            ao_linear: true,
+            ao_floor: None,
+            ao_denoise: 0,
+            height_range: Some([-0.5, 0.5]),
+            position_sphere: false,
+            thickness_rays: 8,
+            thickness_distance: None,
+            edge_wear_range: [0.0, 1.0],
+            edge_wear_noise_scale: 0.1,
+            edge_wear_noise_amount: 0.0,
+            edge_wear_noise_seed: 0,
+            cavity_range: [0.0, 1.0],
+            resolved_slots: vec![slot],
+            fallback_slot: slot,
+        }
+    }
+
+    fn encode_attach_payload(
+        detail_fxem: &[u8],
+        patch_name: &str,
+        patch_y: f64,
+        verify_mode: u8,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.push(verify_mode);
+        buf.push(CornerChannelKind::Uv1 as u8);
+        buf.push(CornerChannelKind::Uv1 as u8);
+        buf.push(0); // pad
+        buf.extend_from_slice(&8u32.to_le_bytes()); // height_bits
+        buf.extend_from_slice(&1_000_000u32.to_le_bytes()); // budget_limit
+        buf.extend_from_slice(&(detail_fxem.len() as u32).to_le_bytes());
+        buf.extend_from_slice(detail_fxem);
+        buf.extend_from_slice(&1u32.to_le_bytes()); // patch_count
+        let nb = patch_name.as_bytes();
+        buf.extend_from_slice(&(nb.len() as u32).to_le_bytes());
+        buf.extend_from_slice(nb);
+        buf.extend_from_slice(&1e-3f64.to_le_bytes()); // chord
+        buf.extend_from_slice(&12.0f64.to_le_bytes()); // angle
+        // Planar bilinear NURBS surface at y = patch_y
+        buf.extend_from_slice(&1u32.to_le_bytes()); // degree_u
+        buf.extend_from_slice(&1u32.to_le_bytes()); // degree_v
+        buf.extend_from_slice(&2u32.to_le_bytes()); // nu
+        buf.extend_from_slice(&2u32.to_le_bytes()); // nv
+        buf.extend_from_slice(&4u32.to_le_bytes()); // knots_u len
+        buf.extend_from_slice(&4u32.to_le_bytes()); // knots_v len
+        buf.push(0); // has_weights = false
+        let pts = [
+            -1.0, patch_y, 1.0,
+            -1.0, patch_y, -1.0,
+            1.0, patch_y, 1.0,
+            1.0, patch_y, -1.0,
+        ];
+        push_f64s(&mut buf, &pts);
+        push_f64s(&mut buf, &[0.0, 0.0, 1.0, 1.0]);
+        push_f64s(&mut buf, &[0.0, 0.0, 1.0, 1.0]);
+        buf
+    }
+
+    #[test]
+    fn bake_analytic_attach_solve_and_rows_roundtrip() {
+        let base = make_quad_mesh(0.0, "panel");
+        let detail = make_quad_mesh(0.1, "panel");
+        let base_fxem = encode_fxem(&base, &FxemNames::from_mesh(&base));
+        let detail_fxem = encode_fxem(&detail, &FxemNames::from_mesh(&detail));
+        let session = FullBakeSession::prepare(
+            &base_fxem,
+            &detail_fxem,
+            Some(export_bake_surface(&base)),
+            export_bake_surface(&detail),
+            None,
+            make_params(16, 16),
+            1_000_000,
+        )
+        .unwrap();
+        let handle = BAKE_SESSIONS.with(|s| s.borrow_mut().insert(session)).0;
+
+        // 1. Attach analytic NURBS patch with verify = Sample (1)
+        let attach_payload = encode_attach_payload(&detail_fxem, "panel", 0.1, 1);
+        let attach_blob = run_bake_analytic_attach(handle, &attach_payload).unwrap();
+        let attach_json = String::from_utf8(attach_blob).unwrap();
+        assert!(attach_json.contains("\"verify\":\"sample\""));
+        assert!(attach_json.contains("\"needRay\":false"));
+        assert!(attach_json.contains("\"active\":[1]"));
+        assert!(attach_json.contains("\"analytic\":true"));
+        assert!(attach_json.contains("\"mismatches\":[]"));
+
+        // 2. Standalone solve_samples in rows mode (mode 0)
+        let mut solve_rows_payload = vec![0u8];
+        solve_rows_payload.extend_from_slice(&1u32.to_le_bytes());
+        solve_rows_payload.extend_from_slice(&0u32.to_le_bytes());
+        let solve_blob = run_bake_analytic_solve_samples(handle, &solve_rows_payload).unwrap();
+        let json_len = u32::from_le_bytes(solve_blob[0..4].try_into().unwrap()) as usize;
+        let solve_json = std::str::from_utf8(&solve_blob[4..4 + json_len]).unwrap();
+        assert_eq!(solve_json, "{\"count\":144}");
+        let ov_payload = &solve_blob[4 + json_len..];
+        assert_eq!(ov_payload.len(), 144 * 64);
+        let first_h = f64::from_le_bytes(ov_payload[56..64].try_into().unwrap());
+        assert!((first_h - 0.1).abs() < 1e-6);
+
+        // 3. Standalone solve_samples in explicit subsamples mode (mode 1)
+        let subsamples = BAKE_SESSIONS.with(|s| {
+            s.borrow()
+                .get(Handle(handle))
+                .unwrap()
+                .raster_analytic_subsamples(&[0], &[1])
+                .unwrap()
+        });
+        assert_eq!(subsamples.len(), 144);
+        let mut solve_samples_payload = vec![1u8];
+        solve_samples_payload.extend_from_slice(&(subsamples.len() as u32).to_le_bytes());
+        for item in &subsamples {
+            solve_samples_payload.extend_from_slice(&item.tri.to_le_bytes());
+            solve_samples_payload.extend_from_slice(&item.group.to_le_bytes());
+            solve_samples_payload.extend_from_slice(&item.texel.to_le_bytes());
+            solve_samples_payload.push(item.sub_s);
+            solve_samples_payload.push(if item.averaged { 1 } else { 0 });
+            solve_samples_payload.extend_from_slice(&[0u8, 0u8]);
+            push_f64s(&mut solve_samples_payload, &[item.w0, item.w1, item.w2]);
+            push_f64s(&mut solve_samples_payload, &item.pos);
+            push_f64s(&mut solve_samples_payload, &item.nrm);
+            push_f64s(&mut solve_samples_payload, &item.ray);
+        }
+        let solve_s_blob = run_bake_analytic_solve_samples(handle, &solve_samples_payload).unwrap();
+        assert_eq!(solve_s_blob, solve_blob);
+
+        // 4. bake_rows with empty overrides automatically uses attached analytic in-process!
+        let rows_blob = run_bake_rows_full(handle, &[0], 1_000_000, true, false, &[], false).unwrap();
+        let r_jlen = u32::from_le_bytes(rows_blob[0..4].try_into().unwrap()) as usize;
+        let r_json = std::str::from_utf8(&rows_blob[4..4 + r_jlen]).unwrap();
+        assert!(r_json.contains("\"countsLen\":11"));
+        let r_pay = &rows_blob[4 + r_jlen..];
+        // Layout: 3 maps * 256 * 4 f64 + 256 weight f64 + 256 island i32 + 0 point/normal/hits + 11 counts f64
+        let counts_off = (3 * 256 * 4 + 256) * 8 + 256 * 4;
+        let analytic_samples =
+            f64::from_le_bytes(r_pay[counts_off + 5 * 8..counts_off + 6 * 8].try_into().unwrap());
+        let ray_samples =
+            f64::from_le_bytes(r_pay[counts_off + 6 * 8..counts_off + 7 * 8].try_into().unwrap());
+        assert_eq!(analytic_samples, 144.0);
+        assert_eq!(ray_samples, 0.0);
+
+        assert_eq!(mk_bake_dispose_full(handle), 0);
+    }
 }

@@ -11,7 +11,6 @@ import { type EditMesh, NONE } from './mesh';
 import {
   kernelErrorToModelingError,
   type RustEditMeshStore,
-  syncRustToTs,
   syncTsToRust,
 } from './mesh-store-rust';
 import { type OpDiagnostic, type RoleCounts, requirePositive } from './ops';
@@ -307,96 +306,4 @@ export function shellOnRustStore(
     emitBevelDiagnostics(remappedBevel, diagnostics);
   }
   return ok({ ...report.counts });
-}
-
-/**
- * Thicken a closed or open surface into a wall.
- * `faces` must be whole parts: no edge of them borders an unselected face. `open`
- * faces (a subset of `faces`) are removed first, so their outlines become openings.
- */
-export function shell(
-  mesh: EditMesh,
-  faces: readonly number[],
-  open: readonly number[],
-  options: ShellOptions,
-  label: number,
-  tolerance: number,
-  diagnostics: OpDiagnostic[],
-  /** Receives the faces the shell created (layer re-tags them). */
-  created?: { readonly inner: number[]; readonly rims: number[] },
-  /** With `options.flange`: per flange, the faces whose open boundary edges get it (default all). */
-  flangeAt?: readonly (readonly number[] | undefined)[],
-): Result<RoleCounts, ModelingError> {
-  const validated = validateShellOptions(options);
-  if (!validated.ok) return validated;
-  const { direction, flanges } = validated.value;
-
-  const faceMap = new Array<number>(mesh.faceHighWater).fill(NONE);
-  const synced = syncTsToRust(mesh, { domain: 'face', ids: faceMap });
-  if (!synced.ok) return synced;
-  const store = synced.value;
-  try {
-    if (label !== 0) {
-      store.internRole('inner');
-      store.internRole('rim');
-      store.internRole('flange');
-      store.internRole('bevel');
-      store.internRole('corner');
-    }
-    const rustFaces = faces.map((f) => faceMap[f] ?? NONE).filter((f) => f !== NONE);
-    const rustOpen = open.map((f) => faceMap[f] ?? NONE).filter((f) => f !== NONE);
-    const folds = flanges.map((fl, i) => {
-      const atTs = flangeAt?.[i];
-      return {
-        reach: fl.reach,
-        depth: fl.depth,
-        radius: fl.radius ?? 0,
-        round: fl.round ?? 0,
-        ...(atTs === undefined
-          ? {}
-          : { at: atTs.map((f) => faceMap[f] ?? NONE).filter((f) => f !== NONE) }),
-      };
-    });
-    const res = rustExtShellFull(store.rustMesh, rustFaces, rustOpen, {
-      thickness: options.thickness,
-      direction,
-      clamp: options.clamp === true,
-      ...(options.taper === undefined ? {} : { taper: options.taper }),
-      label,
-      tolerance,
-      ...(folds.length === 0 ? {} : { folds }),
-    });
-    if (!res.ok) return err(kernelErrorToModelingError(res.error));
-    if (!res.value.ok) return err(fullOpErrorToModelingError(res.value.error));
-
-    const { faceMap: rToTsFace, vertMap: rToTsVert } = buildRustToTsMaps(store);
-    const report = res.value.report;
-    if (created !== undefined) {
-      for (const rf of report.inner) {
-        const tf = rToTsFace.get(rf);
-        if (tf !== undefined) created.inner.push(tf);
-      }
-      for (const rf of report.rims) {
-        const tf = rToTsFace.get(rf);
-        if (tf !== undefined) created.rims.push(tf);
-      }
-    }
-    for (const d of report.diagnostics) {
-      diagnostics.push(remapShellDiagnostic(d, rToTsFace, rToTsVert));
-    }
-    if (report.bevel !== null) {
-      const remappedBevel = {
-        ...report.bevel,
-        crossingPairs: report.bevel.crossingPairs.map(([a, b]): [number, number] => [
-          rToTsFace.get(a) ?? a,
-          rToTsFace.get(b) ?? b,
-        ]),
-      };
-      emitBevelDiagnostics(remappedBevel, diagnostics);
-    }
-    syncRustToTs(store, mesh);
-    return ok({ ...report.counts });
-  } finally {
-    store.dispose();
-  }
 }

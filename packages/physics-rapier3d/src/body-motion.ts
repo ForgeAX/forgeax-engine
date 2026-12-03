@@ -223,7 +223,7 @@ export class BodyMotionReadback {
       const body = raw.bodies.get(record.bodyHandle) as RapierRigidBody | null;
       if (!body) continue;
       this.notify(entity);
-      if (body.bodyType() !== types.Dynamic) continue;
+      if (body.bodyType() !== types.Dynamic || body.isSoftFrame?.() === true) continue;
       const translation = body.translation(),
         rotation = body.rotation();
       results.push({

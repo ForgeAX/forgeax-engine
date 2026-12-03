@@ -1,8 +1,8 @@
 #define_import_path forgeax_ssr::trace
-#import forgeax_pbr::gbuffer::{loadStandardNormalRoughness, decodeStandardNormalRoughness, loadStandardSceneSurfaceValid, loadCompactGBufferRoughness}
+#import forgeax_pbr::gbuffer::{loadStandardNormalRoughness, decodeStandardNormalRoughness, decodeStandardGBufferNormal, loadStandardSceneSurfaceValid, loadCompactGBufferRoughness, compactGBufferSingleLayerWater, fullGBufferSingleLayerWater, COMPACT_WATER_FLAG_SSR, STANDARD_GBUFFER_WATER_SSR_BIT}
 #import forgeax_scene_temporal::{unpackSceneTemporalV1}
 #import forgeax_depth_pyramid::sample::{DEPTH_PYRAMID_EMPTY_DEPTH, linearizeViewDepth}
-#import forgeax_ssr::ray::{SsrRayHit, traceSsrRayAtDepth, ssrReflectionDirection, ssrVignette, ssrClipUv}
+#import forgeax_ssr::ray::{SsrRayHit, traceSsrRayAtDepth, traceSsrRayAtRawDepth, ssrReflectionDirection, ssrVignette, ssrClipUv}
 @group(0) @binding(0) var sceneDepth : texture_depth_2d;
 @group(0) @binding(1) var sceneNormal : texture_2d<u32>;
 @group(0) @binding(14) var defaultGBufferB : texture_2d<u32>;
@@ -40,6 +40,8 @@ struct WaterSsrParams {
   hitColorParams: vec4<f32>,
 };
 @group(0) @binding(12) var<uniform> waterParams: WaterSsrParams;
+@group(0) @binding(15) var<storage, read> waterTileList: array<u32>;
+@group(0) @binding(16) var waterOpaqueRawDepth: texture_2d<f32>;
 #endif
 
 fn isFinite(value : f32) -> bool {
@@ -177,6 +179,118 @@ fn waterHistoryReflection(hit: SsrRayHit, roughness: f32) -> vec4<f32> {
   return vec4<f32>(color, 1.0) * weight;
 }
 
+fn ssrPreviousHitUvFromRawDepth(hit: SsrRayHit, pixel: vec2i) -> vec2f {
+  let hitWorld = vec4f(reconstructWorldPosition(hit.uv, hit.depth), 1.0);
+  let previous = view.temporalPreviousViewProj * hitWorld;
+  if (!(previous.w > 1e-8)) { return vec2f(-1.0); }
+  let motion = unpackSceneTemporalV1(textureLoad(sceneTemporal, pixel, 0));
+  if (motion.validDepth && motion.motionValid && isFinite(motion.motionUv.x) && isFinite(motion.motionUv.y)) {
+    let rawDepth = textureLoad(waterOpaqueRawDepth, pixel, 0).r;
+    let distance = linearizeViewDepth(rawDepth, view.temporalProjection);
+    let logDepth = log2(1.0 + distance);
+    let exponent = (bitcast<u32>(logDepth) >> 23u) & 255u;
+    let logSpacing = bitcast<f32>((max(exponent, 113u) - 10u) << 23u);
+    let tolerance = (1.0 + distance) * (exp2(logSpacing) - 1.0) + distance * 1e-6;
+    if (distance < DEPTH_PYRAMID_EMPTY_DEPTH && abs(motion.viewDepth - distance) <= tolerance) {
+      let current = view.temporalCurrentViewProj * hitWorld;
+      if (current.w > 1e-8) { return ssrClipUv(current) - motion.motionUv; }
+    }
+  }
+  return ssrClipUv(previous);
+}
+
+fn waterCurrentReflectionFromRawDepth(hit: SsrRayHit, roughness: f32) -> vec4<f32> {
+  if (!hit.found) { return vec4<f32>(0.0); }
+  let sourcePixel = ssrHitPixel(hit.uv, textureDimensions(waterOpaqueRawDepth, 0));
+  if (textureLoad(waterOpaqueRawDepth, sourcePixel, 0).r <= 0.0) { return vec4<f32>(0.0); }
+  let weight = waterReflectionWeight(hit.uv, hit.uv, roughness, view.ssrParams.z);
+  let color = sampleSsrSceneColor(sceneColor, hit.uv);
+  if (!all(vec3<bool>(isFinite(color.r), isFinite(color.g), isFinite(color.b))) || !isFinite(weight)) {
+    return vec4<f32>(0.0);
+  }
+  return vec4<f32>(color, 1.0) * weight;
+}
+
+fn waterHistoryReflectionFromRawDepth(hit: SsrRayHit, roughness: f32) -> vec4<f32> {
+  if (waterParams.hitColorParams.x <= 0.5) { return waterCurrentReflectionFromRawDepth(hit, roughness); }
+  if (!hit.found) { return vec4<f32>(0.0); }
+  let sourcePixel = ssrHitPixel(hit.uv, textureDimensions(waterOpaqueRawDepth, 0));
+  if (textureLoad(waterOpaqueRawDepth, sourcePixel, 0).r <= 0.0) { return vec4<f32>(0.0); }
+  let previousScreen = ssrPreviousHitUvFromRawDepth(hit, ssrHitPixel(hit.uv, textureDimensions(sceneTemporal, 0)));
+  let weight = waterReflectionWeight(hit.uv, previousScreen, roughness, view.ssrParams.z);
+  let color = waterHitHistoryColor(previousScreen);
+  if (!all(vec3<bool>(isFinite(color.r), isFinite(color.g), isFinite(color.b))) || !isFinite(weight)) {
+    return vec4<f32>(0.0);
+  }
+  return vec4<f32>(color, 1.0) * weight;
+}
+
+fn waterGBufferReceiver(pixel: vec2<i32>, size: vec2<u32>, context: texture_2d<u32>, compact: bool) -> WaterSsrReceiver {
+  var result: WaterSsrReceiver;
+  var normal = vec3<f32>(0.0);
+  var roughness = 0.0;
+  if (compact) {
+    let gbB = textureLoad(context, pixel, 0).r;
+    if (!compactGBufferSingleLayerWater(gbB)) { return result; }
+    let gbA = textureLoad(sceneNormal, pixel, 0).r;
+    if (((gbA >> 30u) & COMPACT_WATER_FLAG_SSR) == 0u) { return result; }
+    normal = decodeStandardGBufferNormal(vec2<u32>(gbA, 0u)).xyz;
+    roughness = f32((gbB >> 16u) & 255u) / 255.0;
+  } else {
+    let gbA = textureLoad(sceneNormal, pixel, 0).rg;
+    if (!fullGBufferSingleLayerWater(gbA) || (gbA.y & STANDARD_GBUFFER_WATER_SSR_BIT) == 0u) {
+      return result;
+    }
+    let decoded = decodeStandardGBufferNormal(gbA);
+    normal = decoded.xyz;
+    roughness = decoded.w;
+  }
+  let depth = textureLoad(waterOriginDepth, pixel, 0);
+  let normalLength = length(normal);
+  if (!isFinite(depth) || depth <= 0.0 ||
+      !isFinite(normalLength) || normalLength < 1e-6 || !isFinite(roughness) ||
+      !isFinite(view.ssrParams.w) || view.ssrParams.w <= 0.5 || view.ssrParams.z <= 0.0) {
+    return result;
+  }
+  let uv = (vec2<f32>(pixel) + vec2<f32>(0.5)) / vec2<f32>(size);
+  let origin = reconstructWorldPosition(uv, depth);
+  let toCamera = ssrCameraDirection(origin);
+  let cameraDistance = length(toCamera);
+  if (!isFinite(cameraDistance) || cameraDistance < 1e-6) { return result; }
+  return WaterSsrReceiver(true, origin, normal / normalLength, toCamera / cameraDistance, roughness);
+}
+
+fn traceWaterGBufferWorldRay(receiver: WaterSsrReceiver, size: vec2u) -> SsrRayHit {
+  let direction = reflect(-receiver.toCamera, receiver.normal);
+  if (dot(receiver.normal, direction) <= 0.0) { return SsrRayHit(vec2f(0.0), 0.0, false); }
+  return traceSsrRayAtRawDepth(depthPyramid, waterOpaqueRawDepth, view, size, receiver.origin,
+    direction, 0.0, ssrStepCount(0.0), false);
+}
+
+fn storeWaterGBufferReflection(pixelCoord: vec2u, context: texture_2d<u32>, compact: bool, history: bool) {
+  let size = textureDimensions(waterOriginDepth, 0);
+  if (any(pixelCoord >= size)) { return; }
+  let pixel = vec2i(pixelCoord);
+  let receiver = waterGBufferReceiver(pixel, size, context, compact);
+  var reflection = vec4f(0.0);
+  if (receiver.valid && screenSpaceReflectionRoughnessFade(receiver.roughness, view.ssrParams.z, false) > 0.0) {
+    let hit = traceWaterGBufferWorldRay(receiver, size);
+    if (hit.found) {
+      if (history) {
+        reflection = waterHistoryReflectionFromRawDepth(hit, receiver.roughness);
+      } else {
+        reflection = waterCurrentReflectionFromRawDepth(hit, receiver.roughness);
+      }
+    }
+  }
+  textureStore(traceOutput, pixel, reflection);
+}
+
+fn waterTiledPixel(workgroupId: vec3u, localId: vec3u) -> vec2u {
+  let packed = waterTileList[workgroupId.x];
+  return vec2u(packed & 0xffffu, packed >> 16u) * 8u + localId.xy;
+}
+
 fn storeWaterReflection(globalId: vec3u, history: bool) {
   let size = textureDimensions(waterOriginDepth, 0);
   if (any(globalId.xy >= size)) { return; }
@@ -311,5 +425,57 @@ fn ssr_water_trace(@builtin(global_invocation_id) globalId: vec3<u32>) {
 @compute @workgroup_size(8, 8, 1)
 fn ssr_water_trace_history(@builtin(global_invocation_id) globalId: vec3<u32>) {
   storeWaterReflection(globalId, true);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn ssr_water_trace_gbuffer_compact(@builtin(global_invocation_id) globalId: vec3<u32>) {
+  storeWaterGBufferReflection(globalId.xy, defaultGBufferB, true, false);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn ssr_water_trace_gbuffer_compact_history(@builtin(global_invocation_id) globalId: vec3<u32>) {
+  storeWaterGBufferReflection(globalId.xy, defaultGBufferB, true, true);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn ssr_water_trace_gbuffer_full(@builtin(global_invocation_id) globalId: vec3<u32>) {
+  storeWaterGBufferReflection(globalId.xy, sceneNormal, false, false);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn ssr_water_trace_gbuffer_full_history(@builtin(global_invocation_id) globalId: vec3<u32>) {
+  storeWaterGBufferReflection(globalId.xy, sceneNormal, false, true);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn ssr_water_trace_gbuffer_compact_tiled(
+  @builtin(workgroup_id) groupId: vec3<u32>,
+  @builtin(local_invocation_id) localId: vec3<u32>,
+) {
+  storeWaterGBufferReflection(waterTiledPixel(groupId, localId), defaultGBufferB, true, false);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn ssr_water_trace_gbuffer_compact_tiled_history(
+  @builtin(workgroup_id) groupId: vec3<u32>,
+  @builtin(local_invocation_id) localId: vec3<u32>,
+) {
+  storeWaterGBufferReflection(waterTiledPixel(groupId, localId), defaultGBufferB, true, true);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn ssr_water_trace_gbuffer_full_tiled(
+  @builtin(workgroup_id) groupId: vec3<u32>,
+  @builtin(local_invocation_id) localId: vec3<u32>,
+) {
+  storeWaterGBufferReflection(waterTiledPixel(groupId, localId), sceneNormal, false, false);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn ssr_water_trace_gbuffer_full_tiled_history(
+  @builtin(workgroup_id) groupId: vec3<u32>,
+  @builtin(local_invocation_id) localId: vec3<u32>,
+) {
+  storeWaterGBufferReflection(waterTiledPixel(groupId, localId), sceneNormal, false, true);
 }
 #endif

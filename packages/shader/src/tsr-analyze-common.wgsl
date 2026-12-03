@@ -88,8 +88,14 @@ fn tsrAnalyze(pixel: vec2<i32>, dilatedOrigin: vec2<i32>) -> TsrAnalysisResult {
   let temporal = unpackSceneTemporalV1(geometry.packed);
   // The guide and moire histories follow the hole-filled reprojection of a disoccluded pixel
   // (UE DecimateHistory usf:435-472); only the disocclusion flag keeps the pixel's own match.
+  let dilatedPrev = params.resurrection.z != 0u;
+  let prevTexSize = vec2<f32>(textureDimensions(previousTemporal));
+  let prevExtentF = select(prevTexSize, max(params.previousInputSize, vec2<f32>(1.0)), dilatedPrev);
+  let velScaleF = select(prevTexSize, params.outputSize, dilatedPrev);
+  let prevJitter = select(vec2<f32>(0.0), params.previousJitter, dilatedPrev);
   let reprojection = tsrReproject(temporal, previousTemporal, uv, temporal.motionUv,
-    params.depthModel, params.clipToPrevClip, params.projectionZ, geometry.depthEdge);
+    params.depthModel, params.clipToPrevClip, params.rotationalClipToPrevClip, params.projectionZ, geometry.depthEdge,
+    prevJitter, prevExtentF, velScaleF);
   let previousUv = uv - reprojection.motionUv;
   let previousGuideUv = previousUv * params.previousInputSize /
     vec2<f32>(textureDimensions(previousGuide));

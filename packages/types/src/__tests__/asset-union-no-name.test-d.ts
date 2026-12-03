@@ -64,8 +64,8 @@ function describeOrdinaryAsset(
   switch (ordinaryAssetKind) {
     case 'cloth':
       return 'ClothAsset';
-    case 'soft-body':
-      return 'SoftBodyAsset';
+    case 'flesh':
+      return 'FleshAsset';
     case 'mesh':
       return 'MeshAsset';
     case 'texture':
@@ -139,7 +139,7 @@ const ASSET_MEMBER_NAMES = [
   'SceneAsset',
   'SkeletonAsset',
   'ClothAsset',
-  'SoftBodyAsset',
+  'FleshAsset',
   'SkinAsset',
   'AnimationClip',
   'AnimationGraph',

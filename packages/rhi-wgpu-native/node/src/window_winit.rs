@@ -27,6 +27,8 @@ pub(super) struct WindowOptions {
     pub title: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub present_mode: Option<String>,
 }
 
 struct WindowState {

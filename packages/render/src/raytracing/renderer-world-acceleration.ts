@@ -5,7 +5,7 @@ import type {
   RhiRayQueryCaps,
   RhiRayQueryUnsupportedReason,
 } from '@forgeax/engine-rhi';
-import { ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result, type TextureAsset } from '@forgeax/engine-types';
 import { meshAttributeChannels } from '../publication/packed-rows-mesh';
 import type { FieldEdit } from './field-edit';
 import type { ProbeGlobalRegion } from './renderer-probe-global';
@@ -17,7 +17,14 @@ import {
   type WorldAccelerationBuild,
   type WorldAccelerationGeometry,
   type WorldAccelerationInstance,
+  type WorldGpuRefitRecorder,
 } from './world-acceleration';
+import {
+  extractTextureAlphaChannel,
+  type WorldAccelerationAlphaMask,
+  type WorldAccelerationAlphaMaterial,
+  type WorldAlphaTexture,
+} from './world-acceleration-alpha';
 import { worldAccelerationTableWords } from './world-acceleration-coverage';
 
 /** BLAS builds admitted per frame; later geometries join the TLAS on following frames. */
@@ -65,20 +72,112 @@ export class WorldAccelerationGeometryIds {
 type AccelerationSource = Pick<
   ProbeGlobalRegion['sources'][number],
   'mesh' | 'assetRevision' | 'firstInstance' | 'instances'
->;
+> &
+  Partial<Pick<ProbeGlobalRegion['sources'][number], 'scope' | 'materials'>>;
+
+function resolveMaterialAlphaTexture(
+  scope: NonNullable<AccelerationSource['scope']>,
+  handles: ReadonlyMap<string, number> | undefined,
+): { readonly field: string; readonly texture: WorldAlphaTexture } | undefined {
+  if (handles === undefined) return undefined;
+  for (const field of ['alphaMap', 'baseColorMap', 'albedoMap'] as const) {
+    const handle = handles.get(field);
+    if (handle === undefined || handle === 0) continue;
+    const resolved = scope.resolveAsset<TextureAsset>(handle);
+    if (!resolved.ok || resolved.value.kind !== 'texture') continue;
+    const extracted = extractTextureAlphaChannel(resolved.value);
+    if (extracted !== undefined) return { field, texture: extracted };
+    // A present alpha-bearing texture that cannot be decoded on CPU stays unproved.
+    return undefined;
+  }
+  return undefined;
+}
+
+function extractMaskMaterialEntry(
+  scope: NonNullable<AccelerationSource['scope']>,
+  entry: NonNullable<AccelerationSource['materials']>[number],
+): WorldAccelerationAlphaMaterial | undefined {
+  const params = entry.facts.paramSnapshot;
+  const cutoff = typeof params?.alphaCutoff === 'number' ? params.alphaCutoff : 0;
+  if (!(cutoff > 0 && cutoff <= 1)) return undefined;
+  const handles = entry.facts.textureHandles;
+  const hasAlphaTex =
+    (handles?.get('alphaMap') ?? 0) !== 0 ||
+    (handles?.get('baseColorMap') ?? 0) !== 0 ||
+    (handles?.get('albedoMap') ?? 0) !== 0;
+  const resolvedTex = hasAlphaTex ? resolveMaterialAlphaTexture(scope, handles) : undefined;
+  if (hasAlphaTex && resolvedTex === undefined) return undefined;
+  const baseColor = params?.baseColor;
+  const alphaFactor =
+    Array.isArray(baseColor) && typeof baseColor[3] === 'number' ? baseColor[3] : 1;
+  const transform = resolvedTex
+    ? entry.facts.textureCoordinates?.get(resolvedTex.field)?.transform
+    : undefined;
+  return {
+    alphaCutoff: cutoff,
+    alphaFactor,
+    texture: resolvedTex?.texture,
+    uvOffset: transform?.offset,
+    uvScale: transform?.scale,
+    uvRotation: transform?.rotation,
+  };
+}
+
+function buildPrimitiveMaskMap(
+  submeshes: AccelerationSource['mesh']['submeshes'],
+  slotToMask: ReadonlyMap<number, number>,
+  primCount: number,
+): Uint32Array {
+  const primitiveMaterials = new Uint32Array(primCount).fill(0xffffffff);
+  for (const submesh of submeshes) {
+    const maskIdx = slotToMask.get(submesh.materialSlot);
+    if (maskIdx === undefined) continue;
+    const startTri = Math.floor(submesh.indexOffset / 3);
+    const triCount = Math.floor((submesh.indexCount || submesh.vertexCount) / 3);
+    const endTri = Math.min(primCount, startTri + triCount);
+    for (let t = startTri; t < endTri; t++) primitiveMaterials[t] = maskIdx;
+  }
+  return primitiveMaterials;
+}
+
+function extractSourceAlphaMask(
+  source: AccelerationSource,
+  primCount: number,
+): WorldAccelerationAlphaMask | undefined {
+  const { scope, materials, mesh } = source;
+  if (scope === undefined || materials === undefined || materials.length === 0) return undefined;
+  const maskMaterials: WorldAccelerationAlphaMaterial[] = [];
+  const slotToMask = new Map<number, number>();
+  for (const entry of materials) {
+    if (!entry.alphaCoverageOmitted) continue;
+    const extracted = extractMaskMaterialEntry(scope, entry);
+    if (extracted === undefined) return undefined;
+    slotToMask.set(entry.materialSlot, maskMaterials.length);
+    maskMaterials.push(extracted);
+  }
+  if (maskMaterials.length === 0) return undefined;
+  if (mesh.submeshes.length <= 1 && maskMaterials.length === 1) return { materials: maskMaterials };
+  return {
+    materials: maskMaterials,
+    primitiveMaterials: buildPrimitiveMaskMap(mesh.submeshes, slotToMask, primCount),
+  };
+}
 
 /** One field source's traced geometry, keyed by mesh payload version; `undefined` when not float32 triangles. */
 export function worldAccelerationGeometry(
   source: Pick<AccelerationSource, 'mesh' | 'assetRevision'>,
   ids: WorldAccelerationGeometryIds,
 ): WorldAccelerationGeometry | undefined {
-  const positions = meshAttributeChannels(source.mesh).position;
+  const channels = meshAttributeChannels(source.mesh);
+  const positions = channels.position;
   // The projection admits only static float32 triangle meshes into the field.
   if (!(positions instanceof Float32Array)) return undefined;
+  const uvs = channels.uv instanceof Float32Array ? channels.uv : undefined;
   return {
     geometryId: ids.id(source.mesh, source.assetRevision),
     positions,
     indices: source.mesh.indices,
+    ...(uvs !== undefined ? { uvs } : {}),
   };
 }
 
@@ -97,6 +196,8 @@ export function worldAccelerationRoster(
   const instances: WorldAccelerationInstance[] = [];
   for (const source of region.sources) {
     const geometry = worldAccelerationGeometry(source, ids);
+    const prims = geometry === undefined ? 0 : triangleCount(geometry);
+    const alphaMask = geometry === undefined ? undefined : extractSourceAlphaMask(source, prims);
     const count = source.instances?.instanceCount ?? 1;
     for (let ordinal = 0; ordinal < count; ordinal++) {
       const instance = region.instances[source.firstInstance + ordinal];
@@ -104,7 +205,7 @@ export function worldAccelerationRoster(
       const pattern =
         geometry === undefined
           ? undefined
-          : sdfSurfaceCoveragePattern(instance.surfaceCoverage, triangleCount(geometry));
+          : sdfSurfaceCoveragePattern(instance.surfaceCoverage, prims);
       const admitted = pattern?.ok === true ? pattern.value : undefined;
       if (geometry !== undefined && admitted !== undefined)
         geometries.set(geometry.geometryId, geometry);
@@ -119,6 +220,7 @@ export function worldAccelerationRoster(
             : admitted?.bits === undefined
               ? 'unknown'
               : { kind: 'partial', opaquePrimitives: admitted.bits.slice() },
+        ...(admitted?.mode !== 0 && alphaMask !== undefined ? { alphaMask } : {}),
       });
     }
   }
@@ -202,6 +304,7 @@ export interface WorldAccelerationEdit {
   readonly coverage?: readonly {
     readonly index: number;
     readonly surfaceCoverage: WorldAccelerationInstance['surfaceCoverage'];
+    readonly alphaMask?: WorldAccelerationAlphaMask | undefined;
   }[];
 }
 
@@ -217,6 +320,7 @@ export function worldAccelerationEdit(
     const geometry = worldAccelerationGeometry(add.source, ids);
     if (row === undefined || geometry === undefined)
       return rayReferenceFailure('an accepted hardware field add requires its actual row and Mesh');
+    const alphaMask = extractSourceAlphaMask(add.source, triangleCount(geometry));
     added.push({
       instance: {
         instanceId: row,
@@ -224,6 +328,7 @@ export function worldAccelerationEdit(
         mask: add.instance.mask,
         transform: add.instance.transform,
         surfaceCoverage: add.instance.surfaceCoverage,
+        ...(alphaMask !== undefined ? { alphaMask } : {}),
       },
       geometry,
     });
@@ -232,10 +337,17 @@ export function worldAccelerationEdit(
     moved: edit.moved,
     removed: edit.removed,
     added,
-    coverage: edit.rematerialized.map((change) => ({
-      index: change.index,
-      surfaceCoverage: change.instance.surfaceCoverage,
-    })),
+    coverage: edit.rematerialized.map((change) => {
+      const pos = meshAttributeChannels(change.source.mesh).position;
+      const prims =
+        (change.source.mesh.indices?.length ?? (pos instanceof Float32Array ? pos.length : 0) / 3) /
+        3;
+      return {
+        index: change.index,
+        surfaceCoverage: change.instance.surfaceCoverage,
+        alphaMask: extractSourceAlphaMask(change.source, prims),
+      };
+    }),
   });
 }
 
@@ -260,12 +372,30 @@ export interface PreparedWorldAcceleration {
   /** Encode this frame's BLAS/TLAS builds; the graph skips the pass once settled. */
   record(encoder: RhiCommandEncoder): Result<void, RayReferenceError | RhiError>;
   readonly settled: () => boolean;
+  /** True once at least one TLAS has been built on the GPU (stays true across refits). */
+  readonly hasBuiltTlas: () => boolean;
   /**
    * Apply an in-place delta to the traced roster. A failure leaves the roster
    * unchanged: the delta exceeds the TLAS or `faceNormals` capacity or
    * `caps.rayQuery`, so the owner rebuilds the field.
    */
   edit(edit: WorldAccelerationEdit): Result<void, RayReferenceError>;
+  /** Schedule an in-place CPU vertex refit for a dynamic geometry and re-open the build pass. */
+  refitGeometry(geometryId: number, positions: Float32Array): Result<void, RayReferenceError>;
+  /** Schedule a zero-CPU-readback GPU compute deform + BLAS refit for a dynamic geometry. */
+  refitGeometryGpu(
+    geometryId: number,
+    record: WorldGpuRefitRecorder,
+  ): Result<void, RayReferenceError>;
+  /** Admit or replace a dynamic (e.g. skinned) instance/geometry and re-open the build pass. */
+  setDynamic(
+    instance: WorldAccelerationInstance,
+    geometry: WorldAccelerationGeometry,
+  ): Result<void, RayReferenceError>;
+  /** Update the world transform of a dynamic instance and re-open the build pass. */
+  moveDynamic(instanceId: number, transform: ArrayLike<number>): Result<void, RayReferenceError>;
+  /** Remove a dynamic instance and re-open the build pass. */
+  removeDynamic(instanceId: number): void;
   track(completed: Promise<unknown>): void;
   /** A physically submitted frame adopts its encoded update. */
   commit(): void;
@@ -321,14 +451,15 @@ export function prepareWorldAcceleration(
     coverageBytesUploaded: 0,
   };
   const beginFrame = (): Result<void, RayReferenceError | RhiError> => {
-    if (encoded === undefined) return ok(undefined);
-    // An encoded update never reached commit (a failed submit): rebuild every GPU object.
-    const recovered = world.recover();
-    if (!recovered.ok) return recovered;
-    pending = world.instances;
-    settled = false;
-    encoded = undefined;
-    return ok(undefined);
+    if (encoded !== undefined) {
+      // An encoded update never reached commit (a failed submit): rebuild every GPU object.
+      const recovered = world.recover();
+      if (!recovered.ok) return recovered;
+      pending = world.instances;
+      settled = false;
+      encoded = undefined;
+    }
+    return world.prepareAlpha();
   };
   const isSettled = () => settled && !world.motionPending;
   return ok({
@@ -346,6 +477,7 @@ export function prepareWorldAcceleration(
       return ok(undefined);
     },
     settled: isSettled,
+    hasBuiltTlas: () => totals.tlasBuilt > 0,
     edit(edit) {
       // Validate roster limits first; material qualification is acquired atomically.
       let removed = 0;
@@ -381,6 +513,40 @@ export function prepareWorldAcceleration(
       revision++;
       settled = false;
       return ok(undefined);
+    },
+    refitGeometry(geometryId, positions) {
+      const scheduled = world.refitGeometry(geometryId, positions);
+      if (!scheduled.ok) return scheduled;
+      revision++;
+      settled = false;
+      return ok(undefined);
+    },
+    refitGeometryGpu(geometryId, record) {
+      const scheduled = world.refitGeometryGpu(geometryId, record);
+      if (!scheduled.ok) return scheduled;
+      revision++;
+      settled = false;
+      return ok(undefined);
+    },
+    setDynamic(instance, geometry) {
+      const placed = world.set(instance, geometry);
+      if (!placed.ok) return placed;
+      revision++;
+      settled = false;
+      return ok(undefined);
+    },
+    moveDynamic(instanceId, transform) {
+      const moved = world.move(instanceId, transform);
+      if (!moved.ok) return moved;
+      revision++;
+      settled = false;
+      return ok(undefined);
+    },
+    removeDynamic(instanceId) {
+      if (!world.has(instanceId)) return;
+      world.remove(instanceId);
+      revision++;
+      settled = false;
     },
     track(completed) {
       world.track(completed);

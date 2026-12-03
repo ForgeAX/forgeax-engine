@@ -15,20 +15,25 @@ import {
   DataUtils,
   DepthTexture,
   DirectionalLight,
+  DoubleSide,
   DstAlphaFactor,
   DstColorFactor,
   FloatType,
   FogExp2,
   GLSL3,
   HalfFloatType,
+  InstancedMesh,
   LinearFilter,
   LinearMipmapLinearFilter,
   LineBasicMaterial,
   LineLoop,
   LineSegments,
+  Matrix4,
   Mesh,
   MeshBasicMaterial,
   MeshBasicNodeMaterial,
+  MeshDepthMaterial,
+  MeshLambertMaterial,
   MeshNormalMaterial,
   MeshStandardMaterial,
   MeshStandardNodeMaterial,
@@ -44,6 +49,7 @@ import {
   RenderPipeline,
   RenderTarget,
   RepeatWrapping,
+  RGBADepthPacking,
   RGBAFormat,
   Scene,
   ShaderMaterial,
@@ -1870,6 +1876,303 @@ describe('Three.js Direct-to-RenderKernel Tier 1 suite (Dawn WebGPU)', () => {
       expect(litPosZ[0]).toBeGreaterThan(shadowPosX[0] + 50);
 
       rt.dispose();
+    } finally {
+      await renderer.dispose();
+    }
+  });
+
+  it('Tier 1.17: supports maxAnisotropy samplers and RenderTarget samples=4 MSAA color + depthTexture resolve', {
+    timeout: 60000,
+  }, async () => {
+    const renderer = createDirectRenderer(64);
+    try {
+      await renderer.init();
+
+      // 1) Compare diagonal high-contrast edge with samples=0 vs samples=4 + DepthTexture
+      const scene = new Scene();
+      scene.background = new Color(0x000000);
+      const quad = new Mesh(
+        new PlaneGeometry(1.5, 1.5),
+        new MeshBasicMaterial({ color: 0xffffff }),
+      );
+      quad.rotation.z = 0.42;
+      scene.add(quad);
+
+      const cam = new OrthographicCamera(-2, 2, 2, -2, 0.1, 10);
+      cam.position.set(0, 0, 4);
+      cam.lookAt(0, 0, 0);
+
+      const rt1x = new RenderTarget(64, 64, { samples: 0 });
+      const rt4x = new RenderTarget(64, 64, { samples: 4 });
+      rt4x.depthTexture = new DepthTexture(64, 64);
+
+      renderer.setRenderTarget(rt1x);
+      await renderer.renderAsync(scene, cam);
+      await renderer.waitForGPU();
+      const px1x = (await renderer.readRenderTargetPixelsAsync(rt1x, 0, 0, 64, 64)) as Uint8Array;
+
+      renderer.setRenderTarget(rt4x);
+      await renderer.renderAsync(scene, cam);
+      await renderer.waitForGPU();
+      const px4x = (await renderer.readRenderTargetPixelsAsync(rt4x, 0, 0, 64, 64)) as Uint8Array;
+
+      let mid1x = 0;
+      let mid4x = 0;
+      for (let i = 0; i < 64 * 64; i++) {
+        const v1 = px1x[i * 4] ?? 0;
+        const v4 = px4x[i * 4] ?? 0;
+        if (v1 > 10 && v1 < 245) mid1x++;
+        if (v4 > 10 && v4 < 245) mid4x++;
+      }
+      expect(mid4x).toBeGreaterThan(mid1x + 15);
+
+      // 2) Verify MSAA-resolved depthTexture is readable by a downstream ShaderMaterial pass
+      const depthVisScene = new Scene();
+      const depthMat = new ShaderMaterial({
+        uniforms: { tDepth: { value: rt4x.depthTexture } },
+        vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+        fragmentShader: `uniform sampler2D tDepth; varying vec2 vUv; void main() { float d = texture2D(tDepth, vUv).r; gl_FragColor = vec4(d, d, d, 1.0); }`,
+        depthTest: false,
+        depthWrite: false,
+      });
+      depthVisScene.add(new Mesh(new PlaneGeometry(2, 2), depthMat));
+      const rtDepthVis = new RenderTarget(64, 64);
+      renderer.setRenderTarget(rtDepthVis);
+      await renderer.renderAsync(depthVisScene, cam);
+      await renderer.waitForGPU();
+      const depthPx = (await renderer.readRenderTargetPixelsAsync(
+        rtDepthVis,
+        0,
+        0,
+        64,
+        64,
+      )) as Uint8Array;
+      const centerDepth = sampleRgba(depthPx, 64, 32, 32)[0];
+      const cornerDepth = sampleRgba(depthPx, 64, 2, 2)[0];
+      // Foreground quad at z=0 (distance 4 of [0.1, 10]) resolves to ~0.39 -> ~100/255; background = 255
+      expect(centerDepth).toBeGreaterThan(50);
+      expect(centerDepth).toBeLessThan(180);
+      expect(cornerDepth).toBeGreaterThan(245);
+
+      // 3) Verify maxAnisotropy sampler creation on both trilinear (16x) and nearest (clamped safely to 1)
+      const checker = new Uint8Array(4 * 4 * 4);
+      for (let y = 0; y < 4; y++) {
+        for (let x = 0; x < 4; x++) {
+          const v = (x + y) % 2 === 0 ? 255 : 20;
+          const idx = (y * 4 + x) * 4;
+          checker[idx] = v;
+          checker[idx + 1] = v;
+          checker[idx + 2] = v;
+          checker[idx + 3] = 255;
+        }
+      }
+      const anisoTex = new DataTexture(checker, 4, 4, RGBAFormat);
+      anisoTex.wrapS = RepeatWrapping;
+      anisoTex.wrapT = RepeatWrapping;
+      anisoTex.minFilter = LinearMipmapLinearFilter;
+      anisoTex.magFilter = LinearFilter;
+      anisoTex.generateMipmaps = true;
+      anisoTex.anisotropy = 16;
+      anisoTex.needsUpdate = true;
+
+      const nearestAnisoTex = new DataTexture(checker, 4, 4, RGBAFormat);
+      nearestAnisoTex.minFilter = NearestFilter;
+      nearestAnisoTex.magFilter = NearestFilter;
+      nearestAnisoTex.anisotropy = 16;
+      nearestAnisoTex.needsUpdate = true;
+
+      const anisoScene = new Scene();
+      anisoScene.add(new Mesh(new PlaneGeometry(2, 2), new MeshBasicMaterial({ map: anisoTex })));
+      const nearestPlane = new Mesh(
+        new PlaneGeometry(1, 1),
+        new MeshBasicMaterial({ map: nearestAnisoTex }),
+      );
+      nearestPlane.position.set(1.2, 0, 0);
+      anisoScene.add(nearestPlane);
+      renderer.setRenderTarget(rt1x);
+      await renderer.renderAsync(anisoScene, cam);
+      await renderer.waitForGPU();
+      const anisoPx = (await renderer.readRenderTargetPixelsAsync(
+        rt1x,
+        0,
+        0,
+        64,
+        64,
+      )) as Uint8Array;
+      expect(sampleRgba(anisoPx, 64, 32, 32)[0]).toBeGreaterThan(15);
+
+      rt1x.dispose();
+      rt4x.dispose();
+      rtDepthVis.dispose();
+    } finally {
+      await renderer.dispose();
+    }
+  });
+
+  it('Tier 1.18: GPU-instances onBeforeCompile InstancedMesh with USE_INSTANCING, instanceColor, aWind, alphaToCoverage, alpha-tested shadows, and zero-thrash visibility', {
+    timeout: 60000,
+  }, async () => {
+    const renderer = createDirectRenderer(64);
+    try {
+      await renderer.init();
+      renderer.shadowMap.enabled = true;
+
+      // Half-opaque (left u < 0.5), half-transparent (right u >= 0.5) alpha mask texture
+      const maskBytes = new Uint8Array(4 * 4 * 4);
+      for (let y = 0; y < 4; y++) {
+        for (let x = 0; x < 4; x++) {
+          const idx = (y * 4 + x) * 4;
+          maskBytes[idx] = 255;
+          maskBytes[idx + 1] = 255;
+          maskBytes[idx + 2] = 255;
+          maskBytes[idx + 3] = x < 2 ? 255 : 0;
+        }
+      }
+      const maskTex = new DataTexture(maskBytes, 4, 4, RGBAFormat);
+      maskTex.minFilter = NearestFilter;
+      maskTex.magFilter = NearestFilter;
+      maskTex.needsUpdate = true;
+
+      const scene = new Scene();
+      scene.background = new Color(0x000000);
+      const sun = new DirectionalLight(0xffffff, 2.5);
+      sun.position.set(0, 10, 0.01);
+      sun.castShadow = true;
+      sun.shadow.camera.left = -5;
+      sun.shadow.camera.right = 5;
+      sun.shadow.camera.top = 5;
+      sun.shadow.camera.bottom = -5;
+      sun.shadow.camera.near = 1;
+      sun.shadow.camera.far = 20;
+      scene.add(sun);
+      scene.add(sun.target);
+      scene.add(new AmbientLight(0x202020, 0.4));
+
+      // Floor receiving shadows at y = 0
+      const floor = new Mesh(
+        new PlaneGeometry(10, 10),
+        new MeshStandardMaterial({ color: 0xe0e0e0, roughness: 0.9 }),
+      );
+      floor.rotation.x = -Math.PI / 2;
+      floor.receiveShadow = true;
+      scene.add(floor);
+
+      // InstancedMesh with custom attribute aWind + onBeforeCompile reading instanceMatrix & aWind
+      const cardGeo = new PlaneGeometry(1.6, 1.6);
+      cardGeo.rotateX(-Math.PI / 2);
+      const windArr = new Float32Array(cardGeo.attributes.position?.count ?? 0).fill(1.0);
+      cardGeo.setAttribute('aWind', new BufferAttribute(windArr, 1));
+
+      const foliageMat = new MeshLambertMaterial({
+        color: 0xffffff,
+        map: maskTex,
+        alphaTest: 0.5,
+        side: DoubleSide,
+        alphaToCoverage: true,
+      });
+      foliageMat.onBeforeCompile = (sh) => {
+        sh.vertexShader = sh.vertexShader
+          .replace('#include <common>', '#include <common>\nattribute float aWind;')
+          .replace(
+            '#include <begin_vertex>',
+            `#include <begin_vertex>
+#ifdef USE_INSTANCING
+  float instSign = instanceMatrix[3].x >= 0.0 ? 0.0 : 0.0;
+  transformed.y += aWind * 0.1 + instSign;
+#endif`,
+          );
+      };
+
+      const inst = new InstancedMesh(cardGeo, foliageMat, 2);
+      const m0 = new Matrix4().makeTranslation(-1.5, 2.0, 0);
+      const m1 = new Matrix4().makeTranslation(1.5, 2.0, 0);
+      inst.setMatrixAt(0, m0);
+      inst.setMatrixAt(1, m1);
+      inst.setColorAt(0, new Color(1, 0.1, 0.1));
+      inst.setColorAt(1, new Color(0.1, 0.1, 1));
+      inst.instanceMatrix.needsUpdate = true;
+      if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+      inst.castShadow = true;
+      inst.customDepthMaterial = new MeshDepthMaterial({
+        depthPacking: RGBADepthPacking,
+        map: maskTex,
+        alphaTest: 0.5,
+        side: DoubleSide,
+      });
+      scene.add(inst);
+
+      // 4-BGL InstancedMesh on layer 0 for zero-thrash visibility test across secondary layer-1 passes
+      const fenceInst = new InstancedMesh(
+        new BoxGeometry(0.2, 0.2, 0.2),
+        new MeshStandardMaterial({ color: 0x88aa44 }),
+        8,
+      );
+      for (let i = 0; i < 8; i++) {
+        fenceInst.setMatrixAt(i, new Matrix4().makeTranslation(-3.5 + i * 0.25, 0.2, -3.5));
+      }
+      fenceInst.instanceMatrix.needsUpdate = true;
+      scene.add(fenceInst);
+
+      const topCam = new OrthographicCamera(-4, 4, 4, -4, 0.1, 20);
+      topCam.up.set(0, 0, -1);
+      topCam.position.set(0, 8, 0);
+      topCam.lookAt(0, 0, 0);
+
+      const rtMsaa = new RenderTarget(64, 64, { samples: 4 });
+      renderer.setRenderTarget(rtMsaa);
+      await renderer.renderAsync(scene, topCam);
+      await renderer.waitForGPU();
+      const px = (await renderer.readRenderTargetPixelsAsync(rtMsaa, 0, 0, 64, 64)) as Uint8Array;
+
+      // Left instance opaque half (x ≈ -1.9, z = 0 -> px x ≈ 17, y = 32) must be red (instanceColor 0)
+      const leftCard = sampleRgba(px, 64, 17, 32);
+      // Right instance opaque half (x ≈ +1.1, z = 0 -> px x ≈ 41, y = 32) must be blue (instanceColor 1)
+      const rightCard = sampleRgba(px, 64, 41, 32);
+      // Unoccluded floor at (x = 0, z = +2.5 -> px x = 32, y = 52) must be brightly lit gray
+      const litFloor = sampleRgba(px, 64, 32, 52);
+      expect(leftCard[0]).toBeGreaterThan(leftCard[2] + 40);
+      expect(rightCard[2]).toBeGreaterThan(rightCard[0] + 40);
+      expect(litFloor[0]).toBeGreaterThan(100);
+
+      // Verify alpha-tested shadow cast onto the floor by rendering from a side/low angle under the card
+      const sideCam = new PerspectiveCamera(50, 1, 0.1, 20);
+      sideCam.position.set(-1.5, 0.9, 2.2);
+      sideCam.lookAt(-1.5, 0, 0);
+      await renderer.renderAsync(scene, sideCam);
+      await renderer.waitForGPU();
+      const shadowPx = (await renderer.readRenderTargetPixelsAsync(
+        rtMsaa,
+        0,
+        0,
+        64,
+        64,
+      )) as Uint8Array;
+      // Floor directly under opaque half (x < -1.5, left of center) is shadowed; right of center (transparent half) is lit
+      const underOpaque = sampleRgba(shadowPx, 64, 24, 36);
+      const underTransparent = sampleRgba(shadowPx, 64, 42, 36);
+      expect(underTransparent[0]).toBeGreaterThan(underOpaque[0] + 35);
+
+      // Verify zero-thrash secondary layer-1 pass does not despawn layer-0 4-BGL InstancedMesh rows
+      const probeCam = new PerspectiveCamera(50, 1, 0.1, 20);
+      probeCam.layers.set(1);
+      probeCam.position.set(0, 3, 5);
+      probeCam.lookAt(0, 0, 0);
+      renderer.shadowMap.autoUpdate = false;
+      fenceInst.visible = false;
+      inst.visible = false;
+      renderer.render(scene, probeCam);
+      const probeSync = renderer.inspectDirectKernel().lastSync;
+      expect(probeSync?.removed ?? 0).toBe(0);
+
+      // Restore visibility on main pass: zero row churn
+      renderer.shadowMap.autoUpdate = true;
+      fenceInst.visible = true;
+      inst.visible = true;
+      renderer.render(scene, topCam);
+      const restoredSync = renderer.inspectDirectKernel().lastSync;
+      expect(restoredSync?.upserts ?? 0).toBe(0);
+
+      rtMsaa.dispose();
     } finally {
       await renderer.dispose();
     }

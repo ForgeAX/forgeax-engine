@@ -81,8 +81,8 @@ import {
   CLOTH_FEATURE,
   Cloth,
   deformationResource,
-  SOFT_BODY_FEATURE,
-  SoftBody,
+  FLESH_FEATURE,
+  Flesh,
 } from './deformation/component';
 import { meshSlotBindingDeps } from './entity-materials';
 import {
@@ -2845,15 +2845,15 @@ function resolveRenderableGeometry(
   const morph = cpuMesh === undefined ? undefined : morphSnapshotFor(cpuMesh, read.morphWeights);
   const surface = read.layout?.cloth
     ? scope.world.get(read.entity, Cloth)
-    : read.layout?.softBody
-      ? scope.world.get(read.entity, SoftBody)
+    : read.layout?.flesh
+      ? scope.world.get(read.entity, Flesh)
       : undefined;
   const controlPose =
     surface?.ok &&
     surface.value.poseRevision === runtimeAssets(scope.world.assets).revisionOf(surface.value.asset)
       ? read.layout?.cloth
         ? scope.worldInternal._getArrayView(read.entity, Cloth, 'positions')
-        : scope.worldInternal._getArrayView(read.entity, SoftBody, 'positions')
+        : scope.worldInternal._getArrayView(read.entity, Flesh, 'positions')
       : undefined;
   const localAabb = controlPose?.length
     ? new Float32Array(box3.fromPositions(box3.create(), controlPose))
@@ -3043,10 +3043,10 @@ function composeRenderable(
     ? scope.world.get(read.entity, GpuMeshVertexSource)
     : undefined;
   return {
-    ...(read.layout?.cloth || read.layout?.softBody
+    ...(read.layout?.cloth || read.layout?.flesh
       ? {
           gpuVertexSource: {
-            feature: read.layout.cloth ? CLOTH_FEATURE : SOFT_BODY_FEATURE,
+            feature: read.layout.cloth ? CLOTH_FEATURE : FLESH_FEATURE,
             resource: deformationResource(scope.world.identity, read.entity),
           },
         }
@@ -3171,7 +3171,7 @@ function renderableAttachments(
       scope,
       pointsLines !== undefined ||
         read.layout?.cloth === true ||
-        read.layout?.softBody === true ||
+        read.layout?.flesh === true ||
         read.layout?.gpuVertex === true,
       materials,
       submeshMaterials,

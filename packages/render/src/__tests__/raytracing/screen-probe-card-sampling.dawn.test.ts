@@ -156,6 +156,8 @@ it.skipIf(process.env.FORGEAX_WEBGPU_NODE !== 'wgpu-native')(
       }
       const resources: Record<string, ScreenProbeResource> = {
         tlas: acceleration.tlas,
+        alphaMeta: acceleration.alphaMeta,
+        alphaAtlas: acceleration.alphaAtlas,
         traversalInstances: { buffer: acceleration.traversalInstances },
         faceNormals: { buffer: acceleration.faceNormals },
         cards: { buffer: cards },
@@ -593,6 +595,8 @@ it.skipIf(process.env.FORGEAX_WEBGPU_NODE !== 'wgpu-native')(
         Record<IrradianceFieldKernelInput, TextureView | Tlas | { readonly buffer: Buffer }>
       > = {
         tlas: acceleration.tlas,
+        alphaMeta: acceleration.alphaMeta,
+        alphaAtlas: acceleration.alphaAtlas,
         traversalInstances: { buffer: acceleration.traversalInstances },
         faceNormals: { buffer: acceleration.faceNormals },
         cards: { buffer: cards },

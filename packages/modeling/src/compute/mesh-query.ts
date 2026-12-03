@@ -466,15 +466,6 @@ export class PrimitiveGrid {
     return x + this.dims[0] * (y + this.dims[1] * z);
   }
 
-  /** Corner point indices of primitive t. */
-  primitive(t: number): [number, number, number] {
-    return [
-      this.corners[t * 3] as number,
-      this.corners[t * 3 + 1] as number,
-      this.corners[t * 3 + 2] as number,
-    ];
-  }
-
   private distance2(t: number, px: number, py: number, pz: number, out: Float64Array): number {
     const pts = this.points;
     const a = (this.corners[t * 3] as number) * 3;
@@ -495,32 +486,6 @@ export class PrimitiveGrid {
       );
     }
     return packedTriangleDistance2(pts, a, b, c, px, py, pz, out);
-  }
-
-  /** Primitives in the cells that the box around p with half-size `radius` overlaps, ascending. */
-  near(p: Tuple3, radius: number): number[] {
-    if (this.count === 0) return [];
-    this.query++;
-    const query = this.query;
-    const lo = AXES.map((d) =>
-      this.clampCell(d, Math.floor((p[d] - radius - this.min[d]) / this.cell)),
-    ) as Tuple3;
-    const hi = AXES.map((d) =>
-      this.clampCell(d, Math.floor((p[d] + radius - this.min[d]) / this.cell)),
-    ) as Tuple3;
-    const out: number[] = [];
-    for (let z = lo[2]; z <= hi[2]; z++) {
-      for (let y = lo[1]; y <= hi[1]; y++) {
-        for (let x = lo[0]; x <= hi[0]; x++) {
-          for (const t of this.cells.get(this.key(x, y, z)) ?? []) {
-            if (this.mark[t] === query) continue;
-            this.mark[t] = query;
-            out.push(t);
-          }
-        }
-      }
-    }
-    return out.sort((a, b) => a - b);
   }
 
   /**
@@ -596,42 +561,6 @@ export class PrimitiveGrid {
       index: bestT,
     };
   }
-}
-
-/**
- * Parameter t in [0, 1] where segment ab crosses triangle pqr (Moller-Trumbore), or
- * undefined when it misses or runs parallel to it.
- */
-export function segmentTriangle(
-  a: Tuple3,
-  b: Tuple3,
-  p: Tuple3,
-  q: Tuple3,
-  r: Tuple3,
-): number | undefined {
-  const d: Tuple3 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-  const e1: Tuple3 = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
-  const e2: Tuple3 = [r[0] - p[0], r[1] - p[1], r[2] - p[2]];
-  const h: Tuple3 = [
-    d[1] * e2[2] - d[2] * e2[1],
-    d[2] * e2[0] - d[0] * e2[2],
-    d[0] * e2[1] - d[1] * e2[0],
-  ];
-  const det = e1[0] * h[0] + e1[1] * h[1] + e1[2] * h[2];
-  if (det === 0) return undefined;
-  const inv = 1 / det;
-  const s: Tuple3 = [a[0] - p[0], a[1] - p[1], a[2] - p[2]];
-  const u = (s[0] * h[0] + s[1] * h[1] + s[2] * h[2]) * inv;
-  if (u < 0 || u > 1) return undefined;
-  const k: Tuple3 = [
-    s[1] * e1[2] - s[2] * e1[1],
-    s[2] * e1[0] - s[0] * e1[2],
-    s[0] * e1[1] - s[1] * e1[0],
-  ];
-  const v = (d[0] * k[0] + d[1] * k[1] + d[2] * k[2]) * inv;
-  if (v < 0 || u + v > 1) return undefined;
-  const t = (e2[0] * k[0] + e2[1] * k[1] + e2[2] * k[2]) * inv;
-  return t >= 0 && t <= 1 ? t : undefined;
 }
 
 /** Both the distance and area streams enumerate each vertex once, then four sites per triangle. */
@@ -979,94 +908,4 @@ class PseudoNormals {
 function unit(a: Tuple3): Tuple3 {
   const l = Math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
   return l > 0 ? [a[0] / l, a[1] / l, a[2] / l] : [0, 0, 0];
-}
-
-/** Signed volume of a closed triangle soup with outward orientation. */
-export function soupVolume(points: Float64Array, corners: Int32Array): number {
-  let volume = 0;
-  for (let t = 0; t < corners.length / 3; t++) {
-    const a = (corners[t * 3] as number) * 3;
-    const b = (corners[t * 3 + 1] as number) * 3;
-    const c = (corners[t * 3 + 2] as number) * 3;
-    const ax = points[a] as number;
-    const ay = points[a + 1] as number;
-    const az = points[a + 2] as number;
-    const bx = points[b] as number;
-    const by = points[b + 1] as number;
-    const bz = points[b + 2] as number;
-    const cx = points[c] as number;
-    const cy = points[c + 1] as number;
-    const cz = points[c + 2] as number;
-    volume += (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)) / 6;
-  }
-  return volume;
-}
-
-/**
- * Solve the symmetric system A x = b (n x n, row-major) in the least-squares sense
- * with a truncated eigen-decomposition (cyclic Jacobi): eigenvalues below
- * `relativeCutoff` times the largest are dropped, so rank-deficient systems return
- * the minimum-norm solution. Returns the solution and the rank kept.
- */
-export function solveSymmetric(
-  n: number,
-  matrix: ArrayLike<number>,
-  rhs: ArrayLike<number>,
-  relativeCutoff: number,
-): { readonly x: number[]; readonly rank: number } {
-  const a = Array.from(matrix, (v) => v as number);
-  const v: number[] = new Array(n * n).fill(0);
-  for (let i = 0; i < n; i++) v[i * n + i] = 1;
-  for (let sweep = 0; sweep < 64; sweep++) {
-    let off = 0;
-    let diag = 0;
-    for (let p = 0; p < n; p++) {
-      diag += Math.abs(a[p * n + p] as number);
-      for (let q = p + 1; q < n; q++) off += Math.abs(a[p * n + q] as number);
-    }
-    if (off <= 1e-15 * diag || off < 1e-300) break;
-    for (let p = 0; p < n; p++) {
-      for (let q = p + 1; q < n; q++) {
-        const apq = a[p * n + q] as number;
-        if (Math.abs(apq) < 1e-300) continue;
-        const theta = ((a[q * n + q] as number) - (a[p * n + p] as number)) / (2 * apq);
-        const t = Math.sign(theta || 1) / (Math.abs(theta) + Math.sqrt(theta * theta + 1));
-        const c = 1 / Math.sqrt(t * t + 1);
-        const s = t * c;
-        for (let k = 0; k < n; k++) {
-          const akp = a[k * n + p] as number;
-          const akq = a[k * n + q] as number;
-          a[k * n + p] = c * akp - s * akq;
-          a[k * n + q] = s * akp + c * akq;
-        }
-        for (let k = 0; k < n; k++) {
-          const apk = a[p * n + k] as number;
-          const aqk = a[q * n + k] as number;
-          a[p * n + k] = c * apk - s * aqk;
-          a[q * n + k] = s * apk + c * aqk;
-        }
-        for (let k = 0; k < n; k++) {
-          const vkp = v[k * n + p] as number;
-          const vkq = v[k * n + q] as number;
-          v[k * n + p] = c * vkp - s * vkq;
-          v[k * n + q] = s * vkp + c * vkq;
-        }
-      }
-    }
-  }
-  let largest = 0;
-  for (let k = 0; k < n; k++) largest = Math.max(largest, Math.abs(a[k * n + k] as number));
-  const cutoff = largest * relativeCutoff;
-  const x: number[] = new Array(n).fill(0);
-  let rank = 0;
-  for (let k = 0; k < n; k++) {
-    const lambda = a[k * n + k] as number;
-    if (Math.abs(lambda) <= cutoff || lambda === 0) continue;
-    rank++;
-    let proj = 0;
-    for (let i = 0; i < n; i++) proj += (v[i * n + k] as number) * (rhs[i] as number);
-    const coefficient = proj / lambda;
-    for (let i = 0; i < n; i++) x[i] = (x[i] as number) + coefficient * (v[i * n + k] as number);
-  }
-  return { x, rank };
 }

@@ -226,3 +226,275 @@ pub fn atan2(y: f64, x: f64) -> f64 {
 pub fn hypot3(x: f64, y: f64, z: f64) -> f64 {
     (x * x + y * y + z * z).sqrt()
 }
+
+#[inline]
+pub fn hypot2(x: f64, y: f64) -> f64 {
+    (x * x + y * y).sqrt()
+}
+
+/// Deterministic arccosine in `[-1, 1]` via IEEE `sqrt` + fdlibm `atan2`.
+pub fn acos(x: f64) -> f64 {
+    if !(x >= -1.0 && x <= 1.0) {
+        return f64::NAN;
+    }
+    2.0 * atan2((1.0 - x).sqrt(), (1.0 + x).sqrt())
+}
+
+const LN2_HI: f64 = 6.9314718036912382e-1;
+const LN2_LO: f64 = 1.9082149292705877e-10;
+const LG1: f64 = 6.666666666666735e-1;
+const LG2: f64 = 3.999999999940942e-1;
+const LG3: f64 = 2.857142874366239e-1;
+const LG4: f64 = 2.222219843214978e-1;
+const LG5: f64 = 1.818357216161805e-1;
+const LG6: f64 = 1.5313837699209373e-1;
+const LG7: f64 = 1.4798198605116586e-1;
+const INV_LN2: f64 = std::f64::consts::LOG2_E;
+const O_THRESHOLD: f64 = 7.09782712893384e2;
+const U_THRESHOLD: f64 = -7.451332191019411e2;
+const EP1: f64 = 1.6666666666666019e-1;
+const EP2: f64 = -2.7777777777015593e-3;
+const EP3: f64 = 6.613756321437934e-5;
+const EP4: f64 = -1.6533902205465252e-6;
+const EP5: f64 = 4.1381367970572385e-8;
+const TWO_54: f64 = 18014398509481984.0;
+
+#[inline]
+fn pow2(k: i32) -> f64 {
+    f64::from_bits(((k + 1023) as u64) << 52)
+}
+
+/// Deterministic natural logarithm (FreeBSD msun/fdlibm port).
+pub fn log(input: f64) -> f64 {
+    let mut x = input;
+    if x.is_nan() || x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if x == f64::INFINITY {
+        return x;
+    }
+    let mut k: i32 = 0;
+    if x < 2.2250738585072014e-308 {
+        k -= 54;
+        x *= TWO_54;
+    }
+    let bits = x.to_bits();
+    let hi = (bits >> 32) as u32;
+    k += ((hi >> 20) as i32) - 1023;
+    let mut f = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+    if f > std::f64::consts::SQRT_2 {
+        f *= 0.5;
+        k += 1;
+    }
+    f -= 1.0;
+    let s = f / (2.0 + f);
+    let z = s * s;
+    let w = z * z;
+    let r = z * (LG1 + w * (LG3 + w * (LG5 + w * LG7)))
+        + w * (LG2 + w * (LG4 + w * LG6));
+    let hfsq = 0.5 * f * f;
+    if k == 0 {
+        return f - (hfsq - s * (hfsq + r));
+    }
+    let kf = k as f64;
+    kf * LN2_HI - (hfsq - (s * (hfsq + r) + kf * LN2_LO) - f)
+}
+
+/// Deterministic `e^x` (FreeBSD msun/fdlibm port).
+pub fn exp(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    if x > O_THRESHOLD {
+        return f64::INFINITY;
+    }
+    if x < U_THRESHOLD {
+        return 0.0;
+    }
+    let mut hi = x;
+    let mut lo = 0.0;
+    let mut k: i32 = 0;
+    let ax = x.abs();
+    if ax > 0.5 * std::f64::consts::LN_2 {
+        k = if ax < 1.5 * std::f64::consts::LN_2 {
+            if x > 0.0 {
+                1
+            } else {
+                -1
+            }
+        } else {
+            (INV_LN2 * x + if x < 0.0 { -0.5 } else { 0.5 }).trunc() as i32
+        };
+        let kf = k as f64;
+        hi = x - kf * LN2_HI;
+        lo = kf * LN2_LO;
+    } else if ax < 3.725290298461914e-9 {
+        return 1.0 + x;
+    }
+    let r = hi - lo;
+    let t = r * r;
+    let c = r - t * (EP1 + t * (EP2 + t * (EP3 + t * (EP4 + t * EP5))));
+    if k == 0 {
+        return 1.0 - ((r * c) / (c - 2.0) - r);
+    }
+    let y = 1.0 - (lo - (r * c) / (2.0 - c) - hi);
+    let half = k / 2;
+    y * pow2(half) * pow2(k - half)
+}
+
+/// Deterministic `tan(x)` as `sin(x) / cos(x)`.
+#[inline]
+pub fn tan(x: f64) -> f64 {
+    sin(x) / cos(x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ordered_bits(x: f64) -> i64 {
+        let b = x.to_bits() as i64;
+        if b < 0 {
+            -(b & 0x7fff_ffff_ffff_ffff)
+        } else {
+            b
+        }
+    }
+
+    fn ulps(a: f64, b: f64) -> u64 {
+        ordered_bits(a).abs_diff(ordered_bits(b))
+    }
+
+    #[test]
+    fn hypot2_matches_ieee_sqrt_sum_sq() {
+        assert_eq!(hypot2(3.0, 4.0), 5.0);
+        assert_eq!(hypot2(0.0, 0.0), 0.0);
+        assert_eq!(hypot2(-0.0, -0.0), 0.0);
+        assert!(hypot2(f64::NAN, 1.0).is_nan());
+        assert_eq!(hypot2(f64::INFINITY, 1.0), f64::INFINITY);
+        assert_eq!(hypot2(1.0, f64::NEG_INFINITY), f64::INFINITY);
+    }
+
+    #[test]
+    fn acos_stays_within_4_ulps_across_domain() {
+        let mut worst = 0u64;
+        let mut xs = vec![
+            -1.0,
+            1.0,
+            0.0,
+            -0.0,
+            0.5,
+            -0.5,
+            1.0 - f64::EPSILON,
+            -1.0 + f64::EPSILON,
+            1e-300,
+        ];
+        for k in 0..=20_000 {
+            xs.push(-1.0 + (2.0 * (k as f64)) / 20_000.0);
+        }
+        for k in 1..=200 {
+            let d = (k as f64) * 1e-9;
+            xs.push(1.0 - d);
+            xs.push(-1.0 + d);
+        }
+        for x in xs {
+            worst = worst.max(ulps(acos(x), x.acos()));
+        }
+        assert!(worst <= 4, "worst acos ULP error was {worst}");
+    }
+
+    #[test]
+    fn acos_special_values_and_pinned_bits() {
+        assert_eq!(acos(1.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(acos(-1.0).to_bits(), std::f64::consts::PI.to_bits());
+        assert!(acos(1.0000001).is_nan());
+        assert!(acos(-2.0).is_nan());
+        assert!(acos(f64::INFINITY).is_nan());
+        assert!(acos(f64::NEG_INFINITY).is_nan());
+        assert!(acos(f64::NAN).is_nan());
+        // Exact bits pinned against dmath-acos.unit.test.ts
+        assert_eq!(acos(0.3).to_bits(), 1.266103672779499_f64.to_bits());
+        assert_eq!(acos(-0.75).to_bits(), 2.4188584057763776_f64.to_bits());
+    }
+
+    #[test]
+    fn log_and_exp_within_2_ulps_over_wide_range() {
+        let mut worst_log = 0u64;
+        let mut worst_exp = 0u64;
+        for i in 1..=4000 {
+            let x = (i as f64) / 40.0;
+            worst_log = worst_log.max(ulps(log(x), x.ln()));
+            let y = ((i - 2000) as f64) / 50.0;
+            worst_exp = worst_exp.max(ulps(exp(y), y.exp()));
+        }
+        for x in [
+            1e-300,
+            f64::MIN_POSITIVE * 0.5, // subnormal
+            5e-324,                  // smallest subnormal
+            1e-12,
+            0.5,
+            1.0,
+            2.0,
+            std::f64::consts::E,
+            1e12,
+            1e300,
+        ] {
+            let err = ulps(log(x), x.ln());
+            assert!(err <= 2, "log({x}) differed by {err} ulps");
+        }
+        for y in [-700.0, -1e-9, 1e-9, 0.34, 1.0, 10.0, 700.0] {
+            let err = ulps(exp(y), y.exp());
+            assert!(err <= 2, "exp({y}) differed by {err} ulps");
+        }
+        assert!(worst_log <= 2, "worst log ULP error was {worst_log}");
+        assert!(worst_exp <= 2, "worst exp ULP error was {worst_exp}");
+    }
+
+    #[test]
+    fn log_and_exp_special_values_roundtrip_and_pinned_bits() {
+        assert_eq!(log(1.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(log(0.0), f64::NEG_INFINITY);
+        assert_eq!(log(-0.0), f64::NEG_INFINITY);
+        assert!(log(-1.0).is_nan());
+        assert!(log(f64::NAN).is_nan());
+        assert_eq!(log(f64::INFINITY), f64::INFINITY);
+        assert!(log(f64::NEG_INFINITY).is_nan());
+
+        assert_eq!(exp(0.0).to_bits(), 1.0_f64.to_bits());
+        assert_eq!(exp(-0.0).to_bits(), 1.0_f64.to_bits());
+        assert_eq!(exp(710.0), f64::INFINITY);
+        assert_eq!(exp(f64::INFINITY), f64::INFINITY);
+        assert_eq!(exp(-800.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(exp(f64::NEG_INFINITY).to_bits(), 0.0_f64.to_bits());
+        assert!(exp(f64::NAN).is_nan());
+        // Subnormal output near U_THRESHOLD
+        let tiny = exp(-740.0);
+        assert!(tiny > 0.0 && tiny < f64::MIN_POSITIVE);
+
+        for x in [0.01, 0.7, 3.0, 250.0] {
+            let err = ulps(exp(log(x)), x);
+            assert!(err <= 4, "exp(log({x})) differed by {err} ulps");
+        }
+
+        // Exact bits pinned against dmath-explog.unit.test.ts
+        assert_eq!(log(10.0).to_bits(), 2.302585092994046_f64.to_bits());
+        assert_eq!(exp(1.0).to_bits(), 2.7182818284590455_f64.to_bits());
+        assert_eq!(log(0.3).to_bits(), (-1.2039728043259361_f64).to_bits());
+        assert_eq!(exp(-2.5).to_bits(), 0.0820849986238988_f64.to_bits());
+    }
+
+    #[test]
+    fn tan_matches_sin_over_cos_and_host() {
+        for x in [-1.2, -0.3, 0.0, 0.4, 0.785398163397448, 1.3] {
+            assert_eq!(tan(x).to_bits(), (sin(x) / cos(x)).to_bits());
+            let err = ulps(tan(x), x.tan());
+            assert!(err <= 8, "tan({x}) differed by {err} ulps");
+        }
+        assert!(tan(f64::NAN).is_nan());
+        assert!(tan(f64::INFINITY).is_nan());
+        assert!(tan(f64::NEG_INFINITY).is_nan());
+    }
+}

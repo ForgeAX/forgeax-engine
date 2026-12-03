@@ -16,6 +16,7 @@ import {
   type KernelRenderFeature,
   type KernelStandardCameraInput,
   type KernelStandardCustomDraw,
+  type KernelStandardCustomShadowDraw,
   type KernelStandardFogInput,
   type KernelStandardPipelineFrame,
   KernelStandardSceneRenderer,
@@ -973,12 +974,50 @@ export class ThreeDirectKernelHost {
 
   private readonly customOpaqueScratch: KernelStandardCustomDraw[] = [];
   private readonly customTransparentScratch: KernelStandardCustomDraw[] = [];
+  private readonly customShadowScratch: KernelStandardCustomShadowDraw[] = [];
   private readonly customTransparentPairs: { order: number; draw: KernelStandardCustomDraw }[] = [];
   private readonly customAmbientScratch: [number, number, number] = [0.25, 0.27, 0.3];
   private readonly customDrawsOut: {
     opaque: readonly KernelStandardCustomDraw[];
     transparent: readonly KernelStandardCustomDraw[];
-  } = { opaque: [], transparent: [] };
+    shadow: readonly KernelStandardCustomShadowDraw[];
+  } = { opaque: [], transparent: [], shadow: [] };
+
+  private pushTransparentDrawPair(
+    pairCount: number,
+    order: number,
+    draw: KernelStandardCustomDraw,
+  ): number {
+    const pairs = this.customTransparentPairs;
+    let pair = pairs[pairCount];
+    if (pair === undefined) {
+      pair = { order, draw };
+      pairs[pairCount] = pair;
+    } else {
+      pair.order = order;
+      pair.draw = draw;
+    }
+    return pairCount + 1;
+  }
+
+  private finalizeCustomDrawLists(pairCount: number, hasNonZeroOpaqueOrder: boolean): void {
+    const opaque = this.customOpaqueScratch;
+    const transparent = this.customTransparentScratch;
+    const pairs = this.customTransparentPairs;
+    if (hasNonZeroOpaqueOrder && opaque.length > 1) {
+      opaque.sort((a, b) => (a.renderOrder ?? 0) - (b.renderOrder ?? 0));
+    }
+    if (pairCount > 0) {
+      pairs.length = pairCount;
+      if (pairCount > 1) pairs.sort((a, b) => a.order - b.order);
+      for (let i = 0; i < pairCount; i++) {
+        transparent.push((pairs[i] as { order: number; draw: KernelStandardCustomDraw }).draw);
+      }
+    }
+    this.customDrawsOut.opaque = opaque;
+    this.customDrawsOut.transparent = transparent;
+    this.customDrawsOut.shadow = this.customShadowScratch;
+  }
 
   private buildCustomDrawsForSync(
     sync: DirectSceneSyncOutput,
@@ -987,6 +1026,7 @@ export class ThreeDirectKernelHost {
     height: number,
     activeColorFormats: readonly GPUTextureFormat[],
     hasDepth: boolean,
+    includeShadows: boolean,
     shadowAtlas?: KernelStandardShadowAtlasState,
     fog?: KernelStandardFogInput,
     envCube?: {
@@ -997,19 +1037,19 @@ export class ThreeDirectKernelHost {
   ): {
     readonly opaque: readonly KernelStandardCustomDraw[];
     readonly transparent: readonly KernelStandardCustomDraw[];
+    readonly shadow: readonly KernelStandardCustomShadowDraw[];
   } {
     const bridge = this.glslBridge;
     const opaque = this.customOpaqueScratch;
     const transparent = this.customTransparentScratch;
+    const shadow = this.customShadowScratch;
     opaque.length = 0;
     transparent.length = 0;
+    shadow.length = 0;
     if (bridge === undefined || sync.customGlslDraws.length === 0) {
-      this.customDrawsOut.opaque = opaque;
-      this.customDrawsOut.transparent = transparent;
+      this.finalizeCustomDrawLists(0, false);
       return this.customDrawsOut;
     }
-    const pairs = this.customTransparentPairs;
-    let pairCount = 0;
     const sky = sync.skylight;
     const skyIntensity = sky.intensity ?? 1;
     const ambientRgb = this.customAmbientScratch;
@@ -1017,9 +1057,27 @@ export class ThreeDirectKernelHost {
     ambientRgb[1] = Math.max(0.15, sky.skyColor[1] * skyIntensity);
     ambientRgb[2] = Math.max(0.15, sky.skyColor[2] * skyIntensity);
     bridge.setSceneLighting(sync.lights, sky, camera, 1.0, shadowAtlas, fog, envCube);
+    let pairCount = 0;
     let hasNonZeroOpaqueOrder = false;
     for (let i = 0; i < sync.customGlslDraws.length; i++) {
       const cand = sync.customGlslDraws[i] as DirectSceneSyncOutput['customGlslDraws'][number];
+      const instanced =
+        cand.instancedMesh !== undefined
+          ? bridge.ensureInstancedBuffer(cand.instancedMesh)
+          : undefined;
+      if (cand.instancedMesh !== undefined && instanced === undefined) continue;
+      if (cand.castCustomShadow === true && includeShadows) {
+        const shDraw = bridge.buildCustomShadowDraw(
+          cand.mesh as Mesh,
+          cand.material,
+          cand.meshEntry,
+          cand.submeshIndex,
+          cand.worldMatrix,
+          cand.customLayout,
+          instanced,
+        );
+        if (shDraw !== undefined) shadow.push(shDraw);
+      }
       if (!cand.mesh.layers.test(camera.layers)) continue;
       const draw = bridge.buildCustomMeshDraw(
         cand.material,
@@ -1034,37 +1092,19 @@ export class ThreeDirectKernelHost {
         ambientRgb,
         cand.pointsMesh,
         cand.customLayout,
+        instanced,
       );
       if (draw === undefined) continue;
       const order = cand.mesh.renderOrder ?? 0;
       (draw as { renderOrder?: number }).renderOrder = order;
       if (cand.transparent) {
-        let pair = pairs[pairCount];
-        if (pair === undefined) {
-          pair = { order, draw };
-          pairs[pairCount] = pair;
-        } else {
-          pair.order = order;
-          pair.draw = draw;
-        }
-        pairCount++;
+        pairCount = this.pushTransparentDrawPair(pairCount, order, draw);
       } else {
         if (order !== 0) hasNonZeroOpaqueOrder = true;
         opaque.push(draw);
       }
     }
-    if (hasNonZeroOpaqueOrder && opaque.length > 1) {
-      opaque.sort((a, b) => (a.renderOrder ?? 0) - (b.renderOrder ?? 0));
-    }
-    if (pairCount > 0) {
-      pairs.length = pairCount;
-      if (pairCount > 1) pairs.sort((a, b) => a.order - b.order);
-      for (let i = 0; i < pairCount; i++) {
-        transparent.push((pairs[i] as { order: number; draw: KernelStandardCustomDraw }).draw);
-      }
-    }
-    this.customDrawsOut.opaque = opaque;
-    this.customDrawsOut.transparent = transparent;
+    this.finalizeCustomDrawLists(pairCount, hasNonZeroOpaqueOrder);
     return this.customDrawsOut;
   }
 
@@ -1179,6 +1219,7 @@ export class ThreeDirectKernelHost {
       }
     | undefined {
     if (options.renderTarget === null && this.headless) return undefined;
+    if (options.renderTarget !== null && options.renderTarget.samples > 1) return undefined;
     const rtEntry =
       options.renderTarget !== null
         ? this.ensureRenderTargetTexture(options.renderTarget)
@@ -1281,6 +1322,46 @@ export class ThreeDirectKernelHost {
     return summary;
   }
 
+  private buildExternalSceneFrameInput(
+    target: ReturnType<ThreeDirectKernelHost['resolveFrameOutputTargets']>,
+    finalCamInput: KernelStandardCameraInput,
+    sync: DirectSceneSyncOutput,
+    fogInput: KernelStandardFogInput | undefined,
+    backgroundTextureId: TextureId | undefined,
+    envFields: ReturnType<ThreeDirectKernelHost['resolveEnvironmentCube']>,
+    customDraws: ReturnType<ThreeDirectKernelHost['buildCustomDrawsForSync']>,
+    options: DirectKernelRenderOptions,
+  ) {
+    const outputFields = this.buildOutputTargetFields(target, options.activeCubeFace);
+    return {
+      width: target.width,
+      height: target.height,
+      camera: finalCamInput,
+      skylight: sync.skylight,
+      ...(fogInput === undefined ? {} : { fog: fogInput }),
+      ...(backgroundTextureId === undefined ? {} : { backgroundTextureId }),
+      ...envFields,
+      ...(sync.skipScene4BglDraw ? { skipScene4BglDraw: true } : {}),
+      lights: sync.lights,
+      hasTransparent: sync.hasTransparent,
+      skinnedObjectCount: sync.skinnedObjectCount,
+      shadowCastersRevision: sync.shadowCastersRevision,
+      ...(options.shadowMapAutoUpdate === false ? { skipShadowRender: true } : {}),
+      ...(sync.overrideMode === undefined ? {} : { overrideMode: sync.overrideMode }),
+      ...(customDraws.opaque.length === 0 ? {} : { customOpaqueDraws: customDraws.opaque }),
+      ...(customDraws.transparent.length === 0
+        ? {}
+        : { customTransparentDraws: customDraws.transparent }),
+      ...(customDraws.shadow.length === 0 ? {} : { customShadowDraws: customDraws.shadow }),
+      fallbackDraws: sync.fallbackDraws,
+      ...outputFields,
+      ...(options.readbackTicketId === undefined
+        ? {}
+        : { readbackTicketId: options.readbackTicketId }),
+      userData: options.userData,
+    };
+  }
+
   render(
     scene: Object3D,
     camera: Camera,
@@ -1308,7 +1389,7 @@ export class ThreeDirectKernelHost {
       clippingPlane: options.clippingPlane,
       toneMapping: options.toneMapping,
       toneMappingExposure: options.toneMappingExposure,
-      sampleCount: options.sampleCount,
+      sampleCount: target.rtEntry?.isCube === true ? 1 : options.sampleCount,
       ao: options.ao,
       bloom: options.bloom,
       fxaa: options.fxaa,
@@ -1339,6 +1420,7 @@ export class ThreeDirectKernelHost {
         ? renderer.prepareShadowAtlas(finalCamInput, sync.lights)
         : undefined;
     // standard-forward-opaque always attaches a depth32float depth buffer (external or transient).
+    const includeCustomShadows = options.shadowMapEnabled && options.shadowMapAutoUpdate !== false;
     const customDraws = this.buildCustomDrawsForSync(
       sync,
       camera,
@@ -1346,6 +1428,7 @@ export class ThreeDirectKernelHost {
       target.height,
       target.activeColorFormats,
       true,
+      includeCustomShadows,
       shadowAtlas,
       fogInput,
       envFields,
@@ -1364,34 +1447,18 @@ export class ThreeDirectKernelHost {
       target.rtEntry !== undefined ? undefined : options.volumetricFog,
     );
 
-    const outputFields = this.buildOutputTargetFields(target, options.activeCubeFace);
-
-    const submitRes = renderer.renderExternalSceneFrame({
-      width: target.width,
-      height: target.height,
-      camera: finalCamInput,
-      skylight: sync.skylight,
-      ...(fogInput === undefined ? {} : { fog: fogInput }),
-      ...(backgroundTextureId === undefined ? {} : { backgroundTextureId }),
-      ...envFields,
-      ...(sync.skipScene4BglDraw ? { skipScene4BglDraw: true } : {}),
-      lights: sync.lights,
-      hasTransparent: sync.hasTransparent,
-      skinnedObjectCount: sync.skinnedObjectCount,
-      shadowCastersRevision: sync.shadowCastersRevision,
-      ...(options.shadowMapAutoUpdate === false ? { skipShadowRender: true } : {}),
-      ...(sync.overrideMode === undefined ? {} : { overrideMode: sync.overrideMode }),
-      ...(customDraws.opaque.length === 0 ? {} : { customOpaqueDraws: customDraws.opaque }),
-      ...(customDraws.transparent.length === 0
-        ? {}
-        : { customTransparentDraws: customDraws.transparent }),
-      fallbackDraws: sync.fallbackDraws,
-      ...outputFields,
-      ...(options.readbackTicketId === undefined
-        ? {}
-        : { readbackTicketId: options.readbackTicketId }),
-      userData: options.userData,
-    });
+    const submitRes = renderer.renderExternalSceneFrame(
+      this.buildExternalSceneFrameInput(
+        target,
+        finalCamInput,
+        sync,
+        fogInput,
+        backgroundTextureId,
+        envFields,
+        customDraws,
+        options,
+      ),
+    );
     if (!submitRes.ok) throw submitRes.error;
 
     this.lastSyncStats = sync.stats;

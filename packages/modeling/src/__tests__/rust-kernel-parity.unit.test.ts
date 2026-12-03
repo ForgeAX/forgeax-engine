@@ -101,10 +101,21 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
         const facesAfterLayer = m.editMesh.faceCount;
         expect(facesAfterLayer).toBeGreaterThan(6);
 
-        // Run a Phase-2 TS op (bakeGroups) seamlessly on top of a Rust session
+        // bakeGroups, bounds, and inspect stay natively on Rust without TS sync roundtrips
         m.bakeGroups({ parts: [{ tag: 'part' }] });
-        expect(m.store.backend).toBe('ts');
+        expect(m.store.backend).toBe('rust');
+        expect(m.bounds(sel.all()).ok).toBe(true);
+        expect(m.store.backend).toBe('rust');
+        expect(m.inspect().faces).toBe(facesAfterLayer);
+        expect(m.store.backend).toBe('rust');
+
+        // Phase 2A queries (meshQuality, validate, auditVisibility, seamVisibility, toMesh)
+        // stay natively on Rust without demoting session authority.
+        const quality = m.meshQuality();
+        expect(quality.ok).toBe(true);
+        expect(m.store.backend).toBe('rust');
         const facesAfterTri = m.editMesh.faceCount;
+        expect(m.store.backend).toBe('ts');
         expect(facesAfterTri).toBe(facesAfterLayer);
 
         // Run subdivide (Rust WASM via tsSubdivideBackend) and then a Rust-authority op

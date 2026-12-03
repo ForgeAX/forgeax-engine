@@ -88,55 +88,7 @@ export function inspectWaterRenderCapabilities(inspection: RenderInspection) {
     }
     return false;
   };
-  const inspectSurfacePasses = () => {
-    const sceneCopy =
-      edge(
-        'water-no-water-color-copy',
-        'water-slw-inner-color',
-        'water-no-water-color-hdr',
-        'copy-dst',
-      ) && edge('water-depth-copy', 'water-depth-prepass', 'water-prepass-depth', 'copy-dst');
-    const colorPass = pass('water-slw-inner-color');
-    const direct =
-      pass('water-reflection-composite') === undefined &&
-      colorPass?.accesses.some(
-        (item) => item.usage === 'color-attachment' && item.resource !== 'water-slw-optics-hdr',
-      ) === true;
-    const optics =
-      direct ||
-      edge(
-        'water-slw-inner-color',
-        'water-reflection-composite',
-        'water-slw-optics-hdr',
-        'color-attachment',
-      );
-    const captureSky =
-      direct ||
-      edge(
-        'water-slw-inner-color',
-        'water-reflection-composite',
-        'water-capture-sky-hdr',
-        'color-attachment',
-      );
-    const visibility =
-      edge('water-depth-prepass', 'water-slw-inner-color', 'water-mask', 'color-attachment') &&
-      access('water-depth-prepass', 'water-prepass-depth', 'depth-stencil-write');
-    const prepass =
-      visibility &&
-      access('water-depth-prepass', 'water-normal-roughness', 'color-attachment') &&
-      access('water-depth-prepass', 'standard-scene-temporal', 'color-attachment');
-    const trace = pass('water-ssr-trace');
-    const ssrOrigin =
-      ['water-normal-roughness', 'water-mask'].every((label) =>
-        edge('water-depth-prepass', 'water-ssr-trace', label, 'color-attachment'),
-      ) &&
-      edge('water-depth-prepass', 'water-ssr-trace', 'water-prepass-depth', 'depth-stencil-write');
-    const ssrOutput =
-      trace?.accesses.some(
-        (write) =>
-          write.usage === 'storage-write' &&
-          edge(trace.name, 'water-reflection-composite', write.resource, write.usage),
-      ) === true;
+  const inspectWaterSurfaceSsr = (deferredGbuffer: boolean): boolean => {
     const inlineSsr =
       inspection.ssr?.status === 'admitted' &&
       inspection.ssr.lane === 'forward' &&
@@ -145,14 +97,82 @@ export function inspectWaterRenderCapabilities(inspection: RenderInspection) {
           edge(`${label}-seed`, 'water-slw-inner-color', label, 'storage-write') ||
           edge(`${label}-reduce-chain`, 'water-slw-inner-color', label, 'storage-write'),
       );
-
+    if (inlineSsr) return true;
+    const trace = pass('water-ssr-trace');
+    const ssrOrigin = deferredGbuffer
+      ? trace !== undefined &&
+        edge('water-tile-classify', 'water-ssr-trace', 'water-tile-list', 'storage-write') &&
+        edge('water-slw-inner-color', 'water-ssr-trace', 'hdrp-depth', 'depth-stencil-write')
+      : ['water-normal-roughness', 'water-mask'].every((label) =>
+          edge('water-depth-prepass', 'water-ssr-trace', label, 'color-attachment'),
+        ) &&
+        edge(
+          'water-depth-prepass',
+          'water-ssr-trace',
+          'water-prepass-depth',
+          'depth-stencil-write',
+        );
+    const ssrOutput =
+      trace?.accesses.some(
+        (write) =>
+          write.usage === 'storage-write' &&
+          edge(trace.name, 'water-reflection-composite', write.resource, write.usage),
+      ) === true;
+    return ssrOrigin && ssrOutput;
+  };
+  const inspectSurfacePasses = () => {
+    const colorPass = pass('water-slw-inner-color');
+    const compositePass = pass('water-reflection-composite');
+    const writesDirectColor =
+      colorPass?.accesses.some(
+        (item) => item.usage === 'color-attachment' && item.resource !== 'water-slw-optics-hdr',
+      ) === true;
+    const deferredGbuffer =
+      compositePass !== undefined && writesDirectColor && pass('water-tile-classify') !== undefined;
+    const direct = compositePass === undefined && writesDirectColor;
+    const singlePassDirect = deferredGbuffer || direct;
+    const sceneCopy =
+      edge(
+        'water-no-water-color-copy',
+        'water-slw-inner-color',
+        'water-no-water-color-hdr',
+        'copy-dst',
+      ) &&
+      (singlePassDirect ||
+        edge('water-depth-copy', 'water-depth-prepass', 'water-prepass-depth', 'copy-dst'));
+    const optics =
+      singlePassDirect ||
+      edge(
+        'water-slw-inner-color',
+        'water-reflection-composite',
+        'water-slw-optics-hdr',
+        'color-attachment',
+      );
+    const captureSky =
+      singlePassDirect ||
+      edge(
+        'water-slw-inner-color',
+        'water-reflection-composite',
+        'water-capture-sky-hdr',
+        'color-attachment',
+      );
+    const visibility =
+      singlePassDirect ||
+      (edge('water-depth-prepass', 'water-slw-inner-color', 'water-mask', 'color-attachment') &&
+        access('water-depth-prepass', 'water-prepass-depth', 'depth-stencil-write'));
+    const prepass =
+      (deferredGbuffer &&
+        access('water-slw-inner-color', 'standard-scene-temporal', 'color-attachment')) ||
+      (visibility &&
+        access('water-depth-prepass', 'water-normal-roughness', 'color-attachment') &&
+        access('water-depth-prepass', 'standard-scene-temporal', 'color-attachment'));
     return {
       sceneCopy,
       optics,
       captureSky,
       prepass,
       visibility,
-      waterSurfaceSsr: inlineSsr || (ssrOrigin && ssrOutput),
+      waterSurfaceSsr: inspectWaterSurfaceSsr(deferredGbuffer),
     };
   };
   const { sceneCopy, optics, captureSky, prepass, visibility, waterSurfaceSsr } =

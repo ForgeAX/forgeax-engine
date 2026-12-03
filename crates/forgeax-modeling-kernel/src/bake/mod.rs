@@ -2,6 +2,7 @@
 //! and multi-map evaluation (`eval`) over `EditMesh` + `Bvh`, plus the single-mesh
 //! UV-space self-bake (`mesh_maps`) that procedural surfaces read their masks from.
 
+pub mod analytic;
 pub mod cage;
 pub mod correspond;
 pub mod eval;

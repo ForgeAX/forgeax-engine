@@ -131,6 +131,14 @@ function validateIrradianceFieldInputs(
 ): ReturnType<typeof validateGlobalSdfRegion> {
   if (field.hardwareRayTracing !== undefined && typeof field.hardwareRayTracing !== 'boolean')
     return rayReferenceFailure('irradiance field hardwareRayTracing must be boolean');
+  if (
+    field.hardwareRayTracedShadows !== undefined &&
+    typeof field.hardwareRayTracedShadows !== 'boolean' &&
+    !isObject(field.hardwareRayTracedShadows)
+  )
+    return rayReferenceFailure(
+      'irradiance field hardwareRayTracedShadows must be boolean or options object',
+    );
   const region = validateGlobalSdfRegion(field.region);
   if (!region.ok) return region;
   const cards = validateCardCapture(field.cards);
@@ -158,6 +166,7 @@ export function planIrradianceField(
     'radiosity',
     'clipmap',
     'hardwareRayTracing',
+    'hardwareRayTracedShadows',
   ]);
   if (extra !== undefined)
     return rayReferenceFailure(`irradiance field contains unsupported field '${extra}'`);

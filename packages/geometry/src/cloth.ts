@@ -3,13 +3,24 @@ import {
   AssetError,
   type AssetKind,
   type ClothAsset,
+  type ClothPhysics,
+  type DeformableTopologyAnnotations,
   err,
   type MeshAsset,
   ok,
   type Result,
 } from '@forgeax/engine-types';
+import {
+  cloneClothPhysics,
+  isValidClothPhysics,
+  normalizeTopologyAnnotations,
+} from './deformation-annotations';
 import { cross, dot, point, sub, type Vec } from './deformation-math';
 import { deformationMeshSignature, extractFiniteDisplayTangentFrame } from './mesh-storage';
+
+export interface BakeClothOptions extends DeformableTopologyAnnotations {
+  readonly physics?: ClothPhysics;
+}
 
 const invalid = (expected: string) =>
   new AssetError({
@@ -68,12 +79,17 @@ export function bakeClothSurface(
   mesh: MeshAsset,
   rest: readonly number[],
   triangles: readonly number[],
+  options?: BakeClothOptions,
 ): Result<ClothAsset, AssetError> {
   const display = extractFiniteDisplayTangentFrame(mesh);
   if (!display) return err(invalid('finite display positions and tangent frames'));
   const { position: pos, normal: normals, tangent: tangents } = display;
   const control = clothFrames(rest, triangles);
   if (!control.ok) return control;
+  const annotations = normalizeTopologyAnnotations(options, rest.length / 3);
+  if (!annotations) return err(invalid('valid cloth pinnedNodes and anchors within control mesh'));
+  if (options?.physics !== undefined && !isValidClothPhysics(options.physics))
+    return err(invalid('valid cloth physics properties'));
   const frames = control.value;
   const bindings: number[] = [];
   for (let v = 0; v < pos.length / 3; v++) {
@@ -100,6 +116,8 @@ export function bakeClothSurface(
     rest: [...rest],
     triangles: [...triangles],
     bindings,
+    ...annotations,
+    ...(options?.physics ? { physics: cloneClothPhysics(options.physics) } : {}),
   });
 }
 
@@ -112,28 +130,41 @@ export function clothNodeFrame(
   if (positions.length !== asset.rest.length)
     return err(invalid('cloth pose matching its rest node count'));
   const nodeStride = vectorStride * 2;
-  const result = new Float32Array((positions.length / 3) * nodeStride);
+  const nodes = positions.length / 3;
+  const result = new Float32Array(nodes * nodeStride);
+  const incident = new Float32Array(nodes * 3);
   for (let i = 0; i < positions.length; i += 3) {
     const p = point(positions, i);
     if (!p.every(Number.isFinite)) return err(invalid(`finite cloth node ${i / 3}`));
     result.set(p, (i / 3) * nodeStride);
   }
+  let meshNormal: Vec | undefined;
   for (let t = 0; t < asset.triangles.length; t += 3) {
     const ids = point(asset.triangles, t);
     const a = point(positions, 3 * ids[0]),
       b = point(positions, 3 * ids[1]),
       c = point(positions, 3 * ids[2]);
     const n = cross(sub(b, a), sub(c, a));
+    const area = Math.hypot(...n);
+    if (!(area > 1e-10)) continue;
+    const unit: Vec = [n[0] / area, n[1] / area, n[2] / area];
+    meshNormal ??= unit;
     for (const id of ids) {
       const start = id * nodeStride + vectorStride;
       for (let k = 0; k < 3; k++) result[start + k] = Number(result[start + k]) + Number(n[k]);
+      const seen = id * 3;
+      if (incident[seen] === 0 && incident[seen + 1] === 0 && incident[seen + 2] === 0)
+        incident.set(unit, seen);
     }
   }
-  for (let i = vectorStride; i < result.length; i += nodeStride) {
-    const length = Math.hypot(...point(result, i));
-    if (!(length > 1e-10))
-      return err(invalid(`usable cloth normal at node ${(i - vectorStride) / nodeStride}`));
-    for (let k = 0; k < 3; k++) result[i + k] = Number(result[i + k]) / length;
+  if (!meshNormal) return err(invalid('usable cloth normal'));
+  for (let node = 0; node < nodes; node++) {
+    const start = node * nodeStride + vectorStride;
+    const length = Math.hypot(...point(result, start));
+    const source = length > 1e-10 ? point(result, start) : point(incident, node * 3);
+    const span = Math.hypot(...source) > 1e-10 ? source : meshNormal;
+    const spanLength = Math.hypot(...span);
+    for (let k = 0; k < 3; k++) result[start + k] = Number(span[k]) / spanLength;
   }
   return ok(result);
 }
@@ -164,7 +195,9 @@ export const clothAssetContribution: AssetDecoderContribution<ClothAsset, 'cloth
           (x, i) =>
             Number.isFinite(x) &&
             (i % 10 !== 0 || (Number.isInteger(x) && x >= 0 && x < a.triangles.length / 3)),
-        )
+        ) &&
+        normalizeTopologyAnnotations(a, a.rest.length / 3) !== undefined &&
+        (a.physics === undefined || isValidClothPhysics(a.physics))
       )
         return ok(a);
       return err({

@@ -7,53 +7,6 @@ import type { BackendOutput, ComputeJobRequest, WorkMeter } from './job';
 
 const DISTORTION_CLIP = 100;
 
-/** Binary min-heap of (key, id), ties settled by the lower id. */
-export class Heap {
-  private readonly keys: number[] = [];
-  private readonly ids: number[] = [];
-  get size(): number {
-    return this.keys.length;
-  }
-  private less(i: number, j: number): boolean {
-    const a = this.keys[i] as number;
-    const b = this.keys[j] as number;
-    return a < b || (a === b && (this.ids[i] as number) < (this.ids[j] as number));
-  }
-  private swap(i: number, j: number): void {
-    [this.keys[i], this.keys[j]] = [this.keys[j] as number, this.keys[i] as number];
-    [this.ids[i], this.ids[j]] = [this.ids[j] as number, this.ids[i] as number];
-  }
-  push(key: number, id: number): void {
-    this.keys.push(key);
-    this.ids.push(id);
-    let i = this.keys.length - 1;
-    while (i > 0 && this.less(i, (i - 1) >> 1)) {
-      this.swap(i, (i - 1) >> 1);
-      i = (i - 1) >> 1;
-    }
-  }
-  pop(): [number, number] {
-    const top: [number, number] = [this.keys[0] as number, this.ids[0] as number];
-    const key = this.keys.pop() as number;
-    const id = this.ids.pop() as number;
-    if (this.keys.length > 0) {
-      this.keys[0] = key;
-      this.ids[0] = id;
-      let i = 0;
-      for (;;) {
-        const l = 2 * i + 1;
-        let m = i;
-        if (l < this.keys.length && this.less(l, m)) m = l;
-        if (l + 1 < this.keys.length && this.less(l + 1, m)) m = l + 1;
-        if (m === i) break;
-        this.swap(i, m);
-        i = m;
-      }
-    }
-    return top;
-  }
-}
-
 /**
  * Automatic UV charting (`uv.chart`), executed in the Rust WASM kernel.
  */

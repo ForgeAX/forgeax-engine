@@ -44,10 +44,10 @@ describe('exact-stage guard (plan 1.5, P2-A7)', () => {
       detail: 'imports brep/types.ts',
     });
     const model = closureViolations(
-      seeded('compute/bsp.ts', (t) => `import type { Model } from '../model';\n${t}`),
+      seeded('compute/boolean-ts.ts', (t) => `import type { Model } from '../model';\n${t}`),
     );
     expect(model).toContainEqual({
-      file: 'compute/bsp.ts',
+      file: 'compute/boolean-ts.ts',
       rule: 'imports-exact-stage',
       detail: 'imports model.ts',
     });

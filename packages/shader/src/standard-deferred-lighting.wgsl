@@ -298,30 +298,38 @@ fn shadeDeferredSurface(in : FullscreenOutput, surface : DeferredSurface, enviro
   let nDotL = dot(normal, normalize(-view.lightDir));
   let transmits = surface.transmission.a > 0.0;
   if (receiveShadows && (nDotL > 0.0 || transmits || subsurfaceMaterial.preintegrated)) {
-    let directionalLayerBase = receiver.x >> 24u;
-#ifdef DIRECTIONAL_PCSS_AVAILABLE
-    if (standardDeferredProjectedPcf && canUseProjectedDirectionalPcf()) {
-      shadow = evalProjectedDirectionalShadow(position, viewZ, directionalLayerBase, in.position.xy, abs(nDotL));
+#ifdef DEFERRED_DIFFUSE_GI_AVAILABLE
+    if (params.occlusion.w > 0.5) {
+      let shadowIndex = (u32(pixel.y) * textureDimensions(sceneDepth).x + u32(pixel.x)) * 3u;
+      shadow = clamp(bitcast<f32>(diffuseGiBaseline[shadowIndex]), 0.0, 1.0);
     } else
 #endif
     {
-      var receiverNormal = decodeStandardReceiverNormal(receiver.x);
-      // A back-lit thin surface receives through its opposite face (Forward
-      // and Unreal TwoSidedBxDF flip the shadow receiver normal the same way).
-      receiverNormal = select(receiverNormal, -receiverNormal,
-        transmits && dot(receiverNormal, -view.lightDir) < 0.0);
-      shadow = evalDirectionalShadowFactorAtPixel(select(receiverNormal, normal, view.splitPlanes[0].w > 0.5 || (compact && receiver.x == 0u)),
-        position, viewZ, directionalLayerBase, in.position.xy);
-    }
-    if (view.directionalShadowFilter.w > 0.0 && shadow > 0.0) {
-      shadow *= directionalContactShadow(view, sceneDepth, position, normal, pixel, params.lanes.y, normalRoughness, compact);
-    }
+      let directionalLayerBase = receiver.x >> 24u;
+#ifdef DIRECTIONAL_PCSS_AVAILABLE
+      if (standardDeferredProjectedPcf && canUseProjectedDirectionalPcf()) {
+        shadow = evalProjectedDirectionalShadow(position, viewZ, directionalLayerBase, in.position.xy, abs(nDotL));
+      } else
+#endif
+      {
+        var receiverNormal = decodeStandardReceiverNormal(receiver.x);
+        // A back-lit thin surface receives through its opposite face (Forward
+        // and Unreal TwoSidedBxDF flip the shadow receiver normal the same way).
+        receiverNormal = select(receiverNormal, -receiverNormal,
+          transmits && dot(receiverNormal, -view.lightDir) < 0.0);
+        shadow = evalDirectionalShadowFactorAtPixel(select(receiverNormal, normal, view.splitPlanes[0].w > 0.5 || (compact && receiver.x == 0u)),
+          position, viewZ, directionalLayerBase, in.position.xy);
+      }
+      if (view.directionalShadowFilter.w > 0.0 && shadow > 0.0) {
+        shadow *= directionalContactShadow(view, sceneDepth, position, normal, pixel, params.lanes.y, normalRoughness, compact);
+      }
 
 #ifdef DEFERRED_CAPSULE_SHADOW_AVAILABLE
-    if (params.lanes.z > 0.0 && shadow > 0.0 && dot(normal, -view.lightDir) > 0.0) {
-      shadow *= directionalCapsuleShadow(position, pixel);
-    }
+      if (params.lanes.z > 0.0 && shadow > 0.0 && dot(normal, -view.lightDir) > 0.0) {
+        shadow *= directionalCapsuleShadow(position, pixel);
+      }
 #endif
+    }
   }
   prepareSubsurfaceSolar(position, viewZ, receiver.x >> 24u, receiveShadows);
   let receiverChannels = receiver.y;

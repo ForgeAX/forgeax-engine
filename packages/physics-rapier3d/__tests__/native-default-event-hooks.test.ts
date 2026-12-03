@@ -50,7 +50,8 @@ async function replay(mode: Mode, sensor = false) {
     const pipeline = world.physicsPipeline.raw;
     const original = pipeline.stepWithEvents.bind(pipeline);
     pipeline.stepWithEvents = (...args: unknown[]) => {
-      args[11] = undefined;
+      // RawSoftBodySet is inserted before the event queue, so hookObject is argument 12.
+      args[12] = undefined;
       return original(...args);
     };
   }

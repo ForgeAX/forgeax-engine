@@ -1,7 +1,7 @@
 import { World } from '@forgeax/engine-ecs';
 import { createPlaneGeometry } from '@forgeax/engine-geometry';
 import {
-  ANTIALIAS_TSR,
+  ANTIALIAS_TAA,
   Camera,
   DirectionalLight,
   DynamicResolution,
@@ -122,7 +122,7 @@ it('depth-tests DRS standard-scene-coverage so later far draws cannot overwrite 
             near: 0.1,
             far: 40,
             aspect: 1,
-            antialias: ANTIALIAS_TSR,
+            antialias: ANTIALIAS_TAA,
             clearColor: [0, 0, 0, 1],
           },
         },

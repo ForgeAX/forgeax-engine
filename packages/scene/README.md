@@ -64,7 +64,7 @@ searching entities or other scenes. Updating a SceneAsset still affects future
 instantiation; it does not broadcast to existing instances.
 
 > [!IMPORTANT]
-> Owner: scene identity, hierarchy, and world-space propagation. This package is the sole authority for `Transform`, `ChildOf`, `Children`, `Name`, `Mobility`, and `scenePlugin`.
+> Owner: scene identity, hierarchy, world-space propagation, and shared deformation pose components (`Cloth`, `Flesh`). This package is the sole authority for `Transform`, `ChildOf`, `Children`, `Name`, `Mobility`, `Cloth`, `Flesh`, and `scenePlugin`.
 
 ## Smallest useful example
 

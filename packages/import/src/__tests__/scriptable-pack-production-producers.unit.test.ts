@@ -165,7 +165,7 @@ describe('standard ScriptablePack output producers', () => {
   });
   it.each([
     'cloth',
-    'soft-body',
+    'flesh',
   ] as const)('publishes the display mesh dependency of %s', async (kind) => {
     const meshGuid = AssetGuid.format(MESH_GUID);
     const common = {
@@ -206,7 +206,7 @@ describe('standard ScriptablePack output producers', () => {
       scene: 'scene-pack/4',
       skeleton: 'ordinary-pod/1',
       skin: 'ordinary-pod/1',
-      'soft-body': 'ordinary-pod/1',
+      flesh: 'ordinary-pod/1',
       'subsurface-profile': 'ordinary-pod/1',
       texture: 'texture-pack/3',
       'gpu-texture': 'gpu-texture/1',

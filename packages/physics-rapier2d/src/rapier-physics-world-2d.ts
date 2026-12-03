@@ -157,6 +157,14 @@ function colliderDescription2D(
   return colliderDesc;
 }
 
+/**
+ * Rigid dynamics only. SoftFrame proxies report `isDynamic() === true` in Rapier
+ * 0.36 islands but are not ECS pose-writeback targets.
+ */
+function isRigidDynamic(body: { isDynamic(): boolean; isSoftFrame?: () => boolean }): boolean {
+  return body.isDynamic() && body.isSoftFrame?.() !== true;
+}
+
 export class RapierPhysicsWorld2D implements PhysicsWorld2D {
   raw: RapierWorld2D;
 
@@ -313,7 +321,7 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
       ctx.world
         .set(entity as EntityHandle, ctx.transform, { pos: localPose.pos, quat: localPose.quat })
         .unwrap();
-    if (body.isDynamic()) this.poseWritebackEntities.add(entity);
+    if (isRigidDynamic(body)) this.poseWritebackEntities.add(entity);
   }
 
   step(deltaTime: number): void {

@@ -697,7 +697,7 @@ export function addStandardDeferredLighting(
             0,
             0,
             0,
-            0,
+            internal.frameState.hwrtDirectionalShadowActive === true ? 1 : 0,
           ]),
         )
         .unwrap();

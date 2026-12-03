@@ -86,7 +86,18 @@ const declared = (source: string) =>
   new Map(
     [
       ...source.matchAll(/@group\(0\) @binding\((\d+)\) var(?:<([^>]+)>)? (\w+)\s*:\s*([^;]+);/g),
-    ].map((m) => [Number(m[1]), m[4]?.trim() === 'acceleration_structure' ? 'tlas' : (m[2] ?? '')]),
+    ].map((m) => {
+      const type = m[4]?.trim();
+      const space =
+        type === 'acceleration_structure'
+          ? 'tlas'
+          : type === 'texture_2d<u32>'
+            ? 'uint'
+            : type === 'texture_2d<f32>'
+              ? 'float'
+              : (m[2] ?? '');
+      return [Number(m[1]), space];
+    }),
   );
 
 describe('world traversal seam', () => {
@@ -99,11 +110,9 @@ describe('world traversal seam', () => {
         const space = slots.get(binding);
         expect(space, `${traversal}:${binding}`).toBeDefined();
         expect(
-          kind === 'tlas'
-            ? space === 'tlas'
-            : kind === 'uniform'
-              ? space === 'uniform'
-              : space === 'storage,read',
+          kind === 'tlas' || kind === 'uniform' || kind === 'uint' || kind === 'float'
+            ? space === kind
+            : space === 'storage,read',
           `${traversal}:${binding}`,
         ).toBe(true);
       }

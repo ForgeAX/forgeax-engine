@@ -166,11 +166,13 @@ export async function verifyHardwareOpaqueEndpoints() {
       .createBindGroupLayout({
         entries: [
           { binding: 0, visibility: 4, accelerationStructure: {} },
+          { binding: 1, visibility: 4, texture: { sampleType: 'uint' } },
           ...[2, 3, 7].map((binding) => ({
             binding,
             visibility: 4,
             buffer: { type: 'read-only-storage' as const },
           })),
+          { binding: 4, visibility: 4, texture: { sampleType: 'unfilterable-float' } },
           { binding: 8, visibility: 4, buffer: { type: 'storage' } },
           { binding: 9, visibility: 4, buffer: { type: 'storage' } },
         ],
@@ -198,6 +200,8 @@ export async function verifyHardwareOpaqueEndpoints() {
           layout: bgl,
           entries: [
             { binding: 0, resource: { kind: 'accelerationStructure', value: world.tlas } },
+            { binding: 1, resource: { kind: 'textureView', value: world.alphaMeta } },
+            { binding: 4, resource: { kind: 'textureView', value: world.alphaAtlas } },
             ...[
               [2, world.traversalInstances],
               [3, world.faceNormals],

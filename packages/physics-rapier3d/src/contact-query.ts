@@ -11,6 +11,7 @@ import {
 } from '@forgeax/engine-physics';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import type { RigidBody, TempContactManifold, World } from '../pkg/rapier.mjs';
+import { isRigidDynamic } from './body-type.js';
 import { isFiniteVec3, rotateVecByQuat, toRapierVec3 } from './physics-entity-records.js';
 import type { Rapier3DModule } from './wasm-loader.js';
 
@@ -186,8 +187,8 @@ export function queryContactManifolds(
       if (row.touching === 0) return;
       const otherBody = otherOwner.body;
       const awake =
-        (body.isDynamic() && !body.isSleeping()) ||
-        (otherBody.isDynamic() && !otherBody.isSleeping());
+        (isRigidDynamic(body) && !body.isSleeping()) ||
+        (isRigidDynamic(otherBody) && !otherBody.isSleeping());
       world.narrowPhase.contactPair(
         row.collider,
         row.other,

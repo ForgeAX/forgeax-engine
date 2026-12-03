@@ -52,27 +52,29 @@ export const PhysicsWriteback: System<readonly []> = defineSystem({
     const pw = getRapierPhysicsWorld3D(world);
     if (transformComponent === undefined || !pw) return;
     const results = pw.writebackDynamicBodies();
-    if (results.length === 0) return;
-    let state = poseWriters.get(world);
-    if (state === undefined || state.component !== transformComponent) {
-      state = {
-        component: transformComponent,
-        active: createPoseWriter(world, transformComponent, false),
-        unmatched: [],
-      };
-      poseWriters.set(world, state);
-    }
-    const unmatched = state.unmatched;
-    unmatched.length = 0;
-    try {
-      publishPoses(state.active, results, unmatched);
-      if (unmatched.length > 0) {
-        state.disabled ??= createPoseWriter(world, transformComponent, true);
-        publishPoses(state.disabled, unmatched);
+    if (results.length > 0) {
+      let state = poseWriters.get(world);
+      if (state === undefined || state.component !== transformComponent) {
+        state = {
+          component: transformComponent,
+          active: createPoseWriter(world, transformComponent, false),
+          unmatched: [],
+        };
+        poseWriters.set(world, state);
       }
-    } finally {
+      const unmatched = state.unmatched;
       unmatched.length = 0;
+      try {
+        publishPoses(state.active, results, unmatched);
+        if (unmatched.length > 0) {
+          state.disabled ??= createPoseWriter(world, transformComponent, true);
+          publishPoses(state.disabled, unmatched);
+        }
+      } finally {
+        unmatched.length = 0;
+      }
     }
+    pw.writebackDeformables(world, !physicsSimulationRunning(world));
   },
 });
 

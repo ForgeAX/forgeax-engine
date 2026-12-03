@@ -14,6 +14,7 @@ import { addDepthPyramidPasses, type DepthPyramidProjection } from '../depth-pyr
 import { addStandardAtmosphere } from '../environment/background';
 import type { GraphEnvironment } from '../environment/ibl';
 import { GPU_TEXTURE_USAGE_COPY_SRC } from '../gpu-texture-usage';
+import { addDeferredHwrtShadowPass } from '../raytracing/hwrt-shadow';
 import { addRayReceiverNormalProjection } from '../raytracing/ray-graph-shared';
 import { currentGpuRaster } from '../record/current-gpu-raster';
 import { currentOutputDither, type DisplayPorts } from '../record/display-ports';
@@ -1134,6 +1135,20 @@ function addDeferredTranslucency(
     context,
     color: forward.color,
     depth: forward.depth,
+    depthSampleView: water.targets.depthSample,
+    gbuffer: {
+      normal: water.targets.normalRoughness,
+      material: water.targets.dielectricSpecular,
+      compact: water.targets.compactGbuffer !== undefined,
+    },
+    ...(forward.environment === undefined
+      ? {}
+      : {
+          environment: {
+            skySh: forward.environment.skySh,
+            prefilter: forward.environment.prefilter,
+          },
+        }),
     ...(hzb.value === undefined ? {} : { depthPyramid: hzb.value }),
     ...(water.targets.reflection.fallback === undefined
       ? {}
@@ -2344,6 +2359,23 @@ export function buildStandardDeferredLane(
     );
     if (!vpDebugPrepared.ok) return vpDebugPrepared;
     const { lightingTargets, lightingSurfaces, overviewEmissiveCopy } = vpDebugPrepared.value;
+
+    const giProfile = topology.standardProfile?.diffuseGi;
+    const hwrtShadowsEnabled =
+      baseline.value !== undefined &&
+      giProfile !== undefined &&
+      (giProfile.gather === 'irradiance-field' || giProfile.gather === 'screen-probe') &&
+      giProfile.field.hardwareRayTracedShadows !== undefined &&
+      giProfile.field.hardwareRayTracedShadows !== false;
+    if (hwrtShadowsEnabled && baseline.value !== undefined) {
+      const hwrtShadowPass = addDeferredHwrtShadowPass(graph, {
+        depth: lightingTargets.depthSample,
+        normal: lightingSurfaces.normal.view,
+        diffuseGiBaseline: baseline.value,
+        size: internalCopySize,
+      });
+      if (!hwrtShadowPass.ok) return hwrtShadowPass;
+    }
 
     const lit = addDeferredLightingStage(
       graph,

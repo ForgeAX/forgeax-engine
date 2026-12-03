@@ -29,6 +29,9 @@ export const TSR_PARAMS_BYTES = 320;
 /** Two FP16 Guides and two FP16 Moire histories; excludes transient stages. */
 export const TSR_ANALYSIS_HISTORY_BYTES_PER_PIXEL = 2 * (8 + 8);
 
+/** Two FP16 dilated temporal histories (allocated on compute TSR for lean reconstruct). */
+export const TSR_DILATED_HISTORY_BYTES_PER_PIXEL = 2 * 8;
+
 // WebGPU accounts RGBA8 render targets at eight bytes, independently of
 // their four-byte copy footprint. The widest fixed TSR MRT cohort (analysis) costs 32 bytes.
 export const TSR_RASTER_ATTACHMENT_BYTES_PER_SAMPLE = 4 * 8;

@@ -19,6 +19,7 @@ import { loadNativeBinding, type NativeWindowBinding } from './binding';
 import { NativeWindow, type NativeWindowOptions } from './window';
 
 export type {
+  NativePresentMode,
   NativeWindow,
   NativeWindowCanvas,
   NativeWindowEvent,
@@ -55,6 +56,7 @@ export function createNativeWindow(options: NativeWindowOptions): Result<NativeW
         title: options.title ?? 'ForgeAX',
         width: options.width,
         height: options.height,
+        ...(options.presentMode === undefined ? {} : { presentMode: options.presentMode }),
       }),
     );
     return ok(bindNativeWindow(native));

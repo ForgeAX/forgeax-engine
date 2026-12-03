@@ -10,6 +10,8 @@ export function inspectPhysicsCapabilities(world: PhysicsWorld | undefined) {
     sensorOverlap: typeof world?.getSensorOverlaps === 'function',
     solverParticipant: typeof world?.createSolverParticipant === 'function',
     solverClock: typeof world?.getSolverClock === 'function',
+    softBody: typeof world?.createTrimeshSoftBody === 'function',
+    deformable: typeof world?.hasDeformable === 'function',
   };
 }
 

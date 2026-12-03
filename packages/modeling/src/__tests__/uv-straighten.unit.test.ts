@@ -1,7 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { WorkMeter } from '../compute/job';
-import { rejection } from '../compute/uv-straighten';
-import { channelIslands, type Island, measureUv, metricsOf, samplesOf } from '../compute/uv-ts';
+import { measureUv } from '../compute/uv-ts';
 import { type Model, model, type OpReport } from '../model';
 import { sel } from '../selectors';
 
@@ -142,54 +140,6 @@ describe('uv.straighten', () => {
   });
 });
 
-describe('uv.straighten acceptance verdicts', () => {
-  const setup = () => {
-    const m = panel(8, 1, 0);
-    const found = channelIslands(m.editMesh, 'uv0', new WorkMeter(Number.POSITIVE_INFINITY));
-    if (!found.ok) throw found.error;
-    const island = found.value.islands[0] as (typeof found.value.islands)[number];
-    const at = island.vertexOf.map((v) => m.editMesh.position(v));
-    const uv = (map: (x: number, y: number) => [number, number]) =>
-      at.map((p) => map(p[0] as number, p[1] as number));
-    return { m, island, uv };
-  };
-
-  it('keeps a candidate that changes nothing and names no verdict', () => {
-    const { m, island, uv } = setup();
-    const plain = uv((x, y) => [x, y]);
-    expect(rejection(m.editMesh, island, plain, plain, 1.15)).toBeUndefined();
-  });
-
-  it('rejects a candidate with a flipped triangle', () => {
-    const { m, island, uv } = setup();
-    const plain = uv((x, y) => [x, y]);
-    const mirrored = uv((x, y) => [x, -y]);
-    expect(rejection(m.editMesh, island, plain, mirrored, 1.15)).toBe('flipped');
-  });
-
-  it('rejects a candidate stretched beyond maxStretch', () => {
-    const { m, island, uv } = setup();
-    const plain = uv((x, y) => [x, y]);
-    const stretched = uv((x, y) => [x * 3, y]);
-    expect(rejection(m.editMesh, island, plain, stretched, 1.15)).toBe('stretch');
-    expect(rejection(m.editMesh, island, plain, stretched, 10)).toBeUndefined();
-  });
-
-  it('rejects a flip-free candidate that wraps over itself', () => {
-    const { m, island, uv } = setup();
-    const plain = uv((x, y) => [x, y]);
-    const turns = 1.4;
-    const wrapped = uv((x, y) => {
-      const angle = (-(x + 4) / 8) * turns * 2 * Math.PI;
-      const radius = 1 + y * 0.4;
-      return [radius * Math.cos(angle), radius * Math.sin(angle)];
-    });
-    const check = measureUvOf(m, island, wrapped);
-    expect(check.flipped + check.zeroArea).toBe(0);
-    expect(rejection(m.editMesh, island, plain, wrapped, 1e6)).toBe('overlap');
-  });
-});
-
 function cornersOf(m: Model): number[][] {
   const mesh = m.editMesh;
   return mesh
@@ -306,7 +256,3 @@ describe('pack orient', () => {
     expect(r.error?.code).toBe('model-invalid-argument');
   });
 });
-
-function measureUvOf(m: Model, island: Island, uv: readonly [number, number][]) {
-  return metricsOf(samplesOf(m.editMesh, island, uv as [number, number][]));
-}

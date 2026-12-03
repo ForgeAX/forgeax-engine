@@ -52,6 +52,17 @@ attribute vec2 uv;
 
 const ATTRIBUTES = VERTEX_INTERFACE.slice(VERTEX_INTERFACE.indexOf('attribute'));
 
+const DIRECT_INSTANCING = `#ifdef USE_INSTANCING
+	attribute vec4 _fxInstCol0;
+	attribute vec4 _fxInstCol1;
+	attribute vec4 _fxInstCol2;
+	attribute vec4 _fxInstCol3;
+	#define instanceMatrix mat4( _fxInstCol0, _fxInstCol1, _fxInstCol2, _fxInstCol3 )
+#endif
+#ifdef USE_INSTANCING_COLOR
+	attribute vec3 instanceColor;
+#endif`;
+
 const MESH_MATRICES = `uniform mat4 viewMatrix;
 uniform mat4 ${MESH_WORLD_FROM_CLIP};
 in mat4 ${MESH_MODEL_MATRIX};
@@ -217,13 +228,16 @@ export async function assembleThreeGlsl(
 #define varying out
 #define texture2D texture
 ${head}
-${source.mesh === true ? MESH_VERTEX_INTERFACE : VERTEX_INTERFACE}
+${source.mesh === true ? MESH_VERTEX_INTERFACE : `${VERTEX_INTERFACE}\n${DIRECT_INSTANCING}`}
 ${source.stock?.vertexInterface ?? ''}
 ${body(source.vertexShader)}${source.mesh === true ? `\n${MESH_VERTEX_MAIN}` : ''}`,
     fragment: `#version 300 es
 #define varying in
 ${output}${FRAGMENT_COMPATIBILITY}
 ${head}
+#if defined( USE_INSTANCING_COLOR ) && !defined( USE_COLOR ) && !defined( USE_COLOR_ALPHA )
+#define USE_COLOR
+#endif
 uniform mat4 viewMatrix;
 uniform vec3 cameraPosition;
 uniform bool isOrthographic;

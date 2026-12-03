@@ -41,11 +41,16 @@ fn rmRing18(lane: u32) -> vec2<i32> {
   return vec2<i32>(18, i32(lane) - 50);
 }
 
+fn rmUnpack4(p: vec2<u32>) -> vec4<f32> {
+  return vec4<f32>(unpack2x16float(p.x), unpack2x16float(p.y));
+}
+
 struct RmStep1Core {
   blur: vec2<u32>,
   tv: vec2<u32>,
   filtHist: vec3<f32>,
   boxSize: vec3<f32>,
+  smcsSum: f32,
 };
 struct RmPair {
   blur: vec2<u32>,
@@ -61,44 +66,44 @@ fn rmStep1Core(lx: i32, ly: i32, minL: vec2<i32>, maxL: vec2<i32>) -> RmStep1Cor
   let x2 = clamp(lx + 1, minL.x, maxL.x);
 
   // Corners
-  var j = u32(y0 + x0); var c = rmUnpack3(rmTileA[j]);
+  var j = u32(y0 + x0); var c = rmUnpack3(rmTileA[j]); var hb = rmUnpack4(rmTileB[j]);
   var cLo = c; var cHi = c; var sumC = c; var cornerC = c;
-  var cornerH = rmUnpack3(rmTileB[j]); var sumD = rmUnpack111110(rmTileD[j]);
-  j = u32(y0 + x2); c = rmUnpack3(rmTileA[j]);
+  var cornerH = hb.xyz; var smcsSum = hb.w; var sumD = rmUnpack111110(rmTileD[j]);
+  j = u32(y0 + x2); c = rmUnpack3(rmTileA[j]); hb = rmUnpack4(rmTileB[j]);
   cLo = min(cLo, c); cHi = max(cHi, c); sumC += c; cornerC += c;
-  cornerH += rmUnpack3(rmTileB[j]); sumD += rmUnpack111110(rmTileD[j]);
-  j = u32(y2 + x0); c = rmUnpack3(rmTileA[j]);
+  cornerH += hb.xyz; smcsSum += hb.w; sumD += rmUnpack111110(rmTileD[j]);
+  j = u32(y2 + x0); c = rmUnpack3(rmTileA[j]); hb = rmUnpack4(rmTileB[j]);
   cLo = min(cLo, c); cHi = max(cHi, c); sumC += c; cornerC += c;
-  cornerH += rmUnpack3(rmTileB[j]); sumD += rmUnpack111110(rmTileD[j]);
-  j = u32(y2 + x2); c = rmUnpack3(rmTileA[j]);
+  cornerH += hb.xyz; smcsSum += hb.w; sumD += rmUnpack111110(rmTileD[j]);
+  j = u32(y2 + x2); c = rmUnpack3(rmTileA[j]); hb = rmUnpack4(rmTileB[j]);
   cLo = min(cLo, c); cHi = max(cHi, c); sumC += c; cornerC += c;
-  cornerH += rmUnpack3(rmTileB[j]); sumD += rmUnpack111110(rmTileD[j]);
+  cornerH += hb.xyz; smcsSum += hb.w; sumD += rmUnpack111110(rmTileD[j]);
 
   // Edges
-  j = u32(y0 + x1); c = rmUnpack3(rmTileA[j]);
+  j = u32(y0 + x1); c = rmUnpack3(rmTileA[j]); hb = rmUnpack4(rmTileB[j]);
   cLo = min(cLo, c); cHi = max(cHi, c); sumC += c; var edgeC = c;
-  var edgeH = rmUnpack3(rmTileB[j]); sumD += rmUnpack111110(rmTileD[j]);
-  j = u32(y1 + x0); c = rmUnpack3(rmTileA[j]);
+  var edgeH = hb.xyz; smcsSum += hb.w; sumD += rmUnpack111110(rmTileD[j]);
+  j = u32(y1 + x0); c = rmUnpack3(rmTileA[j]); hb = rmUnpack4(rmTileB[j]);
   cLo = min(cLo, c); cHi = max(cHi, c); sumC += c; edgeC += c;
-  edgeH += rmUnpack3(rmTileB[j]); sumD += rmUnpack111110(rmTileD[j]);
-  j = u32(y1 + x2); c = rmUnpack3(rmTileA[j]);
+  edgeH += hb.xyz; smcsSum += hb.w; sumD += rmUnpack111110(rmTileD[j]);
+  j = u32(y1 + x2); c = rmUnpack3(rmTileA[j]); hb = rmUnpack4(rmTileB[j]);
   cLo = min(cLo, c); cHi = max(cHi, c); sumC += c; edgeC += c;
-  edgeH += rmUnpack3(rmTileB[j]); sumD += rmUnpack111110(rmTileD[j]);
-  j = u32(y2 + x1); c = rmUnpack3(rmTileA[j]);
+  edgeH += hb.xyz; smcsSum += hb.w; sumD += rmUnpack111110(rmTileD[j]);
+  j = u32(y2 + x1); c = rmUnpack3(rmTileA[j]); hb = rmUnpack4(rmTileB[j]);
   cLo = min(cLo, c); cHi = max(cHi, c); sumC += c; edgeC += c;
-  edgeH += rmUnpack3(rmTileB[j]); sumD += rmUnpack111110(rmTileD[j]);
+  edgeH += hb.xyz; smcsSum += hb.w; sumD += rmUnpack111110(rmTileD[j]);
 
   // Center
   j = u32(y1 + x1);
   let c11 = rmUnpack3(rmTileA[j]);
-  let h11 = rmUnpack3(rmTileB[j]);
+  let h11 = rmUnpack4(rmTileB[j]);
   let d11 = rmUnpack111110(rmTileD[j]);
-  cLo = min(cLo, c11); cHi = max(cHi, c11); sumC += c11; sumD += d11;
+  cLo = min(cLo, c11); cHi = max(cHi, c11); sumC += c11; sumD += d11; smcsSum += h11.w;
 
   let blur = cornerC * 0.0625 + edgeC * 0.125 + c11 * 0.25;
-  let filtHist = cornerH * 0.0625 + edgeH * 0.125 + h11 * 0.25;
+  let filtHist = cornerH * 0.0625 + edgeH * 0.125 + h11.xyz * 0.25;
   let tv = min(abs(1.125 * d11 - 0.125 * sumD), abs(1.125 * c11 - 0.125 * sumC));
-  return RmStep1Core(rmPack3(blur), rmPack3(tv), filtHist, cHi - cLo);
+  return RmStep1Core(rmPack3(blur), rmPack3(tv), filtHist, cHi - cLo, smcsSum);
 }
 
 fn rmStep1Border(lx: i32, ly: i32, minL: vec2<i32>, maxL: vec2<i32>) -> RmPair {
@@ -141,19 +146,19 @@ fn tsr_measure(
 
   let p0 = tileOrigin + rmDivMod20(lane);
   let c0 = tsrLoadIn(tsrClampedInput, p0).rgb;
-  let h0 = tsrLoadIn(tsrClampedHistory, p0).rgb;
+  let h0 = tsrLoadIn(tsrClampedHistory, p0);
   let own0 = tsrSmcs(tsrLoadIn(tsrInput, p0).rgb);
   rmTileA[lane] = rmPack3(c0);
-  rmTileB[lane] = rmPack3(h0);
+  rmTileB[lane] = vec2<u32>(pack2x16float(h0.xy), pack2x16float(h0.zw));
   rmTileD[lane] = rmPack111110(abs(own0 - c0));
   if (lane < 144u) {
     let n1 = lane + 256u;
     let p1 = tileOrigin + rmDivMod20(n1);
     let c1 = tsrLoadIn(tsrClampedInput, p1).rgb;
-    let h1 = tsrLoadIn(tsrClampedHistory, p1).rgb;
+    let h1 = tsrLoadIn(tsrClampedHistory, p1);
     let own1 = tsrSmcs(tsrLoadIn(tsrInput, p1).rgb);
     rmTileA[n1] = rmPack3(c1);
-    rmTileB[n1] = rmPack3(h1);
+    rmTileB[n1] = vec2<u32>(pack2x16float(h1.xy), pack2x16float(h1.zw));
     rmTileD[n1] = rmPack111110(abs(own1 - c1));
   }
   workgroupBarrier();
@@ -226,6 +231,10 @@ fn tsr_measure(
   boxSize = max(boxSize, energyAmount * (TSR_FILTERING_WEIGHT * 3.0 * moireError));
   let delta = max(abs(filteredInput - filteredHistory), boxSize);
   let factor = saturate(vec3<f32>(1.0) - clampedEnergy / delta);
-  textureStore(rawEnergy, pixel, vec4<f32>(clampedEnergy, tsrMin3(factor)));
-  textureStore(rawDelta, pixel, vec4<f32>(delta, 1.0));
+  let minFactor = tsrMin3(factor);
+  textureStore(rawEnergy, pixel, vec4<f32>(clampedEnergy, minFactor));
+  // Sign-encode minFactor < 0.5 alongside 3x3 SMCS diff so resurrection ballots require
+  // both shading rejection AND closer-candidate feasibility (zero false negatives).
+  let resBallot = select(core.smcsSum, -(core.smcsSum + 0.001), minFactor < 0.5);
+  textureStore(rawDelta, pixel, vec4<f32>(delta, resBallot));
 }

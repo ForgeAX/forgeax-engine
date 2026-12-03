@@ -168,7 +168,7 @@ export default definePack({
       integrationDepthMax: 1,
       thinFilmDepthM: 0.02,
       thinFilmDampingPerSecond: 0.005,
-      edgeDissipationEnabled: false,
+      edgeDissipationEnabled: !river,
       overlapRadiusCells: 2,
       overlapVolumeMultiplier: 1,
       collisionFalloff: 0.3,

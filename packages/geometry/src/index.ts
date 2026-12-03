@@ -21,7 +21,12 @@ export {
   meshFromInterleaved,
   PROCEDURAL_FLOATS_PER_VERTEX,
 } from './box';
-export { bakeClothSurface, clothAssetContribution, clothNodeFrame } from './cloth';
+export {
+  type BakeClothOptions,
+  bakeClothSurface,
+  clothAssetContribution,
+  clothNodeFrame,
+} from './cloth';
 export type { PolygonShape } from './contour';
 export {
   createCapsuleGeometry,
@@ -55,6 +60,7 @@ export { distanceFieldTexel } from './distance-field-bricks';
 // Edge factories return Result<MeshAsset, AssetError>; threshold units are degrees.
 export { createEdgesGeometry, createWireframeGeometry } from './edges';
 export { createExtrusionGeometry, type ExtrusionOptions } from './extrusion';
+export { type BakeFleshOptions, bakeFlesh, fleshAssetContribution } from './flesh';
 export { isFiniteAabb, withMeshAabb } from './mesh-aabb.js';
 export * from './mesh-builder';
 export * from './mesh-card-artifact';
@@ -88,7 +94,6 @@ export { createPlaneGeometry } from './plane';
 export * from './polyhedron';
 export * from './procedural';
 export { createProfileSweepGeometry, type ProfileSweepOptions } from './profile-sweep';
-export { bakeSoftBody, softBodyAssetContribution } from './soft-body';
 export { createSphereGeometry } from './sphere';
 export { computeTangentVec4, writeNormalPlaneTangent } from './tangent';
 export { decodeTangentFrame32, encodeTangentFrame32 } from './tangent-frame32';

@@ -17,6 +17,7 @@ import {
 import { rayReferenceFailure } from './scene';
 import { SDF_TRACE_WGSL } from './sdf-query';
 import { SDF_SCENE_SURFACE_TRACE_WGSL, sdfSceneSurfaceTraceWgsl } from './sdf-surface-trace';
+import { WORLD_RAY_QUERY_ALPHA_WGSL } from './world-acceleration-alpha';
 import {
   WORLD_ACCELERATION_MOTION_ROW_WORDS,
   WORLD_ACCELERATION_TABLE_LAYOUT,
@@ -97,10 +98,12 @@ export type WorldTraversalInput =
   | 'fields'
   | 'bounds'
   | 'tlas'
+  | 'alphaMeta'
   | 'traversalInstances'
-  | 'faceNormals';
+  | 'faceNormals'
+  | 'alphaAtlas';
 
-type WorldTraversalBinding = 'read' | 'uniform' | 'tlas';
+type WorldTraversalBinding = 'read' | 'uniform' | 'tlas' | 'uint' | 'float';
 
 export const WORLD_TRAVERSAL_ROSTER: Record<
   WorldTraversal,
@@ -115,8 +118,10 @@ export const WORLD_TRAVERSAL_ROSTER: Record<
   ],
   'ray-query': [
     [0, 'tlas', 'tlas'],
+    [1, 'uint', 'alphaMeta'],
     [2, 'read', 'traversalInstances'],
     [3, 'read', 'faceNormals'],
+    [4, 'float', 'alphaAtlas'],
   ],
 };
 
@@ -363,6 +368,7 @@ fn worldRayQueryOpaque(instance:u32, primitive:u32) -> bool {
  if(row.w<first || word<row.w || word-first>=count || word/4u>=arrayLength(&traversalInstances)){return false;}
  return ((traversalInstances[word/4u][word&3u]>>(primitive&31u))&1u)!=0u;
 }
+${WORLD_RAY_QUERY_ALPHA_WGSL}
 ${hitMotion ? WORLD_RAY_QUERY_HIT_MOTION_WGSL : ''}fn traceWorldRayQuery(ray: Ray, maxSteps: u32, opaqueOccluderIsEnough: bool${hitMotion ? ', motion: ptr<function, WorldRayQueryHitMotion>' : ''}) -> Hit {
  var result=Hit(vec4u(${GlobalSdfQueryStatus.miss}u,0u,0u,0xffffffffu),vec4f(ray.tMax,0,0,0),vec4f(ray.origin+ray.direction*ray.tMax,1),vec4f(0));
  if(ray.mask.x==0u){return result;}
@@ -399,10 +405,11 @@ ${hitMotion ? WORLD_RAY_QUERY_HIT_MOTION_WGSL : ''}fn traceWorldRayQuery(ray: Ra
   }
   let candidate=rayQueryGetCandidateIntersection(&query);
   if(candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE && candidate.t>=ray.tMin && candidate.t<=ray.tMax){
-   if(candidate.geometry_index==0u && worldRayQueryOpaque(candidate.instance_custom_data,candidate.primitive_index)){
+   let coverage=select(2u,worldRayQueryCandidateCoverage(candidate.instance_custom_data,candidate.primitive_index,candidate.barycentrics),candidate.geometry_index==0u);
+   if(coverage==1u){
     rayQueryConfirmIntersection(&query);
     if(opaqueOccluderIsEnough){rayQueryTerminate(&query);}
-   }else{
+   }else if(coverage==2u){
     sawUnknown=true;
     minUnknownT=min(minUnknownT,candidate.t);
    }
@@ -410,12 +417,12 @@ ${hitMotion ? WORLD_RAY_QUERY_HIT_MOTION_WGSL : ''}fn traceWorldRayQuery(ray: Ra
  }
  let c=rayQueryGetCommittedIntersection(&query);
  result.state.z=steps;
- // A shadow needs existence, not the closest hit. A qualified opaque hit
- // already proves zero visibility, even if a nearer MASK candidate is unknown.
+ // A shadow needs existence, not the closest hit. A qualified solid hit
+ // already proves zero visibility, even if a nearer unproved candidate is unknown.
  if(!allOpaque && !(opaqueOccluderIsEnough && c.kind==RAY_QUERY_INTERSECTION_TRIANGLE)){
   // Query 1 visited every non-opaque candidate strictly nearer than any
-  // committed opaque hit (and every candidate in [tMin, tMax] on a miss).
-  // Only an exact closest-hit tie at c.t can be culled after confirming c.t.
+  // committed solid hit (and every candidate in [tMin, tMax] on a miss).
+  // Only an exact closest-hit tie at c.t can hide an unproved unknown after confirming c.t.
   if(c.kind!=RAY_QUERY_INTERSECTION_TRIANGLE){
    if(sawUnknown){
     result.state.x=${GlobalSdfQueryStatus.missingField}u;
@@ -426,7 +433,7 @@ ${hitMotion ? WORLD_RAY_QUERY_HIT_MOTION_WGSL : ''}fn traceWorldRayQuery(ray: Ra
    result.state.x=${GlobalSdfQueryStatus.missingField}u;
    result.metrics.x=minUnknownT;
    return result;
-  }else{
+  }else if(worldRayQueryHasUnprovedUnknown()){
    let tieMin=select(first,max(first,bitcast<f32>(bitcast<u32>(c.t)-1u)),c.t>0.0);
    let tieMax=bitcast<f32>(bitcast<u32>(c.t)+1u);
    var unresolved: ray_query;
@@ -436,10 +443,13 @@ ${hitMotion ? WORLD_RAY_QUERY_HIT_MOTION_WGSL : ''}fn traceWorldRayQuery(ray: Ra
     steps++;
     if(!rayQueryProceed(&unresolved)){break;}
     let candidate=rayQueryGetCandidateIntersection(&unresolved);
-    if(candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE && candidate.t>=ray.tMin && candidate.t<=c.t && (candidate.geometry_index!=0u || !worldRayQueryOpaque(candidate.instance_custom_data,candidate.primitive_index))){
-     result.state.x=${GlobalSdfQueryStatus.missingField}u;
-     result.metrics.x=candidate.t;
-     return result;
+    if(candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE && candidate.t>=ray.tMin && candidate.t<=c.t){
+     let coverage=select(2u,worldRayQueryCandidateCoverage(candidate.instance_custom_data,candidate.primitive_index,candidate.barycentrics),candidate.geometry_index==0u);
+     if(coverage==2u){
+      result.state.x=${GlobalSdfQueryStatus.missingField}u;
+      result.metrics.x=candidate.t;
+      return result;
+     }
     }
    }
   }

@@ -1,9 +1,5 @@
 import { err, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
-import {
-  dilateAtlasRust,
-  rustAtlasBleedReport,
-  rustAtlasDilateF64,
-} from '@forgeax/modeling-kernel';
+import { rustAtlasBleedReport } from '@forgeax/modeling-kernel';
 import { type ModelingError, modelingError } from '../errors';
 
 /**
@@ -22,72 +18,6 @@ export interface AtlasGrid {
 export const UNOWNED = -1;
 /** An owner sentinel for a texel bordered by more than one chart. */
 export const MIXED = -2;
-
-export function atlasNeighbor(x: number, y: number, grid: AtlasGrid): number {
-  let xi = x;
-  let yi = y;
-  if (xi < 0 || xi >= grid.w) {
-    if (!grid.u) return -1;
-    xi = ((xi % grid.w) + grid.w) % grid.w;
-  }
-  if (yi < 0 || yi >= grid.h) {
-    if (!grid.v) return -1;
-    yi = ((yi % grid.h) + grid.h) % grid.h;
-  }
-  return yi * grid.w + xi;
-}
-
-/**
- * Dilate encoded texels into `gutter` rings of empty texels via the Rust kernel.
- */
-export function dilate(
-  kinds: readonly string[],
-  values: readonly (Float32Array | Float64Array)[],
-  covered: Uint8Array,
-  owner: Int32Array,
-  frame: Int32Array,
-  grid: AtlasGrid,
-  gutter: number,
-): void {
-  if (grid.w <= 0 || grid.h <= 0 || gutter <= 0 || values.length === 0) return;
-  const categorical = kinds.map((k) => k === 'materialId');
-  const allF32 = values.every((v) => v instanceof Float32Array);
-  if (allF32) {
-    const res = dilateAtlasRust({
-      width: grid.w,
-      height: grid.h,
-      wrapU: grid.u,
-      wrapV: grid.v,
-      gutter,
-      buffers: values as readonly Float32Array[],
-      categorical,
-      covered,
-      owner,
-      frame,
-    });
-    if (!res.ok) throw new Error(res.error.reason);
-    return;
-  }
-  const f64Bufs = values.map((v) => (v instanceof Float64Array ? v : Float64Array.from(v)));
-  const res = rustAtlasDilateF64({
-    width: grid.w,
-    height: grid.h,
-    wrapU: grid.u,
-    wrapV: grid.v,
-    gutter,
-    categorical,
-    buffers: f64Bufs,
-    covered,
-    owner,
-    frame,
-  });
-  if (!res.ok) throw new Error(res.error.reason);
-  for (let i = 0; i < values.length; i++) {
-    const dst = values[i];
-    const src = f64Bufs[i];
-    if (dst !== undefined && src !== undefined && dst !== src) dst.set(src);
-  }
-}
 
 /**
  * Mip bleed (V4): per level 1.., the 2^level blocks of the box mip chain that hold a

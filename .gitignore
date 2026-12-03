@@ -137,3 +137,6 @@ tools/view-plugins/rhi-debug/viewer.css
 # ROI25 generated evidence is retained locally and published in engine-harness
 # with its existing LFS evidence route; Engine source keeps its zero-binary gate.
 /docs/reports/roi25/
+
+# Local integrity game softlinks (live under build/game-integrity-tests)
+apps/integrity/

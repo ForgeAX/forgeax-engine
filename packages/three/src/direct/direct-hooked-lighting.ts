@@ -406,7 +406,12 @@ export function injectDirectHookedVertexGlsl(vertexShader: string, materialType:
     : `varying vec3 fxWorldPos;\n${vertexShader}`;
   return withVarying.replace(
     '#include <project_vertex>',
-    '#include <project_vertex>\nfxWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;',
+    `#include <project_vertex>
+#ifdef USE_INSTANCING
+  fxWorldPos = (modelMatrix * (instanceMatrix * vec4(transformed, 1.0))).xyz;
+#else
+  fxWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+#endif`,
   );
 }
 

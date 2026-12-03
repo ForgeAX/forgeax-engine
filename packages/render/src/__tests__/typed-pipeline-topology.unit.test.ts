@@ -539,10 +539,14 @@ describe('typed built-in pipeline topology', () => {
       'water-opaque-raw-depth',
       'water-opaque-depth',
       'water-opaque-nearest-color',
-      'water-prepass-depth',
     ]) {
       expect(resource(label)?.descriptor).toMatchObject({ sampleCount: 1 });
     }
+    expect(resource('water-prepass-depth')).toBeUndefined();
+    expect(resource('water-mask')).toBeUndefined();
+    expect(resource('water-nearest-raw-depth')).toBeUndefined();
+    expect(names).not.toContain('water-depth-prepass');
+    expect(names).not.toContain('water-depth-copy');
     expect(resource('water-opaque-depth')?.descriptor).toMatchObject({
       format: 'depth32float-stencil8',
     });
@@ -652,17 +656,26 @@ describe('typed built-in pipeline topology', () => {
       usage: 'color-attachment',
     });
     expect(info.resources.find(({ label }) => label === 'water-no-water-depth')).toBeUndefined();
-    expect(info.passes.find(({ name }) => name === 'water-depth-copy')?.accesses).toEqual([
-      { resource: 'scene-depth', usage: 'copy-src' },
-      { resource: 'water-prepass-depth', usage: 'copy-dst' },
-    ]);
+    expect(info.resources.find(({ label }) => label === 'water-prepass-depth')).toBeUndefined();
+    expect(info.resources.find(({ label }) => label === 'water-mask')).toBeUndefined();
+    expect(info.resources.find(({ label }) => label === 'water-nearest-raw-depth')).toBeUndefined();
+    expect(names).not.toContain('water-depth-copy');
+    expect(names).not.toContain('water-depth-prepass');
+    expect(names).toContain('water-opaque-motion');
+    expect(names).toContain('water-transmission-reactivity');
+    expect(names.indexOf('water-opaque-motion')).toBeLessThan(
+      names.indexOf('water-slw-inner-color'),
+    );
+    expect(names.indexOf('water-slw-inner-color')).toBeLessThan(
+      names.indexOf('water-transmission-reactivity'),
+    );
     expect(info.resources.find(({ label }) => label === 'water-wpo-velocity')).toBeUndefined();
     expect(names).not.toContain('water-scene-temporal');
     expect(names).not.toContain('standard-scene-data');
     expect(info.passes.find(({ name }) => name === 'taa-resolve')?.accesses).toEqual(
       expect.arrayContaining([
         { resource: 'scene-velocity', usage: 'sampled-read' },
-        { resource: 'water-prepass-depth', usage: 'sampled-read' },
+        { resource: 'scene-depth', usage: 'sampled-read' },
       ]),
     );
   });
@@ -2122,11 +2135,7 @@ describe('typed built-in pipeline topology', () => {
       (pass) => pass.name === 'water-foam-no-simulation-initialize',
     );
     expect(producers).toHaveLength(1);
-    for (const name of [
-      'water-depth-prepass',
-      'water-slw-inner-color',
-      'standard-post-process-water-velocity',
-    ]) {
+    for (const name of ['water-slw-inner-color', 'standard-post-process-water-velocity']) {
       const consumer = info.passes.find((pass) => pass.name === name);
       expect(consumer, name).toBeDefined();
       expect(consumer?.accesses, name).toContainEqual({
@@ -2137,13 +2146,14 @@ describe('typed built-in pipeline topology', () => {
         requiredFixtureValue(consumer).executionIndex,
       );
     }
+    expect(info.passes.find((pass) => pass.name === 'water-depth-prepass')).toBeUndefined();
     expect(
-      info.passes.find((pass) => pass.name === 'water-depth-prepass')?.accesses,
+      info.passes.find((pass) => pass.name === 'water-slw-inner-color')?.accesses,
     ).toContainEqual({ resource: 'standard-scene-temporal', usage: 'color-attachment' });
     expect(info.passes.some((pass) => pass.name === 'water-scene-temporal')).toBe(false);
   });
 
-  it('writes compact Deferred Water velocity in the depth pass and feeds it directly to TAA', () => {
+  it('writes compact Deferred Water velocity in the water material pass and feeds it directly to TAA', () => {
     const info = compile(
       standardPipeline,
       topology('forgeax::standard', {
@@ -2156,14 +2166,27 @@ describe('typed built-in pipeline topology', () => {
       .unwrap()
       .inspect();
     const pass = (name: string) => info.passes.find((row) => row.name === name);
-    expect(pass('water-depth-prepass')?.accesses).toContainEqual({
-      resource: 'scene-velocity',
-      usage: 'color-attachment',
-    });
+    expect(pass('water-depth-prepass')).toBeUndefined();
+    expect(pass('water-slw-inner-color')?.accesses).toEqual(
+      expect.arrayContaining([
+        { resource: 'hdrp-scene-color', usage: 'color-attachment' },
+        { resource: 'gbuffer-a', usage: 'color-attachment' },
+        { resource: 'gbuffer-b', usage: 'color-attachment' },
+        { resource: 'scene-velocity', usage: 'color-attachment' },
+      ]),
+    );
     expect(pass('taa-resolve')?.accesses).toEqual(
       expect.arrayContaining([
         { resource: 'scene-velocity', usage: 'sampled-read' },
-        { resource: 'water-prepass-depth', usage: 'sampled-read' },
+        { resource: 'hdrp-depth', usage: 'sampled-read' },
+      ]),
+    );
+    expect(pass('water-tile-classify')).toBeDefined();
+    expect(pass('water-reflection-composite')?.accesses).toEqual(
+      expect.arrayContaining([
+        { resource: 'hdrp-scene-color', usage: 'color-attachment' },
+        { resource: 'water-tile-list', usage: 'storage-read' },
+        { resource: 'water-tile-indirect', usage: 'indirect-read' },
       ]),
     );
     expect(pass('water-scene-temporal')).toBeUndefined();
@@ -2249,21 +2272,30 @@ describe('typed built-in pipeline topology', () => {
         info.resources.find(({ label }) => label === 'water-ssr-hit-reactivity'),
       ).toBeUndefined();
       expect(info.resources.find(({ label }) => label === 'water-wpo-velocity')).toBeUndefined();
-      const depthCopy = info.passes.find(({ name }) => name === 'water-depth-copy');
-      const opaqueDepth = underwater
-        ? 'water-no-water-depth'
-        : depthCopy?.accesses.find(({ usage }) => usage === 'copy-src')?.resource;
-      if (underwater) {
-        expect(depthCopy?.accesses).toContainEqual({ resource: opaqueDepth, usage: 'copy-dst' });
-      }
-      const trace = info.passes.find(({ name }) => name === 'water-ssr-trace');
-      const optics = info.passes.find(({ name }) => name === 'water-slw-inner-color');
-      expect(trace?.accesses).toContainEqual({ resource: opaqueDepth, usage: 'sampled-read' });
-      expect(trace?.executionIndex).toBeLessThan(optics?.executionIndex ?? -1);
+      expect(info.resources.find(({ label }) => label === 'water-slw-optics-hdr')).toBeUndefined();
+      expect(info.resources.find(({ label }) => label === 'water-capture-sky-hdr')).toBeUndefined();
       expect(
-        info.resources.find(({ label }) => label === 'water-normal-roughness')?.descriptor,
-      ).toMatchObject({ format: 'r32uint' });
-      expect(info.resources.some(({ label }) => label === 'water-no-water-depth')).toBe(underwater);
+        info.resources.find(({ label }) => label === 'water-env-brdf-shore-weight'),
+      ).toBeUndefined();
+      expect(
+        info.resources.find(({ label }) => label === 'water-normal-roughness'),
+      ).toBeUndefined();
+      expect(info.resources.find(({ label }) => label === 'water-prepass-depth')).toBeUndefined();
+      const optics = info.passes.find(({ name }) => name === 'water-slw-inner-color');
+      const classify = info.passes.find(({ name }) => name === 'water-tile-classify');
+      const trace = info.passes.find(({ name }) => name === 'water-ssr-trace');
+      const composite = info.passes.find(({ name }) => name === 'water-reflection-composite');
+      expect(optics?.executionIndex).toBeLessThan(classify?.executionIndex ?? -1);
+      expect(classify?.executionIndex).toBeLessThan(trace?.executionIndex ?? -1);
+      expect(trace?.executionIndex).toBeLessThan(composite?.executionIndex ?? -1);
+      expect(trace?.accesses).toEqual(
+        expect.arrayContaining([
+          { resource: 'hdrp-depth', usage: 'sampled-read' },
+          { resource: 'water-no-water-raw-depth', usage: 'sampled-read' },
+          { resource: 'water-tile-list', usage: 'storage-read' },
+          { resource: 'water-tile-indirect', usage: 'indirect-read' },
+        ]),
+      );
     }
     for (const name of water ? ['water-ssr-trace'] : []) {
       expect(info.passes.find((pass) => pass.name === name)?.accesses).toEqual(
@@ -2276,7 +2308,6 @@ describe('typed built-in pipeline topology', () => {
                 : 'gbuffer-a',
             usage: 'sampled-read',
           },
-          { resource: 'reflection-fallback-linear-hdr', usage: 'sampled-read' },
         ]),
       );
     }

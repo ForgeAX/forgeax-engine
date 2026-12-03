@@ -7,15 +7,21 @@ import {
 import { quat } from '@forgeax/engine/math';
 import { definePack } from '@forgeax/engine/pack/source';
 import {
+  Collider,
+  ColliderShapeValue,
+  Deformable,
+  RigidBody,
+  RigidBodyTypeValue,
+} from '@forgeax/engine/physics';
+import {
   Camera,
-  Cloth,
   DirectionalLight,
   Materials,
   MeshFilter,
   MeshRenderer,
   perspective,
 } from '@forgeax/engine/render';
-import { Name, Transform } from '@forgeax/engine/scene';
+import { Cloth, Name, Transform } from '@forgeax/engine/scene';
 import { ok, type SceneAsset } from '@forgeax/engine/types';
 import { flagGuid, flagPackage } from '../src/flag-identity';
 
@@ -49,6 +55,13 @@ function panel(cols: number, rows: number) {
 }
 const solid = (gray: number) =>
   Materials.standard({ baseColor: [gray, gray, gray, 1], roughness: 0.85, metallic: 0 });
+const clothSheet = (gray: number) =>
+  Materials.standard({
+    baseColor: [gray, gray, gray, 1],
+    roughness: 0.85,
+    metallic: 0,
+    renderState: { cullMode: 'none' },
+  });
 function subject(mesh: string, materials: string[], pos: number[]) {
   return {
     Transform: { pos },
@@ -60,10 +73,22 @@ export default definePack({
   schemaVersion: '2.0.0',
   packageId: flagPackage,
   name: 'Chequered finish flag',
-  sceneComponents: [Name, Transform, Cloth, MeshFilter, MeshRenderer, DirectionalLight, Camera],
+  sceneComponents: [
+    Name,
+    Transform,
+    Cloth,
+    Deformable,
+    RigidBody,
+    Collider,
+    MeshFilter,
+    MeshRenderer,
+    DirectionalLight,
+    Camera,
+  ],
   build() {
     const grid = panel(64, 32),
       control = panel(16, 8);
+    const hoistPins = Array.from({ length: 9 }, (_, row) => row * 17);
     const mesh = createMeshBuilder({
       attributes: {
         position: Float32Array.from(grid.positions),
@@ -92,10 +117,22 @@ export default definePack({
             ...subject('panel', ['black', 'white'], [-1, 0.68, 0]),
             Name: { value: 'Finish flag' },
             Cloth: { asset: flagGuid('cloth') },
+            Deformable: { enabled: false },
           },
         },
         pole: { components: subject('pole', ['steel'], [-1.025, 0.91, 0]) },
-        ground: { components: subject('ground', ['floor'], [0, -0.04, 0]) },
+        ground: {
+          components: {
+            ...subject('ground', ['floor'], [0, -0.04, 0]),
+            RigidBody: { type: RigidBodyTypeValue.static },
+            Collider: {
+              shape: ColliderShapeValue.cuboid,
+              halfExtents: [9, 0.04, 9],
+              friction: 0.5,
+              restitution: 0.02,
+            },
+          },
+        },
         sun: {
           components: {
             DirectionalLight: {
@@ -124,11 +161,25 @@ export default definePack({
     };
     return ok({
       panel: mesh,
-      cloth: bakeClothSurface(flagGuid('panel'), mesh, control.positions, control.indices).unwrap(),
+      cloth: bakeClothSurface(flagGuid('panel'), mesh, control.positions, control.indices, {
+        pinnedNodes: hoistPins,
+        anchors: { hoist: hoistPins },
+        physics: {
+          stretch: { naturalFrequency: 24, dampingRatio: 0.5 },
+          bend: { naturalFrequency: 7, dampingRatio: 0.45 },
+          particleMass: 0.02,
+          particleRadius: 0.015,
+          linearDamping: 1.1,
+          friction: 0.4,
+          restitution: 0.02,
+          selfContacts: false,
+          tensionOnly: true,
+        },
+      }).unwrap(),
       pole: createCylinderGeometry(0.025, 0.025, 1.82, 24).unwrap(),
       ground: createBoxGeometry(18, 0.08, 18).unwrap(),
-      black: solid(0.018),
-      white: solid(0.85),
+      black: clothSheet(0.018),
+      white: clothSheet(0.85),
       floor: solid(0.29),
       steel: Materials.standard({
         baseColor: [0.28, 0.32, 0.35, 1],

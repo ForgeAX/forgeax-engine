@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 
 // The modeling kernel exposes a scalar C ABI. Reject unrecognized signatures
 // instead of publishing widened parameter types for a new calling convention.
@@ -11,7 +11,11 @@ function jsType(type) {
 
 export function abiDeclaration(module) {
   const functions = new Map();
-  for (const file of ['lib.rs', 'ops_ext.rs', 'ops_ext_jobs.rs', 'mesh_ops.rs', 'uv_jobs.rs', 'bake_jobs.rs']) {
+  const srcDir = new URL('../src/', import.meta.url);
+  const files = readdirSync(srcDir)
+    .filter((file) => file.endsWith('.rs'))
+    .sort();
+  for (const file of files) {
     const rust = readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8')
       .replace(/\/\/[^\n]*/g, '');
     for (const match of rust.matchAll(/pub extern "C" fn (mk_\w+)\s*\(([^()]*)\)\s*(?:->\s*(\w+)\s*)?\{/g)) {

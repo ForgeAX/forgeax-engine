@@ -14,10 +14,13 @@ import {
 import { describe, expect, it } from 'vitest';
 import { extractDirectCameraInput } from '../direct/direct-camera-env';
 import { blurCubemapBaseHalfFaces } from '../direct/direct-cube-capture';
+import { injectDirectHookedVertexGlsl } from '../direct/direct-hooked-lighting';
+import { buildInstancedVertexSetup } from '../direct/direct-instancing';
 import {
   hasCustomVertexAttributes,
   inspectGeometryAttributeLayout,
 } from '../direct/direct-points-sprite';
+import { assembleThreeGlsl } from '../glsl-program';
 import { hasCompileHook, hasDirectCompileHook, stockDefines } from '../glsl-stock';
 import { PMREMGenerator, ShaderChunk, ShaderLib, WebGLRenderer } from '../index';
 
@@ -161,5 +164,58 @@ describe('direct-kernel Three.js compatibility regressions', () => {
     expect(leftEdge).toBeGreaterThan(0.45);
     expect(rightEdge).toBeGreaterThan(0.05);
     expect(rightEdge).toBeLessThan(0.55);
+  });
+
+  it('assigns non-overlapping slot-1 instance locations and direct-mode GLSL instancing macros', async () => {
+    const baseLayouts: readonly GPUVertexBufferLayout[] = [
+      {
+        arrayStride: 48,
+        stepMode: 'vertex',
+        attributes: [
+          { shaderLocation: 0, offset: 0, format: 'float32x3' },
+          { shaderLocation: 1, offset: 12, format: 'float32x3' },
+          { shaderLocation: 2, offset: 24, format: 'float32x2' },
+          { shaderLocation: 3, offset: 32, format: 'float32x4' },
+        ],
+      },
+    ];
+    const withoutColor = buildInstancedVertexSetup(
+      baseLayouts,
+      { position: 0, normal: 1, uv: 2, tangent: 3 },
+      false,
+    );
+    expect(withoutColor.vertexBufferLayouts).toHaveLength(2);
+    expect(withoutColor.vertexBufferLayouts[1]?.arrayStride).toBe(64);
+    expect(withoutColor.vertexBufferLayouts[1]?.stepMode).toBe('instance');
+    expect(withoutColor.inputLocations._fxInstCol0).toBe(4);
+    expect(withoutColor.inputLocations._fxInstCol3).toBe(7);
+    expect(withoutColor.inputLocations.instanceColor).toBeUndefined();
+
+    const withColor = buildInstancedVertexSetup(
+      baseLayouts,
+      { position: 0, normal: 1, uv: 2, color: 3, aWind: 4 },
+      true,
+    );
+    expect(withColor.vertexBufferLayouts[1]?.arrayStride).toBe(80);
+    expect(withColor.inputLocations._fxInstCol0).toBe(5);
+    expect(withColor.inputLocations.instanceColor).toBe(9);
+
+    const hookedVs = injectDirectHookedVertexGlsl(
+      '#include <common>\nvoid main() {\n#include <project_vertex>\n}',
+      'MeshLambertMaterial',
+    );
+    expect(hookedVs).toContain('#ifdef USE_INSTANCING');
+    expect(hookedVs).toContain('modelMatrix * (instanceMatrix * vec4(transformed, 1.0))');
+
+    const assembled = await assembleThreeGlsl({
+      vertexShader:
+        'void main() { gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0); }',
+      fragmentShader: 'void main() { gl_FragColor = vec4(1.0); }',
+      defines: { USE_INSTANCING: '', USE_INSTANCING_COLOR: '' },
+      mesh: false,
+    });
+    expect(assembled.vertex).toContain('attribute vec4 _fxInstCol0;');
+    expect(assembled.vertex).toContain('#define instanceMatrix mat4( _fxInstCol0');
+    expect(assembled.vertex).toContain('attribute vec3 instanceColor;');
   });
 });

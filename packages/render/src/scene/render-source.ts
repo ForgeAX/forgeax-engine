@@ -34,7 +34,7 @@ import {
 import { GlyphText } from '../components/glyph-text';
 import { GpuMeshVertexSource } from '../components/gpu-mesh-vertex-source';
 import { Tilemap } from '../components/tilemap';
-import { Cloth, SoftBody } from '../deformation/component';
+import { Cloth, Flesh } from '../deformation/component';
 import { growTypedArray } from './frame-list';
 export interface RenderSourceEntity {
   readonly entity: EntityHandle;
@@ -169,7 +169,7 @@ export const RENDERABLE_SOURCE_COMPONENTS = [
   Terrain,
   WaterBodyInstance,
   Cloth,
-  SoftBody,
+  Flesh,
   GlyphText,
   Tilemap,
   MeshFilter,
@@ -251,7 +251,7 @@ function createRenderSourceLayout(world: World) {
       spriteRegion: has(SpriteRegionOverride),
       capsuleShadow: has(CapsuleShadow),
       cloth: has(Cloth),
-      softBody: has(SoftBody),
+      flesh: has(Flesh),
       gpuVertex: has(GpuMeshVertexSource),
       global: has(GlobalTransform),
       instances: has(Instances),

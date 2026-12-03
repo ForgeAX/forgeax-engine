@@ -29,7 +29,7 @@ describe('Asset union covers all engine-known kinds', () => {
     // triggers `Type 'XxxAsset' is not assignable to type 'never'`.
     expectTypeOf<Asset['kind']>().toEqualTypeOf<
       | 'cloth'
-      | 'soft-body'
+      | 'flesh'
       | 'mesh'
       | 'texture'
       | 'gpu-texture'

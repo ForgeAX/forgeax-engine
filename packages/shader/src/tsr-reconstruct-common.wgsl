@@ -46,9 +46,12 @@ fn tsrCatmull5Coords(uv: vec2<f32>, size: vec2<f32>) -> TsrCatmull5 {
 // UE 5.8.1 TSRUpdateHistory.usf:988-1052: 5-tap Stubbe Catmull-Rom with center-tap anti-ringing
 // fallback on negative overshoot, offset from center tap so uniform histories stay bit-exact.
 fn tsrHistory(history: texture_2d<f32>, k: TsrCatmull5) -> vec3<f32> {
+  let c2 = textureSampleLevel(history, linearSampler, k.uv2, 0.0).rgb;
+  if (abs(k.w0) + abs(k.w1) + abs(k.w3) + abs(k.w4) < 1e-4) {
+    return max(c2, vec3<f32>(0.0));
+  }
   let c0 = textureSampleLevel(history, linearSampler, k.uv0, 0.0).rgb;
   let c1 = textureSampleLevel(history, linearSampler, k.uv1, 0.0).rgb;
-  let c2 = textureSampleLevel(history, linearSampler, k.uv2, 0.0).rgb;
   let c3 = textureSampleLevel(history, linearSampler, k.uv3, 0.0).rgb;
   let c4 = textureSampleLevel(history, linearSampler, k.uv4, 0.0).rgb;
   var result = c2 + (c0 - c2) * k.w0 + (c1 - c2) * k.w1 + (c3 - c2) * k.w3 + (c4 - c2) * k.w4;
@@ -58,15 +61,12 @@ fn tsrHistory(history: texture_2d<f32>, k: TsrCatmull5) -> vec3<f32> {
   return result;
 }
 
-// UE 5.8.1 TSRUpdateHistory.usf:989, 1025, 1054: 5-tap Catmull-Rom filtered history validity.
-fn tsrHistoryValidity(metadata: texture_2d<f32>, k: TsrCatmull5) -> f32 {
-  let m0 = textureSampleLevel(metadata, linearSampler, k.uv0, 0.0).r;
-  let m1 = textureSampleLevel(metadata, linearSampler, k.uv1, 0.0).r;
-  let m2 = textureSampleLevel(metadata, linearSampler, k.uv2, 0.0).r;
-  let m3 = textureSampleLevel(metadata, linearSampler, k.uv3, 0.0).r;
-  let m4 = textureSampleLevel(metadata, linearSampler, k.uv4, 0.0).r;
-  let v = m2 + (m0 - m2) * k.w0 + (m1 - m2) * k.w1 + (m3 - m2) * k.w3 + (m4 - m2) * k.w4;
-  return saturate(v);
+// Hardware bilinear history validity: eliminates 4 of 5 4K texture fetches on motion
+// without Catmull-Rom negative-lobe ringing on scalar [0, 1] sample-count validity.
+fn tsrHistoryValidity(metadata: texture_2d<f32>, uv: vec2<f32>, size: vec2<f32>) -> f32 {
+  let halfTexel = vec2<f32>(0.5) / size;
+  let clamped = clamp(uv, halfTexel, vec2<f32>(1.0) - halfTexel);
+  return saturate(textureSampleLevel(metadata, linearSampler, clamped, 0.0).r);
 }
 
 // UE 5.8.1 TSRKernels.ush:438-446 ComputeSampleWeigth: 1 - 1.9x^2 + 0.9x^4 over
@@ -101,13 +101,12 @@ struct TsrFilteredInput {
   high: vec3<f32>,
 };
 fn tsrFilteredInput(dKO: vec2<f32>, sourcePixel: vec2<i32>, sceneSize: vec2<u32>,
-  inputOrigin: vec2<i32>, kernelFactor: f32, exposure: f32) -> TsrFilteredInput {
+  inputOrigin: vec2<i32>, kernelFactor: f32, exposure: f32, center: vec3<f32>) -> TsrFilteredInput {
   let toward = select(vec2<f32>(1.0), vec2<f32>(-1.0), dKO < vec2<f32>(0.0));
   let square = select(vec2<f32>(-1.0), vec2<f32>(1.0), abs(dKO) >= vec2<f32>(0.25));
   let duplicated = square.x + square.y == 2.0;
   let maxS = vec2<i32>(sceneSize) - vec2<i32>(1);
-  // Tap 0: center (read once, zero dynamic array / loop).
-  let center = tsrCachedScene(sourcePixel, inputOrigin).rgb;
+  // Tap 0: center (reused from nearest when kernelPixel == sourcePixel).
   var total = tsrSampleWeight(kernelFactor, -dKO, 0.005) * tsrHdrWeight4(center, exposure);
   var delta = vec3<f32>(0.0);
   var low = center;
@@ -148,8 +147,12 @@ struct TsrReconstructionInput {
 fn tsrReconstructionInput(pixel: vec2<u32>, size: vec2<u32>) -> TsrReconstructionInput {
   let uv=(vec2<f32>(pixel)+0.5)/vec2<f32>(size);
   let currentUv=uv+params.jitter;
-  return TsrReconstructionInput(uv, currentUv, tsrPixel(currentUv,textureDimensions(scene)),
-    tsrPixel(currentUv,textureDimensions(coverage)), tsrPixel(uv,textureDimensions(secondary)), pixel.x%8u);
+  var coveragePixel = vec2<i32>(0);
+  if (TSR_RECONSTRUCT_HAS_COVERAGE) { coveragePixel = tsrPixel(currentUv, textureDimensions(coverage)); }
+  var secondaryPixel = vec2<i32>(0);
+  if (TSR_RECONSTRUCT_HAS_SECONDARY) { secondaryPixel = tsrPixel(uv, textureDimensions(secondary)); }
+  return TsrReconstructionInput(uv, currentUv, tsrPixel(currentUv, textureDimensions(scene)),
+    coveragePixel, secondaryPixel, pixel.x & 7u);
 }
 fn tsrReconstruct(input: TsrReconstructionInput, size: vec2<u32>, inputOrigin: vec2<i32>,
   coverageOrigin: vec2<i32>, secondaryOrigin: vec2<i32>, useSecondaryCache: bool) -> TsrReconstructionResult {
@@ -159,19 +162,21 @@ fn tsrReconstruct(input: TsrReconstructionInput, size: vec2<u32>, inputOrigin: v
   let coveragePixel=input.coveragePixel;
   // UE 5.8.1 TemporalSuperResolution.cpp:3214: index all input-domain maps (decision, dilated,
   // dilatedEdge, spatial) on the jittered InputPPCo = ViewportUV * InputSize + InputJitter lattice.
-  let inputPixel = tsrPixel(currentUv, vec2<u32>(params.inputSize));
+  let sceneSize = textureDimensions(scene);
+  let inputSizeU = vec2<u32>(params.inputSize);
+  let inputPixel = select(tsrPixel(currentUv, inputSizeU), sourcePixel, all(sceneSize == inputSizeU));
   let exposure = tsrExposure(params.flicker.z);
-  let ratio=vec2<f32>(textureDimensions(coverage))/params.inputSize;
-  let coverageRadius=min(3,i32(ceil(max(ratio.x,ratio.y))));
   let nearest = tsrCachedScene(sourcePixel,inputOrigin);
-  let analysis = textureLoad(decision, inputPixel, 0);
+  let analysis = tsrLoadInputDecision(inputPixel);
   // Single-authority dilated geometry from tsr-dilate (matches tsr-analyze and UE TSRUpdateHistory).
   let inputGeometry = TsrGeometry(
-    textureLoad(dilated, inputPixel, 0),
-    textureLoad(dilatedEdge, inputPixel, 0).b > 0.5,
+    tsrLoadInputDilated(inputPixel),
+    tsrLoadInputDilatedEdgeB(inputPixel) > 0.5,
   );
   var geometry = inputGeometry;
-  if (params.hasCoverage != 0u) {
+  if (TSR_RECONSTRUCT_HAS_COVERAGE && params.hasCoverage != 0u) {
+    let ratio=vec2<f32>(textureDimensions(coverage))/params.inputSize;
+    let coverageRadius=min(3,i32(ceil(max(ratio.x,ratio.y))));
     let full = tsrCoverageGeometry(coveragePixel,coverageRadius,coverageOrigin,input.column);
     if (full.packed.z >= 0.0) { geometry = full; }
     if (inputGeometry.packed.z >= 0.0 && inputGeometry.packed.w >= 1.0) { geometry = inputGeometry; }
@@ -191,13 +196,19 @@ fn tsrReconstruct(input: TsrReconstructionInput, size: vec2<u32>, inputOrigin: v
   }
   // A parallax disocclusion reprojects with the velocity of the surface that covered it (UE hole
   // filling, TSRDecimateHistory.usf:435-472); it stays disoccluded for the spatial kernels below.
+  let dilatedPrev = params.resurrection.z != 0u;
+  let prevTexSize = vec2<f32>(textureDimensions(previousTemporal));
+  let prevExtentF = select(prevTexSize, max(params.previousInputSize, vec2<f32>(1.0)), dilatedPrev);
+  let velScaleF = select(prevTexSize, params.outputSize, dilatedPrev);
+  let prevJitter = select(vec2<f32>(0.0), params.previousJitter, dilatedPrev);
   let reprojection = tsrReproject(temporal, previousTemporal, uv, temporal.motionUv,
-    params.depthModel, params.clipToPrevClip, params.projectionZ, geometry.depthEdge);
+    params.depthModel, params.clipToPrevClip, params.rotationalClipToPrevClip, params.projectionZ, geometry.depthEdge,
+    prevJitter, prevExtentF, velScaleF);
   let motionUv = select(reprojection.motionUv, uv - tsrScreenToUv(snapshot.xy), resurrected);
   let previousUv = uv - motionUv;
   let disoccluded = !resurrected && !reprojection.matches;
-  var reactive = temporal.reactive;
-  if (params.hasSecondary != 0u) {
+  var reactive = select(0.0, temporal.reactive, temporal.validDepth);
+  if (TSR_RECONSTRUCT_HAS_SECONDARY && params.hasSecondary != 0u) {
     reactive = max(reactive, tsrSecondaryReactive(input.secondaryPixel, secondaryOrigin, useSecondaryCache));
   }
   let speed = length(motionUv*vec2<f32>(size));
@@ -217,13 +228,13 @@ fn tsrReconstruct(input: TsrReconstructionInput, size: vec2<u32>, inputOrigin: v
   // must clamp history and reset validity even when input-res decision did not see it.
   let disableClamp = select(0.0, analysis.g, analysed && !disoccluded);
   let decreaseValidity = select(select(0.0, analysis.b, analysed), 1.0, disoccluded);
-  let historyKernel = tsrCatmull5Coords(previousUv, vec2<f32>(size));
+  let sizeF = vec2<f32>(size);
   var prevValidity = 0.0;
-  if (valid && resurrected) { prevValidity = tsrHistoryValidity(resurrectedMetadata, historyKernel); }
-  else if (valid) { prevValidity = tsrHistoryValidity(previousMetadata, historyKernel); }
+  if (valid && resurrected) { prevValidity = tsrHistoryValidity(resurrectedMetadata, previousUv, sizeF); }
+  else if (valid) { prevValidity = tsrHistoryValidity(previousMetadata, previousUv, sizeF); }
   // Spatial anti-aliasing (usf:1093-1107): O moves toward the edge side by the input pixel offset,
   // fully where history is off-screen or disoccluded and otherwise as history is rejected.
-  let aa = textureLoad(spatial, inputPixel, 0);
+  let aa = tsrLoadInputSpatial(inputPixel);
   let aaOffset = tsrAaDecode(aa.xy);
   let aaLerp = select(1.0, saturate(1.0 - lfr*4.0), valid && !disoccluded);
   let sceneExtent = vec2<i32>(textureDimensions(scene));
@@ -245,8 +256,9 @@ fn tsrReconstruct(input: TsrReconstructionInput, size: vec2<u32>, inputOrigin: v
   // refining; rejected or off-screen pixels keep a one-input-pixel kernel (usf:1160-1164).
   let kernelLerp = select(0.0, saturate(lfr*16.0 - 13.0)*refining, valid && !disoccluded);
   // Input noise softens the kernel where history is not accepted (usf:1158-1161).
+  let kernelCenter = select(tsrCachedScene(kernelPixel, inputOrigin).rgb, nearest.rgb, all(kernelPixel == sourcePixel));
   let filtered = tsrFilteredInput(dKO, kernelPixel, textureDimensions(scene), inputOrigin,
-    mix(1.0 - 0.5*aa.z, inputToHistory, kernelLerp), exposure);
+    mix(1.0 - 0.5*aa.z, inputToHistory, kernelLerp), exposure, kernelCenter);
   let current = filtered.color;
   let currentWeight = tsrSampleWeight(mix(1.0, inputToHistory, kernelLerp), dKO, 0.0)*h;
   var prevWeight = min(select(coarseCurrent, currentWeight, currentWeight > 0.0)*tsrPrevWeightMultiplier(blendFactor), clampedPrev);
@@ -254,6 +266,7 @@ fn tsrReconstruct(input: TsrReconstructionInput, size: vec2<u32>, inputOrigin: v
   var result = current;
   // CONFIG_SELECTIVE_REPROJECTION: skip history color fetches when history contributes zero weight.
   if (valid && prevWeight > 0.0) {
+    let historyKernel = tsrCatmull5Coords(previousUv, sizeF);
     var reprojected: vec3<f32>;
     if (resurrected) { reprojected = tsrHistory(resurrectedColor, historyKernel); }
     else { reprojected = tsrHistory(previousColor, historyKernel); }

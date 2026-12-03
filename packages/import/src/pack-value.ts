@@ -8,6 +8,7 @@ import {
   isDeepFrozenJson,
 } from '@forgeax/engine-types';
 import type { DdcPack, RunImportMeta } from './import-runner.js';
+import { projectMaterialPayloadTransport } from './material-pack-transport.js';
 
 export function need<T>(value: T | null | undefined, message: string): T {
   if (value === null || value === undefined) throw new TypeError(message);
@@ -112,11 +113,17 @@ export function normaliseForPack(value: unknown): unknown {
   );
 }
 
+function defaultImportPackPayload(asset: ImportProduct<unknown>['assets'][number]): unknown {
+  return asset.kind === 'material'
+    ? projectMaterialPayloadTransport(asset.payload, asset.artifacts)
+    : asset.payload;
+}
+
 /** Project validated producer assets to the canonical logical Pack v2 document. */
 export function projectImportPack(
   product: Pick<ImportProduct<unknown>, 'assets'>,
   meta?: RunImportMeta,
-  payload: (asset: ImportProduct<unknown>['assets'][number]) => unknown = (asset) => asset.payload,
+  payload: (asset: ImportProduct<unknown>['assets'][number]) => unknown = defaultImportPackPayload,
 ): DdcPack {
   const declarations = meta && new Map(meta.subAssets.map((asset) => [asset.guid, asset]));
   return {

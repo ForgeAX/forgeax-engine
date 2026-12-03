@@ -292,6 +292,8 @@ struct Scene {
     textures: Vec<wgpu::TextureView>,
     traversal_instances: wgpu::Buffer,
     face_normals: wgpu::Buffer,
+    alpha_meta: wgpu::TextureView,
+    alpha_atlas: wgpu::TextureView,
     tlas: crate::acceleration::Tlas,
     /// `settings.z`: Card residency has pending (non-resident) instances.
     residency_pending: u32,
@@ -643,6 +645,68 @@ fn build_scene(
             "parity.face-normals",
             bytemuck::cast_slice(&face_normals),
         ),
+        alpha_meta: {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("parity.alpha-meta"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba32Uint,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            gpu.queue.write_texture(
+                tex.as_image_copy(),
+                &[0u8; 16],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(16),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            tex.create_view(&Default::default())
+        },
+        alpha_atlas: {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("parity.alpha-atlas"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            gpu.queue.write_texture(
+                tex.as_image_copy(),
+                &[255u8],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(1),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            tex.create_view(&Default::default())
+        },
         tlas,
         residency_pending: u32::from(!pending.is_empty()),
         source_expected: canonical.source_expected,
@@ -710,8 +774,10 @@ fn trace(gpu: &Gpu, scene: &Scene, traversal: Traversal, rays: &[GpuRay]) -> Vec
         ],
         Traversal::RayQuery => vec![
             (0, scene.tlas.binding()),
+            (1, wgpu::BindingResource::TextureView(&scene.alpha_meta)),
             (2, scene.traversal_instances.as_entire_binding()),
             (3, scene.face_normals.as_entire_binding()),
+            (4, wgpu::BindingResource::TextureView(&scene.alpha_atlas)),
         ],
     };
     entries.extend([
@@ -860,10 +926,7 @@ fn world_trace_implicit_layout_matches_active_entry_point_bindings() {
     use naga::valid::{Capabilities, ValidationFlags, Validator};
     for (name, expected) in [
         ("global-sdf.wgsl", (1..=15).collect::<Vec<u32>>()),
-        (
-            "ray-query.wgsl",
-            vec![0, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-        ),
+        ("ray-query.wgsl", (0..=15).collect::<Vec<u32>>()),
     ] {
         let module = naga::front::wgsl::parse_str(fixture(name)).unwrap();
         let info = Validator::new(ValidationFlags::all(), Capabilities::all())

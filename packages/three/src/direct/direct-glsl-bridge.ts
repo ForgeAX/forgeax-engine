@@ -4,11 +4,13 @@
 // and registers standalone @group(0) ShaderPrograms directly on RenderKernel.
 
 import {
+  type BufferId,
   KERNEL_VERTEX_LAYOUT_STANDARD,
   type KernelAssetApi,
   type KernelBlendMode,
   type KernelStandardCustomDraw,
   type KernelStandardCustomDrawTexture,
+  type KernelStandardCustomShadowDraw,
   type KernelStandardFogInput,
   type KernelStandardLightInput,
   type KernelStandardShadowAtlasState,
@@ -30,10 +32,12 @@ import {
   DoubleSide,
   DstAlphaFactor,
   DstColorFactor,
+  type InstancedMesh,
   type Material,
   Matrix3,
   Matrix4,
   MaxEquation,
+  type Mesh,
   MinEquation,
   MultiplyBlending,
   NoBlending,
@@ -84,6 +88,12 @@ import {
   injectDirectHookedVertexGlsl,
   isLitHookedMaterialType,
 } from './direct-hooked-lighting';
+import {
+  buildInstancedVertexSetup,
+  DirectCustomShadowHelper,
+  DirectInstanceBufferCache,
+  type DirectInstancedBufferEntry,
+} from './direct-instancing';
 import { POINT_VIEWPORT_UNIFORM, transformGlslForPointSprites } from './direct-points-sprite';
 
 const MAX_CACHED_PROGRAMS = 64;
@@ -184,6 +194,7 @@ interface MutableCustomDraw {
   firstVertex: number;
   instanceCount?: number | undefined;
   firstInstance?: number | undefined;
+  instanceBufferId?: BufferId | undefined;
   uniformSlot?: number | undefined;
   uniformBytes?: Uint8Array | undefined;
   textures: readonly KernelStandardCustomDrawTexture[];
@@ -447,6 +458,48 @@ function mapMaterialCullMode(material: Material): 'none' | 'front' | 'back' {
   return 'back';
 }
 
+function resolveMeshVertexSetup(
+  pointsMesh: DirectPointsMeshEntry | undefined,
+  customLayout: DirectCustomAttrMeshEntry | undefined,
+  hasVertexColor: boolean,
+  instanced: DirectInstancedBufferEntry | undefined,
+): {
+  readonly inputLocations: Record<string, number>;
+  readonly vertexBufferLayouts: readonly GPUVertexBufferLayout[];
+} {
+  const baseLocations: Record<string, number> =
+    pointsMesh !== undefined
+      ? { ...pointsMesh.inputLocations }
+      : customLayout !== undefined
+        ? { ...customLayout.inputLocations }
+        : hasVertexColor
+          ? { position: 0, normal: 1, uv: 2, color: 3 }
+          : { position: 0, normal: 1, uv: 2, tangent: 3 };
+  const baseLayouts: readonly GPUVertexBufferLayout[] =
+    pointsMesh !== undefined
+      ? [pointsMesh.vertexBufferLayout]
+      : customLayout !== undefined
+        ? [customLayout.vertexBufferLayout]
+        : KERNEL_VERTEX_LAYOUT_STANDARD;
+  if (instanced === undefined) {
+    return { inputLocations: baseLocations, vertexBufferLayouts: baseLayouts };
+  }
+  return buildInstancedVertexSetup(baseLayouts, baseLocations, instanced.hasColor);
+}
+
+function mergeInstancingDefines(
+  base: Readonly<Record<string, unknown>> | undefined,
+  raw: boolean,
+  instanced: DirectInstancedBufferEntry | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+  if (raw || instanced === undefined) return base;
+  return {
+    ...(base ?? {}),
+    USE_INSTANCING: '',
+    ...(instanced.hasColor ? { USE_INSTANCING_COLOR: '' } : {}),
+  };
+}
+
 export class ThreeDirectGlslBridge {
   private readonly assetsApi: KernelAssetApi;
   private readonly assetCache: ThreeDirectAssetCache;
@@ -464,6 +517,8 @@ export class ThreeDirectGlslBridge {
   private uniformScratchCursor = 0;
   private readonly drawPool: MutableCustomDraw[] = [];
   private drawPoolCursor = 0;
+  private readonly instanceBuffers: DirectInstanceBufferCache;
+  private readonly shadowHelper: DirectCustomShadowHelper;
   private readonly hookedLightPacker = new DirectHookedLightPacker();
   private lightingEpoch = 0;
   private cachedProjCamera: Camera | undefined;
@@ -505,7 +560,33 @@ export class ThreeDirectGlslBridge {
     this.assetCache = assetCache;
     this.defaultTextureId = defaultTextureId;
     this.defaultSamplerId = defaultSamplerId;
+    this.instanceBuffers = new DirectInstanceBufferCache(assetsApi);
+    this.shadowHelper = new DirectCustomShadowHelper(assetsApi, assetCache, defaultSamplerId);
     this.hookedLightPacker.attachTo(this.ownedScratch);
+  }
+
+  ensureInstancedBuffer(mesh: InstancedMesh): DirectInstancedBufferEntry | undefined {
+    return this.instanceBuffers.ensureBuffer(mesh);
+  }
+
+  buildCustomShadowDraw(
+    mesh: Mesh,
+    material: Material,
+    meshEntry: DirectMeshEntry,
+    submeshIndex: number,
+    worldMatrix: ArrayLike<number>,
+    customLayout?: DirectCustomAttrMeshEntry,
+    instanced?: DirectInstancedBufferEntry,
+  ): KernelStandardCustomShadowDraw | undefined {
+    return this.shadowHelper.buildShadowDraw(
+      mesh,
+      material,
+      meshEntry,
+      submeshIndex,
+      worldMatrix,
+      customLayout,
+      instanced,
+    );
   }
 
   get hasPendingCompilations(): boolean {
@@ -523,6 +604,7 @@ export class ThreeDirectGlslBridge {
     this.lightingEpoch += 1;
     this.uniformScratchCursor = 0;
     this.drawPoolCursor = 0;
+    this.shadowHelper.beginFrame();
   }
 
   private allocUniformScratch(byteLength: number, zeroFill = true): Uint8Array {
@@ -679,6 +761,7 @@ export class ThreeDirectGlslBridge {
     hasDepth: boolean,
     pointsMesh?: DirectPointsMeshEntry,
     customLayout?: DirectCustomAttrMeshEntry,
+    instanced?: DirectInstancedBufferEntry,
   ):
     | {
         readonly program: CompiledMeshProgram;
@@ -689,7 +772,12 @@ export class ThreeDirectGlslBridge {
     const cullMode = pointsMesh !== undefined ? 'none' : mapMaterialCullMode(material);
     const depthWrite = material.depthWrite;
     const depthTest = material.depthTest;
-    const pointsLayoutKey = pointsMesh?.layoutKey ?? customLayout?.layoutKey ?? '';
+    const alphaToCoverage = material.alphaToCoverage === true;
+    const baseLayoutKey = pointsMesh?.layoutKey ?? customLayout?.layoutKey ?? '';
+    const instTag = instanced === undefined ? '' : instanced.hasColor ? '|inst+col' : '|inst';
+    const pointsLayoutKey = alphaToCoverage
+      ? `${baseLayoutKey}${instTag}|a2c`
+      : `${baseLayoutKey}${instTag}`;
     const formatKey =
       colorFormats.length === 1 ? (colorFormats[0] as string) : colorFormats.join('+');
 
@@ -713,7 +801,8 @@ export class ThreeDirectGlslBridge {
 
     const src = this.resolveMaterialShaderSource(material);
     if (src === undefined) return undefined;
-    const { vertexShader, fragmentShader, defines, raw, glsl3, uniforms, hookedRefresh } = src;
+    const { vertexShader, fragmentShader, raw, glsl3, uniforms, hookedRefresh } = src;
+    const defines = mergeInstancingDefines(src.defines, raw, instanced);
 
     const samplerMeta = collectMaterialSamplers(uniforms, this.assetCache);
     if (hookedRefresh !== undefined && isLitHookedMaterialType(material.type)) {
@@ -763,8 +852,10 @@ export class ThreeDirectGlslBridge {
         cullMode,
         depthWrite,
         depthTest,
+        alphaToCoverage,
         pointsMesh,
         customLayout,
+        instanced,
       ).then(
         (program) => {
           created.program = program;
@@ -817,8 +908,10 @@ export class ThreeDirectGlslBridge {
     cullMode: 'none' | 'front' | 'back',
     depthWrite: boolean,
     depthTest: boolean,
+    alphaToCoverage: boolean,
     pointsMesh?: DirectPointsMeshEntry,
     customLayout?: DirectCustomAttrMeshEntry,
+    instanced?: DirectInstancedBufferEntry,
   ): Promise<CompiledMeshProgram> {
     const assembled = await assembleThreeGlsl({
       vertexShader: source.vertexShader,
@@ -842,21 +935,14 @@ export class ThreeDirectGlslBridge {
     const hasVertexColor =
       source.defines !== undefined &&
       ('USE_COLOR' in source.defines || 'USE_COLOR_ALPHA' in source.defines);
-    const inputLocations: Record<string, number> =
-      pointsMesh !== undefined
-        ? { ...pointsMesh.inputLocations }
-        : customLayout !== undefined
-          ? { ...customLayout.inputLocations }
-          : hasVertexColor
-            ? { position: 0, normal: 1, uv: 2, color: 3 }
-            : { position: 0, normal: 1, uv: 2, tangent: 3 };
+    const vertexSetup = resolveMeshVertexSetup(pointsMesh, customLayout, hasVertexColor, instanced);
     const translated = await translateGlslProgram(stages.vertex, stages.fragment, {
       fragmentEntry: 'fs_main',
       webgl: {
         group: 0,
         uniformBinding: 0,
         nextBinding: 1,
-        inputLocations,
+        inputLocations: vertexSetup.inputLocations,
         flippedSamplers,
         reversedDepthSamplers,
         renderHeightUniform: RENDER_HEIGHT_UNIFORM,
@@ -889,12 +975,7 @@ export class ThreeDirectGlslBridge {
       vertexEntryPoint: 'main',
       fragmentEntryPoint: 'fs_main',
       layoutFamilyId: 0,
-      vertexBufferLayouts:
-        pointsMesh !== undefined
-          ? [pointsMesh.vertexBufferLayout]
-          : customLayout !== undefined
-            ? [customLayout.vertexBufferLayout]
-            : KERNEL_VERTEX_LAYOUT_STANDARD,
+      vertexBufferLayouts: vertexSetup.vertexBufferLayouts,
       colorTargets: colorFormats.map((format) => ({
         format,
         ...(blend.blendState !== undefined
@@ -910,6 +991,7 @@ export class ThreeDirectGlslBridge {
             },
           }
         : {}),
+      ...(alphaToCoverage ? { alphaToCoverage: true } : {}),
       cullMode,
       label: `three.direct.glsl.${source.name}`,
     });
@@ -1255,6 +1337,7 @@ export class ThreeDirectGlslBridge {
     ambientLightColor: readonly [number, number, number] = [0.25, 0.27, 0.3],
     pointsMesh?: DirectPointsMeshEntry,
     customLayout?: DirectCustomAttrMeshEntry,
+    instanced?: DirectInstancedBufferEntry,
   ): KernelStandardCustomDraw | undefined {
     if (pointsMesh !== undefined && pointsMesh.pointCount <= 0) return undefined;
     const resolved = this.ensureMeshProgram(
@@ -1263,6 +1346,7 @@ export class ThreeDirectGlslBridge {
       hasDepth,
       pointsMesh,
       customLayout,
+      instanced,
     );
     if (resolved === undefined) return undefined;
     const { program, uniforms } = resolved;
@@ -1325,6 +1409,7 @@ export class ThreeDirectGlslBridge {
       draw.firstVertex = 0;
       draw.instanceCount = pointsMesh.pointCount;
       draw.firstInstance = pointsMesh.firstPoint;
+      draw.instanceBufferId = undefined;
     } else {
       draw.vertexLayoutId = meshEntry.record.skinned ? 2 : 1;
       draw.indexCount = sub.indexCount;
@@ -1333,8 +1418,9 @@ export class ThreeDirectGlslBridge {
       draw.firstIndex = sub.firstIndex;
       draw.baseVertex = sub.baseVertex;
       draw.firstVertex = sub.firstVertex;
-      draw.instanceCount = undefined;
-      draw.firstInstance = undefined;
+      draw.instanceCount = instanced !== undefined ? instanced.count : undefined;
+      draw.firstInstance = instanced !== undefined ? 0 : undefined;
+      draw.instanceBufferId = instanced?.bufferId;
     }
     return draw as unknown as KernelStandardCustomDraw;
   }
@@ -1575,6 +1661,8 @@ struct DirectFsVert {
   }
 
   dispose(): void {
+    this.instanceBuffers.dispose();
+    this.shadowHelper.dispose();
     for (const e of this.meshPrograms.values()) {
       if (e.program !== undefined) this.assetsApi.destroyShaderProgram(e.program.shaderId);
     }

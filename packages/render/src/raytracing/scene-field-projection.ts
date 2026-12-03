@@ -303,6 +303,11 @@ export class SceneFieldRows {
     for (const [, entry] of this.#rows.entries()) if (entry.kind === 'field') yield entry;
   }
 
+  /** Last assembled deforming (skinned/morphed) sources; O(1) read of the cached projection. */
+  deformingSources(): readonly SceneFieldDeformingSource[] {
+    return this.#projection?.ok === true ? this.#projection.value.deforming : [];
+  }
+
   /** Clear every derived entry; the next update admits every scene row again. */
   reset(): void {
     this.#rows.reset();

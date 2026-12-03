@@ -7,6 +7,7 @@ import { runImport } from '../import-runner.js';
 import { ImporterRegistry } from '../importer-registry.js';
 import { projectMaterialPackTransport } from '../material-pack-transport.js';
 import { projectImportProductForBuild } from '../pack-projection.js';
+import { projectImportPack } from '../pack-value.js';
 
 const GUID = '019f0000-0000-7000-8000-000000000072';
 const PATH = 'materials/program.wgsl';
@@ -52,6 +53,9 @@ describe('material payload transport', () => {
     const input = asset(mode === 'identity' ? bytes : new Uint8Array(bytes));
     expect(program(projectImportedAssetPayload(input)).artifact).not.toHaveProperty('bytes');
     expect(
+      program(projectImportPack({ assets: [input] }).assets[0]?.payload).artifact,
+    ).not.toHaveProperty('bytes');
+    expect(
       program(projectImportProductForBuild({ assets: [input] }).assets[0]?.payload).artifact,
     ).not.toHaveProperty('bytes');
     expect(program(input.payload).artifact.bytes).toBeInstanceOf(Uint8Array);
@@ -63,11 +67,17 @@ describe('material payload transport', () => {
     expect(program(projectImportedAssetPayload(input)).artifact.bytes).toEqual(
       new Uint8Array(bytes.length),
     );
+    expect(
+      program(projectImportPack({ assets: [input] }).assets[0]?.payload).artifact.bytes,
+    ).toEqual([...new Uint8Array(bytes.length)]);
   });
 
   it('retains inline bytes when no external artifact exists', () => {
     const input = { ...asset(), artifacts: {} };
     expect(projectImportedAssetPayload(input)).toBe(input.payload);
+    expect(
+      program(projectImportPack({ assets: [input] }).assets[0]?.payload).artifact.bytes,
+    ).toEqual([...bytes]);
   });
 
   it('compares the exact view rather than accepting a shared backing buffer', () => {

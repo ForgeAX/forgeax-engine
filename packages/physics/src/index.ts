@@ -18,6 +18,7 @@ export type {
   ColliderData,
   ColliderShape,
   ColliderSnapshot,
+  DeformableData,
   RigidBodyType,
 } from './components.js';
 export {
@@ -26,6 +27,7 @@ export {
   ColliderShapeValue,
   CollidingEntities,
   colliderShapeFromF32,
+  Deformable,
   RigidBody,
   RigidBodyTypeValue,
   readCharacterController,
@@ -55,6 +57,37 @@ export type {
 export * from './plugin-factory.js';
 export * from './shape-query.js';
 export * from './simulation-control.js';
+export type {
+  SoftBodyAnisotropicWeave,
+  SoftBodyCellModelName,
+  SoftBodyClearKinematicTargetsDesc,
+  SoftBodyClearKinematicTargetsInput,
+  SoftBodyClothDesc,
+  SoftBodyCreateResult,
+  SoftBodyCuboidDesc,
+  SoftBodyImpulseDesc,
+  SoftBodyImpulseInput,
+  SoftBodyKinematicTargetsDesc,
+  SoftBodyKinematicTargetsInput,
+  SoftBodyMaterialDesc,
+  SoftBodyParticleHit,
+  SoftBodyParticleImpulsesDesc,
+  SoftBodyParticleImpulsesInput,
+  SoftBodyParticleSnapshot,
+  SoftBodyParticlesResult,
+  SoftBodyPickQuery,
+  SoftBodyRef,
+  SoftBodyShiftDesc,
+  SoftBodySolverName,
+  SoftBodySpringCoefficients,
+  SoftBodyTearEventSnapshot,
+  SoftBodyTearEventsResult,
+  SoftBodyTetrahedraDesc,
+  SoftBodyTopologyResult,
+  SoftBodyTopologySnapshot,
+  SoftBodyTrimeshDesc,
+  SoftBodyVoidResult,
+} from './soft-body.js';
 export * from './solver-options.js';
 export * from './solver-participant.js';
 export {

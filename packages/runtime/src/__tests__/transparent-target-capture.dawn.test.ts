@@ -15,7 +15,7 @@ import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { afterAll, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { offscreenCanvas } from './hdr-evidence.fixture';
 import { testAssets } from './helpers/runtime-assets';
 import { observeNativeDeviceRequests } from './native-device-work.fixture';
@@ -28,11 +28,10 @@ const nativeDevices = observeNativeDeviceRequests();
 async function createCompositionHost() {
   const surface = offscreenCanvas(32);
   const host = unwrap(
-    await constructRuntimeRendererHost(
-      surface.canvas as unknown as HTMLCanvasElement,
-      { rhi: webgpu.rhi },
-      { shaderManifestUrl: shaderManifestUrl(await buildEngineShaderTemplateManifest()) },
-    ),
+    await createKernelCompatRenderer(surface.canvas as unknown as HTMLCanvasElement, {
+      rhi: webgpu.rhi,
+      bundler: { shaderManifestUrl: shaderManifestUrl(await buildEngineShaderTemplateManifest()) },
+    }),
   );
   return { surface, host };
 }

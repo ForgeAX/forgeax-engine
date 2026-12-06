@@ -40,9 +40,7 @@ import {
   createFrameLoop,
   type FrameLoopHandle,
 } from '../src/internal/frame-loop';
-import { loadGame } from '../src/load-game';
 import { INPUT_MAP_KEY, type ActionConfig } from '@forgeax/engine-input';
-import { LoadGameError, type LoadGameErrorCode } from '../src/load-game-errors';
 
 {
   // ─── from create-app-propagate-transforms.test.ts ───
@@ -846,122 +844,6 @@ import { LoadGameError, type LoadGameErrorCode } from '../src/load-game-errors';
         if (!r.ok) {
           expect(r.error.code).toBe('app-not-started');
         }
-      });
-    });
-  });
-}
-
-{
-  // ─── from load-game.test.ts ───
-
-  function makeStubPlugin(): Plugin {
-    return { name: 'test-gameplay', apply: () => undefined };
-  }
-
-  describe('load-game.test.ts', () => {
-    describe('loadGame success path (AC-07)', () => {
-      it('resolves with Result.ok containing the native gameplay plugin', async () => {
-        const gameplay = makeStubPlugin();
-        const r = await loadGame('my-game', async () => ({ default: gameplay }));
-        expect(r.ok).toBe(true);
-        if (r.ok) {
-          expect(r.value).toBe(gameplay);
-        }
-      });
-
-      it('accepts a Cordis function plugin', async () => {
-        const gameplay: Plugin = () => undefined;
-        const r = await loadGame('sync-game', async () => ({ default: gameplay }));
-        expect(r.ok).toBe(true);
-        if (r.ok) {
-          expect(typeof r.value).toBe('function');
-        }
-      });
-    });
-
-    describe('loadGame module-not-found (AC-07 / AC-08)', () => {
-      it('returns Result.err with code module-not-found when resolver throws a not-found error', async () => {
-        const slug = 'nonexistent-game';
-        const r = await loadGame(slug, async (_slug) => {
-          throw new Error(`Cannot find module '${_slug}'`);
-        });
-
-        expect(r.ok).toBe(false);
-        if (!r.ok) {
-          expect(r.error).toBeInstanceOf(LoadGameError);
-          const err = r.error as LoadGameError;
-          expect(err.code).toBe('module-not-found');
-          expect((err.detail as { slug: string }).slug).toBe(slug);
-          expect(typeof err.hint).toBe('string');
-          expect(err.hint.length).toBeGreaterThan(0);
-          expect(typeof err.expected).toBe('string');
-          expect(err.expected.length).toBeGreaterThan(0);
-        }
-      });
-    });
-
-    describe('loadGame invalid-format (AC-07 / AC-08)', () => {
-      it('returns Result.err with code invalid-format when module has no default export', async () => {
-        const r = await loadGame('bad-game', async () => ({ foo: 1 }) as unknown as Record<string, unknown>);
-        expect(r.ok).toBe(false);
-        if (!r.ok) {
-          expect(r.error).toBeInstanceOf(LoadGameError);
-          const err = r.error as LoadGameError;
-          expect(err.code).toBe('invalid-format');
-          const detail = err.detail as { exportKeys: string[] };
-          expect(detail.exportKeys).toContain('foo');
-          expect(detail.exportKeys).not.toContain('default');
-        }
-      });
-
-      it('returns Result.err with code invalid-format when default export is null', async () => {
-        const r = await loadGame('null-game', async () => ({ default: null }) as unknown as Record<string, unknown>);
-        expect(r.ok).toBe(false);
-        if (!r.ok) {
-          const err = r.error as LoadGameError;
-          expect(err.code).toBe('invalid-format');
-        }
-      });
-
-      it('returns Result.err with code invalid-format when default export is not a plugin', async () => {
-        const r = await loadGame('string-game', async () => ({ default: 'not-a-plugin' }) as unknown as Record<string, unknown>);
-        expect(r.ok).toBe(false);
-        if (!r.ok) {
-          const err = r.error as LoadGameError;
-          expect(err.code).toBe('invalid-format');
-        }
-      });
-    });
-
-    describe('loadGame import-failed (AC-07 / AC-08)', () => {
-      it('returns Result.err with code import-failed when resolver throws a generic Error', async () => {
-        const cause = new Error('network error');
-        const r = await loadGame('flaky-game', async () => {
-          throw cause;
-        });
-
-        expect(r.ok).toBe(false);
-        if (!r.ok) {
-          expect(r.error).toBeInstanceOf(LoadGameError);
-          const err = r.error as LoadGameError;
-          expect(err.code).toBe('import-failed');
-          const detail = err.detail as { cause: unknown };
-          expect(detail.cause).toBe(cause);
-          expect(typeof err.hint).toBe('string');
-          expect(err.hint.length).toBeGreaterThan(0);
-        }
-      });
-    });
-
-    describe('LoadGameError code completeness (AC-08)', () => {
-      it('has exactly 3 error codes in the closed union', () => {
-        const allCodes: LoadGameErrorCode[] = [
-          'module-not-found',
-          'invalid-format',
-          'import-failed',
-        ];
-        expect(allCodes.length).toBe(3);
-        expect(new Set(allCodes).size).toBe(3);
       });
     });
   });

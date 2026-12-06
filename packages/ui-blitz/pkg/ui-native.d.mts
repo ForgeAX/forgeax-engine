@@ -4,6 +4,7 @@
 export class UiDocument {
     free(): void;
     [Symbol.dispose](): void;
+    active_modal(): bigint;
     add_font(font: Uint8Array, family_name?: string | null): void;
     attach_shadow(id: bigint): bigint;
     attribute(id: bigint, attr: string): string | undefined;
@@ -18,13 +19,13 @@ export class UiDocument {
     collect_detached(retained: BigUint64Array): number;
     computed_style(id: bigint, property: string): string;
     create_element(tag: string): bigint;
+    create_element_ns(namespace: string | null | undefined, tag: string): bigint;
     create_fragment(): bigint;
     create_text(text: string): bigint;
     document_element(): bigint;
     /**
-     * Returns `[x, y, width, height, borderRadius]` in physical viewport pixels for a
-     * promoted layer element. Reads Taffy's cached layout box directly without forcing a
-     * full Stylo CSS resolve on every frame (resolves only if the element has no box yet).
+     * Returns the promoted layer's physical box and corner radius, followed by the
+     * physical width and height of the UI viewport that owns that box.
      */
     element_layer_rect(id: bigint): Float64Array;
     focus(id: bigint, by_pointer: boolean): void;
@@ -45,7 +46,9 @@ export class UiDocument {
     insert(parent: bigint, child: bigint, before: bigint): void;
     is_dirty(): boolean;
     keyboard_focus(): void;
+    layout_version(): number;
     matches(id: bigint, selector: string): boolean;
+    namespace_uri(id: bigint): string | undefined;
     constructor(html: string, width: number, height: number, scale: number, font: Uint8Array);
     node_type(id: bigint): number;
     /**
@@ -77,6 +80,11 @@ export class UiDocument {
     rect(id: bigint): Float64Array;
     remove(id: bigint): void;
     reset_form(id: bigint): void;
+    /**
+     * Returns `[padLeft, padTop, contentWidth, contentHeight, borderWidth, borderHeight, isVertical]`
+     * in one native call after resolving layout at most once per dirty revision.
+     */
+    resize_box_metrics(id: bigint): Float64Array;
     /**
      * Alternating URL/message pairs, drained after each transport batch.
      */
@@ -115,6 +123,7 @@ export class UiDocument {
      */
     set_canvas_layer_promoted(id: bigint, promoted: boolean): void;
     set_hover(id: bigint): void;
+    set_hover_at(id: bigint, x: number, y: number): void;
     set_inner_html(id: bigint, html: string): void;
     set_input_checked(id: bigint, checked: boolean): void;
     set_input_selection(id: bigint, anchor: number, caret: number): void;
@@ -122,6 +131,7 @@ export class UiDocument {
     set_input_value(id: bigint, value: string): void;
     set_option_selected(id: bigint, selected: boolean): void;
     set_reduced_motion(reduce: boolean): void;
+    set_safe_area_insets(top: number, right: number, bottom: number, left: number): void;
     set_select_index(id: bigint, index: number): void;
     set_style(id: bigint, property: string, value: string, priority: string): void;
     set_text_content(id: bigint, text: string): void;
@@ -129,6 +139,7 @@ export class UiDocument {
     set_viewport(width: number, height: number, scale: number): void;
     shadow_host(id: bigint): bigint;
     shadow_root(id: bigint): bigint;
+    show_modal(id: bigint): boolean;
     show_validation_message(id: bigint, message: string): void;
     style_value(id: bigint, property: string): string;
     tag_name(id: bigint): string;

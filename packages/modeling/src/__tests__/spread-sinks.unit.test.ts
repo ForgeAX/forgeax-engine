@@ -23,13 +23,7 @@ const FIXED_SIZE = [
   'diagnostics.ts .push(...c)',
   'diagnostics.ts .push(...o(pa))',
   'diagnostics.ts .push(...o(pb))',
-  'surface-analysis.ts .push(...(tips[k] as Tuple3))',
-  'surface-analysis.ts .push(...c.point)',
-  'surface-analysis.ts .push(...TOOTH)',
-  'surface-analysis.ts .push(...(tips[k - 1] as Tuple3))',
-  'surface-analysis.ts .push(...ENVELOPE)',
   // one face loop's coedges
-  'brep/faces.ts .push(...first.coedges)',
   'brep/faces.ts .push(...loop.coedges)',
   // 3-vectors
   'tools/golden.ts Math.hypot(...v)',

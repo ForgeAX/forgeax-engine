@@ -1,5 +1,5 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import type { ComputeOptions, ComputePolicy } from './compute/job';
+import type { ComputePolicy } from './compute/job';
 import { type ModelingError, modelingError } from './errors';
 import { cross, dot, length, sub, type Tuple3, triangulateLoop } from './geom';
 import { type EditMesh, edgeKey } from './mesh';
@@ -64,12 +64,6 @@ export interface ArapOptions {
   /** Vertices that stay in place besides the handles (default none). */
   readonly pin?: PinRule | readonly PinRule[];
   readonly solver?: DeformSolverOptions;
-}
-
-/** Session facts an assembled deformer needs: tolerance and the compute context of its jobs. */
-export interface SolveContext extends ComputeOptions {
-  readonly tolerance: number;
-  readonly policy: ComputePolicy;
 }
 
 const W_MIN = 1e-3;

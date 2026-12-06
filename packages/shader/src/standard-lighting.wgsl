@@ -14,6 +14,7 @@
 #import forgeax_pbr::ibl_sampling::{box_project, projectSpecularRadiance, sampleIblRadiance, environmentScatteringFromDfg, environmentDfg, environmentReflectionDirection}
 #import forgeax_view::atmosphere::{view_apply_direct_solar}
 #import forgeax_pbr::lighting_directional::{directionalTransmissionVisibility, evalDirectionalNoShadowLobes, evalDirectionalShadowFactor}
+#import forgeax_pbr::lighting_light_function::{evaluatePrimaryLightFunctionAtlas}
 #ifdef CLUSTER_FORWARD_AVAILABLE
 #import forgeax_standard::cluster::{evaluateStandardClusterLobes}
 #endif
@@ -281,14 +282,15 @@ fn evaluateStandardDirectLobes(
     directDfgLut, directDfgSampler,
 #endif
   );
-    let solarFactor = view_apply_direct_solar(view, vec3<f32>(shadow), worldPosition);
+    let sunLightFunction = evaluatePrimaryLightFunctionAtlas(worldPosition);
+    let solarFactor = view_apply_direct_solar(view, vec3<f32>(shadow), worldPosition) * sunLightFunction;
     direct = scaleDirectLobes(solar, solarFactor);
     if (subsurfaceMaterial.enabled) {
       let l = normalize(-view.lightDir);
       let optical = subsurfaceMaterial.solarOptical;
       let visibility = select(mix(1.0, optical, 1.0 - view.splitPlanes[1].w), shadow, subsurfaceMaterial.preintegrated);
       let flux = subsurfaceTransmission(dot(normal, l), dot(direction, l), optical) * view.lightColor;
-      direct.radiance += flux * view_apply_direct_solar(view, vec3f(visibility), worldPosition);
+      direct.radiance += flux * view_apply_direct_solar(view, vec3f(visibility), worldPosition) * sunLightFunction;
     }
   }
 #ifdef CLUSTER_FORWARD_AVAILABLE

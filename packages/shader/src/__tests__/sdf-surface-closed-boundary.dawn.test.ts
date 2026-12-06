@@ -1,5 +1,4 @@
 import { expect, it } from 'vitest';
-import { runSurfaceBufferWork } from '../../../render/src/__tests__/raytracing/sdf-surface-intersection.fixture';
 import { compileShader } from '../../../shader-compiler/src/index';
 import {
   assessClosedBoundary,
@@ -7,6 +6,7 @@ import {
   closedBoundaryInput,
   closedBoundaryVariants,
 } from './sdf-surface-closed-boundary.fixture';
+import { runSurfaceBufferWork } from './sdf-surface-intersection.fixture';
 
 it('certifies closed triangle edges without accepting an exterior or uncertain interval', async () => {
   const adapter = await navigator.gpu.requestAdapter();

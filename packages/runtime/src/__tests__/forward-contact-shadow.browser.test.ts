@@ -4,7 +4,7 @@ import * as wgpu from '@forgeax/engine-rhi-wgpu';
 import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { commands, page } from 'vitest/browser';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { CONTACT_SHADOW_SIZE } from './contact-shadow.fixture';
 import { verifyForwardContactShadow } from './helpers/forward-contact-shadow';
 import { base64Bytes } from './helpers/forward-gtao-capture';
@@ -20,7 +20,7 @@ it.each([
   canvas.width = canvas.height = CONTACT_SHADOW_SIZE;
   document.body.append(canvas);
   const recorder = attachRecorder(backend === 'webgpu' ? webgpu : wgpu).unwrap();
-  const created = await constructRuntimeRendererHost(canvas, {
+  const created = await createKernelCompatRenderer(canvas, {
     rhi: recorder.backend.rhi,
     rhiInstrumentation: {
       resolveSurfaceDevice: (device) =>

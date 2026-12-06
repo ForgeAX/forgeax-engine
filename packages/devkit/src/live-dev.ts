@@ -2,7 +2,7 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createWriteStream } from 'node:fs';
-import { access, mkdir, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import {
   createServer,
   request as httpRequest,
@@ -3026,7 +3026,8 @@ export async function liveDevStatus(
 }
 
 async function projectRootSpellings(root: string): Promise<readonly string[]> {
-  const canonicalRoot = await realpath(root).catch(() => root);
+  const { resolveProjectDirectory } = await import('./project.js');
+  const canonicalRoot = await resolveProjectDirectory(root);
   return canonicalRoot === root ? [root] : [root, canonicalRoot];
 }
 

@@ -1,10 +1,5 @@
 // Image and Pack error contracts plus AssetGuid identity.
 
-// === Image importer error model SSOT ===
-// ImageErrorDetailByCode owns the closed vocabulary and payload shapes. The
-// envelope and runtime constructors are derived from it so `.code` and
-// `.detail` stay correlated for consumers.
-
 import { DomainError } from './domain-error.js';
 
 /** Closed code union, derived from the detail map below. */
@@ -74,10 +69,7 @@ export type ImageErrorDetail = {
   [C in ImageErrorCode]: ImageErrorDetailFor<C>;
 }[ImageErrorCode];
 
-/**
- * Correlated error envelope. `ImageErrorFor<C>` is the producer-facing
- * generic; `ImageError` is its closed union for exhaustive consumer switches.
- */
+/** Correlated error envelope. */
 export type ImageErrorFor<C extends ImageErrorCode> = Error & {
   readonly code: C;
   readonly expected: string;
@@ -89,19 +81,6 @@ export type ImageError = {
   [C in ImageErrorCode]: ImageErrorFor<C>;
 }[ImageErrorCode];
 
-/**
- * Per-code `.hint` string literals SSOT (plan-strategy section 2.3 / Tier 2
- * documentation). `Record<ImageErrorCode, string>` ensures compile-time
- * completeness; any future minor add to `ImageErrorCode` raises a TS error
- * on this map until the matching hint is supplied (charter proposition 4
- * explicit failure -- producer/consumer + reviewer all see the missing arm).
- *
- * Each hint embeds an executable command so AI users self-recover by
- * copy-pasting the hint into the shell (plan-strategy Tier 2 "hint must
- * carry forgeax asset import import <path>" or similar; the image
- * plugin bin lands in feat-future-console-plugin-image — until then the
- * hint references the in-package importer surface).
- */
 export const IMAGE_ERROR_HINTS: Readonly<Record<ImageErrorCode, string>> = {
   'image-decode-failed':
     'check file integrity; re-export from DCC tool (Photoshop / GIMP / Aseprite); dimensions > 0 + valid PNG / JPG header bytes',
@@ -112,11 +91,6 @@ export const IMAGE_ERROR_HINTS: Readonly<Record<ImageErrorCode, string>> = {
   'image-meta-missing': 'run: forgeax asset import <path> --root <project> --json',
   'image-hdr-decode-failed':
     'check .hdr file integrity; verify Radiance RGBE header magic (#?RADIANCE) and FORMAT=32-bit_rle_rgbe header field; ensure file was not truncated',
-  // feat-20260521-sprite-atlas-animation M1 T-02 — atlas hook hint strings
-  // (plan-strategy section 2 D-2). Each hint embeds an executable recovery
-  // path so AI users self-repair by copy-pasting the hint into the shell
-  // or into the build config (charter P3 explicit failure + AGENTS.md
-  // Error model "hint must carry executable recovery").
   'atlas-empty-input':
     'verify forgeax asset atlas --input <glob> --name <prefix> --output <dir> --root <project> matches at least 1 PNG on disk; run `ls <glob>` to inspect the resolved file set; add the missing sprite source or fix the glob pattern',
   'atlas-size-exceeded':
@@ -127,10 +101,6 @@ export const IMAGE_ERROR_HINTS: Readonly<Record<ImageErrorCode, string>> = {
     'repair the PixelSurface authoring input named in err.detail; use positive integer dimensions, finite RGBA8 values, and a finite noise seed, then rerun the image producer',
 };
 
-// Per-code .expected string literals SSOT.
-// Mirrors ASSET_ERROR_HINTS / IMAGE_ERROR_HINTS shape (charter P5 consistent
-// abstraction). AI users surface .expected when a structured error needs to
-// describe the precondition that was violated.
 export const IMAGE_ERROR_EXPECTED: Readonly<Record<ImageErrorCode, string>> = {
   'image-decode-failed': 'PNG / JPG byte stream decodes successfully',
   'image-format-unsupported':
@@ -170,42 +140,10 @@ export function imageError<C extends ImageErrorCode>(
   return new ImageErrorImpl<C>(detail, expected);
 }
 
-/**
- * Image color-space discriminator (plan-strategy section 2.5 D Open Q-4 (c)).
- *
- * `'srgb'` -- baseColor / albedo authored in sRGB display space; uploaded
- * with `format='*-srgb'` so hardware applies the gamma decode automatically
- * (research F-3 spec guarantee for mipmap blits).
- *
- * `'linear'` -- normal / metallic / roughness / data textures authored in
- * linear color space; uploaded with `format='*-unorm'` (no gamma transform).
- */
+/** Image color-space discriminator). */
 export type ImageColorSpace = 'srgb' | 'linear';
 
-/**
- * Image importer settings POD (plan-strategy section 2.2 D-4 image disk
- * schema; AC-26). 5-field free-form object persisted into the `*.meta.json`
- * `importSettings` field; the GUID lives at the top of the POD so consumers
- * (importer + runtime + console asset import) share one schema (charter
- * proposition 5 consistent abstraction).
- *
- * Fields:
- * - `guid` -- string-form RFC 4122 dash-form UUID identifying the single
- *   image sub-asset (image disk schema is currently single-sub-asset by
- *   design; cubemap face / array layer reserved for future feat).
- * - `colorSpace` -- `'srgb' | 'linear'` (drives uploadTexture format
- *   selection; plan-strategy section 2.5).
- * - `mipmap` -- `'auto' | 'none'` (`'auto'` enables runtime mipmap-generator
- *   blit chain; `'none'` ships a single mip level).
- * - `addressMode` -- WGPU address mode for sampler (passed through to
- *   uploadTexture's sampler descriptor).
- * - `filterMode` -- magFilter / minFilter selector.
- *
- * The shape stays free-form `Record<string, unknown>` compatible at the
- * `*.meta.json` `importSettings` slot (research F-9 -- meta.schema.json
- * does not lock importSettings sub-shape; minor add of new fields is
- * non-breaking; plan-strategy R5 risk-free).
- */
+/** Image importer settings POD. */
 export interface ImageMeta {
   readonly guid: string;
   readonly colorSpace: ImageColorSpace;
@@ -216,28 +154,7 @@ export interface ImageMeta {
   readonly downscaleMaxDimension?: number;
 }
 
-/**
- * Decoded image POD (plan-strategy section 2.2 + section 3.3; AC-26).
- * Producer: `@forgeax/engine-image` parseImage / decodeImageFromFile.
- * Consumer: `@forgeax/engine-runtime` AssetRegistry.uploadTexture (M3).
- *
- * Six-field tight-packed shape:
- * - `bytes` -- decoded pixel buffer (RGBA tight-packed; 4 bytes per pixel).
- *   Producer guarantees `bytes.length === width * height * 4`.
- * - `width` / `height` -- pixel dimensions (must satisfy device caps
- *   `maxTextureDimension2D` floor; surfaced as `image-dimension-out-of-bounds`
- *   when exceeded).
- * - `mime` -- discriminator over the supported set (`'image/jpeg' | 'image/png' | 'image/x-tga'`);
- *   keeps the runtime side from sniffing magic bytes.
- * - `colorSpace` -- carried over from `ImageMeta.colorSpace`; uploadTexture
- *   asserts `format <-> colorSpace` consistency at the GPU upload entry
- *   (plan-strategy section 2.5 D Open Q-4 (c)).
- * - `mipmap` -- boolean derived from `ImageMeta.mipmap === 'auto'`; the
- *   runtime mipmap-generator skips the blit chain when false.
- *
- * Math-free POD; no Float32Array / branded handle on this shape (charter
- * proposition 5 consistent abstraction with TextureAsset POD).
- */
+/** Decoded image POD. */
 export interface DecodedImage {
   readonly bytes: Uint8Array;
   readonly width: number;
@@ -246,12 +163,6 @@ export interface DecodedImage {
   readonly colorSpace: ImageColorSpace;
   readonly mipmap: boolean;
 }
-
-// === AssetGuid — disk-layer GUID brand type (feat-20260513-guid-asset-package-system) ===========
-//
-// Type-only declaration. Implementation (parse / format / equals / random) lives in
-// @forgeax/engine-pack/guid. The brand field is a phantom string literal that prevents
-// accidental assignment from plain Uint8Array or string at compile time.
 
 /** 16-byte UUID brand for disk-layer asset identification. RFC 4122 UUIDv7 wire form. */
 export type AssetGuid = Uint8Array & { readonly __guidBrand: 'AssetGuid' };
@@ -264,56 +175,9 @@ export function isValidAssetGuidString(value: unknown): value is string {
   );
 }
 
-// === PackErrorCode / PackErrorDetail — disk-layer error SSOT (feat-20260513-guid-asset-package-system w15) ===
-//
-// Decision anchors:
-// - requirements §6.1 (13-member closed union literal set SSOT; widened from
-//   the original 8 by feat-20260523-shader-template-instance-split (+1) and
-//   feat-20260608-scene-nesting-ecs-fication M1 / w8 (+4))
-// - requirements §6.2 AC-05/07 (per-code discriminated detail)
-// - plan-strategy §D-5 (PackError 4-field surface + check-pack-error-detail-narrowed.mjs guard)
-// - AGENTS.md §Error model (structurally parallel to AssetErrorCode / InspectorErrorCode)
-
-/**
- * Closed PackErrorCode union — 14 members.
- * Used exclusively by the @forgeax/engine-pack scanner fail-fast chain.
- *
- * | code | trigger |
- * |:--|:--|
- * | `'pack-module-not-found'` | ScriptablePack runtime import cannot resolve from its original source |
- * | `'pack-malformed-meta'` | .meta.json fails ajv schema validation |
- * | `'pack-malformed-pack'` | .pack.json fails ajv schema validation |
- * | `'pack-guid-malformed'` | a GUID field is not a valid 36-char RFC 4122 dash-form string |
- * | `'pack-orphan-meta'` | .meta.json exists but the corresponding source file does not |
- * | `'pack-meta-missing'` | source file exists but no .meta.json (strict mode) |
- * | `'pack-guid-collision'` | two .pack.json files declare the same GUID |
- * | `'pack-cyclic-reference'` | asset refs[] (incl. mount.source) form a cycle |
- * | `'pack-subasset-index-out-of-range'` | subAsset.sourceIndex >= source count |
- * | `'payload-schema-mismatch'` | material payload fails materialShader / paramSchema schema |
- * | `'pack-mount-localid-overlap'` | mount memberFirst windows overlap or collide with entities[] |
- * | `'pack-mount-count-mismatch'` | mount memberCount disagrees with referenced child SceneAsset |
- * | `'pack-mount-override-localid-out-of-range'` | override.localId outside the mount's member window |
- * | `'pack-mount-override-unknown-field'` | override.comp / override.field unknown to the schema vocab |
- *
- * Membership history: 8 -> 9 added 'payload-schema-mismatch' (feat-20260523
- * shader-template-instance-split); 9 -> 13 adds the four mount-* codes
- * (feat-20260608-scene-nesting-ecs-fication M1 / w8, plan-strategy D-8 literals
- * locked); source resolution is intentionally local to each Meta sidecar so
- * there is no project-level path alias registry.
- */
+/** Closed PackErrorCode union — 14 members. */
 export type PackErrorCode = keyof typeof PACK_ERROR_HINTS;
 
-/**
- * Discriminated detail union for PackError — narrowed per PackError.code.
- * AI users access `err.detail.<field>` directly after switch (err.code) narrows
- * the variant. Variants without an own `code` field are narrowed exclusively by
- * the top-level `PackError.code` discriminant (the legacy 7 variants below);
- * variants that carry a `code` field (`payload-schema-mismatch`, the evolved
- * `pack-cyclic-reference`, and the four mount-* additions) double-narrow via
- * `Extract<PackErrorDetail, { code: ... }>` at the type layer (R10).
- *
- * Structurally parallel to RhiErrorDetail / MetricErrorDetail.
- */
 export interface PackSchemaDiagnostic {
   readonly instancePath: string;
   readonly message: string;
@@ -339,13 +203,7 @@ export type PackErrorDetail =
       readonly path: string;
       /** Validation errors for the source document. */
       readonly ajvErrors: readonly PackSchemaDiagnostic[];
-      /**
-       * Optional human-readable reason category. Set to a fixed literal for
-       * the runtime instantiate-path SceneEntity field-name typo route:
-       * `'unknown component field'` (requirements §AC-08(b)). Absent on
-       * scanner-path ajv-validation failures (where the structural
-       * ajvErrors[].message string already carries the diagnostic).
-       */
+      /** Optional human-readable reason category. */
       readonly reason?: string;
     }
   | {
@@ -370,18 +228,8 @@ export type PackErrorDetail =
       /** The colliding GUID dash-form string. */
       readonly guid: string;
     }
-  // === Evolved variant (feat-20260608-scene-nesting-ecs-fication M1 / w8;
-  // plan-strategy R10): pack-cyclic-reference now carries `code` + `kind` so
-  // the build-time scanner (kind: 'mount-asset', cycle: GUID list) and the
-  // runtime ChildOf detector (kind: 'childof', cycle: LocalEntityId list) stay
-  // narrowable from a single error code. ===
   | {
       readonly code: 'pack-cyclic-reference';
-      /**
-       * Cycle origin tag: 'childof' for runtime ChildOf relationship cycles
-       * (LocalEntityId stringified), 'mount-asset' for build-time
-       * SceneAsset.mounts[].source GUID cycles (D-1).
-       */
       readonly kind: 'childof' | 'mount-asset';
       /** Cycle path as ordered identifier strings; first === last. */
       readonly cycle: readonly string[];
@@ -394,7 +242,6 @@ export type PackErrorDetail =
       /** The maximum valid sourceIndex (exclusive upper bound = source count). */
       readonly max: number;
     }
-  // === 1 new variant (feat-20260523-shader-template-instance-split M1-T02) ===
   | {
       /** Discriminated code for material payload schema mismatch. */
       readonly code: 'payload-schema-mismatch';
@@ -403,17 +250,11 @@ export type PackErrorDetail =
       /** ajv validation errors for the material payload. */
       readonly errors: readonly PackSchemaDiagnostic[];
     }
-  // === 4 new variants (feat-20260608-scene-nesting-ecs-fication M1 / w8;
-  // plan-strategy D-8 literals locked; AC-04 / AC-05 / AC-06 / AC-07) ===
   | {
       readonly code: 'pack-mount-localid-overlap';
       /** Overlapping LocalEntityId values (sorted ascending). */
       readonly overlapping: readonly number[];
-      /**
-       * Source labels for the conflicting windows. Each entry is a
-       * human-readable origin string (`mount[<localId>]`,
-       * `entities[<localId>]`, etc.) of length matching `overlapping[]`.
-       */
+      /** Source labels for the conflicting windows. */
       readonly sources: readonly string[];
     }
   | {
@@ -444,10 +285,7 @@ export type PackErrorDetail =
       readonly mountLocalId: number;
     };
 
-/**
- * Per-code .hint string literals SSOT.
- * PackErrorCode derives from these keys, so every admitted code has a hint.
- */
+/** Per-code .hint string literals SSOT. PackErrorCode derives from these keys, so every admitted code has a hint. */
 export const PACK_ERROR_HINTS = {
   'pack-module-not-found':
     'correct the import relative to detail.sourcePath, or install the named package in the project, then rebuild',
@@ -466,11 +304,8 @@ export const PACK_ERROR_HINTS = {
     'run forgeax asset verify --root <project> --json to print the cycle path; break the cycle by removing a refs[] entry',
   'pack-subasset-index-out-of-range':
     'check subAssets[].sourceIndex does not exceed the actual sub-image count in the source file',
-  // === 1 new hint (feat-20260523-shader-template-instance-split M1-T02) ===
   'payload-schema-mismatch':
     'material asset payload failed schema validation; check paramSchema entries all use valid types from MATERIAL_PARAM_TYPES and materialShader is a non-empty string',
-  // === 4 new hints (feat-20260608-scene-nesting-ecs-fication M1 / w8;
-  // plan-strategy D-8) ===
   'pack-mount-localid-overlap':
     'check parent SceneAsset.mounts[].memberFirst windows do not overlap with each other or with entities[].localId; rebuild mount sidecar after the child SceneAsset reimport',
   'pack-mount-count-mismatch':

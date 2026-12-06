@@ -1,4 +1,4 @@
-import { Entity, type EntityHandle, FixedTime, type World } from '@forgeax/engine-ecs';
+import { FixedTime, type World } from '@forgeax/engine-ecs';
 import { quat, type Vec3, vec3 } from '@forgeax/engine-math';
 import {
   DerivedPhysicsError,
@@ -8,26 +8,14 @@ import {
   type PhysicsColliderPrimitive,
   type PhysicsColliderPrimitives,
   PhysicsFixedError,
-  type PhysicsQuaternion,
-  PhysicsQueryError,
-  type PhysicsQueryFailure,
   type PhysicsSensorOverlap,
   type PhysicsSensorOverlaps,
   type PhysicsSweepError,
-  type PhysicsSweepQuery,
   type PhysicsVector,
   type RaycastHit,
   type RaycastOptions,
-  type ShapeSweepContact,
-  type ShapeSweepQuery,
-  type ShapeSweepResult,
   type SphereSweepHit,
-  type SphereSweepQuery,
-  type SphereSweepResult,
-  type SweepShape,
   unitPhysicsQuaternion,
-  validateShapeSweepQuery,
-  validateSphereSweepQuery,
 } from '@forgeax/engine-physics';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import type {
@@ -295,97 +283,6 @@ function readColliderPrimitives(
     });
   }
   return result;
-}
-
-const queryFailed = (reason: string) => new PhysicsQueryError('physics-query-failed', { reason });
-
-function createQueryShape(rapier: Rapier3DModule, geometry: SweepShape) {
-  switch (geometry.kind) {
-    case 'sphere':
-      return new rapier.Ball(geometry.radius);
-    case 'cuboid':
-      return new rapier.Cuboid(...geometry.halfExtents);
-    case 'capsule':
-      return new rapier.Capsule(geometry.halfHeight, geometry.radius);
-    case 'cylinder':
-      return new rapier.Cylinder(geometry.halfHeight, geometry.radius);
-  }
-}
-
-function readContactPair(
-  p: { x: number; y: number; z: number },
-  n: { x: number; y: number; z: number },
-): readonly [PhysicsVector, PhysicsVector] | undefined {
-  const point: PhysicsVector = [p.x, p.y, p.z],
-    normal: PhysicsVector = [n.x, n.y, n.z];
-  return finitePhysicsVector(point, 3) && finitePhysicsVector(normal, 3)
-    ? [point, normal]
-    : undefined;
-}
-
-function collectImpactOverlaps(
-  shape: ReturnType<typeof createQueryShape>,
-  position: { x: number; y: number; z: number },
-  rotation: { x: number; y: number; z: number; w: number },
-  maxHits: number,
-  hits: ShapeSweepContact[],
-  visitIntersections: (cb: (collider: RapierCollider) => boolean) => void,
-  entityOf: (collider: RapierCollider) => number | undefined,
-  recordHit: (entity: number, evidence: readonly [PhysicsVector, PhysicsVector]) => void,
-): { truncated: boolean; failure?: PhysicsQueryFailure } {
-  let truncated = false;
-  let failure: PhysicsQueryFailure | undefined;
-  visitIntersections((collider) => {
-    const entity = entityOf(collider);
-    if (entity === undefined) return true;
-    if (hits.length === maxHits) {
-      truncated = true;
-      return false;
-    }
-    const contact = collider.contactShape(shape, position, rotation, 0);
-    const evidence =
-      contact === null ? undefined : readContactPair(contact.point1, contact.normal1);
-    if (evidence === undefined) {
-      failure = queryFailed(
-        contact === null
-          ? 'native overlap lacks target contact evidence'
-          : 'native overlap returned invalid contact evidence',
-      );
-      return false;
-    }
-    recordHit(entity, evidence);
-    return true;
-  });
-  return failure === undefined ? { truncated } : { truncated, failure };
-}
-
-function collectImpactTies(
-  origin: { x: number; y: number; z: number },
-  fraction: number,
-  maxHits: number,
-  hits: ShapeSweepContact[],
-  castShape: (origin: { x: number; y: number; z: number }) => {
-    collider: RapierCollider;
-    time_of_impact: number;
-    witness1: { x: number; y: number; z: number };
-    normal1: { x: number; y: number; z: number };
-  } | null,
-  entityOf: (collider: RapierCollider) => number | undefined,
-  recordHit: (entity: number, evidence: readonly [PhysicsVector, PhysicsVector]) => void,
-): { truncated: boolean; failure?: PhysicsQueryFailure } {
-  while (true) {
-    const hit = castShape(origin);
-    if (hit === null || hit.time_of_impact > fraction) return { truncated: false };
-    const entity = entityOf(hit.collider);
-    const evidence = readContactPair(hit.witness1, hit.normal1);
-    if (entity === undefined || hit.time_of_impact !== fraction || evidence === undefined)
-      return {
-        truncated: false,
-        failure: queryFailed('native impact tie returned inconsistent contact evidence'),
-      };
-    if (hits.length === maxHits) return { truncated: true };
-    recordHit(entity, evidence);
-  }
 }
 
 export function fixedFailure(
@@ -921,159 +818,5 @@ export abstract class RapierNativeQueries {
       if (hasContact) return true;
     }
     return false;
-  }
-
-  private sweepUnavailable(): boolean {
-    return (
-      this.disposed ||
-      this.nativeExecuting ||
-      this.activeDerivedAdmission !== undefined ||
-      this.activeDerivedPreflight ||
-      this.recoveryBlocked()
-    );
-  }
-
-  private runShapeSweep(
-    input: PhysicsSweepQuery,
-    valid: Result<void, PhysicsQueryFailure>,
-    geometry: SweepShape,
-    orientation: PhysicsQuaternion,
-  ): Result<ShapeSweepResult, PhysicsQueryFailure> {
-    if (this.sweepUnavailable())
-      return err(
-        new PhysicsQueryError('physics-query-unavailable', {
-          reason: 'queries require a live complete physics boundary',
-        }),
-      );
-    if (!valid.ok) return valid;
-    const excluded = new Set(input.excludeEntities),
-      hits: ShapeSweepContact[] = [];
-    const entityOf = (collider: RapierCollider): number | undefined => {
-      const parent = collider.parent();
-      const entity = parent?.userData;
-      if (!parent || typeof entity !== 'number') return undefined;
-      const record = this.entityMap.get(entity);
-      return !record ||
-        record.bodyHandle !== parent.handle ||
-        excluded.has(entity) ||
-        (this.worldIdentity !== undefined &&
-          !this.worldIdentity.hasComponent(entity as EntityHandle, Entity))
-        ? undefined
-        : entity;
-    };
-    try {
-      const shape = createQueryShape(this.rapierModule, geometry);
-      const position = toRapierVec3(input.origin),
-        rotation = toRapierQuat(orientation),
-        motion = toRapierVec3(input.motion);
-      const flags =
-        input.includeSensors === false
-          ? this.rapierModule.QueryFilterFlags.EXCLUDE_SENSORS
-          : undefined;
-      const eligible = (collider: RapierCollider) => entityOf(collider) !== undefined;
-      const castShape = (origin: { x: number; y: number; z: number }) =>
-        this.raw.castShape(
-          origin,
-          rotation,
-          motion,
-          shape,
-          0,
-          1,
-          true,
-          flags,
-          input.filterMask,
-          undefined,
-          undefined,
-          eligible,
-        );
-      const visitIntersections = (cb: (collider: RapierCollider) => boolean) =>
-        this.raw.intersectionsWithShape(
-          position,
-          rotation,
-          shape,
-          cb,
-          flags,
-          input.filterMask,
-          undefined,
-          undefined,
-          eligible,
-        );
-      let fraction = 0;
-      const recordHit = (entity: number, evidence: readonly [PhysicsVector, PhysicsVector]) => {
-        excluded.add(entity);
-        hits.push({ entity, point: evidence[0], normal: evidence[1], fraction });
-      };
-      const moving = input.motion.some((value) => Math.fround(value) !== 0);
-      if (moving) {
-        if (input.initialOverlap === 'ignore') {
-          visitIntersections((collider) => {
-            const entity = entityOf(collider);
-            if (entity !== undefined) excluded.add(entity);
-            return true;
-          });
-        }
-        const hit = castShape(position);
-        if (hit === null) return ok({ hits, truncated: false });
-        const entity = entityOf(hit.collider);
-        fraction = hit.time_of_impact;
-        const evidence = readContactPair(hit.witness1, hit.normal1);
-        if (
-          entity === undefined ||
-          !Number.isFinite(fraction) ||
-          fraction < 0 ||
-          fraction > 1 ||
-          evidence === undefined
-        )
-          return err(queryFailed('native sweep returned invalid contact evidence'));
-        recordHit(entity, evidence);
-        position.x += input.motion[0] * fraction;
-        position.y += input.motion[1] * fraction;
-        position.z += input.motion[2] * fraction;
-        if (!finitePhysicsVector([position.x, position.y, position.z], 3))
-          return err(queryFailed('native impact pose is not finite'));
-      }
-      let { truncated, failure } = collectImpactOverlaps(
-        shape,
-        position,
-        rotation,
-        input.maxHits,
-        hits,
-        visitIntersections,
-        entityOf,
-        recordHit,
-      );
-      if (failure === undefined && !truncated && moving) {
-        ({ truncated, failure } = collectImpactTies(
-          toRapierVec3(input.origin),
-          fraction,
-          input.maxHits,
-          hits,
-          castShape,
-          entityOf,
-          recordHit,
-        ));
-      }
-      return failure === undefined ? ok({ hits, truncated }) : err(failure);
-    } catch (cause) {
-      return err(queryFailed(String(cause)));
-    }
-  }
-
-  sweepSphere(input: SphereSweepQuery): Result<SphereSweepResult, PhysicsQueryFailure> {
-    return this.runShapeSweep(
-      input,
-      validateSphereSweepQuery(input),
-      { kind: 'sphere', radius: input.radius },
-      IDENTITY_ROT,
-    );
-  }
-
-  sweepShape(input: ShapeSweepQuery): Result<ShapeSweepResult, PhysicsQueryFailure> {
-    return this.runShapeSweep(
-      input,
-      validateShapeSweepQuery(input),
-      input.shape,
-      input.rotation ?? IDENTITY_ROT,
-    );
   }
 }

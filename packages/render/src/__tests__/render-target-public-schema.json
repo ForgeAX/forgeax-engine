@@ -13,7 +13,9 @@
     "stableTargetIds"
   ],
   "properties": {
-    "schemaVersion": { "const": "render-target-public/1" },
+    "schemaVersion": {
+      "const": "render-target-public/1"
+    },
     "runtimeExports": {
       "type": "array",
       "items": {
@@ -22,11 +24,8 @@
           "CubeCamera",
           "RenderTargetEnvironment",
           "ReflectionProbe",
-          "REFLECTION_PROBE_IBL_STAGES",
           "admitReflectionProbe",
-          "advanceProbeFilter",
           "buildCubeCameraFaceViews",
-          "buildReflectionProbeTable",
           "renderTargetLayerCount",
           "selectReflectionProbe"
         ]
@@ -89,8 +88,12 @@
               "Renderer.destroyRenderTarget"
             ]
           },
-          "owner": { "type": "string" },
-          "completion": { "type": "string" }
+          "owner": {
+            "type": "string"
+          },
+          "completion": {
+            "type": "string"
+          }
         }
       },
       "uniqueItems": true

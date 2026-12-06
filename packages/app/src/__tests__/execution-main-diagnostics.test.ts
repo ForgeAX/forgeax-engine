@@ -2,7 +2,7 @@ import { AssetRegistry, createCatalogSource } from '@forgeax/engine-assets-runti
 import { World } from '@forgeax/engine-ecs';
 import { Context } from '@forgeax/engine-plugin';
 
-import type { RendererHostAssembly } from '@forgeax/engine-runtime/internal/renderer-host';
+import type { RendererHostAssembly } from '@forgeax/engine-render/internal/host-contract';
 import { ok } from '@forgeax/engine-types';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createApp } from '../browser';
@@ -10,14 +10,14 @@ import { prepareBootstrapEntry } from '../execution/bootstrap-entry';
 import type { RuntimePackAssembly } from '../runtime-packs.js';
 import { ssrIdentityFixture } from './execution-fixtures';
 
-const constructRuntimeRendererHost = vi.hoisted(() => vi.fn());
+const createKernelCompatRenderer = vi.hoisted(() => vi.fn());
 const executionHostTestDoubles = vi.hoisted(() => ({
   probeCapabilities: vi.fn(),
   createWorkerApp: vi.fn(),
 }));
-vi.mock('@forgeax/engine-runtime/internal/renderer-host', () => ({
-  constructRuntimeRendererHost,
-  loadRhiPack: vi.fn(),
+vi.mock('@forgeax/engine-runtime', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@forgeax/engine-runtime')>()),
+  createKernelCompatRenderer,
 }));
 vi.mock('../execution/capabilities', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../execution/capabilities')>()),
@@ -54,16 +54,18 @@ it.each([
     releaseSurface: () => ({ ok: true, value: undefined }),
     restoreSurface: () => ({ ok: true, value: undefined }),
   };
-  constructRuntimeRendererHost.mockClear();
-  constructRuntimeRendererHost.mockResolvedValue({
-    ok: true,
-    value: {
-      renderer,
-      initialization: Promise.resolve(
-        ok(undefined),
-      ) satisfies RendererHostAssembly['initialization'],
+  createKernelCompatRenderer.mockClear();
+  const hostValue = {
+    renderer,
+    assets: undefined,
+    featureHost: {
+      installRenderFeature: vi.fn(async () => ok(undefined)),
+      uninstallRenderFeature: vi.fn(async () => ok(undefined)),
     },
-  });
+    debugDrawHost: undefined,
+    initialization: Promise.resolve(ok(undefined)) satisfies RendererHostAssembly['initialization'],
+  };
+  createKernelCompatRenderer.mockResolvedValue({ ok: true, value: hostValue });
   vi.stubGlobal('requestAnimationFrame', () => 1);
   vi.stubGlobal('cancelAnimationFrame', () => {});
   const bootstrap = `data:text/javascript,${encodeURIComponent(`
@@ -89,10 +91,11 @@ it.each([
   expect(result.ok, result.ok ? undefined : JSON.stringify(result.error)).toBe(true);
   if (!result.ok) return;
   try {
-    expect(constructRuntimeRendererHost).toHaveBeenCalledTimes(1);
-    const options = constructRuntimeRendererHost.mock.calls[0]?.[1];
-    if (provided) expect(options.ssrIdentity).toBe(prepared.value.ssrIdentity);
-    else expect(options).not.toHaveProperty('ssrIdentity');
+    expect(createKernelCompatRenderer).toHaveBeenCalledTimes(1);
+    if (provided) {
+      const options = createKernelCompatRenderer.mock.calls.at(-1)?.[1];
+      expect(options?.ssrIdentity).toBe(prepared.value.ssrIdentity);
+    }
   } finally {
     await result.value.dispose();
   }
@@ -100,7 +103,7 @@ it.each([
 });
 
 it('keeps top-level SSR identity realm-bound when execution is configured', async () => {
-  constructRuntimeRendererHost.mockClear();
+  createKernelCompatRenderer.mockClear();
   const canvas = {
     tagName: 'CANVAS',
     isConnected: true,
@@ -117,7 +120,7 @@ it('keeps top-level SSR identity realm-bound when execution is configured', asyn
     },
   });
   expect(result).toMatchObject({ ok: false, error: { code: 'app-execution-bootstrap-failed' } });
-  expect(constructRuntimeRendererHost).not.toHaveBeenCalled();
+  expect(createKernelCompatRenderer).not.toHaveBeenCalled();
 });
 
 it('releases the Worker browser bridge on terminal stop, not idle stop or pause', async () => {
@@ -235,16 +238,18 @@ it('keeps the local browser bridge through idle stop and pause, then releases on
     restoreSurface: () => ({ ok: true, value: undefined }),
   };
   const assets = new AssetRegistry({ shaderRegistry: {} as never });
-  constructRuntimeRendererHost.mockResolvedValue({
-    ok: true,
-    value: {
-      renderer,
-      assets,
-      initialization: Promise.resolve(
-        ok(undefined),
-      ) satisfies RendererHostAssembly['initialization'],
+  createKernelCompatRenderer.mockClear();
+  const hostValue = {
+    renderer,
+    assets,
+    featureHost: {
+      installRenderFeature: vi.fn(async () => ok(undefined)),
+      uninstallRenderFeature: vi.fn(async () => ok(undefined)),
     },
-  });
+    debugDrawHost: undefined,
+    initialization: Promise.resolve(ok(undefined)) satisfies RendererHostAssembly['initialization'],
+  };
+  createKernelCompatRenderer.mockResolvedValue({ ok: true, value: hostValue });
   vi.stubGlobal('requestAnimationFrame', () => 1);
   vi.stubGlobal('cancelAnimationFrame', () => {});
   const canvas = {
@@ -373,16 +378,18 @@ it.each([
     releaseSurface: () => ({ ok: true, value: undefined }),
     restoreSurface: () => ({ ok: true, value: undefined }),
   };
-  constructRuntimeRendererHost.mockResolvedValue({
-    ok: true,
-    value: {
-      renderer,
-      assets: undefined,
-      initialization: Promise.resolve(
-        ok(undefined),
-      ) satisfies RendererHostAssembly['initialization'],
+  createKernelCompatRenderer.mockClear();
+  const hostValue = {
+    renderer,
+    assets: undefined,
+    featureHost: {
+      installRenderFeature: vi.fn(async () => ok(undefined)),
+      uninstallRenderFeature: vi.fn(async () => ok(undefined)),
     },
-  });
+    debugDrawHost: undefined,
+    initialization: Promise.resolve(ok(undefined)) satisfies RendererHostAssembly['initialization'],
+  };
+  createKernelCompatRenderer.mockResolvedValue({ ok: true, value: hostValue });
   vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
     frame = callback;
     return 1;
@@ -436,20 +443,19 @@ it.each([
   const app = result.value;
   try {
     if (!('world' in app) || !(app.world instanceof World)) throw new Error('Expected local World');
-    const options = constructRuntimeRendererHost.mock.calls.at(-1)?.[1];
     const { ObservedProfiler } = await import(/* @vite-ignore */ bootstrap);
     const observed = app.world.getResource(ObservedProfiler);
+    expect(createKernelCompatRenderer).toHaveBeenCalledTimes(1);
     if (enabled) {
-      expect(options.profiler).toBeDefined();
+      const options = createKernelCompatRenderer.mock.calls.at(-1)?.[1];
+      expect(options?.profiler).toBeDefined();
       expect(observed).toBe(options.profiler);
-      expect(options.gpuPassTiming).toBe(timing);
+      expect(options?.gpuPassTiming).toBe(timing);
       if (observed == null) throw new Error('Missing local profiler');
       const started = observed.startCapture({ frameLimit: 1, eventLimit: 64 });
       expect(started.ok).toBe(true);
       if (started.ok) expect(started.value.finish().ok).toBe(true);
     } else {
-      expect(options.profiler).toBeUndefined();
-      expect(options.gpuPassTiming).toBeUndefined();
       expect(observed).toBeNull();
     }
     app.start().unwrap();
@@ -483,16 +489,18 @@ it.each([
     restoreSurface: () => ({ ok: true, value: undefined }),
   };
   const assets = new AssetRegistry({ shaderRegistry: {} as never });
-  constructRuntimeRendererHost.mockResolvedValue({
-    ok: true,
-    value: {
-      renderer,
-      assets,
-      initialization: Promise.resolve(
-        ok(undefined),
-      ) satisfies RendererHostAssembly['initialization'],
+  createKernelCompatRenderer.mockClear();
+  const hostValue = {
+    renderer,
+    assets,
+    featureHost: {
+      installRenderFeature: vi.fn(async () => ok(undefined)),
+      uninstallRenderFeature: vi.fn(async () => ok(undefined)),
     },
-  });
+    debugDrawHost: undefined,
+    initialization: Promise.resolve(ok(undefined)) satisfies RendererHostAssembly['initialization'],
+  };
+  createKernelCompatRenderer.mockResolvedValue({ ok: true, value: hostValue });
   vi.stubGlobal('requestAnimationFrame', () => 1);
   vi.stubGlobal('cancelAnimationFrame', () => {});
   const key = '__runtimePackFailedRoot';

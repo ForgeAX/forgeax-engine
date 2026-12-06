@@ -1,10 +1,8 @@
 #!/usr/bin/env node
 import { encodePng } from '@forgeax/engine-image/png';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
-let smokeAssets;
+import { createKernelRenderer } from '@forgeax/engine-runtime';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
-import { createSmokeRenderer, drawSmokeFrame, rendererBackend, subscribeSmokeErrors } from "../../scripts/renderer-smoke.mjs";
 // bevy-pbr headless dawn smoke — proves Bevy PBR behavior:
 // 11×5 sphere grid with metallic (0→1 bottom-to-top) and roughness
 // (0→1 left-to-right) varying per sphere, plus unlit sphere,
@@ -21,7 +19,6 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { processShaderManifestUrl } from '../../../../scripts/lib/shader-manifest.mjs';
 
 
 const SMOKE_MIN_FRAMES = Number.parseInt(process.env.SMOKE_MIN_FRAMES ?? '60', 10);
@@ -100,7 +97,6 @@ const mockCanvas = {
 // --- build the PBR World inline (Node can't import .ts) ---
 const { World } = await import('@forgeax/engine-ecs');
 const { Camera, DirectionalLight, MeshFilter, MeshRenderer } = await import('@forgeax/engine-render');
-const { createRenderer } = await import('@forgeax/engine-runtime');
 const { Materials, Skylight } = await import('@forgeax/engine-render');
 const { orthographic } = await import('@forgeax/engine-render');
 const { Transform } = await import('@forgeax/engine-scene');
@@ -108,32 +104,26 @@ const { Transform } = await import('@forgeax/engine-scene');
 const { quat } = await import('@forgeax/engine-math');
 
 const here = dirname(fileURLToPath(import.meta.url));
-const MANIFEST_PATH = resolve(here, '..', 'dist', 'shaders', 'manifest.json');
-const MANIFEST_URL = processShaderManifestUrl(MANIFEST_PATH);
 
 let renderer;
 try {
-  const hostResult = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
-if (!hostResult.ok) throw hostResult.error;
-({ renderer, assets: smokeAssets } = hostResult.value);
+  const hostResult = await createKernelRenderer(mockCanvas, { width: WIDTH, height: HEIGHT });
+  if (!hostResult.ok) throw hostResult.error;
+  renderer = hostResult.value;
 } catch (err) {
-  console.error(`[smoke] FAIL - createRenderer threw: ${err instanceof Error ? err.message : String(err)}`);
+  console.error(`[smoke] FAIL - createKernelRenderer threw: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
 } finally {
   globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
 }
-console.log(`[bevy-pbr] backend=${rendererBackend(renderer)}`);
+console.log(`[bevy-pbr] backend=${renderer.backendKind}`);
 
 const errors = [];
-subscribeSmokeErrors(renderer, (err) => errors.push({ code: err.code, hint: err.hint }));
-
 
 const GOLD = [1.0, 0.847, 0.569, 1.0];
 
-const world = new World({ assets: smokeAssets });
+const world = new World({ assets: renderer.assets });
 const primitiveSphere = world.assets.create(createPrimitiveMesh('sphere').unwrap()).unwrap();
-const worldAttachment1 = renderer.attach(world);
-if (!worldAttachment1.ok) throw worldAttachment1.error;
 
 // ── 11×5 PBR sphere grid (x: -5..5, y: -2..2) ─────────────────────────
 for (let y = -2; y <= 2; y++) {
@@ -203,8 +193,11 @@ let rightStripAvg = 0;
 
 for (let i = 0; i < TARGET_FRAMES; i++) {
   world.update().unwrap();
-  const r = await drawSmokeFrame(renderer, world);
-  if (!r.ok) console.error(`[smoke] draw frame ${i} error: ${r.error.code}`);
+  const r = renderer.render(world);
+  if (!r.ok) {
+    errors.push({ code: r.error.code, hint: r.error.message });
+    console.error(`[smoke] draw frame ${i} error: ${r.error.code}`);
+  }
   framesObserved++;
 
   if (i === EARLY_FRAME) {
@@ -321,7 +314,7 @@ const centerRegionLit = (() => {
 const roughnessSpread = Math.abs(rightStripAvg - leftStripAvg);
 
 const failures = [];
-if (rendererBackend(renderer) !== 'webgpu') failures.push(`(a) backend=${rendererBackend(renderer)} (expected webgpu)`);
+if (renderer.backendKind !== 'webgpu') failures.push(`(a) backend=${renderer.backendKind} (expected webgpu)`);
 if (framesObserved < SMOKE_MIN_FRAMES) failures.push(`(b) frames=${framesObserved} < ${SMOKE_MIN_FRAMES}`);
 if (centerRegionLit <= SMOKE_PIXEL_THRESHOLD) {
   failures.push(`(c) center-region max=${centerRegionLit.toFixed(4)} <= ${SMOKE_PIXEL_THRESHOLD} — lit scene not visible`);

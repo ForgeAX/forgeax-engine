@@ -1,6 +1,6 @@
 //! AnyRender paint semantics projected into Vello's CPU preparation only.
 //! GPU resources and command submission remain in the Engine Renderer.
-use anyrender::filters::{EdgeMode, FilterEffect};
+use anyrender::filters::{EdgeMode, FilterEffect, FilterId, FilterInput};
 use anyrender::{Filter, Glyph, NormalizedCoord, Paint, PaintRef, PaintScene, RenderContext};
 use glifo::FontEmbolden;
 use std::sync::Arc;
@@ -253,13 +253,53 @@ impl PaintScene for GpuPainter {
     }
 }
 
+// Vello's filter pass accepts one primitive. A sequence of diagonal attenuation
+// matrices can be collapsed without losing the per-operation clamp: every
+// channel stays in [0, 1], including alpha, throughout the sequence.
+fn combine_attenuation_filters(filter: &Filter) -> Option<FilterPrimitive> {
+    let nodes = filter.nodes();
+    if usize::from(filter.output().0) + 1 != nodes.len() {
+        return None;
+    }
+    let mut combined = [1.0; 4];
+    for (index, node) in nodes.iter().enumerate() {
+        let previous = index.checked_sub(1).map(|i| FilterInput::Result(FilterId(i as u16)));
+        if node.inputs.primary != previous || node.inputs.secondary.is_some() {
+            return None;
+        }
+        let FilterEffect::ColorMatrix(matrix) = &node.effect else {
+            return None;
+        };
+        for (row, factor) in combined.iter_mut().enumerate() {
+            for column in 0..5 {
+                let value = matrix.0[row * 5 + column];
+                if row == column {
+                    if !(0.0..=1.0).contains(&value) {
+                        return None;
+                    }
+                    *factor *= value;
+                } else if value != 0.0 {
+                    return None;
+                }
+            }
+        }
+    }
+    let mut matrix = [0.0; 20];
+    for (row, factor) in combined.into_iter().enumerate() {
+        matrix[row * 6] = factor;
+    }
+    Some(FilterPrimitive::ColorMatrix { matrix })
+}
+
 fn convert_filter(filter: &Filter) -> Result<Option<VelloFilter>, String> {
     let nodes = filter.nodes();
     if nodes.is_empty() {
         return Ok(None);
     }
     if nodes.len() != 1 {
-        return Err("ui-gpu-filter: native UI admits one filter operation".into());
+        return combine_attenuation_filters(filter)
+            .map(|primitive| Some(VelloFilter::from_primitive(primitive)))
+            .ok_or_else(|| "ui-gpu-filter: unsupported filter chain".into());
     }
     let primitive = match &nodes[0].effect {
         FilterEffect::Flood(color) => FilterPrimitive::Flood { color: *color },
@@ -305,6 +345,92 @@ pub struct DirectGpuImage {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+}
+
+/// Decoupled screen-space backdrop blur region extracted from a CSS `backdrop-filter` layer.
+///
+/// Executed directly against the live 3D render target inside `kernel-wgpu` right before
+/// `ui-composite` draws the cached Vello UI texture on top, eliminating per-frame full-screen
+/// Vello vector re-rasterization when the UI itself is unchanged.
+#[cfg(feature = "gpu-wgpu")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirectGpuBackdropBlurRect {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub clip_x0: f32,
+    pub clip_y0: f32,
+    pub clip_x1: f32,
+    pub clip_y1: f32,
+    /// Corner radii in physical pixels: `[top_left, top_right, bottom_right, bottom_left]`.
+    pub radii: [f32; 4],
+    /// Gaussian blur standard deviation in physical pixels.
+    pub std_deviation: f32,
+    /// Layer opacity in `(0, 1]`.
+    pub opacity: f32,
+    /// Linear 3x4 RGB color matrix rows `[r, g, b, bias]` applied after blur.
+    pub color_matrix_rows: [[f32; 4]; 3],
+}
+
+#[cfg(feature = "gpu-wgpu")]
+pub struct DirectGpuImages {
+    pub bitmaps: Vec<DirectGpuImage>,
+    pub canvas_textures: Vec<u32>,
+    pub backdrop_blur_rects: Vec<DirectGpuBackdropBlurRect>,
+    pub fingerprint: u64,
+}
+
+#[cfg(feature = "gpu-wgpu")]
+#[inline]
+fn fp_mix(fp: &mut u64, v: u64) {
+    *fp = (*fp ^ v).wrapping_mul(0x100000001B3);
+}
+
+#[cfg(feature = "gpu-wgpu")]
+#[inline]
+fn fp_affine(fp: &mut u64, a: Affine) {
+    for c in a.as_coeffs() {
+        fp_mix(fp, c.to_bits());
+    }
+}
+
+#[cfg(feature = "gpu-wgpu")]
+#[inline]
+fn fp_rect(fp: &mut u64, r: Rect) {
+    fp_mix(fp, r.x0.to_bits());
+    fp_mix(fp, r.y0.to_bits());
+    fp_mix(fp, r.x1.to_bits());
+    fp_mix(fp, r.y1.to_bits());
+}
+
+#[cfg(feature = "gpu-wgpu")]
+fn fp_paint_ref(fp: &mut u64, paint: &PaintRef<'_>) {
+    match paint {
+        Paint::Solid(c) => {
+            fp_mix(fp, 0x11);
+            for ch in c.components {
+                fp_mix(fp, u64::from(ch.to_bits()));
+            }
+        }
+        Paint::Gradient(g) => {
+            fp_mix(fp, 0x22);
+            fp_mix(fp, g.stops.len() as u64);
+            for s in g.stops.iter() {
+                fp_mix(fp, u64::from(s.offset.to_bits()));
+                for ch in s.color.components {
+                    fp_mix(fp, u64::from(ch.to_bits()));
+                }
+            }
+        }
+        Paint::Image(im) => {
+            fp_mix(fp, 0x33);
+            fp_mix(fp, im.image.data.id());
+            fp_mix(fp, (u64::from(im.image.width) << 32) | u64::from(im.image.height));
+        }
+        Paint::Custom(_) => fp_mix(fp, 0x44),
+        Paint::Resource(_) => fp_mix(fp, 0x55),
+    }
 }
 
 /// Persistent `blob_id -> (TextureId, width, height)` registry retained across frames on
@@ -358,7 +484,13 @@ pub struct DirectGpuPainter<'a> {
     cache: &'a mut DirectGpuImageCache,
     images: Vec<DirectGpuImage>,
     emitted_ids: std::collections::HashSet<u32>,
+    canvas_textures: Vec<u32>,
+    backdrop_blur_rects: Vec<DirectGpuBackdropBlurRect>,
     layers: Vec<LayerKind>,
+    clip_stack: Vec<Option<Rect>>,
+    viewport_rect: Rect,
+    backdrop: bool,
+    fingerprint: u64,
 }
 
 #[cfg(feature = "gpu-wgpu")]
@@ -369,19 +501,29 @@ impl<'a> DirectGpuPainter<'a> {
         cache: &'a mut DirectGpuImageCache,
         width: u32,
         height: u32,
+        backdrop: bool,
     ) -> Self {
         scene.reset_and_resize(width as u16, height as u16);
+        let mut fingerprint = 0xCBF29CE484222325u64;
+        fp_mix(&mut fingerprint, (u64::from(width) << 32) | u64::from(height));
+        fp_mix(&mut fingerprint, u64::from(backdrop));
         Self {
             scene,
             resources,
             cache,
             images: Vec::new(),
             emitted_ids: std::collections::HashSet::new(),
+            canvas_textures: Vec::new(),
+            backdrop_blur_rects: Vec::new(),
             layers: Vec::new(),
+            clip_stack: Vec::new(),
+            viewport_rect: Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
+            backdrop,
+            fingerprint,
         }
     }
 
-    pub fn finish(mut self) -> Vec<DirectGpuImage> {
+    pub fn finish(mut self) -> DirectGpuImages {
         while let Some(kind) = self.layers.pop() {
             match kind {
                 LayerKind::Layer => {
@@ -391,7 +533,43 @@ impl<'a> DirectGpuPainter<'a> {
                 LayerKind::Clip => self.scene.pop_clip(),
             }
         }
-        self.images
+        self.clip_stack.clear();
+        if self.scene.has_backdrop_filter() {
+            self.scene.prepend_backdrop_image(vello_gpu::FRAME_BACKDROP_TEXTURE);
+            fp_mix(&mut self.fingerprint, 0xBD01);
+        }
+        for br in &self.backdrop_blur_rects {
+            fp_mix(&mut self.fingerprint, 0xBD02);
+            for v in [
+                br.x0,
+                br.y0,
+                br.x1,
+                br.y1,
+                br.clip_x0,
+                br.clip_y0,
+                br.clip_x1,
+                br.clip_y1,
+                br.radii[0],
+                br.radii[1],
+                br.radii[2],
+                br.radii[3],
+                br.std_deviation,
+                br.opacity,
+            ] {
+                fp_mix(&mut self.fingerprint, u64::from(v.to_bits()));
+            }
+            for row in &br.color_matrix_rows {
+                for &v in row {
+                    fp_mix(&mut self.fingerprint, u64::from(v.to_bits()));
+                }
+            }
+        }
+        DirectGpuImages {
+            bitmaps: self.images,
+            canvas_textures: self.canvas_textures,
+            backdrop_blur_rects: self.backdrop_blur_rects,
+            fingerprint: self.fingerprint,
+        }
     }
 
     fn paint_ref(&mut self, paint: PaintRef<'_>) -> PaintType {
@@ -436,7 +614,24 @@ impl<'a> DirectGpuPainter<'a> {
                     sampler: image.sampler,
                 })
             }
-            Paint::Resource(_) | Paint::Custom(_) => PaintType::Solid(Color::TRANSPARENT),
+            Paint::Custom(custom) => {
+                let Some(texture) = custom.downcast_ref::<blitz_paint::CanvasTexture>() else {
+                    return PaintType::Solid(Color::TRANSPARENT);
+                };
+                let id = texture.id as u32;
+                if !self.canvas_textures.contains(&id) {
+                    self.canvas_textures.push(id);
+                }
+                PaintType::Image(ImageBrush {
+                    image: ImageSource::external_texture(
+                        vello_common::TextureId((1u64 << 32) | texture.id),
+                        RectU16::new(0, 0, texture.width as u16, texture.height as u16),
+                        true,
+                    ),
+                    sampler: Default::default(),
+                })
+            }
+            Paint::Resource(_) => PaintType::Solid(Color::TRANSPARENT),
         }
     }
 }
@@ -454,15 +649,367 @@ fn push_direct_gpu_layer(
     transform: Affine,
     clip: &impl Shape,
     filter: Option<Arc<Filter>>,
+    backdrop: Option<VelloFilter>,
 ) {
     let vello_filter = filter
         .as_deref()
         .and_then(|f| convert_filter(f).ok().flatten());
     scene.set_transform(transform);
     scene.set_fill_rule(fill);
-    scene.push_clip_path(&clip.into_path(0.1));
-    scene.push_layer(None, Some(blend), Some(alpha), None, vello_filter);
+    let path = clip.into_path(0.1);
+    scene.push_clip_path(&path);
+    if let Some(backdrop) = backdrop {
+        scene.push_backdrop_layer(&path, blend, alpha, vello_filter, backdrop);
+    } else {
+        scene.push_layer(None, Some(blend), Some(alpha), None, vello_filter);
+    }
     layers.push(LayerKind::Layer);
+}
+
+#[cfg(feature = "gpu-wgpu")]
+fn transform_axis_aligned_rect(transform: Affine, rect: Rect) -> Option<(Rect, f32)> {
+    let [a, b, c, d, tx, ty] = transform.as_coeffs();
+    if b.abs() > 1e-4 || c.abs() > 1e-4 || a <= 1e-4 || d <= 1e-4 {
+        return None;
+    }
+    let max_scale = a.max(d);
+    if (a - d).abs() > 1e-3 * max_scale {
+        return None;
+    }
+    let out = Rect::new(
+        rect.x0 * a + tx,
+        rect.y0 * d + ty,
+        rect.x1 * a + tx,
+        rect.y1 * d + ty,
+    );
+    if !out.x0.is_finite() || !out.y0.is_finite() || !out.x1.is_finite() || !out.y1.is_finite() {
+        return None;
+    }
+    Some((out, ((a + d) * 0.5) as f32))
+}
+
+#[cfg(feature = "gpu-wgpu")]
+fn extract_axis_aligned_rounded_rect(shape: &impl Shape) -> Option<(Rect, [f32; 4])> {
+    if let Some(rect) = shape.as_rect() {
+        if rect.width() > 0.5 && rect.height() > 0.5 {
+            return Some((rect, [0.0; 4]));
+        }
+        return None;
+    }
+    if let Some(rr) = shape.as_rounded_rect() {
+        let rect = rr.rect();
+        if rect.width() > 0.5 && rect.height() > 0.5 {
+            let rad = rr.radii();
+            let max_r = (0.5 * rect.width().min(rect.height())) as f32;
+            return Some((
+                rect,
+                [
+                    (rad.top_left as f32).clamp(0.0, max_r),
+                    (rad.top_right as f32).clamp(0.0, max_r),
+                    (rad.bottom_right as f32).clamp(0.0, max_r),
+                    (rad.bottom_left as f32).clamp(0.0, max_r),
+                ],
+            ));
+        }
+        return None;
+    }
+    let bbox = shape.bounding_box();
+    if !bbox.x0.is_finite()
+        || !bbox.y0.is_finite()
+        || !bbox.x1.is_finite()
+        || !bbox.y1.is_finite()
+        || bbox.width() <= 0.5
+        || bbox.height() <= 0.5
+    {
+        return None;
+    }
+    let eps = 0.5_f64;
+    let in_bbox = |p: vello_common::kurbo::Point| {
+        p.x >= bbox.x0 - eps
+            && p.x <= bbox.x1 + eps
+            && p.y >= bbox.y0 - eps
+            && p.y <= bbox.y1 + eps
+    };
+    let same_edge = |a: vello_common::kurbo::Point, b: vello_common::kurbo::Point| {
+        ((a.y - bbox.y0).abs() <= eps && (b.y - bbox.y0).abs() <= eps)
+            || ((a.y - bbox.y1).abs() <= eps && (b.y - bbox.y1).abs() <= eps)
+            || ((a.x - bbox.x0).abs() <= eps && (b.x - bbox.x0).abs() <= eps)
+            || ((a.x - bbox.x1).abs() <= eps && (b.x - bbox.x1).abs() <= eps)
+    };
+    let in_chord_box = |a: vello_common::kurbo::Point,
+                        b: vello_common::kurbo::Point,
+                        c: vello_common::kurbo::Point| {
+        let min_x = a.x.min(b.x) - eps;
+        let max_x = a.x.max(b.x) + eps;
+        let min_y = a.y.min(b.y) - eps;
+        let max_y = a.y.max(b.y) + eps;
+        c.x >= min_x && c.x <= max_x && c.y >= min_y && c.y <= max_y
+    };
+
+    let mut top_x: Option<(f64, f64)> = None;
+    let mut bot_x: Option<(f64, f64)> = None;
+    let mut left_y: Option<(f64, f64)> = None;
+    let mut right_y: Option<(f64, f64)> = None;
+    let update_range = |slot: &mut Option<(f64, f64)>, v: f64| {
+        *slot = Some(match *slot {
+            Some((lo, hi)) => (lo.min(v), hi.max(v)),
+            None => (v, v),
+        });
+    };
+    let mut record_pt = |p: vello_common::kurbo::Point| {
+        if (p.y - bbox.y0).abs() <= eps {
+            update_range(&mut top_x, p.x);
+        }
+        if (p.y - bbox.y1).abs() <= eps {
+            update_range(&mut bot_x, p.x);
+        }
+        if (p.x - bbox.x0).abs() <= eps {
+            update_range(&mut left_y, p.y);
+        }
+        if (p.x - bbox.x1).abs() <= eps {
+            update_range(&mut right_y, p.y);
+        }
+    };
+
+    let mut subpaths = 0usize;
+    let mut start_pt = None;
+    let mut cur_pt = None;
+    for el in shape.path_elements(0.1) {
+        match el {
+            vello_common::kurbo::PathEl::MoveTo(p) => {
+                subpaths += 1;
+                if subpaths > 1 || !in_bbox(p) {
+                    return None;
+                }
+                start_pt = Some(p);
+                cur_pt = Some(p);
+                record_pt(p);
+            }
+            vello_common::kurbo::PathEl::LineTo(p) => {
+                let prev = cur_pt?;
+                if !in_bbox(p) {
+                    return None;
+                }
+                if prev.distance(p) > 0.25 && !same_edge(prev, p) {
+                    return None;
+                }
+                cur_pt = Some(p);
+                record_pt(p);
+            }
+            vello_common::kurbo::PathEl::QuadTo(c1, p) => {
+                let prev = cur_pt?;
+                if !in_bbox(c1) || !in_bbox(p) || !in_chord_box(prev, p, c1) {
+                    return None;
+                }
+                cur_pt = Some(p);
+                record_pt(p);
+            }
+            vello_common::kurbo::PathEl::CurveTo(c1, c2, p) => {
+                let prev = cur_pt?;
+                if !in_bbox(c1)
+                    || !in_bbox(c2)
+                    || !in_bbox(p)
+                    || !in_chord_box(prev, p, c1)
+                    || !in_chord_box(prev, p, c2)
+                {
+                    return None;
+                }
+                cur_pt = Some(p);
+                record_pt(p);
+            }
+            vello_common::kurbo::PathEl::ClosePath => {
+                if let (Some(prev), Some(st)) = (cur_pt, start_pt) {
+                    if prev.distance(st) > 0.25 && !same_edge(prev, st) {
+                        return None;
+                    }
+                }
+                cur_pt = start_pt;
+            }
+        }
+    }
+    if subpaths != 1 {
+        return None;
+    }
+    if let (Some(prev), Some(st)) = (cur_pt, start_pt) {
+        if prev.distance(st) > 0.25 && !same_edge(prev, st) {
+            return None;
+        }
+    }
+    let (top_lo, top_hi) = top_x?;
+    let (bot_lo, bot_hi) = bot_x?;
+    let (left_lo, left_hi) = left_y?;
+    let (right_lo, right_hi) = right_y?;
+
+    let corners = [
+        ((top_lo - bbox.x0).max(0.0), (left_lo - bbox.y0).max(0.0)),
+        ((bbox.x1 - top_hi).max(0.0), (right_lo - bbox.y0).max(0.0)),
+        ((bbox.x1 - bot_hi).max(0.0), (bbox.y1 - right_hi).max(0.0)),
+        ((bot_lo - bbox.x0).max(0.0), (bbox.y1 - left_hi).max(0.0)),
+    ];
+    let max_r = (0.5 * bbox.width().min(bbox.height())) as f32;
+    let mut radii = [0.0_f32; 4];
+    for (dst, (rx, ry)) in radii.iter_mut().zip(corners) {
+        if (rx - ry).abs() > 1.5 {
+            return None;
+        }
+        *dst = (((rx + ry) * 0.5) as f32).clamp(0.0, max_r);
+    }
+    Some((bbox, radii))
+}
+
+#[cfg(feature = "gpu-wgpu")]
+fn extract_decoupled_backdrop_filter(filter: &Filter) -> Option<(f32, [[f32; 4]; 3])> {
+    let nodes = filter.nodes();
+    if nodes.is_empty() || usize::from(filter.output().0) + 1 != nodes.len() {
+        return None;
+    }
+    let mut sigma_sq = 0.0_f32;
+    let mut has_blur = false;
+    let mut cm = [
+        [1.0_f32, 0.0, 0.0, 0.0],
+        [0.0_f32, 1.0, 0.0, 0.0],
+        [0.0_f32, 0.0, 1.0, 0.0],
+    ];
+    for (index, node) in nodes.iter().enumerate() {
+        let previous = index.checked_sub(1).map(|i| FilterInput::Result(FilterId(i as u16)));
+        if node.inputs.primary != previous || node.inputs.secondary.is_some() {
+            return None;
+        }
+        match &node.effect {
+            FilterEffect::GaussianBlur(blur) => {
+                if !matches!(blur.edge_mode, EdgeMode::None | EdgeMode::Duplicate)
+                    || !blur.std_deviation.is_finite()
+                {
+                    return None;
+                }
+                if blur.std_deviation > 0.0 {
+                    sigma_sq += blur.std_deviation * blur.std_deviation;
+                    has_blur = true;
+                }
+            }
+            FilterEffect::ColorMatrix(mat) => {
+                let m = mat.0;
+                // Preserve alpha channel untouched and disallow RGB-from-alpha coupling.
+                if m[3].abs() > 1e-5
+                    || m[8].abs() > 1e-5
+                    || m[13].abs() > 1e-5
+                    || m[15].abs() > 1e-5
+                    || m[16].abs() > 1e-5
+                    || m[17].abs() > 1e-5
+                    || (m[18] - 1.0).abs() > 1e-5
+                    || m[19].abs() > 1e-5
+                {
+                    return None;
+                }
+                let next_rows = [
+                    [m[0], m[1], m[2], m[4]],
+                    [m[5], m[6], m[7], m[9]],
+                    [m[10], m[11], m[12], m[14]],
+                ];
+                let mut composed = [[0.0_f32; 4]; 3];
+                for r in 0..3 {
+                    for c in 0..3 {
+                        composed[r][c] = next_rows[r][0] * cm[0][c]
+                            + next_rows[r][1] * cm[1][c]
+                            + next_rows[r][2] * cm[2][c];
+                    }
+                    composed[r][3] = next_rows[r][0] * cm[0][3]
+                        + next_rows[r][1] * cm[1][3]
+                        + next_rows[r][2] * cm[2][3]
+                        + next_rows[r][3];
+                }
+                cm = composed;
+            }
+            _ => return None,
+        }
+    }
+    if !has_blur {
+        return None;
+    }
+    Some((sigma_sq.sqrt(), cm))
+}
+
+#[cfg(feature = "gpu-wgpu")]
+fn extract_axis_aligned_clip_rect(transform: Affine, clip: &impl Shape) -> Option<Rect> {
+    if let Some(rect) = clip.as_rect() {
+        return transform_axis_aligned_rect(transform, rect).map(|(sr, _)| sr);
+    }
+    let bbox = clip.bounding_box();
+    if bbox.width() <= 0.5 || bbox.height() <= 0.5 {
+        return transform_axis_aligned_rect(transform, bbox).map(|(sr, _)| sr);
+    }
+    let (rect, radii) = extract_axis_aligned_rounded_rect(clip)?;
+    if radii.iter().any(|&r| r > 0.5) {
+        return None;
+    }
+    transform_axis_aligned_rect(transform, rect).map(|(sr, _)| sr)
+}
+
+#[cfg(feature = "gpu-wgpu")]
+impl DirectGpuPainter<'_> {
+    fn current_ancestor_clip(&self) -> Option<Rect> {
+        let mut clip = self.viewport_rect;
+        for entry in &self.clip_stack {
+            let rect = (*entry)?;
+            clip = clip.intersect(rect);
+        }
+        Some(clip)
+    }
+
+    fn try_decouple_backdrop_blur(
+        &mut self,
+        blend: BlendMode,
+        alpha: f32,
+        transform: Affine,
+        clip: &impl Shape,
+        filter: &Option<Arc<Filter>>,
+        backdrop_filter: &Filter,
+    ) -> bool {
+        if !self.backdrop || filter.is_some() || blend != BlendMode::default() || alpha <= 0.0 {
+            return false;
+        }
+        let Some(ancestor_clip) = self.current_ancestor_clip() else {
+            return false;
+        };
+        let Some((std_dev_local, color_matrix_rows)) =
+            extract_decoupled_backdrop_filter(backdrop_filter)
+        else {
+            return false;
+        };
+        let Some((local_rect, local_radii)) = extract_axis_aligned_rounded_rect(clip) else {
+            return false;
+        };
+        let Some((screen_rect, scale)) = transform_axis_aligned_rect(transform, local_rect) else {
+            return false;
+        };
+        let visible = screen_rect.intersect(ancestor_clip);
+        if visible.width() <= 0.5 || visible.height() <= 0.5 {
+            // Completely outside viewport or ancestor clip: safely decoupled with zero draw work.
+            return true;
+        }
+        let max_r = (0.5 * screen_rect.width().min(screen_rect.height())) as f32;
+        let radii = [
+            (local_radii[0] * scale).clamp(0.0, max_r),
+            (local_radii[1] * scale).clamp(0.0, max_r),
+            (local_radii[2] * scale).clamp(0.0, max_r),
+            (local_radii[3] * scale).clamp(0.0, max_r),
+        ];
+        self.backdrop_blur_rects.push(DirectGpuBackdropBlurRect {
+            x0: screen_rect.x0 as f32,
+            y0: screen_rect.y0 as f32,
+            x1: screen_rect.x1 as f32,
+            y1: screen_rect.y1 as f32,
+            clip_x0: visible.x0 as f32,
+            clip_y0: visible.y0 as f32,
+            clip_x1: visible.x1 as f32,
+            clip_y1: visible.y1 as f32,
+            radii,
+            std_deviation: (std_dev_local * scale).max(0.25),
+            opacity: alpha.clamp(0.0, 1.0),
+            color_matrix_rows,
+        });
+        true
+    }
 }
 
 #[cfg(feature = "gpu-wgpu")]
@@ -470,6 +1017,8 @@ impl PaintScene for DirectGpuPainter<'_> {
     fn reset(&mut self) {
         self.scene.reset();
         self.layers.clear();
+        self.clip_stack.clear();
+        self.backdrop_blur_rects.clear();
     }
 
     fn push_layer(
@@ -480,28 +1029,68 @@ impl PaintScene for DirectGpuPainter<'_> {
         transform: Affine,
         clip: &impl Shape,
         filter: Option<Arc<Filter>>,
-        _backdrop_filter: Option<Arc<Filter>>,
+        backdrop_filter: Option<Arc<Filter>>,
     ) {
+        let blend: BlendMode = blend.into();
+        fp_mix(&mut self.fingerprint, 0x01);
+        fp_mix(&mut self.fingerprint, u64::from(alpha.to_bits()));
+        fp_affine(&mut self.fingerprint, transform);
+        fp_rect(&mut self.fingerprint, clip.bounding_box());
+        if filter.is_some() {
+            fp_mix(&mut self.fingerprint, 0xF1);
+        }
+        let decoupled = backdrop_filter.as_deref().is_some_and(|bf| {
+            self.try_decouple_backdrop_blur(blend, alpha, transform, clip, &filter, bf)
+        });
+        let clip_entry = extract_axis_aligned_clip_rect(transform, clip);
+        if decoupled {
+            self.scene.set_transform(transform);
+            self.scene.set_fill_rule(fill);
+            let path = clip.into_path(0.1);
+            self.scene.push_clip_path(&path);
+            if alpha < 1.0 {
+                self.scene.push_layer(None, Some(blend), Some(alpha), None, None);
+                self.layers.push(LayerKind::Layer);
+            } else {
+                self.layers.push(LayerKind::Clip);
+            }
+            self.clip_stack.push(clip_entry);
+            return;
+        }
+        let backdrop = if self.backdrop {
+            backdrop_filter.as_deref().and_then(|filter| convert_filter(filter).ok().flatten())
+        } else {
+            None
+        };
         push_direct_gpu_layer(
             self.scene,
             &mut self.layers,
             fill,
-            blend.into(),
+            blend,
             alpha,
             transform,
             clip,
             filter,
+            backdrop,
         );
+        self.clip_stack.push(clip_entry);
     }
 
     fn push_clip_layer(&mut self, fill: Fill, transform: Affine, clip: &impl Shape) {
+        fp_mix(&mut self.fingerprint, 0x02);
+        fp_affine(&mut self.fingerprint, transform);
+        fp_rect(&mut self.fingerprint, clip.bounding_box());
+        let clip_entry = extract_axis_aligned_clip_rect(transform, clip);
         self.scene.set_transform(transform);
         self.scene.set_fill_rule(fill);
         self.scene.push_clip_path(&clip.into_path(0.1));
         self.layers.push(LayerKind::Clip);
+        self.clip_stack.push(clip_entry);
     }
 
     fn pop_layer(&mut self) {
+        fp_mix(&mut self.fingerprint, 0x03);
+        let _ = self.clip_stack.pop();
         match self.layers.pop() {
             Some(LayerKind::Layer) => {
                 self.scene.pop_layer();
@@ -520,7 +1109,16 @@ impl PaintScene for DirectGpuPainter<'_> {
         brush_transform: Option<Affine>,
         shape: &impl Shape,
     ) {
-        let paint = self.paint_ref(paint.into());
+        let p = paint.into();
+        fp_mix(&mut self.fingerprint, 0x04);
+        fp_mix(&mut self.fingerprint, style.width.to_bits());
+        fp_affine(&mut self.fingerprint, transform);
+        fp_paint_ref(&mut self.fingerprint, &p);
+        if let Some(bt) = brush_transform {
+            fp_affine(&mut self.fingerprint, bt);
+        }
+        fp_rect(&mut self.fingerprint, shape.bounding_box());
+        let paint = self.paint_ref(p);
         self.scene.set_transform(transform);
         self.scene.set_stroke(style.clone());
         self.scene.set_paint(paint);
@@ -537,7 +1135,15 @@ impl PaintScene for DirectGpuPainter<'_> {
         brush_transform: Option<Affine>,
         shape: &impl Shape,
     ) {
-        let paint = self.paint_ref(paint.into());
+        let p = paint.into();
+        fp_mix(&mut self.fingerprint, 0x05);
+        fp_affine(&mut self.fingerprint, transform);
+        fp_paint_ref(&mut self.fingerprint, &p);
+        if let Some(bt) = brush_transform {
+            fp_affine(&mut self.fingerprint, bt);
+        }
+        fp_rect(&mut self.fingerprint, shape.bounding_box());
+        let paint = self.paint_ref(p);
         self.scene.set_transform(transform);
         self.scene.set_fill_rule(fill);
         self.scene.set_paint(paint);
@@ -560,7 +1166,21 @@ impl PaintScene for DirectGpuPainter<'_> {
         glyph_transform: Option<Affine>,
         glyphs: impl Iterator<Item = Glyph> + Clone,
     ) {
-        let paint = self.paint_ref(paint.into());
+        let p = paint.into();
+        fp_mix(&mut self.fingerprint, 0x06);
+        fp_mix(&mut self.fingerprint, font.data.id());
+        fp_mix(&mut self.fingerprint, u64::from(font_size.to_bits()));
+        fp_mix(&mut self.fingerprint, u64::from(brush_alpha.to_bits()));
+        fp_affine(&mut self.fingerprint, transform);
+        fp_paint_ref(&mut self.fingerprint, &p);
+        if let Some(gt) = glyph_transform {
+            fp_affine(&mut self.fingerprint, gt);
+        }
+        for g in glyphs.clone() {
+            fp_mix(&mut self.fingerprint, u64::from(g.id));
+            fp_mix(&mut self.fingerprint, (u64::from(g.x.to_bits()) << 32) | u64::from(g.y.to_bits()));
+        }
+        let paint = self.paint_ref(p);
         self.scene.set_paint(paint);
         self.scene.reset_paint_transform();
         self.scene.set_transform(transform);
@@ -612,6 +1232,14 @@ impl PaintScene for DirectGpuPainter<'_> {
         radius: f64,
         std_dev: f64,
     ) {
+        fp_mix(&mut self.fingerprint, 0x07);
+        fp_affine(&mut self.fingerprint, transform);
+        fp_rect(&mut self.fingerprint, rect);
+        for ch in color.components {
+            fp_mix(&mut self.fingerprint, u64::from(ch.to_bits()));
+        }
+        fp_mix(&mut self.fingerprint, radius.to_bits());
+        fp_mix(&mut self.fingerprint, std_dev.to_bits());
         self.scene.set_transform(transform);
         self.scene.set_paint(PaintType::Solid(color));
         self.scene.reset_paint_transform();
@@ -625,6 +1253,24 @@ mod tests {
     use super::*;
     use crate::UiDocument;
     use vello_gpu::portable::Pass;
+
+    #[test]
+    fn combines_safe_brightness_and_alpha_attenuation() {
+        let filter = Filter::linear_list([
+            FilterEffect::brightness(0.0),
+            FilterEffect::opacity(0.8),
+        ].into_iter());
+        let Some(FilterPrimitive::ColorMatrix { matrix }) = combine_attenuation_filters(&filter) else {
+            panic!("expected a combined color matrix");
+        };
+        assert_eq!([matrix[0], matrix[6], matrix[12], matrix[18]], [0.0, 0.0, 0.0, 0.8]);
+
+        let clamped_chain = Filter::linear_list([
+            FilterEffect::brightness(2.0),
+            FilterEffect::brightness(0.5),
+        ].into_iter());
+        assert!(combine_attenuation_filters(&clamped_chain).is_none());
+    }
 
     #[test]
     fn gpu_prepares_admitted_layers_masks_and_filters_without_cpu_raster() {
@@ -761,6 +1407,7 @@ mod tests {
             Affine::IDENTITY,
             &rect,
             None,
+            None,
         );
         scene.set_paint(PaintType::Solid(Color::WHITE));
         scene.fill_path(&rect.into_path(0.1));
@@ -772,6 +1419,7 @@ mod tests {
             1.0,
             Affine::IDENTITY,
             &rect,
+            None,
             None,
         );
         scene.set_paint(PaintType::Solid(Color::BLACK));
@@ -795,5 +1443,78 @@ mod tests {
                 .any(|pass| matches!(pass, Pass::Blend { .. })),
             "expected Pass::Blend for CSS mask-image DestIn layer in DirectGpuPainter"
         );
+    }
+
+    #[cfg(feature = "gpu-wgpu")]
+    #[test]
+    fn direct_gpu_painter_decouples_rounded_backdrop_blur_and_keeps_exotic_fallback() {
+        let html = r#"<style>
+            body { margin: 0; overflow: hidden; }
+            .hud {
+                position: absolute;
+                left: 16px;
+                top: 20px;
+                width: 140px;
+                height: 44px;
+                border-radius: 12px;
+                background: rgba(16, 20, 28, 0.55);
+                backdrop-filter: blur(8px) saturate(1.25);
+            }
+            .pill {
+                position: absolute;
+                left: 200px;
+                top: 20px;
+                width: 40px;
+                height: 40px;
+                border-radius: 50%;
+                background: rgba(255, 255, 255, 0.12);
+                backdrop-filter: blur(6px);
+            }
+        </style><div class="hud"></div><div class="pill"></div>"#;
+        let mut document = UiDocument::new(html, 320, 120, 1.0, vec![]).unwrap();
+        let mut scene = Scene::new(320, 120);
+        let mut prep = Preparation::new(4096).unwrap();
+        let images = document
+            .paint_vello_gpu(&mut scene, &mut prep.resources, true)
+            .unwrap()
+            .expect("initial paint should produce DirectGpuImages");
+        assert!(
+            !scene.has_backdrop_filter(),
+            "standard rounded/circular backdrop-filter blur must decouple from Vello scene"
+        );
+        assert_eq!(images.backdrop_blur_rects.len(), 2);
+        let hud = &images.backdrop_blur_rects[0];
+        assert!((hud.x0 - 16.0).abs() < 0.5 && (hud.y0 - 20.0).abs() < 0.5);
+        assert!((hud.x1 - 156.0).abs() < 0.5 && (hud.y1 - 64.0).abs() < 0.5);
+        assert!((hud.radii[0] - 12.0).abs() < 1.0);
+        assert!((hud.std_deviation - 8.0).abs() < 0.1);
+        let pill = &images.backdrop_blur_rects[1];
+        assert!((pill.radii[0] - 20.0).abs() < 1.0 && (pill.radii[2] - 20.0).abs() < 1.0);
+
+        // Rotated backdrop-filter must conservatively stay on Vello's native backdrop path.
+        let exotic_html = r#"<style>
+            body { margin: 0; }
+            .rot {
+                position: absolute;
+                left: 20px;
+                top: 20px;
+                width: 80px;
+                height: 40px;
+                transform: rotate(15deg);
+                backdrop-filter: blur(6px);
+            }
+        </style><div class="rot"></div>"#;
+        let mut exotic_doc = UiDocument::new(exotic_html, 200, 120, 1.0, vec![]).unwrap();
+        let mut exotic_scene = Scene::new(200, 120);
+        let mut exotic_prep = Preparation::new(4096).unwrap();
+        let exotic_images = exotic_doc
+            .paint_vello_gpu(&mut exotic_scene, &mut exotic_prep.resources, true)
+            .unwrap()
+            .expect("exotic paint should produce DirectGpuImages");
+        assert!(
+            exotic_scene.has_backdrop_filter(),
+            "rotated backdrop-filter must retain Vello backdrop fallback"
+        );
+        assert!(exotic_images.backdrop_blur_rects.is_empty());
     }
 }

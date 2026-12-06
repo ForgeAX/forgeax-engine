@@ -3,7 +3,7 @@
 
 import type { KernelStandardCameraInput, KernelTonemapMode } from './types.js';
 
-export const TONEMAP_OUTPUT_UBO_FLOATS = 28;
+export const TONEMAP_OUTPUT_UBO_FLOATS = 36;
 
 const RGB_TO_XYZ_D65 = [
   [0.4124564, 0.3575761, 0.1804375],
@@ -141,9 +141,26 @@ function resolveVignetteParams(camera: KernelStandardCameraInput): {
   };
 }
 
+function writeBarrelAndLutParams(
+  out: Float32Array,
+  fx: KernelStandardCameraInput['outputEffects'],
+): void {
+  const bd = fx?.barrelDistortion;
+  out[28] = bd !== undefined ? bd.strength : 0;
+  out[29] = bd !== undefined ? bd.centerX : 0.5;
+  out[30] = bd !== undefined ? bd.centerY : 0.5;
+  out[31] = bd !== undefined && bd.radiusSquared > 0 ? 1 / bd.radiusSquared : 0;
+
+  out[32] = bd !== undefined && bd.aspect > 0 ? bd.aspect : 1;
+  out[33] = fx?.colorLutStrength ?? 0;
+  out[34] = fx?.colorLutSize ?? 0;
+  out[35] = fx?.straightAlphaOutput === true ? 1 : 0;
+}
+
 function writeVignetteGrainAndGrade(
   out: Float32Array,
   fx: KernelStandardCameraInput['outputEffects'],
+  outputColorSpace?: 'srgb' | 'display-p3' | undefined,
 ): void {
   const vc = fx?.vignetteColor;
   out[16] = vc !== undefined ? vc[0] : 0;
@@ -153,7 +170,7 @@ function writeVignetteGrainAndGrade(
 
   out[20] = fx?.grainSize ?? 1.0;
   out[21] = fx?.elapsedSeconds ?? 0;
-  out[22] = 0;
+  out[22] = outputColorSpace === 'display-p3' ? 1 : 0;
   out[23] = 0;
 
   const st = fx?.shadowTint;
@@ -161,6 +178,8 @@ function writeVignetteGrainAndGrade(
   out[25] = st !== undefined ? st[1] : 0;
   out[26] = st !== undefined ? st[2] : 0;
   out[27] = 0;
+
+  writeBarrelAndLutParams(out, fx);
 }
 
 export function packTonemapOutputUbo(
@@ -181,5 +200,5 @@ export function packTonemapOutputUbo(
   out[7] = vig.radius;
   out[11] = fx?.saturation ?? 1.0;
   out[15] = fx?.contrast ?? 0.0;
-  writeVignetteGrainAndGrade(out, fx);
+  writeVignetteGrainAndGrade(out, fx, camera.outputColorSpace);
 }

@@ -1,7 +1,16 @@
-import type { RendererOptions } from '@forgeax/engine-render';
-import type { attachRecorder } from '@forgeax/engine-rhi-debug';
+import type { RendererOptions, RhiBackendInstrumentation } from '@forgeax/engine-render';
+import { loadRhiPack } from '@forgeax/engine-render/internal/backend-contract';
+import type { RhiDevice, RhiInstance } from '@forgeax/engine-rhi';
+import {
+  attachRecorder,
+  type CreateShaderModuleFn,
+  type RecorderAttachment,
+  replayDeviceRequest,
+  type V7Tape,
+} from '@forgeax/engine-rhi-debug';
 import * as rhiWebgpu from '@forgeax/engine-rhi-webgpu';
-import { loadRhiPack } from '@forgeax/engine-runtime/internal/renderer-host';
+import type { Result } from '@forgeax/engine-types';
+import { createRhiInstrumentation } from './rhi-capture';
 
 /** Select a usable backend before an explicit recorder RHI disables fallback. */
 export async function recordableBackend(
@@ -44,5 +53,41 @@ export async function recordableBackend(
     ...(pack.createShaderModuleImmediate === undefined
       ? {}
       : { createShaderModuleImmediate: pack.createShaderModuleImmediate }),
+  };
+}
+
+/** Attach the concrete RHI recorder in Worker or preview realms. */
+export async function attachWorkerRhiRecorder(): Promise<RecorderAttachment> {
+  const attached = attachRecorder(await recordableBackend());
+  if (!attached.ok) throw attached.error;
+  return attached.value;
+}
+
+export interface BrowserRhiDebugRuntime {
+  readonly rhi: RhiInstance;
+  readonly attachment: RecorderAttachment;
+  readonly createReplayDevice: (tape: V7Tape) => Promise<Result<RhiDevice, unknown>>;
+  readonly createShaderModule: CreateShaderModuleFn;
+  readonly rhiInstrumentation: RhiBackendInstrumentation;
+}
+
+/** Assemble the preview recorder and fresh-device replay helper over the shared recordable backend. */
+export async function createBrowserRhiDebugRuntime(): Promise<BrowserRhiDebugRuntime> {
+  const backend = await recordableBackend();
+  const attached = attachRecorder(backend);
+  if (!attached.ok) throw new Error(attached.error.hint);
+  const attachment = attached.value;
+  return {
+    rhi: attachment.backend.rhi,
+    attachment,
+    createShaderModule: backend.createShaderModule,
+    rhiInstrumentation: createRhiInstrumentation(attachment),
+    createReplayDevice: async (tape) => {
+      const adapter = await backend.rhi.requestAdapter();
+      if (!adapter.ok) return adapter;
+      return adapter.value.requestDevice(
+        replayDeviceRequest(tape, adapter.value.features, adapter.value.limits),
+      );
+    },
   };
 }

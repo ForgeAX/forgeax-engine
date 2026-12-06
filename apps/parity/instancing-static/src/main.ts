@@ -34,12 +34,8 @@ import { World } from '@forgeax/engine-ecs';
 
 import { Transform } from '@forgeax/engine-scene';
 
-import { Camera, DirectionalLight, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
-import { createRenderer, EngineEnvironmentError } from '@forgeax/engine-runtime';
-import { Instances } from '@forgeax/engine-render';
-
-import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
-import { AssetRegistry } from '@forgeax/engine-assets-runtime';
+import { Camera, DirectionalLight, Instances, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
+import { createKernelRenderer, EngineEnvironmentError } from '@forgeax/engine-runtime';
 
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 
@@ -129,26 +125,13 @@ bootstrap(canvas).catch((err: unknown) => {
 });
 
 async function bootstrap(target: HTMLCanvasElement): Promise<void> {
-  // feat-20260518-pbr-direct-lighting-mvp M5 / w22.8: vite.config.ts wires
-  // the forgeaxShader plugin which auto-emits the shader manifest carrying
-  // pbr/unlit entries. feat-20260608 / M3: the manifest URL is owned by the
-  // plugin (SSOT) and surfaced via the virtual:forgeax/bundler adapter so
-  // callsites no longer name it.
-  const rendererResult = await createRenderer(target, {}, forgeaxBundlerAdapter());
+  const rendererResult = await createKernelRenderer(target, { width: CANVAS_W, height: CANVAS_H });
   if (!rendererResult.ok) throw rendererResult.error;
   const renderer = rendererResult.value;
-  console.warn(`[instancing-static] state=${renderer.inspect().state}`);
+  console.warn(`[instancing-static] backend=${renderer.backendKind} unified-kernel=true`);
 
-
-  const world = new World();
-const sceneAssets = world.assets;
-if (!(sceneAssets instanceof AssetRegistry)) throw new Error('Scene requires its runtime asset owner');
-
-const primitiveCube = sceneAssets.create(createPrimitiveMesh('cube').unwrap()).unwrap();
-
-  const worldAttachment = renderer.attach(world);
-  if (!worldAttachment.ok) throw worldAttachment.error;
-  const lease = worldAttachment.value;
+  const world = new World({ assets: renderer.assets });
+  const primitiveCube = renderer.assets.create(createPrimitiveMesh('cube').unwrap()).unwrap();
 
   // Single entity holding the Instances component + cube mesh + standard
   // material renderer. Per requirements.md §4 "Per-draw fallback" + group
@@ -206,7 +189,7 @@ const primitiveCube = sceneAssets.create(createPrimitiveMesh('cube').unwrap()).u
   // across its sampleCount * frameCount window.
   const tick = (): void => {
     world.update().unwrap();
-    const frame = renderer.draw({ source: lease });
+    const frame = renderer.render(world);
     if (!frame.ok) throw frame.error;
     requestAnimationFrame(tick);
   };

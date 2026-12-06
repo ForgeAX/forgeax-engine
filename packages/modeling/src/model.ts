@@ -1,11 +1,10 @@
 import { AssetGuid, isValidPackSourceKey, type PackageId } from '@forgeax/engine-pack/guid';
 import { err, type MaterialAsset, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
-import type { ModelingIntent } from '@forgeax/modeling-kernel';
+import type { ModelingIntent, RustEditMesh } from '@forgeax/modeling-kernel';
 import type { ArrayOptions } from './array';
 import { maxOf, replaceAll } from './arrays';
 import { type BevelOptions, bevelOnRustStore, resolveWidthsOnRustStore } from './bevel';
-import { resolveBlends } from './blend';
-import { type BooleanOptions, booleanOp } from './boolean';
+import type { BooleanOptions } from './boolean';
 import type * as exact from './brep';
 import {
   authorSite,
@@ -45,23 +44,17 @@ import {
   type ExportOptions,
   type ExportReport,
   type ExportSidecar,
-  exportMesh,
   MIRROR_SUFFIX,
   type NormalMode,
 } from './finish';
-import { encodeSnapshot, notePoisonedSnapshot } from './fxem';
+import { notePoisonedSnapshot } from './fxem';
 import { type Axis, axisIndex, newell, normalize, type SignedAxis, type Tuple3 } from './geom';
 import type { HoleCutOptions } from './hole';
-import {
-  debugValidate,
-  type Generations,
-  generationsOf,
-  invariantChecksEnabled,
-} from './invariants';
+import { type Generations, invariantChecksEnabled } from './invariants';
 import type { KnifeOptions } from './knife';
 import type { LayerOptions } from './layer';
-import { buildLayout, layoutPatches, type PatchLayoutSpec, resolveLayout } from './layout';
-import { type LowpolyOptions, lowpolyFaces } from './lowpoly';
+import { type PatchLayoutSpec, resolveLayout } from './layout';
+import { type LowpolyOptions, lowpolyOnRustStore } from './lowpoly';
 import {
   type CornerChannelName,
   EditMesh,
@@ -71,8 +64,6 @@ import {
   NONE,
   PART_ROLES,
   type PartRole,
-  partRole,
-  takeMeshState,
 } from './mesh';
 import {
   type MeshQualityLimits,
@@ -80,12 +71,10 @@ import {
   meshQuality,
   resolveFlowGuides,
 } from './mesh-quality';
-import { type EditMeshStore, type MeshSnapshotToken, TsEditMeshStore } from './mesh-store';
+import type { EditMeshStore, MeshSnapshotToken } from './mesh-store';
 import {
   createEditMeshStore,
   kernelErrorToModelingError,
-  type MeshSelectionMapping,
-  mapSelectorIds,
   RustEditMeshStore,
   resolveAuthorSelector,
   syncRustToTs,
@@ -116,6 +105,8 @@ import {
   type ThreeViewOptions,
 } from './model-helpers';
 import {
+  debugValidateStore,
+  generationsOfStore,
   type RustPeerMesh,
   resolveRustFaces,
   rustAppend,
@@ -170,14 +161,23 @@ import {
   triangulateRustStoreFaces,
 } from './model-rust-ext';
 import {
-  canExportInRust,
-  canValidateCoreInRust,
+  cleanupTilingOnRustStore,
+  createModelVoxelOps,
+  decodeOperandToRustStore,
+  executeModelBoolean,
+  liveFaceIds,
+  remeshOnRustStore,
+  simplifyOnRustStore,
+} from './model-rust-jobs';
+import {
+  canValidateCoreOptionsInRust,
   encodeRustStoreFxem,
+  runHybridRustValidate,
   rustStoreAuditVisibility,
   rustStoreExportMesh,
   rustStoreMeshQuality,
   rustStoreSeamVisibility,
-  rustStoreValidateCore,
+  rustStoreShutLines,
 } from './model-rust-queries';
 import { createModelUvOps } from './model-uv-ops';
 import {
@@ -231,32 +231,19 @@ import { assignBakeGroupsOnRustStore, type BakeGroupsOptions } from './part-grou
 import type { PathExtrudeOptions } from './path-extrude';
 import type { PipeNetworkOptions } from './pipe-network';
 import type { QuadOptions } from './planar';
-import type { Point2 } from './primitives';
-import {
-  appendExtrudePolygon,
-  type BoxOptions,
-  type ConeOptions,
-  type CylinderOptions,
-  type ExtrudePolygonOptions,
-  type PlaneOptions,
-  type PolygonOptions,
-  type RevolveOptions,
-  type SphereOptions,
-  type TorusOptions,
+import type {
+  BoxOptions,
+  ConeOptions,
+  CylinderOptions,
+  ExtrudePolygonOptions,
+  PlaneOptions,
+  PolygonOptions,
+  RevolveOptions,
+  SphereOptions,
+  TorusOptions,
 } from './primitives';
-import {
-  cleanupTiling,
-  type RemeshOptions,
-  remeshFaces,
-  type SimplifyOptions,
-  simplifyFaces,
-  type TilingOptions,
-} from './remesh';
-import {
-  measureSeamVisibility,
-  type SeamVisibilityOptions,
-  type SeamVisibilityReport,
-} from './seam-visibility';
+import type { RemeshOptions, SimplifyOptions, TilingOptions } from './remesh';
+import type { SeamVisibilityOptions, SeamVisibilityReport } from './seam-visibility';
 import {
   type Domain,
   type EdgeSelector,
@@ -270,13 +257,18 @@ import {
 import type { SheetMetalSpec } from './sheet';
 import { type ShellFlange, type ShellOptions, shellOnRustStore } from './shell';
 import type { ShrinkwrapOptions } from './shrinkwrap';
-import { measureShutLines, type ShutLineOptions, type ShutLineReport } from './shut-lines';
+import type { ShutLineOptions, ShutLineReport } from './shut-lines';
 import type { SoftOptions, WeightedTransform } from './soft';
 import type { SpherizeOptions } from './spherize';
 import type { StrandsOptions } from './strands';
 import type { LimitOptions, LimitSurface } from './subd-limit';
 import { type SubdivideOptions, subdivide, subdivideOnRustStore } from './subdivide';
-import { appendSurface, type SurfaceOptions, type SurfacePatch } from './surface';
+import {
+  runSurfaceOnRustStore,
+  type SurfaceOptions,
+  type SurfacePatch,
+  summarizeSurfaceOptions,
+} from './surface';
 import {
   type FeatureLine,
   inflectionRanges,
@@ -285,7 +277,7 @@ import {
 } from './surface-quality';
 import { type LoftOptions, prepareLoft, prepareSweep, type SweepOptions } from './sweep';
 import type { UvContext } from './uv';
-import { type Carrier, carrierOverwriteNote, moveDomainToCarrier } from './uv-channel';
+import { type Carrier, carrierOverwriteNote } from './uv-channel';
 import {
   poisonedReport,
   STRICT_QUALITY_CODES,
@@ -294,19 +286,8 @@ import {
   type ValidationReport,
 } from './validate';
 import { fromView, ORTHO_VIEWS } from './views';
-import { auditVisibility, type VisibilityAudit, type VisibilityOptions } from './visibility-audit';
-import {
-  gridToMesh,
-  type ProcessContext,
-  SdfGrid,
-  type VoxelFillOptions,
-  type VoxelizeOptions,
-  type VoxelMeshOptions,
-  type VoxelOffsetOptions,
-  type VoxelUnionOptions,
-  voxelize,
-  voxelRebuild,
-} from './voxel';
+import type { VisibilityAudit, VisibilityOptions } from './visibility-audit';
+import type { ProcessContext } from './voxel';
 
 /** A shell flange; `at` limits it to the open boundary edges of those faces (default all). */
 type SelectedFlange = ShellFlange & { readonly at?: FaceSelector };
@@ -337,13 +318,14 @@ export class Model {
   private readonly native: ComputeBackend | undefined;
   private exactStage: ExactStage | undefined;
   private readonly rollbackOnInternal: boolean | undefined;
-  private mesh = new EditMesh();
-  private readonly meshStore: TsEditMeshStore = new TsEditMeshStore(this.mesh);
   private rustStore: RustEditMeshStore | undefined;
   private readonly heldRustSnapshots = new Map<RustEditMeshStore, number>();
-  private authority: 'ts' | 'rust' = 'ts';
-  /** True when `rustStore` was freshly mirrored from `this.mesh` and no Rust op has mutated it yet. */
-  private rustMirrorMatchesTs = false;
+  private rustMutationEpoch = 0;
+  private meshMirror: EditMesh | undefined;
+  private meshMirrorEpoch = -1;
+  private meshMirrorTopologyStamp = -1;
+  private meshMirrorShapeStamp = -1;
+  private meshMirrorDirty = false;
   private failure: ModelingError | undefined;
   private readonly entries: JournalEntry[] = [];
   private readonly capture: CaptureOptions | undefined;
@@ -379,6 +361,7 @@ export class Model {
   private exportedNormals: NormalMode | undefined;
   private selectorLog: SelectorLog | undefined;
   private generations: Generations | undefined;
+  private storeReplaceEpoch = 0;
 
   constructor(options: ModelOptions = {}) {
     this.tolerance = options.tolerance ?? 1e-5;
@@ -407,24 +390,13 @@ export class Model {
   checkpoint(name: string): void {
     if (!this.captured || this.checkpoints.length >= MAX_CHECKPOINTS) return;
     const source = authorSite();
-    if (this.authority === 'rust' && this.rustStore !== undefined && !this.isExposedMeshDirty()) {
-      this.checkpoints.push({
-        name,
-        opIndex: this.entries.length,
-        snapshot: encodeRustStoreFxem(this.rustStore),
-        faces: this.rustStore.faceCount,
-        vertices: this.rustStore.vertexCount,
-        ...(source === undefined ? {} : { source }),
-      });
-      return;
-    }
-    this.ensureTsAuthority();
+    const store = this.ensureRustStore().unwrap();
     this.checkpoints.push({
       name,
       opIndex: this.entries.length,
-      snapshot: encodeSnapshot(this.mesh),
-      faces: this.mesh.faceCount,
-      vertices: this.mesh.vertexCount,
+      snapshot: encodeRustStoreFxem(store),
+      faces: store.faceCount,
+      vertices: store.vertexCount,
       ...(source === undefined ? {} : { source }),
     });
   }
@@ -475,32 +447,115 @@ export class Model {
     return this.entries;
   }
 
-  private editMeshExposed = false;
-  private mirroredShapeStamp = -1;
-  private mirroredTopologyStamp = -1;
-
-  private isExposedMeshDirty(): boolean {
-    return (
-      this.editMeshExposed &&
-      (this.mesh.shapeStamp !== this.mirroredShapeStamp ||
-        this.mesh.topologyStamp !== this.mirroredTopologyStamp)
-    );
+  private createMeshMirror(): EditMesh {
+    const mirror = new EditMesh();
+    const markDirty = () => {
+      this.meshMirrorDirty = true;
+    };
+    const wrap = <K extends keyof EditMesh>(name: K): void => {
+      const orig = EditMesh.prototype[name] as (...args: unknown[]) => unknown;
+      Object.defineProperty(mirror, name, {
+        configurable: true,
+        writable: true,
+        enumerable: false,
+        value: (...args: unknown[]) => {
+          markDirty();
+          return orig.apply(mirror, args);
+        },
+      });
+    };
+    for (const name of [
+      'addVertex',
+      'removeVertex',
+      'setPosition',
+      'addFace',
+      'removeFace',
+      'addTag',
+      'setCorner',
+      'assign',
+    ] as const) {
+      wrap(name);
+    }
+    const origTagIndex = EditMesh.prototype.tagIndex;
+    Object.defineProperty(mirror, 'tagIndex', {
+      configurable: true,
+      writable: true,
+      enumerable: false,
+      value: (name: string, create: boolean) => {
+        const prevLen = mirror.tagNames.length;
+        const idx = origTagIndex.call(mirror, name, create);
+        if (create && mirror.tagNames.length !== prevLen) markDirty();
+        return idx;
+      },
+    });
+    return mirror;
   }
 
-  /** Read-only access to the underlying editable mesh. */
+  private syncMirrorFromStore(store: RustEditMeshStore): EditMesh {
+    this.meshMirror ??= this.createMeshMirror();
+    const mirror = this.meshMirror;
+    if (
+      !this.meshMirrorDirty &&
+      (this.meshMirrorEpoch !== this.rustMutationEpoch ||
+        this.meshMirrorTopologyStamp !== store.topologyStamp ||
+        this.meshMirrorShapeStamp !== store.shapeStamp)
+    ) {
+      syncRustToTs(store, mirror);
+      this.meshMirrorEpoch = this.rustMutationEpoch;
+      this.meshMirrorTopologyStamp = store.topologyStamp;
+      this.meshMirrorShapeStamp = store.shapeStamp;
+    }
+    return mirror;
+  }
+
+  /** @internal Compatibility setter for frozen test fixtures that install a decoded EditMesh. */
+  set mesh(next: EditMesh) {
+    const synced = syncTsToRust(next);
+    if (!synced.ok) throw synced.error;
+    this.swapRustStore(synced.value);
+    this.meshMirrorDirty = false;
+    this.meshMirrorEpoch = -1;
+  }
+
+  /** Lazy read-only EditMesh snapshot of the session's Rust-authoritative mesh. */
   get editMesh(): EditMesh {
-    this.ensureTsAuthority();
-    this.editMeshExposed = true;
-    this.mirroredShapeStamp = this.mesh.shapeStamp;
-    this.mirroredTopologyStamp = this.mesh.topologyStamp;
-    return this.mesh;
+    if (this.rustStore === undefined) {
+      this.meshMirror ??= this.createMeshMirror();
+      const mirror = this.meshMirror;
+      if (!this.meshMirrorDirty) {
+        this.meshMirrorEpoch = this.rustMutationEpoch;
+        this.meshMirrorTopologyStamp = -1;
+        this.meshMirrorShapeStamp = -1;
+      }
+      return mirror;
+    }
+    return this.syncMirrorFromStore(this.rustStore);
   }
 
-  /** Zero-copy storage view over the session's active editable mesh. */
+  /** Zero-copy storage view over the session's active Rust editable mesh. */
   get store(): EditMeshStore {
-    return this.authority === 'rust' && this.rustStore !== undefined
-      ? this.rustStore
-      : this.meshStore;
+    return this.ensureRustStore().unwrap();
+  }
+
+  /** @internal Live Rust store when this session is unpoisoned. */
+  _liveRustStore(): RustEditMeshStore | undefined {
+    if (this.failure !== undefined) return undefined;
+    const ensured = this.ensureRustStore();
+    return ensured.ok ? ensured.value : undefined;
+  }
+
+  /** @internal Live Rust mesh handle when this session is unpoisoned. */
+  _liveRustMesh(): RustEditMesh | undefined {
+    return this._liveRustStore()?.rustMesh;
+  }
+
+  private swapRustStore(next: RustEditMeshStore): void {
+    if (this.rustStore !== undefined && this.rustStore !== next) {
+      this.disposeRustStoreIfUnheld(this.rustStore);
+    }
+    this.rustStore = next;
+    this.rustMutationEpoch++;
+    this.storeReplaceEpoch++;
   }
 
   /** Release any retained Rust/WASM EditMesh handles owned by this session. */
@@ -512,8 +567,14 @@ export class Model {
     }
     for (const store of this.heldRustSnapshots.keys()) store.dispose();
     this.heldRustSnapshots.clear();
-    this.authority = 'ts';
-    this.rustMirrorMatchesTs = false;
+    this.rustMutationEpoch++;
+    this.storeReplaceEpoch++;
+    this.generations = undefined;
+    this.meshMirror = undefined;
+    this.meshMirrorEpoch = -1;
+    this.meshMirrorTopologyStamp = -1;
+    this.meshMirrorShapeStamp = -1;
+    this.meshMirrorDirty = false;
   }
 
   private retainRustSnapshot(store: RustEditMeshStore): void {
@@ -535,66 +596,34 @@ export class Model {
     if (!this.heldRustSnapshots.has(store)) store.dispose();
   }
 
-  private ensureRustAuthority(
-    selection?: MeshSelectionMapping,
-  ): Result<RustEditMeshStore, ModelingError> {
-    if (this.authority === 'rust' && this.rustStore !== undefined && !this.isExposedMeshDirty()) {
-      return ok(this.rustStore);
+  private ensureRustStore(): Result<RustEditMeshStore, ModelingError> {
+    if (this.meshMirrorDirty && this.meshMirror !== undefined) {
+      const synced = syncTsToRust(this.meshMirror);
+      if (!synced.ok) return synced;
+      this.swapRustStore(synced.value);
+      this.meshMirrorDirty = false;
+      this.meshMirrorEpoch = this.rustMutationEpoch;
+      this.meshMirrorTopologyStamp = synced.value.topologyStamp;
+      this.meshMirrorShapeStamp = synced.value.shapeStamp;
+      return ok(synced.value);
     }
-    if (this.rustStore !== undefined) {
-      this.disposeRustStoreIfUnheld(this.rustStore);
-      this.rustStore = undefined;
-    }
-    if (this.mesh.faceCount === 0 && this.mesh.vertexCount === 0) {
-      const created = createEditMeshStore('rust');
-      if (!created.ok) return created;
-      this.rustStore = created.value as RustEditMeshStore;
-      this.authority = 'rust';
-      this.rustMirrorMatchesTs = true;
-      return ok(this.rustStore);
-    }
-    if (invariantChecksEnabled()) {
-      const violations = debugValidate(this.mesh, this.generations);
-      if (violations.length > 0) throw new InvariantError('sync', violations);
-    }
-    const synced = syncTsToRust(this.mesh, selection);
-    if (!synced.ok) return synced;
-    this.rustStore = synced.value;
-    this.authority = 'rust';
-    this.rustMirrorMatchesTs = true;
+    if (this.rustStore !== undefined) return ok(this.rustStore);
+    const created = createEditMeshStore('rust');
+    if (!created.ok) return created;
+    this.rustStore = created.value as RustEditMeshStore;
     return ok(this.rustStore);
   }
 
-  private ensureTsAuthority(): void {
-    if (this.authority === 'ts' || this.rustStore === undefined) return;
-    if (!this.isExposedMeshDirty() && !this.rustMirrorMatchesTs) {
-      syncRustToTs(this.rustStore, this.mesh);
-    }
-    this.rustMirrorMatchesTs = false;
-    this.disposeRustStoreIfUnheld(this.rustStore);
-    this.rustStore = undefined;
-    this.authority = 'ts';
-    this.generations = invariantChecksEnabled() ? generationsOf(this.mesh) : undefined;
-    this.mirroredShapeStamp = this.mesh.shapeStamp;
-    this.mirroredTopologyStamp = this.mesh.topologyStamp;
-  }
-
   private activeFaceCount(): number {
-    return this.authority === 'rust' && this.rustStore !== undefined
-      ? this.rustStore.faceCount
-      : this.mesh.faceCount;
+    return this.rustStore?.faceCount ?? 0;
   }
 
   private activeVertexCount(): number {
-    return this.authority === 'rust' && this.rustStore !== undefined
-      ? this.rustStore.vertexCount
-      : this.mesh.vertexCount;
+    return this.rustStore?.vertexCount ?? 0;
   }
 
   private activeTopologyStamp(): number {
-    return this.authority === 'rust' && this.rustStore !== undefined
-      ? this.rustStore.topologyStamp
-      : this.mesh.topologyStamp;
+    return this.rustStore?.topologyStamp ?? 0;
   }
 
   private rustAttribution(store: RustEditMeshStore, placement: Placement): Attribution {
@@ -607,10 +636,8 @@ export class Model {
 
   private peerRustOperand(other: Model): RustPeerMesh {
     return {
-      authority: other.authority,
-      rustStore: other.rustStore,
+      rustStore: other._liveRustStore(),
       poisoned: other.poisoned,
-      mesh: other.mesh,
     };
   }
 
@@ -774,121 +801,20 @@ export class Model {
       readonly layout?: string;
     } & Placement,
   ): OpReport {
-    const summary = {
-      ...options,
-      patches: options.patches?.map((p) => ({
-        ...(p.name === undefined ? {} : { name: p.name }),
-        degree: [p.surface?.degreeU, p.surface?.degreeV],
-        net: [p.surface?.points?.length, p.surface?.points?.[0]?.length],
-        rational: p.surface?.weights !== undefined,
-        trims: p.trims?.length ?? 0,
-        imprints: p.imprints?.map((i) => i.role ?? 'imprint') ?? [],
-        ...(p.flip === true ? { flip: true } : {}),
-        ...(p.support === undefined ? {} : { support: p.support }),
-      })),
-    };
-    return this.run('surface', summary, options, (attribution, diagnostics) => {
-      let patches = options.patches ?? [];
-      let blends = options.blends ?? [];
-      let corners = options.corners ?? [];
-      let layout: (typeof this.layouts)[number] | undefined;
-      if (options.layout !== undefined) {
-        layout = this.layouts.find((l) => l.resolved.name === options.layout);
-        if (layout === undefined)
-          return err(
-            modelingError('model-invalid-argument', 'layout names a declared patchLayout', {
-              layout: options.layout,
-              declared: this.layouts.map((l) => l.resolved.name),
-            }),
-          );
-        if (layout.built !== undefined)
-          return err(
-            modelingError('model-invalid-argument', 'a layout is built once', {
-              layout: options.layout,
-            }),
-          );
-        const built = buildLayout(layout.resolved);
-        if (!built.ok) return built;
-        patches = [...layoutPatches(layout.resolved, built.value.surfaces), ...patches];
-        blends = [...(layout.resolved.spec.blends ?? []), ...blends];
-        corners = [...(layout.resolved.spec.corners ?? []), ...corners];
-        layout.built = built.value.surfaces;
-        layout.fits = built.value.fits;
-        if (built.value.fits.size > 0)
-          diagnostics.push({
-            severity: 'info',
-            message: `${built.value.fits.size} layout patch(es) fit to points: residual per patch`,
-            detail: { fits: Object.fromEntries(built.value.fits) },
-          });
-      }
-      if (blends.length > 0) {
-        const resolved = resolveBlends(patches, blends, corners, diagnostics);
-        if (!resolved.ok) return resolved;
-        patches = resolved.value.patches;
-        if (layout !== undefined) {
-          const quads = new Map<string, NurbsSurface[]>();
-          for (const p of patches)
-            if (p.transition?.kind === 'corner') {
-              const group = (p.name ?? 'corner').replace(/-\d+$/, '');
-              quads.set(group, [...(quads.get(group) ?? []), p.surface]);
-            }
-          layout.corners = quads;
-        }
-        diagnostics.push({
-          severity: 'info',
-          message: `${resolved.value.reports.length} blend(s) and corner(s): setback and gap per blend, setback, kink and fill residual per corner`,
-          detail: { blends: resolved.value.reports },
-        });
-      }
-      const taken = new Set(this.surfaces.map((s) => s.name));
-      const names = patches.map((patch) => {
-        const name = patch.name ?? 'surface';
-        let id = name;
-        for (let k = 1; taken.has(id); k++) id = `${name}.${k}`;
-        taken.add(id);
-        return id;
-      });
-      const index = new Map<string, number>();
-      for (const [k, patch] of patches.entries())
-        if (patch.name !== undefined && !index.has(patch.name)) index.set(patch.name, k);
-      const declared = (layout?.resolved.edges ?? []).flatMap((e) => {
-        const a = index.get(e.a);
-        const b = index.get(e.b);
-        return a === undefined || b === undefined ? [] : [{ a, sideA: e.sideA, b, sideB: e.sideB }];
-      });
-      const trimLoops: Point2[][][] = [];
-      const seams: { owner: number; seam: SurfaceSeam }[] = [];
-      const before = this.domainChannel === 'uv1' ? undefined : new Set(this.mesh.faces());
-      const appended = appendSurface(
-        this.mesh,
-        { ...options, patches, blends },
-        attribution,
-        this.tolerance,
-        this.computeOptions(),
-        diagnostics,
-        { names, declared, trimLoops, seams },
-      );
-      if (appended.ok && before !== undefined)
-        moveDomainToCarrier(
-          this.mesh,
-          this.mesh.faces().filter((f) => !before.has(f)),
-          this.domainChannel,
-          diagnostics,
-        );
-      if (appended.ok)
-        for (const [k, patch] of patches.entries()) {
-          const owned = seams.filter((s) => s.owner === k).map((s) => s.seam);
-          this.recordSurface(names[k] as string, patch.surface, {
-            ...(patch.inflections === undefined ? {} : { inflections: patch.inflections }),
-            ...(patch.transition === undefined ? {} : { transition: patch.transition }),
-            ...((trimLoops[k]?.length ?? 0) > 0 ? { trims: trimLoops[k] } : {}),
-            ...(owned.length > 0 ? { seams: owned } : {}),
-            chord: options.chord ?? 0.001,
-            angle: options.angle ?? 12,
-          });
-        }
-      return appended;
-    });
+    return this.runRust(
+      'surface',
+      summarizeSurfaceOptions(options),
+      options,
+      (store, attribution, diagnostics) =>
+        runSurfaceOnRustStore(store, options, attribution, diagnostics, {
+          layouts: this.layouts,
+          surfaces: this.surfaces,
+          domainChannel: this.domainChannel,
+          tolerance: this.tolerance,
+          compute: this.computeOptions(),
+          recordSurface: (name, surface, facts) => this.recordSurface(name, surface, facts),
+        }),
+    );
   }
 
   private recordSurface(
@@ -988,13 +914,36 @@ export class Model {
       const shape = typeof name === 'string' ? this.shapes.get(name) : undefined;
       if (shape === undefined)
         return err(stage.brepError('brep-bad-argument', 'the name of a built shape', { name }));
+      const toRustStore = (
+        stage.tessellate as typeof stage.tessellate & {
+          readonly toRustStore?: (
+            s: exact.Shape,
+            opts?: exact.TessellateOptions,
+          ) => Result<RustEditMeshStore, ModelingError>;
+        }
+      ).toRustStore;
+      if (toRustStore !== undefined) {
+        const meshed = toRustStore(shape, read);
+        if (!meshed.ok) return meshed;
+        try {
+          return rustAppend(
+            s,
+            attribution,
+            false,
+            { rustStore: meshed.value, poisoned: undefined },
+            undefined,
+          );
+        } finally {
+          meshed.value.dispose();
+        }
+      }
       const meshed = stage.tessellate(shape, read);
       if (!meshed.ok) return meshed;
       return rustAppend(
         s,
         attribution,
         false,
-        { authority: 'ts', rustStore: undefined, poisoned: undefined, mesh: meshed.value },
+        { rustStore: undefined, poisoned: undefined, mesh: meshed.value },
         undefined,
       );
     });
@@ -1045,11 +994,11 @@ export class Model {
    * the curve's sampling and fit tolerance.
    */
   extrudeContour(d: Drawing, id: string, options: ExtrudeContourOptions & Placement): OpReport {
-    return this.run(
+    return this.runRust(
       'extrudeContour',
       { drawing: d?.name, item: id, ...options },
       options,
-      (attribution) => {
+      (store, attribution) => {
         const contour = contourItem(d, id);
         if (!contour.ok) return contour;
         const [near, far] = options.depth ?? [];
@@ -1071,10 +1020,10 @@ export class Model {
           );
         }
         const points = grow === 0 ? contour.value.points : growOutline(contour.value.points, grow);
-        const appended = appendExtrudePolygon(
-          this.mesh,
-          { points, depth: (far as number) - (near as number) },
+        const appended = rustExtrudePolygon(
+          store,
           attribution,
+          { points, depth: (far as number) - (near as number) },
           (u, v, w) => fromView(contour.value.view, [u, v], (near as number) + w),
         );
         if (appended.ok) this.contours.push(contour.value);
@@ -1299,7 +1248,7 @@ export class Model {
         if (!resolved.ok) return resolved;
         at.push(resolved.value);
       }
-      const res = shellOnRustStore(
+      return shellOnRustStore(
         store,
         ids,
         opened,
@@ -1314,8 +1263,6 @@ export class Model {
         diagnostics,
         at,
       );
-      if (res.ok) this.generations = undefined;
-      return res;
     });
   }
 
@@ -1337,6 +1284,20 @@ export class Model {
    * faces get role `part` instead of their own origins. An operand whose patch domain
    * sits on a different carrier channel than this session's is refused (`carrier-mismatch`).
    */
+  /** @internal Append an already-resident `RustEditMeshStore` directly without FXEM round-trip. */
+  _appendRustStore(
+    part: RustEditMeshStore,
+    options: {
+      readonly translate?: Tuple3;
+      readonly label?: string;
+      readonly tag?: string;
+    } = {},
+  ): OpReport {
+    return this.runRust('append', options, options, (s, a) =>
+      rustAppend(s, a, false, { rustStore: part, poisoned: undefined }, options.translate),
+    );
+  }
+
   append(
     part: Model | Uint8Array,
     options: {
@@ -1347,7 +1308,7 @@ export class Model {
   ): OpReport {
     return this.runRust('append', options, options, (s, a) => {
       if (part instanceof Model) {
-        const joined = this.joinCarrier(part, part.mesh);
+        const joined = this.joinCarrier(part, undefined);
         if (!joined.ok) return joined;
         const appended = rustAppend(
           s,
@@ -1359,19 +1320,23 @@ export class Model {
         if (appended.ok) joined.value();
         return appended;
       }
-      const decoded = decodeOperand(part);
+      const decoded = decodeOperandToRustStore(part);
       if (!decoded.ok) return decoded;
-      const joined = this.joinCarrier(part, decoded.value);
-      if (!joined.ok) return joined;
-      const appended = rustAppend(
-        s,
-        a,
-        false,
-        { authority: 'ts', rustStore: undefined, poisoned: undefined, mesh: decoded.value },
-        options.translate,
-      );
-      if (appended.ok) joined.value();
-      return appended;
+      try {
+        const joined = this.joinCarrier(part, decoded.value);
+        if (!joined.ok) return joined;
+        const appended = rustAppend(
+          s,
+          a,
+          false,
+          { rustStore: decoded.value, poisoned: undefined },
+          options.translate,
+        );
+        if (appended.ok) joined.value();
+        return appended;
+      } finally {
+        decoded.value.dispose();
+      }
     });
   }
 
@@ -1615,7 +1580,7 @@ export class Model {
     if (target instanceof Model || target instanceof Uint8Array) {
       return this.runRust('array', options, options, (s, a) => {
         if (target instanceof Model) {
-          const joined = this.joinCarrier(target, target.mesh);
+          const joined = this.joinCarrier(target, undefined);
           if (!joined.ok) return joined;
           const copies = rustArrayPeer(
             s,
@@ -1629,21 +1594,25 @@ export class Model {
           if (copies.ok) joined.value();
           return copies;
         }
-        const decoded = decodeOperand(target);
+        const decoded = decodeOperandToRustStore(target);
         if (!decoded.ok) return decoded;
-        const joined = this.joinCarrier(target, decoded.value);
-        if (!joined.ok) return joined;
-        const copies = rustArrayPeer(
-          s,
-          a,
-          false,
-          { authority: 'ts', rustStore: undefined, poisoned: undefined, mesh: decoded.value },
-          options,
-          prefix,
-          this.tolerance,
-        );
-        if (copies.ok) joined.value();
-        return copies;
+        try {
+          const joined = this.joinCarrier(target, decoded.value);
+          if (!joined.ok) return joined;
+          const copies = rustArrayPeer(
+            s,
+            a,
+            false,
+            { rustStore: decoded.value, poisoned: undefined },
+            options,
+            prefix,
+            this.tolerance,
+          );
+          if (copies.ok) joined.value();
+          return copies;
+        } finally {
+          decoded.value.dispose();
+        }
       });
     }
     return this.runRustSelected('array', target, options, (s, ids, _diagnostics, a) =>
@@ -1785,7 +1754,7 @@ export class Model {
     options: Omit<LimitOptions, 'vertices'> = {},
   ): Result<LimitSurface, ModelingError> {
     if (this.failure !== undefined) return err(this.failure);
-    const ensured = this.ensureRustAuthority();
+    const ensured = this.ensureRustStore();
     if (!ensured.ok) return ensured;
     const store = ensured.value;
     if (target === undefined) return rustSubdivisionLimit(store, options);
@@ -1917,18 +1886,13 @@ export class Model {
             subdivideOnRustStore(store, ids, options, context, diagnostics),
           );
     }
-    const body = (ids: readonly number[], diagnostics: OpDiagnostic[]) =>
-      subdivide(this.mesh, ids, options, context, diagnostics);
-    const report =
-      faces === undefined
-        ? this.run('subdivide', options, {}, (_attribution, diagnostics) =>
-            body(this.mesh.faces(), diagnostics),
-          )
-        : this.runOn('subdivide', faces, options, (ids, _attribution, diagnostics) =>
-            body(ids, diagnostics),
-          );
-    if (report.status === 'ok') this.ensureRustAuthority();
-    return report;
+    return this.runEditMeshBridge(
+      'subdivide',
+      faces,
+      options,
+      {},
+      (mesh, ids, _attr, diagnostics) => subdivide(mesh, ids, options, context, diagnostics),
+    );
   }
 
   /** Free-form deformation: move lattice control points; Bernstein weights move the vertices. */
@@ -2085,10 +2049,11 @@ export class Model {
         if (onto.poisoned !== undefined) {
           return err(poisonedOperand(onto.poisoned));
         }
-        const surface =
-          onto.authority === 'rust' && onto.rustStore !== undefined
-            ? triangulateRustStoreFaces(onto.rustStore)
-            : triangulateEditMeshFaces(onto.editMesh);
+        const ontoStore = onto._liveRustStore();
+        if (ontoStore === undefined) {
+          return err(modelingError('model-internal', 'operand Rust store is available', {}));
+        }
+        const surface = triangulateRustStoreFaces(ontoStore);
         return rustShrinkwrap(s, verts, surface, undefined, rest, this.tolerance, diagnostics);
       }
       if (onto instanceof Uint8Array) {
@@ -2172,8 +2137,9 @@ export class Model {
    * change are in the info diagnostic.
    */
   simplify(faces: FaceSelector | undefined, options: SimplifyOptions): OpReport {
-    return this.processOn('simplify', faces, options, (ids, diagnostics) =>
-      simplifyFaces(this.mesh, ids, options, this.processContext(), diagnostics),
+    const ctx = this.processContext();
+    return this.runRustSwap('simplify', faces, options, (store, ids, diagnostics) =>
+      simplifyOnRustStore(store, ids, options, ctx, diagnostics),
     );
   }
 
@@ -2187,18 +2153,22 @@ export class Model {
    * verdict (`pass`, `issues`) and the measured facts.
    */
   lowpoly(faces: FaceSelector | undefined, options: LowpolyOptions): OpReport {
-    return this.processOn('lowpoly', faces, options, (ids, diagnostics) =>
-      lowpolyFaces(
-        this.mesh,
-        ids,
-        options,
-        {
-          remesh: this.processContext(),
-          uv: this.uvContext(),
-          boolean: { tolerance: this.tolerance, ...this.computeOptions() },
-        },
-        diagnostics,
-      ),
+    if (faces === undefined) {
+      return this.runRust('lowpoly', options, {}, (store, _attribution, diagnostics) => {
+        const scope = resolveRustFaces(store, undefined);
+        if (!scope.ok) return scope;
+        return lowpolyOnRustStore(
+          store,
+          scope.value,
+          options,
+          this.tolerance,
+          this.workBudget,
+          diagnostics,
+        );
+      });
+    }
+    return this.runRustSelected('lowpoly', faces, options, (store, ids, diagnostics) =>
+      lowpolyOnRustStore(store, ids, options, this.tolerance, this.workBudget, diagnostics),
     );
   }
 
@@ -2208,8 +2178,9 @@ export class Model {
    * with the same `preserve` constraints as simplify.
    */
   remesh(faces: FaceSelector | undefined, options: RemeshOptions): OpReport {
-    return this.processOn('remesh', faces, options, (ids, diagnostics) =>
-      remeshFaces(this.mesh, ids, options, this.processContext(), diagnostics),
+    const ctx = this.processContext();
+    return this.runRustSwap('remesh', faces, options, (store, ids, diagnostics) =>
+      remeshOnRustStore(store, ids, options, ctx, diagnostics),
     );
   }
 
@@ -2218,89 +2189,46 @@ export class Model {
    * get the operation's label with role `surface`, and the tags and material slot of
    * their nearest source face; corner values, edge intent and source labels are lost.
    */
-  readonly voxel = {
-    /** Narrow-band signed distance grid of faces (default all); the mesh is unchanged. */
-    fromMesh: (faces: FaceSelector | undefined, options: VoxelizeOptions): SdfGrid => {
-      let grid = SdfGrid.empty;
-      this.processOn('voxel.fromMesh', faces, options, (ids, diagnostics) => {
-        const built = voxelize(this.mesh, ids, options, this.processContext(), diagnostics);
-        if (!built.ok) return built;
-        grid = built.value;
-        return ok({});
-      });
-      return grid;
-    },
-    /** Append the iso surface of a grid (Surface Nets), role `surface`. */
-    toMesh: (grid: SdfGrid, options: VoxelMeshOptions & Placement = {}): OpReport => {
-      const summary = { grid: { dims: grid?.dims, voxelSize: grid?.voxelSize }, ...options };
-      const report = this.run('voxel.toMesh', summary, options, (attribution, diagnostics) =>
-        gridToMesh(
-          this.mesh,
-          grid,
-          options,
-          attribution,
-          options.material !== undefined,
-          this.processContext(),
-          diagnostics,
-        ),
-      );
-      if (report.status === 'ok') this.ensureRustAuthority();
-      return report;
-    },
-    /** Replace faces (default all) by the smooth union of their parts (blend `radius`, 0 is hard). */
-    union: (faces: FaceSelector | undefined, options: VoxelUnionOptions & Placement): OpReport =>
-      this.rebuild('voxel.union', 'union', faces, options),
-    /** Replace faces (default all) by their offset surface at `distance` (outward > 0). */
-    offset: (faces: FaceSelector | undefined, options: VoxelOffsetOptions & Placement): OpReport =>
-      this.rebuild('voxel.offset', 'offset', faces, options),
-    /** Replace open faces (default all) by the closed voxel surface their winding number bounds. */
-    fillHoles: (faces: FaceSelector | undefined, options: VoxelFillOptions & Placement): OpReport =>
-      this.rebuild('voxel.fillHoles', 'fill', faces, options),
-  };
+  readonly voxel = createModelVoxelOps({
+    processContext: () => this.processContext(),
+    runRust: (op, args, placement, body) => this.runRust(op, args, placement as Placement, body),
+    runRustSelected: (op, faces, args, body) =>
+      this.runRustSelected(op, faces, args as Placement, body),
+    runRustSwap: (op, faces, options, body) =>
+      this.runRustSwap(op, faces, options as Placement, body),
+  });
 
-  private rebuild(
-    op: string,
-    operation: 'union' | 'offset' | 'fill',
-    faces: FaceSelector | undefined,
-    options: (VoxelUnionOptions | VoxelOffsetOptions | VoxelFillOptions) & Placement,
-  ): OpReport {
-    const body = (ids: number[], attribution: Attribution, diagnostics: OpDiagnostic[]) =>
-      voxelRebuild(
-        this.mesh,
-        ids,
-        operation,
-        options,
-        attribution,
-        options.material !== undefined,
-        this.processContext(),
-        diagnostics,
-      );
-    const report =
-      faces === undefined
-        ? this.run(op, options, options, (attribution, diagnostics) =>
-            body(this.mesh.faces(), attribution, diagnostics),
-          )
-        : this.runOn(op, faces, options, body);
-    if (report.status === 'ok') this.ensureRustAuthority();
-    return report;
-  }
-
-  private processOn(
+  private runRustSwap(
     op: string,
     faces: FaceSelector | undefined,
     options: object,
-    body: (ids: number[], diagnostics: OpDiagnostic[]) => Result<RoleCounts, ModelingError>,
+    body: (
+      store: RustEditMeshStore,
+      ids: number[],
+      diagnostics: OpDiagnostic[],
+      attribution: Attribution,
+    ) => Result<{ readonly next: RustEditMeshStore; readonly roles: RoleCounts }, ModelingError>,
   ): OpReport {
-    const report =
-      faces === undefined
-        ? this.run(op, options, {}, (_attribution, diagnostics) =>
-            body(this.mesh.faces(), diagnostics),
-          )
-        : this.runOn(op, faces, options, (ids, _attribution, diagnostics) =>
-            body(ids, diagnostics),
-          );
-    if (report.status === 'ok') this.ensureRustAuthority();
-    return report;
+    const placement = options as Placement;
+    const runBody = (
+      store: RustEditMeshStore,
+      ids: number[],
+      diagnostics: OpDiagnostic[],
+      attribution: Attribution,
+    ): Result<RoleCounts, ModelingError> => {
+      const res = body(store, ids, diagnostics, attribution);
+      if (!res.ok) return res;
+      this.swapRustStore(res.value.next);
+      return ok(res.value.roles);
+    };
+    if (faces === undefined) {
+      return this.runRust(op, options, placement, (store, attribution, diagnostics) =>
+        runBody(store, liveFaceIds(store), diagnostics, attribution),
+      );
+    }
+    return this.runRustSelected(op, faces, placement, (store, ids, diagnostics, attribution) =>
+      runBody(store, ids, diagnostics, attribution),
+    );
   }
 
   private processContext(): ProcessContext {
@@ -2364,8 +2292,9 @@ export class Model {
      * off other surfaces (`TilingOptions`); a remesh job like simplify.
      */
     tiling: (faces: FaceSelector | undefined, options: TilingOptions): OpReport => {
-      return this.processOn('cleanup.tiling', faces, options, (ids, diagnostics) =>
-        cleanupTiling(this.mesh, ids, options, this.processContext(), diagnostics),
+      const ctx = this.processContext();
+      return this.runRustSwap('cleanup.tiling', faces, options, (store, ids, diagnostics) =>
+        cleanupTilingOnRustStore(store, ids, options, ctx, diagnostics),
       );
     },
   };
@@ -2475,8 +2404,7 @@ export class Model {
 
   readonly uv = createModelUvOps({
     getTolerance: () => this.tolerance,
-    hasRustMesh: () => this.authority === 'rust',
-    getMesh: () => this.mesh,
+    liveRustStore: () => this._liveRustStore(),
     hasSurfaces: () => this.surfaces.length > 0 || this.adoptedCarrier,
     domainChannel: () => this.domainChannel,
     setDomainChannel: (channel) => {
@@ -2484,22 +2412,22 @@ export class Model {
     },
     carrier: () => this.carrier(),
     uvContext: () => this.uvContext(),
-    noteCarrierWrite: (op, ids, channel, diagnostics) =>
-      this.noteCarrierWrite(op, ids, channel, diagnostics),
-    ensureRustAuthority: () => this.ensureRustAuthority(),
+    noteCarrierWrite: (op, mesh, ids, channel, diagnostics) =>
+      this.noteCarrierWrite(op, mesh, ids, channel, diagnostics),
     runRust: (op, args, placement, body) => this.runRust(op, args, placement as Placement, body),
-    run: (op, args, placement, body) => this.run(op, args, placement as Placement, body),
-    runOn: (op, faces, args, body) => this.runOn(op, faces, args, body),
+    runBridge: (op, faces, args, placement, body) =>
+      this.runEditMeshBridge(op, faces, args, placement as Placement, body),
   });
 
   /** Warn when a UV operator's output channel holds the patch domain of the faces it rewrites. */
   private noteCarrierWrite(
     op: string,
+    mesh: EditMesh,
     ids: readonly number[],
     channel: CornerChannelName | undefined,
     diagnostics: OpDiagnostic[],
   ): void {
-    carrierOverwriteNote(op, this.mesh, ids, channel, this.carrier(), diagnostics);
+    carrierOverwriteNote(op, mesh, ids, channel, this.carrier(), diagnostics);
   }
 
   private carrier(): Carrier {
@@ -2524,21 +2452,25 @@ export class Model {
 
   // ---- queries ---------------------------------------------------------------------
 
+  private readMirrorFromStore(store: RustEditMeshStore): EditMesh {
+    if (this.meshMirror !== undefined) return this.syncMirrorFromStore(store);
+    const temp = new EditMesh();
+    syncRustToTs(store, temp);
+    return temp;
+  }
+
   /** Number of elements the selector matches now; 0 once the session is poisoned. */
   count(selector: FaceSelector | EdgeSelector | VertSelector): number {
     if (this.failure !== undefined) return 0;
-    if (this.authority === 'rust' && this.rustStore !== undefined && !this.isExposedMeshDirty()) {
-      if (selector.invalid() !== undefined) return 0;
-      if (selector.isPureAst()) {
-        const res = this.rustStore.evaluateSelector(selector);
-        if (res.ok) return res.value.length;
-      }
-      const temp = new EditMesh();
-      const synced = syncRustToTs(this.rustStore, temp);
-      return synced.ok ? selector.evaluate(temp).length : 0;
+    if (selector.invalid() !== undefined) return 0;
+    const ensured = this.ensureRustStore();
+    if (!ensured.ok) return 0;
+    const store = ensured.value;
+    if (selector.isPureAst()) {
+      const res = store.evaluateSelector(selector);
+      if (res.ok) return res.value.length;
     }
-    this.ensureTsAuthority();
-    return selector.evaluate(this.mesh).length;
+    return selector.evaluate(this.readMirrorFromStore(store)).length;
   }
 
   /**
@@ -2554,28 +2486,26 @@ export class Model {
     options: { readonly flow?: readonly FlowGuide[] } = {},
   ): Result<MeshQualityReport, ModelingError> {
     if (this.failure !== undefined) return err(this.failure);
-    if (
-      this.authority === 'rust' &&
-      this.rustStore !== undefined &&
-      !this.isExposedMeshDirty() &&
-      (options.flow === undefined || options.flow.length === 0)
-    ) {
+    const ensured = this.ensureRustStore();
+    if (!ensured.ok) return ensured;
+    const store = ensured.value;
+    if (options.flow === undefined || options.flow.length === 0) {
       let resolvedIds: readonly number[] | undefined;
       if (faces !== undefined) {
         const ids = faces.isPureAst()
-          ? this.rustStore.resolveSelector(faces)
-          : resolveAuthorSelector(this.rustStore, faces);
+          ? store.resolveSelector(faces)
+          : resolveAuthorSelector(store, faces);
         if (!ids.ok) return ids;
         resolvedIds = ids.value;
       }
-      return rustStoreMeshQuality(this.rustStore, resolvedIds, limits);
+      return rustStoreMeshQuality(store, resolvedIds, limits);
     }
-    this.ensureTsAuthority();
-    const ids = (faces ?? sel.all()).resolve(this.mesh);
+    const mesh = this.readMirrorFromStore(store);
+    const ids = (faces ?? sel.all()).resolve(mesh);
     if (!ids.ok) return ids;
-    const flow = resolveFlowGuides(this.mesh, options.flow);
+    const flow = resolveFlowGuides(mesh, options.flow);
     if (!flow.ok) return flow;
-    return meshQuality(this.mesh, ids.value, limits, flow.value);
+    return meshQuality(mesh, ids.value, limits, flow.value);
   }
 
   /**
@@ -2587,59 +2517,40 @@ export class Model {
     selector: FaceSelector | EdgeSelector | VertSelector,
   ): Result<{ readonly min: Tuple3; readonly max: Tuple3 }, ModelingError> {
     if (this.failure !== undefined) return err(this.failure);
-    if (this.authority === 'rust' && this.rustStore !== undefined && !this.isExposedMeshDirty()) {
-      const resolved = selector.isPureAst()
-        ? this.rustStore.resolveSelector(selector)
-        : resolveAuthorSelector(this.rustStore, selector);
-      if (!resolved.ok) return resolved;
-      const v = this.rustStore.views();
-      const vertices = new Set<number>();
-      for (const id of resolved.value) {
-        if (selector.domain === 'face') {
-          const start = v.fHalf[id] ?? -1;
-          let h = start;
-          if (h >= 0) {
-            do {
-              vertices.add(v.hVert[h] ?? 0);
-              h = v.hNext[h] ?? -1;
-            } while (h >= 0 && h !== start);
-          }
-        } else if (selector.domain === 'edge') {
-          vertices.add(v.hVert[id * 2] ?? 0);
-          vertices.add(v.hVert[id * 2 + 1] ?? 0);
-        } else {
-          vertices.add(id);
-        }
-      }
-      const min: Tuple3 = [Infinity, Infinity, Infinity];
-      const max: Tuple3 = [-Infinity, -Infinity, -Infinity];
-      for (const vi of vertices) {
-        const base = vi * 3;
-        for (let k = 0; k < 3; k++) {
-          const coord = v.pos[base + k] as number;
-          min[k] = Math.min(min[k] as number, coord);
-          max[k] = Math.max(max[k] as number, coord);
-        }
-      }
-      return ok({ min, max });
-    }
-    this.ensureTsAuthority();
-    const ids = selector.resolve(this.mesh);
-    if (!ids.ok) return ids;
+    const ensured = this.ensureRustStore();
+    if (!ensured.ok) return ensured;
+    const store = ensured.value;
+    const resolved = selector.isPureAst()
+      ? store.resolveSelector(selector)
+      : resolveAuthorSelector(store, selector);
+    if (!resolved.ok) return resolved;
+    const v = store.views();
     const vertices = new Set<number>();
-    for (const id of ids.value) {
-      if (selector.domain === 'face') for (const v of this.mesh.faceVertices(id)) vertices.add(v);
-      else if (selector.domain === 'edge')
-        for (const v of this.mesh.edgeVertices(id)) vertices.add(v);
-      else vertices.add(id);
+    for (const id of resolved.value) {
+      if (selector.domain === 'face') {
+        const start = v.fHalf[id] ?? -1;
+        let h = start;
+        if (h >= 0) {
+          do {
+            vertices.add(v.hVert[h] ?? 0);
+            h = v.hNext[h] ?? -1;
+          } while (h >= 0 && h !== start);
+        }
+      } else if (selector.domain === 'edge') {
+        vertices.add(v.hVert[id * 2] ?? 0);
+        vertices.add(v.hVert[id * 2 + 1] ?? 0);
+      } else {
+        vertices.add(id);
+      }
     }
     const min: Tuple3 = [Infinity, Infinity, Infinity];
     const max: Tuple3 = [-Infinity, -Infinity, -Infinity];
-    for (const v of vertices) {
-      const p = this.mesh.position(v);
+    for (const vi of vertices) {
+      const base = vi * 3;
       for (let k = 0; k < 3; k++) {
-        min[k] = Math.min(min[k] as number, p[k] as number);
-        max[k] = Math.max(max[k] as number, p[k] as number);
+        const coord = v.pos[base + k] as number;
+        min[k] = Math.min(min[k] as number, coord);
+        max[k] = Math.max(max[k] as number, coord);
       }
     }
     return ok({ min, max });
@@ -2653,10 +2564,11 @@ export class Model {
         code: this.failure.code,
         ...(site?.opIndex === undefined ? {} : { opIndex: site.opIndex }),
       };
-      if (this.authority === 'rust' && this.rustStore !== undefined && !this.isExposedMeshDirty()) {
-        return poisonedReport(rustValidationCounts(this.rustStore), cause);
-      }
-      return poisonedReport(this.mesh, cause);
+      const counts =
+        this.rustStore !== undefined
+          ? rustValidationCounts(this.rustStore)
+          : EMPTY_VALIDATION_COUNTS;
+      return poisonedReport(counts, cause);
     }
     const report = this.validateChecks(options);
     if (options.strict === undefined || options.strict === false) return report;
@@ -2665,9 +2577,9 @@ export class Model {
     return failing ? { ...report, pass: false } : report;
   }
 
-  private validationInputs(): ValidationInputs {
+  private validationInputs(mesh: EditMesh): ValidationInputs {
     return {
-      mesh: this.mesh,
+      mesh,
       tolerance: this.tolerance,
       entries: this.entries,
       drawings: this.drawings,
@@ -2678,19 +2590,46 @@ export class Model {
     };
   }
 
+  private isCurrentMirrorCorrupt(): boolean {
+    if (this.meshMirror === undefined) return false;
+    const matchesCurrent =
+      this.meshMirrorDirty ||
+      (this.rustStore !== undefined &&
+        this.meshMirrorEpoch === this.rustMutationEpoch &&
+        this.meshMirrorTopologyStamp === this.rustStore.topologyStamp &&
+        this.meshMirrorShapeStamp === this.rustStore.shapeStamp);
+    return matchesCurrent && hasCorruptHalfEdgeTopology(this.meshMirror);
+  }
+
   private validateChecks(options: ValidateOptions): ValidationReport {
-    if (
-      this.authority === 'rust' &&
-      this.rustStore !== undefined &&
-      !this.isExposedMeshDirty() &&
-      canValidateCoreInRust(options)
-    ) {
-      const core = rustStoreValidateCore(this.rustStore, options, this.tolerance);
-      return runValidationChecks(this.validationInputs(), options, core);
+    if (this.isCurrentMirrorCorrupt() && this.meshMirror !== undefined) {
+      return runValidationChecks(this.validationInputs(this.meshMirror), options);
     }
-    this.ensureTsAuthority();
-    const inputs = this.validationInputs();
-    return runValidationChecks(inputs, options);
+    const ensured = this.ensureRustStore();
+    if (!ensured.ok) {
+      if (this.meshMirror !== undefined) {
+        return runValidationChecks(this.validationInputs(this.meshMirror), options);
+      }
+      throw ensured.error;
+    }
+    const store = ensured.value;
+    if (canValidateCoreOptionsInRust(options)) {
+      return runHybridRustValidate(
+        store,
+        options,
+        {
+          tolerance: this.tolerance,
+          entries: this.entries,
+          drawings: this.drawings,
+          surfaces: this.surfaces,
+          featureLines: this.featureLines,
+          qualitySources: this.qualitySources,
+          layouts: this.layouts,
+        },
+        () => this.readMirrorFromStore(store),
+      );
+    }
+    return runValidationChecks(this.validationInputs(this.readMirrorFromStore(store)), options);
   }
 
   /**
@@ -2702,22 +2641,18 @@ export class Model {
     options: VisibilityOptions & { readonly faces?: FaceSelector } = {},
   ): Result<VisibilityAudit, ModelingError> {
     if (this.failure !== undefined) return err(this.failure);
-    if (this.authority === 'rust' && this.rustStore !== undefined && !this.isExposedMeshDirty()) {
-      let resolvedIds: readonly number[] | undefined;
-      if (options.faces !== undefined) {
-        const ids = options.faces.isPureAst()
-          ? this.rustStore.resolveSelector(options.faces)
-          : resolveAuthorSelector(this.rustStore, options.faces);
-        if (!ids.ok) return ids;
-        resolvedIds = ids.value;
-      }
-      return rustStoreAuditVisibility(this.rustStore, resolvedIds, options);
+    const ensured = this.ensureRustStore();
+    if (!ensured.ok) return ensured;
+    const store = ensured.value;
+    let resolvedIds: readonly number[] | undefined;
+    if (options.faces !== undefined) {
+      const ids = options.faces.isPureAst()
+        ? store.resolveSelector(options.faces)
+        : resolveAuthorSelector(store, options.faces);
+      if (!ids.ok) return ids;
+      resolvedIds = ids.value;
     }
-    this.ensureTsAuthority();
-    const ids =
-      options.faces === undefined ? ok(this.mesh.faces()) : options.faces.resolve(this.mesh);
-    if (!ids.ok) return ids;
-    return auditVisibility(this.mesh, ids.value, options);
+    return rustStoreAuditVisibility(store, resolvedIds, options);
   }
 
   /**
@@ -2726,11 +2661,9 @@ export class Model {
    */
   seamVisibility(options: SeamVisibilityOptions = {}): Result<SeamVisibilityReport, ModelingError> {
     if (this.failure !== undefined) return err(this.failure);
-    if (this.authority === 'rust' && this.rustStore !== undefined && !this.isExposedMeshDirty()) {
-      return rustStoreSeamVisibility(this.rustStore, options);
-    }
-    this.ensureTsAuthority();
-    return measureSeamVisibility(this.mesh, options);
+    const ensured = this.ensureRustStore();
+    if (!ensured.ok) return ensured;
+    return rustStoreSeamVisibility(ensured.value, options);
   }
 
   /**
@@ -2739,69 +2672,47 @@ export class Model {
    */
   shutLines(options: ShutLineOptions): Result<ShutLineReport, ModelingError> {
     if (this.failure !== undefined) return err(this.failure);
-    this.ensureTsAuthority();
-    return measureShutLines(this.mesh, options, this.drawings);
+    const ensured = this.ensureRustStore();
+    if (!ensured.ok) return ensured;
+    return rustStoreShutLines(ensured.value, options, this.drawings);
   }
 
-  inspect(): ModelInspection {
-    if (this.authority === 'rust' && this.rustStore !== undefined && !this.isExposedMeshDirty()) {
-      const store = this.rustStore;
-      const v = store.views();
-      const labels = store.labelNames.slice(1).map((label) => ({
-        label,
-        roles: {} as Record<string, number>,
-      }));
-      const roles = { form: 0, detail: 0, tool: 0, float: 0 };
-      for (let f = 0; f < v.faceHighWater; f++) {
-        if (((v.fGen[f] ?? 0) & 0x80000000) === 0) continue;
-        const flags = v.fFlags[f] ?? 0;
-        roles[PART_ROLES[(flags & FACE_ROLE_MASK) >> FACE_ROLE_SHIFT] ?? 'form']++;
-        if ((flags & FACE_FLOAT) !== 0) roles.float++;
-        const label = labels[(v.fLabel[f] ?? 0) - 1];
-        if (label === undefined) continue;
-        const role = store.roleNames[v.fRole[f] ?? 0] ?? '';
-        label.roles[role] = (label.roles[role] ?? 0) + 1;
-      }
-      return {
-        faces: store.faceCount,
-        edges: store.edgeCount,
-        vertices: store.vertexCount,
-        tags: [...store.tagNames],
-        labels,
-        materials: [...store.materialNames],
-        roles,
-        ...(this.output === undefined ? {} : { output: this.output }),
-        ...(this.exportedNormals === undefined ? {} : { normals: this.exportedNormals }),
-        ...(this.failure === undefined ? {} : { poisoned: this.failure }),
-        journal: this.entries,
-      };
-    }
-    this.ensureTsAuthority();
-    const labels = this.mesh.labelNames.slice(1).map((label) => ({
-      label,
-      roles: {} as Record<string, number>,
-    }));
-    const roles = { form: 0, detail: 0, tool: 0, float: 0 };
-    for (const f of this.mesh.faces()) {
-      roles[partRole(this.mesh, f)]++;
-      if (((this.mesh.fFlags[f] as number) & FACE_FLOAT) !== 0) roles.float++;
-      const label = labels[(this.mesh.fLabel[f] as number) - 1];
-      if (label === undefined) continue;
-      const role = this.mesh.roleNames[this.mesh.fRole[f] as number] ?? '';
-      label.roles[role] = (label.roles[role] ?? 0) + 1;
-    }
+  private inspectTail() {
     return {
-      faces: this.mesh.faceCount,
-      edges: this.mesh.edgeCount,
-      vertices: this.mesh.vertexCount,
-      tags: [...this.mesh.tagNames],
-      labels,
-      materials: [...this.mesh.materialNames],
-      roles,
       ...(this.output === undefined ? {} : { output: this.output }),
       ...(this.exportedNormals === undefined ? {} : { normals: this.exportedNormals }),
       ...(this.failure === undefined ? {} : { poisoned: this.failure }),
       journal: this.entries,
+    };
+  }
+
+  inspect(): ModelInspection {
+    const store =
+      this.meshMirrorDirty || this.rustStore !== undefined
+        ? this.ensureRustStore().unwrap()
+        : undefined;
+    if (store === undefined) {
+      return {
+        faces: 0,
+        edges: 0,
+        vertices: 0,
+        tags: [],
+        labels: [],
+        materials: ['Default'],
+        roles: { form: 0, detail: 0, tool: 0, float: 0 },
+        ...this.inspectTail(),
+      };
+    }
+    const { labels, roles } = summarizeStoreFaces(store);
+    return {
+      faces: store.faceCount,
+      edges: store.edgeCount,
+      vertices: store.vertexCount,
+      tags: [...store.tagNames],
+      labels,
+      materials: [...store.materialNames],
+      roles,
+      ...this.inspectTail(),
     };
   }
 
@@ -2811,14 +2722,8 @@ export class Model {
    * session's first failure instead of adding partial geometry.
    */
   snapshot(): Uint8Array {
-    let bytes: Uint8Array;
-    if (this.authority === 'rust' && this.rustStore !== undefined && !this.rustMirrorMatchesTs) {
-      const temp = new EditMesh();
-      syncRustToTs(this.rustStore, temp);
-      bytes = encodeSnapshot(temp);
-    } else {
-      bytes = encodeSnapshot(this.mesh);
-    }
+    const store = this.ensureRustStore().unwrap();
+    const bytes = encodeRustStoreFxem(store);
     if (this.failure !== undefined) notePoisonedSnapshot(bytes, this.failure);
     return bytes;
   }
@@ -2857,39 +2762,27 @@ export class Model {
   }
 
   private releaseState(state: SessionState): void {
-    if (state.rust !== undefined) this.releaseRustSnapshot(state.rust);
+    this.releaseRustSnapshot(state.rust);
   }
 
   /** Everything an operation can change, for rollback by `try()` and the operation boundary. */
   private captureState(): SessionState {
-    let mesh: EditMesh | undefined;
-    let rust: RustSessionSnapshot | undefined;
-    if (this.authority === 'rust' && this.rustStore !== undefined && !this.isExposedMeshDirty()) {
-      const store = this.rustStore;
-      rust = {
-        store,
-        token: store.takeSnapshot(),
-        names: {
-          tags: [...store.tagNames],
-          labels: [...store.labelNames],
-          roles: [...store.roleNames],
-          materials: [...store.materialNames],
-        },
-      };
-      this.retainRustSnapshot(store);
-    } else {
-      if (this.authority === 'rust' && this.rustStore !== undefined && !this.rustMirrorMatchesTs) {
-        syncRustToTs(this.rustStore, this.mesh).unwrap();
-        this.rustMirrorMatchesTs = true;
-      }
-      mesh = this.mesh.clone();
-    }
+    const store = this.ensureRustStore().unwrap();
+    const rust: RustSessionSnapshot = {
+      store,
+      token: store.takeSnapshot(),
+      names: {
+        tags: [...store.tagNames],
+        labels: [...store.labelNames],
+        roles: [...store.roleNames],
+        materials: [...store.materialNames],
+      },
+    };
+    this.retainRustSnapshot(store);
     return {
-      mesh,
       rust,
-      generations:
-        this.generations ??
-        (mesh !== undefined && invariantChecksEnabled() ? generationsOf(mesh) : undefined),
+      generations: this.generations,
+      storeReplaceEpoch: this.storeReplaceEpoch,
       failure: this.failure,
       entries: this.entries.length,
       checkpoints: this.checkpoints.length,
@@ -2912,47 +2805,32 @@ export class Model {
   }
 
   private restoreState(state: SessionState): void {
-    if (state.rust !== undefined) {
-      const { store, token, names } = state.rust;
-      if (this.rustStore !== undefined && this.rustStore !== store) {
-        this.disposeRustStoreIfUnheld(this.rustStore);
-      }
-      store.restoreSnapshot(token);
-      const namesChanged =
-        store.tagNames.length !== names.tags.length ||
-        store.labelNames.length !== names.labels.length ||
-        store.roleNames.length !== names.roles.length ||
-        store.materialNames.length !== names.materials.length;
-      if (namesChanged) {
-        const cloned = store.rustMesh.clone();
-        if (!cloned.ok) throw new Error(cloned.error.reason);
-        const fresh = new RustEditMeshStore(cloned.value);
-        fresh.registerRustNames(names);
-        this.rustStore = fresh;
-      } else {
-        this.rustStore = store;
-      }
-      this.authority = 'rust';
-      this.rustMirrorMatchesTs = false;
-      this.generations = undefined;
-      this.releaseRustSnapshot(state.rust);
-      if (this.editMeshExposed) {
-        syncRustToTs(this.rustStore, this.mesh);
-        this.mirroredShapeStamp = this.mesh.shapeStamp;
-        this.mirroredTopologyStamp = this.mesh.topologyStamp;
-      }
+    const { store, token, names } = state.rust;
+    if (this.rustStore !== undefined && this.rustStore !== store) {
+      this.disposeRustStoreIfUnheld(this.rustStore);
+    }
+    store.restoreSnapshot(token);
+    const namesChanged =
+      store.tagNames.length !== names.tags.length ||
+      store.labelNames.length !== names.labels.length ||
+      store.roleNames.length !== names.roles.length ||
+      store.materialNames.length !== names.materials.length;
+    if (namesChanged) {
+      const cloned = store.rustMesh.clone();
+      if (!cloned.ok) throw new Error(cloned.error.reason);
+      const fresh = new RustEditMeshStore(cloned.value);
+      fresh.registerRustNames(names);
+      this.rustStore = fresh;
     } else {
-      if (this.rustStore !== undefined) {
-        this.disposeRustStoreIfUnheld(this.rustStore);
-        this.rustStore = undefined;
-      }
-      this.authority = 'ts';
-      this.rustMirrorMatchesTs = false;
-      if (state.mesh !== undefined) takeMeshState(this.mesh, state.mesh);
-      this.generations =
-        state.generations === undefined
-          ? undefined
-          : { ...state.generations, replaceEpoch: this.mesh.replaceEpoch };
+      this.rustStore = store;
+    }
+    this.rustMutationEpoch++;
+    this.generations = state.generations;
+    this.storeReplaceEpoch = state.storeReplaceEpoch;
+    this.meshMirrorDirty = false;
+    this.releaseRustSnapshot(state.rust);
+    if (this.meshMirror !== undefined && this.rustStore !== undefined) {
+      this.syncMirrorFromStore(this.rustStore);
     }
     this.failure = state.failure;
     this.entries.splice(state.entries);
@@ -2998,35 +2876,14 @@ export class Model {
     ModelingError
   > {
     if (this.failure !== undefined) return err(this.failure);
-    if (
-      this.authority === 'rust' &&
-      this.rustStore !== undefined &&
-      !this.isExposedMeshDirty() &&
-      canExportInRust(options)
-    ) {
-      const exported = rustStoreExportMesh(this.rustStore, options, true);
-      if (!exported.ok) return exported;
-      if (this.captured) this.provenance = exported.value.sidecar;
-      return ok(exported.value);
-    }
-    this.ensureTsAuthority();
-    const { mesh: compacted, faceMap } = this.mesh.compact();
-    const exported = exportMesh(
-      compacted,
+    const ensured = this.ensureRustStore();
+    if (!ensured.ok) return ensured;
+    const effectiveOptions =
       options.normals?.mode === 'surface'
         ? { ...options, surfaces: this.surfaces, domain: this.domainChannel }
-        : options,
-    );
-    if (!exported.ok) {
-      // Report the session's face id, as operations do, not the compacted one.
-      const face = exported.error.detail?.face;
-      const session = typeof face === 'number' ? faceMap.indexOf(face) : -1;
-      if (session < 0) return exported;
-      const cause = exported.error;
-      return err(
-        modelingError(cause.code, cause.expected, { ...cause.detail, face: session }, cause.hint),
-      );
-    }
+        : options;
+    const exported = rustStoreExportMesh(ensured.value, effectiveOptions, true);
+    if (!exported.ok) return exported;
     if (this.captured) this.provenance = exported.value.sidecar;
     return ok(exported.value);
   }
@@ -3107,12 +2964,20 @@ export class Model {
    * that never moved a domain, and of bare meshes, are unaffected; a bare snapshot with uv1
    * is still compared against a host that holds patch data on uv2.
    */
-  private joinCarrier(part: Model | Uint8Array, mesh: EditMesh): Result<() => void, ModelingError> {
+  private joinCarrier(
+    part: Model | Uint8Array,
+    mesh: EditMesh | RustEditMeshStore | undefined,
+  ): Result<() => void, ModelingError> {
     let theirs: CornerChannelName | undefined;
     if (part instanceof Model)
       theirs = part.surfaces.length > 0 || part.adoptedCarrier ? part.domainChannel : undefined;
-    else if (mesh.channels.has('uv2')) theirs = 'uv2';
-    else if (mesh.channels.has('uv1')) theirs = 'uv1';
+    else if (mesh instanceof EditMesh) {
+      if (mesh.channels.has('uv2')) theirs = 'uv2';
+      else if (mesh.channels.has('uv1')) theirs = 'uv1';
+    } else if (mesh !== undefined) {
+      if (mesh.channelViews('uv2') !== undefined) theirs = 'uv2';
+      else if (mesh.channelViews('uv1') !== undefined) theirs = 'uv1';
+    }
     if (theirs === undefined) return ok(() => {});
     const adoptPatches = () => {
       if (!(part instanceof Model)) return;
@@ -3161,64 +3026,24 @@ export class Model {
     operand: Model | Uint8Array | FaceSelector,
     options: BooleanOptions,
   ): OpReport {
-    const op = operation === 'split' ? 'splitBy' : operation;
-    const described =
-      operand instanceof Selector
-        ? { selector: operand.description }
-        : operand instanceof Model
-          ? { operand: 'session' }
-          : { operand: `fxem(${operand.length} bytes)` };
-    const report = this.run(
-      op,
-      { ...described, ...options },
-      options,
-      (attribution, diagnostics) => {
-        let target: { readonly mesh: EditMesh } | { readonly faces: readonly number[] };
-        let adopt = () => {};
-        if (operand instanceof Selector) {
-          const ids = (operand as FaceSelector).resolve(this.mesh);
-          if (!ids.ok) return ids;
-          target = { faces: ids.value };
-        } else if (operand instanceof Model) {
-          if (operand === this) {
-            return err(
-              modelingError(
-                'model-invalid-argument',
-                'the operand is another session, an FXEM snapshot or a selection',
-                {},
-              ),
-            );
-          }
-          if (operand.poisoned !== undefined) {
-            return err(poisonedOperand(operand.poisoned));
-          }
-          const joined = this.joinCarrier(operand, operand.editMesh);
-          if (!joined.ok) return joined;
-          adopt = joined.value;
-          target = { mesh: operand.editMesh };
-        } else {
-          const decoded = decodeOperand(operand);
-          if (!decoded.ok) return decoded;
-          const joined = this.joinCarrier(operand, decoded.value);
-          if (!joined.ok) return joined;
-          adopt = joined.value;
-          target = { mesh: decoded.value };
-        }
-        const combined = booleanOp(
-          this.mesh,
-          operation,
-          target,
-          options,
-          attribution,
-          { tolerance: this.tolerance, ...this.computeOptions() },
-          diagnostics,
-        );
-        if (combined.ok) adopt();
-        return combined;
+    return executeModelBoolean<Model>(
+      {
+        failed: this.failure !== undefined,
+        context: { tolerance: this.tolerance, ...this.computeOptions() },
+        isSelf: (peer) => peer === this,
+        isPeer: (x): x is Model => x instanceof Model,
+        liveRustStore: () => this._liveRustStore(),
+        swapRustStore: (next) => this.swapRustStore(next),
+        joinCarrier: (part, mesh) => this.joinCarrier(part, mesh),
+        runRust: (op, args, placement, body) =>
+          this.runRust(op, args, placement as Placement, body),
+        runBridge: (op, faces, args, placement, body) =>
+          this.runEditMeshBridge(op, faces, args, placement as Placement, body),
       },
+      operation,
+      operand,
+      options,
     );
-    if (report.status === 'ok') this.ensureRustAuthority();
-    return report;
   }
 
   /** @internal Policy, native backend, signal and budget of this session's compute jobs. */
@@ -3235,41 +3060,71 @@ export class Model {
     };
   }
 
-  private attribution(placement: Placement): Attribution {
-    return {
-      label:
-        placement.label === undefined
-          ? 0
-          : this.mesh.nameIndex(this.mesh.labelNames, placement.label),
-      material:
-        placement.material === undefined
-          ? 0
-          : this.mesh.nameIndex(this.mesh.materialNames, placement.material),
-      tag: placement.tag === undefined ? -1 : this.mesh.tagIndex(placement.tag, true),
-    };
-  }
-
-  private runOn(
+  private runEditMeshBridge(
     op: string,
-    faces: FaceSelector,
+    faces: FaceSelector | undefined,
     args: object,
+    placement: Placement,
     body: (
+      mesh: EditMesh,
       ids: number[],
       attribution: Attribution,
       diagnostics: OpDiagnostic[],
       repair: RepairSink,
     ) => Result<RoleCounts, ModelingError>,
+    readOnly = false,
   ): OpReport {
-    return this.run(
-      op,
-      { selector: faces.description, ...args },
-      args as Placement,
-      (attribution, diagnostics, repair) => {
-        const ids = faces.resolve(this.mesh);
-        if (!ids.ok) return ids;
-        return body(ids.value, attribution, diagnostics, repair);
-      },
-    );
+    const recordedArgs = faces === undefined ? args : { selector: faces.description, ...args };
+    return this.runRust(op, recordedArgs, placement, (store, _rustAttr, diagnostics, repair) => {
+      const log: SelectorLog = { uses: [], truncated: false };
+      this.selectorLog = log;
+      return recordSelectors(log, () => {
+        const hadMirror = this.meshMirror !== undefined;
+        const mesh = this.syncMirrorFromStore(store);
+        try {
+          let ids: number[];
+          if (faces === undefined) {
+            ids = mesh.faces();
+          } else {
+            const resolved = faces.resolve(mesh);
+            if (!resolved.ok) return resolved;
+            ids = resolved.value;
+          }
+          const attr: Attribution = {
+            label:
+              placement.label === undefined ? 0 : mesh.nameIndex(mesh.labelNames, placement.label),
+            material:
+              placement.material === undefined
+                ? 0
+                : mesh.nameIndex(mesh.materialNames, placement.material),
+            tag: placement.tag === undefined ? -1 : mesh.tagIndex(placement.tag, true),
+          };
+          const res = body(mesh, ids, attr, diagnostics, repair);
+          this.meshMirrorDirty = false;
+          if (!res.ok) {
+            this.meshMirrorEpoch = -1;
+            return res;
+          }
+          if (!readOnly) {
+            const synced = syncTsToRust(mesh);
+            if (!synced.ok) {
+              this.meshMirrorEpoch = -1;
+              return synced;
+            }
+            this.swapRustStore(synced.value);
+          }
+          return res;
+        } finally {
+          if (!hadMirror) {
+            this.meshMirror = undefined;
+            this.meshMirrorEpoch = -1;
+            this.meshMirrorTopologyStamp = -1;
+            this.meshMirrorShapeStamp = -1;
+            this.meshMirrorDirty = false;
+          }
+        }
+      });
+    });
   }
 
   private runIntent(
@@ -3278,18 +3133,26 @@ export class Model {
     args: object,
     edit: ModelingIntent,
   ): OpReport {
-    const input = { selector: selector.description, ...args };
-    if (this.authority === 'ts') {
-      return this.run(op, input, {}, (_attr, diagnostics) => {
-        const ids = selector.resolve(this.mesh);
-        return ids.ok
-          ? applyModelIntent(() => this.mesh, selector.domain, ids.value, edit, diagnostics)
-          : ids;
-      });
-    }
     return this.runRustSelected(op, selector, args, (store, ids, diagnostics) =>
       applyModelIntent(() => store.views(), selector.domain, ids, edit, diagnostics),
     );
+  }
+
+  private prepareRustSelection(
+    selector: Selector<Domain>,
+    accept: (store: RustEditMeshStore, ids: number[]) => void,
+  ): Result<RustEditMeshStore, ModelingError> {
+    const log: SelectorLog = { uses: [], truncated: false };
+    this.selectorLog = log;
+    return recordSelectors(log, () => {
+      const ensured = this.ensureRustStore();
+      if (!ensured.ok) return ensured;
+      const store = ensured.value;
+      const selected = resolveOnRustStore(store, selector, log);
+      if (!selected.ok) return selected;
+      accept(store, selected.value);
+      return ensured;
+    });
   }
 
   private runRustVertices(
@@ -3308,49 +3171,25 @@ export class Model {
       { selector: target.description, ...args },
       {},
       (store, _attr, diagnostics) => body(store, verts, diagnostics),
-      () => {
-        const log: SelectorLog = { uses: [], truncated: false };
-        this.selectorLog = log;
-        return recordSelectors(log, () => {
-          const selector = target as Selector<'face' | 'vert'>;
-          const native = this.rustStore;
-          let store: RustEditMeshStore;
-          let selectedIds: number[];
-          if (this.authority === 'rust' && native !== undefined && !this.isExposedMeshDirty()) {
-            const selected = resolveOnRustStore(native, selector, log);
-            if (!selected.ok) return selected;
-            store = native;
-            selectedIds = selected.value;
-          } else {
-            const selected = selector.resolve(this.mesh);
-            if (!selected.ok) return selected;
-            const mapping: MeshSelectionMapping = { domain: selector.domain, ids: [] };
-            const ensured = this.ensureRustAuthority(mapping);
-            if (!ensured.ok) return ensured;
-            const mapped = mapSelectorIds(selector, selected.value, mapping.ids);
-            if (!mapped.ok) return mapped;
-            store = ensured.value;
-            selectedIds = mapped.value;
-          }
+      () =>
+        this.prepareRustSelection(target, (store, facesOrVerts) => {
           if (target.domain === 'vert') {
-            verts = selectedIds;
-          } else {
-            const v = store.views();
-            const seen = new Set<number>();
-            for (const f of selectedIds) {
-              const start = v.fHalf[f] ?? -1;
-              let h = start;
-              if (h < 0) continue;
-              do {
-                seen.add(v.hVert[h] ?? 0);
-                h = v.hNext[h] ?? -1;
-              } while (h >= 0 && h !== start);
-            }
-            verts = [...seen].sort((a, b) => a - b);
+            verts = facesOrVerts;
+            return;
           }
-          return ok(store);
-        });
-      },
+          const v = store.views();
+          const seen = new Set<number>();
+          for (const f of facesOrVerts) {
+            const start = v.fHalf[f] ?? -1;
+            let h = start;
+            if (h < 0) continue;
+            do {
+              seen.add(v.hVert[h] ?? 0);
+              h = v.hNext[h] ?? -1;
+            } while (h >= 0 && h !== start);
+          }
+          verts = [...seen].sort((a, b) => a - b);
+        }),
     );
   }
 
@@ -3372,28 +3211,66 @@ export class Model {
       { selector: selector.description, ...args },
       args as Placement,
       (store, attr, diagnostics, repair) => body(store, ids, diagnostics, attr, repair),
-      () => {
-        const log: SelectorLog = { uses: [], truncated: false };
-        this.selectorLog = log;
-        return recordSelectors(log, () => {
-          const native = this.rustStore;
-          if (this.authority === 'rust' && native !== undefined && !this.isExposedMeshDirty()) {
-            const selected = resolveOnRustStore(native, selector, log);
-            if (!selected.ok) return selected;
-            ids = selected.value;
-            return ok(native);
-          }
-          const selected = selector.resolve(this.mesh);
-          if (!selected.ok) return selected;
-          const mapping: MeshSelectionMapping = { domain: selector.domain, ids: [] };
-          const store = this.ensureRustAuthority(mapping);
-          if (!store.ok) return store;
-          const mapped = mapSelectorIds(selector, selected.value, mapping.ids);
-          if (!mapped.ok) return mapped;
-          ids = mapped.value;
-          return store;
-        });
-      },
+      () =>
+        this.prepareRustSelection(selector, (_store, selected) => {
+          ids = selected;
+        }),
+    );
+  }
+
+  private finalizeOpOutcome(
+    base: { op: string; opIndex: number; label?: string },
+    args: unknown,
+    before: number,
+    started: number,
+    outcome: Result<RoleCounts, ModelingError>,
+    diagnostics: readonly OpDiagnostic[],
+    repairReport?: RepairReport,
+  ): OpReport {
+    if (!outcome.ok) {
+      const cause = outcome.error;
+      const failure = modelingError(
+        cause.code,
+        cause.expected,
+        { ...cause.detail, site: base },
+        cause.hint,
+      );
+      this.failure = failure;
+      return this.record(base, args, 'failed', {}, before, started, failure, diagnostics);
+    }
+    const roles = outcome.value;
+    const currentFaces = this.activeFaceCount();
+    if (currentFaces > this.faceBudget) {
+      const failure = modelingError(
+        'model-work-budget',
+        `the mesh stays within ${this.faceBudget} faces`,
+        { site: base, faces: currentFaces },
+      );
+      this.failure = failure;
+      return this.record(base, args, 'failed', roles, before, started, failure, diagnostics);
+    }
+    if (PRODUCING_OPS.has(base.op)) {
+      const produced = Object.values(roles).reduce((sum, n) => sum + n, 0);
+      if (produced === 0) {
+        const failure = modelingError(
+          'model-op-no-effect',
+          `${base.op} produces at least one face`,
+          { site: base },
+        );
+        this.failure = failure;
+        return this.record(base, args, 'failed', roles, before, started, failure, diagnostics);
+      }
+    }
+    return this.record(
+      base,
+      args,
+      'ok',
+      roles,
+      before,
+      started,
+      undefined,
+      diagnostics,
+      repairReport,
     );
   }
 
@@ -3407,7 +3284,7 @@ export class Model {
       diagnostics: OpDiagnostic[],
       repair: RepairSink,
     ) => Result<RoleCounts, ModelingError>,
-    prepareStore = () => this.ensureRustAuthority(),
+    prepareStore = () => this.ensureRustStore(),
   ): OpReport {
     const opIndex = this.entries.length;
     const label = placement.label;
@@ -3436,13 +3313,14 @@ export class Model {
     try {
       try {
         const storeRes = prepareStore();
-        if (!storeRes.ok) {
-          outcome = storeRes;
-        } else {
-          const store = storeRes.value;
-          this.rustMirrorMatchesTs = false;
-          outcome = body(store, this.rustAttribution(store, placement), diagnostics, repair);
-        }
+        outcome = storeRes.ok
+          ? body(
+              storeRes.value,
+              this.rustAttribution(storeRes.value, placement),
+              diagnostics,
+              repair,
+            )
+          : storeRes;
       } catch (cause) {
         if (cause instanceof InvariantError) throw cause;
         outcome = err(internalError(base, cause));
@@ -3454,57 +3332,13 @@ export class Model {
     } finally {
       if (saved !== undefined && !restored) this.releaseState(saved);
     }
-    if (!outcome.ok) {
-      const cause = outcome.error;
-      const failure = modelingError(
-        cause.code,
-        cause.expected,
-        { ...cause.detail, site: base },
-        cause.hint,
-      );
-      this.failure = failure;
-      return this.record(base, args, 'failed', {}, before, started, failure, diagnostics);
-    }
-    const roles = outcome.value;
-    const currentFaces = this.activeFaceCount();
-    if (currentFaces > this.faceBudget) {
-      const failure = modelingError(
-        'model-work-budget',
-        `the mesh stays within ${this.faceBudget} faces`,
-        {
-          site: base,
-          faces: currentFaces,
-        },
-      );
-      this.failure = failure;
-      return this.record(base, args, 'failed', roles, before, started, failure, diagnostics);
-    }
-    if (PRODUCING_OPS.has(op)) {
-      const produced = Object.values(roles).reduce((sum, n) => sum + n, 0);
-      if (produced === 0) {
-        const failure = modelingError('model-op-no-effect', `${op} produces at least one face`, {
-          site: base,
-        });
-        this.failure = failure;
-        return this.record(base, args, 'failed', roles, before, started, failure, diagnostics);
+    if (outcome.ok) {
+      this.rustMutationEpoch++;
+      if (this.meshMirror !== undefined && this.rustStore !== undefined) {
+        this.syncMirrorFromStore(this.rustStore);
       }
     }
-    if (this.editMeshExposed && this.authority === 'rust' && this.rustStore !== undefined) {
-      syncRustToTs(this.rustStore, this.mesh);
-      this.mirroredShapeStamp = this.mesh.shapeStamp;
-      this.mirroredTopologyStamp = this.mesh.topologyStamp;
-    }
-    return this.record(
-      base,
-      args,
-      'ok',
-      roles,
-      before,
-      started,
-      undefined,
-      diagnostics,
-      repairReport,
-    );
+    return this.finalizeOpOutcome(base, args, before, started, outcome, diagnostics, repairReport);
   }
 
   private runMeta(
@@ -3549,145 +3383,17 @@ export class Model {
     } finally {
       if (saved !== undefined && !restored) this.releaseState(saved);
     }
-    if (!outcome.ok) {
-      const cause = outcome.error;
-      const failure = modelingError(
-        cause.code,
-        cause.expected,
-        { ...cause.detail, site: base },
-        cause.hint,
-      );
-      this.failure = failure;
-      return this.record(base, args, 'failed', {}, before, started, failure, diagnostics);
-    }
-    const roles = outcome.value;
-    const currentFaces = this.activeFaceCount();
-    if (currentFaces > this.faceBudget) {
-      const failure = modelingError(
-        'model-work-budget',
-        `the mesh stays within ${this.faceBudget} faces`,
-        {
-          site: base,
-          faces: currentFaces,
-        },
-      );
-      this.failure = failure;
-      return this.record(base, args, 'failed', roles, before, started, failure, diagnostics);
-    }
-    if (PRODUCING_OPS.has(op)) {
-      const produced = Object.values(roles).reduce((sum, n) => sum + n, 0);
-      if (produced === 0) {
-        const failure = modelingError('model-op-no-effect', `${op} produces at least one face`, {
-          site: base,
-        });
-        this.failure = failure;
-        return this.record(base, args, 'failed', roles, before, started, failure, diagnostics);
-      }
-    }
-    return this.record(base, args, 'ok', roles, before, started, undefined, diagnostics);
+    return this.finalizeOpOutcome(base, args, before, started, outcome, diagnostics);
   }
 
-  private run(
-    op: string,
-    args: unknown,
-    placement: Placement,
-    body: (
-      attribution: Attribution,
-      diagnostics: OpDiagnostic[],
-      repair: RepairSink,
-    ) => Result<RoleCounts, ModelingError>,
-  ): OpReport {
-    this.ensureTsAuthority();
-    const opIndex = this.entries.length;
-    const label = placement.label;
-    const before = this.mesh.topologyStamp;
-    const started = now();
-    const base = { op, opIndex, ...(label === undefined ? {} : { label }) };
-    if (this.failure !== undefined) {
-      return this.record(base, args, 'skipped', {}, before, started);
-    }
-    if (this.signal?.aborted === true) {
-      const failure = modelingError('model-cancelled', 'the build is not cancelled', {
-        site: base,
-      });
-      this.failure = failure;
-      return this.record(base, args, 'failed', {}, before, started, failure);
-    }
-    const diagnostics: OpDiagnostic[] = [];
-    let repair: RepairReport | undefined;
-    const log: SelectorLog = { uses: [], truncated: false };
-    this.selectorLog = log;
-    const captureRollback = this.rollbackOnInternal ?? (this.captured || invariantChecksEnabled());
-    const saved = captureRollback ? this.captureState() : undefined;
-    let outcome: Result<RoleCounts, ModelingError>;
-    let restored = false;
-    try {
-      try {
-        outcome = recordSelectors(log, () =>
-          body(this.attribution(placement), diagnostics, (report) => {
-            repair = report;
-          }),
-        );
-      } catch (cause) {
-        if (cause instanceof InvariantError) throw cause;
-        outcome = err(internalError(base, cause));
-      }
-      if (!outcome.ok && outcome.error.code === 'model-internal' && saved !== undefined) {
-        this.restoreState(saved);
-        restored = true;
-      }
-    } finally {
-      if (saved !== undefined && !restored) this.releaseState(saved);
-    }
-    if (!outcome.ok) {
-      const cause = outcome.error;
-      const failure = modelingError(
-        cause.code,
-        cause.expected,
-        { ...cause.detail, site: base },
-        cause.hint,
-      );
-      this.failure = failure;
-      return this.record(base, args, 'failed', {}, before, started, failure, diagnostics);
-    }
-    const roles = outcome.value;
-    if (this.mesh.faceCount > this.faceBudget) {
-      const failure = modelingError(
-        'model-work-budget',
-        `the mesh stays within ${this.faceBudget} faces`,
-        {
-          site: base,
-          faces: this.mesh.faceCount,
-        },
-      );
-      this.failure = failure;
-      return this.record(base, args, 'failed', roles, before, started, failure, diagnostics);
-    }
-    if (PRODUCING_OPS.has(op)) {
-      const produced = Object.values(roles).reduce((sum, n) => sum + n, 0);
-      if (produced === 0) {
-        const failure = modelingError('model-op-no-effect', `${op} produces at least one face`, {
-          site: base,
-        });
-        this.failure = failure;
-        return this.record(base, args, 'failed', roles, before, started, failure, diagnostics);
-      }
-    }
-    return this.record(base, args, 'ok', roles, before, started, undefined, diagnostics, repair);
-  }
-
-  private assertInvariants(op: string): void {
-    if (this.authority === 'rust' && this.rustStore !== undefined && !this.rustMirrorMatchesTs) {
-      const probe = new EditMesh();
-      syncRustToTs(this.rustStore, probe);
-      const violations = debugValidate(probe);
-      if (violations.length > 0) throw new InvariantError(op, violations);
-      this.generations = undefined;
-      return;
-    }
-    const violations = debugValidate(this.mesh, this.generations);
+  private assertInvariants(op: string, beforeTopologyStamp: number): void {
+    if (this.rustStore === undefined) return;
+    const sameTopology =
+      this.rustStore.topologyStamp === beforeTopologyStamp && !FULL_REBUILD_INVARIANT_OPS.has(op);
+    const since = sameTopology ? this.generations : undefined;
+    const violations = debugValidateStore(this.rustStore, since, this.storeReplaceEpoch);
     if (violations.length > 0) throw new InvariantError(op, violations);
-    this.generations = generationsOf(this.mesh);
+    this.generations = generationsOfStore(this.rustStore, this.storeReplaceEpoch);
   }
 
   private record(
@@ -3703,7 +3409,7 @@ export class Model {
   ): OpReport {
     const log = this.selectorLog;
     this.selectorLog = undefined;
-    if (status === 'ok' && invariantChecksEnabled()) this.assertInvariants(base.op);
+    if (status === 'ok' && invariantChecksEnabled()) this.assertInvariants(base.op, before);
     const report: OpReport = {
       ...base,
       status,
@@ -3734,6 +3440,85 @@ export class Model {
 }
 
 const ALIVE = 0x80000000;
+const FULL_REBUILD_INVARIANT_OPS = new Set([
+  'union',
+  'difference',
+  'intersection',
+  'splitBy',
+  'remesh',
+  'simplify',
+  'lowpoly',
+  'repair',
+  'subdivide',
+  'mirror',
+  'solidify',
+  'mergeByDistance',
+  'weld',
+  'skin',
+  'surface',
+  'fromShape',
+  'voxel.union',
+  'voxel.offset',
+  'voxel.fill',
+  'hole',
+  'bevel',
+  'knife',
+  'shell',
+  'layer',
+  'pipe',
+  'pipeNetwork',
+]);
+const EMPTY_VALIDATION_COUNTS: ValidationCounts = {
+  faces: 0,
+  edges: 0,
+  vertices: 0,
+  boundaryEdges: 0,
+  closed: false,
+  volume: 0,
+};
+
+function summarizeStoreFaces(store: RustEditMeshStore): {
+  readonly labels: { readonly label: string; readonly roles: Record<string, number> }[];
+  readonly roles: { form: number; detail: number; tool: number; float: number };
+} {
+  const v = store.views();
+  const labels = store.labelNames.slice(1).map((label) => ({
+    label,
+    roles: {} as Record<string, number>,
+  }));
+  const roles = { form: 0, detail: 0, tool: 0, float: 0 };
+  for (let f = 0; f < v.faceHighWater; f++) {
+    if (((v.fGen[f] ?? 0) & ALIVE) === 0) continue;
+    const flags = v.fFlags[f] ?? 0;
+    roles[PART_ROLES[(flags & FACE_ROLE_MASK) >> FACE_ROLE_SHIFT] ?? 'form']++;
+    if ((flags & FACE_FLOAT) !== 0) roles.float++;
+    const label = labels[(v.fLabel[f] ?? 0) - 1];
+    if (label === undefined) continue;
+    const role = store.roleNames[v.fRole[f] ?? 0] ?? '';
+    label.roles[role] = (label.roles[role] ?? 0) + 1;
+  }
+  return { labels, roles };
+}
+
+function hasCorruptHalfEdgeTopology(mesh: EditMesh): boolean {
+  for (let f = 0; f < mesh.faceHighWater; f++) {
+    if (!mesh.isFaceAlive(f)) continue;
+    const start = mesh.fHalf[f] as number;
+    if (start < 0 || start >= mesh.halfHighWater) return true;
+    let h = start;
+    let steps = 0;
+    do {
+      const next = mesh.hNext[h] as number;
+      if (next < 0 || next >= mesh.halfHighWater) return true;
+      if ((mesh.hPrev[next] as number) !== h) return true;
+      if (!mesh.isVertexAlive(mesh.hVert[h] as number)) return true;
+      if ((mesh.hVert[h ^ 1] as number) !== (mesh.hVert[next] as number)) return true;
+      h = next;
+      if (++steps > mesh.halfHighWater) return true;
+    } while (h !== start);
+  }
+  return false;
+}
 const MAX_SELECTOR_USES = 256;
 const MAX_PROVENANCE_KEYS = 16;
 const SIGNATURE_LIMIT = 512;
@@ -4028,9 +3813,9 @@ interface RustSessionSnapshot {
 }
 
 interface SessionState {
-  readonly mesh: EditMesh | undefined;
-  readonly rust: RustSessionSnapshot | undefined;
+  readonly rust: RustSessionSnapshot;
   readonly generations: Generations | undefined;
+  readonly storeReplaceEpoch: number;
   readonly failure: ModelingError | undefined;
   readonly entries: number;
   readonly checkpoints: number;

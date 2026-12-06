@@ -6,7 +6,7 @@
 // test used the assemble form with a hand-copied registerListenerSyncSystem
 // helper — a shadow copy of the production code that left w25 untested.
 //
-// Approach: vi.mock constructRuntimeRendererHost (only construction overridden) so the canvas
+// Approach: vi.mock createKernelCompatRenderer (only construction overridden) so the canvas
 // form does not attempt real WebGPU init; all other exports from
 // @forgeax/engine-runtime remain real (Transform, registerPropagateTransforms,
 // PropagateTransforms, etc.).  globalThis.AudioContext is stubbed
@@ -30,7 +30,6 @@
 
 import { AudioListener as AudioListenerComponent, audioPlugin } from '@forgeax/engine-audio';
 import { webAudioPlugin } from '@forgeax/engine-audio-webaudio';
-import type { RendererHostAssembly } from '@forgeax/engine-runtime/internal/renderer-host';
 import { Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
@@ -38,10 +37,10 @@ import { createApp } from '../browser';
 // Load the local fixture graph before the runner starts the assertions.
 import '../browser-local';
 
-const constructRuntimeRendererHost = vi.hoisted(() => vi.fn());
+const createKernelCompatRenderer = vi.hoisted(() => vi.fn());
 
 // ---------------------------------------------------------------------------
-// Mock constructRuntimeRendererHost so the canvas form does not attempt real WebGPU init.
+// Mock createKernelCompatRenderer so the canvas form does not attempt real WebGPU init.
 // All other @forgeax/engine-runtime exports stay real (Transform,
 // registerPropagateTransforms, advanceAnimationPlayer, etc.).
 // ---------------------------------------------------------------------------
@@ -67,25 +66,24 @@ vi.mock('@forgeax/engine-runtime', async (importOriginal) => {
     },
     dispose: vi.fn(),
   };
-  constructRuntimeRendererHost.mockResolvedValue({
+  createKernelCompatRenderer.mockResolvedValue({
     ok: true,
     value: {
       renderer: rendererStub,
       assets: undefined,
-      initialization: Promise.resolve(
-        ok(undefined),
-      ) satisfies RendererHostAssembly['initialization'],
+      debugDrawHost: undefined,
+      featureHost: {
+        installRenderFeature: vi.fn(async () => ok(undefined)),
+        uninstallRenderFeature: vi.fn(async () => ok(undefined)),
+      },
+      initialization: Promise.resolve(ok(undefined)),
     },
   });
   return {
     ...actual,
+    createKernelCompatRenderer,
   };
 });
-
-vi.mock('@forgeax/engine-runtime/internal/renderer-host', () => ({
-  constructRuntimeRendererHost,
-  loadRhiPack: vi.fn(),
-}));
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -244,7 +242,9 @@ describe('feat-20260619 M7: listener sync real consumption path (canvas form)', 
           height: 600,
         } as HTMLCanvasElement;
 
-        const result = await createApp(canvas, { plugins: [webAudioPlugin(), audioPlugin()] });
+        const result = await createApp(canvas, {
+          plugins: [webAudioPlugin(), audioPlugin()],
+        });
         expect(result.ok).toBe(true);
         if (!result.ok) return;
         const app = result.value;
@@ -297,7 +297,9 @@ describe('feat-20260619 M7: listener sync real consumption path (canvas form)', 
           height: 600,
         } as HTMLCanvasElement;
 
-        const result = await createApp(canvas, { plugins: [webAudioPlugin(), audioPlugin()] });
+        const result = await createApp(canvas, {
+          plugins: [webAudioPlugin(), audioPlugin()],
+        });
         expect(result.ok).toBe(true);
         if (!result.ok) return;
         const app = result.value;
@@ -343,7 +345,9 @@ describe('feat-20260619 M7: listener sync real consumption path (canvas form)', 
           height: 600,
         } as HTMLCanvasElement;
 
-        const result = await createApp(canvas, { plugins: [webAudioPlugin(), audioPlugin()] });
+        const result = await createApp(canvas, {
+          plugins: [webAudioPlugin(), audioPlugin()],
+        });
         expect(result.ok).toBe(true);
         if (!result.ok) return;
         const app = result.value;

@@ -111,19 +111,10 @@ const mockCanvas = {
   removeEventListener() {},
 };
 
-// ── 3. Build shader manifest ────────────────────────────────────────────
-
-const here = dirname(fileURLToPath(import.meta.url));
-const MANIFEST_PATH = resolve(here, '..', 'dist', 'shaders', 'manifest.json');
-const MANIFEST_URL = URL.createObjectURL(
-  new Blob([readShaderManifestText(MANIFEST_PATH)], { type: 'application/json' }),
-);
-process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
-
 // ── 4. Drive engine ECS ─────────────────────────────────────────────────
 
 const { World } = await import('@forgeax/engine-ecs');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { Materials } = await import('@forgeax/engine-render');
 const { Camera, DirectionalLight, MeshFilter, MeshRenderer, ShadowParticipation } = await import('@forgeax/engine-render');
 const { Transform } = await import('@forgeax/engine-scene');
@@ -132,7 +123,7 @@ const { Transform } = await import('@forgeax/engine-scene');
 let renderer;
 let assets;
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+  const constructed = await createKernelCompatRenderer(mockCanvas);
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;

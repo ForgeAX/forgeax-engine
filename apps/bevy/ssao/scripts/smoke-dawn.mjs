@@ -10,7 +10,6 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { processShaderManifestUrl } from '../../../../scripts/lib/shader-manifest.mjs';
 
 
 const SMOKE_MIN_FRAMES = Number.parseInt(process.env.SMOKE_MIN_FRAMES ?? '60', 10);
@@ -91,11 +90,9 @@ const mockCanvas = {
 };
 
 const here = dirname(fileURLToPath(import.meta.url));
-const manifestPath = resolve(here, '..', 'dist', 'shaders', 'manifest.json');
-const manifestUrl = processShaderManifestUrl(manifestPath);
 const { World } = await import('@forgeax/engine-ecs');
 const { DEFAULT_STANDARD_PROFILE } = await import('@forgeax/engine-render');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { rhi } = await import('@forgeax/engine-rhi-webgpu');
 const { buildSsaoWorld } = await import(resolve(here, '..', 'src', 'ssao.ts'));
 
@@ -119,18 +116,13 @@ async function createStandardRenderer(ssao, label) {
       };
     },
   };
-  const hostResult = await constructRuntimeRendererHost(
-      canvas,
-      {
-        rhi,
-          standardProfile: {
+  const hostResult = await createKernelCompatRenderer(canvas, {
+      standardProfile: {
             ...DEFAULT_STANDARD_PROFILE,
             renderPath: 'deferred',
             ambientOcclusion: { enabled: ssao },
         },
-      },
-      { shaderManifestUrl: manifestUrl },
-    );
+    });
 if (!hostResult.ok) throw hostResult.error;
 return {
     ok: true,

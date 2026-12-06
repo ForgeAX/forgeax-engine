@@ -71,9 +71,11 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
     target,
     // Bind the dev Catalog during App assembly. Installing it only after
     // createApp would let startup probe the deliberately disabled global route.
-    import.meta.env.DEV && runtimeBinding !== undefined
-      ? { assetRuntimeBinding: runtimeBinding }
-      : {},
+    {
+      ...(import.meta.env.DEV && runtimeBinding !== undefined
+        ? { assetRuntimeBinding: runtimeBinding }
+        : {}),
+    },
     { ...forgeaxBundlerAdapter(), importTransport: createRuntimeAssetImportTransport(runtimeBinding) },
   );
   if (!appRes.ok) {

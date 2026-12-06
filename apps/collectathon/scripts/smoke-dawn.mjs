@@ -118,8 +118,7 @@ const { World } = await import('@forgeax/engine-ecs');
 const { AnimationPlayer } = await import('@forgeax/engine-animation');
 const { Camera, DirectionalLight, MeshFilter, MeshRenderer } = await import('@forgeax/engine-render');
 const { ChildOf, Transform } = await import('@forgeax/engine-scene');
-await import('@forgeax/engine-runtime');
-const { constructRuntimeRendererHost: createRenderer } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { Materials } = await import('@forgeax/engine-render');
 const { createCylinderGeometry, createPlaneGeometry, createSphereGeometry } = await import(
   '@forgeax/engine-geometry'
@@ -133,14 +132,10 @@ const {
 } = await import('@forgeax/engine-physics');
 const { fbxImporter } = await import('@forgeax/engine-fbx');
 
-const MANIFEST_PATH = resolve(here, '..', 'dist', 'shaders', 'manifest.json');
-const MANIFEST_URL = URL.createObjectURL(new Blob([readShaderManifestText(MANIFEST_PATH)], { type: 'application/json' }));
-process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
-
 let renderer;
 let assets;
 try {
-  const created = await createRenderer(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+  const created = await createKernelCompatRenderer(mockCanvas);
   if (!created.ok) throw created.error;
   ({renderer, assets} = created.value);
 } catch (err) {

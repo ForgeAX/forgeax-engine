@@ -1,10 +1,11 @@
 import { ok, type Result, type TextureAsset } from '@forgeax/engine-types';
-import { buildGpuBakeBvhGroups, getModelingKernelWasm } from '@forgeax/modeling-kernel';
-import { maxOf, minOf } from '../arrays';
-import { atan2 } from '../dmath';
+import {
+  buildGpuBakeBvhGroups,
+  getModelingKernelWasm,
+  rustBakeRasterActiveFull,
+  rustBakeSetBaseTangentFull,
+} from '@forgeax/modeling-kernel';
 import type { ModelingError } from '../errors';
-import { cross, dot, length } from '../geom';
-import { NONE } from '../mesh';
 import {
   type AtlasBleedReport,
   type AtlasGrid,
@@ -17,19 +18,13 @@ import {
 } from './atlas-ts';
 import { FACING_MIN } from './bake-cage';
 import {
-  BAKE_TILE,
-  baseSurfaceAt,
   encodeMaps,
-  ensureGroupBvhs,
   GROUP_COUNTERS as FINISH_GROUP_COUNTERS,
   finishBake,
-  type GroupBake,
   gridOf,
   guided,
   mapBackground,
   type PreparedBake,
-  STACK_ANGLE,
-  STACK_HEIGHT,
 } from './bake-ts';
 import {
   BAKE_BVH_WGSL,
@@ -1115,81 +1110,30 @@ function withFlatGpuBvh<T>(
   const { baker, groups } = prepared;
   const gpu = baker._gpuInputs();
   const wasmBvh = buildWasmGroupBvhs(groups, gpu);
-  if (wasmBvh !== undefined) {
-    try {
-      const { nodesU32, trisU32, triNormalsF32, groupRootsI32 } = wasmBvh;
-      if (
-        !nodesU32.length ||
-        !trisU32.length ||
-        Math.max(nodesU32.byteLength, trisU32.byteLength, triNormalsF32.byteLength) >
-          device.limits.maxStorageBufferBindingSize
-      )
-        return undefined;
-      const groupRoots = new Int32Array(groups.length);
-      const groupSolidRoots = new Int32Array(groups.length);
-      for (let g = 0; g < groups.length; g++) {
-        groupRoots[g] = groupRootsI32[g * 2] as number;
-        groupSolidRoots[g] = groupRootsI32[g * 2 + 1] as number;
-      }
-      return read({ nodesU32, trisU32, triNormalsF32, groupRoots, groupSolidRoots }, true);
-    } finally {
-      wasmBvh.release();
+  if (wasmBvh === undefined) return undefined;
+  try {
+    const { nodesU32, trisU32, triNormalsF32, groupRootsI32 } = wasmBvh;
+    if (
+      !nodesU32.length ||
+      !trisU32.length ||
+      Math.max(nodesU32.byteLength, trisU32.byteLength, triNormalsF32.byteLength) >
+        device.limits.maxStorageBufferBindingSize
+    )
+      return undefined;
+    const groupRoots = new Int32Array(groups.length);
+    const groupSolidRoots = new Int32Array(groups.length);
+    for (let g = 0; g < groups.length; g++) {
+      groupRoots[g] = groupRootsI32[g * 2] as number;
+      groupSolidRoots[g] = groupRootsI32[g * 2 + 1] as number;
     }
+    return read({ nodesU32, trisU32, triNormalsF32, groupRoots, groupSolidRoots }, true);
+  } finally {
+    wasmBvh.release();
   }
-
-  ensureGroupBvhs(prepared);
-  let nodes = 0,
-    triangles = 0;
-  for (const group of groups) {
-    if (group.map.length > 0) nodes += group.bvh.nodes;
-    triangles += group.map.length;
-    if (group.solid !== group.bvh && group.solidMap.length > 0) {
-      nodes += group.solid.nodes;
-      triangles += group.solidMap.length;
-    }
-  }
-  if (
-    !nodes ||
-    !triangles ||
-    Math.max(nodes * 32, triangles * 64) > device.limits.maxStorageBufferBindingSize
-  )
-    return undefined;
-  const nodesF32 = new Float32Array(nodes * 8);
-  const nodesI32 = new Int32Array(nodesF32.buffer);
-  const nodesU32 = new Uint32Array(nodesF32.buffer);
-  const trisF32 = new Float32Array(triangles * 16);
-  const trisU32 = new Uint32Array(trisF32.buffer);
-  const triNormalsF32 = new Float32Array(triangles * 12);
-  const groupRoots = new Int32Array(groups.length);
-  const groupSolidRoots = new Int32Array(groups.length);
-  const cursor = { node: 0, triangle: 0 };
-  const append = (tree: GroupBake['bvh'], map: Int32Array, stray: Uint8Array) =>
-    tree._appendBakeTree(
-      nodesF32,
-      nodesI32,
-      trisF32,
-      trisU32,
-      triNormalsF32,
-      map,
-      gpu.detail,
-      gpu.faceNormal,
-      gpu.floater,
-      stray,
-      cursor,
-    );
-  for (const [i, g] of groups.entries()) {
-    const root = append(g.bvh, g.map, g.stray);
-    groupRoots[i] = root;
-    groupSolidRoots[i] = g.solid === g.bvh ? root : append(g.solid, g.solidMap, g.stray);
-  }
-  return read({ nodesU32, trisU32, triNormalsF32, groupRoots, groupSolidRoots }, false);
 }
 
 function rasterizeBaseUv(
   prepared: PreparedBake,
-  width: number,
-  height: number,
-  texels: number,
   device: GPUDevice,
 ):
   | {
@@ -1201,137 +1145,18 @@ function rasterizeBaseUv(
       readonly handedness: BakeHandedness;
     }
   | undefined {
-  const { baker, triangles, directions, hard, encoding, atlas } = prepared;
-  if (atlas === undefined) return undefined;
-  const { surface: b, islands, tiles, bins } = atlas;
-  const weight = new Float64Array(texels);
-  const island = new Int32Array(texels).fill(NONE);
-  const tileWidth = Math.min(width, BAKE_TILE);
-  const claimant = new Int32Array(tileWidth * Math.min(height, BAKE_TILE));
-  const [innerH, outerH] = encoding.heightRange;
-  const heightTolerance = STACK_HEIGHT * (outerH - innerH);
-  const stack = { samples: 0, conflicts: 0, maxAngle: 0, maxHeight: 0, face: -1 };
-  const handedness = { samples: 0, face: -1 };
-  let firstStackTexel = -1;
-
-  // A tile without triangles contributes no active texel or retained sample storage.
-  const occupied = bins.reduce((n, bin) => n + Number(bin.length > 0), 0);
-  const capacity = Math.min(texels, occupied * BAKE_TILE * BAKE_TILE);
-  const activeF32 = new Float32Array(capacity * 20);
-  const activeI32 = new Int32Array(activeF32.buffer);
-  const activeU32 = new Uint32Array(activeF32.buffer);
-  let activeCount = 0;
-
-  const tileRows = Math.ceil(height / BAKE_TILE);
-  const bIdx = b.indices;
-  const bUv = b.uv;
-  const bTan = b.tangent;
-  const bFace = b.triangleFace;
-  const surfaceAt = baseSurfaceAt(b, triangles, directions, hard);
-  const uvCoords = (t: number) => {
-    const i0 = bIdx[t * 3] as number;
-    const i1 = bIdx[t * 3 + 1] as number;
-    const i2 = bIdx[t * 3 + 2] as number;
-    return [
-      (bUv[i0 * 2] as number) * width,
-      (bUv[i0 * 2 + 1] as number) * height,
-      (bUv[i1 * 2] as number) * width,
-      (bUv[i1 * 2 + 1] as number) * height,
-      (bUv[i2 * 2] as number) * width,
-      (bUv[i2 * 2 + 1] as number) * height,
-    ] as const;
-  };
-
-  for (let ty = 0; ty < tileRows; ty++) {
-    const y0 = ty * BAKE_TILE;
-    const y1 = Math.min(height, y0 + BAKE_TILE);
-    for (let tx = 0; tx < tiles; tx++) {
-      const tileLeft = tx * BAKE_TILE;
-      for (const t of bins[ty * tiles + tx] as number[]) {
-        const i0 = bIdx[t * 3] as number;
-        const i1 = bIdx[t * 3 + 1] as number;
-        const i2 = bIdx[t * 3 + 2] as number;
-        const [x0, y0u, x1, y1u, x2, y2u] = uvCoords(t);
-        const area = (x1 - x0) * (y2u - y0u) - (x2 - x0) * (y1u - y0u);
-        if (area === 0) continue;
-        const invArea = 1 / area;
-        const xa = Math.max(tileLeft, Math.floor(minOf([x0, x1, x2])));
-        const xb = Math.min((tx + 1) * BAKE_TILE - 1, width - 1, Math.floor(maxOf([x0, x1, x2])));
-        const ya = Math.max(y0, Math.floor(minOf([y0u, y1u, y2u])));
-        const yb = Math.min(y1 - 1, Math.floor(maxOf([y0u, y1u, y2u])));
-
-        const h0 = (bTan[i0 * 4 + 3] as number) < 0 ? -1 : 1;
-        const isMixed =
-          h0 !== ((bTan[i1 * 4 + 3] as number) < 0 ? -1 : 1) ||
-          h0 !== ((bTan[i2 * 4 + 3] as number) < 0 ? -1 : 1);
-        const isl = islands[t] as number;
-        const face = bFace[t] as number;
-
-        for (let y = ya; y <= yb; y++) {
-          const py = y + 0.5;
-          const tileRow = (y - y0) * tileWidth - tileLeft;
-          for (let x = xa; x <= xb; x++) {
-            const px = x + 0.5;
-            const w1 = ((px - x0) * (y2u - y0u) - (x2 - x0) * (py - y0u)) * invArea;
-            const w2 = ((x1 - x0) * (py - y0u) - (px - x0) * (y1u - y0u)) * invArea;
-            const w0 = 1 - w1 - w2;
-            if (w0 < 0 || w1 < 0 || w2 < 0) continue;
-            const texel = y * width + x;
-            if (weight[texel] !== 0) {
-              if (w0 > 0 && w1 > 0 && w2 > 0) {
-                ensureGroupBvhs(prepared);
-                const first = claimant[tileRow + x] as number;
-                const [fx0, fy0, fx1, fy1, fx2, fy2] = uvCoords(first);
-                const fa = (fx1 - fx0) * (fy2 - fy0) - (fx2 - fx0) * (fy1 - fy0);
-                const fw1 = ((px - fx0) * (fy2 - fy0) - (fx2 - fx0) * (py - fy0)) / fa;
-                const fw2 = ((fx1 - fx0) * (py - fy0) - (px - fx0) * (fy1 - fy0)) / fa;
-                const sample = (tri: number, w: readonly number[]) => {
-                  const s = surfaceAt(tri, w);
-                  return baker.stackSample(s.pos, s.nrm, s.ray, [s.tan, s.hand], s.g, s.averaged);
-                };
-                const aS = sample(first, [1 - fw1 - fw2, fw1, fw2]);
-                const cS = sample(t, [w0, w1, w2]);
-                const angle =
-                  (atan2(length(cross(aS.normal, cS.normal)), dot(aS.normal, cS.normal)) * 180) /
-                  Math.PI;
-                const gap = Math.abs(aS.height - cS.height);
-                stack.samples++;
-                if (gap > stack.maxHeight) stack.maxHeight = gap;
-                if (angle > stack.maxAngle) stack.maxAngle = angle;
-                if (angle > STACK_ANGLE || gap > heightTolerance) {
-                  stack.conflicts++;
-                  if (firstStackTexel < 0 || texel < firstStackTexel) {
-                    firstStackTexel = texel;
-                    stack.face = face;
-                  }
-                }
-              }
-              continue;
-            }
-            claimant[tileRow + x] = t;
-            weight[texel] = 1;
-            island[texel] = isl;
-            if (isMixed) {
-              handedness.samples++;
-              if (handedness.face === -1 || face < handedness.face) handedness.face = face;
-            }
-            const at = surfaceAt(t, [w0, w1, w2]);
-            const o = activeCount * 20;
-            activeF32.set(at.pos, o);
-            activeI32[o + 3] = at.g;
-            activeF32.set(at.nrm, o + 4);
-            activeU32[o + 7] = at.averaged ? 1 : 0;
-            activeF32.set(at.ray, o + 8);
-            activeI32[o + 11] = isl;
-            activeF32.set(at.tan, o + 12);
-            activeF32[o + 15] = at.hand;
-            activeU32[o + 16] = texel;
-            activeCount++;
-          }
-        }
-      }
-    }
-  }
+  if (prepared.atlas === undefined) return undefined;
+  rustBakeSetBaseTangentFull(prepared.baker.handle, prepared.atlas.surface.tangent);
+  const res = rustBakeRasterActiveFull(prepared.baker.handle);
+  if (!res.ok || !res.value.ok) return undefined;
+  const {
+    activeCount,
+    activeWords,
+    weight: weightF32,
+    island,
+    stack,
+    handedness,
+  } = res.value.value;
   if (
     activeCount === 0 ||
     activeCount * 80 > device.limits.maxStorageBufferBindingSize ||
@@ -1341,8 +1166,8 @@ function rasterizeBaseUv(
   }
   return {
     activeCount,
-    activeF32: activeF32.subarray(0, activeCount * 20),
-    weight,
+    activeF32: new Float32Array(activeWords.buffer, activeWords.byteOffset, activeWords.length),
+    weight: Float64Array.from(weightF32),
     island,
     stack,
     handedness,
@@ -2025,9 +1850,10 @@ export async function runBakeCorrespondGpu(
   const caps = validateGpuEvalCapabilities(prepared, device, wantMips);
   if (caps === undefined) return undefined;
   const { width, height, texels, mapKindIds, encodeKindIds, canEmitU8Direct } = caps;
+  // Rasterize in Rust before borrowing zero-copy WASM BVH views so WASM memory cannot grow under them.
+  const raster = rasterizeBaseUv(prepared, device);
+  if (raster === undefined) return undefined;
   const submission = withFlatGpuBvh(prepared, device, (bvh) => {
-    const raster = rasterizeBaseUv(prepared, width, height, texels, device);
-    if (raster === undefined) return undefined;
     const { activeCount, activeF32, weight } = raster;
     const { params, groups } = prepared;
     const needAo = params.maps.some((k) => k === 'ao' || k === 'ormh');
@@ -2126,7 +1952,7 @@ export async function bakeCorrespondGpu(
       : tree,
   );
   if (bvh === undefined) return undefined;
-  const raster = rasterizeBaseUv(prepared, width, height, texels, device);
+  const raster = rasterizeBaseUv(prepared, device);
   if (raster === undefined) return undefined;
 
   const { activeCount, activeF32, weight, island, stack, handedness } = raster;

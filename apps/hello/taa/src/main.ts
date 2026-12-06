@@ -136,8 +136,7 @@ if (lightweightSmoke && !isColorGradingCase) {
 
 const timingProfiler = createProfiler();
 
-const created = await createApp(canvas, {
-  ...(timingCaptureEnabled
+const created = await createApp(canvas, { ...(timingCaptureEnabled
     ? {
         gpuPassTiming: { maxPassesPerFrame: 64, maxFramesInFlight: 8, retentionFrames: 8 },
         profiler: timingProfiler,

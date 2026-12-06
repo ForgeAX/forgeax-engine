@@ -12,9 +12,8 @@ import {
 import { rhi } from '@forgeax/engine-rhi-null';
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
-import { renderLifecycleManifestUrl } from '../../../render/src/__tests__/shader-manifest-fixture';
 import { worldRenderResources } from '../../../render/src/publication/resource-scope';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 
 function value<T>(
   result:
@@ -28,10 +27,16 @@ function value<T>(
 it('uses the public publication Renderer for preparation and exact submitted draw evidence', async () => {
   const identity = { source: 'runtime-mesh-residency', epoch: 1 };
   const { renderer, assets, initialization } = value(
-    await constructRuntimeRendererHost(
+    await createKernelCompatRenderer(
       { width: 64, height: 64, getContext: () => null },
-      { rhi, publicationSource: identity, ui: { kind: 'rgba', paint: () => null } },
-      { shaderManifestUrl: renderLifecycleManifestUrl() },
+      {
+        rhi,
+        publicationSource: identity,
+        ui: { kind: 'rgba', paint: () => null },
+        bundler: {
+          shaderManifestUrl: `data:application/json,${encodeURIComponent(JSON.stringify({ entries: [] }))}`,
+        },
+      },
     ),
   );
   value(await initialization);

@@ -10,21 +10,21 @@ import { createBrowserPlatform } from '@forgeax/engine-platform-browser';
 import type { Context, Fiber, Plugin } from '@forgeax/engine-plugin';
 import { createProfiler } from '@forgeax/engine-profiler';
 import type { Renderer } from '@forgeax/engine-render';
-import type { RendererHostAssembly } from '@forgeax/engine-render/internal/construct-renderer';
+import type { RendererHostAssembly } from '@forgeax/engine-render/internal/host-contract';
 import type { CaptureFrameOptions, RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import * as engineRuntimeModule from '@forgeax/engine-runtime';
 import { createDevImportTransport, EngineEnvironmentError } from '@forgeax/engine-runtime';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import {
   type BuildAppArgs,
   buildApp,
   createFrameInspectionRef,
   type FrameInspectionRef,
+  makeLocalExecutionControl,
   type PluginProjectionBridge,
   startRemoteServer,
 } from './app-assembly';
-import { type AssetRuntimeAssembly, createAssetRuntimeAssembly } from './assets-runtime-assembly';
+import { type AssetRuntimeAssembly, createAssetRuntimeAssembly } from './asset-runtime-catalog';
 import type { BrowserExecutionContext } from './browser';
 import {
   publishBrowserFrameCompleted,
@@ -37,23 +37,20 @@ import {
   refreshCanvasDeviceLimit,
   syncCanvasDrawingBuffer,
 } from './canvas-sizing';
-import type { ConfiguredAppOptions } from './configuration-host';
+import type { ConfiguredAppOptions } from './configuration-core';
 import { AppError, makeAppError } from './errors';
 import {
   activateExecutionRoot,
-  createExecutionReport,
   executionBootstrapHostPlugin,
   type PreparedExecutionBootstrap,
   prepareBootstrapEntry,
-  selectExecutionWorkers,
-  unavailableExecutionCapabilities,
 } from './execution';
 import { createBrowserTaskPool } from './execution/browser-task-worker';
-import { createLocalExecutionControl, type LocalExecutionControl } from './execution/control';
+import type { LocalExecutionControl } from './execution/control';
 import { RENDER_HOST_FIELDS, rendererStartupFields } from './execution/protocol';
 import { createAppHostAudio } from './host-audio';
+import { engineProfile } from './internal/engine-profile';
 import { attachInputAuto, type InputAttachHandle } from './internal/input-attach';
-import { mainEngineProfile } from './internal/main-engine-profile';
 import { remoteServerPlugin } from './internal/remote-server-plugin';
 import {
   createRhiCapture,
@@ -62,9 +59,10 @@ import {
   type RhiCapture,
   subscribeRhiCaptureSubmitted,
 } from './internal/rhi-capture';
+import { constructKernelBrowserRendererHost } from './kernel-compat-browser-host';
 import { levelServicePlugin } from './levels/level-service';
 import { stageLocalAppLevels } from './levels/local-app-levels';
-import { createRenderFeatureHost, type RenderFeatureHost } from './renderer-plugin';
+import type { RenderFeatureHost } from './renderer-plugin';
 import type {
   App,
   AppHostAdapter,
@@ -186,7 +184,7 @@ export async function createLocalBrowserApp(
     return fiber;
   };
   const pluginPrograms = preparedExecutionBootstrap?.pluginPrograms ?? opts?.pluginPrograms;
-  const profile = mainEngineProfile({
+  const profile = engineProfile({
     renderer,
     assetAssembly,
     pluginPrograms,
@@ -497,57 +495,47 @@ interface BrowserRendererHost {
   readonly assets: AssetRegistry | undefined;
 }
 
-// createRenderer failures resolve as Result.err(EngineEnvironmentError)
-// (AC-01 / research section 2.2): rhi pack load failure or all WebGPU
-// channels unavailable forward the original EngineEnvironmentError instance
-// verbatim to preserve the .detail.webgpuError surface. Any other unexpected
-// throw is also forwarded to keep the contract honest (AI users walk the union
-// discriminant rather than parse error.message strings).
-async function constructBrowserRendererHost(
+interface BrowserRendering extends BrowserRendererHost {
+  readonly assetAssembly: AssetRuntimeAssembly | undefined;
+  readonly rhiDebug: RhiDebugHost | undefined;
+}
+
+async function constructKernelBrowserHostWithBootstrap(
   canvas: HTMLCanvasElement,
   rendererOpts: import('@forgeax/engine-render').RendererOptions,
   bundler: BundlerOptions | undefined,
   preparedExecutionBootstrap: PreparedExecutionBootstrap | undefined,
+  assets: AssetRegistry | undefined,
   canvasPixelRatio: number | undefined,
 ): Promise<Result<BrowserRendererHost, EngineEnvironmentError>> {
-  try {
-    markRendererBootstrapStage('renderer-host-start');
-    const constructed = await constructRuntimeRendererHost(canvas, rendererOpts, bundler);
-    if (!constructed.ok) throw constructed.error;
-    const initialized = await constructed.value.initialization;
-    if (!initialized.ok) {
-      constructed.value.renderer.dispose();
-      throw initialized.error;
-    }
-    const renderer = constructed.value.renderer;
-    if (rendererOpts.standardProfile?.quality === undefined)
-      await preparedExecutionBootstrap?.configureRenderer?.(renderer);
-    refreshCanvasDeviceLimit(canvas, renderer, canvasPixelRatio);
-    const host: BrowserRendererHost = {
-      renderer,
-      debugDrawHost: constructed.value.debugDrawHost,
-      featureHost: createRenderFeatureHost(constructed.value.featureHost),
-      assets: constructed.value.assets,
-    };
-    markRendererBootstrapStage('renderer-initialized');
-    return ok(host);
-  } catch (e: unknown) {
+  markRendererBootstrapStage('renderer-host-start');
+  const host = await constructKernelBrowserRendererHost(canvas, rendererOpts, bundler, assets);
+  if (!host.ok) {
     markRendererBootstrapStage('renderer-host-failed', {
-      message: e instanceof Error ? e.message : String(e),
+      message: host.error.message,
     });
-    if (e instanceof EngineEnvironmentError) return err(e);
-    const detail = e instanceof Error ? e : new Error(String(e));
+    return host;
+  }
+  try {
+    if (rendererOpts.standardProfile?.quality === undefined) {
+      await preparedExecutionBootstrap?.configureRenderer?.(host.value.renderer);
+    }
+    refreshCanvasDeviceLimit(canvas, host.value.renderer, canvasPixelRatio);
+    markRendererBootstrapStage('renderer-initialized');
+    return host;
+  } catch (cause: unknown) {
+    await host.value.renderer.dispose();
+    markRendererBootstrapStage('renderer-host-failed', {
+      message: cause instanceof Error ? cause.message : String(cause),
+    });
+    if (cause instanceof EngineEnvironmentError) return err(cause);
+    const detail = cause instanceof Error ? cause : new Error(String(cause));
     return err(
-      new EngineEnvironmentError('renderer construction failed', {
+      new EngineEnvironmentError('kernel compat renderer bootstrap failed', {
         webgpuError: detail,
       }),
     );
   }
-}
-
-interface BrowserRendering extends BrowserRendererHost {
-  readonly assetAssembly: AssetRuntimeAssembly | undefined;
-  readonly rhiDebug: RhiDebugHost | undefined;
 }
 
 /** Renderer realm: renderer options, optional recorder, renderer host and asset runtime. */
@@ -565,11 +553,12 @@ async function constructBrowserRendering(
     const attachment = await bundler.attachRhiRecorder(rendererOpts);
     rhiDebug = adoptRhiDebugRecorder(rendererOpts, attachment);
   }
-  const host = await constructBrowserRendererHost(
+  const host = await constructKernelBrowserHostWithBootstrap(
     canvas,
     rendererOpts,
     bundler,
     preparedExecutionBootstrap,
+    opts?.assets,
     opts?.canvasPixelRatio,
   );
   if (!host.ok) {
@@ -774,27 +763,7 @@ function createBrowserExecutionControl(
   frameInspection: FrameInspectionRef,
   audioBackend: AudioBackend | undefined,
 ): LocalExecutionControl {
-  return createLocalExecutionControl(
-    executionContext === undefined
-      ? createExecutionReport(
-          unavailableExecutionCapabilities('local assembly'),
-          selectExecutionWorkers({
-            workers: { engine: false },
-            capabilities: unavailableExecutionCapabilities('local assembly'),
-          }).unwrap(),
-          world.execution,
-        )
-      : createExecutionReport(
-          executionContext.capabilities,
-          executionContext.selection,
-          world.execution,
-        ),
-    {
-      ...(audioBackend === undefined ? {} : { audio: () => audioBackend.getState() }),
-      world: () => world.execution,
-      frame: () => frameInspection.current(),
-    },
-  );
+  return makeLocalExecutionControl(world, audioBackend, frameInspection, executionContext);
 }
 
 /** A supplied platform stays host-owned; the default browser platform is App-owned. */

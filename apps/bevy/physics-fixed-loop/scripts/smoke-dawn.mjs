@@ -1,10 +1,9 @@
 #!/usr/bin/env node
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { createSmokeRenderer, drawSmokeFrame, rendererBackend, subscribeSmokeErrors } from "../../scripts/renderer-smoke.mjs";
 
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { processShaderManifestUrl } from '../../../../scripts/lib/shader-manifest.mjs';
 
 const frames = Number.parseInt(process.env.SMOKE_MIN_FRAMES ?? '60', 10);
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -64,9 +63,7 @@ const { PhysicalTranslation } = await import(resolve(here, '..', 'src', 'physics
 const { Transform } = await import('@forgeax/engine-scene');
 const { createRenderer } = await import('@forgeax/engine-runtime');
 const { buildPhysicsFixedWorld, installPhysicsFixedSystems, readPhysicsFixedState } = await import(resolve(here, '..', 'src', 'physics-fixed-loop.ts'));
-const manifestPath = resolve(here, '..', 'dist', 'shaders', 'manifest.json');
-const manifestUrl = processShaderManifestUrl(manifestPath);
-const hostResult = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: manifestUrl });
+const hostResult = await createKernelCompatRenderer(mockCanvas);
 if (!hostResult.ok) throw hostResult.error;
 const { renderer, assets: smokeAssets } = hostResult.value;
 const errors = [];

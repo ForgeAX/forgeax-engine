@@ -5,7 +5,7 @@ import { CONVOY_LAYOUT, mirrorPoint, type ConvoyLayout } from '../shared/convoy-
 import { model, rig, sel, type Tuple3, type Pose, type PosePath, textStrokes } from '@forgeax/engine/modeling';
 import { deriveAnimationTargetId } from '@forgeax/engine/animation';
 import { Materials } from '@forgeax/engine/render';
-import type { AnimationClip, MaterialAsset, MeshAsset, SkeletonAsset, SkinAsset } from '@forgeax/engine/types';
+import type { AnimationClip, MeshAsset, SkeletonAsset, SkinAsset } from '@forgeax/engine/types';
 import type { PackageId } from '@forgeax/engine/pack/guid';
 import { assetGuid, guidText } from '../shared/asset-refs.ts';
 import { convoyHardwareTextures } from './convoy-finish.ts';
@@ -340,13 +340,6 @@ export function convoyMotion(assembly = rig(model(), { joints: convoyJointSpecs(
 
 export function convoyPath(assembly?: ReturnType<typeof rig>, layout: ConvoyLayout = CONVOY_LAYOUT): PosePath { return convoyMotion(assembly, layout).path; }
 
-function skinMaterial(material: MaterialAsset): MaterialAsset {
-  if (material.passes === undefined) return material;
-  const [first, ...rest] = material.passes;
-  const skin = (pass: typeof first) => pass.name === 'shadow-caster' ? pass : { ...pass, program: { ...pass.program, module: 'forgeax::pbr-skin' } };
-  return { ...material, passes: [skin(first), ...rest.map(skin)] };
-}
-
 export function prepareConvoyAssets(resolution: number, packageId: PackageId) {
   const guid = (key: string) => guidText(assetGuid(packageId, key));
   const { bakeBase, bakeDetail, assembly } = buildConvoy(resolution);
@@ -369,15 +362,16 @@ export function prepareConvoyAssets(resolution: number, packageId: PackageId) {
     ...convoyHardwareTextures(),
     ...Object.fromEntries(CONVOY_HARDWARE_SLOTS.map(slot => {
       const { materialId: _materialId, ...surface } = CONVOY_SURFACES[slot];
-      return [`material/${slot}`, skinMaterial(Materials.standard({ ...surface, normalTexture: { texture: guid(`texture/convoy-${slot === 'rubber' ? 'rubber' : 'brushed'}-normal`) }, metallicRoughnessTexture: { texture: guid('texture/convoy-hardware-ormh') } }))];
+      return [`material/${slot}`, Materials.standard({ ...surface, skinned: true, normalTexture: { texture: guid(`texture/convoy-${slot === 'rubber' ? 'rubber' : 'brushed'}-normal`) }, metallicRoughnessTexture: { texture: guid('texture/convoy-hardware-ormh') } })];
     })),
     'mesh/player': { ...mesh, materialSlots: mesh.materialSlots.map(({ slotName }) => ({ slotName, defaultMaterial: assetGuid(packageId, `material/${slotName}`) })) },
     'rig/player-skeleton': finished.value['skeleton/player'] as SkeletonAsset,
     'rig/player-skin': { kind: 'skin', skeletonGuid: guid('rig/player-skeleton'), jointPaths: [...PLAYER_JOINT_NAMES] } satisfies SkinAsset,
     'animation/player-transform': { ...transformation, channels: [...transformation.channels, ...restRotations] },
     'animation/player-wheels': retarget(finished.value['animation-clip/player/wheels'] as AnimationClip, true),
-    'material/convoy': skinMaterial(Materials.surface({
+    'material/convoy': Materials.surface({
       shadingModel: 'clear-coat',
+      skinned: true,
       baseColor: [1, 1, 1, 1], metallic: 1, roughness: 1,
       baseColorTexture: { texture: guid('texture/convoy-base-color') },
       clearcoat: 0.85, clearcoatRoughness: 1,
@@ -386,6 +380,6 @@ export function prepareConvoyAssets(resolution: number, packageId: PackageId) {
       metallicRoughnessTexture: { texture: guid('texture/convoy-ormh') },
       occlusionTexture: { texture: guid('texture/convoy-ormh') },
       emissive: [2, 2, 2], emissiveTexture: { texture: guid('texture/convoy-emissive') },
-    })),
+    }),
   } };
 }

@@ -12,6 +12,7 @@ export * from './fog';
 export { Instances, type InstancesData } from './instances';
 export { Layer } from './layer';
 export * from './lens-effects';
+export * from './light-function';
 export * from './light-helpers';
 export { LightProbe } from './light-probe';
 export * from './lines';

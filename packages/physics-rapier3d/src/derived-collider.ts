@@ -12,9 +12,7 @@ import type {
   DerivedCandidateRecord,
   DerivedShapeRecord,
 } from './derived-candidate-records.js';
-import { derivedShapeHandles } from './derived-candidate-records.js';
 import { rotateVecByQuat, toRapierQuat, toRapierVec3 } from './physics-entity-records.js';
-import { spatialCompoundGroups } from './spatial-compound-groups.js';
 import { voxelRegionDelta } from './voxel-region-delta.js';
 import type { Rapier3DModule } from './wasm-loader.js';
 
@@ -62,7 +60,6 @@ function sameShapeGeometry(a: DerivedShapeInput, b: DerivedShapeInput): boolean 
     case 'convex-compound': {
       const o = b as typeof a;
       return (
-        a.nativeLayout === o.nativeLayout &&
         a.pieces.length === o.pieces.length &&
         a.pieces.every((piece, i) => sameArray(piece, o.pieces[i]))
       );
@@ -87,14 +84,9 @@ function sameDerivedCollider(a: DerivedShapeInput, b: DerivedShapeInput): boolea
   );
 }
 
-const makeShapeRecord = (
-  input: DerivedShapeInput,
-  colliderHandle: number,
-  colliderHandles?: readonly number[],
-): DerivedShapeRecord => ({
+const makeShapeRecord = (input: DerivedShapeInput, colliderHandle: number): DerivedShapeRecord => ({
   input: input as DerivedShapeRecord['input'],
   colliderHandle,
-  ...(colliderHandles === undefined ? {} : { colliderHandles }),
 });
 
 /** Borrow equal committed shapes; only new disabled colliders belong to the
@@ -102,10 +94,7 @@ const makeShapeRecord = (
 export function stageDerivedColliders(
   inputs: readonly DerivedShapeInput[],
   owner: DerivedBodyRecord | undefined,
-  create: (
-    shape: DerivedShapeInput,
-    previous?: DerivedShapeRecord,
-  ) => { readonly handle: number; readonly colliderHandles?: readonly number[] },
+  create: (shape: DerivedShapeInput, previous?: DerivedShapeRecord) => { readonly handle: number },
   current: (handle: number) => boolean,
   remove: (handle: number) => void,
 ): Pick<DerivedCandidateRecord, 'nativeColliders' | 'sharedGeometry' | 'stagedShapes'> {
@@ -116,15 +105,14 @@ export function stageDerivedColliders(
   try {
     for (const input of inputs) {
       const old = previous.get(input.id);
-      const oldCurrent = old !== undefined && derivedShapeHandles(old).every(current);
+      const oldCurrent = old !== undefined && current(old.colliderHandle);
       if (oldCurrent && sameDerivedCollider(old.input, input)) {
-        shapes.push(makeShapeRecord(input, old.colliderHandle, old.colliderHandles));
+        shapes.push(makeShapeRecord(input, old.colliderHandle));
         shared = true;
       } else {
         const created = create(input, oldCurrent ? old : undefined);
-        for (const handle of created.colliderHandles ?? [created.handle])
-          nativeColliders.push({ handle });
-        shapes.push(makeShapeRecord(input, created.handle, created.colliderHandles));
+        nativeColliders.push({ handle: created.handle });
+        shapes.push(makeShapeRecord(input, created.handle));
       }
     }
     return {
@@ -309,35 +297,6 @@ export function createDerivedColliderDesc(
         );
   }
   return configureDerivedCollider(RAPIER, geometry, shape);
-}
-
-/** Build the complete disabled roster before returning it to the transaction owner.
- * An exception removes every newly allocated group; the previous publication is untouched. */
-export function createDerivedColliderGroup(
-  RAPIER: Rapier3DModule,
-  world: World,
-  body: RigidBody,
-  shape: DerivedShapeInput,
-  previous: DerivedShapeRecord | undefined,
-  allowGroups: boolean,
-) {
-  const groups =
-    allowGroups && shape.kind === 'convex-compound' && shape.nativeLayout === 'spatial-groups-16'
-      ? spatialCompoundGroups(shape.pieces)
-      : undefined;
-  if (groups === undefined)
-    return { colliders: [createDerivedCollider(RAPIER, world, body, shape, previous)] };
-  const colliders: ReturnType<typeof createDerivedCollider>[] = [];
-  try {
-    for (const pieces of groups)
-      colliders.push(
-        createDerivedCollider(RAPIER, world, body, { ...shape, kind: 'convex-compound', pieces }),
-      );
-    return { colliders };
-  } catch (error) {
-    for (const collider of colliders) world.removeCollider(collider, false);
-    throw error;
-  }
 }
 
 export interface SourceOwnedTypeRejection {

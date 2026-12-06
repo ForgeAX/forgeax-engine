@@ -226,7 +226,7 @@ for (const p of texturePaths) {
 const { World } = await import('@forgeax/engine-ecs');
 const { ok: okResult } = await import('@forgeax/engine-types');
 const { decodeImageFromFile } = await import('@forgeax/engine-image/decode-image-from-file');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { TransparentSort } = await import('@forgeax/engine-render/authoring');
 const { Camera, DirectionalLight, MeshFilter, MeshRenderer } = await import('@forgeax/engine-render');
 const { Transform } = await import('@forgeax/engine-scene');
@@ -275,7 +275,7 @@ const MANIFEST_URL = processShaderManifestUrl(DEMO_MANIFEST_PATH);
 
 let renderer;
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+  const constructed = await createKernelCompatRenderer(mockCanvas, { bundler: { shaderManifestUrl: MANIFEST_URL } });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   var hostAssets = constructed.value.assets;

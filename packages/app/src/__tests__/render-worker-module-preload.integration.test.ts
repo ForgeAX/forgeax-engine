@@ -52,8 +52,9 @@ const state = vi.hoisted(() => ({
 
 // Only external boundaries are controlled. The actual Engine worker owner,
 // Native Cordis installation, World and Render publisher execute unchanged.
-vi.mock('@forgeax/engine-runtime/internal/renderer-host', async (original) => {
-  const real = await original<typeof import('@forgeax/engine-runtime/internal/renderer-host')>();
+vi.mock('@forgeax/engine-runtime/internal/asset-publication', async (original) => {
+  const real =
+    await original<typeof import('@forgeax/engine-runtime/internal/asset-publication')>();
   return {
     ...real,
     stagePublicationAssets: (_bundler, options) => {

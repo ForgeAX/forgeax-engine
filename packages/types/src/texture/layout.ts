@@ -41,7 +41,8 @@ function mipLevelCount(shape: TextureShape, mips: TextureLayoutInput['mips']): n
 
 function imagesPerMip(shape: TextureShape, level: number): number {
   if (shape.viewDimension === '2d') return 1;
-  if (shape.viewDimension === '2d-array') return shape.extent.layers;
+  if (shape.viewDimension === '2d-array' || shape.viewDimension === 'cube')
+    return shape.extent.layers;
   return mipDimension(shape.extent.depth, level);
 }
 

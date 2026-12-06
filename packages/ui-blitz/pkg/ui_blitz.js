@@ -18,6 +18,13 @@ export class UiDocument {
         wasm.__wbg_uidocument_free(ptr, 0);
     }
     /**
+     * @returns {bigint}
+     */
+    active_modal() {
+        const ret = wasm.uidocument_active_modal(this.__wbg_ptr);
+        return BigInt.asUintN(64, ret);
+    }
+    /**
      * @param {Uint8Array} font
      * @param {string | null} [family_name]
      */
@@ -164,6 +171,22 @@ export class UiDocument {
         return BigInt.asUintN(64, ret[0]);
     }
     /**
+     * @param {string | null | undefined} namespace
+     * @param {string} tag
+     * @returns {bigint}
+     */
+    create_element_ns(namespace, tag) {
+        var ptr0 = isLikeNone(namespace) ? 0 : passStringToWasm0(namespace, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        var len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(tag, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.uidocument_create_element_ns(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return BigInt.asUintN(64, ret[0]);
+    }
+    /**
      * @returns {bigint}
      */
     create_fragment() {
@@ -188,9 +211,8 @@ export class UiDocument {
         return BigInt.asUintN(64, ret);
     }
     /**
-     * Returns `[x, y, width, height, borderRadius]` in physical viewport pixels for a
-     * promoted layer element. Reads Taffy's cached layout box directly without forcing a
-     * full Stylo CSS resolve on every frame (resolves only if the element has no box yet).
+     * Returns the promoted layer's physical box and corner radius, followed by the
+     * physical width and height of the UI viewport that owns that box.
      * @param {bigint} id
      * @returns {Float64Array}
      */
@@ -384,6 +406,13 @@ export class UiDocument {
         wasm.uidocument_keyboard_focus(this.__wbg_ptr);
     }
     /**
+     * @returns {number}
+     */
+    layout_version() {
+        const ret = wasm.uidocument_layout_version(this.__wbg_ptr);
+        return ret;
+    }
+    /**
      * @param {bigint} id
      * @param {string} selector
      * @returns {boolean}
@@ -396,6 +425,22 @@ export class UiDocument {
             throw takeFromExternrefTable0(ret[1]);
         }
         return ret[0] !== 0;
+    }
+    /**
+     * @param {bigint} id
+     * @returns {string | undefined}
+     */
+    namespace_uri(id) {
+        const ret = wasm.uidocument_namespace_uri(this.__wbg_ptr, id);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getStringFromWasm0(ret[0], ret[1]);
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
     }
     /**
      * @param {string} html
@@ -583,6 +628,21 @@ export class UiDocument {
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
+    }
+    /**
+     * Returns `[padLeft, padTop, contentWidth, contentHeight, borderWidth, borderHeight, isVertical]`
+     * in one native call after resolving layout at most once per dirty revision.
+     * @param {bigint} id
+     * @returns {Float64Array}
+     */
+    resize_box_metrics(id) {
+        const ret = wasm.uidocument_resize_box_metrics(this.__wbg_ptr, id);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v1 = getArrayF64FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
+        return v1;
     }
     /**
      * Alternating URL/message pairs, drained after each transport batch.
@@ -860,6 +920,17 @@ export class UiDocument {
     }
     /**
      * @param {bigint} id
+     * @param {number} x
+     * @param {number} y
+     */
+    set_hover_at(id, x, y) {
+        const ret = wasm.uidocument_set_hover_at(this.__wbg_ptr, id, x, y);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * @param {bigint} id
      * @param {string} html
      */
     set_inner_html(id, html) {
@@ -932,6 +1003,18 @@ export class UiDocument {
      */
     set_reduced_motion(reduce) {
         wasm.uidocument_set_reduced_motion(this.__wbg_ptr, reduce);
+    }
+    /**
+     * @param {number} top
+     * @param {number} right
+     * @param {number} bottom
+     * @param {number} left
+     */
+    set_safe_area_insets(top, right, bottom, left) {
+        const ret = wasm.uidocument_set_safe_area_insets(this.__wbg_ptr, top, right, bottom, left);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
     }
     /**
      * @param {bigint} id
@@ -1014,6 +1097,17 @@ export class UiDocument {
             throw takeFromExternrefTable0(ret[1]);
         }
         return BigInt.asUintN(64, ret[0]);
+    }
+    /**
+     * @param {bigint} id
+     * @returns {boolean}
+     */
+    show_modal(id) {
+        const ret = wasm.uidocument_show_modal(this.__wbg_ptr, id);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] !== 0;
     }
     /**
      * @param {bigint} id

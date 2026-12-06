@@ -2,7 +2,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { cpus, platform } from 'node:os';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { offscreenCanvas } from './hdr-evidence.fixture';
 import { measureLocalIes } from './ies-local-lights-performance.fixture';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
@@ -21,11 +21,10 @@ it.skipIf(process.env.IES_PERF !== '1')(
       for (const count of [1, 32, 256]) {
         const target = offscreenCanvas(256);
         const host = renderValue(
-          await constructRuntimeRendererHost(
-            target.canvas,
-            { gpuPassTiming: {} },
-            { shaderManifestUrl: manifest },
-          ),
+          await createKernelCompatRenderer(target.canvas as unknown as HTMLCanvasElement, {
+            gpuPassTiming: {},
+            bundler: { shaderManifestUrl: manifest },
+          }),
         );
         try {
           const result = await measureLocalIes(host.renderer, kind, count);

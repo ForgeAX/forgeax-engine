@@ -27,6 +27,7 @@ export const CMD_DRAW_MESH = 0x13;
 export const CMD_END_RENDER_PASS = 0x14;
 export const CMD_SET_VIEWPORT = 0x15;
 export const CMD_SET_SCISSOR = 0x16;
+export const CMD_SET_STENCIL_REF = 0x17;
 export const CMD_BEGIN_COMPUTE_PASS = 0x20;
 export const CMD_DISPATCH = 0x21;
 export const CMD_DISPATCH_INDIRECT = 0x22;
@@ -35,6 +36,7 @@ export const CMD_COPY_TEXTURE = 0x30;
 export const CMD_COPY_BUFFER = 0x31;
 export const CMD_GENERATE_MIPS = 0x32;
 export const CMD_REQUEST_READBACK = 0x33;
+export const CMD_RASTER_NATIVE_UI = 0x34;
 export const CMD_RHI_SET_PIPELINE = 0x40;
 export const CMD_RHI_SET_BIND_GROUP = 0x41;
 export const CMD_RHI_SET_VB = 0x42;
@@ -69,6 +71,8 @@ export const PHYS_DRAW_FULLSCREEN = 0x95;
 export const PHYS_DEF_BINDING_SET = 0x96;
 export const PHYS_SET_VIEWPORT = 0x97;
 export const PHYS_SET_SCISSOR = 0x98;
+export const PHYS_SET_STENCIL_REF = 0x99;
+export const PHYS_RASTER_NATIVE_UI = 0x9a;
 
 export const SORT_NONE = 0;
 export const SORT_FRONT_TO_BACK = 1;
@@ -85,6 +89,9 @@ export const BINDING_KIND_TEMP_TEXTURE = 2;
 export const BINDING_KIND_BUFFER = 3;
 export const BINDING_KIND_SAMPLER = 4;
 export const BINDING_KIND_UNIFORM_SLICE = 5;
+export const BINDING_KIND_SCENE_TLAS = 6;
+export const BINDING_KIND_SCENE_RT_INSTANCES = 7;
+export const BINDING_KIND_SCENE_RT_TRIANGLES = 8;
 
 export const BINDING_TEX_ASPECT_ALL = 0;
 export const BINDING_TEX_ASPECT_DEPTH_ONLY = 1;
@@ -171,6 +178,10 @@ export interface KernelDepthAttachmentDesc {
   readonly storeOp?: 'store' | 'discard';
   readonly readOnly?: boolean;
   readonly clearDepth?: number;
+  readonly stencilLoadOp?: 'clear' | 'load';
+  readonly stencilStoreOp?: 'store' | 'discard';
+  readonly stencilReadOnly?: boolean;
+  readonly clearStencil?: number;
 }
 
 export interface KernelRenderPassDesc {
@@ -245,6 +256,21 @@ export class BindingSetBuilder {
 
   bindSampler(slot: number, sampler: number): this {
     return this.push(slot, BINDING_KIND_SAMPLER, sampler, 0);
+  }
+
+  /** Binds the engine-owned scene TLAS (`acceleration_structure`, requires native `rayQuery`). */
+  bindSceneTlas(slot: number): this {
+    return this.push(slot, BINDING_KIND_SCENE_TLAS, 0, 0);
+  }
+
+  /** Binds the engine-owned `SceneRtInstance` storage buffer indexed by `instance_custom_data`. */
+  bindSceneRtInstances(slot: number): this {
+    return this.push(slot, BINDING_KIND_SCENE_RT_INSTANCES, 0, 0);
+  }
+
+  /** Binds the engine-owned packed object-space triangle face-normal storage buffer (`array<vec4<f32>>`). */
+  bindSceneRtTriangles(slot: number): this {
+    return this.push(slot, BINDING_KIND_SCENE_RT_TRIANGLES, 0, 0);
   }
 
   finish(): BindingSetId {
@@ -352,6 +378,7 @@ export class FrameRecorder {
     mipLevels = 1,
     usageFlags = 0x10,
     colorDomain = COLOR_DOMAIN_LINEAR_HDR,
+    is3d = false,
   ): TempTextureId {
     const tempId = makeTempTextureHandle(this.nextTempId++);
     this.ensureWords(7);
@@ -360,7 +387,11 @@ export class FrameRecorder {
     c[p++] = cmdHeader(CMD_ACQUIRE_TEMP_TEX, 7);
     c[p++] = tempId >>> 0;
     c[p++] =
-      ((formatCode & 0xff) | ((sampleCount & 0xff) << 8) | ((colorDomain & 0xff) << 16)) >>> 0;
+      ((formatCode & 0xff) |
+        ((sampleCount & 0xff) << 8) |
+        ((colorDomain & 0xff) << 16) |
+        ((is3d ? 1 : 0) << 24)) >>>
+      0;
     c[p++] = width >>> 0;
     c[p++] = height >>> 0;
     c[p++] = ((arrayLayers & 0xffff) | ((mipLevels & 0xffff) << 16)) >>> 0;
@@ -386,6 +417,25 @@ export class FrameRecorder {
       c[p++] = (entries[i] as number) >>> 0;
     }
     this.wordCursor = p;
+  }
+
+  private packDepthAttachmentFlags(d: KernelDepthAttachmentDesc): number {
+    const hasStencil =
+      d.stencilLoadOp !== undefined ||
+      d.stencilStoreOp !== undefined ||
+      d.stencilReadOnly !== undefined ||
+      d.clearStencil !== undefined;
+    return (
+      ((d.loadOp === 'load' ? LOAD_OP_LOAD : LOAD_OP_CLEAR) |
+        ((d.storeOp === 'discard' ? STORE_OP_DISCARD : STORE_OP_STORE) << 8) |
+        ((d.readOnly ? 1 : 0) << 16) |
+        ((hasStencil ? 1 : 0) << 17) |
+        ((d.stencilLoadOp === 'load' ? 1 : 0) << 18) |
+        ((d.stencilStoreOp === 'discard' ? 1 : 0) << 19) |
+        ((d.stencilReadOnly ? 1 : 0) << 20) |
+        (((d.clearStencil ?? 0) & 0xff) << 24)) >>>
+      0
+    );
   }
 
   beginRenderPass(desc: KernelRenderPassDesc): void {
@@ -418,11 +468,7 @@ export class FrameRecorder {
       const d = desc.depthAttachment;
       c[p++] = d.texture >>> 0;
       c[p++] = (((d.arrayLayer ?? 0) << 16) | ((d.mipLevel ?? 0) & 0xffff)) >>> 0;
-      c[p++] =
-        ((d.loadOp === 'load' ? LOAD_OP_LOAD : LOAD_OP_CLEAR) |
-          ((d.storeOp === 'discard' ? STORE_OP_DISCARD : STORE_OP_STORE) << 8) |
-          ((d.readOnly ? 1 : 0) << 16)) >>>
-        0;
+      c[p++] = this.packDepthAttachmentFlags(d);
       c[p++] = f32ToBits(d.clearDepth ?? 0.0);
     }
     this.wordCursor = p;
@@ -521,6 +567,15 @@ export class FrameRecorder {
     c[p++] = y >>> 0;
     c[p++] = width >>> 0;
     c[p++] = height >>> 0;
+    this.wordCursor = p;
+  }
+
+  setStencilReference(reference: number): void {
+    this.ensureWords(2);
+    const c = this.cmds;
+    let p = this.wordCursor;
+    c[p++] = cmdHeader(CMD_SET_STENCIL_REF, 2);
+    c[p++] = reference >>> 0;
     this.wordCursor = p;
   }
 
@@ -623,6 +678,14 @@ export class FrameRecorder {
     this.ensureWords(2);
     this.cmds[this.wordCursor++] = cmdHeader(CMD_GENERATE_MIPS, 2);
     this.cmds[this.wordCursor++] = tex >>> 0;
+  }
+
+  /** Rasterize a retained native UI against the color produced so far. */
+  rasterNativeUi(backdrop: TextureOrTempId, output: number): void {
+    this.ensureWords(3);
+    this.cmds[this.wordCursor++] = cmdHeader(CMD_RASTER_NATIVE_UI, 3);
+    this.cmds[this.wordCursor++] = backdrop >>> 0;
+    this.cmds[this.wordCursor++] = output >>> 0;
   }
 
   requestReadback(tex: TextureOrTempId, ticketId: number, mip = 0, layer = 0): void {

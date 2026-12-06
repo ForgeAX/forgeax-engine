@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { create, globals } from '@forgeax/engine-dawn-node';
 import { World } from '@forgeax/engine-ecs';
 import { registerPropagateTransforms } from '@forgeax/engine-scene';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { emitSmokeReceipt } from '../../../shared/scripts/smoke-receipt.mjs';
 
@@ -24,8 +24,8 @@ export async function createTilemapSmoke(shaderManifestUrl, width = 256, height 
     getCurrentTexture() { return target; },
     unconfigure() {},
   };
-  const initialized = await constructRuntimeRendererHost(
-    { width, height, getContext: (kind) => ( kind === 'webgpu' ? context : null) }, {}, { shaderManifestUrl },
+  const initialized = await createKernelCompatRenderer(
+    { width, height, getContext: (kind) => ( kind === 'webgpu' ? context : null) }, { bundler: { shaderManifestUrl } },
   );
   if (!initialized.ok) throw initialized.error;
   const { renderer, assets } = initialized.value;

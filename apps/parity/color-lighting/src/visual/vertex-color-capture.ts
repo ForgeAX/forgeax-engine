@@ -1,11 +1,11 @@
 import { drawReadyFrame } from '../../../../../scripts/test/ready-render-frame.mjs';
 import { World } from '@forgeax/engine-ecs';
 import { packInterleavedVertexAttributes } from '@forgeax/engine-geometry';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
-import type {
-  RendererHostAssembly,
-  RendererLegacyHostAdapter,
-} from '@forgeax/engine-render/internal/construct-renderer';
+import {
+  createKernelCompatRenderer,
+  type KernelCompatDebugDrawHost,
+  type KernelCompatRendererHost,
+} from '@forgeax/engine-runtime';
 import {
   Camera,
   type FrameReceipt,
@@ -414,12 +414,15 @@ async function copyTextureBytes(
 }
 
 async function copyForgeaxObservation(
-  host: RendererLegacyHostAdapter,
+  host: KernelCompatDebugDrawHost,
   device: RhiDevice,
 ): Promise<Uint8Array> {
   const observation = await host.observeCurrentFrame({
     semantic: 'linear-hdr',
-    readback: async (lease) => {
+    readback: async (lease: {
+      readonly descriptor: { readonly size: { readonly width: number; readonly height: number } };
+      beginReadback(): { ok: true; value: { texture: Texture } } | { ok: false; error: { hint: string } };
+    }) => {
       const source = lease.beginReadback();
       if (!source.ok) return err(new Error(source.error.hint));
       const width = lease.descriptor.size.width;
@@ -476,12 +479,12 @@ function setupWorld(assets: AssetRegistry, fixture: VertexColorSemanticFixture, 
 }
 
 async function captureForgeaxWithAssembly(
-  assembly: RendererHostAssembly,
+  assembly: KernelCompatRendererHost,
   { fixture, backend, sourceSha, vertexColorFalsifier }: VertexCaptureOptions,
 ): Promise<VertexColorCaptureOutput> {
   const { renderer, debugDrawHost } = assembly;
-  const legacyHost = debugDrawHost as unknown as RendererLegacyHostAdapter;
-  const device = debugDrawHost.device;
+  const legacyHost = debugDrawHost;
+  const device = debugDrawHost.device!;
   const assets = new AssetRegistry({ shaderRegistry: assembly.assets.shaderRegistry });
   const world = setupWorld(assets, fixture, vertexColorFalsifier === 'white-color');
   try {
@@ -541,11 +544,10 @@ export async function createForgeaxVertexColorCaptureSession(
   forgeaxBundler: VertexColorForgeaxBundler,
 ): Promise<VertexColorCaptureSession> {
   const surface = createCanvas();
-  const constructed = await constructRuntimeRendererHost(
-    surface.canvas,
-    { surfaceAlphaMode: 'premultiplied' },
-    forgeaxBundler as never,
-  );
+  const constructed = await createKernelCompatRenderer(surface.canvas, {
+    surfaceAlphaMode: 'premultiplied',
+    bundler: forgeaxBundler as never,
+  });
   if (!constructed.ok) {
     surface.destroy();
     const error = constructed.error;

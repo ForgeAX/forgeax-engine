@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { encodePng } from '@forgeax/engine-image/png';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
 import { createSmokeRenderer, drawSmokeFrame, rendererBackend, subscribeSmokeErrors } from "../../scripts/renderer-smoke.mjs";
 // Dawn smoke for Bevy `move_sprite`: a real sprite follows Time-driven motion,
@@ -8,7 +8,6 @@ import { createSmokeRenderer, drawSmokeFrame, rendererBackend, subscribeSmokeErr
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { processShaderManifestUrl } from '../../../../scripts/lib/shader-manifest.mjs';
 
 
 const FRAMES = Number.parseInt(process.env.SMOKE_MIN_FRAMES ?? '60', 10);
@@ -48,8 +47,6 @@ const { createRenderer } = await import('@forgeax/engine-runtime');
 const { propagateTransforms } = await import('@forgeax/engine-scene');
 const { buildMoveSpriteWorld, makeSpritePixels, readSpriteMotion, SPRITE_SIZE, stepMoveSprite, MIN_X, MAX_X } = await import(resolve(here, '..', 'src', 'move-sprite.ts'));
 
-const manifestPath = resolve(here, '..', 'dist', 'shaders', 'manifest.json');
-const manifestUrl = processShaderManifestUrl(manifestPath);
 const originalRequestAdapter = gpu.requestAdapter.bind(gpu);
 gpu.requestAdapter = async (options) => {
   const adapter = await originalRequestAdapter(options);
@@ -58,7 +55,7 @@ gpu.requestAdapter = async (options) => {
   adapter.requestDevice = async (descriptor) => { device = await originalRequestDevice(descriptor); return device; };
   return adapter;
 };
-const hostResult = await constructRuntimeRendererHost(canvas, {}, { shaderManifestUrl: manifestUrl });
+const hostResult = await createKernelCompatRenderer(canvas);
 if (!hostResult.ok) throw hostResult.error;
 const { renderer, assets: smokeAssets } = hostResult.value;
 gpu.requestAdapter = originalRequestAdapter;

@@ -59,6 +59,16 @@ export const TEXTURE_FORMAT_EAC_R11_UNORM = 25;
 export const TEXTURE_FORMAT_EAC_RG11_UNORM = 26;
 export const TEXTURE_FORMAT_ASTC_4X4_UNORM = 27;
 export const TEXTURE_FORMAT_ASTC_4X4_UNORM_SRGB = 28;
+export const TEXTURE_FORMAT_BC1_RGBA_UNORM = 29;
+export const TEXTURE_FORMAT_BC1_RGBA_UNORM_SRGB = 30;
+export const TEXTURE_FORMAT_BC2_RGBA_UNORM = 31;
+export const TEXTURE_FORMAT_BC2_RGBA_UNORM_SRGB = 32;
+export const TEXTURE_FORMAT_BC3_RGBA_UNORM = 33;
+export const TEXTURE_FORMAT_BC3_RGBA_UNORM_SRGB = 34;
+export const TEXTURE_FORMAT_ETC2_RGB8_UNORM = 35;
+export const TEXTURE_FORMAT_ETC2_RGB8_UNORM_SRGB = 36;
+export const TEXTURE_FORMAT_ASTC_6X6_UNORM = 37;
+export const TEXTURE_FORMAT_ASTC_6X6_UNORM_SRGB = 38;
 
 export type TextureFormatCode =
   | typeof TEXTURE_FORMAT_RGBA8_UNORM
@@ -88,7 +98,17 @@ export type TextureFormatCode =
   | typeof TEXTURE_FORMAT_EAC_R11_UNORM
   | typeof TEXTURE_FORMAT_EAC_RG11_UNORM
   | typeof TEXTURE_FORMAT_ASTC_4X4_UNORM
-  | typeof TEXTURE_FORMAT_ASTC_4X4_UNORM_SRGB;
+  | typeof TEXTURE_FORMAT_ASTC_4X4_UNORM_SRGB
+  | typeof TEXTURE_FORMAT_BC1_RGBA_UNORM
+  | typeof TEXTURE_FORMAT_BC1_RGBA_UNORM_SRGB
+  | typeof TEXTURE_FORMAT_BC2_RGBA_UNORM
+  | typeof TEXTURE_FORMAT_BC2_RGBA_UNORM_SRGB
+  | typeof TEXTURE_FORMAT_BC3_RGBA_UNORM
+  | typeof TEXTURE_FORMAT_BC3_RGBA_UNORM_SRGB
+  | typeof TEXTURE_FORMAT_ETC2_RGB8_UNORM
+  | typeof TEXTURE_FORMAT_ETC2_RGB8_UNORM_SRGB
+  | typeof TEXTURE_FORMAT_ASTC_6X6_UNORM
+  | typeof TEXTURE_FORMAT_ASTC_6X6_UNORM_SRGB;
 
 const CODE_TO_GPU_FORMAT: Readonly<Record<number, GPUTextureFormat>> = {
   [TEXTURE_FORMAT_RGBA8_UNORM]: 'rgba8unorm',
@@ -119,6 +139,16 @@ const CODE_TO_GPU_FORMAT: Readonly<Record<number, GPUTextureFormat>> = {
   [TEXTURE_FORMAT_EAC_RG11_UNORM]: 'eac-rg11unorm',
   [TEXTURE_FORMAT_ASTC_4X4_UNORM]: 'astc-4x4-unorm',
   [TEXTURE_FORMAT_ASTC_4X4_UNORM_SRGB]: 'astc-4x4-unorm-srgb',
+  [TEXTURE_FORMAT_BC1_RGBA_UNORM]: 'bc1-rgba-unorm',
+  [TEXTURE_FORMAT_BC1_RGBA_UNORM_SRGB]: 'bc1-rgba-unorm-srgb',
+  [TEXTURE_FORMAT_BC2_RGBA_UNORM]: 'bc2-rgba-unorm',
+  [TEXTURE_FORMAT_BC2_RGBA_UNORM_SRGB]: 'bc2-rgba-unorm-srgb',
+  [TEXTURE_FORMAT_BC3_RGBA_UNORM]: 'bc3-rgba-unorm',
+  [TEXTURE_FORMAT_BC3_RGBA_UNORM_SRGB]: 'bc3-rgba-unorm-srgb',
+  [TEXTURE_FORMAT_ETC2_RGB8_UNORM]: 'etc2-rgb8unorm',
+  [TEXTURE_FORMAT_ETC2_RGB8_UNORM_SRGB]: 'etc2-rgb8unorm-srgb',
+  [TEXTURE_FORMAT_ASTC_6X6_UNORM]: 'astc-6x6-unorm',
+  [TEXTURE_FORMAT_ASTC_6X6_UNORM_SRGB]: 'astc-6x6-unorm-srgb',
 };
 
 const GPU_FORMAT_TO_CODE: Readonly<Partial<Record<GPUTextureFormat, TextureFormatCode>>> = {
@@ -150,6 +180,48 @@ const GPU_FORMAT_TO_CODE: Readonly<Partial<Record<GPUTextureFormat, TextureForma
   'eac-rg11unorm': TEXTURE_FORMAT_EAC_RG11_UNORM,
   'astc-4x4-unorm': TEXTURE_FORMAT_ASTC_4X4_UNORM,
   'astc-4x4-unorm-srgb': TEXTURE_FORMAT_ASTC_4X4_UNORM_SRGB,
+  'bc1-rgba-unorm': TEXTURE_FORMAT_BC1_RGBA_UNORM,
+  'bc1-rgba-unorm-srgb': TEXTURE_FORMAT_BC1_RGBA_UNORM_SRGB,
+  'bc2-rgba-unorm': TEXTURE_FORMAT_BC2_RGBA_UNORM,
+  'bc2-rgba-unorm-srgb': TEXTURE_FORMAT_BC2_RGBA_UNORM_SRGB,
+  'bc3-rgba-unorm': TEXTURE_FORMAT_BC3_RGBA_UNORM,
+  'bc3-rgba-unorm-srgb': TEXTURE_FORMAT_BC3_RGBA_UNORM_SRGB,
+  'etc2-rgb8unorm': TEXTURE_FORMAT_ETC2_RGB8_UNORM,
+  'etc2-rgb8unorm-srgb': TEXTURE_FORMAT_ETC2_RGB8_UNORM_SRGB,
+  'astc-6x6-unorm': TEXTURE_FORMAT_ASTC_6X6_UNORM,
+  'astc-6x6-unorm-srgb': TEXTURE_FORMAT_ASTC_6X6_UNORM_SRGB,
+};
+
+export interface TextureFormatBlockLayout {
+  readonly blockWidth: number;
+  readonly blockHeight: number;
+  readonly bytesPerBlock: number;
+}
+
+const COMPRESSED_BLOCK_LAYOUTS: Readonly<
+  Partial<Record<GPUTextureFormat, TextureFormatBlockLayout>>
+> = {
+  'bc1-rgba-unorm': { blockWidth: 4, blockHeight: 4, bytesPerBlock: 8 },
+  'bc1-rgba-unorm-srgb': { blockWidth: 4, blockHeight: 4, bytesPerBlock: 8 },
+  'bc2-rgba-unorm': { blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 },
+  'bc2-rgba-unorm-srgb': { blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 },
+  'bc3-rgba-unorm': { blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 },
+  'bc3-rgba-unorm-srgb': { blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 },
+  'bc4-r-unorm': { blockWidth: 4, blockHeight: 4, bytesPerBlock: 8 },
+  'bc5-rg-unorm': { blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 },
+  'bc6h-rgb-ufloat': { blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 },
+  'bc7-rgba-unorm': { blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 },
+  'bc7-rgba-unorm-srgb': { blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 },
+  'etc2-rgb8unorm': { blockWidth: 4, blockHeight: 4, bytesPerBlock: 8 },
+  'etc2-rgb8unorm-srgb': { blockWidth: 4, blockHeight: 4, bytesPerBlock: 8 },
+  'etc2-rgba8unorm': { blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 },
+  'etc2-rgba8unorm-srgb': { blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 },
+  'eac-r11unorm': { blockWidth: 4, blockHeight: 4, bytesPerBlock: 8 },
+  'eac-rg11unorm': { blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 },
+  'astc-4x4-unorm': { blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 },
+  'astc-4x4-unorm-srgb': { blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 },
+  'astc-6x6-unorm': { blockWidth: 6, blockHeight: 6, bytesPerBlock: 16 },
+  'astc-6x6-unorm-srgb': { blockWidth: 6, blockHeight: 6, bytesPerBlock: 16 },
 };
 
 const FORMAT_BYTES_PER_PIXEL: Readonly<Partial<Record<GPUTextureFormat, number>>> = {
@@ -184,8 +256,18 @@ export function textureFormatBytesPerPixel(format: GPUTextureFormat): number {
   return FORMAT_BYTES_PER_PIXEL[format] ?? 4;
 }
 
+export function textureFormatBlockLayout(format: GPUTextureFormat): TextureFormatBlockLayout {
+  const compressed = COMPRESSED_BLOCK_LAYOUTS[format];
+  if (compressed !== undefined) return compressed;
+  return {
+    blockWidth: 1,
+    blockHeight: 1,
+    bytesPerBlock: textureFormatBytesPerPixel(format),
+  };
+}
+
 export function isCompressedTextureFormat(code: number): boolean {
-  return code >= TEXTURE_FORMAT_BC7_RGBA_UNORM && code <= TEXTURE_FORMAT_ASTC_4X4_UNORM_SRGB;
+  return code >= TEXTURE_FORMAT_BC7_RGBA_UNORM && code <= TEXTURE_FORMAT_ASTC_6X6_UNORM_SRGB;
 }
 
 export function isDepthTextureFormat(format: GPUTextureFormat): boolean {

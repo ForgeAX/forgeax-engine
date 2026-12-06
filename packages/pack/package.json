@@ -61,15 +61,6 @@
       "node": "./dist/cli-asset.mjs",
       "default": null
     },
-    "./name": {
-      "types": "./dist/deriveAssetName.d.ts",
-      "import": "./dist/name.mjs"
-    },
-    "./resolve": {
-      "types": "./dist/resolve-asset-source.d.ts",
-      "node": "./dist/resolve-asset-source.mjs",
-      "default": null
-    },
     "./native-cooker": {
       "types": "./dist/native-cooker.d.ts",
       "node": "./dist/native-cooker.mjs",
@@ -84,12 +75,7 @@
       "node": "./dist/scriptable-pack-node.mjs",
       "default": null
     },
-    "./package.json": "./package.json",
-    "./schema-build": {
-      "types": "./dist/schema-build.d.ts",
-      "node": "./dist/schema-build.mjs",
-      "default": null
-    }
+    "./package.json": "./package.json"
   },
   "main": "./dist/index.mjs",
   "types": "./dist/index.d.ts",

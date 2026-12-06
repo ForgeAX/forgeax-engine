@@ -1,7 +1,7 @@
 import type { UiAsset, UiInstance } from './asset.js';
+import { isUiBrowserExtensions } from './asset.js';
 import { parseCssAuthoring } from './authoring/css.js';
 import { parseHtmlAuthoring } from './authoring/html.js';
-import { isUiBrowserExtensions } from './browser-extensions.js';
 import type { UiResult } from './errors.js';
 import { uiError } from './errors.js';
 import { createUiResourceResolver, projectUiResources } from './resources.js';
@@ -128,11 +128,10 @@ export function mountUi(asset: UiAsset, options: MountOptions): UiResult<UiInsta
   host.style.pointerEvents = 'none';
   const shadow = host.attachShadow({ mode: 'open' });
   const style = document.createElement('style');
-  // A number control must expose its adjustment affordance before focus,
-  // including on touch Hosts. Native controls already own that default; this
-  // capability-gated browser UA correction preserves the same mounted contract.
+  // On hosts without hover, expose number adjustment controls before the first tap;
+  // desktop controls reveal them on hover or focus, matching Blitz native painting.
   const controlDefaults = cssSupport?.supports('selector(input::-webkit-inner-spin-button)')
-    ? ':where(input[type="number" i]:not(:disabled):not([readonly]))::-webkit-inner-spin-button{opacity:1}\n'
+    ? '@media (hover: none){:where(input[type="number" i]:not(:disabled):not([readonly]))::-webkit-inner-spin-button{opacity:1}}\n'
     : '';
   // The mount layers are click-through, so empty areas and display-only content
   // (HUD text, panels, overlays) keep reaching the canvas; interactive elements

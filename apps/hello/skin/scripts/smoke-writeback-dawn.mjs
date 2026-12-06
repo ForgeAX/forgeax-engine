@@ -112,8 +112,7 @@ const { createWorldContext, World } = await import('@forgeax/engine-ecs');
 const { animationPlugin } = await import('@forgeax/engine-animation');
 const { renderComponentsPlugin } = await import('@forgeax/engine-render');
 const { ChildOf, scenePlugin, Transform } = await import('@forgeax/engine-scene');
-const { rootsToSceneAsset, serializeSceneAssetToPack } = await import('@forgeax/engine-runtime');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer, rootsToSceneAsset, serializeSceneAssetToPack } = await import('@forgeax/engine-runtime');
 const { SceneInstance } = await import('@forgeax/engine-render');
 const { Skin, skinningPlugin } = await import('@forgeax/engine-skinning');
 const { AssetGuid } = await import('@forgeax/engine-pack/guid');
@@ -130,7 +129,11 @@ process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
 
 let renderer;
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+  const constructed = await createKernelCompatRenderer(mockCanvas, {
+    width: WIDTH,
+    height: HEIGHT,
+    bundler: { shaderManifestUrl: MANIFEST_URL },
+  });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   var hostAssets = constructed.value.assets;

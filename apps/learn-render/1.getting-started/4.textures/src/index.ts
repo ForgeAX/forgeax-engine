@@ -95,8 +95,7 @@ import { Transform } from '@forgeax/engine-scene';
 
 import { Camera, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { perspective } from '@forgeax/engine-render';
-import { EngineEnvironmentError } from '@forgeax/engine-runtime';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer, EngineEnvironmentError } from '@forgeax/engine-runtime';
 
 
 import type { MaterialAsset } from '@forgeax/engine-types';
@@ -134,18 +133,12 @@ void bootstrap(canvas);
 
 async function bootstrap(target: HTMLCanvasElement): Promise<void> {
   try {
-    const constructed = await constructRuntimeRendererHost(
-      target,
-      {},
-      // feat-20260608 / M2: BundlerOptions third arg aggregates the
-      // shader manifest URL and the dev-only import transport.
-      //
-      // four-verb redesign 2026-06-06: dev lazy-import transport so a
-      // raw container.jpg row resolves through POST /__import on a DDC
-      // miss. Absent => loadByGuid<TextureAsset> would surface
-      // `asset-not-imported`.
-      { ...forgeaxBundlerAdapter(), importTransport: createRuntimeAssetImportTransport(runtimeBinding) },
-    );
+    const constructed = await createKernelCompatRenderer(target, {
+      bundler: {
+        ...forgeaxBundlerAdapter(),
+        importTransport: createRuntimeAssetImportTransport(runtimeBinding),
+      },
+    });
     if (!constructed.ok) throw constructed.error;
     const renderer = constructed.value.renderer;
     const assets = constructed.value.assets;

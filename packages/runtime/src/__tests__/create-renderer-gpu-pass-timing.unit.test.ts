@@ -15,7 +15,8 @@ describe('runtime GPU pass timing forwarding', () => {
       fileURLToPath(new URL('../createRenderer.ts', import.meta.url)),
       'utf8',
     );
-    expect(source).toContain('constructRuntimeRendererHost(canvas, options, bundler)');
+    expect(source).toContain('createKernelCompatRenderer');
+    expect(source).toContain('gpuPassTiming');
     expect(source).not.toContain('createGpuPassTimingSession');
     expect(source).not.toContain('ProfileCapture');
     expect(source).not.toContain('passCatalog');

@@ -9,8 +9,8 @@ import { createServer, loadConfigFromFile } from 'vite';
 import { expect, it } from 'vitest';
 import { surfaceEvidenceGuid } from '../../../../apps/preview/src/surface-standard-evidence-identity';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { createDevImportTransport } from '../dev-import-transport';
-import { constructRuntimeRendererHost } from '../renderer-host';
 import { testAssets } from './helpers/runtime-assets';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
@@ -92,14 +92,12 @@ it('renders a cooked transmission material at a 16 sampled-texture limit', {
   let dispose: (() => Promise<unknown>) | undefined;
   try {
     const host = renderValue(
-      await constructRuntimeRendererHost(
-        canvas,
-        {},
-        {
+      await createKernelCompatRenderer(canvas as unknown as HTMLCanvasElement, {
+        bundler: {
           shaderManifestUrl: new URL('shaders/manifest.json', baseUrl).href,
           importTransport: createDevImportTransport(liveBinding),
         },
-      ),
+      }),
     );
     const { renderer } = host;
     dispose = () => renderer.dispose();

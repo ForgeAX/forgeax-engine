@@ -5,7 +5,6 @@ import {
   cloneDerivedPhysicsInput,
   DERIVED_PHYSICS_LIMITS,
   type DerivedPhysicsCandidateInput,
-  normalizeConvexCompoundShapeInput,
 } from '../index.js';
 
 const shape = (): ConvexCompoundShapeInput => ({
@@ -20,6 +19,13 @@ const candidate = (input = shape()): DerivedPhysicsCandidateInput => ({
   sourceKey: 'geometry',
   shapes: [input],
 });
+const normalizeConvexCompoundShapeInput = (input: ConvexCompoundShapeInput) => {
+  const result = cloneDerivedPhysicsInput(candidate(input));
+  if (!result.ok) return result;
+  const first = result.value.shapes[0];
+  if (!first) throw new Error('Expected normalized shape');
+  return { ok: true as const, value: first, unwrap: () => first };
+};
 
 describe('portable convex geometry input', () => {
   it('accepts a tetrahedron and copies points, pose and snapshot input', () => {

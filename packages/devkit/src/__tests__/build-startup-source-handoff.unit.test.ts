@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { createScriptablePackSourceSnapshot } from '@forgeax/engine-pack/source-node';
 import { expect, it, vi } from 'vitest';
 import type { PluginSourceInventory } from '../build/plugin-assets.js';
-import { projectBuildDescriptor } from '../tools/catalog.js';
 import { createToolClient } from '../tools/client.js';
 
 const build = vi.hoisted(() =>
@@ -40,10 +39,10 @@ it('hands CLI discovery sources to one matching build only', async () => {
     projectDiscovery: async () => [],
   });
   try {
-    const first = await client.run(projectBuildDescriptor.id, {});
+    const first = await client.run('project.build', {});
     expect(first.outcome).toBe('succeeded');
     expect(build.mock.calls[0]?.[1]).toBe(inventory);
-    await client.run(projectBuildDescriptor.id, {});
+    await client.run('project.build', {});
     expect(build.mock.calls[1]?.[1]).toBeUndefined();
   } finally {
     await client.dispose?.();

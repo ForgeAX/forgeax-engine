@@ -22,6 +22,8 @@ export interface NativeWindowOptions {
   readonly height: number;
   /** Optional surface present mode; defaults to wgpu's platform default (usually fifo). */
   readonly presentMode?: NativePresentMode;
+  /** Open the native window directly in borderless fullscreen on the active monitor. */
+  readonly fullscreen?: boolean;
 }
 
 export interface NativeWindowFacts {
@@ -29,6 +31,7 @@ export interface NativeWindowFacts {
   readonly height: number;
   readonly scaleFactor: number;
   readonly visible: boolean;
+  readonly fullscreen?: boolean;
 }
 
 export interface NativeGamepad {
@@ -250,6 +253,15 @@ export class NativeWindow {
 
   setPointerLock(locked: boolean): Result<boolean, RhiError> {
     return operation('change native cursor grab', () => this.native.setPointerLock(locked));
+  }
+
+  /** Toggle borderless fullscreen on the window's active monitor; returns the resulting state. */
+  setFullscreen(fullscreen: boolean): Result<boolean, RhiError> {
+    return operation('change native fullscreen mode', () => {
+      if (typeof this.native.setFullscreen !== 'function')
+        throw new Error('installed native window addon does not support fullscreen toggling');
+      return this.native.setFullscreen(fullscreen);
+    });
   }
 
   /** Snapshots in the standard controller layout. Null means the host has no gamepad provider. */

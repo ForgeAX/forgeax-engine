@@ -4,7 +4,7 @@ import { attachRecorder, type RecorderAttachment } from '@forgeax/engine-rhi-deb
 import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { describe, expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import {
   captureDisplayP3,
   DISPLAY_P3_SIZE,
@@ -74,16 +74,15 @@ async function withRenderer<T>(
   body: (renderer: Renderer, surface: ReturnType<typeof fakeCanvas>) => Promise<T>,
 ): Promise<T> {
   const surface = fakeCanvas(DISPLAY_P3_SIZE, options.reportsConfiguration);
-  const result = await constructRuntimeRendererHost(
-    surface.canvas,
-    {
-      ...(options.recorder === undefined ? {} : { rhi: options.recorder.backend.rhi }),
-      ...(options.outputColorSpace === undefined
-        ? {}
-        : { outputColorSpace: options.outputColorSpace }),
-    },
-    { shaderManifestUrl: manifestUrl },
-  );
+  const result = await createKernelCompatRenderer(surface.canvas as never, {
+    width: DISPLAY_P3_SIZE,
+    height: DISPLAY_P3_SIZE,
+    ...(options.recorder === undefined ? {} : { rhi: options.recorder.backend.rhi }),
+    ...(options.outputColorSpace === undefined
+      ? {}
+      : { outputColorSpace: options.outputColorSpace }),
+    bundler: { shaderManifestUrl: manifestUrl },
+  });
   if (!result.ok) throw result.error;
   try {
     return await body(result.value.renderer, surface);

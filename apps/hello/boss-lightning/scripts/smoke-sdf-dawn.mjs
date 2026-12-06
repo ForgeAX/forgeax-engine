@@ -25,7 +25,7 @@ import {
 } from '@forgeax/engine-rhi-debug';
 import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { defaultAssetDecoderContributions } from '@forgeax/engine-runtime';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { GlobalTransform, scenePlugin, Transform } from '@forgeax/engine-scene';
 import {
   createParticleEffectInstance,
@@ -725,9 +725,9 @@ async function run(collision, depthOnly = false) {
       },
     });
     const assembly = unwrap(
-      await constructRuntimeRendererHost(shim.mockCanvas, rendererHostOptions(host, recorder), {
+      await createKernelCompatRenderer(shim.mockCanvas, { ...(rendererHostOptions(host, recorder)), bundler: {
         shaderManifestUrl: processShaderManifestUrl(resolve(dist, 'shaders/manifest.json')),
-      }),
+      } }),
     );
     const { renderer } = assembly;
     let assets = assembly.assets;

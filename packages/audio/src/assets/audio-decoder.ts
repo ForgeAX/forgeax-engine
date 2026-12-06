@@ -79,7 +79,7 @@ export function validAudioStream(value: unknown): value is AudioStreamManifest {
   );
 }
 
-export function admitAudioStream(
+function admitAudioStream(
   manifest: unknown,
   descriptor: ArtifactDescriptor,
   url: string,

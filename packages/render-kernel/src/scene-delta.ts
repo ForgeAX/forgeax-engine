@@ -23,6 +23,10 @@ export const OP_SET_LIGHTS = 0x08;
 export const OP_SET_ENVIRONMENT = 0x09;
 export const OP_SET_INSTANCES = 0x0a;
 
+export const INSTANCES_FLAG_HAS_COLORS = 1 << 0;
+export const INSTANCES_FLAG_WRITE_INSTANCE_INDEX = 1 << 1;
+export const INSTANCES_FLAG_MATRICES_ARE_WORLD_SPACE = 1 << 2;
+
 export const OBJ_FLAG_VISIBLE = 1 << 0;
 export const OBJ_FLAG_CAST_SHADOW = 1 << 1;
 export const OBJ_FLAG_RECEIVE_SHADOW = 1 << 2;
@@ -34,6 +38,7 @@ export const OBJ_FLAG_GPU_DRIVEN = 1 << 6;
 export const LIGHT_KIND_DIRECTIONAL = 0;
 export const LIGHT_KIND_POINT = 1;
 export const LIGHT_KIND_SPOT = 2;
+export const LIGHT_KIND_RECT = 3;
 
 export const UPSERT_RECORD_WORDS = 14;
 export const LIGHT_RECORD_WORDS = 16;
@@ -59,10 +64,29 @@ export interface SceneTransformRow<T extends Float32Array | Float64Array = Float
   offset: number;
 }
 
-/** Consecutive mesh instances sharing an optional RGB attribute. */
+/** Consecutive mesh instances sharing an optional RGB attribute and per-object TSL params. */
 export interface SceneInstanceParams {
   readonly rows: readonly { readonly objectId: RenderObjectId; readonly skinSlot: number }[];
   colors: ArrayLike<number> | undefined;
+  /** When true, writes local 0-based instance index into `params1.x`. */
+  instanceIndices?: boolean | undefined;
+  /** Optional per-object scalar value written into `params1.y` (e.g. TSL `reference()`). */
+  objectParamY?: number | undefined;
+  /** Optional per-object scalar value written into `params1.z` (e.g. receiveShadow / detached skin flag). */
+  objectParamZ?: number | undefined;
+  /** Optional first row index to emit when only appended rows need parameter upload. */
+  startIndex?: number | undefined;
+}
+
+/** Packed per-object GPU instanced batch payload (`OP_SET_INSTANCES = 0x0A`). */
+export interface SceneInstancedBatchInput {
+  readonly objectId: RenderObjectId;
+  readonly instanceCount: number;
+  readonly paramY?: number | undefined;
+  readonly paramZ?: number | undefined;
+  readonly flags?: number | undefined;
+  readonly matrices?: ArrayLike<number> | undefined;
+  readonly colors?: ArrayLike<number> | undefined;
 }
 
 export interface LightInput {
@@ -85,7 +109,9 @@ type SceneLight = LightInput | KernelStandardLightInput;
 function lightKind(kind: SceneLight['kind']): number {
   if (typeof kind === 'number') return kind;
   if (kind === 'directional') return LIGHT_KIND_DIRECTIONAL;
-  return kind === 'point' ? LIGHT_KIND_POINT : LIGHT_KIND_SPOT;
+  if (kind === 'point') return LIGHT_KIND_POINT;
+  if (kind === 'rect') return LIGHT_KIND_RECT;
+  return LIGHT_KIND_SPOT;
 }
 
 export interface EnvironmentInput {
@@ -269,8 +295,8 @@ export class SceneDeltaWriter {
       let p = this.beginObjectRows(OP_SET_DRAW_PARAMS, params.length, 36);
       for (const row of params) {
         this.dv.setUint32(p, row.objectId, true);
-        for (let i = 0; i < 8; i++)
-          this.dv.setFloat32(p + 4 + i * 4, row.params[i] as number, true);
+        const rawU32 = new Uint32Array(row.params.buffer, row.params.byteOffset, 8);
+        for (let i = 0; i < 8; i++) this.dv.setUint32(p + 4 + i * 4, rawU32[i] as number, true);
         p += 36;
       }
     }
@@ -278,20 +304,45 @@ export class SceneDeltaWriter {
 
   setInstanceParams(groups: readonly SceneInstanceParams[]): void {
     let count = 0;
-    for (const group of groups) count += group.rows.length;
+    for (const group of groups) {
+      const start = group.startIndex ?? 0;
+      if (group.rows.length > start) count += group.rows.length - start;
+    }
     if (count === 0) return;
     let p = this.beginObjectRows(OP_SET_DRAW_PARAMS, count, 36);
-    for (const { rows, colors } of groups) {
-      for (let i = 0; i < rows.length; i++, p += 36) {
+    for (const {
+      rows,
+      colors,
+      instanceIndices,
+      objectParamY,
+      objectParamZ,
+      startIndex,
+    } of groups) {
+      const paramY = objectParamY ?? 0;
+      const paramZ = objectParamZ ?? 0;
+      const start = startIndex ?? 0;
+      for (let i = start; i < rows.length; i++, p += 36) {
         const row = rows[i] as (typeof rows)[number];
         this.dv.setUint32(p, row.objectId, true);
         this.dv.setFloat32(p + 4, colors?.[i * 3] ?? 0, true);
         this.dv.setFloat32(p + 8, colors?.[i * 3 + 1] ?? 0, true);
         this.dv.setFloat32(p + 12, colors?.[i * 3 + 2] ?? 0, true);
         this.dv.setFloat32(p + 16, colors === undefined ? 0 : 1, true);
-        this.dv.setUint32(p + 20, 0, true);
-        this.dv.setUint32(p + 24, 0, true);
-        this.dv.setUint32(p + 28, 0, true);
+        if (instanceIndices === true) {
+          this.dv.setFloat32(p + 20, i, true);
+        } else {
+          this.dv.setUint32(p + 20, 0, true);
+        }
+        if (paramY !== 0) {
+          this.dv.setFloat32(p + 24, paramY, true);
+        } else {
+          this.dv.setUint32(p + 24, 0, true);
+        }
+        if (paramZ !== 0) {
+          this.dv.setFloat32(p + 28, paramZ, true);
+        } else {
+          this.dv.setUint32(p + 28, 0, true);
+        }
         this.dv.setFloat32(p + 32, row.skinSlot, true);
       }
     }
@@ -434,7 +485,11 @@ export class SceneDeltaWriter {
           0,
         true,
       );
-      this.dv.setUint32(p + 8, (raw ? (l.layerMask ?? 0xffff_ffff) : 0xffff_ffff) >>> 0, true);
+      this.dv.setUint32(
+        p + 8,
+        (raw ? (l.layerMask ?? 0xffff_ffff) : (l.lightingChannels ?? 0xffff_ffff)) >>> 0,
+        true,
+      );
       this.dv.setFloat32(p + 12, l.range ?? (raw ? Number.POSITIVE_INFINITY : 1e9), true);
       this.dv.setFloat32(p + 16, position[0], true);
       this.dv.setFloat32(p + 20, position[1], true);
@@ -498,6 +553,55 @@ export class SceneDeltaWriter {
     this.dv.setUint32(p + 56, 0, true);
     this.dv.setUint32(p + 60, 0, true);
     this.byteCursor = p + 64;
+    this.opCount += 1;
+    return this;
+  }
+
+  /**
+   * Attaches (or clears when `instanceCount === 0`) a contiguous instance batch to an existing
+   * `objectId` (`OP_SET_INSTANCES = 0x0A`), avoiding N individual `SceneObject` rows during
+   * frustum culling and draw planning.
+   */
+  setInstances(input: SceneInstancedBatchInput): this {
+    const count = Math.max(0, input.instanceCount | 0);
+    let flags = (input.flags ?? 0) & 0xffff;
+    const hasColors =
+      count > 0 && input.colors !== undefined && (flags & INSTANCES_FLAG_HAS_COLORS) !== 0;
+    if (!hasColors) flags &= ~INSTANCES_FLAG_HAS_COLORS;
+    const payloadBytes = 16 + count * (hasColors ? 76 : 64);
+    this.ensureCapacity(this.byteCursor + 8 + payloadBytes);
+    const p = this.byteCursor;
+    this.dv.setUint32(p, (OP_SET_INSTANCES | (flags << 16)) >>> 0, true);
+    this.dv.setUint32(p + 4, payloadBytes >>> 0, true);
+    this.dv.setUint32(p + 8, input.objectId >>> 0, true);
+    this.dv.setUint32(p + 12, count >>> 0, true);
+    this.dv.setFloat32(p + 16, input.paramY ?? 0, true);
+    this.dv.setFloat32(p + 20, input.paramZ ?? 0, true);
+    let cursor = p + 24;
+    if (count > 0 && input.matrices !== undefined) {
+      const matFloats = count * 16;
+      const mats = input.matrices;
+      if (mats instanceof Float32Array && mats.length >= matFloats) {
+        this.u8.set(new Uint8Array(mats.buffer, mats.byteOffset, matFloats * 4), cursor);
+      } else {
+        for (let i = 0; i < matFloats; i++) {
+          this.dv.setFloat32(cursor + i * 4, mats[i] ?? 0, true);
+        }
+      }
+      cursor += matFloats * 4;
+    }
+    if (hasColors && input.colors !== undefined) {
+      const colFloats = count * 3;
+      const cols = input.colors;
+      if (cols instanceof Float32Array && cols.length >= colFloats) {
+        this.u8.set(new Uint8Array(cols.buffer, cols.byteOffset, colFloats * 4), cursor);
+      } else {
+        for (let i = 0; i < colFloats; i++) {
+          this.dv.setFloat32(cursor + i * 4, cols[i] ?? 1, true);
+        }
+      }
+    }
+    this.byteCursor = p + 8 + payloadBytes;
     this.opCount += 1;
     return this;
   }

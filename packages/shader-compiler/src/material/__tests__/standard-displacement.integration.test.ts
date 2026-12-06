@@ -33,7 +33,11 @@ it.each([
   expect(text).toContain('textureSampleLevel');
 }, 120_000);
 
-async function cookedForwardText(declareMode: boolean, declareHost = true): Promise<string> {
+async function cookedForwardText(
+  declareMode: boolean,
+  declareHost = true,
+  displacementMode?: number,
+): Promise<string> {
   const parameters = standardSurfaceParameters([
     { name: 'normalTexture', type: 'texture' },
     { name: 'displacementTexture', type: 'texture' },
@@ -42,6 +46,14 @@ async function cookedForwardText(declareMode: boolean, declareHost = true): Prom
   const source: MaterialAsset = {
     kind: 'material',
     parameters,
+    ...(displacementMode === undefined
+      ? {}
+      : {
+          values: {
+            displacementMode,
+            normalTexture: '00000000-0000-4000-8000-000000000001',
+          },
+        }),
     passes: [
       {
         name: 'forward',
@@ -55,14 +67,15 @@ async function cookedForwardText(declareMode: boolean, declareHost = true): Prom
   return (await cookForwardPass(source, 'mesh')).compile.wgsl;
 }
 
-it('selects cooked parallax from the declared closed mode and keeps tangent and basis inputs', async () => {
-  const text = await cookedForwardText(true);
+it('selects cooked parallax uniformly from the cooked projection and keeps tangent and basis inputs', async () => {
+  const text = await cookedForwardText(true, true, 1);
   expect(text).toContain('parallaxSourceUvOffset');
   expect(text).toContain('textureSampleGrad');
   expect(text).not.toContain('parallaxHeightTexture');
   // The march reads the height through the derived metallic host pair (naga-oil mangles the callee).
   expect(text).toMatch(/= \w*parallaxSourceUvOffset\w*\(metallicTexture, metallicTexture_sampler/);
-  expect(text).toMatch(/let (\w+) = material\.displacementMode;\s*return \(\1 == 1u\);/);
+  // Uniform compile-time selection avoids non-uniform control flow around textureSampleBias.
+  expect(text).not.toContain('material.displacementMode');
   expect(text).toMatch(/@location\(3\)\s+tangent\s*:/);
   expect(text).toMatch(/objectBasis0/);
 }, 120_000);
@@ -74,7 +87,7 @@ it('leaves a root without displacementMode on the unchanged vertex path', async 
 }, 120_000);
 
 it('keeps plain normal mapping in a sparse cooked root without the metallic host pair', async () => {
-  const text = await cookedForwardText(true, false);
+  const text = await cookedForwardText(true, false, 1);
   expect(text).not.toMatch(/= \w*parallaxSourceUvOffset\w*\(/);
-  expect(text).toMatch(/let (\w+) = material\.displacementMode;\s*return \(\1 == 1u\);/);
+  expect(text).not.toContain('material.displacementMode');
 }, 120_000);

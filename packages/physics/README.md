@@ -358,7 +358,7 @@ native mutation. These per-axis fields currently apply to the 3D backend only.
 | `mesh` | `asset<mesh>` | `0` (unbound) | Managed Mesh identity for convexHull/trimesh |
 | `halfExtents` | `array<f32, 3>` | `[0.5, 0.5, 0.5]` | Cuboid half-width/height/depth |
 | `radius` | `f32` | `0.5` | Sphere, capsule, cylinder, or cone radius |
-| `halfHeight` | `f32` | `0.5` | Capsule, cylinder, or cone half-height (along Y) |
+| `halfHeight` | `f32` | `0.5` | Capsule, cylinder, or cone half-height along Y; for capsules this is the cylinder segment half-length excluding the hemispherical caps, so total capsule height is `2 * (halfHeight + radius)` |
 | `friction` | `f32` | `0.5` | Coulomb friction coefficient |
 | `restitution` | `f32` | `0` | Bounciness (0 = inelastic, 1 = perfectly elastic) |
 | `density` | `f32` | `1` | Mass per volume (affects dynamic body total mass) |

@@ -121,7 +121,7 @@ Gap: <Engine 未覆盖的部分及最小手写内容>
 | Scene、导入文件、代码 Pack、GUID 加载 | Assets；通过 CLI 发现操作 | `asset verify`、构建 catalog、运行时 GUID 加载。 |
 | 代码道具、硬表面、套件网格 | Modeling | `m.validate()` closed/volume 事实、导出 MeshAsset、浏览器像素。 |
 | PBR、纹理、自定义 WGSL | Material，再 Shader | Shader check、material readiness、浏览器像素。 |
-| 湖、波浪、水查询、浮力（显式 opt-in） | [Water](../forgeax-engine-render-pipeline/SKILL.zh-CN.md#water) | 添加交互前先在 completed browser frame 验证湖面。 |
+| 湖、河、海、波浪、泡沫、水下、水查询、浮力、流体、焦散、GPU WaterMesh（显式 opt-in） | [水体指南](../forgeax-engine-water/SKILL.zh-CN.md) | 在真实浏览器帧中核验水面、岸线与多水体衔接、泡沫、水下及 GPU/CPU 双模式。 |
 | 光照、阴影、天空、雾、AA、后处理、自定义 pass | Render Pipeline | 请求管线生效与真实 GPU/浏览器证据。 |
 | 可编程体积云、云材质实例、移动云影 | [体积云](../forgeax-engine-render-pipeline/SKILL.zh-CN.md#volumetric-clouds) | 材质 adoption 完成、云与阴影可见、时间运动及回退。 |
 | 按参考重做云形或烘焙新云纹理组 | [云纹理制作](../forgeax-engine-cloud-authoring/SKILL.zh-CN.md) | 核对四个槽位的硬件烘焙与 Cook 哈希，确认实际生效，并在相同运行设置下对比完成的硬件帧。 |

@@ -1,0 +1,611 @@
+<!-- 左侧：场景状态与 GPU 渲染耗时面板（参考 vc-ue5 图 2，URL 带 ?forgeax-gpu-pass-timing=1 时启用 GPU 计时） -->
+<aside class="telemetry-panel" data-ui-part="telemetry-panel" aria-label="渲染统计与耗时">
+  <div class="telemetry-eyebrow">
+    <span class="title-dot" aria-hidden="true"></span>
+    <span>暗夜水庭 · 光函数图集</span>
+    <span class="telemetry-badge" data-ui-slot="telemetry-badge">10/16</span>
+  </div>
+  <h1 class="telemetry-title">光影庭院</h1>
+  <div class="telemetry-subtitle" data-ui-slot="active-label">视角 1 · 经典水庭主视角</div>
+  <div class="telemetry-atlas-line" data-ui-slot="mini-telemetry">RGBA8 · 1.0M · 0灯→0槽</div>
+
+  <dl class="metric-list">
+    <div><dt>完成帧</dt><dd data-ui-part="frame">等待中</dd></div>
+    <div><dt>实际帧率</dt><dd data-ui-part="fps">预热中</dd></div>
+  </dl>
+
+  <details class="timing-details" data-ui-part="render-timing" open>
+    <summary>渲染耗时</summary>
+    <dl class="metric-list">
+      <div><dt>CPU 单帧</dt><dd data-ui-part="cpu-frame">预热中</dd></div>
+      <div><dt>GPU 单帧</dt><dd data-ui-part="gpu-frame">预热中</dd></div>
+      <div><dt>GPU P50</dt><dd data-ui-part="gpu-p50">预热中</dd></div>
+      <div><dt>图集烘焙 GPU</dt><dd data-ui-part="gpu-lf">预热中</dd></div>
+      <div><dt>光照消费 GPU</dt><dd data-ui-part="gpu-lf-lighting">预热中</dd></div>
+      <div><dt>光函数单项预算</dt><dd data-ui-part="gpu-lf-p95">预热中</dd></div>
+      <div><dt>逐 Pass GPU</dt><dd data-ui-part="gpu-raw">预热中</dd></div>
+    </dl>
+    <details class="pass-details" data-ui-part="gpu-details" hidden>
+      <summary>逐 Pass 明细</summary>
+      <ol class="pass-list" data-ui-part="gpu-passes"></ol>
+    </details>
+  </details>
+</aside>
+
+<!-- 右上角：200x200 GPU 光函数图集画中画对齐框（格子可点击跳转右侧对应纹理下拉窗口） -->
+<section class="atlas-pip-overlay" data-ui-part="atlas-pip-overlay" hidden aria-label="光函数图集画中画">
+  <div class="atlas-pip-grid" data-ui-slot="atlas-pip-grid">
+    <button type="button" class="atlas-cell" data-slot="0"><span class="slot-idx">0</span><span class="slot-tag"></span></button>
+    <button type="button" class="atlas-cell" data-slot="1"><span class="slot-idx">1</span><span class="slot-tag"></span></button>
+    <button type="button" class="atlas-cell" data-slot="2"><span class="slot-idx">2</span><span class="slot-tag"></span></button>
+    <button type="button" class="atlas-cell" data-slot="3"><span class="slot-idx">3</span><span class="slot-tag"></span></button>
+    <button type="button" class="atlas-cell" data-slot="4"><span class="slot-idx">4</span><span class="slot-tag"></span></button>
+    <button type="button" class="atlas-cell" data-slot="5"><span class="slot-idx">5</span><span class="slot-tag"></span></button>
+    <button type="button" class="atlas-cell" data-slot="6"><span class="slot-idx">6</span><span class="slot-tag"></span></button>
+    <button type="button" class="atlas-cell" data-slot="7"><span class="slot-idx">7</span><span class="slot-tag"></span></button>
+    <button type="button" class="atlas-cell" data-slot="8"><span class="slot-idx">8</span><span class="slot-tag"></span></button>
+    <button type="button" class="atlas-cell" data-slot="9"><span class="slot-idx">9</span><span class="slot-tag"></span></button>
+    <button type="button" class="atlas-cell" data-slot="10"><span class="slot-idx">10</span><span class="slot-tag"></span></button>
+    <button type="button" class="atlas-cell" data-slot="11"><span class="slot-idx">11</span><span class="slot-tag"></span></button>
+    <button type="button" class="atlas-cell" data-slot="12"><span class="slot-idx">12</span><span class="slot-tag"></span></button>
+    <button type="button" class="atlas-cell" data-slot="13"><span class="slot-idx">13</span><span class="slot-tag"></span></button>
+    <button type="button" class="atlas-cell" data-slot="14"><span class="slot-idx">14</span><span class="slot-tag"></span></button>
+    <button type="button" class="atlas-cell" data-slot="15"><span class="slot-idx">15</span><span class="slot-tag"></span></button>
+  </div>
+  <div class="atlas-pip-telemetry" data-ui-slot="pip-telemetry">
+    <span data-ui-slot="pip-format">RGBA8 · 1.0M</span>
+    <span data-ui-slot="pip-counts">0灯→0槽</span>
+  </div>
+</section>
+
+<!-- 右侧：参考图 3 改为下拉式划分的控制面板 -->
+<aside class="control-dock" data-ui-part="control-dock" aria-label="庭院光函数控制面板">
+  <header class="dock-top-header">
+    <h2>光函数控制</h2>
+    <span class="dock-top-badge" data-ui-slot="atlas-badge">10/16</span>
+  </header>
+
+  <!-- 顶部常驻快捷开关 -->
+  <div class="toggle-row-2 pinned-toggles">
+    <button type="button" class="toggle-btn active" data-ui-part="toggle-lf-master" aria-pressed="true">
+      <span class="toggle-label">光函数总开关</span>
+      <span class="toggle-pill" data-ui-slot="lf-master-pill">开</span>
+    </button>
+    <button type="button" class="toggle-btn" data-ui-part="toggle-atlas-pip" aria-pressed="false">
+      <span class="toggle-label">图集画中画</span>
+      <span class="toggle-pill" data-ui-slot="atlas-pip-pill">关</span>
+    </button>
+  </div>
+
+  <!-- 全局折叠分组 1：相机视角 -->
+  <details class="dock-section" data-drawer="cameras">
+    <summary>
+      <span class="summary-title">相机视角</span>
+      <span class="summary-meta" data-ui-slot="camera-summary">视角 1 · 键 1–6</span>
+    </summary>
+    <div class="section-body">
+      <div class="camera-list" role="group" aria-label="相机预设">
+        <button type="button" class="cam-btn active" data-cam="cam1" aria-pressed="true">
+          <span class="cam-key">1</span>
+          <span class="cam-copy">
+            <span class="cam-zh">经典水庭主视角</span>
+            <span class="cam-sub">泳池 · 砖墙视频 · 木台 Logo</span>
+          </span>
+        </button>
+        <button type="button" class="cam-btn" data-cam="cam2" aria-pressed="false">
+          <span class="cam-key">2</span>
+          <span class="cam-copy">
+            <span class="cam-zh">泳池与砖墙近景</span>
+            <span class="cam-sub">A1 旋转风扇 · A2 视频投影</span>
+          </span>
+        </button>
+        <button type="button" class="cam-btn" data-cam="cam3" aria-pressed="false">
+          <span class="cam-key">3</span>
+          <span class="cam-copy">
+            <span class="cam-zh">360° 雕花灯笼亭</span>
+            <span class="cam-sub">B1 立方体贴图 · 陀螺仪雕塑</span>
+          </span>
+        </button>
+        <button type="button" class="cam-btn" data-cam="cam4" aria-pressed="false">
+          <span class="cam-key">4</span>
+          <span class="cam-copy">
+            <span class="cam-zh">百叶窗与介质展廊</span>
+            <span class="cam-sub">C1 面光百叶 · C2 波纹 · C3 3D极光</span>
+          </span>
+        </button>
+        <button type="button" class="cam-btn" data-cam="cam5" aria-pressed="false">
+          <span class="cam-key">5</span>
+          <span class="cam-copy">
+            <span class="cam-zh">长廊与正交展台</span>
+            <span class="cam-sub">E1–E6 共享 MIC · E7 正交叠加</span>
+          </span>
+        </button>
+        <button type="button" class="cam-btn" data-cam="cam6" aria-pressed="false">
+          <span class="cam-key">6</span>
+          <span class="cam-copy">
+            <span class="cam-zh">全景庭院与 40m 标尺柱阵</span>
+            <span class="cam-sub">D1 月光云影距离衰减标尺</span>
+          </span>
+        </button>
+      </div>
+    </div>
+  </details>
+
+  <!-- 全局折叠分组 2：图集全局与渲染管线 -->
+  <details class="dock-section" data-drawer="atlas">
+    <summary>
+      <span class="summary-title">图集全局与管线</span>
+      <span class="summary-meta" data-ui-slot="atlas-summary">RGBA8 · 延迟</span>
+    </summary>
+    <div class="section-body">
+      <div class="control-block">
+        <span class="control-label">图集像素格式</span>
+        <div class="seg-group seg-3" role="group" aria-label="图集格式">
+          <button type="button" class="seg-btn active" data-format="rgba8unorm">RGBA8</button>
+          <button type="button" class="seg-btn" data-format="r8unorm">R8 灰度</button>
+          <button type="button" class="seg-btn" data-format="rgba16float">HDR16F</button>
+        </div>
+      </div>
+
+      <div class="control-block">
+        <span class="control-label">渲染管线路径</span>
+        <div class="seg-group seg-2" role="group" aria-label="渲染路径">
+          <button type="button" class="seg-btn active" data-lane="deferred">延迟渲染</button>
+          <button type="button" class="seg-btn" data-lane="forward">前向渲染</button>
+        </div>
+      </div>
+
+      <div class="control-block">
+        <span class="control-label">动态时间倍速</span>
+        <div class="seg-group seg-4" role="group" aria-label="时间倍速">
+          <button type="button" class="seg-btn" data-speed="0">暂停</button>
+          <button type="button" class="seg-btn" data-speed="0.25">0.25×</button>
+          <button type="button" class="seg-btn active" data-speed="1">1×</button>
+          <button type="button" class="seg-btn" data-speed="2">2×</button>
+        </div>
+      </div>
+
+      <button type="button" class="toggle-btn stress-btn" data-ui-part="toggle-stress" aria-pressed="false">
+        <span class="toggle-label">+10 越界淘汰压测</span>
+        <span class="toggle-pill" data-ui-slot="stress-pill">关</span>
+      </button>
+    </div>
+  </details>
+
+  <!-- 全局折叠分组 3：场景与环境开关 -->
+  <details class="dock-section" data-drawer="scene">
+    <summary>
+      <span class="summary-title">场景与环境开关</span>
+      <span class="summary-meta" data-ui-slot="scene-summary">3/3 开启</span>
+    </summary>
+    <div class="section-body">
+      <div class="toggle-group" role="group" aria-label="场景开关">
+        <button type="button" class="toggle-btn active" data-ui-part="toggle-fixtures" aria-pressed="true">
+          <span class="toggle-label">灯具外壳</span>
+          <span class="toggle-pill" data-ui-slot="fixtures-pill">显示</span>
+        </button>
+        <button type="button" class="toggle-btn active" data-ui-part="toggle-fog" aria-pressed="true">
+          <span class="toggle-label">庭院夜雾</span>
+          <span class="toggle-pill" data-ui-slot="fog-pill">开启</span>
+        </button>
+        <button type="button" class="toggle-btn active" data-ui-part="toggle-gyro" aria-pressed="true">
+          <span class="toggle-label">陀螺仪雕塑动画</span>
+          <span class="toggle-pill" data-ui-slot="gyro-pill">运行中</span>
+        </button>
+      </div>
+    </div>
+  </details>
+
+  <!-- 10 个光函数纹理独立下拉窗口 -->
+  <div class="group-section-heading">
+    <span>光函数纹理与光源（10）</span>
+    <span class="group-count-meta" data-ui-slot="lights-on-count">10/10 亮灯</span>
+  </div>
+
+  <!-- 1. D1 月光云影 -->
+  <details class="dock-section texture-drawer" data-group="D1">
+    <summary>
+      <span class="status-dot on" data-group-dot="D1" aria-hidden="true"></span>
+      <span class="summary-title">D1 月光云影</span>
+      <span class="slot-badge" data-group-slot="D1">槽1</span>
+    </summary>
+    <div class="section-body">
+      <div class="drawer-actions">
+        <button type="button" class="mini-toggle active" data-group-toggle="D1:lightEnabled">灯光：开</button>
+        <button type="button" class="mini-toggle active" data-group-toggle="D1:lfEnabled">光函数：开</button>
+        <button type="button" class="focus-btn" data-group-focus="D1" title="切换至最适合观察该光源的视角">定位</button>
+      </div>
+      <label class="slider-row">
+        <span>光照强度</span>
+        <input type="range" data-group-slider="D1:intensity" min="0" max="2.5" step="0.05" value="0.85" />
+        <span class="slider-val" data-group-val="D1:intensity">0.85</span>
+      </label>
+      <label class="slider-row">
+        <span>衰减距离</span>
+        <input type="range" data-group-slider="D1:fadeDistance" min="5" max="60" step="1" value="32" />
+        <span class="slider-val" data-group-val="D1:fadeDistance">32m</span>
+      </label>
+      <label class="slider-row">
+        <span>远距兜底</span>
+        <input type="range" data-group-slider="D1:disabledBrightness" min="0" max="1" step="0.05" value="0.45" />
+        <span class="slider-val" data-group-val="D1:disabledBrightness">0.45</span>
+      </label>
+      <label class="slider-row">
+        <span>云移速度</span>
+        <input type="range" data-group-slider="D1:driftSpeed" min="0" max="4" step="0.1" value="1.0" />
+        <span class="slider-val" data-group-val="D1:driftSpeed">1.0×</span>
+      </label>
+      <label class="slider-row">
+        <span>最暗亮度</span>
+        <input type="range" data-group-slider="D1:minBrightness" min="0" max="1" step="0.02" value="0.28" />
+        <span class="slider-val" data-group-val="D1:minBrightness">0.28</span>
+      </label>
+      <label class="slider-row">
+        <span>云影尺度</span>
+        <input type="range" data-group-slider="D1:scale" min="8" max="44" step="1" value="22" />
+        <span class="slider-val" data-group-val="D1:scale">22m</span>
+      </label>
+    </div>
+  </details>
+
+  <!-- 2. A1 泳池旋转风扇 -->
+  <details class="dock-section texture-drawer" data-group="A1">
+    <summary>
+      <span class="status-dot on" data-group-dot="A1" aria-hidden="true"></span>
+      <span class="summary-title">A1 泳池旋转风扇</span>
+      <span class="slot-badge" data-group-slot="A1">槽2</span>
+    </summary>
+    <div class="section-body">
+      <div class="drawer-actions">
+        <button type="button" class="mini-toggle active" data-group-toggle="A1:lightEnabled">灯光：开</button>
+        <button type="button" class="mini-toggle active" data-group-toggle="A1:lfEnabled">光函数：开</button>
+        <button type="button" class="focus-btn" data-group-focus="A1" title="切换至泳池近景">定位</button>
+      </div>
+      <label class="slider-row">
+        <span>光照强度</span>
+        <input type="range" data-group-slider="A1:intensity" min="0" max="450" step="5" value="210" />
+        <span class="slider-val" data-group-val="A1:intensity">210</span>
+      </label>
+      <label class="slider-row">
+        <span>叶片转速</span>
+        <input type="range" data-group-slider="A1:spinSpeed" min="0" max="3" step="0.05" value="0.55" />
+        <span class="slider-val" data-group-val="A1:spinSpeed">0.55</span>
+      </label>
+      <div class="control-head">
+        <span class="control-label">UV 寻址</span>
+        <div class="seg-group seg-2 mini" role="group" aria-label="A1 UV 模式">
+          <button type="button" class="seg-btn active" data-group-seg="A1:uvMode:clamp">边缘截断</button>
+          <button type="button" class="seg-btn" data-group-seg="A1:uvMode:repeat">重复平铺</button>
+        </div>
+      </div>
+      <label class="slider-row">
+        <span>投影缩放</span>
+        <input type="range" data-group-slider="A1:scale" min="0.25" max="1.6" step="0.02" value="0.76" />
+        <span class="slider-val" data-group-val="A1:scale">0.76×</span>
+      </label>
+      <label class="slider-row">
+        <span>基准旋角</span>
+        <input type="range" data-group-slider="A1:rollDeg" min="-180" max="180" step="1" value="0" />
+        <span class="slider-val" data-group-val="A1:rollDeg">0°</span>
+      </label>
+    </div>
+  </details>
+
+  <!-- 3. A2 砖墙视频投影 -->
+  <details class="dock-section texture-drawer" data-group="A2">
+    <summary>
+      <span class="status-dot on" data-group-dot="A2" aria-hidden="true"></span>
+      <span class="summary-title">A2 砖墙视频投影</span>
+      <span class="slot-badge" data-group-slot="A2">槽3</span>
+    </summary>
+    <div class="section-body">
+      <div class="drawer-actions">
+        <button type="button" class="mini-toggle active" data-group-toggle="A2:lightEnabled">灯光：开</button>
+        <button type="button" class="mini-toggle active" data-group-toggle="A2:lfEnabled">光函数：开</button>
+        <button type="button" class="focus-btn" data-group-focus="A2" title="切换至砖墙近景">定位</button>
+      </div>
+      <button type="button" class="toggle-btn active" data-group-toggle="A2:videoPlaying">
+        <span class="toggle-label">视频流播放</span>
+        <span class="toggle-pill" data-group-pill="A2:videoPlaying">播放中</span>
+      </button>
+      <label class="slider-row">
+        <span>光照强度</span>
+        <input type="range" data-group-slider="A2:intensity" min="0" max="450" step="5" value="260" />
+        <span class="slider-val" data-group-val="A2:intensity">260</span>
+      </label>
+      <label class="slider-row">
+        <span>画面增益</span>
+        <input type="range" data-group-slider="A2:gain" min="0.2" max="2.5" step="0.05" value="1.18" />
+        <span class="slider-val" data-group-val="A2:gain">1.18×</span>
+      </label>
+      <div class="control-head">
+        <span class="control-label">UV 寻址</span>
+        <div class="seg-group seg-2 mini" role="group" aria-label="A2 UV 模式">
+          <button type="button" class="seg-btn active" data-group-seg="A2:uvMode:clamp">边缘截断</button>
+          <button type="button" class="seg-btn" data-group-seg="A2:uvMode:repeat">重复平铺</button>
+        </div>
+      </div>
+      <label class="slider-row">
+        <span>投影缩放</span>
+        <input type="range" data-group-slider="A2:scale" min="0.25" max="1.5" step="0.02" value="0.55" />
+        <span class="slider-val" data-group-val="A2:scale">0.55×</span>
+      </label>
+      <label class="slider-row">
+        <span>旋转角度</span>
+        <input type="range" data-group-slider="A2:rollDeg" min="-180" max="180" step="1" value="0" />
+        <span class="slider-val" data-group-val="A2:rollDeg">0°</span>
+      </label>
+    </div>
+  </details>
+
+  <!-- 4. A3 木台品牌 Logo -->
+  <details class="dock-section texture-drawer" data-group="A3">
+    <summary>
+      <span class="status-dot on" data-group-dot="A3" aria-hidden="true"></span>
+      <span class="summary-title">A3 木台品牌 Logo</span>
+      <span class="slot-badge" data-group-slot="A3">槽4</span>
+    </summary>
+    <div class="section-body">
+      <div class="drawer-actions">
+        <button type="button" class="mini-toggle active" data-group-toggle="A3:lightEnabled">灯光：开</button>
+        <button type="button" class="mini-toggle active" data-group-toggle="A3:lfEnabled">光函数：开</button>
+        <button type="button" class="focus-btn" data-group-focus="A3" title="切换至经典水庭主视角">定位</button>
+      </div>
+      <label class="slider-row">
+        <span>光照强度</span>
+        <input type="range" data-group-slider="A3:intensity" min="0" max="450" step="5" value="220" />
+        <span class="slider-val" data-group-val="A3:intensity">220</span>
+      </label>
+      <div class="control-head">
+        <span class="control-label">UV 寻址</span>
+        <div class="seg-group seg-2 mini" role="group" aria-label="A3 UV 模式">
+          <button type="button" class="seg-btn active" data-group-seg="A3:uvMode:clamp">边缘截断</button>
+          <button type="button" class="seg-btn" data-group-seg="A3:uvMode:repeat">重复平铺</button>
+        </div>
+      </div>
+      <label class="slider-row">
+        <span>投影缩放</span>
+        <input type="range" data-group-slider="A3:scale" min="0.25" max="1.5" step="0.02" value="0.58" />
+        <span class="slider-val" data-group-val="A3:scale">0.58×</span>
+      </label>
+      <label class="slider-row">
+        <span>旋转角度</span>
+        <input type="range" data-group-slider="A3:rollDeg" min="-180" max="180" step="1" value="0" />
+        <span class="slider-val" data-group-val="A3:rollDeg">0°</span>
+      </label>
+      <label class="slider-row">
+        <span>亮度增益</span>
+        <input type="range" data-group-slider="A3:gain" min="0.2" max="2.5" step="0.05" value="1.08" />
+        <span class="slider-val" data-group-val="A3:gain">1.08×</span>
+      </label>
+    </div>
+  </details>
+
+  <!-- 5. B1 360° 雕花灯笼 -->
+  <details class="dock-section texture-drawer" data-group="B1">
+    <summary>
+      <span class="status-dot on" data-group-dot="B1" aria-hidden="true"></span>
+      <span class="summary-title">B1 雕花灯笼 360°</span>
+      <span class="slot-badge" data-group-slot="B1">槽5</span>
+    </summary>
+    <div class="section-body">
+      <div class="drawer-actions">
+        <button type="button" class="mini-toggle active" data-group-toggle="B1:lightEnabled">灯光：开</button>
+        <button type="button" class="mini-toggle active" data-group-toggle="B1:lfEnabled">光函数：开</button>
+        <button type="button" class="focus-btn" data-group-focus="B1" title="切换至西侧灯笼亭">定位</button>
+      </div>
+      <label class="slider-row">
+        <span>光照强度</span>
+        <input type="range" data-group-slider="B1:intensity" min="0" max="150" step="2" value="64" />
+        <span class="slider-val" data-group-val="B1:intensity">64</span>
+      </label>
+      <label class="slider-row">
+        <span>自转速度</span>
+        <input type="range" data-group-slider="B1:spinSpeed" min="0" max="2" step="0.04" value="0.28" />
+        <span class="slider-val" data-group-val="B1:spinSpeed">0.28</span>
+      </label>
+      <label class="slider-row">
+        <span>彩玻增益</span>
+        <input type="range" data-group-slider="B1:gain" min="0.2" max="2.5" step="0.05" value="1.25" />
+        <span class="slider-val" data-group-val="B1:gain">1.25×</span>
+      </label>
+    </div>
+  </details>
+
+  <!-- 6. C1 东窗百叶窗 -->
+  <details class="dock-section texture-drawer" data-group="C1">
+    <summary>
+      <span class="status-dot on" data-group-dot="C1" aria-hidden="true"></span>
+      <span class="summary-title">C1 东窗百叶窗</span>
+      <span class="slot-badge" data-group-slot="C1">槽6</span>
+    </summary>
+    <div class="section-body">
+      <div class="drawer-actions">
+        <button type="button" class="mini-toggle active" data-group-toggle="C1:lightEnabled">灯光：开</button>
+        <button type="button" class="mini-toggle active" data-group-toggle="C1:lfEnabled">光函数：开</button>
+        <button type="button" class="focus-btn" data-group-focus="C1" title="切换至东侧展廊">定位</button>
+      </div>
+      <label class="slider-row">
+        <span>光照强度</span>
+        <input type="range" data-group-slider="C1:intensity" min="0" max="28" step="0.5" value="11.5" />
+        <span class="slider-val" data-group-val="C1:intensity">11.5</span>
+      </label>
+      <label class="slider-row">
+        <span>矩形锥角</span>
+        <input type="range" data-group-slider="C1:rectConeAngleDeg" min="0" max="75" step="1" value="0" />
+        <span class="slider-val" data-group-val="C1:rectConeAngleDeg">0°</span>
+      </label>
+      <label class="slider-row">
+        <span>扫描速度</span>
+        <input type="range" data-group-slider="C1:scanSpeed" min="0" max="5" step="0.1" value="1.4" />
+        <span class="slider-val" data-group-val="C1:scanSpeed">1.4</span>
+      </label>
+      <label class="slider-row">
+        <span>投影缩放</span>
+        <input type="range" data-group-slider="C1:scale" min="0.4" max="2.0" step="0.05" value="1.0" />
+        <span class="slider-val" data-group-val="C1:scale">1.00×</span>
+      </label>
+    </div>
+  </details>
+
+  <!-- 7. C2 动态波纹 RT2D -->
+  <details class="dock-section texture-drawer" data-group="C2">
+    <summary>
+      <span class="status-dot on" data-group-dot="C2" aria-hidden="true"></span>
+      <span class="summary-title">C2 动态波纹 RT2D</span>
+      <span class="slot-badge" data-group-slot="C2">槽7</span>
+    </summary>
+    <div class="section-body">
+      <div class="drawer-actions">
+        <button type="button" class="mini-toggle active" data-group-toggle="C2:lightEnabled">灯光：开</button>
+        <button type="button" class="mini-toggle active" data-group-toggle="C2:lfEnabled">光函数：开</button>
+        <button type="button" class="focus-btn" data-group-focus="C2" title="切换至东侧展廊">定位</button>
+      </div>
+      <label class="slider-row">
+        <span>光照强度</span>
+        <input type="range" data-group-slider="C2:intensity" min="0" max="200" step="2" value="82" />
+        <span class="slider-val" data-group-val="C2:intensity">82</span>
+      </label>
+      <label class="slider-row">
+        <span>波纹增益</span>
+        <input type="range" data-group-slider="C2:gain" min="0.2" max="2.5" step="0.05" value="1.25" />
+        <span class="slider-val" data-group-val="C2:gain">1.25×</span>
+      </label>
+      <div class="control-head">
+        <span class="control-label">UV 寻址</span>
+        <div class="seg-group seg-2 mini" role="group" aria-label="C2 UV 模式">
+          <button type="button" class="seg-btn active" data-group-seg="C2:uvMode:clamp">边缘截断</button>
+          <button type="button" class="seg-btn" data-group-seg="C2:uvMode:repeat">重复平铺</button>
+        </div>
+      </div>
+      <label class="slider-row">
+        <span>投影缩放</span>
+        <input type="range" data-group-slider="C2:scale" min="0.25" max="1.5" step="0.02" value="0.62" />
+        <span class="slider-val" data-group-val="C2:scale">0.62×</span>
+      </label>
+      <label class="slider-row">
+        <span>旋转角度</span>
+        <input type="range" data-group-slider="C2:rollDeg" min="-180" max="180" step="1" value="0" />
+        <span class="slider-val" data-group-val="C2:rollDeg">0°</span>
+      </label>
+    </div>
+  </details>
+
+  <!-- 8. C3 3D 体积噪声极光 -->
+  <details class="dock-section texture-drawer" data-group="C3">
+    <summary>
+      <span class="status-dot on" data-group-dot="C3" aria-hidden="true"></span>
+      <span class="summary-title">C3 体积噪声 3D</span>
+      <span class="slot-badge" data-group-slot="C3">槽8</span>
+    </summary>
+    <div class="section-body">
+      <div class="drawer-actions">
+        <button type="button" class="mini-toggle active" data-group-toggle="C3:lightEnabled">灯光：开</button>
+        <button type="button" class="mini-toggle active" data-group-toggle="C3:lfEnabled">光函数：开</button>
+        <button type="button" class="focus-btn" data-group-focus="C3" title="切换至东侧展廊">定位</button>
+      </div>
+      <label class="slider-row">
+        <span>光照强度</span>
+        <input type="range" data-group-slider="C3:intensity" min="0" max="40" step="0.5" value="13" />
+        <span class="slider-val" data-group-val="C3:intensity">13.0</span>
+      </label>
+      <label class="slider-row">
+        <span>流动速度</span>
+        <input type="range" data-group-slider="C3:flowSpeed" min="0" max="3" step="0.05" value="0.85" />
+        <span class="slider-val" data-group-val="C3:flowSpeed">0.85</span>
+      </label>
+      <label class="slider-row">
+        <span>HDR 峰值</span>
+        <input type="range" data-group-slider="C3:hdrBoost" min="0.5" max="5" step="0.1" value="2.6" />
+        <span class="slider-val" data-group-val="C3:hdrBoost">2.6×</span>
+      </label>
+      <div class="drawer-note">切至 HDR16F 格式可保留 &gt;1.0 高光爆发层次</div>
+    </div>
+  </details>
+
+  <!-- 9. E1-6 长廊壁灯 MIC -->
+  <details class="dock-section texture-drawer" data-group="E1_6">
+    <summary>
+      <span class="status-dot on" data-group-dot="E1_6" aria-hidden="true"></span>
+      <span class="summary-title">E1-6 长廊壁灯 ×6</span>
+      <span class="slot-badge" data-group-slot="E1_6">槽9</span>
+    </summary>
+    <div class="section-body">
+      <div class="drawer-actions">
+        <button type="button" class="mini-toggle active" data-group-toggle="E1_6:lightEnabled">6灯：开</button>
+        <button type="button" class="mini-toggle active" data-group-toggle="E1_6:lfEnabled">共享LF：开</button>
+        <button type="button" class="focus-btn" data-group-focus="E1_6" title="切换至南侧长廊">定位</button>
+      </div>
+      <label class="slider-row">
+        <span>壁灯光强</span>
+        <input type="range" data-group-slider="E1_6:intensity" min="0" max="150" step="2" value="58" />
+        <span class="slider-val" data-group-val="E1_6:intensity">58</span>
+      </label>
+      <div class="control-block">
+        <span class="control-label">闪烁曲线预设（256×4 LUT）</span>
+        <div class="seg-group seg-4" role="group" aria-label="长廊闪烁曲线">
+          <button type="button" class="seg-btn active" data-group-seg="E1_6:curvePreset:0">暖烛</button>
+          <button type="button" class="seg-btn" data-group-seg="E1_6:curvePreset:1">故障灯</button>
+          <button type="button" class="seg-btn" data-group-seg="E1_6:curvePreset:2">霓虹</button>
+          <button type="button" class="seg-btn" data-group-seg="E1_6:curvePreset:3">脉冲</button>
+        </div>
+      </div>
+      <label class="slider-row">
+        <span>闪烁频率</span>
+        <input type="range" data-group-slider="E1_6:curveSpeed" min="0" max="2" step="0.04" value="0.32" />
+        <span class="slider-val" data-group-val="E1_6:curveSpeed">0.32</span>
+      </label>
+      <label class="slider-row">
+        <span>投影缩放</span>
+        <input type="range" data-group-slider="E1_6:scale" min="0.35" max="1.6" step="0.05" value="0.85" />
+        <span class="slider-val" data-group-val="E1_6:scale">0.85×</span>
+      </label>
+    </div>
+  </details>
+
+  <!-- 10. E7 正交展台晶格 -->
+  <details class="dock-section texture-drawer" data-group="E7">
+    <summary>
+      <span class="status-dot on" data-group-dot="E7" aria-hidden="true"></span>
+      <span class="summary-title">E7 正交展台晶格</span>
+      <span class="slot-badge" data-group-slot="E7">槽10</span>
+    </summary>
+    <div class="section-body">
+      <div class="drawer-actions">
+        <button type="button" class="mini-toggle active" data-group-toggle="E7:lightEnabled">灯光：开</button>
+        <button type="button" class="mini-toggle active" data-group-toggle="E7:lfEnabled">光函数：开</button>
+        <button type="button" class="focus-btn" data-group-focus="E7" title="切换至正交展台">定位</button>
+      </div>
+      <div class="control-block">
+        <span class="control-label">正交叠乘栈（IES × Cookie × 光函数）</span>
+        <div class="check-row">
+          <label class="check-pill"><input type="checkbox" data-group-check="E7:iesEnabled" checked /> IES</label>
+          <label class="check-pill"><input type="checkbox" data-group-check="E7:cookieEnabled" checked /> Cookie</label>
+          <label class="check-pill"><input type="checkbox" data-group-check="E7:lfEnabled" checked /> 光函数</label>
+        </div>
+      </div>
+      <label class="slider-row">
+        <span>光照强度</span>
+        <input type="range" data-group-slider="E7:intensity" min="0" max="320" step="5" value="165" />
+        <span class="slider-val" data-group-val="E7:intensity">165</span>
+      </label>
+      <label class="slider-row">
+        <span>晶格转速</span>
+        <input type="range" data-group-slider="E7:spinSpeed" min="0" max="2.5" step="0.05" value="0.35" />
+        <span class="slider-val" data-group-val="E7:spinSpeed">0.35</span>
+      </label>
+      <label class="slider-row">
+        <span>投影缩放</span>
+        <input type="range" data-group-slider="E7:scale" min="0.25" max="1.6" step="0.02" value="0.68" />
+        <span class="slider-val" data-group-val="E7:scale">0.68×</span>
+      </label>
+      <label class="slider-row">
+        <span>旋转角度</span>
+        <input type="range" data-group-slider="E7:rollDeg" min="-180" max="180" step="1" value="0" />
+        <span class="slider-val" data-group-val="E7:rollDeg">0°</span>
+      </label>
+    </div>
+  </details>
+
+  <footer class="nav-hint">拖拽旋转 · 滚轮缩放 · WASD/QE 漫游 · 1–6 视角 · F 灯具 · P 陀螺仪</footer>
+</aside>

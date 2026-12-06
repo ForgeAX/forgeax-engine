@@ -1,5 +1,5 @@
-import { AssetRegistry, assetsPlugin } from '@forgeax/engine-assets-runtime';
-import { createWorldContext, World } from '@forgeax/engine-ecs';
+import { AssetRegistry } from '@forgeax/engine-assets-runtime';
+import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { Materials, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
@@ -7,8 +7,8 @@ import { createToolApi } from '@forgeax/engine-tool-runtime';
 import { describe, expect, it } from 'vitest';
 import type { EngineWorkspaceRuntime } from '../workspace';
 import {
+  createWorkspaceMaterialPreview,
   type MaterialPreviewMesh,
-  workspaceMaterialPreviewPlugin,
 } from '../workspace-material-preview';
 import { createEngineWorkspaceTools } from '../workspace-tools';
 import { publishWorkspaceAssets } from './workspace-asset-fixture';
@@ -29,12 +29,9 @@ describe('material preview native ownership', () => {
       .unwrap();
     assets.release(original).unwrap();
     assets.release(material).unwrap();
-    const context = await createWorldContext(world, [assetsPlugin(assets)]);
     try {
-      const fiber = context.plugin(workspaceMaterialPreviewPlugin, { entity });
-      await fiber.await();
-      const control = fiber.ctx.get('engineWorkspaceMaterialPreview');
-      if (control === undefined) throw new Error('Material preview control was not provided');
+      const preview = await createWorkspaceMaterialPreview({ world, assets }, entity);
+      const control = preview.material;
       const target = { targetId: 'material-target', generation: 3 };
       const runtime = {
         previews: [
@@ -139,21 +136,16 @@ describe('material preview native ownership', () => {
       expect(() => control.rotate({ yaw: Number.NaN, pitch: 0 })).toThrow();
       expect(await control.get()).toMatchObject({ mesh: 'cube', rotation: rotated.rotation });
       expect(await control.reset()).toMatchObject({ mesh: 'cube', rotation: [0, 0, 0, 1] });
-      await fiber.dispose();
+      await preview.close();
       expect(world.get(entity, MeshFilter).unwrap().assetHandle).toBe(original);
       expect(assets.validate(handle).ok).toBe(false);
       expect(() => control.get()).toThrow();
-      const restored = context.plugin(workspaceMaterialPreviewPlugin, { entity });
-      await restored.await();
-      const restoredControl = restored.ctx.get('engineWorkspaceMaterialPreview');
-      if (restoredControl === undefined)
-        throw new Error('Reinstalled material preview control was not provided');
-      expect(await restoredControl.get()).toMatchObject({
+      const restored = await createWorkspaceMaterialPreview({ world, assets }, entity);
+      expect(await restored.material.get()).toMatchObject({
         mesh: 'sphere',
       });
-      await restored.dispose();
+      await restored.close();
     } finally {
-      await context.fiber.dispose();
       world.despawn(entity).unwrap();
       assets.dispose();
     }

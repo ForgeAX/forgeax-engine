@@ -1,10 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { computeCacheKey, runComputeJob, WorkMeter } from '../compute/job';
 import { tsProcessBackend } from '../compute/process-backend';
 import { decodeSdf, encodeSdf, runVoxelJob } from '../compute/voxel-ts';
 import { decodeSnapshot } from '../fxem';
 import { meshVolume, type Tuple3 } from '../geom';
-import { debugValidate } from '../invariants';
+import { checkInvariants, debugValidate, invariantChecksEnabled } from '../invariants';
+import * as rustStoreMod from '../mesh-store-rust';
 import { type Model, model } from '../model';
 import { isClosed } from '../ops';
 import { sel } from '../selectors';
@@ -596,6 +597,53 @@ describe('voxel job: narrow-band SDF and Surface Nets', () => {
         expect(r.ok, `shift ${shift} radius ${radius}`).toBe(true);
       }
       expect(m.validate().issues.filter((i) => i.severity === 'error')).toEqual([]);
+    }
+  });
+
+  it('preserves tags and materials with zero unmapped faces across deleted-face arena holes', () => {
+    const prev = invariantChecksEnabled();
+    checkInvariants(false);
+    const syncSpy = vi.spyOn(rustStoreMod, 'syncRustToTs');
+    try {
+      const m = model();
+      m.box({ size: [0.3, 0.3, 0.3], center: [0, 3, 0], tag: 'drop', material: 'DropMat' });
+      m.box({ size: [0.5, 0.5, 0.5], center: [-0.3, 0, 0], tag: 'left', material: 'Steel' });
+      m.box({ size: [0.5, 0.5, 0.5], center: [0.3, 0, 0], tag: 'right', material: 'Brass' });
+      expect(m.delete(sel.tag('drop')).status).toBe('ok');
+      const live = m._liveRustStore();
+      expect(live).toBeDefined();
+      expect(live?.views().faceHighWater).toBeGreaterThan(live?.faceCount ?? 0);
+
+      const grid = m.voxel.fromMesh(undefined, { voxelSize: 0.05, band: 2 });
+      expect(grid.isEmpty).toBe(false);
+
+      const out = model();
+      const rebuilt = out.voxel.toMesh(grid, { label: 'rebuilt' });
+      expect(rebuilt.status).toBe('ok');
+      expect(syncSpy).not.toHaveBeenCalled();
+      expect(m.store.backend).toBe('rust');
+      expect(out.store.backend).toBe('rust');
+
+      const info = rebuilt.diagnostics?.find((d) => d.severity === 'info');
+      expect((info?.detail as { unmappedFaces: number }).unmappedFaces).toBe(0);
+
+      const leftCount = out.count(sel.tag('left'));
+      const rightCount = out.count(sel.tag('right'));
+      expect(leftCount).toBeGreaterThan(0);
+      expect(rightCount).toBeGreaterThan(0);
+      expect(leftCount + rightCount).toBe(out.inspect().faces);
+      expect(out.count(sel.tag('left').and(sel.material('Steel')))).toBe(leftCount);
+      expect(out.count(sel.tag('right').and(sel.material('Brass')))).toBe(rightCount);
+      expect(out.count(sel.tag('drop'))).toBe(0);
+
+      const offsetReport = m.voxel.offset(undefined, { voxelSize: 0.05, distance: 0.05 });
+      expect(offsetReport.status).toBe('ok');
+      expect(syncSpy).not.toHaveBeenCalled();
+      const offsetInfo = offsetReport.diagnostics?.find((d) => d.severity === 'info');
+      expect((offsetInfo?.detail as { unmappedFaces: number }).unmappedFaces).toBe(0);
+    } finally {
+      syncSpy.mockRestore();
+      checkInvariants(prev);
     }
   });
 });

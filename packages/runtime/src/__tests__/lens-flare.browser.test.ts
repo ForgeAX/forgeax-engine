@@ -4,7 +4,7 @@ import * as wgpu from '@forgeax/engine-rhi-wgpu';
 import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { verifyLensFlare } from './lens-flare.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
@@ -24,7 +24,7 @@ it.each([
   const recorder = attachRecorder(backend).unwrap();
   try {
     const { renderer, initialization } = renderValue(
-      await constructRuntimeRendererHost(canvas, {
+      await createKernelCompatRenderer(canvas, {
         rhi: recorder.backend.rhi,
         rhiInstrumentation: {
           resolveSurfaceDevice: (device) =>

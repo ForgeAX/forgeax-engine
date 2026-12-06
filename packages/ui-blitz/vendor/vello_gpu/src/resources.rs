@@ -22,6 +22,12 @@ pub struct Resources {
     pub(crate) glyph_resources: Option<GlyphAtlasResources>,
 }
 
+impl Default for Resources {
+    fn default() -> Self {
+        Self::new(AtlasConfig::default())
+    }
+}
+
 impl Resources {
     pub(crate) fn new(image_atlas_config: AtlasConfig) -> Self {
         Self {

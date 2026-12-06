@@ -349,27 +349,20 @@ export function activeOcclusionQuery(
   return ok(active);
 }
 
-const COMMAND_CLOSURE_KINDS = new Set<RhiCallEvent['kind']>([
+const commandClosureKinds = [
   'resolveQuerySet',
   'copyBufferToBuffer',
   'copyBufferToTexture',
   'copyTextureToBuffer',
   'copyTextureToTexture',
   'clearBuffer',
-]);
+] as const satisfies readonly RhiCallEvent['kind'][];
 
-export function isCommandClosureEvent(event: RhiCallEvent): event is Extract<
-  RhiCallEvent,
-  {
-    kind:
-      | 'resolveQuerySet'
-      | 'copyBufferToBuffer'
-      | 'copyBufferToTexture'
-      | 'copyTextureToBuffer'
-      | 'copyTextureToTexture'
-      | 'clearBuffer';
-  }
-> {
+const COMMAND_CLOSURE_KINDS: ReadonlySet<RhiCallEvent['kind']> = new Set(commandClosureKinds);
+
+export function isCommandClosureEvent(
+  event: RhiCallEvent,
+): event is Extract<RhiCallEvent, { kind: (typeof commandClosureKinds)[number] }> {
   return COMMAND_CLOSURE_KINDS.has(event.kind);
 }
 

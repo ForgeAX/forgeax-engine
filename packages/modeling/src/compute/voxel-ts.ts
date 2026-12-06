@@ -1,18 +1,14 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { rustExtVoxelBuildField, rustExtVoxelSurfaceNets } from '@forgeax/modeling-kernel';
+import { type RustFxemVoxelOp, rustFxemVoxelJob } from '@forgeax/modeling-kernel';
+import { fullOpErrorToModelingError } from '../bevel';
 import { type ModelingError, modelingError } from '../errors';
-import { decodeSnapshot, encodeSnapshot } from '../fxem';
 import type { Tuple3 } from '../geom';
-import { EditMesh } from '../mesh';
-import {
-  kernelErrorToModelingError,
-  type RustEditMeshStore,
-  syncRustToTs,
-  syncTsToRust,
-} from '../mesh-store-rust';
-import type { BackendOutput, ComputeJobRequest, SourceFaceProvenance, WorkMeter } from './job';
+import { kernelErrorToModelingError } from '../mesh-store-rust';
+import type { BackendOutput, ComputeJobRequest, WorkMeter } from './job';
 
 const AXES = [0, 1, 2] as const;
+
+const IS_LITTLE_ENDIAN = new Uint16Array(new Uint8Array([1, 0]).buffer)[0] === 1;
 
 /** Distance grid: samples at origin + (i, j, k) * voxelSize, x fastest. */
 export interface SdfData {
@@ -49,9 +45,14 @@ export function encodeSdf(grid: SdfData): Uint8Array {
   view.setFloat64(32, grid.origin[1], true);
   view.setFloat64(40, grid.origin[2], true);
   view.setFloat64(48, grid.voxelSize, true);
-  for (let i = 0; i < n; i++) view.setFloat64(HEADER + i * 8, grid.values[i] as number, true);
   const base = HEADER + n * 8;
-  for (let i = 0; i < n; i++) view.setInt32(base + i * 4, grid.nearest[i] as number, true);
+  if (IS_LITTLE_ENDIAN && grid.nearest.length >= n) {
+    bytes.set(new Uint8Array(grid.values.buffer, grid.values.byteOffset, n * 8), HEADER);
+    bytes.set(new Uint8Array(grid.nearest.buffer, grid.nearest.byteOffset, n * 4), base);
+  } else {
+    for (let i = 0; i < n; i++) view.setFloat64(HEADER + i * 8, grid.values[i] as number, true);
+    for (let i = 0; i < n; i++) view.setInt32(base + i * 4, grid.nearest[i] as number, true);
+  }
   return bytes;
 }
 
@@ -73,9 +74,14 @@ export function decodeSdf(bytes: Uint8Array): Result<SdfData, ModelingError> {
   }
   const values = new Float64Array(n);
   const nearest = new Int32Array(n);
-  for (let i = 0; i < n; i++) values[i] = view.getFloat64(HEADER + i * 8, true);
   const base = HEADER + n * 8;
-  for (let i = 0; i < n; i++) nearest[i] = view.getInt32(base + i * 4, true);
+  if (IS_LITTLE_ENDIAN) {
+    new Uint8Array(values.buffer).set(bytes.subarray(HEADER, base));
+    new Uint8Array(nearest.buffer).set(bytes.subarray(base, base + n * 4));
+  } else {
+    for (let i = 0; i < n; i++) values[i] = view.getFloat64(HEADER + i * 8, true);
+    for (let i = 0; i < n; i++) nearest[i] = view.getInt32(base + i * 4, true);
+  }
   return ok({
     origin: [view.getFloat64(24, true), view.getFloat64(32, true), view.getFloat64(40, true)],
     voxelSize: view.getFloat64(48, true),
@@ -109,197 +115,44 @@ export function sampleSdf(grid: SdfData, p: Tuple3): number {
   return (x00 * (1 - v) + x10 * v) * (1 - w) + (x01 * (1 - v) + x11 * v) * w;
 }
 
-function mapVoxelKernelError(
-  error: { readonly code: string; readonly field: string; readonly message: string },
-  voxelSize: number,
-  work: WorkMeter,
-): ModelingError {
-  if (error.code === 'kernel-precondition' && error.field === 'work-budget-dims') {
-    const m = /(\d+),(\d+),(\d+),(\d+)/.exec(error.message);
-    const dims =
-      m !== null
-        ? [
-            Number.parseInt(m[1] ?? '0', 10),
-            Number.parseInt(m[2] ?? '0', 10),
-            Number.parseInt(m[3] ?? '0', 10),
-          ]
-        : [0, 0, 0];
-    const samples = m !== null ? Number.parseInt(m[4] ?? '0', 10) : 0;
-    return modelingError(
-      'model-work-budget',
-      `the voxel grid stays within ${MAX_SAMPLES} samples`,
-      { dims, voxelSize, samples },
-      'raise voxelSize (the sample count grows with its inverse cube) or voxelize fewer faces',
-    );
-  }
-  if (error.code === 'kernel-precondition' && error.field === 'work-budget') {
-    return modelingError('model-work-budget', 'compute job stays within its work budget', {
-      budget: work.budget,
-    });
-  }
-  return kernelErrorToModelingError(error as Parameters<typeof kernelErrorToModelingError>[0]);
-}
-
-function surfaceOutput(
-  mesh: EditMesh,
-  sourceFaces: Int32Array,
-  sourceFaceCount: number,
-): { bytes: Uint8Array; provenance: SourceFaceProvenance } {
-  const { faceMap } = mesh.compact();
-  const face = new Int32Array(mesh.faceCount).fill(-1);
-  for (const f of mesh.faces()) {
-    const s = sourceFaces[f] ?? -1;
-    face[faceMap[f] as number] = s >= 0 && s < sourceFaceCount ? s : -1;
-  }
-  return { bytes: encodeSnapshot(mesh), provenance: { face } };
-}
-
+/**
+ * Built-in `voxel` job runner (`sdf`, `mesh`, `union`, `offset`, `fill`) backed directly
+ * by the Rust FXEM/FXSD kernel (`mk_fxem_voxel_job`).
+ */
 export function runVoxelJob(
   request: ComputeJobRequest<'voxel'>,
   work: WorkMeter,
 ): Result<BackendOutput<'voxel'>, ModelingError> {
+  if (!work.spend(0)) return err(work.failure as ModelingError);
   const p = request.params;
-  const isoOpt = p.iso ?? 0;
-  const smooth = p.smooth ?? 0;
-  const sharp = p.sharp ?? false;
-
-  if (p.operation === 'mesh') {
-    const fxsd = request.inputs[0] ?? new Uint8Array();
-    const grid = decodeSdf(fxsd);
-    if (!grid.ok) return grid;
-    let srcStore: RustEditMeshStore | undefined;
-    let srcFaces: number[] | undefined;
-    const sourceBytes = request.inputs[1];
-    if (sourceBytes !== undefined && sharp && isoOpt === 0) {
-      const source = decodeSnapshot(sourceBytes);
-      if (!source.ok) return source;
-      const synced = syncTsToRust(source.value);
-      if (!synced.ok) return synced;
-      srcStore = synced.value;
-      srcFaces = source.value.faces();
-    }
-    const outRes = syncTsToRust(new EditMesh());
-    if (!outRes.ok) {
-      srcStore?.dispose();
-      return outRes;
-    }
-    const outStore = outRes.value;
-    try {
-      const remaining = Math.max(0, work.budget - work.units);
-      const res = rustExtVoxelSurfaceNets(fxsd, outStore.rustMesh, {
-        ...(srcStore === undefined ? {} : { sourceMesh: srcStore.rustMesh }),
-        ...(srcFaces === undefined ? {} : { sourceFaces: srcFaces }),
-        iso: isoOpt,
-        smooth,
-        sharp,
-        workBudget: remaining,
-      });
-      if (!res.ok) return err(mapVoxelKernelError(res.error, grid.value.voxelSize, work));
-      if (!work.spend(res.value.workSpent)) return err(work.failure as ModelingError);
-      const mesh = new EditMesh();
-      syncRustToTs(outStore, mesh);
-      let sources = 0;
-      for (const s of grid.value.nearest) if (s + 1 > sources) sources = s + 1;
-      const out = surfaceOutput(mesh, res.value.sourceFaces, sources);
-      return ok({
-        status: 'ok',
-        outputs: [out.bytes],
-        provenance: [out.provenance],
-        metrics: {
-          samples: grid.value.values.length,
-          faces: mesh.faceCount,
-          vertices: mesh.vertexCount,
-          features: res.value.features,
-          volume: res.value.volume,
-        },
-        locations: [],
-      });
-    } finally {
-      outStore.dispose();
-      srcStore?.dispose();
-    }
-  }
-
-  const decoded = decodeSnapshot(request.inputs[0] ?? new Uint8Array());
-  if (!decoded.ok) return decoded;
-  const mesh = decoded.value;
-  const faces = p.faces === 'all' ? mesh.faces() : [...p.faces];
-  const margin =
-    p.operation === 'union'
-      ? (p.radius ?? 0)
-      : p.operation === 'offset'
-        ? Math.max(0, p.distance ?? 0)
-        : 0;
-  const synced = syncTsToRust(mesh);
-  if (!synced.ok) return synced;
-  const srcStore = synced.value;
-  try {
-    const remaining = Math.max(0, work.budget - work.units);
-    const fieldRes = rustExtVoxelBuildField(srcStore.rustMesh, faces, {
+  const operation: RustFxemVoxelOp = p.operation === 'fill' ? 'fill-holes' : p.operation;
+  const remaining = Math.max(0, work.budget - work.units);
+  const res = rustFxemVoxelJob(
+    request.inputs[0] ?? new Uint8Array(),
+    {
+      operation,
+      ...(p.faces === 'all' ? {} : { faces: p.faces }),
       voxelSize: p.voxelSize,
       band: p.band,
       sign: p.sign,
-      isUnion: p.operation === 'union',
-      radius: p.operation === 'union' ? (p.radius ?? 0) : 0,
-      margin: margin + Math.max(0, isoOpt),
+      ...(p.radius === undefined ? {} : { radius: p.radius }),
+      ...(p.distance === undefined ? {} : { distance: p.distance }),
+      ...(p.iso === undefined ? {} : { iso: p.iso }),
+      ...(p.smooth === undefined ? {} : { smooth: p.smooth }),
+      ...(p.sharp === undefined ? {} : { sharp: p.sharp }),
       workBudget: remaining,
-    });
-    if (!fieldRes.ok) return err(mapVoxelKernelError(fieldRes.error, p.voxelSize, work));
-    if (!work.spend(fieldRes.value.workSpent)) return err(work.failure as ModelingError);
-    const [dimX, dimY, dimZ] = fieldRes.value.dims;
-    const samples = dimX * dimY * dimZ;
-    const metrics: Record<string, number> = {
-      samples,
-      insideSamples: fieldRes.value.insideSamples,
-      parts: fieldRes.value.parts,
-      dimX,
-      dimY,
-      dimZ,
-    };
-    if (p.operation === 'sdf') {
-      return ok({
-        status: 'ok',
-        outputs: [fieldRes.value.bytes],
-        provenance: [],
-        metrics,
-        locations: [],
-      });
-    }
-    const iso = isoOpt + (p.operation === 'offset' ? (p.distance ?? 0) : 0);
-    const outRes = syncTsToRust(new EditMesh());
-    if (!outRes.ok) return outRes;
-    const outStore = outRes.value;
-    try {
-      const surfRemaining = Math.max(0, work.budget - work.units);
-      const surfRes = rustExtVoxelSurfaceNets(fieldRes.value.bytes, outStore.rustMesh, {
-        ...(sharp && iso === 0 ? { sourceMesh: srcStore.rustMesh, sourceFaces: faces } : {}),
-        iso,
-        smooth,
-        sharp,
-        workBudget: surfRemaining,
-      });
-      if (!surfRes.ok) return err(mapVoxelKernelError(surfRes.error, p.voxelSize, work));
-      if (!work.spend(surfRes.value.workSpent)) return err(work.failure as ModelingError);
-      const outMesh = new EditMesh();
-      syncRustToTs(outStore, outMesh);
-      const out = surfaceOutput(outMesh, surfRes.value.sourceFaces, mesh.faceCount);
-      return ok({
-        status: 'ok',
-        outputs: [out.bytes],
-        provenance: [out.provenance],
-        metrics: {
-          ...metrics,
-          faces: outMesh.faceCount,
-          vertices: outMesh.vertexCount,
-          features: surfRes.value.features,
-          volume: surfRes.value.volume,
-        },
-        locations: [],
-      });
-    } finally {
-      outStore.dispose();
-    }
-  } finally {
-    srcStore.dispose();
-  }
+    },
+    request.inputs[1],
+  );
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
+  if (!res.value.ok) return err(fullOpErrorToModelingError(res.value.error));
+  const rep = res.value.value;
+  if (!work.spend(rep.workSpent)) return err(work.failure as ModelingError);
+  return ok({
+    status: rep.status,
+    outputs: [rep.output],
+    provenance: rep.faceProvenance === undefined ? [] : [{ face: rep.faceProvenance }],
+    metrics: rep.metrics,
+    locations: [],
+  });
 }

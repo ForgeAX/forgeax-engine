@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstat, readFile, realpath } from 'node:fs/promises';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { resolve } from 'node:path';
 import { PackageId } from './guid.js';
 import {
   type PackParameterDefinition,
@@ -10,7 +10,12 @@ import {
   resolvePackParameterInheritance,
 } from './pack-authoring.js';
 import { packSourceFailure, readPackAuthoringDeclaration } from './pack-authoring-literals.js';
-import { declaredPackAssets, enumeratePackSourcePaths } from './scanner.js';
+import {
+  declaredPackAssets,
+  enumeratePackSourcePaths,
+  isPathWithin,
+  toPosixRelative,
+} from './scanner.js';
 
 export interface PackSourceIndexRow {
   readonly sourcePath: string;
@@ -42,8 +47,7 @@ async function packSourceDirectories(root: string, assetRoots: readonly string[]
   const directories: string[] = [];
   for (const directory of assetRoots ?? ['']) {
     const path = resolve(root, directory);
-    const rel = relative(root, path);
-    if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel))
+    if (!isPathWithin(root, path))
       throw new RangeError('Pack source directories must stay inside the project');
     const entry = await lstat(path).catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return undefined;
@@ -68,7 +72,7 @@ async function readPackSources(
   const { paths, hasMore } = await enumeratePackSourcePaths(directories, { sourceLimit: limit });
   for (const path of paths.slice(0, limit)) {
     const canonical = await realpath(path).catch(() => undefined);
-    const sourcePath = relative(root, path).split(sep).join('/');
+    const sourcePath = toPosixRelative(root, path);
     const format = path.endsWith('.pack.ts') ? 'pack.ts' : 'pack.json';
     let revision: string | undefined;
     const report = (code: string, hint: string) =>

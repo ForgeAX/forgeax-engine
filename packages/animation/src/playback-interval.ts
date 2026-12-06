@@ -1,6 +1,6 @@
 import type { World } from '@forgeax/engine-ecs';
 import type { AnimationClip } from '@forgeax/engine-types';
-import { AnimationPlaybackError } from './playback-errors';
+import { AnimationPlaybackError } from './errors';
 
 export interface PlaybackInterval {
   readonly clip: AnimationClip;

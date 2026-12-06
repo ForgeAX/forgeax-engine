@@ -16,19 +16,16 @@ Object.defineProperty(globalThis, 'navigator', {
 
 const { World } = await import('@forgeax/engine-ecs');
 const { Camera, Materials, MeshFilter, MeshRenderer, perspective } = await import('@forgeax/engine-render');
-const { constructRuntimeRendererHost } = await import(
-  '@forgeax/engine-runtime/internal/renderer-host',
-);
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { MorphWeights, Transform } = await import('@forgeax/engine-scene');
 const { AssetGuid } = await import('@forgeax/engine-pack/guid');
-const { buildEngineShaderTemplateManifest } = await import('@forgeax/engine-vite-plugin-shader');
 const { fbxImporter } = await import('@forgeax/engine-fbx');
 const { gltfImporter } = await import('@forgeax/engine-gltf');
 const { copyMeshAttribute } = await import('@forgeax/engine-geometry');
 const { ImporterRegistry, projectImportPack, runImport } = await import('@forgeax/engine-import');
 const { createCatalogSource } = await import('@forgeax/engine-assets-runtime');
 const { createRuntimePackPublication } = await import('@forgeax/engine-pack/runtime');
-const { createShaderModule, rhi } = await import('@forgeax/engine-rhi-webgpu');
+const { rhi } = await import('@forgeax/engine-rhi-webgpu');
 
 const requiredFrames = 60;
 const featureId = 'feat-20260812-format-classification-tier1';
@@ -221,13 +218,11 @@ const mockCanvas = {
 const phases = { standardFrames: 0, baseWeightFrames: 0, zeroWeightFrames: 0, animatedFrames: 0 };
 let currentFrame = 0;
 
-const manifest = await buildEngineShaderTemplateManifest();
-const constructed = await constructRuntimeRendererHost(
-  mockCanvas,
-  {},
-  { shaderManifestUrl: URL.createObjectURL(new Blob([JSON.stringify(manifest)], { type: 'application/json' })) },
-  { rhi, createShaderModule },
-);
+const constructed = await createKernelCompatRenderer(mockCanvas, {
+  width: testQuality.viewport.width,
+  height: testQuality.viewport.height,
+  rhi,
+});
 if (!constructed.ok) {
   await writeEvidence({ verdict: 'blocked', capabilityRefusal: constructed.error, requiredFrames, framesObserved: 0 });
   process.exit(2);

@@ -6,26 +6,21 @@ import { defineResource } from '@forgeax/engine-ecs';
 // AI users obtain it via `world.getResource(PhysicsWorldResource)`.
 
 import type { Vec2, Vec3 } from '@forgeax/engine-math';
-import type { Result, RigidBodyType } from '@forgeax/engine-types';
+import type { Result } from '@forgeax/engine-types';
 import type {
   PhysicsContactNeighborsSnapshot,
   PhysicsContactNormalFilter,
   PhysicsContactSnapshot,
 } from './contact-query.js';
 import type {
-  DerivedBodyTypeCandidateInput,
   DerivedPhysicsAdmissionGuard,
   DerivedPhysicsCandidate,
   DerivedPhysicsCandidateInput,
   DerivedPhysicsCollisionReceipt,
   DerivedPhysicsError,
   DerivedPhysicsFailure,
-  DerivedPhysicsMotion,
   DerivedPhysicsPublication,
-  DerivedPhysicsSnapshot,
   DerivedShapeState,
-  PhysicsConstraintInput,
-  PhysicsContactObservation,
   PhysicsVector,
 } from './derived-physics.js';
 import type {
@@ -38,24 +33,11 @@ import type {
   PhysicsSensorOverlaps,
 } from './fixed-dynamics.js';
 import type {
-  BodyMassProperties,
   BodyMotion,
   ManagedJointBinding,
   ManagedJointInput,
   ManagedPhysicsFailure,
 } from './managed-joints.js';
-import type {
-  PairIsolationError,
-  PairIsolationInput,
-  PairIsolationLease,
-} from './pair-isolation.js';
-import type {
-  PhysicsQueryFailure,
-  ShapeSweepQuery,
-  ShapeSweepResult,
-  SphereSweepQuery,
-  SphereSweepResult,
-} from './shape-query.js';
 import type {
   SoftBodyClearKinematicTargetsDesc,
   SoftBodyClearKinematicTargetsInput,
@@ -182,10 +164,6 @@ export interface NativePhysicsStepTiming {
  * systems (syncBackend → stepSimulation → writeback), not by user calls.
  */
 export interface PhysicsWorld {
-  /** Read-only 3D volume sweep over native colliders; never a ray substitute. */
-  sweepSphere?: (input: SphereSweepQuery) => Result<SphereSweepResult, PhysicsQueryFailure>;
-  /** Native oriented primitive sweep, including stationary volume overlap. */
-  sweepShape?: (input: ShapeSweepQuery) => Result<ShapeSweepResult, PhysicsQueryFailure>;
   /**
    * Observe fresh timing facts immediately after each successful native 3D
    * integration. Available only when `profileNativeStepTimings` was enabled
@@ -233,20 +211,6 @@ export interface PhysicsWorld {
   ) => Result<ManagedJointBinding, ManagedPhysicsFailure>;
   /** Detached world-space body evidence; no Rapier object escapes. */
   getBodyMotion?: (entity: number) => Result<BodyMotion, ManagedPhysicsFailure>;
-  /** Detached current native mass, world COM and effective inverse mass/inertia, without waking. */
-  getBodyMassProperties?: (entity: number) => Result<BodyMassProperties, ManagedPhysicsFailure>;
-  /** Detached world-space velocity at a finite world-space point, including angular motion about native COM. */
-  getBodyPointVelocity?: (
-    entity: number,
-    point: PhysicsVector,
-  ) => Result<PhysicsVector, ManagedPhysicsFailure>;
-  /** Subscribe to motion invalidation, without allocating detached poses for unchanged bodies.
-   * Covers explicit writes, lifecycle/policy changes and completed-step active/final-sleep
-   * bodies. Notifications may repeat and do not certify a readable admission boundary:
-   * enqueue the entity and read after physics writeback. Subscribe before the initial read.
-   * Listeners must only enqueue work; disposal releases the subscription. Optional backends
-   * without this capability require full polling. */
-  onBodyMotionChange?: (listener: (entity: number) => void) => () => void;
   /** Bounded current solid contacts after writeback; optional packed groups match raycast filters. */
   getCurrentContacts?: (
     entity: number,
@@ -258,24 +222,11 @@ export interface PhysicsWorld {
     filterMask?: number,
     normalFilter?: PhysicsContactNormalFilter,
   ) => Result<PhysicsContactNeighborsSnapshot, ManagedPhysicsFailure>;
-  /** Atomic completed-step reads sharing native-owner validation within this
-   * synchronous call. Each request retains its own mask, normal and visit limit. */
-  getCurrentContactNeighborsBatch?: (
-    requests: readonly {
-      readonly entity: number;
-      readonly filterMask?: number;
-      readonly normalFilter?: PhysicsContactNormalFilter;
-    }[],
-  ) => Result<readonly PhysicsContactNeighborsSnapshot[], ManagedPhysicsFailure>;
   /** Read current Native impulse and multibody joints attached to this live entity.
    * No handles escape; unavailable during execution/admission or after retirement. */
   getBodyConstraintCount?: (entity: number) => Result<number, ManagedPhysicsFailure>;
   /** Request native wake without changing pose or velocity; contacts require the next step. */
   wakeBody?: (entity: number) => Result<void, ManagedPhysicsFailure>;
-  /** Request native sleep, retaining body type, colliders and automatic collision/force wake.
-   * Native sleep stops current motion; callers own eligibility. Refused during native execution/admission.
-   * Does not publish derived geometry or replace the derived body's producer ownership. */
-  sleepBody?: (entity: number) => Result<void, ManagedPhysicsFailure>;
   /** Explicit pose/velocity handoff. Call after synchronization and before step, never for visual blend. */
   setBodyMotion?: (
     entity: number,
@@ -286,28 +237,8 @@ export interface PhysicsWorld {
     entity: number,
     impulse: PhysicsVector,
   ) => Result<void, ManagedPhysicsFailure>;
-  /** World-space impulse at a finite world-space point, including native angular response about COM. */
-  applyBodyImpulseAtPoint?: (
-    entity: number,
-    impulse: PhysicsVector,
-    point: PhysicsVector,
-  ) => Result<void, ManagedPhysicsFailure>;
-  /** World-space angular impulse in N m s; wakes a dynamic body without moving its pose. */
-  applyBodyAngularImpulse?: (
-    entity: number,
-    impulse: PhysicsVector,
-  ) => Result<void, ManagedPhysicsFailure>;
-  /** Current native solver joint count, including managed and derived joints. */
+  /** Current native solver joint count, including managed joints. */
   getJointCount?: () => number;
-  /**
-   * Exclude exactly two live bodies from contacts, sensor intersections and KCC
-   * obstacles, starting at the next step/query. All other pairs and authored
-   * groups remain eligible. Missing capability must be refused by the caller.
-   * Leases expire on body replacement, entity retirement or World detach.
-   */
-  acquirePairIsolation?: (
-    input: PairIsolationInput,
-  ) => Result<PairIsolationLease, PairIsolationError>;
   /**
    * Rapier 0.36 SoftBody cloth constructor. Optional — probe
    * `inspectPhysicsCapabilities(...).softBody` before calling.
@@ -448,17 +379,8 @@ export interface PhysicsWorld {
    */
   teleport(entity: number, position: Vec3): void;
 
-  /**
-   * Synchronize one existing kinematic CharacterController from its current
-   * authored Collider/tuning, then place its world-space center and seed the
-   * grounded output for an authoritative handoff. Resets native velocity like
-   * teleport; does not step, scan/synchronize other entities or apply impulses.
-   * Game-owned gravity velocity is not part of this state. The next
-   * moveAndSlide computes contact again from the actual synchronized shape.
-   * Requires registered physics systems and a ready body. Throws PhysicsError
-   * for a missing body/collider, non-kinematic character or invalid state.
-   */
-  synchronizeCharacter(entity: number, state: CharacterSynchronization): void;
+  /** Optional legacy character synchronization hook (retained as optional for external test mocks). */
+  synchronizeCharacter?: (entity: number, state: CharacterSynchronization) => void;
 
   /**
    * Move a kinematic character with collision response, slope handling,
@@ -523,62 +445,28 @@ export interface PhysicsWorld {
   /**
    * Prepare one declared atomic group of distinct bodies. Every native shape
    * remains disabled until the complete returned roster is admitted together.
-   * A failed member releases the whole preparation. The group consumes one
-   * shared in-flight slot; its members share the ordinary candidate byte budget.
    */
   prepareDerivedShapeCandidates?: (
     inputs: readonly DerivedPhysicsCandidateInput[],
   ) => Result<readonly DerivedPhysicsCandidate[], DerivedPhysicsError>;
   /**
-   * Prepare one type-only group against exact current owned publications.
-   * Retains the accepted entities, shape revisions and native colliders. Admit
-   * with admitDerivedShapeCandidates for the same paired callback/rollback.
-   * Any replaced publication makes the preparation stale; receipt copies and
-   * receipts from another PhysicsWorld are refused.
-   */
-  prepareDerivedBodyTypeCandidates?: (
-    inputs: readonly DerivedBodyTypeCandidateInput[],
-  ) => Result<readonly DerivedPhysicsCandidate[], DerivedPhysicsError>;
-  /**
    * Queue a prepared candidate. The optional synchronous geometry commit runs
-   * after fallible native preparation, before step/publication. It must either
-   * commit its complete ECS binding or return failure without changing it.
-   * Returned failure restores old physics; a thrown callback has uncertain ECS
-   * writes and requires rebuild. Reentrant physics access is refused.
+   * after fallible native preparation, before step/publication. The optional
+   * synchronous guard runs before native mutation; false/throw/async rejects
+   * the candidate while retaining its old state.
    */
   admitDerivedShapeCandidate?: (
     candidate: DerivedPhysicsCandidate,
     commitGeometry?: () => Result<void, Error>,
+    guard?: DerivedPhysicsAdmissionGuard,
   ) => Result<DerivedPhysicsCandidate, DerivedPhysicsError>;
   /**
    * Queue one bounded replacement across distinct bodies. Native preparation
    * completes for every member before the single geometry callback; any member
-   * failure rolls the group back. A thrown callback or failed rollback requires
-   * rebuilding the PhysicsWorld. Preparation/candidate budgets remain shared.
+   * failure rolls the group back.
    */
   admitDerivedShapeCandidates?: (
     candidates: readonly DerivedPhysicsCandidate[],
-    commitGeometry?: () => Result<void, Error>,
-  ) => Result<readonly DerivedPhysicsCandidate[], DerivedPhysicsError>;
-  /**
-   * Queue the union of complete declared preparation groups (each the full
-   * roster returned by one prepareDerivedShapeCandidates call) as one bounded
-   * replacement with the same single geometry callback and atomic rollback as
-   * admitDerivedShapeCandidates. Lets a caller prepare disabled native shapes
-   * over several ticks; every group keeps its in-flight preparation slot until
-   * this admission. Individually prepared candidates and subsets are refused.
-   */
-  admitDerivedShapeCandidateGroups?: (
-    groups: readonly (readonly DerivedPhysicsCandidate[])[],
-    commitGeometry?: () => Result<void, Error>,
-  ) => Result<readonly DerivedPhysicsCandidate[], DerivedPhysicsError>;
-  /** Optional discoverable pre-Native veto. Preparation budgets, atomic rollback
-   * and the later geometry commit are identical to admitDerivedShapeCandidates.
-   * The guard observes a frozen detached complete roster before Native mutation;
-   * false/throw/async rejects the whole group while retaining its old state. */
-  admitDerivedShapeCandidatesGuarded?: (
-    candidates: readonly DerivedPhysicsCandidate[],
-    guard: DerivedPhysicsAdmissionGuard,
     commitGeometry?: () => Result<void, Error>,
   ) => Result<readonly DerivedPhysicsCandidate[], DerivedPhysicsError>;
   /** Borrowed ordering proof, present only inside the paired geometry commit. */
@@ -591,18 +479,13 @@ export interface PhysicsWorld {
   cancelDerivedShapeCandidate?: (
     candidate: DerivedPhysicsCandidate,
   ) => Result<void, DerivedPhysicsError>;
-  /** Invalidate pending candidates without touching the last committed state. */
-  invalidateDerivedShapeCandidates?: (reason?: string) => void;
   /** Actual Terrain collider asset and successfully adopted source version, after fixed-step sync. */
   getTerrainAssetVersion?: (
     entity: number,
   ) => { readonly asset: number; readonly version: number } | undefined;
   /** Read the most recent fixed-step publication for one body. */
   getDerivedPublication?: (entity: number) => DerivedPhysicsPublication | undefined;
-  /** Retire one exact owned source without requiring another simulation tick.
-   * A current candidate covers first-step shutdown before publication. The promise
-   * settles after native readers release it; stale/foreign/replaced tokens fail.
-   * Ordinary colliders, the ECS body and other source generations remain live. */
+  /** Retire one exact owned source without requiring another simulation tick. */
   retireDerivedSource?: (
     credential: DerivedPhysicsPublication | DerivedPhysicsCandidate,
   ) => Promise<Result<void, DerivedPhysicsError>>;
@@ -610,65 +493,14 @@ export interface PhysicsWorld {
   getDerivedCollisionReceipt?: (entity: number) => DerivedPhysicsCollisionReceipt | undefined;
   /** Read the structured failure from the latest rejected admission, if any. */
   getDerivedFailure?: (entity: number) => DerivedPhysicsFailure | undefined;
-  /** Read the committed body type without exposing a native Rapier body. */
-  getDerivedBodyType?: (entity: number) => RigidBodyType | undefined;
   /** Read whether a native admission failure requires a full World rebuild. */
   getDerivedRecoveryState?: () => 'ready' | 'rebuild-required';
   /** Read detached mass evidence without exposing a native body handle. */
   getDerivedBodyMass?: (entity: number) => number | undefined;
-  /** Read the committed world-space COM and velocities for one derived body. */
-  getDerivedMotion?: (entity: number) => DerivedPhysicsMotion | undefined;
-  /**
-   * Apply a world-space impulse at a world-space point on the exact committed
-   * dynamic body revision. Call after syncBackend and before stepSimulation.
-   * Rejects queued admission, stale identity and invalid vectors; never moves
-   * the pose directly. A partially failed native write requires World recovery.
-   * The caller bounds impulse magnitude, normally maxForce * FixedTime.delta.
-   */
-  applyDerivedImpulse?: (input: {
-    readonly entity: number;
-    readonly sourceKey: string;
-    readonly revision: number;
-    readonly impulse: PhysicsVector;
-    readonly point: PhysicsVector;
-  }) => Result<void, DerivedPhysicsError>;
   /** Read the currently committed local shape identities for one body. */
   getDerivedShapes?: (entity: number) => readonly DerivedShapeState[];
-  /** Conservative completed-step contact prefilter; undefined requires the full contact seam. */
-  hasManagedContactPair?: (entity: number, other: number) => boolean | undefined;
-  /** Read an immutable detached contact publication; held snapshots survive later drains. */
-  getContactObservations?: () => readonly PhysicsContactObservation[];
   /** Complete the fixed-step publication after ECS writeback/contact sync. */
   finalizeDerivedFixedStep?: () => void;
-  /** Capture portable, committed input for explicit rebuild/recovery. */
-  captureDerivedPhysicsState?: () => DerivedPhysicsSnapshot;
-  /** Read committed constraint identities and endpoints without capturing body geometry. */
-  getDerivedConstraintStates?: () => readonly Pick<
-    PhysicsConstraintInput,
-    'id' | 'revision' | 'bodyA' | 'bodyB'
-  >[];
-  /** Restore a previously captured input through normal candidate admission. */
-  restoreDerivedPhysicsState?: (
-    snapshot: DerivedPhysicsSnapshot,
-  ) => Result<readonly DerivedPhysicsCandidate[], DerivedPhysicsError>;
-  /** Create/update/remove constraints in the same solver as ordinary bodies. */
-  createDerivedConstraint?: (
-    input: PhysicsConstraintInput,
-  ) => Result<{ readonly id: string; readonly revision: number }, DerivedPhysicsError>;
-  updateDerivedConstraint?: (
-    input: PhysicsConstraintInput,
-  ) => Result<{ readonly id: string; readonly revision: number }, DerivedPhysicsError>;
-  removeDerivedConstraint?: (id: string) => Result<void, DerivedPhysicsError>;
-  /** Controls the currently committed hinge without replacing it; revision fences stale owners. */
-  setDerivedHingeMotor?: (
-    id: string,
-    revision: number,
-    motor: {
-      readonly targetVelocity: number;
-      readonly damping: number;
-      readonly maxForce: number;
-    } | null,
-  ) => Result<void, DerivedPhysicsError>;
 }
 
 /** 2D raycast hit result. */

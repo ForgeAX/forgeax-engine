@@ -33,7 +33,7 @@ import {
   projectStandardSurfacePasses,
 } from './assembly/material/surface-projection';
 import { definedProps } from './gpu-resource';
-import { cloud, postProcess } from './material-domains';
+import { cloud, lightFunction, postProcess } from './material-domains';
 import { shadowCasterRenderState } from './material-render-state';
 
 export type MaterialTransmissionValidationReason = 'non-finite' | 'range' | 'shape';
@@ -689,6 +689,8 @@ interface StandardOpts {
   readonly attenuationDistance?: number;
   readonly renderState?: MaterialRenderState;
   readonly queue?: number;
+  /** Route color passes to `forgeax::pbr-skin` for code-authored skinned meshes. */
+  readonly skinned?: boolean;
 }
 
 /** Built-in Standard authoring surface with engine-owned parameter defaults. */
@@ -708,6 +710,7 @@ type CustomSurfaceForbiddenKey =
       | 'flatShading'
       | 'shadowAlphaMode'
       | 'alphaMode'
+      | 'skinned'
     >
   | 'clothWeight';
 
@@ -726,6 +729,8 @@ export type CustomStandardSurfaceOptions = {
   readonly colorSpace?: MaterialColorSpace;
   readonly renderState?: MaterialRenderState;
   readonly queue?: number;
+  /** Route color passes to `forgeax::pbr-skin` for code-authored skinned meshes. */
+  readonly skinned?: boolean;
   /**
    * Opt this Surface into the display Camera's `PlanarReflection` capture, as the
    * built-in `planarReflection` does: the material gains the real u32 field and
@@ -1074,6 +1079,7 @@ function standardDefault(opts: DefaultStandardOptions): MaterialRootAsset {
       values,
       renderState: forwardRenderState,
       queue: opts.queue,
+      geometryVariant: opts.skinned === true ? ('skinned' as const) : undefined,
       layerPlan,
     }),
   );
@@ -1131,6 +1137,7 @@ function standardCustom(opts: CustomStandardSurfaceOptions): MaterialRootAsset {
       values: opts.values,
       renderState: opts.renderState,
       queue: opts.queue,
+      geometryVariant: opts.skinned === true ? ('skinned' as const) : undefined,
       layerPlan,
     }),
   );
@@ -1605,6 +1612,7 @@ export type LambertOptions = Pick<
   | 'triplanar'
   | 'renderState'
   | 'queue'
+  | 'skinned'
 >;
 
 /**
@@ -1668,6 +1676,7 @@ function decal(options: DecalOptions): MaterialRootAsset {
 
 export const Materials = {
   decal,
+  lightFunction,
   volume: { cloud },
   postProcess,
   surface,

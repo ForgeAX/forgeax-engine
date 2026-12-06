@@ -22,7 +22,21 @@ import type {
 } from '../features/prepared-graphics-store';
 import { definedProps } from '../gpu-resource';
 import { materialDepthStencil } from '../material-render-state';
-import { type TranslucentFogComposition, translucentFogComposition } from '../record/view-ubo';
+
+export type TranslucentFogComposition = 'straight' | 'premultiplied' | 'additive';
+
+function translucentFogComposition(
+  blend: GPUBlendState | undefined,
+): TranslucentFogComposition | undefined {
+  const color = blend?.color;
+  if (color === undefined || (color.operation ?? 'add') !== 'add') return undefined;
+  const src = color.srcFactor ?? 'one';
+  const dst = color.dstFactor ?? 'zero';
+  if (dst === 'one' && (src === 'one' || src === 'src-alpha')) return 'additive';
+  if (dst !== 'one-minus-src-alpha') return undefined;
+  if (src === 'src-alpha') return 'straight';
+  return src === 'one' ? 'premultiplied' : undefined;
+}
 
 type PreparedBufferKind = Exclude<PreparedGraphicsKind, 'pipeline' | 'bindings'>;
 

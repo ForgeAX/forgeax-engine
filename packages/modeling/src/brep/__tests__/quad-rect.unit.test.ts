@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import { modeSolids, steppedL, tUnion } from '../../../examples/gallery/solids';
 import { buildBracket } from '../../../examples/planar-boolean/bracket';
 import { quadrangulate } from '../quad';
-import { analyzeRect } from '../quad-rect';
 import type { Shape } from '../types';
 
 const ISO = { trimmed: 'quad-dominant', isoQuadric: true } as const;
@@ -71,13 +70,5 @@ describe('rectilinear planar faces in iso mode', () => {
 
   it('leaves the non-iso route untouched', () => {
     expect(lay(tUnion(), 0.4, false).triangles).toBeGreaterThan(0);
-  });
-
-  it('recognizes the six- and eight-edge outlines and no rectangle', () => {
-    const shape = tUnion();
-    const edgeCounts = shape.faces.map((_, f) => analyzeRect(shape, f)?.edges.length ?? 0);
-    expect(edgeCounts.filter((n) => n === 8).length).toBe(2);
-    expect(edgeCounts.filter((n) => n === 6).length).toBe(2);
-    expect(edgeCounts.filter((n) => n === 4).length).toBe(0);
   });
 });

@@ -1,0 +1,194 @@
+//! Real dynamic-library (`dlopen`) ABI integration test verifying `libforgeax_modeling_ext`
+//! against `packages/native-runtime/include/forgeax_ext_abi.h` (FORGEAX_EXT_ABI_VERSION = 1).
+
+#[cfg(unix)]
+#[test]
+fn dlopen_forgeax_modeling_ext_executes_fxm1_and_parallel_zero_copy() {
+    use std::ffi::{c_char, c_void, CStr, CString};
+    use std::path::PathBuf;
+
+    use forgeax_modeling_ext::{ForgeaxExtDescriptor, ForgeaxExtFreeFn, FORGEAX_EXT_ABI_VERSION};
+    use forgeax_modeling_kernel_protocol::wire::*;
+
+    const RTLD_NOW: i32 = 2;
+    extern "C" {
+        fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlerror() -> *const c_char;
+    }
+
+    // Locate the cdylib built next to this integration test binary in target/<profile>/.
+    let exe = std::env::current_exe().expect("current_exe");
+    let target_profile_dir: PathBuf = exe
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("target/<profile> dir")
+        .to_path_buf();
+    let dylib_name = if cfg!(target_os = "macos") {
+        "libforgeax_modeling_ext.dylib"
+    } else {
+        "libforgeax_modeling_ext.so"
+    };
+    let dylib_path = target_profile_dir.join(dylib_name);
+    assert!(
+        dylib_path.exists(),
+        "expected compiled cdylib at {}; build crate lib first",
+        dylib_path.display()
+    );
+
+    let cpath = CString::new(dylib_path.to_str().unwrap()).unwrap();
+    let handle = unsafe { dlopen(cpath.as_ptr(), RTLD_NOW) };
+    assert!(!handle.is_null(), "dlopen failed: {:?}", unsafe {
+        let e = dlerror();
+        if e.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(e).to_string_lossy().into_owned()
+        }
+    });
+
+    let sym = unsafe { dlsym(handle, CString::new("forgeax_ext_init").unwrap().as_ptr()) };
+    assert!(!sym.is_null(), "missing exported forgeax_ext_init symbol");
+
+    type InitFn = unsafe extern "C" fn() -> *const ForgeaxExtDescriptor;
+    let init_fn: InitFn = unsafe { std::mem::transmute(sym) };
+    let desc = unsafe { &*init_fn() };
+    assert_eq!(desc.abi_version, FORGEAX_EXT_ABI_VERSION);
+    assert_eq!(
+        unsafe { CStr::from_ptr(desc.name) }.to_str().unwrap(),
+        "forgeax.modeling"
+    );
+    let invoke = desc.invoke.expect("invoke callback");
+
+    let call = |method: &str, input: &[u8]| -> Vec<u8> {
+        let mut out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        let mut out_free: Option<ForgeaxExtFreeFn> = None;
+        let mut out_ctx: *mut c_void = std::ptr::null_mut();
+        let mut err = [0i8; 512];
+        let rc = unsafe {
+            invoke(
+                method.as_ptr() as *const c_char,
+                method.len(),
+                if input.is_empty() {
+                    std::ptr::null()
+                } else {
+                    input.as_ptr()
+                },
+                input.len(),
+                &mut out_ptr,
+                &mut out_len,
+                &mut out_free,
+                &mut out_ctx,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(rc, 0, "invoke({method}) failed: {:?}", unsafe {
+            CStr::from_ptr(err.as_ptr()).to_string_lossy()
+        });
+        let data = if out_ptr.is_null() || out_len == 0 {
+            Vec::new()
+        } else {
+            let v = unsafe { std::slice::from_raw_parts(out_ptr, out_len) }.to_vec();
+            let free_fn = out_free.expect("non-empty native ext output must provide out_free");
+            unsafe { free_fn(out_ptr, out_len, out_ctx) };
+            v
+        };
+        data
+    };
+
+    // 1. Check info
+    let info_json = String::from_utf8(call("info", &[])).unwrap();
+    assert!(info_json.contains("\"protocol\":\"FXM1\""));
+    assert!(info_json.contains("\"parallel\":true"));
+
+    // 2. Execute an ephemeral FXM1 batch producing FMEX + FXEM
+    let mut batch = BinWriter::with_capacity(256);
+    batch.push_u32(FXM1_MAGIC);
+    batch.push_u32(FXM1_VERSION);
+    batch.push_u64(0);
+    batch.push_u32(4);
+
+    // OP_BOX
+    let mut bp = BinWriter::with_capacity(96);
+    for v in [1.0f64, 0.8, 0.6] {
+        bp.push_bytes(&v.to_le_bytes());
+    }
+    for s in [1u32, 1, 1] {
+        bp.push_u32(s);
+    }
+    for c in [0.0f64, 0.0, 0.0] {
+        bp.push_bytes(&c.to_le_bytes());
+    }
+    bp.push_u32(4);
+    bp.push_bytes(b"body");
+    bp.push_u32(0);
+    let bp = bp.finish();
+    batch.push_bytes(&OP_BOX.to_le_bytes());
+    batch.push_bytes(&0u16.to_le_bytes());
+    batch.push_u32(bp.len() as u32);
+    batch.push_bytes(&bp);
+
+    // OP_SUBDIVIDE (levels=2 -> 96 faces)
+    let mut sp = BinWriter::with_capacity(32);
+    sp.push_u32(2);
+    sp.push_bytes(&[0u8, 0u8]);
+    sp.push_bytes(&0.0f64.to_le_bytes());
+    sp.push_u32(100_000);
+    let sp = sp.finish();
+    batch.push_bytes(&OP_SUBDIVIDE.to_le_bytes());
+    batch.push_bytes(&0u16.to_le_bytes());
+    batch.push_u32(sp.len() as u32);
+    batch.push_bytes(&sp);
+
+    // OP_UV_AUTO
+    let mut up = BinWriter::with_capacity(32);
+    up.push_bytes(&45.0f64.to_le_bytes());
+    up.push_bytes(&[1u8]);
+    up.push_u32(512);
+    up.push_bytes(&2.0f64.to_le_bytes());
+    up.push_bytes(&[1u8, 0u8]);
+    let up = up.finish();
+    batch.push_bytes(&OP_UV_AUTO.to_le_bytes());
+    batch.push_bytes(&0u16.to_le_bytes());
+    batch.push_u32(up.len() as u32);
+    batch.push_bytes(&up);
+
+    // OP_EXPORT_FMEX
+    let ej = br#"{"key":"dlopen-prop","normals":{"mode":"weighted"}}"#;
+    batch.push_bytes(&OP_EXPORT_FMEX.to_le_bytes());
+    batch.push_bytes(&0u16.to_le_bytes());
+    batch.push_u32(ej.len() as u32);
+    batch.push_bytes(ej);
+
+    let batch_bytes = batch.finish();
+    let rec = call("fxm1.exec", &batch_bytes);
+    let mut r = BinReader::new(&rec);
+    assert_eq!(r.read_u32().unwrap(), FXR1_MAGIC);
+    assert_eq!(r.read_u32().unwrap(), FXM1_VERSION);
+    assert_eq!(r.read_u64().unwrap(), 0);
+    assert_eq!(r.read_u32().unwrap(), 96);
+
+    // 3. Execute parallel FXP1 envelope with 8 props
+    let mut env = BinWriter::with_capacity(batch_bytes.len() * 8 + 64);
+    env.push_u32(FXP1_MAGIC);
+    env.push_u32(FXM1_VERSION);
+    env.push_u32(8);
+    for _ in 0..8 {
+        env.push_u32(batch_bytes.len() as u32);
+        env.push_bytes(&batch_bytes);
+    }
+    let par = call("fxm1.exec_parallel", &env.finish());
+    let mut pr = BinReader::new(&par);
+    assert_eq!(pr.read_u32().unwrap(), FXP1_MAGIC);
+    assert_eq!(pr.read_u32().unwrap(), FXM1_VERSION);
+    assert_eq!(pr.read_u32().unwrap(), 8);
+    for _ in 0..8 {
+        assert_eq!(pr.read_blob().unwrap(), rec.as_slice());
+    }
+
+    if let Some(unload) = desc.on_unload {
+        unsafe { unload() };
+    }
+}

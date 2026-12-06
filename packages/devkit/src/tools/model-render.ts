@@ -36,7 +36,7 @@ import {
   MeshRenderer,
   Skylight,
 } from '@forgeax/engine-render';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { Transform } from '@forgeax/engine-scene';
 import type { ArtifactRef, JsonValue, ToolExecutionContext } from '@forgeax/engine-tool-runtime';
 import {
@@ -363,7 +363,7 @@ function sheetLayout(
 }
 
 type Renderer = Extract<
-  Awaited<ReturnType<typeof constructRuntimeRendererHost>>,
+  Awaited<ReturnType<typeof createKernelCompatRenderer>>,
   { ok: true }
 >['value']['renderer'];
 
@@ -666,29 +666,28 @@ async function renderStates(
   const target = offscreenTarget(width, height);
   // The Renderer asks the explicit GPU for its adapter; keep the info of that very request.
   let adapterInfo: Partial<GPUAdapterInfo> | undefined;
-  const host = await constructRuntimeRendererHost(
-    target.canvas,
-    {
-      rhi: {
-        ...rhi,
-        requestAdapter: (options?: Parameters<typeof requestAdapterFrom>[1]) =>
-          requestAdapterFrom(
-            {
-              requestAdapter: async (opts: unknown) => {
-                const adapter = await gpu.requestAdapter(opts as GPURequestAdapterOptions);
-                adapterInfo = adapter?.info;
-                return adapter;
-              },
-            } as never,
-            options,
-          ),
-      },
+  const host = await createKernelCompatRenderer(target.canvas as never, {
+    width,
+    height,
+    rhi: {
+      ...rhi,
+      requestAdapter: (options?: Parameters<typeof requestAdapterFrom>[1]) =>
+        requestAdapterFrom(
+          {
+            requestAdapter: async (opts: unknown) => {
+              const adapter = await gpu.requestAdapter(opts as GPURequestAdapterOptions);
+              adapterInfo = adapter?.info;
+              return adapter;
+            },
+          } as never,
+          options,
+        ),
     } as never,
-    {
+    bundler: {
       shaderManifestUrl: 'forgeax-model-render:/shaders/manifest.json',
       readShaderManifest: async () => JSON.stringify(await buildEngineShaderTemplateManifest()),
     },
-  );
+  });
   if (!host.ok) {
     await target.destroy();
     return fail(

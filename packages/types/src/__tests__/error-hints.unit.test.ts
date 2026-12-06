@@ -6,12 +6,7 @@
 
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import type { ImportErrorDetail, PackErrorCode } from '../index';
-import {
-  ASSET_EVIDENCE_ERROR_HINTS,
-  ASSET_STAGE_ERROR_HINTS,
-  ImportError,
-  PACK_ERROR_HINTS,
-} from '../index';
+import { ASSET_EVIDENCE_ERROR_HINTS, ImportError, PACK_ERROR_HINTS } from '../index';
 
 describe('PackErrorCode member count = 14', () => {
   it('PACK_ERROR_HINTS has exactly 14 keys', () => {
@@ -102,22 +97,5 @@ describe('ImportErrorDetail load-vs-conversion layering (feat-20260629 D-5 / w10
       | 'invalid-source-overrides'
       | 'invalid-source-override-payload'
     >();
-  });
-});
-
-describe('asset authoring stage error hints', () => {
-  it('publishes one recovery hint for each stage code', () => {
-    expect(Object.keys(ASSET_STAGE_ERROR_HINTS)).toEqual([
-      'author-validation-failed',
-      'external-declaration-invalid',
-      'import-failed',
-      'native-cook-failed',
-      'ddc-validation-failed',
-      'runtime-parse-failed',
-      'editor-capability-unavailable',
-    ]);
-    for (const hint of Object.values(ASSET_STAGE_ERROR_HINTS)) {
-      expect(hint).toContain('recovery');
-    }
   });
 });

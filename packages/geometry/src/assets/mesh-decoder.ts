@@ -18,7 +18,7 @@ import {
 import { interleavedMesh } from '../mesh-storage';
 import { decodeMeshBinary, normalizeMeshPayload } from './mesh-binary';
 
-export const meshAssetKind: AssetKind<MeshAsset, 'mesh'> = {
+const meshAssetKind: AssetKind<MeshAsset, 'mesh'> = {
   kind: 'mesh',
 } as AssetKind<MeshAsset, 'mesh'>;
 

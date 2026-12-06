@@ -9,8 +9,7 @@ const bootstrapUrl = new URL(
       );
 const created = await createApp(
   canvas,
-  {
-    ...(import.meta.env.DEV && runtimeBinding ? { assetRuntimeBinding: runtimeBinding } : {}),
+  { ...(import.meta.env.DEV && runtimeBinding ? { assetRuntimeBinding: runtimeBinding } : {}),
     execution: {
       workers: { engine: true, render: false, kernels: false },
       bootstrap: bootstrapUrl,

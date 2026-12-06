@@ -15,15 +15,9 @@ import {
 } from '@forgeax/engine-types';
 import type { WaterSystem, WaterViewState } from '@forgeax/engine-water';
 import { WATER_SYSTEM_RESOURCE, waterBodyOwnerKey } from '@forgeax/engine-water';
+import { cameraNearPlaneCornerDistanceM } from '../camera-projection-matrix';
 import { type RenderError, RenderFeatureStageFailedError } from '../errors/render';
-import { COPY_PROGRAM, COPY_SOURCE } from '../features/material-scene-copy';
-import type {
-  RenderFeaturePlan,
-  RenderFeaturePlanContext,
-  RenderFeatureWork,
-} from '../features/plan';
 import { captureFeatureSourceAssetVersion } from '../features/source';
-import { POST_PROCESS_OUTPUT_DEPTH } from '../features/targets';
 import type { RenderFeature, RenderFeatureExtractContext } from '../features/types';
 import { materialProgramInputs, waterProgramEntryPoints } from '../material-program-inputs';
 import { materialProgramSelectionsForMaterial } from '../material-program-selection';
@@ -35,7 +29,6 @@ import {
   materialSourceReferences,
 } from '../material-source';
 import { worldRenderResources } from '../publication/resource-scope';
-import { cameraNearPlaneCornerDistanceM } from '../record/helpers';
 import {
   requireWaterBodyBakedSources,
   waterMaterialEntryPointReferences,
@@ -456,193 +449,14 @@ export function createWaterUnderwaterFeature(): RenderFeature<UnderwaterFeatureF
     identity: WATER_UNDERWATER_FEATURE_IDENTITY,
     inactiveSourceData: INACTIVE_UNDERWATER_FRAME,
     placement: 'after-tonemap' as const,
-    requiredFullscreenPostProcesses: [{ identity: COPY_PROGRAM, source: COPY_SOURCE }],
     extract: (context: RenderFeatureExtractContext) =>
       extractUnderwater(context, retainedViews, retainedMaterials),
     requiresPreparation: (data: UnderwaterFeatureFrame) =>
       data.views.some(
         ({ waterView }) => waterView.kind === 'available' && waterView.state.visualPpActive,
       ),
+    plan: () => ok({ work: [] }),
     assetDependencies: (data: UnderwaterFeatureFrame) =>
       data.views.flatMap((view) => (view.material === undefined ? [] : [view.material.handle])),
-    plan: (
-      data: UnderwaterFeatureFrame,
-      context: RenderFeaturePlanContext,
-    ): Result<RenderFeaturePlan, RenderError> => {
-      const work: RenderFeatureWork[] = [];
-      for (const selected of data.views) {
-        const material = selected.material;
-        if (material === undefined) {
-          if (selected.waterView.kind === 'available' && selected.waterView.state.visualPpActive)
-            return err(
-              failure(
-                'the selected visual underwater PostProcess material is available',
-                {
-                  reason: 'selected-post-process-unavailable',
-                  view: selected.view,
-                  guid: selected.waterView.state.postProcess?.materialGuid,
-                },
-                'plan',
-              ),
-            );
-          work.push({
-            scope: { view: selected.view },
-            waterView: selected.waterView,
-            resources: [],
-            passes: [],
-          });
-          continue;
-        }
-        const view = context.views.find((entry) => entry.identity === material.view);
-        const color = view?.targets.find((target) => target.name === 'color');
-        const depth = view?.targets.find((target) => target.name === POST_PROCESS_OUTPUT_DEPTH);
-        const width = view?.frame.extent?.outputWidth ?? view?.frame.width;
-        const height = view?.frame.extent?.outputHeight ?? view?.frame.height;
-        if (
-          color?.format !== 'rgba16float' ||
-          color.sampleCount !== 1 ||
-          depth?.sampleCount !== 1 ||
-          width === undefined ||
-          height === undefined
-        )
-          return err(
-            failure(
-              'single-sample after-tonemap color and real scene depth',
-              {
-                reason: 'post-process-targets-unavailable',
-                view: material.view,
-              },
-              'plan',
-            ),
-          );
-        const fullscreenDraw = (program: string, bindings: readonly string[]) => ({
-          program,
-          bindings,
-          vertexData: [],
-          vertexLayout: 'none' as const,
-          draw: { kind: 'draw' as const, vertexCount: 3, instanceCount: 1 },
-        });
-        work.push({
-          scope: { view: material.view },
-          waterView: selected.waterView,
-          resources: [
-            {
-              kind: 'graph-texture',
-              name: 'underwater-scene',
-              allocationKey: 'underwater-scene',
-              descriptor: {
-                format: color.format,
-                size: { width, height, depthOrArrayLayers: 1 },
-                sampleCount: 1,
-              },
-            },
-            {
-              kind: 'buffer',
-              name: 'underwater-selection',
-              size: 16,
-              usage: ['uniform'],
-              data: material.selection,
-            },
-            {
-              kind: 'fullscreen-program',
-              name: COPY_PROGRAM,
-              source: COPY_SOURCE,
-              reads: ['input'],
-            },
-            {
-              kind: 'graphics-program',
-              name: 'underwater-copy-pipeline',
-              program: {
-                shader: COPY_PROGRAM,
-                preparePipelines: true,
-                vertexLayout: 'none',
-                colorFormats: [color.format],
-                sampleCount: 1,
-              },
-            },
-            {
-              kind: 'graphics-bindings',
-              name: 'underwater-copy-bindings',
-              program: 'underwater-copy-pipeline',
-              values: { group: 1, fullscreen: true, shader: COPY_PROGRAM, input: 'color' },
-              logicalTargets: { input: 'color' },
-            },
-            {
-              kind: 'graphics-program',
-              name: 'underwater-material-pipeline',
-              program: {
-                shader: material.shader,
-                preparePipelines: true,
-                vertexLayout: 'none',
-                colorFormats: [color.format],
-                sampleCount: 1,
-              },
-            },
-            {
-              kind: 'graphics-bindings',
-              name: 'underwater-view',
-              program: 'underwater-material-pipeline',
-              values: {
-                group: 0,
-                postProcess: true,
-                sceneColor: 'underwater-scene',
-                sceneDepth: depth.name,
-                passInputBuffer: 'underwater-selection',
-                uniformBuffers: ['underwater-selection'],
-              },
-              logicalTargets: { sceneColor: 'underwater-scene', sceneDepth: depth.name },
-            },
-            {
-              kind: 'graphics-bindings',
-              name: 'underwater-parameters',
-              program: 'underwater-material-pipeline',
-              values: {
-                group: 1,
-                material: {
-                  world: material.world,
-                  handle: material.handle,
-                  revision: material.revision,
-                  sourceAssets: material.sourceAssets,
-                },
-              },
-            },
-            ...(material.waterMaterial === undefined
-              ? []
-              : [
-                  {
-                    kind: 'graphics-bindings' as const,
-                    name: 'underwater-water-frame',
-                    program: 'underwater-material-pipeline',
-                    values: { group: 2, waterMaterial: material.waterMaterial },
-                  },
-                ]),
-          ],
-          passes: [
-            {
-              kind: 'raster',
-              name: 'underwater-scene-copy',
-              colorAttachments: [{ target: 'underwater-scene', loadOp: 'clear', storeOp: 'store' }],
-              sampledTargets: ['color'],
-              draws: [fullscreenDraw('underwater-copy-pipeline', ['underwater-copy-bindings'])],
-            },
-            {
-              kind: 'raster',
-              name: 'underwater-cooked-post-process',
-              colorAttachments: [{ target: 'color', loadOp: 'load', storeOp: 'store' }],
-              sampledTargets: ['underwater-scene', depth.name],
-              sceneDepth: 'before-pass',
-              draws: [
-                fullscreenDraw('underwater-material-pipeline', [
-                  'underwater-view',
-                  'underwater-parameters',
-                  ...(material.waterMaterial === undefined ? [] : ['underwater-water-frame']),
-                ]),
-              ],
-            },
-          ],
-        });
-      }
-      return ok({ work });
-    },
   });
 }

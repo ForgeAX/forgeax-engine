@@ -11,13 +11,21 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs"
     },
+    "./internal/asset-publication": {
+      "types": "./dist/asset-publication.d.ts",
+      "import": "./dist/asset-publication.mjs"
+    },
+    "./internal/backend-selection": {
+      "types": "./dist/internal-backend-selection.d.ts",
+      "import": "./dist/internal-backend-selection.mjs"
+    },
     "./internal/dev-import-transport": {
       "types": "./dist/dev-import-transport.d.ts",
       "import": "./dist/dev-import-transport.mjs"
     },
     "./internal/renderer-host": {
-      "types": "./dist/renderer-host.d.ts",
-      "import": "./dist/renderer-host.mjs"
+      "types": "./dist/internal-renderer-host-shim.d.ts",
+      "import": "./dist/internal-renderer-host-shim.mjs"
     },
     "./internal/shader-publication": {
       "types": "./dist/shader-publication.d.ts",
@@ -64,7 +72,6 @@
     "@forgeax/engine-pack": "workspace:^",
     "@forgeax/engine-profiler": "workspace:*",
     "@forgeax/engine-render": "workspace:*",
-    "@forgeax/engine-render-graph": "workspace:*",
     "@forgeax/engine-rhi": "workspace:*",
     "@forgeax/engine-rhi-null": "workspace:*",
     "@forgeax/engine-rhi-webgpu": "workspace:*",

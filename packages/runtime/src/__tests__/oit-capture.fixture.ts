@@ -9,7 +9,7 @@ import {
   type V7Tape,
 } from '@forgeax/engine-rhi-debug';
 import { assert, expect } from 'vitest';
-import { oitAccumulation } from '../../../render/src/oit/weight';
+import { oitAccumulation } from '../../../render/src/__tests__/oit-reference.fixture';
 import { observeReplaySubmissions } from './native-replay-work.fixture';
 import {
   OIT_PROBES,

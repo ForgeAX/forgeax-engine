@@ -87,10 +87,6 @@ function jsonValue(value: unknown): unknown {
   return value;
 }
 
-export function isValidLodCoverage(value: unknown, previous: number): value is number {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0 && value < previous;
-}
-
 export function isValidLodHysteresis(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value < 1;
 }

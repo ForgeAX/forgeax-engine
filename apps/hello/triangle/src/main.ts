@@ -41,10 +41,8 @@ import { mat4, quat, vec3 } from '@forgeax/engine-math';
 
 import { Transform } from '@forgeax/engine-scene';
 
-import { Camera, DirectionalLight, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
-import { perspective } from '@forgeax/engine-render';
-import { EngineEnvironmentError } from '@forgeax/engine-runtime';
+import { Camera, DirectionalLight, MeshFilter, MeshRenderer, perspective } from '@forgeax/engine-render';
+import { createKernelCompatRenderer, EngineEnvironmentError } from '@forgeax/engine-runtime';
 
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import brdfSrc from './shaders/brdf.wgsl?raw';
@@ -126,7 +124,7 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
   // manifest URL string literals). The adapter is orthogonal to the D-S1
   // raw-device escape hatch demonstrated below: it only supplies the shader
   // manifest URL plumbing.
-  const constructed = await constructRuntimeRendererHost(target, {}, forgeaxBundlerAdapter());
+  const constructed = await createKernelCompatRenderer(target, { bundler: forgeaxBundlerAdapter() });
   if (!constructed.ok) throw constructed.error;
   const renderer = constructed.value.renderer;
   const assets = constructed.value.assets;

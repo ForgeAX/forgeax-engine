@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import {
   appendFileSync,
+  copyFileSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -9,7 +10,7 @@ import {
   rmSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { prepareBrowserGlueAsset } from '../../packages/wgpu-wasm/scripts/prepare-browser-glue.mjs';
 import { verifyProvenance } from '../../packages/wgpu-wasm/scripts/provenance.mjs';
@@ -21,6 +22,49 @@ import {
 
 export const coreBaseShaderDirectory =
   'packages/vite-plugin-shader/dist/engine-inputs/ci/base-ssao';
+const renderKernelWasmName = 'forgeax_render_kernel_wasm_bg.wasm';
+const renderKernelDistWasm = `packages/render-kernel/dist/${renderKernelWasmName}`;
+const renderKernelSourceWasm = `packages/render-kernel/wasm/${renderKernelWasmName}`;
+
+export function restoreCoreModelingKernelWasm(root, extracted) {
+  const sourceDist = join(extracted, 'packages/modeling-kernel-wasm/dist');
+  if (
+    !existsSync(join(sourceDist, 'modeling_kernel.wasm')) ||
+    !existsSync(join(sourceDist, 'provenance.json'))
+  ) {
+    return false;
+  }
+  execFileSync(
+    process.execPath,
+    [
+      join(root, 'packages/modeling-kernel-wasm/scripts/ensure-dist-wasm.mjs'),
+      '--from-core-dist',
+      sourceDist,
+    ],
+    { cwd: root, stdio: 'inherit' },
+  );
+  return true;
+}
+
+export function restoreCoreRenderKernelWasm(root, extracted, { required = false } = {}) {
+  const candidates = [
+    join(extracted, renderKernelDistWasm),
+    join(extracted, renderKernelSourceWasm),
+  ];
+  const source = candidates.find((candidate) => existsSync(candidate));
+  if (source === undefined) {
+    if (required) {
+      throw new Error(`core artifact is missing ${renderKernelDistWasm}`);
+    }
+    return false;
+  }
+  for (const relativeTarget of [renderKernelSourceWasm, renderKernelDistWasm]) {
+    const target = join(root, relativeTarget);
+    mkdirSync(dirname(target), { recursive: true });
+    copyFileSync(source, target);
+  }
+  return true;
+}
 
 export function assertCoreSource(root, extracted, { sourceRevision } = {}) {
   if (sourceRevision !== undefined && !/^[a-f0-9]{40}$/.test(sourceRevision))
@@ -62,6 +106,7 @@ export async function restoreCoreCompiler(root, extracted) {
     join(target, 'wgpu_wasm.js'),
     join(root, 'packages/wgpu-wasm/dist/wgpu_wasm_glue.bytes'),
   );
+  restoreCoreRenderKernelWasm(root, extracted);
 }
 
 export function restoreCoreBaseShader(root, extracted) {
@@ -126,6 +171,8 @@ async function main() {
     const prepareCompiler = process.argv.includes('--prepare-compiler');
     if (compilerOnly || prepareCompiler) await restoreCoreCompiler(root, staging);
     if (prepareCompiler || process.argv.includes('--build-packages')) {
+      restoreCoreRenderKernelWasm(root, staging, { required: true });
+      restoreCoreModelingKernelWasm(root, staging);
       execFileSync(
         process.execPath,
         [
@@ -136,6 +183,9 @@ async function main() {
         ],
         { cwd: root, stdio: 'inherit' },
       );
+      if (!existsSync(join(root, renderKernelDistWasm))) {
+        throw new Error(`package build did not materialize ${renderKernelDistWasm}`);
+      }
     }
     if (!compilerOnly) restoreCoreBaseShader(root, staging);
     if (retainSdkCore) {

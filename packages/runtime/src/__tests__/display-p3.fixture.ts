@@ -22,10 +22,11 @@ import {
 } from '@forgeax/engine-rhi-debug';
 import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { STANDARD_OUTPUT_V2_PARAMS_LAYOUT, TONEMAP_PARAMS_LAYOUT } from '@forgeax/engine-shader';
+import { TONEMAP_PARAMS_LAYOUT } from '@forgeax/engine-shader';
 import { expect } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
+import { STANDARD_OUTPUT_V2_PARAMS_LAYOUT } from '../../../shader/src/__tests__/standard-output-layout.fixture';
 import { compactTape } from './compact-tape.fixture';
 import { testAssets } from './helpers/runtime-assets';
 import { describeReplayWork } from './replay-inspections.fixture';
@@ -425,7 +426,7 @@ export async function captureDisplayP3(
       }
       if (output === undefined) throw new Error('no Output Transform work in tape');
       const inspected = output.inspected;
-      const { native, byteSize, binding } = outputParameterBinding(inspected);
+      const { format: paramFormat, byteSize, binding } = outputParameterBinding(inspected);
       if (binding?.resourceId == null) throw new Error('output parameter binding missing');
       const offset = (binding.bufferOffset ?? 0) + (binding.dynamicOffset ?? 0);
       const reads = (
@@ -440,7 +441,7 @@ export async function captureDisplayP3(
       ).unwrap();
       const [uniform, replayed] = reads.map((result) => result.unwrap());
       if (!uniform || !replayed) throw new Error('missing Display P3 readback');
-      const params = decodeOutputParameters(uniform.bytes, native);
+      const params = decodeOutputParameters(uniform.bytes, paramFormat);
       expect(params.outputGamut).toBe(1);
       const bytesPerRow = replayed.bytes.byteLength / DISPLAY_P3_SIZE;
       const replayRgba = toRgba(replayed.bytes, bytesPerRow, replayed.format);
@@ -476,7 +477,20 @@ export async function captureDisplayP3(
   }
 }
 
+type OutputParamFormat = 'kernel' | 'native' | 'legacy';
+
 function outputParameterBinding(inspected: WorkInspection) {
+  const kernel =
+    inspected.pipeline?.shaders.some(
+      (shader) => shader.stage === 'fragment' && shader.source?.includes('struct OutputUniform'),
+    ) === true;
+  if (kernel) {
+    return {
+      format: 'kernel' as OutputParamFormat,
+      byteSize: 28 * 4,
+      binding: inspected.bindings?.find((entry) => entry.groupIndex === 0 && entry.binding === 2),
+    };
+  }
   const native =
     inspected.pipeline?.shaders.some(
       (shader) => shader.stage === 'fragment' && shader.source?.includes('StandardOutputV2Params'),
@@ -487,11 +501,21 @@ function outputParameterBinding(inspected: WorkInspection) {
   const binding = inspected.bindings?.find(
     (entry) => entry.groupIndex === (native ? 0 : 1) && entry.binding === 2,
   );
-  return { native, byteSize, binding };
+  return { format: (native ? 'native' : 'legacy') as OutputParamFormat, byteSize, binding };
 }
 
-function decodeOutputParameters(bytes: Uint8Array, native: boolean) {
+function decodeOutputParameters(bytes: Uint8Array, format: OutputParamFormat) {
   const view = new DataView(bytes.buffer, bytes.byteOffset);
+  if (format === 'kernel') {
+    return {
+      exposure: view.getFloat32(3 * 4, true),
+      whitePoint: 1,
+      mode: Math.round(view.getFloat32(0, true)),
+      ditherEnabled: 0,
+      outputGamut: Math.round(view.getFloat32(22 * 4, true)),
+    };
+  }
+  const native = format === 'native';
   return {
     exposure: view.getFloat32(native ? 4 : 0, true),
     whitePoint: view.getFloat32(native ? 8 : 4, true),

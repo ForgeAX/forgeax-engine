@@ -347,13 +347,16 @@ publicPackages.push({
 publicPackages.sort((a, b) => a.name.localeCompare(b.name));
 
 const wasmPackageConfig = new Map(
-  SDK_SOURCE_WASM.map(({ package: packageName, files, postinstallScripts }) => [
-    packageName,
-    {
-      postinstallScripts: postinstallScripts ?? ['scripts/ensure-wasm.mjs'],
-      wasmFiles: files.map((file) => `pkg/${file}`),
-    },
-  ]),
+  SDK_SOURCE_WASM.map(({ package: packageName, root: entryRoot, files, postinstallScripts }) => {
+    const packageSubdir = entryRoot.split('/').slice(2).join('/');
+    return [
+      packageName,
+      {
+        postinstallScripts: postinstallScripts ?? ['scripts/ensure-wasm.mjs'],
+        wasmFiles: files.map((file) => `${packageSubdir}/${file}`),
+      },
+    ];
+  }),
 );
 
 // wasm-pack emits pkg/.gitignore; npm pack applies nested ignores even when

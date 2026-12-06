@@ -6,8 +6,28 @@ import type {
   RhiRenderPassEncoder,
 } from '@forgeax/engine-rhi';
 import { bglTex, bgView, createFullscreenRenderPipeline, STAGE_F } from '../assembly/bgl-helpers';
-import type { RenderSystemInternals } from '../record/render-context';
 import type { RenderTargetPhysical } from './physical';
+
+type RenderSystemInternals = Readonly<{
+  readonly shaderModuleFactory?: (
+    device: RhiDevice,
+    desc: { readonly label?: string; readonly code: string },
+  ) => Promise<
+    import('@forgeax/engine-rhi').Result<
+      import('@forgeax/engine-rhi').ShaderModule,
+      import('@forgeax/engine-rhi').RhiError
+    >
+  >;
+  readonly immediateShaderModuleFactory?: {
+    createShaderModule(desc: {
+      readonly label?: string;
+      readonly code: string;
+    }): import('@forgeax/engine-rhi').Result<
+      import('@forgeax/engine-rhi').ShaderModule,
+      import('@forgeax/engine-rhi').RhiError
+    >;
+  };
+}>;
 
 /**
  * A multisampled target's sampled depth: sample 0 of each pixel, written into a

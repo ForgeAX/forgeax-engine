@@ -123,6 +123,7 @@ test('SDK source contract keeps the source root and prebuilt WASM closure explic
       '@forgeax/engine-fbx',
       '@forgeax/engine-codec',
       '@forgeax/modeling-kernel-wasm',
+      '@forgeax/engine-render-kernel',
     ],
   );
   assert.equal(

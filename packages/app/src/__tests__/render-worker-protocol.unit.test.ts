@@ -38,46 +38,53 @@ const mocks = vi.hoisted(() => ({
   turn: vi.fn(),
   listener: undefined as ((event: RendererEvent) => void) | undefined,
 }));
-vi.mock('@forgeax/engine-runtime/internal/renderer-host', () => ({
-  constructRuntimeRendererHost: (...args: unknown[]) => {
+function mockConstructedRenderHost() {
+  return {
+    ok: true,
+    value: {
+      featureHost: {
+        installRenderFeature: mocks.installFeature,
+        uninstallRenderFeature: mocks.uninstallFeature,
+      },
+      assets: {},
+      debugDrawHost: undefined,
+      initialization: Promise.resolve({ ok: true, value: undefined }),
+      renderer: {
+        draw: mocks.draw,
+        drawScheduled: mocks.scheduled,
+        observe: mocks.observe,
+        observeGeometry: mocks.geometry,
+        bounds: mocks.bounds,
+        dispose: mocks.dispose,
+        subscribe: mocks.subscribe,
+        state: mocks.state,
+        inspect: mocks.inspect,
+        setProfile: mocks.setProfile,
+        preparePublishedMeshResidency: mocks.prepareMesh,
+      },
+    },
+  };
+}
+vi.mock('@forgeax/engine-runtime', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@forgeax/engine-runtime')>()),
+  createKernelCompatRenderer: (...args: unknown[]) => {
     mocks.construct(...args);
-    mocks.onFrameBoundary = (
-      args[1] as { readonly rhiInstrumentation?: { readonly onFrameBoundary?: () => void } }
-    ).rhiInstrumentation?.onFrameBoundary;
+    const opts = args[1] as
+      | { readonly rhiInstrumentation?: { readonly onFrameBoundary?: () => void } }
+      | undefined;
+    mocks.onFrameBoundary = opts?.rhiInstrumentation?.onFrameBoundary;
     if (mocks.admittedBackend !== undefined) {
-      const options = args[2] as {
-        readonly onDeviceAdmitted?: (device: unknown) => void;
-      };
-      options.onDeviceAdmitted?.({
-        caps: { backendKind: mocks.admittedBackend, storageBuffer: true },
+      mocks.inspect.mockReturnValue({
+        state: 'alive',
+        frame: { frameId: 0, deviceGeneration: 7 },
+        capabilities: { backendKind: mocks.admittedBackend, storageBuffer: true },
         limits: { maxSampledTexturesPerShaderStage: 32 },
       });
     }
-    return Promise.resolve({
-      ok: true,
-      value: {
-        featureHost: {
-          installRenderFeature: mocks.installFeature,
-          uninstallRenderFeature: mocks.uninstallFeature,
-        },
-        renderer: {
-          draw: mocks.draw,
-          drawScheduled: mocks.scheduled,
-          observe: mocks.observe,
-          observeGeometry: mocks.geometry,
-          bounds: mocks.bounds,
-          dispose: mocks.dispose,
-          subscribe: mocks.subscribe,
-          state: mocks.state,
-          inspect: mocks.inspect,
-          setProfile: mocks.setProfile,
-          preparePublishedMeshResidency: mocks.prepareMesh,
-        },
-      },
-    });
+    return Promise.resolve(mockConstructedRenderHost());
   },
 }));
-vi.mock('../internal/worker-rhi-capture', () => ({
+vi.mock('../internal/recordable-rhi', () => ({
   attachWorkerRhiRecorder: () => mocks.attachment,
 }));
 vi.mock('../execution/bootstrap-entry', () => ({

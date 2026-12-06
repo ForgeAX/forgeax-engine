@@ -4,19 +4,31 @@
  * extract/record dependency graph.
  */
 
-import type { RenderGraphResourceAllocationInspection } from '@forgeax/engine-render-graph';
 import type { MaterialSurfacePassKind } from '@forgeax/engine-types';
 import { type BarrelDistortionMapping, freezeBarrelDistortionMapping } from './barrel-distortion';
 import type { DirectionalShadowFilterLabel } from './components/directional-shadow-filter';
-import type {
-  GpuDrivenPreparationErrorCode,
-  GpuDrivenPreparationErrorDetail,
-} from './errors/gpu-driven';
 import type { DepthOfFieldRequestFailure } from './features/depth-of-field/depth-of-field-params';
-import type { GBufferOrderDiagnosticInspection } from './gpu-driven/gbuffer-order-diagnostic';
-import type { ShadowCasterClassInspection } from './gpu-driven/shadow-caster-classes';
-import type { ShadowViewInspection } from './gpu-driven/shadow-views';
+import type { RenderGraphResourceAllocationInspection } from './graph-types';
+
+export type GBufferOrderDiagnosticInspection = Readonly<Record<string, unknown>>;
+
 import type { PointsLinesInspection } from './points-lines/inspection';
+
+export interface ShadowViewInspection {
+  readonly preparation?: Readonly<Record<string, unknown>>;
+  readonly shadowBundles?: Readonly<Record<string, unknown>>;
+  readonly identity: ShadowViewIdentity;
+  readonly cache: 'hit' | 'invalidated' | 'rebuilt';
+  readonly invalidationReason?: ShadowViewInvalidationReason;
+  readonly generation: number;
+  readonly sourceRevision: number;
+  readonly candidateCount: number;
+  readonly batchCount: number;
+  readonly resourceGeneration: number;
+  readonly graphGeneration: number;
+  readonly [key: string]: unknown;
+}
+
 import type { SsrAdmissionIdentity } from './ssr/admission';
 import type { SsrSpatialInspection } from './ssr/inspection';
 import type { SurfaceGpuIndirectParameters } from './surface/submission-observation';
@@ -282,7 +294,13 @@ export interface SharedFeatureGraphInspection {
 export interface RenderFeatureGraphInspection {
   readonly sharedFrame?: SharedFeatureGraphInspection;
   /** Initial candidate warm lookups only; final currentness rechecks do not inflate these totals. */
-  readonly candidatePipelines?: import('./record/candidate-pipeline-preparation').CandidatePipelinePreparationInspection;
+  readonly candidatePipelines?: {
+    readonly warmAttempts: number;
+    readonly warmReady: number;
+    readonly warmQueued: number;
+    readonly unavailableDemand: number;
+    readonly unsupportedGraph: number;
+  };
   /** Monotonic revision of the last completely validated feature plan set. */
   readonly planRevision: number;
   readonly signatureValidationCalls: number;
@@ -325,7 +343,16 @@ export interface RenderFeatureGraphInspection {
   readonly rejected: number;
   readonly abandoned: number;
   /** Separately compiled view-local work; Host signatures and preparation remain measured above. */
-  readonly transientViewGraphs?: import('./features/transient-view-graph').TransientViewGraphInspection;
+  readonly transientViewGraphs?: {
+    readonly selectedPlans: number;
+    readonly childBuilds: number;
+    readonly childBuildCpuMs: number;
+    readonly childCompiles: number;
+    readonly childCompileCpuMs: number;
+    readonly childFailures: number;
+    readonly commandFrames: number;
+    readonly commandPasses: number;
+  };
   readonly last: {
     readonly planSignature: string;
     readonly topologyKey: string | undefined;
@@ -497,13 +524,6 @@ export type GpuDrivenLaneReason =
  * owner and recovery machine-readable at the same boundary as the lane
  * decision; callers never need to parse an RhiError hint or shader name.
  */
-export interface GpuDrivenPreparationFailureInspection {
-  readonly code: GpuDrivenPreparationErrorCode;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: GpuDrivenPreparationErrorDetail;
-}
-
 /**
  * One bounded aggregate; never includes a per-draw/live renderer object.
  * Every count uses the same concrete `(drawItem, view-pass)` key unit. `drawCount`
@@ -523,8 +543,6 @@ export interface GpuDrivenLaneSummary {
   readonly totalDrawCount: number;
   readonly claimedDrawCount: number;
   readonly residualDrawCount: number;
-  /** First bounded producer failure for a blocked lane, when available. */
-  readonly failure?: GpuDrivenPreparationFailureInspection;
 }
 
 /**
@@ -585,8 +603,6 @@ export interface GpuDrivenProductionInspection
   readonly planRebuildCandidates: number;
   /** Existing shadow casters that switched between the static and dynamic layer this frame. */
   readonly shadowCasterFlips: number;
-  /** Classification attempts and population before per-view caster selection. */
-  readonly shadowCasterClassification: ShadowCasterClassInspection;
   /** Prepared GPU view candidate/batch counts and dirty regions; submit decisions use shadowRaster. */
   readonly shadowViews: readonly ShadowViewInspection[];
   /** Settled dynamic shadow casters waiting for the next static-layer promotion window. */
@@ -679,7 +695,7 @@ export interface DirectionalShadowInspectionError {
 /** Bounded, detached Directional shadow facts for AI-readable inspection. */
 export interface DirectionalShadowInspection {
   /** The Forward display receiver installed with the accepted graph. */
-  readonly forwardReceiver?: import('./pipeline/forward-shadow-admission').ForwardShadowInspection;
+  readonly forwardReceiver?: Readonly<Record<string, unknown>>;
   /** RenderCommit attempt identity, not GPU completion or a successful FrameReceipt. */
   readonly settlement?: {
     readonly scope: 'settled-view-record-attempt';
@@ -718,7 +734,7 @@ export interface ShadowViewIdentity {
   /** Optional point-light index when `index` identifies the cube face. */
   readonly face?: number;
   /** A distinct directional output for one opaque Terrain receiver instance. */
-  readonly terrainReceiver?: import('./terrain/shadow-family').TerrainShadowReceiver;
+  readonly terrainReceiver?: { readonly entityKey: number };
   /**
    * `'static'` names the retained layer holding only casters that have not
    * changed recently; the view itself (no layer) composes that layer with
@@ -813,7 +829,18 @@ export interface ShadowWorkloadPass extends ShadowViewDecisionBase {
   readonly indirectActual: 'unobserved';
   readonly bundleContents: 'unobserved';
   /** Historical readback with its own producer identity; never this pass's current work. */
-  readonly lastCullingObservation?: import('./gpu-driven/view-gpu').GpuDrivenCullingObservation;
+  readonly lastCullingObservation?: {
+    readonly producer: unknown;
+    readonly resourceGeneration: number;
+    readonly indirectBufferIdentity: number;
+    readonly planRevision: number;
+    readonly candidateCount: number;
+    readonly batchCount: number;
+    readonly visible: number;
+    readonly overflow: boolean;
+    readonly texelCulled: number;
+    readonly cameraCulled: number;
+  };
 }
 
 /** Frozen at successful submission, never reconstructed from latest inspection. */
@@ -947,7 +974,22 @@ export interface ReflectionFallbackInspection {
 }
 
 export interface ReflectionProbeInspection {
-  readonly pmremArrays?: import('./reflection/pmrem-array').PmremArrayPoolInspection;
+  readonly pmremArrays?: {
+    readonly activeBytes: number;
+    readonly migrationBytes: number;
+    readonly retiringBytes: number;
+    readonly scratchBytes: number;
+    readonly totalBytes: number;
+    readonly classes: readonly {
+      readonly key: string;
+      readonly size: number;
+      readonly capacity: number;
+      readonly leasedLayers: number;
+      readonly generation: number;
+      readonly pendingGrowth: boolean;
+    }[];
+    readonly admissionFailure?: 'byte-budget' | 'layer-limit' | 'native-resource-failed';
+  };
   readonly rawCaptureBytes?: number;
   readonly lastResourceAdmission?: 'ready' | 'waiting-for-retirement';
   readonly workBudgetPerFrame?: number;
@@ -1210,7 +1252,7 @@ export interface RenderFrameCacheInspection {
     /** Draw calls generated by the recorder in cacheable segments, including hits. */
     readonly visitedDraws?: number;
     readonly preparedHits?: number;
-    readonly geometry?: import('./record/geometry-recording').GeometryRecordingTotals;
+    readonly geometry?: Record<string, Partial<Record<string, { ranges: number; draws: number }>>>;
   };
 }
 

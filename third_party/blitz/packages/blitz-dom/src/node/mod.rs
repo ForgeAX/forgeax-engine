@@ -27,6 +27,7 @@ pub use element::{
 pub use node::*;
 pub use range::{RANGE_THUMB_SIZE, NumericConstraints, RangeInput};
 pub use scrollbar::{ScrollbarColor, ScrollbarRef, ScrollbarWidth};
+pub(crate) use scrollbar::ScrollbarHit;
 pub use select::SelectInput;
 pub use stylo_data::ComputedStyleRef;
 #[cfg(feature = "svg")]

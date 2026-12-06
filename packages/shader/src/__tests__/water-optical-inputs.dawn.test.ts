@@ -23,6 +23,7 @@ const imports = Object.fromEntries(
     'lighting-attenuation',
     'lighting-directional',
     'lighting-ies-profile',
+    'lighting-light-function',
     'lighting-probe',
     'lighting-punctual',
     'lighting-rect-area',
@@ -565,11 +566,10 @@ it('SLW capture selects its source direction through real PMREM and probe fallba
 @group(0) @binding(103) var mediumPrefilterSampler: sampler;
 @group(0) @binding(100) var<storage, read_write> result: array<vec4<f32>>;
 struct Input { positionWS: vec3<f32> }
-struct Behind { depthM: f32 }
 fn capture(sky: SkylightUniforms, normal: vec3<f32>, toCamera: vec3<f32>, roughness: f32, worldPosition: vec3<f32>) -> vec4<f32> {
   let mediumSkylight = sky;
   let input = Input(worldPosition);
-  let behind = Behind(2.125);
+  let behindDepthM = 2.125;
   let surfaceDepthM = 2.0;
   let envBrdf = 0.3;
 ${capture}
@@ -620,7 +620,7 @@ ${standardLookup}
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) throw new Error('Water optical regression requires Dawn');
   const device = await adapter.requestDevice();
-  const view = device.createBuffer({ size: 1408, usage: GPUBufferUsage.UNIFORM });
+  const view = device.createBuffer({ size: 1424, usage: GPUBufferUsage.UNIFORM });
   const local = directionAtlas(device, 0);
   try {
     const actual = await dispatch(
@@ -747,42 +747,24 @@ ${solar}
   }
 });
 
-it('SLW bilateral color/depth footprint applies gather bias before valid-only fallback', async () => {
-  const selectionStart = color.indexOf('  let distorted = waterSceneSample');
-  const selection = color.slice(selectionStart, color.indexOf('  // Full-quality', selectionStart));
-  const clampStart = color.indexOf('  distortedUv = clamp(');
-  const clamp = color.slice(clampStart, color.indexOf(';', clampStart) + 1);
-  const temporal = readFileSync(new URL('scene-temporal.wgsl', root), 'utf8');
+it('SLW applies the same bilinear weights to opaque color and depth', async () => {
+  const sampling = water.slice(
+    water.indexOf('struct WaterSceneSample'),
+    water.indexOf('fn waterEnvBrdf'),
+  );
   const code = `
-struct View { worldViewProj: mat4x4<f32>, inverseViewProj: mat4x4<f32>, temporalProjection: vec4<f32> }
-struct WaterSceneSample { color: vec3<f32>, depthM: f32, valid: bool }
-var<private> view: View;
 @group(0) @binding(1) var surfaceRawDepthTexture: texture_2d<f32>;
 @group(0) @binding(2) var surfaceBackdropTexture: texture_2d<f32>;
 @group(0) @binding(100) var<storage, read_write> result: array<vec4<f32>>;
-${functionSource(temporal, 'sceneViewZ')}
-${functionSource(water, 'waterWorld')}
-${functionSource(water, 'waterViewDepth')}
-${functionSource(water, 'waterSceneSample')}
+${sampling}
 @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  view.worldViewProj = mat4x4<f32>(vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));
-  view.inverseViewProj = view.worldViewProj;
-  view.temporalProjection = vec4<f32>(1.0, 11.0, 1.0, 0.0);
-  let surfaceDepthM = 4.0;
-  let gradientM = 0.0;
-  let original = waterSceneSample(vec2<f32>(0.175, 0.2), surfaceDepthM, gradientM);
-  var distortedUv = array<vec2<f32>, 4>(vec2<f32>(0.175, 0.2), vec2<f32>(0.425, 0.45), vec2<f32>(0.75), vec2<f32>(0.0))[id.x];
-  if (id.x == 3u) {
-    let uv = vec2<f32>(0.5);
-    let size = vec2<f32>(4.0);
-    let bufferOffset = vec2<f32>(-0.5);
-    let biasFade = 1.0;
-    let shallowFade = 1.0;
-${clamp}
-  }
-${selection}
-  result[id.x * 2u] = vec4<f32>(behind.color, behind.depthM);
-  result[id.x * 2u + 1u] = vec4<f32>(select(0.0, 1.0, original.valid), select(0.0, 1.0, distorted.valid), distortedUv);
+  let position = vec3<f32>(1.5, 1.5, 0.7);
+  let original = waterSceneSample(position.xy);
+  let offsets = array<vec2<f32>, 4>(
+    vec2<f32>(0.0), vec2<f32>(0.25, 0.75), vec2<f32>(1.25, 0.75), vec2<f32>(1.0, 0.0));
+  let behind = waterRefractedSceneSample(original, position, vec2<f32>(0.0), offsets[id.x]);
+  result[id.x * 2u] = vec4<f32>(behind.color, behind.rawDepth);
+  result[id.x * 2u + 1u] = vec4<f32>(behind.uv, 0.0, 0.0);
 }`;
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) throw new Error('Water gather regression requires Dawn');
@@ -797,11 +779,11 @@ ${selection}
     format: 'rgba32float',
     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
   });
-  const depths = new Float32Array(16).fill(0.3);
+  const depths = new Float32Array(16);
   const pixels = new Float32Array(64);
   for (let y = 0; y < 4; y++)
     for (let x = 0; x < 4; x++) {
-      if (x >= 2 && y >= 1) depths[y * 4 + x] = 1;
+      depths[y * 4 + x] = x === 3 ? 0.9 : 0.18 + x * 0.04 + y * 0.08;
       pixels.set([x, y, x + y, 1], (y * 4 + x) * 4);
     }
   device.queue.writeTexture({ texture: depth }, depths, { bytesPerRow: 16 }, [4, 4]);
@@ -817,21 +799,16 @@ ${selection}
       4,
       2,
     );
+    const original = [1, 1, 2, 0.3, 0.375, 0.375];
     const expected = [
-      [0.201953125, 0.301953125, 0.50390625, 8],
-      [1, 1.301953125, 2.301953125, 8],
-      [0.201953125, 0.301953125, 0.50390625, 8],
-      [0.051953125, 0.051953125, 0.10390625, 8],
+      { label: 'zero offset', values: original },
+      { label: 'four submerged taps', values: [1.25, 1.75, 3, 0.37, 0.4375, 0.5625] },
+      { label: 'foreground tap with nonzero weight', values: original },
+      { label: 'foreground tap with zero weight', values: [2, 1, 3, 0.34, 0.625, 0.375] },
     ];
-    for (const [sample, values] of expected.entries())
-      for (let lane = 0; lane < 4; lane++)
-        expect
-          .soft(actual[sample * 8 + lane], `gather ${sample}/${lane}`)
-          .toBeCloseTo(values[lane] ?? 0, 5);
-    expect(actual[2 * 8 + 5]).toBe(0);
-    expect(actual[3 * 8 + 5]).toBe(1);
-    expect(actual[3 * 8 + 6]).toBeCloseTo(0.1375, 6);
-    expect(actual[3 * 8 + 7]).toBeCloseTo(0.1375, 6);
+    for (const [sample, { label, values }] of expected.entries())
+      for (const [lane, value] of values.entries())
+        expect.soft(actual[sample * 8 + lane], `${label}/${lane}`).toBeCloseTo(value, 5);
   } finally {
     depth.destroy();
     backdrop.destroy();

@@ -1,8 +1,6 @@
 import type { RustEditMesh } from './edit-mesh';
+import { textDecoder, textEncoder } from './ffi-codec';
 import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
-
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
 
 /** Stable op IDs shared between `packages/modeling-kernel-wasm/src/mesh_ops.rs` and TS callers. */
 export const RUST_MESH_OP_IDS = {

@@ -26,6 +26,11 @@ import {
   ktx2NativeTexture,
   parseKtx2,
 } from './ktx2.js';
+import {
+  getNativeCodecHost,
+  type NativeCodecHost,
+  registerNativeCodecHost,
+} from './native-host.js';
 import { transcodeTargetSpecs } from './transcode.js';
 import type {
   BasisFile,
@@ -65,12 +70,20 @@ export function registerNativeBasisTranscoder(
 }
 
 export function getNativeBasisTranscoder(): NativeBasisTranscoderBackend | undefined {
-  return nativeCodecSlot()[NATIVE_CODEC_SYMBOL];
+  const direct = nativeCodecSlot()[NATIVE_CODEC_SYMBOL];
+  if (direct !== undefined) return direct;
+  const host = getNativeCodecHost();
+  if (host?.transcodeKtx2Async) {
+    return host as NativeBasisTranscoderBackend;
+  }
+  return undefined;
 }
 
 export function hasNativeBasisTranscoder(): boolean {
   return getNativeBasisTranscoder() !== undefined;
 }
+
+export { getNativeCodecHost, type NativeCodecHost, registerNativeCodecHost };
 
 /** How the transcoder WASM module is loaded. Overridable in tests. */
 type TranscoderImporter = (host?: BasisWasmHost) => Promise<BasisTranscoderModule>;

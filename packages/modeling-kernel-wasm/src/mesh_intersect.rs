@@ -1,14 +1,16 @@
 //! Scalar C-ABI WASM exports for exact EditMesh triangle/face contact and self-intersection
-//! (`crates/forgeax-modeling-kernel/src/ops/intersect.rs`).
+//! (`packages/modeling-kernel/rust/crates/kernel-core/src/ops/intersect.rs`).
 //!
 //! Status convention for `-> i32` exports:
 //! - `0`: succeeded (`rt.last_blob` holds the little-endian binary result payload)
 //! - `< 0`: kernel/FFI error (`rt.last_error_*` holds structured `KernelError`)
 
+use crate::ffi::{BinReader, BinWriter, input_slice};
 use std::collections::HashSet;
 
 use forgeax_modeling_kernel::error::KernelError;
 use forgeax_modeling_kernel::mesh::geom::Vec3;
+use forgeax_modeling_kernel::mesh::EditMesh;
 use forgeax_modeling_kernel::ops::intersect::{
     contact_pairs, corner_contact, edge_components, edge_contact, face_contacts,
     point_triangle_distance, triangle_contact_exact, Contact,
@@ -35,15 +37,6 @@ const POINT_TRI_RECORD_BYTES: usize = 12 * 8;
 
 // ---- Low-Level Memory & Binary Codec Helpers ----------------------------------------------
 
-#[inline]
-unsafe fn read_bytes<'a>(ptr: u32, len: u32) -> &'a [u8] {
-    if len == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(ptr as *const u8, len as usize)
-    }
-}
-
 fn malformed(field: &'static str) -> KernelError {
     KernelError::invalid_value(field, "malformed binary payload")
 }
@@ -57,96 +50,6 @@ fn contact_to_u8(contact: Contact) -> u8 {
     }
 }
 
-struct BinReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> BinReader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.buf.len().saturating_sub(self.pos)
-    }
-
-    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
-        let end = self.pos.checked_add(len)?;
-        if end > self.buf.len() {
-            return None;
-        }
-        let slice = &self.buf[self.pos..end];
-        self.pos = end;
-        Some(slice)
-    }
-
-    fn u32(&mut self) -> Option<u32> {
-        let b = self.take(4)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn i32(&mut self) -> Option<i32> {
-        let b = self.take(4)?;
-        Some(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn f64(&mut self) -> Option<f64> {
-        let b = self.take(8)?;
-        Some(f64::from_bits(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ])))
-    }
-
-    fn vec3(&mut self) -> Option<Vec3> {
-        Some([self.f64()?, self.f64()?, self.f64()?])
-    }
-
-    fn triangle(&mut self) -> Option<[Vec3; 3]> {
-        Some([self.vec3()?, self.vec3()?, self.vec3()?])
-    }
-
-    fn i32_set(&mut self, count: usize) -> Option<HashSet<i32>> {
-        let byte_len = count.checked_mul(4)?;
-        if self.remaining() < byte_len {
-            return None;
-        }
-        let mut out = HashSet::with_capacity(count);
-        for _ in 0..count {
-            out.insert(self.i32()?);
-        }
-        Some(out)
-    }
-}
-
-struct BinWriter {
-    buf: Vec<u8>,
-}
-
-impl BinWriter {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            buf: Vec::with_capacity(cap),
-        }
-    }
-
-    fn push_u32(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn push_i32(&mut self, v: i32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn push_f64(&mut self, v: f64) {
-        self.buf.extend_from_slice(&v.to_bits().to_le_bytes());
-    }
-
-    fn finish(self) -> Vec<u8> {
-        self.buf
-    }
-}
-
 fn finish_blob(res: Result<Vec<u8>, KernelError>) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
@@ -156,6 +59,43 @@ fn finish_blob(res: Result<Vec<u8>, KernelError>) -> i32 {
 }
 
 // ---- 1. Face Contacts ---------------------------------------------------------------------
+
+fn encode_face_contacts_on_mesh(
+    mesh: &EditMesh,
+    limit: f64,
+    tolerance: f64,
+    only: Option<&HashSet<i32>>,
+) -> Vec<u8> {
+    let (contacts, total) = if limit.is_nan()
+        || limit == 0.0
+        || (limit.is_infinite() && limit.is_sign_negative())
+    {
+        face_contacts(mesh, 0, tolerance, only)
+    } else if limit > 0.0 {
+        let cap = if !limit.is_finite() || limit >= usize::MAX as f64 {
+            usize::MAX
+        } else {
+            limit.trunc() as usize
+        };
+        face_contacts(mesh, cap, tolerance, only)
+    } else {
+        let (mut all, total) = face_contacts(mesh, usize::MAX, tolerance, only);
+        let drop_count = (-limit.trunc()) as usize;
+        let keep = all.len().saturating_sub(drop_count);
+        all.truncate(keep);
+        (all, total)
+    };
+
+    let mut w = BinWriter::with_capacity(8 + contacts.len() * 12);
+    w.push_u32(total as u32);
+    w.push_u32(contacts.len() as u32);
+    for fc in &contacts {
+        w.push_i32(fc.faces[0]);
+        w.push_i32(fc.faces[1]);
+        w.push_u32(contact_to_u8(fc.contact) as u32);
+    }
+    w.finish()
+}
 
 fn run_face_contacts(raw: &[u8]) -> Result<Vec<u8>, KernelError> {
     let mut r = BinReader::new(raw);
@@ -187,36 +127,41 @@ fn run_face_contacts(raw: &[u8]) -> Result<Vec<u8>, KernelError> {
 
     let mesh = decode_fxem_lenient(fxem_bytes)
         .map_err(|be| KernelError::invalid_value("fxem", be.message))?;
+    Ok(encode_face_contacts_on_mesh(
+        &mesh,
+        limit,
+        tolerance,
+        only.as_ref(),
+    ))
+}
 
-    let (contacts, total) = if limit.is_nan()
-        || limit == 0.0
-        || (limit.is_infinite() && limit.is_sign_negative())
-    {
-        face_contacts(&mesh, 0, tolerance, only.as_ref())
-    } else if limit > 0.0 {
-        let cap = if !limit.is_finite() || limit >= usize::MAX as f64 {
-            usize::MAX
-        } else {
-            limit.trunc() as usize
-        };
-        face_contacts(&mesh, cap, tolerance, only.as_ref())
-    } else {
-        let (mut all, total) = face_contacts(&mesh, usize::MAX, tolerance, only.as_ref());
-        let drop_count = (-limit.trunc()) as usize;
-        let keep = all.len().saturating_sub(drop_count);
-        all.truncate(keep);
-        (all, total)
-    };
-
-    let mut w = BinWriter::with_capacity(8 + contacts.len() * 12);
-    w.push_u32(total as u32);
-    w.push_u32(contacts.len() as u32);
-    for fc in &contacts {
-        w.push_i32(fc.faces[0]);
-        w.push_i32(fc.faces[1]);
-        w.push_u32(contact_to_u8(fc.contact) as u32);
+fn decode_handle_face_contacts_opts(
+    raw: &[u8],
+) -> Result<(f64, f64, Option<HashSet<i32>>), KernelError> {
+    if raw.is_empty() {
+        return Ok((f64::INFINITY, 1e-6, None));
     }
-    Ok(w.finish())
+    let mut r = BinReader::new(raw);
+    let flags = r.u32().ok_or_else(|| malformed("face_contacts"))?;
+    if (flags & !FLAG_HAS_ONLY) != 0 {
+        return Err(malformed("face_contacts"));
+    }
+    let only_len = r.u32().ok_or_else(|| malformed("face_contacts"))? as usize;
+    let has_only = (flags & FLAG_HAS_ONLY) != 0;
+    if !has_only && only_len != 0 {
+        return Err(malformed("face_contacts"));
+    }
+    let limit = r.f64().ok_or_else(|| malformed("face_contacts"))?;
+    let tolerance = r.f64().ok_or_else(|| malformed("face_contacts"))?;
+    let only = if has_only {
+        Some(r.i32_set(only_len).ok_or_else(|| malformed("face_contacts"))?)
+    } else {
+        None
+    };
+    if r.remaining() != 0 {
+        return Err(malformed("face_contacts"));
+    }
+    Ok((limit, tolerance, only))
 }
 
 /// Exact face contacts of an FXEM v1 mesh snapshot.
@@ -230,11 +175,56 @@ fn run_face_contacts(raw: &[u8]) -> Result<Vec<u8>, KernelError> {
 #[no_mangle]
 pub extern "C" fn mk_mesh_intersect_face_contacts(payload_ptr: u32, payload_len: u32) -> i32 {
     finish_blob(run_face_contacts(unsafe {
-        read_bytes(payload_ptr, payload_len)
+        input_slice::<u8>(payload_ptr, payload_len as usize)
     }))
 }
 
+fn run_handle_face_contacts(mesh_handle: u64, raw: &[u8]) -> i32 {
+    kernel_status(|rt| {
+        rt.clear_error();
+        let (limit, tolerance, only) = decode_handle_face_contacts_opts(raw)?;
+        let blob = encode_face_contacts_on_mesh(
+            rt.mesh(mesh_handle)?,
+            limit,
+            tolerance,
+            only.as_ref(),
+        );
+        rt.last_blob = blob;
+        Ok(0)
+    })
+}
+
+/// Exact face contacts directly on a retained `EditMesh` handle (zero FXEM roundtrip).
+///
+/// Input payload layout (little-endian, or empty for defaults `limit=Infinity, tol=1e-6, only=None`):
+/// `[u32 flags, u32 only_len, f64 limit, f64 tolerance, i32 only[only_len]]`.
+#[no_mangle]
+pub extern "C" fn mk_mesh_handle_face_contacts(
+    mesh_handle: u64,
+    payload_ptr: u32,
+    payload_len: u32,
+) -> i32 {
+    run_handle_face_contacts(mesh_handle, unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) })
+}
+
 // ---- 2. Contact Pairs ---------------------------------------------------------------------
+
+fn encode_contact_pairs_on_mesh(
+    mesh: &EditMesh,
+    faces: &HashSet<i32>,
+    tolerance: f64,
+) -> Vec<u8> {
+    let mut pairs: Vec<(i32, i32)> = contact_pairs(mesh, faces, tolerance).into_iter().collect();
+    pairs.sort_unstable();
+
+    let mut w = BinWriter::with_capacity(4 + pairs.len() * 8);
+    w.push_u32(pairs.len() as u32);
+    for (a, b) in pairs {
+        w.push_i32(a);
+        w.push_i32(b);
+    }
+    w.finish()
+}
 
 fn run_contact_pairs(raw: &[u8]) -> Result<Vec<u8>, KernelError> {
     let mut r = BinReader::new(raw);
@@ -251,19 +241,27 @@ fn run_contact_pairs(raw: &[u8]) -> Result<Vec<u8>, KernelError> {
 
     let mesh = decode_fxem_lenient(fxem_bytes)
         .map_err(|be| KernelError::invalid_value("fxem", be.message))?;
+    Ok(encode_contact_pairs_on_mesh(&mesh, &faces, tolerance))
+}
 
-    let mut pairs: Vec<(i32, i32)> = contact_pairs(&mesh, &faces, tolerance)
-        .into_iter()
-        .collect();
-    pairs.sort_unstable();
-
-    let mut w = BinWriter::with_capacity(4 + pairs.len() * 8);
-    w.push_u32(pairs.len() as u32);
-    for (a, b) in pairs {
-        w.push_i32(a);
-        w.push_i32(b);
+fn decode_handle_contact_pairs_opts(raw: &[u8]) -> Result<(HashSet<i32>, f64), KernelError> {
+    if raw.is_empty() {
+        return Ok((HashSet::new(), 1e-6));
     }
-    Ok(w.finish())
+    let mut r = BinReader::new(raw);
+    let faces_len = r.u32().ok_or_else(|| malformed("contact_pairs"))? as usize;
+    let reserved = r.u32().ok_or_else(|| malformed("contact_pairs"))?;
+    if reserved != 0 {
+        return Err(malformed("contact_pairs"));
+    }
+    let tolerance = r.f64().ok_or_else(|| malformed("contact_pairs"))?;
+    let faces = r
+        .i32_set(faces_len)
+        .ok_or_else(|| malformed("contact_pairs"))?;
+    if r.remaining() != 0 {
+        return Err(malformed("contact_pairs"));
+    }
+    Ok((faces, tolerance))
 }
 
 /// Deterministic sorted contact face pairs touching at least one face in `faces`.
@@ -276,16 +274,37 @@ fn run_contact_pairs(raw: &[u8]) -> Result<Vec<u8>, KernelError> {
 #[no_mangle]
 pub extern "C" fn mk_mesh_intersect_contact_pairs(payload_ptr: u32, payload_len: u32) -> i32 {
     finish_blob(run_contact_pairs(unsafe {
-        read_bytes(payload_ptr, payload_len)
+        input_slice::<u8>(payload_ptr, payload_len as usize)
     }))
+}
+
+fn run_handle_contact_pairs(mesh_handle: u64, raw: &[u8]) -> i32 {
+    kernel_status(|rt| {
+        rt.clear_error();
+        let (faces, tolerance) = decode_handle_contact_pairs_opts(raw)?;
+        let blob = encode_contact_pairs_on_mesh(rt.mesh(mesh_handle)?, &faces, tolerance);
+        rt.last_blob = blob;
+        Ok(0)
+    })
+}
+
+/// Deterministic sorted contact face pairs directly on a retained `EditMesh` handle.
+///
+/// Input payload layout (little-endian, or empty for empty set):
+/// `[u32 faces_len, u32 0, f64 tolerance, i32 faces[faces_len]]`.
+#[no_mangle]
+pub extern "C" fn mk_mesh_handle_contact_pairs(
+    mesh_handle: u64,
+    payload_ptr: u32,
+    payload_len: u32,
+) -> i32 {
+    run_handle_contact_pairs(mesh_handle, unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) })
 }
 
 // ---- 3. Edge Components -------------------------------------------------------------------
 
-fn run_edge_components(fxem_bytes: &[u8]) -> Result<Vec<u8>, KernelError> {
-    let mesh = decode_fxem_lenient(fxem_bytes)
-        .map_err(|be| KernelError::invalid_value("fxem", be.message))?;
-    let comps = edge_components(&mesh);
+fn encode_edge_components_on_mesh(mesh: &EditMesh) -> Vec<u8> {
+    let comps = edge_components(mesh);
     let total_faces: usize = comps.faces.iter().map(Vec::len).sum();
 
     let mut w = BinWriter::with_capacity(8 + comps.faces.len() * 8 + total_faces * 4);
@@ -298,7 +317,13 @@ fn run_edge_components(fxem_bytes: &[u8]) -> Result<Vec<u8>, KernelError> {
             w.push_i32(face);
         }
     }
-    Ok(w.finish())
+    w.finish()
+}
+
+fn run_edge_components(fxem_bytes: &[u8]) -> Result<Vec<u8>, KernelError> {
+    let mesh = decode_fxem_lenient(fxem_bytes)
+        .map_err(|be| KernelError::invalid_value("fxem", be.message))?;
+    Ok(encode_edge_components_on_mesh(&mesh))
 }
 
 /// Edge-connected face components and closedness flags of an FXEM v1 mesh snapshot.
@@ -308,8 +333,19 @@ fn run_edge_components(fxem_bytes: &[u8]) -> Result<Vec<u8>, KernelError> {
 #[no_mangle]
 pub extern "C" fn mk_mesh_intersect_edge_components(fxem_ptr: u32, fxem_len: u32) -> i32 {
     finish_blob(run_edge_components(unsafe {
-        read_bytes(fxem_ptr, fxem_len)
+        input_slice::<u8>(fxem_ptr, fxem_len as usize)
     }))
+}
+
+/// Edge-connected face components and closedness flags directly on a retained `EditMesh` handle.
+#[no_mangle]
+pub extern "C" fn mk_mesh_handle_edge_components(mesh_handle: u64) -> i32 {
+    kernel_status(|rt| {
+        rt.clear_error();
+        let blob = encode_edge_components_on_mesh(rt.mesh(mesh_handle)?);
+        rt.last_blob = blob;
+        Ok(0)
+    })
 }
 
 // ---- 4. Single / Batch Triangle & Point-Triangle Queries ----------------------------------
@@ -353,7 +389,7 @@ fn run_triangles(op_id: u32, raw: &[u8]) -> Result<Vec<u8>, KernelError> {
             }
             let mut w = BinWriter::with_capacity(count * 8);
             for _ in 0..count {
-                let p = r.vec3().ok_or_else(|| malformed("triangles"))?;
+                let p = r.p3().ok_or_else(|| malformed("triangles"))?;
                 let t = r.triangle().ok_or_else(|| malformed("triangles"))?;
                 w.push_f64(point_triangle_distance(p, &t));
             }
@@ -380,7 +416,7 @@ pub extern "C" fn mk_mesh_intersect_triangles(
     payload_len: u32,
 ) -> i32 {
     finish_blob(run_triangles(op_id, unsafe {
-        read_bytes(payload_ptr, payload_len)
+        input_slice::<u8>(payload_ptr, payload_len as usize)
     }))
 }
 
@@ -430,7 +466,7 @@ mod tests {
         for &f in only_slice {
             w.push_i32(f);
         }
-        w.buf.extend_from_slice(fxem);
+        w.push_bytes(fxem);
         w.finish()
     }
 
@@ -442,7 +478,7 @@ mod tests {
         for &f in faces {
             w.push_i32(f);
         }
-        w.buf.extend_from_slice(fxem);
+        w.push_bytes(fxem);
         w.finish()
     }
 
@@ -678,5 +714,88 @@ mod tests {
         assert!(run_triangles(99, &[0u8; 8]).is_err());
         assert!(run_triangles(OP_TRIANGLE_CONTACT, &[1, 0, 0, 0, 0, 0, 0, 0]).is_err());
         assert_eq!(mk_mesh_intersect_triangles(99, 0, 0), -1);
+    }
+
+    #[test]
+    fn handle_queries_match_fxem_outputs_and_reject_invalid_handles() {
+        use crate::{mk_mesh_dispose, RT};
+        use forgeax_modeling_kernel::ops::primitives::append_plane;
+
+        let mut mesh = make_two_boxes_mesh(0.5);
+        let attr = Attribution {
+            label: 0,
+            material: 0,
+            tag: -1,
+        };
+        append_plane(&mut mesh, 1.0, 1.0, 1, 1, [0.0, 5.0, 0.0], attr).unwrap();
+
+        let fxem = encode_fxem(&mesh, &FxemNames::from_mesh(&mesh));
+        let decoded = decode_fxem_lenient(&fxem).unwrap();
+        let handle = RT.with(|rt| rt.borrow_mut().meshes.insert(decoded).0);
+
+        // 1. edge_components
+        let fxem_ec = run_edge_components(&fxem).unwrap();
+        assert_eq!(mk_mesh_handle_edge_components(handle), 0);
+        let handle_ec = RT.with(|rt| rt.borrow().last_blob.clone());
+        assert_eq!(handle_ec, fxem_ec);
+
+        // 2. face_contacts (default empty payload + filtered payload)
+        let fxem_fc = run_face_contacts(&encode_face_contacts_pkt(
+            &fxem,
+            f64::INFINITY,
+            1e-6,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(mk_mesh_handle_face_contacts(handle, 0, 0), 0);
+        let handle_fc = RT.with(|rt| rt.borrow().last_blob.clone());
+        assert_eq!(handle_fc, fxem_fc);
+
+        let only_faces = [0i32, 1i32];
+        let fxem_fc_only = run_face_contacts(&encode_face_contacts_pkt(
+            &fxem,
+            100.0,
+            1e-6,
+            Some(&only_faces),
+        ))
+        .unwrap();
+        let mut wf = BinWriter::with_capacity(24 + only_faces.len() * 4);
+        wf.push_u32(FLAG_HAS_ONLY);
+        wf.push_u32(only_faces.len() as u32);
+        wf.push_f64(100.0);
+        wf.push_f64(1e-6);
+        for &f in &only_faces {
+            wf.push_i32(f);
+        }
+        let fc_opts = wf.finish();
+        assert_eq!(run_handle_face_contacts(handle, &fc_opts), 0);
+        let handle_fc_only = RT.with(|rt| rt.borrow().last_blob.clone());
+        assert_eq!(handle_fc_only, fxem_fc_only);
+
+        // 3. contact_pairs
+        let faces: Vec<i32> = (0..6).collect();
+        let fxem_cp = run_contact_pairs(&encode_contact_pairs_pkt(&fxem, &faces, 1e-6)).unwrap();
+        let mut wc = BinWriter::with_capacity(16 + faces.len() * 4);
+        wc.push_u32(faces.len() as u32);
+        wc.push_u32(0);
+        wc.push_f64(1e-6);
+        for &f in &faces {
+            wc.push_i32(f);
+        }
+        let cp_opts = wc.finish();
+        assert_eq!(run_handle_contact_pairs(handle, &cp_opts), 0);
+        let handle_cp = RT.with(|rt| rt.borrow().last_blob.clone());
+        assert_eq!(handle_cp, fxem_cp);
+
+        // Empty payload -> 0 pairs
+        assert_eq!(mk_mesh_handle_contact_pairs(handle, 0, 0), 0);
+        let empty_cp = RT.with(|rt| rt.borrow().last_blob.clone());
+        assert_eq!(empty_cp, vec![0, 0, 0, 0]);
+
+        // Dispose handle -> all handle queries fail with < 0
+        assert_eq!(mk_mesh_dispose(handle), 0);
+        assert!(mk_mesh_handle_edge_components(handle) < 0);
+        assert!(mk_mesh_handle_face_contacts(handle, 0, 0) < 0);
+        assert!(mk_mesh_handle_contact_pairs(handle, 0, 0) < 0);
     }
 }

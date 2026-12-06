@@ -1,4 +1,5 @@
 import { err, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
+import { rustUvCheckerRgba8, rustUvFaceOwners, rustUvHeatmapRgba8 } from '@forgeax/modeling-kernel';
 import { measureUv } from './compute/uv-ts';
 import {
   degenerateGeometry,
@@ -9,6 +10,7 @@ import {
 } from './errors';
 import { localFaceTriangles } from './face-triangles';
 import type { CornerChannelName, EditMesh } from './mesh';
+import { kernelErrorToModelingError } from './mesh-store-rust';
 
 /** Largest side of a diagnostic texture; keeps a request inside memory a session can hold. */
 const MAX_SIZE = 8192;
@@ -77,59 +79,10 @@ export function uvCheckerTexture(
       size,
     });
   }
-  const data = new Uint8Array(size * size * 4);
-  const cell = size / cells;
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const cx = Math.floor(x / cell);
-      const cy = Math.floor(y / cell);
-      const light = (cx + cy) % 2 === 0;
-      const o = (y * size + x) * 4;
-      data[o] = light ? 150 + Math.round((cx / cells) * 105) : 45;
-      data[o + 1] = light ? 150 + Math.round((cy / cells) * 105) : 45;
-      data[o + 2] = light ? 200 : 55;
-      data[o + 3] = 255;
-    }
-  }
-  return ok(texture(size, data));
+  const res = rustUvCheckerRgba8(size, cells);
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
+  return ok(texture(size, res.value));
 }
-
-type Rgb = readonly [number, number, number];
-
-const lerp = (a: Rgb, b: Rgb, t: number): Rgb => [
-  a[0] + (b[0] - a[0]) * t,
-  a[1] + (b[1] - a[1]) * t,
-  a[2] + (b[2] - a[2]) * t,
-];
-
-const BLUE: Rgb = [49, 99, 210];
-const WHITE: Rgb = [240, 240, 240];
-const RED: Rgb = [214, 48, 49];
-const GREEN: Rgb = [58, 176, 92];
-const YELLOW: Rgb = [244, 208, 63];
-const MAGENTA: Rgb = [220, 40, 220];
-
-/** Diverging ramp over s in [-1, 1]. */
-function diverging(s: number): Rgb {
-  return s < 0 ? lerp(WHITE, BLUE, -s) : lerp(WHITE, RED, s);
-}
-
-/** Sequential green - yellow - red ramp over t in [0, 1]. */
-function sequential(t: number): Rgb {
-  return t < 0.5 ? lerp(GREEN, YELLOW, t * 2) : lerp(YELLOW, RED, (t - 0.5) * 2);
-}
-
-/** Neighbors a texel without a triangle borrows from, in a fixed order. */
-const AROUND: readonly (readonly [number, number])[] = [
-  [-1, 0],
-  [1, 0],
-  [0, -1],
-  [0, 1],
-  [-1, -1],
-  [1, -1],
-  [-1, 1],
-  [1, 1],
-];
 
 /**
  * Density or stretch heat map of a UV channel, read from `measureUv` (no second metric pass). Every
@@ -159,27 +112,14 @@ export function uvHeatmapTexture(
   if (!measured.ok) return measured;
   const grown = faceOwners(mesh, channel, size);
   if (!grown.ok) return grown;
-  const faceAt = grown.value;
-  const data = new Uint8Array(size * size * 4);
-  for (let k = 0; k < faceAt.length; k++) {
-    const f = faceAt[k] as number;
-    if (f === -1) continue;
-    let rgb: Rgb;
-    if (options.metric === 'density') {
-      const ratio = measured.value.faceDensity[f] as number;
-      rgb = ratio > 0 ? diverging((ratio - 1) / (ratio + 1)) : MAGENTA;
-    } else {
-      const stretch = measured.value.faceStretch[f] as number;
-      rgb = Number.isFinite(stretch)
-        ? sequential(Math.max(0, Math.min(1, (stretch - 1) / (limit - 1))))
-        : MAGENTA;
-    }
-    data[k * 4] = Math.round(rgb[0]);
-    data[k * 4 + 1] = Math.round(rgb[1]);
-    data[k * 4 + 2] = Math.round(rgb[2]);
-    data[k * 4 + 3] = 255;
-  }
-  return ok(texture(size, data));
+  const metrics =
+    options.metric === 'density' ? measured.value.faceDensity : measured.value.faceStretch;
+  const res = rustUvHeatmapRgba8(size, grown.value, Float64Array.from(metrics), {
+    metric: options.metric,
+    limit,
+  });
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
+  return ok(texture(size, res.value));
 }
 
 /**
@@ -201,7 +141,8 @@ export function faceOwners(
       );
     }
   }
-  const owner = new Int32Array(size * size).fill(-1);
+  const uvCoords: number[] = [];
+  const faceIds: number[] = [];
   for (const f of mesh.faces()) {
     const halves = mesh.faceHalves(f);
     const indices = localFaceTriangles(mesh, halves, 'half-edge');
@@ -217,65 +158,26 @@ export function faceOwners(
       const a = uv[indices[i] as number] as Float32Array;
       const b = uv[indices[i + 1] as number] as Float32Array;
       const c = uv[indices[i + 2] as number] as Float32Array;
-      fillTriangle(owner, size, f, a, b, c);
+      uvCoords.push(
+        a[0] as number,
+        a[1] as number,
+        b[0] as number,
+        b[1] as number,
+        c[0] as number,
+        c[1] as number,
+      );
+      faceIds.push(f);
     }
   }
-  if (!owner.some((f) => f !== -1)) {
-    return degenerateGeometry(
-      `no texel is covered: every ${channel} triangle lies outside [0, 1] or has no area`,
-      { channel, size },
-    );
-  }
-  const grown = new Int32Array(owner);
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      if (owner[y * size + x] !== -1) continue;
-      for (const [dx, dy] of AROUND) {
-        const nx = x + dx;
-        const ny = y + dy;
-        if (nx < 0 || ny < 0 || nx >= size || ny >= size) continue;
-        const f = owner[ny * size + nx] as number;
-        if (f !== -1) {
-          grown[y * size + x] = f;
-          break;
-        }
-      }
+  const res = rustUvFaceOwners(size, new Float32Array(uvCoords), new Int32Array(faceIds));
+  if (!res.ok) {
+    if (res.error.code === 'kernel-degenerate') {
+      return degenerateGeometry(
+        `no texel is covered: every ${channel} triangle lies outside [0, 1] or has no area`,
+        { channel, size },
+      );
     }
+    return err(kernelErrorToModelingError(res.error));
   }
-  return ok(grown);
-}
-
-/** Mark the texels whose centers lie inside the UV triangle (edges included) with `face`. */
-function fillTriangle(
-  owner: Int32Array,
-  size: number,
-  face: number,
-  a: Float32Array,
-  b: Float32Array,
-  c: Float32Array,
-): void {
-  const ax = (a[0] as number) * size;
-  const ay = (a[1] as number) * size;
-  const bx = (b[0] as number) * size;
-  const by = (b[1] as number) * size;
-  const cx = (c[0] as number) * size;
-  const cy = (c[1] as number) * size;
-  const area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-  if (area === 0 || !Number.isFinite(area)) return;
-  const sign = area > 0 ? 1 : -1;
-  const x0 = Math.max(0, Math.floor(Math.min(ax, bx, cx) - 0.5));
-  const x1 = Math.min(size - 1, Math.ceil(Math.max(ax, bx, cx) - 0.5));
-  const y0 = Math.max(0, Math.floor(Math.min(ay, by, cy) - 0.5));
-  const y1 = Math.min(size - 1, Math.ceil(Math.max(ay, by, cy) - 0.5));
-  for (let y = y0; y <= y1; y++) {
-    for (let x = x0; x <= x1; x++) {
-      const px = x + 0.5;
-      const py = y + 0.5;
-      const inside =
-        sign * ((bx - ax) * (py - ay) - (by - ay) * (px - ax)) >= 0 &&
-        sign * ((cx - bx) * (py - by) - (cy - by) * (px - bx)) >= 0 &&
-        sign * ((ax - cx) * (py - cy) - (ay - cy) * (px - cx)) >= 0;
-      if (inside) owner[y * size + x] = face;
-    }
-  }
+  return ok(res.value);
 }

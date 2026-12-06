@@ -1,7 +1,8 @@
-import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { createRenderFeatureHost } from '../../../render/src/features/host';
-import { renderFeaturePlanSignature } from '../../../render/src/features/plan';
+import {
+  cloneOwnedRenderFeaturePlanSignatureSnapshot,
+  renderFeaturePlanSignature,
+} from '../../../render/src/features/plan';
 import { coalesceVfxRasterPasses } from '../feature/raster-passes';
 
 type Pass = Parameters<typeof coalesceVfxRasterPasses>[0][number];
@@ -51,13 +52,10 @@ describe('VFX raster encoder sharing', () => {
   });
 
   it('retains one graph signature while only the middle emitter visibility changes', () => {
-    const host = createRenderFeatureHost([
-      { identity: 'particles', extract: () => ok(undefined), plan: () => ok({ work: [] }) },
-    ]).unwrap();
     const source = [pass(0), pass(1), pass(2)] as const;
     const initial = { resources: [], passes: coalesceVfxRasterPasses(source, 'blended') };
     const signature = renderFeaturePlanSignature(initial);
-    const admitted = host.recordPlanSignature?.('particles', initial);
+    const admittedSnapshot = cloneOwnedRenderFeaturePlanSignatureSnapshot(initial);
     for (const visible of [false, true, false]) {
       const changed = [source[0], pass(1, { enabled: visible }), source[2]];
       const plan = { resources: [], passes: coalesceVfxRasterPasses(changed, 'blended') };
@@ -73,7 +71,9 @@ describe('VFX raster encoder sharing', () => {
         'program-2',
       ]);
       expect(renderFeaturePlanSignature(plan)).toBe(signature);
-      expect(host.recordPlanSignature?.('particles', plan)).toBe(admitted);
+      expect(cloneOwnedRenderFeaturePlanSignatureSnapshot(plan, admittedSnapshot)).toBe(
+        admittedSnapshot,
+      );
     }
     const hidden = {
       resources: [],
@@ -85,10 +85,14 @@ describe('VFX raster encoder sharing', () => {
     expect(hidden.passes).toHaveLength(1);
     expect(hidden.passes[0]?.enabled).toBe(false);
     expect(hidden.passes[0]?.draws.every((draw) => draw.enabled === false)).toBe(true);
-    expect(host.recordPlanSignature?.('particles', hidden)).toBe(admitted);
-    expect(host.recordPlanSignature?.('particles', initial)).toBe(admitted);
+    expect(renderFeaturePlanSignature(hidden)).toBe(signature);
+    expect(cloneOwnedRenderFeaturePlanSignatureSnapshot(hidden, admittedSnapshot)).toBe(
+      admittedSnapshot,
+    );
+    expect(cloneOwnedRenderFeaturePlanSignatureSnapshot(initial, admittedSnapshot)).toBe(
+      admittedSnapshot,
+    );
     expect(source.every((item) => item.enabled === true)).toBe(true);
-    host.dispose();
   });
 
   it('keeps the boundary when depth is absent on only one side', () => {

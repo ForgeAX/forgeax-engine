@@ -11,40 +11,6 @@ export type SceneBindingError = {
   readonly detail: { readonly sceneSourceKey: string; readonly address: SceneEntityAddress };
 };
 
-export type SceneBindingDeclarationError = {
-  readonly code: 'scene-binding-duplicate' | 'scene-binding-source-missing';
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: { readonly sceneSourceKey?: string; readonly address?: SceneEntityAddress };
-};
-
-export function validateSceneEntityKeys(
-  sceneSourceKey: string,
-  entityKeys: readonly string[],
-): Result<readonly string[], SceneBindingDeclarationError> {
-  if (sceneSourceKey.length === 0) {
-    return err({
-      code: 'scene-binding-source-missing',
-      expected: 'a non-empty scene sourceKey',
-      hint: 'declare the scene sourceKey in the author inventory',
-      detail: {},
-    });
-  }
-  const seen = new Set<string>();
-  for (const entityKey of entityKeys) {
-    if (entityKey.length === 0 || seen.has(entityKey)) {
-      return err({
-        code: 'scene-binding-duplicate',
-        expected: 'unique non-empty entity keys within one scene',
-        hint: 'rename the duplicate entity key in the scene producer',
-        detail: { sceneSourceKey, address: entityKey },
-      });
-    }
-    seen.add(entityKey);
-  }
-  return ok([...entityKeys]);
-}
-
 export function sceneEntity(sceneSourceKey: string, address: SceneEntityAddress): SceneEntityRef {
   return { sceneSourceKey, address };
 }

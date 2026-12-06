@@ -195,8 +195,8 @@ export interface ParticleEffectSourceV3 {
 }
 
 /** Parameter names are WGSL identifiers outside the reserved `forgeax_` namespace. */
-export const VFX_PARAMETER_NAME = /^[A-Za-z][A-Za-z0-9_]*$/;
-export const VFX_PARAMETER_MAX = 32;
+const VFX_PARAMETER_NAME = /^[A-Za-z][A-Za-z0-9_]*$/;
+const VFX_PARAMETER_MAX = 32;
 
 const normalizeParameterType = (type: string): string =>
   /^vec[234]$/.test(type) ? `${type}<f32>` : type;

@@ -135,7 +135,7 @@ use self::round::{
 };
 use crate::draw::{Draw, DrawBuffers, DrawBuilder, DrawState, RectU16Ext};
 use crate::filter::{FilterContext, FilterPassPlan, PreparedGpuFilter};
-use crate::paint::PaintResolver;
+use crate::paint::{PaintResolver, TextureSourceId};
 use crate::scene::RecordedDraw;
 use crate::schedule::allocate::AllocatedTextureRegion;
 use crate::target::{
@@ -143,15 +143,110 @@ use crate::target::{
 };
 use crate::{IntermediateTextureError, RenderError, Scene, blend::BlendStrip};
 use alloc::vec::Vec;
-use vello_common::filter::FilterLayerPlacement;
+use vello_common::filter::{FilterData, FilterLayerPlacement};
+use vello_common::filter_effects::FilterPrimitive;
 use vello_common::geometry::{RectU16, SizeU16};
 use vello_common::peniko::BlendMode;
-use vello_common::record::{CommandRecorder, LayerProps, Node, RecordedLayer, RecordedLayerKind};
+use vello_common::record::{
+    CommandRecorder, Drawable, LayerBackdrop, LayerProps, Node, RecordedLayer, RecordedLayerKind,
+};
 use vello_common::strip::visit_strip_fill_segments;
 use vello_common::strip_generator::StripStorage;
 use vello_common::tile::Tile;
 
-const REGULAR_LAYER_KIND: RecordedLayerKind = RecordedLayerKind::Regular;
+fn filter_preserves_transparent_zero(filter_data: &FilterData) -> bool {
+    !filter_data.filter.graph.primitives.is_empty()
+        && filter_data
+            .filter
+            .graph
+            .primitives
+            .iter()
+            .all(|primitive| match primitive {
+                FilterPrimitive::GaussianBlur { .. }
+                | FilterPrimitive::Offset { .. }
+                | FilterPrimitive::DropShadow { .. }
+                | FilterPrimitive::DropShadowOnly { .. } => true,
+                FilterPrimitive::ColorMatrix { matrix } => {
+                    matrix[4] == 0.0
+                        && matrix[9] == 0.0
+                        && matrix[14] == 0.0
+                        && matrix[19] == 0.0
+                }
+                _ => false,
+            })
+}
+
+fn is_skipped_empty_backdrop_draw(
+    backdrop_is_empty: bool,
+    paint_resolver: PaintResolver<'_>,
+    draw: &RecordedDraw,
+) -> bool {
+    if !backdrop_is_empty {
+        return false;
+    }
+    let paint = match draw {
+        RecordedDraw::Path(p) => &p.paint,
+        RecordedDraw::Rect(r) => &r.paint,
+    };
+    matches!(
+        paint_resolver.pack(paint).texture_source,
+        Some(TextureSourceId::External(id)) if id == crate::FRAME_BACKDROP_TEXTURE
+    )
+}
+
+fn rects_intersect_any(rects: &[RectU16], query: RectU16) -> bool {
+    !query.is_empty() && rects.iter().any(|r| !r.intersect(query).is_empty())
+}
+
+/// Determines when two consecutive sibling `backdrop-filter` layers may share the same parent
+/// snapshot and batch their capture/filter passes into one multi-instance `FilterPassPlan`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackdropOverlapMode {
+    /// Strict CSS sampling isolation: serialize whenever an earlier sibling's painted bounds
+    /// intersect a later sibling's filter-expanded `pixmap_bbox()`. Mathematically identical to
+    /// serial per-element backdrop evaluation.
+    StrictPixmapBbox,
+    /// Visible-bounds isolation: batch siblings whose visible bounds (`child.bbox`) do not
+    /// overlap, while keeping genuinely overlapping elements (such as a modal or toast drawn
+    /// over an underlying HUD element) strictly serialized.
+    VisibleChildBbox,
+}
+
+/// Default sibling backdrop overlap predicate used by [`Schedule::try_new_with_backdrop_empty`].
+pub(crate) const DEFAULT_BACKDROP_OVERLAP_MODE: BackdropOverlapMode =
+    BackdropOverlapMode::VisibleChildBbox;
+
+#[inline]
+fn backdrop_conflicts_with_prior(
+    prior_painted: RectU16,
+    candidate_child_bbox: RectU16,
+    candidate_backdrop_pixmap_bbox: RectU16,
+    mode: BackdropOverlapMode,
+) -> bool {
+    let query = match mode {
+        BackdropOverlapMode::StrictPixmapBbox => candidate_backdrop_pixmap_bbox,
+        BackdropOverlapMode::VisibleChildBbox => candidate_child_bbox,
+    };
+    !prior_painted.intersect(query).is_empty()
+}
+
+/// Returns `true` when `child` is a pure identity-composited regular layer with no nested
+/// sub-layers and zero backdrop shift. By Porter-Duff SrcOver associativity, drawing its
+/// filtered backdrop and foreground draws directly into `parent` is pixel-equivalent to
+/// staging into a temporary `group` layer and compositing `group` back into `parent`.
+#[inline]
+fn can_compose_backdrop_directly(child: &RecordedLayer, backdrop: &LayerBackdrop) -> bool {
+    matches!(child.kind, RecordedLayerKind::Regular)
+        && child.props.blend_mode == BlendMode::default()
+        && child.props.opacity == 1.0
+        && child.props.mask.is_none()
+        && child.props.clip_path.is_none()
+        && backdrop.shift == (0, 0)
+        && !child.bbox.is_empty()
+        && backdrop.clip.bbox.intersect(child.bbox) == backdrop.clip.bbox
+        && child.nodes.iter().all(|node| node.layer.is_none())
+}
 
 /// Dependency-ordered rendering rounds and their intermediate texture requirements.
 #[derive(Debug)]
@@ -173,6 +268,60 @@ impl Schedule {
         backend_allocations: IntermediateTextureAllocations,
         max_textures: Option<usize>,
     ) -> Result<Self, RenderError> {
+        Self::try_new_with_backdrop_empty(
+            storage,
+            scene,
+            root_output_target,
+            use_depth_buffer,
+            paint_resolver,
+            texture_size,
+            backend_allocations,
+            max_textures,
+            false,
+        )
+    }
+
+    pub(crate) fn try_new_with_backdrop_empty(
+        storage: &mut ScheduleStorage,
+        scene: &Scene,
+        root_output_target: RootTarget,
+        use_depth_buffer: bool,
+        paint_resolver: PaintResolver<'_>,
+        texture_size: SizeU16,
+        backend_allocations: IntermediateTextureAllocations,
+        max_textures: Option<usize>,
+        backdrop_is_empty: bool,
+    ) -> Result<Self, RenderError> {
+        Self::try_new_with_options(
+            storage,
+            scene,
+            root_output_target,
+            use_depth_buffer,
+            paint_resolver,
+            texture_size,
+            backend_allocations,
+            max_textures,
+            backdrop_is_empty,
+            DEFAULT_BACKDROP_OVERLAP_MODE,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal scheduler entry point forwarding explicit render options"
+    )]
+    pub(crate) fn try_new_with_options(
+        storage: &mut ScheduleStorage,
+        scene: &Scene,
+        root_output_target: RootTarget,
+        use_depth_buffer: bool,
+        paint_resolver: PaintResolver<'_>,
+        texture_size: SizeU16,
+        backend_allocations: IntermediateTextureAllocations,
+        max_textures: Option<usize>,
+        backdrop_is_empty: bool,
+        backdrop_overlap_mode: BackdropOverlapMode,
+    ) -> Result<Self, RenderError> {
         storage.clear();
 
         let strip_storage = scene.strip_storage.borrow();
@@ -193,6 +342,8 @@ impl Schedule {
             paint_resolver,
             texture_size,
             storage,
+            backdrop_is_empty,
+            backdrop_overlap_mode,
         );
 
         let schedule = scheduler.build()?;
@@ -289,10 +440,20 @@ struct Scheduler<'a, 'p> {
     texture_size: SizeU16,
     /// Reusable buffers populated while constructing the schedule.
     storage: &'p mut ScheduleStorage,
+    /// Whether [`crate::FRAME_BACKDROP_TEXTURE`] is known to be all-transparent `(0, 0, 0, 0)`.
+    backdrop_is_empty: bool,
+    /// Sibling overlap predicate used when batching consecutive `backdrop-filter` layers.
+    backdrop_overlap_mode: BackdropOverlapMode,
+    /// Whether the root stream actually requires rendering into an intermediate layer.
+    root_uses_layer: bool,
 }
 
 impl<'a, 'p> Scheduler<'a, 'p> {
     /// Create a scheduler.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "scheduler borrows all per-frame scheduling inputs explicitly"
+    )]
     fn new(
         recorder: &'a CommandRecorder<RecordedDraw>,
         scene_bbox: RectU16,
@@ -302,8 +463,10 @@ impl<'a, 'p> Scheduler<'a, 'p> {
         paint_resolver: PaintResolver<'a>,
         texture_size: SizeU16,
         storage: &'p mut ScheduleStorage,
+        backdrop_is_empty: bool,
+        backdrop_overlap_mode: BackdropOverlapMode,
     ) -> Self {
-        Self {
+        let mut scheduler = Self {
             recorder,
             scene_bbox,
             strip_storage,
@@ -313,7 +476,63 @@ impl<'a, 'p> Scheduler<'a, 'p> {
             cursor: Cursor::new(Atlases::new(texture_size)),
             texture_size,
             storage,
+            backdrop_is_empty,
+            backdrop_overlap_mode,
+            root_uses_layer: recorder.root_is_blend_target,
+        };
+        scheduler.root_uses_layer = scheduler.compute_root_uses_layer();
+        scheduler
+    }
+
+    fn is_skipped_empty_backdrop_draw(&self, draw: &RecordedDraw) -> bool {
+        is_skipped_empty_backdrop_draw(self.backdrop_is_empty, self.paint_resolver, draw)
+    }
+
+    fn draw_bbox(&self, draw: &RecordedDraw) -> Option<RectU16> {
+        match draw {
+            RecordedDraw::Path(p) => draw.bbox(&self.strip_storage.strips[p.strips.clone()]),
+            RecordedDraw::Rect(_) => draw.bbox(&[]),
         }
+    }
+
+    fn record_draws_bboxes(&self, draws: &core::ops::Range<u32>, out: &mut Vec<RectU16>) {
+        for draw in &self.recorder.draws[draws.start as usize..draws.end as usize] {
+            if self.is_skipped_empty_backdrop_draw(draw) {
+                continue;
+            }
+            if let Some(bbox) = self.draw_bbox(draw) {
+                if !bbox.is_empty() {
+                    out.push(bbox);
+                }
+            }
+        }
+    }
+
+    fn compute_root_uses_layer(&self) -> bool {
+        if !self.recorder.root_is_blend_target {
+            return false;
+        }
+        if !self.backdrop_is_empty || self.recorder.has_non_default_blend {
+            return true;
+        }
+        let mut painted = Vec::new();
+        for cmd in &self.recorder.nodes {
+            self.record_draws_bboxes(&cmd.draws, &mut painted);
+            if let Some(child_id) = cmd.layer {
+                let child = &self.recorder.layers[child_id as usize];
+                if let Some(backdrop) = &child.backdrop {
+                    if !filter_preserves_transparent_zero(&backdrop.filter)
+                        || rects_intersect_any(&painted, backdrop.placement.pixmap_bbox())
+                    {
+                        return true;
+                    }
+                }
+                if !child.bbox.is_empty() {
+                    painted.push(child.bbox);
+                }
+            }
+        }
+        false
     }
 
     /// Build the complete dependency-ordered schedule.
@@ -351,20 +570,20 @@ impl<'a, 'p> Scheduler<'a, 'p> {
             self.use_depth_buffer,
         );
 
-        if self.recorder.root_is_blend_target {
+        if self.root_uses_layer {
             // If the layer is a target of a non-default blending operation, we need to be able to
             // sample from it. However, this is not possible if we render directly into the
             // user-provided view. Therefore, we need to simulate a layer push, do all the rendering
             // there and then blit back into the main frame buffer.
 
             let opened_layer = self.open_root_layer();
-            let layer = self.schedule_layer(opened_layer, rounds)?;
+            let layer = self.schedule_layer(opened_layer, !self.backdrop_is_empty, rounds)?;
 
             // Schedule the blit back into the main framebuffer.
             let draw_point = rounds.build_draw(
                 &mut state,
                 &mut self.storage.buffers.draw_buffers,
-                Some(&layer),
+                Some((layer.sample_region, layer.ready)),
                 |builder| {
                     builder.push_layer_fill(layer.sample_region, 1.0, None, self.strip_storage);
                 },
@@ -400,11 +619,39 @@ impl<'a, 'p> Scheduler<'a, 'p> {
     fn schedule_layer(
         &mut self,
         mut layer: OpenLayer<'a>,
+        seeded_with_content: bool,
         rounds: &mut Rounds,
     ) -> Result<ScheduledLayer, RenderError> {
         // Overall we follow a similar flow to `schedule_root` here.
+        let has_full_content = seeded_with_content;
+        let mut painted_rects: Vec<RectU16> = Vec::new();
 
-        for cmd in layer.cmds {
+        let mut cmd_idx = 0;
+        while cmd_idx < layer.cmds.len() {
+            let cmd = &layer.cmds[cmd_idx];
+            if let Some(child) = cmd.layer.map(|id| &self.recorder.layers[id as usize]) {
+                if let Some(backdrop) = &child.backdrop {
+                    if self.backdrop_is_empty {
+                        self.record_draws_bboxes(&cmd.draws, &mut painted_rects);
+                    }
+                    let elide_backdrop = self.backdrop_is_empty
+                        && !has_full_content
+                        && filter_preserves_transparent_zero(&backdrop.filter)
+                        && !rects_intersect_any(&painted_rects, backdrop.placement.pixmap_bbox());
+                    if !elide_backdrop {
+                        let consumed = self.schedule_backdrop_batch(
+                            &mut layer,
+                            cmd_idx,
+                            has_full_content,
+                            &mut painted_rects,
+                            rounds,
+                        )?;
+                        cmd_idx += consumed;
+                        continue;
+                    }
+                }
+            }
+
             // First make sure that the child node is scheduled, in case it exists. Unlike for root
             // layers, we need to make sure to do this _before_ pushing any draws.
             // TODO: Similarly to Vello CPU, flatten this to avoid stack overflows for deep layers
@@ -416,13 +663,350 @@ impl<'a, 'p> Scheduler<'a, 'p> {
 
             // Now schedule the draws.
             self.push_draws(&cmd.draws, &mut target.schedule_state, rounds);
+            if self.backdrop_is_empty {
+                self.record_draws_bboxes(&cmd.draws, &mut painted_rects);
+            }
 
             // And optionally the composition of the child layer node.
             if let Some(child) = child {
+                let child_bbox = child.layer.sample_region.layer_bbox;
                 self.compose_layer(child.props, child.layer, &mut target.schedule_state, rounds)?;
+                if self.backdrop_is_empty && !child_bbox.is_empty() {
+                    painted_rects.push(child_bbox);
+                }
+            }
+            cmd_idx += 1;
+        }
+
+        self.finish_layer(layer, rounds)
+    }
+
+    /// Schedule one or more consecutive non-conflicting sibling `backdrop-filter` layers together:
+    ///
+    /// - Phase A captures all batched siblings from the same parent snapshot into one shared
+    ///   capture atlas page and schedules all of their filters into one multi-instance
+    ///   `FilterPassPlan` (using existing pages only, so no extra intermediate textures are
+    ///   allocated).
+    /// - Phase B composites each sibling in original DOM order: pure identity-composited regular
+    ///   siblings draw their filtered backdrop and foreground draws directly onto `parent` (skipping
+    ///   both intermediate `staging` and `group` layers by SrcOver associativity), while general
+    ///   siblings (non-unit opacity, non-default blend, mask, clip, filter, shift, or nested
+    ///   sub-layers) route through the standard `staging -> group -> compose_layer` path.
+    fn schedule_backdrop_batch(
+        &mut self,
+        layer: &mut OpenLayer<'a>,
+        start_idx: usize,
+        has_full_content: bool,
+        painted_rects: &mut Vec<RectU16>,
+        rounds: &mut Rounds,
+    ) -> Result<usize, RenderError> {
+        struct BatchedBackdrop<'a> {
+            child: &'a RecordedLayer,
+            backdrop: &'a LayerBackdrop,
+            cap_alloc: allocate::Allocation,
+            tmp_alloc: allocate::Allocation,
+            capture_region: LayerTextureRegion,
+            capture_ready: SchedulePoint,
+            filtered: Option<ScheduledLayer>,
+        }
+
+        self.ensure_layer_target(layer)?;
+
+        let first_cmd = &layer.cmds[start_idx];
+        let first_child = &self.recorder.layers[first_cmd.layer.unwrap() as usize];
+        let first_backdrop = first_child.backdrop.as_ref().unwrap();
+        let capture_parity = self.layer_texture_parity(first_child.depth);
+
+        // Push the first command's pre-layer draws onto `parent` before capturing.
+        {
+            let parent_state = &mut layer.target.as_mut().unwrap().schedule_state;
+            self.push_draws(&first_cmd.draws, parent_state, rounds);
+        }
+
+        let first_cap_bbox = first_backdrop.placement.pixmap_bbox();
+        let first_cap_alloc = self.cursor.allocate_layer(
+            LayerAllocationRequest::with_filter_padding(first_cap_bbox, true, capture_parity),
+        )?;
+        let first_tmp_alloc = self.cursor.allocate_layer(
+            LayerAllocationRequest::with_filter_padding(
+                first_cap_alloc.allocation.region.rect,
+                true,
+                capture_parity.opposite(),
+            ),
+        )?;
+        let cap_page = first_cap_alloc.allocation.region.target;
+        let tmp_page = first_tmp_alloc.allocation.region.target;
+
+        let mut prior_painted = Vec::new();
+        if !first_child.bbox.is_empty() {
+            prior_painted.push(first_child.bbox);
+        }
+        if !first_backdrop.clip.bbox.is_empty() && first_backdrop.clip.bbox != first_child.bbox {
+            prior_painted.push(first_backdrop.clip.bbox);
+        }
+        let mut batch_backdrop_rects = Vec::new();
+        if !first_cap_bbox.is_empty() {
+            batch_backdrop_rects.push(first_cap_bbox);
+        }
+
+        let mut items = Vec::new();
+        items.push(BatchedBackdrop {
+            child: first_child,
+            backdrop: first_backdrop,
+            cap_alloc: first_cap_alloc,
+            tmp_alloc: first_tmp_alloc,
+            capture_region: LayerTextureRegion {
+                texture: first_cap_alloc.allocation.region,
+                layer_bbox: first_cap_bbox,
+            },
+            capture_ready: SchedulePoint::start(first_cap_alloc.round_idx),
+            filtered: None,
+        });
+
+        let mut next_draws_bboxes = Vec::new();
+        for next_cmd in &layer.cmds[start_idx + 1..] {
+            let Some(next_child) = next_cmd.layer.map(|id| &self.recorder.layers[id as usize])
+            else {
+                break;
+            };
+            let Some(next_backdrop) = &next_child.backdrop else {
+                break;
+            };
+            if self.layer_texture_parity(next_child.depth) != capture_parity {
+                break;
+            }
+
+            next_draws_bboxes.clear();
+            self.record_draws_bboxes(&next_cmd.draws, &mut next_draws_bboxes);
+            let next_cap_bbox = next_backdrop.placement.pixmap_bbox();
+
+            // Let the outer loop handle empty-backdrop elision cleanly.
+            if self.backdrop_is_empty
+                && !has_full_content
+                && filter_preserves_transparent_zero(&next_backdrop.filter)
+                && !rects_intersect_any(painted_rects, next_cap_bbox)
+                && !rects_intersect_any(&prior_painted, next_cap_bbox)
+                && !rects_intersect_any(&next_draws_bboxes, next_cap_bbox)
+            {
+                break;
+            }
+
+            // Do not hoist `next_cmd.draws` ahead of earlier batched items if they intersect
+            // any earlier item's painted area or captured backdrop area.
+            if next_draws_bboxes.iter().any(|&r| {
+                rects_intersect_any(&prior_painted, r)
+                    || rects_intersect_any(&batch_backdrop_rects, r)
+            }) {
+                break;
+            }
+
+            // Apply the configured sibling overlap predicate against all prior batched items.
+            if prior_painted.iter().any(|&prior| {
+                backdrop_conflicts_with_prior(
+                    prior,
+                    next_child.bbox,
+                    next_cap_bbox,
+                    self.backdrop_overlap_mode,
+                )
+            }) {
+                break;
+            }
+
+            // Speculatively allocate both capture and filter-temporary regions on the exact same
+            // atlas pages already in use so batching never adds intermediate GPU textures.
+            let cap_req =
+                LayerAllocationRequest::with_filter_padding(next_cap_bbox, true, capture_parity);
+            let Some(cap_alloc) = self.cursor.try_allocate_on_page(&cap_req, cap_page) else {
+                break;
+            };
+            let tmp_req = LayerAllocationRequest::with_filter_padding(
+                cap_alloc.allocation.region.rect,
+                true,
+                capture_parity.opposite(),
+            );
+            let Some(tmp_alloc) = self.cursor.try_allocate_on_page(&tmp_req, tmp_page) else {
+                self.cursor.deallocate_immediately(cap_alloc.allocation);
+                break;
+            };
+
+            // Hoisting `next_cmd.draws` before Phase A capture is safe because it is disjoint from
+            // all earlier items' painted and backdrop areas.
+            if !next_cmd.draws.is_empty() {
+                let parent_state = &mut layer.target.as_mut().unwrap().schedule_state;
+                self.push_draws(&next_cmd.draws, parent_state, rounds);
+                if self.backdrop_is_empty {
+                    painted_rects.extend_from_slice(&next_draws_bboxes);
+                }
+            }
+
+            if !next_child.bbox.is_empty() {
+                prior_painted.push(next_child.bbox);
+            }
+            if !next_backdrop.clip.bbox.is_empty() && next_backdrop.clip.bbox != next_child.bbox {
+                prior_painted.push(next_backdrop.clip.bbox);
+            }
+            if !next_cap_bbox.is_empty() {
+                batch_backdrop_rects.push(next_cap_bbox);
+            }
+
+            items.push(BatchedBackdrop {
+                child: next_child,
+                backdrop: next_backdrop,
+                cap_alloc,
+                tmp_alloc,
+                capture_region: LayerTextureRegion {
+                    texture: cap_alloc.allocation.region,
+                    layer_bbox: next_cap_bbox,
+                },
+                capture_ready: SchedulePoint::start(cap_alloc.round_idx),
+                filtered: None,
+            });
+        }
+
+        // Phase A1: capture all batched backdrops from the shared `parent` snapshot into `cap_page`.
+        let (source, source_ready) = {
+            let parent_state = &layer.target.as_ref().unwrap().schedule_state;
+            (parent_state.draw_state.target, parent_state.ready)
+        };
+        for item in &mut items {
+            let mut capture_state = TargetScheduleState::new(
+                item.capture_region,
+                item.cap_alloc.round_idx,
+                item.capture_region.layer_bbox,
+                false,
+            );
+            rounds.build_draw(
+                &mut capture_state,
+                &mut self.storage.buffers.draw_buffers,
+                Some((source, source_ready)),
+                |draw| draw.push_layer_fill(source, 1.0, None, self.strip_storage),
+            );
+            item.capture_ready = capture_state.ready;
+        }
+
+        // Phase A2: schedule all batched filters into the same round / multi-instance FilterPassPlan.
+        for item in &mut items {
+            let prepared = self.storage.filter_context.push(&item.backdrop.filter);
+            if prepared.data.needs_copy_pass() {
+                self.cursor.require_scratch_texture();
+            }
+            let textures = FilterTextureRegions::new(
+                item.capture_region.texture,
+                item.tmp_alloc.allocation.region,
+            );
+            let mut filter_point = item
+                .capture_ready
+                .max(SchedulePoint::start(item.tmp_alloc.round_idx))
+                .after(RoundStage::filter(capture_parity));
+            filter_point = rounds.bind_at_or_after(filter_point, textures.round_bindings());
+
+            rounds.ensure_exists(filter_point.round);
+            rounds.round_mut(filter_point.round).push_filter_op(
+                capture_parity,
+                &mut self.storage.buffers,
+                FilterOp {
+                    textures,
+                    filter_data_offset: prepared.data_offset,
+                    gpu_filter: prepared.data,
+                },
+            );
+            self.clear_and_release_allocation(item.tmp_alloc.allocation, filter_point.round, rounds);
+
+            let sample_region = LayerSamplePlacement::filter(item.backdrop.placement)
+                .resolve_sample_region(item.capture_region);
+            item.filtered = Some(ScheduledLayer {
+                sample_region,
+                allocation: item.cap_alloc.allocation,
+                ready: filter_point,
+            });
+        }
+
+        // Phase B: composite each sibling onto `parent` in exact original DOM order.
+        let consumed = items.len();
+        for item in items {
+            let filtered = item.filtered.unwrap();
+            if can_compose_backdrop_directly(item.child, item.backdrop) {
+                let parent_state = &mut layer.target.as_mut().unwrap().schedule_state;
+                self.draw_backdrop_sample(
+                    filtered,
+                    parent_state,
+                    Some(&item.backdrop.clip),
+                    rounds,
+                );
+                for node in &item.child.nodes {
+                    self.push_draws(&node.draws, parent_state, rounds);
+                }
+            } else {
+                let mut group = self.open_layer(item.child, item.child.bbox);
+                self.stage_filtered_backdrop(&mut group, item.backdrop, filtered, rounds)?;
+                let completed = self.schedule_layer(group, true, rounds)?;
+                let parent_state = &mut layer.target.as_mut().unwrap().schedule_state;
+                self.compose_layer(&item.child.props, completed, parent_state, rounds)?;
+            }
+            if self.backdrop_is_empty && !item.child.bbox.is_empty() {
+                painted_rects.push(item.child.bbox);
             }
         }
 
+        Ok(consumed)
+    }
+
+    fn stage_filtered_backdrop(
+        &mut self,
+        group: &mut OpenLayer<'a>,
+        backdrop: &'a LayerBackdrop,
+        filtered: ScheduledLayer,
+        rounds: &mut Rounds,
+    ) -> Result<(), RenderError> {
+        // The filtered result and its destination use the same atlas parity.
+        // Stage only the visible part on the opposite atlas before drawing it into the layer.
+        let bounds = filtered.sample_region.layer_bbox;
+        let mut staging = OpenLayer {
+            cmds: &[],
+            filter: None,
+            texture_parity: group.texture_parity.opposite(),
+            bbox: bounds,
+            sample_placement: LayerSamplePlacement::regular(bounds),
+            target: None,
+        };
+        let target = self.ensure_layer_target(&mut staging)?;
+        self.draw_backdrop_sample(filtered, &mut target.schedule_state, None, rounds);
+        let mut staged = self.finish_layer(staging, rounds)?;
+        staged.sample_region.layer_bbox = staged.sample_region.layer_bbox.shift(backdrop.shift);
+        let target = self.ensure_layer_target(group)?;
+        self.draw_backdrop_sample(
+            staged,
+            &mut target.schedule_state,
+            Some(&backdrop.clip),
+            rounds,
+        );
+        Ok(())
+    }
+
+    fn draw_backdrop_sample(
+        &mut self,
+        sample: ScheduledLayer,
+        target: &mut TargetScheduleState<LayerTextureRegion>,
+        clip: Option<&vello_common::record::LayerClip>,
+        rounds: &mut Rounds,
+    ) {
+        let ready = sample
+            .ready
+            .max(SchedulePoint::start(self.cursor.current_round()));
+        let point = rounds.build_draw(
+            target,
+            &mut self.storage.buffers.draw_buffers,
+            Some((sample.sample_region, ready)),
+            |draw| draw.push_layer_fill(sample.sample_region, 1.0, clip, self.strip_storage),
+        );
+        self.clear_and_release_allocation(sample.allocation, point.round, rounds);
+    }
+
+    fn finish_layer(
+        &mut self,
+        mut layer: OpenLayer<'a>,
+        rounds: &mut Rounds,
+    ) -> Result<ScheduledLayer, RenderError> {
         // In case there weren't any commands, still make sure the target exists.
         self.ensure_layer_target(&mut layer)?;
 
@@ -431,9 +1015,9 @@ impl<'a, 'p> Scheduler<'a, 'p> {
         let region = target.schedule_state.draw_state.target;
 
         if let Some(filter) = target.filter {
-            let temporary = self.cursor.allocate_layer(LayerAllocationRequest::new(
+            let temporary = self.cursor.allocate_layer(LayerAllocationRequest::with_filter_padding(
                 region.texture.rect,
-                layer.kind,
+                true,
                 region.texture.target.texture_parity.opposite(),
             ))?;
             let textures = FilterTextureRegions::new(region.texture, temporary.allocation.region);
@@ -524,7 +1108,7 @@ impl<'a, 'p> Scheduler<'a, 'p> {
         }
 
         let opened_layer = self.open_layer(layer, bbox);
-        let scheduled = self.schedule_layer(opened_layer, rounds)?;
+        let scheduled = self.schedule_layer(opened_layer, false, rounds)?;
 
         Ok(Some(PreparedChild {
             props: &layer.props,
@@ -534,14 +1118,16 @@ impl<'a, 'p> Scheduler<'a, 'p> {
 
     /// Create an unallocated scheduling view of a recorded layer with the given visible bounds.
     fn open_layer(&self, layer: &'a RecordedLayer, bbox: RectU16) -> OpenLayer<'a> {
-        let sample_placement = match &layer.kind {
-            RecordedLayerKind::Regular => LayerSamplePlacement::regular(bbox),
-            RecordedLayerKind::Filter { placement, .. } => LayerSamplePlacement::filter(*placement),
+        let (sample_placement, filter) = match &layer.kind {
+            RecordedLayerKind::Regular => (LayerSamplePlacement::regular(bbox), None),
+            RecordedLayerKind::Filter { placement, filter_data } => {
+                (LayerSamplePlacement::filter(*placement), Some(filter_data))
+            }
         };
 
         OpenLayer {
             cmds: &layer.nodes,
-            kind: &layer.kind,
+            filter,
             texture_parity: self.layer_texture_parity(layer.depth),
             bbox,
             sample_placement,
@@ -553,7 +1139,7 @@ impl<'a, 'p> Scheduler<'a, 'p> {
     fn open_root_layer(&self) -> OpenLayer<'a> {
         OpenLayer {
             cmds: &self.recorder.nodes,
-            kind: &REGULAR_LAYER_KIND,
+            filter: None,
             texture_parity: TextureParity::Odd,
             bbox: self.scene_bbox,
             sample_placement: LayerSamplePlacement::regular(self.scene_bbox),
@@ -563,7 +1149,7 @@ impl<'a, 'p> Scheduler<'a, 'p> {
 
     /// Select the texture group for a recorded layer depth.
     fn layer_texture_parity(&self, layer_depth: usize) -> TextureParity {
-        TextureParity::from_parity(layer_depth + usize::from(self.recorder.root_is_blend_target))
+        TextureParity::from_parity(layer_depth + usize::from(self.root_uses_layer))
     }
 
     /// Append a recorded draw range to the next compatible draw pass for the target.
@@ -576,15 +1162,24 @@ impl<'a, 'p> Scheduler<'a, 'p> {
         if draws.is_empty() {
             return;
         }
+        let slice = &self.recorder.draws[draws.start as usize..draws.end as usize];
+        if self.backdrop_is_empty && slice.iter().all(|draw| self.is_skipped_empty_backdrop_draw(draw)) {
+            return;
+        }
 
+        let backdrop_is_empty = self.backdrop_is_empty;
+        let paint_resolver = self.paint_resolver;
+        let strip_storage = self.strip_storage;
         rounds.build_draw(
             state,
             &mut self.storage.buffers.draw_buffers,
             // Normal draws don't depend on any child layer.
             None,
             |builder| {
-                for draw in &self.recorder.draws[draws.start as usize..draws.end as usize] {
-                    builder.push_draw(draw, self.strip_storage, self.paint_resolver);
+                for draw in slice {
+                    if !is_skipped_empty_backdrop_draw(backdrop_is_empty, paint_resolver, draw) {
+                        builder.push_draw(draw, strip_storage, paint_resolver);
+                    }
                 }
             },
         );
@@ -740,7 +1335,7 @@ impl<'a, 'p> Scheduler<'a, 'p> {
         let draw_point = rounds.build_draw(
             parent_state,
             &mut self.storage.buffers.draw_buffers,
-            Some(&child_layer),
+            Some((child_layer.sample_region, child_layer.ready)),
             |builder| {
                 builder.push_layer_fill(
                     child_layer.sample_region,
@@ -802,14 +1397,12 @@ impl<'a, 'p> Scheduler<'a, 'p> {
         layer: &'b mut OpenLayer<'a>,
     ) -> Result<&'b mut LayerTarget, RenderError> {
         if layer.target.is_none() {
-            let filter = match layer.kind {
-                RecordedLayerKind::Filter { filter_data, .. } => {
-                    Some(self.storage.filter_context.push(filter_data))
-                }
-                RecordedLayerKind::Regular => None,
-            };
-
-            let request = LayerAllocationRequest::new(layer.bbox, layer.kind, layer.texture_parity);
+            let filter = layer.filter.map(|data| self.storage.filter_context.push(data));
+            let request = LayerAllocationRequest::with_filter_padding(
+                layer.bbox,
+                filter.is_some(),
+                layer.texture_parity,
+            );
             // Note: this might advance the base round, in case the atlas is already full,
             // and we therefore need to advance the round cursor until enough space has been
             // freed.
@@ -859,8 +1452,8 @@ struct PreparedChild<'a> {
 struct OpenLayer<'a> {
     /// Recorded command nodes belonging to the layer.
     cmds: &'a [Node],
-    /// Layer kind, including filter data when applicable.
-    kind: &'a RecordedLayerKind,
+    /// Foreground filter evaluated after all draws.
+    filter: Option<&'a FilterData>,
     /// Texture group into which this layer must be allocated.
     texture_parity: TextureParity,
     /// Bounds that must be rendered into the layer allocation.
@@ -930,12 +1523,12 @@ impl Rounds {
         &mut self,
         state: &mut TargetScheduleState<T>,
         draw_buffers: &mut DrawBuffers,
-        sampled_layer: Option<&ScheduledLayer>,
+        sampled_layer: Option<(LayerTextureRegion, SchedulePoint)>,
         f: impl FnOnce(&mut DrawBuilder<'_, T>),
     ) -> SchedulePoint {
         let sampled_layer_round_bindings = sampled_layer
-            .map_or_else(RoundBindings::default, |layer| {
-                RoundBindings::new(layer.sample_region.texture.target)
+            .map_or_else(RoundBindings::default, |(region, _)| {
+                RoundBindings::new(region.texture.target)
             });
 
         let round_bindings = state
@@ -948,7 +1541,7 @@ impl Rounds {
         // Determine when the draw is safe to execute.
         let mut draw_point = sampled_layer.map_or_else(
             || state.next_draw(),
-            |layer| state.next_draw_after(layer.ready),
+            |(_, ready)| state.next_draw_after(ready),
         );
         // While also ensuring the chosen round has a compatible texture binding.
         draw_point = self.bind_at_or_after(draw_point, round_bindings);
@@ -1086,5 +1679,384 @@ impl ScheduleTarget for LayerTextureRegion {
 
     fn round_bindings(&self) -> RoundBindings {
         RoundBindings::new(self.texture.target)
+    }
+}
+
+#[cfg(test)]
+mod empty_backdrop_tests {
+    use super::*;
+    use alloc::vec;
+    use vello_common::filter_effects::{EdgeMode, Filter};
+    use vello_common::kurbo::{Rect, Shape};
+    use vello_common::peniko::color::palette::css::{BLUE, RED, WHITE};
+
+    fn schedule_scene(scene: &Scene, backdrop_is_empty: bool) -> (Schedule, ScheduleStorage) {
+        let mut storage = ScheduleStorage::default();
+        let encoded = &scene.encoded_paints;
+        let offsets = vec![0; encoded.len()];
+        let schedule = Schedule::try_new_with_backdrop_empty(
+            &mut storage,
+            scene,
+            RootTarget::UserSurface,
+            true,
+            PaintResolver::new(encoded, &offsets),
+            SizeU16::new(256),
+            IntermediateTextureAllocations::default(),
+            Some(8),
+            backdrop_is_empty,
+        )
+        .expect("schedule");
+        (schedule, storage)
+    }
+
+    fn blur_filter(std_dev: f32) -> Filter {
+        Filter::from_primitive(FilterPrimitive::GaussianBlur {
+            std_deviation: std_dev,
+            edge_mode: EdgeMode::Duplicate,
+        })
+    }
+
+    fn flood_filter() -> Filter {
+        Filter::from_primitive(FilterPrimitive::Flood { color: RED })
+    }
+
+    fn invert_like_color_matrix_filter() -> Filter {
+        // Non-zero constant bias in RGB rows (offset column [4, 9, 14] = 1.0)
+        Filter::from_primitive(FilterPrimitive::ColorMatrix {
+            matrix: [
+                -1.0, 0.0, 0.0, 0.0, 1.0, //
+                0.0, -1.0, 0.0, 0.0, 1.0, //
+                0.0, 0.0, -1.0, 0.0, 1.0, //
+                0.0, 0.0, 0.0, 1.0, 0.0, //
+            ],
+        })
+    }
+
+    fn push_floating_hud_button(scene: &mut Scene, rect: Rect, backdrop: Filter) {
+        let clip = rect.to_path(0.1);
+        scene.push_clip_path(&clip);
+        scene.push_backdrop_layer(&clip, BlendMode::default(), 1.0, None, backdrop);
+        scene.set_paint(WHITE.with_alpha(0.3));
+        scene.fill_rect(&rect);
+        scene.pop_layer();
+        scene.pop_clip();
+    }
+
+    #[test]
+    fn empty_backdrop_elides_floating_hud_blur_and_root_intermediate_layer() {
+        let mut scene = Scene::new(128, 128);
+        push_floating_hud_button(&mut scene, Rect::new(4.0, 4.0, 28.0, 28.0), blur_filter(10.0));
+        push_floating_hud_button(
+            &mut scene,
+            Rect::new(96.0, 96.0, 120.0, 120.0),
+            blur_filter(10.0),
+        );
+        scene.prepend_backdrop_image(crate::FRAME_BACKDROP_TEXTURE);
+
+        let (_sched_empty, storage_empty) = schedule_scene(&scene, true);
+        assert_eq!(
+            storage_empty.buffers.filter_ops.len(),
+            0,
+            "floating HUD buttons over empty transparent backdrop must emit 0 filter passes"
+        );
+
+        let (_sched_live, storage_live) = schedule_scene(&scene, false);
+        assert_eq!(
+            storage_live.buffers.filter_ops.len(),
+            2,
+            "live desktop backdrop must still run full blur passes for both HUD buttons"
+        );
+    }
+
+    #[test]
+    fn empty_backdrop_preserves_blur_for_overlapping_ui_layers() {
+        let mut scene = Scene::new(128, 128);
+        // Prior UI panel painted behind the modal
+        scene.set_paint(BLUE);
+        scene.fill_rect(&Rect::new(16.0, 16.0, 112.0, 112.0));
+        // Floating modal with backdrop-filter overlapping that UI panel
+        push_floating_hud_button(
+            &mut scene,
+            Rect::new(32.0, 32.0, 96.0, 96.0),
+            blur_filter(6.0),
+        );
+        scene.prepend_backdrop_image(crate::FRAME_BACKDROP_TEXTURE);
+
+        let (_sched, storage) = schedule_scene(&scene, true);
+        assert_eq!(
+            storage.buffers.filter_ops.len(),
+            1,
+            "UI-over-UI modal overlapping earlier UI draws must keep full backdrop blur"
+        );
+    }
+
+    #[test]
+    fn empty_backdrop_preserves_non_zero_preserving_filters() {
+        for filter in [flood_filter(), invert_like_color_matrix_filter()] {
+            let mut scene = Scene::new(128, 128);
+            push_floating_hud_button(&mut scene, Rect::new(16.0, 16.0, 48.0, 48.0), filter);
+            scene.prepend_backdrop_image(crate::FRAME_BACKDROP_TEXTURE);
+
+            let (_sched, storage) = schedule_scene(&scene, true);
+            assert_eq!(
+                storage.buffers.filter_ops.len(),
+                1,
+                "non-zero-preserving backdrop filter must never be elided"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_backdrop_handles_disjoint_prior_ui_and_overlapping_sibling() {
+        let mut scene = Scene::new(128, 128);
+        // Earlier UI panel in top-left corner ONLY
+        scene.set_paint(BLUE);
+        scene.fill_rect(&Rect::new(0.0, 0.0, 20.0, 20.0));
+        // Button 1 overlaps top-left panel -> MUST blur
+        push_floating_hud_button(&mut scene, Rect::new(8.0, 8.0, 28.0, 28.0), blur_filter(4.0));
+        // Button 2 sits in bottom-right corner far from top-left panel -> MUST elide blur
+        push_floating_hud_button(
+            &mut scene,
+            Rect::new(100.0, 100.0, 124.0, 124.0),
+            blur_filter(4.0),
+        );
+        scene.prepend_backdrop_image(crate::FRAME_BACKDROP_TEXTURE);
+
+        let (_sched, storage) = schedule_scene(&scene, true);
+        assert_eq!(
+            storage.buffers.filter_ops.len(),
+            1,
+            "only the overlapping backdrop button should emit a blur pass"
+        );
+    }
+}
+
+#[cfg(test)]
+mod sibling_backdrop_batch_tests {
+    use super::*;
+    use alloc::vec;
+    use vello_common::filter_effects::{EdgeMode, Filter};
+    use vello_common::kurbo::{Rect, Shape};
+    use vello_common::peniko::color::palette::css::WHITE;
+
+    fn schedule_with_mode(
+        scene: &Scene,
+        mode: BackdropOverlapMode,
+        texture_size: SizeU16,
+        max_textures: Option<usize>,
+    ) -> (Schedule, ScheduleStorage) {
+        let mut storage = ScheduleStorage::default();
+        let encoded = &scene.encoded_paints;
+        let offsets = vec![0; encoded.len()];
+        let schedule = Schedule::try_new_with_options(
+            &mut storage,
+            scene,
+            RootTarget::UserSurface,
+            true,
+            PaintResolver::new(encoded, &offsets),
+            texture_size,
+            IntermediateTextureAllocations::default(),
+            max_textures,
+            false,
+            mode,
+        )
+        .expect("schedule");
+        (schedule, storage)
+    }
+
+    fn count_filter_rounds(schedule: &Schedule, storage: &ScheduleStorage) -> usize {
+        schedule
+            .rounds
+            .iter()
+            .map(|round| {
+                round
+                    .layer_passes(&storage.buffers)
+                    .filter(|pass| pass.filter.is_some())
+                    .count()
+            })
+            .sum()
+    }
+
+    fn blur_filter(std_dev: f32) -> Filter {
+        Filter::from_primitive(FilterPrimitive::GaussianBlur {
+            std_deviation: std_dev,
+            edge_mode: EdgeMode::Duplicate,
+        })
+    }
+
+    fn push_hud_slot(scene: &mut Scene, rect: Rect, opacity: f32, backdrop: Filter) {
+        let clip = rect.to_path(0.1);
+        scene.push_clip_path(&clip);
+        scene.push_backdrop_layer(&clip, BlendMode::default(), opacity, None, backdrop);
+        scene.set_paint(WHITE.with_alpha(0.3));
+        scene.fill_rect(&rect);
+        scene.pop_layer();
+        scene.pop_clip();
+    }
+
+    #[test]
+    fn tight_hud_siblings_serialize_in_strict_mode_and_batch_in_visible_mode() {
+        // 4 adjacent hotbar slots with 4px gap: child.bbox are mutually disjoint, while their
+        // +-20px (3*sigma, sigma=6.667) blur pixmap_bbox halos overlap adjacent slots.
+        let mut scene = Scene::new(256, 128);
+        for i in 0..4 {
+            let x0 = f64::from(24 + i * 44);
+            push_hud_slot(
+                &mut scene,
+                Rect::new(x0, 40.0, x0 + 40.0, 76.0),
+                1.0,
+                blur_filter(6.666666),
+            );
+        }
+        scene.prepend_backdrop_image(crate::FRAME_BACKDROP_TEXTURE);
+
+        let (sched_strict, storage_strict) = schedule_with_mode(
+            &scene,
+            BackdropOverlapMode::StrictPixmapBbox,
+            SizeU16::new(512),
+            Some(8),
+        );
+        assert_eq!(storage_strict.buffers.filter_ops.len(), 4);
+        assert_eq!(
+            count_filter_rounds(&sched_strict, &storage_strict),
+            4,
+            "strict pixmap_bbox mode must serialize siblings whose blur halos overlap"
+        );
+
+        let (sched_visible, storage_visible) = schedule_with_mode(
+            &scene,
+            BackdropOverlapMode::VisibleChildBbox,
+            SizeU16::new(512),
+            Some(8),
+        );
+        assert_eq!(storage_visible.buffers.filter_ops.len(), 4);
+        assert_eq!(
+            count_filter_rounds(&sched_visible, &storage_visible),
+            1,
+            "visible child.bbox mode must batch all 4 non-overlapping slots into 1 filter pass"
+        );
+    }
+
+    #[test]
+    fn widely_spaced_siblings_batch_even_in_strict_pixmap_bbox_mode() {
+        let mut scene = Scene::new(256, 128);
+        push_hud_slot(&mut scene, Rect::new(8.0, 32.0, 36.0, 68.0), 1.0, blur_filter(4.0));
+        push_hud_slot(
+            &mut scene,
+            Rect::new(160.0, 32.0, 196.0, 68.0),
+            1.0,
+            blur_filter(4.0),
+        );
+        scene.prepend_backdrop_image(crate::FRAME_BACKDROP_TEXTURE);
+
+        let (sched_strict, storage_strict) = schedule_with_mode(
+            &scene,
+            BackdropOverlapMode::StrictPixmapBbox,
+            SizeU16::new(256),
+            Some(8),
+        );
+        assert_eq!(storage_strict.buffers.filter_ops.len(), 2);
+        assert_eq!(
+            count_filter_rounds(&sched_strict, &storage_strict),
+            1,
+            "disjoint pixmap_bbox siblings must batch into 1 filter pass even in strict mode"
+        );
+    }
+
+    #[test]
+    fn overlapping_modal_over_hud_serializes_in_both_modes() {
+        let mut scene = Scene::new(256, 256);
+        push_hud_slot(
+            &mut scene,
+            Rect::new(20.0, 20.0, 84.0, 84.0),
+            1.0,
+            blur_filter(5.0),
+        );
+        // Modal directly overlaps the HUD card's visible child.bbox.
+        push_hud_slot(
+            &mut scene,
+            Rect::new(48.0, 48.0, 128.0, 128.0),
+            1.0,
+            blur_filter(5.0),
+        );
+        scene.prepend_backdrop_image(crate::FRAME_BACKDROP_TEXTURE);
+
+        for mode in [
+            BackdropOverlapMode::StrictPixmapBbox,
+            BackdropOverlapMode::VisibleChildBbox,
+        ] {
+            let (sched, storage) =
+                schedule_with_mode(&scene, mode, SizeU16::new(256), Some(8));
+            assert_eq!(storage.buffers.filter_ops.len(), 2);
+            assert_eq!(
+                count_filter_rounds(&sched, &storage),
+                2,
+                "genuinely overlapping modal over HUD must serialize in mode {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_unit_opacity_backdrop_batches_capture_and_falls_back_cleanly() {
+        let mut scene = Scene::new(256, 128);
+        push_hud_slot(&mut scene, Rect::new(8.0, 32.0, 40.0, 64.0), 0.5, blur_filter(4.0));
+        push_hud_slot(
+            &mut scene,
+            Rect::new(160.0, 32.0, 192.0, 64.0),
+            1.0,
+            blur_filter(4.0),
+        );
+        scene.prepend_backdrop_image(crate::FRAME_BACKDROP_TEXTURE);
+
+        for mode in [
+            BackdropOverlapMode::StrictPixmapBbox,
+            BackdropOverlapMode::VisibleChildBbox,
+        ] {
+            let (sched, storage) =
+                schedule_with_mode(&scene, mode, SizeU16::new(256), Some(8));
+            assert_eq!(storage.buffers.filter_ops.len(), 2);
+            assert_eq!(count_filter_rounds(&sched, &storage), 1);
+        }
+    }
+
+    #[test]
+    fn sibling_batching_chunks_when_atlas_page_is_full_without_adding_pages() {
+        // 4 large 96x96 slots with blur padding exceed a single 192x192 page if batched all at
+        // once, so batching must chunk cleanly without exceeding `max_textures = Some(3)`.
+        let mut scene = Scene::new(192, 192);
+        push_hud_slot(&mut scene, Rect::new(4.0, 4.0, 88.0, 88.0), 1.0, blur_filter(3.0));
+        push_hud_slot(
+            &mut scene,
+            Rect::new(96.0, 4.0, 180.0, 88.0),
+            1.0,
+            blur_filter(3.0),
+        );
+        push_hud_slot(
+            &mut scene,
+            Rect::new(4.0, 96.0, 88.0, 180.0),
+            1.0,
+            blur_filter(3.0),
+        );
+        push_hud_slot(
+            &mut scene,
+            Rect::new(96.0, 96.0, 180.0, 180.0),
+            1.0,
+            blur_filter(3.0),
+        );
+        scene.prepend_backdrop_image(crate::FRAME_BACKDROP_TEXTURE);
+
+        let (sched, storage) = schedule_with_mode(
+            &scene,
+            BackdropOverlapMode::VisibleChildBbox,
+            SizeU16::new(192),
+            Some(3),
+        );
+        assert_eq!(storage.buffers.filter_ops.len(), 4);
+        let allocs = sched.intermediate_texture_requirements().allocations;
+        assert!(
+            allocs.texture_count() <= 3,
+            "batching must never exceed max_textures=3, got {}",
+            allocs.texture_count()
+        );
     }
 }

@@ -3,7 +3,7 @@ import { attachRecorder, type RecorderAttachment } from '@forgeax/engine-rhi-deb
 import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import {
   captureDisplayP3,
   DISPLAY_P3_SIZE,
@@ -62,7 +62,9 @@ async function createOnCanvas(
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = DISPLAY_P3_SIZE;
   document.body.append(canvas);
-  const result = await constructRuntimeRendererHost(canvas, {
+  const result = await createKernelCompatRenderer(canvas, {
+    width: DISPLAY_P3_SIZE,
+    height: DISPLAY_P3_SIZE,
     ...(recorder === undefined ? {} : { rhi: recorder.backend.rhi }),
     ...(outputColorSpace === undefined ? {} : { outputColorSpace }),
   });

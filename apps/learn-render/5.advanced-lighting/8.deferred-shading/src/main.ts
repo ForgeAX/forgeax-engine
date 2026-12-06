@@ -149,8 +149,7 @@ trackLearnRenderTestBootstrap(bootstrapPromise, canvas);
 async function bootstrap(target: HTMLCanvasElement): Promise<void> {
   const appRes = await createApp(
     target,
-    {
-      standardProfile: {
+    { standardProfile: {
         ...DEFAULT_STANDARD_PROFILE,
         lightCount: STANDARD_LIGHT_COUNT,
         renderPath: 'deferred',

@@ -22,6 +22,7 @@ adding a new package surface.
 | WeChat Mini Game / official AI DevTools / simulator / login QR / native host | `forgeax-engine-wechat` |
 | Reach AAA-level results: measured frame rate, high-end lighting and surfaces, rich procedural content; or a frame that looks flat, empty, stretched or slow | `forgeax-engine-3a`, then the owning skill it routes to |
 | Profile CPU/GPU costs, optimize preparation/material/shadow work, compare fixed workloads or contribute reusable performance tools | `forgeax-engine-performance` |
+| HUD / 菜单 / 弹窗 / 设置面板 / `UiAsset` / `mountUi` / 可移植 HTML/CSS / `validateUiAuthoring` / `inspectUi` / 离线 `i18next` | `forgeax-engine-ui`（物理 owner 为 `packages/ui/` 与 `packages/ui-blitz/`） |
 | 引导 app / 跑游戏循环 / 读输入快照 | `forgeax-engine-app` |
 | 定义组件 / 写查询与系统 / 关系 / 反射 | `forgeax-engine-ecs` |
 | `NetSession` / replication / protocol-v2 / reconnect / resync / ACK / `SessionId` vs `PeerId` | `@forgeax/engine-net`（见 `packages/net/README.md`） |
@@ -43,7 +44,8 @@ adding a new package surface.
 | authored package → cook/catalog → assets.load（glTF .glb/.gltf / FBX .fbx）| `forgeax-engine-assets` |
 | Procedural asset / generator delivery review, Scriptable Pack / Runtime Pack provenance, parameters, cold recovery | `forgeax-scriptable-pack-review` |
 | Code-first GPU VFX source / WGSL hooks and imports / Pack v2 cook and GUID load / `ParticleEffectPlayer` / persistent GPU billboard or mesh output | `forgeax-engine-vfx`; add `forgeax-engine-assets` when changing shared Pack/catalog transport and `forgeax-engine-render-pipeline` when changing the generic RenderFeature graph seam |
-| Advanced shallow water / River Bake / World Ocean FFT patch | `forgeax-engine-material` → `packages/water/README.md#advanced-simulation-entry`; add `forgeax-engine-assets` for Bake publication and `forgeax-engine-render-pipeline` for producer work/resource lifetime |
+| Lakes, rivers, oceans, custom water, Single-Layer Water optics/foam/underwater, surface queries, buoyancy, local fluid, caustics, or GPU/CPU WaterMesh switching and seams | `forgeax-engine-water`; add `forgeax-engine-rhi-debug` for pass-level pixel anomalies |
+| Advanced shallow water / River Bake / World Ocean FFT patch | `forgeax-engine-water` + `forgeax-engine-material` → `packages/water/README.md#advanced-simulation-entry`; add `forgeax-engine-assets` for Bake publication and `forgeax-engine-render-pipeline` for producer work/resource lifetime |
 | inspector (JSON-RPC WS) / kubectl 式 CLI 子命令 | `forgeax-engine-cli` |
 | Saved Catmull-Rom paths / world-distance motion / camera rails / patrols / physics desired poses | `forgeax-engine-ecs` → `packages/path/README.md`; use `forgeax-engine-assets` for Pack/GUID delivery |
 | Graph/grid routes / static NavMesh baking and projection / local avoidance / physical character following / wall overlap or obstacle avoidance | `forgeax-engine-navigation`; add `forgeax-engine-physics` when a solid body must collide |

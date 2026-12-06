@@ -7,16 +7,16 @@ import type {
 import { createMaterialError, err, ok, stripWgslComments } from '@forgeax/engine-types';
 import { tokenizeWgsl } from './wgsl-tokens.js';
 
-export const SURFACE_SLOT = 'surface' as const;
-export const SURFACE_EXPORT = 'evaluate_surface' as const;
-export const SURFACE_ABI = 'fn evaluate_surface(input: SurfaceInput) -> SurfaceData' as const;
-export const SINGLE_LAYER_MEDIUM_SURFACE_ABI =
+const SURFACE_SLOT = 'surface' as const;
+const SURFACE_EXPORT = 'evaluate_surface' as const;
+const SURFACE_ABI = 'fn evaluate_surface(input: SurfaceInput) -> SurfaceData' as const;
+const SINGLE_LAYER_MEDIUM_SURFACE_ABI =
   'fn evaluate_surface(input: SingleLayerMediumSurfaceInput) -> SingleLayerMediumSurfaceData' as const;
 export const SINGLE_LAYER_MEDIUM_SURFACE_MODULE =
   'forgeax_material::single_layer_medium_surface_v1' as const;
 export const SINGLE_LAYER_WATER_SURFACE_MODULE =
   'forgeax_material::single_layer_water_surface_v1' as const;
-export const SINGLE_LAYER_WATER_SURFACE_ABI =
+const SINGLE_LAYER_WATER_SURFACE_ABI =
   'fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurfaceData' as const;
 
 export interface SurfaceContractRequest {
@@ -80,42 +80,62 @@ function forbiddenInterface(
 }
 
 function moduleName(source: string): string {
-  return /^\s*#define_import_path\s+([A-Za-z0-9_.:-]+)/m.exec(source)?.[1] ?? '<anonymous-surface>';
+  return (
+    /^[^\S\r\n\u2028\u2029]*#define_import_path[ \t]+([A-Za-z0-9_.:-]+)/m.exec(source)?.[1] ??
+    '<anonymous-surface>'
+  );
 }
 
-const FORBIDDEN_INTERFACES: readonly [RegExp, Parameters<typeof forbiddenInterface>[1]][] = [
-  [/\bfn\s+(?:vs_main|fs_main|vertex_main|fragment_main)\s*\(/, 'engine-entry'],
-];
+export type CommonForbiddenWgslInterface =
+  | 'fragment-entry'
+  | 'vertex-entry'
+  | 'compute-entry'
+  | 'resource-binding'
+  | 'engine-entry';
 
-function forbiddenAttribute(source: string): Parameters<typeof forbiddenInterface>[1] | undefined {
+const FORBIDDEN_ENGINE_ENTRIES = new Set(['vs_main', 'fs_main', 'vertex_main', 'fragment_main']);
+
+function forbiddenTokenInterface(source: string): CommonForbiddenWgslInterface | undefined {
   const tokens = tokenizeWgsl(source);
-  for (const [index, token] of tokens.entries()) {
-    if (token.text !== '@') continue;
-    switch (tokens[index + 1]?.text) {
-      case 'fragment':
-        return 'fragment-entry';
-      case 'vertex':
-        return 'vertex-entry';
-      case 'compute':
-        return 'compute-entry';
-      case 'group':
-      case 'binding':
-        return 'resource-binding';
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index];
+    if (token === undefined) continue;
+    if (token.text === '@') {
+      switch (tokens[index + 1]?.text) {
+        case 'fragment':
+          return 'fragment-entry';
+        case 'vertex':
+          return 'vertex-entry';
+        case 'compute':
+          return 'compute-entry';
+        case 'group':
+        case 'binding':
+          return 'resource-binding';
+      }
+      continue;
+    }
+    if (
+      token.text === 'fn' &&
+      FORBIDDEN_ENGINE_ENTRIES.has(tokens[index + 1]?.text ?? '') &&
+      tokens[index + 2]?.text === '('
+    ) {
+      return 'engine-entry';
     }
   }
   return undefined;
 }
 
-function validateForbiddenInterfaces(
+/** Detect forbidden stage entry points, resource bindings, or engine entries in authored WGSL. */
+function findForbiddenWgslInterface(source: string): CommonForbiddenWgslInterface | undefined {
+  return forbiddenTokenInterface(source);
+}
+
+export function validateForbiddenInterfaces(
   request: SurfaceContractRequest,
   source: string,
 ): Result<true, SurfaceContractError> {
-  const attribute = forbiddenAttribute(source);
-  if (attribute !== undefined) return err(forbiddenInterface(request, attribute));
-  const withoutComments = stripWgslComments(source);
-  for (const [pattern, interfaceName] of FORBIDDEN_INTERFACES) {
-    if (pattern.test(withoutComments)) return err(forbiddenInterface(request, interfaceName));
-  }
+  const forbidden = findForbiddenWgslInterface(source);
+  if (forbidden !== undefined) return err(forbiddenInterface(request, forbidden));
   return ok(true);
 }
 
@@ -159,7 +179,7 @@ export function validateSurfaceSource(
     if (request.model !== undefined && request.model !== 'standard')
       return abiMismatch(request, `finish_surface on a ${request.model} Surface`);
     if (
-      !/fn\s+finish_surface\s*\(\s*input\s*:\s*SurfaceInput\s*,\s*surface\s*:\s*SurfaceData\s*,\s*lighting\s*:\s*SurfaceLighting\s*,?\s*\)\s*->\s*vec3<f32>\s*\{/u.test(
+      !/fn\s+finish_surface\s*\(\s*input\s*:\s*SurfaceInput\s*,\s*surface\s*:\s*SurfaceData\s*,\s*lighting\s*:\s*SurfaceLighting\s*(?:,\s*)?\)\s*->\s*vec3<f32>\s*\{/u.test(
         withoutComments,
       )
     )
@@ -174,7 +194,7 @@ export function validateSurfaceSource(
     if (request.model !== undefined && request.model !== 'standard')
       return abiMismatch(request, `deform_vertex on a ${request.model} Surface`);
     if (
-      !/fn\s+deform_vertex\s*\(\s*input\s*:\s*SurfaceVertexInput\s*,?\s*\)\s*->\s*SurfaceVertex\s*\{/u.test(
+      !/fn\s+deform_vertex\s*\(\s*input\s*:\s*SurfaceVertexInput\s*(?:,\s*)?\)\s*->\s*SurfaceVertex\s*\{/u.test(
         withoutComments,
       )
     )

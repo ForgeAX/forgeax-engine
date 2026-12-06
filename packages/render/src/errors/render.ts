@@ -1,8 +1,3 @@
-import type {
-  RenderSurfaceFailureDetail,
-  SurfaceFailureCode,
-  SurfaceFailureKind,
-} from '@forgeax/engine-render-graph';
 import type { RhiError } from '@forgeax/engine-rhi';
 import type { AssetError } from '@forgeax/engine-types';
 import type { Antialias } from '../components/camera';
@@ -15,6 +10,11 @@ import type {
   RenderFeatureRecovery,
   RenderFeatureStage,
 } from '../features/vocabulary';
+import type {
+  RenderSurfaceFailureDetail,
+  SurfaceFailureCode,
+  SurfaceFailureKind,
+} from '../graph-types';
 import type { AutoExposureError } from '../pipeline/standard-output/auto-exposure/inspection';
 import type { RenderPublicationError } from '../publication/contract';
 import type {
@@ -23,7 +23,18 @@ import type {
   StandardSceneDataContributorProgramFact,
   StandardSceneDataMissingContributor,
 } from '../temporal/scene-data';
-import type { TransmissionCapabilityFact } from '../transmission/backdrop';
+
+type TransmissionCapabilityFact =
+  | 'format'
+  | 'renderAttachment'
+  | 'copySrc'
+  | 'textureBinding'
+  | 'mipView'
+  | 'filteringSampler'
+  | 'bindGroupLayout'
+  | 'msaaResolve'
+  | 'resourceCreation';
+
 import type { CloudLayerError } from './cloud';
 import { defineDetailError, defineRenderError, defineStaticError } from './factory';
 import type { RecoveryOutcome, RecoveryPhase } from './recover';
@@ -410,7 +421,7 @@ export class SkinMaterialMismatchError extends defineRenderError(
   (entity: number, actualShader: string | undefined) => ({
     message: `Skin / material mismatch on entity ${entity}: expected forgeax::pbr-skin, got ${actualShader ?? '<empty>'}`,
     expected: "Skin entity's first material program module === 'forgeax::pbr-skin'",
-    hint: `entity ${entity} has Skin but the first material program module is ${actualShader ?? '<empty>'}; load the mesh via the gltf importer (cooker auto-routes 'forgeax::pbr-skin' for skinned primitives), or remove the Skin component to render the entity unskinned with Materials.standard / Materials.unlit`,
+    hint: `entity ${entity} has Skin but the first material program module is ${actualShader ?? '<empty>'}; pass skinned: true to Materials.standard / Materials.surface, load the mesh via the gltf importer (cooker auto-routes 'forgeax::pbr-skin' for skinned primitives), or remove the Skin component to render the entity unskinned`,
     detail: { entity, actualShader } as SkinMaterialMismatchDetail,
   }),
 ) {}
@@ -470,6 +481,30 @@ export class MaterialSampledTextureBudgetExceededError extends defineDetailError
     `material ${detail.materialHandle} needs ${detail.required} sampled textures with ${detail.conflicts.join(', ')}; device limit is ${detail.limit}`,
   'the material sampled-texture bindings fit the device per-stage limit',
   'remove optional material textures, select fitted direct multiscattering, pack shared transmission maps, or use a device with maxSampledTexturesPerShaderStage >= required',
+) {}
+
+export interface MaterialDomainMismatchDetail {
+  readonly entity: number;
+  readonly materialHandle: number;
+  readonly consumer: 'MeshRenderer' | 'LightFunction';
+  readonly expectedDomains: readonly string[];
+  readonly actualDomain: string;
+}
+
+export class MaterialDomainMismatchError extends defineRenderError(
+  'material-domain-mismatch',
+  (detail: MaterialDomainMismatchDetail) => {
+    const expectedList = detail.expectedDomains.join(' or ');
+    return {
+      message: `material-domain-mismatch: ${detail.consumer} on entity ${detail.entity} received '${detail.actualDomain}' material (handle ${detail.materialHandle}); expected ${expectedList}`,
+      expected: `${detail.consumer} material has domain ${expectedList}`,
+      hint:
+        detail.consumer === 'LightFunction'
+          ? "assign a MaterialAsset created with Materials.lightFunction(...) (domain: 'light-function') to LightFunction.material"
+          : 'assign a surface-domain MaterialAsset (Materials.standard / Materials.surface / Materials.unlit) to MeshRenderer.materials',
+      detail,
+    };
+  },
 ) {}
 
 // -- RenderFeature errors ---------------------------------------------------
@@ -1218,7 +1253,7 @@ export interface RendererOperationCause {
 export interface RendererOperationDetailByCode {
   readonly 'frame-submit-rejected': {
     readonly operation: 'draw';
-    readonly stage: import('../assembly/renderer-frame-transaction').RendererFrameStage;
+    readonly stage: 'build' | 'execute' | 'finish' | 'submit';
     readonly accepted: false;
     readonly cause?: RendererOperationCause;
   };
@@ -1875,6 +1910,7 @@ export type RenderError =
   | SkinDemandMissingError
   | MaterialSkinAttrMissingError
   | TransmissionCapabilityMissingError
+  | MaterialDomainMismatchError
   | MaterialSampledTextureBudgetExceededError
   | RenderFeatureError
   | EnvironmentSourceConflictError

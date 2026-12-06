@@ -36,16 +36,11 @@ export interface WaterRiverBakeCandidate {
   readonly gridTexture: TextureAsset;
   readonly normalTexture: TextureAsset;
 }
-export type WaterRiverBakeLoadedTextures =
-  | Readonly<{
-      readonly version: 'water-river-bake/1';
-      readonly grid: WaterRiverBakeLoadedTexture;
-    }>
-  | Readonly<{
-      readonly version: 'water-river-bake/2';
-      readonly grid: WaterRiverBakeLoadedTexture;
-      readonly normal: WaterRiverBakeLoadedTexture;
-    }>;
+export type WaterRiverBakeLoadedTextures = Readonly<{
+  readonly version: 'water-river-bake/2';
+  readonly grid: WaterRiverBakeLoadedTexture;
+  readonly normal: WaterRiverBakeLoadedTexture;
+}>;
 
 function matchesLoadedTextureRevision(
   value: WaterRiverBakeLoadedTexture | undefined,
@@ -154,32 +149,28 @@ function decodeGrid(
     deviceGeneration: metadata.deviceGeneration,
     graphGeneration: metadata.graphGeneration,
   };
-  if (metadata.version === 'water-river-bake/2') {
-    if (
-      loadedTextures.version !== 'water-river-bake/2' ||
-      metadata.normalBasis !== 'lattice-axis0-axis1-up/1' ||
-      !matchesLoadedTextureRevision(loadedTextures.normal, metadata.normalTextureGuid) ||
-      !validNormalTextureAsset(loadedTextures.normal.asset, metadata, shallow.normalRtFormat)
-    )
-      return undefined;
-    return {
-      ...decoded,
-      lineage: Object.freeze({
-        ...commonLineage,
-        version: metadata.version,
-        normalTextureGuid: metadata.normalTextureGuid,
-        normalTextureRevision: loadedTextures.normal.revision,
-        normalTextureFormat: loadedTextures.normal.asset.format as NormalFormat,
-        normalBasis: metadata.normalBasis,
-        sourceWorldMatrixM: Object.freeze([...metadata.sourceWorldMatrixM]),
-        sourceGeometryProjectionHash: metadata.sourceGeometryProjectionHash,
-        sourceFrame: Object.freeze({ ...metadata.sourceFrame }),
-      }),
-    };
-  }
-  return loadedTextures.version === 'water-river-bake/1'
-    ? { ...decoded, lineage: Object.freeze({ ...commonLineage, version: metadata.version }) }
-    : undefined;
+  if (
+    metadata.version !== 'water-river-bake/2' ||
+    loadedTextures.version !== 'water-river-bake/2' ||
+    metadata.normalBasis !== 'lattice-axis0-axis1-up/1' ||
+    !matchesLoadedTextureRevision(loadedTextures.normal, metadata.normalTextureGuid) ||
+    !validNormalTextureAsset(loadedTextures.normal.asset, metadata, shallow.normalRtFormat)
+  )
+    return undefined;
+  return {
+    ...decoded,
+    lineage: Object.freeze({
+      ...commonLineage,
+      version: metadata.version,
+      normalTextureGuid: metadata.normalTextureGuid,
+      normalTextureRevision: loadedTextures.normal.revision,
+      normalTextureFormat: loadedTextures.normal.asset.format as NormalFormat,
+      normalBasis: metadata.normalBasis,
+      sourceWorldMatrixM: Object.freeze([...metadata.sourceWorldMatrixM]),
+      sourceGeometryProjectionHash: metadata.sourceGeometryProjectionHash,
+      sourceFrame: Object.freeze({ ...metadata.sourceFrame }),
+    }),
+  };
 }
 
 function validBakePixelLayout(

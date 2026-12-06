@@ -614,6 +614,12 @@ impl BuildBezpath for BezPath {
 
 /// Get the start angle of the arc based on the border width and the radii
 fn start_angle(bt_width: f64, br_width: f64, radii: Vec2) -> f64 {
+    if bt_width <= 0.0 || radii.x <= 0.0 {
+        return std::f64::consts::FRAC_PI_2;
+    }
+    if br_width <= 0.0 || radii.y <= 0.0 {
+        return 0.0;
+    }
     // slope of the border intersection split
     let w = bt_width / br_width;
     let x = radii.y / (w * radii.x);
@@ -769,6 +775,49 @@ mod tests {
         for &(bt, br) in &[(1.0, 1.0), (1.0, 4.0), (4.0, 1.0), (3.0, 7.0)] {
             for &(rx, ry) in &[(80.0, 30.0), (30.0, 80.0), (60.0, 60.0), (120.0, 20.0)] {
                 assert_solves(bt, br, Vec2 { x: rx, y: ry });
+            }
+        }
+    }
+
+    #[test]
+    fn single_side_border_with_radius_produces_finite_edge_path() {
+        let b = CssBox::new(
+            Rect::new(0.0, 0.0, 200.0, 40.0),
+            Insets::new(3.0, 0.0, 0.0, 0.0),
+            Insets::ZERO,
+            0.0,
+            NonUniformRoundedRectRadii {
+                top_left: Vec2::new(4.0, 4.0),
+                top_right: Vec2::new(4.0, 4.0),
+                bottom_right: Vec2::new(4.0, 4.0),
+                bottom_left: Vec2::new(4.0, 4.0),
+            },
+        );
+        let path = b.border_edge_shape(Edge::Left);
+        assert!(!path.elements().is_empty());
+        for el in path.elements() {
+            match *el {
+                PathEl::MoveTo(p) | PathEl::LineTo(p) => {
+                    assert!(p.x.is_finite() && p.y.is_finite(), "non-finite point: {p:?}");
+                }
+                PathEl::QuadTo(a, b) => {
+                    assert!(
+                        a.x.is_finite() && a.y.is_finite() && b.x.is_finite() && b.y.is_finite(),
+                        "non-finite quad: {a:?} {b:?}"
+                    );
+                }
+                PathEl::CurveTo(a, b, c) => {
+                    assert!(
+                        a.x.is_finite()
+                            && a.y.is_finite()
+                            && b.x.is_finite()
+                            && b.y.is_finite()
+                            && c.x.is_finite()
+                            && c.y.is_finite(),
+                        "non-finite curve: {a:?} {b:?} {c:?}"
+                    );
+                }
+                PathEl::ClosePath => {}
             }
         }
     }

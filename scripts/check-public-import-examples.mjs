@@ -57,8 +57,11 @@ const publicSurfaceFiles = new Set([
 ]);
 const paths = {};
 for (const [name, record] of packages) {
-  paths[name] = [record.index];
-  paths[`${name}/*`] = [path.join(record.dir, 'src/*')];
+  const distIndex = path.join(record.dir, 'dist/index.d.ts');
+  const useDist = fs.existsSync(distIndex);
+  record.entry = useDist ? distIndex : record.index;
+  paths[name] = [record.entry];
+  paths[`${name}/*`] = [path.join(record.dir, useDist ? 'dist/*' : 'src/*')];
 }
 paths['@forgeax/engine'] = [path.join(engineDir, 'dist/index.d.ts')];
 paths['@forgeax/engine/*'] = [path.join(engineDir, 'dist/facades/*')];
@@ -71,13 +74,10 @@ const project = new Project({
     module: ts.ModuleKind.NodeNext,
     moduleResolution: ts.ModuleResolutionKind.NodeNext,
     paths,
+    skipLibCheck: true,
     target: ts.ScriptTarget.ESNext,
   },
 });
-
-for (const record of packages.values()) {
-  if (fs.existsSync(record.index)) project.addSourceFileAtPath(record.index);
-}
 
 const consumerProject = new Project({
   skipAddingFilesFromTsConfig: true,
@@ -153,8 +153,8 @@ function publicExports(packageName) {
   if (exportCache.has(packageName)) return exportCache.get(packageName);
   const record = packages.get(packageName);
   if (record === undefined) return new Set();
-  const sourceFile =
-    project.getSourceFile(record.index) ?? project.addSourceFileAtPath(record.index);
+  const entry = record.entry ?? record.index;
+  const sourceFile = project.getSourceFile(entry) ?? project.addSourceFileAtPath(entry);
   const names = new Set(sourceFile.getExportSymbols().map((symbol) => symbol.getName()));
   exportCache.set(packageName, names);
   return names;
@@ -189,9 +189,12 @@ function sourcePathFor(target) {
 function sourceExports(record, subpath) {
   const cacheKey = `${record.name}:${subpath}`;
   if (subpathExportCache.has(cacheKey)) return subpathExportCache.get(cacheKey);
-  const candidates = exportTargets(record, subpath)
-    .map(sourcePathFor)
-    .filter((file) => fs.existsSync(file));
+  const targets = exportTargets(record, subpath);
+  const distDeclarations = targets.filter((file) => file.endsWith('.d.ts') && fs.existsSync(file));
+  const candidates =
+    distDeclarations.length > 0
+      ? distDeclarations
+      : targets.map(sourcePathFor).filter((file) => fs.existsSync(file));
   const names = new Set();
   for (const file of candidates) {
     const sourceFile = project.getSourceFile(file) ?? project.addSourceFileAtPathIfExists(file);

@@ -156,8 +156,8 @@ describe('part role (BK46)', () => {
   it('markRole writes only the role bits: mirrored, edge-round and float survive every re-mark', () => {
     const m = box(1, [0, 0, 0]);
     const others = FACE_MIRRORED | FACE_EDGE_ROUND | FACE_FLOAT;
-    for (const f of m.editMesh.faces())
-      m.editMesh.fFlags[f] = (m.editMesh.fFlags[f] as number) | others;
+    const fFlags = m.store.views().fFlags;
+    for (const f of m.editMesh.faces()) fFlags[f] = (fFlags[f] as number) | others;
     for (const role of ['detail', 'tool', 'form', 'tool'] as const) {
       expect(m.markRole(sel.all(), role).status).toBe('ok');
       for (const f of m.editMesh.faces()) {

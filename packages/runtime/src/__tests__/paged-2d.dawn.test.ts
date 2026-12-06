@@ -4,7 +4,7 @@ import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { ok } from '@forgeax/engine-types';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { afterAll, beforeAll, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { offscreenCanvas } from './hdr-evidence.fixture';
 import { verifyPaged2d } from './paged-2d.fixture';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
@@ -23,17 +23,14 @@ it.each([
 ] as const)('qualifies 512 %s elements, atlas edits and shrink through 60 native frames', async (kind) => {
   const target = offscreenCanvas(128, 64);
   const recorder = attachRecorder(webgpu).unwrap();
-  const host = await constructRuntimeRendererHost(
-    target.canvas,
-    {
-      rhi: recorder.backend.rhi,
-      rhiInstrumentation: {
-        resolveSurfaceDevice: (device) =>
-          ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
-      },
+  const host = await createKernelCompatRenderer(target.canvas, {
+    rhi: recorder.backend.rhi,
+    rhiInstrumentation: {
+      resolveSurfaceDevice: (device) =>
+        ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
     },
-    { shaderManifestUrl: url },
-  );
+    bundler: { shaderManifestUrl: url },
+  });
   if (!host.ok) throw new Error(JSON.stringify(host.error));
   const directory = `artifacts/webgl2-basics/dawn-${kind}`;
   mkdirSync(directory, { recursive: true });

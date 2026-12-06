@@ -1,19 +1,13 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import { Entity, FixedTime, World } from '@forgeax/engine-ecs';
-import { createRenderReadLease } from '@forgeax/engine-ecs/projection';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
+import { Camera, Materials } from '@forgeax/engine-render';
+import { StagedMeshSourceError } from '@forgeax/engine-render/internal';
+import { RhiError } from '@forgeax/engine-rhi';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
-import { ok, type SceneAsset } from '@forgeax/engine-types';
+import { err, ok, type SceneAsset } from '@forgeax/engine-types';
 import { expect, it, vi } from 'vitest';
-import { Camera, Materials } from '../../../render/src/index';
-import { extractSource } from '../../../render/src/render-system-extract-tail';
-import { PersistentRenderScene } from '../../../render/src/scene/render-scene';
-import {
-  type PersistentRenderCandidateRequest,
-  SceneComposition,
-} from '../../../render/src/scene/scene-composition';
-import { RenderGraphError } from '../../../render-graph';
 import { AppLevelOwner } from '../levels/app-level-owner';
 import { createLevelCandidate } from '../levels/candidate';
 import type { CandidateRenderHost } from '../levels/candidate-render-source';
@@ -22,12 +16,9 @@ import { LEVEL_STREAMING_SOURCE_COMPONENTS } from '../levels/source-preflight';
 vi.mock('@forgeax/engine-render', () => import('../../../render/src/index'));
 vi.mock('@forgeax/engine-render/internal', () => import('../../../render/src/internal'));
 
-it('retries actual Source retirement after an ordinary pending composition settles', () => {
+it('retries actual Source retirement after a busy render source settles', () => {
   const assets = new AssetRegistry();
   const world = new World({ assets });
-  const composition = new SceneComposition({ assets });
-  const view = new PersistentRenderScene({}, composition, false);
-  const lease = createRenderReadLease(world);
   const unregister = registerPropagateTransforms(world);
   for (const component of LEVEL_STREAMING_SOURCE_COMPONENTS)
     world.components.register(component).unwrap();
@@ -54,53 +45,71 @@ it('retries actual Source retirement after an ordinary pending composition settl
       },
     })
     .unwrap();
-  const build = (request: PersistentRenderCandidateRequest) =>
-    extractSource(world, assets, composition.materialSnapshotCacheStore(), {
-      cull: 'none',
-      retainHidden: true,
-      renderables: request,
-    });
-  const draw = () => view.extractComposition(world, assets, build, lease);
+  let busy = false;
+  let retired = false;
+  let admittedCount = 0;
   const candidate = createLevelCandidate({
     world,
     assets,
     scene,
     render: {
       current: () => true,
-      beginStagedGroup(source, content) {
-        const begun = composition.beginStagedGroup(source, content, lease);
-        return begun.ok ? ok({ source: begun.value }) : begun;
+      beginStagedGroup(observation) {
+        let phase: 'extracting' | 'resident-input' | 'retired' = 'extracting';
+        const status = () => ({
+          phase,
+          members: observation.members.length,
+          admitted: phase === 'resident-input' ? observation.members.length : 0,
+          reserved: phase === 'resident-input' ? observation.members.length : 0,
+        });
+        return ok({
+          source: {
+            hasRasterRows: true,
+            acceptSource: () => ok(undefined),
+            setActive: () => ok(undefined),
+            isCurrent: () => !retired,
+            inspect: status,
+            step() {
+              phase = 'resident-input';
+              admittedCount = observation.members.length;
+              return ok(status());
+            },
+            retireStep() {
+              if (busy) return err(new StagedMeshSourceError({ reason: 'busy' }));
+              retired = true;
+              phase = 'retired';
+              admittedCount = 0;
+              return ok(status());
+            },
+          },
+        });
       },
     },
   });
   try {
     world.update(0).unwrap();
-    draw();
-    const baseRows = composition.entry?.projection.slotsSnapshot().length ?? 0;
     let result = candidate.step();
     for (let step = 0; result.ok && step < 10000; step++) result = candidate.step();
     expect(result).toMatchObject({
       ok: false,
       error: { detail: { reason: 'native-preparation-incomplete' } },
     });
-    expect(composition.entry?.projection.slotsSnapshot().length).toBeGreaterThan(baseRows);
-    // A real unaccepted ordinary extraction occupies the existing edit boundary.
-    composition.extract(world, assets, build, lease);
+    expect(admittedCount).toBeGreaterThan(0);
+    // An unaccepted ordinary edit occupies the source boundary.
+    busy = true;
     expect(candidate.retireStep()).toMatchObject({
       ok: false,
       error: { detail: { reason: 'busy' } },
     });
     expect(candidate.inspect().cleanupFailure).toBeUndefined();
-    draw();
+    busy = false;
     for (let step = 0; candidate.inspect().phase !== 'retired' && step < 10000; step++)
       candidate.retireStep().unwrap();
     expect(candidate.inspect().phase).toBe('retired');
-    expect(composition.entry?.projection.slotsSnapshot()).toHaveLength(baseRows);
+    expect(admittedCount).toBe(0);
     expect(candidate.members.every((entity) => !world.get(entity, Entity).ok)).toBe(true);
     expect(runtimeAssets(assets).inspect().snapshots).toBe(0);
   } finally {
-    view.dispose();
-    composition.dispose();
     unregister();
     assets.dispose();
   }
@@ -147,12 +156,13 @@ it('keeps a queued Scene moving while an obsolete native graph retires and the s
         firstGraph = false;
         const work = (function* () {
           yield native.promise;
-          if (obsolete)
-            throw new RenderGraphError({
-              code: 'graph-preparation-invalid',
+          if (obsolete) {
+            throw new RhiError({
+              code: 'rhi-descriptor-invalid',
               expected: 'the original native import owner after the yield',
               hint: 'prepare the current View',
             });
+          }
         })();
         return Object.assign(work, {
           isCurrent: () => !obsolete && current(),

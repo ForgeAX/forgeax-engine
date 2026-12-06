@@ -213,7 +213,6 @@ function createWaterBodyReferenceLayout() {
     'visibleMeshGuid',
     'waterInfoMeshGuid',
     'dilatedWaterInfoMeshGuid',
-    'brushShapeMeshGuid',
     'collisionMeshGuid',
   ] as const;
   const meshOutputs = cookedMeshFields.map((field) => [field, 'mesh'] as const);
@@ -262,6 +261,77 @@ export function waterBodyReferenceLayout(): ReturnType<typeof createWaterBodyRef
   return bodyReferenceLayout;
 }
 
+export type WaterReferenceKind = string | readonly string[];
+export type WaterReferenceEntry = readonly [
+  guid: string,
+  expectedKind: WaterReferenceKind,
+  field: string,
+  arrayIndex?: number,
+];
+
+function isWaterRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function collectWaterSimulationReferences(
+  value: Record<string, unknown>,
+  add: (guid: unknown, kind: WaterReferenceKind, field: string, index?: number) => void,
+  addArray: (guids: unknown, kind: WaterReferenceKind, field: string) => void,
+  runtimeOnly: boolean,
+): void {
+  addArray(value.materialGuids, 'material', 'materialGuids');
+  addArray(value.textureGuids, 'texture', 'textureGuids');
+  if (value.system === 'fluid-simulation' && 'impulseNoiseGuid' in value)
+    add(value.impulseNoiseGuid, ['texture', 'gpu-texture'], 'impulseNoiseGuid');
+  if (runtimeOnly && value.system !== 'water-advanced') return;
+  const { shallowStageConfig, riverBakeConfig, oceanPatchConfig } = value;
+  if (isWaterRecord(shallowStageConfig))
+    addArray(shallowStageConfig.materialGuids, 'material', 'shallowStageConfig.materialGuids');
+  if (isWaterRecord(riverBakeConfig))
+    add(riverBakeConfig.sourceBodyGuid, 'water-body', 'riverBakeConfig.sourceBodyGuid');
+  if (
+    isWaterRecord(oceanPatchConfig) &&
+    (!runtimeOnly || oceanPatchConfig.algorithm === 'ocean-spectrum-fft/2')
+  )
+    add(oceanPatchConfig.noiseTextureGuid, 'texture', 'oceanPatchConfig.noiseTextureGuid');
+}
+
+/** Shared Water asset reference walker for Pack production and runtime payload validation. */
+export function collectWaterAssetReferences(
+  asset: unknown,
+  options: { readonly scope?: 'registry' | 'authored'; readonly runtimeOnly?: boolean } = {},
+): readonly WaterReferenceEntry[] {
+  if (!isWaterRecord(asset)) return [];
+  const scope = options.scope ?? 'registry';
+  const runtimeOnly = options.runtimeOnly ?? false;
+  const entries: WaterReferenceEntry[] = [];
+  const add = (guid: unknown, kind: WaterReferenceKind, field: string, index?: number) => {
+    if (typeof guid === 'string')
+      entries.push(index === undefined ? [guid, kind, field] : [guid, kind, field, index]);
+  };
+  const addArray = (guids: unknown, kind: WaterReferenceKind, field: string) => {
+    if (Array.isArray(guids))
+      for (const [index, guid] of guids.entries()) add(guid, kind, field, index);
+  };
+  if (asset.kind === 'water-body') {
+    const pairs =
+      scope === 'authored'
+        ? waterBodyReferenceLayout().authored
+        : waterBodyReferenceLayout().registry;
+    for (const [field, kind] of pairs) {
+      if (field === 'riverSegmentMeshGuids') addArray(asset[field], kind, field);
+      else if (field === 'collision.meshGuid')
+        add(isWaterRecord(asset.collision) ? asset.collision.meshGuid : undefined, kind, field);
+      else add(asset[field], kind, field);
+    }
+  } else if (asset.kind === 'water-zone') {
+    add(asset.farMaterialGuid, 'material', 'farMaterialGuid');
+  } else if (asset.kind === 'water-simulation-recipe') {
+    collectWaterSimulationReferences(asset, add, addArray, runtimeOnly);
+  }
+  return entries;
+}
+
 /** Cooked output references and authoritative geometry facts owned by Pack. */
 export type WaterBodyAsset = WaterBodySource & {
   /** Pack-published mesh outputs, one for each authored River spline segment. */
@@ -270,7 +340,6 @@ export type WaterBodyAsset = WaterBodySource & {
   readonly waterInfoMeshGuid?: string;
   /** WaterInfo dilation mesh: River fringe/caps, or Lake/Ocean full offset polygon. */
   readonly dilatedWaterInfoMeshGuid?: string;
-  readonly brushShapeMeshGuid?: string;
   readonly collisionMeshGuid?: string;
   /** Pack output contract v2; absent on legacy bodies that predate separate WaterInfo dilation. */
   readonly waterGeometryVersion?: 2;
@@ -347,130 +416,6 @@ export type WaterWaveSetAsset = {
   readonly maxWaveHeightM: number;
   readonly timeSource: 'fixed-step' | 'scene-clock';
 };
-
-export type WaterBrushRulesSource = {
-  /** V0 migration input. Typed v1 records retain only the neutral sentinel values. */
-  readonly falloff: { readonly type: string; readonly widthM: number; readonly strength: number };
-  readonly blend: { readonly type: string; readonly alpha: number };
-  readonly heightRules: {
-    readonly mode: string;
-    readonly offsetM: number;
-    readonly velocityMPerSec: number;
-  };
-  readonly weightRules: { readonly layer: string; readonly value: number; readonly blend: string };
-};
-export type WaterBrushFalloffType = 'width' | 'angle';
-export type WaterBrushBlendType = 'alpha' | 'min' | 'max' | 'additive';
-export type WaterBrushActorRules = Readonly<{
-  falloff: Readonly<{
-    mode: WaterBrushFalloffType;
-    widthM: number;
-    angleDegrees: number;
-    edgeOffsetM: number;
-    zOffsetM: number;
-  }>;
-  blend: Readonly<{ type: WaterBrushBlendType }>;
-  blurring: Readonly<{ enabled: boolean; radiusPx: number }>;
-  curlNoise: Readonly<{
-    firstAmount: number;
-    firstTiling: number;
-    secondAmount: number;
-    secondTiling: number;
-  }>;
-  curves: Readonly<{
-    useCurveChannel: boolean;
-    elevationCurveGuid?: string;
-    channelEdgeOffsetM: number;
-    channelDepthM: number;
-    curveRampWidthM: number;
-  }>;
-  displacement: Readonly<{
-    enabled: boolean;
-    heightM: number;
-    textureTiling: number;
-    textureGuid?: string;
-    midpoint: number;
-    channel: 0 | 1 | 2 | 3;
-    weightmapInfluence: number;
-  }>;
-  smoothBlending: Readonly<{ innerDistanceM: number; outerDistanceM: number }>;
-  terracing: Readonly<{
-    alpha: number;
-    spacingM: number;
-    smoothness: number;
-    maskLengthM: number;
-    maskStartOffsetM: number;
-  }>;
-  weightSettings: readonly Readonly<{
-    layerName: string;
-    falloffWidthM: number;
-    edgeOffsetM: number;
-    modulationTextureGuid?: string;
-    textureTiling: number;
-    textureInfluence: number;
-    midpoint: number;
-    finalOpacity: number;
-  }>[];
-}>;
-export type WaterBrushTerrainCapture = Readonly<{
-  /** Finite, invertible affine Terrain-local-to-world transform; pixel bounds stay in Terrain-local XZ. */
-  worldMatrixM: readonly number[];
-  /** RT edge bounds in Terrain-local meters. Pixel centers are min + (pixel + 0.5) * extent / resolution; world pixel steps are derived through worldMatrixM. */
-  boundsXZ: Readonly<{ minM: WaterVec2; maxM: WaterVec2 }>;
-  resolutionPx: readonly [number, number];
-  layerNameToIndex: Readonly<Record<string, number>>;
-}>;
-export type WaterBrushBodyActor = Readonly<{
-  kind: 'body';
-  /** Defaults to bodyGuid when omitted. */
-  actorId?: string;
-  fullName: string;
-  /** Body sorting kind; `custom` uses transition priority (3). */
-  bodyType: 'ocean' | 'lake' | 'river' | 'custom';
-  bodyGuid: string;
-  rules: WaterBrushActorRules;
-}>;
-export type WaterBrushIslandActor = {
-  readonly kind: 'island';
-  readonly actorId?: string;
-  readonly fullName: string;
-  readonly sourceKey: string;
-  readonly heightOffsetM: number;
-  readonly spline: WaterBodySource['spline'];
-  readonly rules: WaterBrushActorRules;
-};
-/** Legacy source-key actor accepted only by the v0 migration path. */
-export type WaterBrushLegacyIslandActor = Omit<
-  WaterBrushIslandActor,
-  'actorId' | 'fullName' | 'heightOffsetM' | 'rules'
-> & {
-  readonly actorId?: string;
-  readonly fullName?: string;
-  readonly heightOffsetM?: number;
-  readonly rules?: WaterBrushActorRules;
-  readonly terrainRules: {
-    readonly falloffWidthM: number;
-    readonly heightOffsetM: number;
-    readonly weightLayer: string;
-    readonly weightValue: number;
-  };
-};
-export type WaterBrushLegacyActor = string | WaterBrushLegacyIslandActor;
-export type WaterBrushActor = WaterBrushBodyActor | WaterBrushIslandActor | WaterBrushLegacyActor;
-export type WaterBrushRecipeSource = {
-  readonly kind: 'water-brush-recipe';
-  /** 0 is the string/source-key actor format; 1 uses stable typed actor records. */
-  readonly actorVersion?: 0 | 1;
-  readonly baseTerrainGuid: string;
-  readonly sourceBodyGuids: readonly string[];
-  readonly orderedActors: readonly WaterBrushActor[];
-  readonly curves: readonly string[];
-  readonly textures: readonly string[];
-  readonly outputTerrainSourceKey: string;
-  readonly rules: WaterBrushRulesSource;
-  readonly terrainCapture: WaterBrushTerrainCapture;
-};
-export type WaterBrushRecipeAsset = WaterBrushRecipeSource;
 
 export type WaterFluidSimulationSource = {
   readonly system: 'fluid-simulation';
@@ -674,10 +619,6 @@ type WaterRiverBakeGridMetadataBase = Readonly<{
   readonly spacingXZ: WaterVec2;
 }>;
 
-/** Original Bake lineage and lattice. It carries no cold-equivalence proof. */
-export type WaterRiverBakeGridMetadataV1 = WaterRiverBakeGridMetadataBase &
-  Readonly<{ readonly version: 'water-river-bake/1' }>;
-
 /** Cold-load qualifications kept separate from the existing world-lattice mapping. */
 export type WaterRiverBakeGridMetadataV2 = WaterRiverBakeGridMetadataBase &
   Readonly<{
@@ -695,9 +636,7 @@ export type WaterRiverBakeGridMetadataV2 = WaterRiverBakeGridMetadataBase &
     }>;
   }>;
 
-export type WaterRiverBakeGridMetadata =
-  | WaterRiverBakeGridMetadataV1
-  | WaterRiverBakeGridMetadataV2;
+export type WaterRiverBakeGridMetadata = WaterRiverBakeGridMetadataV2;
 
 type WaterAdvancedSimulationBase = {
   readonly system: 'water-advanced';

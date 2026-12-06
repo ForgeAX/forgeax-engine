@@ -26,7 +26,7 @@ import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { publishRuntimeAssets } from '../../../assets-runtime/src/__tests__/fixtures/runtime-publication';
 import { createMaterialPackCooker } from '../../../shader-compiler/src/material/pack-cooker';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { luminanceRgba16f } from './contact-shadow.fixture';
 import { offscreenCanvas } from './hdr-evidence.fixture';
 import { testAssets } from './helpers/runtime-assets';
@@ -64,11 +64,10 @@ it.each([
   const artifactDir = process.env.TERRAIN_NEAR_ARTIFACT_DIR;
   const recorder = artifactDir === undefined ? undefined : attachRecorder(webgpu).unwrap();
   const target = offscreenCanvas(SIZE);
-  const host = await constructRuntimeRendererHost(
-    target.canvas,
-    { rhi: recorder?.backend.rhi ?? webgpu },
-    { shaderManifestUrl: manifestUrl },
-  );
+  const host = await createKernelCompatRenderer(target.canvas, {
+    rhi: recorder?.backend.rhi ?? webgpu.rhi,
+    bundler: { shaderManifestUrl: manifestUrl },
+  });
   if (!host.ok) throw new Error(JSON.stringify(host.error));
   const renderer = host.value.renderer;
   const original = renderer.inspect().profile;

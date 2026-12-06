@@ -1,8 +1,8 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { runSurfaceBufferWork } from '../../../render/src/__tests__/raytracing/sdf-surface-intersection.fixture';
 import { compileShader } from '../../../shader-compiler/src/index';
+import { runSurfaceBufferWork } from './sdf-surface-intersection.fixture';
 import { surfaceLocalRayCases } from './sdf-surface-local-ray.data';
 import {
   assessSurfaceLocalRays,

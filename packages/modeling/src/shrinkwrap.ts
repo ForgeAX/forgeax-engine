@@ -1,11 +1,16 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
+import {
+  createRustTriangleBvh,
+  type RustTriangleBvh,
+  type RustTriBvhBatchRay,
+} from '@forgeax/modeling-kernel';
 import { pushAll } from './arrays';
-import { TriangleBvh } from './compute/bvh';
 import { atan2 } from './dmath';
 import { type ModelingError, modelingError } from './errors';
 import type { Falloff } from './falloff';
 import { cross, dot, length, normalize, scale, sub, type Tuple3, triangulateLoop } from './geom';
 import type { EditMesh } from './mesh';
+import { kernelErrorToModelingError } from './mesh-store-rust';
 
 /** How a wrapped vertex finds its surface point. */
 export type ShrinkwrapMode = 'nearest' | 'project';
@@ -34,14 +39,21 @@ export interface SurfacePoint {
   readonly face: number;
 }
 
+/** One ray query for `SurfaceQuery.occludedBatch`. */
+export interface SurfaceOcclusionQuery {
+  readonly point: Tuple3;
+  readonly direction: Tuple3;
+  readonly face: number;
+}
+
 /**
  * Closest-point and ray queries against faces of a mesh: the faces' export
- * triangulation in a TriangleBvh, with angle-weighted vertex normals interpolated
- * barycentrically, so offsets follow a faceted surface without steps at its edges.
- * Positions are copied: later edits of the mesh do not move the query surface.
+ * triangulation in a Rust SAH `TriangleBvh`, with angle-weighted vertex normals
+ * interpolated barycentrically, so offsets follow a faceted surface without steps
+ * at its edges. Positions are copied: later edits of the mesh do not move the query surface.
  */
 export class SurfaceQuery {
-  private readonly bvh: TriangleBvh;
+  private readonly bvh: RustTriangleBvh;
   private normals:
     | { readonly vertices: Float64Array; readonly triangles: readonly Tuple3[] }
     | undefined;
@@ -51,11 +63,25 @@ export class SurfaceQuery {
   /** Source face of every triangle. */
   private readonly faces: Int32Array;
 
-  private constructor(positions: Float64Array, indices: Int32Array, faces: Int32Array) {
+  private constructor(
+    positions: Float64Array,
+    indices: Int32Array,
+    faces: Int32Array,
+    bvh: RustTriangleBvh,
+  ) {
     this.positions = positions;
     this.indices = indices;
     this.faces = faces;
-    this.bvh = new TriangleBvh(positions, indices);
+    this.bvh = bvh;
+  }
+
+  /** Release the underlying Rust BVH handle early (also freed on GC). */
+  dispose(): void {
+    this.bvh.dispose();
+  }
+
+  [Symbol.dispose](): void {
+    this.dispose();
   }
 
   private surfaceNormals() {
@@ -117,13 +143,17 @@ export class SurfaceQuery {
         }),
       );
     }
-    return ok(
-      new SurfaceQuery(
-        Float64Array.from(positions),
-        Int32Array.from(indices),
-        Int32Array.from(owners),
-      ),
-    );
+    const posArr = Float64Array.from(positions);
+    const idxArr = Int32Array.from(indices);
+    const faceArr = Int32Array.from(owners);
+    const created = createRustTriangleBvh(posArr, idxArr);
+    if (!created.ok) return err(kernelErrorToModelingError(created.error));
+    const attached = created.value.setGroups(faceArr);
+    if (!attached.ok) {
+      created.value.dispose();
+      return err(kernelErrorToModelingError(attached.error));
+    }
+    return ok(new SurfaceQuery(posArr, idxArr, faceArr, created.value));
   }
 
   private surfacePoint(triangle: number, u: number, v: number, distance: number): SurfacePoint {
@@ -147,22 +177,52 @@ export class SurfaceQuery {
 
   /** True when a ray from `p` along `direction` hits a face other than `face`. */
   occluded(p: Tuple3, direction: Tuple3, face: number): boolean {
-    return (
-      this.bvh.raycast(
-        p,
-        direction,
-        Infinity,
-        true,
-        (t) => (this.faces[t] as number) !== face,
-        1e-12,
-      ) !== undefined
+    const hit = this.bvh.raycastExclude(p, direction, Infinity, face, -1, {
+      anyHit: true,
+      minT: 1e-12,
+    });
+    if (!hit.ok) throw kernelErrorToModelingError(hit.error);
+    return hit.value !== undefined;
+  }
+
+  /** Vectorized occlusion check for many rays in a single Rust FFI call. */
+  occludedBatch(queries: readonly SurfaceOcclusionQuery[]): boolean[] {
+    if (queries.length === 0) return [];
+    const rays: RustTriBvhBatchRay[] = new Array(queries.length);
+    for (let i = 0; i < queries.length; i++) {
+      const q = queries[i] as SurfaceOcclusionQuery;
+      rays[i] = {
+        origin: q.point,
+        dir: q.direction,
+        maxT: Infinity,
+        excludeA: q.face,
+        excludeB: -1,
+      };
+    }
+    const res = this.bvh.raycastBatch(rays, { anyHit: true, minT: 1e-12 }, this.faces);
+    if (!res.ok) throw kernelErrorToModelingError(res.error);
+    return res.value.map((hit) => hit !== undefined);
+  }
+
+  /** Vectorized nearest surface point query for many points in a single Rust FFI call. */
+  nearestBatch(points: readonly Tuple3[] | Float64Array): (SurfacePoint | undefined)[] {
+    const res = this.bvh.surfaceNearestBatch(points);
+    if (!res.ok) throw kernelErrorToModelingError(res.error);
+    return res.value.map((hit) =>
+      hit === undefined
+        ? undefined
+        : {
+            point: hit.point,
+            normal: hit.normal,
+            distance: hit.distance,
+            face: hit.group,
+          },
     );
   }
 
   nearest(p: Tuple3): SurfacePoint | undefined {
-    const hit = this.bvh.nearest(p);
-    if (hit === undefined) return undefined;
-    return this.surfacePoint(hit.triangle, hit.u, hit.v, Math.sqrt(hit.distanceSquared));
+    this.surfaceNormals();
+    return this.nearestBatch([p])[0];
   }
 
   /**
@@ -180,18 +240,24 @@ export class SurfaceQuery {
   /** The nearest hit along `direction` only. */
   cast(p: Tuple3, direction: Tuple3): SurfacePoint | undefined {
     const hit = this.bvh.raycast(p, direction, Infinity);
-    return hit === undefined ? undefined : this.surfacePoint(hit.triangle, hit.u, hit.v, hit.t);
+    if (!hit.ok) throw kernelErrorToModelingError(hit.error);
+    return hit.value === undefined
+      ? undefined
+      : this.surfacePoint(hit.value.triIndex, hit.value.u, hit.value.v, hit.value.t);
   }
 
   /** The nearest hit along `+direction` or `-direction` within `maxDistance` (forward on ties). */
   project(p: Tuple3, direction: Tuple3, maxDistance: number): SurfacePoint | undefined {
     const forward = this.bvh.raycast(p, direction, maxDistance);
+    if (!forward.ok) throw kernelErrorToModelingError(forward.error);
     const backward = this.bvh.raycast(p, scale(direction, -1), maxDistance);
+    if (!backward.ok) throw kernelErrorToModelingError(backward.error);
     const hit =
-      forward === undefined || (backward !== undefined && backward.t < forward.t)
-        ? backward
-        : forward;
+      forward.value === undefined ||
+      (backward.value !== undefined && backward.value.t < forward.value.t)
+        ? backward.value
+        : forward.value;
     if (hit === undefined) return undefined;
-    return this.surfacePoint(hit.triangle, hit.u, hit.v, hit.t);
+    return this.surfacePoint(hit.triIndex, hit.u, hit.v, hit.t);
   }
 }

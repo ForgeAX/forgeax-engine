@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { AnimationPlayerSlotLengthMismatchError } from '../player-errors';
+import { AnimationPlayerSlotLengthMismatchError } from '../errors';
 
 describe('animation errors', () => {
   it('exposes structured codes and details', () => {

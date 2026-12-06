@@ -2,7 +2,7 @@ import testQuality from '../../../../../scripts/test/render-quality.json' with {
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { World } from '@forgeax/engine-ecs';
 import { Camera, DirectionalLight, Instances, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { Transform } from '@forgeax/engine-scene';
 import { afterEach, describe, expect, it } from 'vitest';
 import { page } from 'vitest/browser';
@@ -147,7 +147,9 @@ describe('parity-instancing-static Browser WebGPU population acceptance', () => 
       canvas.style.display = 'block';
       document.body.append(canvas);
 
-      const created = await constructRuntimeRendererHost(canvas, {}, { shaderManifestUrl: '/shaders/manifest.json' });
+      const created = await createKernelCompatRenderer(canvas, {
+        bundler: { shaderManifestUrl: '/shaders/manifest.json' },
+      });
       expect(created.ok).toBe(true);
       if (!created.ok) return;
       const { renderer, assets } = created.value;

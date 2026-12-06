@@ -157,7 +157,7 @@ const mutantCanvas = {
   removeEventListener() {},
 };
 
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { createWorldContext, World } = await import('@forgeax/engine-ecs');
 const { createBoxGeometry } = await import('@forgeax/engine-geometry');
 const { Camera, DirectionalLight, Materials, MeshFilter, MeshRenderer, perspective, TONEMAP_REINHARD_EXTENDED } =
@@ -269,7 +269,10 @@ function describeMaterial(item, material) {
 const captureDirectory = process.env.FORGEAX_PHYSICAL_CAPTURE_DIR;
 const recorder = captureDirectory === undefined ? undefined :
   (await import('@forgeax/engine-rhi-debug')).attachRecorder(await import('@forgeax/engine-rhi-webgpu')).unwrap();
-const constructed = await constructRuntimeRendererHost(canvas, recorder === undefined ? {} : { rhi: recorder.backend.rhi }, { shaderManifestUrl: productManifestUrl });
+const constructed = await createKernelCompatRenderer(canvas, {
+  ...(recorder === undefined ? {} : { rhi: recorder.backend.rhi }),
+  bundler: { shaderManifestUrl: productManifestUrl },
+});
 if (!constructed.ok) {
   console.error(`[physical-material] renderer construction failed: ${JSON.stringify(constructed.error)}`);
   process.exit(1);
@@ -1065,7 +1068,9 @@ if (defaultSurface.ok && customSurface.ok && (
 let mutantRenderer;
 let mutantObservationHost;
 let mutantFrameRequest;
-const mutantConstructed = await constructRuntimeRendererHost(mutantCanvas, {}, { shaderManifestUrl: mutantManifestUrl });
+const mutantConstructed = await createKernelCompatRenderer(mutantCanvas, {
+  bundler: { shaderManifestUrl: mutantManifestUrl },
+});
 if (!mutantConstructed.ok) {
   errors.push('additive-mutant-host-construction-failed');
 } else {

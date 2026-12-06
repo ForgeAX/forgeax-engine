@@ -20,22 +20,24 @@ describe('Cookie RGBA Spot modifier composition', () => {
       readShader('common.wgsl'),
       readShader('lighting-ies-profile.wgsl'),
     ]);
+    const projection = `${modifiers}\n${ies}`;
     expect(standard).toContain('#ifdef SKINNING_ENABLED');
     expect(standard).not.toContain('lighting_spot_modifiers::{spotModifierFactors}');
     expect(clustered).toContain('lighting_spot_modifiers::{spotModifierFactors}');
     expect(standard).not.toContain('fn spotModifierFactors(');
-    expect(modifiers).toContain(
-      'textureSampleLevel(cookieTexture, spotModifierSampler, cookieUv, metadata.w, 0.0)',
-    );
-    expect(modifiers).toContain('cookieSample.rgb * cookieSample.a');
-    expect(modifiers).not.toMatch(/textureSampleLevel\(cookieTexture[^\n]*\)\.r/);
+    expect(projection).toContain('textureSampleLevel(cookies, linearSampler, uv, slice, 0.0)');
+    expect(projection).toContain('color.rgb * color.a');
+    expect(projection).not.toMatch(/textureSampleLevel\(cookies[^\n]*\)\.r/);
     expect(modifiers).toContain('cookieMatrices[metadata.w]');
     expect(modifiers).toContain('metadata.w != 0xffffffffu');
     expect(modifiers).toContain('metadata.y == 0xffffffffu || (metadata.y & PROJECTOR_FLAG) == 0u');
-    expect(modifiers).toContain('let right = normalize(cross(forward, referenceUp));');
-    expect(modifiers).toContain('let depth = dot(outgoing, forward);');
-    expect(modifiers).toContain('sampleIesProfile(vec3<f32>(rolledX, rolledY, depth), metadata.z)');
-    expect(ies).toContain('iesProfileTexture, spotModifierSampler, uv, slice, 0.0).r');
+    expect(projection).toContain('let right = normalize(cross(forward, referenceUp));');
+    expect(projection).toContain('dot(outgoing, forward)');
+    expect(modifiers).toContain('sampleIesProfile(direction, metadata.z)');
+    expect(ies).toContain(
+      'sampleIesTexture(iesProfileTexture, spotModifierSampler, localDirection, slice)',
+    );
+    expect(projection).toContain('profiles, linearSampler, uv, slice, 0.0).r');
     expect(common).toContain('@group(0) @binding(15) var<uniform> cookieMatrices');
   });
 

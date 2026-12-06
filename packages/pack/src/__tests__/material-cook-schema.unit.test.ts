@@ -1,5 +1,9 @@
 import { readFileSync } from 'node:fs';
-import { deriveStandardLayerPlan, type MaterialProgramAbi } from '@forgeax/engine-types';
+import {
+  deriveStandardLayerPlan,
+  lightFunctionBakePassName,
+  type MaterialProgramAbi,
+} from '@forgeax/engine-types';
 import Ajv from 'ajv';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -7,7 +11,6 @@ import {
   createMaterialArtifactDigest,
   createMaterialProgramSetDigest,
   type MaterialCookProgram,
-  projectCookedMaterialRecord,
   serializeCookedMaterialRecord,
   validateCookedMaterialRecord,
   withMaterialPublicationGeneration,
@@ -300,8 +303,66 @@ describe('cooked material schema', () => {
       resolved: { ...record.resolved, surface },
     });
     expect(result).toMatchObject({ ok: true, value: { resolved: { surface } } });
-    if (!result.ok) return;
-    expect(projectCookedMaterialRecord(result.value).resolved.surface).toEqual(surface);
+  });
+
+  it('publishes and validates a cooked Light Function material record with domain light-function', () => {
+    const primary = record.programs[0] as MaterialCookProgram;
+    const passName = lightFunctionBakePassName('rgba8unorm');
+    const lightFunction = { module: 'demo::lf_clouds' };
+    const cooked = seal({
+      ...record,
+      authored: {
+        kind: 'material',
+        domain: 'light-function',
+        lightFunction,
+        parameters: [{ name: 'intensity', type: 'f32' }],
+        values: { intensity: 1.0 },
+      },
+      resolved: {
+        domain: 'light-function',
+        lightFunction,
+        passes: [
+          {
+            name: passName,
+            program: { module: 'forgeax::light-function-atlas-bake' },
+            renderState: { tags: { LightMode: 'LightFunctionBake' } },
+          },
+        ],
+        parameters: [{ name: 'intensity', type: 'f32' }],
+        values: { intensity: 1.0 },
+      },
+      refs: {
+        parent: [],
+        textures: [],
+        samplers: [],
+        modules: ['demo::lf_clouds', 'forgeax::light-function-atlas-bake'],
+      },
+      programs: [
+        {
+          ...primary,
+          selections: primary.selections.map((selection) => ({
+            ...selection,
+            pass: passName,
+          })),
+        },
+      ],
+    });
+    const json = JSON.parse(serializeCookedMaterialRecord(cooked));
+    expect(validateJson(json), JSON.stringify(validateJson.errors)).toBe(true);
+    const result = validateCookedMaterialRecord(json);
+    expect(result).toMatchObject({
+      ok: true,
+      value: { resolved: { domain: 'light-function', lightFunction } },
+    });
+    expect(json.resolved).toMatchObject({ domain: 'light-function', lightFunction });
+
+    const invalidDomain = structuredClone(json);
+    invalidDomain.resolved.domain = 'volume';
+    expect(validateJson(invalidDomain)).toBe(false);
+    expect(validateCookedMaterialRecord(invalidDomain)).toMatchObject({
+      ok: false,
+      error: { detail: { field: 'resolved.domain', actual: 'volume' } },
+    });
   });
 
   it('requires the current receipt identity, provenance, and derived interface in the JSON schema', () => {
@@ -345,15 +406,6 @@ describe('cooked material schema', () => {
       ok: true,
       value: seal(record),
     });
-  });
-
-  it('projects cooked data without exposing an authored GUID entry', () => {
-    const projection = projectCookedMaterialRecord(record);
-
-    expect(projection.resolved.values).toEqual({ roughness: 0.5 });
-    expect(projection.programs[0]?.artifact.digest).toBe('sha256:artifact');
-    expect(projection).not.toHaveProperty('guid');
-    expect(projection).not.toHaveProperty('authored');
   });
 
   it('admits different programs with equal entry names and shared programs with multiple selections', () => {

@@ -67,7 +67,6 @@ import type { Plugin } from '@forgeax/engine/plugin';
 import {
   ANTIALIAS_TAA,
   Camera,
-  createWaterFluidFeature,
   DEFAULT_STANDARD_PROFILE,
   DirectionalLight,
   type FrameReceipt,
@@ -85,7 +84,6 @@ import {
   Visibility,
   VisibilityStateValue,
 } from '@forgeax/engine/render';
-import { createWaterInfoCaptureDeferralProbe } from '@forgeax/engine/render/internal';
 import { inspectRhiDeviceFacts } from '@forgeax/engine/rhi';
 import {
   WATER_BUOYANCY_RESOURCE,
@@ -136,17 +134,7 @@ import {
 import { COAST_SHIP_MASS_RIG } from '../assets/ship-rig';
 import { mountCoastControls } from './control-panel';
 import { sampleWaterEntryAttachment, type WaterEntryAttachment } from './entry-attachment';
-import {
-  COAST_FOAM_CAPTURE,
-  COAST_FOAM_DECAY_PER_SECOND,
-  COAST_MESH_PROFILES,
-  COAST_SEED,
-  COAST_SHIP_ROUTE,
-  IRON_BALL_MASS_KG,
-  IRON_BALL_RADIUS_M,
-  SUN_DIRECTION,
-  WATER_R8_PACKAGE,
-} from './identity';
+import { COAST_FOAM_DECAY_PER_SECOND, COAST_MESH_PROFILES, COAST_SEED, COAST_SHIP_ROUTE, IRON_BALL_MASS_KG, IRON_BALL_RADIUS_M, SUN_DIRECTION, WATER_R8_PACKAGE } from './identity';
 import {
   ironBallPhysics,
   ironBallSubmerged,
@@ -265,7 +253,6 @@ async function main() {
       },
     },
   });
-  const waterInfoProbe = createWaterInfoCaptureDeferralProbe();
   let onReceiptCompleted: ((event: R8FrameCompletion) => void) | undefined;
   const profilePhysics3dPlugin: Plugin = {
     name: 'water-r8-profiled-physics',
@@ -282,17 +269,7 @@ async function main() {
         // readback rosters before GPU allocation.
         featureTextureReadbackBudgetBytes: 64 * 1024 * 1024 * 4,
         plugins: [profilePhysics3dPlugin],
-        features: [
-          waterInfoProbe.feature,
-          vfxHost.feature,
-          createWaterFluidFeature({
-            contactFoam: {
-              resolution: COAST_FOAM_CAPTURE.resolution,
-              decayPerSecond: COAST_FOAM_DECAY_PER_SECOND,
-              strengthPerMps: 0.08,
-            },
-          }),
-        ],
+        features: [vfxHost.feature],
         uiRoot: element('controls-panel'),
         pointerLockAllowed: () => false,
         profiler,
@@ -1133,7 +1110,6 @@ async function main() {
     requestedMode,
     activeMode,
     transaction: transaction ? transactionEvidence(transaction) : null,
-    producerFaults: { waterInfoCapture: waterInfoProbe.inspect() },
     completedFrames,
     completedReceipt,
     capability: latest ? capabilities(requestedMode, latest) : null,
@@ -1461,18 +1437,6 @@ async function main() {
           .unwrap();
       else world.removeComponent(zone, WaterZoneInstance).unwrap();
       zoneRemoved = !zoneRemoved;
-    } else if (kind === 'water-info-delay') {
-      const publication = latest?.waterGraph?.waterInfo?.[0];
-      if (!publication) {
-        record('water-info-delay-unavailable', { reason: 'no-completed-water-info' });
-        return;
-      }
-      waterInfoProbe.deferNextCapture({
-        viewIdentity: publication.viewIdentity,
-        deviceGeneration: publication.deviceGeneration,
-      });
-      await fault('ocean');
-      record('water-info-delay-requested', waterInfoProbe.inspect());
     } else if (kind === 'ocean') {
       const ocean = requireDemoValue(bodies[0], 'accepted authored scene member'),
         source = requireDemoValue(originalBodies[0], 'accepted authored scene member');
@@ -1621,7 +1585,6 @@ async function main() {
           async: buoyancy().async,
           shipPosition: position(),
           zone: water().zoneSnapshots(),
-          producerFaults: { waterInfoCapture: waterInfoProbe.inspect() },
         },
         json,
         2,

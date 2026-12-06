@@ -8,6 +8,7 @@ use crate::target::{LayerTextureId, TextureParity, TextureRegion};
 use alloc::vec::Vec;
 use vello_common::geometry::{RectU16, SizeU16};
 use vello_common::multi_atlas::{AllocId, Atlas, AtlasId};
+#[cfg(test)]
 use vello_common::record::RecordedLayerKind;
 
 /// An allocation and the first round in which it can be used.
@@ -73,6 +74,17 @@ impl Atlases {
         None
     }
 
+    pub(super) fn allocate_layer_on_page(
+        &mut self,
+        request: &LayerAllocationRequest,
+        required_page: LayerTextureId,
+    ) -> Option<AllocatedTextureRegion> {
+        debug_assert_eq!(request.texture_parity, required_page.texture_parity);
+        let parity = required_page.texture_parity.get_parity();
+        let atlas = self.layer_atlases[parity].get_mut(usize::from(required_page.page_index))?;
+        atlas.allocate_region(required_page, request.region)
+    }
+
     pub(super) fn deallocate(&mut self, texture: AllocatedTextureRegion) {
         let id = texture.region.target;
         let atlas =
@@ -109,19 +121,22 @@ pub(super) struct LayerAllocationRequest {
 }
 
 impl LayerAllocationRequest {
+    #[cfg(test)]
     pub(super) fn new(
         bbox: RectU16,
         kind: &RecordedLayerKind,
         texture_parity: TextureParity,
     ) -> Self {
-        let padding = match kind {
-            RecordedLayerKind::Regular => 0,
-            // Padding is needed because some filters use bilinear sampling for
-            // improved performance. Therefore, we need to ensure there is transparent
-            // padding on the outside.
-            RecordedLayerKind::Filter { .. } => FILTER_ATLAS_PADDING,
-        };
+        Self::with_filter_padding(bbox, matches!(kind, RecordedLayerKind::Filter { .. }), texture_parity)
+    }
 
+    pub(super) fn with_filter_padding(
+        bbox: RectU16,
+        filtered: bool,
+        texture_parity: TextureParity,
+    ) -> Self {
+        // Spatial filters use bilinear sampling and need transparent padding.
+        let padding = if filtered { FILTER_ATLAS_PADDING } else { 0 };
         let region = RegionProps {
             size: SizeU16::from_wh(bbox.width(), bbox.height()),
             padding,

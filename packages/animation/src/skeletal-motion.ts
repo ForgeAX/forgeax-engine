@@ -29,6 +29,7 @@ import { PropagateTransforms, Transform, TransformFixedSet } from '@forgeax/engi
 import { type AnimationTargetIdValue, err, ok, type Result } from '@forgeax/engine-types';
 import { AnimationPlayer } from './animation-player';
 import { AnimatedBy, AnimationTargetId, AnimationTargets } from './animation-target';
+import { AnimationBindingError } from './errors';
 import {
   type PhysicalBone,
   type SkeletalMotionDefinition,
@@ -38,7 +39,6 @@ import {
   validateSkeletalMotionDefinition,
 } from './skeletal-motion-definition';
 import { SkeletonPose, SkeletonTransformReader } from './skeleton-pose';
-import { AnimationBindingError } from './solver-errors';
 import { SpringBoneSimulation } from './spring-bone';
 import {
   AnimationGraphEvaluation,
@@ -49,12 +49,7 @@ import {
   SkeletalMotionRestore,
 } from './system-order';
 
-export const RESTORE_SKELETAL_MOTION_BASE = 'restoreSkeletalMotionBase';
 export * from './skeletal-motion-definition';
-
-export const CAPTURE_SKELETAL_MOTION_BASE = 'captureSkeletalMotionBase';
-export const COMPOSE_SKELETAL_MOTION = 'composeSkeletalMotion';
-export const PREPARE_SKELETAL_MOTION_JOINTS = 'prepareSkeletalMotionJoints';
 export const SkeletalMotionResource = defineResource<MotionOwner>('SkeletalMotion');
 
 function motionError<Code extends SkeletalMotionErrorCode>(
@@ -796,14 +791,14 @@ export function skeletalMotionPlugin(options: { readonly physics?: boolean } = {
         };
         world.insertResource(SkeletalMotionResource, owner);
         const restore = defineSystem({
-          name: RESTORE_SKELETAL_MOTION_BASE,
+          name: 'restoreSkeletalMotionBase',
           sets: [SkeletalMotionRestore],
           queries: [],
           before: [AnimationGraphEvaluation, AnimationPlayback],
           fn: run('restore'),
         });
         const capture = defineSystem({
-          name: CAPTURE_SKELETAL_MOTION_BASE,
+          name: 'captureSkeletalMotionBase',
           queries: [],
           sets: [SkeletalMotionCapture],
           after: [AnimationPlayback],
@@ -811,7 +806,7 @@ export function skeletalMotionPlugin(options: { readonly physics?: boolean } = {
           fn: run('capture'),
         });
         const prepare = defineSystem({
-          name: PREPARE_SKELETAL_MOTION_JOINTS,
+          name: 'prepareSkeletalMotionJoints',
           queries: [],
           sets: [SkeletalMotionPrepare],
           after: [PhysicsSync],
@@ -819,7 +814,7 @@ export function skeletalMotionPlugin(options: { readonly physics?: boolean } = {
           fn: run('prepare'),
         });
         const compose = defineSystem({
-          name: COMPOSE_SKELETAL_MOTION,
+          name: 'composeSkeletalMotion',
           queries: [],
           sets: [SkeletalMotionCompose],
           after: options.physics ? [PhysicsWritebackPhase] : [capture],

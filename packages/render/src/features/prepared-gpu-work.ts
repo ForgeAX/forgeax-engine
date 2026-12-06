@@ -1,4 +1,3 @@
-import type { GraphBufferAccess, GraphTextureAccess } from '@forgeax/engine-render-graph';
 import type {
   BindGroup,
   BindGroupLayout,
@@ -31,8 +30,17 @@ import {
   RenderFeaturePreparationFailedError,
 } from '../errors/render';
 import { GPU_SHADER_STAGE_COMPUTE } from '../gpu-stage';
-import type { PipelineBuilderShaderModuleFactory } from '../pipeline-builder';
+import type { GraphBufferAccess, GraphTextureAccess } from '../graph-types';
 import { sameValue } from '../same-value';
+
+type PipelineBuilderShaderModuleFactory = {
+  createShaderModule(desc: {
+    readonly label?: string | undefined;
+    readonly code: string;
+  }): Result<ShaderModule, import('@forgeax/engine-rhi').RhiError>;
+  isPending?(error: unknown): boolean;
+};
+
 import {
   isSceneDataTarget,
   type SceneDataTarget,

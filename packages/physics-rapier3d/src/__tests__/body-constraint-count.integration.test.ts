@@ -55,7 +55,6 @@ it('includes foreign Native multibody joints absent from the derived roster and 
       required(bodies[1]),
       true,
     );
-    expect(physics.getDerivedConstraintStates()).toEqual([]);
     expect(physics.getJointCount()).toBe(0);
     expect(physics.getBodyConstraintCount(2).unwrap()).toBe(1);
     expect(physics.getBodyConstraintCount(3).unwrap()).toBe(1);

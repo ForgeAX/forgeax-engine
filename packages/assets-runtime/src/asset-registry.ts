@@ -604,38 +604,21 @@ export class AssetRegistry implements AssetReferenceOwner {
     const prepare = (owned: T) => {
       if (requiresOwnerPreparation(owned.kind))
         return this.prepareWithDecoder(owned.kind, owned, sources, reader, checkSource);
-      const prepared = prepareRuntimeAsset(owned, sourceContent);
-      if (!prepared.ok) return prepared;
-      if (prepared.value.kind === 'terrain')
-        return prepareRuntimeTerrain(
-          prepared.value,
-          reader,
-          (guid) => sources.get(guid) ?? this.#runtimeByGuid.get(guid),
-        );
-      if (owned.kind === 'material') {
-        // Static program admission must finish before a reference or change is committed.
-        try {
-          projection = this.prepareMaterialProgramProjection(input as MaterialAsset, sourceContent);
-          assertMaterialCookedParameters((input as MaterialAsset).parameters, projection);
-        } catch (cause) {
-          return materialAdmissionFailure(cause);
-        }
-      }
-      if (prepared.value.kind !== 'material') {
-        const linked = this.linkReferencedContent(
-          prepared.value,
-          sources,
-          reader,
-          sceneRefs,
-          component,
-        );
-        return linked === undefined
-          ? ok({ value: prepared.value })
-          : includeRuntimeDependencies<Asset, AssetError>(linked, dependencies);
-      }
-      const linked = this.linkMaterial(prepared.value, sources, undefined, reader);
-      if (linked.ok) textures = linked.value.textures;
-      return includeRuntimeDependencies(linked, dependencies);
+      return this.prepareLinkedAsset(owned, {
+        input,
+        dependencies,
+        sources,
+        reader,
+        sourceContent,
+        sceneRefs,
+        component,
+        onProjection: (value) => {
+          projection = value;
+        },
+        onTextures: (value) => {
+          textures = value;
+        },
+      });
     };
     const created = (adoption ?? this.#runtime).adopt<T['kind'], T, AssetError | MaterialError>(
       kind.value as T['kind'],
@@ -660,6 +643,80 @@ export class AssetRegistry implements AssetReferenceOwner {
         reader,
       );
     return created;
+  }
+
+  private prepareLinkedAsset(
+    owned: Asset,
+    options: {
+      readonly input: Asset;
+      readonly dependencies: readonly number[];
+      readonly sources: ReadonlyMap<string, AssetHandle>;
+      readonly reader: AssetAdoptionReader;
+      readonly sourceContent: (guid: string) => Asset | undefined;
+      readonly previous?: Record<string, unknown> | undefined;
+      readonly sceneRefs?: readonly string[] | undefined;
+      readonly component?: ((name: string) => Component | undefined) | undefined;
+      readonly onProjection: (projection: MaterialRenderProjection | undefined) => void;
+      readonly onTextures: (textures: ReadonlySet<string> | undefined) => void;
+    },
+  ): Result<
+    { readonly value: Asset; readonly dependencies?: readonly number[] },
+    AssetError | MaterialError
+  > {
+    const prepared = prepareRuntimeAsset(owned, options.sourceContent);
+    if (!prepared.ok) return prepared;
+    const asset = prepared.value;
+    if (asset.kind === 'terrain')
+      return prepareRuntimeTerrain(
+        asset,
+        options.reader,
+        (guid) => options.sources.get(guid) ?? this.#runtimeByGuid.get(guid),
+      );
+    if (asset.kind !== 'material') {
+      const linked = this.linkReferencedContent(
+        asset,
+        options.sources,
+        options.reader,
+        options.sceneRefs,
+        options.component,
+      );
+      return linked === undefined
+        ? ok({ value: asset, dependencies: options.dependencies })
+        : includeRuntimeDependencies<Asset, AssetError>(linked, options.dependencies);
+    }
+    const previous = options.previous;
+    let projection: MaterialRenderProjection | undefined;
+    try {
+      projection =
+        this.prepareMaterialProgramProjection(
+          options.input as MaterialAsset,
+          options.sourceContent,
+        ) ??
+        (previous === undefined
+          ? undefined
+          : runtimeMaterialProgramProjection(
+              previous as unknown as MaterialAsset,
+              asset,
+              this.materialPayloadProjections.get(previous),
+            ));
+      if (previous === undefined)
+        assertMaterialCookedParameters((options.input as MaterialAsset).parameters, projection);
+    } catch (cause) {
+      return materialAdmissionFailure(cause);
+    }
+    if (previous !== undefined) {
+      const valid = this.validateMaterialProjection(asset, projection);
+      if (!valid.ok) return valid;
+    }
+    options.onProjection(projection);
+    const linked = this.linkMaterial(
+      asset,
+      options.sources,
+      previous === undefined ? undefined : this.materialValueContracts.get(previous)?.textures,
+      options.reader,
+    );
+    if (linked.ok) options.onTextures(linked.value.textures);
+    return includeRuntimeDependencies(linked, options.dependencies);
   }
 
   private ownTerrainDerived(
@@ -689,14 +746,17 @@ export class AssetRegistry implements AssetReferenceOwner {
     }
   }
 
-  private terrainDerivedWrite(value: object): AssetError | undefined {
-    return this.#terrainDerived.has(value)
-      ? new AssetError({
-          code: 'asset-invalid-value',
-          expected: 'writes to Terrain author fields',
-          hint: 'update the Terrain root; copy a derived asset first when independent editable content is needed',
-        })
-      : undefined;
+  private borrowEditTarget(handle: AssetHandle, meshLayout: 'stored' | 'interleaved') {
+    const record = this.#runtime.borrowEditTarget(handle, meshLayout);
+    if (!record.ok) return record;
+    const value = record.value.value as object;
+    if (this.#terrainDerived.has(value))
+      return assetErr(
+        'asset-invalid-value',
+        'writes to Terrain author fields',
+        'update the Terrain root; copy a derived asset first when independent editable content is needed',
+      );
+    return record;
   }
 
   /** Resolve asset references against the selected read scope before committing content. */
@@ -1128,32 +1188,30 @@ export class AssetRegistry implements AssetReferenceOwner {
     handle: AssetHandle,
     patch: Readonly<Record<string, unknown>>,
   ): Result<void, AssetError | MaterialError> {
-    const kind = this.#runtime.kind(handle);
-    if (!kind.ok) return kind;
-    if (kind.value === 'texture-generator') return this.updateTextureGeneratorGroup(handle, patch);
-    const current = this.#runtime.borrow<Asset>(handle);
-    if (!current.ok) return current;
-    const derived = this.terrainDerivedWrite(current.value);
-    if (derived !== undefined) return err(derived);
-    if (requiresOwnerPreparation(kind.value))
+    const edit = this.borrowEditTarget(handle, 'interleaved');
+    if (!edit.ok) return edit;
+    const { target: kind, value } = edit.value;
+    const current = value as Asset;
+    if (kind === 'texture-generator') return this.updateTextureGeneratorGroup(handle, patch);
+    if (requiresOwnerPreparation(kind))
       return this.#runtime.update(handle, patch, {
         // Preparation sees a complete, detached candidate and declares its exact
         // next references. Field patches never retain a stale dependency list.
         replace: true,
         prepare: (current, owned) =>
-          this.prepareWithDecoder(kind.value, { ...current, ...owned }) as Result<
+          this.prepareWithDecoder(kind, { ...current, ...owned }) as Result<
             { value: Record<string, unknown>; dependencies: readonly number[] },
             AssetError
           >,
       });
-    if (current.value.kind === 'terrain') {
-      const source = captureTerrainEdit(current.value, patch);
+    if (current.kind === 'terrain') {
+      const source = captureTerrainEdit(current, patch);
       if (!source.ok) return source;
       const adopted = this.createTerrainContent(source.value, handle as AssetHandle<'terrain'>);
       return adopted.ok ? ok(undefined) : adopted;
     }
-    if (current.value.kind === 'material') {
-      const values = this.updateMaterialValues(handle, current.value, patch);
+    if (current.kind === 'material') {
+      const values = this.updateMaterialValues(handle, current, patch);
       if (values !== undefined) return values;
     }
     let projection: MaterialRenderProjection | undefined;
@@ -1225,8 +1283,8 @@ export class AssetRegistry implements AssetReferenceOwner {
         return ok({ value: update });
       },
     });
-    if (committed.ok && current.value.kind === 'material')
-      this.commitMaterialMetadata(current.value, textures, projection);
+    if (committed.ok && current.kind === 'material')
+      this.commitMaterialMetadata(current, textures, projection);
     return committed;
   }
 
@@ -1244,18 +1302,17 @@ export class AssetRegistry implements AssetReferenceOwner {
     handle: AssetHandle<'mesh'> | AssetHandle<'texture'> | AssetHandle<'terrain'>,
     range: MeshRange | readonly MeshRange[] | TextureRegion | TerrainHeightRange,
   ): Result<void, AssetError> {
-    const current = this.#runtime.resolveStoredAsset<Asset>(handle);
-    if (!current.ok) return current;
-    const derived = this.terrainDerivedWrite(current.value);
-    if (derived !== undefined) return err(derived);
-    if (current.value.kind === 'terrain')
+    const edit = this.borrowEditTarget(handle, 'stored');
+    if (!edit.ok) return edit;
+    const current = edit.value.value as Asset;
+    if (current.kind === 'terrain')
       return this.#runtime.writeRanges(
         handle,
         range as TerrainHeightRange,
         (value, captured, limits) =>
           prepareTerrainHeightRange(value, captured, this.#runtime, handle, limits),
       );
-    if (current.value.kind === 'texture') {
+    if (current.kind === 'texture') {
       const committed = this.#runtime.writeRange(
         handle,
         range as TextureRegion,
@@ -1319,13 +1376,10 @@ export class AssetRegistry implements AssetReferenceOwner {
     handle: AssetHandle,
     raw: unknown,
   ): Result<void, AssetError | MaterialError> {
-    const kind = this.#runtime.kind(handle);
-    if (!kind.ok) return kind;
-    const current = this.#runtime.resolveStoredAsset<Asset>(handle);
-    if (!current.ok) return current;
-    const derived = this.terrainDerivedWrite(current.value);
-    if (derived !== undefined) return err(derived);
-    if (kind.value === 'texture-generator') {
+    const edit = this.borrowEditTarget(handle, 'stored');
+    if (!edit.ok) return edit;
+    const { target: kind, value: current } = edit.value;
+    if (kind === 'texture-generator') {
       if (
         raw === null ||
         typeof raw !== 'object' ||
@@ -1342,18 +1396,18 @@ export class AssetRegistry implements AssetReferenceOwner {
       const { kind: _kind, ...fields } = valid.value;
       return this.updateTextureGeneratorGroup(handle, fields);
     }
-    if (requiresOwnerPreparation(kind.value)) {
+    if (requiresOwnerPreparation(kind)) {
       const replaced = this.#runtime.adopt(
-        kind.value,
+        kind,
         raw,
         [],
-        (owned) => this.prepareWithDecoder(kind.value, owned),
+        (owned) => this.prepareWithDecoder(kind, owned),
         handle,
       );
       return replaced.ok ? ok(undefined) : replaced;
     }
     const input = raw as Asset;
-    if (current.value.kind === 'terrain') {
+    if ((current as Asset).kind === 'terrain') {
       if (input.kind !== 'terrain')
         return assetErr(
           'asset-invalid-value',
@@ -1377,45 +1431,24 @@ export class AssetRegistry implements AssetReferenceOwner {
             'an unchanged asset kind',
             'create a separate asset when changing its kind',
           );
-        const prepared = prepareRuntimeAsset(captured as unknown as Asset, (guid) =>
-          this.preparedSource(guid),
-        );
-        if (!prepared.ok) return prepared;
-        const asset = prepared.value;
-        const material =
-          asset.kind === 'material'
-            ? this.linkMaterial(
-                asset,
-                this.#runtimeByGuid,
-                this.materialValueContracts.get(current)?.textures,
-              )
-            : undefined;
-        const linked =
-          material ??
-          (asset.kind === 'terrain'
-            ? prepareRuntimeTerrain(asset, this.#runtime, (guid) => this.#runtimeByGuid.get(guid))
-            : (this.linkReferencedContent(asset) ??
-              ok({ value: asset, dependencies: [] as readonly number[] })));
+        const linked = this.prepareLinkedAsset(captured as unknown as Asset, {
+          input,
+          dependencies: [],
+          sources: this.#runtimeByGuid,
+          reader: this.#runtime,
+          sourceContent: (guid) => this.preparedSource(guid),
+          previous: current,
+          onProjection: (value) => {
+            projection = value;
+          },
+          onTextures: (value) => {
+            textures = value;
+          },
+        });
         if (!linked.ok) return linked;
-        if (material?.ok) textures = material.value.textures;
-        if (asset.kind === 'material') {
-          try {
-            projection =
-              this.prepareMaterialProgramProjection(input as MaterialAsset) ??
-              runtimeMaterialProgramProjection(
-                current as unknown as MaterialAsset,
-                asset,
-                this.materialPayloadProjections.get(current),
-              );
-          } catch (cause) {
-            return materialAdmissionFailure(cause);
-          }
-          const valid = this.validateMaterialProjection(asset, projection);
-          if (!valid.ok) return valid;
-        }
         return ok({
           value: linked.value.value as unknown as Record<string, unknown>,
-          dependencies: linked.value.dependencies,
+          dependencies: linked.value.dependencies ?? [],
         });
       },
     });

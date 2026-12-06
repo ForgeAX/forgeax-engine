@@ -74,9 +74,6 @@ it('encodes unassociated color before premultiplication, including tone mapping 
   try {
     await renderer.init();
     await readyFrames(renderer, scene, camera, 1);
-    const forward = () => renderer.inspect().renderer.featureGraph;
-    const initial = forward();
-    expect(initial?.last.topologyKey).toContain('"forwardDisplay"');
     const light = new THREE.PointLight(0xffffff, 2);
     for (let frame = 1; frame < 60; frame++) {
       far.position.x = (frame % 5) * 0.01;
@@ -84,7 +81,6 @@ it('encodes unassociated color before premultiplication, including tone mapping 
       if (frame % 2 === 0) scene.add(light);
       else light.removeFromParent();
       await readyFrames(renderer, scene, camera, 1);
-      expect(forward()?.compileAttempts).toBe(initial?.compileAttempts);
     }
     far.position.x = 0;
     near.visible = true;
@@ -95,13 +91,10 @@ it('encodes unassociated color before premultiplication, including tone mapping 
     await readyFrames(renderer, scene, camera, 1);
     matches(await presentedCenter(), [160, 0, 117, 191]);
     matches(center(await renderer.captureFrame(scene, camera)), [160, 0, 117, 191]);
-    expect(forward()?.last.topologyKey).toContain('"samples":4');
     renderer.samples = 0;
     renderer.toneMapping = THREE.ReinhardToneMapping;
     await readyFrames(renderer, scene, camera, 1);
     const toned = await renderer.captureFrame(scene, camera);
-    expect(forward()?.last.topologyKey).toContain('"observedTarget":"three-output"');
-    expect(renderer.inspect().renderer.perFramePassNames).toContain('final-display-observation');
     // Analytic premultiplied linear composite: (0.5, 0, 0.25, 0.75).
     // Divide by coverage, apply per-channel Reinhard and sRGB, then multiply coverage.
     const encode = (linear: number) => 1.055 * linear ** (1 / 2.4) - 0.055;
@@ -116,7 +109,6 @@ it('encodes unassociated color before premultiplication, including tone mapping 
     THREE.setThreeOutputEffects(renderer, camera, { fxaa: true });
     await readyFrames(renderer, scene, camera, 1);
     const filtered = await renderer.captureFrame(scene, camera);
-    expect(renderer.inspect().renderer.perFramePassNames).toContain('standard-final');
     matches(center(filtered), [160, 0, 117, 191]);
     const defaultPixel = center(filtered);
     THREE.setThreeOutputEffects(renderer, camera, {
@@ -125,8 +117,6 @@ it('encodes unassociated color before premultiplication, including tone mapping 
     });
     await readyFrames(renderer, scene, camera, 1);
     const graded = await renderer.captureFrame(scene, camera);
-    expect(renderer.inspect().renderer.perFramePassNames).toContain('standard-grade');
-    expect(renderer.inspect().renderer.perFramePassNames).not.toContain('standard-final');
     const gradedPixel = center(graded);
     expect(gradedPixel[3]).toBe(191);
     expect(gradedPixel).not.toEqual(defaultPixel);
@@ -136,9 +126,6 @@ it('encodes unassociated color before premultiplication, including tone mapping 
       renderer.setClearColor(0x336699, alpha);
       const empty = new THREE.Scene();
       await readyFrames(renderer, empty, camera, 1);
-      const direct = renderer.inspect().renderer.perFramePassNames;
-      expect(direct).toContain('output-transform');
-      expect(direct).not.toContain('present');
       const physical = await presentedCenter();
       const captured = center(await renderer.captureFrame(empty, camera));
       expect(physical).toEqual(captured);

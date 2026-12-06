@@ -6,9 +6,11 @@ export default defineConfig({
   splitting: true,
   entry: [
     'src/index.ts',
+    'src/asset-publication.ts',
+    'src/internal-backend-selection.ts',
+    'src/internal-renderer-host-shim.ts',
     'src/dev-import-transport.ts',
     'src/geometry/index.ts',
-    'src/renderer-host.ts',
     'src/shader-publication.ts',
     'src/tasks.ts',
     'src/water-buoyancy-solver.ts',

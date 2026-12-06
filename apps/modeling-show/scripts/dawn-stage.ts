@@ -9,11 +9,10 @@ import { encodeMaterialProgramWire, validateCookedMaterialRecord } from '@forgea
 import { AssetGuid, type PackageId } from '@forgeax/engine/pack/guid';
 import { createRuntimePackPublication } from '@forgeax/engine/pack/runtime';
 import { type RenderTargetAuthoring, renderComponentsPlugin } from '@forgeax/engine/render';
-import { constructRuntimeRendererHost } from '@forgeax/engine/runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine/runtime';
 import { scenePlugin } from '@forgeax/engine/scene';
 import { createMaterialPackCooker } from '@forgeax/engine/shader-compiler';
 import type { Asset, AssetHandle, MaterialAsset } from '@forgeax/engine/types';
-import { buildEngineShaderTemplateManifest } from '@forgeax/engine/vite-plugin-shader';
 import { drawReadyFrame } from '../../../scripts/test/ready-render-frame.mjs';
 
 /**
@@ -39,10 +38,6 @@ export interface DawnStage {
 }
 
 export async function createDawnStage(width: number, height: number): Promise<DawnStage> {
-  const manifest = await buildEngineShaderTemplateManifest();
-  const manifestUrl = URL.createObjectURL(
-    new Blob([JSON.stringify(manifest)], { type: 'application/json' }),
-  );
   let device: GPUDevice | undefined;
   let target: GPUTexture | undefined;
   const gpu = globalThis.navigator.gpu;
@@ -79,9 +74,13 @@ export async function createDawnStage(width: number, height: number): Promise<Da
   const captureDirectory = process.env.FORGEAX_SHOW_CAPTURE_DIR;
   const recorder = captureDirectory === undefined ? undefined : (await import('@forgeax/engine/rhi-debug')).attachRecorder(await import('@forgeax/engine/rhi-webgpu')).unwrap();
   let frameOrdinal = 0;
-  let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+  let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
   try {
-    host = await constructRuntimeRendererHost(canvas, recorder === undefined ? {} : { rhi: recorder.backend.rhi }, { shaderManifestUrl: manifestUrl });
+    host = await createKernelCompatRenderer(canvas, {
+      width,
+      height,
+      ...(recorder === undefined ? {} : { rhi: recorder.backend.rhi }),
+    });
   } finally {
     gpu.requestAdapter = requestAdapter;
   }

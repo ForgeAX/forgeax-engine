@@ -2520,7 +2520,6 @@
         "@forgeax/engine-assets-runtime": "workspace:*",
         "@forgeax/engine-pack": "workspace:*",
         "@forgeax/engine-render": "workspace:*",
-        "@forgeax/engine-render-graph": "workspace:*",
         "@forgeax/engine-runtime": "workspace:*",
         "@forgeax/engine-scene": "workspace:*",
         "@forgeax/engine-types": "workspace:*",
@@ -4554,7 +4553,6 @@
         "@forgeax/engine-math": "workspace:*",
         "@forgeax/engine-pack": "workspace:*",
         "@forgeax/engine-render": "workspace:*",
-        "@forgeax/engine-render-graph": "workspace:*",
         "@forgeax/engine-rhi-webgpu": "workspace:*",
         "@forgeax/engine-rhi-wgpu": "workspace:*",
         "@forgeax/engine-runtime": "workspace:*",
@@ -4690,7 +4688,6 @@
         "@forgeax/engine-math": "workspace:*",
         "@forgeax/engine-pack": "workspace:*",
         "@forgeax/engine-render": "workspace:*",
-        "@forgeax/engine-render-graph": "workspace:*",
         "@forgeax/engine-rhi-webgpu": "workspace:*",
         "@forgeax/engine-rhi-wgpu": "workspace:*",
         "@forgeax/engine-runtime": "workspace:*",
@@ -4774,7 +4771,6 @@
         "@forgeax/engine-geometry": "workspace:*",
         "@forgeax/engine-pack": "workspace:*",
         "@forgeax/engine-render": "workspace:*",
-        "@forgeax/engine-render-graph": "workspace:*",
         "@forgeax/engine-rhi-webgpu": "workspace:*",
         "@forgeax/engine-rhi-wgpu": "workspace:*",
         "@forgeax/engine-runtime": "workspace:*",
@@ -4861,7 +4857,6 @@
         "@forgeax/engine-math": "workspace:*",
         "@forgeax/engine-pack": "workspace:*",
         "@forgeax/engine-render": "workspace:*",
-        "@forgeax/engine-render-graph": "workspace:*",
         "@forgeax/engine-rhi-webgpu": "workspace:*",
         "@forgeax/engine-rhi-wgpu": "workspace:*",
         "@forgeax/engine-runtime": "workspace:*",
@@ -5080,6 +5075,18 @@
         "vite": "8.3.5",
       },
     },
+    "apps/light-function": {
+      "name": "@forgeax/app-light-function",
+      "version": "0.1.0",
+      "dependencies": {
+        "@forgeax-assets/light-function": "file:../../forgeax-engine-assets/demo-assets/light-function",
+        "@forgeax/engine": "workspace:*",
+      },
+      "devDependencies": {
+        "@types/node": "^20.19.40",
+        "typescript": "6.0.3",
+      },
+    },
     "apps/modeling-show": {
       "name": "@forgeax/app-modeling-show",
       "version": "0.0.0",
@@ -5137,7 +5144,6 @@
         "@forgeax/engine-ecs": "workspace:*",
         "@forgeax/engine-geometry": "workspace:*",
         "@forgeax/engine-render": "workspace:*",
-        "@forgeax/engine-render-graph": "workspace:*",
         "@forgeax/engine-rhi": "workspace:*",
         "@forgeax/engine-rhi-debug": "workspace:*",
         "@forgeax/engine-rhi-webgpu": "workspace:*",
@@ -6018,7 +6024,6 @@
         "@forgeax/engine-profiler": "workspace:*",
         "@forgeax/engine-project": "workspace:*",
         "@forgeax/engine-render": "workspace:*",
-        "@forgeax/engine-render-graph": "workspace:*",
         "@forgeax/engine-render-kernel": "workspace:*",
         "@forgeax/engine-rhi-debug": "workspace:*",
         "@forgeax/engine-rhi-null": "workspace:*",
@@ -6106,6 +6111,7 @@
         "@forgeax/engine-mesh-io": "workspace:*",
         "@forgeax/engine-modeling": "workspace:*",
         "@forgeax/engine-naga": "workspace:*",
+        "@forgeax/engine-native-runtime": "workspace:*",
         "@forgeax/engine-navigation": "workspace:*",
         "@forgeax/engine-net": "workspace:*",
         "@forgeax/engine-net-websocket": "workspace:*",
@@ -6117,6 +6123,7 @@
         "@forgeax/engine-picking": "workspace:*",
         "@forgeax/engine-platform": "workspace:*",
         "@forgeax/engine-platform-browser": "workspace:*",
+        "@forgeax/engine-platform-native": "workspace:*",
         "@forgeax/engine-platform-wechat": "workspace:*",
         "@forgeax/engine-plugin": "workspace:*",
         "@forgeax/engine-preview": "workspace:*",
@@ -6124,7 +6131,6 @@
         "@forgeax/engine-project": "workspace:*",
         "@forgeax/engine-remote": "workspace:*",
         "@forgeax/engine-render": "workspace:*",
-        "@forgeax/engine-render-graph": "workspace:*",
         "@forgeax/engine-render-kernel": "workspace:*",
         "@forgeax/engine-rhi": "workspace:*",
         "@forgeax/engine-rhi-debug": "workspace:*",
@@ -6394,6 +6400,13 @@
         "@webgpu/types": "^0.1.74",
       },
     },
+    "packages/native-runtime": {
+      "name": "@forgeax/engine-native-runtime",
+      "version": "0.0.0",
+      "dependencies": {
+        "@forgeax/engine-types": "workspace:*",
+      },
+    },
     "packages/navigation": {
       "name": "@forgeax/engine-navigation",
       "version": "0.0.0",
@@ -6561,6 +6574,19 @@
         "@forgeax/engine-types": "workspace:*",
       },
     },
+    "packages/platform-native": {
+      "name": "@forgeax/engine-platform-native",
+      "version": "0.0.0",
+      "dependencies": {
+        "@forgeax/engine-codec": "workspace:*",
+        "@forgeax/engine-native-runtime": "workspace:*",
+        "@forgeax/engine-platform": "workspace:*",
+        "@forgeax/engine-render-kernel": "workspace:*",
+        "@forgeax/engine-types": "workspace:*",
+        "@forgeax/engine-ui": "workspace:*",
+        "@forgeax/engine-ui-blitz": "workspace:*",
+      },
+    },
     "packages/platform-wechat": {
       "name": "@forgeax/engine-platform-wechat",
       "version": "0.0.0",
@@ -6664,7 +6690,6 @@
         "@forgeax/engine-platform": "workspace:*",
         "@forgeax/engine-plugin": "workspace:*",
         "@forgeax/engine-profiler": "workspace:*",
-        "@forgeax/engine-render-graph": "workspace:*",
         "@forgeax/engine-render-kernel": "workspace:*",
         "@forgeax/engine-rhi": "workspace:*",
         "@forgeax/engine-scene": "workspace:*",
@@ -6687,22 +6712,11 @@
         "@webgpu/types": "^0.1.74",
       },
     },
-    "packages/render-graph": {
-      "name": "@forgeax/engine-render-graph",
-      "version": "0.0.0",
-      "dependencies": {
-        "@forgeax/engine-rhi": "workspace:*",
-        "@forgeax/engine-types": "workspace:*",
-        "@webgpu/types": "^0.1.74",
-      },
-      "devDependencies": {
-        "@forgeax/engine-rhi-null": "workspace:*",
-      },
-    },
     "packages/render-kernel": {
       "name": "@forgeax/engine-render-kernel",
       "version": "0.0.0",
       "dependencies": {
+        "@forgeax/engine-native-runtime": "workspace:*",
         "@forgeax/engine-rhi": "workspace:*",
         "@forgeax/engine-types": "workspace:*",
       },
@@ -6804,7 +6818,6 @@
         "@forgeax/engine-plugin": "workspace:*",
         "@forgeax/engine-profiler": "workspace:*",
         "@forgeax/engine-render": "workspace:*",
-        "@forgeax/engine-render-graph": "workspace:*",
         "@forgeax/engine-rhi": "workspace:*",
         "@forgeax/engine-rhi-null": "workspace:*",
         "@forgeax/engine-rhi-webgpu": "workspace:*",
@@ -7019,12 +7032,12 @@
         "@forgeax/engine-ecs": "workspace:*",
         "@forgeax/engine-math": "workspace:*",
         "@forgeax/engine-render": "workspace:*",
+        "@forgeax/engine-render-kernel": "workspace:*",
         "@forgeax/engine-scene": "workspace:*",
         "@forgeax/engine-types": "workspace:*",
         "@forgeax/engine-vfx": "workspace:*",
       },
       "devDependencies": {
-        "@forgeax/engine-render-graph": "workspace:*",
         "@forgeax/engine-rhi": "workspace:*",
         "@forgeax/engine-rhi-webgpu": "workspace:*",
         "@forgeax/engine-vfx-compiler": "workspace:*",
@@ -7834,6 +7847,8 @@
 
     "@forgeax/app-learn-render-6-pbr-4-transmission-refraction": ["@forgeax/app-learn-render-6-pbr-4-transmission-refraction@workspace:apps/learn-render/6.pbr/4.transmission-refraction"],
 
+    "@forgeax/app-light-function": ["@forgeax/app-light-function@workspace:apps/light-function"],
+
     "@forgeax/app-modeling-show": ["@forgeax/app-modeling-show@workspace:apps/modeling-show"],
 
     "@forgeax/app-showcase-brotato-3d": ["@forgeax/app-showcase-brotato-3d@workspace:apps/showcase/brotato-3d"],
@@ -8114,6 +8129,8 @@
 
     "@forgeax/engine-naga": ["@forgeax/engine-naga@workspace:packages/naga"],
 
+    "@forgeax/engine-native-runtime": ["@forgeax/engine-native-runtime@workspace:packages/native-runtime"],
+
     "@forgeax/engine-navigation": ["@forgeax/engine-navigation@workspace:packages/navigation"],
 
     "@forgeax/engine-net": ["@forgeax/engine-net@workspace:packages/net"],
@@ -8136,6 +8153,8 @@
 
     "@forgeax/engine-platform-browser": ["@forgeax/engine-platform-browser@workspace:packages/platform-browser"],
 
+    "@forgeax/engine-platform-native": ["@forgeax/engine-platform-native@workspace:packages/platform-native"],
+
     "@forgeax/engine-platform-wechat": ["@forgeax/engine-platform-wechat@workspace:packages/platform-wechat"],
 
     "@forgeax/engine-plugin": ["@forgeax/engine-plugin@workspace:packages/plugin"],
@@ -8149,8 +8168,6 @@
     "@forgeax/engine-remote": ["@forgeax/engine-remote@workspace:packages/remote"],
 
     "@forgeax/engine-render": ["@forgeax/engine-render@workspace:packages/render"],
-
-    "@forgeax/engine-render-graph": ["@forgeax/engine-render-graph@workspace:packages/render-graph"],
 
     "@forgeax/engine-render-kernel": ["@forgeax/engine-render-kernel@workspace:packages/render-kernel"],
 
@@ -9978,6 +9995,8 @@
 
     "@forgeax/app-learn-render-6-pbr-4-transmission-refraction/playwright": ["playwright@1.63.0", "", { "dependencies": { "playwright-core": "1.63.0" }, "bin": { "playwright": "cli.js" } }, "sha512-+7ziBLidS4NaNCdt57SUDT+wYmmd5fmiQejUic/kb+YsYSCPyOOE9sebzMjNmQrsnNpDJqd4WHvV/8lfKfUDUg=="],
 
+    "@forgeax/app-light-function/@forgeax-assets/light-function": ["@forgeax-assets/light-function@file:forgeax-engine-assets/demo-assets/light-function", { "peerDependencies": { "@forgeax/engine": "*" } }],
+
     "@forgeax/app-showcase-highlands/playwright": ["playwright@1.63.0", "", { "dependencies": { "playwright-core": "1.63.0" }, "bin": { "playwright": "cli.js" } }, "sha512-+7ziBLidS4NaNCdt57SUDT+wYmmd5fmiQejUic/kb+YsYSCPyOOE9sebzMjNmQrsnNpDJqd4WHvV/8lfKfUDUg=="],
 
     "@forgeax/app-showcase-tide-gate-09/playwright": ["playwright@1.63.0", "", { "dependencies": { "playwright-core": "1.63.0" }, "bin": { "playwright": "cli.js" } }, "sha512-+7ziBLidS4NaNCdt57SUDT+wYmmd5fmiQejUic/kb+YsYSCPyOOE9sebzMjNmQrsnNpDJqd4WHvV/8lfKfUDUg=="],
@@ -10559,4 +10578,3 @@
     "tailwindcss/chokidar/readdirp/picomatch": ["picomatch@2.3.2", "", {}, "sha512-V7+vQEJ06Z+c5tSye8S+nHUfI51xoXIXjHQ99cQtKUkQqqO1kO/KCJUfZXuB47h/YBlDhah2H3hdUGXn8ie0oA=="],
   }
 }
-

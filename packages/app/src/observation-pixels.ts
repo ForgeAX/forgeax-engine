@@ -8,7 +8,6 @@ import {
   MeshRenderer,
   mapDisplayToScene,
 } from '@forgeax/engine-render';
-import { ChildOf, Name } from '@forgeax/engine-scene';
 import type {
   ExecutionHdrFrameObservation,
   ExecutionHdrObservationResult,
@@ -336,16 +335,6 @@ function finiteHalf(value: number | undefined): number {
   return Math.max(-HALF_FLOAT_MAX, Math.min(HALF_FLOAT_MAX, value));
 }
 
-function entityName(world: World, entity: EntityHandle): string | undefined {
-  const name = world.get(entity, Name);
-  return name.ok ? name.value.value : undefined;
-}
-
-function parentOf(world: World, entity: EntityHandle): EntityHandle | undefined {
-  const parent = world.get(entity, ChildOf);
-  return parent.ok ? (parent.value.parent as EntityHandle) : undefined;
-}
-
 /** Root-first Name chain; glTF sub-scene meshes are reported with their owning hierarchy. */
 function entityPath(world: World, entity: EntityHandle): string[] {
   const path: string[] = [];
@@ -353,8 +342,8 @@ function entityPath(world: World, entity: EntityHandle): string[] {
   let current: EntityHandle | undefined = entity;
   while (current !== undefined && !seen.has(current) && path.length < 64) {
     seen.add(current);
-    path.unshift(entityName(world, current) ?? `#${current}`);
-    current = parentOf(world, current);
+    path.unshift(observationEntityName(world, current) ?? `#${current}`);
+    current = observationEntityParent(world, current);
   }
   return path;
 }
@@ -432,7 +421,7 @@ function describeHit(deps: PixelObservationDeps, hit: TriangleHit) {
     (filter.ok ? (filter.value.assetHandle as number) : undefined);
   const mesh =
     meshHandle === undefined ? undefined : readAsset<MeshSlotView>(deps.assets, meshHandle);
-  const name = entityName(deps.world, hit.entity);
+  const name = observationEntityName(deps.world, hit.entity);
   return {
     entity: {
       id: hit.entity,
@@ -528,3 +517,5 @@ export async function pickPixel(deps: PixelObservationDeps, value: unknown) {
   if (result.status === 'miss') return { status: 'miss' as const, ...shared };
   return { status: 'hit' as const, ...shared, ...describeHit(deps, result.hit) };
 }
+
+import { observationEntityName, observationEntityParent } from './observation-entity';

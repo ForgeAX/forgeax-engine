@@ -18,7 +18,7 @@ import {
   withinArtifactDeadline,
 } from './artifact-response.mjs';
 
-export const RETRY_DELAYS_SECONDS = [0, 5, 15];
+export const RETRY_DELAYS_SECONDS = [0, 3, 8, 15];
 // Bound response-header stalls, not the duration of a progressing archive.
 // Run 37126874789 spent three minutes waiting for a 3435-byte report, then
 // succeeded on a fresh route in two seconds. Keep all three retries and the
@@ -85,7 +85,10 @@ function sleep(seconds) {
 
 export async function retryArtifact(operation, { sleepFn = sleep, onRetry = () => {} } = {}) {
   for (const [attemptIndex, delay] of RETRY_DELAYS_SECONDS.entries()) {
-    if (delay > 0) await sleepFn(delay);
+    if (delay > 0) {
+      const jitter = sleepFn === sleep ? Math.random() * 2 : 0;
+      await sleepFn(delay + jitter);
+    }
     try {
       return { attempt: attemptIndex + 1, value: await operation(attemptIndex + 1) };
     } catch (error) {

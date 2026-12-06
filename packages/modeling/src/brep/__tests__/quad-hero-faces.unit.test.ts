@@ -1,9 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { boltPlate, moduleSlot, triggerBlade } from '../../../examples/qf-m6d/cases';
-import { faceLoops } from '../faces';
 import { type QuadResult, quadrangulate } from '../quad';
-import { hexEdges, roundRectOf } from '../quad-tri';
 import type { Shape } from '../types';
+import { faceLoops } from './support';
 
 function mesh(shape: Shape): QuadResult {
   const r = quadrangulate(shape, { size: 0.35, trimmed: 'quad-dominant', isoQuadric: true });
@@ -25,16 +24,8 @@ describe('arc-cornered quadrilateral faces (tapered trigger blade)', () => {
   const shape = triggerBlade();
   const faces = shape.faces.map((_, f) => f).filter((f) => faceLoops(shape, f).outer.length === 8);
 
-  it('are detected as rounded rectangles with four sides and four arc corners', () => {
-    expect(faces.length).toBe(2);
-    for (const f of faces) {
-      const rr = roundRectOf(shape, f);
-      expect(rr?.sides.length).toBe(4);
-      expect(rr?.corners.length).toBe(4);
-    }
-  });
-
   it('mesh as all quads and the shell stays closed', () => {
+    expect(faces.length).toBe(2);
     const q = mesh(shape);
     expect(triangles(q, faces)).toBe(0);
     expect(q.report.triangles).toBe(0);
@@ -46,12 +37,6 @@ describe('arc-cornered quadrilateral faces (tapered trigger blade)', () => {
 
 describe('notched rectilinear and hexagonal slot faces (module slot)', () => {
   const shape = moduleSlot();
-  const hexes = shape.faces.map((_, f) => f).filter((f) => hexEdges(shape, f) !== undefined);
-
-  it('finds the two hexagonal flanks and no rectilinear face', () => {
-    expect(hexes.length).toBe(2);
-    for (const f of hexes) expect(faceLoops(shape, f).outer.length).toBe(6);
-  });
 
   it('mesh without a triangle, notched face included, and stay closed', () => {
     const q = mesh(shape);

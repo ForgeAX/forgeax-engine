@@ -1,6 +1,18 @@
 import type { TextureFormat } from '@forgeax/engine-rhi';
 import type { VolumeRecoveryState, VolumeSelectedLightFacts } from './recovery';
-import type { VolumetricFogResourceFacts } from './resources';
+
+interface VolumetricFogResourceFacts {
+  readonly generation: number;
+  readonly liveResourceCount: number;
+  readonly currentBytes: number;
+  readonly historyBytes: number;
+  readonly scratchBytes: number;
+  readonly bufferBytes: number;
+  readonly totalBytes: number;
+  readonly physicalResourceCount: number;
+  readonly sampleCount: number;
+  readonly resolvedPixelCount: number;
+}
 
 export type VolumetricFogInspectionStatus = 'off' | 'available' | 'unavailable' | 'degraded';
 

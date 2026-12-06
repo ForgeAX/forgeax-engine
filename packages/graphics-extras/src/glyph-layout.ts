@@ -16,7 +16,7 @@ export interface GlyphLayoutResult {
 
 const NEWLINE = '\n'.codePointAt(0) as number;
 
-export function createGlyphBuffers(glyphCount: number) {
+function createGlyphBuffers(glyphCount: number) {
   return {
     attributes: {
       position: new Float32Array(glyphCount * 12),
@@ -29,7 +29,7 @@ export function createGlyphBuffers(glyphCount: number) {
   };
 }
 
-export function writeGlyphQuad(
+function writeGlyphQuad(
   attributes: GlyphLayoutResult['attributes'],
   indices: Uint16Array | Uint32Array,
   g: number,
@@ -286,19 +286,4 @@ export function layoutGlyphFamilyText(
     }
   }
   return ok<GlyphFamilyLayout>({ attributes, indices, radius, runs, advance, ascent, descent });
-}
-
-export function buildGlyphFamilyMeshAsset(layout: GlyphFamilyLayout, fontCount: number): MeshAsset {
-  const mesh = buildGlyphMeshAsset(layout);
-  return {
-    ...mesh,
-    submeshes: layout.runs.map((run) => ({
-      indexOffset: run.indexOffset,
-      indexCount: run.indexCount,
-      vertexCount: run.vertexCount,
-      topology: 'triangle-list' as const,
-      materialSlot: run.fontIndex,
-    })),
-    materialSlots: Array.from({ length: fontCount }, (_, index) => ({ slotName: `Font ${index}` })),
-  };
 }

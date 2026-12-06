@@ -132,7 +132,7 @@ const mockCanvas = {
 };
 
 const { World } = await import('@forgeax/engine-ecs');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { DEFAULT_STANDARD_PROFILE } = await import('@forgeax/engine-render');
 const webgpu = await import('@forgeax/engine-rhi-webgpu');
 const {
@@ -153,18 +153,11 @@ const MANIFEST_URL = URL.createObjectURL(
 );
 process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
 
-const constructed = await constructRuntimeRendererHost(
-  mockCanvas,
-  {
-    standardProfile: {
+const constructed = await createKernelCompatRenderer(mockCanvas, { standardProfile: {
       ...DEFAULT_STANDARD_PROFILE,
       renderPath: FALSIFY === 'force-forward' ? 'forward' : 'deferred',
       lightCount: 256,
-    },
-  },
-  { shaderManifestUrl: MANIFEST_URL },
-  webgpu,
-).catch((err) => {
+    }, bundler: { shaderManifestUrl: MANIFEST_URL } }).catch((err) => {
   originalConsoleError(`[smoke] FAIL - renderer host threw: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
 });

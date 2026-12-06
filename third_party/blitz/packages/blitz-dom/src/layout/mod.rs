@@ -17,10 +17,9 @@ use stylo_taffy::TaffyStyloStyle;
 use taffy::{
     AxisStaticEdge, AxisStaticPosition, BlockContext, CoreStyle as _, DetailedLayoutInfo,
     FlexDirection, LayoutContainingBlock, LayoutPartialTree, MaybeMath as _, MaybeResolve as _,
-    NodeId, OofCandidate,
-    ResolveOrZero, RoundTree, RunMode, TraversePartialTree, TraverseTree, compute_block_layout,
-    compute_cached_layout, compute_flexbox_layout, compute_grid_layout, compute_leaf_layout,
-    compute_oof_layout, prelude::*,
+    NodeId, OofCandidate, ResolveOrZero, RoundTree, RunMode, TraversePartialTree, TraverseTree,
+    compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_layout,
+    compute_leaf_layout, compute_oof_layout, prelude::*,
 };
 
 pub(crate) mod construct;
@@ -84,6 +83,8 @@ pub(crate) fn resolve_calc_value(calc_ptr: *const (), parent_size: f32) -> f32 {
 /// the Taffy tree trait implementations. Derefs to [`BaseDocument`].
 pub(crate) struct LayoutPassState<'doc> {
     doc: &'doc mut BaseDocument,
+    /// Intrinsic sizing can lay out atomic inline descendants to obtain baselines.
+    measuring: bool,
     /// The writing mode of the box whose layout algorithm is currently running (see
     /// `layout::writing_mode`). Child styles read during that algorithm are expressed in its axes.
     #[cfg(feature = "writing-mode")]
@@ -130,6 +131,7 @@ impl<'doc> LayoutPassState<'doc> {
                 doc.root_layout_wm(id)
             }),
             doc,
+            measuring: false,
             #[cfg(feature = "writing-mode")]
             root_id,
             #[cfg(feature = "writing-mode")]
@@ -184,6 +186,19 @@ impl LayoutPassState<'_> {
         }
     }
 
+    /// Retained geometry and the final cache entry describe the same layout.
+    /// A size probe can replace that geometry, so ancestors can no longer skip
+    /// visiting the affected subtree. Their intrinsic size entries remain valid.
+    fn invalidate_retained_layout(&mut self, node_id: crate::NodeId) {
+        let mut current = Some(node_id);
+        while let Some(node) = current.and_then(|id| self.nodes.get_mut(id)) {
+            if let Some(data) = node.try_layout_data_mut() {
+                data.retained_layout_invalidated = true;
+            }
+            current = node.layout_parent.get();
+        }
+    }
+
     /// Lay out `node_id` in the writing mode of the currently running algorithm (its parent's)
     pub(crate) fn compute_child_layout_in_current_wm(
         &mut self,
@@ -191,10 +206,16 @@ impl LayoutPassState<'_> {
         inputs: taffy::tree::LayoutInput,
         block_ctx: Option<&mut BlockContext<'_>>,
     ) -> taffy::tree::LayoutOutput {
+        let measuring = self.measuring;
+        if measuring && inputs.run_mode == RunMode::PerformLayout {
+            self.invalidate_retained_layout(dom_node_id(node_id));
+        }
+        self.measuring |= inputs.run_mode == RunMode::ComputeSize;
         let mut output = self.dispatch_child_layout(node_id, inputs, block_ctx);
         if inputs.run_mode == RunMode::PerformLayout {
             compute_oof_layout(self, node_id, &mut output);
         }
+        self.measuring = measuring;
         output
     }
 
@@ -277,10 +298,10 @@ impl LayoutPassState<'_> {
 
         let mut inputs = inputs;
         if matches!(
-            node.element_data().map(|element| element.name.local.as_ref()),
+            node.element_data()
+                .map(|element| element.name.local.as_ref()),
             Some("input" | "textarea" | "select")
-        )
-            && inputs.available_space.width == AvailableSpace::MinContent
+        ) && inputs.available_space.width == AvailableSpace::MinContent
             && inputs.known_dimensions.width.is_none()
         {
             let style = node.layout_style();
@@ -858,10 +879,11 @@ impl taffy::CacheTree for LayoutPassState<'_> {
         node_id: NodeId,
         inputs: &taffy::LayoutInput,
     ) -> Option<taffy::LayoutOutput> {
-        self.node_from_id_mut(node_id)
-            .try_layout_data_mut()?
-            .cache
-            .get(inputs)
+        let data = self.node_from_id_mut(node_id).try_layout_data_mut()?;
+        if inputs.run_mode == RunMode::PerformLayout && data.retained_layout_invalidated {
+            return None;
+        }
+        data.cache.get(inputs)
     }
 
     #[inline]
@@ -871,9 +893,11 @@ impl taffy::CacheTree for LayoutPassState<'_> {
         inputs: &taffy::LayoutInput,
         layout_output: taffy::LayoutOutput,
     ) {
-        self.node_from_id_mut(node_id)
-            .cache_mut()
-            .store(inputs, layout_output);
+        let data = self.node_from_id_mut(node_id).layout_data_mut();
+        data.cache.store(inputs, layout_output);
+        if inputs.run_mode == RunMode::PerformLayout {
+            data.retained_layout_invalidated = false;
+        }
     }
 
     #[inline]
@@ -971,7 +995,15 @@ impl RoundTree for LayoutPassState<'_> {
     }
 
     fn set_final_layout(&mut self, node_id: NodeId, layout: &Layout) {
-        *self.node_from_id_mut(node_id).final_layout_mut() = *layout;
+        let node = self.node_from_id_mut(node_id);
+        // Taffy snaps border insets to whole CSS pixels. Preserve the unrounded
+        // thickness as in the physical writing-mode traversal.
+        #[cfg(not(feature = "writing-mode"))]
+        let layout = &Layout {
+            border: node.unrounded_layout().border,
+            ..*layout
+        };
+        *node.final_layout_mut() = *layout;
     }
 
     fn is_out_of_flow(&self, node_id: NodeId) -> bool {
@@ -1087,5 +1119,82 @@ impl Iterator for RefCellChildIter<'_> {
             self.idx += 1;
             taffy_node_id(*id)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Attribute, DocumentConfig, qual_name};
+    use blitz_traits::shell::{ColorScheme, Viewport};
+    use taffy::{LayoutBlockContainer, LayoutInput, RequestedAxis};
+
+    #[test]
+    fn intrinsic_text_measurement_preserves_cached_layout_geometry() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            font_ctx: Some(crate::build_single_font_ctx(include_bytes!(
+                "../../tests/fonts/dejavu-sans-ascii.ttf"
+            ))),
+            ..Default::default()
+        });
+        let document = doc.root_node().id;
+        let mut dom = doc.mutate();
+        let html = dom.create_element(qual_name!("html", html), vec![]);
+        let body = dom.create_element(qual_name!("body", html), vec![]);
+        let paragraph = dom.create_element(
+            qual_name!("p", html),
+            vec![Attribute {
+                name: qual_name!("style"),
+                value: "font: 16px 'DejaVu Sans'".into(),
+            }],
+        );
+        let text = dom.create_text_node("One two three four five six");
+        dom.append_children(paragraph, &[text]);
+        dom.append_children(body, &[paragraph]);
+        dom.append_children(html, &[body]);
+        dom.append_children(document, &[html]);
+        drop(dom);
+        doc.resolve(0.0);
+
+        let line_count = |tree: &LayoutPassState<'_>| {
+            tree.nodes[paragraph]
+                .element_data()
+                .unwrap()
+                .inline_layout_data
+                .as_ref()
+                .unwrap()
+                .layout
+                .len()
+        };
+        let mut tree = LayoutPassState::new(&mut doc);
+        let available_space = Size {
+            width: AvailableSpace::Definite(400.0),
+            height: AvailableSpace::Definite(300.0),
+        };
+        taffy::compute_root_layout(&mut tree, taffy_node_id(html), available_space);
+        assert_eq!(line_count(&tree), 1);
+
+        let narrow = tree.compute_block_child_layout(
+            taffy_node_id(paragraph),
+            LayoutInput {
+                run_mode: RunMode::ComputeSize,
+                known_dimensions: Size {
+                    width: Some(65.0),
+                    height: None,
+                },
+                parent_size: Size {
+                    width: Some(384.0),
+                    height: Some(300.0),
+                },
+                axis: RequestedAxis::Vertical,
+                vertical_margins_are_collapsible: taffy::Line::TRUE,
+                ..LayoutInput::HIDDEN
+            },
+            None,
+        );
+        assert!(narrow.size.height > 32.0);
+        taffy::compute_root_layout(&mut tree, taffy_node_id(html), available_space);
+        assert_eq!(line_count(&tree), 1);
     }
 }

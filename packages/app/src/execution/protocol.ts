@@ -163,11 +163,11 @@ export function createWorkerBundlerOptions(
   source: {
     readonly shaderManifestUrl?: string | undefined;
     readonly build?:
-      | import('@forgeax/engine-runtime/internal/renderer-host').BundlerOptions['build']
+      | import('@forgeax/engine-render/internal/host-contract').BundlerOptions['build']
       | undefined;
   },
-  importTransport?: import('@forgeax/engine-runtime/internal/renderer-host').BundlerOptions['importTransport'],
-): import('@forgeax/engine-runtime/internal/renderer-host').BundlerOptions | undefined {
+  importTransport?: import('@forgeax/engine-render/internal/host-contract').BundlerOptions['importTransport'],
+): import('@forgeax/engine-render/internal/host-contract').BundlerOptions | undefined {
   if (
     source.shaderManifestUrl === undefined &&
     source.build === undefined &&
@@ -290,7 +290,7 @@ export class FrameCreditLedger {
 
 export interface ExecutionInitMessage {
   /** Already resolved Host construction intent; receivers never rematch devices. */
-  readonly startup?: import('../configuration-types').EngineStartupPlan;
+  readonly startup?: import('../configuration').EngineStartupPlan;
   readonly kind: 'init';
   /** App-owned startup policy also bounds Renderer realm creation and replacement. */
   readonly startupTimeoutMs: number | null;
@@ -467,7 +467,6 @@ export type HostToEngineMessage =
   | ExecutionProfileFinishMessage
   /** A page-owned pool Worker failed; the dispatcher replaces it. */
   | { readonly kind: 'task-worker-error'; readonly workerId: number; readonly message: string }
-  | { readonly kind: 'browser-render-error'; readonly workerId: number; readonly message: string }
   | { readonly kind: 'dispose' };
 /** Plain public error data; native Error cloning drops producer guidance. */
 export interface SerializedRenderError {
@@ -504,8 +503,6 @@ export type EngineToHostMessage =
   /** A pool Worker for the Engine Worker's task dispatcher; the page creates it. */
   | { readonly kind: 'task-worker'; readonly workerId: number; readonly port: MessagePort }
   | { readonly kind: 'task-retire'; readonly workerId: number }
-  | { readonly kind: 'browser-render-open'; readonly workerId: number; readonly port: MessagePort }
-  | { readonly kind: 'browser-render-retire'; readonly workerId: number }
   /**
    * The Render Worker session posts its render-submitted / render-complete
    * notices on this port, so Host credit never queues behind an Engine World tick.

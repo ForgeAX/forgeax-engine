@@ -133,17 +133,12 @@ async function createStandardRenderer(renderPath, label) {
       };
     },
   };
-  const hostResult = await constructRuntimeRendererHost(
-    canvas,
-    {
-      rhi,
-      standardProfile: {
-        ...DEFAULT_STANDARD_PROFILE,
-        renderPath,
-      },
+  const hostResult = await createKernelCompatRenderer(canvas, {
+    standardProfile: {
+      ...DEFAULT_STANDARD_PROFILE,
+      renderPath,
     },
-    { shaderManifestUrl: MANIFEST_URL },
-  );
+  });
 if (!hostResult.ok) throw hostResult.error;
 return hostResult.value;
 }
@@ -152,13 +147,11 @@ return hostResult.value;
 
 const { World } = await import('@forgeax/engine-ecs');
 const { Camera, DEFAULT_STANDARD_PROFILE, DirectionalLight, MeshFilter, MeshRenderer, perspective, Skylight } = await import('@forgeax/engine-render');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { rhi } = await import('@forgeax/engine-rhi-webgpu');
 const { Transform } = await import('@forgeax/engine-scene');
 const { createPrimitiveMesh } = await import('@forgeax/engine-geometry');
 
-const MANIFEST_PATH = resolve(here, '..', 'dist', 'shaders', 'manifest.json');
-const MANIFEST_URL = processShaderManifestUrl(MANIFEST_PATH);
 const { renderer: forwardRenderer, assets: forwardAssets } = await createStandardRenderer('forward', 'standard-forward-0l');
 const { renderer: deferredRenderer, assets: deferredAssets } = await createStandardRenderer('deferred', 'standard-deferred-0l');
 
@@ -223,8 +216,12 @@ populateScene(deferredWorld);
 
 const onErrorEventsDirect = [];
 const onErrorEventsClustered = [];
-forwardRenderer.onError((err) => onErrorEventsDirect.push({ code: err.code, hint: err.hint }));
-deferredRenderer.onError((err) => onErrorEventsClustered.push({ code: err.code, hint: err.hint }));
+forwardRenderer.subscribe((event) => {
+  if (event.kind === 'error') onErrorEventsDirect.push({ code: event.error.code, hint: event.error.hint });
+});
+deferredRenderer.subscribe((event) => {
+  if (event.kind === 'error') onErrorEventsClustered.push({ code: event.error.code, hint: event.error.hint });
+});
 
 let totalFrames = 0;
 for (let i = 0; i < SMOKE_MIN_FRAMES; i++) {
@@ -269,8 +266,8 @@ function readbackFromTexture(device, texture) {
   return { readbackBuffer, bytesPerRow };
 }
 
-const directEntry = renderTargets.get('standard-direct-0l');
-const clusteredEntry = renderTargets.get('standard-clustered-0l');
+const directEntry = renderTargets.get('standard-forward-0l');
+const clusteredEntry = renderTargets.get('standard-deferred-0l');
 if (!directEntry) {
   console.error('[smoke-0l] FAIL - direct renderTarget never allocated');
   process.exit(1);

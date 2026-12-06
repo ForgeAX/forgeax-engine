@@ -8,14 +8,9 @@ import {
   type WaterAdvancedShallowStage,
   type WaterAdvancedSimulationSource,
 } from '@forgeax/engine-types';
+import { copyFrozenWaterPayload } from './asset-payload.js';
 import { type Vec2, type Vec3, type WaterError, WaterQueryFlags } from './contracts';
-import {
-  AdvancedSimLifecycle,
-  copy2,
-  copy3,
-  immutableClone,
-  isValidCompletion,
-} from './gpu-sim-lifecycle.js';
+import { AdvancedSimLifecycle, copy2, copy3, isValidCompletion } from './gpu-sim-lifecycle.js';
 import type { WaterSystem } from './system';
 import { validateWaterAsset, waterRiverBakeGeometryProjectionHash } from './validate';
 import {
@@ -410,7 +405,7 @@ export class WaterAdvancedSimulation {
     private readonly maximumDeltaSeconds: number,
     private readonly waterSystem: WaterSystem | undefined,
   ) {
-    this.recipe = immutableClone(recipe);
+    this.recipe = copyFrozenWaterPayload(recipe);
     this.body = Object.freeze({ ...body });
     this.#sim = new AdvancedSimLifecycle(
       recipe.guid,

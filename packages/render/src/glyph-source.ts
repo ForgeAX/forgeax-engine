@@ -15,22 +15,13 @@ import { Layer } from './components/layer';
 import { MaterialResource } from './material-resource';
 import type { RenderResourceScope } from './publication/resource-scope';
 import {
-  appendMaterialDispatchEntries,
-  type DispatchEntry,
   defaultMaterialSnapshot,
-  type ExtractedFrame,
   type MaterialSnapshot,
   prepareMaterialSnapshot,
   type RenderableSnapshot,
 } from './render-system-extract';
-import {
-  appendGeneratedQueue,
-  captureGeneratedQueueSource,
-  type MaterialFrame,
-} from './scene/material-dispatch';
 import { slotContent } from './scene/mesh-draw';
 import type { RenderSceneApplyResult, RenderSceneSlot } from './scene/render-scene-types';
-import { projectViewSources } from './scene/render-scene-view';
 
 /** Shared placeholder material for derived sources whose concrete materials resolve per view. */
 export const EMPTY_ROOT_MATERIAL = MaterialResource.from({
@@ -404,61 +395,4 @@ export function extractGlyphSources(
       );
     },
   );
-}
-
-/** Actual draw work may scale with labels; an asset update only replaces its shared Font root. */
-export function projectGlyphView(
-  frame: ExtractedFrame,
-  materials: MaterialFrame,
-  sourceScope: RenderResourceScope,
-  sources: GlyphSources,
-  assets: AssetRegistry | undefined,
-  hasSources = frame.renderables.some((source) => source.glyph !== undefined),
-): { frame: ExtractedFrame; materials: MaterialFrame } {
-  if (!hasSources) return { frame, materials };
-  const base = captureGeneratedQueueSource(frame.dispatch);
-  const dispatch: DispatchEntry[] = [];
-  const renderables = projectViewSources(frame.renderables, (source, index) => {
-    if (
-      source.glyph === undefined ||
-      source.authorVisible === false ||
-      source.glyph.text.length === 0
-    )
-      return source;
-    const world = sourceScope;
-    if (world === undefined) throw new Error('GlyphText requires its source resource scope');
-    if (assets === undefined) throw new Error('GlyphText requires the renderer asset service');
-    const { mesh, material } = sources.resolve(world, source.entityKey, source.glyph, assets);
-    if (mesh.indices?.length === 0) return source;
-    materials = materials.with(material);
-    appendMaterialDispatchEntries(
-      dispatch,
-      material.snapshot.passes,
-      source.entityKey as EntityHandle,
-      0,
-      index,
-      source.layer ?? 0,
-    );
-    // Billboards keep only the anchor; world-oriented labels keep rotation and scale too.
-    let matrix = source.transform.world;
-    if (!source.glyph.worldOriented) {
-      matrix = new Float32Array(16);
-      matrix[0] = matrix[5] = matrix[10] = matrix[15] = 1;
-      matrix[12] = source.transform.world[12] ?? 0;
-      matrix[13] = source.transform.world[13] ?? 0;
-      matrix[14] = source.transform.world[14] ?? 0;
-    }
-    return {
-      ...source,
-      transform: { world: matrix },
-      generatedMesh: mesh,
-      ...(mesh.aabb === undefined ? {} : { localAabb: mesh.aabb }),
-      material,
-      materials: [material],
-    };
-  });
-  return {
-    frame: { ...frame, renderables, dispatch: appendGeneratedQueue(base, dispatch) },
-    materials,
-  };
 }

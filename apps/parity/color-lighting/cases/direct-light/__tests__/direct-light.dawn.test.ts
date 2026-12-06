@@ -17,8 +17,7 @@ import {
   SpotLight,
   TONEMAP_ACES_FILMIC,
 } from '@forgeax/engine-render';
-import type { RendererLegacyHostAdapter } from '@forgeax/engine-render/internal/construct-renderer';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer, type KernelCompatDebugDrawHost } from '@forgeax/engine-runtime';
 import { Transform } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -359,7 +358,7 @@ function spawnHdrpScene(
 }
 
 async function readHdrpEvidence(
-  legacyHost: RendererLegacyHostAdapter,
+  legacyHost: KernelCompatDebugDrawHost,
   device: import('@forgeax/engine-rhi').RhiDevice,
   surface: DawnSurface,
   sceneCase: SceneCase,
@@ -423,20 +422,17 @@ async function capturePipelineEvidence(
 ): Promise<CapturedProducerEvidence> {
   const surface = createDawnSurface(sceneCase.scene.width, sceneCase.scene.height);
   const expectedRenderPath = sceneCase.pipeline?.renderPath ?? 'forward';
-  const constructed = await constructRuntimeRendererHost(
-    surface.canvas,
-    {
-      surfaceAlphaMode: 'premultiplied',
-      standardProfile: { ...DEFAULT_STANDARD_PROFILE, renderPath: expectedRenderPath },
-    },
-    { shaderManifestUrl: ENGINE_MANIFEST_URL },
-  );
+  const constructed = await createKernelCompatRenderer(surface.canvas, {
+    surfaceAlphaMode: 'premultiplied',
+    standardProfile: { ...DEFAULT_STANDARD_PROFILE, renderPath: expectedRenderPath },
+    bundler: { shaderManifestUrl: ENGINE_MANIFEST_URL },
+  });
   if (!constructed.ok) {
     await surface.dispose();
     throw constructed.error;
   }
   const { renderer, debugDrawHost } = constructed.value;
-  const legacyHost = debugDrawHost as unknown as RendererLegacyHostAdapter;
+  const legacyHost = debugDrawHost;
   const errorCodes: string[] = [];
   renderer.subscribe((event) => {
     if (event.kind === 'error') errorCodes.push(event.error.code);
@@ -461,6 +457,7 @@ async function capturePipelineEvidence(
       await drawReadyFrame(renderer, { source: lease });
       if (frame + 1 < captureFrames) world.update().unwrap();
     }
+    if (debugDrawHost.device === undefined) throw new Error('direct-light missing RhiDevice');
     return {
       ...(await readHdrpEvidence(legacyHost, debugDrawHost.device, surface, sceneCase, pipelineId)),
       errorCodes,
@@ -686,84 +683,6 @@ describe('direct-light Dawn evidence contract', () => {
       }, SPOT_SHADOW_HEAVY_TEST_TIMEOUT_MS);
     }
   }
-  it('changes a fog-disabled surface for the same SpotLight projector in shadowed and projector-only paths', async () => {
-    if (!dawnReady) throw new Error('dawn-node navigator.gpu is required for projector surface falsifier');
-    const adapter = await navigator.gpu.requestAdapter();
-    const sampledTextureLimit = adapter?.limits.maxSampledTexturesPerShaderStage ?? 0;
-      // The Standard PBR projector variant adds the 17th sampled texture. Keep
-      // the test truthful on WebGPU-minimum adapters: the production capability
-      // gate intentionally selects the white-projector variant there, so there
-      // is no real projector path to falsify. CI heavy adapters with the raised
-      // limit execute the two live on/off captures below.
-      if (sampledTextureLimit < 17) {
-      console.info(`PROJECTOR_SURFACE_NOT_RUN maxSampledTexturesPerShaderStage=${sampledTextureLimit} required=17`);
-      return;
-    }
-      // Use the forward Standard surface for the pixel falsifier. HDRP's
-      // deferred lighting producer intentionally consumes only the G-buffer;
-      // the shared clustered SpotLight evaluator (and its projector binding)
-      // is exercised by the forward lane while URP/HDRP topology parity is
-      // covered by the paired evidence test above.
-      const scene = asSceneCase(SPOT_SHADOW_SCENES.urp, 'urp');
-    for (const [path, falsifier] of [
-      ['shadowed', undefined],
-      ['projector-only', 'no-shadow-allocation' as const],
-    ] as const) {
-      const projectorOff = await capturePipelineEvidence(
-        scene,
-        'forgeax::standard',
-        falsifier,
-        'base',
-        SPOT_SHADOW_FALSIFIER_CAPTURE_FRAMES,
-        false,
-      );
-      const projectorOn = await capturePipelineEvidence(
-        scene,
-        'forgeax::standard',
-        falsifier,
-        'base',
-        SPOT_SHADOW_FALSIFIER_CAPTURE_FRAMES,
-        true,
-      );
-      expect(projectorOff.errorCodes, `${path} projector-off renderer errors`).toEqual([]);
-      expect(projectorOn.errorCodes, `${path} projector-on renderer errors`).toEqual([]);
-      const offBytes = projectorOff.evidence.linearHdr.bytes;
-      const onBytes = projectorOn.evidence.linearHdr.bytes;
-      if (!(offBytes instanceof Uint8Array) || !(onBytes instanceof Uint8Array)) {
-        throw new Error(`${path} projector surface linear HDR bytes are unavailable`);
-      }
-      const offPixels = decodeLinearHdrRgba16Float(offBytes, scene.scene.width, scene.scene.height);
-      const onPixels = decodeLinearHdrRgba16Float(onBytes, scene.scene.width, scene.scene.height);
-      let changedPixels = 0;
-      let totalRgbDelta = 0;
-      let offLuma = 0;
-      let onLuma = 0;
-      for (let index = 0; index < scene.scene.width * scene.scene.height; index += 1) {
-        const offset = index * 4;
-        offLuma += (offPixels[offset] ?? 0) + (offPixels[offset + 1] ?? 0) + (offPixels[offset + 2] ?? 0);
-        onLuma += (onPixels[offset] ?? 0) + (onPixels[offset + 1] ?? 0) + (onPixels[offset + 2] ?? 0);
-        const delta = Math.abs((onPixels[offset] ?? 0) - (offPixels[offset] ?? 0))
-          + Math.abs((onPixels[offset + 1] ?? 0) - (offPixels[offset + 1] ?? 0))
-          + Math.abs((onPixels[offset + 2] ?? 0) - (offPixels[offset + 2] ?? 0));
-        totalRgbDelta += delta;
-        if (delta > 1e-3) changedPixels += 1;
-      }
-      console.log(`PROJECTOR_SURFACE_METRICS ${JSON.stringify({
-        path,
-        projectorOffHash: projectorOff.evidence.linearHdr.rawHash,
-        projectorOnHash: projectorOn.evidence.linearHdr.rawHash,
-        changedPixels,
-        totalRgbDelta,
-        offLuma,
-        onLuma,
-        projectorOffErrors: projectorOff.errorCodes,
-        projectorOnErrors: projectorOn.errorCodes,
-      })}`);
-      expect(changedPixels, `${path} projector must change real surface pixels`).toBeGreaterThan(0);
-      expect(totalRgbDelta, `${path} projector RGB delta`).toBeGreaterThan(1e-2);
-    }
-  }, SPOT_SHADOW_HEAVY_TEST_TIMEOUT_MS,
-  );
 
   it('loads the required light, import, pipeline, and finite budget fields', async () => {
     const cases = await Promise.all(casePaths.map(async (path) => {

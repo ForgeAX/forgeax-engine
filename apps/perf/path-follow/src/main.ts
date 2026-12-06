@@ -33,8 +33,7 @@ const canvas = document.querySelector<HTMLCanvasElement>('#app') as HTMLCanvasEl
 const app = (
   await createApp(
     canvas,
-    {
-      plugins: [pathPlugin(), physics3d],
+    { plugins: [pathPlugin(), physics3d],
       ...(import.meta.env.DEV && runtimeBinding ? { assetRuntimeBinding: runtimeBinding } : {}),
       time: { fixedDeltaSeconds: 1 / 60 },
     },

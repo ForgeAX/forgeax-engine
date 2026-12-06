@@ -55,7 +55,7 @@ export interface RenderSceneSlot extends RenderSceneRecord {
 }
 
 export interface RenderSceneApplyResult {
-  readonly materials?: import('./material-dispatch').MaterialFrame;
+  readonly materials?: unknown;
   readonly meshes?: MeshFrame;
   /** Shared resource adoption carries no entity operations. */
   readonly materialUpdates?: readonly MaterialResource[];

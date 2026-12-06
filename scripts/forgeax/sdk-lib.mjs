@@ -384,6 +384,12 @@ export const SDK_SOURCE_WASM = Object.freeze([
     postinstallScripts: Object.freeze([]),
     files: Object.freeze(['modeling_kernel.wasm', 'provenance.json']),
   }),
+  Object.freeze({
+    package: '@forgeax/engine-render-kernel',
+    root: 'packages/render-kernel/wasm',
+    postinstallScripts: Object.freeze([]),
+    files: Object.freeze(['forgeax_render_kernel_wasm_bg.wasm']),
+  }),
 ]);
 
 export const SDK_CAPABILITIES = Object.freeze([

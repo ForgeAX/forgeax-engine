@@ -37,7 +37,7 @@ pending multi-view receipt 要检查 tape 是否含 sibling scene/compositor dra
 
    慢帧用 forgeax rhi timing 或 session.benchmarkPasses() 按 replay-device GPU time 排序，见[逐 pass timing](../../packages/rhi-debug/README.md#per-pass-gpu-timing)。沿 lineage 查第一个错误 producer/consumer。预期 draw/dispatch 缺失时向上查 extraction、culling、asset readiness；不存在 work 也是证据。
 4. 将失败路径写为最小有用 regression gate，先确认红，再按事实修 owning subsystem。按证据加载 material/shader/render-pipeline/assets/RHI 技能。通用 RHI Debug 不混入 workload 专用 lighting/shadow/post 策略；只有 capture/replay 契约被证明有错才改它。mipmap 后跨 texture 调色板/alpha 损坏，运行 WebGL2 fallback roster 的 mipmap-upload-isolation.browser-no-webgpu.test.ts；保留连续 upload，readback/queue drain 可能掩盖问题。
-5. 跑 regression、再次捕获，验证同 scene/backend 和原始可见症状。before/after artifact 明确区分；replay 只补充必要 browser/Dawn/smoke。直接保存 recorder 已有 compressed container，fixture transport 不可为存证解码重压 raw/gzip 混合 blobs。texture snapshot mapping 在 device buffer limit 内跨 mip/layer 共享 staging，保留所有 subresource copy，用 WebGL2 roster 的 texture-readback-staging.browser-no-webgpu.test.ts 验证全 face/mip bytes。Three oracle 可借 file-owned upstream GPUDevice，但每图保留 fresh Renderer/node state，Engine capture/fresh-device replay 独立。Three 完整进程与其他 GPU group 并行超时，保留 process spans/replay milestones，调整 admission 前先单独验证完整 owner，cases/frames/deadlines 不变。完整 Three case timeout 先查 three-render-phase、three-render-replay receipts，再选 performance owner。无可用 WebGPU adapter 的 recorder fallback 走 [Browser without WebGPU](../../scripts/ci/README.md#browser-without-webgpu)，Worker、60 帧、decoded-tape 检查保留在 Browser owner。
+5. 跑 regression、再次捕获，验证同 scene/backend 和原始可见症状。before/after artifact 明确区分；replay 只补充必要 browser/Dawn/smoke。直接保存 recorder 已有 compressed container，fixture transport 不可为存证解码重压 raw/gzip 混合 blobs。texture snapshot mapping 在 device buffer limit 内跨 mip/layer 共享 staging，保留所有 subresource copy，用 WebGL2 roster 的 texture-readback-staging.browser-no-webgpu.test.ts 验证全 face/mip bytes。Three oracle 可借 file-owned upstream GPUDevice，但每图保留 fresh Renderer/node state，Engine capture/fresh-device replay 独立。Three 完整进程与其他 GPU group 并行超时，保留 process spans/replay milestones，调整 admission 前先单独验证完整 owner，cases/frames/deadlines 不变。完整 Three case timeout 先查 three-render-phase、three-render-replay receipts，再选 performance owner。无可用 WebGPU adapter 的 recorder fallback 走 [Browser without WebGPU](../../scripts/ci/README.md)，Worker、60 帧、decoded-tape 检查保留在 Browser owner。
 
 capture/replay/readback 受阻时保留命令、结构化失败、capability result，按下表恢复，继续已有结构证据和定向 browser/live 检查。报告未验证项，不能拿 mock 成功替代 GPU 证据，也不能在游戏/演示隐藏 Engine 缺口。
 
@@ -199,7 +199,7 @@ Core 不得导入 DOM、Node filesystem、PNG encoder、Viewer state。Vite brid
 | `handoff-raw-<side>-<mode>.bin` | 已完成 side/mode 控制项的原始 Screen/World ray 和 receiver readback |
 | `motion-captures.json` 与 `*.rhitape` | 已生成的 Renderer motion 与 inspection capture |
 
-读取 `handoff-result.json` 中的时间和状态字段。`jq '.controls | keys' handoff-result.json` 列出已完成的控制项。依据 `screen-probe-support.dawn.test.ts` 的 readback 布局检查对应 raw 文件；JSON 也保留后续 production-support 结果。保留 180 秒 case deadline 和全部原始控制项。见 [CI artifact 契约](../../scripts/ci/README.md#screen-probe-dawn-failure-evidence)。
+读取 `handoff-result.json` 中的时间和状态字段。`jq '.controls | keys' handoff-result.json` 列出已完成的控制项。依据 `screen-probe-support.dawn.test.ts` 的 readback 布局检查对应 raw 文件；JSON 也保留后续 production-support 结果。保留 180 秒 case deadline 和全部原始控制项。见 [CI artifact 契约](../../scripts/ci/README.md)。
 
 ## 验证
 

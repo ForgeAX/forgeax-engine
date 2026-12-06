@@ -43,7 +43,7 @@ test('extracts static, side-effect, dynamic, and require imports with subpaths',
     import value from '@forgeax/engine-import/mesh-lod-generator';
     import '@forgeax/engine-font/font-importer';
     export { thing } from '@forgeax/engine-image';
-    const dynamic = import('@forgeax/engine-runtime/internal/renderer-host');
+    const dynamic = import('@forgeax/engine-runtime/internal/shader-publication');
     const required = require('@forgeax/engine-fbx');
     const generated = "import { createApp } from '@forgeax/engine/not-a-runtime-import';";
   `);
@@ -53,7 +53,7 @@ test('extracts static, side-effect, dynamic, and require imports with subpaths',
       ['@forgeax/engine-import', '@forgeax/engine-import/mesh-lod-generator'],
       ['@forgeax/engine-font', '@forgeax/engine-font/font-importer'],
       ['@forgeax/engine-image', '@forgeax/engine-image'],
-      ['@forgeax/engine-runtime', '@forgeax/engine-runtime/internal/renderer-host'],
+      ['@forgeax/engine-runtime', '@forgeax/engine-runtime/internal/shader-publication'],
       ['@forgeax/engine-fbx', '@forgeax/engine-fbx'],
     ],
   );

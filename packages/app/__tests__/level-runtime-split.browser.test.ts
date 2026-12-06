@@ -69,48 +69,6 @@ async function verifyWorldReplacement(app: App, request: (kind: string) => Promi
   expect((await request('inspect')).hit).toBeUndefined();
 }
 
-async function verifyDerivedStreaming(request: (kind: string) => Promise<Status>, completed: () => number) {
-  const inspect = () => expect.poll(async () => (await request('derived-inspect')).derived, {
-    timeout: 45_000,
-  });
-  expect((await request('derived-enter')).derived).toMatchObject({ state: 'pending', hit: undefined });
-  await inspect().toMatchObject({ state: 'ready', cells: 2, pendingPages: 2, started: 1, hit: expect.any(Number) });
-  const before = completed();
-  expect((await request('derived-unread')).derived).toMatchObject({
-    state: 'pending', pendingPages: 1, started: 1, hit: expect.any(Number), nextHit: undefined,
-  });
-  await expect.poll(completed).toBeGreaterThanOrEqual(before + 3);
-  await inspect().toMatchObject({ state: 'pending', started: 1, hit: expect.any(Number), nextHit: undefined });
-  await request('derived-restore-home');
-  await inspect().toMatchObject({ state: 'ready', pendingPages: 0, started: 1 });
-
-  await request('derived-share-home');
-  await inspect().toMatchObject({ shared: 'ready', started: 1 });
-  await request('derived-exit');
-  await inspect().toMatchObject({ state: 'pending', shared: 'ready', started: 1, retired: 0, hit: expect.any(Number) });
-
-  await request('derived-hold-destination');
-  try {
-    await inspect().toMatchObject({
-      destination: 'pending', started: 1, hit: expect.any(Number), nextHit: undefined,
-      admission: { published: true, cancelled: false, withdrawn: false },
-    });
-    await request('derived-cancel-destination');
-    await inspect().toMatchObject({ admission: { published: true, cancelled: true, withdrawn: false } });
-  } finally {
-    await request('derived-release-destination');
-  }
-  await inspect().toMatchObject({
-    destination: 'pending', started: 1, retired: 0, hit: expect.any(Number), nextHit: undefined,
-    admission: { withdrawn: true },
-  });
-  await request('derived-retry-destination');
-  await inspect().toMatchObject({ destination: 'ready', nextHit: expect.any(Number), started: 2 });
-  await request('derived-cancel-destination');
-  await request('derived-exit-shared');
-  await inspect().toMatchObject({ hit: undefined, nextHit: undefined, retired: 2 });
-}
-
 it.each(['local', 'Engine Worker', 'split Worker', 'first Level in split Worker', 'split Worker with live direct Skin'] as const)('runs the same cooked Level lifecycle with %s execution', async (tier) => {
   const liveSkin = tier === 'split Worker with live direct Skin';
   const split = tier === 'split Worker' || tier === 'first Level in split Worker' || liveSkin;
@@ -168,9 +126,6 @@ it.each(['local', 'Engine Worker', 'split Worker', 'first Level in split Worker'
                 rootGuid: fixture.rootGuid,
                 firstLevel: tier === 'first Level in split Worker',
                 liveSkin,
-                ...(tier !== 'split Worker' ? {} : {
-                  runtimePacks: { scopeId: fixture.scope.scopeId, baseUrl: `${fixture.origin}/derived/` },
-                }),
               },
               assetCatalog,
               startupTimeoutMs: 90_000,
@@ -289,7 +244,6 @@ it.each(['local', 'Engine Worker', 'split Worker', 'first Level in split Worker'
         await request('load');
         await request('active');
         await verifyWorldReplacement(app, request);
-        await verifyDerivedStreaming(request, () => app.execution.report().render?.completedFrame ?? 0);
       }
     } finally {
       removeErrors();

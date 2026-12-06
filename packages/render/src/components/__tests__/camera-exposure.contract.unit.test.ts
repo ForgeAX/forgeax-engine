@@ -1,7 +1,7 @@
 import { World } from '@forgeax/engine-ecs';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
-import { extractCameraSnapshots } from '../../render-system-extract';
+import { extractWorldViewToKernel } from '../../kernel/ecs-extract';
 import {
   CAMERA_EXPOSURE_MODE_AUTO,
   CAMERA_EXPOSURE_MODE_MANUAL,
@@ -164,26 +164,32 @@ describe('CameraExposure contract', () => {
     ).toThrow(CameraError);
   });
 
-  it('closes the Camera -> SoA extract identity for perspective and orthographic', () => {
-    const world = new World();
-    world
-      .spawn(
-        { component: Transform, data: {} },
-        {
-          component: Camera,
-          data: perspective({
-            fov: Math.PI / 3,
-            aspect: 1,
-            exposure: { kind: 'manual', multiplier: 2 },
-          }),
-        },
-      )
-      .unwrap();
-    const [snapshot] = extractCameraSnapshots(world);
-    expect(snapshot?.output?.exposure).toEqual({ kind: 'manual', multiplier: 2 });
-    expect(snapshot?.output?.temperature).toBe(6504);
-    expect(snapshot?.output?.tint).toBe(0);
-    expect(snapshot?.output?.colorLutStrength).toBe(1);
-    expect(snapshot?.projection).toBe('perspective');
+  it('closes the Camera -> Kernel extract identity for perspective and orthographic', () => {
+    for (const data of [
+      perspective({
+        fov: Math.PI / 3,
+        aspect: 1,
+        exposure: { kind: 'manual', multiplier: 2 },
+      }),
+      orthographic({
+        left: -2,
+        right: 2,
+        bottom: -2,
+        top: 2,
+        exposure: { kind: 'manual', multiplier: 2 },
+      }),
+    ]) {
+      const world = new World();
+      const cam = world
+        .spawn({ component: Transform, data: {} }, { component: Camera, data })
+        .unwrap();
+      const stored = world.get(cam, Camera).unwrap();
+      expect(cameraExposureFromColumns(stored)).toEqual({ kind: 'manual', multiplier: 2 });
+      expect(stored.temperature).toBe(6504);
+      expect(stored.tint).toBe(0);
+      expect(stored.colorLutStrength).toBe(1);
+      const view = extractWorldViewToKernel(world, { width: 64, height: 64 });
+      expect(view.camera.exposure).toBe(2);
+    }
   });
 });

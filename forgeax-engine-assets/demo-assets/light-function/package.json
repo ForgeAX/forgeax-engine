@@ -1,0 +1,21 @@
+{
+  "name": "@forgeax-assets/light-function",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Light Function textures, media projections, WGSL modules, and material packs for ForgeaX.",
+  "files": ["assets", "README.md"],
+  "exports": {
+    "./package.json": "./package.json",
+    "./references": "./assets/identity.ts"
+  },
+  "peerDependencies": {
+    "@forgeax/engine": "*"
+  },
+  "forgeax": {
+    "library": {
+      "assetRoot": "assets"
+    }
+  }
+}

@@ -1,7 +1,6 @@
 import { parseManagedArraySchema } from '@forgeax/engine-ecs/internal';
 import type { AssetRef, SceneAsset, SceneInstanceOverride } from '@forgeax/engine-types';
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { migrateLegacySceneComponentFields, normalizeLegacySceneAsset } from './legacy.js';
 
 export type SceneComponentSchemaResolver = (
   componentName: string,
@@ -49,9 +48,7 @@ function externalizeFields(
 ): Record<string, unknown> {
   const schema = resolveSchema(componentName);
   const fields: Record<string, unknown> = {};
-  for (const [fieldName, value] of Object.entries(
-    migrateLegacySceneComponentFields(componentName, source),
-  )) {
+  for (const [fieldName, value] of Object.entries(source)) {
     if (value === undefined) continue;
     const type = schema?.[fieldName];
     const asset = type?.startsWith('asset<');
@@ -118,10 +115,9 @@ export function externalizeSceneAsset(
   scene: SceneAsset,
   resolveSchema: SceneComponentSchemaResolver,
 ): Result<ExternalizedSceneAsset, SceneExternalizationError> {
-  const normalized = normalizeLegacySceneAsset(scene);
   const context: RefContext = { refs: [], indexByGuid: new Map() };
   const entities: Record<string, Record<string, unknown>> = {};
-  for (const [key, entity] of Object.entries(normalized.entities)) {
+  for (const [key, entity] of Object.entries(scene.entities)) {
     const components = externalizeComponents(entity.components, resolveSchema, context, key);
     const instance = entity.instance;
     if (instance !== undefined && typeof instance.source !== 'string')
@@ -150,7 +146,7 @@ export function externalizeSceneAsset(
     };
   }
 
-  for (const [arrayIndex, guid] of (normalized.skinGuids ?? []).entries()) {
+  for (const [arrayIndex, guid] of (scene.skinGuids ?? []).entries()) {
     if (typeof guid !== 'string') return err({ field: 'skinGuids', value: guid });
     addRef(context, guid, { componentName: '<scene>', fieldName: 'skinGuids', arrayIndex });
   }
@@ -158,10 +154,10 @@ export function externalizeSceneAsset(
     payload: {
       kind: 'scene',
       entities,
-      ...(normalized.skinGuids === undefined
+      ...(scene.skinGuids === undefined
         ? {}
         : {
-            skinGuids: normalized.skinGuids.map((guid) => context.indexByGuid.get(guid) as number),
+            skinGuids: scene.skinGuids.map((guid) => context.indexByGuid.get(guid) as number),
           }),
     },
     refs: context.refs,

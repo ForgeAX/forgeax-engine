@@ -1,4 +1,4 @@
-import type { BundlerOptions } from '@forgeax/engine-render/internal/construct-renderer';
+import type { BundlerOptions } from '@forgeax/engine-render/internal/host-contract';
 import { ShaderRegistry, type ShaderRegistryOptions } from '@forgeax/engine-shader';
 
 export const prepareProgramCompiler: NonNullable<

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { PATTERN_CASES } from '../../../examples/brep-pattern/render';
-import { quadrangulate, scaledJacobian } from '../quad';
+import { quadrangulate } from '../quad';
 import type { P3 } from '../vec';
+import { quadScaledJacobian } from './support';
 
 function run(id: string, dominantSjFloor?: boolean) {
   const make = PATTERN_CASES[id];
@@ -18,7 +19,7 @@ function run(id: string, dominantSjFloor?: boolean) {
   let minAngle = Number.POSITIVE_INFINITY;
   for (const f of mesh.faces()) {
     const pts = mesh.faceVertices(f).map((v) => mesh.position(v) as P3);
-    if (pts.length === 4) quadMin = Math.min(quadMin, scaledJacobian(pts));
+    if (pts.length === 4) quadMin = Math.min(quadMin, quadScaledJacobian(pts));
     else if (pts.length === 3) minAngle = Math.min(minAngle, triMinAngle(pts));
   }
   return { report: r.value.report, quadMin, minAngle };

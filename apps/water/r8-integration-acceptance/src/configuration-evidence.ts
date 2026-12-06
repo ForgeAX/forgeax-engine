@@ -143,16 +143,16 @@ export function logicalBudget(inspection: RenderInspection) {
         ...base,
         kind: 'texture' as const,
         format,
-        width: descriptor.width,
-        height: descriptor.height,
-        layers: descriptor.depthOrArrayLayers,
-        mips: descriptor.mipLevelCount,
+        width: Number(descriptor.width),
+        height: Number(descriptor.height),
+        layers: Number(descriptor.depthOrArrayLayers),
+        mips: Number(descriptor.mipLevelCount),
         samples: descriptor.sampleCount as 1 | 4,
       };
       if (estimateWaterResourceBudget([row]).ok) rows.push(row);
       else if (label !== undefined) unknown.push(label);
     } else if (descriptor.kind === 'buffer')
-      rows.push({ ...base, kind: 'buffer', size: descriptor.size, alignment: 1 });
+      rows.push({ ...base, kind: 'buffer', size: Number(descriptor.size), alignment: 1 });
     else if (label !== undefined) unknown.push(label);
   }
   const unique = [...new Map(rows.map((row) => [row.key, row])).values()];

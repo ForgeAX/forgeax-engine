@@ -14,7 +14,7 @@ import {
   perspective,
   type Renderer,
 } from '@forgeax/engine-render';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { MorphWeights, Transform } from '@forgeax/engine-scene';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 
@@ -285,7 +285,7 @@ async function runBrowserMorphStandard(canvas: HTMLCanvasElement): Promise<Brows
   try {
     let activeState: MorphBrowserState | undefined;
     const renderErrors: string[] = [];
-    const constructed = await constructRuntimeRendererHost(canvas, {}, forgeaxBundlerAdapter());
+    const constructed = await createKernelCompatRenderer(canvas, { bundler: forgeaxBundlerAdapter() });
     if (!constructed.ok) throw constructed.error;
     renderer = constructed.value.renderer;
     assets = constructed.value.assets;
@@ -495,7 +495,7 @@ async function runBrowserMeshoptConsumer(
   let renderer: Renderer;
   let assets: AssetRegistry;
   try {
-    const constructed = await constructRuntimeRendererHost(canvas, {}, forgeaxBundlerAdapter());
+    const constructed = await createKernelCompatRenderer(canvas, { bundler: forgeaxBundlerAdapter() });
     if (!constructed.ok) throw constructed.error;
     renderer = constructed.value.renderer;
     assets = constructed.value.assets;

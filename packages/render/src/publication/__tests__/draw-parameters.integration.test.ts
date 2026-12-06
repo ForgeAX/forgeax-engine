@@ -6,10 +6,10 @@ import { expect, it, vi } from 'vitest';
 import { MeshFilter, MeshRenderer } from '../../components';
 import { MeshDrawParameters } from '../../components/mesh-draw-parameters';
 import { Materials } from '../../materials';
+import type { RenderPublicationMetadata } from '../contract';
 import { stageDrawParameters } from '../draw-parameters';
 import { createRenderPublisher, type RenderPublicationCandidate } from '../publisher';
-import { RenderPublicationReceiver } from '../receiver';
-import { renderPublicationSendTransfers } from '../record';
+import { decodeRenderPublication, renderPublicationSendTransfers } from '../record';
 import { worldRenderResources } from '../resource-scope';
 
 it('publishes only the changed draw parameters, preserves them on retry and retires old owners', () => {
@@ -31,8 +31,8 @@ it('publishes only the changed draw parameters, preserves them on retry and reti
   const second = spawn(2);
   const identity = { source: 'draw-parameters', epoch: 1 };
   const publisher = createRenderPublisher(world, assets, identity);
-  const receiver = new RenderPublicationReceiver(identity);
-  const renderAssets = new AssetRegistry();
+  let metadata: RenderPublicationMetadata | undefined;
+  const parametersByEntity = new Map<number, readonly number[]>();
   const admit = (candidate: RenderPublicationCandidate) => {
     const transfers = renderPublicationSendTransfers(candidate.message);
     const parameters = candidate.message.side?.drawParameters;
@@ -43,10 +43,17 @@ it('publishes only the changed draw parameters, preserves them on retry and reti
     }
     const message = structuredClone(candidate.message, { transfer: transfers });
     if (parameters !== undefined) expect(parameters.values.buffer.byteLength).toBe(0);
-    const result = receiver.accept(message, renderAssets).unwrap();
+    const packet = decodeRenderPublication(message, metadata).unwrap();
+    metadata = packet.metadata;
+    if (packet.drawParameters !== undefined) {
+      const staged = stageDrawParameters(packet.drawParameters, parametersByEntity, () => true);
+      expect(staged).toBeDefined();
+      staged?.apply(parametersByEntity);
+    }
+
     candidate.accept();
     publisher.recycle(message.revision, [message.record]).unwrap();
-    return result.resources;
+    return { drawParameters: (entity: number) => parametersByEntity.get(entity) };
   };
   const initial = publisher.prepare(0).unwrap();
   expect(initial.packet.materials).toHaveLength(1);
@@ -81,7 +88,7 @@ it('publishes only the changed draw parameters, preserves them on retry and reti
   world.despawn(replacement).unwrap();
   world.despawn(second).unwrap();
   admit(publisher.prepare(4).unwrap());
-  expect(resources.drawParameters).toBeUndefined();
+  expect(parametersByEntity.size).toBe(0);
   registration.dispose().unwrap();
 });
 

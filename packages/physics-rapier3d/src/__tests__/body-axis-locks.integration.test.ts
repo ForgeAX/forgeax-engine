@@ -48,7 +48,9 @@ it('enforces authored per-axis freedoms for native impulses and explicit motion,
     expect(f.physics.getBodyMotion(f.entity).unwrap().linearVelocity).toEqual([1, 0, 3]);
     expect(f.physics.getBodyMotion(f.entity).unwrap().angularVelocity).toEqual([0, 5, 0]);
     f.physics.applyBodyImpulse(f.entity, [1, 100, 1]).unwrap();
-    f.physics.applyBodyAngularImpulse(f.entity, [100, 1, 100]).unwrap();
+    f.physics.raw
+      .getRigidBody(f.physics.getBodyHandle(f.entity))
+      ?.applyTorqueImpulse({ x: 100, y: 1, z: 100 }, true);
     for (let i = 0; i < 10; i++) f.physics.step(1 / 60);
     expect(f.physics.getBodyMotion(f.entity).unwrap().position[1]).toBe(0);
     expect(f.physics.getBodyMotion(f.entity).unwrap().angularVelocity[0]).toBe(0);
@@ -56,7 +58,9 @@ it('enforces authored per-axis freedoms for native impulses and explicit motion,
     f.world.set(f.entity, RigidBody, { translationAxes: 7, rotationAxes: 7 }).unwrap();
     f.physics._syncFromEcs(f.world, Transform, GlobalTransform);
     f.physics.applyBodyImpulse(f.entity, [0, 10, 0]).unwrap();
-    f.physics.applyBodyAngularImpulse(f.entity, [10, 0, 0]).unwrap();
+    f.physics.raw
+      .getRigidBody(f.physics.getBodyHandle(f.entity))
+      ?.applyTorqueImpulse({ x: 10, y: 0, z: 0 }, true);
     const after = f.physics.getBodyMotion(f.entity).unwrap();
     expect(after.linearVelocity[1]).toBeGreaterThan(0);
     expect(after.angularVelocity[0]).toBeGreaterThan(0);
@@ -79,7 +83,9 @@ it('clears newly locked velocity axes and retains full rotation-lock precedence'
     expect(locked.angularVelocity).toEqual([0, 0, 0]);
     f.world.set(f.entity, RigidBody, { lockRotation: false }).unwrap();
     f.physics._syncFromEcs(f.world, Transform, GlobalTransform);
-    f.physics.applyBodyAngularImpulse(f.entity, [10, 10, 10]).unwrap();
+    f.physics.raw
+      .getRigidBody(f.physics.getBodyHandle(f.entity))
+      ?.applyTorqueImpulse({ x: 10, y: 10, z: 10 }, true);
     const angular = f.physics.getBodyMotion(f.entity).unwrap().angularVelocity;
     expect(angular[0]).toBe(0);
     expect(angular[1]).toBeGreaterThan(0);

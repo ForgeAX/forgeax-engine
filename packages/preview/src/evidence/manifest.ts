@@ -1,14 +1,9 @@
-import {
-  createPreviewArtifactManifest,
-  type JsonValue,
-  type PreviewArtifactManifest,
-  type PreviewArtifactManifestEntry,
-  type PreviewArtifactManifestValidation,
-  type PreviewArtifactRole,
-  type SnapshotRef,
-  type ToolRecoveryAction,
-  type ToolRuntimeError,
-  validatePreviewArtifactManifest,
+import type {
+  JsonValue,
+  PreviewArtifactManifestEntry,
+  SnapshotRef,
+  ToolRecoveryAction,
+  ToolRuntimeError,
 } from '@forgeax/engine-tool-runtime';
 import { isRecord } from '../host.js';
 import type { PreviewPresentation, PreviewSubject } from '../kit/presentation.js';
@@ -115,46 +110,5 @@ export function createResourcePreviewReport(
     schemaVersion: '1.0.0',
     ...input,
     artifacts: input.artifacts.map((a) => ({ ...a, derivedFrom: [...a.derivedFrom] })),
-  };
-}
-
-export interface AtomicPreviewPublisher {
-  readonly stage: (manifest: PreviewArtifactManifest) => void;
-  readonly publish: (
-    requiredRoles: readonly PreviewArtifactRole[],
-  ) => PreviewArtifactManifestValidation;
-  readonly discard: () => void;
-  readonly published: () => PreviewArtifactManifest | undefined;
-}
-
-/** In-memory atomic boundary shared by Browser, Dawn, and visible carriers. */
-export function createAtomicPreviewPublisher(): AtomicPreviewPublisher {
-  let staged: PreviewArtifactManifest | undefined;
-  let committed: PreviewArtifactManifest | undefined;
-  return {
-    stage(manifest) {
-      staged = createPreviewArtifactManifest(manifest);
-    },
-    publish(requiredRoles) {
-      const target = staged ?? {
-        schemaVersion: '2.0.0' as const,
-        identity: undefined as never,
-        artifacts: [],
-      };
-      const wasEmpty = staged === undefined;
-      staged = undefined;
-      const validated = validatePreviewArtifactManifest(target, requiredRoles);
-      if (wasEmpty) {
-        if (validated.ok) throw new Error('preview publisher rejected an empty stage');
-        return validated;
-      }
-      if (!validated.ok) return validated;
-      committed = validated.value;
-      return { ok: true, value: committed };
-    },
-    discard() {
-      staged = undefined;
-    },
-    published: () => committed,
   };
 }

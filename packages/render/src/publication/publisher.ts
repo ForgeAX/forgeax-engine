@@ -1,4 +1,4 @@
-﻿import type { AssetRegistry, MaterialRenderProjection } from '@forgeax/engine-assets-runtime';
+import type { AssetRegistry, MaterialRenderProjection } from '@forgeax/engine-assets-runtime';
 import {
   type AssetChange,
   AssetClosure,
@@ -24,11 +24,15 @@ import {
   type Result,
 } from '@forgeax/engine-types';
 import { planarCaptureDemanded } from '../capture/planar-material';
+import {
+  DEFAULT_LIGHT_FUNCTION_ATLAS_SETTINGS,
+  type LightFunctionAtlasStatsData,
+  publishLightFunctionAtlasStats,
+} from '../components/light-function';
 import { MeshFilter } from '../components/mesh-filter';
 import { Visibility, VisibilityStateValue } from '../components/visibility';
 import { EnvironmentFrameGate } from '../extract/environment-frame-gate';
 import { renderMaterialContext } from '../extract/material-context';
-import { withBuiltinRenderFeatures } from '../features/builtins';
 import { isRenderFeatureTextureSource } from '../features/feature-texture-source';
 import { fullscreenRenderFeatureDeclaration } from '../features/fullscreen';
 import {
@@ -49,6 +53,12 @@ import type {
 import type { SourceMaterialProgramDemand } from '../material-program-selection';
 import { MaterialResource, materialResource } from '../material-resource';
 import { materialSourceReferences } from '../material-source';
+import { extendedLightingSampledTextureCapacityAvailable } from '../prepare/extended-lighting/resources';
+import {
+  collectLightFunctionCandidates,
+  LightFunctionAtlasAllocator,
+} from '../prepare/light-function-atlas/allocator';
+import type { LightFunctionAtlasCandidate } from '../prepare/light-function-atlas/types';
 import type { FeatureTextureReadbackResult } from '../render-contract';
 import {
   createWorldInternalView,
@@ -259,6 +269,7 @@ export interface SourceFeatureAcknowledgment {
 type SourceFeatureFlight = {
   readonly features: RenderPublication['features'];
   readonly owners: readonly RenderFeature<unknown>[];
+  readonly lightFunctionAtlasStats?: LightFunctionAtlasStatsData | undefined;
 } & (
   | { readonly phase: 'accepted' }
   | { readonly phase: 'submitted'; readonly receipts: readonly SourceFeatureAcknowledgment[] }
@@ -376,74 +387,6 @@ export interface RenderPublicationCandidate {
   discard(): void;
 }
 
-interface SourceFeatureRoster {
-  readonly sources: readonly RenderFeature<unknown>[];
-  readonly sharedView: readonly boolean[];
-}
-
-interface RequestedSourceFeature {
-  readonly feature: RenderFeature<unknown>;
-  readonly identity: string;
-  readonly source: RenderFeature<unknown> | undefined;
-}
-
-function sameRequestedSourceFeatures(
-  requested: readonly RenderFeature<unknown>[],
-  admitted: readonly RequestedSourceFeature[],
-): boolean {
-  if (requested.length !== admitted.length) return false;
-  for (let index = 0; index < admitted.length; index++) {
-    const row = admitted[index] as RequestedSourceFeature;
-    const input = requested[index];
-    if (input !== row.feature || input.identity !== row.identity || input.source !== row.source)
-      return false;
-  }
-  return true;
-}
-
-/** Keep the installed producer order. Later edits replace the roster, while
- * accepted flights keep the original owners for callbacks and retirement. */
-function sourceFeatureRoster(requested: readonly RenderFeature<unknown>[]) {
-  const initial = withBuiltinRenderFeatures(requested);
-  const defaults = new Map<
-    string,
-    { readonly source: RenderFeature<unknown>; readonly sharedView: boolean }
-  >();
-  for (const feature of initial) {
-    const source = feature.source ?? feature;
-    if (!defaults.has(source.identity))
-      defaults.set(source.identity, {
-        source,
-        sharedView: !requested.some((author) => author.identity === feature.identity),
-      });
-  }
-
-  let admitted: readonly RequestedSourceFeature[];
-  function select(installed: readonly RenderFeature<unknown>[]): SourceFeatureRoster {
-    admitted = requested.map((feature) => ({
-      feature,
-      identity: feature.identity,
-      source: feature.source,
-    }));
-    const sources: RenderFeature<unknown>[] = [];
-    const sharedView: boolean[] = [];
-    for (const feature of installed) {
-      const authored = admitted.some(({ identity }) => identity === feature.identity);
-      const fallback = authored ? undefined : defaults.get(feature.identity);
-      sources.push(authored ? (feature.source ?? feature) : (fallback?.source ?? feature));
-      sharedView.push(!authored && (fallback?.sharedView ?? true));
-    }
-    return { sources, sharedView };
-  }
-
-  let roster = select(initial);
-  return (): SourceFeatureRoster => {
-    if (!sameRequestedSourceFeatures(requested, admitted))
-      roster = select(withBuiltinRenderFeatures(requested));
-    return roster;
-  };
-}
-
 /** Source indices and asset dependencies only; the receiver owns the RenderScene. */
 export function createRenderPublisher(
   world: World,
@@ -539,7 +482,6 @@ export function createRenderPublisher(
   let revision = 0,
     disposed = false,
     failed = false;
-  const resolveFeatureRoster = sourceFeatureRoster(features);
   const receiverSession = `${identity.source}:${identity.epoch}`;
   let preparationPhase: 'idle' | 'preparing' | 'candidate' | 'settling' = 'idle';
   const phaseIs = (phase: typeof preparationPhase): boolean => preparationPhase === phase;
@@ -554,6 +496,8 @@ export function createRenderPublisher(
   let acceptedMetadata: RenderPublicationMetadata | undefined;
   // Camera, light and environment entries re-extract only when their inputs change.
   const environmentGate = new EnvironmentFrameGate();
+  const lightFunctionAtlasAllocator = new LightFunctionAtlasAllocator();
+  const lightFunctionCandidates: LightFunctionAtlasCandidate[] = [];
   const record = (bytes: number): ArrayBuffer => {
     let value = storage;
     // A baseline-sized record must not keep crossing the Worker boundary: every
@@ -605,7 +549,7 @@ export function createRenderPublisher(
    * the packet and the deferred acceptance that commits its publisher state.
    */
   class PublicationPreparation {
-    private readonly featureRoster = resolveFeatureRoster();
+    private readonly sourceFeatures = features.map((feature) => feature.source ?? feature);
     readonly sourceChanges: RenderSourceChanges;
     get batch() {
       return this.sourceChanges.batch;
@@ -1014,9 +958,31 @@ export function createRenderPublisher(
             closed = true;
             revision++;
             acceptedMetadata = packet.metadata;
+            const lfCandidates = collectLightFunctionCandidates(
+              packet.metadata.lights,
+              lightFunctionCandidates,
+            );
+            const lfExtendedAvailable =
+              capabilities?.storageBuffer === true &&
+              extendedLightingSampledTextureCapacityAvailable(
+                limits?.maxSampledTexturesPerShaderStage,
+              );
+            const lfCameraPos = packet.metadata.cameras[0]?.position ?? ([0, 0, 0] as const);
+            const lfPlan = lightFunctionAtlasAllocator.planFrame({
+              settings:
+                packet.metadata.lightFunctionAtlasSettings ?? DEFAULT_LIGHT_FUNCTION_ATLAS_SETTINGS,
+              extendedLightingAvailable: lfExtendedAvailable,
+              cameraPosition: lfCameraPos,
+              candidates: lfCandidates,
+            });
+            const lfStats: LightFunctionAtlasStatsData = Object.freeze({
+              ...lfPlan.stats,
+              slotAssignments: Object.freeze([...lfPlan.stats.slotAssignments]),
+            });
             flights.set(revision, {
               features: featureRows,
-              owners: this.featureRoster.sources,
+              owners: this.sourceFeatures,
+              lightFunctionAtlasStats: lfStats,
               phase: 'accepted',
             });
             storage = spareStorage.pop();
@@ -1049,7 +1015,7 @@ export function createRenderPublisher(
           try {
             for (const row of featureRows) {
               if (row.failure !== undefined) continue;
-              this.featureRoster.sources
+              this.sourceFeatures
                 .find((feature) => feature.identity === row.identity)
                 ?.onSourceFrameDiscarded?.(row.data);
             }
@@ -1532,18 +1498,10 @@ export function createRenderPublisher(
     private extractFeatureRows(
       frame: ReturnType<typeof extractSource>,
     ): RenderPublication['features'] {
-      const { sources, sharedView } = this.featureRoster;
       const rows: RenderPublication['features'][number][] = [];
-      let sharedContext: RenderFeatureExtractContext | undefined;
-      for (let order = 0; order < sources.length; order++) {
-        const feature = sources[order] as RenderFeature<unknown>;
-        // Authored Feature inputs stay detached. The Engine's built-ins read
-        // the same camera facts for this publication.
-        let context: RenderFeatureExtractContext;
-        if (sharedView[order]) {
-          sharedContext ??= this.featureExtractContext(frame);
-          context = sharedContext;
-        } else context = this.featureExtractContext(frame);
+      for (let order = 0; order < this.sourceFeatures.length; order++) {
+        const feature = this.sourceFeatures[order] as RenderFeature<unknown>;
+        const context = this.featureExtractContext(frame);
         const captured = captureRenderFeatureSource(feature, context, order);
         const data = captured.result.ok ? captured.result.value : undefined;
         if (
@@ -1642,7 +1600,7 @@ export function createRenderPublisher(
       featureRows: RenderPublication['features'],
     ): Set<number> {
       const nextFrameDependencies = new Set(publicationFrameDependencies(frame));
-      for (const feature of this.featureRoster.sources) {
+      for (const feature of this.sourceFeatures) {
         const row = featureRows.find((row) => row.identity === feature.identity);
         if (row === undefined || row.failure !== undefined) continue;
         for (const identity of feature.assetDependencies?.(row.data) ?? []) {
@@ -1786,7 +1744,7 @@ export function createRenderPublisher(
         if (projection !== undefined) {
           for (const pass of projection.passes)
             for (const program of pass.programs) this.publishProgram(program.specializationKey);
-        } else {
+        } else if (value.domain !== 'light-function') {
           this.publishPrograms([
             resolveMaterialSnapshot(
               handle,
@@ -2118,6 +2076,9 @@ export function createRenderPublisher(
         phase: 'submitted',
         receipts: receipts.map((receipt) => ({ ...receipt })),
       });
+      if (flight.lightFunctionAtlasStats !== undefined) {
+        publishLightFunctionAtlasStats(world, flight.lightFunctionAtlasStats);
+      }
       for (const receipt of receipts) {
         const row = flight.features.find((row) => row.identity === receipt.identity);
         const feature = flight.owners.find((feature) => feature.identity === receipt.identity);

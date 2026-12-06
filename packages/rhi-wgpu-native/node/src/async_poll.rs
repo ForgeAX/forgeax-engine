@@ -1,9 +1,12 @@
 //! Per-device background GPU poll driver for non-blocking `onSubmittedWorkDone` and `mapAsync`.
 //!
-//! One dedicated OS thread per `NativeDevice` (lazily spawned on first async wait) waits on the
-//! earliest pending `wgpu::SubmissionIndex` using short bounded `PollType::Wait` intervals so the
-//! JS thread never blocks on GPU completion and concurrent `destroy()` calls never stall behind
-//! long-lived `snatchable_lock` read guards.
+//! One dedicated OS thread per `NativeDevice` (lazily spawned on first async wait) drives
+//! non-blocking `PollType::Poll` ticks under a per-device `poll_lock` and sleeps on the shared
+//! condvar for short bounded slices while work is still in flight. Using `PollType::Poll` instead
+//! of timed `PollType::Wait` avoids both long-lived `snatchable_lock` contention on `destroy()`
+//! and the upstream `wgpu-core` `Device::maintain` assertion (`resource.rs:948`) when a timed
+//! wait expires on slow software Vulkan (Lavapipe) while `life_tracker` is empty (e.g. after an
+//! empty or failed queue submission).
 
 use crate::async_pipeline::PipelineOwner;
 use napi::bindgen_prelude::*;
@@ -15,7 +18,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-const BOUNDED_WAIT_SLICE: Duration = Duration::from_millis(2);
+const POLL_WAIT_SLICE: Duration = Duration::from_millis(1);
 
 pub(crate) type CompletionSlot = Arc<Mutex<Option<Option<String>>>>;
 type WakeFn = ThreadsafeFunction<(), (), (), Status, false, true>;
@@ -28,7 +31,7 @@ pub struct CompletedWaiter {
 
 struct PendingWaiter {
     id: u32,
-    submission: Option<(u64, wgpu::SubmissionIndex)>,
+    _submission: Option<(u64, wgpu::SubmissionIndex)>,
     slot: CompletionSlot,
 }
 
@@ -42,6 +45,7 @@ struct PollState {
 struct PollShared {
     device: wgpu::Device,
     alive: PipelineOwner,
+    poll_lock: Arc<Mutex<()>>,
     state: Mutex<PollState>,
     condvar: Condvar,
 }
@@ -53,11 +57,16 @@ pub(crate) struct AsyncPollDriver {
 }
 
 impl AsyncPollDriver {
-    pub(crate) fn new(device: wgpu::Device, alive: PipelineOwner) -> Self {
+    pub(crate) fn new(
+        device: wgpu::Device,
+        alive: PipelineOwner,
+        poll_lock: Arc<Mutex<()>>,
+    ) -> Self {
         Self {
             shared: Arc::new(PollShared {
                 device,
                 alive,
+                poll_lock,
                 state: Mutex::new(PollState {
                     pending: Vec::new(),
                     completed: Vec::new(),
@@ -107,7 +116,7 @@ impl AsyncPollDriver {
             }
             st.pending.push(PendingWaiter {
                 id,
-                submission,
+                _submission: submission,
                 slot,
             });
             self.shared.condvar.notify_one();
@@ -206,7 +215,7 @@ fn notify_wake(state: &PollState) {
 
 fn run_poller(shared: Arc<PollShared>) {
     loop {
-        let target = {
+        {
             let Ok(mut st) = shared.state.lock() else {
                 break;
             };
@@ -245,20 +254,18 @@ fn run_poller(shared: Arc<PollShared>) {
                 notify_wake(state);
                 break;
             }
-            if st.pending.iter().any(|w| w.submission.is_none()) {
-                None
-            } else {
-                st.pending
-                    .iter()
-                    .filter_map(|w| w.submission.as_ref())
-                    .min_by_key(|(seq, _)| *seq)
-                    .map(|(_, idx)| idx.clone())
-            }
-        };
+        }
 
-        // Fast non-blocking poll first: resolves already-completed work and unsubmitted MAP_WRITE
-        // buffers immediately without waiting on any unrelated GPU submission.
-        let _ = shared.device.poll(wgpu::PollType::Poll);
+        // Non-blocking poll serialized per device: advances all completed submissions, buffer
+        // mappings, and BLAS compaction callbacks without ever passing a timed
+        // `wait_submission_index` into `wgpu-core::Device::maintain` (which can assert on
+        // `current_finished_submission >= wait_submission_index` when a timed wait expires on
+        // slow software Vulkan/Lavapipe after empty or failed submissions).
+        {
+            let _poll_guard = shared.poll_lock.lock();
+            let _ = shared.device.poll(wgpu::PollType::Poll);
+        }
+
         {
             let Ok(mut st) = shared.state.lock() else {
                 break;
@@ -269,27 +276,63 @@ fn run_poller(shared: Arc<PollShared>) {
             if st.pending.is_empty() || st.shutdown {
                 continue;
             }
+            // Wait briefly on the condvar so shutdown or newly registered waiters wake immediately.
+            let _ = shared.condvar.wait_timeout(st, POLL_WAIT_SLICE);
         }
+    }
+}
 
-        match target {
-            Some(submission_index) => {
-                let result = shared.device.poll(wgpu::PollType::Wait {
-                    submission_index: Some(submission_index),
-                    timeout: Some(BOUNDED_WAIT_SLICE),
-                });
-                if matches!(result, Err(wgpu::PollError::WrongSubmissionIndex(_, _))) {
-                    let _ = shared.device.poll(wgpu::PollType::Poll);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serialized_concurrent_timed_wait_and_sync_poll_never_panics() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                ..Default::default()
+            }))
+        else {
+            return;
+        };
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let poll_lock = Arc::new(Mutex::new(()));
+        let dev_bg = device.clone();
+        let lock_bg = poll_lock.clone();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_bg = done.clone();
+        let last_sub: Arc<Mutex<Option<wgpu::SubmissionIndex>>> = Arc::new(Mutex::new(None));
+        let last_sub_bg = last_sub.clone();
+
+        let poller = std::thread::spawn(move || {
+            while !done_bg.load(Ordering::Acquire) {
+                let _ = last_sub_bg.lock().ok().and_then(|g| g.clone());
+                {
+                    let _g = lock_bg.lock();
+                    let _ = dev_bg.poll(wgpu::PollType::Poll);
                 }
-                if let Ok(mut st) = shared.state.lock() {
-                    if drain_ready(&mut st) {
-                        notify_wake(&st);
-                    }
-                }
-            }
-            None => {
-                // Pending waiter had no tracked submission yet; yield briefly before re-polling.
                 std::thread::sleep(Duration::from_millis(1));
             }
+        });
+
+        for _ in 0..64 {
+            let encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            let sub = queue.submit(std::iter::once(encoder.finish()));
+            if let Ok(mut slot) = last_sub.lock() {
+                *slot = Some(sub);
+            }
+            let _g = poll_lock.lock();
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
         }
+        done.store(true, Ordering::Release);
+        poller.join().expect("poll thread must not panic");
     }
 }

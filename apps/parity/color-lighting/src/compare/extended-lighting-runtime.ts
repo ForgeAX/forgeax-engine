@@ -20,14 +20,17 @@ import {
   type RenderInspection,
   type RenderWorldLease,
 } from '@forgeax/engine-render';
-import type { RendererLegacyHostAdapter } from '@forgeax/engine-render/internal/construct-renderer';
 import { ok, type RhiDevice, type RhiInstance } from '@forgeax/engine-rhi';
 import {
   _internal_getRawDevice,
   rhi as webgpuRhi,
   translateErrorEventToRhiError,
 } from '@forgeax/engine-rhi-webgpu';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import {
+  createKernelCompatRenderer,
+  type CreateKernelCompatRendererOptions,
+  type KernelCompatDebugDrawHost,
+} from '@forgeax/engine-runtime';
 import { Transform } from '@forgeax/engine-scene';
 import type { IesProfileAsset, MaterialAsset, MeshAsset, TextureAsset } from '@forgeax/engine-types';
 import type { LightingSceneManifest } from './lighting-reference';
@@ -86,7 +89,7 @@ export interface ExtendedLightingRuntimeAssets {
 
 export interface ExtendedLightingRuntimeSession {
   readonly renderer: Renderer;
-  readonly observationHost: RendererLegacyHostAdapter;
+  readonly observationHost: KernelCompatDebugDrawHost;
   readonly device: RhiDevice;
   readonly world: World;
   readonly lease: RenderWorldLease;
@@ -104,7 +107,7 @@ export interface ExtendedLightingRuntimeSession {
   dispose(): Promise<void>;
 }
 
-type RuntimeBundler = Parameters<typeof constructRuntimeRendererHost>[2];
+type RuntimeBundler = CreateKernelCompatRendererOptions['bundler'];
 
 interface ControlledDeviceLoss {
   readonly force: () => void;
@@ -491,21 +494,18 @@ export async function createExtendedLightingRuntime(input: {
       ? undefined
       : createControlledDeviceLoss(input.deviceLoss.destroyCurrentDevice);
   input.onRecoveryPhase?.({ phase: 'renderer-create', edge: 'start' });
-  const constructed = await constructRuntimeRendererHost(
-    input.canvas,
-    {
-      surfaceAlphaMode: 'premultiplied',
-      standardProfile: DEFAULT_STANDARD_PROFILE,
-      ...(controlledLoss === undefined ? {} : { rhi: controlledLoss.rhi }),
-    },
-    input.bundler,
-  );
+  const constructed = await createKernelCompatRenderer(input.canvas, {
+    surfaceAlphaMode: 'premultiplied',
+    standardProfile: DEFAULT_STANDARD_PROFILE,
+    ...(controlledLoss === undefined ? {} : { rhi: controlledLoss.rhi }),
+    bundler: input.bundler,
+  });
   if (!constructed.ok) throw constructed.error;
   const renderer = constructed.value.renderer;
   input.onRecoveryPhase?.({
     phase: 'renderer-create', edge: 'end', generation: renderer.inspect().frame.deviceGeneration,
   });
-  const observationHost = constructed.value.debugDrawHost as unknown as RendererLegacyHostAdapter;
+  const observationHost = constructed.value.debugDrawHost;
   const renderErrors: {
     code: string;
     expected?: string;
@@ -562,7 +562,7 @@ export async function createExtendedLightingRuntime(input: {
     renderer,
     observationHost,
     get device() {
-      return constructed.value.debugDrawHost.device;
+      return constructed.value.debugDrawHost.device!;
     },
     world,
     lease,

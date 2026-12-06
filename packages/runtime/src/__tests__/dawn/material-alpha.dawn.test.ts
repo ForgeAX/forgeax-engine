@@ -11,7 +11,7 @@ import { Transform } from '@forgeax/engine-scene';
 import type { TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../../renderer-host';
+import { createKernelCompatRenderer } from '../../createKernelCompatRenderer';
 import { testAssets } from '../helpers/runtime-assets';
 import { shaderManifestUrl } from '../shader-manifest-url.fixture';
 
@@ -188,15 +188,14 @@ async function captureCase(testCase: AlphaCase): Promise<[number, number, number
     addEventListener() {},
     removeEventListener() {},
   } as unknown as HTMLCanvasElement;
-  let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+  let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
   try {
-    host = await constructRuntimeRendererHost(
-      canvas,
-      {},
-      {
+    host = await createKernelCompatRenderer(canvas, {
+      outputFormat: 'rgba8unorm',
+      bundler: {
         shaderManifestUrl: ENGINE_MANIFEST_URL,
       },
-    );
+    });
   } finally {
     globalThis.navigator.gpu.requestAdapter = original;
   }

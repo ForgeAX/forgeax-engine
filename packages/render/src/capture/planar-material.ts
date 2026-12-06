@@ -1,18 +1,8 @@
-import type { BindGroupEntry, Buffer, TextureView } from '@forgeax/engine-rhi';
-import {
-  STANDARD_PLANAR_REFLECTION_TEXTURE_BINDING,
-  STANDARD_PLANAR_REFLECTION_UNIFORM_BINDING,
-} from '@forgeax/engine-shader';
 import {
   getAdmittedParamSchemaInterface,
   type MaterialPass,
   type ParamSchemaEntry,
 } from '@forgeax/engine-types';
-import {
-  PLANAR_REFLECTION_DISABLED_UNIFORM_OFFSET,
-  PLANAR_REFLECTION_UNIFORM_OFFSET,
-  PLANAR_REFLECTION_UNIFORM_SIZE,
-} from '../record/view-ubo';
 
 /** The real u32 Standard parameter owns the optional PlanarReflection shader/resource contract. */
 export function materialUsesPlanarReflection(
@@ -22,38 +12,6 @@ export function materialUsesPlanarReflection(
   const admitted = getAdmittedParamSchemaInterface(schema as readonly ParamSchemaEntry[]);
   if (admitted !== undefined) return admitted.parameterTypes.get('planarReflection') === 'u32';
   return schema.some((entry) => entry.name === 'planarReflection' && entry.type === 'u32');
-}
-
-/**
- * Bind the current capture with its projection, or any 2D view with the
- * never-written (disabled) projection slot. Captures and passes without a
- * current reflection take the second form, so no draw samples a target it writes.
- */
-export function planarReflectionViewEntries(
-  viewUniformBuffer: Buffer,
-  capture: TextureView | undefined,
-  fallback: TextureView,
-): BindGroupEntry[] {
-  return [
-    {
-      binding: STANDARD_PLANAR_REFLECTION_TEXTURE_BINDING,
-      resource: { kind: 'textureView', value: capture ?? fallback },
-    },
-    {
-      binding: STANDARD_PLANAR_REFLECTION_UNIFORM_BINDING,
-      resource: {
-        kind: 'buffer',
-        value: {
-          buffer: viewUniformBuffer,
-          offset:
-            capture === undefined
-              ? PLANAR_REFLECTION_DISABLED_UNIFORM_OFFSET
-              : PLANAR_REFLECTION_UNIFORM_OFFSET,
-          size: PLANAR_REFLECTION_UNIFORM_SIZE,
-        },
-      },
-    },
-  ];
 }
 
 /**

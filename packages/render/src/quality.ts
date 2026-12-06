@@ -2,8 +2,16 @@ import type { ExtractedCloudLayer } from './cloud/extract';
 import { assertTextureMipSkip } from './device/texture-mip-skip';
 import { DEFAULT_STANDARD_PROFILE, resolveVolumetricFogProfile } from './pipeline/standard-profile';
 import type { RenderProfile } from './render-contract';
-import type { LightRoster } from './render-system-extract';
 import type { SsaoParameterConfig } from './ssao-config';
+
+export interface QualityLightRoster {
+  readonly directionalCsmConfig?:
+    | { readonly mapSize: number; readonly cascadeCount: number; readonly [key: string]: unknown }
+    | undefined;
+  readonly spot: readonly { readonly mapSize: number; readonly [key: string]: unknown }[];
+  readonly pointShadow: readonly { readonly mapSize: number; readonly [key: string]: unknown }[];
+  readonly [key: string]: unknown;
+}
 
 /** Appearance and topology requirements; work budgets belong to quality groups. */
 export const RENDERING_REQUIREMENT_KEYS = [
@@ -21,6 +29,13 @@ export const RENDERING_REQUIREMENT_KEYS = [
   'directOutput',
   'featureReadOnlyDepthBatching',
   'roughRefraction',
+  'atmosphereLutModel',
+  'cloudMode0Model',
+  'realtimeSkyCapture',
+  'outputContract',
+  'atmosphere',
+  'subsurfaceQuality',
+  'volumetricFog',
 ] as const;
 export type RenderingRequirements = Partial<
   Pick<RenderProfile, Exclude<(typeof RENDERING_REQUIREMENT_KEYS)[number], 'ambientOcclusion'>>
@@ -235,10 +250,10 @@ export function textureMipSkipForQuality(
 }
 
 /** Projection precedes cascade fitting and resource allocation; source facts stay untouched. */
-export function lightsForQuality(
-  source: LightRoster,
+export function lightsForQuality<T extends QualityLightRoster>(
+  source: T,
   budget: RenderQualityBudgets | undefined,
-): LightRoster {
+): T {
   if (budget === undefined || (budget.shadowMapSize === 0 && budget.shadowCascades >= 4))
     return source;
   const cap = (size: number) =>

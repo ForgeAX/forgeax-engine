@@ -1,31 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import type { BakeOptions } from '../bake';
-import {
-  type AnalyticPlan,
-  type AnalyticRules,
-  allowed,
-  angleBetween,
-  guardPatches,
-  normalAt,
-  normalStep,
-  solveRay,
-  solveSample,
-  stratifiedSamples,
-} from '../compute/bake-analytic';
 import type { AnalyticPatch } from '../compute/job';
-import { model } from '../model';
+import { type Model, model } from '../model';
 import { sel } from '../selectors';
 import {
   bake,
   fillUv1,
-  patchModel,
   rectangle,
   type Scene,
   scene,
   sphereZone,
   textureBytes,
 } from './bake-analytic-fixtures';
-import { norm } from './bake-gates';
+
+/** One rgba8 normal component quantization step as an angle, degrees. */
+const NORMAL_STEP = (Math.atan2(2 / 255, 1) * 180) / Math.PI;
 
 /**
  * BK63 audit gates (Audit 7): the default verifier, the stale-descriptor guard, the measured
@@ -82,6 +71,12 @@ describe('analytic bake: the default verifier is every sub-sample (audit 7, item
   });
 });
 
+function stripUv1(m: Model): void {
+  const copy = m.editMesh.clone();
+  copy.channels.delete('uv1');
+  (m as unknown as { mesh: typeof copy }).mesh = copy;
+}
+
 describe('analytic bake: a stale descriptor is refused whatever the verifier (audit 7, item 3)', () => {
   const surface = sphereZone(0.5, 0, 1.0);
   const moved = (how: 'translate' | 'scale', by: number) => {
@@ -135,7 +130,7 @@ describe('analytic bake: a stale descriptor is refused whatever the verifier (au
     timeout: 120000,
   }, () => {
     const s = moved('translate', 0.005);
-    s.detail.editMesh.channels.delete('uv1');
+    stripUv1(s.detail);
     const rays = bake(plain(s));
     const trusted = bake(plain(s, { analytic: { verify: 'off' } }));
     const a = analyticOf(trusted);
@@ -205,7 +200,7 @@ describe('analytic bake: the normal tolerance follows the detail tessellation (a
     timeout: 120000,
   }, () => {
     const { s, options } = plane();
-    s.detail.editMesh.channels.delete('uv1');
+    stripUv1(s.detail);
     const loose = bake({
       ...options,
       analytic: { verify: 'all', patches: [patchOf(tilt(8), { chord: 0.01, angle: 12 })] },
@@ -238,83 +233,6 @@ describe('analytic bake: sample counts and metrics (audit 7, item 5)', () => {
   });
 });
 
-describe('analytic bake: the solve and the sample plan (unit gates)', () => {
-  const rules: AnalyticRules = { lo: -0.1, hi: 0.1, facingMin: -1, residual: 1e-9 };
-  const sphere = (r: number) => patchOf(sphereZone(r, 0.2, 1.2));
-  const from = norm([0.3, 0.3, 0.4]);
-
-  it('a ray that misses the patch is refused, not clamped onto its boundary (falsifier: an unchecked residual accepts it)', () => {
-    const away: [number, number, number] = [from[0] * 0.55 + 0.9, from[1] * 0.55, from[2] * 0.55];
-    const hit: [number, number, number] = [from[0] * 0.55, from[1] * 0.55, from[2] * 0.55];
-    const inward: [number, number, number] = [-from[0], -from[1], -from[2]];
-    const loose = { ...rules, lo: -10, hi: 10, facingMin: -2 };
-    expect(
-      solveRay(sphere(0.5), [0.5, 0.5], hit, inward, inward, undefined, loose, false),
-    ).toBeDefined();
-    expect(
-      solveRay(sphere(0.5), [0.5, 0.5], away, inward, inward, undefined, loose, false),
-    ).toBeUndefined();
-  });
-
-  it('the own-side cosine refuses a hit seen from another side under an averaged cage ray', () => {
-    const start = from.map((x) => x * 0.51) as [number, number, number];
-    const side = from;
-    const own = { ...rules, facingMin: 0.1, ownSideCos: 0.5 };
-    const sideways = norm([from[0], from[1], from[2] - 1.2]);
-    const near = solveRay(sphere(0.5), [0.5, 0.55], start, side, sideways, side, own, true);
-    expect(near).toBeUndefined();
-    expect(
-      solveRay(sphere(0.5), [0.5, 0.55], start, side, sideways, side, own, false),
-    ).toBeDefined();
-    expect(solveRay(sphere(0.5), [0.5, 0.55], start, side, from, side, own, true)).toBeDefined();
-  });
-
-  it('the nearest accepted candidate answers, whatever the candidate order', () => {
-    const outer = sphere(0.5);
-    const inner = sphere(0.52);
-    for (const patches of [
-      [outer, inner],
-      [inner, outer],
-    ] as const) {
-      const plan = {
-        patches,
-        start: Int32Array.of(0, 2),
-        candidate: Int32Array.of(0, 1),
-        domain: Float64Array.of(0.5, 0.5, 0.5, 0.5, 0.5, 0.5),
-      } as unknown as AnalyticPlan;
-      const p = from.map((x) => x * 0.53) as [number, number, number];
-      const solved = solveSample(
-        plan,
-        0,
-        [1, 0, 0],
-        p,
-        from.map((x) => -x) as [number, number, number],
-        from,
-        from,
-        rules,
-        false,
-      );
-      // The ray goes inward from 0.53: radius 0.52 is 0.01 away, radius 0.5 is 0.03 away.
-      expect(solved?.height).toBeCloseTo(0.01, 6);
-      expect(patches[solved?.patch as number]).toBe(inner);
-    }
-  });
-
-  it('stratified samples follow the areas: a large triangle gets proportionally more points, all inside their triangle', () => {
-    const areas = [1, 1, 8];
-    const points = stratifiedSamples(areas, 100);
-    const counts = [0, 0, 0];
-    for (const { index, w } of points) {
-      counts[index] = (counts[index] as number) + 1;
-      expect(Math.min(...w)).toBeGreaterThanOrEqual(0);
-      expect(w[0] + w[1] + w[2]).toBeCloseTo(1, 12);
-    }
-    expect(counts).toEqual([10, 10, 80]);
-    expect(stratifiedSamples(areas, 100)).toEqual(points);
-    expect(stratifiedSamples([0, 0], 10)).toEqual([]);
-  });
-});
-
 describe('analytic bake: coverage plan and verifier reach (gates)', () => {
   it('a floater tagged with a patch name still sends its group to rays (falsifier: patch tags alone describe it)', {
     timeout: 120000,
@@ -338,7 +256,7 @@ describe('analytic bake: coverage plan and verifier reach (gates)', () => {
     const surface = sphereZone(0.5, 0, 1.0);
     const s = scene(surface, { resolution: RES });
     // Unguarded (no domain channel on the detail): the verifier alone has to find the error.
-    s.detail.editMesh.channels.delete('uv1');
+    stripUv1(s.detail);
     const corner = surface.points[0]?.[0] as [number, number, number];
     const bent = {
       ...surface,
@@ -371,7 +289,7 @@ describe('analytic bake: verifier coverage (audit 7, mutation set)', () => {
 
   it('a position-only bake checks the position tolerance by itself', { timeout: 120000 }, () => {
     const s = scene(surface, { resolution: RES });
-    s.detail.editMesh.channels.delete('uv1');
+    stripUv1(s.detail);
     const only = { maps: ['position' as const] };
     const honest = bake(plain(s, { ...only, analytic: { verify: 'all' } }));
     const tolerance = analyticOf(honest).maps.find((m) => m.map === 'position')
@@ -479,7 +397,7 @@ describe('analytic bake: a crease between patches (audit 8b, item 1)', () => {
     timeout: 120000,
   }, (degrees) => {
     const { detail, options } = pair(hinge(30));
-    detail.editMesh.channels.delete('uv1');
+    stripUv1(detail);
     const blind = analyticOf(
       bake({
         ...options,
@@ -501,7 +419,7 @@ describe('analytic bake: a crease between patches (audit 8b, item 1)', () => {
     timeout: 120000,
   }, () => {
     const { detail, options } = pair(hinge(30));
-    detail.editMesh.channels.delete('uv1');
+    stripUv1(detail);
     const blind = analyticOf(
       bake({
         ...options,
@@ -513,7 +431,7 @@ describe('analytic bake: a crease between patches (audit 8b, item 1)', () => {
     );
     expect(blind.groups[0]?.analytic).toBe(true);
     const normal = blind.maps.find((m) => m.map === 'normal');
-    expect(normal?.tolerance).toBeCloseTo(12 + normalStep(), 6);
+    expect(normal?.tolerance).toBeCloseTo(12 + NORMAL_STEP, 6);
   });
 
   it('a flat patch tilted 30 degrees inside a 30 degree crease is refused by the guard (audit 9b)', {
@@ -559,100 +477,8 @@ describe('analytic bake: a crease between patches (audit 8b, item 1)', () => {
   });
 });
 
-/** The uv1 domain of one corner: the test fixtures always write it, so an absent value is a broken fixture. */
-function uv1Of(
-  mesh: { corner(name: 'uv1', h: number): ArrayLike<number> | undefined },
-  h: number,
-): [number, number] {
-  const v = mesh.corner('uv1', h);
-  if (v === undefined) throw new Error(`corner ${h} has no uv1`);
-  return [v[0] ?? NaN, v[1] ?? NaN];
-}
-
 describe('analytic bake: the guard and the limit as design points (audit 8b, item 5)', () => {
   const surface = sphereZone(0.5, 0, 1.0);
-  const patch = patchOf(surface, { chord: 0.01, angle: 12 });
-  const turnOf = (mesh: ReturnType<typeof patchModel>['editMesh']) => {
-    const per: number[] = [];
-    for (const f of mesh.faces()) {
-      const normals = mesh.faceHalves(f).map((h) => {
-        const st = uv1Of(mesh, h);
-        return normalAt(patch, st[0], st[1]) as [number, number, number];
-      });
-      let worst = 0;
-      for (let k = 0; k < normals.length; k++)
-        worst = Math.max(
-          worst,
-          angleBetween(normals[k] as never, normals[(k + 1) % normals.length] as never),
-        );
-      per.push(worst);
-    }
-    return per;
-  };
-
-  it('the measured turn is the largest over all faces, wrap pair included', () => {
-    for (const triangles of [false, true]) {
-      const m = patchModel(surface, 'p', { chord: 0.01, angle: 12 });
-      if (triangles) m.triangulate(sel.all());
-      const per = turnOf(m.editMesh);
-      const turn = guardPatches(m.editMesh, [patch], 'uv1')[0]?.turn as number;
-      expect(turn).toBeCloseTo(Math.max(...per), 9);
-      // The last face alone would under-report: the test needs a face that is not the worst.
-      expect(per.at(-1) as number).toBeLessThan(turn);
-    }
-  });
-
-  it('the normal limit is the turn plus one encoded step; no measurement falls back to the recorded angle', () => {
-    const steps = { height: 1, position: 1, normal: normalStep() };
-    expect(allowed(patch, steps, 3).normal).toBeCloseTo(3 + normalStep(), 12);
-    expect(allowed(patch, steps, 0).normal).toBeCloseTo(normalStep(), 12);
-    expect(allowed(patch, steps).normal).toBeCloseTo(12 + normalStep(), 12);
-    expect(normalStep()).toBeCloseTo(0.4498, 3);
-  });
-
-  it('a corner domain slightly outside [0, 1] is clamped onto the edge before it is evaluated', () => {
-    const m = patchModel(surface, 'p', { chord: 0.01, angle: 12 });
-    const mesh = m.editMesh;
-    let edited = 0;
-    for (const f of mesh.faces())
-      for (const h of mesh.faceHalves(f)) {
-        const st = uv1Of(mesh, h);
-        if (st[0] === 1 || st[1] === 0) {
-          mesh.setCorner('uv1', h, [st[0] === 1 ? 1.2 : st[0], st[1] === 0 ? -0.2 : st[1]]);
-          edited++;
-        }
-      }
-    expect(edited).toBeGreaterThan(4);
-    const guard = guardPatches(mesh, [patch], 'uv1')[0];
-    expect(guard?.moved).toBe(0);
-    expect(guard?.checked).toBeGreaterThan(edited);
-    // The turn is measured on the clamped domain: clamping the stored values first changes nothing.
-    for (const f of mesh.faces())
-      for (const h of mesh.faceHalves(f)) {
-        const st = uv1Of(mesh, h);
-        mesh.setCorner('uv1', h, [
-          Math.min(1, Math.max(0, st[0])),
-          Math.min(1, Math.max(0, st[1])),
-        ]);
-      }
-    expect(guardPatches(mesh, [patch], 'uv1')[0]?.turn).toBe(guard?.turn);
-  });
-
-  it('the wrap pair of a triangle counts: its largest turn can lie between the first and last corner', () => {
-    const m = patchModel(surface, 'p', { chord: 0.01, angle: 12 });
-    m.triangulate(sel.all());
-    const mesh = m.editMesh;
-    const before = guardPatches(mesh, [patch], 'uv1')[0]?.turn as number;
-    const f = mesh.faces()[0] as number;
-    const halves = mesh.faceHalves(f);
-    expect(halves.length).toBe(3);
-    // Three corners along one latitude, 0, 45 and 90 degrees of longitude: pairs 45, 45 and the wrap 90.
-    for (const [k, s0] of [0, 0.5, 1].entries())
-      mesh.setCorner('uv1', halves[k] as number, [s0, 0.5]);
-    const turn = guardPatches(mesh, [patch], 'uv1')[0]?.turn as number;
-    expect(turn).toBeGreaterThan(70);
-    expect(turn).toBeGreaterThan(before + 40);
-  });
 
   it('a floater tagged with a patch name on a moved detail reports detail-not-patches and no position mismatch', {
     timeout: 120000,
@@ -728,26 +554,31 @@ describe('analytic bake: the stale-descriptor guard above its face stride (audit
       const p = m.position(v);
       m.setPosition(v, p[0] + 0.01, p[1], p[2]);
     }
-    // The guard reads this mesh in the order of tagged faces; the bake decodes a copy, so check the guard directly.
-    const guard = guardPatches(m, [patchFine()], 'uv1')[0];
-    expect(guard?.checked).toBeGreaterThan(0);
-    expect(guard?.moved).toBeGreaterThan(0);
+    const a = analyticOf(bake(plain(s, { analytic: { verify: 'off', patches: [patchFine()] } })));
+    expect(a.groups[0]?.analytic).toBe(false);
+    expect(a.groups[0]?.reason).toBe('detail-moved');
+    expect(a.mismatches[0]?.count).toBeGreaterThan(0);
   });
 
-  it('a patch that tags no detail face leaves the guard unchanged even when a previous face carries tag 31 (audit 9b, o12)', () => {
+  it('a patch that tags no detail face leaves the guard unchanged even when a previous face carries tag 31 (audit 9b, o12)', {
+    timeout: 120000,
+  }, () => {
     const shape = sphereZone(0.5, 0, 1.0);
     const patch = patchOf(shape, { chord: 0.001, angle: 12 }, 'p');
     const absent = patchOf(shape, { chord: 0.001, angle: 12 }, 'absent');
-    const detail = scene(shape, { resolution: RES, detail: { chord: 0.001, angle: 12 } }).detail
-      .editMesh;
+    const s = scene(shape, { resolution: RES, detail: { chord: 0.001, angle: 12 } });
+    const detail = s.detail.editMesh;
     for (let i = 0; i < 31; i++) detail.tagIndex(`x${i}`, true);
     const high = detail.tagIndex('x30', false);
     const faces = detail.faces();
     for (const f of faces) detail.addTag(f, high);
-    const alone = guardPatches(detail, [patch], 'uv1')[0];
-    const withAbsent = guardPatches(detail, [patch, absent], 'uv1')[0];
-    expect(alone?.checked).toBeGreaterThan(0);
-    expect(withAbsent).toEqual(alone);
+    const alone = analyticOf(bake(plain(s, { analytic: { verify: 'off', patches: [patch] } })));
+    const withAbsent = analyticOf(
+      bake(plain(s, { analytic: { verify: 'off', patches: [patch, absent] } })),
+    );
+    expect(alone.groups[0]?.guarded).toBeGreaterThan(0);
+    expect(withAbsent.groups[0]?.guarded).toBe(alone.groups[0]?.guarded);
+    expect(withAbsent.groups[0]?.analytic).toBe(true);
   });
 
   it('a contiguous hole in a patch above the stride is caught by sample and all, and the guard-only mode misses it (audit 9b item 4)', {

@@ -126,8 +126,9 @@ const fixture = JSON.parse(originalFixture);
 let cookedByGuid = new Map(
   fixture.assets.map((entry) => [entry.guid.toLowerCase(), entry.payload?.cooked]),
 );
-const { createMaterialLoader, installMaterialReadyShaders, MaterialGenerationCache } =
+const { createMaterialLoader, installMaterialReadyShaders } =
   await import('@forgeax/engine-assets-runtime');
+const { createMaterialError, err, ok } = await import('@forgeax/engine-types');
 const loader = createMaterialLoader({
   loadPublication: async (guid) => {
     const record = cookedByGuid.get(guid.toLowerCase());
@@ -145,22 +146,51 @@ const loader = createMaterialLoader({
   },
   loadReference: async () => true,
 });
-const materialCache = new MaterialGenerationCache();
 const materialDependencies = ['my-game::pulse-material', 'pack:pulse-material'];
+const dependencyGenerations = new Map();
+const materialGenerationErrors = new Map();
+const bumpMaterialDependency = (dep) =>
+  dependencyGenerations.set(dep, (dependencyGenerations.get(dep) ?? 0) + 1);
+const snapshotGenerationVector = () =>
+  Object.freeze({
+    dependencies: Object.freeze(
+      Object.fromEntries(materialDependencies.map((dep) => [dep, dependencyGenerations.get(dep) ?? 0])),
+    ),
+  });
 let destabilizeMaterialLoad = false;
 let lastMaterialGeneration;
-const loadCachedMaterial = (guid) =>
-  materialCache.resolve(guid, 'my-game::pulse-material', () =>
-    materialCache.loadWithGeneration(guid, materialDependencies, async (generation) => {
-      lastMaterialGeneration = generation;
-      const record = cookedByGuid.get(guid.toLowerCase());
-      assert(record !== undefined, `cooked material ${guid} is absent`);
-      const loaded = await loader.load({ guid, specializationKey: record.specializationKey });
-      assert(loaded.status === 'Ready', `material ${guid} is not runtime-ready`);
-      if (destabilizeMaterialLoad) materialCache.bump(materialDependencies[0]);
-      return { generation, value: loaded };
-    }),
-  );
+const loadCachedMaterial = async (guid) => {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const observed = snapshotGenerationVector();
+    lastMaterialGeneration = observed;
+    const record = cookedByGuid.get(guid.toLowerCase());
+    assert(record !== undefined, `cooked material ${guid} is absent`);
+    const loaded = await loader.load({ guid, specializationKey: record.specializationKey });
+    assert(loaded.status === 'Ready', `material ${guid} is not runtime-ready`);
+    if (destabilizeMaterialLoad) bumpMaterialDependency(materialDependencies[0]);
+    const current = snapshotGenerationVector();
+    if (materialDependencies.every((dep) => observed.dependencies[dep] === current.dependencies[dep])) {
+      materialGenerationErrors.delete(guid);
+      return ok(loaded);
+    }
+    if (attempt === 1) {
+      const error = Object.freeze(
+        createMaterialError(
+          'material-specialization-stale-generation',
+          Object.freeze({
+            code: 'material-specialization-stale-generation',
+            material: guid,
+            dependencies: Object.freeze([...materialDependencies]),
+            observed,
+            current,
+          }),
+        ),
+      );
+      materialGenerationErrors.set(guid, error);
+      return err(error);
+    }
+  }
+};
 const rootResult = await loadCachedMaterial('330a8d22-5e43-5aab-8cd4-5d920045f7a8');
 const derivedResult = await loadCachedMaterial('3cb62ea4-3628-5912-83b0-d4f2ee2ae351');
 assert(rootResult.ok && derivedResult.ok, 'inheritance material generations are not runtime-ready');
@@ -236,14 +266,16 @@ const mockCanvas = {
 };
 
 const { World } = await import('@forgeax/engine-ecs');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { createBoxGeometry } = await import('@forgeax/engine-geometry');
 const { Camera, DirectionalLight, MeshFilter, MeshRenderer, perspective } =
   await import('@forgeax/engine-render');
 const { Transform } = await import('@forgeax/engine-scene');
 
 const manifest = processShaderManifestUrl(MANIFEST_PATH);
-const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: manifest });
+const constructed = await createKernelCompatRenderer(mockCanvas, {
+  bundler: { shaderManifestUrl: manifest },
+});
 assert(constructed.ok, constructed.ok ? undefined : `${constructed.error.code}: ${constructed.error.hint}`);
 const renderer = constructed.value.renderer;
 const assets = constructed.value.assets;
@@ -382,7 +414,7 @@ let m36Evidence;
 let m36Stale;
 let m36StalePixels;
 if (m36Mode) {
-  materialCache.bump(materialDependencies[1]);
+  bumpMaterialDependency(materialDependencies[1]);
   destabilizeMaterialLoad = true;
   m36Stale = await loadCachedMaterial('3cb62ea4-3628-5912-83b0-d4f2ee2ae351');
   destabilizeMaterialLoad = false;
@@ -413,11 +445,11 @@ if (m36Mode) {
   cookedByGuid = new Map(
     recooked.assets.map((entry) => [entry.guid.toLowerCase(), entry.payload?.cooked]),
   );
-  materialCache.bump(materialDependencies[1]);
+  bumpMaterialDependency(materialDependencies[1]);
   const fresh = await loadCachedMaterial('3cb62ea4-3628-5912-83b0-d4f2ee2ae351');
   assert(fresh.ok, `Dawn fresh recook failed: ${fresh.ok ? '' : fresh.error.code}`);
   assert(fresh.value.record.artifactDigest !== derived.record.artifactDigest, 'Dawn recook kept the stale digest');
-  assert(materialCache.generationError('3cb62ea4-3628-5912-83b0-d4f2ee2ae351') === undefined, 'Dawn stale diagnostic survived recook');
+  assert(materialGenerationErrors.get('3cb62ea4-3628-5912-83b0-d4f2ee2ae351') === undefined, 'Dawn stale diagnostic survived recook');
   const freshMaterialHandle = createMaterialInstance(
     materialFromRecord(fresh.value.record, baseColorHandle, normalHandle),
     fresh.value,

@@ -172,9 +172,7 @@ try {
   };
 
   const { createWorldContext, World } = await import('@forgeax/engine-ecs');
-  const { constructRuntimeRendererHost } = await import(
-    '@forgeax/engine-runtime/internal/renderer-host'
-  );
+  const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
   const {
     Camera,
     DirectionalLight,
@@ -202,11 +200,7 @@ try {
   );
   smokeCleanup.own(() => URL.revokeObjectURL(manifestUrl));
 
-  const constructed = await constructRuntimeRendererHost(
-    mockCanvas,
-    { rhi: rhiRecorder.backend.rhi },
-    { shaderManifestUrl: manifestUrl },
-  );
+  const constructed = await createKernelCompatRenderer(mockCanvas, { rhi: rhiRecorder.backend.rhi, bundler: { shaderManifestUrl: manifestUrl } });
   if (!constructed.ok)
     throw new Error(`volumetric-fog renderer bootstrap failed: ${constructed.error.code}`);
   const { assets, renderer } = constructed.value;

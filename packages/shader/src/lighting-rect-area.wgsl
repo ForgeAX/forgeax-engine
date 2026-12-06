@@ -187,6 +187,34 @@ fn rectSourceTextureRadiance(
 #endif
 }
 
+// Exact-zero range and one-sided emitter front-halfspace gate for RectAreaLight.
+// Mirrors rectAreaRangeFactor and the ltcEvaluate / Hair / Preintegrated-Skin
+// horizon checks with NaN-preserving comparisons.
+fn rectAreaReaches(
+  lightPos        : vec3<f32>,
+  axisX           : vec3<f32>,
+  axisY           : vec3<f32>,
+  halfWidth       : f32,
+  halfHeight      : f32,
+  invRangeSquared : f32,
+  worldPos        : vec3<f32>,
+) -> bool {
+  let toLight = lightPos - worldPos;
+  if (dot(toLight, toLight) * invRangeSquared >= 1.0) {
+    return false;
+  }
+  let halfX = axisX * halfWidth;
+  let halfY = axisY * halfHeight;
+  let rect0 = lightPos - halfX - halfY;
+  let rect1 = lightPos + halfX - halfY;
+  let rect3 = lightPos - halfX + halfY;
+  let lightNormal = cross(rect1 - rect0, rect3 - rect0);
+  if (dot(lightNormal, worldPos - rect0) <= 0.0 && dot(toLight, cross(axisX, axisY)) >= 0.0) {
+    return false;
+  }
+  return true;
+}
+
 fn rectAreaRangeFactor(lightPos : vec3<f32>, worldPos : vec3<f32>, invRangeSquared : f32) -> f32 {
   let toLight = lightPos - worldPos;
   let distanceSquared = dot(toLight, toLight);

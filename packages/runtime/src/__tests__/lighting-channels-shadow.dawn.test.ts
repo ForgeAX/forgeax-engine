@@ -1,13 +1,11 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { attachRecorder } from '@forgeax/engine-rhi-debug';
 import * as webgpu from '@forgeax/engine-rhi-webgpu';
-import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { luminancePng, offscreenCanvas } from './hdr-evidence.fixture';
 import { CHANNEL_SIZE } from './lighting-channels.fixture';
 import { verifyChannelShadows } from './lighting-channels-shadow.fixture';
-import { shaderManifestUrl } from './shader-manifest-url.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
 it('keeps direct matching independent of directional, spot and point shadow casters', {
@@ -16,15 +14,10 @@ it('keeps direct matching independent of directional, spot and point shadow cast
   const target = offscreenCanvas(CHANNEL_SIZE);
   const recorder = attachRecorder(webgpu).unwrap();
   const host = renderValue(
-    await constructRuntimeRendererHost(
-      target.canvas,
-      { rhi: recorder.backend.rhi },
-      {
-        shaderManifestUrl: shaderManifestUrl(
-          await buildEngineShaderTemplateManifest({ pointShadows: true }),
-        ),
-      },
-    ),
+    await createKernelCompatRenderer(target.canvas, {
+      rhi: recorder.backend.rhi,
+      outputFormat: 'rgba8unorm',
+    }),
   );
   const directory = 'artifacts/lighting-channels/dawn-shadow';
   mkdirSync(directory, { recursive: true });

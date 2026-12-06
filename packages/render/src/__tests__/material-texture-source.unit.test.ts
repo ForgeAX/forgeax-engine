@@ -1,7 +1,7 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { describe, expect, it } from 'vitest';
-import { createRenderTargetHost } from '../assembly/render-target-host';
 import { Materials } from '../materials';
+import { createRenderTargetAuthoring } from '../publication/target-authoring';
 import {
   collectMaterialTextureSources,
   materialTextureSourceFields,
@@ -25,7 +25,7 @@ function value<T>(result: { ok: true; value: T } | { ok: false; error: unknown }
   return result.value;
 }
 
-function targetSource(host: ReturnType<typeof createRenderTargetHost>) {
+function targetSource(host: ReturnType<typeof createRenderTargetAuthoring>) {
   const target = value(host.createRenderTarget(descriptor));
   return {
     target,
@@ -41,7 +41,7 @@ function targetSource(host: ReturnType<typeof createRenderTargetHost>) {
 
 describe('material texture source projection', () => {
   it('reads explicit sources only from declared slots without probing numeric references', () => {
-    const host = createRenderTargetHost();
+    const host = createRenderTargetAuthoring();
     const { source } = targetSource(host);
     const stats = { sourceFieldsVisited: 0, producerRoutes: {} };
     const values = { roughness: { source }, baseColorTexture: { source }, numeric: 2147483647 };
@@ -60,8 +60,8 @@ describe('material texture source projection', () => {
 
   it('retains a source through asset read, copy and update with one native owner', () => {
     const assets = new AssetRegistry();
-    const host = createRenderTargetHost();
-    const other = createRenderTargetHost();
+    const host = createRenderTargetAuthoring();
+    const other = createRenderTargetAuthoring();
     const { target, source } = targetSource(host);
     const material = assets
       .create(Materials.unlit([1, 1, 1, 1], { baseColorTexture: { source } }))

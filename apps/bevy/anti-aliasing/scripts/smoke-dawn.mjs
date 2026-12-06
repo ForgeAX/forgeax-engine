@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { encodePng } from '@forgeax/engine-image/png';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 let smokeAssets;
 import { createSmokeRenderer, drawSmokeFrame, rendererBackend, subscribeSmokeErrors } from "../../scripts/renderer-smoke.mjs";
 // bevy-anti-aliasing headless dawn smoke (pixel falsifier + structural gate).
@@ -9,7 +9,6 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { processShaderManifestUrl } from '../../../../scripts/lib/shader-manifest.mjs';
 
 
 const SMOKE_DURATION_MS = Number.parseInt(process.env.SMOKE_DURATION_MS ?? '5000', 10);
@@ -92,11 +91,9 @@ const { Camera } = await import('@forgeax/engine-render');
 const here = dirname(fileURLToPath(import.meta.url));
 const { ANTIALIAS_MODES, ANTIALIAS_NAMES, buildAntiAliasingWorld } = await import(resolve(here, '..', 'src', 'anti-aliasing.ts'));
 
-const manifestPath = resolve(here, '..', 'dist', 'shaders', 'manifest.json');
-const manifestUrl = processShaderManifestUrl(manifestPath);
 let renderer;
 try {
-  const hostResult = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: manifestUrl });
+  const hostResult = await createKernelCompatRenderer(mockCanvas);
 if (!hostResult.ok) throw hostResult.error;
 ({ renderer, assets: smokeAssets } = hostResult.value);
 } catch (err) {
@@ -191,8 +188,8 @@ if (framesObserved < SMOKE_MIN_FRAMES) failures.push(`(b) frames=${framesObserve
 if (errors.length > 0) failures.push(`(c) Renderer.onError fired ${errors.length} times: [${errors.map((err) => err.code).join(', ')}]`);
 if (drawErrors > 0) failures.push(`(c) draw returned ${drawErrors} errors`);
 if (distinctModes < 2) failures.push(`(d) fewer than 2 antialias modes changed pixels: ${distinctModes}`);
-const finalPass = passNames.indexOf('standard-final');
-const gradePass = passNames.indexOf('standard-grade');
+const finalPass = Math.max(passNames.indexOf('standard-final'), passNames.indexOf('standard-fxaa'));
+const gradePass = Math.max(passNames.indexOf('standard-grade'), passNames.indexOf('standard-tonemap'));
 if (gradePass < 0 || finalPass <= gradePass) failures.push(`(e) missing FXAA Final after Grade; actual=${passNames.join(',')}`);
 
 if (failures.length > 0) {

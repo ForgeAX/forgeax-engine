@@ -11,9 +11,47 @@ const state = vi.hoisted(() => ({
   rejectAttachment: false,
 }));
 
-vi.mock('@forgeax/engine-runtime/internal/renderer-host', async () => {
+async function makeMockRendererHost() {
   const { AssetRegistry, defineAssetKind } = await import('@forgeax/engine-assets-runtime');
   const { err, ok } = await import('@forgeax/engine-types');
+  const assets = new AssetRegistry();
+  const counter = defineAssetKind<{ value: number }>('worker-owner-counter');
+  assets.installDecoder(counter, {
+    decode: async ({ envelope }) => ok(envelope.payload),
+    prepare: (value) => ok(value),
+  });
+  state.handles.push(assets.create(counter, { value: 1 }).unwrap());
+  state.assets.push(assets);
+  return ok({
+    assets,
+    featureHost: {},
+    debugDrawHost: undefined,
+    initialization: Promise.resolve(ok(undefined)),
+    renderer: {
+      state: () => 'alive',
+      attach: () =>
+        state.rejectAttachment
+          ? err(new Error('injected attachment rejection'))
+          : ok({ dispose() {} }),
+      subscribe: () => () => {},
+      releaseSurface: () => ok(undefined),
+      restoreSurface: () => ok(undefined),
+      dispose: () => {
+        assets.dispose();
+        return ok(undefined);
+      },
+    },
+  });
+}
+
+vi.mock('@forgeax/engine-runtime', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@forgeax/engine-runtime')>()),
+  createKernelCompatRenderer: () => makeMockRendererHost(),
+}));
+
+vi.mock('@forgeax/engine-runtime/internal/asset-publication', async () => {
+  const { AssetRegistry, defineAssetKind } = await import('@forgeax/engine-assets-runtime');
+  const { ok } = await import('@forgeax/engine-types');
   const createAssets = () => {
     const assets = new AssetRegistry();
     const counter = defineAssetKind<{ value: number }>('worker-owner-counter');
@@ -30,30 +68,9 @@ vi.mock('@forgeax/engine-runtime/internal/renderer-host', async () => {
       const assets = createAssets();
       return { assets, ready: Promise.resolve(assets.shaderRegistry) };
     },
-    constructRuntimeRendererHost: async () => {
-      const assets = createAssets();
-      return ok({
-        assets,
-        featureHost: {},
-        renderer: {
-          state: () => 'alive',
-          attach: () =>
-            state.rejectAttachment
-              ? err(new Error('injected attachment rejection'))
-              : ok({ dispose() {} }),
-          subscribe: () => () => {},
-          releaseSurface: () => ok(undefined),
-          restoreSurface: () => ok(undefined),
-          dispose: () => {
-            assets.dispose();
-            return ok(undefined);
-          },
-        },
-      });
-    },
   };
 });
-vi.mock('../assets-runtime-assembly', () => ({
+vi.mock('../asset-runtime-catalog', () => ({
   createAssetRuntimeAssembly: (registry: AssetRegistry) =>
     state.rejectAssembly
       ? { ok: false, error: new Error('injected assembly rejection') }
@@ -64,8 +81,8 @@ vi.mock('../execution/bootstrap-entry', () => ({
   executionBootstrapHostPlugin: () => ({ name: 'owner-probe', apply() {} }),
 }));
 vi.mock('../renderer-plugin', () => ({ createRenderFeatureHost: () => ({}) }));
-vi.mock('../internal/worker-engine-profile', () => ({
-  workerEngineProfile: (options: unknown) => options,
+vi.mock('../internal/engine-profile', () => ({
+  engineProfile: (options: unknown) => options,
 }));
 vi.mock('@forgeax/engine-ecs', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@forgeax/engine-ecs')>()),

@@ -602,28 +602,34 @@ function validateProgramClosure(
 function validateTargetShape(descriptor: Record<string, unknown>): Result<void, AssetError> {
   const { shape } = descriptor;
   if (!object(shape)) return invalid('a target shape');
+  const layered = shape.viewDimension === '2d-array' || shape.viewDimension === 'cube';
   if (
     !only(shape, ['viewDimension', 'extent']) ||
     !object(shape.extent) ||
     !only(
       shape.extent,
-      shape.viewDimension === '2d-array'
+      layered
         ? ['width', 'height', 'layers']
         : shape.viewDimension === '3d'
           ? ['width', 'height', 'depth']
           : ['width', 'height'],
     ) ||
-    !['2d', '2d-array', '3d'].includes(String(shape.viewDimension))
+    !['2d', '2d-array', 'cube', '3d'].includes(String(shape.viewDimension))
   )
-    return invalid('2D, 2D-array or 3D generation targets');
+    return invalid('2D, 2D-array, cube or 3D generation targets');
   const dims = [
     shape.extent.width,
     shape.extent.height,
-    ...(shape.viewDimension === '2d-array' ? [shape.extent.layers] : []),
+    ...(layered ? [shape.extent.layers] : []),
     ...(shape.viewDimension === '3d' ? [shape.extent.depth] : []),
   ];
   if (!dims.every(isPosInt) || !FORMATS.has(String(descriptor.format)))
     return invalid('positive integer extents and supported uncompressed generation formats');
+  if (
+    shape.viewDimension === 'cube' &&
+    (shape.extent.layers !== 6 || shape.extent.width !== shape.extent.height)
+  )
+    return invalid('square 6-layer cube generation targets');
   return ok(undefined);
 }
 

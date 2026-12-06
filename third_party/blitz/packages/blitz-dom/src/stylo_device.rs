@@ -40,6 +40,8 @@ bitflags! {
         const MEDIA_TYPE = 0b0000_1000;
         /// The reduced-motion media preference changed.
         const REDUCED_MOTION = 0b0001_0000;
+        /// The CSS safe-area environment values changed.
+        const SAFE_AREA = 0b0010_0000;
     }
 }
 
@@ -59,6 +61,9 @@ impl DeviceChanges {
         }
         if old.prefers_reduced_motion != new.prefers_reduced_motion {
             changes |= Self::REDUCED_MOTION;
+        }
+        if old.safe_area_insets != new.safe_area_insets {
+            changes |= Self::SAFE_AREA;
         }
         changes
     }
@@ -92,5 +97,7 @@ pub(crate) fn make_device(
     );
     device.set_prefers_reduced_motion(viewport.prefers_reduced_motion);
     device.set_scripting_enabled(scripting_enabled);
+    let [top, right, bottom, left] = viewport.safe_area_insets;
+    device.set_safe_area_insets(euclid::SideOffsets2D::new(top, right, bottom, left));
     device
 }

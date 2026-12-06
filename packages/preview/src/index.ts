@@ -1,21 +1,17 @@
 export {
   bindPreviewHost,
   createPreviewHost,
-  isResourcePreviewSize,
   type NativePreviewPlugin,
   type PreviewHost,
   type PreviewHostMechanisms,
   type PreviewRenderRuntime,
   previewHostCapability,
-  previewHostPlugin,
   RESOURCE_PREVIEW_DEFAULT_SIZE,
   RESOURCE_PREVIEW_MAX_SIZE,
   RESOURCE_PREVIEW_MIN_SIZE,
   type ResourcePreviewArgs,
 } from './domains/subject.js';
 export {
-  type AtomicPreviewPublisher,
-  createAtomicPreviewPublisher,
   createPreviewArtifactManifest,
   createResourcePreviewReport,
   describeResourcePreviewFailure,
@@ -32,53 +28,8 @@ export {
   validatePreviewArtifactManifest,
 } from './evidence/manifest.js';
 export * from './evidence/oracle.js';
-export {
-  type PreviewAssetBinding,
-  type PreviewCapture,
-  PreviewCleanupError,
-  type PreviewFrameInput,
-  type PreviewHostAdapter,
-  type PreviewHostRequest,
-  type PreviewHostSession,
-  previewRuntimeUnavailable,
-  previewThumbnailInput,
-  THUMBNAIL_PREVIEW,
-  withPreviewSession,
-} from './host.js';
+export { previewThumbnailInput, THUMBNAIL_PREVIEW } from './host.js';
 export * from './kit/canonical.js';
 export type * from './kit/presentation.js';
 export * from './kit/receipt.js';
-export {
-  createMaterialPreviewContribution,
-  type MaterialBinding,
-  type MaterialPreviewReport,
-  type MaterialPreviewRequest,
-  materialPreviewDescriptor,
-} from './material.js';
-export {
-  createMeshPreviewContribution,
-  type MeshAabb,
-  type MeshBinding,
-  type MeshPreviewReport,
-  type MeshPreviewRequest,
-  type MeshSubmeshBinding,
-  meshPreviewDescriptor,
-} from './mesh.js';
-export {
-  createTexturePreviewContribution,
-  type TextureBinding,
-  type TextureColorSpace,
-  type TexturePreviewReport,
-  type TexturePreviewRequest,
-  texturePreviewDescriptor,
-} from './texture.js';
 export * from './texture-view.js';
-export {
-  createVfxPreviewContribution,
-  type VfxBinding,
-  type VfxPreviewReport,
-  type VfxPreviewRequest,
-  type VfxSimulationInput,
-  vfxDeterministicDigest,
-  vfxPreviewDescriptor,
-} from './vfx.js';

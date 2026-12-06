@@ -130,8 +130,21 @@ export class KernelSceneObjects {
   private stamp = 0;
   private seen = 0;
   private nextId = 1;
+  private readonly allocateIdFn: (() => RenderObjectId) | undefined;
+  private readonly onRemoveFn: ((id: RenderObjectId) => void) | undefined;
   transparent = 0;
   skinned = 0;
+
+  constructor(allocateId?: () => RenderObjectId, onRemove?: (id: RenderObjectId) => void) {
+    this.allocateIdFn = allocateId;
+    this.onRemoveFn = onRemove;
+  }
+
+  private allocObjectId(): RenderObjectId {
+    return this.allocateIdFn !== undefined
+      ? this.allocateIdFn()
+      : (this.nextId++ as RenderObjectId);
+  }
 
   begin(): void {
     this.stamp++;
@@ -185,7 +198,7 @@ export class KernelSceneObjects {
         world: this.matrices.empty,
         offset: 0,
         slot: 0,
-        objectId: this.nextId++ as RenderObjectId,
+        objectId: this.allocObjectId(),
         meshId,
         materialId,
         meshKey,
@@ -244,29 +257,59 @@ export class KernelSceneObjects {
     return row;
   }
 
+  private readonly paramScratchF32 = new Float32Array(8);
+  private readonly paramScratchU32 = new Uint32Array(this.paramScratchF32.buffer);
+
+  private packParamScratch(
+    values: readonly number[] | undefined,
+    affine: number,
+    slot: number,
+    invMask: number,
+    paramX: number,
+  ): void {
+    const nextF = this.paramScratchF32;
+    const nextU = this.paramScratchU32;
+    for (let i = 0; i < 6; i++) {
+      nextF[i] = values?.[i] ?? 0;
+    }
+    nextF[6] = affine;
+    nextF[7] = slot;
+    if (paramX !== 0 && nextF[4] === 0) nextF[4] = paramX;
+    if (invMask !== 0 && nextF[5] === 0) nextU[5] = invMask;
+  }
+
   updateParams(
     row: SceneObjectRecord,
     values: readonly number[] | undefined,
     affine: number,
     slot: number,
+    rawParamYU32 = 0,
+    paramX = 0,
   ): void {
     const last = row.params;
-    if (values === undefined && affine === 0 && slot === 0) {
+    const invMask = rawParamYU32 >>> 0;
+    if (values === undefined && affine === 0 && slot === 0 && invMask === 0 && paramX === 0) {
       if (last !== NO_DRAW_PARAMS) {
         row.params = NO_DRAW_PARAMS;
         this.drawParams.push(row);
       }
       return;
     }
+    this.packParamScratch(values, affine, slot, invMask, paramX);
+    const nextU = this.paramScratchU32;
+    const lastU = new Uint32Array(last.buffer, last.byteOffset, 8);
+    let changed = false;
     for (let i = 0; i < 8; i++) {
-      const next = i === 6 ? affine : i === 7 ? slot : (values?.[i] ?? 0);
-      if (last[i] !== Math.fround(next)) {
-        if (last === NO_DRAW_PARAMS) row.params = new Float32Array(8);
-        for (; i < 8; i++) row.params[i] = i === 6 ? affine : i === 7 ? slot : (values?.[i] ?? 0);
-        this.drawParams.push(row);
-        return;
+      if (lastU[i] !== nextU[i]) {
+        changed = true;
+        break;
       }
     }
+    if (!changed) return;
+    if (last === NO_DRAW_PARAMS) row.params = new Float32Array(8);
+    const dstU = new Uint32Array(row.params.buffer, row.params.byteOffset, 8);
+    dstU.set(nextU);
+    this.drawParams.push(row);
   }
 
   private count(row: SceneObjectRecord, sign: number): void {
@@ -279,8 +322,20 @@ export class KernelSceneObjects {
     if (row === undefined) return;
     this.count(row, -1);
     this.removed.push(row.objectId);
+    this.onRemoveFn?.(row.objectId);
     this.rows.delete(entityId);
     this.matrices.remove(row);
+  }
+
+  removeAll(): void {
+    for (const row of this.rows.values()) {
+      this.removed.push(row.objectId);
+      this.onRemoveFn?.(row.objectId);
+    }
+    this.rows.clear();
+    this.matrices.clear();
+    this.transparent = 0;
+    this.skinned = 0;
   }
 
   finishSnapshot(): void {

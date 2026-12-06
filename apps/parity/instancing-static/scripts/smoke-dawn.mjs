@@ -144,7 +144,7 @@ const mockCanvas = {
 // --- 3. Build engine scene --------------------------------------------------
 
 const { World } = await import('@forgeax/engine-ecs');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelRenderer } = await import('@forgeax/engine-runtime');
 const { Transform } = await import('@forgeax/engine-scene');
 const { Camera, DirectionalLight, Instances, MeshFilter, MeshRenderer } = await import('@forgeax/engine-render');
 const { createPrimitiveMesh } = await import('@forgeax/engine-geometry');
@@ -177,19 +177,15 @@ function buildTranslationGrid() {
   return out;
 }
 
-const { buildEngineShaderTemplateManifest } = await import('@forgeax/engine-vite-plugin-shader');
-const ENGINE_MANIFEST = await buildEngineShaderTemplateManifest();
-const EMPTY_MANIFEST_URL = URL.createObjectURL(new Blob([JSON.stringify(ENGINE_MANIFEST)], { type: 'application/json' }));
-process.once('exit', () => URL.revokeObjectURL(EMPTY_MANIFEST_URL));
-
 let renderer;
 let assets;
 try {
-  const created = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: EMPTY_MANIFEST_URL });
+  const created = await createKernelRenderer(mockCanvas, { width: WIDTH, height: HEIGHT });
   if (!created.ok) throw created.error;
-  ({ renderer, assets } = created.value);
+  renderer = created.value;
+  assets = renderer.assets;
 } catch (err) {
-  console.error(`[smoke] FAIL - createRenderer threw: ${err instanceof Error ? err.message : String(err)}`);
+  console.error(`[smoke] FAIL - createKernelRenderer threw: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
 } finally {
   globalThis.navigator.gpu.requestAdapter = originalAmbientRequestAdapter;
@@ -207,10 +203,6 @@ world.spawn({
   data: { castShadow: true, direction: [-0.3, -1, -0.5], color: [1, 1, 1], intensity: 1 },
 });
 
-const worldAttachment1 = renderer.attach(world);
-if (!worldAttachment1.ok) throw worldAttachment1.error;
-const lease = worldAttachment1.value;
-
 world.spawn(
   {
     component: Transform,
@@ -221,31 +213,23 @@ world.spawn(
   { component: Instances, data: { transforms: buildTranslationGrid() } },
 );
 
-console.log(`[parity-instancing-static] backend=${renderer.inspect().capabilities.backendKind}`);
+console.log(`[parity-instancing-static] backend=${renderer.backendKind} unified-kernel=true`);
 
 const errors = [];
-renderer.subscribe((event) => {
-  if (event.kind === 'error') errors.push({ code: event.error.code, hint: event.error.hint });
-});
-
 
 const TARGET_FRAMES = SMOKE_MIN_FRAMES;
 const frameStart = Date.now();
 let framesObserved = 0;
-let firstCollectionInspection;
+let firstSyncStats;
 for (let i = 0; i < TARGET_FRAMES; i++) {
   world.update().unwrap();
-  const r = renderer.draw({ source: lease });
+  const r = renderer.render(world);
   if (!r.ok) {
+    errors.push({ code: r.error.code, hint: r.error.message });
     console.error(`[smoke] draw frame ${i} error: ${r.error.code}`);
-  } else {
-    const completed = await r.value.completed;
-    if (!completed.ok) errors.push({ code: completed.error.code, hint: completed.error.hint });
   }
   if (i === 0) {
-    firstCollectionInspection = renderer
-      .inspect()
-      .instanceCollections[0];
+    firstSyncStats = renderer.host.ecsSource.lastSyncStats;
   }
   framesObserved++;
 }
@@ -359,26 +343,20 @@ for (const sp of SAMPLE_POINTS) {
 }
 console.log(`[smoke] samples (${FALSIFY_COLLAPSE ? 'COLLAPSE' : 'SPREAD'} mode): ${JSON.stringify(sampleResults)}`);
 
-const collectionInspection = renderer
-  .inspect()
-  .instanceCollections[0];
+const steadySyncStats = renderer.host.ecsSource.lastSyncStats;
 console.log(
-  `[smoke] collection=${JSON.stringify({
+  `[smoke] kernel-sync=${JSON.stringify({
     requestedCount: INSTANCE_COUNT,
-    firstUploadBytes: firstCollectionInspection?.uploadedBytes ?? 0,
-    stableUploadBytes: collectionInspection?.uploadedBytes ?? 0,
-    collectionId: collectionInspection?.collectionId,
-    count: collectionInspection?.count,
-    revision: collectionInspection?.revision,
-    lane: collectionInspection?.lane,
-    residentGeneration: collectionInspection?.residentGeneration,
-    backend: collectionInspection?.backend,
+    firstUpserts: firstSyncStats?.upserts ?? 0,
+    steadyUpserts: steadySyncStats?.upserts ?? 0,
+    steadyDirtyTransforms: steadySyncStats?.dirtyTransforms ?? 0,
+    backend: renderer.backendKind,
   })}`,
 );
 
 const failures = [];
-if (renderer.inspect().capabilities.backendKind !== 'webgpu') {
-  failures.push(`(a) backend=${renderer.inspect().capabilities.backendKind} (expected webgpu)`);
+if (renderer.backendKind !== 'webgpu') {
+  failures.push(`(a) backend=${renderer.backendKind} (expected webgpu)`);
 }
 if (framesObserved < SMOKE_MIN_FRAMES) failures.push(`(b) frames=${framesObserved} < ${SMOKE_MIN_FRAMES}`);
 if (errors.length > 0) {
@@ -388,16 +366,16 @@ if (errors.length > 0) {
 
 if (
   INSTANCE_COUNT !== 512 &&
-  (collectionInspection === undefined ||
-    collectionInspection.count !== INSTANCE_COUNT ||
-    (collectionInspection.uploadedBytes ?? 0) !== 0)
+  (steadySyncStats === undefined ||
+    steadySyncStats.upserts !== 0 ||
+    steadySyncStats.dirtyTransforms !== 0)
 ) {
   failures.push(
-    `(e) collection inspection did not prove stable residency for ${INSTANCE_COUNT} instances`,
+    `(e) kernel sync did not prove stable residency for ${INSTANCE_COUNT} instances`,
   );
 }
-if (firstCollectionInspection === undefined || (firstCollectionInspection.uploadedBytes ?? 0) <= 0) {
-  failures.push('(f) first frame did not report a non-zero instance upload');
+if (firstSyncStats === undefined || firstSyncStats.upserts !== INSTANCE_COUNT) {
+  failures.push(`(f) first frame upserts=${firstSyncStats?.upserts ?? 0} (expected ${INSTANCE_COUNT})`);
 }
 
 // The gate asserts spread: at least 3 of 4 boundary samples must show

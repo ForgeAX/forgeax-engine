@@ -20,7 +20,7 @@ import { TransparentSort } from '@forgeax/engine-render/authoring';
 import { Transform } from '@forgeax/engine-scene';
 import { RenderQueue } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { drawReady } from './draw-published';
 
 const WIDTH = 64;
@@ -131,13 +131,12 @@ describe('transparent distance sort (dawn)', () => {
       removeEventListener() {},
     } as unknown as HTMLCanvasElement;
 
-    let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+    let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
-      host = await constructRuntimeRendererHost(
-        mockCanvas,
-        {},
-        { shaderManifestUrl: ENGINE_MANIFEST_URL },
-      );
+      host = await createKernelCompatRenderer(mockCanvas, {
+        outputFormat: 'rgba8unorm',
+        bundler: { shaderManifestUrl: ENGINE_MANIFEST_URL },
+      });
     } finally {
       globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
     }

@@ -7,10 +7,6 @@ export { default } from './plugin.js';
 export type { Rapier2DCollisionEvent } from './rapier-physics-world-2d';
 export {
   createRapier2DPhysicsWorld,
-  PhysicsCollisionSync2D,
-  PhysicsStepSimulation2D,
-  PhysicsSyncBackend2D,
-  PhysicsWriteback2D,
   RapierPhysicsWorld2D,
   registerPhysicsSystems2D,
 } from './rapier-physics-world-2d';

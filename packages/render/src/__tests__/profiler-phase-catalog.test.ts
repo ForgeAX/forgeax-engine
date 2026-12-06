@@ -26,10 +26,6 @@ describe('Render profiler phase catalog ownership', () => {
     expect(new Set(RENDER_PHASE_CATALOG)).toEqual(new Set(profiler.phaseCatalog.render));
     expect(RENDER_RECORD_PHASE_CATALOG).toEqual(
       expect.arrayContaining([
-        'record/gpu-driven-prepare',
-        'record/gpu-driven-prepare/plan',
-        'record/gpu-driven-prepare/filter',
-        'record/gpu-driven-prepare/shadow-views',
         'record/graph-execute/g-buffer/material-bind-groups',
         'record/graph-execute/g-buffer/pipeline-selection',
         'record/graph-execute/g-buffer/draw-submit',

@@ -67,11 +67,10 @@ it.each([
       .unwrap();
     physics.admitDerivedShapeCandidate(candidate).unwrap();
     world.update(1 / 60).unwrap();
-    const isDynamic = () =>
-      physics
-        .getBodyMassProperties(entity)
-        .unwrap()
-        .effectiveInverseMass.some((n) => n > 0);
+    const isDynamic = () => {
+      const handle = physics.getBodyHandle(entity);
+      return handle !== undefined && physics.raw.getRigidBody(handle)?.isDynamic() === true;
+    };
     expect(isDynamic()).toBe(published === 'dynamic');
     world
       .set(entity, RigidBody, {

@@ -10,7 +10,7 @@ import {
 } from '@forgeax/engine-types';
 import { emitAnimationDiagnostic } from './animation-diagnostic';
 import { AnimationPlayer } from './animation-player';
-import { AnimationBindingError, type AnimationError } from './solver-errors';
+import { AnimationBindingError, type AnimationError } from './errors';
 import { isAnimationTargetId } from './target-id';
 
 type Value = number | boolean | string | number[];

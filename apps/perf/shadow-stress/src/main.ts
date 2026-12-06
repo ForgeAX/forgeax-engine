@@ -400,8 +400,7 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
   const profiler = createProfiler({ allocationReport: profilerAllocations });
   const appResult = await createApp(
     target,
-    {
-      profiler,
+    { profiler,
       ...config.rendererConfig,
       time: { fixedDeltaSeconds: FIXED_DELTA_SECONDS, maxStepsPerUpdate: 4, maxDeltaSeconds: 0.1 },
     },

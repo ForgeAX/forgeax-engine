@@ -9,6 +9,7 @@ import type {
 import { shadowCasterRenderState } from '../../material-render-state';
 
 const STANDARD_MATERIAL_MODULE = 'forgeax_material::standard';
+const STANDARD_SKIN_MATERIAL_MODULE = 'forgeax::pbr-skin';
 
 export { DEFAULT_STANDARD_SURFACE_MODULE };
 
@@ -45,7 +46,11 @@ function pass(
     name,
     program: {
       module:
-        name === 'shadow-caster' ? 'forgeax::default-shadow-caster' : STANDARD_MATERIAL_MODULE,
+        name === 'shadow-caster'
+          ? 'forgeax::default-shadow-caster'
+          : options.geometryVariant === 'skinned'
+            ? STANDARD_SKIN_MATERIAL_MODULE
+            : STANDARD_MATERIAL_MODULE,
       fragmentEntry,
       ...(options.sceneDepth === undefined
         ? {}

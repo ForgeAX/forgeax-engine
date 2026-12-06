@@ -168,13 +168,6 @@ export async function main(
     };
     for (const family of families)
       if (existsSync(join(stage, family))) copyOutputs(join(stage, family));
-    // Source-mode tests import generated Three programs; the verified Core
-    // ships the identical publications as ESM entries in the package dist.
-    if (existsSync(join(stage, 'packages/three/dist'))) {
-      await invoke(['packages/three/scripts/build-materials.mjs'], {
-        env: { ...process.env, FORGEAX_THREE_PROGRAM_INPUT: join(root, 'packages/three/dist') },
-      });
-    }
   };
   const readSharedInput = async (inputRoot, restored) => {
     const manifest = JSON.parse(readFileSync(join(inputRoot, shared, 'manifest.json')));
@@ -227,10 +220,10 @@ export async function main(
           ...process.env,
           FORGEAX_ARTIFACT_EXPECTED_SHA: process.env.EXPECTED_PRODUCT_SHA,
         };
-        // Independent archives use disjoint staging paths. Start both within
-        // the upstream 120-second bound: serial transfer consumed the shared
-        // archive's budget and forced a full app rebuild in run 37078788317.
-        const deadline = Date.now() + 120_000;
+        // Independent archives use disjoint staging paths. Give transient
+        // self-hosted Azure download contention enough headroom (240s) before
+        // falling back to a 450-600s full source rebuild.
+        const deadline = Date.now() + 240_000;
         const transfers = await Promise.allSettled(
           [
             ...(options['artifact-ids'] ? [[options['artifact-ids'], stage]] : []),

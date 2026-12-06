@@ -229,6 +229,7 @@ pub struct BaseDocument {
 
     /// The id of the root node (a Document node)
     pub(crate) root_node_id: NodeId,
+    modal_dialogs: Vec<NodeId>,
 
     // Stylo
     /// The Stylo engine
@@ -269,6 +270,8 @@ pub struct BaseDocument {
     pub(crate) validation_message: Option<crate::validation::ValidationMessage>,
     /// The node which is currently active (if any)
     pub(crate) active_node_id: Option<NodeId>,
+    hovered_number_stepper: Option<(NodeId, i32)>,
+    pressed_number_stepper: Option<(NodeId, i32)>,
     /// The node which recieved a mousedown event (if any)
     pub(crate) mousedown_node_id: Option<NodeId>,
     /// The last time a mousedown was made (for double-click detection)
@@ -279,11 +282,10 @@ pub struct BaseDocument {
     pub(crate) click_count: u16,
     /// Whether we're currently in a text selection drag (moved 2px+ from mousedown)
     pub(crate) drag_mode: DragMode,
-    /// The scrollbar thumb currently under the pointer, if any
-    pub(crate) hovered_scrollbar: Option<crate::node::ScrollbarRef>,
-    /// When each scroll container's overlay scrollbars were last shown
-    /// (scrolled, or the pointer left the thumb); drives their fade-out
-    pub(crate) scrollbar_activity: HashMap<NodeId, Instant>,
+    /// The visible scrollbar under the pointer, including its track.
+    pub(crate) hovered_scrollbar: Option<crate::node::ScrollbarHit>,
+    /// Last activity and expanded track for each scroll container.
+    scrollbar_activity: HashMap<NodeId, (Instant, Option<taffy::AbsoluteAxis>)>,
     /// Whether and what kind of scroll animation is currently in progress
     pub(crate) scroll_animation: ScrollAnimationState,
 
@@ -402,6 +404,7 @@ impl BaseDocument {
 
         // Make sure we turn on stylo features *before* creating the Stylist
         style_config::set_pref!("layout.grid.enabled", true);
+        style_config::set_pref!("layout.css.has-selector.enabled", true);
         style_config::set_pref!("layout.flexbox.balance", true);
         style_config::set_pref!("layout.unimplemented", true);
         style_config::set_pref!("layout.columns.enabled", true);
@@ -475,6 +478,7 @@ impl BaseDocument {
             thread_font_contexts: ThreadLocal::new(),
             layout_ctx: parley::LayoutContext::new(),
 
+            modal_dialogs: Vec::new(),
             hover_node_id: None,
             hover_hit_node_id: None,
             hover_node_is_text: false,
@@ -484,6 +488,8 @@ impl BaseDocument {
             keyboard_focus: true,
             validation_message: None,
             active_node_id: None,
+            hovered_number_stepper: None,
+            pressed_number_stepper: None,
             mousedown_node_id: None,
             has_active_animations: false,
             subdoc_is_animating: false,
@@ -918,11 +924,28 @@ impl BaseDocument {
     }
 
     /// Remove a node from the node tree, clearing any interaction state
-    /// (hover/active/focus/mousedown/selection/drag/scrollbar) that references
-    /// it so that stale NodeIds are never dereferenced after the slot is freed.
+    /// (hover/active/focus/mousedown/selection/drag/scrollbar) and cached layout/
+    /// hoisted/paint child references to it so that stale NodeIds are never
+    /// dereferenced after the slot is freed.
     pub(crate) fn remove_node_from_tree(&mut self, node_id: NodeId) -> Option<Node> {
         self.clear_interaction_state_for_removed_node(node_id);
-        self.nodes.remove(node_id)
+        let node = self.nodes.remove(node_id)?;
+        if let Some(cb_id) = node.oof_containing_block.get() {
+            if let Some(cb) = self.nodes.get_mut(cb_id) {
+                cb.hoisted_children.get_mut().retain(|&id| id != node_id);
+            }
+        }
+        if let Some(lp_id) = node.layout_parent.get() {
+            if let Some(lp) = self.nodes.get_mut(lp_id) {
+                if let Some(children) = lp.layout_children.get_mut().as_mut() {
+                    children.retain(|&id| id != node_id);
+                }
+                if let Some(children) = lp.paint_children.get_mut().as_mut() {
+                    children.retain(|&id| id != node_id);
+                }
+            }
+        }
+        Some(node)
     }
 
     /// The nearest element ancestor of `node_id` that is still in the
@@ -976,6 +999,12 @@ impl BaseDocument {
         if self.active_node_id == Some(node_id) {
             self.active_node_id = self.nearest_surviving_element_ancestor(node_id);
         }
+        if self.hovered_number_stepper.is_some_and(|(id, _)| id == node_id) {
+            self.hovered_number_stepper = None;
+        }
+        if self.pressed_number_stepper.is_some_and(|(id, _)| id == node_id) {
+            self.pressed_number_stepper = None;
+        }
         if self.focus_node_id == Some(node_id) {
             let shell_provider = self.shell_provider.clone();
             self.nodes[node_id].blur(shell_provider);
@@ -991,7 +1020,7 @@ impl BaseDocument {
         }
         if self
             .hovered_scrollbar
-            .is_some_and(|scrollbar| scrollbar.node_id == node_id)
+            .is_some_and(|hit| hit.scrollbar.node_id == node_id)
         {
             self.hovered_scrollbar = None;
         }
@@ -1681,6 +1710,33 @@ impl BaseDocument {
         }
     }
 
+    /// Modal dialogs paint above the document in activation order.
+    pub fn modal_dialogs(&self) -> &[NodeId] {
+        &self.modal_dialogs
+    }
+
+    pub fn active_modal_dialog(&self) -> Option<NodeId> {
+        self.modal_dialogs.last().copied()
+    }
+
+    pub fn set_dialog_modal(&mut self, id: NodeId, modal: bool) {
+        let registered = self.modal_dialogs.contains(&id);
+        if registered == modal {
+            return;
+        }
+        if modal {
+            self.modal_dialogs.push(id);
+        } else {
+            self.modal_dialogs.retain(|&dialog| dialog != id);
+        }
+        self.snapshot_node_and(id, ElementState::MODAL, |node| {
+            node.element_state_mut().set(ElementState::MODAL, modal);
+            node.set_restyle_hint(RestyleHint::restyle_subtree());
+            node.mark_damaged();
+            node.insert_damage(ALL_DAMAGE);
+        });
+    }
+
     // Takes (x, y) co-ordinates (relative to the )
     pub fn hit(&self, x: f32, y: f32) -> Option<HitResult> {
         self.hit_with_scrollbar(x, y).0
@@ -1904,6 +1960,9 @@ impl BaseDocument {
         }
 
         self.active_node_id = active_node_id;
+        self.pressed_number_stepper = self
+            .hovered_number_stepper
+            .filter(|&(id, _)| id == hover_node_id);
 
         true
     }
@@ -1933,11 +1992,14 @@ impl BaseDocument {
             return false;
         }
         let mut ancestor = Some(node_id);
+        let modal = self.active_modal_dialog();
+        let mut inside_modal = false;
         while let Some(id) = ancestor {
             let parent = &self.nodes[id];
-            if parent.attr(local_name!("inert")).is_some() {
+            if !inside_modal && parent.attr(local_name!("inert")).is_some() {
                 return false;
             }
+            inside_modal |= modal == Some(id);
             if parent.display_style().is_some_and(|display| {
                 display.inside() == style::values::specified::box_::DisplayInside::None
             }) {
@@ -1945,7 +2007,7 @@ impl BaseDocument {
             }
             ancestor = parent.flat_parent();
         }
-        true
+        modal.is_none() || inside_modal
     }
 
     /// A non-DOM host already hit-tests before dispatching its pointer event.
@@ -1976,6 +2038,7 @@ impl BaseDocument {
     }
 
     pub fn unactive_node(&mut self) -> bool {
+        self.pressed_number_stepper = None;
         let Some(active_node_id) = self.active_node_id.take() else {
             return false;
         };
@@ -1988,9 +2051,14 @@ impl BaseDocument {
         true
     }
 
-    /// The scrollbar thumb currently under the pointer, if any.
+    /// The visible scrollbar whose track currently contains the pointer.
     pub fn hovered_scrollbar(&self) -> Option<crate::node::ScrollbarRef> {
-        self.hovered_scrollbar
+        self.hovered_scrollbar.map(|hit| hit.scrollbar)
+    }
+
+    /// The visible scrollbar whose thumb currently contains the pointer.
+    pub fn hovered_scrollbar_thumb(&self) -> Option<crate::node::ScrollbarRef> {
+        self.hovered_scrollbar.filter(|hit| hit.on_thumb).map(|hit| hit.scrollbar)
     }
 
     /// The scrollbar thumb currently being dragged, if any.
@@ -2003,11 +2071,11 @@ impl BaseDocument {
 
     /// The current opacity of `node_id`'s overlay scrollbars. They show at
     /// full opacity on scroll and fade out after a delay (Chromium's overlay
-    /// timings); the pointer resting on a thumb, or dragging it, holds them
+    /// timings); the pointer resting on a track, or dragging a thumb, holds them
     /// visible.
     pub fn scrollbar_opacity(&self, node_id: NodeId) -> f32 {
         let interacting = |scrollbar: &crate::node::ScrollbarRef| scrollbar.node_id == node_id;
-        if self.hovered_scrollbar.as_ref().is_some_and(interacting)
+        if self.hovered_scrollbar().as_ref().is_some_and(interacting)
             || self
                 .scrollbar_drag_target()
                 .as_ref()
@@ -2015,36 +2083,54 @@ impl BaseDocument {
         {
             return 1.0;
         }
-        self.scrollbar_activity.get(&node_id).map_or(0.0, |last| {
+        self.scrollbar_activity.get(&node_id).map_or(0.0, |(last, _)| {
             crate::node::scrollbar::opacity_at(last.elapsed())
         })
+    }
+
+    /// Keep the default track visible through the same fade as the thumb.
+    pub fn scrollbar_track_expanded(&self, scrollbar: crate::node::ScrollbarRef) -> bool {
+        self.hovered_scrollbar() == Some(scrollbar)
+            || self.scrollbar_drag_target() == Some(scrollbar)
+            || self.scrollbar_activity.get(&scrollbar.node_id)
+                .is_some_and(|(_, axis)| *axis == Some(scrollbar.axis))
     }
 
     /// Show `node_id`'s overlay scrollbars at full opacity and restart their
     /// fade-out delay.
     pub(crate) fn show_scrollbars(&mut self, node_id: NodeId) {
+        self.restart_scrollbar_fade(node_id, None);
+    }
+
+    pub(crate) fn restart_scrollbar_fade(&mut self, node_id: NodeId, track: Option<taffy::AbsoluteAxis>) {
         if cfg!(feature = "scrollbars") {
-            self.scrollbar_activity.insert(node_id, Instant::now());
+            self.scrollbar_activity.insert(node_id, (Instant::now(), track));
         }
     }
 
     /// Whether any overlay scrollbars are awaiting or animating their
     /// fade-out (so frames must keep rendering until they finish).
     fn scrollbars_animating(&self) -> bool {
+        // Keep scheduling until a resolve step removes the last expired entry
+        // and can paint the fully hidden state.
+        !self.scrollbar_activity.is_empty()
+    }
+
+    pub fn prune_expired_scrollbars(&mut self) -> bool {
         use crate::node::scrollbar::{FADE_DELAY, FADE_DURATION};
+        let previous_count = self.scrollbar_activity.len();
         self.scrollbar_activity
-            .values()
-            .any(|last| last.elapsed() < FADE_DELAY + FADE_DURATION)
+            .retain(|_, (last, _)| last.elapsed() < FADE_DELAY + FADE_DURATION);
+        previous_count != self.scrollbar_activity.len()
     }
 
     /// [`hit`](Self::hit), also resolving the innermost overlay scrollbar
-    /// thumb under the point (shares the traversal, so it costs nothing
-    /// extra).
+    /// track under the point in the same traversal.
     pub(crate) fn hit_with_scrollbar(
         &self,
         x: f32,
         y: f32,
-    ) -> (Option<HitResult>, Option<crate::node::ScrollbarRef>) {
+    ) -> (Option<HitResult>, Option<crate::node::ScrollbarHit>) {
         if TDocument::as_node(&self.root_node())
             .first_element_child()
             .is_none()
@@ -2054,10 +2140,49 @@ impl BaseDocument {
             return (None, None);
         }
         let mut scrollbar = None;
-        let hit = self
-            .root_element()
-            .hit_inner(x, y, self.viewport().scale_f64(), &mut scrollbar);
+        let scale = self.viewport().scale_f64();
+        let hit = if let Some(id) = self.active_modal_dialog() {
+            let dialog = &self.nodes[id];
+            let origin = dialog.top_layer_origin();
+            dialog.hit_inner(x - origin.x, y - origin.y, scale, &mut scrollbar)
+        } else {
+            self.root_element().hit_inner(x, y, scale, &mut scrollbar)
+        };
+        let scrollbar = scrollbar.filter(|scrollbar| {
+            let Some(hit) = hit else { return false };
+            let target = scrollbar.scrollbar.node_id;
+            // A scroller below a hit sibling does not receive pointer input.
+            let mut node = Some(hit.node_id);
+            while let Some(id) = node {
+                if id == target {
+                    return true;
+                }
+                node = self.get_node(id).and_then(|node| node.layout_parent.get());
+            }
+            false
+        });
         (hit, scrollbar)
+    }
+
+    /// Update scrollbar hover independently of DOM element hover and events.
+    pub fn update_scrollbar_hover_at(&mut self, point: Option<(f32, f32)>) -> bool {
+        let hit = point.and_then(|(x, y)| self.hit_with_scrollbar(x, y).1);
+        self.update_scrollbar_hover(hit)
+    }
+
+    fn update_scrollbar_hover(&mut self, hit: Option<crate::node::ScrollbarHit>) -> bool {
+        // Hidden scrollbars only reappear on scrolling.
+        let hit = hit.filter(|hit| self.scrollbar_opacity(hit.scrollbar.node_id) > 0.0);
+        if hit == self.hovered_scrollbar {
+            return false;
+        }
+        let previous = self.hovered_scrollbar();
+        self.hovered_scrollbar = hit;
+        if let Some(previous) = previous.filter(|previous| Some(*previous) != self.hovered_scrollbar()) {
+            self.restart_scrollbar_fade(previous.node_id, Some(previous.axis));
+        }
+        self.shell_provider.request_redraw();
+        true
     }
 
     pub fn set_hover_to(&mut self, x: f32, y: f32) -> bool {
@@ -2069,26 +2194,14 @@ impl BaseDocument {
             y: y - self.viewport_scroll().y as f32,
         });
 
-        let (hit, hovered_scrollbar) = self.hit_with_scrollbar(x, y);
-        // A faded-out thumb is not interactive: pointer moves never fade
-        // overlay scrollbars back in (only scrolling shows them).
-        let hovered_scrollbar =
-            hovered_scrollbar.filter(|scrollbar| self.scrollbar_opacity(scrollbar.node_id) > 0.0);
-        // Scrollbar-thumb hover is part of hover state: track it here so a
-        // pointer crossing a thumb restyles it even when the hit node (the
-        // content under the overlay thumb) is unchanged.
-        let scrollbar_changed = hovered_scrollbar != self.hovered_scrollbar;
-        if scrollbar_changed {
-            // Entering a thumb restores full opacity mid-fade; leaving one
-            // restarts the fade-out delay.
-            for scrollbar in [self.hovered_scrollbar, hovered_scrollbar]
-                .into_iter()
-                .flatten()
-            {
-                self.show_scrollbars(scrollbar.node_id);
-            }
-        }
-        self.hovered_scrollbar = hovered_scrollbar;
+        let (hit, scrollbar) = self.hit_with_scrollbar(x, y);
+        let scrollbar_changed = self.update_scrollbar_hover(scrollbar);
+        let stepper = if scrollbar.is_none() {
+            hit.as_ref().and_then(|hit| self.number_stepper_part(hit))
+        } else {
+            None
+        };
+        let stepper_changed = self.set_number_stepper_hover(stepper);
 
         // Store both the precise layout node that was hit (transient: used for
         // cursor/style queries) and its canonical DOM target (persistent: must
@@ -2105,13 +2218,13 @@ impl BaseDocument {
 
         // Return early if the new node is the same as the already-hovered node
         if hover_node_id == self.hover_node_id {
-            if hit_changed {
+            if hit_changed || stepper_changed {
                 // The canonical target is unchanged (so no restyle is needed)
                 // but the precise hit node changed, which can change the cursor
                 // (e.g. moving between text and non-text within one element).
                 self.shell_provider.set_cursor(self.get_cursor());
             }
-            return scrollbar_changed;
+            return scrollbar_changed || stepper_changed;
         }
 
         let old_node_path = self.maybe_node_element_ancestors(self.hover_node_id);
@@ -2144,9 +2257,10 @@ impl BaseDocument {
         // hover state against it.
         self.last_client_pointer_position = None;
         self.hover_hit_node_id = None;
+        let stepper_changed = self.set_number_stepper_hover(None);
 
         let Some(hover_node_id) = self.hover_node_id else {
-            return false;
+            return stepper_changed;
         };
 
         let old_node_path = self.maybe_node_element_ancestors(Some(hover_node_id));
@@ -2269,22 +2383,27 @@ impl BaseDocument {
     }
 
     pub fn is_animating(&self) -> bool {
+        self.has_active_animations || self.clock_drives_paint()
+    }
+
+    pub(crate) fn clock_drives_paint(&self) -> bool {
+        self.has_canvas
+            || self.subdoc_is_animating
+            || self.scroll_animation != ScrollAnimationState::None
+            || self.scrollbars_animating()
+            || self.has_animating_widgets()
+    }
+
+    fn has_animating_widgets(&self) -> bool {
         #[cfg(feature = "custom-widget")]
-        let custom_widget_is_animating = self.custom_widget_nodes.iter().any(|&node_id| {
+        return self.custom_widget_nodes.iter().any(|&node_id| {
             self.nodes[node_id]
                 .element_data()
                 .and_then(|el| el.custom_widget_data())
                 .is_some_and(|data| data.widget.requires_redraw())
         });
         #[cfg(not(feature = "custom-widget"))]
-        let custom_widget_is_animating = false;
-
-        self.has_canvas
-            | self.has_active_animations
-            | self.subdoc_is_animating
-            | custom_widget_is_animating
-            | (self.scroll_animation != ScrollAnimationState::None)
-            | self.scrollbars_animating()
+        false
     }
 
     /// Record pending [`DeviceChanges`] and request a redraw so that they are
@@ -2326,10 +2445,9 @@ impl BaseDocument {
             }
         }
 
-        // Color-scheme changes affect values that are resolved at cascade time
-        // (`light-dark()`, system colors) without necessarily flipping any
-        // media query result, so conservatively recascade the whole tree.
-        if changes.contains(DeviceChanges::COLOR_SCHEME) {
+        // Color scheme and safe-area values can affect the cascade without
+        // changing any media query result.
+        if changes.intersects(DeviceChanges::COLOR_SCHEME | DeviceChanges::SAFE_AREA) {
             if let Some(root_id) = self.try_root_element().map(|el| el.id) {
                 self.nodes[root_id].set_restyle_hint(RestyleHint::recascade_subtree());
             }
@@ -2364,6 +2482,7 @@ impl BaseDocument {
         let old_device = self.stylist.device();
         let viewport_size_changed = old_device.au_viewport_size() != device.au_viewport_size();
         let styles_use_viewport_units = old_device.used_viewport_size();
+        device.inherit_viewport_size_usage(old_device);
 
         let origins = {
             let guard = &self.guard;
@@ -2400,6 +2519,50 @@ impl BaseDocument {
         }
     }
 
+    /// Desktop number controls reveal the buttons on hover or focus. On
+    /// devices without hover, the buttons are available before the first tap.
+    pub fn number_stepper_visible(&self, node: &Node) -> bool {
+        use style::servo::media_features::PointerCapabilities;
+        node.is_hovered()
+            || node.is_focussed()
+            || !self
+                .stylist
+                .device()
+                .primary_pointer_capabilities()
+                .contains(PointerCapabilities::HOVER)
+    }
+
+    /// Signed step for a point in either half of a number input's painted control.
+    pub fn number_stepper_part(&self, hit: &HitResult) -> Option<(NodeId, i32)> {
+        let node = self.get_node(hit.node_id)?;
+        let rect = node.number_stepper_rect()?;
+        let point = kurbo::Point::new(f64::from(hit.x), f64::from(hit.y));
+        rect.contains(point)
+            .then(|| (node.id, if point.y < rect.center().y { 1 } else { -1 }))
+    }
+
+    pub fn set_number_stepper_hover(&mut self, part: Option<(NodeId, i32)>) -> bool {
+        if self.hovered_number_stepper == part {
+            return false;
+        }
+        self.hovered_number_stepper = part;
+        self.shell_provider.request_redraw();
+        true
+    }
+
+    /// The hovered direction and whether that same direction is held down.
+    pub fn number_stepper_feedback(&self, id: NodeId) -> Option<(i32, bool)> {
+        let hovered = self.hovered_number_stepper.filter(|&(node, _)| node == id)?;
+        Some((hovered.1, self.pressed_number_stepper == Some(hovered)))
+    }
+
+    /// Resolve the element's used scheme using the same device as CSS system colors.
+    pub fn style_uses_dark_color_scheme(&self, style: &style::properties::ComputedValues) -> bool {
+        self.stylist
+            .device()
+            .is_dark_color_scheme(style.get_inherited_ui().color_scheme.bits)
+    }
+
     pub fn stylist_device(&mut self) -> &Device {
         self.flush_pending_device_changes();
         self.stylist.device()
@@ -2423,6 +2586,10 @@ impl BaseDocument {
         let style = node.primary_styles()?;
         let user_select = style.clone_user_select();
         let keyword = style.clone_cursor().keyword;
+
+        if self.number_stepper_feedback(node_id).is_some() && node.number_stepper_rect().is_some() {
+            return Some(CursorIcon::Pointer);
+        }
 
         // Return cursor from style if it is non-auto
         if keyword != CursorKind::Auto {
@@ -2560,6 +2727,29 @@ impl BaseDocument {
         rect: BoundingRect,
         ancestor: Option<NodeId>,
     ) -> BoundingRect {
+        let transform = self.client_transform(node_id, ancestor);
+        let bounds = transform.transform_rect_bbox(kurbo::Rect::new(
+            rect.x,
+            rect.y,
+            rect.x + rect.width,
+            rect.y + rect.height,
+        ));
+        let origin = ancestor.map_or((0.0, 0.0), |ancestor| {
+            let (position, layout) = self.physical_unrounded_geometry(ancestor);
+            (
+                f64::from(position.x + layout.border.left) - self.viewport_scroll().x,
+                f64::from(position.y + layout.border.top) - self.viewport_scroll().y,
+            )
+        });
+        BoundingRect {
+            x: bounds.x0 - origin.0,
+            y: bounds.y0 - origin.1,
+            width: bounds.width(),
+            height: bounds.height(),
+        }
+    }
+
+    fn client_transform(&self, node_id: NodeId, ancestor: Option<NodeId>) -> kurbo::Affine {
         let mut transform = kurbo::Affine::IDENTITY;
         let mut current = Some(node_id);
         let scale = self.viewport().scale_f64();
@@ -2583,25 +2773,21 @@ impl BaseDocument {
                 .or(node.parent)
                 .or(node.shadow_host_id());
         }
-        let bounds = transform.transform_rect_bbox(kurbo::Rect::new(
-            rect.x,
-            rect.y,
-            rect.x + rect.width,
-            rect.y + rect.height,
-        ));
-        let origin = ancestor.map_or((0.0, 0.0), |ancestor| {
-            let (position, layout) = self.physical_unrounded_geometry(ancestor);
-            (
-                f64::from(position.x + layout.border.left) - self.viewport_scroll().x,
-                f64::from(position.y + layout.border.top) - self.viewport_scroll().y,
-            )
-        });
-        BoundingRect {
-            x: bounds.x0 - origin.0,
-            y: bounds.y0 - origin.1,
-            width: bounds.width(),
-            height: bounds.height(),
+        transform
+    }
+
+    /// Project a viewport CSS point into an element's untransformed border box.
+    pub fn viewport_to_local_point(&self, id: NodeId, x: f64, y: f64) -> Option<kurbo::Point> {
+        if !self.get_node(id)?.has_boxes() {
+            return None;
         }
+        let (position, _) = self.physical_unrounded_geometry(id);
+        let origin = kurbo::Point::new(
+            f64::from(position.x) - self.viewport_scroll().x,
+            f64::from(position.y) - self.viewport_scroll().y,
+        );
+        let local = self.client_transform(id, None).inverse() * kurbo::Point::new(x, y);
+        local.is_finite().then_some((local - origin).to_point())
     }
 
     /// CSSOM View's `offsetLeft`/`offsetTop`/`offsetWidth`/`offsetHeight` as a single rect:
@@ -3863,6 +4049,113 @@ mod font_face_override_tests {
             resolved_name, ALIAS,
             "registered family should report the CSS-declared name, \
              not the font file's internal `name` table entry",
+        );
+    }
+}
+
+#[cfg(test)]
+mod slotmap_cleanup_tests {
+    use super::*;
+    use crate::qual_name;
+    use blitz_traits::shell::ColorScheme;
+
+    #[test]
+    fn removing_and_dropping_shadow_root_child_rebuilds_host_layout_children() {
+        let mut document = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(320, 200, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+
+        let root_id = document.root_node().id;
+        let (host_id, shadow_id, child_id) = {
+            let mut mutr = document.mutate();
+            let html = mutr.create_element(qual_name!("html", html), vec![]);
+            let body = mutr.create_element(qual_name!("body", html), vec![]);
+            let host = mutr.create_element(qual_name!("div", html), vec![]);
+            mutr.append_children(root_id, &[html]);
+            mutr.append_children(html, &[body]);
+            mutr.append_children(body, &[host]);
+            let shadow = mutr.attach_shadow(host).unwrap();
+            let child = mutr.create_element(qual_name!("div", html), vec![]);
+            mutr.set_style_property(child, "width", "100px");
+            mutr.set_style_property(child, "height", "40px");
+            mutr.append_children(shadow, &[child]);
+            (host, shadow, child)
+        };
+
+        document.resolve(0.0);
+        assert_eq!(
+            document.nodes[host_id].layout_children.borrow().as_deref(),
+            Some(&[child_id][..]),
+        );
+
+        // Detach child from the ShadowRoot, then drop it as GC would.
+        {
+            let mut mutr = document.mutate();
+            mutr.remove_node(child_id);
+            mutr.remove_and_drop_node(child_id);
+        }
+
+        // Next resolve must reconstruct the host's layout children without
+        // panicking on a stale SlotMap key.
+        document.resolve(16.0);
+        assert!(document.nodes[shadow_id].children.is_empty());
+        assert_eq!(
+            document.nodes[host_id].layout_children.borrow().as_deref(),
+            Some(&[][..]),
+        );
+    }
+
+    #[test]
+    fn remove_and_drop_all_children_damages_parent_and_prunes_hoisted_children() {
+        let mut document = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(320, 200, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+
+        let root_id = document.root_node().id;
+        let (html_id, container_id, fixed_id) = {
+            let mut mutr = document.mutate();
+            let html = mutr.create_element(qual_name!("html", html), vec![]);
+            let body = mutr.create_element(qual_name!("body", html), vec![]);
+            let container = mutr.create_element(qual_name!("div", html), vec![]);
+            let fixed = mutr.create_element(qual_name!("div", html), vec![]);
+            mutr.set_style_property(fixed, "position", "fixed");
+            mutr.set_style_property(fixed, "left", "10px");
+            mutr.set_style_property(fixed, "top", "10px");
+            mutr.set_style_property(fixed, "width", "50px");
+            mutr.set_style_property(fixed, "height", "50px");
+            mutr.append_children(root_id, &[html]);
+            mutr.append_children(html, &[body]);
+            mutr.append_children(body, &[container]);
+            mutr.append_children(container, &[fixed]);
+            (html, container, fixed)
+        };
+
+        document.resolve(0.0);
+        assert!(
+            document.nodes[html_id]
+                .hoisted_children
+                .borrow()
+                .contains(&fixed_id),
+        );
+
+        document.mutate().remove_and_drop_all_children(container_id);
+        assert!(
+            !document.nodes[html_id]
+                .hoisted_children
+                .borrow()
+                .contains(&fixed_id),
+            "dropping a hoisted node must immediately prune its containing block's hoisted_children",
+        );
+
+        document.resolve(16.0);
+        assert_eq!(
+            document.nodes[container_id]
+                .layout_children
+                .borrow()
+                .as_deref(),
+            Some(&[][..]),
         );
     }
 }

@@ -1,7 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
-import type { AddressInfo } from 'node:net';
+import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { BrowserFrameProgress } from '@forgeax/engine-app';
@@ -30,9 +29,10 @@ import {
   unattendedRootBrowser,
 } from './chromium-sandbox.js';
 import { pathExists } from './filesystem-path.js';
+import { openProjectViteServer, type ProjectViteServerHandle } from './host/project-server.js';
 import { observeBrowserStartup, type StartupUiState } from './host/startup-ui.js';
 import { createViteConfig, firstPackCatalogUrl, probePackCatalog } from './host.js';
-import { adoptProjectConfig, type DevKitHostBinding, hostBindingError } from './host-binding.js';
+import { type DevKitHostBinding, hostBindingError } from './host-binding.js';
 import { publicPageUrl } from './live-bridge-url.js';
 import { materializeViteDevPort } from './loopback.js';
 import { commandError, readProjectFacts } from './project.js';
@@ -47,13 +47,11 @@ import {
   type BrowserExecutionTarget,
 } from './tools/display-carrier.js';
 import type {
-  BootstrapRoot,
   BrowserCaptureOptions,
   CaptureBackend,
   CaptureBackendObserved,
   CommandError,
   CommandResult,
-  ProjectFacts,
 } from './types.js';
 
 interface VirtualDisplay {
@@ -566,102 +564,6 @@ export function executionTargetFor(
 }
 
 /** @internal Shared Vite project dev server helper for browser capture and preview hosts. */
-export interface ProjectViteServerHandle {
-  readonly server: ViteDevServer;
-  readonly port: number;
-  readonly url: string;
-  close(): Promise<void>;
-}
-
-export async function openProjectViteServer(
-  project: ProjectFacts,
-  options: {
-    readonly port?: number;
-    readonly host?: DevKitHostBinding;
-    readonly generatedRoot?: string;
-    readonly bootstrapRoot?: BootstrapRoot;
-    readonly viteCacheDir?: string;
-    readonly tempCachePrefix?: string;
-    readonly silent?: boolean;
-    readonly forceOptimizeDeps?: boolean;
-    readonly signal?: AbortSignal;
-    readonly abortLabel?: string;
-    readonly listen?: boolean;
-    readonly waitForCatalogTimeoutMs?: number;
-  } = {},
-): Promise<ProjectViteServerHandle> {
-  const abortLabel = options.abortLabel ?? 'Vite project server';
-  const checkAbort = (stage: string) => {
-    if (options.signal?.aborted) throw new Error(`${abortLabel} aborted ${stage}`);
-  };
-  checkAbort('before configuration');
-  const port = await materializeViteDevPort(options.port);
-  const config = await createViteConfig(project, 'serve', '/', {
-    ...(options.bootstrapRoot === undefined ? {} : { bootstrapRoot: options.bootstrapRoot }),
-    ...(options.host === undefined ? {} : { host: options.host }),
-    ...(options.generatedRoot === undefined ? {} : { generatedRoot: options.generatedRoot }),
-    ...(options.bootstrapRoot === undefined ? { server: { port, strictPort: true } } : {}),
-  });
-  let tempCacheDir: string | undefined;
-  const server = await adoptProjectConfig(config, async () => {
-    checkAbort('before server creation');
-    if (options.tempCachePrefix !== undefined)
-      tempCacheDir = await mkdtemp(join(project.root, '.forgeax', options.tempCachePrefix));
-    try {
-      checkAbort('before server creation');
-      const { createServer } = await import('vite');
-      const cacheDir = tempCacheDir ?? options.viteCacheDir;
-      return await createServer({
-        ...config,
-        ...(cacheDir === undefined ? {} : { cacheDir }),
-        ...(options.silent ? { logLevel: 'silent' as const } : {}),
-        ...(options.forceOptimizeDeps
-          ? { optimizeDeps: { ...config.optimizeDeps, force: true } }
-          : {}),
-        ...(options.bootstrapRoot === undefined
-          ? {}
-          : { server: { ...config.server, host: '127.0.0.1', port, strictPort: true } }),
-      });
-    } catch (cause) {
-      if (tempCacheDir !== undefined) await rm(tempCacheDir, { recursive: true, force: true });
-      throw cause;
-    }
-  });
-  const close = async () => {
-    try {
-      await server.close().catch(() => undefined);
-    } finally {
-      if (tempCacheDir !== undefined) await rm(tempCacheDir, { recursive: true, force: true });
-    }
-  };
-  if (options.signal?.aborted) {
-    await close();
-    throw new Error(`${abortLabel} aborted before server listen`);
-  }
-  let boundPort = port;
-  let url = `http://127.0.0.1:${port}/`;
-  if (options.listen !== false) {
-    try {
-      await server.listen(options.bootstrapRoot === undefined ? port : undefined);
-      const address = server.httpServer?.address() as AddressInfo | null | undefined;
-      if (options.bootstrapRoot !== undefined) {
-        if (address === null || address === undefined || typeof address === 'string')
-          throw new Error('Vite Browser Host did not expose a loopback TCP address');
-        boundPort = address.port;
-        url = `http://127.0.0.1:${boundPort}/`;
-      } else {
-        url = server.resolvedUrls?.local?.[0] ?? url;
-      }
-      if (options.waitForCatalogTimeoutMs !== undefined)
-        await waitForCaptureCatalog(server, boundPort, project.id, options.waitForCatalogTimeoutMs);
-    } catch (cause) {
-      await close();
-      throw cause;
-    }
-  }
-  return { server, port: boundPort, url, close };
-}
-
 /** @internal Shared carrier validation + acquisition for capture and browser preview hosts. */
 export async function acquireRequiredBrowserCarrier(
   options: Pick<BrowserCaptureOpenOptions, 'carrier' | 'carrierRun' | 'carrierGeneration'>,
@@ -1878,12 +1780,13 @@ function maybeOpenProjectViteServer(
   if (cfg.target.kind !== 'project' || options.serverUrl !== undefined)
     return Promise.resolve(undefined);
   if (port === undefined) throw new Error('project capture did not reserve a port');
-  return openProjectViteServer(cfg.facts, {
+  return openProjectViteServer(createViteConfig, cfg.facts, {
     port,
     ...(options.host === undefined ? {} : { host: options.host }),
     ...(options.generatedRoot === undefined ? {} : { generatedRoot: options.generatedRoot }),
     ...(options.viteCacheDir === undefined ? {} : { viteCacheDir: options.viteCacheDir }),
-    waitForCatalogTimeoutMs: cfg.startupTimeoutMs,
+    afterListen: (server, port) =>
+      waitForCaptureCatalog(server, port, cfg.facts.id, cfg.startupTimeoutMs),
   });
 }
 

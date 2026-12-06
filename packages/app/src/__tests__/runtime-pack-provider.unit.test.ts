@@ -11,9 +11,9 @@ import { type Context, inspectPluginFiber, type PluginPrograms } from '@forgeax/
 import { encodeBase64, ok } from '@forgeax/engine-types';
 import { expect, it, vi } from 'vitest';
 import { defined } from '../../../assets-runtime/src/__tests__/assert-defined';
-import { createAssetRuntimeAssembly } from '../assets-runtime-assembly.js';
+import { createAssetRuntimeAssembly } from '../asset-runtime-catalog';
 import { activateExecutionRoot } from '../execution/bootstrap-entry.js';
-import { assetRegistryPlugin } from '../internal/engine-profile-common.js';
+import { assetRegistryPlugin } from '../internal/engine-profile';
 import { assembleRuntimePacks } from '../runtime-packs.js';
 import {
   provideRuntimePackTestResources,

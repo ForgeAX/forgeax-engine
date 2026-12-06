@@ -210,15 +210,3 @@ export function distanceBoxBandLimit(
     threshold = add(exact(band), exact(bound))[1];
   return Number.isFinite(threshold) ? threshold : null;
 }
-
-/** False is unproved, never a geometry hit or an empty-space decision. */
-export function distanceBoxOutsideBand(
-  center: FieldVec3,
-  box: { readonly min: FieldVec3; readonly max: FieldVec3 },
-  nearest: TriangleDistanceInterval,
-  band: number,
-): boolean {
-  if (!(nearest.lower >= 0) || !(nearest.upper >= nearest.lower)) return false;
-  const limit = distanceBoxBandLimit(center, box, band);
-  return limit !== null && nearest.lower >= limit;
-}

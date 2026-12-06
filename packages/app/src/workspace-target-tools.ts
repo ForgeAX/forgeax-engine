@@ -14,11 +14,11 @@ import {
   isViewportOutputMode,
   readEditorAssistance,
 } from '@forgeax/engine-render';
-import { ChildOf, Name } from '@forgeax/engine-scene';
 import { readBrowserFrameSubmitted } from './browser-frame-signal';
 import type { GameProjectionValue, GameReadDef } from './game-context';
 import { projectComponentIntrospection } from './internal/component-introspection';
 import type { AppObservation } from './observation';
+import { observationEntityName, observationEntityParent } from './observation-entity';
 import type { App } from './types';
 import { EngineWorkspaceError, requireWorkspaceCapability } from './workspace';
 import { inspectWorkspaceAssetReferences } from './workspace-asset-references';
@@ -81,14 +81,12 @@ function createObservationInspection(
   targetId: string,
   registry?: () => AssetRegistry | undefined,
 ) {
-  const identity = (entity: EntityHandle) => {
-    const name = world.get(entity, Name);
-    return {
-      entity,
-      entityId: `${targetId}:${world.identity}:${entity}`,
-      name: name.ok ? name.value.value : null,
-    };
-  };
+  const reference = (entity: EntityHandle) => `${targetId}:${world.identity}:${entity}`;
+  const identity = (entity: EntityHandle) => ({
+    entity,
+    entityId: reference(entity),
+    name: observationEntityName(world, entity) ?? null,
+  });
   return {
     tree({
       offset = 0,
@@ -134,17 +132,14 @@ function createObservationInspection(
             break pages;
           }
           const entity = row.entity as EntityHandle;
-          const parent = world.get(entity, ChildOf);
+          const parent = observationEntityParent(world, entity);
           nodes.push({
             ...identity(entity),
             componentNames: world
               .componentsOf(entity)
               .unwrap()
               .map((c) => c.name),
-            parentId:
-              parent.ok && parent.value.parent !== null
-                ? `${targetId}:${world.identity}:${parent.value.parent}`
-                : null,
+            parentId: parent === undefined ? null : reference(parent),
           });
         }
       }
@@ -319,6 +314,24 @@ export interface EngineWorkspaceTargetTools {
     mode(): 'player' | 'observer';
     set(input: { mode: 'player' | 'observer'; connectionId?: string }): unknown;
     revoke(connectionId: string): void;
+  };
+}
+
+type PickRequest = Parameters<NonNullable<EngineWorkspaceTargetTools['pick']>>[0];
+
+/** Only GPU picking needs the request signal for its pending frame sample. */
+export function workspacePickRequest(
+  { x, y, granularity, frameId, deviceGeneration, viewIdentity }: PickRequest,
+  signal: AbortSignal,
+): PickRequest {
+  return {
+    x,
+    y,
+    ...(granularity === undefined ? {} : { granularity }),
+    ...(frameId === undefined ? {} : { frameId }),
+    ...(deviceGeneration === undefined ? {} : { deviceGeneration }),
+    ...(viewIdentity === undefined ? {} : { viewIdentity }),
+    ...(granularity === 'visible-entity' ? { signal } : {}),
   };
 }
 

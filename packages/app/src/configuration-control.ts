@@ -1,12 +1,13 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { EngineConfigurationError, resolveEngineStartup } from './configuration';
-import { ownConfigurationData } from './configuration-data';
-import type {
-  EngineConfigurationDefinition,
-  EngineConfigurationStore,
-  EngineStartupPlan,
-  QualitySelection,
-} from './configuration-types';
+import {
+  type EngineConfigurationDefinition,
+  EngineConfigurationError,
+  type EngineConfigurationStore,
+  type EngineStartupPlan,
+  ownConfigurationData,
+  type QualitySelection,
+  resolveEngineStartup,
+} from './configuration-core';
 
 export interface EngineConfigurationInspection {
   readonly requested: EngineStartupPlan;

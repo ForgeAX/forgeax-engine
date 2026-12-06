@@ -57,6 +57,7 @@ export function createNativeWindow(options: NativeWindowOptions): Result<NativeW
         width: options.width,
         height: options.height,
         ...(options.presentMode === undefined ? {} : { presentMode: options.presentMode }),
+        ...(options.fullscreen ? { fullscreen: true } : {}),
       }),
     );
     return ok(bindNativeWindow(native));

@@ -196,7 +196,7 @@ async function host(
       },
       createRhiCapture: (recorder: unknown) => recorder,
       createRhiInstrumentation: () => instrument,
-      constructRuntimeRendererHost: async (_canvas: unknown, options: RendererOptions) => {
+      createKernelCompatRenderer: async (_canvas: unknown, options: RendererOptions) => {
         graphicsOptions.push(options);
         if (rhiDebug) {
           expect(options.rhi).toBe(backend);

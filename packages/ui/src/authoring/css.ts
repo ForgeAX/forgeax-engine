@@ -6,7 +6,7 @@ import {
   parse as parseCssTree,
   walk,
 } from 'css-tree/dist/csstree.esm';
-import type { UiBrowserExtension } from '../browser-extensions.js';
+import type { UiBrowserExtension } from '../asset.js';
 import { sourceRange, type UiAuthoringParse } from './diagnostics.js';
 import {
   authoringUrlCategory,

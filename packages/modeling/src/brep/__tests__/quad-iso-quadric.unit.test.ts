@@ -11,8 +11,8 @@ import {
   sphereBore,
   torusBore,
 } from '../../../examples/qf-curved-baseline/shapes';
-import { faceLoops } from '../faces';
 import { quadrangulate } from '../quad';
+import { faceLoops } from './support';
 
 const SIZE = 0.25;
 

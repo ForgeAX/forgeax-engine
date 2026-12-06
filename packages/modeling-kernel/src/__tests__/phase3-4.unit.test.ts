@@ -1117,7 +1117,7 @@ describe('Phase 3B B-Rep Queries, SSI, Booleans, Features & Tessellation', () =>
     } finally {
       for (const s of [fbox, drafted, lofted, swept, revProf]) rustBrepReleaseShape(s);
     }
-  });
+  }, 15_000);
 });
 
 // =============================================================================

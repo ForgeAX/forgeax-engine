@@ -1,0 +1,18 @@
+# iOS arm64 V8 13.6 Monolith GN args (--jitless W^X compliant, staticlib)
+target_os = "ios"
+target_cpu = "arm64"
+ios_enable_code_signing = false
+is_debug = false
+is_official_build = true
+is_component_build = false
+v8_monolithic = true
+v8_use_external_startup_data = false
+use_custom_libcxx = false
+v8_enable_pointer_compression = false
+v8_enable_sandbox = false
+v8_enable_maglev = false
+v8_enable_webassembly = false
+v8_enable_i18n_support = false
+v8_enable_gdbjit = false
+symbol_level = 0
+treat_warnings_as_errors = false

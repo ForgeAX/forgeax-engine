@@ -7,12 +7,10 @@ import {
   opsRegressions,
   opsReport,
 } from '../../../bench/brep-ops';
-import { ShapeAssembler } from '../assembler';
-import { box, extrude } from '../build';
+import { box, cylinder, extrude } from '../build';
 import { curvePoint, curveTangent, pcurvePoint } from '../curves';
-import { integrate } from '../faces';
+import { measure } from '../measure';
 import { countOps, OP_KINDS, tally } from '../ops';
-import { ringDefect } from '../profile';
 import { structureIssues } from '../structure';
 import { makeFrame, surfaceDerivatives, surfaceNormal, surfacePoint } from '../surfaces';
 import { tessellate } from '../tessellate';
@@ -111,11 +109,9 @@ describe('brep operation counts (B-perf)', () => {
     expect(counts(() => curvePoint(line, 0))).toMatchObject({ curveEvals: 1, surfaceEvals: 0 });
     expect(counts(() => curveTangent(line, 0)).curveEvals).toBe(1);
     expect(counts(() => pcurvePoint(pline, 0)).curveEvals).toBe(1);
-    // pi / 4 pieces: a span of pi is four pieces of eight points; Infinity makes one piece however long.
-    expect(counts(() => integrate(() => 1, 0, Math.PI)).quadratureEvals).toBe(32);
-    expect(counts(() => integrate(() => 1, 0, 100, Number.POSITIVE_INFINITY)).quadratureEvals).toBe(
-      8,
-    );
+    const cyl = cylinder({ radius: 1, height: 2 });
+    if (!cyl.ok) throw new Error('cylinder');
+    expect(counts(() => measure(cyl.value)).quadratureEvals).toBeGreaterThan(0);
     const square = [
       [0, 0],
       [4, 0],
@@ -128,20 +124,23 @@ describe('brep operation counts (B-perf)', () => {
       [2, 2],
       [2, 1],
     ] as [number, number][];
-    const one = counts(() => ringDefect([square], 1e-9, 'x'));
-    expect(one).toMatchObject({ segmentPairs: 6, segmentGaps: 0 });
-    const strip = [
+    const one = counts(() => extrude({ profile: square, depth: 1 }));
+    expect(one.segmentPairs).toBeGreaterThanOrEqual(6);
+    expect(one.segmentGaps).toBe(0);
+    const crossing = [
       [0, 0],
       [4, 0],
-      [5, 0.4],
-      [1, 0.4],
+      [4, 4],
+      [2, -1],
     ] as [number, number][];
-    // Edges 0 and 2 are 0.4 apart, within the 0.5 tolerance, and every edge is longer than it: the second pair finds the defect and ends the scan, so only the two pairs that ran are counted (not the three the full scan would visit).
-    expect(counts(() => ringDefect([strip], 0.5, 'x'))).toMatchObject({
+    // Edges 0 and 2 cross: the second pair finds the defect and ends the scan before visiting the remaining pairs.
+    expect(counts(() => extrude({ profile: crossing, depth: 1 }))).toMatchObject({
       segmentPairs: 2,
       segmentGaps: 1,
     });
-    expect(counts(() => ringDefect([square, hole], 1e-9, 'x')).segmentPairs).toBe(28);
+    expect(
+      counts(() => extrude({ profile: square, holes: [hole], depth: 1 })).segmentPairs,
+    ).toBeGreaterThanOrEqual(28);
     const notch = [
       [0, 0],
       [8, 0],
@@ -160,26 +159,14 @@ describe('brep operation counts (B-perf)', () => {
   });
 
   it('assembler welds and finite-value scans are counted where they run', () => {
-    const made = ShapeAssembler.create(1);
-    if (!made.ok) throw new Error('assembler');
-    const asm = made.value;
-    expect(countOps(() => asm.vertex([0, 0, 0])).counts).toMatchObject({
-      vertexCalls: 1,
-      vertexProbes: 0,
-    });
-    expect(countOps(() => asm.vertex([0, 0, 0])).counts).toMatchObject({
-      vertexCalls: 1,
-      vertexProbes: 1,
-    });
-    expect(countOps(() => asm.vertex([1, 0, 0])).counts).toMatchObject({
-      vertexCalls: 1,
-      vertexProbes: 0,
-    });
-    const cube = box({ size: [1, 1, 1] });
-    if (!cube.ok) throw new Error('box');
+    const built = countOps(() => box({ size: [1, 1, 1] }));
+    if (!built.value.ok) throw new Error('box');
+    expect(built.counts.vertexCalls).toBeGreaterThan(0);
+    expect(built.counts.vertexProbes).toBeGreaterThan(0);
     const scan = (n: number) =>
       countOps(() => {
-        for (let i = 0; i < n; i++) structureIssues(cube.value);
+        for (let i = 0; i < n; i++)
+          structureIssues(built.value.ok ? built.value.value : (null as never));
       }).counts.finiteChecks;
     expect(scan(1)).toBeGreaterThan(50);
     expect(scan(3)).toBe(3 * scan(1));

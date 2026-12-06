@@ -1,0 +1,6 @@
+dist/
+native/
+dist-mobile/
+rust/target/
+v8-host/build/
+v8-host/out/

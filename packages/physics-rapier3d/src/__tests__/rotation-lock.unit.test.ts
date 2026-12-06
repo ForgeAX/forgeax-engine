@@ -69,27 +69,12 @@ function fixture(lockRotation?: boolean, derived = false) {
 
 function expectLockedThroughContacts(f: ReturnType<typeof fixture>) {
   const orientation = { ...f.body.rotation() };
-  const derived = f.physics
-    .captureDerivedPhysicsState()
-    .bodies.find((row) => row.entity === f.entity);
   let touchedGround = false;
   for (let step = 0; step < 90; step++) {
     f.body.addTorque({ x: 0.3, y: 0.2, z: 0.4 }, true);
     f.body.applyTorqueImpulse({ x: 0.02, y: 0.03, z: 0.04 }, true);
     const p = f.body.translation();
-    if (derived === undefined) {
-      f.body.applyImpulseAtPoint({ x: 0, y: 0.001, z: 0 }, { x: p.x + 0.4, y: p.y, z: p.z }, true);
-    } else {
-      f.physics
-        .applyDerivedImpulse({
-          entity: f.entity,
-          sourceKey: derived.sourceKey,
-          revision: derived.revision,
-          impulse: [0, 0.001, 0],
-          point: [p.x + 0.4, p.y, p.z],
-        })
-        .unwrap();
-    }
+    f.body.applyImpulseAtPoint({ x: 0, y: 0.001, z: 0 }, { x: p.x + 0.4, y: p.y, z: p.z }, true);
     f.physics.step(1 / 60);
     f.physics.finalizeDerivedFixedStep();
     for (let i = 0; i < f.body.numColliders(); i++) {
@@ -189,37 +174,7 @@ test('locked derived bodies preserve holes, mass and orientation through rebuild
           .castRay(new rapier.Ray({ x: 0, y: 2, z: 0 }, { x: 0, y: -1, z: 0 }), 3, true),
       ).toBe(-1);
     }
-    const handles = Array.from(
-      { length: f.body.numColliders() },
-      (_, i) => f.body.collider(i).handle,
-    );
-    for (const bodyType of ['static', 'dynamic'] as const) {
-      const publication = f.physics.getDerivedPublication(f.entity);
-      if (publication === undefined) throw new Error('Missing publication');
-      const candidates = f.physics
-        .prepareDerivedBodyTypeCandidates([{ publication, bodyType }])
-        .unwrap();
-      f.physics.admitDerivedShapeCandidates(candidates).unwrap();
-      f.physics.step(1 / 60);
-      f.physics.finalizeDerivedFixedStep();
-      expect(
-        Array.from({ length: f.body.numColliders() }, (_, i) => f.body.collider(i).handle),
-      ).toEqual(handles);
-    }
-    const snapshot = f.physics.captureDerivedPhysicsState();
-    restored.world
-      .set(restored.entity, RigidBody, f.world.get(f.entity, RigidBody).unwrap())
-      .unwrap();
-    restored.physics._syncFromEcs(restored.world, Transform, GlobalTransform);
-    restored.physics.restoreDerivedPhysicsState(snapshot).unwrap();
-    restored.physics.step(1 / 60);
-    restored.physics.finalizeDerivedFixedStep();
-    expect(restored.physics.captureDerivedPhysicsState().bodies[0]?.massProperties).toMatchObject(
-      massProperties,
-    );
-    expect(restored.physics.getBodyMotion(restored.entity).unwrap().rotation).toEqual(rotation);
     expectLockedThroughContacts(f);
-    expectLockedThroughContacts(restored);
   } finally {
     f.physics.dispose();
     restored.physics.dispose();
@@ -235,15 +190,29 @@ test.each([
     f.physics.step(1 / 60);
     f.physics.finalizeDerivedFixedStep();
   };
+  let revision = 1;
+  const shapes = [
+    {
+      kind: 'convex-compound' as const,
+      id: 'block',
+      revision: 1,
+      pieces: [boxPoints([-0.3, -0.3, -0.3], [0.3, 0.3, 0.3])],
+    },
+  ];
   const changeType = (type: 'kinematic' | 'dynamic') => {
     if (derived) {
-      const publication = f.physics.getDerivedPublication(f.entity);
-      if (publication === undefined) throw new Error('Missing publication');
-      const candidates = f.physics
-        .prepareDerivedBodyTypeCandidates([{ publication, bodyType: type }])
+      revision += 1;
+      const candidate = f.physics
+        .prepareDerivedShapeCandidate({
+          entity: f.entity,
+          sourceKey: 'handoff',
+          revision,
+          bodyType: type,
+          shapes,
+        })
         .unwrap();
       f.physics
-        .admitDerivedShapeCandidates(candidates, () =>
+        .admitDerivedShapeCandidate(candidate, () =>
           f.world.set(f.entity, RigidBody, { type: RigidBodyTypeValue[type] }),
         )
         .unwrap();

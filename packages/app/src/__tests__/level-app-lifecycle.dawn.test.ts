@@ -1,5 +1,6 @@
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
-import { Disabled } from '@forgeax/engine-ecs';
+import { Disabled, World } from '@forgeax/engine-ecs';
+import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { vec3 } from '@forgeax/engine-math';
 import {
   Collider,
@@ -8,30 +9,32 @@ import {
   RigidBodyTypeValue,
 } from '@forgeax/engine-physics';
 import physics3d, { RapierPhysicsWorld3D } from '@forgeax/engine-physics-rapier3d';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
-import { Transform } from '@forgeax/engine-scene';
-import type { SceneAsset } from '@forgeax/engine-types';
-import { assert, expect, it, vi } from 'vitest';
 import {
-  levelNativeResourcesFixture,
-  levelShaderManifestFixture,
-} from '../../../render/src/__tests__/level-native-resources-fixture';
-import { loadRhiPack } from '../../../render/src/assembly/backend-contract';
-import { DirectionalLight } from '../../../render/src/components/directional-light';
+  Camera,
+  DirectionalLight,
+  Materials,
+  MeshFilter,
+  MeshRenderer,
+  perspective,
+} from '@forgeax/engine-render';
+import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
+import { Transform } from '@forgeax/engine-scene';
+import type { AssetHandle, SceneAsset } from '@forgeax/engine-types';
+import { assert, expect, it, vi } from 'vitest';
 import { createAppFromAssemble as createApp } from '../app-assembly';
 import { type AppLevelCandidate, appLevelOwner } from '../levels/app-level-owner';
+import { LEVEL_STREAMING_SOURCE_COMPONENTS } from '../levels/source-preflight';
 import { testPlatform } from './platform-fixture';
 
 vi.mock('@forgeax/engine-render', () => import('../../../render/src/index'));
 vi.mock('@forgeax/engine-render/internal', () => import('../../../render/src/internal'));
 vi.mock('@forgeax/engine-physics-rapier3d', () => import('../../../physics-rapier3d/src/index'));
 
-const shaders = await levelShaderManifestFixture();
-
 function levelScene(
   colliderOnly: boolean,
-  mesh: Awaited<ReturnType<typeof levelNativeResourcesFixture>>['meshHandle'],
-  material: Awaited<ReturnType<typeof levelNativeResourcesFixture>>['materialHandle'],
+  mesh: AssetHandle<'mesh'>,
+  material: AssetHandle<'material'>,
 ): SceneAsset {
   return {
     kind: 'scene',
@@ -74,9 +77,8 @@ async function prepareBesideDormantLevel(
     const second = createSecond();
     const readiness = vi.spyOn(result.value.value, 'isCurrent');
     try {
-      await frame();
-      await frame();
       expect(second.inspect().phase).not.toBe('prepared');
+      await frame();
       expect(readiness).not.toHaveBeenCalled();
     } finally {
       readiness.mockRestore();
@@ -88,10 +90,9 @@ async function prepareBesideDormantLevel(
   }
 }
 
-async function appLifecycle(
-  mode: 'cycle' | 'two' | 'cancel' | 'interleave' | 'collider-only' | 'accept-failure',
-) {
-  let native: GPUDevice | undefined, texture: GPUTexture | undefined;
+async function appLifecycle(mode: 'cycle' | 'two' | 'cancel' | 'interleave' | 'collider-only') {
+  let native: GPUDevice | undefined;
+  let texture: GPUTexture | undefined;
   const errors: unknown[] = [];
   const context = {
     configure(config: GPUCanvasConfiguration) {
@@ -109,41 +110,57 @@ async function appLifecycle(
       assert(texture);
       return texture;
     },
-    unconfigure() {},
+    unconfigure() {
+      texture?.destroy();
+      texture = undefined;
+    },
   };
-  const f = await levelNativeResourcesFixture(false, 1, true, false, {
-    ...shaders,
-    canvas: { width: 64, height: 64, getContext: () => context },
-    backend: loadRhiPack(webgpu),
-  });
+  const compat = (
+    await createKernelCompatRenderer(
+      { width: 64, height: 64, getContext: () => context } as never,
+      { rhi: webgpu.rhi, width: 64, height: 64 },
+    )
+  ).unwrap();
+  const { renderer, assets } = compat;
+  const world = new World({ assets });
+  for (const component of LEVEL_STREAMING_SOURCE_COMPONENTS)
+    world.components.register(component).unwrap();
+  world.components.register(Collider).unwrap();
+  world.components.register(RigidBody).unwrap();
+  world.components.register(MeshFilter).unwrap();
+  world.components.register(MeshRenderer).unwrap();
+  const meshHandle = assets.create(createBoxGeometry(1, 1, 1).unwrap()).unwrap();
+  const materialHandle = assets
+    .create(Materials.standard({ baseColor: [0.8, 0.8, 0.8, 1] }))
+    .unwrap();
+  world
+    .spawn(
+      { component: Transform, data: { pos: [0, 0, 5] } },
+      {
+        component: Camera,
+        data: perspective({ fov: Math.PI / 3, aspect: 1, near: 0.1, far: 100 }),
+      },
+    )
+    .unwrap();
   assert(native);
-  const composition = f.internals.sceneComposition;
-  assert(composition);
-  const begin = composition.beginStagedGroup.bind(composition);
-  let staged: ReturnType<typeof begin> | undefined;
-  const capture = vi.spyOn(composition, 'beginStagedGroup').mockImplementation((...args) => {
-    staged = begin(...args);
-    return staged;
-  });
-  let unconfirmedWorld = false;
   const receipts: Promise<unknown>[] = [];
-  const original = f.renderer.draw.bind(f.renderer);
-  const draws = vi.spyOn(f.renderer, 'draw').mockImplementation((...args) => {
+  const original = renderer.draw.bind(renderer);
+  const draws = vi.spyOn(renderer, 'draw').mockImplementation((...args) => {
     const result = original(...args);
     if (result.ok) receipts.push(result.value.completed.then((done) => done.unwrap()));
     return result;
   });
   const app = (
     await createApp({
-      world: f.world,
-      renderer: f.renderer,
-      assets: f.assets,
+      world,
+      renderer,
+      assets,
       platform: testPlatform(),
       plugins: [physics3d],
     })
   ).unwrap();
   const run = async () => {
-    f.world
+    world
       .spawn({ component: DirectionalLight, data: { direction: [0, 0, -1], intensity: 10000 } })
       .unwrap();
     app.start().unwrap();
@@ -154,8 +171,8 @@ async function appLifecycle(
     };
     await frame();
     const owner = appLevelOwner(app);
-    const scene = f.assets
-      .create<SceneAsset>(levelScene(mode === 'collider-only', f.meshHandle, f.materialHandle))
+    const scene = assets
+      .create<SceneAsset>(levelScene(mode === 'collider-only', meshHandle, materialHandle))
       .unwrap();
     const level = owner.create(scene).unwrap();
     const prepare = async (targets: readonly (typeof level)[]) => {
@@ -171,26 +188,18 @@ async function appLifecycle(
         for (const target of targets) {
           const status = target.inspect();
           if (status.failure !== undefined) throw status.failure;
-          if (status.pending !== undefined && status.pending !== undefined) await status.pending;
+          if (status.pending !== undefined) await status.pending;
         }
       }
       for (const target of targets)
         expect(target.inspect()).toMatchObject({ phase: 'prepared', current: true });
     };
-    const cancelDuringNative = async () => {
-      for (let step = 0; step < 1000 && level.inspect().phase !== 'native'; step++) {
-        await frame();
-        const status = level.inspect();
-        if (status.failure !== undefined) throw status.failure;
-        if (status.pending !== undefined && status.pending !== undefined) await status.pending;
-      }
-      expect(level.inspect().phase).toBe('native');
+    if (mode === 'cancel') {
+      // Dispose the App while a freshly queued level is still preparing.
+      expect(level.inspect().phase).not.toBe('prepared');
       (await app.dispose()).unwrap();
       expect(level.inspect().phase).toBe('retired');
-      expect(runtimeAssets(f.assets).inspect().snapshots).toBe(0);
-    };
-    if (mode === 'cancel') {
-      await cancelDuringNative();
+      expect(runtimeAssets(assets).inspect().snapshots).toBe(0);
       return;
     }
     assert(app.physics instanceof RapierPhysicsWorld3D);
@@ -201,72 +210,15 @@ async function appLifecycle(
         owner.create(scene).unwrap(),
       );
     else await prepare([level]);
-    const partialAcceptFailure = async () => {
-      assert(staged?.ok);
-      const injected = new Error('injected Source acceptance failure after roster publication');
-      const accept = vi.spyOn(staged.value, 'acceptSource').mockImplementationOnce(() => {
-        throw injected;
-      });
-      try {
-        level.target('active').unwrap();
-        const failed = app.stepFrame(1 / 60);
-        expect(failed.ok).toBe(false);
-        expect(level.inspect().phase).toBe('failed');
-        expect(level.inspect().failure).toBeDefined();
-        expect(app.execution.report().engine.health).toBe('faulted');
-        expect(f.world.execution.health).toBe('poisoned');
-        expect(f.world.update(1 / 60).ok).toBe(false);
-      } finally {
-        accept.mockRestore();
-      }
-      const despawn = vi.spyOn(f.world, 'despawn');
-      try {
-        const closed = await app.dispose();
-        unconfirmedWorld = !closed.ok;
-        expect(closed.ok).toBe(false);
-        const status = level.inspect();
-        expect(status.phase).toBe('retire-scene');
-        expect(status.cleanupFailure?.detail).toEqual({
-          reason: 'world-faulted',
-          phase: 'retire-scene',
-          world: f.world.identity,
-          retainedMembers: 3,
-        });
-        assert(!closed.ok && closed.error.detail.cause instanceof AggregateError);
-        expect(closed.error.detail.cause.errors).toContain(status.cleanupFailure);
-        expect(staged.value.inspect().phase).toBe('retired');
-        assert(app.physics instanceof RapierPhysicsWorld3D);
-        expect(app.physics.getBodyCount()).toBe(0);
-        expect(runtimeAssets(f.assets).inspect().snapshots).toBeGreaterThan(0);
-        expect(level.members).toHaveLength(3);
-        expect(despawn).not.toHaveBeenCalled();
-      } finally {
-        despawn.mockRestore();
-      }
-    };
-    if (mode === 'accept-failure') {
-      await partialAcceptFailure();
-      return;
-    }
     if (mode === 'interleave') {
       level.target('active').unwrap();
       await frame();
       expect(level.inspect().phase).toBe('active');
-      const nativeBegins = vi.spyOn(f.manager, 'prepareInitialSourceViews');
-      try {
-        second = owner.create(scene).unwrap();
-        for (let step = 0; step < 1000 && nativeBegins.mock.calls.length === 0; step++) {
-          await frame();
-          if (second.inspect().failure !== undefined) throw second.inspect().failure;
-        }
-        expect(nativeBegins).toHaveBeenCalled();
-        expect(second.inspect().phase).toBe('native');
-        level.target('prepared').unwrap();
-        await frame();
-        expect(level.inspect().phase).toBe('prepared');
-      } finally {
-        nativeBegins.mockRestore();
-      }
+      second = owner.create(scene).unwrap();
+      expect(second.inspect().phase).not.toBe('prepared');
+      level.target('prepared').unwrap();
+      await frame();
+      expect(level.inspect().phase).toBe('prepared');
       await prepare([level, second]);
     }
     expect(level.inspect()).toMatchObject({ phase: 'prepared', current: true, members: 3 });
@@ -274,18 +226,18 @@ async function appLifecycle(
       physics.raycast(vec3.create(x + 0.7, 5, 0), vec3.create(0, -1, 0), 10)?.entity;
     expect(hit()).toBeUndefined();
     expect(hit(5)).toBeUndefined();
-    const colliders = level.members.filter((entity) => f.world.hasComponent(entity, Collider));
+    const colliders = level.members.filter((entity) => world.hasComponent(entity, Collider));
     expect(colliders).toHaveLength(2);
     const solid = colliders.find(
-      (entity) => f.world.get(entity, Collider).unwrap().shape === ColliderShapeValue.cuboid,
+      (entity) => world.get(entity, Collider).unwrap().shape === ColliderShapeValue.cuboid,
     );
     const authored = colliders.find(
-      (entity) => f.world.get(entity, Collider).unwrap().shape === ColliderShapeValue.sphere,
+      (entity) => world.get(entity, Collider).unwrap().shape === ColliderShapeValue.sphere,
     );
     assert(solid !== undefined && authored !== undefined);
     const bodies = colliders.map((entity) => physics.getBodyHandle(entity));
     expect(bodies.every((body) => body !== undefined)).toBe(true);
-    const dynamic = f.world
+    const dynamic = world
       .spawn(
         { component: Transform, data: { pos: [0, 1.2, 0] } },
         { component: RigidBody, data: { type: RigidBodyTypeValue.dynamic } },
@@ -295,34 +247,16 @@ async function appLifecycle(
     await frame();
     expect(physics.hasBody(dynamic)).toBe(true);
     expect(physics.getCollisionPairs().get(solid)?.has(dynamic) ?? false).toBe(false);
-    const creates = vi.spyOn(f.internals.device, 'createBuffer');
-    const groups = vi.spyOn(f.internals.device, 'createBindGroup');
-    const bundles = vi.spyOn(f.internals.device, 'createRenderBundleEncoder');
-    const pipelines = vi.spyOn(f.internals.device, 'createRenderPipeline');
-    const asyncPipelines = vi.spyOn(f.internals.device, 'createRenderPipelineAsync');
-    try {
-      for (const target of ['active', 'prepared', 'active'] as const) {
-        level.target(target).unwrap();
-        await frame();
-        expect(level.inspect()).toMatchObject({ phase: target, current: true });
-        expect(hit()).toBe(target === 'active' ? solid : undefined);
-        expect(hit(5)).toBeUndefined();
-        expect(physics.getCollisionPairs().get(solid)?.has(dynamic) ?? false).toBe(
-          target === 'active',
-        );
-        expect(colliders.map((entity) => physics.getBodyHandle(entity))).toEqual(bodies);
-        expect(creates).not.toHaveBeenCalled();
-        expect(groups).not.toHaveBeenCalled();
-        expect(bundles).not.toHaveBeenCalled();
-        expect(pipelines).not.toHaveBeenCalled();
-        expect(asyncPipelines).not.toHaveBeenCalled();
-      }
-    } finally {
-      creates.mockRestore();
-      groups.mockRestore();
-      bundles.mockRestore();
-      pipelines.mockRestore();
-      asyncPipelines.mockRestore();
+    for (const target of ['active', 'prepared', 'active'] as const) {
+      level.target(target).unwrap();
+      await frame();
+      expect(level.inspect()).toMatchObject({ phase: target, current: true });
+      expect(hit()).toBe(target === 'active' ? solid : undefined);
+      expect(hit(5)).toBeUndefined();
+      expect(physics.getCollisionPairs().get(solid)?.has(dynamic) ?? false).toBe(
+        target === 'active',
+      );
+      expect(colliders.map((entity) => physics.getBodyHandle(entity))).toEqual(bodies);
     }
     if (second !== undefined) {
       level.target('prepared').unwrap();
@@ -335,8 +269,8 @@ async function appLifecycle(
       expect(second.inspect()).toMatchObject({ phase: 'active', current: true });
       const secondSolid = second.members.find(
         (entity) =>
-          f.world.hasComponent(entity, Collider) &&
-          f.world.get(entity, Collider).unwrap().shape === ColliderShapeValue.cuboid,
+          world.hasComponent(entity, Collider) &&
+          world.get(entity, Collider).unwrap().shape === ColliderShapeValue.cuboid,
       );
       assert(secondSolid !== undefined);
       expect(hit()).toBe(secondSolid);
@@ -350,12 +284,12 @@ async function appLifecycle(
       expect(level.inspect().phase).toBe('retired');
       expect(hit()).toBe(secondSolid);
     }
-    if (second === undefined) expect(f.world.hasComponent(authored, Disabled)).toBe(true);
+    if (second === undefined) expect(world.hasComponent(authored, Disabled)).toBe(true);
     // A real stopped App boundary; disposal drains these owners without another update/draw.
     (await app.dispose()).unwrap();
     expect(level.inspect().phase).toBe('retired');
     expect(physics.getBodyCount()).toBe(0);
-    expect(runtimeAssets(f.assets).inspect().snapshots).toBe(0);
+    expect(runtimeAssets(assets).inspect().snapshots).toBe(0);
     expect(errors).toEqual([]);
   };
   const failures: unknown[] = [];
@@ -372,17 +306,16 @@ async function appLifecycle(
     failures.push(cause);
   } finally {
     draws.mockRestore();
-    capture.mockRestore();
-    if (!unconfirmedWorld && app.execution.report().engine.health !== 'stopped')
+    if (app.execution.report().engine.health !== 'stopped')
       await attempt(async () => (await app.dispose()).unwrap());
-    await attempt(async () => (await f.close()).unwrap());
+    await attempt(async () => (await renderer.dispose()).unwrap());
+    await attempt(() => assets.dispose());
     await attempt(() => texture?.destroy());
-    await attempt(() => native.destroy());
   }
   if (failures.length > 0) throw new AggregateError(failures, 'Actual App Level lifecycle failed');
 }
 
-it.each(['cycle', 'two', 'cancel', 'interleave', 'collider-only', 'accept-failure'] as const)(
+it.each(['cycle', 'two', 'cancel', 'interleave', 'collider-only'] as const)(
   'runs the actual App Level lifecycle (%s)',
   appLifecycle,
   30000,

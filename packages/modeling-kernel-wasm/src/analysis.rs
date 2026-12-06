@@ -6,6 +6,7 @@
 //! - `1`: domain/validation error (`rt.last_blob` holds structured `BevelError` JSON)
 //! - `< 0`: kernel/FFI error (invalid handle, invalid UTF-8, malformed binary payload)
 
+use crate::ffi::{BinReader, input_slice, json_f64, quote_json};
 use std::cell::RefCell;
 use std::fmt::Write as _;
 
@@ -39,22 +40,13 @@ use forgeax_modeling_kernel::uv::pack_full::{
 };
 use forgeax_modeling_kernel::uv::unwrap_full::UnwrapMethod;
 
-use crate::{kernel_status, read_i32_slice, RT};
+use crate::{kernel_status, RT};
 
 thread_local! {
-    static PART_SETS: RefCell<Arena<PartSet>> = RefCell::new(Arena::new());
+    pub(crate) static PART_SETS: RefCell<Arena<PartSet>> = RefCell::new(Arena::new());
 }
 
 // ---- Memory & Binary Packet Helpers -------------------------------------------------------
-
-#[inline]
-unsafe fn read_bytes<'a>(ptr: u32, len: u32) -> &'a [u8] {
-    if len == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(ptr as *const u8, len as usize)
-    }
-}
 
 fn read_utf8_slice<'a>(bytes: &'a [u8], field: &'static str) -> Result<&'a str, KernelError> {
     std::str::from_utf8(bytes).map_err(|_| KernelError::invalid_value(field, "invalid UTF-8"))
@@ -62,89 +54,6 @@ fn read_utf8_slice<'a>(bytes: &'a [u8], field: &'static str) -> Result<&'a str, 
 
 fn malformed(field: &'static str) -> KernelError {
     KernelError::invalid_value(field, "malformed binary payload")
-}
-
-struct BinReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> BinReader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
-        let end = self.pos.checked_add(len)?;
-        if end > self.buf.len() {
-            return None;
-        }
-        let slice = &self.buf[self.pos..end];
-        self.pos = end;
-        Some(slice)
-    }
-
-    fn u8(&mut self) -> Option<u8> {
-        Some(self.take(1)?[0])
-    }
-
-    fn u32(&mut self) -> Option<u32> {
-        let b = self.take(4)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn f64(&mut self) -> Option<f64> {
-        let b = self.take(8)?;
-        Some(f64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    }
-
-    fn affine(&mut self) -> Option<Affine> {
-        let mut out = [0.0f64; 12];
-        for slot in &mut out {
-            *slot = self.f64()?;
-        }
-        Some(out)
-    }
-
-    fn f64_vec(&mut self, count: usize) -> Option<Vec<f64>> {
-        let byte_len = count.checked_mul(8)?;
-        let raw = self.take(byte_len)?;
-        let mut out = Vec::with_capacity(count);
-        for chunk in raw.chunks_exact(8) {
-            out.push(f64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]));
-        }
-        Some(out)
-    }
-
-    fn u32_vec(&mut self, count: usize) -> Option<Vec<u32>> {
-        let byte_len = count.checked_mul(4)?;
-        let raw = self.take(byte_len)?;
-        let mut out = Vec::with_capacity(count);
-        for chunk in raw.chunks_exact(4) {
-            out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-        Some(out)
-    }
-
-    fn i32_vec(&mut self, count: usize) -> Option<Vec<i32>> {
-        let byte_len = count.checked_mul(4)?;
-        let raw = self.take(byte_len)?;
-        let mut out = Vec::with_capacity(count);
-        for chunk in raw.chunks_exact(4) {
-            out.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-        Some(out)
-    }
-
-    fn str_owned(&mut self) -> Option<String> {
-        let len = self.u32()? as usize;
-        let bytes = self.take(len)?;
-        std::str::from_utf8(bytes).ok().map(str::to_string)
-    }
 }
 
 // ---- Minimal Zero-Dependency JSON Parser & Formatter --------------------------------------
@@ -428,42 +337,6 @@ fn parse_json(input: &str) -> Result<JsonVal, String> {
     Ok(val)
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn json_f64(v: f64) -> String {
-    if v.is_finite() {
-        format!("{v}")
-    } else if v.is_infinite() {
-        if v.is_sign_positive() {
-            "\"Infinity\"".to_string()
-        } else {
-            "\"-Infinity\"".to_string()
-        }
-    } else {
-        "\"NaN\"".to_string()
-    }
-}
-
 fn fmt_vec3(v: [f64; 3]) -> String {
     format!("[{},{},{}]", json_f64(v[0]), json_f64(v[1]), json_f64(v[2]))
 }
@@ -482,13 +355,13 @@ fn fmt_i32_array(vals: &[i32]) -> String {
 
 fn serialize_bevel_err(be: &BevelError) -> Vec<u8> {
     let hint = match &be.hint {
-        Some(h) => json_escape(h),
+        Some(h) => quote_json(h),
         None => "null".to_string(),
     };
-    let msg = json_escape(&be.message);
+    let msg = quote_json(&be.message);
     format!(
         "{{\"code\":{},\"message\":{},\"expected\":{},\"detail\":{},\"hint\":{}}}",
-        json_escape(be.code),
+        quote_json(be.code),
         msg,
         msg,
         be.detail_json,
@@ -672,11 +545,11 @@ fn contact_validation_status_str(s: ContactValidationStatus) -> &'static str {
 fn serialize_pair_result(p: &PairInterferenceResult) -> String {
     let mut out = format!(
         "{{\"parts\":[{},{}],\"status\":{},\"reason\":{},\"basis\":{},\"depth\":{},\"reach\":{},\"triangles\":{},\"faces\":[{},{}],\"at\":{}",
-        json_escape(&p.parts[0]),
-        json_escape(&p.parts[1]),
-        json_escape(status_str(p.status)),
-        json_escape(reason_str(p.reason)),
-        json_escape(basis_str(p.basis)),
+        quote_json(&p.parts[0]),
+        quote_json(&p.parts[1]),
+        quote_json(status_str(p.status)),
+        quote_json(reason_str(p.reason)),
+        quote_json(basis_str(p.basis)),
         json_f64(p.depth),
         json_f64(p.reach),
         p.triangles,
@@ -695,8 +568,8 @@ fn serialize_pair_result(p: &PairInterferenceResult) -> String {
 fn serialize_fit_check(f: &FitCheck) -> String {
     format!(
         "{{\"parts\":[{},{}],\"gap\":[{},{}],\"min\":{},\"max\":{},\"pass\":{}}}",
-        json_escape(&f.parts[0]),
-        json_escape(&f.parts[1]),
+        quote_json(&f.parts[0]),
+        quote_json(&f.parts[1]),
         json_f64(f.gap[0]),
         json_f64(f.gap[1]),
         json_f64(f.min),
@@ -754,9 +627,9 @@ fn serialize_closest_pair(res: Option<ClosestPairResult>) -> String {
 fn serialize_contact_entry(e: &ContactValidationEntry) -> String {
     let mut out = format!(
         "{{\"parts\":[{},{}],\"status\":{},\"depth\":{},\"tolerance\":{}",
-        json_escape(&e.parts[0]),
-        json_escape(&e.parts[1]),
-        json_escape(contact_validation_status_str(e.status)),
+        quote_json(&e.parts[0]),
+        quote_json(&e.parts[1]),
+        quote_json(contact_validation_status_str(e.status)),
         json_f64(e.depth),
         json_f64(e.tolerance),
     );
@@ -938,7 +811,7 @@ fn parse_pack_params(val: &JsonVal, resolution: usize, padding: usize) -> Result
         Some(other) => {
             return Err(lp_invalid(
                 "pack.method is 'skyline' or 'raster'",
-                format!("{{\"method\":{}}}", json_escape(other)),
+                format!("{{\"method\":{}}}", quote_json(other)),
             ));
         }
     };
@@ -968,7 +841,7 @@ fn parse_pack_params(val: &JsonVal, resolution: usize, padding: usize) -> Result
         Some(other) => {
             return Err(lp_invalid(
                 "pack.orient is 'minimal', 'straight', or 'worldUp'",
-                format!("{{\"orient\":{}}}", json_escape(other)),
+                format!("{{\"orient\":{}}}", quote_json(other)),
             ));
         }
     };
@@ -993,7 +866,7 @@ fn parse_pack_params(val: &JsonVal, resolution: usize, padding: usize) -> Result
         Some(other) => {
             return Err(lp_invalid(
                 "pack.fill is 'proportional' or 'tight'",
-                format!("{{\"fill\":{}}}", json_escape(other)),
+                format!("{{\"fill\":{}}}", quote_json(other)),
             ));
         }
     };
@@ -1016,7 +889,7 @@ fn parse_pack_params(val: &JsonVal, resolution: usize, padding: usize) -> Result
                 Some(other) => {
                     return Err(lp_invalid(
                         "pack.tiles.by is 'group', 'zone', or 'fit'",
-                        format!("{{\"by\":{}}}", json_escape(other)),
+                        format!("{{\"by\":{}}}", quote_json(other)),
                     ));
                 }
             };
@@ -1244,7 +1117,7 @@ fn parse_lowpoly_options_json(input: &str) -> Result<LowpolyFullOptions, BevelEr
                     uo.channel = parse_channel_name(ch).ok_or_else(|| {
                         lp_invalid(
                             "uv.channel is a valid corner channel name",
-                            format!("{{\"channel\":{}}}", json_escape(ch)),
+                            format!("{{\"channel\":{}}}", quote_json(ch)),
                         )
                     })?;
                 }
@@ -1294,7 +1167,7 @@ fn parse_lowpoly_options_json(input: &str) -> Result<LowpolyFullOptions, BevelEr
                         other => {
                             return Err(lp_invalid(
                                 "uv.method is 'lscm', 'expmap', or 'rectify'",
-                                format!("{{\"method\":{}}}", json_escape(other)),
+                                format!("{{\"method\":{}}}", quote_json(other)),
                             ));
                         }
                     };
@@ -1383,7 +1256,7 @@ pub extern "C" fn mk_part_set_create_from_mesh(
     RT.with(|rt| {
         let mut rt = rt.borrow_mut();
         rt.clear_error();
-        let bytes = unsafe { read_bytes(tags_json_ptr, tags_json_len) };
+        let bytes = unsafe { input_slice::<u8>(tags_json_ptr, tags_json_len as usize) };
         let tags_str = match read_utf8_slice(bytes, "tags") {
             Ok(s) => s,
             Err(err) => {
@@ -1414,7 +1287,7 @@ pub extern "C" fn mk_part_set_create_from_soups(payload_ptr: u32, payload_len: u
     RT.with(|rt| {
         let mut rt = rt.borrow_mut();
         rt.clear_error();
-        let raw = unsafe { read_bytes(payload_ptr, payload_len) };
+        let raw = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
         let inputs = match decode_part_soups_packet(raw) {
             Ok(v) => v,
             Err(err) => {
@@ -1449,7 +1322,7 @@ pub extern "C" fn mk_interference_test_pose(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let raw = unsafe { read_bytes(payload_ptr, payload_len) };
+        let raw = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
         let mut r = BinReader::new(raw);
         let tf_count = r.u32().ok_or_else(|| malformed("payload"))? as usize;
         let json_len = r.u32().ok_or_else(|| malformed("payload"))? as usize;
@@ -1498,7 +1371,7 @@ pub extern "C" fn mk_interference_pair(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let raw = unsafe { read_bytes(payload_ptr, payload_len) };
+        let raw = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
         let mut r = BinReader::new(raw);
         let has_relative = r.u32().ok_or_else(|| malformed("payload"))? != 0;
         let json_len = r.u32().ok_or_else(|| malformed("payload"))? as usize;
@@ -1548,7 +1421,7 @@ pub extern "C" fn mk_interference_pair_distance(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let raw = unsafe { read_bytes(payload_ptr, payload_len) };
+        let raw = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
         let mut r = BinReader::new(raw);
         let has_relative = r.u8().ok_or_else(|| malformed("payload"))? != 0;
         let disjoint = r.u8().ok_or_else(|| malformed("payload"))? != 0;
@@ -1650,7 +1523,7 @@ pub extern "C" fn mk_mesh_validate_contacts(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let bytes = unsafe { read_bytes(payload_ptr, payload_len) };
+        let bytes = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
         let json_str = read_utf8_slice(bytes, "payload")?;
         let (contacts, tolerance) = if json_str.trim().is_empty() {
             (Vec::new(), DEFAULT_INTERFERENCE_TOLERANCE)
@@ -1712,7 +1585,7 @@ pub extern "C" fn mk_mesh_surface_deviation(ref_mesh_handle: u64, subj_mesh_hand
 pub extern "C" fn mk_soup_surface_deviation(payload_ptr: u32, payload_len: u32) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let raw = unsafe { read_bytes(payload_ptr, payload_len) };
+        let raw = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
         rt.last_blob = run_soup_surface_deviation(raw)?;
         Ok(0)
     })
@@ -1733,8 +1606,8 @@ pub extern "C" fn mk_mesh_shut_lines(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let opt_bytes = unsafe { read_bytes(options_ptr, options_len) };
-        let brk_bytes = unsafe { read_bytes(breaks_ptr, breaks_len) };
+        let opt_bytes = unsafe { input_slice::<u8>(options_ptr, options_len as usize) };
+        let brk_bytes = unsafe { input_slice::<u8>(breaks_ptr, breaks_len as usize) };
         let opt_str = read_utf8_slice(opt_bytes, "options")?;
         let brk_str = read_utf8_slice(brk_bytes, "breaks")?;
 
@@ -1789,8 +1662,8 @@ pub extern "C" fn mk_mesh_watertight(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let open_edges = unsafe { read_i32_slice(open_edges_ptr, open_edges_len) };
-        let opt_bytes = unsafe { read_bytes(options_ptr, options_len) };
+        let open_edges = unsafe { input_slice::<i32>(open_edges_ptr, open_edges_len as usize) };
+        let opt_bytes = unsafe { input_slice::<u8>(options_ptr, options_len as usize) };
         let opt_str = read_utf8_slice(opt_bytes, "options")?;
         let options = match WatertightOptions::from_json(opt_str) {
             Ok(o) => o,
@@ -1801,7 +1674,7 @@ pub extern "C" fn mk_mesh_watertight(
         };
 
         let decoded_ref: Option<EditMesh> = if ref_mesh_handle == 0 && ref_fxem_len > 0 {
-            let fxem_bytes = unsafe { read_bytes(ref_fxem_ptr, ref_fxem_len) };
+            let fxem_bytes = unsafe { input_slice::<u8>(ref_fxem_ptr, ref_fxem_len as usize) };
             match decode_fxem(fxem_bytes) {
                 Ok(m) => Some(m),
                 Err(be) => {
@@ -1849,8 +1722,8 @@ pub extern "C" fn mk_mesh_lowpoly_full(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let faces = unsafe { read_i32_slice(faces_ptr, faces_len) }.to_vec();
-        let opt_bytes = unsafe { read_bytes(options_ptr, options_len) };
+        let faces = unsafe { input_slice::<i32>(faces_ptr, faces_len as usize) }.to_vec();
+        let opt_bytes = unsafe { input_slice::<u8>(options_ptr, options_len as usize) };
         let opt_str = read_utf8_slice(opt_bytes, "options")?;
         let options = match parse_lowpoly_options_json(opt_str) {
             Ok(o) => o,

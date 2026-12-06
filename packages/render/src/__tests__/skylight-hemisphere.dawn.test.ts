@@ -26,6 +26,7 @@ const imports = Object.fromEntries(
     'lighting-attenuation',
     'lighting-directional',
     'lighting-ies-profile',
+    'lighting-light-function',
     'lighting-probe',
     'lighting-punctual',
     'lighting-rect-area',
@@ -103,7 +104,7 @@ it('Skylight groundColor lerps the diffuse tint by normal.y and is off by defaul
     size: 32,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
-  const view = device.createBuffer({ size: 1408, usage: GPUBufferUsage.UNIFORM });
+  const view = device.createBuffer({ size: 1424, usage: GPUBufferUsage.UNIFORM });
   const skySh = device.createBuffer({
     size: 112,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,

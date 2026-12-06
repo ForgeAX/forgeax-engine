@@ -30,7 +30,7 @@ import {
   type PluginBuildTarget,
   type Result,
 } from '@forgeax/engine-types';
-import type { AssetRuntimeAssembly } from './assets-runtime-assembly.js';
+import type { AssetRuntimeAssembly } from './asset-runtime-catalog.js';
 
 /** Immutable ordinary Pack declarations captured by the project build. */
 export interface AuthoredRuntimePack {

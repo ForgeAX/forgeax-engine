@@ -92,6 +92,7 @@ export interface NativeWindowBinding {
   resize(width: number, height: number): void;
   requestRedraw(): void;
   setPointerLock(locked: boolean): boolean;
+  setFullscreen?(fullscreen: boolean): boolean;
   gamepads(): string;
   setImeArea(area: string | null): number;
   pollEvents(): string;

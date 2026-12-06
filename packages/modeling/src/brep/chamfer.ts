@@ -1,12 +1,26 @@
-import { ok, type Result } from '@forgeax/engine-types';
-import { atan2, cos, hypot2, sin } from '../dmath';
-import type { ModelingError } from '../errors';
-import { type BlendSide, sectionOf, sweptCurve } from './blend';
+import { err, ok, type Result } from '@forgeax/engine-types';
+import {
+  type KernelResult,
+  type RustBrepDomainOutcome,
+  rustBrepChamferBetween,
+  rustBrepChamferEdgeGeometry,
+} from '@forgeax/modeling-kernel';
+import { type ModelingError, type ModelingErrorCode, modelingError } from '../errors';
+import { kernelErrorToModelingError } from '../mesh-store-rust';
+import type { BlendSide } from './blend';
 import type { EdgeBlend } from './fillet';
-import { edgeSides } from './fillet';
-import { chamferCorner, normalAt } from './section';
-import { brepFail, type Curve, type Shape, type Surface } from './types';
-import { cross3, madd3, type P2, scale3, unit3 } from './vec';
+import { brepFail, type Curve, type Shape } from './types';
+
+function unwrapBrep<T>(res: KernelResult<RustBrepDomainOutcome<T>>): Result<T, ModelingError> {
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
+  if (!res.value.ok) {
+    const e = res.value.error;
+    return err(
+      modelingError(e.code as ModelingErrorCode, e.expected, e.detail, e.hint ?? undefined),
+    );
+  }
+  return ok(res.value.value);
+}
 
 /**
  * The equal-distance chamfer of an edge between faces `a` and `b`: the ruled face through the two
@@ -22,63 +36,7 @@ export function chamferBetween(
   d: number,
   tol: number,
 ): Result<EdgeBlend, ModelingError> {
-  if (!(Number.isFinite(d) && d > 2 * tol)) {
-    return brepFail('brep-bad-argument', 'a chamfer distance greater than twice the tolerance', {
-      d,
-      tol,
-    });
-  }
-  const s = sectionOf(edge, t, a, b);
-  if (!s.ok) return s;
-  const sec = s.value;
-  const corner = chamferCorner(sec.a, sec.ta, sec.b, sec.tb, sec.at, d);
-  if (!corner.ok) return corner;
-  const { a: pa, b: pb, convex } = corner.value;
-  const na = normalAt(sec.a, pa);
-  const nb = normalAt(sec.b, pb);
-  // The chamfer is a compromise of the two face normals for a convex and a concave corner alike.
-  const bis: P2 = [na[0] + nb[0], na[1] + nb[1]];
-  let surface: Surface;
-  let natural: P2;
-  if (sec.family === 'extrusion') {
-    const chord = unit3(madd3(scale3(sec.x, pb[0] - pa[0]), sec.y, pb[1] - pa[1]));
-    const n = cross3(sec.axis, chord);
-    const o = (sweptCurve(sec, pa) as Curve & { kind: 'line' }).o;
-    surface = { kind: 'plane', frame: { o, x: chord, y: cross3(n, chord), z: n } };
-    const l = hypot2(pb[0] - pa[0], pb[1] - pa[1]);
-    natural = [-(pb[1] - pa[1]) / l, (pb[0] - pa[0]) / l];
-  } else {
-    const f = (edge as Curve & { kind: 'circle' }).frame;
-    const lo = pa[1] <= pb[1] ? pa : pb;
-    const hi = pa[1] <= pb[1] ? pb : pa;
-    const dr = hi[0] - lo[0];
-    const dz = hi[1] - lo[1];
-    const frame = { ...f, o: madd3(f.o, f.z, lo[1]) };
-    if (Math.abs(dz) <= tol) {
-      surface = { kind: 'plane', frame };
-      natural = [0, 1];
-    } else if (Math.abs(dr) <= tol) {
-      surface = { kind: 'cylinder', frame: { ...f }, radius: lo[0] };
-      natural = [1, 0];
-    } else {
-      const halfAngle = atan2(dr, dz);
-      surface = { kind: 'cone', frame, radius: lo[0], halfAngle };
-      natural = [cos(halfAngle), -sin(halfAngle)];
-    }
-  }
-  return ok({
-    family: sec.family,
-    convex,
-    surface,
-    reversed: natural[0] * bis[0] + natural[1] * bis[1] < 0,
-    spine: edge,
-    contactA: sweptCurve(sec, pa),
-    contactB: sweptCurve(sec, pb),
-    section: sec,
-    center: sec.at,
-    a: pa,
-    b: pb,
-  });
+  return unwrapBrep(rustBrepChamferBetween(edge, t, a, b, d, tol));
 }
 
 /** `chamferBetween` for edge `e` of a shape. */
@@ -87,8 +45,8 @@ export function chamferEdgeGeometry(
   e: number,
   d: number,
 ): Result<EdgeBlend, ModelingError> {
-  const sides = edgeSides(shape, e);
-  if (!sides.ok) return sides;
-  const { edge, t, a, b } = sides.value;
-  return chamferBetween(edge, t, a, b, d, shape.tol);
+  if (!Number.isInteger(e) || e < 0) {
+    return brepFail('brep-bad-argument', 'a regular edge index', { edge: e });
+  }
+  return unwrapBrep(rustBrepChamferEdgeGeometry(shape, e, d));
 }

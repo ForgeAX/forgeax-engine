@@ -1,0 +1,21 @@
+{
+  "schemaVersion": "1.0.0",
+  "kind": "external-asset-package",
+  "importer": "image",
+  "source": "sanhu-logo.png",
+  "importSettings": {
+    "colorSpace": "srgb",
+    "mipmap": "none",
+    "addressMode": "clamp-to-edge",
+    "filterMode": "linear"
+  },
+  "subAssets": [
+    {
+      "guid": "019fc100-7000-7000-8000-000000000001",
+      "sourceIndex": 0,
+      "sourceKey": "media/sanhu-logo",
+      "name": "Sanhu Engine Logo (512x512)",
+      "kind": "texture"
+    }
+  ]
+}

@@ -1,16 +1,11 @@
-import { createServer, type Server } from 'node:http';
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
   artifactIncompleteError,
-  artifactManifestError,
   cancellationError,
   capabilityUnavailableError,
   cleanupError,
   createArtifactRef,
-  createAuthenticatedLoopbackTransport,
-  createCarrierStateMachine,
-  createRealmCapabilityMatrix,
-  createServiceCapability,
+  createPreviewArtifactManifest,
   createSnapshotRef,
   createToolRuntime,
   defineTool,
@@ -19,15 +14,13 @@ import {
   invalidArgsError,
   isSerializableValue,
   isSnapshotRef,
+  type PreviewArtifactManifest,
   snapshotStaleError,
   terminalError,
   terminalSnapshot,
   timeoutError,
-  createPreviewArtifactManifest,
-  validatePreviewArtifactManifest,
   validateArtifactRefs,
-  validateRealmBootstrapPayload,
-  type PreviewArtifactManifest,
+  validatePreviewArtifactManifest,
 } from '../src/index.js';
 import {
   artifactManifestError as directArtifactManifestError,
@@ -92,20 +85,6 @@ const manifest: PreviewArtifactManifest = {
   ],
 };
 
-const servers: Server[] = [];
-
-afterEach(async () => {
-  await Promise.all(
-    servers.splice(0).map(
-      (server) =>
-        new Promise<void>((resolve) => {
-          if (!server.listening) return resolve();
-          server.close(() => resolve());
-        }),
-    ),
-  );
-});
-
 function tool(
   id: string,
   execute: ToolContribution<string, unknown>['execute'],
@@ -138,55 +117,6 @@ describe('tool-runtime uncovered contracts', () => {
     cycle.self = cycle;
     expect(isSerializableValue(cycle)).toBe(false);
     expect(isSerializableValue({ nested: ['ok', 1, null] })).toBe(true);
-    expect(validateRealmBootstrapPayload({ ok: true })).toEqual({ ok: true });
-    expect(validateRealmBootstrapPayload({ fn: () => undefined }).ok).toBe(false);
-    const serviceExpectation = {
-      toolId: 'project.preview',
-      descriptorDigest: 'sha256:descriptor',
-      recipeDigest: 'sha256:recipe',
-      workloadClass: 'preview.real-project-webgpu',
-      codeDigest: 'sha256:code',
-      browserVersion: 'Chromium 140',
-      backend: 'webgpu' as const,
-    };
-    const admission = {
-      schema: 'forgeax.tool-service-admission-ref.v1' as const,
-      reportDigest: `sha256:${'a'.repeat(64)}`,
-      ...serviceExpectation,
-      frameCount: 300,
-      samples: { privateCold: 30, privateWarm: 30, serviceCold: 30, serviceWarm: 30 },
-      correctness: {
-        terminalEquivalent: true,
-        artifactIntegrity: true,
-        freshReplay: true,
-        hiddenParity: true,
-        drawCalls: 2,
-        nonBlackPixels: 100,
-      },
-      performance: {
-        privateMedianMs: 100,
-        privateP95Ms: 120,
-        privateMaxMs: 140,
-        privateRssBytes: 1000,
-        serviceMedianMs: 70,
-        serviceP95Ms: 90,
-        serviceMaxMs: 145,
-        serviceRssBytes: 1100,
-      },
-      cleanupPassed: true,
-      evictionPassed: true,
-    };
-    expect(createServiceCapability(admission, serviceExpectation)).toEqual({
-      available: true,
-      reportDigest: admission.reportDigest,
-    });
-    expect(createServiceCapability({ ...admission, recipeDigest: 'sha256:other' }, serviceExpectation)).toMatchObject({
-      available: false,
-      detail: { reason: 'admission recipeDigest does not match this run' },
-    });
-    expect(createServiceCapability(undefined, serviceExpectation)).toMatchObject({ available: false, detail: { reason: expect.any(String) } });
-    const matrix = createRealmCapabilityMatrix({ catalogDigest: 'sha256:catalog', supported: { build: true, host: false, engine: true } });
-    expect(matrix.realms.host).toMatchObject({ supported: false, reason: 'realm-capability-unavailable' });
     expect(invalidArgsError('bad', null).code).toBe('tool-invalid-args');
     expect(snapshotStaleError('a', 'b').code).toBe('tool-snapshot-stale');
     expect(domainFailureError('x').code).toBe('tool-domain-failed');
@@ -227,39 +157,6 @@ describe('tool-runtime uncovered contracts', () => {
     expect(() =>
       createPreviewArtifactManifest({ ...manifest, schemaVersion: '1.0.0' as '2.0.0' }),
     ).toThrow();
-  });
-
-  it('covers loopback transport validation, payload rejection, and close state', async () => {
-    const server = createServer((request, response) => {
-      if (request.url === '/ok') {
-        response.statusCode = 200;
-        response.setHeader('content-type', 'application/json');
-        response.end(JSON.stringify({ outcome: 'succeeded', result: 'ok', artifacts: [] }));
-      } else {
-        response.statusCode = 500;
-        response.setHeader('content-type', 'application/json');
-        response.end(JSON.stringify({ error: 'server failed' }));
-      }
-    });
-    servers.push(server);
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const address = server.address();
-    if (address === null || typeof address === 'string') throw new Error('server address missing');
-    const options = { endpoint: `http://127.0.0.1:${address.port}/ok`, bearerToken: 'token-1234' };
-    const authenticated = createAuthenticatedLoopbackTransport(options);
-    expect(authenticated.connected).toBe(true);
-    await expect(authenticated.request({ descriptorDigest: 'd', recipeDigest: 'r', args: {} }, 'wrong')).rejects.toThrow('rejected');
-    await expect(authenticated.request({ descriptorDigest: 'd', recipeDigest: 'r', args: { fn: () => undefined } }, options.bearerToken)).rejects.toThrow('structured-clone');
-    await expect(authenticated.request({ descriptorDigest: 'd', recipeDigest: 'r', args: {} }, options.bearerToken)).resolves.toMatchObject({ outcome: 'succeeded' });
-    const failing = createAuthenticatedLoopbackTransport({ ...options, endpoint: options.endpoint.replace('/ok', '/fail') });
-    await expect(failing.request({ descriptorDigest: 'd', recipeDigest: 'r', args: {} }, options.bearerToken)).rejects.toThrow('server failed');
-    failing.close();
-    authenticated.close();
-    expect(authenticated.connected).toBe(false);
-    await expect(authenticated.request({ descriptorDigest: 'd', recipeDigest: 'r', args: {} }, options.bearerToken)).rejects.toThrow('disconnected');
-    expect(() => createAuthenticatedLoopbackTransport({ endpoint: 'https://127.0.0.1/run', bearerToken: options.bearerToken })).toThrow();
-    expect(() => createAuthenticatedLoopbackTransport({ endpoint: 'http://192.168.0.1/run', bearerToken: options.bearerToken })).toThrow();
-    expect(() => createAuthenticatedLoopbackTransport({ endpoint: options.endpoint, bearerToken: 'short' })).toThrow();
   });
 
   it('covers runtime validation, terminal forms, and lifecycle failure paths', async () => {
@@ -337,21 +234,5 @@ describe('tool-runtime uncovered contracts', () => {
     const aborted = lifecycle.run(pending, 'x', { signal: abortController.signal });
     expect(await aborted.terminal).toMatchObject({ outcome: 'failed', failure: { code: 'tool-run-cancelled' } });
     release?.();
-  });
-
-  it('covers carrier lease overload, wrong lease, and fallback boundaries', () => {
-    expect(() => createCarrierStateMachine({ projectId: '', consumerId: 'c', endpoint: 'http://127.0.0.1:1', now: 0, ttlMs: 1 })).toThrow();
-    expect(() => createCarrierStateMachine({ projectId: 'p', consumerId: 'c', endpoint: 'https://127.0.0.1:1', now: 0, ttlMs: 1 })).toThrow();
-    expect(() => createCarrierStateMachine({ projectId: 'p', consumerId: 'c', endpoint: 'http://127.0.0.1:1', now: Infinity, ttlMs: 1 })).toThrow();
-    const machine = createCarrierStateMachine({ projectId: 'p', consumerId: 'c', endpoint: 'http://127.0.0.1:1', now: 0, ttlMs: 100 });
-    expect(machine.lease('missing', { consumerId: 'c', bearerToken: machine.offer.bearerToken, now: 1 })).toMatchObject({ ok: false, error: { code: 'carrier-token-invalid' } });
-    expect(machine.started('missing')).toMatchObject({ ok: false, error: { code: 'carrier-lease-required' } });
-    expect(machine.exit('missing')).toMatchObject({ ok: false, error: { code: 'carrier-lease-required' } });
-    expect(machine.lease({ consumerId: 'c', bearerToken: machine.offer.bearerToken, now: 1 })).toMatchObject({ ok: true });
-    const leaseId = machine.snapshot().leaseId;
-    if (leaseId === undefined) throw new Error('lease missing');
-    expect(machine.lease(`wrong:${leaseId}`, { consumerId: 'c', bearerToken: machine.offer.bearerToken, now: 2 })).toMatchObject({ ok: false, error: { code: 'carrier-token-invalid' } });
-    expect(machine.started(leaseId)).toMatchObject({ ok: true });
-    expect(machine.lease({ consumerId: 'c', bearerToken: machine.offer.bearerToken, now: 2 })).toMatchObject({ ok: false, error: { code: 'carrier-started' } });
   });
 });

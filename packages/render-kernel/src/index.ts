@@ -25,9 +25,45 @@ export {
   type KernelGraphExecuteOptions,
   SURFACE_SWAPCHAIN_TARGET,
 } from './graph/compiled.js';
+export {
+  type TemporalHistoryDesc,
+  TemporalHistoryPool,
+  type TemporalHistorySlot,
+} from './graph/temporal-history.js';
 export type * from './graph/types.js';
 export * from './handles.js';
 export * from './hot-path.js';
+export * from './pipeline/csm-math.js';
+export {
+  float32ToHalf,
+  halfToFloat32,
+  type PrefilteredEnvCubemapResult,
+  prefilterEnvironmentCubemapRgb32f,
+  prefilterEnvironmentCubemapRgba16f,
+} from './pipeline/env-pmrem.js';
+export * from './pipeline/features/atmosphere-sky-feature.js';
+export * from './pipeline/features/auto-exposure-feature.js';
+export * from './pipeline/features/camera-post-effects-feature.js';
+export * from './pipeline/features/debug-draw-feature.js';
+export * from './pipeline/features/editor-assistance-feature.js';
+export * from './pipeline/features/gtao-feature.js';
+export * from './pipeline/features/light-shafts-feature.js';
+export * from './pipeline/features/lumen-hwrt-feature.js';
+export * from './pipeline/features/oit-composite-feature.js';
+export * from './pipeline/features/pcss-contact-shadow-feature.js';
+export * from './pipeline/features/planar-reflection-feature.js';
+export * from './pipeline/features/smaa-feature.js';
+export * from './pipeline/features/smaa-lut.js';
+export * from './pipeline/features/ssr-feature.js';
+export * from './pipeline/features/stereo-composite-feature.js';
+export * from './pipeline/features/subsurface-scatter-feature.js';
+export * from './pipeline/features/taa-feature.js';
+export * from './pipeline/features/tsr-feature.js';
+export * from './pipeline/features/vfx-feature.js';
+export * from './pipeline/features/volumetric-cloud-feature.js';
+export * from './pipeline/features/volumetric-fog-feature.js';
+export * from './pipeline/features/volumetric-media-feature.js';
+export * from './pipeline/features/water-advanced-feature.js';
 export {
   computeInterleavedBounds,
   kernelMat4Invert,
@@ -40,11 +76,19 @@ export {
   packKernelSkinnedMeshChannels,
 } from './pipeline/math.js';
 export {
+  KernelSceneSource,
+  type KernelSceneSourceCommitOptions,
+  type KernelSceneSourceIncrementalInput,
+  type KernelSceneSourceSyncMeta,
+} from './pipeline/scene-source.js';
+export {
+  buildKernel4BglCustomShadowWgsl,
   buildKernel4BglCustomSurfaceWgsl,
   KERNEL_VERTEX_LAYOUT_DEBUG_LINES,
   KERNEL_VERTEX_LAYOUT_SKINNED,
   KERNEL_VERTEX_LAYOUT_STANDARD,
   type Kernel4BglCustomSurfaceOptions,
+  type Kernel4BglCustomVarying,
   WGSL_KERNEL_4BGL_DEPTH,
   WGSL_KERNEL_4BGL_NORMAL,
   WGSL_KERNEL_4BGL_PBR,
@@ -62,12 +106,13 @@ export {
   WGSL_KERNEL_SSAO,
   WGSL_KERNEL_SSAO_MSAA,
   WGSL_KERNEL_TONEMAP_OUTPUT,
+  WGSL_KERNEL_UI_LAYER_OVERLAY,
   WGSL_KERNEL_UI_OVERLAY,
   WGSL_KERNEL_UI_OVERLAY_STRAIGHT,
   WGSL_KERNEL_UNIFORM_PBR,
 } from './pipeline/shaders.js';
 export * from './pipeline/standard-graph.js';
-export { KernelStandardSceneRenderer } from './pipeline/standard-renderer.js';
+export { KernelStandardSceneRenderer, MAX_KERNEL_LIGHTS } from './pipeline/standard-renderer.js';
 export type * from './pipeline/types.js';
 export * from './pso-key.js';
 export * from './rhi-replay.js';

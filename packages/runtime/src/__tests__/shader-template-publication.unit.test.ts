@@ -1,7 +1,7 @@
 import { publishShaderProgramTemplates } from '@forgeax/engine-shader';
 import { MATERIAL_WGSL_PROFILE } from '@forgeax/engine-shader-compiler';
 import { expect, it } from 'vitest';
-import { createPublicationAssets } from '../renderer-host';
+import { createPublicationAssets } from '../asset-publication';
 
 it('assembles the native program service through the ordinary source-realm host without preparing unused programs', async () => {
   const library = publishShaderProgramTemplates(

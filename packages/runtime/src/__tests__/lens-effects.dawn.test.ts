@@ -4,7 +4,7 @@ import { attachRecorder } from '@forgeax/engine-rhi-debug';
 import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { verifyLensEffects } from './lens-effects.fixture';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
@@ -33,16 +33,13 @@ it('verifies lens effect pixels, live/replay equality and missing-draw falsifier
   };
   const recorder = attachRecorder(webgpu).unwrap();
   const host = renderValue(
-    await constructRuntimeRendererHost(
-      canvas,
-      {
-        rhi: recorder.backend.rhi,
-        surfaceAlphaMode: 'premultiplied',
-        // The fixture verifies the V1 FilmShader law and standalone pass bindings.
-        standardProfile: { ...DEFAULT_STANDARD_PROFILE, outputContract: 'standard-output-v1' },
-      },
-      { shaderManifestUrl: manifestUrl },
-    ),
+    await createKernelCompatRenderer(canvas as unknown as HTMLCanvasElement, {
+      rhi: recorder.backend.rhi,
+      surfaceAlphaMode: 'premultiplied',
+      // The fixture verifies the V1 FilmShader law and standalone pass bindings.
+      standardProfile: { ...DEFAULT_STANDARD_PROFILE, outputContract: 'standard-output-v1' },
+      bundler: { shaderManifestUrl: manifestUrl },
+    }),
   );
   const directory = 'artifacts/lens-effects/dawn';
   mkdirSync(directory, { recursive: true });

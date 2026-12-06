@@ -148,4 +148,32 @@ describe('KTX2Loader Three.js plugin compatibility', () => {
       'etc2-rgba8unorm-srgb',
     ]);
   });
+
+  it('rejects precompressed BC7 KTX2 textures on mobile GPUs without BC support', async () => {
+    const ktx2 = makeMinimalBasisKtx2Bytes(4, 4);
+    const dv = new DataView(ktx2.buffer, ktx2.byteOffset, ktx2.byteLength);
+    // VK_FORMAT_BC7_UNORM_BLOCK = 145
+    dv.setUint32(12, 145, true);
+    const ab = ktx2.buffer.slice(ktx2.byteOffset, ktx2.byteOffset + ktx2.byteLength);
+
+    const mobileLoader = new KTX2Loader().detectSupport({
+      hasFeature: (f) => f === 'texture-compression-astc' || f === 'texture-compression-etc2',
+    });
+    await expect(
+      new Promise((resolve, reject) => {
+        void mobileLoader.parse(ab, resolve, reject);
+      }),
+    ).rejects.toThrow(/does not support precompressed format bc7-rgba-unorm/);
+
+    const desktopLoader = new KTX2Loader().detectSupport({
+      hasFeature: (f) => f === 'texture-compression-bc',
+    });
+    const tex = await new Promise<Awaited<ReturnType<KTX2Loader['loadAsync']>>>(
+      (resolve, reject) => {
+        void desktopLoader.parse(ab, resolve, reject);
+      },
+    );
+    expect(tex.isCompressedTexture).toBe(true);
+    expect(tex.format).toBe(RGBA_BPTC_Format);
+  });
 });

@@ -1,3 +1,4 @@
+import type { AssetContentLease } from '@forgeax/engine-assets-runtime/internal';
 import { err, ok } from '@forgeax/engine-types';
 import { MaterialResource } from '../material-resource';
 import {
@@ -7,8 +8,12 @@ import {
 } from '../render-system-extract';
 import { sameValue } from '../same-value';
 import { captureMaterialOverrides } from './mesh-materials';
-import type { MeshSourceContent } from './mesh-source-resources';
 import { type MeshSourceStageInput, StagedMeshSourceError } from './staged-mesh-source';
+
+export type MeshSourceContent = Pick<
+  AssetContentLease,
+  'handles' | 'read' | 'version' | 'matchesCurrent'
+>;
 
 export interface PublishedLevelMeshInput {
   readonly members: readonly number[];

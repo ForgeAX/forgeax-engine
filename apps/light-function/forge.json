@@ -1,0 +1,17 @@
+{
+  "id": "light-function",
+  "name": "Light Function | 暗夜水庭光影庭院",
+  "schemaVersion": "3.0.0",
+  "assetRoots": [
+    "assets"
+  ],
+  "assetLibraries": [
+    "@forgeax/engine/content",
+    "@forgeax-assets/light-function"
+  ],
+  "roots": {
+    "engine": "dcea9578-7bd0-5632-97e9-09abff1a6ac5",
+    "frontend": "fccb67c8-58b2-5117-9166-4b6edd041164",
+    "build": "caefe523-182b-502b-8ca7-20a0193e1eea"
+  }
+}

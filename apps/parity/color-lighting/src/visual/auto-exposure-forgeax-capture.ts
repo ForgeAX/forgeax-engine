@@ -2,7 +2,7 @@ import { srgbChannelToLinear } from '@forgeax/engine/types';
 import { halfFloat } from '@forgeax/engine/math';
 import { World } from '@forgeax/engine-ecs';
 import type { TextureFormat } from '@forgeax/engine-rhi';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import {
   ANTIALIAS_NONE,
   DEFAULT_STANDARD_PROFILE,
@@ -399,11 +399,11 @@ export async function captureAutoExposureForgeax(options: AutoExposureForgeaxCap
     ...DEFAULT_STANDARD_PROFILE,
     renderPath: referenceLane === 'clustered' ? ('deferred' as const) : ('forward' as const),
   };
-  const constructed = await constructRuntimeRendererHost(
-    surface.canvas,
-    { surfaceAlphaMode: 'premultiplied', standardProfile },
-    options.forgeaxBundler as never,
-  );
+  const constructed = await createKernelCompatRenderer(surface.canvas, {
+    surfaceAlphaMode: 'premultiplied',
+    standardProfile,
+    bundler: options.forgeaxBundler as never,
+  });
   if (!constructed.ok) {
     surface.destroy();
     throw new Error(`ForgeAX AC-27 renderer unavailable: ${'code' in constructed.error ? constructed.error.code : String(constructed.error)}`);

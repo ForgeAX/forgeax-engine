@@ -1,5 +1,6 @@
 import type { Buffer, QuerySet, RhiCommandEncoder, RhiDevice, RhiError } from '@forgeax/engine-rhi';
 import { ok, type Result } from '@forgeax/engine-types';
+import type { DeviceScope } from '../device/device-scope';
 import {
   GPU_BUFFER_USAGE_COPY_DST,
   GPU_BUFFER_USAGE_COPY_SRC,
@@ -8,9 +9,10 @@ import {
 } from '../gpu-usage';
 
 // The pass descriptor timestampWrites API needs one pair per actual raster or
-// compute pass. Keep the capture bounded so enabling timing cannot turn into an
-// unbounded query allocation on a pathological graph.
-const MAX_CAPTURE_PASSES = 64;
+// compute pass. Keep the capture bounded while covering full Screen-Probe GI +
+// HWRT + TSR graphs (~90 passes) so DynamicResolution feedback never stalls
+// in an overflow-and-retry loop.
+const MAX_CAPTURE_PASSES = 256;
 const QUERY_COUNT = MAX_CAPTURE_PASSES * 2;
 const QUERY_RESULT_BYTES = 8;
 const READBACK_BYTES = QUERY_COUNT * QUERY_RESULT_BYTES;
@@ -69,6 +71,39 @@ function unavailable(reason: string): VolumeTimingObservation {
   return Object.freeze({ status: 'unavailable', reason });
 }
 
+interface PooledTimingSlot {
+  readonly device: RhiDevice;
+  readonly querySet: QuerySet;
+  readonly resolveBuffer: Buffer;
+  readonly readbackBuffer: Buffer;
+  readonly periodNanoseconds: number;
+  inUse: boolean;
+  disposed: boolean;
+  destroyed: boolean;
+}
+
+const pooledTimingSlots = new WeakMap<DeviceScope, PooledTimingSlot>();
+
+function destroyPooledSlot(slot: PooledTimingSlot): void {
+  if (slot.destroyed) return;
+  slot.destroyed = true;
+  try {
+    slot.device.destroyBuffer(slot.readbackBuffer);
+  } catch {
+    // Device loss may already own backend teardown.
+  }
+  try {
+    slot.device.destroyBuffer(slot.resolveBuffer);
+  } catch {
+    // Device loss may already own backend teardown.
+  }
+  try {
+    slot.device.destroyQuerySet(slot.querySet);
+  } catch {
+    // Device loss may already own backend teardown.
+  }
+}
+
 /**
  * Renderer-owned timestamp capture for the authored volume graph. Query
  * resources are private to one accepted submit and never cross the receipt
@@ -81,6 +116,7 @@ export class GpuTimingCapture {
   readonly #resolveBuffer: Buffer;
   readonly #readbackBuffer: Buffer;
   readonly #periodNanoseconds: number;
+  readonly #pooledSlot: PooledTimingSlot | undefined;
   readonly #passes: TimedPass[] = [];
   #resolved = false;
   #submitted = false;
@@ -96,12 +132,96 @@ export class GpuTimingCapture {
     resolveBuffer: Buffer,
     readbackBuffer: Buffer,
     periodNanoseconds: number,
+    pooledSlot?: PooledTimingSlot,
   ) {
     this.#device = device;
     this.#querySet = querySet;
     this.#resolveBuffer = resolveBuffer;
     this.#readbackBuffer = readbackBuffer;
     this.#periodNanoseconds = periodNanoseconds;
+    this.#pooledSlot = pooledSlot;
+  }
+
+  /**
+   * Acquire a device-scoped reusable capture for bounded 1-in-flight feedback
+   * (e.g. DynamicResolution). Reuses one QuerySet + resolve/readback buffer
+   * pair per live DeviceScope instead of creating and destroying GPU objects
+   * on every sample, and destroys them when the DeviceScope is disposed.
+   */
+  static acquire(
+    device: RhiDevice,
+    scope: DeviceScope | undefined,
+  ): Result<GpuTimingCapture | undefined, RhiError> {
+    if (scope === undefined || !scope.isAlive()) return GpuTimingCapture.create(device);
+    let slot = pooledTimingSlots.get(scope);
+    if (slot !== undefined && !slot.disposed && !slot.destroyed && slot.device === device) {
+      if (slot.inUse) return ok(undefined);
+      slot.inUse = true;
+      return ok(
+        new GpuTimingCapture(
+          device,
+          slot.querySet,
+          slot.resolveBuffer,
+          slot.readbackBuffer,
+          slot.periodNanoseconds,
+          slot,
+        ),
+      );
+    }
+    const period = device.caps.timestampPeriodNanoseconds;
+    if (!device.caps.timestampQuery || period === null || !Number.isFinite(period) || period <= 0) {
+      return ok(undefined);
+    }
+    const querySet = device.createQuerySet({
+      label: 'volume-timing',
+      type: 'timestamp',
+      count: QUERY_COUNT,
+    });
+    if (!querySet.ok) return querySet;
+    const resolveBuffer = device.createBuffer({
+      label: 'volume-timing.resolve',
+      size: READBACK_BYTES,
+      usage: GPU_BUFFER_USAGE_QUERY_RESOLVE | GPU_BUFFER_USAGE_COPY_SRC,
+    });
+    if (!resolveBuffer.ok) {
+      device.destroyQuerySet(querySet.value);
+      return resolveBuffer;
+    }
+    const readbackBuffer = device.createBuffer({
+      label: 'volume-timing.readback',
+      size: READBACK_BYTES,
+      usage: GPU_BUFFER_USAGE_MAP_READ | GPU_BUFFER_USAGE_COPY_DST,
+    });
+    if (!readbackBuffer.ok) {
+      device.destroyBuffer(resolveBuffer.value);
+      device.destroyQuerySet(querySet.value);
+      return readbackBuffer;
+    }
+    slot = {
+      device,
+      querySet: querySet.value,
+      resolveBuffer: resolveBuffer.value,
+      readbackBuffer: readbackBuffer.value,
+      periodNanoseconds: period,
+      inUse: true,
+      disposed: false,
+      destroyed: false,
+    };
+    pooledTimingSlots.set(scope, slot);
+    scope._adopt('buffer', slot, (owned) => {
+      owned.disposed = true;
+      if (!owned.inUse) destroyPooledSlot(owned);
+    });
+    return ok(
+      new GpuTimingCapture(
+        device,
+        slot.querySet,
+        slot.resolveBuffer,
+        slot.readbackBuffer,
+        period,
+        slot,
+      ),
+    );
   }
 
   static create(device: RhiDevice): Result<GpuTimingCapture | undefined, RhiError> {
@@ -316,6 +436,11 @@ export class GpuTimingCapture {
   #dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    if (this.#pooledSlot !== undefined) {
+      this.#pooledSlot.inUse = false;
+      if (this.#pooledSlot.disposed) destroyPooledSlot(this.#pooledSlot);
+      return;
+    }
     this.#device.destroyBuffer(this.#resolveBuffer);
     this.#device.destroyBuffer(this.#readbackBuffer);
     this.#device.destroyQuerySet(this.#querySet);

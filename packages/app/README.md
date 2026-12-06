@@ -65,6 +65,10 @@ work. Definitions, constructor plans and realm copies are immutable.
 > Texture mip residency is constructor-only: a request that changes it returns
 > `configuration-recreate-required`, applies no hot fields, exposes `pendingRestart`
 > and saves the next-start choice. Restoring device defaults cancels that request.
+> `settings.rendering.renderPath` (`'forward' | 'deferred' | 'auto'`) is likewise
+> startup/project-configuration owned rather than a runtime `app.configuration`
+> toggle: to switch render paths on a managed `App`, dispose and recreate the `App`
+> with the new configuration instead of calling `renderer.setProfile`.
 
 For native assembly, call `prepareEngineStartup` and `projectEngineStartup`
 before constructing owned domains; generated WeChat code already does this.
@@ -114,36 +118,6 @@ A poisoned World or lost cleanup receipt can leave retirement unconfirmed.
 The result retains the failure and its owning cause.
 Render recovery requalifies retained Level targets. After an explicit World
 rebuild, the new gameplay plugin instance creates its own Level handles.
-
-### World streaming
-
-Use `createWorldStreaming(levels, { grid, cells })` in the World realm. Each
-Cell identifies cooked Scene content by GUID and describes its conservative
-XZ bounds, participation role, and optional layer or visual replacement group.
-The runtime builds the paged index incrementally from these records. The
-alternative `scene` input partitions a static keyed Scene with per-entity
-placement metadata. It groups parents and declared hard references and
-publishes a derived Scene through the realm's Runtime Pack producer when
-selected. Binary assets follow their existing references and load paths.
-
-The game submits spatial demand with `setSource` and advances the streamer
-with `step()` during World updates. A source specifies its position,
-preparation and active radii, and can specialize its coverage for visuals
-or collision. An unresolved query retains its previous complete selection.
-Overlapping sources for the same Cell share a Level. `setLayer` controls
-semantic participation.
-
-A visual replacement group has one proxy and one or more detail Cells. Its
-current representation continues until the whole next representation is
-prepared. The App submits the group exchange at one participation boundary
-and a split Renderer confirms the same completed frame for the members.
-
-Read `inspectEntry(source, point)` immediately before entering at a fixed
-step. It checks the source's latest resolved selection and actual static
-collision participation around the point. The game can also test the shape
-at the destination. Retain a temporary destination source until the regular
-player source has taken over that point. Close the streamer to cancel
-unpublished work and request retirement of its Levels.
 
 Renderer inspection field selection reaches the Render owner before inventory
 production and structured cloning. Use `execution.inspectRenderer({ fields:
@@ -286,15 +260,13 @@ host clients:
 import {
   createEngineWorkspaceProvider,
   createEngineWorkspaceRuntime,
-  engineWorkspacePlugin,
 } from '@forgeax/engine-app';
 
 const provider = createEngineWorkspaceProvider({
   openProjectSession: ({ root, signal }) => projectHost.openHeadedSession({ root, signal }),
 });
 const workspace = createEngineWorkspaceRuntime(provider);
-const workspacePlugin = engineWorkspacePlugin(workspace);
-// Include workspacePlugin in the Engine Host's normal plugin assembly.
+// Bind workspace sessions through the embedding host's normal assembly.
 ```
 
 `openProjectSession` is an explicit integration boundary. This package owns the

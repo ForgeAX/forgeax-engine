@@ -1,10 +1,21 @@
-import { ok, type Result } from '@forgeax/engine-types';
-import { channelIslands } from './compute/uv-ts';
-import { invalidArgument as fail, failedPrecondition, type ModelingError } from './errors';
-import { faceNormal, length, sub, type Tuple3 } from './geom';
+import { err, ok, type Result } from '@forgeax/engine-types';
+import { rustMeshSeamVisibility } from '@forgeax/modeling-kernel';
+import {
+  invalidArgument as fail,
+  failedPrecondition,
+  MODELING_ERROR_HINTS,
+  type ModelingError,
+  type ModelingErrorCode,
+  modelingError,
+} from './errors';
+import type { Tuple3 } from './geom';
 import { type CornerChannelName, type EditMesh, NONE, PART_ROLES, type PartRole } from './mesh';
-import { UnionFind } from './mesh-topology';
-import { DEFAULT_VIEWS, MAX_VIEWS, visibilityScene } from './visibility-audit';
+import {
+  kernelErrorToModelingError,
+  type RustEditMeshStore,
+  syncTsToRust,
+} from './mesh-store-rust';
+import { DEFAULT_VIEWS, MAX_VIEWS } from './visibility-audit';
 
 export interface SeamVisibilityOptions {
   /** UV channel whose islands define the seams (default 'uv0'). */
@@ -54,21 +65,50 @@ export interface SeamVisibilityReport {
   readonly byIsland: readonly SeamIslandScore[];
 }
 
-const MAX_CHAINS = 32;
+const VALID_ERROR_CODES = new Set<string>(Object.keys(MODELING_ERROR_HINTS));
 
-/**
- * Proxy for how well the UV seams are hidden: for each seam edge (interior edge whose two
- * sides disagree on a corner value of the channel) the share of the viewpoints that face it
- * and cannot see its midpoint. Reads the mesh only; it is not an aesthetic judgment.
- *
- * Stated semantics: a seam no counted viewpoint faces (zero-area or degenerate faces) scores
- * hidden 1; the faces on either side of a seam never occlude it, so on open sheets or thin
- * shells a concave crease reads as visible from viewpoints behind the neighbouring face.
- */
-export function measureSeamVisibility(
-  mesh: EditMesh,
-  options: SeamVisibilityOptions = {},
-): Result<SeamVisibilityReport, ModelingError> {
+function parseSeamError(
+  errorText: string,
+  srcFaces: readonly number[],
+  hasFaceHoles: boolean,
+): ModelingError {
+  try {
+    const parsed = JSON.parse(errorText) as {
+      readonly code?: string;
+      readonly expected?: string;
+      readonly message?: string;
+      readonly detail?: Readonly<Record<string, unknown>>;
+      readonly hint?: string | null;
+    };
+    if (parsed !== null && typeof parsed === 'object') {
+      const code =
+        parsed.code !== undefined && VALID_ERROR_CODES.has(parsed.code)
+          ? (parsed.code as ModelingErrorCode)
+          : 'model-internal';
+      const expected = parsed.expected ?? parsed.message ?? 'seam visibility failed';
+      let detail = parsed.detail;
+      if (hasFaceHoles && detail !== undefined && typeof detail.face === 'number') {
+        const origFace = srcFaces[detail.face];
+        if (origFace !== undefined) detail = { ...detail, face: origFace };
+      }
+      return modelingError(code, expected, detail, parsed.hint ?? undefined);
+    }
+  } catch {
+    // Plain-text fallback below.
+  }
+  return modelingError('model-invalid-argument', errorText, {});
+}
+
+function validateSeamOptions(options: SeamVisibilityOptions): Result<
+  {
+    readonly channel: CornerChannelName;
+    readonly views: number;
+    readonly minHidden: number;
+    readonly resolution: number;
+    readonly blocking: readonly PartRole[];
+  },
+  ModelingError
+> {
   const channel = options.channel ?? 'uv0';
   const views = options.views ?? DEFAULT_VIEWS;
   if (!Number.isInteger(views) || views < 6 || views > MAX_VIEWS)
@@ -86,8 +126,54 @@ export function measureSeamVisibility(
       code: 'occluders',
       unknown,
     });
+  return ok({ channel, views, minHidden, resolution, blocking });
+}
 
-  for (const v of mesh.vertices()) {
+function remapChainEdges(
+  report: SeamVisibilityReport,
+  mesh: EditMesh,
+  store: RustEditMeshStore,
+  srcVerts: readonly number[],
+): SeamVisibilityReport {
+  if (report.chains.length === 0) return report;
+  const views = store.views();
+  const mapEdge = (rustEdge: number): number => {
+    const ra = views.hVert[rustEdge * 2] ?? NONE;
+    const rb = views.hVert[rustEdge * 2 + 1] ?? NONE;
+    const oa = srcVerts[ra];
+    const ob = srcVerts[rb];
+    if (oa === undefined || ob === undefined) return rustEdge;
+    const h = mesh.findHalf(oa, ob);
+    return h === NONE ? rustEdge : h >> 1;
+  };
+  return {
+    ...report,
+    chains: report.chains.map((chain) => ({
+      ...chain,
+      edges: chain.edges.map(mapEdge),
+    })),
+  };
+}
+
+/**
+ * Proxy for how well the UV seams are hidden: for each seam edge (interior edge whose two
+ * sides disagree on a corner value of the channel) the share of the viewpoints that face it
+ * and cannot see its midpoint. Reads the mesh only; it is not an aesthetic judgment.
+ *
+ * Stated semantics: a seam no counted viewpoint faces (zero-area or degenerate faces) scores
+ * hidden 1; the faces on either side of a seam never occlude it, so on open sheets or thin
+ * shells a concave crease reads as visible from viewpoints behind the neighbouring face.
+ */
+export function measureSeamVisibility(
+  mesh: EditMesh,
+  options: SeamVisibilityOptions = {},
+): Result<SeamVisibilityReport, ModelingError> {
+  const checked = validateSeamOptions(options);
+  if (!checked.ok) return checked;
+  const { channel, views, minHidden, resolution, blocking } = checked.value;
+
+  const srcVerts = mesh.vertices();
+  for (const v of srcVerts) {
     const p = mesh.position(v);
     if (!(Number.isFinite(p[0]) && Number.isFinite(p[1]) && Number.isFinite(p[2])))
       return failedPrecondition('every vertex position is finite', {
@@ -98,120 +184,25 @@ export function measureSeamVisibility(
       });
   }
 
-  const found = channelIslands(mesh, channel);
-  if (!found.ok) return found;
-  const { faceIsland, islands } = found.value;
-
-  // Each UV boundary lists both halves of an interior seam. Preserve edge-id order for reductions and tie breaks.
-  const seamEdges: number[] = [];
-  for (const island of islands)
-    for (const h of island.boundary) {
-      if ((h & 1) === 0 && mesh.hFace[h ^ 1] !== NONE) seamEdges.push(h >> 1);
-    }
-  seamEdges.sort((a, b) => a - b);
-  const sample = visibilityScene(mesh, blocking, views);
-  const connected = new UnionFind(seamEdges.length);
-  const atVertex = new Map<string, number>();
-  let total = 0,
-    hiddenLength = 0;
-  const perIsland = islands.map(() => ({ border: 0, hidden: 0 }));
-  const samples = seamEdges.map((edge, ordinal) => {
-    const [a, b] = mesh.edgeVertices(edge);
-    const pa = mesh.position(a),
-      pb = mesh.position(b);
-    const mid: Tuple3 = [(pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2, (pa[2] + pb[2]) / 2];
-    const f0 = mesh.hFace[edge * 2] as number,
-      f1 = mesh.hFace[edge * 2 + 1] as number;
-    const exposure = { facing: 0, seen: 0 };
-    sample(mid, f0, faceNormal(mesh, f0), exposure, undefined, f1, faceNormal(mesh, f1));
-    const hidden = exposure.facing === 0 ? 1 : 1 - exposure.seen / exposure.facing;
-    const edgeLength = length(sub(pa, pb));
-    const x = faceIsland[f0] as number,
-      y = faceIsland[f1] as number;
-    const pair: [number, number] = x <= y ? [x, y] : [y, x];
-    total += edgeLength;
-    hiddenLength += edgeLength * hidden;
-    for (const island of pair) {
-      const cell = perIsland[island] as (typeof perIsland)[number];
-      cell.border += edgeLength;
-      cell.hidden += edgeLength * hidden;
-    }
-    for (const v of [a, b]) {
-      const key = `${pair[0]}:${pair[1]}:${v}`;
-      const other = atVertex.get(key);
-      if (other === undefined) atVertex.set(key, ordinal);
-      else connected.union(ordinal, other);
-    }
-    return { edge, mid, length: edgeLength, hidden, pair };
-  });
-  const groups = new Map<number, typeof samples>();
-  for (let i = 0; i < samples.length; i++) {
-    const key = connected.find(i),
-      sample = samples[i] as (typeof samples)[number];
-    const group = groups.get(key);
-    if (group) group.push(sample);
-    else groups.set(key, [sample]);
+  const srcFaces = mesh.faces();
+  const hasFaceHoles = srcFaces.length !== mesh.faceHighWater;
+  const synced = syncTsToRust(mesh);
+  if (!synced.ok) return synced;
+  const store = synced.value;
+  try {
+    const payload = {
+      channel,
+      views,
+      occluders: blocking,
+      minHidden,
+      resolution,
+    };
+    const res = rustMeshSeamVisibility(store.rustMesh, JSON.stringify(payload));
+    if (!res.ok) return err(kernelErrorToModelingError(res.error));
+    if (!res.value.ok) return err(parseSeamError(res.value.errorText, srcFaces, hasFaceHoles));
+    const report = JSON.parse(res.value.json) as SeamVisibilityReport;
+    return ok(remapChainEdges(report, mesh, store, srcVerts));
+  } finally {
+    store.dispose();
   }
-  const chains: SeamChain[] = [...groups.values()].map((group) => {
-    let len = 0,
-      hid = 0,
-      worst = group[0] as (typeof samples)[number];
-    const edges: number[] = [];
-    for (const sample of group) {
-      edges.push(sample.edge);
-      len += sample.length;
-      hid += sample.length * sample.hidden;
-      if (sample.hidden < worst.hidden) worst = sample;
-    }
-    return {
-      edges,
-      length: len,
-      hidden: len === 0 ? 1 : hid / len,
-      islands: worst.pair,
-      worst: worst.mid,
-    };
-  });
-  chains.sort(
-    (a, b) =>
-      b.length * (1 - b.hidden) - a.length * (1 - a.hidden) ||
-      (a.edges[0] as number) - (b.edges[0] as number),
-  );
-
-  const data = mesh.channels.get(channel);
-  const byIsland = islands.map((island, i): SeamIslandScore => {
-    let u0 = Infinity,
-      v0 = Infinity,
-      u1 = -Infinity,
-      v1 = -Infinity;
-    if (data)
-      for (const h of island.element.keys()) {
-        const at = h * data.dim,
-          u = data.values[at] as number,
-          v = data.values[at + 1] as number;
-        u0 = Math.min(u0, u);
-        v0 = Math.min(v0, v);
-        u1 = Math.max(u1, u);
-        v1 = Math.max(v1, v);
-      }
-    const w = (u1 - u0) * resolution,
-      h = (v1 - v0) * resolution;
-    const cell = perIsland[i] as { border: number; hidden: number };
-    return {
-      island: i,
-      faces: island.faces.length,
-      border: cell.border,
-      hidden: cell.border === 0 ? 1 : cell.hidden / cell.border,
-      thin: Math.min(w, h) < 6 || Math.max(w, h) / Math.max(1e-9, Math.min(w, h)) >= 6,
-    };
-  });
-  return ok({
-    views,
-    seams: seamEdges.length,
-    length: total,
-    hiddenScore: total === 0 ? 1 : hiddenLength / total,
-    visibleLength: total - hiddenLength,
-    chains: chains.slice(0, MAX_CHAINS),
-    exposed: chains.filter((c) => c.hidden < minHidden).length,
-    byIsland,
-  });
 }

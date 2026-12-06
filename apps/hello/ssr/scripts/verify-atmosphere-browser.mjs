@@ -104,7 +104,7 @@ try {
   await run('resize-return',{frames:4});
   require(errors.length===0,`Browser/GPU errors: ${JSON.stringify(errors)}`);
   const hash=async(path)=>createHash('sha256').update(await readFile(resolve(root,path))).digest('hex');
-  const evidence={status:'pass',sourceHead:execFileSync('git',['rev-parse','HEAD'],{cwd:root,encoding:'utf8'}).trim(),sourceDiffSha256:createHash('sha256').update(execFileSync('git',['diff','HEAD'],{cwd:root})).digest('hex'),renderBuildSha256:await hash('packages/render/dist/construct-renderer.mjs'),browser:browser.version(),far,sky,neutralGlass:neutral,errors,results};
+  const evidence={status:'pass',sourceHead:execFileSync('git',['rev-parse','HEAD'],{cwd:root,encoding:'utf8'}).trim(),sourceDiffSha256:createHash('sha256').update(execFileSync('git',['diff','HEAD'],{cwd:root})).digest('hex'),renderBuildSha256:await hash('packages/render/dist/kernel/index.mjs'),browser:browser.version(),far,sky,neutralGlass:neutral,errors,results};
   await writeFile(resolve(out,'report.json'),`${JSON.stringify(evidence,null,2)}\n`);
   console.log(JSON.stringify({status:evidence.status,out,far,sky,neutralGlass:neutral}));
 }finally{

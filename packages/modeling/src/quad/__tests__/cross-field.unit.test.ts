@@ -10,7 +10,7 @@ import {
 import { DEFAULT_WORK_BUDGET, WorkMeter } from '../../compute/job';
 import { solveSparse, TripletList } from '../../compute/sparse';
 import { type CrossFieldOptions, crossField } from '../cross-field';
-import { type TriMesh, triTopology } from '../trimesh';
+import type { TriMesh } from '../trimesh';
 
 function solve(mesh: TriMesh, options: CrossFieldOptions = {}) {
   const r = crossField(mesh, options);
@@ -133,12 +133,6 @@ describe('crossField fails closed', () => {
       'bad-curvature-alignment',
     ]);
     expect(code(t, { sharpDegrees: 200 })).toEqual(['model-invalid-argument', 'bad-sharp-degrees']);
-  });
-
-  it('topology: Euler characteristic and closedness', () => {
-    const topo = triTopology(tetra());
-    expect(topo.ok && topo.value.chi).toBe(2);
-    expect(topo.ok && topo.value.closed).toBe(true);
   });
 });
 

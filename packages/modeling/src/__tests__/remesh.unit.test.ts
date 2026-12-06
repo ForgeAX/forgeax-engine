@@ -1,54 +1,38 @@
-import { describe, expect, it } from 'vitest';
-import { ClearanceGrid } from '../compute/clearance';
+import { rustSoupSurfaceDeviation } from '@forgeax/modeling-kernel';
+import { describe, expect, it, vi } from 'vitest';
+import { TriangleBvh } from '../compute/bvh';
 import { runComputeJob } from '../compute/job';
-import { PrimitiveGrid } from '../compute/mesh-query';
+import { segmentDistance2 } from '../compute/mesh-query';
 import { tsProcessBackend } from '../compute/process-backend';
 import { faceNormal, meshVolume, type Tuple3 } from '../geom';
+import { checkInvariants, invariantChecksEnabled } from '../invariants';
 import { EDGE_SHARP, type EditMesh } from '../mesh';
+import * as rustStoreMod from '../mesh-store-rust';
 import { type Model, model, type OpReport } from '../model';
 import { isClosed } from '../ops';
 import { sel } from '../selectors';
 
 it('projects onto a collapsed triangle edge when two distinct corners coincide', () => {
-  const grid = new PrimitiveGrid(
-    new Float64Array([0, 0, 0, 0, 0, 0, 0, 2, 0]),
-    new Int32Array([0, 1, 2]),
+  const res = rustSoupSurfaceDeviation(
+    { pos: new Float64Array([0, 0, 0, 0, 0, 0, 0, 2, 0]), tris: new Int32Array([0, 1, 2]) },
+    { pos: new Float64Array([1, 1, 0, 1, 1, 0, 1, 1, 0]), tris: new Int32Array([0, 1, 2]) },
   );
-  const hit = grid.closest([1, 1, 0]);
-  expect(hit?.index).toBe(0);
-  expect(hit?.distance2).toBe(1);
-  expect(hit?.point).toEqual([0, 1, 0]);
-  expect(hit?.weights).toEqual([0.5, 0, 0.5]);
+  expect(res.ok).toBe(true);
+  if (res.ok) expect(res.value.distance.max).toBeCloseTo(Math.SQRT2, 12);
+  const out = new Float64Array(6);
+  expect(segmentDistance2(1, 1, 0, 0, 0, 0, 0, 2, 0, out)).toBe(1);
+  expect([out[0], out[1], out[2]]).toEqual([0, 1, 0]);
+  expect([out[3], out[4], out[5]]).toEqual([0.5, 0.5, 0]);
 });
 
 it('projects a distant point onto a collapsed triangle using its original coordinates', () => {
-  const grid = new PrimitiveGrid(new Float64Array([0, 0, 0]), new Int32Array([0, 0, 0]));
-  expect(grid.closest([1, 0, 0])).toEqual({
-    distance2: 1,
-    index: 0,
-    point: [0, 0, 0],
-    weights: [1, 0, 0],
+  const bvh = new TriangleBvh(new Float64Array([0, 0, 0]), new Int32Array([0, 0, 0]));
+  expect(bvh.nearest([1, 0, 0])).toEqual({
+    distanceSquared: 1,
+    triangle: 0,
+    u: 0,
+    v: 0,
   });
-});
-
-it('releases clearance cells after their last triangle moves away', () => {
-  let x = 0;
-  const grid = new ClearanceGrid(
-    (v) => [x + (v === 1 ? 0.1 : 0), v === 2 ? 0.1 : 0, 0],
-    () => [0, 1, 2],
-    1,
-    0.01,
-  );
-  // Empty spatial buckets retain memory even though geometric queries cannot observe them.
-  const cells: ReadonlyMap<number, ReadonlySet<number>> = Reflect.get(grid, 'cells');
-  for (x = 0; x < 256; x++) {
-    grid.insert(0);
-    grid.insert(1);
-    grid.remove(0);
-    expect(cells.size).toBeGreaterThan(0);
-    grid.remove(1);
-  }
-  expect(cells.size).toBe(0);
 });
 
 function metrics(report: OpReport): Record<string, number> {
@@ -104,11 +88,29 @@ function cappedSphere(): Model {
 
 function borderDeviation(before: Model, after: Model): number {
   const original = labelBorder(before.editMesh);
-  const grid = new PrimitiveGrid(original.points, original.corners);
+  const pts = original.points;
+  const segs = original.corners;
   let worst = 0;
   for (const v of labelBorder(after.editMesh).vertices) {
-    const hit = grid.closest(after.editMesh.position(v));
-    worst = Math.max(worst, Math.sqrt(hit?.distance2 ?? Infinity));
+    const p = after.editMesh.position(v);
+    let bestD2 = Infinity;
+    for (let i = 0; i < segs.length; i += 3) {
+      const a = (segs[i] as number) * 3;
+      const b = (segs[i + 1] as number) * 3;
+      const d2 = segmentDistance2(
+        p[0],
+        p[1],
+        p[2],
+        pts[a] as number,
+        pts[a + 1] as number,
+        pts[a + 2] as number,
+        pts[b] as number,
+        pts[b + 1] as number,
+        pts[b + 2] as number,
+      );
+      if (d2 < bestD2) bestD2 = d2;
+    }
+    worst = Math.max(worst, Math.sqrt(bestD2));
   }
   return worst;
 }
@@ -777,5 +779,88 @@ describe('remesh direction', () => {
     expect(v.issues.filter((i) => i.code === 'self-intersection' && i.severity === 'warn')).toEqual(
       [],
     );
+  });
+});
+
+describe('arena-hole Rust authority for remesh, simplify and cleanup.tiling', () => {
+  function holedTwoPartModel(): Model {
+    const m = model();
+    m.box({ size: [0.3, 0.3, 0.3], center: [0, 3, 0], tag: 'drop', label: 'drop' });
+    m.sphere({
+      radius: 0.45,
+      widthSegments: 16,
+      heightSegments: 10,
+      center: [-1, 0, 0],
+      tag: 'partA',
+      label: 'partA',
+    });
+    m.box({
+      size: [0.6, 0.6, 0.6],
+      center: [1, 0, 0],
+      tag: 'partB',
+      label: 'partB',
+    });
+    expect(m.triangulate(sel.all()).status).toBe('ok');
+    expect(m.delete(sel.tag('drop')).status).toBe('ok');
+    const live = m._liveRustStore();
+    expect(live).toBeDefined();
+    expect(live?.views().faceHighWater).toBeGreaterThan(live?.faceCount ?? 0);
+    return m;
+  }
+
+  it('executes remesh, simplify and cleanup.tiling on Rust store without TS fallback on partial selection with arena holes', () => {
+    const prev = invariantChecksEnabled();
+    checkInvariants(false);
+    const syncSpy = vi.spyOn(rustStoreMod, 'syncRustToTs');
+    try {
+      // 1. remesh on partial selection with arena holes
+      const m1 = holedTwoPartModel();
+      const partBBefore = m1.count(sel.tag('partB'));
+      const rRemesh = m1.remesh(sel.tag('partA'), { targetEdgeLength: 0.16, iterations: 2 });
+      expect(rRemesh.status).toBe('ok');
+      expect(m1.store.backend).toBe('rust');
+      expect(m1.count(sel.tag('partB'))).toBe(partBBefore);
+      expect(m1.count(sel.tag('partA'))).toBeGreaterThan(0);
+
+      // 2. simplify on partial selection with arena holes
+      const m2 = holedTwoPartModel();
+      const partABefore = m2.count(sel.tag('partA'));
+      const rSimplify = m2.simplify(sel.tag('partA'), { targetFaces: 80 });
+      expect(rSimplify.status).toBe('ok');
+      expect(m2.store.backend).toBe('rust');
+      expect(m2.count(sel.tag('partB'))).toBe(partBBefore);
+      expect(m2.count(sel.tag('partA'))).toBeLessThan(partABefore);
+
+      // 3. cleanup.tiling on partial selection with arena holes
+      const m3 = model();
+      m3.box({ size: [0.3, 0.3, 0.3], center: [0, 3, 0], tag: 'drop', label: 'drop' });
+      m3.plane({
+        width: 1,
+        height: 1,
+        widthSegments: 16,
+        heightSegments: 16,
+        center: [-2, 0, 0],
+        tag: 'strip',
+        label: 'strip',
+      });
+      m3.box({ size: [0.5, 0.5, 0.5], center: [2, 0, 0], tag: 'keep', label: 'keep' });
+      expect(m3.triangulate(sel.all()).status).toBe('ok');
+      expect(m3.simplify(sel.tag('strip'), { targetFaces: 60 }).status).toBe('ok');
+      expect(m3.delete(sel.tag('drop')).status).toBe('ok');
+      const live3 = m3._liveRustStore();
+      expect(live3?.views().faceHighWater).toBeGreaterThan(live3?.faceCount ?? 0);
+      const keepBefore = m3.count(sel.tag('keep'));
+      const rTiling = m3.cleanup.tiling(sel.tag('strip'), {
+        maxError: 0.01,
+        iterations: 10,
+      });
+      expect(rTiling.status).toBe('ok');
+      expect(m3.store.backend).toBe('rust');
+      expect(m3.count(sel.tag('keep'))).toBe(keepBefore);
+      expect(syncSpy).not.toHaveBeenCalled();
+    } finally {
+      syncSpy.mockRestore();
+      checkInvariants(prev);
+    }
   });
 });

@@ -71,8 +71,7 @@ const errors: unknown[] = [];
 const app = (
   await createApp(
     canvas,
-    {
-      ...(runtimeBinding === undefined ? {} : { assetRuntimeBinding: runtimeBinding }),
+    { ...(runtimeBinding === undefined ? {} : { assetRuntimeBinding: runtimeBinding }),
       gpuPassTiming: { maxPassesPerFrame: 2048 },
       standardProfile: {
         ...DEFAULT_STANDARD_PROFILE,
@@ -300,7 +299,8 @@ const api = {
     while (renderer.inspect().profile.diffuseGi !== undefined) {
       const gi = renderer.inspect().diffuseGi;
       if (gi?.state === 'failed') return { ok: false, error: gi };
-      if (gi?.state === 'ready' && gi.submittedFrames > 0) break;
+      if (gi?.state === 'ready' && typeof gi.submittedFrames === 'number' && gi.submittedFrames > 0)
+        break;
       if (performance.now() - started > 120000) return { ok: false, error: gi };
       await step();
     }

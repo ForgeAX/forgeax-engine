@@ -38,13 +38,19 @@ use crate::{
 impl BaseDocument {
     /// Restyle the tree and then relayout it
     pub fn resolve(&mut self, current_time_for_animations: f64) {
+        self.resolve_with_repaint(current_time_for_animations);
+    }
+
+    /// Resolves the document and reports paint damage from the clock and style pipeline.
+    /// Hosts still own invalidation from their explicit paints and external pixel updates.
+    pub fn resolve_with_repaint(&mut self, current_time_for_animations: f64) -> bool {
         if TDocument::as_node(&self.root_node())
             .first_element_child()
             .is_none()
         {
             #[cfg(feature = "tracing")]
             tracing::warn!("No DOM - not resolving");
-            return;
+            return false;
         }
 
         // Process messages that have been sent to our message channel (e.g. loaded resource)
@@ -60,18 +66,12 @@ impl BaseDocument {
         // `handle_messages` above must still run so that loaded resources are ingested and
         // this state can clear.
         if self.has_pending_critical_resources() {
-            return;
+            return false;
         }
 
+        let clock_drives_paint = self.clock_drives_paint();
         self.resolve_scroll_animation();
-
-        // Drop scrollbar-activity entries whose fade-out has finished (also
-        // sheds entries for removed nodes).
-        {
-            use crate::node::scrollbar::{FADE_DELAY, FADE_DURATION};
-            self.scrollbar_activity
-                .retain(|_, last| last.elapsed() < FADE_DELAY + FADE_DURATION);
-        }
+        let scrollbar_expired = self.prune_expired_scrollbars();
 
         let root_node_id = self.root_element().id;
         debug_timer!(timer, feature = "log-phase-times");
@@ -93,7 +93,7 @@ impl BaseDocument {
         }
 
         // Propagate damage flags (from mutation and restyles) up and down the tree
-        self.propagate_damage_flags(root_node_id);
+        let damage = self.propagate_damage_flags(root_node_id);
         timer.record_time("damage");
 
         // Fix up tree for layout (insert anonymous blocks as necessary, etc)
@@ -169,6 +169,7 @@ impl BaseDocument {
         timer.record_time("subdocs");
 
         timer.print_times(&format!("Resolve({}): ", self.id()));
+        clock_drives_paint || scrollbar_expired || !damage.is_empty()
     }
 
     fn resolve_transforms(&mut self, node_id: NodeId) -> Rect {

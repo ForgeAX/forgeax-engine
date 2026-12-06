@@ -1,11 +1,7 @@
-import {
-  SCREEN_PROBE_CURRENT_SUPPORT_MASK,
-  SDF_SURFACE_ROOT_REQUEST_BYTES,
-} from '@forgeax/engine-shader';
+import { SDF_SURFACE_ROOT_REQUEST_BYTES } from '@forgeax/engine-shader';
 import { ok, type Result } from '@forgeax/engine-types';
 import type { StandardScreenProbes } from '../pipeline/standard-profile';
 import { type RayReferenceError, rayReferenceFailure } from './scene';
-import { packWorldFrameSource, type WorldFrameSource } from './world-traversal';
 
 /** Octahedral radiance texels per probe edge (UE ScreenProbeTracingOctahedronResolution). */
 const SCREEN_PROBE_OCT = 8;
@@ -270,7 +266,7 @@ export interface ScreenProbeFrame {
   readonly query: Uint8Array;
   /** Last accepted view geometry; absent after a geometric reset, which rejects all history. */
   readonly reprojection: ScreenProbeReprojection | undefined;
-  readonly worldSource: WorldFrameSource;
+  readonly worldSource: unknown;
   /** View PreExposure multiplier for UE 5.8.1 MaxRayIntensity clamping (defaults to 1). */
   readonly exposure?: number;
 }
@@ -284,52 +280,4 @@ export interface ScreenProbeReprojection {
   readonly cameraPosition: readonly [number, number, number];
   /** Jitter (uv) of the view that rendered the retained history; absent for an unjittered view. */
   readonly jitterUv?: readonly [number, number] | undefined;
-}
-
-const screenProbeExposure = (exposure: number | undefined): number =>
-  exposure !== undefined && Number.isFinite(exposure) && exposure > 0 ? exposure : 1;
-
-/** Must match `ScreenProbeFrame` in ray-screen-probe.wgsl. */
-export function packScreenProbeFrame(frame: ScreenProbeFrame): Uint8Array {
-  const bytes = new Uint8Array(SCREEN_PROBE_FRAME_BYTES);
-  const u = new Uint32Array(bytes.buffer);
-  const f = new Float32Array(bytes.buffer);
-  const l = frame.layout;
-  u.set([l.width, l.height, l.tilesX, l.tilesY], 0);
-  u.set([l.uniformCount, l.adaptiveCapacity, frame.downsample, frame.frameIndex >>> 0], 4);
-  u.set(
-    [
-      frame.importance === 'brdf' ? 1 : 0,
-      frame.screenSteps,
-      (frame.reconstruction === 'current-support'
-        ? SCREEN_PROBE_CURRENT_SUPPORT_MASK |
-          (frame.worldSource.traversal === 'ray-query' ? SCREEN_PROBE_CURRENT_SUPPORT_MASK << 1 : 0)
-        : 0) |
-        (frame.sceneHistory ? 1 : 0) |
-        (frame.pixelHistory ? 2 : 0) |
-        (frame.probeHistory ? 4 : 0),
-      frame.maxFrames,
-    ],
-    8,
-  );
-  f.set([...frame.environment, frame.maxDistance], 12);
-  f.set([frame.thickness, frame.shortRangeAo, frame.worldBias, frame.cardMargin], 16);
-  bytes.set(frame.query.subarray(0, 8), 80);
-  u[22] = frame.receiverRevision ?? 0;
-  u[23] =
-    (l.adaptiveSlots ?? 4) |
-    (frame.stochasticInterpolation === true ? 32 : 0) |
-    (frame.sh3Irradiance === true ? 64 : 0) |
-    (frame.shortRangeAoMode === 'half-scalar' ? 128 : 0) |
-    (frame.shortRangeAoMode === undefined ? 0 : 256) |
-    (frame.pixelOwnedHistory === true ? 512 : 0);
-  u.set(packWorldFrameSource(frame.worldSource).unwrap(), 44);
-  const previous = frame.reprojection;
-  if (previous !== undefined) {
-    for (let i = 0; i < 16; i++) f[24 + i] = previous.viewProjection[i] ?? 0;
-    f.set([...previous.cameraPosition, 1], 40);
-    f.set(previous.jitterUv ?? [0, 0], 48);
-  }
-  f[50] = screenProbeExposure(frame.exposure);
-  return bytes;
 }

@@ -39,7 +39,7 @@ import {
   createCloudCookers,
 } from '@forgeax/engine-render/authoring';
 import { summarizeGpuPassTimingIntervals } from '@forgeax/engine-render/internal';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
 
@@ -125,15 +125,12 @@ async function fixture(width, height, capture = false) {
   };
   const recorder = capture ? value(attachRecorder(webgpu)) : undefined;
   const host = value(
-    await constructRuntimeRendererHost(
-      canvas,
-      {
-        ...(recorder ? { rhi: recorder.backend.rhi } : {}),
-        ssrIdentity,
-        gpuPassTiming: { maxPassesPerFrame: 128, maxFramesInFlight: 2, retentionFrames: 8 },
-      },
-      { shaderManifestUrl: manifestUrl },
-    ),
+    await createKernelCompatRenderer(canvas, {
+      ...(recorder ? { rhi: recorder.backend.rhi } : {}),
+      ssrIdentity,
+      gpuPassTiming: { maxPassesPerFrame: 128, maxFramesInFlight: 2, retentionFrames: 8 },
+      bundler: { shaderManifestUrl: manifestUrl },
+    }),
   );
   console.log(`[post-processing] renderer ready ${width}x${height}`);
   const { renderer, assets } = host;

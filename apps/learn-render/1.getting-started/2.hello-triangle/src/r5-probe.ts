@@ -14,8 +14,7 @@ import { World } from '@forgeax/engine-ecs';
 
 import { Transform } from '@forgeax/engine-scene';
 import { Camera, type FrameReceipt, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
-import { EngineEnvironmentError } from '@forgeax/engine-runtime';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer, EngineEnvironmentError } from '@forgeax/engine-runtime';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 
@@ -141,11 +140,13 @@ async function main(): Promise<void> {
   }
 
   try {
-    const constructed = await constructRuntimeRendererHost(canvas, {}, forgeaxBundlerAdapter());
+    const constructed = await createKernelCompatRenderer(canvas, {
+      bundler: forgeaxBundlerAdapter(),
+    });
     if (!constructed.ok) {
-      const error = constructed.error;
-      const code = 'code' in error ? error.code : 'engine-environment-error';
-      const hint = 'hint' in error ? error.hint : error.reason;
+      const error = constructed.error as unknown as { readonly code?: string; readonly hint?: string; readonly message: string };
+      const code = error.code ?? 'engine-environment-error';
+      const hint = error.hint ?? error.message;
       P.readyError = { code, hint };
       log('renderer construction failed: ' + code);
       _resolveReady();
@@ -276,7 +277,7 @@ const primitiveTriangle = sceneAssets.create(createPrimitiveMesh('triangle').unw
       // Reusing the host-owned device is also exactly what AC-06 asks: the
       // SAME host instance must survive the bad submit and render the next frame.
       try {
-        const dev = host.device;
+        const dev = host.device!;
 
         // Buffer with COPY_SRC | COPY_DST so copyBufferToBuffer is structurally
         // valid; destroying it before submit makes the submitted command buffer

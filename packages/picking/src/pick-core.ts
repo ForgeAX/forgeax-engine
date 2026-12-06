@@ -37,7 +37,7 @@ import {
   type Result,
 } from '@forgeax/engine-types';
 
-export interface PickCameraMissingDetail {
+interface PickCameraMissingDetail {
   readonly cameraEntity: number;
 }
 

@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import { resolveEngineStartup } from '../configuration';
 import {
   prepareConfiguredApp,
   prepareEngineStartup,
   projectEngineStartup,
-} from '../configuration-host';
+  resolveEngineStartup,
+} from '../configuration-core';
 import { prepareBootstrapEntry } from '../execution/bootstrap-entry';
 
 describe('configuration before construction', () => {

@@ -182,7 +182,7 @@ async function bootHeadless(def: HeadlessFeature): Promise<void> {
 }
 
 async function bootApp(def: AppFeature): Promise<void> {
-  const created = await createApp(canvas, def.appOptions ?? {}, forgeaxBundlerAdapter());
+  const created = await createApp(canvas, { ...(def.appOptions ?? {}) }, forgeaxBundlerAdapter());
   if (!created.ok) {
     const error = created.error as { code?: string; hint?: string; message?: string };
     throw new Error(`createApp failed: ${error.code ?? error.message} -- ${error.hint ?? ''}`);

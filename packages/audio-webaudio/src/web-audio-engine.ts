@@ -161,7 +161,7 @@ interface ActiveSource {
 const isCoreSourceNode = (s: ActiveSource, node: AudioNode): boolean =>
   node === s.sourceGain || node === s.panner || node === s.node || node === s.analyser;
 
-export interface AudioOutputDevice {
+interface AudioOutputDevice {
   readonly id: string;
   readonly label: string;
 }

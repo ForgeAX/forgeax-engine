@@ -312,11 +312,6 @@ import {
       expectedGroup1: ['texture_2d'],
     },
     {
-      file: 'ibl-irradiance.wgsl',
-      importPath: 'forgeax_pbr::ibl_irradiance',
-      expectedGroup1: ['texture_2d'],
-    },
-    {
       file: 'ibl-prefilter.wgsl',
       importPath: 'forgeax_pbr::ibl_prefilter',
       expectedGroup1: ['texture_cube', 'texture_2d'],
@@ -330,7 +325,7 @@ import {
     return fs.readFileSync(p, 'utf8');
   }
 
-  describe('t41 (a) -- 6 ibl-* WGSL modules: namespace isolation', () => {
+  describe('t41 (a) -- 5 ibl-* WGSL modules: namespace isolation', () => {
     for (const spec of MODULES) {
       describe(spec.file, () => {
         it('declares the exact #define_import_path', () => {

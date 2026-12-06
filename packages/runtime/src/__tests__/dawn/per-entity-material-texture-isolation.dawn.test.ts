@@ -28,7 +28,7 @@ import { Camera, DirectionalLight, MeshFilter, MeshRenderer } from '@forgeax/eng
 import { Transform } from '@forgeax/engine-scene';
 import type { MeshAsset, TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../../renderer-host';
+import { createKernelCompatRenderer } from '../../createKernelCompatRenderer';
 import { drawPublished } from '../draw-published';
 
 const WIDTH = 256;
@@ -202,15 +202,14 @@ describe('bug-20260522 AC-01 per-entity material texture isolation (dawn)', () =
       removeEventListener() {},
     } as unknown as HTMLCanvasElement;
 
-    let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+    let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
-      host = await constructRuntimeRendererHost(
-        mockCanvas,
-        {},
-        {
+      host = await createKernelCompatRenderer(mockCanvas, {
+        outputFormat: 'rgba8unorm',
+        bundler: {
           shaderManifestUrl: ENGINE_MANIFEST_URL,
         },
-      );
+      });
     } finally {
       globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
     }
@@ -426,15 +425,14 @@ describe('bug-20260522 AC-01 per-entity material texture isolation (dawn)', () =
       removeEventListener() {},
     } as unknown as HTMLCanvasElement;
 
-    let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+    let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
-      host = await constructRuntimeRendererHost(
-        mockCanvas,
-        {},
-        {
+      host = await createKernelCompatRenderer(mockCanvas, {
+        outputFormat: 'rgba8unorm',
+        bundler: {
           shaderManifestUrl: ENGINE_MANIFEST_URL,
         },
-      );
+      });
     } finally {
       globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
     }

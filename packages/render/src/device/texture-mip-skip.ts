@@ -13,8 +13,11 @@ export interface ResidentTextureChain<S extends TextureShape = TextureShape> {
   readonly mips: TextureMipPolicy;
 }
 
-/** Shapes a mip skip can shorten: 3D textures always keep their authored chain. */
-type SkippableTextureShape = Exclude<TextureShape, { readonly viewDimension: '3d' }>;
+/** Shapes a mip skip can shorten: 3D and cube textures always keep their authored chain. */
+type SkippableTextureShape = Exclude<
+  TextureShape,
+  { readonly viewDimension: '3d' } | { readonly viewDimension: 'cube' }
+>;
 
 /** Upper bound that covers every chain a 32-bit extent can describe. */
 const MAX_TEXTURE_MIP_SKIP = 32;
@@ -41,7 +44,8 @@ export function skipTextureMips(texture: TextureAsset, levels: number): TextureA
     texture.skippableMips !== true ||
     texture.encoding !== undefined ||
     texture.mips.kind !== 'packed' ||
-    texture.shape.viewDimension === '3d'
+    texture.shape.viewDimension === '3d' ||
+    texture.shape.viewDimension === 'cube'
   )
     return texture;
   const { width, height } = texture.shape.extent;
@@ -89,7 +93,8 @@ export function residentTextureChain<S extends TextureShape>(
   if (
     texture.mips.kind !== 'packed' ||
     receipt.mipLevelCount >= texture.mips.levelCount ||
-    receipt.shape.viewDimension === '3d'
+    receipt.shape.viewDimension === '3d' ||
+    receipt.shape.viewDimension === 'cube'
   )
     return texture;
   return { shape: receipt.shape, mips: { kind: 'packed', levelCount: receipt.mipLevelCount } };

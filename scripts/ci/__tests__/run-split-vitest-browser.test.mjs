@@ -168,8 +168,8 @@ test('render worker preload uses its pinned optimizer fixture in an exclusive pr
   }
 });
 
-test('Three output, rendering and texture journeys do not share one process deadline', () => {
-  const files = ['output', 'render', 'texture'].map(
+test('Three output and rendering journeys do not share one process deadline', () => {
+  const files = ['output', 'render'].map(
     (name) => `packages/three/src/__tests__/${name}.browser.test.ts`,
   );
   for (const size of [8, 24, 1]) {
@@ -184,48 +184,15 @@ test('Three output, rendering and texture journeys do not share one process dead
   for (const file of files) assert.ok(browserGroupWeight([file]) > 5);
 });
 
-test('each Three Node input and material instance journey owns its 300-second process', () => {
-  const files = ['node-inputs', 'node-material-instance'].map(
-    (name) => `packages/three/src/__tests__/${name}.browser.test.ts`,
-  );
-  for (const size of [1, 8, 24]) {
-    const groups = dryRunGroups(size);
-    for (const file of files)
-      assert.deepEqual(
-        groups.filter((group) => group.includes(file)),
-        [[file]],
-      );
-  }
-  assert.equal(browserGroupRequiresExclusiveRunner([files[0]]), true);
-  assert.deepEqual(
-    files.map((file) => browserGroupWeight([file], undefined, {})),
-    [225, 120],
-  );
-  const project = readFileSync('config/vitest-browser-project.ts', 'utf8');
-  assert.equal(project.match(/include\.includes\(\s*'([^']+)'/)?.[1], files[0]);
-  assert.match(
-    project,
-    /async configureServer\(\) \{[^}]*await threeNodeInputCommands\.prepareThreeNodeInputMaterials\(\)/,
-  );
-  assert.match(project, /commands: \{[^}]*\.\.\.threeNodeInputCommands/);
-});
-
-test('Three flat-shading materials retain independent Browser and Dawn deadlines', () => {
-  const browser = readFileSync('packages/three/src/__tests__/texture.browser.test.ts', 'utf8');
+test('Three flat-shading materials retain independent Dawn deadlines', () => {
   const dawn = readFileSync('packages/three/src/__tests__/texture.dawn.test.ts', 'utf8');
   const fixture = readFileSync('packages/three/src/__tests__/flat-shading.fixture.ts', 'utf8');
   assert.match(
     fixture,
     /flatShadingMaterialTypes\s*=\s*\[\s*'MeshLambertMaterial',\s*'MeshStandardMaterial',\s*'MeshPhysicalMaterial'/,
   );
-  for (const source of [browser, dawn]) {
-    assert.match(source, /it\.each\(\s*flatShadingMaterialTypes/);
-    assert.match(source, /timeout:\s*120000/);
-  }
-  assert.match(
-    browser,
-    /verifyFlatShading\(rendererFor\(\),\s*renderReference,\s*saveBrowserEvidence,\s*materialType\)/,
-  );
+  assert.match(dawn, /it\.each\(\s*flatShadingMaterialTypes/);
+  assert.match(dawn, /timeout:\s*120000/);
   assert.match(dawn, /verifyFlatShading\(renderer,\s*undefined,\s*undefined,\s*materialType\)/);
 });
 
@@ -253,15 +220,6 @@ test('complete directional and spot shadow journeys drain competing browser grou
     const file = `packages/three/src/__tests__/shadow-${kind}.browser.test.ts`;
     assert.equal(browserGroupRequiresExclusiveRunner([file]), true, file);
   }
-});
-
-test('Three mixed native shadows start in a fresh browser and drain neighboring work', () => {
-  const file = 'packages/three/src/__tests__/interop.browser.test.ts';
-  assert.deepEqual(
-    dryRunGroups(8).filter((group) => group.includes(file)),
-    [[file]],
-  );
-  assert.equal(browserGroupRequiresExclusiveRunner([file]), true);
 });
 
 test('Standard WebGL2 cluster lighting runs in a fresh browser without neighboring GPU groups', () => {

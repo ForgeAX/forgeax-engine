@@ -27,13 +27,11 @@ import type {
   RendererOptions,
   RenderFeature,
   RenderProfile,
+  RhiBackendInstrumentation,
   SsrAdmissionIdentity,
   ViewportOutputExtension,
 } from '@forgeax/engine-render';
-import type {
-  BundlerOptions as RenderBundlerOptions,
-  RhiBackendInstrumentation,
-} from '@forgeax/engine-render/internal/construct-renderer';
+import type { BundlerOptions as RenderBundlerOptions } from '@forgeax/engine-render/internal/host-contract';
 import type { RhiError, RhiInstance } from '@forgeax/engine-rhi';
 import type { RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import type { EngineEnvironmentError } from '@forgeax/engine-runtime';
@@ -43,7 +41,7 @@ import type {
   RuntimeAssetBinding,
 } from '@forgeax/engine-types';
 
-import type { AssetRuntimeAssemblyError } from './assets-runtime-assembly';
+import type { AssetRuntimeAssemblyError } from './asset-runtime-catalog';
 import type { AppError, AppErrorCode } from './errors';
 import type { ExecutionControl, ExecutionOptions } from './execution';
 import type {
@@ -163,7 +161,7 @@ export interface CanvasDrawingBufferSize {
  */
 export interface CreateAppOptions extends InputAttachOptions {
   /** Project configuration, resolved before sizing, worker selection or native construction. */
-  readonly configuration?: import('./configuration-types').EngineConfigurationDefinition;
+  readonly configuration?: import('./configuration').EngineConfigurationDefinition;
   /** Host facts and scheduling for local execution. */
   readonly platform?: Platform;
   /** Canvas drawing-buffer pixels per CSS pixel. Omitted: mobile short side 720, desktop 1; explicit values override the default. */
@@ -315,7 +313,7 @@ export interface AppHostAdapter extends BundlerOptions {
   /** Worker entry scripts are served by the Host's embedded resource loader. */
   readonly workerScriptDelivery?: 'embedded';
   /** Explicit Host facts and user persistence for engine startup configuration. */
-  readonly configurationHost?: import('./configuration-host').EngineConfigurationHost;
+  readonly configurationHost?: import('./configuration-core').EngineConfigurationHost;
   /** Host-only audio owner, constructed after configuration in every execution placement. */
   readonly createHostAudio?: (
     options?: import('@forgeax/engine-audio-webaudio').HostAudioConsumerOptions,
@@ -517,4 +515,4 @@ export type AssembleAppError = AppError | RhiError | AssetRuntimeAssemblyError;
 export type CanvasAppError =
   | AssembleAppError
   | EngineEnvironmentError
-  | import('./configuration-error').EngineConfigurationError;
+  | import('./configuration').EngineConfigurationError;

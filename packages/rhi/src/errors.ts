@@ -401,15 +401,6 @@ export {
 
 // Backend-independent validation failures; each backend keeps its detection and delivery channel.
 
-export function limitExceeded(limitName?: string | undefined): RhiError {
-  const lname = limitName ?? 'maxBindGroups';
-  return new RhiError({
-    code: 'limit-exceeded',
-    expected: `${lname} to be within bounds`,
-    hint: `verify device.limits.${lname}`,
-  });
-}
-
 export function shaderCompileFailed(compilerMessages: readonly GPUCompilationMessage[]): RhiError {
   return new RhiError({
     code: 'shader-compile-failed',

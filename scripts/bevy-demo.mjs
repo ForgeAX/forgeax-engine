@@ -678,10 +678,34 @@ export async function verifyPreparedSmokeInputs(apps) {
   }
 }
 
-async function commandSmokes(root, dryRun, concurrency, group, groups, preparedInputs) {
-  const allApps = bevySmokeApps(root);
+// Representative 8-app subset covering every major subsystem (2D, PBR, skinning,
+// audio, camera, physics, picking, states) on PR. Nightly runs the full 100+ roster.
+export const BEVY_CORE_SUBSET_IDS = new Set([
+  '2d-shapes',
+  'pbr',
+  'custom-skinned-mesh',
+  'audio',
+  'camera-orbit',
+  'physics-fixed-loop',
+  'mesh-picking',
+  'states',
+]);
+
+async function commandSmokes(
+  root,
+  dryRun,
+  concurrency,
+  group,
+  groups,
+  preparedInputs,
+  coreSubset = false,
+) {
+  const discoveredApps = bevySmokeApps(root);
+  const allApps = coreSubset
+    ? discoveredApps.filter((app) => BEVY_CORE_SUBSET_IDS.has(app.spec.id))
+    : discoveredApps;
   let apps = allApps.filter((_, index) => index % groups === group);
-  if (preparedInputs) {
+  if (preparedInputs && !coreSubset) {
     const { SHARD_COUNT, planCiSmokeFleet } = await import('./ci/run-dawn-smoke-roster.mjs');
     if (groups === SHARD_COUNT) apps = planCiSmokeFleet({ bevyApps: allApps })[group].bevyApps;
   }
@@ -718,6 +742,7 @@ async function main() {
   let root = process.cwd();
   let dryRun = false;
   let preparedInputs = false;
+  let coreSubset = false;
   let concurrency = 1;
   let groupValue = '0';
   let groupsValue = '1';
@@ -730,6 +755,9 @@ async function main() {
       argv.splice(i, 2);
     } else if (argv[i] === '--prepared-inputs') {
       preparedInputs = true;
+      argv.splice(i, 1);
+    } else if (argv[i] === '--core-subset') {
+      coreSubset = true;
       argv.splice(i, 1);
     } else if (argv[i] === '--dry-run') {
       dryRun = true;
@@ -766,7 +794,7 @@ async function main() {
   if (command === 'new') commandNew(root, argument);
   else if (command === 'validate') commandValidate(root);
   else if (command === 'smokes')
-    await commandSmokes(root, dryRun, concurrency, group, groups, preparedInputs);
+    await commandSmokes(root, dryRun, concurrency, group, groups, preparedInputs, coreSubset);
   else
     fail(
       'bevy-demo-command-unknown',

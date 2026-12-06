@@ -1,9 +1,8 @@
 import { definePack } from '@forgeax/engine/pack/source';
 import { ok } from '@forgeax/engine/types';
-import { surfaceEvidenceGuid, WATER_R0_RECIPE_PACKAGE_NAMESPACE, waterR0TerrainGuid } from '../src/surface-standard-evidence-identity';
+import { WATER_R0_RECIPE_PACKAGE_NAMESPACE } from '../src/surface-standard-evidence-identity';
 
 const packageId = WATER_R0_RECIPE_PACKAGE_NAMESPACE;
-const riverGuid = surfaceEvidenceGuid('river/main');
 const calm = {
   kind: 'water-wave-set' as const,
   waveSource: { kind: 'predefined' as const, waves: [
@@ -28,30 +27,9 @@ const windy = {
 export default definePack({
   schemaVersion: '2.0.0',
   packageId,
-  name: 'Water R0 wave and terrain brush recipes',
+  name: 'Water R0 wave recipes',
   build: () => ok({
     'water/wave-set/calm': calm,
     'water/wave-set/windy': windy,
-    'water/brush/river': {
-      kind: 'water-brush-recipe' as const,
-      baseTerrainGuid: waterR0TerrainGuid('terrain/base'),
-      sourceBodyGuids: [riverGuid],
-      orderedActors: ['river/main'],
-      terrainCapture: {
-        worldMatrixM: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
-        boundsXZ: { minM: [-0.5, -0.5], maxM: [7.5, 7.5] },
-        resolutionPx: [8, 8],
-        layerNameToIndex: { water: 0 },
-      },
-      curves: [],
-      textures: [],
-      outputTerrainSourceKey: 'water/terrain/river-derived',
-      rules: {
-        falloff: { type: 'smooth', widthM: 2, strength: 1 },
-        blend: { type: 'alpha', alpha: 0.8 },
-        heightRules: { mode: 'offset', offsetM: 0, velocityMPerSec: 0 },
-        weightRules: { layer: 'water', value: 1, blend: 'replace' },
-      },
-    },
   }),
 });

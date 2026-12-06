@@ -4,8 +4,6 @@ import type { ModelingError } from '../../errors';
 import { booleanSolids } from '../boolean';
 import { cylinder } from '../build';
 import { measure } from '../measure';
-import { closedHoleLoops } from '../nurbs-clip';
-import { joinBranches } from '../query/stitch';
 import { sweep } from '../sweep';
 import { transformShape } from '../transform';
 import { validate } from '../validate';
@@ -13,10 +11,6 @@ import { validate } from '../validate';
 const must = <T>(r: Result<T, ModelingError>): T => {
   if (!r.ok) throw new Error(JSON.stringify(r.error));
   return r.value;
-};
-const refusal = (r: Result<unknown, ModelingError>): ModelingError => {
-  if (r.ok) throw new Error('expected a refusal');
-  return r.error;
 };
 const I = [
   [1, 0, 0],
@@ -65,53 +59,5 @@ describe('NURBS x cylinder (S4)', () => {
     expect(v).toBeGreaterThanOrEqual(Math.max(va, vb));
     expect(v).toBeLessThanOrEqual(va + vb);
     expect(v).toBeCloseTo(Math.PI / 2 + 0.02262, 3);
-  });
-
-  it('refuses a gap-over-tol chain and a measured partial by name', () => {
-    const chains = joinBranches(
-      [
-        {
-          closed: false,
-          ends: [
-            [0, 0, 0],
-            [1, 0, 0],
-          ],
-        },
-        {
-          closed: false,
-          ends: [
-            [1.5, 0, 0],
-            [2, 0, 0],
-          ],
-        },
-      ],
-      1e-6,
-    );
-    const g = closedHoleLoops(chains, undefined);
-    expect(g.ok).toBe(false);
-    expect(refusal(g).detail).toMatchObject({
-      brep: 'brep-ssi-unsupported',
-      reason: 'gap-over-tol',
-    });
-    const p = closedHoleLoops([], 'brep-ssi-tangent');
-    expect(refusal(p).detail).toMatchObject({ reason: 'partial:brep-ssi-tangent' });
-  });
-
-  it('accepts closed loops', () => {
-    const chains = joinBranches(
-      [
-        {
-          closed: true,
-          ends: [
-            [0, 0, 0],
-            [0, 0, 0],
-          ],
-        },
-      ],
-      1e-6,
-    );
-    const r = closedHoleLoops(chains, undefined);
-    expect(r.ok).toBe(true);
-    expect(must(r)).toEqual([0]);
   });
 });

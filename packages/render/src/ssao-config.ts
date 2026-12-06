@@ -387,12 +387,13 @@ export function migrateSavedAmbientOcclusion(value: unknown, oldRoute = false): 
 
 /** Optional Engine shader publications may omit the AO family. */
 export function hasScreenAoPrograms(
-  pipeline: Pick<import('./record/render-context').PipelineState, 'perPassResources'> | null,
-  depth: import('./record/render-context').RenderSystemInternals['depthPyramidShaders'],
+  pipeline: { readonly perPassResources?: Readonly<Record<string, unknown>> } | null,
+  depth: unknown,
 ): boolean {
   return (
     pipeline?.perPassResources?.ssaoScreenPipeline !== undefined &&
-    depth !== undefined &&
+    typeof depth === 'object' &&
+    depth !== null &&
     'seed' in depth
   );
 }

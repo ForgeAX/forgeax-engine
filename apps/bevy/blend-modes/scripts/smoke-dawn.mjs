@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 let smokeAssets;
 import { createSmokeRenderer, drawSmokeFrame, rendererBackend, subscribeSmokeErrors } from "../../scripts/renderer-smoke.mjs";
 // bevy-blend-modes headless dawn smoke (structural-only, no pixel readback).
@@ -112,7 +112,7 @@ const MANIFEST_URL = processShaderManifestUrl(MANIFEST_PATH);
 
 let renderer;
 try {
-  const hostResult = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+  const hostResult = await createKernelCompatRenderer(mockCanvas);
 if (!hostResult.ok) throw hostResult.error;
 ({ renderer, assets: smokeAssets } = hostResult.value);
 } catch (err) {

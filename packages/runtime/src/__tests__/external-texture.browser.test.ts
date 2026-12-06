@@ -20,7 +20,7 @@ import { scenePlugin, Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { commands, page } from 'vitest/browser';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { compactTape } from './compact-tape.fixture';
 import { testAssets } from './helpers/runtime-assets';
 import { renderValue } from './standard-gbuffer-replay.fixture';
@@ -77,45 +77,42 @@ async function createHarness(label: string) {
   let lose: (() => void) | undefined;
   let rawDevice: GPUDevice | undefined;
   const host = renderValue(
-    await constructRuntimeRendererHost(
-      display,
-      {
-        rhi: recorder.backend.rhi,
-        rhiInstrumentation: {
-          resolveSurfaceDevice: (device) => {
-            const surfaceDevice = recorder.backend.unwrapDeviceForSurface(device).unwrap();
-            const raw = webgpu._internal_getRawDevice(surfaceDevice);
-            if (raw !== undefined) {
-              rawDevice = raw;
-              raw.addEventListener('uncapturederror', (event) => {
-                validation.push(event.error.message);
-              });
-              const importExternal = raw.importExternalTexture.bind(raw);
-              raw.importExternalTexture = (descriptor) => {
-                counters.importExternal += 1;
-                return importExternal(descriptor);
-              };
-            }
-            return ok(surfaceDevice);
-          },
-          deviceLost(device) {
-            const copy = device.queue.copyExternalImageToTexture.bind(device.queue);
-            device.queue.copyExternalImageToTexture = (...args) => {
-              counters.externalCopies += 1;
-              return copy(...args);
-            };
-            return new Promise((resolve) => {
-              if (lose === undefined)
-                lose = () => {
-                  recorder.deviceLost();
-                  resolve({ reason: 'unknown', message: `${label} recovery regression` });
-                };
+    await createKernelCompatRenderer(display, {
+      rhi: recorder.backend.rhi,
+      shaderManifestUrl: '/shaders/manifest.json',
+      rhiInstrumentation: {
+        resolveSurfaceDevice: (device) => {
+          const surfaceDevice = recorder.backend.unwrapDeviceForSurface(device).unwrap();
+          const raw = webgpu._internal_getRawDevice(surfaceDevice);
+          if (raw !== undefined) {
+            rawDevice = raw;
+            raw.addEventListener('uncapturederror', (event) => {
+              validation.push(event.error.message);
             });
-          },
+            const importExternal = raw.importExternalTexture.bind(raw);
+            raw.importExternalTexture = (descriptor) => {
+              counters.importExternal += 1;
+              return importExternal(descriptor);
+            };
+          }
+          return ok(surfaceDevice);
+        },
+        deviceLost(device) {
+          const copy = device.queue.copyExternalImageToTexture.bind(device.queue);
+          device.queue.copyExternalImageToTexture = (...args) => {
+            counters.externalCopies += 1;
+            return copy(...args);
+          };
+          return new Promise((resolve) => {
+            if (lose === undefined)
+              lose = () => {
+                recorder.deviceLost();
+                resolve({ reason: 'unknown', message: `${label} recovery regression` });
+              };
+          });
         },
       },
-      { shaderManifestUrl: '/shaders/manifest.json' },
-    ),
+    }),
   );
   const { renderer, assets } = host;
   const errors: RenderError[] = [];

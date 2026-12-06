@@ -12,7 +12,7 @@ import { renderReference } from './webgpu-reference.fixture';
 
 const rendererFor = browserRendererFixture();
 
-it('renders a manual mesh matrix with only its shear removed', { timeout: 120000 }, async () => {
+it('renders a manual sheared mesh matrix matching r187 WebGPU', { timeout: 120000 }, async () => {
   const renderer = rendererFor();
   await renderer.init();
   const scene = new THREE.Scene();
@@ -26,15 +26,16 @@ it('renders a manual mesh matrix with only its shear removed', { timeout: 120000
   scene.add(mesh);
   try {
     await readyFrames(renderer, scene, camera, 60);
-    const approximate = displayPixels(await renderer.captureFrame(scene, camera));
+    const sheared = displayPixels(await renderer.captureFrame(scene, camera));
     expect(mesh.matrixWorld.elements[4]).toBe(0.5);
+    comparePixels(sheared, await renderReference(scene, camera));
 
     mesh.matrix.elements[4] = 0;
     mesh.matrixWorldNeedsUpdate = true;
     await readyFrames(renderer, scene, camera, 1);
-    const exact = displayPixels(await renderer.captureFrame(scene, camera));
-    expect(approximate).toEqual(exact);
-    comparePixels(approximate, await renderReference(scene, camera));
+    const unsheared = displayPixels(await renderer.captureFrame(scene, camera));
+    expect(sheared).not.toEqual(unsheared);
+    comparePixels(unsheared, await renderReference(scene, camera));
   } finally {
     geometry.dispose();
     material.dispose();

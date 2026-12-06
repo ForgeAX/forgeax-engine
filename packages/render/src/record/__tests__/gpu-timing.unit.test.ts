@@ -1,6 +1,7 @@
 import type { Buffer, QuerySet, RhiCommandEncoder, RhiDevice } from '@forgeax/engine-rhi';
 import { ok } from '@forgeax/engine-types';
 import { assert, describe, expect, it, vi } from 'vitest';
+import { DeviceScope } from '../../device/device-scope';
 import { GPU_BUFFER_USAGE_MAP_READ } from '../../gpu-usage';
 import { GpuTimingCapture } from '../gpu-timing';
 
@@ -193,5 +194,59 @@ describe('GpuTimingCapture pass descriptor contract', () => {
     });
     expect(destroyBuffer).toHaveBeenCalledTimes(2);
     expect(destroyQuerySet).toHaveBeenCalledTimes(1);
+  });
+
+  it('captures full Screen-Probe GI + TSR graphs exceeding 64 passes without overflowing', async () => {
+    const passCount = 96;
+    const bytes = new ArrayBuffer(passCount * 16);
+    for (let i = 0; i < passCount; i += 1) {
+      writeTimestampPair(bytes, i, BigInt(i * 100), BigInt(i * 100 + 80));
+    }
+    const { device, encoder } = timestampDevice(bytes);
+    const capture = GpuTimingCapture.create(device).unwrap();
+    assert(capture);
+    for (let i = 0; i < passCount; i += 1) {
+      expect(capture.beginPass(`pass-${i}`, 'compute', i)).toBeDefined();
+    }
+    expect(capture.resolve(encoder).ok).toBe(true);
+    capture.markSubmitted();
+    const obs = await capture.observation();
+    expect(obs.status).toBe('ready');
+    if (obs.status === 'ready') {
+      expect(obs.frameMs).toBeCloseTo((95 * 100 + 80) / 1_000_000, 9);
+    }
+  });
+
+  it('reuses one pooled QuerySet and buffer pair across samples until the DeviceScope is disposed', async () => {
+    const bytes = new ArrayBuffer(64 * 16);
+    writeTimestampPair(bytes, 0, 100n, 450n);
+    const { device, encoder, destroyBuffer, destroyQuerySet } = timestampDevice(bytes);
+    const scope = DeviceScope.create(1, 'test-timing-pool');
+
+    const first = GpuTimingCapture.acquire(device, scope).unwrap();
+    assert(first);
+    // While the first capture is in flight, a concurrent acquire yields undefined.
+    expect(GpuTimingCapture.acquire(device, scope).unwrap()).toBeUndefined();
+    first.beginPass('g-buffer', 'raster', 0);
+    first.resolve(encoder).unwrap();
+    first.markSubmitted();
+    expect((await first.observation()).status).toBe('ready');
+    expect(destroyQuerySet).not.toHaveBeenCalled();
+    expect(destroyBuffer).not.toHaveBeenCalled();
+
+    const second = GpuTimingCapture.acquire(device, scope).unwrap();
+    assert(second);
+    second.beginPass('g-buffer', 'raster', 0);
+    second.resolve(encoder).unwrap();
+    second.markSubmitted();
+    expect((await second.observation()).status).toBe('ready');
+    expect(device.createQuerySet).toHaveBeenCalledTimes(1);
+    expect(device.createBuffer).toHaveBeenCalledTimes(2);
+    expect(destroyQuerySet).not.toHaveBeenCalled();
+    expect(destroyBuffer).not.toHaveBeenCalled();
+
+    await scope.dispose();
+    expect(destroyQuerySet).toHaveBeenCalledTimes(1);
+    expect(destroyBuffer).toHaveBeenCalledTimes(2);
   });
 });

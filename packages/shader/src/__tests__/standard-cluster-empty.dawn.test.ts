@@ -150,6 +150,7 @@ struct Output { @location(0) actual: vec4<f32>, @location(1) expected: vec4<f32>
           'forgeax_standard::cluster_layout': source('standard-cluster-layout.wgsl'),
           'forgeax_pbr::lighting_punctual': source('lighting-punctual.wgsl'),
           'forgeax_pbr::lighting_spot_modifiers': source('lighting-spot-modifiers.wgsl'),
+          'forgeax_pbr::lighting_light_function': source('lighting-light-function.wgsl'),
           'forgeax_pbr::lighting_spot_projector': source('lighting-spot-projector.wgsl'),
           'forgeax_pbr::lighting_ies_profile': source('lighting-ies-profile.wgsl'),
           'forgeax_pbr::lighting_rect_area': source('lighting-rect-area.wgsl'),

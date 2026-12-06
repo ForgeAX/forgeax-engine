@@ -12,7 +12,7 @@ import { propagateTransforms } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { luminanceRgba16f } from './contact-shadow.fixture';
 import { offscreenCanvas } from './hdr-evidence.fixture';
 import { buildPcssScene } from './helpers/portable-pcss';
@@ -36,11 +36,10 @@ it('light shadow settings: PCF1 collapses the PCSS penumbra and castShadow false
   timeout: 240_000,
 }, async () => {
   const target = offscreenCanvas(SIZE);
-  const host = await constructRuntimeRendererHost(
-    target.canvas,
-    { rhi: webgpu },
-    { shaderManifestUrl: manifestUrl },
-  );
+  const host = await createKernelCompatRenderer(target.canvas, {
+    rhi: webgpu.rhi,
+    bundler: { shaderManifestUrl: manifestUrl },
+  });
   if (!host.ok) throw new Error(JSON.stringify(host.error));
   const renderer = host.value.renderer;
   const world = new World();

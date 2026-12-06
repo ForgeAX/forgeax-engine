@@ -167,8 +167,7 @@ const { Transform } = await import('@forgeax/engine-scene');
 const fogScene = JSON.parse(readFileSync(resolve(appRoot, 'src/fog-scene.json'), 'utf8'));
 const appResult = await createApp(
   mockCanvas,
-  {
-    platform: createSmokePlatform(mockCanvas),
+  { platform: createSmokePlatform(mockCanvas),
     standardProfile: {
       ...DEFAULT_STANDARD_PROFILE,
       volumetricFog: { quality: 'high', depth: 64, tileSize: 4 },

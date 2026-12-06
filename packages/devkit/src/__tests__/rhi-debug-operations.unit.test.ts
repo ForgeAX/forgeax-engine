@@ -8,7 +8,6 @@ import {
   discoverRhiDebugOperations,
   type ReplayBackendLease,
   type RhiDebugOperationContext,
-  renderRhiDebugHelp,
   runRhiDebugOperation,
 } from '../rhi-debug/operations';
 import type { CommandResult } from '../types';
@@ -134,15 +133,6 @@ describe('DevKit RHI debug operations', () => {
       'rhi.read',
       'rhi.timing',
     ]);
-    const help = renderRhiDebugHelp();
-    expect(help).toContain('rhi.capture');
-    expect(help).toContain('rhi.summary');
-    expect(help).toContain('rhi.inspect');
-    expect(help).toContain('forgeax rhi read');
-    expect(help).toContain('forgeax rhi timing');
-    expect(help).toContain('"records":{"layout"');
-    expect(help).toContain('FORGEAX_WEBGPU_NODE=wgpu-native');
-    expect(help).not.toMatch(/legacy RHI debug command/);
   });
 
   it('hands one ArtifactRef digest from capture to summary', async () => {

@@ -211,7 +211,7 @@ try {
     import('@forgeax/engine-ecs'),
     import('@forgeax/engine-render'),
     import('@forgeax/engine-scene'),
-    import('@forgeax/engine-runtime/internal/renderer-host'),
+    import('@forgeax/engine-runtime'),
     import('@forgeax/engine-vite-plugin-shader'),
     import('@forgeax/engine-geometry'),
   ]);
@@ -219,11 +219,9 @@ try {
   const manifest = await shader.buildEngineShaderTemplateManifest({ pointShadows: true });
   const manifestUrl = URL.createObjectURL(new Blob([JSON.stringify(manifest)], { type: 'application/json' }));
   process.once('exit', () => URL.revokeObjectURL(manifestUrl));
-  const constructed = await runtime.constructRuntimeRendererHost(
-    mockCanvas,
-    {},
-    { shaderManifestUrl: manifestUrl },
-  );
+  const constructed = await runtime.createKernelCompatRenderer(mockCanvas, {
+    bundler: { shaderManifestUrl: manifestUrl },
+  });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   recipeContext = new app.Context();

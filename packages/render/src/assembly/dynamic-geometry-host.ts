@@ -10,7 +10,6 @@ import { readComponentMutationEpoch } from '@forgeax/engine-ecs/projection';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import { PhysicsWorldResource } from '@forgeax/engine-physics';
-import { nowMs } from '@forgeax/engine-platform';
 import { Transform } from '@forgeax/engine-scene';
 import { Skin } from '@forgeax/engine-skinning';
 import type { AssetHandle } from '@forgeax/engine-types';
@@ -18,11 +17,9 @@ import { err, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
 import type { AsyncDynamicGeometryHost } from '../async-dynamic-geometry';
 import { MeshFilter } from '../components/mesh-filter';
 import { MeshRenderer } from '../components/mesh-renderer';
-import type { GpuResidencyCache, MeshGpuHandles } from '../device/gpu-residency';
 import type { ResidencyLease } from '../device/residency-lifetime';
 import {
   cancelledDynamicGeometryPreparation,
-  createDynamicGeometryLifecycle,
   type DynamicGeometryCandidate,
   type DynamicGeometryContentInput,
   DynamicGeometryError,
@@ -43,13 +40,7 @@ import {
 } from '../publication/candidate-skin-binding';
 import type { MeshPipelinePreparation } from '../publication/contract';
 import { packedRowsEligible, trimToPackedRows } from '../publication/packed-rows-mesh';
-import { type RenderResourceScope, worldRenderResources } from '../publication/resource-scope';
-import type {
-  CandidatePipelineInput,
-  PreparedCandidatePipelines,
-} from '../record/candidate-pipeline-preparation';
-import type { RecordProfileRunner } from '../record/render-context';
-import type { Renderer, RenderRecordPhase } from '../render-contract';
+import type { Renderer } from '../render-contract';
 
 /** Only detached snapshot storage is transferred; retained version data stays with assets. */
 export function meshTransfers(mesh: MeshAsset): ArrayBuffer[] {
@@ -61,13 +52,9 @@ export function meshTransfers(mesh: MeshAsset): ArrayBuffer[] {
   return [...buffers];
 }
 
-export interface DynamicGeometryHostImplementation
+interface DynamicGeometryAdmissionHost
   extends Pick<
     Renderer,
-    | 'prepareDynamicGeometryPipelines'
-    | 'prepareDynamicGeometry'
-    | 'prepareDynamicGeometryCandidates'
-    | 'prepareMeshResidency'
     | 'acceptDynamicGeometry'
     | 'acceptDynamicGeometryCandidates'
     | 'isDynamicGeometryCurrent'
@@ -127,8 +114,6 @@ interface HostCandidateRecord {
   skin?: CandidateSkinGuard;
   pipelinePreparation?: MeshPipelinePreparation;
   materialIsCurrent?: () => boolean;
-  pipelines?: PreparedCandidatePipelines;
-  pipelineAbort?: AbortController;
   /** Credential plus the lifecycle state this host last issued or observed. */
   candidate: DynamicGeometryCandidate;
   /** Private snapshot metadata; exclusive storage can move to the remote residency owner. */
@@ -140,10 +125,9 @@ interface HostCandidateRecord {
   readonly entity: number;
   readonly previousMeshHandle: AssetHandle<'mesh'>;
   readonly meshHandle: AssetHandle<'mesh'>;
-  residency: (DynamicGeometryResidency & { readonly mesh?: MeshGpuHandles }) | undefined;
+  residency: DynamicGeometryResidency | undefined;
   /** Pending remote allocation also retains the original candidate budget. */
   residencyPending?: Promise<void>;
-  residencyStore: GpuResidencyCache | undefined;
   /** Opt-in retirement waits for this exact successor's consumed publication. */
   retirementSuccessor?: HostCandidateRecord;
   /** One terminal owner; failure leaves its fence unresolved and its receipt retained. */
@@ -363,14 +347,6 @@ function physicsPublicationOf(
   }
 }
 
-type DynamicGeometryAdmissionHost = Omit<
-  DynamicGeometryHostImplementation,
-  | 'prepareDynamicGeometry'
-  | 'prepareDynamicGeometryCandidates'
-  | 'prepareDynamicGeometryPipelines'
-  | 'prepareMeshResidency'
->;
-
 interface DynamicGeometryHostOptions {
   readonly capturePipelinePreparation?:
     | ((input: {
@@ -407,12 +383,8 @@ function createDynamicGeometryHostOwner(options: DynamicGeometryHostOptions) {
   let hasDeferredRetirements = false;
   const faultedWorlds = new WeakMap<World, DynamicGeometryError>();
   const releasePipelinePreparation = (record: HostCandidateRecord) => {
-    record.pipelineAbort?.abort();
-    delete record.pipelineAbort;
     delete record.pipelinePreparation;
     delete record.materialIsCurrent;
-    record.pipelines?.release();
-    delete record.pipelines;
   };
   let currentnessRevision: object = Object.freeze({});
   const invalidateCurrentness = () => {
@@ -591,7 +563,6 @@ function createDynamicGeometryHostOwner(options: DynamicGeometryHostOptions) {
     if (
       next.residency.isCurrent?.() !== true ||
       next.materialIsCurrent?.() === false ||
-      next.pipelines?.isCurrent() === false ||
       !hasRenderableBinding(next.world, next.entity) ||
       !hasMaterialIdentity(next.world, next.entity, next.mesh, nextState.materialIdentity)
     )
@@ -779,10 +750,6 @@ function createDynamicGeometryHostOwner(options: DynamicGeometryHostOptions) {
           record.residency?.release(force || record.candidate.state !== 'published'),
         ),
       );
-    // A native failure without ownership transfer is uncertain. Do not acquire a
-    // substitute lease and release it as if that proved the original was returned.
-    if (record.residency === undefined && record.residencyStore !== undefined)
-      throw new Error('native preparation did not transfer its allocation owner');
     const completion = record.residency?.release(force || record.candidate.state !== 'published');
     if (completion === undefined) {
       finish(false);
@@ -886,11 +853,7 @@ function createDynamicGeometryHostOwner(options: DynamicGeometryHostOptions) {
     !input.gpuReady ||
     record.residency === undefined ||
     record.residency.isCurrent?.() === false ||
-    (record.pipelinePreparation?.template.snapshot.skinBinding !== undefined &&
-      record.residencyStore !== undefined &&
-      record.pipelines === undefined) ||
-    record.materialIsCurrent?.() === false ||
-    record.pipelines?.isCurrent() === false;
+    record.materialIsCurrent?.() === false;
   /** Fault unless both held MeshAsset references resolve and are reflected in the asset store. */
   const assertMeshReferencesResolve = (
     world: World,
@@ -1503,7 +1466,6 @@ function createDynamicGeometryHostOwner(options: DynamicGeometryHostOptions) {
         previousMeshHandle,
         meshHandle,
         residency: undefined,
-        residencyStore: undefined,
         generation,
         meshLeaseHeld: true,
         previousMeshLeaseHeld: true,
@@ -1647,8 +1609,7 @@ function createDynamicGeometryHostOwner(options: DynamicGeometryHostOptions) {
         record.assetRevision.matchesCurrent() &&
         record.skin?.isCurrent() !== false &&
         record.residency.isCurrent?.() !== false &&
-        (record.candidate.state !== 'prepared' ||
-          (record.materialIsCurrent?.() !== false && record.pipelines?.isCurrent() !== false)) &&
+        (record.candidate.state !== 'prepared' || record.materialIsCurrent?.() !== false) &&
         record.generation === currentGeneration() &&
         attachedWorlds.has(record.world) &&
         !faultedWorlds.has(record.world)
@@ -1923,54 +1884,6 @@ function createDynamicGeometryHostOwner(options: DynamicGeometryHostOptions) {
       signal?.removeEventListener('abort', cancel);
     }
   };
-  const prepareResidencySync = (
-    record: HostCandidateRecord,
-    getGpuStore: () => GpuResidencyCache,
-  ): Result<DynamicGeometryCandidate, DynamicGeometryError> => {
-    const world = record.world;
-    const meshHandle = record.meshHandle;
-    try {
-      // A Skin's buffer-only preparation is not an admission credential. Its
-      // static source must be captured now and its actual PSOs awaited before
-      // acceptance; remote preparation already completes those PSOs at its port.
-      if (hasCandidateSkin(world, record.entity)) {
-        const captured = capturePipelines(record);
-        if (!captured.ok) {
-          scheduleCandidateCleanup(record, false, 'cancel');
-          return captured;
-        }
-      }
-      const residencyStore = getGpuStore();
-      record.residencyStore = residencyStore;
-      const bindResidency = (physical: {
-        readonly lease: ResidencyLease;
-        readonly entry: MeshGpuHandles;
-        readonly current: () => boolean;
-        readonly commit: () => boolean;
-      }) => {
-        record.residency = {
-          ...physical.lease,
-          mesh: physical.entry,
-          isCurrent: physical.current,
-          commit: physical.commit,
-        };
-      };
-      const resident = residencyStore.prepareMeshResidency(
-        meshHandle,
-        record.mesh,
-        record.assetRevision.version(meshHandle).unwrap(),
-        worldRenderResources(world),
-        undefined,
-        bindResidency,
-      );
-      if (!resident.ok) throw resident.error;
-      if (record.residency === undefined) bindResidency(resident.value);
-      return ok(record.candidate);
-    } catch (cause) {
-      throw fault(world, cause);
-    }
-  };
-
   const cancelPreparedBatch = (candidates: readonly DynamicGeometryCandidate[]): void => {
     for (const candidate of candidates) {
       const record = hostCandidates.get(candidate.candidateId);
@@ -2028,84 +1941,6 @@ function createDynamicGeometryHostOwner(options: DynamicGeometryHostOptions) {
           return true;
       return false;
     },
-    async preparePipelines(
-      candidates: readonly DynamicGeometryCandidate[],
-      getGpuStore: () => GpuResidencyCache,
-      prepare: (
-        input: CandidatePipelineInput,
-        signal?: AbortSignal,
-      ) => Promise<Result<PreparedCandidatePipelines, DynamicGeometryError>>,
-      signal?: AbortSignal,
-    ): Promise<Result<void, DynamicGeometryError>> {
-      const unavailable = () =>
-        new DynamicGeometryError(
-          'dynamic-geometry-gpu-not-ready',
-          'pipeline preparation uses current prepared candidate credentials',
-          'prepare the current mesh and material again',
-        );
-      const records: HostCandidateRecord[] = [];
-      for (const candidate of candidates) {
-        const record = candidateRecord(candidate);
-        if (
-          record === undefined ||
-          record.candidate.state !== 'prepared' ||
-          signal?.aborted ||
-          !host.isDynamicGeometryCurrent(candidate)
-        )
-          return err(unavailable());
-        const captured = capturePipelines(record);
-        if (!captured.ok) return captured;
-        if (record.pipelinePreparation === undefined) return err(unavailable());
-        records.push(record);
-      }
-      const results = await Promise.all(
-        records.map(async (record) => {
-          const mesh = record.residencyStore === getGpuStore() ? record.residency?.mesh : undefined;
-          const preparation = record.pipelinePreparation;
-          if (mesh === undefined || preparation === undefined) return err(unavailable());
-          const isCurrent = () =>
-            record.cleanup === undefined &&
-            record.generation === currentGeneration() &&
-            attachedWorlds.has(record.world) &&
-            record.residency !== undefined &&
-            record.residency.isCurrent?.() !== false &&
-            record.skin?.isCurrent() !== false &&
-            record.materialIsCurrent?.() !== false;
-          record.pipelines?.release();
-          record.pipelines = { isCurrent: () => false, release() {} };
-          record.pipelineAbort?.abort();
-          const controller = new AbortController();
-          record.pipelineAbort = controller;
-          const cancel = () => controller.abort();
-          signal?.addEventListener('abort', cancel, { once: true });
-          if (signal?.aborted) cancel();
-          try {
-            const result = await prepare(
-              {
-                preparation,
-                world: record.world,
-                mesh,
-                asset: record.mesh,
-                isCurrent,
-              },
-              controller.signal,
-            );
-            if (result.ok && isCurrent() && !controller.signal.aborted)
-              record.pipelines = result.value;
-            else if (result.ok) {
-              result.value.release();
-              return err(unavailable());
-            }
-            return result;
-          } finally {
-            signal?.removeEventListener('abort', cancel);
-            if (record.pipelineAbort === controller) delete record.pipelineAbort;
-          }
-        }),
-      );
-      const failure = results.find((result) => !result.ok);
-      return failure !== undefined && !failure.ok ? failure : ok(undefined);
-    },
     currentnessRevision: () => currentnessRevision,
     fault,
     ensureHealthyWorld,
@@ -2117,31 +1952,6 @@ function createDynamicGeometryHostOwner(options: DynamicGeometryHostOptions) {
       if (signal?.aborted) return cancelledDynamicGeometryPreparation();
       const prepared = beginPreparation(input);
       return prepared.ok ? prepareResidencyAsync(prepared.value, port, signal) : prepared;
-    },
-    prepareSync(
-      input: DynamicGeometryPrepareInput,
-      getGpuStore: () => GpuResidencyCache,
-    ): Result<DynamicGeometryCandidate, DynamicGeometryError> {
-      const prepared = beginPreparation(input);
-      return prepared.ok ? prepareResidencySync(prepared.value, getGpuStore) : prepared;
-    },
-    prepareBatchSync(
-      inputs: readonly DynamicGeometryPrepareInput[],
-      getGpuStore: () => GpuResidencyCache,
-    ): Result<readonly DynamicGeometryCandidate[], DynamicGeometryError> {
-      const begun = beginBatch(inputs);
-      if (!begun.ok) return begun;
-      const candidates = begun.value.map((record) => record.candidate);
-      const results: DynamicGeometryCandidate[] = [];
-      for (const record of begun.value) {
-        const result = prepareResidencySync(record, getGpuStore);
-        if (!result.ok) {
-          cancelPreparedBatch(candidates);
-          return result;
-        }
-        results.push(result.value);
-      }
-      return ok(Object.freeze(results));
     },
     async prepareBatchAsync(
       inputs: readonly DynamicGeometryPrepareInput[],
@@ -2185,118 +1995,6 @@ function createDynamicGeometryHostOwner(options: DynamicGeometryHostOptions) {
         for (const result of prepared) if (result.ok) results.push(result.value);
       }
       return ok(Object.freeze(results));
-    },
-  };
-}
-
-export function createDynamicGeometryHost(
-  options: DynamicGeometryHostOptions & {
-    readonly getGpuStore: () => GpuResidencyCache;
-    readonly prepareCandidatePipelines?:
-      | ((
-          input: CandidatePipelineInput,
-          signal?: AbortSignal,
-        ) => Promise<Result<PreparedCandidatePipelines, DynamicGeometryError>>)
-      | undefined;
-  },
-): DynamicGeometryHostImplementation {
-  const owner = createDynamicGeometryHostOwner(options);
-  const { attachedWorlds, getGpuStore } = options;
-  return {
-    ...owner.host,
-    prepareDynamicGeometryPipelines: (candidates, preparation) =>
-      options.prepareCandidatePipelines === undefined
-        ? Promise.resolve(
-            gpuNotReadyFailure(
-              'a Renderer pipeline preparation owner is attached',
-              'use the rendering host for asynchronous draw preparation',
-            ),
-          )
-        : owner.preparePipelines(
-            candidates,
-            getGpuStore,
-            options.prepareCandidatePipelines,
-            preparation?.signal,
-          ),
-    prepareDynamicGeometry: (input) => owner.prepareSync(input, getGpuStore),
-    prepareDynamicGeometryCandidates: (inputs) => owner.prepareBatchSync(inputs, getGpuStore),
-    prepareMeshResidency(world, meshHandle, observePhase) {
-      const fail = (
-        code: MeshResidencyError['code'],
-        expected: string,
-        hint: string,
-        detail: unknown = { meshHandle },
-      ) => err(new MeshResidencyError(code, expected, hint, detail));
-      if (!attachedWorlds.has(world))
-        return fail(
-          'mesh-residency-world-not-attached',
-          'the MeshAsset World is attached to this Renderer',
-          'call renderer.attach(world) before preparing mesh residency',
-        );
-      const mesh = resolveMeshAsset(world, meshHandle);
-      if (mesh === undefined)
-        return fail(
-          'mesh-residency-invalid-handle',
-          'the shared handle resolves to a MeshAsset in its owning World',
-          'allocate the mesh through assets.create and pass its live handle',
-        );
-      const contentVersion = runtimeAssets(world.assets).version(meshHandle).unwrap();
-      const sourceCurrent = () => {
-        const current = runtimeAssets(world.assets).version(meshHandle);
-        return current.ok && current.value === contentVersion;
-      };
-      const profilePhase: RecordProfileRunner | undefined =
-        observePhase === undefined
-          ? undefined
-          : <T>(phase: RenderRecordPhase, action: () => T): T => {
-              const startMs = nowMs();
-              try {
-                return action();
-              } finally {
-                observePhase(phase, startMs, nowMs());
-              }
-            };
-      const resident = getGpuStore().prepareMeshResidency(
-        meshHandle,
-        mesh,
-        contentVersion,
-        worldRenderResources(world),
-        profilePhase,
-      );
-      if (!resident.ok)
-        return fail(
-          'mesh-residency-gpu-failed',
-          'the MeshAsset has GPU residency for the current Renderer device generation',
-          'repair the reported asset or RHI error before publishing the streamed mesh',
-          resident.error,
-        );
-      const physical = resident.value;
-      const residency = physical.lease;
-      let state: 'prepared' | 'committed' | 'cancelled' = 'prepared';
-      return ok({
-        isCurrent: () => state === 'prepared' && sourceCurrent() && physical.current(),
-        commit: (entity) => {
-          if (state !== 'prepared') return false;
-          if (
-            !sourceCurrent() ||
-            !physical.current() ||
-            meshHandleOf(world, entity) !== meshHandle
-          ) {
-            state = 'cancelled';
-            residency.release(false);
-            return false;
-          }
-          state = 'committed';
-          if (!physical.commit()) throw new Error('preflighted mesh residency could not commit');
-          residency.release(false);
-          return true;
-        },
-        cancel: () => {
-          if (state !== 'prepared') return;
-          state = 'cancelled';
-          residency.release(false);
-        },
-      });
     },
   };
 }
@@ -2482,65 +2180,5 @@ export function createDynamicGeometrySourceHost(
         cancel: () => release(true),
       });
     },
-  };
-}
-
-/**
- * Renderer assembly adapter for dynamic geometry residency and submission.
- *
- * Mesh identity changes are reactive in RenderScene. A local swap must not
- * discard the submitted camera or unrelated surfaces' temporal history.
- */
-export function createRendererDynamicGeometryHost(options: {
-  readonly capturePipelinePreparation?: DynamicGeometryHostOptions['capturePipelinePreparation'];
-  readonly prepareCandidatePipelines?: Parameters<
-    typeof createDynamicGeometryHost
-  >[0]['prepareCandidatePipelines'];
-  readonly lifecycle: DynamicGeometryLifecycle;
-  readonly attachedWorlds: ReadonlySet<World>;
-  readonly getGpuStore: () => GpuResidencyCache;
-  readonly currentGeneration: () => number;
-  readonly renderSystem: {
-    readonly isDynamicGeometryConsumed: (
-      world: RenderResourceScope,
-      entity: number,
-      meshHandle: DynamicGeometryCandidate['meshHandle'],
-    ) => boolean;
-    readonly dynamicGeometryRecordStageLane: (
-      world: RenderResourceScope,
-      entity: number,
-      meshHandle: DynamicGeometryCandidate['meshHandle'],
-    ) => DynamicGeometryRecordStageLane | undefined;
-  };
-}): DynamicGeometryHostImplementation {
-  const { renderSystem, ...hostOptions } = options;
-  return createDynamicGeometryHost({
-    ...hostOptions,
-    isConsumedByRenderFrame: (candidate) =>
-      renderSystem.isDynamicGeometryConsumed(
-        worldRenderResources(candidate.world as World),
-        candidate.entity ?? -1,
-        candidate.meshHandle,
-      ),
-    recordStageLane: (candidate) =>
-      renderSystem.dynamicGeometryRecordStageLane(
-        worldRenderResources(candidate.world as World),
-        candidate.entity ?? -1,
-        candidate.meshHandle,
-      ),
-  });
-}
-
-export function createRendererDynamicGeometryController(
-  options: Omit<Parameters<typeof createRendererDynamicGeometryHost>[0], 'lifecycle'>,
-  maxMeshBytes?: number,
-): {
-  readonly lifecycle: DynamicGeometryLifecycle;
-  readonly host: DynamicGeometryHostImplementation;
-} {
-  const lifecycle = createDynamicGeometryLifecycle(undefined, maxMeshBytes);
-  return {
-    lifecycle,
-    host: createRendererDynamicGeometryHost({ ...options, lifecycle }),
   };
 }

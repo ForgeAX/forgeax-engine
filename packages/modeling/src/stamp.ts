@@ -1,7 +1,9 @@
 import { ok, type Result } from '@forgeax/engine-types';
+import { rustTexBoxBlur } from '@forgeax/modeling-kernel';
 import { sha256 } from './compute/sha256';
 import { cos, sin } from './dmath';
 import { invalidArgument, type ModelingError } from './errors';
+import { kernelErrorToModelingError } from './mesh-store-rust';
 import { type Region2, region2d } from './region2d';
 import { textRegion } from './text';
 import { coverage } from './texture';
@@ -749,43 +751,9 @@ interface Raster {
 
 /** Centered box filter of `width` samples per row and column (zero beyond the raster). */
 function boxBlur(src: Float32Array, w: number, h: number, width: number): Float32Array {
-  const back = Math.floor(width / 2);
-  const ahead = width - 1 - back;
-  const mid = new Float32Array(w * h);
-  const out = new Float32Array(w * h);
-  const pre = new Float64Array(Math.max(w, h) + 1);
-  const pass = (
-    count: number,
-    read: (k: number) => number,
-    write: (k: number, v: number) => void,
-  ) => {
-    pre[0] = 0;
-    for (let k = 0; k < count; k++) pre[k + 1] = (pre[k] as number) + read(k);
-    for (let k = 0; k < count; k++) {
-      const lo = Math.max(0, k - back);
-      const hi = Math.min(count, k + ahead + 1);
-      write(k, ((pre[hi] as number) - (pre[lo] as number)) / width);
-    }
-  };
-  for (let j = 0; j < h; j++) {
-    pass(
-      w,
-      (i) => src[j * w + i] as number,
-      (i, v) => {
-        mid[j * w + i] = v;
-      },
-    );
-  }
-  for (let i = 0; i < w; i++) {
-    pass(
-      h,
-      (j) => mid[j * w + i] as number,
-      (j, v) => {
-        out[j * w + i] = v;
-      },
-    );
-  }
-  return out;
+  const blurred = rustTexBoxBlur(w, h, width, src);
+  if (!blurred.ok) throw kernelErrorToModelingError(blurred.error);
+  return blurred.value;
 }
 
 /**

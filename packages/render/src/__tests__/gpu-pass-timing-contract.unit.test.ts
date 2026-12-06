@@ -17,6 +17,7 @@ describe('GPU pass timing contract', () => {
       maxPassesPerFrame: 256,
       maxFramesInFlight: 3,
       retentionFrames: 8,
+      measureCopyPasses: true,
     });
     expect(normalizeGpuPassTimingOptions()).toMatchObject({
       ok: true,
@@ -24,7 +25,16 @@ describe('GPU pass timing contract', () => {
     });
     expect(normalizeGpuPassTimingOptions({ maxPassesPerFrame: 1 })).toMatchObject({
       ok: true,
-      value: { maxPassesPerFrame: 1, maxFramesInFlight: 3, retentionFrames: 8 },
+      value: {
+        maxPassesPerFrame: 1,
+        maxFramesInFlight: 3,
+        retentionFrames: 8,
+        measureCopyPasses: true,
+      },
+    });
+    expect(normalizeGpuPassTimingOptions({ measureCopyPasses: false })).toMatchObject({
+      ok: true,
+      value: { measureCopyPasses: false },
     });
     expect(normalizeGpuPassTimingOptions({ maxPassesPerFrame: 2048 })).toMatchObject({
       ok: true,

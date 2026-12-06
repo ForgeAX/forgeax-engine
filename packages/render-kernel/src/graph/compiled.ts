@@ -34,6 +34,7 @@ import type {
   KernelGraphCopyTexturePassDesc,
   KernelGraphDepthAttachment,
   KernelGraphFrameResources,
+  KernelGraphNativeUiPassDesc,
   KernelGraphRasterEncoder,
   KernelGraphRasterPassDesc,
   KernelGraphReadbackPassDesc,
@@ -56,6 +57,7 @@ export interface CompiledTextureSlot<Frame> {
   readonly sampleCount: 1 | 4;
   readonly mipLevelCount: number;
   readonly arrayLayerCount: number;
+  readonly is3d: boolean;
   readonly colorDomain: number;
   readonly derivedUsage: number;
   readonly resolve?: (frame: Frame) => TextureOrTempId;
@@ -87,6 +89,11 @@ export type CompiledGraphPassEntry<Frame> =
       readonly kind: 'copy-texture';
       readonly name: string;
       readonly desc: KernelGraphCopyTexturePassDesc<Frame>;
+    }
+  | {
+      readonly kind: 'native-ui';
+      readonly name: string;
+      readonly desc: KernelGraphNativeUiPassDesc;
     }
   | {
       readonly kind: 'copy-buffer';
@@ -172,6 +179,9 @@ class ReusableRasterEncoder implements KernelGraphRasterEncoder {
   }
   setScissor(x: number, y: number, w: number, h: number): void {
     this.recorder.setScissor(x, y, w, h);
+  }
+  setStencilReference(reference: number): void {
+    this.recorder.setStencilReference(reference);
   }
 }
 
@@ -280,6 +290,7 @@ export class CompiledKernelGraph<Frame> {
           slot.mipLevelCount,
           slot.derivedUsage,
           slot.colorDomain,
+          slot.is3d,
         );
         this.texHandles[i] = tempId >>> 0;
       } else if (slot.resolve !== undefined) {
@@ -332,6 +343,15 @@ export class CompiledKernelGraph<Frame> {
           builder.bindTexture(slot, texId, 0);
         }
       },
+      bindSceneTlas(builder: BindingSetBuilder, slot: number): void {
+        builder.bindSceneTlas(slot);
+      },
+      bindSceneRtInstances(builder: BindingSetBuilder, slot: number): void {
+        builder.bindSceneRtInstances(slot);
+      },
+      bindSceneRtTriangles(builder: BindingSetBuilder, slot: number): void {
+        builder.bindSceneRtTriangles(slot);
+      },
     };
   }
 
@@ -350,6 +370,12 @@ export class CompiledKernelGraph<Frame> {
         break;
       case 'copy-texture':
         this.emitCopyTexturePass(entry.desc, recorder, frame);
+        break;
+      case 'native-ui':
+        recorder.rasterNativeUi(
+          this.texHandles[entry.desc.backdrop.id] as TextureOrTempId,
+          this.texHandles[entry.desc.output.id] as number,
+        );
         break;
       case 'copy-buffer':
         this.emitCopyBufferPass(entry.desc, recorder, frame);
@@ -403,7 +429,14 @@ export class CompiledKernelGraph<Frame> {
       const clearColor = typeof a.clearColor === 'function' ? a.clearColor(frame) : a.clearColor;
       const resolveHandle =
         a.resolveTarget === undefined ? undefined : unwrapTextureHandle(a.resolveTarget);
-      const mipLevel = a.target.kind === 'graph-texture-view' ? a.target.baseMipLevel : 0;
+      const mipLevel =
+        a.mipLevel !== undefined
+          ? typeof a.mipLevel === 'function'
+            ? a.mipLevel(frame)
+            : a.mipLevel
+          : a.target.kind === 'graph-texture-view'
+            ? a.target.baseMipLevel
+            : 0;
       const arrayLayer =
         a.arrayLayer !== undefined
           ? typeof a.arrayLayer === 'function'
@@ -440,6 +473,12 @@ export class CompiledKernelGraph<Frame> {
         : typeof d.loadOp === 'function'
           ? d.loadOp(frame)
           : d.loadOp;
+    const stencilLoadOp =
+      d.stencilLoadOp === undefined
+        ? undefined
+        : typeof d.stencilLoadOp === 'function'
+          ? d.stencilLoadOp(frame)
+          : d.stencilLoadOp;
     return {
       texture: this.texHandles[handle.id] as TextureOrTempId,
       mipLevel: d.target.kind === 'graph-texture-view' ? d.target.baseMipLevel : 0,
@@ -448,6 +487,10 @@ export class CompiledKernelGraph<Frame> {
       storeOp: d.storeOp ?? 'store',
       readOnly: d.readOnly === true,
       ...(d.clearDepth === undefined ? {} : { clearDepth: d.clearDepth }),
+      ...(stencilLoadOp === undefined ? {} : { stencilLoadOp }),
+      ...(d.stencilStoreOp === undefined ? {} : { stencilStoreOp: d.stencilStoreOp }),
+      ...(d.stencilReadOnly === undefined ? {} : { stencilReadOnly: d.stencilReadOnly }),
+      ...(d.clearStencil === undefined ? {} : { clearStencil: d.clearStencil }),
     };
   }
 
@@ -479,11 +522,19 @@ export class CompiledKernelGraph<Frame> {
       desc.destination.kind === 'graph-texture-view' ? desc.destination.baseMipLevel : 0;
     const dstLayer =
       desc.destination.kind === 'graph-texture-view' ? desc.destination.baseArrayLayer : 0;
+    const copyW =
+      typeof desc.width === 'function'
+        ? desc.width(frame)
+        : (desc.width ?? Math.max(1, (srcSlot?.width ?? 1) >>> srcMip));
+    const copyH =
+      typeof desc.height === 'function'
+        ? desc.height(frame)
+        : (desc.height ?? Math.max(1, (srcSlot?.height ?? 1) >>> srcMip));
     recorder.copyTexture(
       this.texHandles[srcH.id] as TextureOrTempId,
       this.texHandles[dstH.id] as TextureOrTempId,
-      desc.width ?? Math.max(1, (srcSlot?.width ?? 1) >>> srcMip),
-      desc.height ?? Math.max(1, (srcSlot?.height ?? 1) >>> srcMip),
+      copyW,
+      copyH,
       desc.depth ?? 1,
       srcMip,
       srcLayer,
@@ -515,8 +566,16 @@ export class CompiledKernelGraph<Frame> {
     if (desc.when !== undefined && !desc.when(frame)) return;
     const handle = unwrapTextureHandle(desc.source);
     const ticketId = typeof desc.ticketId === 'function' ? desc.ticketId(frame) : desc.ticketId;
-    const mip = desc.source.kind === 'graph-texture-view' ? desc.source.baseMipLevel : 0;
-    const layer = desc.source.kind === 'graph-texture-view' ? desc.source.baseArrayLayer : 0;
+    const mip =
+      typeof desc.mipLevel === 'function'
+        ? desc.mipLevel(frame)
+        : (desc.mipLevel ??
+          (desc.source.kind === 'graph-texture-view' ? desc.source.baseMipLevel : 0));
+    const layer =
+      typeof desc.arrayLayer === 'function'
+        ? desc.arrayLayer(frame)
+        : (desc.arrayLayer ??
+          (desc.source.kind === 'graph-texture-view' ? desc.source.baseArrayLayer : 0));
     recorder.requestReadback(this.texHandles[handle.id] as TextureOrTempId, ticketId, mip, layer);
   }
 }
@@ -538,6 +597,7 @@ export function buildCompiledTextureSlot<Frame>(
     sampleCount: info.sampleCount,
     mipLevelCount: info.mipLevelCount,
     arrayLayerCount: info.arrayLayerCount,
+    is3d: info.dimension === '3d',
     colorDomain,
     derivedUsage: info.derivedUsage,
     ...(resolve === undefined ? {} : { resolve }),

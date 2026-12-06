@@ -3,9 +3,10 @@ import {
   materialProgramContextKey,
 } from '@forgeax/engine-pack/material-cook';
 import type { RhiCaps } from '@forgeax/engine-rhi';
-import { STANDARD_PBR_REQUIRED_SAMPLED_TEXTURES } from '../assembly/shader-prewarm-policy';
 import { atmosphereAvailable } from '../environment/capability';
 import { EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES } from '../prepare/extended-lighting/resources';
+
+const STANDARD_PBR_REQUIRED_SAMPLED_TEXTURES = 21;
 
 interface MaterialContextProjection {
   readonly materialContext: MaterialCookRasterContext;

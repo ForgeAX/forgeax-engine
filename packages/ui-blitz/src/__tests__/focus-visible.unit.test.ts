@@ -43,6 +43,42 @@ function pointer(ui: BlitzUi, element: Element, pointerType: 'touch' | 'mouse' =
     ui.input.pointer({ phase, pointerId: 1, pointerType, ...point });
 }
 
+it('dispatches mouse entry and exit once across descendants without a press', async () => {
+  const ui = await document();
+  const one = required(ui.document.querySelector<HTMLElement>('#one'));
+  const two = required(ui.document.querySelector<HTMLElement>('#two'));
+  one.innerHTML =
+    '<span style="display:inline-block;width:24px">A</span><span style="display:inline-block;width:24px">B</span>';
+  const move = (element: Element) => {
+    const rect = element.getBoundingClientRect();
+    ui.input.pointer({
+      phase: 'move',
+      pointerId: 1,
+      pointerType: 'mouse',
+      x: rect.x + rect.width / 2,
+      y: rect.y + rect.height / 2,
+    });
+  };
+  const events: Array<[string, EventTarget | null]> = [];
+  for (const type of ['mouseenter', 'mouseleave']) {
+    one.addEventListener(type, (event) => {
+      expect(event.target).toBe(one);
+      expect(event.bubbles).toBe(false);
+      events.push([event.type, (event as MouseEvent).relatedTarget]);
+    });
+  }
+  move(two);
+  move(required(one.firstElementChild));
+  move(required(one.lastElementChild));
+  expect(one.matches(':hover')).toBe(true);
+  move(two);
+  expect(one.matches(':hover')).toBe(false);
+  expect(events).toEqual([
+    ['mouseenter', two],
+    ['mouseleave', two],
+  ]);
+});
+
 it('edits native text at the Blitz caret and commits IME preedit once', async () => {
   const ui = await document();
   const editor = required(ui.document.querySelector<HTMLInputElement>('#edit'));

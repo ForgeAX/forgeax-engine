@@ -254,7 +254,7 @@ const { createWorldContext, ENTITY_NULL_RAW, World } = await import('@forgeax/en
 const { scenePlugin, Transform } = await import('@forgeax/engine-scene');
 const { Camera, DirectionalLight, renderComponentsPlugin } = await import('@forgeax/engine-render');
 const { Skin, skinningPlugin } = await import('@forgeax/engine-skinning');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { SceneInstance } = await import('@forgeax/engine-render');
 const {
   AnimationPlayer,
@@ -273,7 +273,7 @@ try {
 
 let assets;
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, MANIFEST_URL ? { shaderManifestUrl: MANIFEST_URL } : {});
+  const constructed = await createKernelCompatRenderer(mockCanvas, { bundler: MANIFEST_URL ? { shaderManifestUrl: MANIFEST_URL } : {} });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;

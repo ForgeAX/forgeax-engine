@@ -995,7 +995,7 @@ try {
           key, code: event.code, repeat: event.repeat,
           shiftKey: heldKeys.has('ShiftLeft') || heldKeys.has('ShiftRight') });
         if (event.kind === 'key-down' && !event.repeat) {
-          const command = commandForKey(event.code);
+          const command = commandForKey(event.code, event);
           if (command !== undefined) commands.push({ command, source: event.code });
         }
       }
@@ -1019,6 +1019,11 @@ try {
       else if (command === 'toggle-reflections') {
         reflectionsEnabled = !reflectionsEnabled;
         setMode(mode, source, true);
+      }
+      else if (command === 'toggle-fullscreen') {
+        await drainInFlight();
+        const current = nativeWindow.facts().unwrap();
+        nativeWindow.setFullscreen(!(current.fullscreen ?? false)).unwrap();
       }
       else if (command === 'reset-camera') {
         roamCamera = createRoamCamera(SPONZA.camera);

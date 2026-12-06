@@ -1,8 +1,4 @@
 import * as THREE from '@forgeax/engine/three';
-import type {
-  Renderer as NativeRenderer,
-  RenderTarget as NativeTarget,
-} from '@forgeax/engine-render';
 import type { RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
@@ -95,16 +91,20 @@ it('writes HDR offscreen, resolves MSAA, samples in order, clears, resizes and r
     expect(raw).toBeInstanceOf(Uint16Array);
     expect(THREE.DataUtils.fromHalfFloat(raw[0] ?? 0)).toBeCloseTo(2, 3);
     expect(THREE.DataUtils.fromHalfFloat(raw[1] ?? 0)).toBeCloseTo(0.125, 3);
-    // Write through the facade's actual capture graph; native observation exposes mip 1
+    // Write through the facade's actual capture graph; DirectKernel host readback exposes mip 1
     // without broadening r187's mip-0-only facade readback signature.
-    const runtime = Reflect.get(renderer, 'runtime') as {
-      native: NativeRenderer;
-      targets: { target(value: THREE.RenderTarget): NativeTarget };
+    const directHost = Reflect.get(renderer, 'directHost') as {
+      readRenderTargetPixelsAsync(
+        value: THREE.RenderTarget,
+        x: number,
+        y: number,
+        width: number,
+        height: number,
+        textureIndex?: number,
+        activeCubeFace?: number,
+        mipLevel?: number,
+      ): Promise<Uint8Array | Uint16Array | Float32Array>;
     };
-    const requested = runtime.native.requestTargetReadback(runtime.targets.target(target), {
-      mipLevel: 1,
-    });
-    if (!requested.ok) throw requested.error;
     renderer.setRenderTarget(target, 0, 1);
     const mipTape = recorder.captureFrame();
     (await recorder.frameBoundary()).unwrap();
@@ -113,24 +113,18 @@ it('writes HDR offscreen, resolves MSAA, samples in order, clears, resizes and r
     const capturedMip = await mipTape;
     if (!capturedMip.ok) throw capturedMip.error;
     await saveTape('target-mip1-msaa', capturedMip.value.bytes);
-    const mipReceipt = renderer.inspect().receipt;
-    if (mipReceipt === undefined) throw new Error('missing mip receipt');
-    const observedMip = await runtime.native.observe(mipReceipt, {
-      include: ['target-readbacks'],
-      targetReadbacks: [requested.value],
-    });
-    if (!observedMip.ok) throw observedMip.error;
-    const mipImage = observedMip.value.targetReadbacks?.[0];
-    if (mipImage === undefined) throw new Error('missing mip readback');
-    const mipBytes = new DataView(
-      mipImage.bytes.buffer,
-      mipImage.bytes.byteOffset,
-      mipImage.bytes.byteLength,
-    );
+    const mipRaw = (await directHost.readRenderTargetPixelsAsync(
+      target,
+      0,
+      0,
+      16,
+      16,
+      0,
+      0,
+      1,
+    )) as Uint16Array;
     const mipPixel = [0, 1, 2].map((lane) =>
-      THREE.DataUtils.fromHalfFloat(
-        mipBytes.getUint16(8 * mipImage.bytesPerRow + 8 * 8 + lane * 2, true),
-      ),
+      THREE.DataUtils.fromHalfFloat(mipRaw[(8 * 16 + 8) * 4 + lane] ?? 0),
     );
     [0.25, 0.5, 0.75].forEach((value, index) => {
       expect(mipPixel[index]).toBeCloseTo(value, 2);

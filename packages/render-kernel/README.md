@@ -15,9 +15,12 @@ ForgeAX RenderKernel V1 binary ABI:
   shared-handle RHI passthrough.
 - Linear physical command replay onto any `@forgeax/engine-rhi` device (WebGPU,
   Dawn, `RhiNull`, and `@forgeax/engine-rhi-debug` capture/replay).
-- Native `wgpu` 30 desktop backend (`@forgeax/engine-render-kernel/native`,
-  `rust/crates/kernel-wgpu`, `rust/crates/kernel-napi`): dedicated OS render
-  thread with `winit` window/surface presentation, 4-BGL PBR + TBN normal maps +
-  2x2 CSM shadows + GPU skinning + custom WGSL hot reload + Fog/Skybox/Bloom/FXAA
-  + 3D DebugDraw lines + RGBA UI overlay + live GPU memory budgets & device-lost
-  recovery.
+- Native `wgpu` execution (`rust/crates/kernel-wgpu`) with window and
+  device services supplied by `@forgeax/engine-native-runtime`. The standalone
+  V8 Host uses the `@forgeax/engine-render-kernel/native-cabi` entry.
+
+For a muted native video backdrop, `openNativeVideo` accepts a local
+single-track AVC MP4. It decodes on a worker with bounded frame read-ahead.
+Start a `NativeVideoLayer` with the decoder, install its feature before the
+UI overlay and call `update` on the host frame clock. Stop the layer when its
+owner retires or switches the clip. Playback uses decoded 8-bit RGBA frames.

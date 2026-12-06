@@ -19,7 +19,7 @@ import { renderComponentsPlugin } from '@forgeax/engine/render';
 import { err, RhiError } from '@forgeax/engine/rhi';
 import { attachRecorder, decodeImage, toRgba8 } from '@forgeax/engine/rhi-debug';
 import * as backend from '@forgeax/engine/rhi-webgpu';
-import { constructRuntimeRendererHost } from '@forgeax/engine/runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { scenePlugin, Transform } from '@forgeax/engine/scene';
 import { skinningPlugin } from '@forgeax/engine/skinning';
 import { loadSkeletalMotionScene } from './skeletal-motion-scene';
@@ -37,31 +37,28 @@ async function start(target: HTMLCanvasElement) {
         importTransport: createRuntimeAssetImportTransport(runtimeBinding),
       }
     : forgeaxBundlerAdapter();
-  const assembled = await constructRuntimeRendererHost(
-    target,
-    {
-      rhi: attachment.backend.rhi,
-      rhiInstrumentation: {
-        resolveSurfaceDevice: (device) => {
-          const resolved = attachment.backend.unwrapDeviceForSurface(device);
-          if (resolved.ok) return resolved;
-          return err(
-            new RhiError({
-              code: 'rhi-not-available',
-              expected: 'recorder surface device',
-              hint: resolved.error.hint,
-            }),
-          );
-        },
-        onFrameBoundary: () => {
-          boundary = attachment.frameBoundary();
-        },
-        onDeviceLost: () => attachment.deviceLost(),
+  const assembled = await createKernelCompatRenderer(target, {
+    rhi: attachment.backend.rhi,
+    rhiInstrumentation: {
+      resolveSurfaceDevice: (device) => {
+        const resolved = attachment.backend.unwrapDeviceForSurface(device);
+        if (resolved.ok) return resolved;
+        return err(
+          new RhiError({
+            code: 'rhi-not-available',
+            expected: 'recorder surface device',
+            hint: resolved.error.hint,
+          }),
+        );
       },
-      captureGpuTimings: true,
+      onFrameBoundary: () => {
+        boundary = attachment.frameBoundary();
+      },
+      onDeviceLost: () => attachment.deviceLost(),
     },
+    gpuPassTiming: {},
     bundler,
-  );
+  });
   if (!assembled.ok) throw assembled.error;
   const host = assembled.value;
   const world = new World({

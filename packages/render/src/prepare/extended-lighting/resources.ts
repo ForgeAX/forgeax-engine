@@ -1,3 +1,4 @@
+import { EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES } from '@forgeax/engine-render-kernel';
 import type { Buffer, Result, RhiDevice, RhiError, Sampler, Texture } from '@forgeax/engine-rhi';
 import { mipDimension, numMipLevels, ok } from '@forgeax/engine-types';
 import type { DeviceScope } from '../../device/device-scope';
@@ -55,13 +56,12 @@ export function writeCookieSliceMipChain(
 export const COOKIE_MATRIX_BYTES = COOKIE_SLICE_CAPACITY * 16 * Float32Array.BYTES_PER_ELEMENT;
 /**
  * Minimum per-stage sampled-texture limit for the shared PBR + extended-
- * lighting pipeline-layout topology. The current BGL closure reserves 22
- * sampled textures for the URP path and 24 for the HDRP/Probe path after the
- * material IBL and transmission injections; WebGPU validates this pipeline-
- * layout count even when a compiled shader variant does not read every
- * optional entry.
+ * lighting pipeline-layout topology. The current BGL closure reserves 28
+ * sampled textures including the Light Function Atlas texture at `@binding(41)`;
+ * WebGPU validates this pipeline-layout count even when a compiled shader
+ * variant does not read every optional entry.
  */
-export const EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES = 27;
+export { EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES };
 
 /**
  * Keep shader-variant selection and resource admission on one capability fact.

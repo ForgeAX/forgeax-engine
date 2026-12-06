@@ -31,7 +31,7 @@ bootstrap(canvas).catch((error: unknown) => {
 async function bootstrap(target: HTMLCanvasElement): Promise<void> {
   const result = await createApp(
     target,
-    import.meta.env.DEV && runtimeBinding !== undefined ? { assetRuntimeBinding: runtimeBinding } : {},
+    { ...(import.meta.env.DEV && runtimeBinding !== undefined ? { assetRuntimeBinding: runtimeBinding } : {}) },
     { ...forgeaxBundlerAdapter(), importTransport: createRuntimeAssetImportTransport(runtimeBinding) },
   );
   if (!result.ok) {

@@ -72,6 +72,7 @@ it.each([
           'forgeax_pbr::lighting_ies_profile': source('lighting-ies-profile.wgsl'),
           'forgeax_pbr::lighting_punctual': source('lighting-punctual.wgsl'),
           'forgeax_pbr::lighting_spot_modifiers': source('lighting-spot-modifiers.wgsl'),
+          'forgeax_pbr::lighting_light_function': source('lighting-light-function.wgsl'),
           'forgeax_pbr::shadow_pcf': source('shadow-pcf.wgsl'),
           'forgeax_view::common': source('common.wgsl'),
         },

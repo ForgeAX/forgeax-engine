@@ -1,5 +1,4 @@
-import type { FrameReceipt } from '@forgeax/engine-render';
-import type { RhiBackendInstrumentation } from '@forgeax/engine-render/internal/construct-renderer';
+import type { FrameReceipt, RhiBackendInstrumentation } from '@forgeax/engine-render';
 import { RhiError } from '@forgeax/engine-rhi';
 import type {
   CaptureFrameOptions,

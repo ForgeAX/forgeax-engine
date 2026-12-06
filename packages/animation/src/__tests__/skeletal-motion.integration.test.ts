@@ -1,4 +1,3 @@
-import { SkeletalMotionResource } from '@forgeax/engine-animation';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { runtimeAssetRegistry } from '@forgeax/engine-assets-runtime/internal';
 import {
@@ -37,6 +36,7 @@ import {
 import {
   bindSkeletalMotion,
   type SkeletalMotionDefinition,
+  SkeletalMotionResource,
   type SpringBoneChain,
   skeletalMotionPlugin,
   skeletalMotionWriterEntities,

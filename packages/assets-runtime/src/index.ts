@@ -12,20 +12,15 @@ export type {
   AnimationClip,
   AnimationGraph,
   AudioClipAsset,
-  EquirectAsset,
-  FontAsset,
   MaterialAsset,
   PackageFetcher,
   PackageResponse,
   ParticleEffectAsset,
-  RenderPipelineAsset,
   SamplerAsset,
   SceneAsset,
   SkeletonAsset,
-  SkinAsset,
   TextureAsset,
   TilesetAsset,
-  VideoAsset,
 } from '@forgeax/engine-types';
 export { defineAssetKind } from './asset-kind.js';
 // ─── AssetRegistry + Asset / MeshAsset type aliases ─────────────────────────
@@ -75,7 +70,6 @@ export {
   terrainContribution,
   textureGeneratorContribution,
 } from './loaders/contributions.js';
-export { MaterialGenerationCache } from './material/generation-cache.js';
 export {
   inspectMaterialRuntime,
   type MaterialRuntimeFailureInfo,

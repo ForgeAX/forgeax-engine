@@ -34,11 +34,16 @@ function collectRustSources(dir, out) {
 
 export function computeSourceSha256() {
   const files = [
-    resolve(REPO_ROOT, 'crates/forgeax-modeling-kernel/Cargo.toml'),
+    resolve(REPO_ROOT, 'packages/modeling-kernel/rust/crates/kernel-core/Cargo.toml'),
+    resolve(REPO_ROOT, 'packages/modeling-kernel/rust/crates/kernel-protocol/Cargo.toml'),
     resolve(PKG_ROOT, 'Cargo.toml'),
     resolve(PKG_ROOT, 'build.sh'),
   ];
-  collectRustSources(resolve(REPO_ROOT, 'crates/forgeax-modeling-kernel/src'), files);
+  collectRustSources(resolve(REPO_ROOT, 'packages/modeling-kernel/rust/crates/kernel-core/src'), files);
+  collectRustSources(
+    resolve(REPO_ROOT, 'packages/modeling-kernel/rust/crates/kernel-protocol/src'),
+    files,
+  );
   collectRustSources(resolve(PKG_ROOT, 'src'), files);
   files.sort((a, b) => relative(REPO_ROOT, a).localeCompare(relative(REPO_ROOT, b)));
 

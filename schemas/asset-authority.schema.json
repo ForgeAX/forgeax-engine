@@ -280,13 +280,13 @@
           "sources": [
             "packages/shader/src/material/artifact-registry.ts",
             "packages/assets-runtime/src/material/runtime-shader.ts",
-            "packages/render/src/assembly/material/assembly.ts"
+            "packages/render/src/kernel/ecs-custom-surface-sync.ts"
           ]
         },
         "runtimeSource": [
           "packages/shader/src/material/artifact-registry.ts",
           "packages/assets-runtime/src/material/runtime-shader.ts",
-          "packages/render/src/assembly/material/assembly.ts"
+          "packages/render/src/kernel/ecs-custom-surface-sync.ts"
         ],
         "lifecycle": "catalog-derived-current-or-specialization-miss",
         "owner": "packages/shader, packages/assets-runtime, and packages/render",
@@ -743,7 +743,7 @@
         "sourceFiles": [
           "packages/shader/src/material/artifact-registry.ts",
           "packages/assets-runtime/src/material/runtime-shader.ts",
-          "packages/render/src/assembly/material/assembly.ts"
+          "packages/render/src/kernel/ecs-custom-surface-sync.ts"
         ],
         "categories": ["shader-render-pipeline"],
         "outputs": [

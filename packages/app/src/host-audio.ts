@@ -1,6 +1,6 @@
 import { createHostAudioConsumer, type HostAudioConsumer } from '@forgeax/engine-audio-webaudio';
-import { EngineConfigurationError } from './configuration-error';
-import type { ConfiguredAppOptions } from './configuration-host';
+import type { ConfiguredAppOptions } from './configuration-core';
+import { EngineConfigurationError } from './configuration-core';
 import type { AppHostAdapter, CreateAppOptions } from './types';
 
 /** The legacy execution binding may supply the same Host capability until 0.7. */

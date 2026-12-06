@@ -7,6 +7,7 @@ import {
 import type { BindingSetId } from '../handles.js';
 import {
   compileKernelRenderPipeline,
+  createKernelStandardPipeline,
   createPipelineTargets,
   createRenderKernel,
   type KernelRenderFeature,
@@ -18,6 +19,7 @@ import {
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4Perspective,
+  ok,
   packKernelMeshVertices,
 } from '../index.js';
 
@@ -137,10 +139,24 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
       const kernel = createNativeRenderKernel({ headless: true }).unwrap();
       const assets = kernel.assets;
       const register = assets.registerShaderProgram.bind(assets);
+      const createTex = assets.createTexture.bind(assets);
+      const createSmp = assets.createSampler.bind(assets);
       const programs: number[] = [];
+      const textures: number[] = [];
+      const samplers: number[] = [];
       const destroyShader = vi.spyOn(assets, 'destroyShaderProgram');
       const destroyTexture = vi.spyOn(assets, 'destroyTexture');
       const destroySampler = vi.spyOn(assets, 'destroySampler');
+      vi.spyOn(assets, 'createTexture').mockImplementation((desc, bytes) => {
+        const res = createTex(desc, bytes);
+        if (res.ok) textures.push(res.value);
+        return res;
+      });
+      vi.spyOn(assets, 'createSampler').mockImplementation((desc) => {
+        const res = createSmp(desc);
+        if (res.ok) samplers.push(res.value);
+        return res;
+      });
       let rejecting = true;
       vi.spyOn(assets, 'registerShaderProgram').mockImplementation((desc) => {
         if (rejecting && desc.label === 'standard.tonemap-output')
@@ -163,9 +179,11 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
           else expect(result.error.code).toBe('kernel-budget-exceeded');
           expect(programs.length).toBeGreaterThan(1);
           expect(destroyShader.mock.calls.map(([id]) => id).sort()).toEqual(programs.sort());
-          expect(destroyTexture).toHaveBeenCalledTimes(1);
-          expect(destroySampler).toHaveBeenCalledTimes(1);
+          expect(destroyTexture.mock.calls.map(([id]) => id).sort()).toEqual(textures.sort());
+          expect(destroySampler.mock.calls.map(([id]) => id).sort()).toEqual(samplers.sort());
           programs.length = 0;
+          textures.length = 0;
+          samplers.length = 0;
           destroyShader.mockClear();
           destroyTexture.mockClear();
           destroySampler.mockClear();
@@ -735,4 +753,64 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
       }
     },
   );
+
+  it('skips before-present features when rendering directly into an external offscreen render target', () => {
+    const uiOverlayFeature: KernelRenderFeature<KernelStandardPipelineFrame> = {
+      name: 'ui-overlay-before-present',
+      stage: 'before-present',
+      install(builder, targets) {
+        return builder.addRasterPass('ui-overlay-composite', {
+          colorAttachments: [{ target: targets.currentColor, loadOp: 'load', storeOp: 'store' }],
+          encode() {},
+        });
+      },
+    };
+
+    const offscreenRt = compileKernelRenderPipeline(
+      createKernelStandardPipeline({
+        hdrFormat: 'rgba16float',
+        outputFormat: 'rgba8unorm',
+        headless: false,
+        supportsScene4Bgl: true,
+        hasShadowLight: false,
+        shadowAtlasDim: 0,
+        hasSkybox: false,
+        hasTransparent: false,
+        hasDebugLines: false,
+        hasUiOverlay: false,
+        hasReadback: false,
+        directTargetOutput: true,
+        hasExternalOutputTarget: true,
+        outputColorFormats: ['rgba16float'],
+      }),
+      [uiOverlayFeature],
+      { surfaceSize: { width: 512, height: 512 } },
+    ).unwrap();
+    expect(offscreenRt.inspect().passes.some((p) => p.name === 'ui-overlay-composite')).toBe(false);
+
+    const swapchainDirect = compileKernelRenderPipeline(
+      createKernelStandardPipeline({
+        hdrFormat: 'rgba16float',
+        outputFormat: 'rgba8unorm',
+        headless: false,
+        supportsScene4Bgl: true,
+        hasShadowLight: false,
+        shadowAtlasDim: 0,
+        hasSkybox: false,
+        hasTransparent: false,
+        hasDebugLines: false,
+        hasUiOverlay: false,
+        hasReadback: false,
+        directTargetOutput: true,
+        hasExternalOutputTarget: false,
+        outputColorFormats: ['rgba8unorm'],
+      }),
+      [uiOverlayFeature],
+      { surfaceSize: { width: 512, height: 512 } },
+    ).unwrap();
+    expect(swapchainDirect.inspect().passes.some((p) => p.name === 'ui-overlay-composite')).toBe(
+      true,
+    );
+    expect(ok(true).ok).toBe(true);
+  });
 });

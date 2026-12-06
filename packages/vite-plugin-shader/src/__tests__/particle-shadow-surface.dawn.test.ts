@@ -20,6 +20,10 @@ it.each([
   });
   if (!compiled.ok) throw compiled.error;
   expect(compiled.value.wgsl).not.toMatch(/@group\([23]\)/);
+  const viewLayout = compiled.value.reflection?.boundGlobals.find(
+    ({ group, binding }) => group === VIEW_ABI.group && binding === VIEW_ABI.binding,
+  );
+  if (viewLayout?.span === undefined) throw new Error('Missing particle shadow View layout');
   const adapter = await navigator.gpu.requestAdapter();
   if (adapter === null) throw new Error('No Dawn adapter');
   const device = await adapter.requestDevice();
@@ -73,7 +77,7 @@ it.each([
     const instance = new Float32Array(18);
     instance.set([0, 0, 0.25, 0.5, 0, 0, 0, 0.5, 0, 0, 0, 1]);
     const instances = makeBuffer(instance, GPUBufferUsage.VERTEX);
-    const view = new Float32Array(VIEW_ABI.byteLength / 4);
+    const view = new Float32Array(viewLayout.span / Float32Array.BYTES_PER_ELEMENT);
     // The existing View ABI keeps A separate from B/C/D around inverseViewProj.
     for (const [index, offset] of [112, 240, 304, 368].entries()) {
       view.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, (index + 1) * 0.2, 0, 0, 0, 0, 1], offset / 4);

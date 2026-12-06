@@ -32,8 +32,18 @@ export {
   bindAnimationTargets,
 } from './animation-target';
 export { animationClipContribution, animationGraphContribution } from './assets/animation-decoder';
-export * from './blend-errors';
 export * from './blend-space';
+export {
+  AnimationBindingError,
+  type AnimationBindingErrorCode,
+  AnimationBlendError,
+  type AnimationBlendErrorCode,
+  type AnimationBlendFailure,
+  type AnimationError,
+  AnimationPlaybackError,
+  type AnimationPlaybackErrorCode,
+  type AnimationPlaybackFailure,
+} from './errors';
 /** Build the existing graph-to-player slot path; this is not an animation FSM. */
 export {
   type AnimationGraphNodeRef,
@@ -44,12 +54,10 @@ export { describeAnimationGraph } from './graph/describe-animation-graph';
 export { serializeAnimationGraph } from './graph/serialize-animation-graph';
 export { createIKSolver, type IKOptions, type IKResult, type IKSolver } from './ik';
 export type { IKJointLimit } from './ik-limits';
-export * from './playback-errors';
 export type { AnimationPlaybackOptions } from './plugin';
 export { animationPlugin } from './plugin';
 export { bindComponentProperty, bindObjectProperty } from './property-binding';
 export {
-  AnimationAssetError,
   type AnimationAssetErrorCode,
   type AnimationAssetErrorDetail,
   resolveAnimationAsset,
@@ -58,14 +66,9 @@ export { createSkeletonRetargeter, type SkeletonRetargeter } from './retarget';
 export { retargetAnimationClip } from './retarget-clip';
 export type { SkeletonRetargetOptions } from './retarget-core';
 export { AnimationRootMotion } from './root-motion';
-export { SkeletalMotionResource } from './skeletal-motion';
-export * from './solver-errors';
 export * from './system-order';
 export * from './systems/advance-animation-player';
-export {
-  EvaluateAnimationGraph,
-  evaluateAnimationGraph,
-} from './systems/evaluate-animation-graph';
+export { evaluateAnimationGraph } from './systems/evaluate-animation-graph';
 /** Derive or validate the canonical 32-lowercase-hex animation target wire. */
 export { deriveAnimationTargetId, isAnimationTargetId } from './target-id';
 export { type AnimationTimelineEvent, drainAnimationEvents } from './timeline';

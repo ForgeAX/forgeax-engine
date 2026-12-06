@@ -6,11 +6,13 @@
  */
 import { encodePng } from '@forgeax/engine-image/png';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { rustRaster2dDownsample } from '@forgeax/modeling-kernel';
 import { pushAll } from './arrays';
 import type { ResolvedDrawing } from './drawing';
 import { drawingSvg, type SheetOptions } from './drawing-export';
 import { invalidArgument, type ModelingError, modelingFailure } from './errors';
 import type { TrueTypeFont } from './font';
+import { kernelErrorToModelingError } from './mesh-store-rust';
 import {
   attributes,
   type Canvas,
@@ -452,29 +454,9 @@ function paint(
 
 /** Box-average the supersampled canvas down to the output size. */
 function downsample(canvas: Canvas, width: number, height: number, factor: number): Uint8Array {
-  const out = new Uint8Array(width * height * 4);
-  const area = factor * factor;
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      let r = 0;
-      let g = 0;
-      let b = 0;
-      for (let sy = 0; sy < factor; sy++) {
-        for (let sx = 0; sx < factor; sx++) {
-          const i = ((y * factor + sy) * canvas.width + (x * factor + sx)) * 4;
-          r += canvas.rgba[i] as number;
-          g += canvas.rgba[i + 1] as number;
-          b += canvas.rgba[i + 2] as number;
-        }
-      }
-      const o = (y * width + x) * 4;
-      out[o] = Math.round(r / area);
-      out[o + 1] = Math.round(g / area);
-      out[o + 2] = Math.round(b / area);
-      out[o + 3] = 255;
-    }
-  }
-  return out;
+  const res = rustRaster2dDownsample(canvas.rgba, canvas.width, width, height, factor);
+  if (!res.ok) throw kernelErrorToModelingError(res.error);
+  return res.value;
 }
 
 /**

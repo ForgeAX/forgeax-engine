@@ -15,23 +15,14 @@ import {
 import { validateArtifactPath } from './artifact-path.js';
 import { validatePackBlob } from './blob.js';
 import { runtimeArtifactDescriptorIssue } from './bundle.js';
+import {
+  isSha256Digest as digest,
+  isPlainRecord as record,
+  hasText as text,
+} from './internal-json.js';
 import { type PackProgramError, verifyPackProgram } from './program.js';
 import type { FixedPackExecution, FixedPackPublication } from './runtime-publication.js';
 import { validatePackV2 } from './schema-compiled.js';
-
-function text(value: unknown): boolean {
-  return typeof value === 'string' && value.length > 0;
-}
-function digest(value: unknown): boolean {
-  return typeof value === 'string' && /^sha256:[0-9a-f]{64}$/i.test(value);
-}
-function record(value: unknown): boolean {
-  return (
-    value !== null &&
-    typeof value === 'object' &&
-    (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)
-  );
-}
 
 type FixedAsset = FixedPackPublication['pack']['assets'][number];
 

@@ -39,8 +39,8 @@ import {
   type TaskExecutor,
   textureFormatBlock,
 } from '@forgeax/engine-types';
+import type { EngineStartupPlan } from '../configuration';
 import { ConfigurationRequests, staleConfiguration } from '../configuration-apply';
-import type { EngineStartupPlan } from '../configuration-types';
 import { type RhiCapture, toArtifact, uploadRhiTape } from '../internal/rhi-capture';
 import type { CandidateRenderHost } from '../levels/candidate-render-source';
 import { forwardGpuStub } from './gpu-stub';
@@ -54,10 +54,10 @@ import {
   renderPipelineCapacityOf,
   SPLIT_SOURCE_RENDER_FIELDS,
 } from './protocol';
-import type { RenderWorkerConnection } from './render-worker-browser-channel';
 import {
   openRenderWorker,
   preloadRenderWorker,
+  type RenderWorkerConnection,
   type RenderWorkerPreload,
 } from './render-worker-preload';
 import {
@@ -79,13 +79,54 @@ import { WorkerLevelRenderSource } from './worker-level-render-source';
 import { shutdownWorker } from './worker-shutdown';
 
 type CaptureResult = Awaited<ReturnType<RhiCapture['captureFrame']>>;
-interface OneShotRequest<R> {
-  readonly id: number;
-  finish(result: R): void;
-}
 type OneShotResult<K extends 'geometry' | 'hdr'> = K extends 'geometry'
   ? ExecutionGeometryObservationResult
   : ExecutionHdrObservationResult;
+type BoundsRpcResult =
+  | { readonly ok: true; readonly value: RenderSceneBounds | undefined }
+  | { readonly ok: false; readonly cause: Error };
+type TerrainRpcResult = import('@forgeax/engine-types').Result<
+  number | undefined,
+  import('@forgeax/engine-types').TerrainError
+>;
+
+class PendingRpcTable<T> {
+  private readonly entries = new Map<number, (value: T) => void>();
+  get size(): number {
+    return this.entries.size;
+  }
+  register(id: number, finish: (value: T) => void): () => boolean {
+    this.entries.set(id, finish);
+    return () => this.entries.delete(id);
+  }
+  resolve(id: number, value: T): void {
+    this.entries.get(id)?.(value);
+  }
+  clearWith(value: () => T): void {
+    for (const finish of [...this.entries.values()]) finish(value());
+  }
+}
+
+class OneShotRpcSlot<T> {
+  private active: { readonly id: number; readonly finish: (value: T) => void } | undefined;
+  get busy(): boolean {
+    return this.active !== undefined;
+  }
+  register(id: number, finish: (value: T) => void): () => boolean {
+    this.active = { id, finish };
+    return () => {
+      if (this.active?.id !== id) return false;
+      this.active = undefined;
+      return true;
+    };
+  }
+  resolve(id: number, value: T): void {
+    if (this.active?.id === id) this.active.finish(value);
+  }
+  clearWith(value: T): void {
+    this.active?.finish(value);
+  }
+}
 type RenderReadyHostMessage = Extract<EngineToHostMessage, { readonly kind: 'render-ready' }>;
 
 function validWorkerIdentity(value: unknown): boolean {
@@ -249,9 +290,8 @@ export class SourceRenderWorker {
   private disposed = false;
   private inspectionReady = false;
   private preparingMeshBaseline = false;
-  private readonly inspectionRequests = new Map<
-    number,
-    { finish(result: ExecutionRendererInspectionResult<Partial<RenderInspection>>): void }
+  private readonly inspectionRequests = new PendingRpcTable<
+    ExecutionRendererInspectionResult<Partial<RenderInspection>>
   >();
   private disposal: Promise<void> | undefined;
   private retirement: ReturnType<typeof shutdownWorker> | undefined;
@@ -260,33 +300,17 @@ export class SourceRenderWorker {
   private replacementsWithoutFrame = 0;
   private nextRequestId = 0;
   private latestCompletedTerrainFrame: number | undefined;
-  private readonly boundsRequests = new Map<
-    number,
-    {
-      finish(bounds: RenderSceneBounds | undefined): void;
-      fail(cause: Error): void;
-    }
-  >();
-  private readonly terrainRequests = new Map<
-    number,
-    {
-      finish(
-        result: import('@forgeax/engine-types').Result<
-          number | undefined,
-          import('@forgeax/engine-types').TerrainError
-        >,
-      ): void;
-    }
-  >();
+  private readonly boundsRequests = new PendingRpcTable<BoundsRpcResult>();
+  private readonly terrainRequests = new PendingRpcTable<TerrainRpcResult>();
   /** At most one in-flight one-shot diagnostic frame per kind. */
-  private readonly oneShotRequests: {
-    geometry?: OneShotRequest<ExecutionGeometryObservationResult>;
-    hdr?: OneShotRequest<ExecutionHdrObservationResult>;
-  } = {};
-  private viewportHitRequest:
-    | OneShotRequest<import('@forgeax/engine-render').ViewportHitResult>
-    | undefined;
-  private captureRequest: { id: number; finish(result: CaptureResult): void } | undefined;
+  private readonly oneShotSlots = {
+    geometry: new OneShotRpcSlot<ExecutionGeometryObservationResult>(),
+    hdr: new OneShotRpcSlot<ExecutionHdrObservationResult>(),
+  };
+  private readonly viewportHitSlot = new OneShotRpcSlot<
+    import('@forgeax/engine-render').ViewportHitResult
+  >();
+  private readonly captureSlot = new OneShotRpcSlot<CaptureResult>();
   private latestGpuPassTiming:
     | {
         readonly frameId: number;
@@ -377,7 +401,6 @@ export class SourceRenderWorker {
     private readonly features: readonly RenderFeature<unknown>[] = [],
     private readonly targets?: RenderPublicationTargetOwner,
     private readonly tasks?: TaskExecutor,
-    private readonly openBrowserRenderWorker?: () => RenderWorkerConnection,
   ) {
     this.publicationCapacity = renderPipelineCapacityOf(
       init.startup?.settings.execution?.renderPipelineCapacity ??
@@ -461,15 +484,10 @@ export class SourceRenderWorker {
     });
   }
 
-  private createWorker(): RenderWorkerConnection {
-    return this.openBrowserRenderWorker?.() ?? openRenderWorker();
-  }
-
   /** Admit CPU shader inputs in the child; device startup remains owned by start(). */
   preloadModule(early?: RenderWorkerPreload): void {
     if (this.disposed || this.worker !== undefined || this.preloaded !== undefined) return;
-    this.preloaded =
-      early ?? preloadRenderWorker(this.init.shaderManifestUrl, () => this.createWorker());
+    this.preloaded = early ?? preloadRenderWorker(this.init.shaderManifestUrl, openRenderWorker);
     this.worker = this.preloaded.worker;
   }
   async start(
@@ -482,7 +500,7 @@ export class SourceRenderWorker {
     const preloadFailure = this.preloaded?.failure;
     this.preloaded = undefined;
     if (preloadFailure?.kind === 'constructor') throw preloadFailure.cause;
-    const worker = this.worker ?? this.createWorker();
+    const worker = this.worker ?? openRenderWorker();
     this.worker = worker;
     // Session closures outlive startup and must not capture the library.
     this.startupPipelineLibrary =
@@ -713,31 +731,32 @@ export class SourceRenderWorker {
           }
           if (message.kind === 'inspect-result') {
             if (this.matchesSourceWorld(message, epoch))
-              this.inspectionRequests.get(message.requestId)?.finish(message.result);
+              this.inspectionRequests.resolve(message.requestId, message.result);
             return true;
           }
           if (message.kind === 'terrain-height-result') {
-            this.terrainRequests
-              .get(message.requestId)
-              ?.finish(message.result.ok ? ok(message.result.value) : err(message.result.error));
+            this.terrainRequests.resolve(
+              message.requestId,
+              message.result.ok ? ok(message.result.value) : err(message.result.error),
+            );
             return true;
           }
           if (message.kind === 'bounds-result') {
-            this.boundsRequests.get(message.requestId)?.finish(message.bounds);
+            this.boundsRequests.resolve(message.requestId, { ok: true, value: message.bounds });
             return true;
           }
           if (message.kind === 'capture-result') {
-            if (this.captureRequest?.id === message.requestId)
-              this.captureRequest.finish(
-                message.result.ok
-                  ? ok(
-                      toArtifact(
-                        tapeArtifact([message.result.value.bytes]),
-                        message.result.value.submittedFrame,
-                      ),
-                    )
-                  : err(message.result.error),
-              );
+            this.captureSlot.resolve(
+              message.requestId,
+              message.result.ok
+                ? ok(
+                    toArtifact(
+                      tapeArtifact([message.result.value.bytes]),
+                      message.result.value.submittedFrame,
+                    ),
+                  )
+                : err(message.result.error),
+            );
             return true;
           }
           if (message.kind === 'renderer-error') {
@@ -1295,12 +1314,9 @@ export class SourceRenderWorker {
     if (worker === undefined || this.terrainRequests.size >= 32)
       return Promise.resolve(unavailable('session ended or request budget exhausted'));
     const requestId = ++this.nextRequestId;
-    return dispatchWorkerRpc({
+    return dispatchWorkerRpc<TerrainRpcResult>({
       timeoutMs: 30_000,
-      register: (finish) => {
-        this.terrainRequests.set(requestId, { finish });
-        return () => this.terrainRequests.delete(requestId);
-      },
+      register: (finish) => this.terrainRequests.register(requestId, finish),
       send: () =>
         worker.postMessage({
           kind: 'terrain-height',
@@ -1315,12 +1331,8 @@ export class SourceRenderWorker {
   private receiveResourceControl(message: RenderWorkerOutput): boolean {
     switch (message.kind) {
       case 'viewport-hit-result':
-        if (
-          message.identity.source === this.source &&
-          message.identity.epoch === this.epoch &&
-          message.requestId === this.viewportHitRequest?.id
-        )
-          this.viewportHitRequest.finish(message.result);
+        if (message.identity.source === this.source && message.identity.epoch === this.epoch)
+          this.viewportHitSlot.resolve(message.requestId, message.result);
         return true;
       case 'closed-level-selection-result':
         this.closedLevelRows.receiveSelection(message);
@@ -1380,18 +1392,9 @@ export class SourceRenderWorker {
     const worker = this.worker;
     if (worker === undefined) return Promise.reject(new Error('Render Worker session ended'));
     const requestId = ++this.nextRequestId;
-    return dispatchWorkerRpc<
-      | { readonly ok: true; readonly value: RenderSceneBounds | undefined }
-      | { readonly ok: false; readonly cause: Error }
-    >({
+    return dispatchWorkerRpc<BoundsRpcResult>({
       timeoutMs: 30_000,
-      register: (finish) => {
-        this.boundsRequests.set(requestId, {
-          finish: (value) => finish({ ok: true, value }),
-          fail: (cause) => finish({ ok: false, cause }),
-        });
-        return () => this.boundsRequests.delete(requestId);
-      },
+      register: (finish) => this.boundsRequests.register(requestId, finish),
       send: () =>
         worker.postMessage({ kind: 'bounds', requestId, entity } satisfies RenderWorkerInput),
       onTimeout: () => ({ ok: false, cause: new Error('Render Worker bounds request timed out') }),
@@ -1413,7 +1416,7 @@ export class SourceRenderWorker {
       return Promise.resolve({ kind: 'unavailable', reason: 'render-not-ready' });
     if (signal?.aborted || request.worldIdentity !== this.world.identity)
       return Promise.resolve({ kind: 'stale', reason: 'world-or-request' });
-    this.viewportHitRequest?.finish({ kind: 'stale', reason: 'superseded-request' });
+    this.viewportHitSlot.clearWith({ kind: 'stale', reason: 'superseded-request' });
     const requestId = ++this.nextRequestId;
     const identity = { source: this.source, epoch: this.epoch };
     const cancel = (): import('@forgeax/engine-render').ViewportHitResult => {
@@ -1425,14 +1428,7 @@ export class SourceRenderWorker {
     return dispatchWorkerRpc({
       timeoutMs: 4000,
       signal,
-      register: (finish) => {
-        this.viewportHitRequest = { id: requestId, finish };
-        return () => {
-          if (this.viewportHitRequest?.id !== requestId) return false;
-          this.viewportHitRequest = undefined;
-          return true;
-        };
-      },
+      register: (finish) => this.viewportHitSlot.register(requestId, finish),
       send: () =>
         worker.postMessage({
           kind: 'viewport-hit',
@@ -1463,12 +1459,11 @@ export class SourceRenderWorker {
     type R = OneShotResult<K>;
     const worker = this.worker,
       epoch = this.epoch;
-    const requests = this.oneShotRequests as { [P in K]?: OneShotRequest<R> };
+    const slot = this.oneShotSlots[kind] as unknown as OneShotRpcSlot<R>;
     if (options.signal?.aborted) return Promise.resolve(rendererInspectionFailure('cancelled'));
     if (this.disposed || !this.inspectionReady || worker === undefined)
       return Promise.resolve(rendererInspectionFailure('not-ready'));
-    if (requests[kind] !== undefined)
-      return Promise.resolve(rendererInspectionFailure('request-limit'));
+    if (slot.busy) return Promise.resolve(rendererInspectionFailure('request-limit'));
     const id = ++this.nextRequestId;
     const cancelKind = kind === 'geometry' ? 'geometry-observe-cancel' : 'hdr-observe-cancel';
     const nextKind = kind === 'geometry' ? 'geometry-observe-next' : 'hdr-observe-next';
@@ -1481,14 +1476,7 @@ export class SourceRenderWorker {
     return dispatchWorkerRpc<R>({
       timeoutMs: 30_000,
       signal: options.signal,
-      register: (finish) => {
-        requests[kind] = { id, finish };
-        return () => {
-          if (requests[kind]?.id !== id) return false;
-          delete requests[kind];
-          return true;
-        };
-      },
+      register: (finish) => slot.register(id, finish),
       send: () =>
         worker.postMessage({
           kind: nextKind,
@@ -1528,16 +1516,14 @@ export class SourceRenderWorker {
     epoch: number,
   ): void {
     if (!this.matchesSourceWorld(message, epoch)) return;
-    if (message.kind === 'geometry-observation-result') {
-      if (this.oneShotRequests.geometry?.id === message.requestId)
-        this.oneShotRequests.geometry.finish(message.result);
-    } else if (this.oneShotRequests.hdr?.id === message.requestId)
-      this.oneShotRequests.hdr.finish(message.result);
+    if (message.kind === 'geometry-observation-result')
+      this.oneShotSlots.geometry.resolve(message.requestId, message.result);
+    else this.oneShotSlots.hdr.resolve(message.requestId, message.result);
   }
   private finishOneShotRequests(): void {
-    this.viewportHitRequest?.finish({ kind: 'stale', reason: 'session-ended' });
-    this.oneShotRequests.geometry?.finish(rendererInspectionFailure('session-ended'));
-    this.oneShotRequests.hdr?.finish(rendererInspectionFailure('session-ended'));
+    this.viewportHitSlot.clearWith({ kind: 'stale', reason: 'session-ended' });
+    this.oneShotSlots.geometry.clearWith(rendererInspectionFailure('session-ended'));
+    this.oneShotSlots.hdr.clearWith(rendererInspectionFailure('session-ended'));
   }
   /** This read never consumes publication credit or starts another Renderer. */
   inspectRenderer<K extends keyof RenderInspection = keyof RenderInspection>(
@@ -1555,10 +1541,7 @@ export class SourceRenderWorker {
     return dispatchWorkerRpc<ExecutionRendererInspectionResult<Partial<RenderInspection>>>({
       timeoutMs: 30_000,
       signal: options.signal,
-      register: (finish) => {
-        this.inspectionRequests.set(requestId, { finish });
-        return () => this.inspectionRequests.delete(requestId);
-      },
+      register: (finish) => this.inspectionRequests.register(requestId, finish),
       send: () =>
         worker.postMessage({
           kind: 'inspect',
@@ -1604,7 +1587,7 @@ export class SourceRenderWorker {
       return Promise.resolve(
         unavailable('Render Worker initialization for this session is pending'),
       );
-    if (this.captureRequest !== undefined)
+    if (this.captureSlot.busy)
       return Promise.resolve(
         err(
           createRhiDebugError('capture-busy', {
@@ -1624,14 +1607,7 @@ export class SourceRenderWorker {
     return dispatchWorkerRpc<CaptureResult>({
       timeoutMs: (options.snapshotTimeoutMs ?? 30_000) + 30_000,
       signal: options.signal,
-      register: (finish) => {
-        this.captureRequest = { id, finish };
-        return () => {
-          if (this.captureRequest?.id !== id) return false;
-          this.captureRequest = undefined;
-          return true;
-        };
-      },
+      register: (finish) => this.captureSlot.register(id, finish),
       send: () =>
         worker.postMessage({
           kind: 'capture',
@@ -1693,20 +1669,20 @@ export class SourceRenderWorker {
     this.publishedFrames.clear();
     this.inFlightTransferBytes = 0;
     this.releaseCapacityWaiters();
-    for (const request of this.inspectionRequests.values())
-      request.finish(rendererInspectionFailure('session-ended'));
-    for (const request of this.terrainRequests.values())
-      request.finish(
-        err({
-          code: 'terrain-query-unavailable',
-          expected: 'an active Render Worker session',
-          hint: 'query after recovery completes',
-          detail: { field: 'Worker' },
-        }),
-      );
-    for (const request of this.boundsRequests.values())
-      request.fail(new Error('Render Worker session ended'));
-    this.captureRequest?.finish(
+    this.inspectionRequests.clearWith(() => rendererInspectionFailure('session-ended'));
+    this.terrainRequests.clearWith(() =>
+      err({
+        code: 'terrain-query-unavailable',
+        expected: 'an active Render Worker session',
+        hint: 'query after recovery completes',
+        detail: { field: 'Worker' },
+      }),
+    );
+    this.boundsRequests.clearWith(() => ({
+      ok: false,
+      cause: new Error('Render Worker session ended'),
+    }));
+    this.captureSlot.clearWith(
       err(
         createRhiDebugError('capture-unavailable', {
           stage: 'capture',
@@ -1738,8 +1714,7 @@ export class SourceRenderWorker {
     this.deviceGeneration = undefined;
     this.captureCandidatePipelines = undefined;
     if (retirement === undefined) this.dynamicGeometry.invalidateDynamicGeometryWorld(this.world);
-    for (const request of this.inspectionRequests.values())
-      request.finish(rendererInspectionFailure('disposed'));
+    this.inspectionRequests.clearWith(() => rendererInspectionFailure('disposed'));
     this.settleReadyWait();
     clearTimeout(this.deadline);
     const worker = this.worker;

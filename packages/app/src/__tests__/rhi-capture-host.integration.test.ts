@@ -1,6 +1,6 @@
 import { Time, World } from '@forgeax/engine-ecs';
 import type { FrameReceipt, Renderer, RenderFrameInput } from '@forgeax/engine-render';
-import type { RhiBackendInstrumentation } from '@forgeax/engine-render/internal/construct-renderer';
+import type { RhiBackendInstrumentation } from '@forgeax/engine-render/internal/backend-contract';
 import {
   attachRecorder,
   createRhiDebugError,

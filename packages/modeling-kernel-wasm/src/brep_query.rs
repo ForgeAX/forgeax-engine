@@ -5,7 +5,8 @@
 //! - `1`: domain/validation error (`rt.last_blob` holds structured `BevelError` JSON)
 //! - `< 0`: kernel/FFI error (`rt.last_error_*` holds `KernelError`)
 
-use std::fmt::Write as _;
+use crate::publish_blob;
+use crate::ffi::{BinReader, BinWriter, input_slice, quote_json};
 
 use forgeax_modeling_kernel::brep::intersect::{
     intersect_surfaces, BranchPCurve, IntersectOptions, IntersectionBranch, IntersectionPartial,
@@ -44,15 +45,14 @@ use forgeax_modeling_kernel::brep::trim_span::{
     cut_branch, cut_branch_with_samples, BranchSpan, BranchSpans, SpanCut, SpanCutKind, SpanSide,
 };
 use forgeax_modeling_kernel::brep::types::{
-    brep_fail, BrepDetailCode, BrepShape, Curve, Frame, PCurve, Surface,
+    brep_fail, BrepDetailCode, BrepShape, Curve, PCurve, Surface,
 };
-use forgeax_modeling_kernel::brep::vec::{cross3, dist3, dot3, len3, sub3, P2, P3};
+use forgeax_modeling_kernel::brep::vec::{cross3, dist3, dot3, len3, sub3, P3};
 use forgeax_modeling_kernel::error::KernelError;
 use forgeax_modeling_kernel::nurbs::types::{NurbsCurve, NurbsSurface};
 use forgeax_modeling_kernel::ops::bevel_full::BevelError;
 
 use crate::brep::{run_counted, with_brep_entries2, with_brep_entry_mut, with_brep_shape};
-use crate::kernel_status;
 
 // ---- Wire Constants -----------------------------------------------------------------------
 
@@ -99,65 +99,25 @@ const NUDGE_DIRECTIONS: [P3; 6] = [
 
 // ---- Memory, Error & Status Helpers -------------------------------------------------------
 
-#[inline]
-unsafe fn read_bytes<'a>(ptr: u32, len: u32) -> &'a [u8] {
-    if len == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(ptr as *const u8, len as usize)
-    }
-}
-
 fn malformed(field: &'static str) -> KernelError {
     KernelError::invalid_value(field, "malformed binary payload")
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 fn serialize_bevel_err(be: &BevelError) -> Vec<u8> {
     let hint = match &be.hint {
-        Some(h) => json_escape(h),
+        Some(h) => quote_json(h),
         None => "null".to_string(),
     };
-    let msg = json_escape(&be.message);
+    let msg = quote_json(&be.message);
     format!(
         "{{\"code\":{},\"message\":{},\"expected\":{},\"detail\":{},\"hint\":{}}}",
-        json_escape(be.code),
+        quote_json(be.code),
         msg,
         msg,
         be.detail_json,
         hint,
     )
     .into_bytes()
-}
-
-fn finish_status(res: Result<(i32, Vec<u8>), KernelError>) -> i32 {
-    kernel_status(|rt| {
-        rt.clear_error();
-        let (status, blob) = res?;
-        rt.last_blob = blob;
-        Ok(status)
-    })
 }
 
 fn domain_result<T>(
@@ -183,179 +143,6 @@ fn tol_search_options(tol: f64) -> SearchOptions {
 }
 
 // ---- Binary Codec Helpers -----------------------------------------------------------------
-
-struct BinReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> BinReader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.buf.len().saturating_sub(self.pos)
-    }
-
-    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
-        let end = self.pos.checked_add(len)?;
-        if end > self.buf.len() {
-            return None;
-        }
-        let slice = &self.buf[self.pos..end];
-        self.pos = end;
-        Some(slice)
-    }
-
-    fn align8(&mut self) -> Option<()> {
-        let rem = self.pos & 7;
-        if rem != 0 {
-            self.take(8 - rem)?;
-        }
-        Some(())
-    }
-
-    fn u8(&mut self) -> Option<u8> {
-        Some(self.take(1)?[0])
-    }
-
-    fn u16(&mut self) -> Option<u16> {
-        let b = self.take(2)?;
-        Some(u16::from_le_bytes([b[0], b[1]]))
-    }
-
-    fn u32(&mut self) -> Option<u32> {
-        let b = self.take(4)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn f64(&mut self) -> Option<f64> {
-        let b = self.take(8)?;
-        Some(f64::from_bits(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ])))
-    }
-
-    fn p2(&mut self) -> Option<P2> {
-        Some([self.f64()?, self.f64()?])
-    }
-
-    fn p3(&mut self) -> Option<P3> {
-        Some([self.f64()?, self.f64()?, self.f64()?])
-    }
-
-    fn frame(&mut self) -> Option<Frame> {
-        Some(Frame {
-            o: self.p3()?,
-            x: self.p3()?,
-            y: self.p3()?,
-            z: self.p3()?,
-        })
-    }
-
-    fn utf8(&mut self, len: usize) -> Option<String> {
-        let raw = self.take(len)?;
-        std::str::from_utf8(raw).ok().map(str::to_string)
-    }
-
-    fn p2_vec(&mut self, count: usize) -> Option<Vec<P2>> {
-        let byte_len = count.checked_mul(16)?;
-        if self.remaining() < byte_len {
-            return None;
-        }
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            out.push(self.p2()?);
-        }
-        Some(out)
-    }
-
-    fn p3_vec(&mut self, count: usize) -> Option<Vec<P3>> {
-        let byte_len = count.checked_mul(24)?;
-        if self.remaining() < byte_len {
-            return None;
-        }
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            out.push(self.p3()?);
-        }
-        Some(out)
-    }
-
-    fn f64_vec(&mut self, count: usize) -> Option<Vec<f64>> {
-        let byte_len = count.checked_mul(8)?;
-        if self.remaining() < byte_len {
-            return None;
-        }
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            out.push(self.f64()?);
-        }
-        Some(out)
-    }
-}
-
-struct BinWriter {
-    buf: Vec<u8>,
-}
-
-impl BinWriter {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            buf: Vec::with_capacity(cap),
-        }
-    }
-
-    fn push_u8(&mut self, v: u8) {
-        self.buf.push(v);
-    }
-
-    fn push_u16(&mut self, v: u16) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn push_u32(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn push_i32(&mut self, v: i32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn push_f64(&mut self, v: f64) {
-        self.buf.extend_from_slice(&v.to_bits().to_le_bytes());
-    }
-
-    fn push_p2(&mut self, p: P2) {
-        self.push_f64(p[0]);
-        self.push_f64(p[1]);
-    }
-
-    fn push_p3(&mut self, p: P3) {
-        self.push_f64(p[0]);
-        self.push_f64(p[1]);
-        self.push_f64(p[2]);
-    }
-
-    fn push_frame(&mut self, f: Frame) {
-        self.push_p3(f.o);
-        self.push_p3(f.x);
-        self.push_p3(f.y);
-        self.push_p3(f.z);
-    }
-
-    fn pad8(&mut self) {
-        let rem = self.buf.len() & 7;
-        if rem != 0 {
-            self.buf.resize(self.buf.len() + (8 - rem), 0);
-        }
-    }
-
-    fn finish(self) -> Vec<u8> {
-        self.buf
-    }
-}
 
 // ---- Geometry Record Encoders & Decoders (FXBR-compatible) --------------------------------
 
@@ -451,13 +238,13 @@ fn write_curve_record(w: &mut BinWriter, c: &Curve) {
         Curve::Circle { frame, radius } => {
             w.push_u32(1);
             w.push_u32(0);
-            w.push_frame(*frame);
+            w.push_frame(frame);
             w.push_f64(*radius);
         }
         Curve::Ellipse { frame, a, b } => {
             w.push_u32(2);
             w.push_u32(0);
-            w.push_frame(*frame);
+            w.push_frame(frame);
             w.push_f64(*a);
             w.push_f64(*b);
         }
@@ -1836,7 +1623,7 @@ pub extern "C" fn mk_brep_q_closest_on_face(
     py: f64,
     pz: f64,
 ) -> i32 {
-    finish_status((|| {
+    publish_blob((|| {
         let res = with_brep_shape(handle, |shape| {
             run_counted(|| {
                 closest_on_face(shape, face as usize, [px, py, pz], SearchOptions::default())
@@ -1855,7 +1642,7 @@ pub extern "C" fn mk_brep_q_closest_on_edge(
     py: f64,
     pz: f64,
 ) -> i32 {
-    finish_status((|| {
+    publish_blob((|| {
         let res = with_brep_shape(handle, |shape| {
             run_counted(|| {
                 closest_on_edge(shape, edge as usize, [px, py, pz], SearchOptions::default())
@@ -1874,7 +1661,7 @@ pub extern "C" fn mk_brep_q_closest_on_shape(
     pz: f64,
     tol: f64,
 ) -> i32 {
-    finish_status((|| {
+    publish_blob((|| {
         if let Err(be) = ensure_cached_pieces(handle)? {
             return Ok((1, serialize_bevel_err(&be)));
         }
@@ -1896,7 +1683,7 @@ pub extern "C" fn mk_brep_q_signed_distance(
     pz: f64,
     tol: f64,
 ) -> i32 {
-    finish_status((|| {
+    publish_blob((|| {
         let is_closed = with_brep_shape(handle, closed_shells)
             .ok_or_else(KernelError::invalid_handle)?;
         if !is_closed {
@@ -1924,7 +1711,7 @@ pub extern "C" fn mk_brep_q_signed_distance(
 
 #[no_mangle]
 pub extern "C" fn mk_brep_q_shape_lower_bound(a: u64, b: u64) -> i32 {
-    finish_status((|| {
+    publish_blob((|| {
         if let Err(be) = ensure_cached_pieces(a)? {
             return Ok((1, serialize_bevel_err(&be)));
         }
@@ -1956,7 +1743,7 @@ pub extern "C" fn mk_brep_q_shape_lower_bound(a: u64, b: u64) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn mk_brep_q_shape_distance(a: u64, b: u64, tol: f64) -> i32 {
-    finish_status((|| {
+    publish_blob((|| {
         if let Err(be) = ensure_cached_pieces(a)? {
             return Ok((1, serialize_bevel_err(&be)));
         }
@@ -1983,8 +1770,8 @@ pub extern "C" fn mk_brep_q_clearance(
     payload_ptr: u32,
     payload_len: u32,
 ) -> i32 {
-    let payload = unsafe { read_bytes(payload_ptr, payload_len) };
-    finish_status(run_clearance(a, b, payload))
+    let payload = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
+    publish_blob(run_clearance(a, b, payload))
 }
 
 #[no_mangle]
@@ -1993,8 +1780,8 @@ pub extern "C" fn mk_brep_q_section_by_plane(
     payload_ptr: u32,
     payload_len: u32,
 ) -> i32 {
-    let payload = unsafe { read_bytes(payload_ptr, payload_len) };
-    finish_status(run_section_by_plane(handle, payload))
+    let payload = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
+    publish_blob(run_section_by_plane(handle, payload))
 }
 
 #[no_mangle]
@@ -2003,8 +1790,8 @@ pub extern "C" fn mk_brep_q_silhouette(
     payload_ptr: u32,
     payload_len: u32,
 ) -> i32 {
-    let payload = unsafe { read_bytes(payload_ptr, payload_len) };
-    finish_status(run_silhouette(handle, payload))
+    let payload = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
+    publish_blob(run_silhouette(handle, payload))
 }
 
 #[no_mangle]
@@ -2013,28 +1800,28 @@ pub extern "C" fn mk_brep_q_contour_face(
     payload_ptr: u32,
     payload_len: u32,
 ) -> i32 {
-    let payload = unsafe { read_bytes(payload_ptr, payload_len) };
-    finish_status(run_contour_face(handle, payload))
+    let payload = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
+    publish_blob(run_contour_face(handle, payload))
 }
 
 #[no_mangle]
 pub extern "C" fn mk_brep_q_stitch(payload_ptr: u32, payload_len: u32) -> i32 {
-    let payload = unsafe { read_bytes(payload_ptr, payload_len) };
-    finish_status(run_stitch(payload))
+    let payload = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
+    publish_blob(run_stitch(payload))
 }
 
 // ---- Scalar C-ABI Exports: SSI, Surface Intersect & Trim (5) ------------------------------
 
 #[no_mangle]
 pub extern "C" fn mk_brep_q_ssi_faces(payload_ptr: u32, payload_len: u32) -> i32 {
-    let payload = unsafe { read_bytes(payload_ptr, payload_len) };
-    finish_status(run_ssi_faces(payload))
+    let payload = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
+    publish_blob(run_ssi_faces(payload))
 }
 
 #[no_mangle]
 pub extern "C" fn mk_brep_q_intersect_surfaces(payload_ptr: u32, payload_len: u32) -> i32 {
-    let payload = unsafe { read_bytes(payload_ptr, payload_len) };
-    finish_status(run_intersect_surfaces(payload))
+    let payload = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
+    publish_blob(run_intersect_surfaces(payload))
 }
 
 #[no_mangle]
@@ -2050,7 +1837,7 @@ pub extern "C" fn mk_brep_q_classify_on_face(
     u: f64,
     v: f64,
 ) -> i32 {
-    finish_status((|| {
+    publish_blob((|| {
         let face_idx = face as usize;
         let band_opt = (has_band != 0).then_some(band);
         let uv_opt = (has_uv != 0).then_some([u, v]);
@@ -2091,7 +1878,7 @@ pub extern "C" fn mk_brep_q_boundary_distance(
     pz: f64,
     seed: f64,
 ) -> i32 {
-    finish_status((|| {
+    publish_blob((|| {
         let face_idx = face as usize;
         let band_opt = (has_band != 0).then_some(band);
         let res = with_brep_shape(handle, |shape| {
@@ -2115,8 +1902,8 @@ pub extern "C" fn mk_brep_q_boundary_distance(
 
 #[no_mangle]
 pub extern "C" fn mk_brep_q_cut_branch(payload_ptr: u32, payload_len: u32) -> i32 {
-    let payload = unsafe { read_bytes(payload_ptr, payload_len) };
-    finish_status(run_cut_branch(payload))
+    let payload = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
+    publish_blob(run_cut_branch(payload))
 }
 
 // ---- Unit Tests ---------------------------------------------------------------------------
@@ -2140,18 +1927,18 @@ mod tests {
             Surface::Plane { frame } => {
                 w.push_u32(0);
                 w.push_u32(0);
-                w.push_frame(*frame);
+                w.push_frame(frame);
             }
             Surface::Cylinder { frame, radius } => {
                 w.push_u32(1);
                 w.push_u32(0);
-                w.push_frame(*frame);
+                w.push_frame(frame);
                 w.push_f64(*radius);
             }
             Surface::Sphere { frame, radius } => {
                 w.push_u32(2);
                 w.push_u32(0);
-                w.push_frame(*frame);
+                w.push_frame(frame);
                 w.push_f64(*radius);
             }
             Surface::Cone {
@@ -2161,7 +1948,7 @@ mod tests {
             } => {
                 w.push_u32(3);
                 w.push_u32(0);
-                w.push_frame(*frame);
+                w.push_frame(frame);
                 w.push_f64(*radius);
                 w.push_f64(*half_angle);
             }
@@ -2172,7 +1959,7 @@ mod tests {
             } => {
                 w.push_u32(4);
                 w.push_u32(0);
-                w.push_frame(*frame);
+                w.push_frame(frame);
                 w.push_f64(*major);
                 w.push_f64(*minor);
             }
@@ -2451,7 +2238,7 @@ mod tests {
         cbw.push_f64(1e-6);
         write_surface(&mut cbw, &plane);
         write_surface(&mut cbw, &cyl);
-        cbw.buf.extend_from_slice(branch_tail);
+        cbw.push_bytes(branch_tail);
         let (st, cbblob) = run_cut_branch(&cbw.finish()).unwrap();
         assert_eq!(st, 0);
         let mut cbr = BinReader::new(&cbblob);

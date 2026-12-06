@@ -1,5 +1,6 @@
 //! Compact binary-packet C-ABI dispatch for rich Rust modeling operators.
 
+use crate::ffi::input_slice;
 use crate::{kernel_status, KernelRuntime};
 use forgeax_modeling_kernel::mesh::EditMesh;
 use forgeax_modeling_kernel::ops::cage::exec_cage_packet;
@@ -38,7 +39,7 @@ fn dispatch_mesh_op(mesh: &mut EditMesh, op_id: u32, payload: &[u8]) -> OpPacket
             let mut report = OpReportPacket::new();
             report.add_role("ping", mesh.face_count() as u32);
             if let Some(msg) = label {
-                report.extra_json = Some(forgeax_modeling_kernel::bake::full_cage::json_escape(&msg));
+                report.extra_json = Some(forgeax_modeling_kernel::error::json_escape(&msg));
             }
             Ok(report)
         }
@@ -77,7 +78,7 @@ pub extern "C" fn mk_mesh_op_exec(
             Vec::new()
         } else {
             unsafe {
-                std::slice::from_raw_parts(payload_ptr as *const u8, payload_len as usize).to_vec()
+                input_slice::<u8>(payload_ptr, payload_len as usize).to_vec()
             }
         };
         let mesh = rt.mesh_mut(handle)?;

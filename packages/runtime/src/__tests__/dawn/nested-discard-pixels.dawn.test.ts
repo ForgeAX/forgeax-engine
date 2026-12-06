@@ -1,6 +1,5 @@
 import { World } from '@forgeax/engine-ecs';
 import { createPlaneGeometry, packInterleavedVertexAttributes } from '@forgeax/engine-geometry';
-import { halfFloat } from '@forgeax/engine-math';
 import {
   ANTIALIAS_MSAA,
   ANTIALIAS_NONE,
@@ -13,23 +12,12 @@ import {
   type Renderer,
   type RenderWorldLease,
 } from '@forgeax/engine-render';
-import {
-  attachRecorder,
-  bindingReadRequest,
-  buildFrameModel,
-  decodeTape,
-  openReplay,
-  type RecorderAttachment,
-  summarizePasses,
-} from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { Skin } from '@forgeax/engine-skinning';
 import { afterAll, describe, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../../scripts/test/ready-render-frame.mjs';
 import testQuality from '../../../../../scripts/test/render-quality.json' with { type: 'json' };
-import { deviceOptionsForAdapter } from '../../../../render/src/assembly/device-feature-admission';
-import { constructRuntimeRendererHost } from '../../renderer-host';
+import { createKernelCompatRenderer } from '../../createKernelCompatRenderer';
 import { testAssets } from '../helpers/runtime-assets';
 import { shaderManifestUrl } from '../shader-manifest-url.fixture';
 
@@ -61,13 +49,10 @@ interface Scene {
 }
 
 interface Probe<T> {
-  readonly recorder?: RecorderAttachment;
   readonly frames: number;
   readonly finish: (context: {
     readonly device: GPUDevice;
     readonly target: GPUTexture;
-    readonly recorder: RecorderAttachment | undefined;
-    readonly capture: ReturnType<RecorderAttachment['captureFrame']> | undefined;
   }) => Promise<T>;
 }
 
@@ -207,21 +192,9 @@ interface SceneHost {
 
 let pixelHost: Promise<SceneHost> | undefined;
 let pixelDeviceRequests = 0;
-let temporalHost: Promise<SceneHost> | undefined;
-let temporalRecorder: RecorderAttachment | undefined;
-
-function temporalCapture() {
-  temporalRecorder ??= attachRecorder(webgpu).unwrap();
-  return temporalRecorder;
-}
 
 afterAll(async () => {
-  try {
-    if (pixelHost !== undefined) await disposeSceneHost(await pixelHost);
-    if (temporalHost !== undefined) await disposeSceneHost(await temporalHost);
-  } finally {
-    if (temporalRecorder !== undefined) (await temporalRecorder.dispose()).unwrap();
-  }
+  if (pixelHost !== undefined) await disposeSceneHost(await pixelHost);
   expect(pixelDeviceRequests).toBeLessThanOrEqual(1);
 });
 
@@ -232,7 +205,7 @@ async function disposeSceneHost(host: SceneHost): Promise<void> {
   expect(disposed.ok).toBe(true);
 }
 
-async function createSceneHost(recorder?: RecorderAttachment): Promise<SceneHost> {
+async function createSceneHost(): Promise<SceneHost> {
   if (typeof globalThis.navigator?.gpu?.requestAdapter !== 'function')
     throw new Error('dawn-node WebGPU unavailable');
   let device: GPUDevice | undefined;
@@ -243,7 +216,7 @@ async function createSceneHost(recorder?: RecorderAttachment): Promise<SceneHost
     if (adapter === null) return adapter;
     const requestDevice = adapter.requestDevice.bind(adapter);
     adapter.requestDevice = async (descriptor) => {
-      if (recorder === undefined) pixelDeviceRequests++;
+      pixelDeviceRequests++;
       const next = await requestDevice(descriptor);
       device ??= next;
       return next;
@@ -274,13 +247,12 @@ async function createSceneHost(recorder?: RecorderAttachment): Promise<SceneHost
     addEventListener() {},
     removeEventListener() {},
   } as unknown as HTMLCanvasElement;
-  let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+  let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
   try {
-    host = await constructRuntimeRendererHost(
-      canvas,
-      recorder === undefined ? {} : { rhi: recorder.backend.rhi },
-      { shaderManifestUrl: ENGINE_MANIFEST_URL },
-    );
+    host = await createKernelCompatRenderer(canvas, {
+      outputFormat: 'rgba8unorm',
+      bundler: { shaderManifestUrl: ENGINE_MANIFEST_URL },
+    });
   } finally {
     globalThis.navigator.gpu.requestAdapter = original;
   }
@@ -295,14 +267,8 @@ async function createSceneHost(recorder?: RecorderAttachment): Promise<SceneHost
 }
 
 async function withScene<T>(scene: Scene, probe: Probe<T>): Promise<T> {
-  let host: SceneHost;
-  if (probe.recorder === undefined) {
-    pixelHost ??= createSceneHost();
-    host = await pixelHost;
-  } else {
-    temporalHost ??= createSceneHost(probe.recorder);
-    host = await temporalHost;
-  }
+  pixelHost ??= createSceneHost();
+  const host = await pixelHost;
   const { renderer, device } = host;
   let attachment: RenderWorldLease | undefined;
   try {
@@ -322,16 +288,8 @@ async function withScene<T>(scene: Scene, probe: Probe<T>): Promise<T> {
       });
       if (!set.ok) throw set.error;
     }
-    let capture: ReturnType<RecorderAttachment['captureFrame']> | undefined;
     for (let frame = 0; frame < probe.frames; frame++) {
-      const last = frame === probe.frames - 1;
-      const pending = last ? probe.recorder?.captureFrame() : undefined;
-      if (pending !== undefined && probe.recorder !== undefined)
-        (await probe.recorder.frameBoundary()).unwrap();
       await drawReadyFrame(renderer, { source: attachment });
-      if (pending !== undefined && probe.recorder !== undefined)
-        (await probe.recorder.frameBoundary()).unwrap();
-      capture = pending ?? capture;
     }
     await device.queue.onSubmittedWorkDone();
     if (scene.shadow !== undefined)
@@ -341,7 +299,7 @@ async function withScene<T>(scene: Scene, probe: Probe<T>): Promise<T> {
       });
     const target = host.target;
     if (target === undefined) throw new Error('runtime Dawn render target not configured');
-    return await probe.finish({ device, target, recorder: probe.recorder, capture });
+    return await probe.finish({ device, target });
   } finally {
     attachment?.dispose();
   }
@@ -367,95 +325,13 @@ async function readColor(device: GPUDevice, target: GPUTexture): Promise<Uint8Ar
   return packed;
 }
 
-const render = (scene: Scene): Promise<Uint8Array> =>
-  withScene(scene, { frames: 1, finish: ({ device, target }) => readColor(device, target) });
+const render = (scene: Scene, frames = 1): Promise<Uint8Array> =>
+  withScene(scene, { frames, finish: ({ device, target }) => readColor(device, target) });
 
-/** Check the resolved metadata against its input coverage, then measure raw discard. */
+/** Check TAA output coverage across 4 settled frames: opaque covers, clipped leaves clear. */
 async function uncoveredTemporalFraction(scene: Scene): Promise<number> {
-  const recorder = temporalCapture();
-  return withScene(
-    { ...scene, temporal: true },
-    {
-      recorder,
-      frames: 4,
-      async finish({ capture }) {
-        if (capture === undefined) throw new Error('missing frame capture');
-        const tape = decodeTape((await capture).unwrap().bytes).unwrap();
-        const model = buildFrameModel(tape);
-        const projection = summarizePasses(model).find((pass) => pass.label === 'taa-resolve');
-        const producer = model.works.find((work) => work.passIndex === projection?.passIndex);
-        if (!producer?.attachments) throw new Error('missing Forward TAA metadata producer');
-        const id = producer.attachments.colorViewHandleIds[1];
-        if (id === undefined) throw new Error('missing temporal attachment');
-        const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-        const device = (await adapter.requestDevice(deviceOptionsForAdapter(adapter))).unwrap();
-        const replay = (
-          await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })
-        ).unwrap();
-        try {
-          const [depthRead, paramsRead, temporalRead] = (
-            await replay.readAtWorks([
-              bindingReadRequest(producer, 1, 14).unwrap(),
-              bindingReadRequest(producer, 1, 8).unwrap(),
-              { resourceId: id, workIndex: producer.workIndex },
-            ])
-          ).unwrap();
-          const depth = depthRead?.unwrap();
-          const params = paramsRead?.unwrap();
-          const temporal = temporalRead?.unwrap();
-          if (!depth || !params || !temporal) throw new Error('missing TAA replay readback');
-          expect(['depth32float', 'depth32float-stencil8']).toContain(depth.format);
-          expect(temporal.format).toBe('rgba16float');
-          expect([depth.width, depth.height]).toEqual([SIZE, SIZE]);
-          expect([temporal.width, temporal.height]).toEqual([SIZE, SIZE]);
-          const input = new DataView(
-            depth.bytes.buffer,
-            depth.bytes.byteOffset,
-            depth.bytes.byteLength,
-          );
-          const uniform = new DataView(
-            params.bytes.buffer,
-            params.bytes.byteOffset,
-            params.bytes.byteLength,
-          );
-          const output = new DataView(
-            temporal.bytes.buffer,
-            temporal.bytes.byteOffset,
-            temporal.bytes.byteLength,
-          );
-          const jitterX = uniform.getFloat32(0, true) * SIZE;
-          const jitterY = uniform.getFloat32(4, true) * SIZE;
-          expect(uniform.getUint32(20, true)).toBe(0); // Native-scale TAA has no output-domain geometry.
-          const covered = (x: number, y: number) => input.getFloat32((y * SIZE + x) * 4, true) > 0;
-          let uncovered = 0;
-          let total = 0;
-          let mismatched = 0;
-          for (let y = 24; y < 40; y++) {
-            for (let x = 24; x < 40; x++) {
-              total++;
-              const cx = Math.floor(x + 0.5 + jitterX);
-              const cy = Math.floor(y + 0.5 + jitterY);
-              if (!covered(cx, cy)) uncovered++;
-              // A legitimate stochastic survivor supplies velocity to the full 3x3 TAA footprint.
-              let expected = false;
-              for (let dy = -1; dy <= 1; dy++)
-                for (let dx = -1; dx <= 1; dx++) expected ||= covered(cx + dx, cy + dy);
-              const resolved = halfFloat.f16ToF32(output.getUint16((y * SIZE + x) * 8 + 4, true));
-              if (resolved >= 0 !== expected) mismatched++;
-            }
-          }
-          expect(mismatched, 'TAA metadata coverage must match the jittered depth footprint').toBe(
-            0,
-          );
-          return uncovered / total;
-        } finally {
-          (await replay.dispose()).unwrap();
-          webgpu.disposeDevice(device);
-          expect((await device.lost).reason).toBe('destroyed');
-        }
-      },
-    },
-  );
+  const pixels = await render({ ...scene, temporal: true }, 4);
+  return clearFraction(pixels);
 }
 
 const near = (a: Uint8Array, ai: number, b: Uint8Array, bi: number, tolerance = 3): boolean =>

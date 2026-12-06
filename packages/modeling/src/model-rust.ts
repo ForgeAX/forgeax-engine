@@ -14,14 +14,24 @@ import { type ArrayOptions, computeArrayPlacements } from './array';
 import { cos, sin } from './dmath';
 import { type ModelingError, type ModelingErrorCode, modelingError } from './errors';
 import { rejectDerived, resolveSegments, segmentsFor, type Tuple3 } from './geom';
-import type { EditMesh } from './mesh';
+import type { Generations, InvariantCode, InvariantViolation } from './invariants';
 import {
+  CORNER_CHANNEL_DIMENSIONS,
+  type CornerChannelName,
+  type EditMesh,
+  edgeKey,
+  NONE,
+} from './mesh';
+import type { EditMeshSoaViews, EditMeshStore } from './mesh-store';
+import {
+  createEditMeshStore,
   kernelErrorToModelingError,
   type RustEditMeshStore,
   resolveAuthorSelector,
   syncTsToRust,
 } from './mesh-store-rust';
 import { poisonedOperand } from './model-helpers';
+import { liveFaceIds } from './model-rust-jobs';
 import {
   type Attribution,
   type OpDiagnostic,
@@ -49,10 +59,9 @@ import type {
 import type { FaceSelector } from './selectors';
 
 export interface RustPeerMesh {
-  readonly authority: 'ts' | 'rust';
   readonly rustStore: RustEditMeshStore | undefined;
   readonly poisoned: ModelingError | undefined;
-  readonly mesh: EditMesh;
+  readonly mesh?: EditMesh;
 }
 
 /** Resolve active face ids from either an explicit selector or all live faces in `store`. */
@@ -61,33 +70,37 @@ export function resolveRustFaces(
   faces: FaceSelector | undefined,
 ): Result<number[], ModelingError> {
   if (faces !== undefined) return resolveAuthorSelector(store, faces);
-  const v = store.views();
-  const ids: number[] = [];
-  for (let f = 0; f < v.faceHighWater; f++) {
-    if (((v.fGen[f] ?? 0) & 0x80000000) !== 0) ids.push(f);
-  }
-  return ok(ids);
+  return ok(liveFaceIds(store));
 }
 
-function internRoles(store: RustEditMeshStore, attribution: Attribution, roles: readonly string[]) {
+export function internRoles(
+  store: RustEditMeshStore,
+  attribution: Attribution,
+  roles: readonly string[],
+) {
   if (attribution.label === 0) return;
   for (const role of roles) store.internRole(role);
 }
 
 function borrowPeerRustMesh(operand: {
-  readonly authority: 'ts' | 'rust';
   readonly rustStore: RustEditMeshStore | undefined;
-  readonly mesh: EditMesh;
+  readonly mesh?: EditMesh;
 }): Result<
   { readonly toolStore: RustEditMeshStore; readonly tempStore: RustEditMeshStore | undefined },
   ModelingError
 > {
-  if (operand.authority === 'rust' && operand.rustStore !== undefined) {
+  if (operand.rustStore !== undefined) {
     return ok({ toolStore: operand.rustStore, tempStore: undefined });
   }
-  const synced = syncTsToRust(operand.mesh);
-  if (!synced.ok) return synced;
-  return ok({ toolStore: synced.value, tempStore: synced.value });
+  if (operand.mesh !== undefined) {
+    const synced = syncTsToRust(operand.mesh);
+    if (!synced.ok) return synced;
+    return ok({ toolStore: synced.value, tempStore: synced.value });
+  }
+  const created = createEditMeshStore('rust');
+  if (!created.ok) return created;
+  const empty = created.value as RustEditMeshStore;
+  return ok({ toolStore: empty, tempStore: empty });
 }
 
 export function rustBox(
@@ -813,4 +826,165 @@ export function execRustOpPacketWithExtra(
     if (count > 0) counts[role] = count;
   }
   return ok({ counts, extra: res.extra });
+}
+
+const INVARIANT_LIMIT = 16;
+const SLOT_ALIVE = 0x80000000;
+const SLOT_GEN_MASK = 0x7fffffff;
+const CORNER_CHANNEL_NAMES = Object.keys(CORNER_CHANNEL_DIMENSIONS) as CornerChannelName[];
+
+/** Snapshot live-slot generations directly from an `EditMeshStore`'s zero-copy SoA views. */
+export function generationsOfStore(store: EditMeshStore, replaceEpoch = 0): Generations {
+  const v = store.views();
+  const vertices = new Uint32Array(v.vertexHighWater);
+  const faces = new Uint32Array(v.faceHighWater);
+  for (let i = 0; i < vertices.length; i++) vertices[i] = (v.vGen[i] as number) & SLOT_GEN_MASK;
+  for (let f = 0; f < faces.length; f++) faces[f] = (v.fGen[f] as number) & SLOT_GEN_MASK;
+  return { vertices, faces, replaceEpoch };
+}
+
+type ViolationReporter = (code: InvariantCode, detail: Record<string, unknown>) => void;
+
+function isStoreVertAlive(v: EditMeshSoaViews, id: number): boolean {
+  return id >= 0 && id < v.vertexHighWater && ((v.vGen[id] as number) & SLOT_ALIVE) !== 0;
+}
+
+function isStoreFaceAlive(v: EditMeshSoaViews, id: number): boolean {
+  return id >= 0 && id < v.faceHighWater && ((v.fGen[id] as number) & SLOT_ALIVE) !== 0;
+}
+
+function validateStoreEdges(v: EditMeshSoaViews, halves: number, report: ViolationReporter): void {
+  const seenEdges = new Set<number>();
+  for (let e = 0; e * 2 < halves; e++) {
+    const a = v.hVert[e * 2] as number;
+    const b = v.hVert[e * 2 + 1] as number;
+    if (a === NONE || b === NONE) {
+      if (a !== b || v.hFace[e * 2] !== NONE || v.hFace[e * 2 + 1] !== NONE) {
+        report('dead-reference', { edge: e, vertices: [a, b] });
+      }
+      continue;
+    }
+    if (a === b || !isStoreVertAlive(v, a) || !isStoreVertAlive(v, b)) {
+      report('dead-reference', { edge: e, vertices: [a, b] });
+    }
+    const key = edgeKey(a, b);
+    if (seenEdges.has(key)) report('edge-index', { edge: e, vertices: [a, b] });
+    else seenEdges.add(key);
+    if (v.hFace[e * 2] === NONE && v.hFace[e * 2 + 1] === NONE) {
+      report('dead-reference', { edge: e, faces: 'none' });
+    }
+  }
+}
+
+function validateStoreFaceLoop(
+  v: EditMeshSoaViews,
+  f: number,
+  halves: number,
+  report: ViolationReporter,
+): number {
+  const start = v.fHalf[f] as number;
+  if (start < 0 || start >= halves) {
+    report('face-loop', { face: f, start });
+    return 0;
+  }
+  let h = start;
+  let length = 0;
+  const visited = new Set<number>();
+  do {
+    length++;
+    const vert = v.hVert[h] as number;
+    if (visited.has(vert)) report('face-loop', { face: f, repeatedVertex: vert });
+    visited.add(vert);
+    const next = v.hNext[h] as number;
+    if (v.hFace[h] !== f || next < 0 || next >= halves || v.hPrev[next] !== h) {
+      report('face-loop', { face: f, half: h });
+      break;
+    }
+    if (v.hVert[h ^ 1] !== v.hVert[next]) report('twin', { face: f, half: h });
+    if (!isStoreVertAlive(v, vert)) report('dead-reference', { face: f, half: h, vertex: vert });
+    h = next;
+  } while (h !== start && length <= halves);
+  if (length !== v.fLen[f] || length < 3) {
+    report('face-loop', { face: f, length, fLen: v.fLen[f] });
+  }
+  return length;
+}
+
+function validateStoreFaces(v: EditMeshSoaViews, halves: number, report: ViolationReporter): void {
+  let faceHalves = 0;
+  for (let f = 0; f < v.faceHighWater; f++) {
+    if (!isStoreFaceAlive(v, f)) continue;
+    faceHalves += validateStoreFaceLoop(v, f, halves, report);
+  }
+  let owned = 0;
+  for (let h = 0; h < halves; h++) {
+    const f = v.hFace[h] as number;
+    if (f === NONE) continue;
+    owned++;
+    if (!isStoreFaceAlive(v, f)) report('dead-reference', { half: h, face: f });
+  }
+  if (owned !== faceHalves) report('face-loop', { halvesWithFace: owned, inLoops: faceHalves });
+}
+
+function validateStoreGenerations(
+  v: EditMeshSoaViews,
+  since: Generations | undefined,
+  replaceEpoch: number,
+  report: ViolationReporter,
+): void {
+  for (let i = 0; i < v.vertexHighWater; i++) {
+    const gen = v.vGen[i] as number;
+    if ((gen & SLOT_ALIVE) !== 0 && (gen & SLOT_GEN_MASK) === 0) {
+      report('generation', { vertex: i });
+    }
+  }
+  for (let f = 0; f < v.faceHighWater; f++) {
+    const gen = v.fGen[f] as number;
+    if ((gen & SLOT_ALIVE) !== 0 && (gen & SLOT_GEN_MASK) === 0) {
+      report('generation', { face: f });
+    }
+  }
+  if (since === undefined || since.replaceEpoch !== replaceEpoch) return;
+  for (let i = 0; i < Math.min(since.vertices.length, v.vertexHighWater); i++) {
+    if (((v.vGen[i] as number) & SLOT_GEN_MASK) < (since.vertices[i] as number)) {
+      report('generation', { vertex: i });
+    }
+  }
+  for (let f = 0; f < Math.min(since.faces.length, v.faceHighWater); f++) {
+    if (((v.fGen[f] as number) & SLOT_GEN_MASK) < (since.faces[f] as number)) {
+      report('generation', { face: f });
+    }
+  }
+  if (v.vertexHighWater < since.vertices.length || v.faceHighWater < since.faces.length) {
+    report('generation', { highWater: 'decreased' });
+  }
+}
+
+/** Validate half-edge, storage and generation invariants directly on an `EditMeshStore`. */
+export function debugValidateStore(
+  store: EditMeshStore,
+  since?: Generations,
+  replaceEpoch = 0,
+): InvariantViolation[] {
+  const out: InvariantViolation[] = [];
+  const report: ViolationReporter = (code, detail) => {
+    if (out.length < INVARIANT_LIMIT) out.push({ code, detail });
+  };
+  const v = store.views();
+  const halves = v.halfHighWater;
+  validateStoreEdges(v, halves, report);
+  validateStoreFaces(v, halves, report);
+  for (const name of CORNER_CHANNEL_NAMES) {
+    const ch = store.channelViews(name);
+    if (ch === undefined) continue;
+    const dim = CORNER_CHANNEL_DIMENSIONS[name];
+    if (ch.dim !== dim || ch.set.length < halves || ch.values.length < halves * dim) {
+      report('corner-storage', { channel: name, set: ch.set.length, halves });
+    }
+  }
+  if (v.fTags.length < v.faceHighWater * v.tagWords) {
+    report('corner-storage', { tags: v.fTags.length, faces: v.faceHighWater });
+  }
+  validateStoreGenerations(v, since, replaceEpoch, report);
+  return out;
 }

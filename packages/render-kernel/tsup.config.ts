@@ -7,10 +7,12 @@ export default defineConfig({
   ...baseTsupConfig,
   entry: {
     index: 'src/index.ts',
-    'hot-path': 'src/hot-path.ts',
     'desktop/index': 'src/desktop/index.ts',
+    'native-cabi': 'src/native-cabi.ts',
   },
   external: [
+    '@forgeax/engine-native-runtime',
+    '@forgeax/engine-native-runtime/cabi',
     '@forgeax/engine-types',
     '@forgeax/engine-rhi',
     '@webgpu/types',

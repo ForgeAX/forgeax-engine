@@ -134,7 +134,7 @@ export interface VfxWaterSurfaceIdentity {
   }>;
 }
 
-export interface VfxDataInterfaceErrorDetail {
+interface VfxDataInterfaceErrorDetail {
   readonly token: VfxDataInterfaceToken;
   readonly providerId?: string;
   readonly expectedGeneration?: number;

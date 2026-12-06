@@ -17,7 +17,6 @@ export const DIRECT_LIGHT_DAWN_TEST_NAMES = Object.freeze([
   ...['urp/base', 'urp/clearcoat', 'hdrp/base', 'hdrp/clearcoat'].map(
     (pair) => `keeps no-caster and no-shadow-allocation as real-pixel falsifiers (${pair})`,
   ),
-  'changes a fog-disabled surface for the same SpotLight projector in shadowed and projector-only paths',
   'loads the required light, import, pipeline, and finite budget fields',
   'does not promote a final-only Dawn readback to paired parity evidence',
   'keeps light metadata and readback status in the case report',
@@ -35,7 +34,7 @@ export const DIRECT_LIGHT_DAWN_PARTITIONS = Object.freeze([
     id: 'paired-and-contracts',
     tests: Object.freeze([
       ...DIRECT_LIGHT_DAWN_TEST_NAMES.slice(0, 2),
-      ...DIRECT_LIGHT_DAWN_TEST_NAMES.slice(7, 11),
+      ...DIRECT_LIGHT_DAWN_TEST_NAMES.slice(6, 10),
     ]),
   }),
   ...[DIRECT_LIGHT_DAWN_TEST_NAMES.slice(2, 4), DIRECT_LIGHT_DAWN_TEST_NAMES.slice(4, 6)].map(
@@ -46,12 +45,8 @@ export const DIRECT_LIGHT_DAWN_PARTITIONS = Object.freeze([
       }),
   ),
   Object.freeze({
-    id: 'projector-surface',
-    tests: Object.freeze([DIRECT_LIGHT_DAWN_TEST_NAMES[6]]),
-  }),
-  Object.freeze({
     id: 'hdrp-producers',
-    tests: Object.freeze(DIRECT_LIGHT_DAWN_TEST_NAMES.slice(11, 15)),
+    tests: Object.freeze(DIRECT_LIGHT_DAWN_TEST_NAMES.slice(10, 14)),
   }),
 ]);
 

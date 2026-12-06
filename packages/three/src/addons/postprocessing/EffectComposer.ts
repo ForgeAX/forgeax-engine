@@ -15,12 +15,7 @@ import {
   WebGLRenderTarget,
 } from 'three/src/Three.Core.js';
 import { invalidError, ThreeCompatibilityError, unsupportedError } from '../../compatibility-error';
-import type { ThreeFullscreenEntry, ThreeFullscreenPass } from '../../fullscreen-pass';
-import {
-  isThreeFullscreenPass,
-  renderThreePostProcessing,
-  type ThreePostProcessing,
-} from '../../post-processing';
+import { renderThreePostProcessing, type ThreePostProcessing } from '../../post-processing';
 import type { WebGPURenderer } from '../../renderer';
 
 function aoSettings(pass: GTAOPass, surfaceWidth: number): ThreePostProcessing['ao'] {
@@ -64,33 +59,12 @@ function renderPassOverrides(pass: RenderPass): boolean {
   );
 }
 
-function nativeShaderPass(pass: ShaderPass): boolean {
-  return Object.entries(pass.uniforms).every(
-    ([name, uniform]) =>
-      name === pass.textureID ||
-      !(
-        uniform?.value !== null &&
-        typeof uniform?.value === 'object' &&
-        'isTexture' in uniform.value
-      ),
-  );
-}
-
-function nativeFullscreenPass(pass: Pass): pass is ThreeFullscreenPass | ShaderPass {
-  return isThreeFullscreenPass(pass) || (pass instanceof ShaderPass && nativeShaderPass(pass));
-}
-
 function unrealBloomSettings(pass: UnrealBloomPass): NonNullable<ThreePostProcessing['bloom']> {
   return { intensity: pass.strength * 9, radius: pass.radius ?? 0, threshold: pass.threshold ?? 0 };
 }
 
 function nativePass(pass: Pass): boolean {
-  return (
-    nativeFullscreenPass(pass) ||
-    pass instanceof GTAOPass ||
-    pass instanceof UnrealBloomPass ||
-    pass instanceof OutputPass
-  );
+  return pass instanceof GTAOPass || pass instanceof UnrealBloomPass || pass instanceof OutputPass;
 }
 
 class ComposerBuffers {
@@ -205,6 +179,13 @@ export class EffectComposer {
     this.time = now;
     const first = this.passes.findIndex((pass) => pass.enabled);
     if (first < 0) throw unsupportedError('EffectComposer requires an enabled pass');
+    for (const pass of this.passes) {
+      if (pass.enabled && pass instanceof ShaderPass) {
+        throw unsupportedError(
+          'EffectComposer GLSL ShaderPass is not supported; use TSL RenderPipeline',
+        );
+      }
+    }
     if (!this.renderToScreen) {
       this.runPasses(first, this.passes.length, delta);
       return;
@@ -291,35 +272,30 @@ export class EffectComposer {
   ): ThreePostProcessing {
     let ao: ThreePostProcessing['ao'];
     let bloom: ThreePostProcessing['bloom'];
-    const fullscreen: ThreeFullscreenEntry[] = [];
     for (let i = first + 1; i < this.passes.length; i++) {
       const pass = this.passes[i];
       if (!pass?.enabled || i === last) continue;
-      if (nativeFullscreenPass(pass)) {
-        fullscreen.push({ pass, stage: i < last ? 'before-output' : 'after-output' });
-      } else if (
+      if (pass instanceof ShaderPass) {
+        throw unsupportedError(
+          'EffectComposer GLSL ShaderPass is not supported; use TSL RenderPipeline',
+        );
+      }
+      if (
         i < last &&
         scene !== undefined &&
         pass instanceof GTAOPass &&
         ao === undefined &&
-        bloom === undefined &&
-        fullscreen.length === 0
+        bloom === undefined
       ) {
         validateAoPass(pass, scene);
         ao = aoSettings(pass, this.size.x * this.pixelRatio);
-      } else if (
-        i < last &&
-        pass instanceof UnrealBloomPass &&
-        bloom === undefined &&
-        fullscreen.length === 0
-      ) {
+      } else if (i < last && pass instanceof UnrealBloomPass && bloom === undefined) {
         bloom = unrealBloomSettings(pass);
       } else {
         throw unsupportedError(`EffectComposer pass or ordering: ${pass.constructor.name}`);
       }
     }
     return {
-      ...(fullscreen.length === 0 ? {} : { fullscreen }),
       ...(ao === undefined ? {} : { ao }),
       ...(bloom === undefined ? {} : { bloom }),
     };

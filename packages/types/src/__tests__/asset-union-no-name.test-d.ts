@@ -114,8 +114,6 @@ function describeOrdinaryAsset(
             return 'WaterZoneAsset';
           case 'water-wave-set':
             return 'WaterWaveSetAsset';
-          case 'water-brush-recipe':
-            return 'WaterBrushRecipeAsset';
           case 'water-simulation-recipe':
             return 'WaterSimulationRecipeAsset';
           default: {
@@ -152,7 +150,6 @@ const ASSET_MEMBER_NAMES = [
   'WaterBodyAsset',
   'WaterZoneAsset',
   'WaterWaveSetAsset',
-  'WaterBrushRecipeAsset',
   'WaterSimulationRecipeAsset',
 ] as const;
 

@@ -2,6 +2,14 @@
 
 // === re-exports =====================================================================
 
+export {
+  type CookedMaterialRecord,
+  collectMaterialCookRefs,
+  createMaterialArtifactDigest,
+  type MaterialCookArtifact,
+  type MaterialCookReceipt,
+  type MaterialCookRefs,
+} from '@forgeax/engine-pack/material-cook';
 export type { ParamSchemaEntry } from '@forgeax/engine-types';
 export { type ResolvedMaterial, resolveMaterialAsset } from '@forgeax/engine-types';
 export { checkBindGroupOverflow, compareMaterialBindings } from './compare-param-schema.js';
@@ -42,24 +50,28 @@ export {
 } from './errors.js';
 export {
   type ComposedMaterial,
+  composeLightFunctionSource,
   composeMaterial,
   composeSurfaceSource,
   digestMaterialSourceClosure,
   type MaterialComposeCompiler,
   type MaterialComposedSource,
-  type MaterialComposeRequest,
   type PreparedStandardSource,
   prepareStandardSource,
-  type StandardSourcePreparationRequest,
   type SurfaceComposition,
   type SurfaceCompositionRequest,
   type SurfaceCompositionStage,
   waterDeformationAbiSource,
 } from './material/compose.js';
 export {
+  type CookedLightFunctionMaterial,
+  compileLightFunctionMaterial,
+  cookLightFunctionMaterial,
   cookMaterialAsset,
   type GeneratedMaterialParameterProjection,
   generateParameterModule,
+  type LightFunctionBakeVariant,
+  type LightFunctionCookRequest,
   type MaterialCookError,
   type MaterialCookedAsset,
   type MaterialCookedPass,
@@ -68,24 +80,31 @@ export {
 } from './material/cook.js';
 export * from './material/dynamic-input.js';
 export {
+  LIGHT_FUNCTION_ABI_MODULE,
+  LIGHT_FUNCTION_BAKE_FORMAT_DEFINES,
+  LIGHT_FUNCTION_BAKE_PASS_PREFIX,
+  LIGHT_FUNCTION_FRAGMENT_ENTRY,
+  LIGHT_FUNCTION_INPUT_FIELDS,
+  LIGHT_FUNCTION_SLOT,
+  LIGHT_FUNCTION_TEMPLATE_MODULE,
+  LIGHT_FUNCTION_VERTEX_ENTRY,
+  type LightFunctionContract,
+  type LightFunctionContractError,
+  type LightFunctionContractRequest,
+  type LightFunctionDynamicReflection,
+  lightFunctionAbiSource,
+  lightFunctionBakePassName,
+  lightFunctionSourceReadsFrameTime,
+  reflectLightFunctionDynamic,
+  validateLightFunctionDependency,
+  validateLightFunctionSource,
+} from './material/light-function-contract.js';
+export {
   type LoweredStandardContract,
   lowerStandardContract,
   lowerStandardPhysicalBindings,
   standardMaterialDefines,
 } from './material/lower-standard-contract.js';
-export {
-  type CookedMaterialRecord,
-  collectMaterialCookRefs,
-  createMaterialArtifactDigest,
-  createMaterialNativeCooker,
-  type MaterialCookArtifact,
-  type MaterialCookCatalogEntry,
-  type MaterialCookPublication,
-  type MaterialCookReceipt,
-  type MaterialCookRefs,
-  type MaterialNativeCookerOptions,
-  materialCookPublication,
-} from './material/native-cooker.js';
 export * from './material/pack-cooker.js';
 export {
   characterizeMaterialWgslProfile,
@@ -96,7 +115,6 @@ export {
   type MaterialWgslProfileFeature,
   validateMaterialWgslSource,
 } from './material/profile.js';
-export * from './material/project.js';
 export {
   type CookedRayMaterial,
   cookRayMaterial,
@@ -107,11 +125,7 @@ export { lowerSceneMaterialAddresses } from './material/scene-material-address.j
 export * from './material/source-catalog.js';
 export * from './material/specialization-key.js';
 export {
-  SINGLE_LAYER_MEDIUM_SURFACE_ABI,
   SINGLE_LAYER_MEDIUM_SURFACE_MODULE,
-  SURFACE_ABI,
-  SURFACE_EXPORT,
-  SURFACE_SLOT,
   type SurfaceContract,
   type SurfaceContractRequest,
   validateSurfaceSource,

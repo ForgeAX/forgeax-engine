@@ -1,9 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { holedPlate, wavyPatch } from '../../../examples/trimmed-faces/models';
-import { quadrangulateTrimmed } from '../../brep/quad-trimmed';
-import type { TrimRing } from '../../brep/tessellate-trimmed';
-import type { Surface } from '../../brep/types';
-import type { P3 } from '../../brep/vec';
 import { fieldQuads } from '../field-quads';
 
 function must<T>(r: { ok: true; value: T } | { ok: false; error: unknown }): T {
@@ -15,43 +11,6 @@ function reasonOf(r: { ok: boolean; error?: unknown }): [string, string | undefi
   const e = (r as { error: { code: string; detail?: { reason?: string } } }).error;
   return [e.code, e.detail?.reason];
 }
-
-const PLANE: Surface = {
-  kind: 'plane',
-  frame: { o: [0, 0, 0], x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] },
-} as unknown as Surface;
-
-describe('quadrangulateTrimmed pairCost', () => {
-  const ring = (): TrimRing => {
-    const uv: [number, number][] = [];
-    for (let i = 0; i < 4; i++) uv.push([i, 0]);
-    for (let i = 0; i < 4; i++) uv.push([4, i]);
-    for (let i = 0; i < 4; i++) uv.push([4 - i, 4]);
-    for (let i = 0; i < 4; i++) uv.push([0, 4 - i]);
-    return { uv, ids: uv.map((_, i) => i) };
-  };
-  const run = (pairCost: (c: readonly P3[]) => number) => {
-    const r = ring();
-    const store: P3[] = r.uv.map((q) => [q[0], q[1], 0]);
-    return must(
-      quadrangulateTrimmed(
-        PLANE,
-        [r],
-        (id) => store[id] as P3,
-        (p) => store.push(p) - 1,
-        { angle: Math.PI / 6, maxPoints: 200, maxTriangles: 200, pairCost },
-      ),
-    ).quads.map((q) => q.join(','));
-  };
-  const centroidX = (c: readonly P3[]): number => c.reduce((s, p) => s + p[0], 0) / 4;
-
-  it('steers which triangles pair, without changing admissibility', () => {
-    const left = run((c) => (centroidX(c) < 2 ? 5 : 0));
-    const right = run((c) => (centroidX(c) > 2 ? 5 : 0));
-    expect(left.length).toBeGreaterThan(0);
-    expect(left).not.toEqual(right);
-  });
-});
 
 describe('fieldQuads', () => {
   it('meshes the holed plate quad-dominant with boundary rows, and reports the numbers', () => {

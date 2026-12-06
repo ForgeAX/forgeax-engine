@@ -14,13 +14,13 @@ import {
 } from '@forgeax/engine-vfx';
 import { cookParticleCodeEffect } from '@forgeax/engine-vfx-compiler';
 import { expect, it } from 'vitest';
-import {
-  prepareFeatureFrame,
-  submitFeatureFrame,
-} from '../../../render/src/__tests__/feature-frame-driver';
-import { createRenderFeatureHost } from '../../../render/src/features/host';
 import { createRenderFeatureGpuWorkOwner } from '../../../render/src/features/prepared-gpu-work';
 import { gpuParticleRenderFeature } from '../feature/gpu-particle-feature';
+import {
+  createVfxTestFeatureHost,
+  prepareFeatureFrame,
+  submitFeatureFrame,
+} from './vfx-feature-test-host';
 
 // Opt-in micro-benchmark (skipped by default):
 //   VFX_PLAN_BENCH=1 pnpm vitest run plan-cost.bench --silent=false
@@ -246,7 +246,7 @@ fn vfx_update(ctx:VfxUpdateContext,p:ptr<function,VfxParticle>){(*p).age+=ctx.de
         return result;
       },
     };
-    const host = createRenderFeatureHost([feature]).unwrap();
+    const host = createVfxTestFeatureHost([feature]).unwrap();
     const profile = process.env.VFX_PLAN_BENCH_PROFILE;
     // VFX_PLAN_BENCH_HEAP=1 samples allocations (including collected objects)
     // over the same measured window and prints bytes per Renderer frame.

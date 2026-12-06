@@ -51,6 +51,7 @@ const ENGINE_SOURCES = [
   'standard-gbuffer.wgsl',
   'standard-gbuffer-output.wgsl',
   'lighting-spot-modifiers.wgsl',
+  'lighting-light-function.wgsl',
   'lighting-ies-profile.wgsl',
   'lighting-rect-area.wgsl',
   'lighting-attenuation.wgsl',

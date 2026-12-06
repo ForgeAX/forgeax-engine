@@ -1,8 +1,4 @@
-import {
-  ensureModelingKernelWasm,
-  getModelingKernelWasm,
-  type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
+import { align8, concatPackets, encodeUtf8String, textDecoder } from './ffi-codec';
 import {
   decodeNurbsCurvePacket,
   decodeNurbsSurfacePacket,
@@ -17,10 +13,8 @@ import {
   type RustNurbsSurface,
   type RustNurbsVec3,
 } from './nurbs';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
-
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
+import { invokeModelingRpc, prependU32 } from './protocol';
+import { type KernelResult, ok } from './result';
 
 // ---- Wire Constants (matched with packages/modeling-kernel-wasm/src/freeform_eval.rs) ----
 
@@ -517,48 +511,12 @@ export interface RustFfFillResult {
 
 // ---- Low-Level WASM & Binary Staging Helpers --------------------------------
 
-function align8(n: number): number {
-  return (n + 7) & ~7;
-}
-
 function isNonNegU32Int(v: number): boolean {
   return Number.isInteger(v) && v >= 0 && v <= 0xffff_ffff;
 }
 
-function requireFreeformEvalWasm(): KernelResult<ModelingKernelWasmExports> {
-  try {
-    ensureModelingKernelWasm();
-  } catch (cause) {
-    return err(new KernelError('kernel-capability-unavailable', 'backend', String(cause)));
-  }
-  const wasm = getModelingKernelWasm();
-  if (wasm === undefined) {
-    return err(
-      new KernelError(
-        'kernel-capability-unavailable',
-        'backend',
-        'Rust WASM modeling kernel is not initialized; call initModelingKernelWasmSync() first',
-      ),
-    );
-  }
-  return ok(wasm);
-}
-
-function stageBytes(wasm: ModelingKernelWasmExports, data: Uint8Array): number {
-  if (data.byteLength === 0) return 0;
-  const ptr = align8(wasm.mk_scratch_ensure(data.byteLength + 8));
-  new Uint8Array(wasm.memory.buffer, ptr, data.byteLength).set(data);
-  return ptr;
-}
-
-function readLastBlobBytes(wasm: ModelingKernelWasmExports): Uint8Array {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  return new Uint8Array(wasm.memory.buffer, ptr, len).slice();
-}
-
-function readLastBlobDomainError(wasm: ModelingKernelWasmExports): RustFfErrorPayload {
-  return JSON.parse(textDecoder.decode(readLastBlobBytes(wasm))) as RustFfErrorPayload;
+function decodeDomainError(bytes: Uint8Array): RustFfErrorPayload {
+  return JSON.parse(textDecoder.decode(bytes)) as RustFfErrorPayload;
 }
 
 function invalidArgOutcome<T = never>(
@@ -578,41 +536,14 @@ function invalidArgOutcome<T = never>(
 }
 
 function invokeBlob<T>(
+  method: `rpc.ff.${string}`,
   packet: Uint8Array,
-  call: (wasm: ModelingKernelWasmExports, ptr: number, len: number) => number,
   decode: (raw: Uint8Array) => T,
 ): KernelResult<RustFfDomainOutcome<T>> {
-  const loaded = requireFreeformEvalWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const ptr = stageBytes(wasm, packet);
-  const status = call(wasm, ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  return ok({ ok: true, value: decode(readLastBlobBytes(wasm)) });
-}
-
-function concatPackets(parts: readonly Uint8Array[]): Uint8Array {
-  let total = 0;
-  for (let i = 0; i < parts.length; i++) {
-    total += (parts[i] as Uint8Array).byteLength;
-  }
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (let i = 0; i < parts.length; i++) {
-    const part = parts[i] as Uint8Array;
-    out.set(part, off);
-    off += part.byteLength;
-  }
-  return out;
-}
-
-function encodeUtf8String(s: string): Uint8Array {
-  const bytes = textEncoder.encode(s);
-  const out = new Uint8Array(align8(4 + bytes.byteLength));
-  new DataView(out.buffer).setUint32(0, bytes.byteLength >>> 0, true);
-  out.set(bytes, 4);
-  return out;
+  const res = invokeModelingRpc(method, packet);
+  if (!res.ok) return res;
+  if (res.value.status === 1) return ok({ ok: false, error: decodeDomainError(res.value.bytes) });
+  return ok({ ok: true, value: decode(res.value.bytes) });
 }
 
 function encodeF32Padded(values: ArrayLike<number>): Uint8Array {
@@ -1067,10 +998,8 @@ export function rustFfSurfaceField(
   if (mesh.domainUv !== undefined) parts.push(encodeF32Padded(mesh.domainUv));
   parts.push(encodeU32Padded(mesh.indices), ...encodeSurfaceList(surfaces));
 
-  return invokeBlob(
-    concatPackets(parts),
-    (w, p, l) => w.mk_ff_surface_field(p, l),
-    (raw) => decodeSurfaceFieldPacket(raw),
+  return invokeBlob('rpc.ff.surface_field', concatPackets(parts), (raw) =>
+    decodeSurfaceFieldPacket(raw),
   );
 }
 
@@ -1101,7 +1030,7 @@ export function rustFfCurvatureShading(
   dv.setUint32(4, options.range !== undefined ? SHADING_FLAG_HAS_RANGE : 0, true);
   dv.setFloat64(8, options.range ?? 0, true);
   const packet = concatPackets([hdr, encodeSurfaceFieldPacket(field)]);
-  return invokeBlob(packet, (w, p, l) => w.mk_ff_curvature_shading(p, l), decodeCurvatureShading);
+  return invokeBlob('rpc.ff.curvature_shading', packet, decodeCurvatureShading);
 }
 
 // ---- 3. Zebra Stripes -------------------------------------------------------
@@ -1133,7 +1062,7 @@ export function rustFfZebraStripes(
     encodeSurfaceFieldPacket(field),
     ...encodeSurfaceList(surfaces),
   ]);
-  return invokeBlob(packet, (w, p, l) => w.mk_ff_zebra_stripes(p, l), decodeColoredTriangles);
+  return invokeBlob('rpc.ff.zebra_stripes', packet, decodeColoredTriangles);
 }
 
 // ---- 4. Curvature Comb ------------------------------------------------------
@@ -1168,7 +1097,7 @@ export function rustFfCurvatureComb(
   dv.setUint32(4, (options.samples ?? 0) >>> 0, true);
   dv.setFloat64(8, options.scale ?? 0, true);
   const packet = concatPackets([hdr, encodeNurbsCurvePacket(curve)]);
-  return invokeBlob(packet, (w, p, l) => w.mk_ff_curvature_comb(p, l), decodeCurvatureComb);
+  return invokeBlob('rpc.ff.curvature_comb', packet, decodeCurvatureComb);
 }
 
 // ---- 5. Highlight Lines & Traces --------------------------------------------
@@ -1253,7 +1182,7 @@ export function rustFfHighlightLines(
   const packet = buildHighlightPacket(HIGHLIGHT_MODE_LINES, surfaces, options);
   if (packet === null)
     return invalidArgOutcome('highlight field is reflection, isophote or section');
-  return invokeBlob(packet, (w, p, l) => w.mk_ff_highlight_lines(p, l), decodeHighlightLines);
+  return invokeBlob('rpc.ff.highlight_lines', packet, decodeHighlightLines);
 }
 
 /** Trace raw cross-patch highlight polylines (reflection, isophote, or plane section). */
@@ -1264,7 +1193,7 @@ export function rustFfTraceHighlights(
   const packet = buildHighlightPacket(HIGHLIGHT_MODE_TRACES, surfaces, options);
   if (packet === null)
     return invalidArgOutcome('highlight field is reflection, isophote or section');
-  return invokeBlob(packet, (w, p, l) => w.mk_ff_highlight_lines(p, l), decodeTracedHighlights);
+  return invokeBlob('rpc.ff.highlight_lines', packet, decodeTracedHighlights);
 }
 
 // ---- 6. Surface Deviation ---------------------------------------------------
@@ -1333,8 +1262,8 @@ export function rustFfSurfaceDeviation(
   parts.push(...encodeSurfaceList(surfaces), encodedTarget.bytes);
 
   return invokeBlob(
+    'rpc.ff.surface_deviation',
     concatPackets(parts),
-    (w, p, l) => w.mk_ff_surface_deviation(p, l),
     (raw) => JSON.parse(textDecoder.decode(raw)) as RustFfDeviationReport,
   );
 }
@@ -1363,8 +1292,8 @@ export function rustFfMeasureEdge(
   dv.setUint32(12, (samples ?? 0) >>> 0, true);
   const packet = concatPackets([hdr, encodeNurbsSurfacePacket(a), encodeNurbsSurfacePacket(b)]);
   return invokeBlob(
-    packet,
-    (w, p, l) => w.mk_ff_measure_edge(EDGE_OP_MEASURE_EDGE, p, l),
+    'rpc.ff.measure_edge',
+    prependU32(EDGE_OP_MEASURE_EDGE, packet),
     decodeEdgeResidual,
   );
 }
@@ -1403,8 +1332,8 @@ export function rustFfMeasureEdgeTo(
     ...targetPackets,
   ]);
   return invokeBlob(
-    packet,
-    (w, p, l) => w.mk_ff_measure_edge(EDGE_OP_MEASURE_EDGE_TO, p, l),
+    'rpc.ff.measure_edge',
+    prependU32(EDGE_OP_MEASURE_EDGE_TO, packet),
     decodeEdgeResidual,
   );
 }
@@ -1424,8 +1353,8 @@ export function rustFfIsoparm(
   dv.setFloat64(8, f, true);
   const packet = concatPackets([hdr, encodeNurbsSurfacePacket(surface)]);
   return invokeBlob(
-    packet,
-    (w, p, l) => w.mk_ff_measure_edge(EDGE_OP_ISOPARM, p, l),
+    'rpc.ff.measure_edge',
+    prependU32(EDGE_OP_ISOPARM, packet),
     (raw) => decodeNurbsCurvePacket(raw).curve,
   );
 }
@@ -1445,8 +1374,8 @@ export function rustFfClosestSidePoint(
   writeP3(dv, 8, point);
   const packet = concatPackets([hdr, encodeNurbsSurfacePacket(surface)]);
   return invokeBlob(
-    packet,
-    (w, p, l) => w.mk_ff_measure_edge(EDGE_OP_CLOSEST_SIDE_POINT, p, l),
+    'rpc.ff.measure_edge',
+    prependU32(EDGE_OP_CLOSEST_SIDE_POINT, packet),
     (raw) => {
       const f64 = new Float64Array(raw.buffer, raw.byteOffset, 2);
       return { f: f64[0] as number, distance: f64[1] as number };
@@ -1476,8 +1405,8 @@ export function rustFfInflectionRanges(
   const parts: Uint8Array[] = [hdr, encodeUtf8String(line.name)];
   if (hasInf) parts.push(encodeInflectionPairs(line.inflections));
   return invokeBlob(
-    concatPackets(parts),
-    (w, p, l) => w.mk_ff_measure_edge(EDGE_OP_INFLECTION_RANGES, p, l),
+    'rpc.ff.measure_edge',
+    prependU32(EDGE_OP_INFLECTION_RANGES, concatPackets(parts)),
     decodeInflectionRanges,
   );
 }
@@ -1503,8 +1432,8 @@ export function rustFfCurveFairness(
   }
   const packet = concatPackets([encodeFairnessOptions(options), encodedLine]);
   return invokeBlob(
-    packet,
-    (w, p, l) => w.mk_ff_measure_edge(EDGE_OP_CURVE_FAIRNESS, p, l),
+    'rpc.ff.measure_edge',
+    prependU32(EDGE_OP_CURVE_FAIRNESS, packet),
     (raw) => JSON.parse(textDecoder.decode(raw)) as RustFfCurveFairness,
   );
 }
@@ -1643,11 +1572,7 @@ export function rustFfCheckSurfaceQuality(
   if (body === null) return invalidArgOutcome('surface quality input has invalid enum field');
   parts.push(...body);
 
-  return invokeBlob(
-    concatPackets(parts),
-    (w, p, l) => w.mk_ff_check_surface_quality(p, l),
-    decodeQualityReport,
-  );
+  return invokeBlob('rpc.ff.check_surface_quality', concatPackets(parts), decodeQualityReport);
 }
 
 // ---- 9. N-Sided Hole Fill ---------------------------------------------------
@@ -1752,7 +1677,7 @@ function runFillOp(
     if (encoded === null) return invalidArgOutcome('fill boundary side is u0, u1, v0 or v1');
     parts.push(encoded);
   }
-  return invokeBlob(concatPackets(parts), (w, p, l) => w.mk_ff_fill(opId, p, l), decodeFillResult);
+  return invokeBlob('rpc.ff.fill', prependU32(opId, concatPackets(parts)), decodeFillResult);
 }
 
 /** Fill an N-sided hole (`3..=8` sides) with coupled faired NURBS quads (spokes G1 active). */

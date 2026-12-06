@@ -19,7 +19,12 @@ import impulseNoisePack from '../../assets/water/impulse-noise.pack.ts';
 import waterMaterialsPack from '../../assets/water/materials.pack.ts';
 import surfaceTexturesPack from '../../assets/water/surface-textures.pack.ts';
 import volumeNoisePack from '../../assets/water/volume-noise.pack.ts';
-import { CONTENT_MESH_NAMES, type ContentWaterTextureName, EngineContent } from '../index';
+import {
+  CONTENT_MESH_NAMES,
+  type ContentWaterTextureName,
+  contentWaterTextureGuid,
+  EngineContent,
+} from '../index';
 
 import { impulseNoiseReference } from './impulse-noise-reference';
 
@@ -107,6 +112,35 @@ describe('Engine Content', () => {
     expect(textureOutputs.get(source.generator)).toMatchObject({
       kind: 'texture-generator',
       passes: [{ kind: 'compute-volume', writes: ['noise'] }],
+    });
+  });
+
+  it('publishes surf foam and opt-in Ocean materials through Content', async () => {
+    const texture = textureOutputs.get(EngineContent.water.textures['surf-foam']);
+    expect(texture).toMatchObject({
+      kind: 'gpu-texture',
+      shape: { viewDimension: '2d', extent: { width: 512, height: 512 } },
+      format: 'rgba8unorm-srgb',
+      mips: { kind: 'generate' },
+    });
+    const generator = texture?.source as { generator: string };
+    expect(textureOutputs.get(generator.generator)).toMatchObject({
+      inputs: {},
+      values: { seed: 619 },
+      passes: [{ writes: ['relief'] }, { writes: ['surf-foam'] }],
+    });
+    const materials = await outputs(waterMaterialsPack);
+    expect(materials.get(EngineContent.water.materials['ocean-surf'])).toMatchObject({
+      parent: EngineContent.water.materials.ocean,
+      values: {
+        waterFoamTexture: { texture: contentWaterTextureGuid('surf-foam') },
+        foamScatteringFollowsCoverage: 1,
+        surfaceCrestFoamPersistenceSeconds: 0.8,
+      },
+    });
+    expect(materials.get(EngineContent.water.materials['ocean-surf-lod'])).toMatchObject({
+      parent: EngineContent.water.materials['ocean-surf'],
+      staticSwitches: { waterInfo: false, waterVertexMapping: false },
     });
   });
 

@@ -655,6 +655,7 @@ async function ensureLaneWorktree(run, name, path) {
   } else {
     await execCapture('git', ['worktree', 'add', '--detach', path, run.sourceCommit], {
       cwd: root,
+      env: releaseEnvironment(),
     });
   }
   run.state.worktrees[name] = { path, sourceCommit: run.sourceCommit };

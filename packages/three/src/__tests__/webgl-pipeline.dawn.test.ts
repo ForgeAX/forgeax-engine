@@ -5,13 +5,10 @@ import { shaderManifestUrl } from '../../../runtime/src/__tests__/shader-manifes
 import {
   verifyWebGLAmbientOcclusion,
   verifyWebGLComposerModes,
-  verifyWebGLCustomPass,
-  verifyWebGLDepthTexture,
   verifyWebGLEnvironmentBake,
   verifyWebGLEnvironmentFromScene,
-  verifyWebGLProgramKinds,
-  verifyWebGLProgramMeshKinds,
-  verifyWebGLSpotLightMap,
+  verifyWebGLMeshKinds,
+  verifyWebGLMultisampledTarget,
   verifyWebGLUnwrittenTarget,
   verifyWebGLViewports,
 } from './webgl-pipeline.fixture';
@@ -31,10 +28,10 @@ async function surface() {
   };
 }
 
-it('verifyWebGLCustomPass on dawn', { timeout: 120000 }, async () => {
+it('verifyWebGLMultisampledTarget on dawn', { timeout: 120000 }, async () => {
   const s = await surface();
   try {
-    await verifyWebGLCustomPass(s.shared);
+    await verifyWebGLMultisampledTarget(s.shared);
   } finally {
     s.destroy();
   }
@@ -44,15 +41,6 @@ it('verifyWebGLEnvironmentBake on dawn', { timeout: 120000 }, async () => {
   const s = await surface();
   try {
     await verifyWebGLEnvironmentBake(s.shared);
-  } finally {
-    s.destroy();
-  }
-});
-
-it('verifyWebGLDepthTexture on dawn', { timeout: 120000 }, async () => {
-  const s = await surface();
-  try {
-    await verifyWebGLDepthTexture(s.shared);
   } finally {
     s.destroy();
   }
@@ -76,19 +64,10 @@ it('verifyWebGLUnwrittenTarget on dawn', { timeout: 120000 }, async () => {
   }
 });
 
-it('verifyWebGLProgramKinds on dawn', { timeout: 120000 }, async () => {
+it('verifyWebGLMeshKinds on dawn', { timeout: 120000 }, async () => {
   const s = await surface();
   try {
-    await verifyWebGLProgramKinds(s.shared);
-  } finally {
-    s.destroy();
-  }
-});
-
-it('verifyWebGLProgramMeshKinds on dawn', { timeout: 120000 }, async () => {
-  const s = await surface();
-  try {
-    await verifyWebGLProgramMeshKinds(s.shared);
+    await verifyWebGLMeshKinds(s.shared);
   } finally {
     s.destroy();
   }
@@ -112,39 +91,10 @@ it('verifyWebGLComposerModes on dawn', { timeout: 120000 }, async () => {
   }
 });
 
-it('verifyWebGLSpotLightMap on dawn', { timeout: 120000 }, async () => {
-  const s = await surface();
-  try {
-    await verifyWebGLSpotLightMap(s.shared);
-  } finally {
-    s.destroy();
-  }
-});
-
 it('verifyWebGLViewports on dawn', { timeout: 120000 }, async () => {
   const s = await surface();
   try {
     await verifyWebGLViewports(s.shared);
-  } finally {
-    s.destroy();
-  }
-});
-
-it('verifyWebGLDepthTexture of a multisampled target on dawn', { timeout: 120000 }, async () => {
-  const s = await surface();
-  try {
-    await verifyWebGLDepthTexture(s.shared, 4);
-  } finally {
-    s.destroy();
-  }
-});
-
-it('verifyWebGLDepthTexture of a multisampled target through WebGPURenderer on dawn', {
-  timeout: 120000,
-}, async () => {
-  const s = await surface();
-  try {
-    await verifyWebGLDepthTexture(s.shared, 4, true);
   } finally {
     s.destroy();
   }

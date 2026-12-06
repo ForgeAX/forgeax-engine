@@ -1,7 +1,5 @@
 import type { box3 } from '@forgeax/engine-math';
-import { captureBatchGeometry } from '../gpu-driven/batch-execution';
-import { freezePreparedGpuDrivenDraw, ownGpuDrivenVertexInputs } from '../gpu-driven/prepared-draw';
-import { sealSourceDraws } from '../gpu-driven/source-draw-indices';
+import type { MaterialFrameLike as MaterialFrame } from '../graph-types';
 import {
   captureInstanceGenerations,
   type InstanceOrdinalOrder,
@@ -19,7 +17,6 @@ import { materialDisplacementRadius } from '../standard-displacement-bounds';
 import { CapturedSceneTransform, type ScenePoseWriter } from './captured-transform';
 import { FrameSet } from './frame-set';
 import type { GenerationalWeakMap } from './generational-weak-map';
-import type { MaterialFrame } from './material-dispatch';
 import {
   drawPoseStorage,
   meshDrawSnapshot,
@@ -377,37 +374,6 @@ export function ownInstances(instances: InstancesSnapshot): InstancesSnapshot {
   };
 }
 
-// Owned draw tables of frozen (shared) sources are themselves shared: rows of
-// one template retain one table instead of one deep copy per row.
-const ownedDrawTables = new WeakMap<
-  NonNullable<RenderableSnapshot['gpuDrivenDraws']>,
-  NonNullable<RenderableSnapshot['gpuDrivenDraws']>
->();
-
-function ownGpuDrivenDraws(
-  draws: NonNullable<RenderableSnapshot['gpuDrivenDraws']>,
-): NonNullable<RenderableSnapshot['gpuDrivenDraws']> {
-  const prior = ownedDrawTables.get(draws);
-  if (prior !== undefined) return prior;
-  const shared = Object.isFrozen(draws) && draws.every((draw) => Object.isFrozen(draw));
-  const owned = draws.map((draw) => ({
-    ...draw,
-    geometry: captureBatchGeometry(draw.geometry),
-    ...(draw.prepared === undefined
-      ? {}
-      : {
-          prepared: freezePreparedGpuDrivenDraw({
-            ...draw.prepared,
-            identity: Object.freeze({ ...draw.prepared.identity }),
-            vertexInputs: ownGpuDrivenVertexInputs(draw.prepared.vertexInputs),
-          }),
-        }),
-  }));
-  const sealed = sealSourceDraws(owned);
-  if (shared) ownedDrawTables.set(draws, sealed);
-  return sealed;
-}
-
 export function ownSnapshot(
   snapshot: RenderableSnapshot,
   poses: ScenePoseWriter,
@@ -425,9 +391,7 @@ export function ownSnapshot(
   }
   return {
     ...current,
-    ...(snapshot.gpuDrivenDraws === undefined
-      ? {}
-      : { gpuDrivenDraws: ownGpuDrivenDraws(snapshot.gpuDrivenDraws) }),
+
     transform: pose instanceof CapturedSceneTransform ? pose.retain() : poses.capture(pose),
     ...(snapshot.localAabb === undefined ? {} : { localAabb: sharedAabb(snapshot.localAabb) }),
     ...(snapshot.instances === undefined ? {} : { instances: ownInstances(snapshot.instances) }),

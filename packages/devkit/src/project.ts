@@ -2,6 +2,7 @@ import { readFile, realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { GameProjectSchema } from '@forgeax/engine-project';
 import { resolveAssetLibraries } from './asset-libraries.js';
+import { isMissingPathError } from './filesystem-path.js';
 import { isValidStartupTimeoutMs } from './startup-budget.js';
 import type { CommandError, CommandResult, ProjectFacts } from './types.js';
 import { completeCommand, failCommand } from './types.js';
@@ -76,7 +77,7 @@ async function readOptionalPackageJson(
   try {
     packageValue = await readJson(resolve(root, 'package.json'));
   } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return completeCommand({});
+    if (isMissingPathError(cause)) return completeCommand({});
     return failCommand(
       'package-manifest-unreadable',
       'readable package.json',
@@ -128,21 +129,16 @@ export async function readProjectExecutionTimeouts(
   return manifest.ok ? executionTimeoutsFromPackage(root, manifest.value) : manifest;
 }
 
+/** Use the same project identity through symlink aliases, retaining missing paths for diagnostics. */
+export function resolveProjectDirectory(rootInput = process.cwd()): Promise<string> {
+  const requestedRoot = resolve(rootInput);
+  return realpath(requestedRoot).catch(() => requestedRoot);
+}
+
 export async function readProjectFacts(
   rootInput = process.cwd(),
 ): Promise<CommandResult<ProjectFacts>> {
-  const requestedRoot = resolve(rootInput);
-  // All generated Vite entries, filesystem allow-lists and output URLs must
-  // share one identity. A symlink such as /tmp -> /private/tmp otherwise
-  // makes Vite resolve the input from one path while the generated host uses
-  // the other and can emit an invalid relative filename.
-  let root = requestedRoot;
-  try {
-    root = await realpath(requestedRoot);
-  } catch {
-    // Preserve the requested path so the existing manifest-unreadable error
-    // identifies the path the caller supplied.
-  }
+  const root = await resolveProjectDirectory(rootInput);
   let forgeValue: unknown;
   let packageValue: unknown;
   try {

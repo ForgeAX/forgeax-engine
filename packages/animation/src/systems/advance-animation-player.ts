@@ -34,14 +34,13 @@ import {
 } from '../animation-mask';
 import { AnimationPlayer } from '../animation-player';
 import { AnimatedBy, AnimationTargetId, AnimationTargets } from '../animation-target';
-import { AnimationBlendError } from '../blend-errors';
+import { AnimationBlendError, AnimationPlayerSlotLengthMismatchError } from '../errors';
 import {
   type PlaybackInterval,
   playbackInterval,
   sampleTime,
   takeGraphIntervals,
 } from '../playback-interval';
-import { AnimationPlayerSlotLengthMismatchError } from '../player-errors';
 import {
   accumulateProperty,
   type PropertyAccumulator,

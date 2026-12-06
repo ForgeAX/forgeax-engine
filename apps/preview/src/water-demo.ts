@@ -346,7 +346,6 @@ try {
           geometry: 'Geometry',
           waterInfo: 'WaterInfo',
           waterMesh: 'WaterMesh',
-          terrainBrush: 'Terrain brush',
           collision: 'Collision',
           query: 'Query',
           material: 'Material',

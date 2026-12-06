@@ -13,6 +13,7 @@ import {
 import type {
   ArtifactRef,
   JsonValue,
+  SnapshotRef,
   ToolCapability,
   ToolCleanupReport,
   ToolContribution,
@@ -31,69 +32,7 @@ import type {
   ToolTimingPhase,
 } from './types.js';
 
-export type LeaseTerminationReason =
-  | 'terminal'
-  | 'cancel'
-  | 'timeout'
-  | 'disconnect'
-  | 'provider-exit';
-
-export interface LeaseCleanupFailure {
-  readonly owner: string;
-  readonly message: string;
-}
-
-export interface LeaseTermination {
-  readonly terminalId: string;
-  readonly reason: LeaseTerminationReason;
-  readonly failures: readonly LeaseCleanupFailure[];
-}
-
-export interface LexicalLease {
-  readonly state: 'active' | 'terminating' | 'terminated';
-  readonly register: (owner: string, cleanup: () => void | Promise<void>) => boolean;
-  readonly terminate: (reason: LeaseTerminationReason) => Promise<LeaseTermination>;
-}
-
 const errMsg = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
-
-export function createLexicalLease(runId: string): LexicalLease {
-  const cleanups: Array<{ readonly owner: string; readonly cleanup: () => void | Promise<void> }> =
-    [];
-  let state: LexicalLease['state'] = 'active';
-  let termination: Promise<LeaseTermination> | undefined;
-
-  return {
-    get state() {
-      return state;
-    },
-    register(owner, cleanup) {
-      if (state !== 'active') return false;
-      cleanups.push({ owner, cleanup });
-      return true;
-    },
-    terminate(reason) {
-      if (termination !== undefined) return termination;
-      const terminalId = `${runId}:terminal:${crypto.randomUUID()}`;
-      state = 'terminating';
-      termination = (async () => {
-        const failures: LeaseCleanupFailure[] = [];
-        for (let index = cleanups.length - 1; index >= 0; index -= 1) {
-          const entry = cleanups[index];
-          if (entry === undefined) continue;
-          try {
-            await entry.cleanup();
-          } catch (cause) {
-            failures.push({ owner: entry.owner, message: errMsg(cause) });
-          }
-        }
-        state = 'terminated';
-        return { terminalId, reason, failures };
-      })();
-      return termination;
-    },
-  };
-}
 
 /** First cleanup failure, including a non-zero post-disposal resource census. */
 export function toolCleanupFailure(report: ToolCleanupReport): string | undefined {
@@ -104,102 +43,51 @@ export function toolCleanupFailure(report: ToolCleanupReport): string | undefine
     : `live resources remain: ${live.map(([kind, count]) => `${kind}=${count}`).join(', ')}`;
 }
 
-export interface ExclusiveTimingResult {
-  readonly startedAtMs: number;
-  readonly endedAtMs: number;
-  readonly totalMs: number;
-  readonly phases: Readonly<Record<ToolTimingPhase, ToolPhaseObservation>>;
-}
+const NOT_APPLICABLE: ToolPhaseObservation = { status: 'not-applicable' };
 
-export interface ExclusiveTiming {
-  begin(phase: ToolTimingPhase): void;
-  end(phase: ToolTimingPhase): void;
-  record(phase: ToolTimingPhase, durationMs: number): void;
-  finish(): ExclusiveTimingResult;
-}
-
-const PHASES: readonly ToolTimingPhase[] = [
-  'lookup',
-  'lease',
-  'transport',
-  'execute',
-  'capture',
-  'finalize',
-  'analyze',
-];
-
-export function createExclusiveTiming(
-  now: () => number = () => performance.now(),
-): ExclusiveTiming {
-  const phases = Object.fromEntries(
-    PHASES.map((phase) => [phase, { status: 'not-applicable' }]),
-  ) as Record<ToolTimingPhase, ToolPhaseObservation>;
-  let active: { phase: ToolTimingPhase; startedAtMs: number } | undefined;
-  let startedAtMs: number | undefined;
-  let endedAtMs: number | undefined;
-  return {
-    begin(phase) {
-      if (active !== undefined) throw new TypeError(`phase '${active.phase}' is still open`);
-      if (phases[phase].status === 'observed')
-        throw new TypeError(`phase '${phase}' was already closed`);
-      const at = now();
-      startedAtMs ??= at;
-      active = { phase, startedAtMs: at };
-    },
-    end(phase) {
-      if (active?.phase !== phase) throw new TypeError(`phase '${phase}' is not the active phase`);
-      const at = now();
-      phases[phase] = { status: 'observed', durationMs: Math.max(0, at - active.startedAtMs) };
-      active = undefined;
-      endedAtMs = at;
-    },
-    record(phase, durationMs) {
-      if (!Number.isFinite(durationMs) || durationMs < 0)
-        throw new TypeError('phase duration must be finite and non-negative');
-      if (phases[phase].status === 'observed')
-        throw new TypeError(`phase '${phase}' was already closed`);
-      const at = now();
-      startedAtMs ??= at - durationMs;
-      phases[phase] = { status: 'observed', durationMs };
-      endedAtMs = at;
-    },
-    finish() {
-      if (active !== undefined) throw new TypeError(`phase '${active.phase}' is still open`);
-      const start = startedAtMs ?? now();
-      const end = endedAtMs ?? start;
-      return {
-        startedAtMs: start,
-        endedAtMs: end,
-        totalMs: Math.max(0, end - start),
-        phases: { ...phases },
-      };
-    },
-  };
-}
-
-export function startToolTiming(): number {
-  return performance.now();
-}
-
-export function finishToolTiming(
+function buildToolTiming(
   startedAtMs: number,
-  operationTiming?: ExclusiveTiming,
+  executeMs: number | undefined,
+  finalizeMs: number,
 ): ToolTiming {
   const endedAtMs = performance.now();
-  const result = operationTiming?.finish();
   const durationMs = Math.max(0, endedAtMs - startedAtMs);
-  if (result === undefined) return { startedAtMs, endedAtMs, durationMs };
-  const attributedMs = Object.values(result.phases).reduce(
-    (sum, obs) => (obs.status === 'observed' ? sum + obs.durationMs : sum),
-    0,
-  );
+  const phases: Readonly<Record<ToolTimingPhase, ToolPhaseObservation>> = {
+    lookup: NOT_APPLICABLE,
+    lease: NOT_APPLICABLE,
+    transport: NOT_APPLICABLE,
+    execute:
+      executeMs === undefined ? NOT_APPLICABLE : { status: 'observed', durationMs: executeMs },
+    capture: NOT_APPLICABLE,
+    finalize: { status: 'observed', durationMs: finalizeMs },
+    analyze: NOT_APPLICABLE,
+  };
   return {
     startedAtMs,
     endedAtMs,
     durationMs,
-    phases: result.phases,
-    unattributedMs: Math.max(0, durationMs - attributedMs),
+    phases,
+    unattributedMs: Math.max(0, durationMs - (executeMs ?? 0) - finalizeMs),
   };
+}
+
+interface CleanupEntry {
+  readonly owner: string;
+  readonly cleanup: () => void | Promise<void>;
+}
+
+async function runCleanups(cleanups: readonly CleanupEntry[]): Promise<string | undefined> {
+  let firstFailure: string | undefined;
+  for (let index = cleanups.length - 1; index >= 0; index -= 1) {
+    const entry = cleanups[index];
+    if (entry === undefined) continue;
+    try {
+      await entry.cleanup();
+    } catch (cause) {
+      firstFailure ??= `${entry.owner}: ${errMsg(cause)}`;
+    }
+  }
+  return firstFailure;
 }
 
 export interface ToolRuntime {
@@ -224,11 +112,6 @@ export function defineTool<TArgs, TResult>(
     throw new TypeError('Tool title and summary must not be empty');
   }
   if (!Array.isArray(descriptor.evidence)) throw new TypeError('Tool evidence must be an array');
-  if (descriptor.preview !== undefined && descriptor.preview.realm !== descriptor.realm) {
-    throw new TypeError(
-      `Tool ${descriptor.id} preview contract declares ${descriptor.preview.realm} but descriptor declares ${descriptor.realm}`,
-    );
-  }
   const argsSchema: ToolSchema<TArgs> = descriptor.argsSchema;
   const resultSchema: ToolSchema<TResult> = descriptor.resultSchema;
   return {
@@ -307,6 +190,119 @@ function isToolRuntimeError(value: unknown): value is ToolRuntimeError {
   return typeof code === 'string' && code.startsWith('tool-');
 }
 
+function resolveProducedTerminal<TArgs, TResult>(
+  produced: unknown,
+  contribution: ToolContribution<TArgs, TResult>,
+  options: ToolRunOptions,
+  runId: string,
+): { readonly terminal: ToolTerminal<TResult>; readonly cleanup?: ToolCleanupReport } {
+  let result: unknown = produced;
+  let snapshotAfter: SnapshotRef | undefined = options.snapshot;
+  let artifacts: readonly ArtifactRef[] = [];
+  let cleanup: ToolCleanupReport | undefined;
+
+  if (isTerminal<TResult>(produced)) {
+    if (produced.outcome === 'failed') return { terminal: produced };
+    result = produced.result;
+    snapshotAfter = produced.snapshotAfter;
+    artifacts = produced.artifacts;
+    cleanup = produced.cleanup;
+  } else if (hasOkField(produced)) {
+    if (produced.ok === false) {
+      const error = Reflect.get(produced, 'error');
+      const failureArtifacts = Reflect.get(produced, 'artifacts') ?? [];
+      if (!validateArtifactRefs(failureArtifacts)) {
+        return {
+          terminal: {
+            outcome: 'failed',
+            failure: domainFailureError(
+              'artifact-ref-invalid',
+              'failure artifact refs to be serializable ArtifactRef values',
+              'Return refs created by createArtifactRef.',
+            ),
+            artifacts: [],
+          },
+        };
+      }
+      return {
+        terminal: {
+          outcome: 'failed',
+          failure: isToolRuntimeError(error) ? error : domainError(error as ToolDomainFailure),
+          artifacts: failureArtifacts,
+        },
+      };
+    }
+    result = Reflect.get(produced, 'value');
+    snapshotAfter = Reflect.get(produced, 'snapshotAfter');
+    artifacts = Reflect.get(produced, 'artifacts') ?? [];
+  }
+
+  if (!isSerializableValue(result)) {
+    return {
+      terminal: {
+        outcome: 'failed',
+        failure: domainFailureError(
+          'terminal-not-serializable',
+          'the result to be JSON serializable',
+          'Return plain JSON data and ArtifactRef values instead of live handles.',
+        ),
+        artifacts: [],
+      },
+    };
+  }
+  const parsedResult = contribution.descriptor.resultSchema.parse(result);
+  if (!parsedResult.ok) {
+    return {
+      terminal: {
+        outcome: 'failed',
+        failure: domainFailureError(
+          'result-schema-invalid',
+          'the result to satisfy resultSchema',
+          parsedResult.error,
+        ),
+        artifacts: [],
+      },
+    };
+  }
+  if (!validateArtifactRefs(artifacts)) {
+    return {
+      terminal: {
+        outcome: 'failed',
+        failure: domainFailureError(
+          'artifact-ref-invalid',
+          'artifact refs to be serializable ArtifactRef values',
+          'Return refs created by createArtifactRef.',
+        ),
+        artifacts: [],
+      },
+    };
+  }
+  const requiredEvidence = [
+    ...new Set([...(contribution.descriptor.evidence ?? []), ...(options.evidence ?? [])]),
+  ];
+  const missingEvidence = requiredEvidence.filter(
+    (kind) => !artifacts.some((artifact) => artifact.kind === kind),
+  );
+  if (missingEvidence.length > 0) {
+    return {
+      terminal: {
+        outcome: 'failed',
+        failure: artifactIncompleteError(missingEvidence, runId),
+        artifacts,
+      },
+    };
+  }
+  return {
+    terminal: {
+      outcome: 'succeeded',
+      result: parsedResult.value,
+      artifacts,
+      ...(snapshotAfter === undefined ? {} : { snapshotAfter }),
+    },
+    ...(cleanup === undefined ? {} : { cleanup }),
+  };
+}
+
 export function createToolRuntime<TArgs, TResult>(
   contributions: readonly ToolContribution<TArgs, TResult>[],
 ): ToolRuntime;
@@ -337,13 +333,9 @@ export function createToolRuntime(contributions: readonly unknown[]): ToolRuntim
     const runId = `${contribution.descriptor.id}:${crypto.randomUUID()}`;
     const channel = eventChannel();
     const controller = new AbortController();
-    const startedAtMs = startToolTiming();
-    const operationTiming = createExclusiveTiming();
-    const lookupStartedAtMs = startToolTiming();
-    operationTiming.record('lookup', Math.max(0, startToolTiming() - lookupStartedAtMs));
-    const lease = createLexicalLease(runId);
-    const leaseStartedAtMs = startToolTiming();
-    operationTiming.record('lease', Math.max(0, startToolTiming() - leaseStartedAtMs));
+    const startedAtMs = performance.now();
+    const cleanups: CleanupEntry[] = [];
+    let executeMs: number | undefined;
     let terminalStarted = false;
     let cleanupReport: ToolCleanupReport = {
       census: { worlds: 0, renderers: 0, canvases: 0, leases: 0 },
@@ -359,24 +351,20 @@ export function createToolRuntime(contributions: readonly unknown[]): ToolRuntim
       resolveExecutorExited = resolve;
     });
 
-    const settle = async (
-      candidate: ToolTerminal<TResult>,
-      reason: LeaseTerminationReason = 'terminal',
-    ): Promise<void> => {
+    const settle = async (candidate: ToolTerminal<TResult>): Promise<void> => {
       if (terminalStarted) return;
       terminalStarted = true;
       controller.abort();
-      const finalizeStartedAtMs = startToolTiming();
-      const cleanupResult = await lease.terminate(reason);
-      const cleanupFailure = cleanupResult.failures[0];
+      const finalizeStartedAtMs = performance.now();
+      const cleanupFailure = await runCleanups(cleanups);
       const failure =
         cleanupFailure !== undefined
-          ? `${cleanupFailure.owner}: ${cleanupFailure.message}`
+          ? cleanupFailure
           : candidate.outcome === 'succeeded'
             ? toolCleanupFailure(cleanupReport)
             : undefined;
-      operationTiming.record('finalize', Math.max(0, startToolTiming() - finalizeStartedAtMs));
-      const timing = finishToolTiming(startedAtMs, operationTiming);
+      const finalizeMs = Math.max(0, performance.now() - finalizeStartedAtMs);
+      const timing = buildToolTiming(startedAtMs, executeMs, finalizeMs);
       const finalTerminal: ToolTerminal<TResult> =
         failure !== undefined
           ? {
@@ -410,7 +398,11 @@ export function createToolRuntime(contributions: readonly unknown[]): ToolRuntim
         if (!terminalStarted) channel.emit({ ...event, runId });
       },
       addCleanup: (cleanup) => {
-        if (!lease.register(`cleanup:${lease.state}`, cleanup)) void cleanup();
+        if (terminalStarted) {
+          void cleanup();
+          return;
+        }
+        cleanups.push({ owner: 'cleanup:active', cleanup });
       },
       setCleanupReport: (report) => {
         cleanupReport = {
@@ -452,9 +444,14 @@ export function createToolRuntime(contributions: readonly unknown[]): ToolRuntim
           childRunId: childRun.id,
           atMs: performance.now(),
         });
-        lease.register(`child:${childRun.id}`, () => {
-          childRun.cancel('parent terminal');
-        });
+        if (!terminalStarted) {
+          cleanups.push({
+            owner: `child:${childRun.id}`,
+            cleanup: () => {
+              childRun.cancel('parent terminal');
+            },
+          });
+        }
         return childRun.terminal;
       },
     };
@@ -462,27 +459,25 @@ export function createToolRuntime(contributions: readonly unknown[]): ToolRuntim
     const failWith = (
       failure: ToolRuntimeError,
       artifacts: readonly ArtifactRef[] = [],
-      reason: LeaseTerminationReason = 'terminal',
-    ): Promise<void> => settle({ outcome: 'failed', failure, artifacts }, reason);
+    ): Promise<void> => settle({ outcome: 'failed', failure, artifacts });
 
     const failDomain = (
       code: string,
       expected: string,
       hint: string,
-      detail?: import('./types.js').JsonValue,
-      reason: LeaseTerminationReason = 'terminal',
-    ): Promise<void> => failWith(domainFailureError(code, expected, hint, detail), [], reason);
+      detail?: JsonValue,
+    ): Promise<void> => failWith(domainFailureError(code, expected, hint, detail), []);
 
     const cancel = (reason = 'cancelled by caller'): void => {
       cancelReason = reason;
-      void failWith(cancellationError(reason), [], 'cancel');
+      void failWith(cancellationError(reason), []);
     };
 
     const timeout =
       options.deadlineMs === undefined
         ? undefined
         : setTimeout(
-            () => void failWith(timeoutError(options.deadlineMs as number), [], 'timeout'),
+            () => void failWith(timeoutError(options.deadlineMs as number), []),
             options.deadlineMs,
           );
 
@@ -504,76 +499,18 @@ export function createToolRuntime(contributions: readonly unknown[]): ToolRuntim
         const onAbort = (): void => cancel('aborted by caller');
         options.signal?.addEventListener('abort', onAbort, { once: true });
         let produced: unknown;
-        const executeStartedAtMs = startToolTiming();
+        const executeStartedAtMs = performance.now();
         try {
           produced = await contribution.execute(parsedArgs.value, context);
         } finally {
-          operationTiming.record('execute', Math.max(0, startToolTiming() - executeStartedAtMs));
+          executeMs = Math.max(0, performance.now() - executeStartedAtMs);
           options.signal?.removeEventListener('abort', onAbort);
         }
         if (terminalStarted) return;
         if (controller.signal.aborted) return void failWith(cancellationError(cancelReason));
-        let result: unknown = produced;
-        let snapshotAfter = options.snapshot;
-        let artifacts: readonly ArtifactRef[] = [];
-        if (isTerminal<TResult>(produced)) {
-          if (produced.outcome === 'failed') return await settle(produced);
-          result = produced.result;
-          snapshotAfter = produced.snapshotAfter;
-          artifacts = produced.artifacts;
-          cleanupReport = produced.cleanup ?? cleanupReport;
-        } else if (hasOkField(produced)) {
-          if (produced.ok === false) {
-            const error = Reflect.get(produced, 'error');
-            const failureArtifacts = Reflect.get(produced, 'artifacts') ?? [];
-            if (!validateArtifactRefs(failureArtifacts))
-              return await failDomain(
-                'artifact-ref-invalid',
-                'failure artifact refs to be serializable ArtifactRef values',
-                'Return refs created by createArtifactRef.',
-              );
-            return await failWith(
-              isToolRuntimeError(error) ? error : domainError(error as ToolDomainFailure),
-              failureArtifacts,
-            );
-          }
-          result = Reflect.get(produced, 'value');
-          snapshotAfter = Reflect.get(produced, 'snapshotAfter');
-          artifacts = Reflect.get(produced, 'artifacts') ?? [];
-        }
-        if (!isSerializableValue(result))
-          return await failDomain(
-            'terminal-not-serializable',
-            'the result to be JSON serializable',
-            'Return plain JSON data and ArtifactRef values instead of live handles.',
-          );
-        const parsedResult = contribution.descriptor.resultSchema.parse(result);
-        if (!parsedResult.ok)
-          return await failDomain(
-            'result-schema-invalid',
-            'the result to satisfy resultSchema',
-            parsedResult.error,
-          );
-        if (!validateArtifactRefs(artifacts))
-          return await failDomain(
-            'artifact-ref-invalid',
-            'artifact refs to be serializable ArtifactRef values',
-            'Return refs created by createArtifactRef.',
-          );
-        const requiredEvidence = [
-          ...new Set([...(contribution.descriptor.evidence ?? []), ...(options.evidence ?? [])]),
-        ];
-        const missingEvidence = requiredEvidence.filter(
-          (kind) => !artifacts.some((artifact) => artifact.kind === kind),
-        );
-        if (missingEvidence.length > 0)
-          return await failWith(artifactIncompleteError(missingEvidence, runId), artifacts);
-        await settle({
-          outcome: 'succeeded',
-          result: parsedResult.value,
-          artifacts,
-          ...(snapshotAfter === undefined ? {} : { snapshotAfter }),
-        });
+        const resolved = resolveProducedTerminal(produced, contribution, options, runId);
+        if (resolved.cleanup !== undefined) cleanupReport = resolved.cleanup;
+        await settle(resolved.terminal);
       } catch (cause) {
         await failDomain(
           'executor-threw',
@@ -592,15 +529,13 @@ export function createToolRuntime(contributions: readonly unknown[]): ToolRuntim
       terminal,
       executorExited,
       cancel,
-      disconnect: (transport = 'tool transport') =>
-        void failWith(disconnectedError(transport), [], 'disconnect'),
+      disconnect: (transport = 'tool transport') => void failWith(disconnectedError(transport), []),
       providerExit: (provider = 'provider') =>
         void failDomain(
           'provider-exit',
           'the provider to remain alive until terminal',
           'Restart the provider and retry from the serialized snapshot.',
           provider,
-          'provider-exit',
         ),
     };
   };

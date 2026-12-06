@@ -14,7 +14,6 @@ const rendererFor = browserRendererFixture();
 it('orders visible translucent draws by the Three view and preserves ties, groups and custom order', {
   timeout: 120000,
 }, async () => {
-  THREE.enableThreeSourceTracking();
   const renderer = rendererFor();
   const scene = new THREE.Scene();
   const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
@@ -84,7 +83,6 @@ it('orders visible translucent draws by the Three view and preserves ties, group
 it('keeps 512 untextured transparent draws resident while the camera moves', {
   timeout: 120000,
 }, async () => {
-  THREE.enableThreeSourceTracking();
   const renderer = rendererFor();
   const scene = new THREE.Scene();
   const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
@@ -107,12 +105,10 @@ it('keeps 512 untextured transparent draws resident while the camera moves', {
     camera.position.x = 0.2;
     camera.rotation.y = 0.15;
     await readyFrames(renderer, scene, camera);
-    const work = renderer.inspect().sourceWork;
-    if (work === undefined) throw new Error('Missing source work for the completed frame');
-    expect(work.mode).toBe('tracked');
-    expect(work.residentNodes).toBeGreaterThanOrEqual(512);
-    expect(work.meshPlans).toBe(0);
-    expect(work.viewBindings).toBe(0);
+    const sync = renderer.inspect().renderer.lastSync;
+    if (sync === undefined) throw new Error('Missing sync state for the completed frame');
+    expect(sync.objectCount).toBeGreaterThanOrEqual(512);
+    expect(sync.dirtyTransforms).toBe(0);
     expect(
       displayPixels(await renderer.captureFrame(scene, camera)).some(
         (x, i) => i % 4 === 2 && x > 80,
@@ -127,7 +123,6 @@ it('keeps 512 untextured transparent draws resident while the camera moves', {
 it('keeps tracking through a hidden transparent instance batch and preserves its draw order', {
   timeout: 120000,
 }, async () => {
-  const end = THREE.enableThreeSourceTracking();
   const renderer = rendererFor();
   const scene = new THREE.Scene();
   const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
@@ -147,10 +142,8 @@ it('keeps tracking through a hidden transparent instance batch and preserves its
   blue.renderOrder = 5;
   blue.visible = false;
   scene.add(blue, red);
-  end();
   const center = async () => {
     await readyFrames(renderer, scene, camera, 2);
-    expect(renderer.inspect().sourceWork?.mode).toBe('tracked');
     const pixels = displayPixels(await renderer.captureFrame(scene, camera));
     const offset = ((SIZE / 2) * SIZE + SIZE / 2) * 4;
     return Array.from(pixels.subarray(offset, offset + 3));
@@ -166,7 +159,6 @@ it('keeps tracking through a hidden transparent instance batch and preserves its
     blue.renderOrder = -5;
     const back = await center();
     expect(back[0]).toBeGreaterThan(back[2] ?? 0);
-    THREE.setThreeSceneTracking(scene, false);
     await readyFrames(renderer, scene, camera);
     const pixels = displayPixels(await renderer.captureFrame(scene, camera));
     const offset = ((SIZE / 2) * SIZE + SIZE / 2) * 4;

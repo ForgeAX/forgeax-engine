@@ -191,7 +191,7 @@ vi.mock('@forgeax/engine-tool-runtime', () => ({
   validatePreviewArtifactManifest: vi.fn(() => ({ ok: true, value: {} })),
 }));
 
-import { runBrowserPreviewHost } from '../browser-host.js';
+import { runBrowserResourcePreviewHost } from '../browser-host.js';
 
 beforeEach(() => {
   // These protocol fixtures represent the ordinary unprivileged owner.
@@ -216,6 +216,7 @@ const recipe = {
   frames: 1,
 } as never;
 const snapshot = { revision: 1, digest: 'sha256:test' } as never;
+const defaultResource = { kind: 'mesh', guid: 'mesh-default', size: 64 } as const;
 
 describe('one-shot Browser Host borrowed carrier boundary', () => {
   it('awaits browser retirement already started by cancellation', async () => {
@@ -231,14 +232,13 @@ describe('one-shot Browser Host borrowed carrier boundary', () => {
       throw new Error('capture cancelled');
     });
     let settled = false;
-    const pending = runBrowserPreviewHost(
+    const pending = runBrowserResourcePreviewHost(
       root,
       recipe,
       snapshot,
       'preview-1',
       controller.signal,
-      'project-bootstrap',
-      undefined,
+      defaultResource,
       { publish: false },
     ).then((result) => {
       settled = true;
@@ -261,14 +261,13 @@ describe('one-shot Browser Host borrowed carrier boundary', () => {
     const root = await fixtureRoot();
     fixtures.replayBrowser.close.mockRejectedValueOnce(new Error('Browser connection closed'));
     try {
-      await runBrowserPreviewHost(
+      await runBrowserResourcePreviewHost(
         root,
         recipe,
         snapshot,
         'preview-1',
         new AbortController().signal,
-        'project-bootstrap',
-        undefined,
+        defaultResource,
         { publish: false },
       );
       expect(fixtures.browserServers).toHaveLength(2);
@@ -285,14 +284,13 @@ describe('one-shot Browser Host borrowed carrier boundary', () => {
       controller.abort();
     });
     try {
-      const result = await runBrowserPreviewHost(
+      const result = await runBrowserResourcePreviewHost(
         root,
         recipe,
         snapshot,
         'preview-1',
         controller.signal,
-        'project-bootstrap',
-        undefined,
+        defaultResource,
         { publish: false },
       );
       expect(result.ok).toBe(false);
@@ -316,14 +314,13 @@ describe('one-shot Browser Host borrowed carrier boundary', () => {
         }),
     );
     try {
-      const result = await runBrowserPreviewHost(
+      const result = await runBrowserResourcePreviewHost(
         root,
         recipe,
         snapshot,
         'preview-1',
         controller.signal,
-        'project-bootstrap',
-        undefined,
+        defaultResource,
         { publish: false },
       );
       expect(result.ok).toBe(false);
@@ -345,14 +342,13 @@ describe('one-shot Browser Host borrowed carrier boundary', () => {
     vi.stubEnv('FORGEAX_BROWSER_EXECUTABLE', executable);
     vi.stubEnv('FORGEAX_CHROME_CHANNEL', channel);
     try {
-      const result = await runBrowserPreviewHost(
+      const result = await runBrowserResourcePreviewHost(
         root,
         recipe,
         snapshot,
         'preview-1',
         new AbortController().signal,
-        'project-bootstrap',
-        undefined,
+        defaultResource,
         { publish: false },
       );
       expect(result.ok).toBe(true);
@@ -376,14 +372,13 @@ describe('one-shot Browser Host borrowed carrier boundary', () => {
   it('observes and captures the borrowed page, keeps replay private, and releases one lease', async () => {
     const root = await fixtureRoot();
     try {
-      const result = await runBrowserPreviewHost(
+      const result = await runBrowserResourcePreviewHost(
         root,
         recipe,
         snapshot,
         'preview-1',
         new AbortController().signal,
-        'project-bootstrap',
-        undefined,
+        defaultResource,
         {
           publish: false,
           carrier: fixtures.adapter,
@@ -429,14 +424,13 @@ describe('one-shot Browser Host borrowed carrier boundary', () => {
       attach: vi.fn(),
     } as unknown as BrowserCarrierAdapter;
     try {
-      const result = await runBrowserPreviewHost(
+      const result = await runBrowserResourcePreviewHost(
         root,
         recipe,
         snapshot,
         'preview-1',
         new AbortController().signal,
-        'project-bootstrap',
-        undefined,
+        defaultResource,
         {
           publish: false,
           carrier: fallback,
@@ -465,13 +459,12 @@ describe('one-shot Browser Host borrowed carrier boundary', () => {
       },
     } as never);
     try {
-      const result = await runBrowserPreviewHost(
+      const result = await runBrowserResourcePreviewHost(
         root,
         { presentation: 'hidden', viewport: { width: 640, height: 360 }, frames: 1 } as never,
         snapshot,
         'preview-resource-1',
         new AbortController().signal,
-        'resource-bootstrap',
         { kind: 'mesh', guid: 'mesh-1', size: 64 },
         { publish: false },
       );
@@ -520,13 +513,12 @@ describe('one-shot Browser Host borrowed carrier boundary', () => {
       },
     }));
     try {
-      const result = await runBrowserPreviewHost(
+      const result = await runBrowserResourcePreviewHost(
         root,
         recipe,
         snapshot,
         'preview-skin-1',
         new AbortController().signal,
-        'resource-bootstrap',
         { kind: 'material', guid: 'material-skin-1', size: 64 },
         { publish: false },
       );
@@ -558,13 +550,12 @@ describe('one-shot Browser Host borrowed carrier boundary', () => {
       },
     );
     try {
-      const result = await runBrowserPreviewHost(
+      const result = await runBrowserResourcePreviewHost(
         root,
         recipe,
         snapshot,
         'preview-skin-mixed-1',
         new AbortController().signal,
-        'resource-bootstrap',
         { kind: 'material', guid: 'material-skin-mixed-1', size: 64 },
         { publish: false },
       );
@@ -623,14 +614,13 @@ describe('one-shot Browser Host borrowed carrier boundary', () => {
         }) as never,
     );
     try {
-      const result = await runBrowserPreviewHost(
+      const result = await runBrowserResourcePreviewHost(
         root,
         recipe,
         snapshot,
         'preview-frame-1',
         new AbortController().signal,
-        'project-bootstrap',
-        undefined,
+        defaultResource,
         {
           publish: false,
           carrier: fixtures.adapter,

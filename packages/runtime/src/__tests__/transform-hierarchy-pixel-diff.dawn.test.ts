@@ -25,7 +25,7 @@ import { World } from '@forgeax/engine-ecs';
 import { Camera, DirectionalLight, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { ChildOf, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 
 const WIDTH = 256;
 const HEIGHT = 256;
@@ -136,15 +136,14 @@ describe('feat-20260531 M3 w13: AC-08 parent moves -> child follows (dawn)', () 
       removeEventListener() {},
     } as unknown as HTMLCanvasElement;
 
-    let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+    let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
-      host = await constructRuntimeRendererHost(
-        mockCanvas,
-        {},
-        {
+      host = await createKernelCompatRenderer(mockCanvas, {
+        outputFormat: 'rgba8unorm',
+        bundler: {
           shaderManifestUrl: ENGINE_MANIFEST_URL,
         },
-      );
+      });
     } finally {
       globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
     }

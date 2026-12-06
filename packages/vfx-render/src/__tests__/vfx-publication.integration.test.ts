@@ -14,7 +14,14 @@ import {
 import { serializeCookedMaterialRecord } from '@forgeax/engine-pack';
 import { MeshFilter } from '@forgeax/engine-render';
 import { ShaderRegistry } from '@forgeax/engine-shader';
-import type { MaterialAsset, MeshAsset } from '@forgeax/engine-types';
+import {
+  type Asset,
+  AssetError,
+  err,
+  type MaterialAsset,
+  type MeshAsset,
+  ok,
+} from '@forgeax/engine-types';
 import {
   ParticleEffectPlayer,
   particleEffectContribution,
@@ -31,17 +38,21 @@ import { prepareRuntimeMaterialTemplate } from '../../../assets-runtime/src/__te
 import { publishRuntimeAssets } from '../../../assets-runtime/src/__tests__/fixtures/runtime-publication';
 import { materialContribution } from '../../../render/src/assets/asset-decoders';
 import { renderMaterialContext } from '../../../render/src/extract/material-context';
-import { isOwnedRenderFeatureProgramData } from '../../../render/src/features/prepared-gpu-work';
+import {
+  isOwnedRenderFeatureProgramData,
+  ownRenderFeatureProgramData,
+} from '../../../render/src/features/prepared-gpu-work';
 import { Materials } from '../../../render/src/materials';
+import { prepareAssetPatch } from '../../../render/src/publication/asset-patch';
 import type { RenderPublication } from '../../../render/src/publication/contract';
 import { createRenderPublisher } from '../../../render/src/publication/publisher';
-import { RenderPublicationReceiver } from '../../../render/src/publication/receiver';
 import {
+  decodeRenderPublication,
   encodeRenderPublication,
+  type RenderPublicationMessage,
   renderPublicationAssetTransfers,
   renderPublicationTransfers,
 } from '../../../render/src/publication/record';
-import type { RenderResourceScope } from '../../../render/src/publication/resource-scope';
 import { prepareShaderProgramCompiler } from '../../../shader-compiler/src/program';
 import { cookedEffectFixture } from '../../../vfx/src/__tests__/cooked-effect-fixture';
 import {
@@ -457,7 +468,7 @@ it.each([
     { backendKind: 'webgpu', storageBuffer: true } as never,
     [source.feature],
   );
-  const receiver = new RenderPublicationReceiver(identity);
+  const receiver = publishedVfxInputs();
   try {
     world.update(1 / 60).unwrap();
     for (let iteration = 0; iteration < 2; iteration++) {
@@ -466,7 +477,7 @@ it.each([
         transfer: renderPublicationTransfers(candidate.message),
       });
       candidate.accept();
-      const accepted = receiver.accept(packet).unwrap();
+      const accepted = receiver.accept(packet);
       const frame = required(
         accepted.packet.features.find((feature) => feature.identity === consumer.identity),
       ).data as Parameters<typeof consumer.plan>[0];
@@ -646,14 +657,14 @@ it('publishes immutable VFX definitions once and keeps them out of frame feature
     undefined,
     [feature],
   );
-  const receiver = new RenderPublicationReceiver(identity);
+  const receiver = publishedVfxInputs();
   const seal = () => {
     const candidate = publisher.prepare(0).unwrap();
     const packet = structuredClone(candidate.message, {
       transfer: renderPublicationTransfers(candidate.message),
     });
     candidate.accept();
-    return receiver.accept(packet).unwrap().packet;
+    return receiver.accept(packet).packet;
   };
   try {
     world.update(1 / 60).unwrap();
@@ -709,8 +720,8 @@ async function publicationFixture(effectAsset = effect) {
 
   const identity = { source: 'vfx-exact-effect', epoch: 1 };
   const publisher = createRenderPublisher(world, assets, identity, undefined, [source]);
-  const receiver = new RenderPublicationReceiver(identity);
-  let resources: RenderResourceScope | undefined;
+  const receiver = publishedVfxInputs();
+  let resources: ReturnType<typeof publishedVfxInputs>['resources'] | undefined;
   type Frame = Parameters<typeof consumer.plan>[0];
   const data = (packet: RenderPublication) =>
     required(packet.features.find((feature) => feature.identity === consumer.identity))
@@ -721,7 +732,7 @@ async function publicationFixture(effectAsset = effect) {
       transfer: renderPublicationTransfers(candidate.message),
     });
     candidate.accept();
-    const accepted = receiver.accept(packet).unwrap();
+    const accepted = receiver.accept(packet);
     resources = accepted.resources;
     return accepted.packet;
   };
@@ -786,7 +797,6 @@ async function publicationFixture(effectAsset = effect) {
     source,
     consumer,
     publisher,
-    receiver,
     get resources() {
       return required(resources);
     },
@@ -796,6 +806,88 @@ async function publicationFixture(effectAsset = effect) {
     submit,
     replace,
     close,
+  };
+}
+
+// Supply VFX's asset resolver from the Worker's decoded publication rows. The
+// tests exercise feature planning, including exact queued versions, independently
+// of the renderer's native mesh/target admission.
+function publishedVfxInputs(assets?: AssetRegistry) {
+  let metadata: RenderPublication['metadata'] | undefined;
+  const current = new Map<number, RenderPublication['assets'][number]>();
+  const fixed = new Map<string, Asset>();
+  const versionKey = (handle: number, revision: number) => JSON.stringify([handle, revision]);
+  const own = (value: Asset): Asset =>
+    value.kind === 'particle-effect' ? (ownRenderFeatureProgramData(value) as Asset) : value;
+  const resources = {
+    resolveAsset<T extends Asset>(handle: number, revision?: number) {
+      const row = current.get(handle);
+      const value =
+        revision === undefined
+          ? row?.value
+          : (fixed.get(versionKey(handle, revision)) ??
+            (row?.revision === revision ? row.value : undefined));
+      return value === undefined
+        ? err(
+            new AssetError({
+              code: 'asset-reference-invalid',
+              expected: 'published VFX input',
+              hint: 'publish its asset revision before planning',
+            }),
+          )
+        : ok(value as T);
+    },
+    resolveMaterialTemplate(handle: number, revision: number) {
+      const row = current.get(handle);
+      if (
+        row?.revision !== revision ||
+        row.value.kind !== 'material' ||
+        row.materialProjection?.sourceTemplate === undefined
+      )
+        return undefined;
+      return { asset: row.value, projection: row.materialProjection };
+    },
+    lookupAsset<T extends Asset>(guid: string): T | undefined {
+      return [...current.values()].find((row) => row.guid === guid)?.value as T | undefined;
+    },
+  };
+  return {
+    resources,
+    accept(message: RenderPublicationMessage) {
+      const packet = decodeRenderPublication(message, metadata).unwrap();
+      metadata = packet.metadata;
+      for (const handle of packet.retiredAssets) current.delete(handle);
+      for (const row of packet.assets) {
+        const { materialProjection, ...asset } = row;
+        const projection =
+          materialProjection === undefined
+            ? current.get(row.materialProjectionSource ?? row.handle)?.materialProjection
+            : (materialProjection ?? undefined);
+        if (materialProjection?.sourceTemplate !== undefined)
+          assets?.bindReceivedMaterialTemplate(materialProjection);
+        current.set(row.handle, {
+          ...asset,
+          ...(projection === undefined ? {} : { materialProjection: projection }),
+          value: own(row.value),
+        });
+      }
+      for (const patch of packet.assetPatches) {
+        const row = required(current.get(patch.handle));
+        const staged = prepareAssetPatch(row.value, patch, true);
+        staged.commit();
+        current.set(row.handle, { ...row, revision: patch.revision, value: staged.value });
+      }
+      for (const row of packet.retiredAssetVersions ?? [])
+        fixed.delete(versionKey(row.handle, row.revision));
+      for (const row of packet.assetVersions ?? [])
+        if (row.value !== undefined)
+          fixed.set(versionKey(row.handle, row.revision), own(row.value));
+      return { packet, resources };
+    },
+    dispose() {
+      current.clear();
+      fixed.clear();
+    },
   };
 }
 
@@ -821,37 +913,6 @@ it.each([
     const before = runtimeAssets(f.assets).version(f.handle).unwrap();
     expect(f.assets.update(f.handle, { customData } as never).ok).toBe(false);
     expect(runtimeAssets(f.assets).version(f.handle).unwrap()).toBe(before);
-    expect(programSources(f.plan(first))).toEqual([required(effect.program.emitters[0]).wgsl]);
-  } finally {
-    await f.close();
-  }
-});
-
-it('preserves the accepted effect and revision when adopting a replacement throws', async () => {
-  const f = await publicationFixture();
-  try {
-    f.world.update(1 / 60).unwrap();
-    const first = f.seal();
-    const row = required(first.assetVersions?.find((row) => row.value.kind === 'particle-effect'));
-    const accepted = f.resources.resolveAsset(row.handle, row.revision).unwrap();
-    const failure = Error('program adoption getter failed');
-    const replacement = { ...row.value };
-    Object.defineProperty(replacement, 'program', {
-      enumerable: true,
-      get() {
-        throw failure;
-      },
-    });
-    const second: RenderPublication = {
-      ...first,
-      base: first.revision,
-      revision: first.revision + 1,
-      baseline: false,
-      assetVersions: [{ ...row, revision: row.revision + 1, value: replacement }],
-    };
-    expect(() => f.receiver.accept(encodeRenderPublication(second))).toThrow(failure);
-    expect(f.resources.revision).toBe(first.revision);
-    expect(f.resources.resolveAsset(row.handle, row.revision).unwrap()).toBe(accepted);
     expect(programSources(f.plan(first))).toEqual([required(effect.program.emitters[0]).wgsl]);
   } finally {
     await f.close();
@@ -1216,14 +1277,14 @@ it('re-publishes discarded definitions and seeds a replacement epoch from curren
     f.publisher.dispose();
     const identity = { source: 'vfx-exact-effect', epoch: 2 };
     const publisher = createRenderPublisher(f.world, f.assets, identity, undefined, [f.source]);
-    const receiver = new RenderPublicationReceiver(identity);
+    const receiver = publishedVfxInputs();
     try {
       const candidate = publisher.prepare(0).unwrap();
       const packet = structuredClone(candidate.message, {
         transfer: renderPublicationTransfers(candidate.message),
       });
       candidate.accept();
-      const accepted = receiver.accept(packet).unwrap();
+      const accepted = receiver.accept(packet);
       expect(accepted.packet.baseline).toBe(true);
       expect(
         accepted.packet.assetVersions?.some((row) => row.value.kind === 'particle-effect'),
@@ -1570,7 +1631,7 @@ async function meshPublicationFixture(
     undefined,
     limits,
   );
-  const receiver = new RenderPublicationReceiver(identity);
+  const receiver = publishedVfxInputs(receivingAssets);
   const consumer = gpuParticleRenderFeature({ camera: { read: () => camera } });
   const data = (packet: RenderPublication) =>
     required(packet.features.find((feature) => feature.identity === consumer.identity))
@@ -1585,7 +1646,7 @@ async function meshPublicationFixture(
       ],
     });
     candidate.accept();
-    const accepted = receiver.accept(packet, receivingAssets).unwrap();
+    const accepted = receiver.accept(packet);
     const view = accepted.packet;
     const planned = consumer
       .plan(
@@ -1594,12 +1655,10 @@ async function meshPublicationFixture(
           targets: [{ name: 'color', kind: 'color', format: 'rgba8unorm', sampleCount: 1 }],
           resolveAsset: (assetHandle, revision) =>
             accepted.resources.resolveAsset(assetHandle, revision),
+          resolveMaterialTemplate: accepted.resources.resolveMaterialTemplate,
           ...(materialBindings
             ? { materialShaderBindingContract: () => ({ bindings: 'render-material' as const }) }
             : {}),
-          ...(accepted.resources.resolveMaterialTemplate === undefined
-            ? {}
-            : { resolveMaterialTemplate: accepted.resources.resolveMaterialTemplate }),
           caps,
           ...renderMaterialContext(caps, limits),
           frame: { frameNumber: packet.revision },
@@ -1677,7 +1736,7 @@ it('plans a source-template particle pass from the receiver asset after Worker c
     f.world.update(1 / 60).unwrap();
     const next = f.publish();
     expect(materialColor(next.planned)).toEqual(color);
-    expect(next.resources.resolveMaterialTemplate?.(f.materialHandle, version)).toBeUndefined();
+    expect(next.resources.resolveMaterialTemplate(f.materialHandle, version)).toBeUndefined();
     expect(
       planResources(next.planned).find((resource) => resource.kind === 'graphics-program')?.program
         .shader,
@@ -1960,14 +2019,14 @@ it('publishes fixed field textures once and keeps large samples out of steady ti
   const source = gpuParticleRenderFeature({ camera: { read: () => camera } });
   const identity = { source: 'fixed-field-wire', epoch: 1 };
   const publisher = createRenderPublisher(world, assets, identity, undefined, [source]);
-  const receiver = new RenderPublicationReceiver(identity);
+  const receiver = publishedVfxInputs();
   const publish = () => {
     const candidate = publisher.prepare(0).unwrap();
     const packet = structuredClone(candidate.message, {
       transfer: renderPublicationTransfers(candidate.message),
     });
     candidate.accept();
-    const accepted = receiver.accept(packet).unwrap();
+    const accepted = receiver.accept(packet);
     return { message: packet, packet: accepted.packet, accepted };
   };
   try {

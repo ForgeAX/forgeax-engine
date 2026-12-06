@@ -17,7 +17,7 @@
 // abstraction across rhi-webgpu / rhi-wgpu).
 
 import { describe, expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../../renderer-host';
+import { createKernelCompatRenderer } from '../../createKernelCompatRenderer';
 
 const WIDTH = 64;
 const HEIGHT = 64;
@@ -82,12 +82,15 @@ describe('bug-20260519 AC-02 dawn mirror: zero manifest -> ready state', () => {
       removeEventListener() {},
     } as unknown as HTMLCanvasElement;
 
-    let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+    let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
       // Explicit `shaderManifestUrl: undefined` opts into zero-entry mode.
       // ShaderRegistry returns empty entries without issuing any fetch;
       // Runtime host shader compilation is skipped entirely.
-      host = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: undefined });
+      host = await createKernelCompatRenderer(mockCanvas, {
+        outputFormat: 'rgba8unorm',
+        bundler: { shaderManifestUrl: undefined },
+      });
     } finally {
       globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
     }

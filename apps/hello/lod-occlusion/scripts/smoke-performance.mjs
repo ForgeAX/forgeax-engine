@@ -710,7 +710,7 @@ async function createBenchmarkFixture(exactBuild, shaderManifestUrl) {
   };
 
   const shim = await setupGpuShim({ width: 200, height: 150, rerunCmd: 'pnpm --filter @forgeax/hello-lod-occlusion bench:json' });
-  const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+  const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
   const { defaultAssetDecoderContributions } = await import('@forgeax/engine-runtime');
   const { AssetRegistry } = await import('@forgeax/engine-assets-runtime');
   const { createWorldContext, World } = await import('@forgeax/engine-ecs');
@@ -752,12 +752,10 @@ async function createBenchmarkFixture(exactBuild, shaderManifestUrl) {
       addEventListener() {},
       removeEventListener() {},
     };
-    const constructed = await constructRuntimeRendererHost(canvas,
-    rendererOptions,
-    {
+    const constructed = await createKernelCompatRenderer(canvas, { ...(rendererOptions), bundler: {
     shaderManifestUrl,
     build: exactBuild,
-    });
+    } });
   if (!constructed.ok) throw new Error(`renderer construction failed: ${constructed.error.code}`);
   const owner = constructed.value;
     owner.renderer.subscribe((event) => {

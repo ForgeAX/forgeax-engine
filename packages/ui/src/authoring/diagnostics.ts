@@ -29,11 +29,3 @@ export function sourceRange(source: string, start: number, end = start + 1): Imp
   }
   return { start: boundedStart, end: boundedEnd, line, column: boundedStart - lineStart + 1 };
 }
-
-export function serializeDiagnostics(diagnostics: readonly ImportDiagnostic[]): string {
-  return JSON.stringify(diagnostics, null, 2);
-}
-
-export function hasBlockingDiagnostics(diagnostics: readonly ImportDiagnostic[]): boolean {
-  return diagnostics.some((entry) => entry.severity === 'error');
-}

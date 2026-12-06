@@ -35,8 +35,31 @@ export function parseSmokeFrameBudget(value = SMOKE_MIN_FRAMES) {
   return Number(value);
 }
 
+// Curated 12-app PR Core 60-frame Dawn smoke subset covering every major engine
+// capability (triangle, glTF, skinning, FBX, custom shader, compressed textures,
+// bloom, TAA, physics, audio, CSM shadows, transmission/refraction).
+// Nightly runs the complete 71-app roster via --scope sharded.
+export const CORE_SMOKE_PACKAGES = new Set([
+  '@forgeax/hello-triangle',
+  '@forgeax/hello-gltf',
+  '@forgeax/hello-skin',
+  '@forgeax/hello-fbx-skin',
+  '@forgeax/hello-custom-shader',
+  '@forgeax/hello-compressed-texture',
+  '@forgeax/hello-bloom',
+  '@forgeax/hello-taa',
+  '@forgeax/hello-physics',
+  '@forgeax/hello-audio',
+  '@forgeax/app-learn-render-5-advanced-lighting-3-3-csm',
+  '@forgeax/app-learn-render-6-pbr-4-transmission-refraction',
+]);
+
 export function selectSmokeEntries(resolved, scope = 'sharded') {
   if (scope === 'sharded') return resolved.runnableGates ?? resolved.runnable;
+  if (scope === 'core') {
+    const gates = resolved.runnableGates ?? resolved.runnable;
+    return gates.filter((entry) => CORE_SMOKE_PACKAGES.has(entry.package));
+  }
   if (scope === 'full')
     return [...resolved.runnable, ...resolved.independent].filter(
       (entry) => entry.classification !== 'supplemental',
@@ -1185,6 +1208,41 @@ export async function runEntry({
   };
 }
 
+async function ensureShardAppBuilds(assigned, timeoutMs) {
+  const built = new Set();
+  for (const entry of assigned) {
+    if (built.has(entry.package)) continue;
+    built.add(entry.package);
+    const appDir = resolve(root, dirname(entry.path));
+    if (
+      existsSync(resolve(appDir, 'dist/pack-index.json')) ||
+      existsSync(resolve(appDir, 'dist/index.html'))
+    ) {
+      continue;
+    }
+    const pkgPath = resolve(root, entry.path);
+    if (!existsSync(pkgPath)) continue;
+    let pkg;
+    try {
+      pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+    } catch {
+      continue;
+    }
+    if (!pkg?.scripts?.build) continue;
+    const args = ['--filter', entry.package, 'build'];
+    process.stdout.write(`[dawn-roster] build ${entry.package}: pnpm ${args.join(' ')}\n`);
+    const result = await runBrowserCommand([...pnpmCommand(), ...args], {
+      cwd: root,
+      label: `build ${entry.package}`,
+      timeoutMs,
+      streamOutput: true,
+    });
+    if (result.exitCode !== 0 || result.timedOut) {
+      throw new Error(`Dawn smoke prerequisite build failed for ${entry.package}`);
+    }
+  }
+}
+
 export async function runShard({
   rosterPath = defaultRosterPath,
   reportPath = resolve(defaultReportsPath, 'shard.json'),
@@ -1208,6 +1266,7 @@ export async function runShard({
   const entries = selectSmokeEntries(resolved, scope);
   const assigned = partitionRunnableEntries(entries, { shardIndex, shardCount, scope });
   preflightRunEntries(assigned.filter((entry) => entry.oracle !== 'assertion'));
+  await ensureShardAppBuilds(assigned, timeoutMs);
   const results = [];
   for (const entry of assigned) {
     results.push(await runEntry({ entry, shardIndex, reportPath, timeoutMs, frames }));
@@ -1303,7 +1362,8 @@ export function parseCli(argv) {
       options.frames = parseSmokeFrameBudget(argv[++index]);
     } else if (arg === '--scope') {
       options.scope = argv[++index];
-      if (!['sharded', 'full'].includes(options.scope)) throw new Error('invalid smoke scope');
+      if (!['core', 'sharded', 'full'].includes(options.scope))
+        throw new Error('invalid smoke scope');
     } else if (arg === '--roots') {
       options.roots = [];
       while (argv[index + 1] !== undefined && !argv[index + 1].startsWith('--'))

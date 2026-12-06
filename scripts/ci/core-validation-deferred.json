@@ -1,114 +1,10 @@
 [
   {
-    "file": "apps/learn-render/1.getting-started/1.hello-window/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/1.getting-started/2.hello-triangle/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/1.getting-started/3.shaders/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
     "file": "apps/learn-render/1.getting-started/4.textures/src/__tests__/onerror-gate.browser.test.ts",
     "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
   },
   {
-    "file": "apps/learn-render/1.getting-started/5.transformations/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/1.getting-started/6.coordinate-systems/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/1.getting-started/7.camera/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/2.lighting/1.colors/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/2.lighting/2.basic-lighting/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/2.lighting/3.materials/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/2.lighting/4.lighting-maps/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/2.lighting/5.light-casters/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/2.lighting/6.multiple-lights/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/4.advanced-opengl/1.depth-testing/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/4.advanced-opengl/10.anti-aliasing-msaa/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/4.advanced-opengl/2.stencil-testing/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/4.advanced-opengl/3.blending/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/4.advanced-opengl/4.face-culling/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/4.advanced-opengl/5.framebuffers/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
     "file": "apps/learn-render/4.advanced-opengl/6.cubemaps/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/4.advanced-opengl/7.advanced-glsl-ubo/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/5.advanced-lighting/1.advanced-lighting/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/5.advanced-lighting/2.gamma-correction/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/5.advanced-lighting/3.1.shadow-mapping/3.full/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/5.advanced-lighting/3.2.point-shadows/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/5.advanced-lighting/3.3.csm/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/5.advanced-lighting/4.normal-mapping/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/5.advanced-lighting/5.parallax-mapping/src/__tests__/onerror-gate.browser.test.ts",
     "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
   },
   {
@@ -120,33 +16,8 @@
     "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
   },
   {
-    "file": "apps/learn-render/5.advanced-lighting/8.deferred-shading/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
     "file": "apps/learn-render/5.advanced-lighting/9.ssao/src/__tests__/onerror-gate.browser.test.ts",
     "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/6.pbr/2.ibl-irradiance/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/6.pbr/3.ibl-specular/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/6.pbr/4.render-target-reflection/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/6.pbr/4.transmission-refraction/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/6.pbr/4.render-target-reflection/src/__tests__/cube-camera.browser.test.ts",
-    "retained": "apps/hello/ssr/src/__tests__/cube-camera.browser.test.ts",
-    "reason": "The tutorial duplicates the hello SSR six-face orientation test verbatim. Daily Browser keeps that oracle, and full validation runs both copies."
   },
   {
     "file": "packages/runtime/src/__tests__/barrel-distortion-output.dawn.test.ts",
@@ -175,8 +46,7 @@
   },
   {
     "file": "packages/runtime/src/__tests__/display-p3.dawn.test.ts",
-    "reason": "Daily Browser retains the corresponding real GPU owner; full validation adds native Dawn.",
-    "retained": "packages/runtime/src/__tests__/display-p3.browser.test.ts"
+    "reason": "Daily Browser retains the corresponding real GPU owner; full validation adds native Dawn."
   },
   {
     "file": "packages/runtime/src/__tests__/external-texture.dawn.test.ts",
@@ -185,13 +55,11 @@
   },
   {
     "file": "packages/runtime/src/__tests__/forward-contact-shadow.dawn.test.ts",
-    "reason": "Daily Browser retains the corresponding real GPU owner; full validation adds native Dawn.",
-    "retained": "packages/runtime/src/__tests__/forward-contact-shadow.browser.test.ts"
+    "reason": "Daily Browser retains the corresponding real GPU owner; full validation adds native Dawn."
   },
   {
     "file": "packages/runtime/src/__tests__/forward-decals.dawn.test.ts",
-    "reason": "Daily Browser retains the corresponding real GPU owner; full validation adds native Dawn.",
-    "retained": "packages/runtime/src/__tests__/forward-decals.browser.test.ts"
+    "reason": "Daily Browser retains the corresponding real GPU owner; full validation adds native Dawn."
   },
   {
     "file": "packages/runtime/src/__tests__/ies-local-lights-performance.dawn.test.ts",
@@ -210,8 +78,7 @@
   },
   {
     "file": "packages/runtime/src/__tests__/morph-surface.dawn.test.ts",
-    "reason": "Daily Browser retains the corresponding real GPU owner; full validation adds native Dawn.",
-    "retained": "packages/runtime/src/__tests__/morph-surface.browser.test.ts"
+    "reason": "Daily Browser retains the corresponding real GPU owner; full validation adds native Dawn."
   },
   {
     "file": "packages/runtime/src/__tests__/multi-camera-vfx.dawn.test.ts",
@@ -220,8 +87,7 @@
   },
   {
     "file": "packages/runtime/src/__tests__/physical-sky-ibl.dawn.test.ts",
-    "reason": "Daily Browser retains the corresponding real GPU owner; full validation adds native Dawn.",
-    "retained": "packages/runtime/src/__tests__/physical-sky-ibl.browser.test.ts"
+    "reason": "Daily Browser retains the corresponding real GPU owner; full validation adds native Dawn."
   },
   {
     "file": "packages/runtime/src/__tests__/point-light-shadow.dawn.test.ts",
@@ -244,14 +110,13 @@
     "retained": "packages/runtime/src/__tests__/surface-standard-pipeline.browser.test.ts"
   },
   {
-    "file": "packages/runtime/src/__tests__/tsr-renderer.dawn.test.ts",
-    "reason": "Daily Browser retains the corresponding real GPU owner; full validation adds native Dawn.",
-    "retained": "packages/runtime/src/__tests__/tsr-renderer.browser.test.ts"
+    "file": "packages/runtime/src/__tests__/tsr-renderer.browser.test.ts",
+    "reason": "Daily Dawn retains the native TSR real-GPU owner; full Nightly validation adds Chromium WebGPU.",
+    "retained": "packages/runtime/src/__tests__/tsr-renderer.dawn.test.ts"
   },
   {
     "file": "packages/runtime/src/__tests__/unlit-ao.dawn.test.ts",
-    "reason": "Daily Browser retains the corresponding real GPU owner; full validation adds native Dawn.",
-    "retained": "packages/runtime/src/__tests__/unlit-ao.browser.test.ts"
+    "reason": "Daily Browser retains the corresponding real GPU owner; full validation adds native Dawn."
   },
   {
     "file": "packages/three/src/__tests__/shadow-alpha.browser.test.ts",
@@ -292,11 +157,6 @@
   {
     "file": "packages/three/src/__tests__/environment-response.browser.test.ts",
     "reason": "Full Three reference comparison; daily retains bridge render, texture, directional-shadow and runtime material/shadow owners."
-  },
-  {
-    "file": "packages/three/src/__tests__/node-inputs.browser.test.ts",
-    "reason": "Expanded r187 pixel comparison. Daily Browser retains bound and material references, node instance inputs and node family pixels. The Dawn suites cover the same input fixtures.",
-    "retained": "packages/three/src/__tests__/bound-reference-inputs.browser.test.ts"
   },
   {
     "file": "packages/three/src/__tests__/transmission-output.browser.test.ts",
@@ -732,7 +592,7 @@
   {
     "file": "packages/runtime/src/__tests__/renderer-radiance-cache.dawn.test.ts",
     "reason": "The Native Ray Query foundation owner runs the complete Radiance Cache reference, energy and negative RHI replay checks. The full Dawn profile retains the software fallback journey.",
-    "retained": "packages/runtime/src/__tests__/renderer-reflections.dawn.test.ts"
+    "retained": "packages/runtime/src/__tests__/renderer-probe-global.dawn.test.ts"
   },
   {
     "file": "packages/runtime/src/__tests__/renderer-reflection-denoise.dawn.test.ts",
@@ -804,26 +664,6 @@
     "retained": "packages/runtime/src/__tests__/cube-plane-shadow-contact.browser.test.ts"
   },
   {
-    "file": "packages/three/src/__tests__/bound-reference-inputs.dawn.test.ts",
-    "reason": "Browser exercises the same bound reference edits, rejection and recovery with a separate r187 pixel reference.",
-    "retained": "packages/three/src/__tests__/bound-reference-inputs.browser.test.ts"
-  },
-  {
-    "file": "packages/three/src/__tests__/material-reference-inputs.dawn.test.ts",
-    "reason": "Browser exercises all material reference modes and boundary recovery, with exact replay retained for basic and physical modes.",
-    "retained": "packages/three/src/__tests__/material-reference-inputs.browser.test.ts"
-  },
-  {
-    "file": "packages/three/src/__tests__/node-family.dawn.test.ts",
-    "reason": "Browser renders each of the same node families and checks their edits against the independent r187 renderer.",
-    "retained": "packages/three/src/__tests__/node-family.browser.test.ts"
-  },
-  {
-    "file": "packages/three/src/__tests__/node-material-instance.dawn.test.ts",
-    "reason": "Browser exercises each shared material instance and edit, including invalid boundaries and recovery.",
-    "retained": "packages/three/src/__tests__/node-material-instance.browser.test.ts"
-  },
-  {
     "file": "packages/three/src/__tests__/scene-format-addons-render.dawn.test.ts",
     "reason": "Browser runs the same legacy scene, static batching and animation journeys with an independent display comparison.",
     "retained": "packages/three/src/__tests__/scene-format-addons-render.browser.test.ts"
@@ -832,5 +672,2836 @@
     "file": "packages/three/src/__tests__/point-colors.dawn.test.ts",
     "reason": "Browser exercises each point color mode and checks mapped additive sprites against the r187 raster size.",
     "retained": "packages/three/src/__tests__/point-colors.browser.test.ts"
+  },
+  {
+    "file": "apps/modeling-show/__tests__/show.dawn.test.ts",
+    "reason": "Heavy modeling showcase capture runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/texture.browser.test.ts",
+    "reason": "Covered by texture.dawn.test.ts in PR Dawn; full Browser retained in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/render.browser.test.ts",
+    "reason": "Covered by render.dawn.test.ts in PR Dawn; full Browser retained in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/shadow-directional.browser.test.ts",
+    "reason": "Heavy multi-minute shadow sweep covered by Dawn shadow gates; retained in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/hooked-material.browser.test.ts",
+    "reason": "Covered by hooked-material.dawn.test.ts in PR Dawn; retained in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/interop.browser.test.ts",
+    "reason": "Covered by interop.dawn.test.ts in PR Dawn; retained in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-world-physical.browser.test.ts",
+    "reason": "Covered by lighting-channels.dawn.test.ts in PR Dawn; retained in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/curved-shadow-receiver.browser.test.ts",
+    "reason": "Covered by curved-shadow-receiver.dawn.test.ts in PR Dawn; retained in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/ies-local-lights.browser.test.ts",
+    "reason": "Covered by PR Dawn local-light suites; retained in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/point-light-decay.browser.test.ts",
+    "reason": "Covered by PR Dawn point-light suites; retained in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/cube-plane-shadow-contact.browser.test.ts",
+    "reason": "Covered by cube-plane-shadow-contact.dawn.test.ts in PR Dawn; retained in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/volumetric-fog-world-time.browser.test.ts",
+    "reason": "Heavy volumetric fog rendering sweep; retained in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/surface-standard-pipeline.browser.test.ts",
+    "reason": "Covered by surface-standard-pipeline.dawn.test.ts in PR Dawn; retained in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/subsurface.browser.test.ts",
+    "reason": "Covered by subsurface.dawn.test.ts in PR Dawn; retained in Nightly."
+  },
+  {
+    "file": "packages/app/__tests__/subsurface.browser.test.ts",
+    "reason": "Heavy subsurface App sweep; retained in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lod-transition.browser.test.ts",
+    "reason": "Covered by lod-transition.dawn.test.ts in PR Dawn; retained in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/multi-camera-vfx.browser.test.ts",
+    "reason": "Covered by multi-camera-vfx.dawn.test.ts in PR Dawn; retained in Nightly."
+  },
+  {
+    "file": "apps/parity/color-lighting/cases/direct-light/__tests__/direct-light.browser.test.ts",
+    "reason": "Covered by direct-light.dawn.test.ts in PR Dawn; retained in Nightly."
+  },
+  {
+    "file": "apps/parity/color-lighting/cases/ibl/__tests__/ibl.browser.test.ts",
+    "reason": "Covered by ibl.dawn.test.ts in PR Dawn; retained in Nightly."
+  },
+  {
+    "file": "packages/modeling/examples/mech-gt/__tests__/s6c.case.dawn.test.ts",
+    "reason": "Heavy modeling example capture belongs to modeling submodule CI and Nightly."
+  },
+  {
+    "file": "packages/modeling/examples/mech-gt/__tests__/s6.case.dawn.test.ts",
+    "reason": "Heavy modeling example capture belongs to modeling submodule CI and Nightly."
+  },
+  {
+    "file": "packages/modeling/src/__tests__/bake-atoms.dawn.test.ts",
+    "reason": "Full 1024-square bake correspondence belongs to modeling submodule CI and Nightly."
+  },
+  {
+    "file": "apps/parity/color-lighting/cases/extended-lighting/__tests__/probe.browser.test.ts",
+    "reason": "Covered by PR Dawn color-lighting parity suite; full Browser parity runs in Nightly."
+  },
+  {
+    "file": "apps/parity/color-lighting/cases/extended-lighting/__tests__/recovery.browser.test.ts",
+    "reason": "Covered by PR Dawn color-lighting parity suite; full Browser parity runs in Nightly."
+  },
+  {
+    "file": "apps/parity/color-lighting/cases/extended-lighting/__tests__/rect-area.browser.test.ts",
+    "reason": "Covered by PR Dawn color-lighting parity suite; full Browser parity runs in Nightly."
+  },
+  {
+    "file": "apps/parity/color-lighting/cases/extended-lighting/__tests__/spot-modifiers.browser.test.ts",
+    "reason": "Covered by PR Dawn color-lighting parity suite; full Browser parity runs in Nightly."
+  },
+  {
+    "file": "apps/parity/color-lighting/cases/material-alpha/__tests__/alpha.browser.test.ts",
+    "reason": "Covered by PR Dawn color-lighting parity suite; full Browser parity runs in Nightly."
+  },
+  {
+    "file": "apps/parity/color-lighting/src/visual/__tests__/vertex-color-forgeax.browser.test.ts",
+    "reason": "Covered by PR Dawn color-lighting parity suite; full Browser parity runs in Nightly."
+  },
+  {
+    "file": "apps/parity/color-lighting/src/visual/__tests__/vertex-color-three.browser.test.ts",
+    "reason": "Covered by PR Dawn color-lighting parity suite; full Browser parity runs in Nightly."
+  },
+  {
+    "file": "apps/parity/color-lighting/src/visual/__tests__/vertex-color-visual.browser.test.ts",
+    "reason": "Covered by PR Dawn color-lighting parity suite; full Browser parity runs in Nightly."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/material-publication.browser.test.ts",
+    "reason": "Raytracing pipelines are covered by PR Dawn; full Browser raytracing runs in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-publication-rigid-forward.browser.test.ts",
+    "reason": "Representative lighting-channels-views-world + lifecycle run in PR Browser; Dawn covers full matrix; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-world-instances.browser.test.ts",
+    "reason": "Representative lighting-channels-views-world + lifecycle run in PR Browser; Dawn covers full matrix; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-world-rigid-deferred.browser.test.ts",
+    "reason": "Representative lighting-channels-views-world + lifecycle run in PR Browser; Dawn covers full matrix; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-world-sections.browser.test.ts",
+    "reason": "Representative lighting-channels-views-world + lifecycle run in PR Browser; Dawn covers full matrix; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-world-skin-forward.browser.test.ts",
+    "reason": "Representative lighting-channels-views-world + lifecycle run in PR Browser; Dawn covers full matrix; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-world-transparent.browser.test.ts",
+    "reason": "Representative lighting-channels-views-world + lifecycle run in PR Browser; Dawn covers full matrix; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/shadow-contact-centimeter-1024.browser.test.ts",
+    "reason": "shadow-contact-webgl2-column runs in PR Browser; remaining shadow-contact permutations run in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/shadow-contact-centimeter-2048.browser.test.ts",
+    "reason": "shadow-contact-webgl2-column runs in PR Browser; remaining shadow-contact permutations run in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/shadow-contact-column.browser.test.ts",
+    "reason": "shadow-contact-webgl2-column runs in PR Browser; remaining shadow-contact permutations run in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/shadow-contact-webgl2-centimeter.browser.test.ts",
+    "reason": "shadow-contact-webgl2-column runs in PR Browser; remaining shadow-contact permutations run in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/solar-atmosphere-calibration.browser.test.ts",
+    "reason": "atmosphere-full-webgl2 runs in PR Browser; WebGPU atmosphere permutations run in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/solar-atmosphere-fog-time.browser.test.ts",
+    "reason": "atmosphere-full-webgl2 runs in PR Browser; WebGPU atmosphere permutations run in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/solar-atmosphere-mesh-occlusion.browser.test.ts",
+    "reason": "atmosphere-full-webgl2 runs in PR Browser; WebGPU atmosphere permutations run in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/solar-atmosphere-transparent-deferred.browser.test.ts",
+    "reason": "atmosphere-full-webgl2 runs in PR Browser; WebGPU atmosphere permutations run in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/solar-atmosphere-transparent-forward.browser.test.ts",
+    "reason": "atmosphere-full-webgl2 runs in PR Browser; WebGPU atmosphere permutations run in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/addon-passes.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/anisotropy.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/authoring-addons-render.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/bound-reference-inputs.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/cpu-addons-render.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/data-addons-render.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/eager-texture.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/features-1.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/features-2.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/features-3.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/material-reference-inputs.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/node-family.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/node-material-instance.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/node-materials.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/opaque-order.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/point-colors.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/procedural-addons-render.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/renderer-target-state.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/scene-format-addons-render.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/shader-material.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/shader-pass.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/surface-expression-roughness.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/surface-expression-unlit.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/surface-expression.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/target-mips.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/target-surface.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/path-tracer.dawn.test.ts",
+    "reason": "Offline software path tracer sweep belongs to Nightly full Dawn validation; core GI raytracing stays in PR."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/default-gbuffer-gi.dawn.test.ts",
+    "reason": "Heavy multi-pass GBuffer GI settling journey runs in Nightly full Dawn; core GBuffer and GI groups stay in PR."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/renderer-baked-field.dawn.test.ts",
+    "reason": "Heavy baked irradiance field capture belongs to Nightly full Dawn; core irradiance visibility and filters stay in PR."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/irradiance-bake.dawn.test.ts",
+    "reason": "Heavy offline irradiance bake sweep belongs to Nightly full Dawn; core irradiance visibility and filters stay in PR."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/renderer-probe-placement.dawn.test.ts",
+    "reason": "Extended GI probe placement sweep belongs to Nightly full Dawn; renderer-probe-global and renderer-reflections stay in PR."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/path-buffer.dawn.test.ts",
+    "reason": "Extended raytracing path-buffer sweep belongs to Nightly full Dawn; global-sdf-gpu-rays and raster-source stay in PR."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/diffuse-gi.dawn.test.ts",
+    "reason": "Extended diffuse GI software raytracing sweep belongs to Nightly full Dawn; core GI owners stay in PR."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/shadow-fields-observable.dawn.test.ts",
+    "reason": "Heavy shadow-fields multi-scene sweep belongs to Nightly full Dawn; CSM and standard shadow gates stay in PR."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/alpha-hash.dawn.test.ts",
+    "reason": "Heavy alpha-hash capture/replay sweep belongs to Nightly full Dawn; material-alpha stays in PR."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/screen-probe-reconstruction.dawn.test.ts",
+    "reason": "Heavy screen-probe reconstruction sweep belongs to Nightly full Dawn; screen-probe history, support, and interpolation stay in PR."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/renderer-diffuse.dawn.test.ts",
+    "reason": "Heavy diffuse renderer GI sweep belongs to Nightly full Dawn; renderer-probe-global and renderer-reflections stay in PR."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/ssr-held-edge.dawn.test.ts",
+    "reason": "Extended SSR edge-retention capture belongs to Nightly full Dawn; hello-ssr smoke and cube-camera stay in PR."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/standard-planar-reflection.dawn.test.ts",
+    "reason": "Secondary planar reflection sweep belongs to Nightly full Dawn; planar-reflection.dawn.test.ts stays in PR."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/cooked-transmission-low-limit.dawn.test.ts",
+    "reason": "Low-limit cooked transmission permutation belongs to Nightly full Dawn; three transmission smoke gates stay in PR."
+  },
+  {
+    "file": "packages/devkit/src/tools/__tests__/model-surface-views.dawn.test.ts",
+    "reason": "Heavy multi-view DevKit modeling capture belongs to Nightly full Dawn; View integration and capture smoke stay in PR."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/water-mesh-visibility.browser.test.ts",
+    "reason": "Heavy nine-case WebGPU water visibility sweep belongs to Nightly full Browser validation."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/vfx-mesh-lighting-publication.browser.test.ts",
+    "reason": "Secondary VFX mesh lighting publication permutation belongs to Nightly; vfx-mesh-lighting.browser.test.ts stays in PR."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/weapon-spirit-material.browser.test.ts",
+    "reason": "Showcase-specific custom material browser sweep belongs to Nightly full Browser validation."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/wave1-shadow-diagnostic.browser.test.ts",
+    "reason": "Diagnostic multi-scene shadow sweep belongs to Nightly; core Dawn and WebGL2 shadow owners stay in PR."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/standard-parallax.browser.test.ts",
+    "reason": "WebGPU parallax browser sweep belongs to Nightly; core standard material and PBR owners stay in PR."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/standard-gbuffer-replay.browser.test.ts",
+    "reason": "WebGPU GBuffer replay sweep belongs to Nightly; PR Dawn covers deferred GBuffer parity and velocity."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/image-environment-presentation.browser.test.ts",
+    "reason": "Extended environment presentation sweep belongs to Nightly; physical-sky-ibl and ibl parity stay in PR."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/hidden-pipeline-preparation.browser.test.ts",
+    "reason": "Heavy hidden-pipeline preparation sweep belongs to Nightly full Browser validation."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/shared-mesh-shadow.browser.test.ts",
+    "reason": "Extended shared-mesh shadow browser sweep belongs to Nightly; PR Dawn and WebGL2 shadow owners stay in PR."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/generated-lod.browser.test.ts",
+    "reason": "Heavy exclusive generated-LOD browser sweep belongs to Nightly; gpu-lod-parity and instance-lod Dawn owners stay in PR."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-views-world.browser.test.ts",
+    "reason": "Redundant exclusive lighting-channels browser owner belongs to Nightly; lighting-channels-lifecycle and Dawn owner stay in PR."
+  },
+  {
+    "file": "packages/app/__tests__/lighting-channels.browser.test.ts",
+    "reason": "Redundant App lighting-channels browser sweep belongs to Nightly; lighting-channels-lifecycle and Dawn owner stay in PR."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/pixel-parity-capture.browser.test.ts",
+    "reason": "Exclusive dual-host parity capture belongs to Nightly full Browser validation."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/diffuse-transmission-output.browser.test.ts",
+    "reason": "Heavy diffuse transmission browser sweep belongs to Nightly; three transmission smoke gates stay in PR."
+  },
+  {
+    "file": "packages/picking/src/__tests__/morph-triangle.browser.test.ts",
+    "reason": "Heavy GPU morph triangle picking sweep belongs to Nightly; core picking and morph-surface owners stay in PR."
+  },
+  {
+    "file": "packages/render/src/__tests__/direct-output.dawn.test.ts",
+    "reason": "Heavy multi-variant tonemap and MSAA direct-output showcase diff belongs to Nightly full Dawn validation."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/renderer-reflections.dawn.test.ts",
+    "reason": "Heavy GI reflections sweep runs in Native Ray Query and Nightly full Dawn; core GI owners stay in PR."
+  },
+  {
+    "file": "packages/devkit/src/tools/__tests__/model-views.dawn.test.ts",
+    "reason": "Heavy multi-view DevKit modeling capture belongs to Nightly full Dawn; View integration and capture smoke stay in PR."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/submitted-textures.dawn.test.ts",
+    "reason": "Heavy raytracing submitted-textures sweep belongs to Nightly full Dawn; core GI and card lookup stay in PR."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/specular-aa.dawn.test.ts",
+    "reason": "Extended specular anti-aliasing Dawn sweep belongs to Nightly full Dawn; core PBR and standard pipeline stay in PR."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lens-flare.dawn.test.ts",
+    "reason": "Daily Browser retains the lens-flare real-GPU owner; full Nightly validation adds native Dawn.",
+    "retained": "packages/runtime/src/__tests__/lens-flare.browser.test.ts"
+  },
+  {
+    "file": "packages/runtime/src/__tests__/encoded-post-effects.dawn.test.ts",
+    "reason": "Daily Browser retains the encoded-post-effects real-GPU owner; full Nightly validation adds native Dawn.",
+    "retained": "packages/runtime/src/__tests__/encoded-post-effects.browser.test.ts"
+  },
+  {
+    "file": "packages/runtime/src/__tests__/depth-of-field-output.dawn.test.ts",
+    "reason": "Daily Browser retains the depth-of-field-output real-GPU owner; full Nightly validation adds native Dawn.",
+    "retained": "packages/runtime/src/__tests__/depth-of-field-output.browser.test.ts"
+  },
+  {
+    "file": "apps/learn-render/5.advanced-lighting/9.ssao/src/__tests__/room.browser.test.ts",
+    "reason": "Tutorial SSAO room sweep belongs to Nightly; Dawn smoke roster and core SSAO/GTAO owners stay in PR."
+  },
+  {
+    "file": "apps/learn-render/5.advanced-lighting/1.advanced-lighting/src/__tests__/lit-pixels.browser.test.ts",
+    "reason": "Tutorial lighting pixel sweep belongs to Nightly; core Dawn and Browser lighting owners stay in PR."
+  },
+  {
+    "file": "apps/hello/boss-lightning/src/__tests__/advanced-renderers.browser.test.ts",
+    "reason": "Demo VFX renderer permutation belongs to Nightly; boss-lightning SDF smoke and core VFX owners stay in PR."
+  },
+  {
+    "file": "apps/hello/boss-lightning/src/__tests__/data-interface.browser.test.ts",
+    "reason": "Demo VFX data-interface sweep belongs to Nightly; boss-lightning SDF smoke and core VFX owners stay in PR."
+  },
+  {
+    "file": "apps/hello/boss-lightning/src/__tests__/event-sub-emitter.browser.test.ts",
+    "reason": "Demo VFX sub-emitter sweep belongs to Nightly; boss-lightning SDF smoke and core VFX owners stay in PR."
+  },
+  {
+    "file": "apps/hello/boss-lightning/src/__tests__/stage-turbulence.browser.test.ts",
+    "reason": "Demo VFX turbulence sweep belongs to Nightly; boss-lightning SDF smoke and core VFX owners stay in PR."
+  },
+  {
+    "file": "apps/hello/room/src/__tests__/onerror-gate.browser.test.ts",
+    "reason": "Demo startup gate duplicates smoke-fleet Dawn roster coverage; full Browser validation retains it in Nightly."
+  },
+  {
+    "file": "apps/hello/ssr/src/__tests__/onerror-gate.browser.test.ts",
+    "reason": "Demo startup gate duplicates hello-ssr smoke in smoke-fleet and cube-camera/falsification browser owners."
+  },
+  {
+    "file": "apps/hello/taa/src/__tests__/taa-carrier.browser.test.ts",
+    "reason": "Demo TAA carrier check duplicates hello-taa smoke and browser smoke:falsify in smoke-fleet; retained in Nightly."
+  },
+  {
+    "file": "apps/hello/boss-lightning/src/__tests__/particle-pixels.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "apps/hello/shadow-opt-out/__tests__/shadow-opt-out.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "apps/learn-render/1.getting-started/4.textures/src/__tests__/textures-pixel.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "apps/learn-render/1.getting-started/7.camera/src/__tests__/camera-input.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "apps/learn-render/4.advanced-opengl/1.depth-testing/src/__tests__/depth-viz.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "apps/modeling-show/__tests__/mech-gt.record.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "apps/parity/color-lighting/cases/direct-light/__tests__/direct-light.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "apps/parity/color-lighting/cases/ibl/__tests__/ibl.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "apps/parity/color-lighting/src/visual/__tests__/auto-exposure-forgeax.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "apps/parity/color-lighting/src/visual/__tests__/auto-exposure-three-r184.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "apps/parity/color-lighting/src/visual/__tests__/vertex-color-forgeax.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "apps/parity/color-lighting/src/visual/__tests__/vertex-color-three.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "apps/water/r3-slw-reflection-underwater/src/__tests__/caustics-temporal.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "apps/water/r8-integration-acceptance/assets/__tests__/entry-attachment.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/app/src/__tests__/level-app-lifecycle.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/debug-draw/__tests__/pso.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/devkit/src/__tests__/rhi-debug-outputs.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/devkit/src/__tests__/rhi-debug-read.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/devkit/src/tools/__tests__/model-render.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/import/__tests__/mesh-lod-pack.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/modeling-kernel/src/__tests__/surface-mips.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/atmosphere-optics.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/atmosphere-quality.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/atmosphere-ray.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/atmosphere-transport.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/atmosphere-ue5.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/barrel-distortion.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/cloud-scene-depth-minmax.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/colorless-fragment-effects.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/controls-workflow.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/depth-pyramid-multisampled-seed.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/depth-pyramid-odd-reduction.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/depth-pyramid-sample.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/direct-dfg-scene-index.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/empty-transparency.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/feature-depth-input.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/feature-draw-visibility.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/feature-zero-workgroups.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/forward-raster-batching.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/forward-resolve-placement.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/glyph-geometry-versions.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/gpu-driven-pbr.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/gpu-input-preparation.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/gpu-pass-timing-copy.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/gpu-raster-input-preparation.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/gpu-scene-input-preparation.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/gpu-scene-material-capacity.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/gpu-scene-material-roots.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/gpu-task-header-residency.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/gpu-ui-lifecycle.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/gpu-ui-parity.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/gpu-view-creation.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/gpu-view-input-preparation.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/graph-texture-residency.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/gtao-graph.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/gtao-integral.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/ibl-multiscatter-furnace.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/ktx2-basis-gpu-consumer.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/level-initial-view.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/level-streaming-source.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/light-texture-resample.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/lod-projection.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/managed-basis-recovery.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/managed-basis-versions.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/managed-glyph.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/managed-material-layout.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/managed-material-runtime.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/managed-mesh-range.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/managed-mesh-structure.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/managed-shadow-cache.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/managed-terrain-basis-recovery.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/managed-terrain.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/managed-texture-range.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/managed-tilemap.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/material-bind-group-layout-owner.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/material-raster-demo.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/material-raster-state.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/material-readiness-projection.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/material-texture-coordinates.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/material-uniform-reuse.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/material-uniform-versions.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/material-vertex-texture.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/motion-blur-compute.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/msaa-depth-resolve.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/normal-fallback.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/planar-mip-passes.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/point-shadow-vogel.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/portable-kernel-expansion.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/post-process-depth.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/predepth-msaa.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/prepared-graphics-admission.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/prepared-raster-bundle.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/probe-blend-sparse-publication.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/probe-sh-load.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/diffuse-reconstruction.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/global-sdf-compose.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/global-sdf.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/irradiance-field-angular.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/irradiance-field-ray-directions.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/irradiance-field-relocation-consumer.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/irradiance-field-relocation-scale.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/irradiance-field-sampling.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/irradiance-field-segment.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/probe-card-support.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/probe-clipmap-world-key-negative.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/probe-clipmap-world-key.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/probe-placement.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/probe-rays.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/query.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/raster-source.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/scene-projection.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/screen-probe-card-sampling.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/screen-probe-order.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/screen-probe-radiance-history.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/screen-probe-ray-sequence.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/screen-probe-receiver-motion.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/screen-probe-scatter-area.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/screen-probe-support.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/sdf-cards.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/sdf-visibility.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/software-sdf-query.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/world-acceleration-support.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/world-bounds-index.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/world-card-bounds.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/reflection-pmrem-array.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/reflection-probe-box.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/reflection-probe-orientation.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/reverse-z-reconstruction.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/sampler-residency.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/scene-index-identity.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/scene-sdf.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/shadow-caster-uniforms.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/shadow-dirty-rect-prepare.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/shadow-dispatch-projection.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/shadow-index-format.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/shadow-partial-cache.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/shadow-static-flip.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/shadow-vogel.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/shared-input-boundaries.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/signature-token-work.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/skin-demand.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/skin-geometry.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/skin-inputs.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/skin-tasks.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/skin-view-demand.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/skylight-hemisphere.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/specular-environment-scale.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/ssao-surface.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/ssr-cube-silhouette.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/ssr-current-filter.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/ssr-full-resolution.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/ssr-history-filter.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/ssr-receiver-coverage.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/ssr-reflection-mip-reducer.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/ssr-roughness-mip.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/ssr-stable-lattice.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/ssr-wet-edge.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/standard-gbuffer.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/standard-independent-maps.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/standard-lean-inputs.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/standard-output-native-graph.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/standard-texture-specialization.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/static-mesh-vertex-streams.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/subsurface-half.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/taa-coverage-edge.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/taa-history-clipping.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/taa-neighborhood-equivalence.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/target-environment.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/terrain-layers.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/terrain/directional-receiver-bias.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/terrain/height-atlas.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/terrain/kernel.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/terrain/layers.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/terrain/receiver-normal.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/terrain/shadow-selector.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/texture-array-mips.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/texture-generations.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/three-render-behavior.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/tsr-drs-disocclusion-ghost.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/tsr-feedback.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/tsr-program.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/viewport-hit-proxy.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/water-msaa-surface-resolve.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/__tests__/white-balance.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/cloud/__tests__/cloud-analytic.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/cloud/__tests__/cloud-density-parity.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/cloud/__tests__/cloud-layer-framebuffer-y.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/cloud/__tests__/cloud-resolve.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/cloud/__tests__/cloud-wind-history.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/cloud/authoring/__tests__/cloud-uniform-lighting.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/cloud/lighting/__tests__/cloud-atmosphere-shadow.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/cloud/lighting/__tests__/cloud-lighting-work.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/cloud/lighting/__tests__/cloud-optics.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/cloud/lighting/__tests__/cloud-shadow.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/cloud/reconstruction/__tests__/cloud-aerial.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/cloud/reconstruction/__tests__/cloud-mode0-display.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/cloud/reconstruction/__tests__/cloud-mode0-probe.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/cloud/reconstruction/__tests__/cloud-reconstruction.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/debug-view/__tests__/viewport-output.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/features/__tests__/shared-graph-textures.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/kernel/__tests__/kernel-host-srp-stack.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/publication/__tests__/shadow-admission.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/record/__tests__/capture-cull.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/record/__tests__/cpu-physical-ranges.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/record/__tests__/main-pass-cpu-setup.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/record/__tests__/scene-bundle-retention.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/water/__tests__/fluid-contact-history.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/water/__tests__/fluid-normal.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/render/src/water/__tests__/fluid-shallow-surface.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/adaptive-drs.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/advanced-modeling.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/asset-registry-mesh-pack-payload.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/atmosphere-raster-ownership.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/barrel-distortion-display-picking.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/capsule-shadow.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/clipping-caps.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/contact-shadow.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/continuous-lines.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/dawn/sprite-nineslice-mesh-bind.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/dense-view-draw-parity.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/directional-mesh-changes.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/displacement-temporal.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/drs-coverage-depth.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/forward-directional-screen-shadow.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/forward-position-only-depth.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/generated-lod-performance.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/gpu-ui-rhi-debug.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/gpu-ui.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/gtao-default-plane.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/gtao-light-composition.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/ibl-furnace.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/incremental-lod-residency.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/instance-lod-scene-data.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/kernel-compat-renderer.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/kernel-renderer-cutover.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lens-effects.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/light-source-streak.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-character.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-performance.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-shadow.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/material-render-state-xray.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/morph-gpu-lane.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/multi-camera-vfx-enabled.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/multi-uv-8set.e2e.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/native-shader-labels.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/normal-bump.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/normal-scale.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/oit-capture.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/oit.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/ordered-ssr.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/outline.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/paged-2d.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/planar-reflection-fog.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/planar-reflection-glossy-stretch.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/planar-reflection.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/projected-deferred-shadow.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/propagate-transforms.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/raster-pipeline-audit.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/render-bundle.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/render-system-fold.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/renderer-screen-probe-barriers.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/reverse-z.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/rough-environment.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/row-material-batches.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/scene-material-capture-recovery.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/shadow-pcf-receiver-gradient.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/single-view-surface.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/skin-uniform-history.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/skylight-response.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/sprite-boot-variant-limit.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/standard-deferred-reflection-probes.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/standard-displacement.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/standard-gbuffer-surface-bindings.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/standard-shadow-mode.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/stereo.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/surface-cost-budget.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/taa-maturity-deformation.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/taa-maturity-drs.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/taa-maturity-hotspot.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/taa-maturity-load-step.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/taa-maturity-motion.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/taa-maturity-performance.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/taa-maturity-resources.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/taa-maturity-rhi.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/taa-maturity-surfaces.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/taa-maturity-texture.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/taa-maturity.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/taau-coverage-lod.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/translucent-fog-particles.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/translucent-fog.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/transparent-distance-sort-pixel.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/transparent-target-capture.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/tsr-quality.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/unlit-scene-index-parity.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/vertex-color-publication.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/visible-surface-replay.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader-compiler/src/material/__tests__/standard-static-shadow.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/deferred-reflection-arrays.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/diffuse-transmission-gbuffer.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/diffuse-transmission-lobe.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/direct-dfg-lut.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/directional-shadow-receiver.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/forward-vertex-fog.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/ibl-grazing-diffuse.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/ibl-prefilter.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/medium-skylight.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/motion-blur-neighbour.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/optical-interface.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/point-light-decay.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/projected-directional-shadow.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/punctual-specular-source.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/ssr-ray.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/ssr-shore-crossing.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/ssr-temporal-sampling.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/tsr-sources-compile.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/unlit-mode-evaluation.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/water-crest-compression.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/water-foam-power.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/water-gerstner-surface.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/water-info-valid-height.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/water-light-transport.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/water-optical-inputs.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/water-refraction-normal.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/water-residual-inputs.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/water-scene-depth-foam.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/water-shallow-deformation.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/water-shallow-foam.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/water-shallow-sampling.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/water-transition-bounds.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/water-transition-continuity.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/shader/src/__tests__/water-underwater-phase.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/three/src/__tests__/addon-passes.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/three/src/__tests__/anisotropy.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/three/src/__tests__/authoring-addons-render.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/three/src/__tests__/canvas-target.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/three/src/__tests__/cpu-addons-render.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/three/src/__tests__/data-addons-render.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/three/src/__tests__/direct-contract-matrix.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/three/src/__tests__/direct-kernel-tier1.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/three/src/__tests__/direct-kernel.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/three/src/__tests__/direct-tail-parity.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/three/src/__tests__/fog.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/three/src/__tests__/matcap-alpha.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/three/src/__tests__/premultiplied-output.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/three/src/__tests__/procedural-addons-render.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/three/src/__tests__/renderer-target-state.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/three/src/__tests__/target-formats.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/three/src/__tests__/target-mips.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/three/src/__tests__/unified-scene-source.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/three/src/__tests__/webgl-renderer.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "packages/water/src/caustics/__tests__/receiver-temporal.dawn.test.ts",
+    "reason": "Extended Dawn GPU matrix runs in Nightly full validation; PR retains curated core Dawn authority."
+  },
+  {
+    "file": "apps/hello/deep-agent-feedback/src/__tests__/pack-repeat-transform.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "apps/hello/entity-visibility/src/__tests__/visibility.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "apps/hello/fxaa/src/__tests__/dark-gradient.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "apps/hello/gltf/src/__tests__/load-by-guid.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "apps/hello/lod-occlusion/src/__tests__/lod-occlusion.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "apps/hello/ssr/src/__tests__/falsification.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "apps/hello/ssr/src/__tests__/paired-fallback.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "apps/hello/ssr/src/__tests__/reflection-probe.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "apps/parity/instancing-static/src/__tests__/instances.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "apps/tetris/src/__tests__/onerror-gate.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "apps/water/r7-advanced-shallow-bake-fft/src/__tests__/storage.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/animation/src/__tests__/animation-target-id.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/app/__tests__/configuration.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/app/__tests__/editor-assistance.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/app/__tests__/execution-bootstrap-url.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/app/__tests__/gamepad-feedback.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/app/__tests__/input-attach.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/app/__tests__/level-runtime-split.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/app/__tests__/render-worker-capture.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/app/__tests__/render-worker-contract.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/app/__tests__/render-worker-deformation.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/app/__tests__/render-worker-media.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/app/__tests__/render-worker-tiles.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/app/__tests__/runtime-mesh-two-renderers.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/app/__tests__/thin-wrapper.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/app/__tests__/worker-policy.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/app/src/__tests__/browser-frame-signal.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/app/src/__tests__/canvas-display.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/app/src/__tests__/closed-level-row-transport.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/app/src/__tests__/gpu-texture-workers.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/app/src/__tests__/material-template-workers.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/app/src/__tests__/rhi-capture.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/app/src/__tests__/shader-template-task.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/assets-runtime/src/__tests__/decode-image-bytes.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/assets-runtime/src/__tests__/normal-roughness-mips.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/assets-runtime/src/__tests__/pack-reader-abort.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/pack/src/__tests__/runtime.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/picking/src/__tests__/profile-sweep.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/picking/src/__tests__/skinned-triangle.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/plugin/src/__tests__/composition.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/profiler/src/__tests__/published-entry.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/remote/src/__tests__/execute-profiler-root.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/atmosphere-fog-background.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/atmosphere-sun-tint.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/atmosphere-tables.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/completed-pipeline-library-admission.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/controls-workflow.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/depth-pyramid.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/extended-lighting-recovery.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/fog-three-laws.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/gpu-driven-indirect-raster.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/gpu-lod-silhouette.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/gpu-pass-timing.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/gpu-ui-blitz-parity.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/gpu-ui-checkable-intrinsic.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/gpu-view-skin-demand.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/light-texture-resample.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/managed-shadow-recording.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/material-first-use.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/pending-surface.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/portable-kernel-expansion.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/postprocess-pixel-grid.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/render-feature-depth-feedback.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/render-graph-conditional-storage.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/render-graph-storage-indirect.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/render-temporal-environment-consumer.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/ssr-gpu-dispatch.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/standard-output.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/surface-standard-pipeline.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/taa-stability-feedback.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/terrain-layers.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/terrain/array-copy-render.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/texture-generators.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/transient-scene-taa.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/volumetric-fog-composite-tile-edges.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/__tests__/webgl-compressed-texture.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/cloud/__tests__/cloud-layer.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/record/__tests__/cpu-instance-lod.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/render/src/record/__tests__/prepared-material-layout.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/__tests__/renderer-wgpu-wasm.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/__tests__/renderer.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/__tests__/swap-chain-format.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/asset-registry.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/atmosphere-background.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/barrel-distortion-resource-lifecycle-probe.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/barrel-distortion-zero-size.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/candidate-pipeline-readiness.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/canvas-texture.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/deferred-gtao-webgpu.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/display-p3.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/empty-instances-presentation.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/external-texture-perf.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/forward-contact-shadow.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/forward-decals.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/forward-direct-output.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/forward-gtao-cross-backend.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/forward-gtao-surface-semantics.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/framebuffer-snapshot.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/light-casters-9-light.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/light-shafts-output.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-lifecycle.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/material-emission-default.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/material-mrt.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/material-programs.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/material-publication.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/material-visibility-topology.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/morph-surface.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/multi-camera-publication.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/multi-camera.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/offscreen-shadow-caster.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/optional-pipeline-library.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/ordinary-lit-depth.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/physical-sky-ibl.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/point-sprites.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/recovery-candidate-discard.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/render-bundle-stress.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/render-bundle-wasm.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/render-feature-prepared-graphics.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/render-publication.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/render-target-layered-rhi.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/render-target-layered.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/runtime-content.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/shader-boot-retention.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/shadow-csm-viewport.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/single-source-skybox.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/sky-sh.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/smaa.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/standard-default-light-budget.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/surface-material-publication.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/surface-standard-lifecycle.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/terrain-portable.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/texture-dimensions.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/texture-scroll-output.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/unlit-ao.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/vfx-mesh-lighting.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/view-ubo-layout.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/volumetric-fog-multiple.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/volumetric-fog-stability.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/volumetric-fog-tonemap.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/wave1-dynamic-geometry.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/wave1-rendering-materials.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/wave1-rendering-p0.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/shader-compiler/src/__tests__/direct-dfg-lut.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/shader-compiler/src/__tests__/prepared-program.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/three/src/__tests__/composer.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/three/src/__tests__/control-addons.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/three/src/__tests__/features.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/three/src/__tests__/frame-pacing.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/three/src/__tests__/gltf-export-addon.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/three/src/__tests__/hemisphere-light.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/three/src/__tests__/interfaces.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/three/src/__tests__/portable-addons.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/three/src/__tests__/procedural-dom-addons.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/three/src/__tests__/renderer-events.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/three/src/__tests__/special-lights.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/three/src/__tests__/svg-addon.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/three/src/__tests__/target-vertex-colors.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/three/src/__tests__/targets-environment.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/three/src/__tests__/transparent-order.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/three/src/__tests__/xml-scene-addons.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/vfx-render/src/__tests__/structured-input.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/wgpu-wasm/src/__tests__/native-external-image.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/wgpu-wasm/src/__tests__/production-csp.browser.test.ts",
+    "reason": "Extended Browser rendering/worker matrix runs in Nightly; PR retains Browser-specific WebGL2, Host API, and core Worker/Three owners."
+  },
+  {
+    "file": "packages/shader-compiler/src/material/__tests__/ray-surface-derivatives.integration.test.ts",
+    "reason": "Heavy shader-compiler/transmission/modeling integration sweep runs in Nightly; core unit suites stay in PR."
+  },
+  {
+    "file": "packages/shader/src/__tests__/standard-transmission-dry-rgba32.unit.test.ts",
+    "reason": "Heavy shader-compiler/transmission/modeling integration sweep runs in Nightly; core unit suites stay in PR."
+  },
+  {
+    "file": "packages/shader/src/__tests__/standard-transmission-waves-rgba32.unit.test.ts",
+    "reason": "Heavy shader-compiler/transmission/modeling integration sweep runs in Nightly; core unit suites stay in PR."
+  },
+  {
+    "file": "packages/shader/src/__tests__/standard-transmission-waves-rgba16.unit.test.ts",
+    "reason": "Heavy shader-compiler/transmission/modeling integration sweep runs in Nightly; core unit suites stay in PR."
+  },
+  {
+    "file": "packages/modeling/examples/mech-gt/__tests__/s6c.unit.test.ts",
+    "reason": "Heavy shader-compiler/transmission/modeling integration sweep runs in Nightly; core unit suites stay in PR."
+  },
+  {
+    "file": "packages/shader-compiler/src/material/__tests__/standard-material-cook.integration.test.ts",
+    "reason": "Extended cold shader-corpus/cook integration sweep runs in Nightly; core compiler and contract suites stay in PR."
+  },
+  {
+    "file": "packages/shader-compiler/src/material/__tests__/standard-displacement.integration.test.ts",
+    "reason": "Extended cold shader-corpus/cook integration sweep runs in Nightly; core compiler and contract suites stay in PR."
+  },
+  {
+    "file": "packages/shader-compiler/src/material/__tests__/node-material-pool.integration.test.ts",
+    "reason": "Extended cold shader-corpus/cook integration sweep runs in Nightly; core compiler and contract suites stay in PR."
+  },
+  {
+    "file": "packages/shader-compiler/src/material/__tests__/clipping-cook.integration.test.ts",
+    "reason": "Extended cold shader-corpus/cook integration sweep runs in Nightly; core compiler and contract suites stay in PR."
+  },
+  {
+    "file": "packages/shader-compiler/src/material/__tests__/material-static-switches.integration.test.ts",
+    "reason": "Extended cold shader-corpus/cook integration sweep runs in Nightly; core compiler and contract suites stay in PR."
+  },
+  {
+    "file": "packages/shader-compiler/src/material/__tests__/inline-reflection-cook.integration.test.ts",
+    "reason": "Extended cold shader-corpus/cook integration sweep runs in Nightly; core compiler and contract suites stay in PR."
+  },
+  {
+    "file": "packages/shader-compiler/src/material/__tests__/node-program-compiler.integration.test.ts",
+    "reason": "Extended cold shader-corpus/cook integration sweep runs in Nightly; core compiler and contract suites stay in PR."
+  },
+  {
+    "file": "packages/shader-compiler/src/material/__tests__/pack-program-reuse.integration.test.ts",
+    "reason": "Extended cold shader-corpus/cook integration sweep runs in Nightly; core compiler and contract suites stay in PR."
+  },
+  {
+    "file": "packages/shader-compiler/src/__tests__/material-webgpu-build-profile.integration.test.ts",
+    "reason": "Extended cold shader-corpus/cook integration sweep runs in Nightly; core compiler and contract suites stay in PR."
+  },
+  {
+    "file": "packages/shader-compiler/src/material/__tests__/vertex-color-publication.integration.test.ts",
+    "reason": "Extended cold shader-corpus/cook integration sweep runs in Nightly; core compiler and contract suites stay in PR."
+  },
+  {
+    "file": "packages/vite-plugin-pack/src/__tests__/imported-material-publication.integration.test.ts",
+    "reason": "Extended cold pack/shader plugin integration sweep runs in Nightly; core plugin contract suites stay in PR."
+  },
+  {
+    "file": "packages/vite-plugin-pack/src/__tests__/scriptable-pack-vite.integration.test.ts",
+    "reason": "Extended cold pack/shader plugin integration sweep runs in Nightly; core plugin contract suites stay in PR."
+  },
+  {
+    "file": "packages/vite-plugin-pack/src/__tests__/declared-standard-material.integration.test.ts",
+    "reason": "Extended cold pack/shader plugin integration sweep runs in Nightly; core plugin contract suites stay in PR."
+  },
+  {
+    "file": "packages/vite-plugin-pack/src/__tests__/material-program-schema-reuse.integration.test.ts",
+    "reason": "Extended cold pack/shader plugin integration sweep runs in Nightly; core plugin contract suites stay in PR."
+  },
+  {
+    "file": "packages/vite-plugin-pack/src/__tests__/source-package-dev-build-parity.integration.test.ts",
+    "reason": "Extended cold pack/shader plugin integration sweep runs in Nightly; core plugin contract suites stay in PR."
+  },
+  {
+    "file": "packages/vite-plugin-shader/src/__tests__/direct-dfg-manifest.integration.test.ts",
+    "reason": "Extended cold pack/shader plugin integration sweep runs in Nightly; core plugin contract suites stay in PR."
+  },
+  {
+    "file": "packages/vite-plugin-shader/src/__tests__/surface-manifest.integration.test.ts",
+    "reason": "Extended cold pack/shader plugin integration sweep runs in Nightly; core plugin contract suites stay in PR."
+  },
+  {
+    "file": "packages/shader/src/__tests__/directional-pcss-variant.unit.test.ts",
+    "reason": "Extended cold shader-corpus/cook integration sweep runs in Nightly; core shader unit suites stay in PR."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/custom-card-publication.integration.test.ts",
+    "reason": "Extended cold Render/Runtime publication sweep runs in Nightly; core render unit and RT kernel tests stay in PR."
+  },
+  {
+    "file": "packages/render/src/__tests__/mesh-builder-stock-material-inputs.integration.test.ts",
+    "reason": "Extended cold Render/Runtime publication sweep runs in Nightly; core render unit and RT kernel tests stay in PR."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/probe-global.unit.test.ts",
+    "reason": "Extended cold Render/Runtime publication sweep runs in Nightly; core render unit and RT kernel tests stay in PR."
+  },
+  {
+    "file": "packages/render/src/__tests__/skin-candidate-host.unit.test.ts",
+    "reason": "Extended cold Render/Runtime publication sweep runs in Nightly; core render unit and RT kernel tests stay in PR."
+  },
+  {
+    "file": "packages/render/src/__tests__/standard-scene-data-runtime.integration.test.ts",
+    "reason": "Extended cold Render/Runtime publication sweep runs in Nightly; core render unit and RT kernel tests stay in PR."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/renderer-diffuse-retained.unit.test.ts",
+    "reason": "Extended cold Render/Runtime publication sweep runs in Nightly; core render unit and RT kernel tests stay in PR."
+  },
+  {
+    "file": "packages/render/src/__tests__/gpu-driven-production.integration.test.ts",
+    "reason": "Extended cold Render/Runtime publication sweep runs in Nightly; core render unit and RT kernel tests stay in PR."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/custom-surface-publication.integration.test.ts",
+    "reason": "Extended cold Render/Runtime publication sweep runs in Nightly; core render unit and RT kernel tests stay in PR."
+  },
+  {
+    "file": "packages/devkit/src/__tests__/project-cookers.integration.test.ts",
+    "reason": "Heavy DevKit Vite/subprocess E2E sweep runs in Nightly; core DevKit units and Runtime Pack Worker browser gate stay in PR."
+  },
+  {
+    "file": "packages/devkit/src/__tests__/live-dev-client.test.ts",
+    "reason": "Heavy DevKit Vite/subprocess E2E sweep runs in Nightly; core DevKit units and Runtime Pack Worker browser gate stay in PR."
+  },
+  {
+    "file": "packages/devkit/src/build/__tests__/pack-program-browser.test.ts",
+    "reason": "Heavy DevKit Vite/subprocess E2E sweep runs in Nightly; core DevKit units and Runtime Pack Worker browser gate stay in PR."
+  },
+  {
+    "file": "packages/devkit/src/build/__tests__/static-plugin-browser.test.ts",
+    "reason": "Heavy DevKit Vite/subprocess E2E sweep runs in Nightly; core DevKit units and Runtime Pack Worker browser gate stay in PR."
+  },
+  {
+    "file": "packages/devkit/src/__tests__/live-dev-carrier.unit.test.ts",
+    "reason": "Heavy DevKit Vite/subprocess E2E sweep runs in Nightly; core DevKit units and Runtime Pack Worker browser gate stay in PR."
+  },
+  {
+    "file": "packages/devkit/src/__tests__/worker-bootstrap-production.integration.test.ts",
+    "reason": "Heavy DevKit Vite/subprocess E2E sweep runs in Nightly; core DevKit units and Runtime Pack Worker browser gate stay in PR."
+  },
+  {
+    "file": "packages/devkit/src/__tests__/host.test.ts",
+    "reason": "Heavy DevKit Vite/subprocess E2E sweep runs in Nightly; core DevKit units and Runtime Pack Worker browser gate stay in PR."
+  },
+  {
+    "file": "packages/devkit/src/__tests__/template-plugin-packs.integration.test.ts",
+    "reason": "Heavy DevKit Vite/subprocess E2E sweep runs in Nightly; core DevKit units and Runtime Pack Worker browser gate stay in PR."
+  },
+  {
+    "file": "packages/devkit/src/build/__tests__/runtime-pack-app-browser.test.ts",
+    "reason": "Heavy DevKit Vite/subprocess E2E sweep runs in Nightly; core DevKit units and Runtime Pack Worker browser gate stay in PR."
+  },
+  {
+    "file": "packages/devkit/src/__tests__/worker-module-identity.integration.test.ts",
+    "reason": "Heavy DevKit Vite/subprocess E2E sweep runs in Nightly; core DevKit units and Runtime Pack Worker browser gate stay in PR."
+  },
+  {
+    "file": "packages/devkit/src/__tests__/startup-cache-recovery.e2e.test.ts",
+    "reason": "Heavy DevKit Vite/subprocess E2E sweep runs in Nightly; core DevKit units and Runtime Pack Worker browser gate stay in PR."
+  },
+  {
+    "file": "packages/modeling/src/__tests__/perf-tiers.unit.test.ts",
+    "reason": "Modeling perf-tiers and heavy example/tools suites run in Nightly/perf; core modeling operator witnesses stay in PR."
+  },
+  {
+    "file": "packages/modeling/src/__tests__/mesh-job-workers.integration.test.ts",
+    "reason": "Modeling perf-tiers and heavy example/tools suites run in Nightly/perf; core modeling operator witnesses stay in PR."
+  },
+  {
+    "file": "packages/modeling/src/__tests__/tools.integration.test.ts",
+    "reason": "Modeling perf-tiers and heavy example/tools suites run in Nightly/perf; core modeling operator witnesses stay in PR."
+  },
+  {
+    "file": "packages/modeling/examples/transforming-limb/__tests__/limb.tools.integration.test.ts",
+    "reason": "Modeling perf-tiers and heavy example/tools suites run in Nightly/perf; core modeling operator witnesses stay in PR."
+  },
+  {
+    "file": "packages/modeling/src/__tests__/golden.integration.test.ts",
+    "reason": "Modeling perf-tiers and heavy example/tools suites run in Nightly/perf; core modeling operator witnesses stay in PR."
+  },
+  {
+    "file": "packages/modeling/examples/mech-gt/__tests__/s6.unit.test.ts",
+    "reason": "Modeling perf-tiers and heavy example/tools suites run in Nightly/perf; core modeling operator witnesses stay in PR."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/atmosphere-full-webgl2.browser.test.ts",
+    "reason": "Secondary WebGL2/effect Browser sweep runs in Nightly; PR retains standard-effects-webgl2, tsr-webgl2, backend-selection, all Host-API and RHI Browser tests."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/encoded-post-effects.browser.test.ts",
+    "reason": "Secondary WebGL2/effect Browser sweep runs in Nightly; PR retains standard-effects-webgl2, tsr-webgl2, backend-selection, all Host-API and RHI Browser tests."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lens-flare.browser.test.ts",
+    "reason": "Secondary WebGL2/effect Browser sweep runs in Nightly; PR retains standard-effects-webgl2, tsr-webgl2, backend-selection, all Host-API and RHI Browser tests."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/portable-pcss.browser.test.ts",
+    "reason": "Secondary WebGL2/effect Browser sweep runs in Nightly; PR retains standard-effects-webgl2, tsr-webgl2, backend-selection, all Host-API and RHI Browser tests."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/temporal-quality-webgl2.browser.test.ts",
+    "reason": "Secondary WebGL2/effect Browser sweep runs in Nightly; PR retains standard-effects-webgl2, tsr-webgl2, backend-selection, all Host-API and RHI Browser tests."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/paged-2d-webgl2.browser.test.ts",
+    "reason": "Secondary WebGL2/effect Browser sweep runs in Nightly; PR retains standard-effects-webgl2, tsr-webgl2, backend-selection, all Host-API and RHI Browser tests."
+  },
+  {
+    "file": "packages/devkit/src/__tests__/capture-startup-failure.e2e.test.ts",
+    "reason": "Heavy DevKit subprocess/E2E sweep runs in Nightly; core DevKit units stay in PR."
+  },
+  {
+    "file": "packages/devkit/src/__tests__/preview-port.integration.test.ts",
+    "reason": "Heavy DevKit subprocess/E2E sweep runs in Nightly; core DevKit units stay in PR."
+  },
+  {
+    "file": "packages/devkit/src/build/__tests__/wechat-syntax.test.ts",
+    "reason": "Heavy DevKit platform build sweep runs in Nightly; core DevKit units stay in PR."
+  },
+  {
+    "file": "packages/devkit/src/build/__tests__/tauri-runtime-programs.test.ts",
+    "reason": "Heavy DevKit platform build sweep runs in Nightly; core DevKit units stay in PR."
+  },
+  {
+    "file": "packages/devkit/src/__tests__/cli-presentation-process.integration.test.ts",
+    "reason": "Heavy DevKit subprocess/E2E sweep runs in Nightly; core DevKit units stay in PR."
+  },
+  {
+    "file": "packages/devkit/src/__tests__/cooker-material-start.integration.test.ts",
+    "reason": "Heavy DevKit subprocess/E2E sweep runs in Nightly; core DevKit units stay in PR."
+  },
+  {
+    "file": "packages/render/src/raytracing/__tests__/scene-field-projection.integration.test.ts",
+    "reason": "Extended cold Render/Runtime publication sweep runs in Nightly; core render unit and RT kernel tests stay in PR."
+  },
+  {
+    "file": "packages/shader-compiler/src/material/__tests__/standard-downlevel-publication.integration.test.ts",
+    "reason": "Extended cold shader-corpus/cook integration sweep runs in Nightly; core compiler and contract suites stay in PR."
+  },
+  {
+    "file": "packages/shader-compiler/src/material/__tests__/terrain-pack-cooker.integration.test.ts",
+    "reason": "Extended cold shader-corpus/cook integration sweep runs in Nightly; core compiler and contract suites stay in PR."
+  },
+  {
+    "file": "packages/shader-compiler/src/material/__tests__/surface-resources.integration.test.ts",
+    "reason": "Extended cold shader-corpus/cook integration sweep runs in Nightly; core compiler and contract suites stay in PR."
+  },
+  {
+    "file": "packages/shader-compiler/src/material/__tests__/terrain.integration.test.ts",
+    "reason": "Extended cold shader-corpus/cook integration sweep runs in Nightly; core compiler and contract suites stay in PR."
+  },
+  {
+    "file": "packages/shader-compiler/src/material/__tests__/visible-surface-cook.integration.test.ts",
+    "reason": "Extended cold shader-corpus/cook integration sweep runs in Nightly; core compiler and contract suites stay in PR."
+  },
+  {
+    "file": "packages/shader-compiler/src/material/__tests__/gbuffer-publication.integration.test.ts",
+    "reason": "Extended cold shader-corpus/cook integration sweep runs in Nightly; core compiler and contract suites stay in PR."
+  },
+  {
+    "file": "packages/vite-plugin-pack/src/__tests__/scriptable-standard-material.integration.test.ts",
+    "reason": "Extended cold pack/shader plugin integration sweep runs in Nightly; core plugin contract suites stay in PR."
+  },
+  {
+    "file": "packages/pack/src/__tests__/scriptable-pack-transpile-reuse.integration.test.ts",
+    "reason": "Extended cold pack/shader plugin integration sweep runs in Nightly; core plugin contract suites stay in PR."
+  },
+  {
+    "file": "packages/modeling/src/__tests__/synthesize-tool.integration.test.ts",
+    "reason": "Modeling heavy tool/bake integration sweeps run in Nightly; core modeling operator witnesses stay in PR."
+  },
+  {
+    "file": "packages/modeling/src/__tests__/bake-tool.integration.test.ts",
+    "reason": "Modeling heavy tool/bake integration sweeps run in Nightly; core modeling operator witnesses stay in PR."
+  },
+  {
+    "file": "packages/modeling/src/__tests__/bake-parallel.integration.test.ts",
+    "reason": "Modeling heavy tool/bake integration sweeps run in Nightly; core modeling operator witnesses stay in PR."
+  },
+  {
+    "file": "packages/gltf/src/__tests__/physical-material-import.integration.test.ts",
+    "reason": "Extended glTF material import sweep runs in Nightly; core glTF unit tests stay in PR."
+  },
+  {
+    "file": "packages/gltf/src/__tests__/diffuse-transmission-import.integration.test.ts",
+    "reason": "Extended glTF material import sweep runs in Nightly; core glTF unit tests stay in PR."
   }
 ]

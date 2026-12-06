@@ -1,7 +1,37 @@
-import { maxOf, minOf } from './arrays';
-import { triangulateLoop } from './geom';
+import { rustMeshUvOverlapPairs } from '@forgeax/modeling-kernel';
 import type { CornerChannelName, EditMesh } from './mesh';
-import { orient2d, trianglesOverlap2d } from './predicates';
+import {
+  kernelErrorToModelingError,
+  type RustEditMeshStore,
+  syncTsToRust,
+} from './mesh-store-rust';
+
+const CHANNEL_IDS: Readonly<Record<CornerChannelName, number>> = {
+  uv0: 0,
+  uv1: 1,
+  uv2: 2,
+  uv3: 3,
+  uv4: 4,
+  uv5: 5,
+  uv6: 6,
+  uv7: 7,
+  color: 8,
+};
+
+/**
+ * Compute exact 2D UV triangle interior overlap pairs `[loFace, hiFace]` directly
+ * on a live `RustEditMeshStore` without mirroring into TypeScript.
+ */
+export function uvOverlapPairsOnRustStore(
+  store: RustEditMeshStore,
+  faces?: readonly number[],
+  channel: CornerChannelName = 'uv0',
+): [number, number][] {
+  if (faces !== undefined && faces.length === 0) return [];
+  const res = rustMeshUvOverlapPairs(store.rustMesh, faces, CHANNEL_IDS[channel]);
+  if (!res.ok) throw kernelErrorToModelingError(res.error);
+  return res.value;
+}
 
 /**
  * Pairs of different faces whose `channel` triangles overlap in their interiors (exact 2D
@@ -13,46 +43,36 @@ export function uvOverlapPairs(
   faces: readonly number[],
   channel: CornerChannelName = 'uv0',
 ): [number, number][] {
-  type UvTriangle = { face: number; p: number[][]; lo: number; hi: number };
-  const tris: UvTriangle[] = [];
-  for (const f of faces) {
-    const halves = mesh.faceHalves(f);
-    const uvs = halves.map((h) => mesh.corner(channel, h));
-    if (uvs.some((uv) => uv === undefined)) continue;
-    const indices = triangulateLoop(halves.map((h) => mesh.position(mesh.hVert[h] as number)));
-    if (indices === undefined) continue;
-    for (let i = 0; i < indices.length; i += 3) {
-      const p = [0, 1, 2].map((k) => Array.from(uvs[indices[i + k] as number] as Float32Array));
-      const turn = orient2d(
-        p[0]?.[0] as number,
-        p[0]?.[1] as number,
-        p[1]?.[0] as number,
-        p[1]?.[1] as number,
-        p[2]?.[0] as number,
-        p[2]?.[1] as number,
-      );
-      if (turn === 0) continue;
-      if (turn < 0) p.reverse();
-      const us = p.map((q) => q[0] as number);
-      tris.push({ face: f, p, lo: minOf(us), hi: maxOf(us) });
+  if (faces.length === 0 || !mesh.channels.has(channel)) return [];
+  const srcFaces = mesh.faces();
+  if (srcFaces.length === 0) return [];
+  const hasHoles = srcFaces.length !== mesh.faceHighWater;
+  let rustFaces: readonly number[];
+  if (!hasHoles) {
+    rustFaces = faces;
+  } else {
+    const origToRust = new Int32Array(mesh.faceHighWater).fill(-1);
+    for (let i = 0; i < srcFaces.length; i++) origToRust[srcFaces[i] as number] = i;
+    const mapped: number[] = [];
+    for (const f of faces) {
+      const rf = origToRust[f];
+      if (rf !== undefined && rf >= 0) mapped.push(rf);
     }
+    if (mapped.length === 0) return [];
+    rustFaces = mapped;
   }
-  tris.sort((a, b) => a.lo - b.lo);
-  const seen = new Set<string>();
-  const pairs: [number, number][] = [];
-  for (let i = 0; i < tris.length; i++) {
-    const a = tris[i] as UvTriangle;
-    for (let j = i + 1; j < tris.length; j++) {
-      const b = tris[j] as UvTriangle;
-      if (b.lo >= a.hi) break;
-      if (a.face === b.face) continue;
-      const lo = Math.min(a.face, b.face);
-      const hi = Math.max(a.face, b.face);
-      const key = `${lo},${hi}`;
-      if (seen.has(key) || !trianglesOverlap2d(a.p, b.p)) continue;
-      seen.add(key);
-      pairs.push([lo, hi]);
-    }
+  const synced = syncTsToRust(mesh);
+  if (!synced.ok) throw synced.error;
+  const store = synced.value;
+  try {
+    const raw = uvOverlapPairsOnRustStore(store, rustFaces, channel);
+    if (!hasHoles) return raw;
+    return raw.map(([a, b]): [number, number] => {
+      const origA = srcFaces[a] ?? a;
+      const origB = srcFaces[b] ?? b;
+      return origA <= origB ? [origA, origB] : [origB, origA];
+    });
+  } finally {
+    store.dispose();
   }
-  return pairs;
 }

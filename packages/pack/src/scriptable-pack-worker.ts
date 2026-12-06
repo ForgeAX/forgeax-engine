@@ -30,7 +30,8 @@ import {
 import {
   isScriptablePackField,
   projectFailure,
-  type ScriptablePackPackageBinding,
+  type ScriptablePackLoadTask,
+  type SerializedScriptablePackBuildContext,
 } from './scriptable-pack-wire.js';
 
 if (parentPort === null) throw new Error('ScriptablePack worker requires a parent port');
@@ -103,11 +104,6 @@ function undeclaredFields(value: object): Record<string, unknown> {
 let definition: LoadedDefinition | undefined;
 let nextReadId = 0;
 const reads = new Map<number, (value: unknown) => void>();
-
-function failure(error: unknown): unknown {
-  if (error === null || typeof error !== 'object') return error;
-  return projectFailure(error);
-}
 
 function serializableSceneComponents(value: unknown): unknown {
   if (!Array.isArray(value)) return undefined;
@@ -463,17 +459,7 @@ function validateRuntimeExport(runtime: unknown, namespace: Readonly<Record<stri
     throw new TypeError(`Pack runtime export "${named}" must be a function`);
 }
 
-async function loadDefinition(task: {
-  readonly sourcePath: string;
-  readonly compileRoot: string;
-  readonly loadId: number;
-  readonly sources?: Readonly<Record<string, string>>;
-  readonly jsonInputs?: CapturedJsonInputs;
-  readonly transpiles?: readonly SnapshotTranspileText[];
-  /** Metadata loads compile only the statically imported closure. */
-  readonly staticOnly: boolean;
-  readonly packageBinding?: ScriptablePackPackageBinding;
-}): Promise<void> {
+async function loadDefinition(task: ScriptablePackLoadTask): Promise<void> {
   selectedPackage = undefined;
   const binding = task.packageBinding;
   if (binding !== undefined) {
@@ -562,30 +548,10 @@ async function loadDefinition(task: {
   }
 }
 
-/** Project the optional captured inputs without manufacturing absent protocol fields. */
-function capturedLoadInputs(value: Record<string, unknown>) {
-  return {
-    ...(value.sources === undefined ? {} : { sources: value.sources as Record<string, string> }),
-    ...(value.jsonInputs === undefined
-      ? {}
-      : { jsonInputs: value.jsonInputs as CapturedJsonInputs }),
-    ...(value.transpiles === undefined
-      ? {}
-      : { transpiles: value.transpiles as readonly SnapshotTranspileText[] }),
-    staticOnly: value.staticOnly === true,
-    ...(value.packageBinding === undefined
-      ? {}
-      : { packageBinding: value.packageBinding as ScriptablePackPackageBinding }),
-  };
-}
-
 function workerBuildContext(buildId: number, payload: unknown) {
   const context =
     payload !== null && typeof payload === 'object'
-      ? (payload as {
-          readonly packageId?: unknown;
-          readonly values?: unknown;
-        })
+      ? (payload as Partial<SerializedScriptablePackBuildContext>)
       : undefined;
   return {
     ...(Array.isArray(context?.packageId)
@@ -615,14 +581,9 @@ async function handleMessage(message: unknown): Promise<void> {
     typeof value.loadId === 'number'
   ) {
     try {
-      await loadDefinition({
-        sourcePath: value.sourcePath,
-        compileRoot: value.compileRoot,
-        loadId: value.loadId,
-        ...capturedLoadInputs(value),
-      });
+      await loadDefinition(value as unknown as ScriptablePackLoadTask);
     } catch (error) {
-      port.postMessage({ kind: 'load-threw', loadId: value.loadId, error: failure(error) });
+      port.postMessage({ kind: 'load-threw', loadId: value.loadId, error: projectFailure(error) });
     }
     return;
   }
@@ -663,11 +624,11 @@ async function handleMessage(message: unknown): Promise<void> {
       buildId: value.buildId,
       result:
         result !== null && typeof result === 'object' && 'ok' in result && !result.ok
-          ? { ...result, error: failure(result.error) }
+          ? { ...result, error: projectFailure(result.error) }
           : result,
     });
   } catch (error) {
-    port.postMessage({ kind: 'build-threw', buildId: value.buildId, error: failure(error) });
+    port.postMessage({ kind: 'build-threw', buildId: value.buildId, error: projectFailure(error) });
   }
 }
 

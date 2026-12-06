@@ -752,8 +752,8 @@ export interface InitOutput {
     readonly wasmwgpurenderkernel_write_buffer: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly wasm_bindgen__convert__closures_____invoke__h1312d179d1d9248b: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__h9a8e4b1067196a8b: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen__convert__closures_____invoke__h276de89138c7726e: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h19faafb3552a4800: (a: number, b: number) => number;
+    readonly wasm_bindgen__convert__closures_____invoke__h5c88546b78fd415b: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__h9bae32077513d7d9: (a: number, b: number) => number;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;

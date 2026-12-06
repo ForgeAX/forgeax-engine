@@ -79,3 +79,23 @@ it('plans Developer ID signing and a configured keychain profile', () => {
     },
   });
 });
+
+it('plans zero-Node V8 Host single-track macOS DMG without requiring nodeDist', () => {
+  const plan = planMacosNativePackage(facts, {
+    format: 'native',
+    platform: 'macos',
+    bundleId: 'com.example.game',
+    v8HostBinary: 'runtime/forgeax-v8-host',
+  });
+  expect(plan).toMatchObject({
+    ok: true,
+    value: {
+      runtimeTrack: 'v8-host',
+      v8HostBinary: resolve(facts.root, 'runtime/forgeax-v8-host'),
+      nodeDist: undefined,
+    },
+  });
+  expect(nativeMacosLauncherSource('com.example.game', 'v8-host')).toContain(
+    '../Helpers/forgeax-v8-host',
+  );
+});

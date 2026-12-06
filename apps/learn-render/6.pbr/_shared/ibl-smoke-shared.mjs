@@ -240,8 +240,8 @@ function createOffscreenSmokeSurface() {
 }
 
 async function constructIblRenderer(canvas, originalAmbientRequestAdapter) {
-  const { constructRuntimeRendererHost } = await import(
-    engineDist('runtime', 'renderer-host.mjs'),
+  const { createKernelCompatRenderer } = await import(
+    engineDist('runtime', 'index.mjs'),
   );
   const { buildEngineShaderTemplateManifest } = await import(engineDist('vite-plugin-shader'));
 
@@ -250,11 +250,9 @@ async function constructIblRenderer(canvas, originalAmbientRequestAdapter) {
   process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
 
   try {
-    const host = await constructRuntimeRendererHost(
-      canvas,
-      {},
-      { shaderManifestUrl: MANIFEST_URL },
-    );
+    const host = await createKernelCompatRenderer(canvas, {
+      bundler: { shaderManifestUrl: MANIFEST_URL },
+    });
     if (!host.ok) throw host.error;
     return { renderer: host.value.renderer, assets: host.value.assets };
   } catch (err) {

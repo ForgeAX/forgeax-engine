@@ -1,36 +1,15 @@
-import {
-  ensureModelingKernelWasm,
-  getModelingKernelWasm,
-  type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
+import type { ModelingKernelWasmExports } from '@forgeax/modeling-kernel-wasm';
 import { RustEditMesh } from './edit-mesh';
+import {
+  align8,
+  jsonBlobResult,
+  readLastBlobJson,
+  requireWasm,
+  stageBytes,
+  stringifyWithNonFinite,
+  textEncoder,
+} from './ffi-codec';
 import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
-
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
-
-function align8(n: number): number {
-  return (n + 7) & ~7;
-}
-
-function requireBundledWasm(): KernelResult<ModelingKernelWasmExports> {
-  try {
-    ensureModelingKernelWasm();
-  } catch (cause) {
-    return err(new KernelError('kernel-capability-unavailable', 'backend', String(cause)));
-  }
-  const wasm = getModelingKernelWasm();
-  if (wasm === undefined) {
-    return err(
-      new KernelError(
-        'kernel-capability-unavailable',
-        'backend',
-        'Rust WASM modeling kernel is not initialized; call initModelingKernelWasmSync() first',
-      ),
-    );
-  }
-  return ok(wasm);
-}
 
 function disposedMeshError(): KernelResult<never> {
   return err(new KernelError('kernel-invalid-handle', 'handle', 'EditMesh has been disposed'));
@@ -40,46 +19,8 @@ function disposedPartSetError(): KernelResult<never> {
   return err(new KernelError('kernel-invalid-handle', 'handle', 'PartSet has been disposed'));
 }
 
-function reviveNumber(_key: string, value: unknown): unknown {
-  if (value === 'Infinity') return Number.POSITIVE_INFINITY;
-  if (value === '-Infinity') return Number.NEGATIVE_INFINITY;
-  if (value === 'NaN') return Number.NaN;
-  return value;
-}
-
-function stringifyWithNonFinite(value: unknown): string {
-  return JSON.stringify(value, (_key, v: unknown) => {
-    if (typeof v === 'number' && !Number.isFinite(v)) {
-      if (Number.isNaN(v)) return 'NaN';
-      return v > 0 ? 'Infinity' : '-Infinity';
-    }
-    return v;
-  });
-}
-
-function readLastBlobBytes(wasm: ModelingKernelWasmExports): Uint8Array {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  return new Uint8Array(wasm.memory.buffer, ptr, len).slice();
-}
-
-function readLastBlobText(wasm: ModelingKernelWasmExports): string {
-  return textDecoder.decode(readLastBlobBytes(wasm));
-}
-
-function readLastBlobJson<T>(wasm: ModelingKernelWasmExports): T {
-  return JSON.parse(readLastBlobText(wasm), reviveNumber) as T;
-}
-
 function readLastBlobDomainError(wasm: ModelingKernelWasmExports): RustAnalysisErrorPayload {
-  return JSON.parse(readLastBlobText(wasm), reviveNumber) as RustAnalysisErrorPayload;
-}
-
-function stageBytes(wasm: ModelingKernelWasmExports, data: Uint8Array): number {
-  if (data.byteLength === 0) return 0;
-  const ptr = align8(wasm.mk_scratch_ensure(data.byteLength + 8));
-  new Uint8Array(wasm.memory.buffer, ptr, data.byteLength).set(data);
-  return ptr;
+  return readLastBlobJson<RustAnalysisErrorPayload>(wasm);
 }
 
 function toNumberArray(values: ArrayLike<number> | Iterable<number>): readonly number[] {
@@ -338,8 +279,7 @@ export class RustPartSet {
 
     const ptr = stageBytes(this.wasm, packet);
     const status = this.wasm.mk_interference_test_pose(this.handle, ptr, packet.byteLength);
-    if (status < 0) return err(readKernelError(this.wasm));
-    return ok(readLastBlobJson<RustPoseReport>(this.wasm));
+    return jsonBlobResult<RustPoseReport>(this.wasm, status);
   }
 
   /** Exact interference between parts `aIdx` and `bIdx` at poses `tfA` and `tfB`. */
@@ -391,8 +331,7 @@ export class RustPartSet {
       ptr,
       packet.byteLength,
     );
-    if (status < 0) return err(readKernelError(this.wasm));
-    return ok(readLastBlobJson<RustPairInterferenceResult | null>(this.wasm));
+    return jsonBlobResult<RustPairInterferenceResult | null>(this.wasm, status);
   }
 
   /** Smallest surface distance between parts `aIdx` and `bIdx` searched up to `options.limit`. */
@@ -439,8 +378,7 @@ export class RustPartSet {
       ptr,
       packet.byteLength,
     );
-    if (status < 0) return err(readKernelError(this.wasm));
-    return ok(readLastBlobJson<RustPartDistanceResult | null>(this.wasm));
+    return jsonBlobResult<RustPartDistanceResult | null>(this.wasm, status);
   }
 
   /** Closest surface point on part `idx` (rest space) to `point`. */
@@ -453,16 +391,14 @@ export class RustPartSet {
       point[1],
       point[2],
     );
-    if (status < 0) return err(readKernelError(this.wasm));
-    return ok(readLastBlobJson<RustClosestPointResult | null>(this.wasm));
+    return jsonBlobResult<RustClosestPointResult | null>(this.wasm, status);
   }
 
   /** Approximately closest pair of surface points between parts `aIdx` and `bIdx` in rest space. */
   closestPair(aIdx: number, bIdx: number): KernelResult<RustClosestPairResult | null> {
     if (this.disposed) return disposedPartSetError();
     const status = this.wasm.mk_interference_closest_pair(this.handle, aIdx >>> 0, bIdx >>> 0);
-    if (status < 0) return err(readKernelError(this.wasm));
-    return ok(readLastBlobJson<RustClosestPairResult | null>(this.wasm));
+    return jsonBlobResult<RustClosestPairResult | null>(this.wasm, status);
   }
 }
 
@@ -484,9 +420,8 @@ export function createRustPartSetFromMesh(
 export function createRustPartSetFromSoups(
   parts: readonly RustPartSoupInput[],
 ): KernelResult<RustPartSet> {
-  const loaded = requireBundledWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
 
   const encodedNames = parts.map((p) => textEncoder.encode(p.name));
   let totalBytes = 4;
@@ -551,8 +486,7 @@ export function rustMeshValidateContacts(
   const bytes = textEncoder.encode(stringifyWithNonFinite(payload));
   const ptr = stageBytes(wasm, bytes);
   const status = wasm.mk_mesh_validate_contacts(mesh.rawHandle, ptr, bytes.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  return ok(readLastBlobJson<RustContactValidationReport>(wasm));
+  return jsonBlobResult<RustContactValidationReport>(wasm, status);
 }
 
 // ---- 2. Surface Deviation ---------------------------------------------------
@@ -600,8 +534,7 @@ export function rustMeshSurfaceDeviation(
   }
   const wasm = refMesh.wasm;
   const status = wasm.mk_mesh_surface_deviation(refMesh.rawHandle, subjMesh.rawHandle);
-  if (status < 0) return err(readKernelError(wasm));
-  return ok(readLastBlobJson<RustSurfaceDeviation>(wasm));
+  return jsonBlobResult<RustSurfaceDeviation>(wasm, status);
 }
 
 /** Compute two-sided unsigned Hausdorff distance and one-sided signed deviation on standalone triangle soups. */
@@ -609,9 +542,8 @@ export function rustSoupSurfaceDeviation(
   refSoup: RustTriSoupInput,
   subjSoup: RustTriSoupInput,
 ): KernelResult<RustSurfaceDeviation> {
-  const loaded = requireBundledWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
 
   const refPosLen = refSoup.pos.length;
   const refTrisLen = refSoup.tris.length;
@@ -633,8 +565,7 @@ export function rustSoupSurfaceDeviation(
 
   const ptr = stageBytes(wasm, packet);
   const status = wasm.mk_soup_surface_deviation(ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  return ok(readLastBlobJson<RustSurfaceDeviation>(wasm));
+  return jsonBlobResult<RustSurfaceDeviation>(wasm, status);
 }
 
 // ---- 3. Shut-Lines ----------------------------------------------------------

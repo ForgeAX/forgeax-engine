@@ -12,6 +12,7 @@ import { resolvePackBuildInputs } from '../build-inputs.js';
 import {
   appendPluginPackCleanup,
   createPluginPackFailure,
+  normalizePluginPackFailure,
   type PluginPackFailure,
   projectRuntimeDiagnostics,
 } from '../errors.js';
@@ -26,25 +27,12 @@ import {
 } from './plugin-server-configure.js';
 import { createProductionBridge, type ProductionBridge } from './production-bridge.js';
 
-function isPluginPackFailure(error: unknown): error is PluginPackFailure {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    'expected' in error &&
-    'hint' in error &&
-    'detail' in error
-  );
-}
-
 function normalizeRebindFailure(error: unknown, subject: string): PluginPackFailure {
-  if (isPluginPackFailure(error)) return error;
-  return createPluginPackFailure({
+  return normalizePluginPackFailure(error, {
     code: 'watch-failed',
     expected: 'the replacement watcher to complete its ready barrier',
     hint: 'inspect the watcher diagnostic, repair the root, rebuild, verify, and retry',
     detail: { stage: 'watch', subject },
-    cause: error,
   });
 }
 

@@ -1,3 +1,4 @@
+import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { createCatalogSource } from '@forgeax/engine-assets-runtime';
 import { stepRetainedBytes } from '@forgeax/engine-assets-runtime/internal';
 import { type AudioIntent, createAudioIntentBackend } from '@forgeax/engine-audio';
@@ -51,16 +52,14 @@ import {
   WATER_INFO_FEATURE_IDENTITY,
   WATER_UNDERWATER_FEATURE_IDENTITY,
 } from '@forgeax/engine-render/internal';
+import type {
+  BundlerOptions,
+  RendererHostAssembly,
+} from '@forgeax/engine-render/internal/host-contract';
 import { ownPipelineLibrary } from '@forgeax/engine-rhi';
 import type { RecorderAttachment } from '@forgeax/engine-rhi-debug';
+import { stagePublicationAssets } from '@forgeax/engine-runtime/internal/asset-publication';
 import { createDevImportTransport } from '@forgeax/engine-runtime/internal/dev-import-transport';
-import {
-  type AssetRegistry,
-  type BundlerOptions,
-  constructRuntimeRendererHost,
-  type RendererHostAssembly,
-  stagePublicationAssets,
-} from '@forgeax/engine-runtime/internal/renderer-host';
 import { stagePublicationShaders } from '@forgeax/engine-runtime/internal/shader-publication';
 import {
   AudioError,
@@ -70,7 +69,7 @@ import {
   bindLoadProgressScope,
   err,
 } from '@forgeax/engine-types';
-import { type AssetRuntimeAssembly, createAssetRuntimeAssembly } from '../assets-runtime-assembly';
+import { type AssetRuntimeAssembly, createAssetRuntimeAssembly } from '../asset-runtime-catalog';
 import { syncCameraAspect } from '../canvas-policy';
 import {
   applyRenderConfiguration,
@@ -78,15 +77,15 @@ import {
   configurationApplyResponse,
   staleConfiguration,
 } from '../configuration-apply';
-import { freezeConfiguration } from '../configuration-data';
+import { freezeConfiguration } from '../configuration-core';
 import { makeAppError } from '../errors';
+import { engineProfile } from '../internal/engine-profile';
+import { attachWorkerRhiRecorder } from '../internal/recordable-rhi';
 import {
   createRhiCapture,
   createRhiInstrumentation,
   type RhiCapture,
 } from '../internal/rhi-capture';
-import { workerEngineProfile } from '../internal/worker-engine-profile';
-import { attachWorkerRhiRecorder } from '../internal/worker-rhi-capture';
 import { AppLevelOwner } from '../levels/app-level-owner';
 import { levelServicePlugin } from '../levels/level-service';
 import { createLocalLevelOwner } from '../levels/local-app-levels';
@@ -203,7 +202,6 @@ import {
   withCompletedFrameEvidence,
   withFrameReceiptEvidence,
 } from './protocol';
-import { browserRenderWorkerSource } from './render-worker-browser-channel';
 import type { RenderWorkerPreload } from './render-worker-preload';
 import { readRendererInspection, rendererInspectionFailure } from './renderer-inspection';
 import { applyRendererOrderDiagnostic } from './renderer-order-diagnostic';
@@ -222,6 +220,7 @@ import {
   type FrameNotice,
   type FrameRequest,
 } from './worker-frame-source';
+import { constructWorkerRendererHost } from './worker-renderer-host';
 
 const scope = globalThis as unknown as {
   postMessage(message: EngineToHostMessage | FrameNotice, transfer?: Transferable[]): void;
@@ -277,10 +276,6 @@ interface WorkerRealm {
   rhiCapture: RhiCapture | undefined;
   rhiAttachment: RecorderAttachment | undefined;
 }
-
-const browserRenderWorkers = browserRenderWorkerSource((message, transfer) =>
-  scope.postMessage(message, transfer ?? []),
-);
 
 let realm: WorkerRealm | undefined;
 const rebuildQueue = new SerializedRebuildQueue();
@@ -825,9 +820,13 @@ async function constructRealmRendererHost(
   bundler: BundlerOptions | undefined,
 ): Promise<RendererHostAssembly | undefined> {
   if (init.workers.render.enabled) return undefined;
-  const constructed = await constructRuntimeRendererHost(init.canvas, rendererOptions, bundler);
-  if (!constructed.ok) throw constructed.error;
-  return constructed.value;
+  return constructWorkerRendererHost({
+    canvas: init.canvas,
+    rendererOptions,
+    bundler,
+    gpuStub: init.gpuStub,
+    rhiCapture: init.diagnostics?.rhiCapture,
+  });
 }
 
 function realmCatalogSource(
@@ -1014,10 +1013,7 @@ function realmExtensionPlugins(
 function bootstrapProgramOptions(
   candidate: WorkerRealm,
   prepared: PreparedExecutionBootstrap,
-): Pick<
-  Parameters<typeof workerEngineProfile>[0],
-  'pluginPrograms' | 'runtimePacks' | 'animation'
-> {
+): Pick<Parameters<typeof engineProfile>[0], 'pluginPrograms' | 'runtimePacks' | 'animation'> {
   const { animation } = candidate.init;
   return {
     ...(prepared.pluginPrograms === undefined ? {} : { pluginPrograms: prepared.pluginPrograms }),
@@ -1055,9 +1051,6 @@ function stageSourceRenderWorker(
     sourceFeatures,
     candidate.publicationTargets,
     realmTaskPool(candidate),
-    candidate.init.diagnostics?.browserRenderPresentation === true
-      ? browserRenderWorkers.open
-      : undefined,
   );
   candidate.levels = new AppLevelOwner({
     world: candidate.world,
@@ -1212,7 +1205,7 @@ async function createRealm(
     const endPlugins = beginLoadTimeline('boot', 'plugin-bootstrap');
     const pluginContext = await createWorldContext(
       nextWorld,
-      workerEngineProfile({
+      engineProfile({
         ...(candidateRenderer === undefined ? {} : { renderer: candidateRenderer }),
         rendererFeatureHost:
           host === undefined
@@ -1537,6 +1530,7 @@ function drawFrame(
 }
 
 function isDeviceLostCompletion(failure: RenderError): boolean {
+  if ((failure as { readonly code?: string }).code === 'device-lost') return true;
   return (
     failure.code === 'device-operation-failed' &&
     failure.detail.operation === 'complete-frame' &&
@@ -1832,14 +1826,32 @@ async function rebuild(message: ExecutionRebuildMessage): Promise<void> {
   }
 }
 
+function handleDisposeWorkerInput(): void {
+  nativeFrames?.dispose();
+  nativeFrames = undefined;
+  inspectionsClosed = true;
+  void withRealmTransition(async () => {
+    const target = realm;
+    realm = undefined;
+    inspectionQueue.length = 0;
+    try {
+      if (target !== undefined) await disposeRealm(target);
+      scope.postMessage({ kind: 'disposed' });
+    } catch (cause) {
+      scope.postMessage({ kind: 'disposed', error: serializableDetail(cause) });
+    } finally {
+      target?.init.bootstrapPort?.close();
+      videoEndpoint?.close();
+      scope.close();
+    }
+  });
+}
+
 function receiveWorkerLifecycle(
   message: HostToEngineMessage | FrameRequest,
   takePreload: (() => RenderWorkerPreload | undefined) | undefined,
 ): boolean {
   switch (message.kind) {
-    case 'browser-render-error':
-      browserRenderWorkers.failed(message.workerId, message.message);
-      return true;
     case 'native-frame-request':
       nativeFrames?.receive(message);
       return true;
@@ -1848,24 +1860,7 @@ function receiveWorkerLifecycle(
       void withRealmTransition(() => initialize(message, takePreload));
       return true;
     case 'dispose':
-      nativeFrames?.dispose();
-      nativeFrames = undefined;
-      inspectionsClosed = true;
-      void withRealmTransition(async () => {
-        const target = realm;
-        realm = undefined;
-        inspectionQueue.length = 0;
-        try {
-          if (target !== undefined) await disposeRealm(target);
-          scope.postMessage({ kind: 'disposed' });
-        } catch (cause) {
-          scope.postMessage({ kind: 'disposed', error: serializableDetail(cause) });
-        } finally {
-          target?.init.bootstrapPort?.close();
-          videoEndpoint?.close();
-          scope.close();
-        }
-      });
+      handleDisposeWorkerInput();
       return true;
     default:
       return receiveTaskWorkerFailure(message);
@@ -1982,7 +1977,7 @@ export function receiveEngineWorkerInput(
       receiveMemoryPressure();
       return;
     case 'profile-finish':
-      receiveProfileFinish(message);
+      handleProfileFinishInput(message);
       return;
   }
 }
@@ -1998,7 +1993,7 @@ function receiveMemoryPressure(): void {
   }
 }
 
-function receiveProfileFinish(
+function handleProfileFinishInput(
   message: Extract<HostToEngineMessage, { kind: 'profile-finish' }>,
 ): void {
   try {

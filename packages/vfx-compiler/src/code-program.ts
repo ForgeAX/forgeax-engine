@@ -51,10 +51,10 @@ import { WATER_SURFACE_RUNTIME_WGSL } from './water-surface.js';
 const compileParticleShader = createShaderProgramCompiler();
 
 /** The single public cooked-program ABI. */
-export const PARTICLE_CODE_PROGRAM_FORMAT = 'forgeax-vfx-program-5' as const;
-export const PARTICLE_CODE_PROGRAM_ARTIFACT_KEY = 'particle-effect/program.json' as const;
+const PARTICLE_CODE_PROGRAM_FORMAT = 'forgeax-vfx-program-5' as const;
+const PARTICLE_CODE_PROGRAM_ARTIFACT_KEY = 'particle-effect/program.json' as const;
 
-export const PARTICLE_CODE_PRELUDE_MODULE_ID = 'forgeax_vfx::prelude' as const;
+const PARTICLE_CODE_PRELUDE_MODULE_ID = 'forgeax_vfx::prelude' as const;
 
 const VFX_CONTEXT_FIELDS = `  delta: f32,
   tick: u32,
@@ -69,7 +69,7 @@ const VFX_CONTEXT_FIELDS = `  delta: f32,
   world_time_fract: f32,`;
 
 /** Program v3 prelude generated from the Core layout. */
-export const PARTICLE_CODE_PRELUDE = `#define_import_path forgeax_vfx::prelude
+const PARTICLE_CODE_PRELUDE = `#define_import_path forgeax_vfx::prelude
 struct VfxParticle {
 ${VFX_PARTICLE_CORE_LAYOUT.fields.map((field) => `  ${field.name}: ${field.type},`).join('\n')}
 }
@@ -136,7 +136,7 @@ fn vfx_integrate(ctx: VfxUpdateContext, particle: ptr<function, VfxParticle>) {
 `;
 
 /** Small v3-only default module for smoke fixtures and tooling examples. */
-export const PARTICLE_CODE_DEFAULT_MODULE = `#import forgeax_vfx::prelude::{VfxParticle, VfxSpawnContext, VfxUpdateContext, vfx_integrate}
+const PARTICLE_CODE_DEFAULT_MODULE = `#import forgeax_vfx::prelude::{VfxParticle, VfxSpawnContext, VfxUpdateContext, vfx_integrate}
 fn vfx_spawn(ctx: VfxSpawnContext, particle: ptr<function, VfxParticle>) {
   (*particle).position = vec3<f32>(0.0, 0.0, 0.0);
   (*particle).velocity = vec3<f32>(0.0, 0.8, 0.0);
@@ -301,17 +301,13 @@ fn forgeax_vfx_sort_main() {
   }
 }`;
 
-function particleSortRuntime(capacity: number): string {
-  // Tiny emitters regress with a private key array; large capacities retain
-  // the original unbounded insertion path and its existing resource contract.
-  if (capacity < 16 || capacity > 256) return PARTICLE_SORT_MAIN_V3;
-  const fallback = PARTICLE_SORT_MAIN_V3.replace(
-    '@compute @workgroup_size(1)\nfn forgeax_vfx_sort_main()',
-    'fn forgeax_vfx_sort_insertion()',
-  );
-  return `${fallback}\n\nconst FORGEAX_VFX_SORT_KEY_CAPACITY: u32 = ${capacity}u;
+function nextPowerOfTwo(value: number): number {
+  let size = 1;
+  while (size < value) size *= 2;
+  return size;
+}
 
-fn forgeax_vfx_sort_key(index: u32) -> f32 {
+const PARTICLE_SORT_KEY_FN_V3 = `fn forgeax_vfx_sort_key(index: u32) -> f32 {
   if (forgeax_vfx_runtime.sorting == 3u || forgeax_vfx_runtime.sorting == 4u) {
     return forgeax_vfx_custom_sort_key(index);
   }
@@ -321,7 +317,112 @@ fn forgeax_vfx_sort_key(index: u32) -> f32 {
     return dot(delta, delta);
   }
   return forgeax_vfx_project(worldPosition).z;
+}`;
+
+function particleSortRuntime(capacity: number): string {
+  // Tiny emitters regress with a private key array and may bind without instance scratch.
+  if (capacity < 16) return PARTICLE_SORT_MAIN_V3;
+  // Large capacities use parallel key evaluation + Batcher odd-even mergesort in
+  // forgeax_vfx_billboard_instances (overwritten immediately by projection) so
+  // thousands of particles sort in O(N log^2 N / 256) without triggering GPU TDR.
+  if (capacity > 256) {
+    const sortSize = nextPowerOfTwo(capacity);
+    return `${PARTICLE_SORT_KEY_FN_V3}
+
+const FORGEAX_VFX_SORT_CAPACITY: u32 = ${capacity}u;
+const FORGEAX_VFX_SORT_SIZE: u32 = ${sortSize}u;
+
+fn forgeax_vfx_sort_is_nan(value: f32) -> bool {
+  let bits = bitcast<u32>(value);
+  return (bits & 0x7f800000u) == 0x7f800000u && (bits & 0x007fffffu) != 0u;
 }
+
+fn forgeax_vfx_sort_precedes(
+  keyA: f32,
+  rankA: u32,
+  keyB: f32,
+  rankB: u32,
+  descending: bool,
+) -> bool {
+  let nanA = forgeax_vfx_sort_is_nan(keyA);
+  let nanB = forgeax_vfx_sort_is_nan(keyB);
+  if (nanA != nanB) {
+    return !nanA;
+  }
+  if (!nanA && keyA != keyB) {
+    if (descending) {
+      return keyA > keyB;
+    }
+    return keyA < keyB;
+  }
+  return rankA < rankB;
+}
+
+@compute @workgroup_size(256)
+fn forgeax_vfx_sort_main(@builtin(local_invocation_id) local: vec3<u32>) {
+  if (forgeax_vfx_runtime.sorting < 2u) { return; }
+  let count = min(atomicLoad(&forgeax_vfx_counters.aliveCount), FORGEAX_VFX_SORT_CAPACITY);
+  let lane = local.x;
+  let descending = forgeax_vfx_runtime.sorting == 4u || forgeax_vfx_runtime.sorting == 5u;
+  if (count > 1u) {
+    for (var rank = lane; rank < count; rank += 256u) {
+      forgeax_vfx_billboard_instances[rank] = forgeax_vfx_sort_key(forgeax_vfx_alive_indices[rank]);
+      forgeax_vfx_billboard_instances[count + rank] = bitcast<f32>(rank);
+    }
+  }
+  storageBarrier();
+  // Batcher odd-even mergesort keeps all comparator directions identical (a < b),
+  // so indices >= count act as virtual tail sentinels for arbitrary non-power-of-two counts.
+  // Outer loops depend only on compile-time FORGEAX_VFX_SORT_SIZE so storageBarrier()
+  // remains in strictly uniform control flow.
+  var p = 1u;
+  loop {
+    if (p >= FORGEAX_VFX_SORT_SIZE) { break; }
+    let twoP = p << 1u;
+    var k = p;
+    loop {
+      if (k == 0u) { break; }
+      let startJ = select(k, 0u, k == p);
+      let twoK = k << 1u;
+      if (count > 1u && count > startJ + k) {
+        let blocks = (count - 1u - k - startJ) / twoK + 1u;
+        let totalPairs = blocks * k;
+        for (var t = lane; t < totalPairs; t += 256u) {
+          let block = t / k;
+          let offset = t - block * k;
+          let a = startJ + block * twoK + offset;
+          let b = a + k;
+          if (b < count && (a / twoP) == (b / twoP)) {
+            let keyA = forgeax_vfx_billboard_instances[a];
+            let keyB = forgeax_vfx_billboard_instances[b];
+            let rankA = bitcast<u32>(forgeax_vfx_billboard_instances[count + a]);
+            let rankB = bitcast<u32>(forgeax_vfx_billboard_instances[count + b]);
+            if (!forgeax_vfx_sort_precedes(keyA, rankA, keyB, rankB, descending)) {
+              forgeax_vfx_billboard_instances[a] = keyB;
+              forgeax_vfx_billboard_instances[b] = keyA;
+              forgeax_vfx_billboard_instances[count + a] = bitcast<f32>(rankB);
+              forgeax_vfx_billboard_instances[count + b] = bitcast<f32>(rankA);
+              let idxA = forgeax_vfx_alive_indices[a];
+              forgeax_vfx_alive_indices[a] = forgeax_vfx_alive_indices[b];
+              forgeax_vfx_alive_indices[b] = idxA;
+            }
+          }
+        }
+      }
+      storageBarrier();
+      k = k >> 1u;
+    }
+    p = p << 1u;
+  }
+}`;
+  }
+  const fallback = PARTICLE_SORT_MAIN_V3.replace(
+    '@compute @workgroup_size(1)\nfn forgeax_vfx_sort_main()',
+    'fn forgeax_vfx_sort_insertion()',
+  );
+  return `${fallback}\n\nconst FORGEAX_VFX_SORT_KEY_CAPACITY: u32 = ${capacity}u;
+
+${PARTICLE_SORT_KEY_FN_V3}
 
 @compute @workgroup_size(1)
 fn forgeax_vfx_sort_main() {
@@ -1774,6 +1875,17 @@ async function compileEmitterV3(
   parameters?: ParticleEffectSourceV3['parameters'],
 ): Promise<Result<VfxGpuEmitterProgram, ParticleCodeCookError>> {
   const moduleId = emitter.program.module;
+  const invalidShader = (
+    expected: string,
+    hint: string,
+    cause?: Pick<ParticleCodeCompileError['detail'], 'cause' | 'causeCode'>,
+  ) =>
+    err(
+      compileError('vfx-shader-invalid', emitter.id, expected, hint, {
+        module: moduleId,
+        ...cause,
+      }),
+    );
   const module = resolveEmitterModule(modules, moduleId);
   if (module === undefined) {
     return err(
@@ -1828,14 +1940,9 @@ async function compileEmitterV3(
     emitter.waterGridEmission !== undefined &&
     !authoredDataInterfaces.some((entry) => entry.kind === 'water-surface')
   ) {
-    return err(
-      compileError(
-        'vfx-shader-invalid',
-        emitter.id,
-        'a vfx:water-surface Data Interface import for waterGridEmission',
-        'add #import forgeax_vfx::data::water_surface to the emitter module and recook',
-        { module: moduleId },
-      ),
+    return invalidShader(
+      'a vfx:water-surface Data Interface import for waterGridEmission',
+      'add #import forgeax_vfx::data::water_surface to the emitter module and recook',
     );
   }
 
@@ -1848,14 +1955,9 @@ async function compileEmitterV3(
     dataInterfaces.some((entry) => entry.kind === 'force-fields') !==
     (emitter.forceFields !== undefined)
   ) {
-    return err(
-      compileError(
-        'vfx-shader-invalid',
-        emitter.id,
-        'forceFields and the force_fields DI import to be declared together',
-        'declare both the bounded source fields and forgeax_vfx::data::force_fields import, or remove both',
-        { module: moduleId },
-      ),
+    return invalidShader(
+      'forceFields and the force_fields DI import to be declared together',
+      'declare both the bounded source fields and forgeax_vfx::data::force_fields import, or remove both',
     );
   }
   const imports = {
@@ -1902,14 +2004,9 @@ async function compileEmitterV3(
         .filter((name): name is string => name !== undefined)
         .every((name) => new RegExp(`\\bfn\\s+${name}\\s*\\(`).test(entryCode));
       if (!customHook || !validState || !validCommands || !validHooks)
-        return err(
-          compileError(
-            'vfx-shader-invalid',
-            emitter.id,
-            'authored pool hooks, persistent custom f32 state and declared command parameters',
-            'Declare and implement the pool acquire/control hooks and their bounded state',
-            { module: moduleId },
-          ),
+        return invalidShader(
+          'authored pool hooks, persistent custom f32 state and declared command parameters',
+          'Declare and implement the pool acquire/control hooks and their bounded state',
         );
       poolRuntime = createGpuSlotAllocatorRuntime(emitter.pool, emitter.capacity);
     }
@@ -1927,24 +2024,19 @@ async function compileEmitterV3(
     },
   );
   if (!compiled.ok) {
-    return err(
-      compileError(
-        'vfx-shader-invalid',
-        emitter.id,
-        'WGSL hooks that compose and validate against the managed Program v3 ABI',
-        'inspect causeCode, repair the WGSL module/import, and recook',
-        {
-          module: moduleId,
-          causeCode: compiled.error.code,
-          cause: {
-            message: compiled.error.message,
-            hint: compiled.error.hint,
-            lineNum: compiled.error.lineNum,
-            linePos: compiled.error.linePos,
-            detail: compiled.error.detail,
-          },
+    return invalidShader(
+      'WGSL hooks that compose and validate against the managed Program v3 ABI',
+      'inspect causeCode, repair the WGSL module/import, and recook',
+      {
+        causeCode: compiled.error.code,
+        cause: {
+          message: compiled.error.message,
+          hint: compiled.error.hint,
+          lineNum: compiled.error.lineNum,
+          linePos: compiled.error.linePos,
+          detail: compiled.error.detail,
         },
-      ),
+      },
     );
   }
   const validatePortableStorageBindings = () => {
@@ -1977,21 +2069,16 @@ async function compileEmitterV3(
               ),
             );
       if (storageBindings > 8)
-        return err(
-          compileError(
-            'vfx-shader-invalid',
-            emitter.id,
-            'at most eight compute storage bindings on the portable managed storage path',
-            'split custom/event work into another emitter rather than exceeding the guaranteed WebGPU limit',
-            {
-              module: moduleId,
-              cause: {
-                storageBindings,
-                bindings: storageEntries,
-                entryPoints: compiled.value.reflection.entryPoints,
-              },
+        return invalidShader(
+          'at most eight compute storage bindings on the portable managed storage path',
+          'split custom/event work into another emitter rather than exceeding the guaranteed WebGPU limit',
+          {
+            cause: {
+              storageBindings,
+              bindings: storageEntries,
+              entryPoints: compiled.value.reflection.entryPoints,
             },
-          ),
+          },
         );
     }
 
@@ -2108,14 +2195,10 @@ async function compileEmitterV3(
     imports: {},
   });
   if (!validatedBatch.ok)
-    return err(
-      compileError(
-        'vfx-shader-invalid',
-        emitter.id,
-        'a valid managed multi-instance compute program',
-        'repair the managed job ABI compiler before recooking',
-        { module: moduleId, causeCode: validatedBatch.error.code, cause: validatedBatch.error },
-      ),
+    return invalidShader(
+      'a valid managed multi-instance compute program',
+      'repair the managed job ABI compiler before recooking',
+      { causeCode: validatedBatch.error.code, cause: validatedBatch.error },
     );
   return ok({
     ...program,

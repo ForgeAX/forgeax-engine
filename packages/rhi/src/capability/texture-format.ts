@@ -42,7 +42,7 @@ export interface RhiTextureFormatProbeStageReceipt {
   readonly detail?: string | undefined;
 }
 
-export interface RhiTextureFormatReadback {
+interface RhiTextureFormatReadback {
   readonly byteLength: number;
   readonly values: readonly number[];
 }
@@ -63,7 +63,7 @@ export interface RhiTextureFormatCapabilityReceipt {
   readonly probeExecutions: number;
 }
 
-export interface CreateUnavailableR32FloatReceiptOptions {
+interface CreateUnavailableR32FloatReceiptOptions {
   readonly deviceGeneration: number;
   readonly failedStage: RhiTextureFormatProbeStage;
   readonly detail: string;

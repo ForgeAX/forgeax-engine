@@ -1,6 +1,6 @@
 // @ts-check
 import { World } from '@forgeax/engine-ecs';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 
 /** @typedef {NonNullable<ReturnType<import('@forgeax/engine-render').Renderer['inspect']>['diffuseGi']>} NativeGiInspection */
 /** @typedef {Extract<NativeGiInspection, {gather: 'irradiance-field'}>} NativeGiFieldInspection */
@@ -90,7 +90,7 @@ export function evaluateNativeSurfacePresentation(presentation, surfaceConfigure
   };
 }
 
-/** @param {Awaited<ReturnType<typeof constructRuntimeRendererHost>>} created
+/** @param {Awaited<ReturnType<typeof createKernelCompatRenderer>>} created
  *  @param {unknown[]} errors
  */
 export function assembleNativeSponzaRendererHost(created, errors = []) {
@@ -108,14 +108,14 @@ export function assembleNativeSponzaRendererHost(created, errors = []) {
  * Assemble the ordinary Runtime Renderer and its single host asset owner for
  * an already-created native Surface.
  *
- * @param {Parameters<typeof constructRuntimeRendererHost>[0]} canvas
- * @param {NonNullable<Parameters<typeof constructRuntimeRendererHost>[1]>} options
- * @param {NonNullable<Parameters<typeof constructRuntimeRendererHost>[2]>} bundler
+ * @param {Parameters<typeof createKernelCompatRenderer>[0]} canvas
+ * @param {NonNullable<Parameters<typeof createKernelCompatRenderer>[1]>} options
+ * @param {NonNullable<Parameters<typeof createKernelCompatRenderer>[1]>['bundler']} bundler
  * @param {unknown[]} errors
  */
 export async function createNativeSponzaRendererHost(canvas, options, bundler, errors = []) {
   return assembleNativeSponzaRendererHost(
-    await constructRuntimeRendererHost(canvas, options, bundler),
+    await createKernelCompatRenderer(canvas, { ...options, bundler }),
     errors,
   );
 }

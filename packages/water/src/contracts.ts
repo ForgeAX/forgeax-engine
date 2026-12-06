@@ -5,8 +5,6 @@ import type {
   TerrainAsset,
   WaterBodyAsset as WaterBodyRuntimeAsset,
   WaterBodySource as WaterBodySourceAsset,
-  WaterBrushRecipeSource,
-  WaterBrushRecipeAsset as WaterBrushRuntimeAsset,
   WaterSimulationRecipeSource,
   WaterSimulationRecipeAsset as WaterSimulationRuntimeAsset,
   WaterWaveSetAsset as WaterWaveSetRuntimeAsset,
@@ -17,7 +15,6 @@ import type {
 
 export type {
   WaterBodySource as WaterBodySourceAsset,
-  WaterBrushRecipeSource as WaterBrushRecipeSourceAsset,
   WaterSimulationRecipeSource as WaterSimulationRecipeSourceAsset,
   WaterWaveSetSource as WaterWaveSetSourceAsset,
   WaterWaveSource,
@@ -28,13 +25,11 @@ export type WaterBodyType = 'river' | 'lake' | 'ocean' | 'custom';
 export type WaterBodyAsset = WaterBodyRuntimeAsset;
 export type WaterZoneAsset = WaterZoneRuntimeAsset;
 export type WaterWaveSetAsset = WaterWaveSetRuntimeAsset;
-export type WaterBrushRecipeAsset = WaterBrushRuntimeAsset;
 export type WaterSimulationRecipeAsset = WaterSimulationRuntimeAsset;
 export type WaterAsset =
   | WaterBodySourceAsset
   | WaterZoneSourceAsset
   | WaterWaveSetSource
-  | WaterBrushRecipeSource
   | WaterSimulationRecipeSource;
 
 export type WaterErrorCode =
@@ -57,7 +52,6 @@ export type WaterDirtyKind =
   | 'geometry'
   | 'waterInfo'
   | 'waterMesh'
-  | 'terrainBrush'
   | 'collision'
   | 'query'
   | 'material';
@@ -211,9 +205,7 @@ type WaterBakedQueryLineageBase = Readonly<{
   readonly deviceGeneration: number;
   readonly graphGeneration: number;
 }>;
-export type WaterBakedQueryLineageV1 = WaterBakedQueryLineageBase &
-  Readonly<{ readonly version: 'water-river-bake/1' }>;
-export type WaterBakedQueryLineageV2 = WaterBakedQueryLineageBase &
+export type WaterBakedQueryLineage = WaterBakedQueryLineageBase &
   Readonly<{
     readonly version: 'water-river-bake/2';
     readonly normalTextureGuid: string;
@@ -231,8 +223,6 @@ export type WaterBakedQueryLineageV2 = WaterBakedQueryLineageBase &
       readonly timeSeconds: number;
     }>;
   }>;
-/** Captured source provenance. v2 adds cold-load equivalence facts. */
-export type WaterBakedQueryLineage = WaterBakedQueryLineageV1 | WaterBakedQueryLineageV2;
 export type WaterBakedQueryGrid = Readonly<{
   /** Position of sample (0, 0) in world XZ, measured at sample centers. */
   originXZ: Vec2;
@@ -310,25 +300,7 @@ export function snapshotWaterBakedQueryLineage(value: unknown): WaterBakedQueryL
     ].every((value) => Number.isSafeInteger(value) && value >= 0) &&
     (lineage.textureRevision === undefined ||
       (Number.isSafeInteger(lineage.textureRevision) && lineage.textureRevision >= 0));
-  if (!validBase) return undefined;
-  if (lineage.version === 'water-river-bake/1')
-    return Object.freeze({
-      version: lineage.version,
-      textureGuid: lineage.textureGuid,
-      ...(lineage.textureRevision === undefined
-        ? {}
-        : { textureRevision: lineage.textureRevision }),
-      sourceRecipeGuid: lineage.sourceRecipeGuid,
-      sourceRecipeVersion: lineage.sourceRecipeVersion,
-      sourceBodyGuid: lineage.sourceBodyGuid,
-      sourceBodyGeneration: lineage.sourceBodyGeneration,
-      simulationGeneration: lineage.simulationGeneration,
-      sequence: lineage.sequence,
-      frameId: lineage.frameId,
-      deviceGeneration: lineage.deviceGeneration,
-      graphGeneration: lineage.graphGeneration,
-    });
-  if (lineage.version !== 'water-river-bake/2') return undefined;
+  if (!validBase || lineage.version !== 'water-river-bake/2') return undefined;
   const sourceFrame = lineage.sourceFrame;
   if (!validWaterBakedNormalLineage(lineage) || !validWaterBakedSourceFrame(lineage, sourceFrame))
     return undefined;

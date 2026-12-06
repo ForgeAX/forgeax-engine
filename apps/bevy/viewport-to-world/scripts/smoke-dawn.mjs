@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { encodePng } from '@forgeax/engine-image/png';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
 import { createSmokeRenderer, drawSmokeFrame, rendererBackend, subscribeSmokeErrors } from "../../scripts/renderer-smoke.mjs";
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -58,9 +58,7 @@ const { buildViewportToWorldWorld, stepViewportToWorld } = await import(
   resolve(here, '..', 'src', 'viewport-to-world.ts'),
 );
 const manifest = resolve(here, '..', 'dist', 'shaders', 'manifest.json');
-const hostResult = await constructRuntimeRendererHost(mockCanvas, {}, {
-  shaderManifestUrl: processShaderManifestUrl(manifest),
-});
+const hostResult = await createKernelCompatRenderer(mockCanvas);
 if (!hostResult.ok) throw hostResult.error;
 const { renderer, assets: smokeAssets } = hostResult.value;
 console.log(`[bevy-viewport-to-world] backend=${rendererBackend(renderer)}`);

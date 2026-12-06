@@ -8,6 +8,12 @@ import {
   type World,
 } from '@forgeax/engine-ecs';
 import { PhysicsError, type RigidBodyType } from '@forgeax/engine-types';
+import {
+  addCollisionPair,
+  removeCollisionPair,
+  snapshotCollisionPairs,
+  writebackCollisionPairs,
+} from './collision-pairs.js';
 import type { CharacterControllerData } from './components.js';
 import type { PhysicsWasmHost } from './wasm-host.js';
 
@@ -239,5 +245,133 @@ export class RapierCharacterControllers<C extends NativeController> extends Map<
     return Array.from(this.offsets, ([entity, offset]) => ({ entity, offset })).sort(
       (a, b) => a.entity - b.entity,
     );
+  }
+}
+
+/** Shared collision-pair and event ledger used by both Rapier 2D and 3D worlds. */
+export class RapierCollisionLedger<E> {
+  readonly pairs = new Map<number, Set<number>>();
+  readonly pending: E[] = [];
+  readonly history: E[] = [];
+
+  addPair(a: number, b: number): boolean {
+    return addCollisionPair(this.pairs, a, b);
+  }
+
+  removePair(a: number, b: number, pruneEmpty = false): boolean {
+    return removeCollisionPair(this.pairs, a, b, pruneEmpty);
+  }
+
+  hasPair(a: number, b: number): boolean {
+    return this.pairs.get(a)?.has(b) === true;
+  }
+
+  push(event: E): void {
+    this.pending.push(event);
+    this.history.push(event);
+  }
+
+  drain(): E[] {
+    return this.pending.splice(0);
+  }
+
+  getPairs(): Map<number, Set<number>> {
+    return snapshotCollisionPairs(this.pairs);
+  }
+
+  getHistory(): readonly E[] {
+    return [...this.history];
+  }
+
+  writeback(world: World, component: Component): void {
+    writebackCollisionPairs(this.pairs, world, component);
+  }
+
+  removeEntity(entity: number): void {
+    const own = this.pairs.get(entity);
+    if (own) {
+      for (const other of own) this.pairs.get(other)?.delete(entity);
+      this.pairs.delete(entity);
+    }
+  }
+
+  clear(): void {
+    this.pairs.clear();
+    this.pending.length = 0;
+    this.history.length = 0;
+  }
+}
+
+interface RapierBodyDescLike {
+  setCanSleep(value: boolean): unknown;
+  setLinearDamping(value: number): unknown;
+  setAngularDamping(value: number): unknown;
+  setGravityScale(value: number): unknown;
+  setAdditionalMass(value: number): unknown;
+  setCcdEnabled(value: boolean): unknown;
+}
+
+interface RapierBodyDescFactory<D extends RapierBodyDescLike> {
+  fixed(): D;
+  dynamic(): D;
+  kinematicPositionBased(): D;
+}
+
+/** Configure dimension-neutral RigidBodyDesc policy shared by Rapier 2D and 3D. */
+export function configureRapierRigidBodyDesc<F extends RapierBodyDescFactory<RapierBodyDescLike>>(
+  factory: F,
+  rigidBody: PhysicsRigidBodyConfig,
+): { readonly desc: ReturnType<F['fixed']>; readonly bodyType: RigidBodyType } {
+  const bodyType: RigidBodyType =
+    rigidBody.type === 1 ? 'dynamic' : rigidBody.type === 2 ? 'kinematic' : 'static';
+  const desc = (
+    bodyType === 'static'
+      ? factory.fixed()
+      : bodyType === 'dynamic'
+        ? factory.dynamic()
+        : factory.kinematicPositionBased()
+  ) as ReturnType<F['fixed']>;
+  desc.setCanSleep(rigidBody.canSleep ?? true);
+  desc.setLinearDamping(rigidBody.linearDamping);
+  desc.setAngularDamping(rigidBody.angularDamping);
+  desc.setGravityScale(rigidBody.gravityScale);
+  if (bodyType === 'dynamic' && rigidBody.mass > 0) desc.setAdditionalMass(rigidBody.mass);
+  if (rigidBody.ccdEnabled) desc.setCcdEnabled(true);
+  return { desc, bodyType };
+}
+
+export function definePhysicsCollisionSyncSystem<
+  W extends {
+    writebackCollidingEntities(world: World, component: Component): void;
+    finalizeDerivedFixedStep?: () => void;
+  },
+>(
+  name: string,
+  after: System<readonly []>,
+  writebackSet: SystemSet | undefined,
+  collidingComponent: Component,
+  getWorld: (world: World) => W | undefined,
+): System<readonly []> {
+  return defineSystem({
+    ...(writebackSet === undefined ? {} : { sets: [writebackSet] }),
+    name,
+    queries: [],
+    after: [after],
+    fn: (world) => {
+      const pw = getWorld(world);
+      if (!pw) return;
+      pw.writebackCollidingEntities(world, collidingComponent);
+      pw.finalizeDerivedFixedStep?.();
+    },
+  });
+}
+
+export function pruneMissingEntityRecords(
+  entities: ReadonlyMap<number, unknown>,
+  active: ReadonlySet<number>,
+  removeEntity: (entity: number) => void,
+): void {
+  for (const entity of entities.keys()) {
+    if (!active.has(entity)) removeEntity(entity);
   }
 }

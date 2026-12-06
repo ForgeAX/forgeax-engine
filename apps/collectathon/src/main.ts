@@ -11,7 +11,7 @@ import {
 import type { AssetHandle } from '@forgeax/engine-types';
 // apps/collectathon — 3D third-person collectathon showcase game.
 //
-// Bootstrap: createApp(canvas, {plugins}, { ...bundler, importTransport })
+// Bootstrap: createApp(canvas, { plugins}, { ...bundler, importTransport })
 // three-arg form (bundler adapter required — AGENTS.md known pit P-04; the
 // dev import transport lets pluginPack dispatch humanoid.fbx through fbxImporter
 // at dev time, mirroring apps/hello/fbx-skin).

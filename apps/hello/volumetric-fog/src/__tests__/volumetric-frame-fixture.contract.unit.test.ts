@@ -9,7 +9,7 @@ beforeAll(async () => {
 
 describe('volumetric fog Dawn fixture source contract', () => {
   it('keeps one Renderer, World, attachment, two owners, and a live density rebind', () => {
-    expect(smokeSource.match(/await constructRuntimeRendererHost\(/gu)).toHaveLength(1);
+    expect(smokeSource.match(/await createKernelCompatRenderer\(/gu)).toHaveLength(1);
     expect(smokeSource.match(/const world = new World\(\{ assets \}\)/gu)).toHaveLength(1);
     expect(smokeSource.match(/renderer\.attach\(world\)/gu)).toHaveLength(1);
     expect(smokeSource).toContain('volumeOwnerCount !== 2');

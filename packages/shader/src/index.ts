@@ -21,7 +21,6 @@
 // - ManifestEntry — re-exported from `@forgeax/engine-types` (manifest schema SSOT)
 
 export type { ManifestEntry, ParamSchemaEntry } from '@forgeax/engine-types';
-export * from './canonical-receiver-reconstruction-wgsl.js';
 export { DIRECT_DFG_LUT_SIZE, directDfgLutBytes } from './direct-dfg-lut-data.js';
 export * from './embedded-wgsl.js';
 export {
@@ -34,10 +33,8 @@ export {
 } from './manifest-publication.js';
 export * from './screen-probe-reconstruction';
 export { SDF_INSTANCE_WORD_GUARDS_WGSL } from './sdf-instance-word-guards-wgsl.js';
-export { SDF_MESH_DF_APPROX_WGSL } from './sdf-mesh-df-approx-wgsl.js';
 export { SDF_MESH_MARCH_STATE, SDF_MESH_MARCH_WGSL } from './sdf-mesh-march-wgsl.js';
 export { SDF_SCENE_TEXTURE_LAYOUT, SDF_SCENE_TEXTURE_READ_WGSL } from './sdf-scene-texture-wgsl.js';
-export * from './sdf-surface-candidates-wgsl.js';
 export * from './sdf-surface-intersection-wgsl.js';
 export { SDF_SURFACE_MARCH_FOUNDATION_WGSL } from './sdf-surface-march-wgsl.js';
 export { SDF_SURFACE_POOL_LAYOUT, SDF_SURFACE_POOL_WGSL } from './sdf-surface-pool-wgsl.js';
@@ -144,7 +141,6 @@ export {
   standardVertexTextureMask,
 } from './material-schemas.js';
 export {
-  DEPTH_PYRAMID_SHADER_MODULES,
   FORGEAX_RESERVED_PATH_PREFIX,
   type MaterialShaderByteEntry,
   type MaterialShaderEntry,
@@ -157,7 +153,6 @@ export {
   type ShaderRegistryDevice as ShaderCatalogDevice,
   type ShaderRegistryOptions,
   type ShaderRegistryOptions as ShaderCatalogOptions,
-  SSR_SHADER_MODULES,
 } from './ShaderRegistry.js';
 export { supportedVariantDefines } from './supported-variant-defines.js';
 export {
@@ -192,13 +187,6 @@ export const DEFAULT_STANDARD_SURFACE_MODULE =
   'forgeax_material::default_standard_surface' as const;
 
 export * from './light-texture-resample.js';
-/**
- * Full-resolution raw-depth producer used by the Standard single-layer
- * medium graph. This is a post-process source rather than a material module:
- * it copies the opaque depth attachment into an independent sampled r32float
- * target before the medium color pass writes scene depth.
- */
-export * from './single-layer-medium-raw-depth.js';
 
 /**
  * Material modules whose shader source and parameter contract are owned by
@@ -241,9 +229,11 @@ export function isEngineMaterial(
   const passes = material.passes ?? [];
   return (
     passes.length > 0 &&
-    // A declared Surface is project-owned content and therefore needs the
+    // A declared Surface or Light Function is project-owned content and therefore needs the
     // material cooker even when its template module is Engine-shipped.
     material.surface === undefined &&
+    (!('lightFunction' in material) ||
+      (material as { readonly lightFunction?: unknown }).lightFunction === undefined) &&
     // Explicit static choices need their own admitted specialization, even false.
     (material.staticSwitches === undefined || Object.keys(material.staticSwitches).length === 0) &&
     // Local clipping extends the material ABI and needs a cooked program.
@@ -372,16 +362,12 @@ export {
   type ShaderTemplateManifest,
   shaderTemplateVariantEntry,
 } from './program-template-manifest.js';
-export * from './scene-velocity-source';
 export {
   SDF_SURFACE_BOUNDS_WGSL,
   SDF_SURFACE_TRACE_ROOT_WGSL,
   SDF_SURFACE_TRACE_WGSL,
   SDF_SURFACE_TRACE_WITH_BOUNDS_WGSL,
 } from './sdf-surface-trace-wgsl';
-export { STANDARD_OUTPUT_V2_PARAMS_LAYOUT } from './standard-output.js';
 export * from './texture-generator-source.js';
 export { TONEMAP_PARAMS_LAYOUT, TONEMAP_SHADER_MODE } from './tonemap.js';
-/** Renderer-owned TSR analysis and reconstruction programs. */
-export * from './tsr-source';
 export { materialShaderAxes, materialShaderHasVariants } from './types.js';

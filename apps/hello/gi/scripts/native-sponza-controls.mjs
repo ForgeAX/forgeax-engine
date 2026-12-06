@@ -169,7 +169,11 @@ export function consumeNativePointerEvents(state, events, input, scaleFactor) {
 }
 
 /** Buttons and non-repeating key edges feed the same command owner. */
-export function commandForKey(code) {
+export function commandForKey(code, modifiers = undefined) {
+  if (code === 'F11' && !modifiers?.ctrlKey && !modifiers?.altKey && !modifiers?.metaKey && !modifiers?.shiftKey)
+    return 'toggle-fullscreen';
+  if (code === 'Enter' && modifiers?.altKey && !modifiers?.ctrlKey && !modifiers?.metaKey)
+    return 'toggle-fullscreen';
   return ({ Digit1: 'off', Digit2: 'irradiance-field', Digit3: 'screen-probe',
     KeyF: 'toggle-exposure', BracketLeft: 'exposure-down', BracketRight: 'exposure-up',
     KeyR: 'reset-camera', KeyH: 'toggle-hardware', KeyL: 'toggle-reflections' })[code];

@@ -65,15 +65,19 @@ export class WebGLRenderer extends WebGPURenderer {
     get: (name: string): object | null => (SUPPORTED_WEBGL_EXTENSIONS.has(name) ? {} : null),
     init: (): void => {},
   });
-  compile(_scene: Object3D, _camera: Camera, _targetScene?: Scene | null): Set<unknown> {
+  override compile(scene: Object3D, camera: Camera, targetScene?: Scene | null): Set<unknown> {
+    super.compile(scene, camera, targetScene ?? null);
     return new Set();
   }
-  async compileAsync(
-    _scene: Object3D,
-    _camera: Camera,
-    _targetScene?: Scene | null,
+  override async compileAsync(
+    scene: Object3D,
+    camera: Camera,
+    targetScene?: Scene | null,
   ): Promise<void> {
     await this.operations;
+    if (this.initialized) {
+      await super.compileAsync(scene, camera, targetScene ?? null);
+    }
   }
   readonly debug: {
     checkShaderErrors: boolean;
@@ -105,18 +109,17 @@ export class WebGLRenderer extends WebGPURenderer {
       unsupported('WebGLRenderer context: a caller-owned WebGL context').unwrap();
     if (!premultipliedAlpha) unsupported('WebGLRenderer premultipliedAlpha=false').unwrap();
     if (preserveDrawingBuffer) unsupported('WebGLRenderer preserveDrawingBuffer=true').unwrap();
-    const hasEcsOptions =
-      shared.forgeax?.renderer !== undefined ||
-      shared.forgeax?.bundler !== undefined ||
-      shared.forgeax?.materialPrograms !== undefined ||
-      shared.forgeax?.fullscreenPrograms !== undefined;
-    const resolvedForgeax =
-      shared.forgeax?.mode !== undefined || hasEcsOptions
-        ? shared.forgeax
-        : { ...shared.forgeax, mode: 'direct-kernel' as const };
+    const defaultPolicy =
+      shared.forgeax?.androidBackendPolicy ??
+      shared.forgeax?.renderer?.androidBackendPolicy ??
+      'conservative';
+    const resolvedForgeax = {
+      ...shared.forgeax,
+      androidBackendPolicy: defaultPolicy,
+    };
     super({
       ...shared,
-      ...(resolvedForgeax === undefined ? {} : { forgeax: resolvedForgeax }),
+      forgeax: resolvedForgeax,
       alpha,
     });
     // Shadow refresh is native; WebGL's manual cadence flags are accepted as written.
@@ -238,7 +241,7 @@ export class WebGLRenderer extends WebGPURenderer {
    * native capture, in call order, with the scene as it is when the capture
    * runs. A second update of the same camera sees the first one's result.
    */
-  [captureThreeCubeCamera](camera: CubeCamera, scene: Scene, sigma?: number): void {
+  override [captureThreeCubeCamera](camera: CubeCamera, scene: Scene, sigma?: number): void {
     this.captured.add(camera.renderTarget.texture);
     this.defer(() =>
       this.captureCubeAsync(camera, scene, sigma !== undefined ? { sigma } : undefined),
@@ -249,7 +252,7 @@ export class WebGLRenderer extends WebGPURenderer {
    * r187 `PMREMGenerator.fromCubemap`. A cube camera capture already filters
    * its target; a cube target written face by face is filtered here.
    */
-  [filterThreeEnvironment](texture: Texture): Texture {
+  override [filterThreeEnvironment](texture: Texture): Texture {
     if (!(texture instanceof CubeTexture) || !texture.isRenderTargetTexture)
       unsupported(
         'PMREMGenerator.fromCubemap requires the texture of a cube render target',

@@ -14,7 +14,7 @@ import {
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 
 const WIDTH = 128;
 const HEIGHT = 64;
@@ -48,7 +48,7 @@ it.each([
   canvas.width = WIDTH;
   canvas.height = HEIGHT;
   document.body.append(canvas);
-  const host = await constructRuntimeRendererHost(canvas, {
+  const host = await createKernelCompatRenderer(canvas, {
     standardProfile: {
       ...DEFAULT_STANDARD_PROFILE,
       renderPath,

@@ -45,9 +45,7 @@ it('runs 60 native frames, matches original Three and replays its actual GPU cap
       (...args) => measure('oracle', () => renderReference(...args)),
       (...args) => measure(`evidence:${args[0]}`, () => saveBrowserEvidence(...args)),
     );
-    expect(labels().some((label) => label?.startsWith('module-forgeax::default-unlit#'))).toBe(
-      true,
-    );
+    expect(labels().some((label) => label?.startsWith('standard.'))).toBe(true);
   } finally {
     compile.mockRestore();
     await renderer.dispose();

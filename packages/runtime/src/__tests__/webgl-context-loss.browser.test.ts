@@ -5,7 +5,7 @@ import * as wgpu from '@forgeax/engine-rhi-wgpu';
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 
 it('recovers real WebGL context loss and assets through a replacement Renderer generation', {
   timeout: 120_000,
@@ -13,7 +13,7 @@ it('recovers real WebGL context loss and assets through a replacement Renderer g
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 64;
   document.body.append(canvas);
-  const created = await constructRuntimeRendererHost(canvas, { rhi: wgpu.rhi });
+  const created = await createKernelCompatRenderer(canvas, { rhi: wgpu.rhi });
   if (!created.ok) throw created.error;
   const { renderer, assets } = created.value;
   const world = new World({ assets });

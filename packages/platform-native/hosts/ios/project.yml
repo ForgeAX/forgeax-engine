@@ -1,0 +1,108 @@
+name: ForgeaxGame
+options:
+  bundleIdPrefix: com.forgeax
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_BITCODE: NO
+    CLANG_CXX_LANGUAGE_STANDARD: c++20
+    CLANG_CXX_LIBRARY: libc++
+    DEAD_CODE_STRIPPING: YES
+    # Required for Layer 1/2 static archive lookup when linking libforgeax_native.a / libforgeax_v8_host.a directly
+    LIBRARY_SEARCH_PATHS:
+      - "$(inherited)"
+      - "$(PROJECT_DIR)/Libs"
+    FRAMEWORK_SEARCH_PATHS:
+      - "$(inherited)"
+      - "$(PROJECT_DIR)/Frameworks"
+
+# Commercial SDK integration via Swift Package Manager (zero engine C++/Rust changes):
+# packages:
+#   Firebase:
+#     url: https://github.com/firebase/firebase-ios-sdk
+#     from: 11.0.0
+#
+# Or add a standard Podfile next to project.yml and run `xcodegen generate && pod install`.
+
+targets:
+  ForgeaxGame:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Sources
+      # Bundled game assets (JS + ASTC KTX2 + audio) copied verbatim for zero-unpack Bundle.main VFS reads.
+      - path: Resources/game
+        type: folder
+        optional: true
+        buildPhase: resources
+    info:
+      path: Resources/Info.plist
+      properties:
+        CFBundleDisplayName: ForgeAX Game
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        LSRequiresIPhoneOS: true
+        UILaunchStoryboardName: ""
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: true
+        UIViewControllerBasedStatusBarAppearance: true
+        UIApplicationSupportsIndirectInputEvents: true
+        # Enable 120 Hz ProMotion CADisplayLink frame pacing on supported iPhones/iPads.
+        CADisableMinimumFrameDurationOnPhone: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.forgeax.game
+        CODE_SIGN_STYLE: Automatic
+        # V8 on iOS runs strictly in --jitless mode (no dynamic RWX JIT pages required).
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-ObjC"
+    dependencies:
+      # Drop-in engine runtime artifact: contains Layer 1 Rust (libforgeax_native.a) + Layer 2 V8 Host.
+      # Upgrading the engine replaces Frameworks/ForgeaxRuntime.xcframework without touching game Swift code.
+      - framework: Frameworks/ForgeaxRuntime.xcframework
+        embed: false
+        optional: true
+      - sdk: Metal.framework
+      - sdk: QuartzCore.framework
+      - sdk: UIKit.framework
+      - sdk: Foundation.framework
+      - sdk: AudioToolbox.framework
+      - sdk: AVFoundation.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: CoreHaptics.framework
+      - sdk: GameController.framework
+      - sdk: Security.framework
+      - sdk: libc++.tbd
+      # Example SPM commercial SDK dependency:
+      # - package: Firebase
+      #   product: FirebaseAnalytics
+
+schemes:
+  ForgeaxGame:
+    build:
+      targets:
+        ForgeaxGame: all
+    run:
+      config: Debug
+    archive:
+      config: Release

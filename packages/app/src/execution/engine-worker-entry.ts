@@ -22,8 +22,7 @@ scope.onmessage = (event) => {
     initial.kind === 'init' &&
     initial.startup !== undefined &&
     initial.assetCatalog !== undefined &&
-    initial.workers.render.enabled &&
-    initial.diagnostics?.browserRenderPresentation !== true
+    initial.workers.render.enabled
       ? preloadRenderWorker(initial.shaderManifestUrl, openRenderWorker)
       : undefined;
   const takePreload = (): RenderWorkerPreload | undefined => {

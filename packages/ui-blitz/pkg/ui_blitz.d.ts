@@ -4,6 +4,7 @@
 export class UiDocument {
     free(): void;
     [Symbol.dispose](): void;
+    active_modal(): bigint;
     add_font(font: Uint8Array, family_name?: string | null): void;
     attach_shadow(id: bigint): bigint;
     attribute(id: bigint, attr: string): string | undefined;
@@ -18,13 +19,13 @@ export class UiDocument {
     collect_detached(retained: BigUint64Array): number;
     computed_style(id: bigint, property: string): string;
     create_element(tag: string): bigint;
+    create_element_ns(namespace: string | null | undefined, tag: string): bigint;
     create_fragment(): bigint;
     create_text(text: string): bigint;
     document_element(): bigint;
     /**
-     * Returns `[x, y, width, height, borderRadius]` in physical viewport pixels for a
-     * promoted layer element. Reads Taffy's cached layout box directly without forcing a
-     * full Stylo CSS resolve on every frame (resolves only if the element has no box yet).
+     * Returns the promoted layer's physical box and corner radius, followed by the
+     * physical width and height of the UI viewport that owns that box.
      */
     element_layer_rect(id: bigint): Float64Array;
     focus(id: bigint, by_pointer: boolean): void;
@@ -45,7 +46,9 @@ export class UiDocument {
     insert(parent: bigint, child: bigint, before: bigint): void;
     is_dirty(): boolean;
     keyboard_focus(): void;
+    layout_version(): number;
     matches(id: bigint, selector: string): boolean;
+    namespace_uri(id: bigint): string | undefined;
     constructor(html: string, width: number, height: number, scale: number, font: Uint8Array);
     node_type(id: bigint): number;
     /**
@@ -77,6 +80,11 @@ export class UiDocument {
     rect(id: bigint): Float64Array;
     remove(id: bigint): void;
     reset_form(id: bigint): void;
+    /**
+     * Returns `[padLeft, padTop, contentWidth, contentHeight, borderWidth, borderHeight, isVertical]`
+     * in one native call after resolving layout at most once per dirty revision.
+     */
+    resize_box_metrics(id: bigint): Float64Array;
     /**
      * Alternating URL/message pairs, drained after each transport batch.
      */
@@ -115,6 +123,7 @@ export class UiDocument {
      */
     set_canvas_layer_promoted(id: bigint, promoted: boolean): void;
     set_hover(id: bigint): void;
+    set_hover_at(id: bigint, x: number, y: number): void;
     set_inner_html(id: bigint, html: string): void;
     set_input_checked(id: bigint, checked: boolean): void;
     set_input_selection(id: bigint, anchor: number, caret: number): void;
@@ -122,6 +131,7 @@ export class UiDocument {
     set_input_value(id: bigint, value: string): void;
     set_option_selected(id: bigint, selected: boolean): void;
     set_reduced_motion(reduce: boolean): void;
+    set_safe_area_insets(top: number, right: number, bottom: number, left: number): void;
     set_select_index(id: bigint, index: number): void;
     set_style(id: bigint, property: string, value: string, priority: string): void;
     set_text_content(id: bigint, text: string): void;
@@ -129,6 +139,7 @@ export class UiDocument {
     set_viewport(width: number, height: number, scale: number): void;
     shadow_host(id: bigint): bigint;
     shadow_root(id: bigint): bigint;
+    show_modal(id: bigint): boolean;
     show_validation_message(id: bigint, message: string): void;
     style_value(id: bigint, property: string): string;
     tag_name(id: bigint): string;
@@ -149,6 +160,7 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_uidocument_free: (a: number, b: number) => void;
+    readonly uidocument_active_modal: (a: number) => bigint;
     readonly uidocument_add_font: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly uidocument_attach_shadow: (a: number, b: bigint) => [bigint, number, number];
     readonly uidocument_attribute: (a: number, b: bigint, c: number, d: number) => [number, number, number, number];
@@ -159,6 +171,7 @@ export interface InitOutput {
     readonly uidocument_collect_detached: (a: number, b: number, c: number) => [number, number, number];
     readonly uidocument_computed_style: (a: number, b: bigint, c: number, d: number) => [number, number, number, number];
     readonly uidocument_create_element: (a: number, b: number, c: number) => [bigint, number, number];
+    readonly uidocument_create_element_ns: (a: number, b: number, c: number, d: number, e: number) => [bigint, number, number];
     readonly uidocument_create_fragment: (a: number) => bigint;
     readonly uidocument_create_text: (a: number, b: number, c: number) => bigint;
     readonly uidocument_document_element: (a: number) => bigint;
@@ -178,7 +191,9 @@ export interface InitOutput {
     readonly uidocument_insert: (a: number, b: bigint, c: bigint, d: bigint) => [number, number];
     readonly uidocument_is_dirty: (a: number) => number;
     readonly uidocument_keyboard_focus: (a: number) => void;
+    readonly uidocument_layout_version: (a: number) => number;
     readonly uidocument_matches: (a: number, b: bigint, c: number, d: number) => [number, number, number];
+    readonly uidocument_namespace_uri: (a: number, b: bigint) => [number, number, number, number];
     readonly uidocument_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly uidocument_node_type: (a: number, b: bigint) => [number, number, number];
     readonly uidocument_number_step: (a: number, b: bigint, c: number) => [number, number];
@@ -194,6 +209,7 @@ export interface InitOutput {
     readonly uidocument_rect: (a: number, b: bigint) => [number, number, number, number];
     readonly uidocument_remove: (a: number, b: bigint) => [number, number];
     readonly uidocument_reset_form: (a: number, b: bigint) => [number, number];
+    readonly uidocument_resize_box_metrics: (a: number, b: bigint) => [number, number, number, number];
     readonly uidocument_resource_errors: (a: number) => [number, number];
     readonly uidocument_resource_failed: (a: number, b: number, c: number, d: number) => [number, number];
     readonly uidocument_resource_requests: (a: number) => [number, number];
@@ -216,6 +232,7 @@ export interface InitOutput {
     readonly uidocument_set_canvas_image: (a: number, b: bigint, c: number, d: number, e: number, f: number) => [number, number];
     readonly uidocument_set_canvas_layer_promoted: (a: number, b: bigint, c: number) => [number, number];
     readonly uidocument_set_hover: (a: number, b: bigint) => [number, number];
+    readonly uidocument_set_hover_at: (a: number, b: bigint, c: number, d: number) => [number, number];
     readonly uidocument_set_inner_html: (a: number, b: bigint, c: number, d: number) => [number, number];
     readonly uidocument_set_input_checked: (a: number, b: bigint, c: number) => [number, number];
     readonly uidocument_set_input_selection: (a: number, b: bigint, c: number, d: number) => [number, number];
@@ -223,6 +240,7 @@ export interface InitOutput {
     readonly uidocument_set_input_value: (a: number, b: bigint, c: number, d: number) => [number, number];
     readonly uidocument_set_option_selected: (a: number, b: bigint, c: number) => [number, number];
     readonly uidocument_set_reduced_motion: (a: number, b: number) => void;
+    readonly uidocument_set_safe_area_insets: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly uidocument_set_select_index: (a: number, b: bigint, c: number) => [number, number];
     readonly uidocument_set_style: (a: number, b: bigint, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
     readonly uidocument_set_text_content: (a: number, b: bigint, c: number, d: number) => [number, number];
@@ -230,6 +248,7 @@ export interface InitOutput {
     readonly uidocument_set_viewport: (a: number, b: number, c: number, d: number) => [number, number];
     readonly uidocument_shadow_host: (a: number, b: bigint) => [bigint, number, number];
     readonly uidocument_shadow_root: (a: number, b: bigint) => [bigint, number, number];
+    readonly uidocument_show_modal: (a: number, b: bigint) => [number, number, number];
     readonly uidocument_show_validation_message: (a: number, b: bigint, c: number, d: number) => [number, number];
     readonly uidocument_style_value: (a: number, b: bigint, c: number, d: number) => [number, number, number, number];
     readonly uidocument_tag_name: (a: number, b: bigint) => [number, number, number, number];

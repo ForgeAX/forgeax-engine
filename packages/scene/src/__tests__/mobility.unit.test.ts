@@ -10,7 +10,19 @@ import {
   subscribeMobilityDiagnostics,
   Transform,
 } from '../index';
-import { readInheritedMobility } from '../internal';
+import { mobilityFromRow } from '../internal';
+
+function readInheritedMobility(world: World, entity: import('@forgeax/engine-ecs').EntityHandle) {
+  const own = world.get(entity, Mobility);
+  const parent = world.get(entity, ChildOf);
+  return mobilityFromRow(
+    world,
+    own.ok ? own.value.kind : undefined,
+    parent.ok && parent.value.parent !== null
+      ? (parent.value.parent as unknown as number)
+      : undefined,
+  );
+}
 
 describe('Mobility', () => {
   let received: MobilityDiagnostic[];

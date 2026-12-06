@@ -29,6 +29,9 @@ export const MATERIAL_ERROR_CODES = [
   'material-surface-forbidden-interface',
   'material-parallax-contract-invalid',
   'material-layer-unsupported',
+  'material-light-function-contract-invalid',
+  'material-light-function-abi-mismatch',
+  'material-light-function-forbidden-interface',
 ] as const;
 
 export type MaterialErrorCode = (typeof MATERIAL_ERROR_CODES)[number];
@@ -54,7 +57,14 @@ export interface MaterialChildContractInvalidDetail {
   readonly code: 'material-child-contract-invalid';
   readonly material: string;
   readonly parent: string;
-  readonly forbidden: readonly ('colorSpace' | 'passes' | 'parameters' | 'surface' | 'domain')[];
+  readonly forbidden: readonly (
+    | 'colorSpace'
+    | 'passes'
+    | 'parameters'
+    | 'surface'
+    | 'domain'
+    | 'lightFunction'
+  )[];
   readonly action: 'remove-forbidden-fields';
 }
 
@@ -303,6 +313,42 @@ export interface MaterialSurfaceForbiddenInterfaceDetail {
   readonly action: 'remove-forbidden-interface';
 }
 
+export interface MaterialLightFunctionContractInvalidDetail {
+  readonly code: 'material-light-function-contract-invalid';
+  readonly material: string;
+  readonly reason: 'surface-conflict' | 'invalid-declaration' | 'unsupported-domain';
+  readonly action: 'repair-light-function-contract';
+}
+
+export interface MaterialLightFunctionAbiMismatchDetail {
+  readonly code: 'material-light-function-abi-mismatch';
+  readonly material: string;
+  readonly pass: string;
+  readonly source: string;
+  readonly slot: 'light_function';
+  readonly expected: string;
+  readonly actual: string;
+  readonly action: 'repair-light-function-export';
+}
+
+export interface MaterialLightFunctionForbiddenInterfaceDetail {
+  readonly code: 'material-light-function-forbidden-interface';
+  readonly material: string;
+  readonly pass: string;
+  readonly source: string;
+  readonly slot: 'light_function';
+  readonly interface:
+    | 'fragment-entry'
+    | 'vertex-entry'
+    | 'compute-entry'
+    | 'resource-binding'
+    | 'engine-entry'
+    | 'scene-depth'
+    | 'gbuffer'
+    | 'world-position';
+  readonly action: 'remove-forbidden-interface';
+}
+
 export interface MaterialOutputContractInvalidDetail {
   readonly code: 'material-output-contract-invalid';
   readonly material: string;
@@ -340,6 +386,9 @@ interface MaterialErrorDetailByCode {
   readonly 'material-surface-forbidden-interface': MaterialSurfaceForbiddenInterfaceDetail;
   readonly 'material-parallax-contract-invalid': MaterialParallaxContractInvalidDetail;
   readonly 'material-layer-unsupported': MaterialLayerUnsupportedDetail;
+  readonly 'material-light-function-contract-invalid': MaterialLightFunctionContractInvalidDetail;
+  readonly 'material-light-function-abi-mismatch': MaterialLightFunctionAbiMismatchDetail;
+  readonly 'material-light-function-forbidden-interface': MaterialLightFunctionForbiddenInterfaceDetail;
 }
 
 export type MaterialErrorDetail = MaterialErrorDetailByCode[MaterialErrorCode];
@@ -378,7 +427,7 @@ const MATERIAL_ERROR_POLICY = {
   },
   'material-child-contract-invalid': {
     expected: 'a parent-bearing material child contains only parent and authored values',
-    hint: 'remove colorSpace, passes, parameters, and surface from the child; let the MaterialTable root provide the effective contract',
+    hint: 'remove colorSpace, passes, parameters, surface, and lightFunction from the child; let the MaterialTable root provide the effective contract',
   },
   'material-no-effective-pass': {
     expected: 'the resolved material has at least one pass',
@@ -478,6 +527,21 @@ const MATERIAL_ERROR_POLICY = {
     expected:
       'the Standard program selected for the material evaluates every authored physical layer',
     hint: 'bind the material to a cooked Standard alias that declares the named layer (or keep it on Forward), or remove the authored values',
+  },
+  'material-light-function-contract-invalid': {
+    expected:
+      "a Light Function root material declares domain 'light-function' paired with a valid lightFunction.module and no conflicting surface, authored passes, staticSwitches, particleInputs, or subsurfaceProfile",
+    hint: "set domain: 'light-function' with a valid lightFunction.module and remove any conflicting surface, authored passes, staticSwitches, particleInputs, or subsurfaceProfile before publishing the material",
+  },
+  'material-light-function-abi-mismatch': {
+    expected:
+      'the Light Function module exports fn evaluate_light_function(input: LightFunctionInput) -> vec3<f32>',
+    hint: 'repair the authored evaluate_light_function export to match LightFunctionInput -> vec3<f32> and recook the material',
+  },
+  'material-light-function-forbidden-interface': {
+    expected:
+      'the Light Function module declares no stage entry, resource binding, or forbidden sceneDepth/GBuffer/worldPosition reads',
+    hint: 'remove the forbidden interface from the Light Function source and recook the material',
   },
 } satisfies Record<MaterialErrorCode, ErrorGuidance>;
 export const { expected: MATERIAL_ERROR_EXPECTED, hints: MATERIAL_ERROR_HINTS } =

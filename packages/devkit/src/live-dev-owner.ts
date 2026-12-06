@@ -1,8 +1,16 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
+import { readdir, readFile, realpath, stat, unlink } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { processAlive } from './backend-lifetime.js';
+import {
+  acquirePollingLock,
+  errnoCode,
+  fileAgeMs,
+  processAlive,
+  removeFileIfExact,
+  tryCreateExclusiveFile,
+} from './file-lock.js';
+import { escapeRegExp } from './types.js';
 
 /**
  * Process-level helpers for the optional live owner. They keep `dev start`
@@ -166,18 +174,14 @@ async function lockHolderGone(path: string): Promise<boolean> {
   try {
     raw = await readFile(path, 'utf8');
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ENOENT';
+    return errnoCode(error) === 'ENOENT';
   }
   let pid: unknown;
   try {
     ({ pid } = JSON.parse(raw) as { pid?: unknown });
   } catch {
     // A holder writes the lock in one call; an unreadable lock that persists is debris.
-    const age = await stat(path).then(
-      (info) => Date.now() - info.mtimeMs,
-      () => STALE_LOCK_MS,
-    );
-    return age >= STALE_LOCK_MS;
+    return (await fileAgeMs(path, STALE_LOCK_MS)) >= STALE_LOCK_MS;
   }
   return !processAlive(pid);
 }
@@ -186,36 +190,25 @@ async function lockHolderGone(path: string): Promise<boolean> {
  * Serialize owner creation for one project, so parallel `dev start` calls
  * converge on one owner. A lock left by a crashed caller is removed.
  */
-export async function acquireStartLock(
+export function acquireStartLock(
   path: string,
   deadline: number,
 ): Promise<(() => Promise<void>) | undefined> {
-  await mkdir(dirname(path), { recursive: true });
-  const token = randomUUID();
-  for (;;) {
-    try {
-      await writeFile(path, JSON.stringify({ pid: process.pid, token }), {
-        flag: 'wx',
-        mode: 0o600,
-      });
-      return async () => {
-        const current = await readFile(path, 'utf8').catch(() => '');
-        if (current.includes(token)) await unlink(path).catch(() => {});
-      };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    }
-    if (await lockHolderGone(path)) {
+  const payload = JSON.stringify({ pid: process.pid, token: randomUUID() });
+  return acquirePollingLock({
+    dir: dirname(path),
+    pollMs: 100,
+    deadline,
+    tryAcquire: async () =>
+      (await tryCreateExclusiveFile(path, payload, 0o600))
+        ? () => removeFileIfExact(path, payload).catch(() => {})
+        : undefined,
+    recoverStale: async () => {
+      if (!(await lockHolderGone(path))) return false;
       await unlink(path).catch(() => {});
-      continue;
-    }
-    if (Date.now() >= deadline) return undefined;
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, 100));
-  }
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return true;
+    },
+  });
 }
 
 /**

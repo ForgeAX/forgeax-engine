@@ -1,27 +1,10 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { pushAll } from './arrays';
-import { mergeFlags } from './crease';
-import { hypot2 } from './dmath';
 import { type ModelingError, modelingError } from './errors';
-import { facesVolume, orient2d, type SegmentsOrTolerance, type Tuple3 } from './geom';
-import { EDGE_SEAM, EDGE_SHARP, type EditMesh, NONE } from './mesh';
-import {
-  type Attribution,
-  addFaces,
-  flagEdge,
-  planarCapUv,
-  type RoleCounts,
-  requireFinite,
-  requirePositive,
-  requireSegments,
-  setFaceUv,
-} from './ops';
-import { convexPartition } from './polygon2d';
+import { orient2d, type SegmentsOrTolerance, type Tuple3 } from './geom';
+import { requireFinite } from './ops';
 
 /** A 2D point: `[x, y]` for outlines, `[radius, y]` for revolve profiles. */
 export type Point2 = readonly [number, number];
-
-type Place = (x: number, y: number, z: number) => Tuple3;
 
 /**
  * Metric UV of a parametric producer, the convention of `sweep`: `'metric'` writes uv0 in meters of the
@@ -30,14 +13,6 @@ type Place = (x: number, y: number, z: number) => Tuple3;
  */
 export interface MetricUv {
   readonly uv?: 'metric';
-}
-
-/** `uv` is omitted or `'metric'`; anything else is a refused argument (the type alone does not guard JS callers). */
-function requireMetricUv(uv: unknown): Result<boolean, ModelingError> {
-  if (uv !== undefined && uv !== 'metric') {
-    return err(modelingError('model-invalid-argument', "uv is omitted or 'metric'", { uv }));
-  }
-  return ok(uv === 'metric');
 }
 
 function samePoint(a: Point2, b: Point2): boolean {
@@ -80,27 +55,6 @@ export function readOutline(
     }
   }
   return ok({ points: out, closed });
-}
-
-/**
- * Effect assertion of closed generators: the new faces enclose a positive volume.
- * A non-positive volume means the outline runs the wrong way or crosses itself.
- */
-function requireOutwardShell(
-  mesh: EditMesh,
-  faces: readonly number[],
-  hint: string,
-): Result<void, ModelingError> {
-  const volume = facesVolume(mesh, faces);
-  if (volume > 0) return ok(undefined);
-  return err(
-    modelingError(
-      'model-degenerate',
-      'the closed surface faces outward (positive volume)',
-      { volume },
-      hint,
-    ),
-  );
 }
 
 // ---- box, plane, polygon --------------------------------------------------------------
@@ -329,145 +283,4 @@ export function readExtrusionDomain(
     outline: signedArea(outline) < 0 ? [...outline].reverse() : outline,
     holes: holes.map((hole) => (signedArea(hole) > 0 ? [...hole].reverse() : hole)),
   });
-}
-
-/**
- * Extrude without bevel: caps at z = 0 (`bottom`) and z = depth
- * (`top`) with sharp rims, smooth `side` walls and, around each hole, smooth `hole`
- * walls. Without holes each cap is one n-gon; with holes each cap is a convex
- * partition of the domain (the same faces on both caps).
- */
-export function appendExtrudePolygon(
-  mesh: EditMesh,
-  options: ExtrudePolygonOptions,
-  attribution: Attribution,
-  place: Place = (x, y, z) => [x, y, z],
-): Result<RoleCounts, ModelingError> {
-  const domain = readExtrusionDomain(options);
-  if (!domain.ok) return domain;
-  const depth = requirePositive('depth', options.depth);
-  if (!depth.ok) return depth;
-  const steps = options.steps ?? 1;
-  const checkedSteps = requireSegments('steps', steps, 1);
-  if (!checkedSteps.ok) return checkedSteps;
-  const checkedUv = requireMetricUv(options.uv);
-  if (!checkedUv.ok) return checkedUv;
-  const metric = checkedUv.value;
-  const { outline, holes } = domain.value;
-  const loops = [outline, ...holes];
-  const points = loops.flat();
-  const starts: number[] = [];
-  let offset = 0;
-  for (const loop of loops) {
-    starts.push(offset);
-    offset += loop.length;
-  }
-  let caps: number[][] = [points.map((_, i) => i)];
-  if (holes.length > 0) {
-    const partition = convexPartition(
-      points,
-      outline.map((_, i) => i),
-      holes.map((hole, h) => hole.map((_, i) => (starts[h + 1] as number) + i)),
-    );
-    if (!partition.ok) return partition;
-    caps = partition.value;
-  }
-  const rings = Array.from({ length: steps + 1 }, (_, s) => {
-    const z = s === steps ? options.depth : (options.depth * s) / steps;
-    return points.map((p) => mesh.addVertex(...place(p[0], p[1], z)));
-  });
-  const bottom = rings[0] as number[];
-  const top = rings[steps] as number[];
-  const walls: number[][] = [];
-  const holeWalls: number[][] = [];
-  const wallUv: [number, number][][] = [];
-  const holeWallUv: [number, number][][] = [];
-  for (const [l, loop] of loops.entries()) {
-    // u: distance along the loop from its first point; v: z. The seam is the first point's vertical edge.
-    const along = [0];
-    for (let i = 0; i < loop.length; i++) {
-      const [p, q] = [loop[i] as Point2, loop[(i + 1) % loop.length] as Point2];
-      along.push((along[i] as number) + hypot2(q[0] - p[0], q[1] - p[1]));
-    }
-    const base = starts[l] as number;
-    const n = loop.length;
-    for (let s = 0; s < steps; s++) {
-      const lower = rings[s] as number[];
-      const upper = rings[s + 1] as number[];
-      for (let i = 0; i < n; i++) {
-        const a = base + i;
-        const b = base + ((i + 1) % n);
-        (l === 0 ? walls : holeWalls).push([
-          lower[a] as number,
-          lower[b] as number,
-          upper[b] as number,
-          upper[a] as number,
-        ]);
-        if (metric) {
-          const [u0, u1] = [along[i] as number, along[i + 1] as number];
-          const [v0, v1] = [
-            (options.depth * s) / steps,
-            s + 1 === steps ? options.depth : (options.depth * (s + 1)) / steps,
-          ];
-          (l === 0 ? wallUv : holeWallUv).push([
-            [u0, v0],
-            [u1, v0],
-            [u1, v1],
-            [u0, v1],
-          ]);
-        }
-      }
-    }
-  }
-  const counts: RoleCounts = {};
-  const faces: number[] = [];
-  const uvs: [number, number][][] = [];
-  const capUv = (flip: boolean) =>
-    caps.map((cap) =>
-      planarCapUv((flip ? [...cap].reverse() : cap).map((i) => points[i] as Point2)),
-    );
-  for (const [role, faceLoops, faceUv] of [
-    ['side', walls, wallUv],
-    ['hole', holeWalls, holeWallUv],
-    ['top', caps.map((cap) => cap.map((i) => top[i] as number)), metric ? capUv(false) : []],
-    [
-      'bottom',
-      caps.map((cap) => cap.map((i) => bottom[i] as number).reverse()),
-      metric ? capUv(true) : [],
-    ],
-  ] as const) {
-    if (faceLoops.length === 0) continue;
-    const added = addFaces(mesh, faceLoops, attribution, role, counts);
-    if (!added.ok) return added;
-    pushAll(faces, added.value);
-    pushAll(uvs, faceUv);
-  }
-  if (metric) {
-    setFaceUv(mesh, faces, uvs);
-    for (const first of starts) {
-      for (let s = 0; s < steps; s++) {
-        flagEdge(
-          mesh,
-          (rings[s] as number[])[first] as number,
-          (rings[s + 1] as number[])[first] as number,
-          EDGE_SEAM,
-        );
-      }
-    }
-  }
-  for (const ring of [bottom, top]) {
-    for (const [l, loop] of loops.entries()) {
-      const base = starts[l] as number;
-      for (let i = 0; i < loop.length; i++) {
-        const h = mesh.findHalf(
-          ring[base + i] as number,
-          ring[base + ((i + 1) % loop.length)] as number,
-        );
-        if (h !== NONE) mesh.eFlags[h >> 1] = mergeFlags(mesh.eFlags[h >> 1] as number, EDGE_SHARP);
-      }
-    }
-  }
-  const outward = requireOutwardShell(mesh, faces, 'report this input');
-  if (!outward.ok) return outward;
-  return ok(counts);
 }

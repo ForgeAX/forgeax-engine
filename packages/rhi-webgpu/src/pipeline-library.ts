@@ -642,6 +642,11 @@ export class WebGpuPipelineLibrary implements PipelineLibrary {
           },
         };
   }
+  private retainPipeline(program: Program, handle: NativePipeline): void {
+    program.handle = handle;
+    this.programs.own(handle, program);
+  }
+
   private createSync(
     kind: 'render' | 'compute',
     descriptor: GPURenderPipelineDescriptor | GPUComputePipelineDescriptor,
@@ -667,10 +672,7 @@ export class WebGpuPipelineLibrary implements PipelineLibrary {
             )
           : this.device.createComputePipeline(descriptor as GPUComputePipelineDescriptor);
       endPipeline();
-      if (program !== undefined) {
-        program.handle = handle;
-        this.programs.own(handle, program);
-      }
+      if (program !== undefined) this.retainPipeline(program, handle);
       this.compilationRecords.finish(record, 'returned');
       // A synchronous handle is usable, but it is never compilation-completion evidence.
       return handle;
@@ -755,8 +757,7 @@ export class WebGpuPipelineLibrary implements PipelineLibrary {
         endPipeline();
         this.active();
         if (program !== undefined) {
-          program.handle = handle;
-          this.programs.own(handle, program);
+          this.retainPipeline(program, handle);
           program.ready = true;
         }
         this.counts.compilationCompleted++;

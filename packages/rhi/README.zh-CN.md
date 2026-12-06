@@ -42,7 +42,7 @@ RHI 是与具体后端无关的图形接口。它定义不透明句柄、资源�
 | 输出色彩空间 | [画布色彩空间](README.md#canvas-colour-space) |
 | 外部纹理和视频 | [纹理互操作与零复制](README.md#texture-interop-and-zero-copy-video) |
 | 多重采样 | [MSAA 回执](README.md#multisample-render-receipt) |
-| r32float Mip | [采样与渲染回执](README.md#r32float-mip-sampled-render-receipt)、[采样与 storage 回执](README.md#r32float-mip-sampled-storage-receipt) |
+| r32float Mip | [采样与 storage 回执](README.md#r32float-mip-sampled-storage-receipt) |
 | 硬件光线查询 | [Hardware Ray Query](README.md#hardware-ray-query) |
 
 格式证据需要匹配实际设备、操作和资源用途，见[可机器读取的格式证据](README.md#ai-readable-format-evidence)。RhiNull 和 CPU 命令检查不能代替 GPU 像素、时间或实际设备能力证据。

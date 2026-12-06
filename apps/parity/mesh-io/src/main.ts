@@ -23,7 +23,7 @@ import {
   type WorkEntry,
 } from '@forgeax/engine-rhi-debug';
 import * as webgpu from '@forgeax/engine-rhi-webgpu';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { skinningPlugin } from '@forgeax/engine-skinning';
 import { propagateTransforms, Transform, scenePlugin } from '@forgeax/engine-scene';
 import { type MeshAsset, ok } from '@forgeax/engine-types';
@@ -127,12 +127,13 @@ async function run() {
     document.querySelector('#grid')!.append(panel);
     const canvas = panel.querySelector('canvas')!;
     const recorder = attachRecorder(webgpu).unwrap();
-    const host = value(await constructRuntimeRendererHost(canvas, {
+    const host = value(await createKernelCompatRenderer(canvas, {
       surfaceAlphaMode: 'premultiplied',
       gpuPassTiming: {},
       rhi: recorder.backend.rhi,
       rhiInstrumentation: { resolveSurfaceDevice: (device) => ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()) },
-    }, { ...forgeaxBundlerAdapter(), importTransport: createRuntimeAssetImportTransport(runtimeBinding) }));
+      bundler: { ...forgeaxBundlerAdapter(), importTransport: createRuntimeAssetImportTransport(runtimeBinding) },
+    }));
     // This driver creates these devices. Preserve the submitted image before
     // retiring the renderer; the gallery must not retain per-scene GPU timing pools.
     const liveNative = value(host.renderer.nativeDevice());

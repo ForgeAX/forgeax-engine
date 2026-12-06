@@ -1,8 +1,10 @@
 import type { Renderer } from '@forgeax/engine-render';
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { EngineConfigurationError } from './configuration-error';
-import { projectEngineStartup } from './configuration-host';
-import type { EngineStartupPlan } from './configuration-types';
+import {
+  EngineConfigurationError,
+  type EngineStartupPlan,
+  projectEngineStartup,
+} from './configuration-core';
 import type { ExecutionControl } from './execution/types';
 import { serializableDetail } from './execution/worker-error';
 

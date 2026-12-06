@@ -1,6 +1,26 @@
 import { waterBodyOwnerKey } from '@forgeax/engine-water';
+import type { WaterMeshLayoutReceipt } from '@forgeax/engine-water/internal';
 import type { RenderableSnapshot } from '../render-system-extract';
-import type { WaterMeshInstanceDrawUpload } from './wave-material';
+
+export interface WaterMeshInstanceDrawUpload {
+  readonly drawKey: string;
+  readonly bodyGuid: string;
+  readonly bodyGeneration: number;
+  readonly zoneGeneration: number;
+  readonly viewIdentity: string;
+  readonly transitionTargets: readonly WaterMeshTransitionTarget[];
+  readonly bytes: Uint8Array;
+  readonly coverageBytes: Uint8Array;
+  readonly layout: WaterMeshLayoutReceipt;
+}
+
+export interface WaterMeshTransitionTarget {
+  readonly instanceIndex: number;
+  /** Generation-qualified WaterBody owner key in this renderer view. */
+  readonly bodyGuid: string;
+  readonly bodyGeneration: number;
+  readonly zoneGeneration: number;
+}
 
 type WaterMaterialSource = Pick<RenderableSnapshot, 'waterOwner' | 'waterMeshTiles'>;
 type WaterMeshSource = NonNullable<RenderableSnapshot['waterMeshSource']>;

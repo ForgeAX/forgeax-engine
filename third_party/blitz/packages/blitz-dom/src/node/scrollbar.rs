@@ -14,6 +14,7 @@ use super::Node;
 /// takes. Chromium's overlay values.
 pub(crate) const FADE_DELAY: Duration = Duration::from_millis(500);
 pub(crate) const FADE_DURATION: Duration = Duration::from_millis(200);
+const THUMB_MARGIN: f64 = 2.0;
 
 /// Overlay scrollbar opacity as a function of time since the scroll
 /// container's last scrollbar activity: fully opaque through the fade
@@ -30,6 +31,12 @@ pub(crate) fn opacity_at(elapsed: Duration) -> f32 {
 pub struct ScrollbarRef {
     pub node_id: NodeId,
     pub axis: AbsoluteAxis,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScrollbarHit {
+    pub(crate) scrollbar: ScrollbarRef,
+    pub(crate) on_thumb: bool,
 }
 
 /// The computed value of `scrollbar-width` (css-scrollbars-1).
@@ -122,7 +129,6 @@ impl Node {
         // Matches Chromium's overlay thumb in its interactive state.
         const THUMB_THICKNESS: f64 = 10.0;
         const THIN_THUMB_THICKNESS: f64 = 6.0;
-        const THUMB_MARGIN: f64 = 2.0;
         const MIN_THUMB_LENGTH: f64 = 32.0;
 
         let layout = self.final_layout();
@@ -196,24 +202,34 @@ impl Node {
         scroll_extent / track_play
     }
 
-    /// The scrollbar thumb containing the given point (in this node's
-    /// border-box coordinates), if any. The `scrollbars` feature's single
-    /// behavioral gate: returning `None` keeps unpainted thumbs from ever
-    /// claiming pointer events.
-    pub(crate) fn scrollbar_at_local(&self, x: f64, y: f64) -> Option<ScrollbarRef> {
+    /// Track bounds in the same border-box coordinates as the thumb.
+    pub fn scrollbar_track(&self, axis: AbsoluteAxis, thumb: KurboRect) -> KurboRect {
+        let port = self.scrollport();
+        match axis {
+            AbsoluteAxis::Horizontal => {
+                KurboRect::new(port.x0, thumb.y0 - THUMB_MARGIN, port.x1, port.y1)
+            }
+            AbsoluteAxis::Vertical => {
+                KurboRect::new(thumb.x0 - THUMB_MARGIN, port.y0, port.x1, port.y1)
+            }
+        }
+    }
+
+    pub(crate) fn scrollbar_at_local(&self, x: f64, y: f64) -> Option<ScrollbarHit> {
         if !cfg!(feature = "scrollbars") {
             return None;
         }
+        let point = kurbo::Point::new(x, y);
         for axis in [AbsoluteAxis::Vertical, AbsoluteAxis::Horizontal] {
             if !self.wants_scrollbar(axis) {
                 continue;
             }
             if let Some(thumb) = self.scrollbar_thumb(axis)
-                && thumb.contains(kurbo::Point::new(x, y))
+                && self.scrollbar_track(axis, thumb).contains(point)
             {
-                return Some(ScrollbarRef {
-                    node_id: self.id,
-                    axis,
+                return Some(ScrollbarHit {
+                    scrollbar: ScrollbarRef { node_id: self.id, axis },
+                    on_thumb: thumb.contains(point),
                 });
             }
         }

@@ -49,6 +49,63 @@ export function appendPluginPackCleanup(
   };
 }
 
+export function isPluginPackFailure(error: unknown): error is PluginPackFailure {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    'expected' in error &&
+    'hint' in error &&
+    'detail' in error
+  );
+}
+
+export function failureStage(error: unknown): PluginPackFailureStage {
+  const stage =
+    typeof error === 'object' && error !== null && 'detail' in error
+      ? (error as { detail?: { stage?: unknown } }).detail?.stage
+      : undefined;
+  return (PLUGIN_PACK_FAILURE_STAGES as readonly unknown[]).includes(stage)
+    ? (stage as PluginPackFailureStage)
+    : 'scan';
+}
+
+export function normalizePluginPackFailure(
+  error: unknown,
+  fallback: Omit<PluginPackFailure, 'cleanup' | 'cause'>,
+): PluginPackFailure {
+  return isPluginPackFailure(error)
+    ? error
+    : createPluginPackFailure({ ...fallback, cause: error });
+}
+
+export function workspaceTimingEnabled(): boolean {
+  return process.env.FORGEAX_WORKSPACE_TIMING === '1';
+}
+
+export function logWorkspaceTiming(tag: string, payload: Readonly<Record<string, unknown>>): void {
+  if (!workspaceTimingEnabled()) return;
+  console.error(tag, JSON.stringify(payload));
+}
+
+export async function measureWorkspaceStage<T>(
+  tag: string,
+  stage: string,
+  run: () => Promise<T>,
+  subject?: string,
+): Promise<T> {
+  if (!workspaceTimingEnabled()) return run();
+  const startedAt = performance.now();
+  try {
+    return await run();
+  } finally {
+    console.error(
+      tag,
+      JSON.stringify({ stage, elapsedMs: Math.round(performance.now() - startedAt), subject }),
+    );
+  }
+}
+
 export function projectFailureCause(value: unknown): CatalogDiagnosticCause | undefined {
   const seen = new Set<object>();
   const project = (value: unknown, depth: number): CatalogDiagnosticCause | undefined => {

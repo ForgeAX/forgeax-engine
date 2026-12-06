@@ -27,6 +27,7 @@ pub struct NativeWindowFacts {
     pub height: u32,
     pub scale_factor: f64,
     pub visible: bool,
+    pub fullscreen: bool,
 }
 
 #[derive(Serialize)]
@@ -43,6 +44,9 @@ pub trait NativeWindowHost: HasWindowHandle + HasDisplayHandle {
     fn resize(&self, width: u32, height: u32) -> Result<()>;
     fn request_redraw(&self) -> Result<()>;
     fn set_pointer_lock(&self, _locked: bool) -> Result<bool> {
+        Ok(false)
+    }
+    fn set_fullscreen(&self, _fullscreen: bool) -> Result<bool> {
         Ok(false)
     }
     fn gamepads(&self) -> Option<Vec<NativeGamepad>> {
@@ -454,6 +458,11 @@ impl NativeWindow {
     #[napi(catch_unwind)]
     pub fn set_pointer_lock(&self, locked: bool) -> Result<bool> {
         self.with_host(|host| host.set_pointer_lock(locked))
+    }
+
+    #[napi(catch_unwind)]
+    pub fn set_fullscreen(&self, fullscreen: bool) -> Result<bool> {
+        self.with_host(|host| host.set_fullscreen(fullscreen))
     }
 
     #[napi(catch_unwind)]

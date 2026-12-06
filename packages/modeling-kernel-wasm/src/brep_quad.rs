@@ -7,6 +7,8 @@
 //! - `1`: domain/validation error (`rt.last_blob` holds structured `BevelError` JSON)
 //! - `< 0`: kernel/FFI error (`rt.last_error_*` holds `KernelError`)
 
+use crate::publish_blob;
+use crate::ffi::{BinReader, BinWriter, input_slice, json_f64, quote_json};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -76,228 +78,25 @@ const FQ_FALLBACK_SPLIT3: u32 = 2;
 
 // ---- Low-Level Memory, Error & Binary Codec Helpers ---------------------------------------
 
-#[inline]
-unsafe fn read_bytes<'a>(ptr: u32, len: u32) -> &'a [u8] {
-    if len == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(ptr as *const u8, len as usize)
-    }
-}
-
 fn malformed(field: &'static str) -> KernelError {
     KernelError::invalid_value(field, "malformed binary payload")
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn json_f64(v: f64) -> String {
-    if v.is_finite() {
-        format!("{v}")
-    } else if v.is_infinite() {
-        if v.is_sign_positive() {
-            "\"Infinity\"".to_string()
-        } else {
-            "\"-Infinity\"".to_string()
-        }
-    } else {
-        "\"NaN\"".to_string()
-    }
-}
-
 fn serialize_bevel_err(be: &BevelError) -> Vec<u8> {
     let hint = match &be.hint {
-        Some(h) => json_escape(h),
+        Some(h) => quote_json(h),
         None => "null".to_string(),
     };
-    let msg = json_escape(&be.message);
+    let msg = quote_json(&be.message);
     format!(
         "{{\"code\":{},\"message\":{},\"expected\":{},\"detail\":{},\"hint\":{}}}",
-        json_escape(be.code),
+        quote_json(be.code),
         msg,
         msg,
         be.detail_json,
         hint,
     )
     .into_bytes()
-}
-
-fn finish_status(res: Result<(i32, Vec<u8>), KernelError>) -> i32 {
-    kernel_status(|rt| {
-        rt.clear_error();
-        let (status, blob) = res?;
-        rt.last_blob = blob;
-        Ok(status)
-    })
-}
-
-struct BinReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> BinReader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.buf.len().saturating_sub(self.pos)
-    }
-
-    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
-        let end = self.pos.checked_add(len)?;
-        if end > self.buf.len() {
-            return None;
-        }
-        let slice = &self.buf[self.pos..end];
-        self.pos = end;
-        Some(slice)
-    }
-
-    fn align8(&mut self) -> Option<()> {
-        let rem = self.pos & 7;
-        if rem != 0 {
-            self.take(8 - rem)?;
-        }
-        Some(())
-    }
-
-    fn u8(&mut self) -> Option<u8> {
-        Some(self.take(1)?[0])
-    }
-
-    fn u16(&mut self) -> Option<u16> {
-        let b = self.take(2)?;
-        Some(u16::from_le_bytes([b[0], b[1]]))
-    }
-
-    fn u32(&mut self) -> Option<u32> {
-        let b = self.take(4)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn i32(&mut self) -> Option<i32> {
-        let b = self.take(4)?;
-        Some(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn f64(&mut self) -> Option<f64> {
-        let b = self.take(8)?;
-        Some(f64::from_bits(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ])))
-    }
-
-    fn p3(&mut self) -> Option<P3> {
-        Some([self.f64()?, self.f64()?, self.f64()?])
-    }
-
-    fn utf8(&mut self, len: usize) -> Option<String> {
-        let raw = self.take(len)?;
-        std::str::from_utf8(raw).ok().map(str::to_string)
-    }
-
-    fn u32_vec(&mut self, count: usize) -> Option<Vec<u32>> {
-        let byte_len = count.checked_mul(4)?;
-        if self.remaining() < byte_len {
-            return None;
-        }
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            out.push(self.u32()?);
-        }
-        Some(out)
-    }
-
-    fn i32_vec(&mut self, count: usize) -> Option<Vec<i32>> {
-        let byte_len = count.checked_mul(4)?;
-        if self.remaining() < byte_len {
-            return None;
-        }
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            out.push(self.i32()?);
-        }
-        Some(out)
-    }
-}
-
-struct BinWriter {
-    buf: Vec<u8>,
-}
-
-impl BinWriter {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            buf: Vec::with_capacity(cap),
-        }
-    }
-
-    fn push_u32(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn push_i32(&mut self, v: i32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn push_f64(&mut self, v: f64) {
-        self.buf.extend_from_slice(&v.to_bits().to_le_bytes());
-    }
-
-    fn push_p3(&mut self, p: P3) {
-        self.push_f64(p[0]);
-        self.push_f64(p[1]);
-        self.push_f64(p[2]);
-    }
-
-    fn push_bytes(&mut self, s: &[u8]) {
-        self.buf.extend_from_slice(s);
-    }
-
-    fn push_u32_slice(&mut self, s: &[u32]) {
-        for &v in s {
-            self.push_u32(v);
-        }
-    }
-
-    fn push_f64_slice(&mut self, s: &[f64]) {
-        for &v in s {
-            self.push_f64(v);
-        }
-    }
-
-    fn pad8(&mut self) {
-        let rem = self.buf.len() & 7;
-        if rem != 0 {
-            self.buf.resize(self.buf.len() + (8 - rem), 0);
-        }
-    }
-
-    fn finish(self) -> Vec<u8> {
-        self.buf
-    }
 }
 
 // ---- 1. B-Rep Quadrangulation -------------------------------------------------------------
@@ -387,23 +186,70 @@ fn format_face_quality_json(rows: &[FaceQuality]) -> String {
     out
 }
 
-fn encode_quad_result(res: &QuadResult) -> Vec<u8> {
-    let names = FxemNames::from_mesh(&res.mesh);
-    let fxem = encode_fxem_dense(&res.mesh, &names);
+fn push_json_str_array(out: &mut String, items: &[String]) {
+    out.push('[');
+    for (i, s) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&quote_json(s));
+    }
+    out.push(']');
+}
+
+fn format_fxem_names_json(names: &FxemNames) -> String {
+    let mut out = String::with_capacity(64);
+    out.push_str("{\"labels\":");
+    push_json_str_array(&mut out, &names.labels);
+    out.push_str(",\"materials\":");
+    push_json_str_array(&mut out, &names.materials);
+    out.push_str(",\"tags\":");
+    push_json_str_array(&mut out, &names.tags);
+    out.push_str(",\"roles\":");
+    push_json_str_array(&mut out, &names.roles);
+    let _ = write!(out, ",\"tagWords\":{}}}", names.tag_words);
+    out
+}
+
+fn format_quad_meta_json(
+    face_ranges: &[[i32; 2]],
+    report: &QuadReport,
+    face_quality: &[FaceQuality],
+    curved_density: usize,
+    names: Option<&FxemNames>,
+) -> String {
     let mut ranges = String::from("[");
-    for (i, &[lo, hi]) in res.face_ranges.iter().enumerate() {
+    for (i, &[lo, hi]) in face_ranges.iter().enumerate() {
         if i > 0 {
             ranges.push(',');
         }
         let _ = write!(ranges, "[{lo},{hi}]");
     }
     ranges.push(']');
-    let json = format!(
-        "{{\"faceRanges\":{},\"report\":{},\"faceQuality\":{},\"curvedDensity\":{}}}",
+    let mut json = format!(
+        "{{\"faceRanges\":{},\"report\":{},\"faceQuality\":{},\"curvedDensity\":{}",
         ranges,
-        format_quad_report_json(&res.report),
-        format_face_quality_json(&res.face_quality),
+        format_quad_report_json(report),
+        format_face_quality_json(face_quality),
+        curved_density,
+    );
+    if let Some(n) = names {
+        json.push_str(",\"names\":");
+        json.push_str(&format_fxem_names_json(n));
+    }
+    json.push('}');
+    json
+}
+
+fn encode_quad_result(res: &QuadResult) -> Vec<u8> {
+    let names = FxemNames::from_mesh(&res.mesh);
+    let fxem = encode_fxem_dense(&res.mesh, &names);
+    let json = format_quad_meta_json(
+        &res.face_ranges,
+        &res.report,
+        &res.face_quality,
         res.curved_density,
+        None,
     );
     let jb = json.as_bytes();
     let mut w = BinWriter::with_capacity(8 + fxem.len() + jb.len());
@@ -432,9 +278,57 @@ pub extern "C" fn mk_brep_quad_quadrangulate(
     payload_ptr: u32,
     payload_len: u32,
 ) -> i32 {
-    finish_status(run_quadrangulate(handle, unsafe {
-        read_bytes(payload_ptr, payload_len)
+    publish_blob(run_quadrangulate(handle, unsafe {
+        input_slice::<u8>(payload_ptr, payload_len as usize)
     }))
+}
+
+fn run_quadrangulate_to_mesh(shape_handle: u64, bytes: &[u8]) -> i32 {
+    kernel_status(|rt| {
+        rt.clear_error();
+        let opts = decode_quad_options(bytes)?;
+        let res = with_brep_shape(shape_handle, |shape| {
+            run_counted(|| quadrangulate(shape, &opts))
+        })
+        .ok_or_else(KernelError::invalid_handle)?;
+        match res {
+            Ok(qr) => {
+                let names = FxemNames::from_mesh(&qr.mesh);
+                let json = format_quad_meta_json(
+                    &qr.face_ranges,
+                    &qr.report,
+                    &qr.face_quality,
+                    qr.curved_density,
+                    Some(&names),
+                );
+                let mesh_handle = rt.meshes.insert(qr.mesh).0;
+                let jb = json.as_bytes();
+                let mut w = BinWriter::with_capacity(12 + jb.len());
+                w.push_u64(mesh_handle);
+                w.push_u32(jb.len() as u32);
+                w.push_bytes(jb);
+                rt.last_blob = w.finish();
+                Ok(0)
+            }
+            Err(be) => {
+                rt.last_blob = serialize_bevel_err(&be);
+                Ok(1)
+            }
+        }
+    })
+}
+
+/// Quadrangulate a retained B-Rep shape directly into a retained `EditMesh` handle.
+/// On `0`, `rt.last_blob` holds `[u64 mesh_handle, u32 json_len, utf8 json]` including `names`.
+#[no_mangle]
+pub extern "C" fn mk_brep_quad_quadrangulate_to_mesh(
+    shape_handle: u64,
+    payload_ptr: u32,
+    payload_len: u32,
+) -> i32 {
+    run_quadrangulate_to_mesh(shape_handle, unsafe {
+        input_slice::<u8>(payload_ptr, payload_len as usize)
+    })
 }
 
 // ---- 2. Minimum-Cost Perfect Matching (Edmonds' Blossom) ----------------------------------
@@ -470,7 +364,7 @@ fn run_matching(bytes: &[u8]) -> Result<(i32, Vec<u8>), KernelError> {
         Err(failure) => {
             let json = format!(
                 "{{\"code\":\"model-partial\",\"message\":\"minimum-cost perfect matching\",\"expected\":\"minimum-cost perfect matching\",\"detail\":{{\"reason\":{}}},\"hint\":null}}",
-                json_escape(failure.as_str()),
+                quote_json(failure.as_str()),
             );
             Ok((1, json.into_bytes()))
         }
@@ -482,7 +376,7 @@ fn run_matching(bytes: &[u8]) -> Result<(i32, Vec<u8>), KernelError> {
 /// On `1`, `rt.last_blob` holds structured error JSON with `detail.reason`.
 #[no_mangle]
 pub extern "C" fn mk_brep_quad_matching(payload_ptr: u32, payload_len: u32) -> i32 {
-    finish_status(run_matching(unsafe { read_bytes(payload_ptr, payload_len) }))
+    publish_blob(run_matching(unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) }))
 }
 
 // ---- 3. Feature-Constrained 4-RoSy Cross Field --------------------------------------------
@@ -565,7 +459,7 @@ fn format_cross_report_json(report: &CrossFieldReport) -> String {
         let _ = write!(
             solves,
             "{{\"kind\":{},\"triangles\":{},\"iterations\":{},\"residual\":{}}}",
-            json_escape(solve_kind_str(s.kind)),
+            quote_json(solve_kind_str(s.kind)),
             s.triangles,
             s.iterations,
             json_f64(s.residual),
@@ -643,7 +537,7 @@ fn encode_constrained_field(cf: &ConstrainedField) -> Vec<u8> {
 
     let json = format!(
         "{{\"site\":{},\"vertexCount\":{},\"faceCount\":{},\"siteCount\":{},\"alignedCount\":{},\"hardLoopCount\":{},\"singularities\":{},\"constraints\":{},\"report\":{}}}",
-        json_escape(site_str),
+        quote_json(site_str),
         vertex_count,
         face_count,
         site_count,
@@ -724,8 +618,8 @@ pub extern "C" fn mk_brep_quad_constrained_field(
     payload_ptr: u32,
     payload_len: u32,
 ) -> i32 {
-    finish_status(run_constrained_field(handle, unsafe {
-        read_bytes(payload_ptr, payload_len)
+    publish_blob(run_constrained_field(handle, unsafe {
+        input_slice::<u8>(payload_ptr, payload_len as usize)
     }))
 }
 
@@ -780,9 +674,13 @@ fn format_alignment_stats_json(s: &AlignmentStats) -> String {
     )
 }
 
-fn format_field_quads_meta_json(report: &FieldQuadsReport, row_quad_count: usize) -> String {
-    format!(
-        "{{\"rowQuadCount\":{},\"report\":{{\"quads\":{},\"triangles\":{},\"rowQuads\":{},\"interiorQuads\":{},\"rowsPeeled\":{},\"dominantFallback\":{},\"boundarySamples\":{},\"minSj\":{},\"meanSj\":{},\"irregularVertices\":{},\"alignment\":{{\"all\":{},\"rows\":{},\"loopEdges\":{},\"rungs\":{},\"interior\":{}}}}}}}",
+fn format_field_quads_meta_json(
+    report: &FieldQuadsReport,
+    row_quad_count: usize,
+    names: Option<&FxemNames>,
+) -> String {
+    let mut json = format!(
+        "{{\"rowQuadCount\":{},\"report\":{{\"quads\":{},\"triangles\":{},\"rowQuads\":{},\"interiorQuads\":{},\"rowsPeeled\":{},\"dominantFallback\":{},\"boundarySamples\":{},\"minSj\":{},\"meanSj\":{},\"irregularVertices\":{},\"alignment\":{{\"all\":{},\"rows\":{},\"loopEdges\":{},\"rungs\":{},\"interior\":{}}}}}",
         row_quad_count,
         report.quads,
         report.triangles,
@@ -799,13 +697,19 @@ fn format_field_quads_meta_json(report: &FieldQuadsReport, row_quad_count: usize
         format_alignment_stats_json(&report.alignment.loop_edges),
         format_alignment_stats_json(&report.alignment.rungs),
         format_alignment_stats_json(&report.alignment.interior),
-    )
+    );
+    if let Some(n) = names {
+        json.push_str(",\"names\":");
+        json.push_str(&format_fxem_names_json(n));
+    }
+    json.push('}');
+    json
 }
 
 fn encode_field_quads_result(res: &FieldQuadsResult) -> Vec<u8> {
     let names = FxemNames::from_mesh(&res.mesh);
     let fxem = encode_fxem_dense(&res.mesh, &names);
-    let meta_json = format_field_quads_meta_json(&res.report, res.row_quad_count);
+    let meta_json = format_field_quads_meta_json(&res.report, res.row_quad_count, None);
     let jb = meta_json.as_bytes();
     let field_blob = encode_constrained_field(&res.field);
 
@@ -843,9 +747,59 @@ pub extern "C" fn mk_brep_quad_field_quads(
     payload_ptr: u32,
     payload_len: u32,
 ) -> i32 {
-    finish_status(run_field_quads(handle, face, unsafe {
-        read_bytes(payload_ptr, payload_len)
+    publish_blob(run_field_quads(handle, face, unsafe {
+        input_slice::<u8>(payload_ptr, payload_len as usize)
     }))
+}
+
+fn run_field_quads_to_mesh(shape_handle: u64, face: u32, bytes: &[u8]) -> i32 {
+    kernel_status(|rt| {
+        rt.clear_error();
+        let opts = decode_field_quads_options(bytes)?;
+        let res = with_brep_shape(shape_handle, |shape| {
+            run_counted(|| field_quads(shape, face as usize, &opts))
+        })
+        .ok_or_else(KernelError::invalid_handle)?;
+        match res {
+            Ok(fq) => {
+                let names = FxemNames::from_mesh(&fq.mesh);
+                let meta_json =
+                    format_field_quads_meta_json(&fq.report, fq.row_quad_count, Some(&names));
+                let jb = meta_json.as_bytes();
+                let field_blob = encode_constrained_field(&fq.field);
+                let mesh_handle = rt.meshes.insert(fq.mesh).0;
+
+                let mut w = BinWriter::with_capacity(24 + jb.len() + field_blob.len());
+                w.push_u64(mesh_handle);
+                w.push_u32(jb.len() as u32);
+                w.push_u32(field_blob.len() as u32);
+                w.push_bytes(jb);
+                w.pad8();
+                w.push_bytes(&field_blob);
+                rt.last_blob = w.finish();
+                Ok(0)
+            }
+            Err(be) => {
+                rt.last_blob = serialize_bevel_err(&be);
+                Ok(1)
+            }
+        }
+    })
+}
+
+/// Build a field-aligned quad network directly into a retained `EditMesh` handle.
+/// On `0`, `rt.last_blob` holds `[u64 mesh_handle, u32 json_len, u32 field_len, utf8 json, pad8, field_blob]`
+/// where JSON includes `rowQuadCount`, `report`, and `names`.
+#[no_mangle]
+pub extern "C" fn mk_brep_quad_field_quads_to_mesh(
+    shape_handle: u64,
+    face: u32,
+    payload_ptr: u32,
+    payload_len: u32,
+) -> i32 {
+    run_field_quads_to_mesh(shape_handle, face, unsafe {
+        input_slice::<u8>(payload_ptr, payload_len as usize)
+    })
 }
 
 // ---- 5. Fail-Closed Owned-Vertex Laplacian Relaxation -------------------------------------
@@ -925,8 +879,8 @@ fn run_relax_owned(bytes: &[u8]) -> Result<(i32, Vec<u8>), KernelError> {
 /// On `0`, `rt.last_blob` holds `[u32 count, u32 0, (i32 id, u32 0, f64 x, f64 y, f64 z)[count]]`.
 #[no_mangle]
 pub extern "C" fn mk_brep_quad_relax_owned(payload_ptr: u32, payload_len: u32) -> i32 {
-    finish_status(run_relax_owned(unsafe {
-        read_bytes(payload_ptr, payload_len)
+    publish_blob(run_relax_owned(unsafe {
+        input_slice::<u8>(payload_ptr, payload_len as usize)
     }))
 }
 
@@ -957,9 +911,9 @@ mod tests {
     ) -> Vec<u8> {
         let mut w = BinWriter::with_capacity(24);
         w.push_u32(flags);
-        w.buf.push(source);
-        w.buf.push(trimmed);
-        w.buf.extend_from_slice(&0u16.to_le_bytes());
+        w.push_u8(source);
+        w.push_u8(trimmed);
+        w.push_u16(0);
         w.push_f64(size);
         w.push_f64(crease);
         w.finish()
@@ -1321,5 +1275,82 @@ mod tests {
         assert!((p[0] - 1.0).abs() < 1e-6);
         assert!((p[1] - 1.0).abs() < 1e-6);
         assert!(p[2].abs() < 1e-12);
+    }
+
+    #[test]
+    fn quadrangulate_and_field_quads_to_mesh_roundtrip() {
+        use crate::{mk_mesh_dispose, RT};
+
+        // 1. quadrangulate_to_mesh
+        let bx = build_box(&BoxOptions {
+            size: [4.0, 2.0, 2.0],
+            ..Default::default()
+        })
+        .unwrap();
+        let hbox = insert_brep_shape(bx);
+        let payload = make_quad_payload(0, QUAD_SOURCE_ANALYTIC, TRIMMED_MODE_BLOSSOM, 1.0, 0.0);
+        assert_eq!(run_quadrangulate_to_mesh(hbox, &payload), 0);
+        let qblob = RT.with(|rt| rt.borrow().last_blob.clone());
+        let mut qr = BinReader::new(&qblob);
+        let qmesh_handle = qr.u64().unwrap();
+        let qjson_len = qr.u32().unwrap() as usize;
+        let qjson = qr.utf8(qjson_len).unwrap();
+        assert_eq!(qr.remaining(), 0);
+        assert!(qjson.contains("\"quads\":40"));
+        assert!(qjson.contains("\"names\":{\"labels\":["));
+        let qfaces = RT.with(|rt| rt.borrow().mesh(qmesh_handle).unwrap().face_count());
+        assert_eq!(qfaces, 40);
+        assert_eq!(mk_mesh_dispose(qmesh_handle), 0);
+
+        // Domain error status 1
+        let bad_size = make_quad_payload(0, QUAD_SOURCE_ANALYTIC, TRIMMED_MODE_BLOSSOM, -1.0, 0.0);
+        assert_eq!(run_quadrangulate_to_mesh(hbox, &bad_size), 1);
+
+        assert_eq!(mk_brep_free(hbox), 0);
+        assert!(run_quadrangulate_to_mesh(hbox, &payload) < 0);
+
+        // 2. field_quads_to_mesh
+        let single = single_holed_plate();
+        let hs = insert_brep_shape(single);
+        let mut wfq = BinWriter::with_capacity(64);
+        wfq.push_u32(FQ_OPT_SPACING | FQ_OPT_ROWS);
+        wfq.push_u32(FQ_FALLBACK_TRIANGLES);
+        wfq.push_u32(1);
+        wfq.push_u32(0);
+        wfq.push_f64(3.0);
+        wfq.push_f64(0.0);
+        wfq.push_f64(0.0);
+        wfq.push_f64(0.0);
+        let fq_payload = wfq.finish();
+        assert_eq!(run_field_quads_to_mesh(hs, 0, &fq_payload), 0);
+        let fqblob = RT.with(|rt| rt.borrow().last_blob.clone());
+        let mut fr = BinReader::new(&fqblob);
+        let fmesh_handle = fr.u64().unwrap();
+        let fjson_len = fr.u32().unwrap() as usize;
+        let field_len = fr.u32().unwrap() as usize;
+        let fjson = fr.utf8(fjson_len).unwrap();
+        fr.align8().unwrap();
+        let field_bytes = fr.take(field_len).unwrap();
+        assert_eq!(fr.remaining(), 0);
+        assert!(fjson.contains("\"rowsPeeled\":1"));
+        assert!(fjson.contains("\"names\":{\"labels\":["));
+        assert!(fjson.contains("\"materials\":[\"Default\"]"));
+        let mut cfr = BinReader::new(field_bytes);
+        let cf_jlen = cfr.u32().unwrap() as usize;
+        let cf_json = cfr.utf8(cf_jlen).unwrap();
+        assert!(cf_json.contains("\"site\":\"face\""));
+        let ffaces = RT.with(|rt| rt.borrow().mesh(fmesh_handle).unwrap().face_count());
+        let (st_fxem, fxem_blob) = run_field_quads(hs, 0, &fq_payload).unwrap();
+        assert_eq!(st_fxem, 0);
+        let fxem_len = u32::from_le_bytes(fxem_blob[0..4].try_into().unwrap()) as usize;
+        let fxem_mesh = decode_fxem(&fxem_blob[16..16 + fxem_len]).unwrap();
+        assert_eq!(ffaces, fxem_mesh.face_count());
+        assert_eq!(mk_mesh_dispose(fmesh_handle), 0);
+
+        // Domain error: unknown face
+        assert_eq!(run_field_quads_to_mesh(hs, 99, &[]), 1);
+
+        assert_eq!(mk_brep_free(hs), 0);
+        assert!(run_field_quads_to_mesh(hs, 0, &fq_payload) < 0);
     }
 }

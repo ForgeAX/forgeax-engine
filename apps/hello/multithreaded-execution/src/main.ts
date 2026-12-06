@@ -90,8 +90,7 @@ if (profiler !== undefined) {
 
 const created = await createApp(
   canvas,
-  {
-    execution: {
+  { execution: {
       workers: requestedWorkers,
       bootstrap,
       ...(telemetryChannel === undefined

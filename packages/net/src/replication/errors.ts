@@ -1,5 +1,6 @@
 import { DomainError, type ErrorFields } from '@forgeax/engine-types';
-export type NetErrorDetailByCode = {
+
+type NetErrorDetailByCode = {
   'handshake-profile-mismatch': {
     readonly localFingerprint: string;
     readonly remoteFingerprint: string;

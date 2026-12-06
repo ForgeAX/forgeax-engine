@@ -88,7 +88,7 @@ phase('engine-imports');
 
 const { World } = await import('@forgeax/engine-ecs');
 const { mat4, quat, vec3 } = await import('@forgeax/engine-math');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { Camera, DirectionalLight, MeshFilter, MeshRenderer } = await import('@forgeax/engine-render');
 
 const { createApp } = await import('@forgeax/engine-app');
@@ -131,11 +131,10 @@ const host = createVfxRuntimeHost({
   providers: [createCameraProvider({ available: () => true })],
 });
 phase('renderer-construct');
-const constructed = await constructRuntimeRendererHost(
-  shim.mockCanvas,
-  { features: [host.feature] },
-  { shaderManifestUrl: processShaderManifestUrl(resolve(distRoot, 'shaders/manifest.json')) },
-);
+const constructed = await createKernelCompatRenderer(shim.mockCanvas, {
+  features: [host.feature],
+  bundler: { shaderManifestUrl: processShaderManifestUrl(resolve(distRoot, 'shaders/manifest.json')) },
+});
 if (!constructed.ok) throw constructed.error;
 const { renderer, assets } = constructed.value;
 const world = new World({ assets, time: { fixedDeltaSeconds: 1 / 60, maxStepsPerUpdate: 4 } });

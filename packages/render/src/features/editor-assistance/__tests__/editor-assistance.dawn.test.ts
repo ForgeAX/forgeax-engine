@@ -1,62 +1,45 @@
+import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { mat4 } from '@forgeax/engine-math';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { createRenderKernel } from '@forgeax/engine-render-kernel';
+import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
-import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
-import { drawReadyFrame } from '../../../../../../scripts/test/ready-render-frame.mjs';
-import { shaderManifestUrl } from '../../../../../runtime/src/__tests__/shader-manifest-url.fixture';
-import { createRenderer } from '../../../assembly/factory';
 import { Camera, MeshFilter, MeshRenderer } from '../../../components';
 import { Outline } from '../../../components/outline';
+import { KernelRenderHost } from '../../../kernel/kernel-render-host';
 import { Materials } from '../../../materials';
 import { editorAssistance } from '../state';
-
-function value<T>(result: { ok: true; value: T } | { ok: false; error: unknown }): T {
-  if (!result.ok) throw result.error;
-  return result.value;
-}
 
 it.each([0, 2])('renders detached helpers, same-frame depth and independent outlines with AA=%s', {
   timeout: 120_000,
 }, async (antialias) => {
-  const manifest = await buildEngineShaderTemplateManifest();
-  const url = shaderManifestUrl(manifest);
-  let target: GPUTexture | undefined;
-  const canvas = {
-    width: 128,
-    height: 128,
-    getContext: () => ({
-      configure(options: GPUCanvasConfiguration) {
-        target?.destroy();
-        target = options.device.createTexture({
-          size: [128, 128],
-          format: options.format,
-          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
-          viewFormats: [options.format === 'bgra8unorm' ? 'bgra8unorm-srgb' : 'rgba8unorm-srgb'],
-        });
-      },
-      unconfigure() {
-        target?.destroy();
-        target = undefined;
-      },
-      getCurrentTexture: () => target,
-    }),
-  };
-  const renderer = await createRenderer(
-    canvas,
-    { rhi: webgpu.rhi },
-    { shaderManifestUrl: url, prepareShaderProgramCompiler },
-  );
-  const errors: unknown[] = [];
-  renderer.onError((error) => errors.push(error));
+  const adapter = (await webgpuRhi.requestAdapter()).unwrap();
+  const device = (await adapter.requestDevice()).unwrap();
+  const gpuErrors: string[] = [];
+  device
+    .nativeDevice()
+    .unwrap()
+    .addEventListener('uncapturederror', (e) => {
+      gpuErrors.push(e.error.message);
+    });
+  const kernel = (
+    await createRenderKernel({
+      device,
+      createShaderModuleImmediate: (d, desc) => createShaderModuleImmediate(d, desc),
+    })
+  ).unwrap();
+  const host = KernelRenderHost.create(kernel, {
+    headless: true,
+    outputFormat: 'rgba8unorm',
+  }).unwrap();
+  const assets = new AssetRegistry();
+  const world = new World({ assets });
+  let nextTicket = 7100;
   try {
-    value(await renderer.initialization);
-    const world = new World({ assets: renderer.assetRegistry });
-    const mesh = renderer.assetRegistry.create(createBoxGeometry(1.5, 1.5, 1.5).unwrap()).unwrap();
-    const material = renderer.assetRegistry.create(Materials.unlit([0.2, 0.2, 0.2, 1])).unwrap();
+    const mesh = assets.create(createBoxGeometry(1.5, 1.5, 1.5).unwrap()).unwrap();
+    const material = assets.create(Materials.unlit([0.2, 0.2, 0.2, 1])).unwrap();
     const cube = world
       .spawn(
         { component: Transform, data: {} },
@@ -83,36 +66,32 @@ it.each([0, 2])('renders detached helpers, same-frame depth and independent outl
       )
       .unwrap();
     propagateTransforms(world);
-    const lease = value(renderer.attach(world));
-    const owner = {},
-      assistance = editorAssistance(world);
-    const draw = (observe = false) =>
-      drawReadyFrame(renderer, { source: lease }, observe ? ['final-display'] : undefined, {
-        timeoutMs: 15_000,
-      });
+    const owner = {};
+    const assistance = editorAssistance(world);
+    const draw = () => {
+      host.renderWorld(world, { width: 128, height: 128 }).unwrap();
+    };
     const redPixels = async () => {
-      const receipt = await draw(true);
-      const observation = value(
-        await renderer.observe(receipt, { include: ['final-display'] }),
-      ).observations?.find((row) => row.domain === 'final-display');
-      if (!observation) throw new Error('Missing final-display observation');
+      const ticket = nextTicket++;
+      host.renderWorld(world, { width: 128, height: 128, readbackTicketId: ticket }).unwrap();
+      const img = (await host.readbackTicket(ticket)).unwrap();
       let count = 0;
-      const { bytesPerRow, width, height, format } = observation.metadata;
-      for (let y = 0; y < height; y++)
-        for (let x = 0; x < width; x++) {
-          const offset = y * bytesPerRow + x * 4,
-            red = observation.bytes[offset + (format.startsWith('bgra') ? 2 : 0)] ?? 0;
-          if (
-            red > 200 &&
-            (observation.bytes[offset + 1] ?? 0) < 50 &&
-            (observation.bytes[offset + (format.startsWith('bgra') ? 0 : 2)] ?? 0) < 50
-          )
-            count++;
+      for (let i = 0; i < img.pixels.length; i += 4) {
+        if (
+          (img.pixels[i] ?? 0) > 200 &&
+          (img.pixels[i + 1] ?? 0) < 50 &&
+          (img.pixels[i + 2] ?? 0) < 50
+        ) {
+          count++;
         }
+      }
       return count;
     };
-    await draw();
-    expect(renderer.perFramePassNames.some((name) => name.includes('editor-'))).toBe(false);
+
+    draw();
+    expect(host.getLastEditorAssistance()).toBeUndefined();
+    expect(await redPixels()).toBe(0);
+
     assistance.configure({ enabled: true, camera }).unwrap();
     const line = {
       kind: 'line' as const,
@@ -122,8 +101,10 @@ it.each([0, 2])('renders detached helpers, same-frame depth and independent outl
     };
     assistance.contribute(owner, [{ ...line, depth: 'always' }]).unwrap();
     expect(await redPixels()).toBeGreaterThan(12);
+
     assistance.contribute(owner, [{ ...line, depth: 'occluded' }]).unwrap();
     expect(await redPixels()).toBe(0);
+
     const transform = mat4.identity(mat4.create());
     transform[14] = 2;
     assistance
@@ -139,21 +120,25 @@ it.each([0, 2])('renders detached helpers, same-frame depth and independent outl
       ])
       .unwrap();
     expect(await redPixels()).toBeGreaterThan(100);
+
     assistance.select([cube]).unwrap();
-    const receipt = await draw();
-    expect(receipt.editorAssistance?.sourceIdentity).toBe(world.identity);
-    expect(renderer.perFramePassNames).toContain('editor-outline-selection');
-    expect(renderer.perFramePassNames).not.toContain('outline-selection');
+    draw();
+    const submitted = host.getLastEditorAssistance();
+    expect(submitted?.sourceIdentity).toBe(world.identity);
+    expect(submitted?.views[0]?.hits.length).toBeGreaterThan(0);
     expect(Array.from(world.get(camera, Outline).unwrap().visibleColor)).toEqual([0, 0, 1]);
-    for (let frame = 0; frame < 60; frame++) await draw();
+
+    for (let frame = 0; frame < 60; frame++) draw();
+
     assistance.clear();
-    await draw();
-    expect(renderer.perFramePassNames.some((name) => name.includes('editor-'))).toBe(false);
-    expect(renderer.perFramePassNames).toContain('outline-selection');
+    expect(await redPixels()).toBe(0);
+    expect(host.getLastEditorAssistance()).toBeUndefined();
+    expect(Array.from(world.get(camera, Outline).unwrap().visibleColor)).toEqual([0, 0, 1]);
     expect([...world.query({ with: [Transform] }).unwrap()]).toHaveLength(2);
-    expect(errors).toEqual([]);
+    expect(gpuErrors).toEqual([]);
   } finally {
-    value(await renderer.dispose());
-    expect(target).toBeUndefined();
+    host.dispose();
+    kernel.dispose();
+    assets.dispose();
   }
 });

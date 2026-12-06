@@ -947,9 +947,13 @@ impl NoCalcLength {
         };
         let length = context.builder.effective_zoom.zoom(length.0 as f32);
 
-        let trunc_scaled =
-            ((length as f64 * factor as f64 / 100.).trunc() / AU_PER_PX as f64) as f32;
-        CSSPixelLength::new(crate::values::normalize(trunc_scaled))
+        let scaled = length as f64 * factor as f64 / 100.;
+        // Servo layout accepts floating point CSS lengths. Rounding a viewport
+        // leaf here would also round the intermediate values of CSS math.
+        #[cfg(feature = "gecko")]
+        let scaled = scaled.trunc();
+        let pixels = (scaled / AU_PER_PX as f64) as f32;
+        CSSPixelLength::new(crate::values::normalize(pixels))
     }
 
     /// Compute the container-relative length. Must only be called on a

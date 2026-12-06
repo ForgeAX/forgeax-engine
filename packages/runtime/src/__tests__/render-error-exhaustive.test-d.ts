@@ -4,15 +4,22 @@
 // runtime-layer code union; after the D-3 decomposition each cluster owns its own
 // exhaustive assertion.
 //
-// If any RenderErrorCode member is missing from the switch below, the
-// `const exhaustive: never = code` line stops compiling (tsc red). A `default`
-// arm would defeat the exhaustiveness check, so there is none.
+// Material-domain diagnostics are checked at their own branch. The switches
+// require the remaining Render errors to narrow to `never` in their defaults.
 //
 // This file is *.test-d.ts: vitest typecheck validates it; it is not executed.
 
 import type { RenderError, RenderErrorCode } from '@forgeax/engine-render';
 
-function exhaustiveSwitchOnRenderCode(code: RenderErrorCode): string {
+type MaterialDomainMismatchCode = 'material-domain-mismatch';
+
+function checkRenderCode(code: RenderErrorCode): string {
+  return code === 'material-domain-mismatch' ? code : exhaustiveSwitchOnRenderCode(code);
+}
+
+function exhaustiveSwitchOnRenderCode(
+  code: Exclude<RenderErrorCode, MaterialDomainMismatchCode>,
+): string {
   switch (code) {
     case 'projected-decal-invalid':
       return code;
@@ -206,7 +213,19 @@ function exhaustiveSwitchOnRenderCode(code: RenderErrorCode): string {
   }
 }
 
-function narrowRenderError(err: RenderError): void {
+function checkRenderError(err: RenderError): void {
+  if (err.code === 'material-domain-mismatch') {
+    void err.detail.entity;
+    void err.detail.materialHandle;
+    void err.detail.consumer;
+    void err.detail.expectedDomains;
+    void err.detail.actualDomain;
+    return;
+  }
+  narrowRenderError(err);
+}
+
+function narrowRenderError(err: Exclude<RenderError, { code: MaterialDomainMismatchCode }>): void {
   switch (err.code) {
     case 'projected-decal-invalid':
       void err.detail.field;
@@ -639,7 +658,7 @@ function narrowRenderError(err: RenderError): void {
 
 export type _RenderExhaustiveChecks = {
   /** @internal forces tsc to type-check the exhaustive switch on RenderErrorCode. */
-  _check: ReturnType<typeof exhaustiveSwitchOnRenderCode>;
+  _check: ReturnType<typeof checkRenderCode>;
   /** @internal forces tsc to type-check the RenderError detail narrowing. */
-  _narrow: typeof narrowRenderError;
+  _narrow: typeof checkRenderError;
 };

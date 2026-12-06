@@ -188,6 +188,7 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
+  '@forgeax/app-light-function>@forgeax-assets/light-function': link:./forgeax-engine-assets/demo-assets/light-function
   '@forgeax/app-vc-ue5>@forgeax-assets/ue-volumetric-clouds': link:./forgeax-engine-assets/demo-assets/volumetric-clouds/sample-ue
   '@forgeax/app-vc-ue5>@forgeax-assets/volumetric-clouds': link:./forgeax-engine-assets/demo-assets/volumetric-clouds
   '@hono/node-server': 2.1.6
@@ -5563,9 +5564,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../packages/render
-      '@forgeax/engine-render-graph':
-        specifier: workspace:*
-        version: link:../../packages/render-graph
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../packages/runtime
@@ -10015,9 +10013,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../../packages/render
-      '@forgeax/engine-render-graph':
-        specifier: workspace:*
-        version: link:../../../../packages/render-graph
       '@forgeax/engine-rhi-webgpu':
         specifier: workspace:*
         version: link:../../../../packages/rhi-webgpu
@@ -10323,9 +10318,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../../packages/render
-      '@forgeax/engine-render-graph':
-        specifier: workspace:*
-        version: link:../../../../packages/render-graph
       '@forgeax/engine-rhi-webgpu':
         specifier: workspace:*
         version: link:../../../../packages/rhi-webgpu
@@ -10515,9 +10507,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../../packages/render
-      '@forgeax/engine-render-graph':
-        specifier: workspace:*
-        version: link:../../../../packages/render-graph
       '@forgeax/engine-rhi-webgpu':
         specifier: workspace:*
         version: link:../../../../packages/rhi-webgpu
@@ -10716,9 +10705,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../../packages/render
-      '@forgeax/engine-render-graph':
-        specifier: workspace:*
-        version: link:../../../../packages/render-graph
       '@forgeax/engine-rhi-webgpu':
         specifier: workspace:*
         version: link:../../../../packages/rhi-webgpu
@@ -11223,6 +11209,22 @@ importers:
         specifier: 8.3.5
         version: 8.3.5(@types/node@20.19.43)(esbuild@0.28.2)(jiti@1.21.7)(tsx@4.20.6)(yaml@2.9.1)
 
+  apps/light-function:
+    dependencies:
+      '@forgeax-assets/light-function':
+        specifier: link:../../forgeax-engine-assets/demo-assets/light-function
+        version: link:../../forgeax-engine-assets/demo-assets/light-function
+      '@forgeax/engine':
+        specifier: workspace:*
+        version: link:../../packages/engine
+    devDependencies:
+      '@types/node':
+        specifier: ^20.19.40
+        version: 20.19.43
+      typescript:
+        specifier: 6.0.3
+        version: 6.0.3
+
   apps/modeling-show:
     dependencies:
       '@forgeax/engine':
@@ -11329,9 +11331,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../packages/render
-      '@forgeax/engine-render-graph':
-        specifier: workspace:*
-        version: link:../../../packages/render-graph
       '@forgeax/engine-rhi':
         specifier: workspace:*
         version: link:../../../packages/rhi
@@ -13151,9 +13150,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../render
-      '@forgeax/engine-render-graph':
-        specifier: workspace:*
-        version: link:../render-graph
       '@forgeax/engine-render-kernel':
         specifier: workspace:*
         version: link:../render-kernel
@@ -13366,6 +13362,9 @@ importers:
       '@forgeax/engine-naga':
         specifier: workspace:*
         version: link:../naga
+      '@forgeax/engine-native-runtime':
+        specifier: workspace:*
+        version: link:../native-runtime
       '@forgeax/engine-navigation':
         specifier: workspace:*
         version: link:../navigation
@@ -13399,6 +13398,9 @@ importers:
       '@forgeax/engine-platform-browser':
         specifier: workspace:*
         version: link:../platform-browser
+      '@forgeax/engine-platform-native':
+        specifier: workspace:*
+        version: link:../platform-native
       '@forgeax/engine-platform-wechat':
         specifier: workspace:*
         version: link:../platform-wechat
@@ -13420,9 +13422,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../render
-      '@forgeax/engine-render-graph':
-        specifier: workspace:*
-        version: link:../render-graph
       '@forgeax/engine-render-kernel':
         specifier: workspace:*
         version: link:../render-kernel
@@ -13945,6 +13944,12 @@ importers:
         specifier: ^0.1.74
         version: 0.1.74
 
+  packages/native-runtime:
+    dependencies:
+      '@forgeax/engine-types':
+        specifier: workspace:*
+        version: link:../types
+
   packages/navigation:
     dependencies:
       '@forgeax/engine-assets-runtime':
@@ -14241,6 +14246,30 @@ importers:
         specifier: workspace:*
         version: link:../types
 
+  packages/platform-native:
+    dependencies:
+      '@forgeax/engine-codec':
+        specifier: workspace:*
+        version: link:../codec
+      '@forgeax/engine-native-runtime':
+        specifier: workspace:*
+        version: link:../native-runtime
+      '@forgeax/engine-platform':
+        specifier: workspace:*
+        version: link:../platform
+      '@forgeax/engine-render-kernel':
+        specifier: workspace:*
+        version: link:../render-kernel
+      '@forgeax/engine-types':
+        specifier: workspace:*
+        version: link:../types
+      '@forgeax/engine-ui':
+        specifier: workspace:*
+        version: link:../ui
+      '@forgeax/engine-ui-blitz':
+        specifier: workspace:*
+        version: link:../ui-blitz
+
   packages/platform-wechat:
     dependencies:
       '@exodus/bytes':
@@ -14425,9 +14454,6 @@ importers:
       '@forgeax/engine-profiler':
         specifier: workspace:*
         version: link:../profiler
-      '@forgeax/engine-render-graph':
-        specifier: workspace:*
-        version: link:../render-graph
       '@forgeax/engine-render-kernel':
         specifier: workspace:*
         version: link:../render-kernel
@@ -14484,24 +14510,11 @@ importers:
         specifier: ^0.1.74
         version: 0.1.74
 
-  packages/render-graph:
-    dependencies:
-      '@forgeax/engine-rhi':
-        specifier: workspace:*
-        version: link:../rhi
-      '@forgeax/engine-types':
-        specifier: workspace:*
-        version: link:../types
-      '@webgpu/types':
-        specifier: ^0.1.74
-        version: 0.1.74
-    devDependencies:
-      '@forgeax/engine-rhi-null':
-        specifier: workspace:*
-        version: link:../rhi-null
-
   packages/render-kernel:
     dependencies:
+      '@forgeax/engine-native-runtime':
+        specifier: workspace:*
+        version: link:../native-runtime
       '@forgeax/engine-rhi':
         specifier: workspace:*
         version: link:../rhi
@@ -14684,9 +14697,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../render
-      '@forgeax/engine-render-graph':
-        specifier: workspace:*
-        version: link:../render-graph
       '@forgeax/engine-rhi':
         specifier: workspace:*
         version: link:../rhi
@@ -15053,6 +15063,9 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../render
+      '@forgeax/engine-render-kernel':
+        specifier: workspace:*
+        version: link:../render-kernel
       '@forgeax/engine-scene':
         specifier: workspace:*
         version: link:../scene
@@ -15063,9 +15076,6 @@ importers:
         specifier: workspace:*
         version: link:../vfx
     devDependencies:
-      '@forgeax/engine-render-graph':
-        specifier: workspace:*
-        version: link:../render-graph
       '@forgeax/engine-rhi':
         specifier: workspace:*
         version: link:../rhi

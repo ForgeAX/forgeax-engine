@@ -694,7 +694,7 @@ export class VertexAttributePackError extends AssetError {
   }
 }
 
-export interface VertexLayoutProjectionMaskError {
+interface VertexLayoutProjectionMaskError {
   readonly code: 'vertex-layout-mask-invalid';
   readonly expected: string;
   readonly hint: string;

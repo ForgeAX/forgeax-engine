@@ -1,4 +1,3 @@
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { captureDisplayFrame } from '../../../../scripts/bench/capture-display-frame.mjs';
 // Standard direct vs clustered pixel-parity fixture
@@ -40,7 +39,7 @@ import {
   type RenderWorldLease,
   type Renderer,
 } from '@forgeax/engine-render';
-import { EngineEnvironmentError } from '@forgeax/engine-runtime';
+import { createKernelCompatRenderer, EngineEnvironmentError } from '@forgeax/engine-runtime';
 
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
@@ -95,22 +94,14 @@ async function bootstrap() {
   const started = performance.now();
   console.info('[parity-standard-lanes:startup]', 'hosts-start', 0);
   const [directRendererResult, clusteredRendererResult] = await Promise.all([
-    constructRuntimeRendererHost(
-      directCanvas,
-      {
-        surfaceAlphaMode: 'premultiplied',
-        standardProfile: { ...PARITY_PROFILE, renderPath: 'forward' },
-      },
-      forgeaxBundlerAdapter(),
-    ),
-    constructRuntimeRendererHost(
-      clusteredCanvas,
-      {
-        surfaceAlphaMode: 'premultiplied',
-        standardProfile: { ...PARITY_PROFILE, renderPath: 'deferred' },
-      },
-      forgeaxBundlerAdapter(),
-    ),
+    createKernelCompatRenderer(directCanvas, {
+      standardProfile: { ...PARITY_PROFILE, renderPath: 'forward' },
+      bundler: forgeaxBundlerAdapter(),
+    }),
+    createKernelCompatRenderer(clusteredCanvas, {
+      standardProfile: { ...PARITY_PROFILE, renderPath: 'deferred' },
+      bundler: forgeaxBundlerAdapter(),
+    }),
   ]);
   if (!directRendererResult.ok) throw directRendererResult.error;
   const directRenderer = directRendererResult.value.renderer;

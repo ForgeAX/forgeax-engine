@@ -1,9 +1,9 @@
 import type { MaterialCookRasterContext } from '@forgeax/engine-pack/material-cook';
-import type { GraphBufferAccess, GraphTextureAccess } from '@forgeax/engine-render-graph';
 import type { RhiCaps, TextureFormat } from '@forgeax/engine-rhi';
 import { type Asset, type BindGroupLayoutEntry, err, ok, type Result } from '@forgeax/engine-types';
 import { deformationRasterExtent } from '../deformation/raster-layout';
 import type { RenderError } from '../errors/render';
+import type { GraphBufferAccess, GraphTextureAccess } from '../graph-types';
 import { isSceneDataTarget, type SceneDataTarget } from '../temporal/scene-data';
 import {
   featureTextureUsage,
@@ -144,14 +144,14 @@ export type RenderFeatureResourceDeclaration =
       readonly materialSource?: boolean;
       /** Keep previously initialized persistent storage available across a graph with no pass using it. */
       readonly retainWhileUnused?: true;
-      readonly descriptor: import('@forgeax/engine-render-graph').GraphTextureDescriptor & {
+      readonly descriptor: import('../graph-types').GraphTextureDescriptor & {
         readonly size: {
           readonly width: number;
           readonly height: number;
           readonly depthOrArrayLayers: number;
         };
       };
-      readonly view?: import('@forgeax/engine-render-graph').GraphTextureViewDescriptor;
+      readonly view?: import('../graph-types').GraphTextureViewDescriptor;
     }
   | {
       /** Once-per-frame scene capture from an explicit simulation camera. */
@@ -380,7 +380,13 @@ export interface RenderFeatureLogicalTarget {
 
 export interface RenderFeaturePlanView {
   /** Accepted-submit timing belongs to the receiving view, independently of source extraction. */
-  readonly motionBlur?: import('./motion-blur/motion-blur-feature').MotionBlurFeatureInput;
+  readonly motionBlur?: {
+    readonly params:
+      | Partial<import('./motion-blur/motion-blur-params').MotionBlurParams>
+      | undefined;
+    readonly frameDeltaSeconds?: number;
+    readonly reset?: boolean;
+  };
   readonly identity: string;
   readonly render: boolean;
   readonly graphResources?: import('./types').RenderFeatureGraphResourceState;
@@ -389,7 +395,6 @@ export interface RenderFeaturePlanView {
     readonly width?: number;
     readonly height?: number;
     readonly extent?: import('../pipeline/render-extent').RenderExtent;
-    readonly waterFoamMaterials?: readonly import('../water/fluid-foam').WaterFluidFoamMaterial[];
   };
   readonly selectedView?: import('./types').RenderFeatureExtractView['selectedView'];
   readonly targets: readonly RenderFeatureLogicalTarget[];

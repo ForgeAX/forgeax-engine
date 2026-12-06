@@ -285,7 +285,7 @@ fn vfx_spawn(ctx: VfxSpawnContext, particle: ptr<function, VfxParticle>) {
 ```
 
 Supported types are the scalar and vector types reflected for `VfxParameters`.
-Types may be spelled `vec4<f32>` or the material-style `vec4` (likewise `vec2`, `vec3`); both mean the f32 vector. Names must be identifiers and at most 32 parameters (`VFX_PARAMETER_MAX`) are allowed. An emitter that
+Types may be spelled `vec4<f32>` or the material-style `vec4` (likewise `vec2`, `vec3`); both mean the f32 vector. Names must be identifiers and at most 32 parameters are allowed. An emitter that
 declares its own `VfxParameters` struct together with an effect `parameters`
 table fails with a compile error; use one or the other.
 

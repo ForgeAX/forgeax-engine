@@ -52,7 +52,6 @@ export {
   type QuadSource,
   quadrangulate,
 } from './quad';
-export { type IsoFace, type IsoHost, type IsoStep, isoQuadricFace } from './quad-iso-quadric';
 export * from './query';
 export * from './revolve-profile';
 export { type FaceQuery, faceReference, selectFace, selectFaces } from './select';

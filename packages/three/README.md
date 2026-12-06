@@ -248,18 +248,9 @@ scene.environment = new THREE.PMREMGenerator(renderer).fromCubemap(target.textur
 > `Material.onBeforeCompile` is covered for `MeshStandardMaterial`; see
 > [onBeforeCompile](#onbeforecompile-on-a-standard-material).
 
-Additional Physical texture combinations use the build-only `cookPhysicalMaterials()`
-entry and `forgeax.materialPrograms`; the exact recipe workflow and bundled sets are
-listed in COMPATIBILITY.md.
-
-The build entry also exports `physicalTextureRecipe(material)` to inspect the
-exact authored map set with the same normal-over-bump selection as the player:
-
-```ts
-import { cookPhysicalMaterials, physicalTextureRecipe } from '@forgeax/engine/three/build';
-const publication = await cookPhysicalMaterials([physicalTextureRecipe(material)]);
-// Supply this build-produced string through forgeax.materialPrograms.
-```
+Additional Physical texture combinations and TSL `NodeMaterial` shaders are
+compiled directly on the direct-kernel `WGSLNodeBuilder` pipeline without
+requiring a separate pre-cooked material recipe publication step.
 
 `Scene.fog` supports `Fog` and `FogExp2` through the existing native view-depth
 laws, including source edits, removal and per-material `fog = false` changes.
@@ -267,32 +258,14 @@ The compatibility fixtures compare opaque and blended output against r187,
 including unpremultiplication before tone/color conversion and premultiplication
 afterward. Authored clear colors use the same premultiplied coverage law.
 
-### Change-driven scene projection
+### Direct scene synchronization
 
-Enable source tracking at the ForgeaX integration entry before constructing a scene.
-The scope covers new facade-owned scenes and containers, including assets constructed
-later while the scope is active. Call the returned function on game teardown. A scene
-created in the scope keeps its tracking policy after the scope ends.
-
-```ts
-import { enableThreeSourceTracking } from '@forgeax/engine/three';
-
-const endTrackingScope = enableThreeSourceTracking();
-const game = createGame(); // Ordinary Three constructors and field assignments.
-game.start();
-// On teardown, dispose the renderer or mount and close the creation scope.
-game.dispose();
-endTrackingScope();
-```
-
-The first successful projection indexes the hierarchy and shared resources. Both
-`renderer.render()` and `mountThreeScene().sync()` consume subsequent changes.
-An edit wakes the affected objects or shared resource users. Each projection
-consumes the changes independently. Existing references to colors, vectors,
-children arrays, matrix elements and geometry attributes retain their identity.
-Three's `needsUpdate` contract still applies to typed-array contents.
-Stock Matrix4 write kernels use the owned array storage and notify observers
-once per operation. The exposed elements array still observes direct writes.
+The direct-kernel `WebGPURenderer` tracks scene hierarchy, transform matrices,
+materials, geometries, lights and render targets directly during `renderer.render()`
+without requiring a separate source-tracking wrapper scope. Existing references
+to colors, vectors, children arrays, matrix elements and geometry attributes
+retain their identity, and Three's `needsUpdate` contract still applies to
+typed-array contents and incremental `updateRanges` buffer uploads.
 
 | Input | Work on subsequent submissions |
 |:--|:--|

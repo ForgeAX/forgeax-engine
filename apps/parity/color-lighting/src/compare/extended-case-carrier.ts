@@ -2,7 +2,7 @@ import type { RenderInspection } from '@forgeax/engine-render';
 import {
   deriveExtendedLightingCapability,
   EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES,
-} from '@forgeax/engine-render/internal';
+} from './extended-lighting-contract';
 import type { SceneCase } from '../contracts/types';
 import { readbackRgba16float } from '../capture/rhi-readback';
 import {
@@ -521,7 +521,8 @@ export async function runExtendedLightingCarrier(input: {
     emit('hdr-observe', 'start');
     const observation = await session.observationHost.observeCurrentFrame({
       semantic: 'linear-hdr',
-      readback: (lease) => readbackRgba16float(session.device, lease),
+      readback: (lease: Parameters<typeof readbackRgba16float>[1]) =>
+        readbackRgba16float(session.device, lease),
     });
     if (!observation.ok) throw observation.error;
     emit('hdr-observe', 'end');

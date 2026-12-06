@@ -83,14 +83,24 @@ describe('Standard projection lowering', () => {
     expect(lowered).toContain('fn standardUsesTriplanarProjection() -> bool { return false; }');
     expect(lowered).toContain('fn standardUsesObjectSpaceNormal() -> bool { return false; }');
     expect(lowered).not.toContain('override standardTextureMask');
-    // A sparse cooked root has no override: its declared closed u32 selects parallax.
-    expect(lowered).toContain(
-      'fn standardUsesParallaxDisplacement() -> bool { return material.displacementMode == 1u; }',
+    // A sparse cooked root has no override: its cooked projection bit selects parallax uniformly.
+    expect(lowered).toContain('fn standardUsesParallaxDisplacement() -> bool { return false; }');
+    const parallaxSelected = lowerStandardPhysicalBindings(
+      '',
+      STANDARD_MATERIAL_PARAM_SCHEMA,
+      false,
+      {},
+      standardProjectionMask((name) => ({ displacementMode: 1 })[name]),
+    );
+    expect(parallaxSelected).toContain(
+      'fn standardUsesParallaxDisplacement() -> bool { return true; }',
     );
     const modeless = lowerStandardPhysicalBindings(
       '',
       STANDARD_MATERIAL_PARAM_SCHEMA.filter((entry) => entry.name !== 'displacementMode'),
       false,
+      {},
+      standardProjectionMask((name) => ({ displacementMode: 1 })[name]),
     );
     expect(modeless).toContain('fn standardUsesParallaxDisplacement() -> bool { return false; }');
     const heightless = lowerStandardPhysicalBindings(
@@ -107,16 +117,22 @@ describe('Standard projection lowering', () => {
     expect(canonical).toContain(
       `march(${STANDARD_PARALLAX_HEIGHT_PAIR.host}, ${STANDARD_PARALLAX_HEIGHT_PAIR.host}_sampler);`,
     );
-    // A sparse cooked root uses the same derived projection: no fragment
-    // visibility on the height's own pair, and its metallic sample yields by value.
-    const cooked = lowerStandardPhysicalBindings(call, STANDARD_MATERIAL_PARAM_SCHEMA, false);
-    expect(cooked).toContain(
+    // A sparse cooked parallax root keeps metallic texture selection compile-time uniform
+    // so fragment textureSampleBias remains in uniform control flow on GPU-driven lanes.
+    const cookedParallax = lowerStandardPhysicalBindings(
+      call,
+      STANDARD_MATERIAL_PARAM_SCHEMA,
+      false,
+      {},
+      standardProjectionMask((name) => ({ displacementMode: 1 })[name]),
+    );
+    expect(cookedParallax).toContain(
       `march(${STANDARD_PARALLAX_HEIGHT_PAIR.host}, ${STANDARD_PARALLAX_HEIGHT_PAIR.host}_sampler);`,
     );
-    expect(cooked).not.toContain('march(displacementTexture');
-    expect(cooked).toContain(
-      'fn standardUsesMetallicTexture() -> bool { return material.displacementMode != 1u; }',
-    );
+    expect(cookedParallax).not.toContain('march(displacementTexture');
+    expect(cookedParallax).toContain('fn standardUsesMetallicTexture() -> bool { return false; }');
+    const cookedVertex = lowerStandardPhysicalBindings(call, STANDARD_MATERIAL_PARAM_SCHEMA, false);
+    expect(cookedVertex).toContain('fn standardUsesMetallicTexture() -> bool { return true; }');
     expect(standardMaterialDefines(STANDARD_MATERIAL_PARAM_SCHEMA)).toMatchObject({
       [STANDARD_PARALLAX_HEIGHT_DEFINE]: true,
     });

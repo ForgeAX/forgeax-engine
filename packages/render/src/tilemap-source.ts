@@ -2,15 +2,16 @@ import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { frustum, mat4 } from '@forgeax/engine-math';
 import type { AssetHandle, MaterialAsset, MeshAsset, TilesetAsset } from '@forgeax/engine-types';
+import { computeProjectionMatrix, computeViewMatrix } from './camera-projection-matrix';
 import { Tilemap } from './components/tilemap';
 import {
   derivedRenderableSnapshot,
   ScopedRootCache,
   visitDerivedSourceEntities,
 } from './glyph-source';
+import type { MaterialFrameLike as MaterialFrame } from './graph-types';
 import { MaterialResource } from './material-resource';
 import type { RenderResourceScope } from './publication/resource-scope';
-import { computeProjectionMatrix, computeViewMatrix } from './record/helpers';
 import {
   appendMaterialDispatchEntries,
   type DispatchEntry,
@@ -19,7 +20,6 @@ import {
   type RenderableSnapshot,
   sortDispatchByQueue,
 } from './render-system-extract';
-import type { MaterialFrame } from './scene/material-dispatch';
 import {
   type TilemapCellGeometry,
   type TilemapChunk,

@@ -3,8 +3,9 @@ import { buildBracket } from '../../../examples/planar-boolean/bracket';
 import { booleanSolids } from '../boolean';
 import { box } from '../build';
 import { quadrangulate } from '../quad';
-import { THIN_MIN_ROWS, thinWallEdges } from '../quad-counts';
 import type { Shape } from '../types';
+
+const THIN_MIN_ROWS = 2;
 
 const must = <T>(r: { ok: true; value: T } | { ok: false; error: unknown }): T => {
   if (!r.ok) throw new Error(JSON.stringify(r.error));
@@ -23,14 +24,6 @@ function rowsAcross(shape: Shape, size: number): { rows: number; tris: number; q
 }
 
 describe('thin walls keep at least two even rows', () => {
-  it('finds the four edges that cross a 0.3 thick rib at size 0.5', () => {
-    expect(thinWallEdges(rib(0.3), 0.5).size).toBe(4);
-  });
-
-  it('finds none on a wall at least two elements thick', () => {
-    expect(thinWallEdges(rib(1.2), 0.5).size).toBe(0);
-  });
-
   it('meshes a thin rib with two rows across, not one', () => {
     for (const t of [0.1, 0.3, 0.6]) {
       const out = rowsAcross(rib(t), 0.5);
@@ -55,7 +48,6 @@ describe('thin walls keep at least two even rows', () => {
   it('falls back to the plain layout when the floor makes the counts unsatisfiable (bracket gusset)', () => {
     const stage = buildBracket().find((x) => x.name === 'gusset');
     if (stage === undefined) throw new Error('gusset');
-    expect(thinWallEdges(stage.shape, 0.8).size).toBeGreaterThan(0);
     const r = must(
       quadrangulate(stage.shape, { size: 0.8, trimmed: 'quad-dominant', isoQuadric: true }),
     );

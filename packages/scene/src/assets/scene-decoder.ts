@@ -10,9 +10,8 @@ import {
   type SceneEntity,
   type SceneInstanceOverride,
 } from '@forgeax/engine-types';
-import { normalizeLegacySceneAsset } from '../instances/legacy.js';
 
-export const sceneAssetKind: AssetKind<SceneAsset, 'scene'> = {
+const sceneAssetKind: AssetKind<SceneAsset, 'scene'> = {
   kind: 'scene',
 } as AssetKind<SceneAsset, 'scene'>;
 
@@ -85,8 +84,7 @@ function resolveSceneWireRefs(
   payload: { readonly entities: unknown; readonly skinGuids?: unknown },
   refs: readonly string[],
 ): SceneWireRefResult {
-  const normalized = normalizeLegacySceneAsset({ kind: 'scene', entities: payload.entities });
-  const rawEntities = normalized.entities;
+  const rawEntities = payload.entities;
   if (!isRecord(rawEntities)) return { ok: false, reason: 'entities must be a keyed object' };
   const entities: Record<string, SceneEntity> = {};
   for (const [key, rawEntity] of Object.entries(rawEntities)) {
@@ -181,7 +179,7 @@ function resolveSceneWireRefs(
 }
 
 /** Scene owns structural validation; World-local projection resolves shared refs. */
-export const sceneAssetDecoder: AssetDecoder<SceneAsset> = {
+const sceneAssetDecoder: AssetDecoder<SceneAsset> = {
   async decode({ envelope }): Promise<Result<SceneAsset, AssetLoadError>> {
     const payload = envelope.payload;
     if (

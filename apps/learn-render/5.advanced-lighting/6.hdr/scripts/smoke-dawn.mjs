@@ -213,7 +213,7 @@ if (!existsSync(WOOD_SRC_PATH)) {
 const { World } = await import('@forgeax/engine-ecs');
 const { decodeImageFromFile } = await import('@forgeax/engine-image/decode-image-from-file');
 const { createBoxGeometry } = await import('@forgeax/engine-geometry');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { Camera, MeshFilter, MeshRenderer, PointLight, PostProcessParams, TONEMAP_NONE } = await import('@forgeax/engine-render');
 const { createFullscreenRenderFeature } = await import('@forgeax/engine-app');
 const { Transform } = await import('@forgeax/engine-scene');
@@ -274,11 +274,7 @@ try {
     source: HDR_EFFECT_WGSL.replace('@binding(2) var<uniform>', `@binding(${HDR_PARAMS_BINDING}) var<uniform>`),
     params: { byteSize: 16, defaultValue: packExposureBytes(1.0) },
   });
-  const constructed = await constructRuntimeRendererHost(
-    mockCanvas,
-    { features: FALSIFY ? [] : [feature] },
-    { shaderManifestUrl: MANIFEST_URL },
-  );
+  const constructed = await createKernelCompatRenderer(mockCanvas, { features: FALSIFY ? [] : [feature], bundler: { shaderManifestUrl: MANIFEST_URL } });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;

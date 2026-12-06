@@ -152,15 +152,15 @@ test('rejects a different product before downloading its archive', async () => {
 });
 
 test('retries only bounded artifact transport failures', () => {
-  assert.deepEqual(RETRY_DELAYS_SECONDS, [0, 5, 15]);
+  assert.deepEqual(RETRY_DELAYS_SECONDS, [0, 3, 8, 15]);
   assert.equal(ARTIFACT_IDLE_TIMEOUT_MS, 120_000);
   assert.equal(ARTIFACT_REQUEST_TIMEOUT_MS, 30_000);
   assert.equal(REQUEST_TIMEOUT_MS, 30_000);
   assert.ok(
     ARTIFACT_REQUEST_TIMEOUT_MS * RETRY_DELAYS_SECONDS.length +
       RETRY_DELAYS_SECONDS.reduce((total, delay) => total + delay * 1000, 0) <
-      2 * 60 * 1000,
-    'all header-stall retries must fit inside two minutes',
+      4 * 60 * 1000,
+    'all header-stall retries must fit inside the four-minute transfer deadline',
   );
   assert.equal(DOWNLOAD_IDLE_TIMEOUT_MS, 120_000);
   for (const message of [
@@ -457,7 +457,7 @@ test('retries a simulated connection reset then returns the successful attempt',
   );
   assert.deepEqual(result, { attempt: 3, value: 'hydrated' });
   assert.deepEqual(retries, [1, 2]);
-  assert.deepEqual(delays, [5, 15]);
+  assert.deepEqual(delays, [3, 8]);
 });
 
 test('passes the one-based retry attempt into the download observation', async () => {
@@ -477,7 +477,7 @@ test('passes the one-based retry attempt into the download observation', async (
 });
 
 test('rejects missing or invalid transfer-attempt observations', async () => {
-  for (const transferAttempt of [null, 0, -1, 1.5, 4, '1']) {
+  for (const transferAttempt of [null, 0, -1, 1.5, 5, '1']) {
     await assert.rejects(
       observeArtifactDownload(async () => 12, { nowFn: () => 1000, transferAttempt }),
       /observation is invalid/,

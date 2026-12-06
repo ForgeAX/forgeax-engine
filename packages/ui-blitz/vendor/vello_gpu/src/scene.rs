@@ -21,11 +21,12 @@ use vello_common::geometry::{RectU16, SizeU16};
 use vello_common::kurbo::{Affine, BezPath, Rect, Shape, Stroke};
 use vello_common::mask::Mask;
 use vello_common::multi_atlas::AtlasConfig;
-use vello_common::paint::{Paint, PaintType, PremulColor, Tint};
+use vello_common::TextureId;
+use vello_common::paint::{ImageSource, Paint, PaintType, PremulColor, Tint};
 #[cfg(feature = "text")]
 use vello_common::peniko::FontData;
 use vello_common::peniko::color::palette::css::BLACK;
-use vello_common::peniko::{BlendMode, Fill};
+use vello_common::peniko::{BlendMode, Fill, ImageBrush};
 use vello_common::record::{CommandRecorder, Drawable, LayerClip, LayerProps, PoppedLayer};
 use vello_common::render_state::RenderState;
 use vello_common::strip::Strip;
@@ -658,6 +659,17 @@ impl Scene {
         let blend_mode = blend_mode.unwrap_or_default();
         let layer_transform = self.effective_path_transform();
         let filter_data = filter.map(|filter| FilterData::new(filter, layer_transform));
+        self.push_prepared_layer(clip_path, blend_mode, opacity.unwrap_or(1.0), layer_transform, filter_data);
+    }
+
+    fn push_prepared_layer(
+        &mut self,
+        clip_path: Option<&BezPath>,
+        blend_mode: BlendMode,
+        opacity: f32,
+        layer_transform: Affine,
+        filter_data: Option<FilterData>,
+    ) {
         let relative_root_transform =
             filter_data
                 .as_ref()
@@ -670,39 +682,85 @@ impl Scene {
             self.viewport_state.push_root_viewport(filter_plan);
         }
 
-        let clip_path = clip_path.map(|path| {
-            let mut strip_storage = self.strip_storage.borrow_mut();
-            let strip_start = strip_storage.strips.len();
-            self.viewport_state
-                .with_generator_and_clip(|strip_generator, existing_clip| {
-                    strip_generator.generate_filled_path(
-                        path,
-                        self.render_state.fill_rule,
-                        layer_transform,
-                        self.aliasing_threshold,
-                        &mut strip_storage,
-                        existing_clip.map(|clip| clip.path),
-                    );
-
-                    let strip_range = strip_start..strip_storage.strips.len();
-                    LayerClip {
-                        bbox: strip_bbox(&strip_storage.strips[strip_range.clone()])
-                            .unwrap_or(RectU16::ZERO),
-                        strip_range,
-                        thread_idx: 0,
-                    }
-                })
-        });
+        let clip_path = clip_path.map(|path| self.record_layer_clip(path, layer_transform));
 
         self.recorder.push_layer(
             LayerProps {
                 blend_mode,
-                opacity: opacity.unwrap_or(1.0),
+                opacity,
                 mask: None,
                 clip_path,
             },
             filter_data,
         );
+    }
+
+    /// Draw an element as a group whose first draw is the filtered parent background.
+    /// Opacity and the foreground filter apply to the complete group.
+    pub fn push_backdrop_layer(
+        &mut self,
+        path: &BezPath,
+        blend_mode: BlendMode,
+        opacity: f32,
+        filter: Option<Filter>,
+        backdrop: Filter,
+    ) {
+        let viewport = RectU16::new(0, 0, self.viewport_state.width(), self.viewport_state.height())
+            .snap_to_tile_coordinates();
+        let transform = self.effective_path_transform();
+        let filter_data = filter.map(|filter| FilterData::new(filter, transform));
+        let (shift_x, shift_y) = filter_data.as_ref().map_or((0, 0), FilterData::source_shift);
+        self.push_prepared_layer(None, blend_mode, opacity, transform, filter_data);
+        let clip = self.record_layer_clip(path, self.effective_path_transform());
+        self.recorder.set_layer_backdrop(
+            FilterData::new(backdrop, transform),
+            viewport,
+            clip,
+            (i32::from(shift_x), i32::from(shift_y)),
+        );
+    }
+
+    /// Whether this recording needs the current frame's backdrop.
+    pub fn has_backdrop_filter(&self) -> bool {
+        self.recorder.has_backdrop_filter
+    }
+
+    /// Place an external image below all root draws and filters.
+    ///
+    /// The renderer must bind an image covering this scene's pixel dimensions.
+    /// Call after closing all layers and before submitting the scene.
+    pub fn prepend_backdrop_image(&mut self, texture: TextureId) {
+        let rect = RectU16::new(0, 0, self.width, self.height);
+        self.render_state = RenderState::default();
+        self.set_paint(PaintType::Image(ImageBrush {
+            image: ImageSource::external_texture(texture, rect, true),
+            sampler: Default::default(),
+        }));
+        self.fill_rect(&rect.as_rect());
+        self.recorder.prepend_last_root_draw();
+    }
+
+    fn record_layer_clip(&mut self, path: &BezPath, transform: Affine) -> LayerClip {
+        let mut strip_storage = self.strip_storage.borrow_mut();
+        let strip_start = strip_storage.strips.len();
+        self.viewport_state
+            .with_generator_and_clip(|strip_generator, existing_clip| {
+                strip_generator.generate_filled_path(
+                    path,
+                    self.render_state.fill_rule,
+                    transform,
+                    self.aliasing_threshold,
+                    &mut strip_storage,
+                    existing_clip.map(|clip| clip.path),
+                );
+                let strip_range = strip_start..strip_storage.strips.len();
+                LayerClip {
+                    bbox: strip_bbox(&strip_storage.strips[strip_range.clone()])
+                        .unwrap_or(RectU16::ZERO),
+                    strip_range,
+                    thread_idx: 0,
+                }
+            })
     }
 
     /// Push a new clip layer.

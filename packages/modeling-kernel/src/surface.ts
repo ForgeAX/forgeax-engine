@@ -3,6 +3,7 @@ import {
   type ModelingKernelWasmExports,
 } from '@forgeax/modeling-kernel-wasm';
 import type { RustEditMesh } from './edit-mesh';
+import { requireLoadedWasm } from './ffi-codec';
 import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
 
 export type WorleyModeName = 'f1' | 'edge' | 'cellId';
@@ -155,18 +156,11 @@ function disposedImage(): KernelResult<never> {
 function disposedSurface(): KernelResult<never> {
   return err(new KernelError('kernel-invalid-handle', 'surface', 'RustPbrSurface is disposed'));
 }
-function requireWasm(): KernelResult<ModelingKernelWasmExports> {
-  const wasm = getModelingKernelWasm();
-  if (wasm === undefined) {
-    return err(
-      new KernelError(
-        'kernel-capability-unavailable',
-        'wasm',
-        'Modeling kernel WASM is not initialized; call initModelingKernelWasm(Sync) first',
-      ),
-    );
-  }
-  return ok(wasm);
+function requireWasm(): ModelingKernelWasmExports | KernelError {
+  return requireLoadedWasm(
+    'wasm',
+    'Modeling kernel WASM is not initialized; call initModelingKernelWasm(Sync) first',
+  );
 }
 
 function worleyModeId(mode: WorleyModeName): number {
@@ -394,9 +388,9 @@ export function createRustImageBuffer(
   fill = 0.0,
 ): KernelResult<RustImageBuffer> {
   const w = requireWasm();
-  if (!w.ok) return w;
-  const h = w.value.mk_img_create(width, height, channels, fill);
-  return imageResult(w.value, h, width, height, channels);
+  if (w instanceof KernelError) return err(w);
+  const h = w.mk_img_create(width, height, channels, fill);
+  return imageResult(w, h, width, height, channels);
 }
 
 export function generatePerlinFbm(options: {
@@ -409,8 +403,8 @@ export function generatePerlinFbm(options: {
   readonly seed?: number;
 }): KernelResult<RustImageBuffer> {
   const w = requireWasm();
-  if (!w.ok) return w;
-  const h = w.value.mk_img_perlin_fbm(
+  if (w instanceof KernelError) return err(w);
+  const h = w.mk_img_perlin_fbm(
     options.width,
     options.height,
     options.scaleX ?? 4,
@@ -419,7 +413,7 @@ export function generatePerlinFbm(options: {
     options.persistence ?? 0.5,
     options.seed ?? 1,
   );
-  return imageResult(w.value, h, options.width, options.height, 1);
+  return imageResult(w, h, options.width, options.height, 1);
 }
 
 export function generateWorley(options: {
@@ -432,8 +426,8 @@ export function generateWorley(options: {
   readonly seed?: number;
 }): KernelResult<RustImageBuffer> {
   const w = requireWasm();
-  if (!w.ok) return w;
-  const h = w.value.mk_img_worley(
+  if (w instanceof KernelError) return err(w);
+  const h = w.mk_img_worley(
     options.width,
     options.height,
     options.cellsX ?? 8,
@@ -442,7 +436,7 @@ export function generateWorley(options: {
     worleyModeId(options.mode ?? 'f1'),
     options.seed ?? 1,
   );
-  return imageResult(w.value, h, options.width, options.height, 1);
+  return imageResult(w, h, options.width, options.height, 1);
 }
 
 export function generateBrick(options: {
@@ -456,8 +450,8 @@ export function generateBrick(options: {
   readonly seed?: number;
 }): KernelResult<RustImageBuffer> {
   const w = requireWasm();
-  if (!w.ok) return w;
-  const h = w.value.mk_img_brick(
+  if (w instanceof KernelError) return err(w);
+  const h = w.mk_img_brick(
     options.width,
     options.height,
     options.cols ?? 4,
@@ -467,7 +461,7 @@ export function generateBrick(options: {
     options.stagger ?? 0.5,
     options.seed ?? 1,
   );
-  return imageResult(w.value, h, options.width, options.height, 1);
+  return imageResult(w, h, options.width, options.height, 1);
 }
 
 export function generateBrushed(options: {
@@ -478,15 +472,15 @@ export function generateBrushed(options: {
   readonly seed?: number;
 }): KernelResult<RustImageBuffer> {
   const w = requireWasm();
-  if (!w.ok) return w;
-  const h = w.value.mk_img_brushed(
+  if (w instanceof KernelError) return err(w);
+  const h = w.mk_img_brushed(
     options.width,
     options.height,
     options.scaleU ?? 32,
     options.scaleV ?? 4,
     options.seed ?? 1,
   );
-  return imageResult(w.value, h, options.width, options.height, 1);
+  return imageResult(w, h, options.width, options.height, 1);
 }
 
 export function generateWood(options: {
@@ -497,15 +491,15 @@ export function generateWood(options: {
   readonly seed?: number;
 }): KernelResult<RustImageBuffer> {
   const w = requireWasm();
-  if (!w.ok) return w;
-  const h = w.value.mk_img_wood(
+  if (w instanceof KernelError) return err(w);
+  const h = w.mk_img_wood(
     options.width,
     options.height,
     options.rings ?? 8.0,
     options.warp ?? 0.6,
     options.seed ?? 1,
   );
-  return imageResult(w.value, h, options.width, options.height, 1);
+  return imageResult(w, h, options.width, options.height, 1);
 }
 
 function buildBakeMapFlags(options: BakeMeshMapsOptions): number {
@@ -549,16 +543,16 @@ export function bakeMeshMaps(
   options: BakeMeshMapsOptions,
 ): KernelResult<BakedMeshMapSet> {
   const w = requireWasm();
-  if (!w.ok) return w;
+  if (w instanceof KernelError) return err(w);
   if (mesh.isDisposed) {
     return err(new KernelError('kernel-invalid-handle', 'mesh', 'RustEditMesh is disposed'));
   }
 
   const slots = options.slots ?? [];
-  const outPtr = w.value.mk_scratch_ensure(48 + slots.length * 4);
+  const outPtr = w.mk_scratch_ensure(48 + slots.length * 4);
   const slotsPtr = outPtr + 48;
-  new Int32Array(w.value.memory.buffer, slotsPtr, slots.length).set(slots);
-  const covered = w.value.mk_mesh_bake_maps(
+  new Int32Array(w.memory.buffer, slotsPtr, slots.length).set(slots);
+  const covered = w.mk_mesh_bake_maps(
     mesh.rawHandle,
     options.width,
     options.height,
@@ -575,15 +569,15 @@ export function bakeMeshMaps(
     slots.length,
     outPtr,
   );
-  if (covered < 0) return err(readKernelError(w.value));
+  if (covered < 0) return err(readKernelError(w));
 
-  const handles = new BigUint64Array(w.value.memory.buffer, outPtr, 6);
-  const ao = wrapOptionalImage(w.value, handles[0], options.width, options.height, 1);
-  const curvature = wrapOptionalImage(w.value, handles[1], options.width, options.height, 1);
-  const normal = wrapOptionalImage(w.value, handles[2], options.width, options.height, 3);
-  const materialMask = wrapOptionalImage(w.value, handles[3], options.width, options.height, 1);
-  const position = wrapOptionalImage(w.value, handles[4], options.width, options.height, 3);
-  const worldNormal = wrapOptionalImage(w.value, handles[5], options.width, options.height, 3);
+  const handles = new BigUint64Array(w.memory.buffer, outPtr, 6);
+  const ao = wrapOptionalImage(w, handles[0], options.width, options.height, 1);
+  const curvature = wrapOptionalImage(w, handles[1], options.width, options.height, 1);
+  const normal = wrapOptionalImage(w, handles[2], options.width, options.height, 3);
+  const materialMask = wrapOptionalImage(w, handles[3], options.width, options.height, 1);
+  const position = wrapOptionalImage(w, handles[4], options.width, options.height, 3);
+  const worldNormal = wrapOptionalImage(w, handles[5], options.width, options.height, 3);
 
   return ok({
     width: options.width,
@@ -745,10 +739,10 @@ export class RustPbrSurface {
 
 export function createRustPbrSurface(width: number, height: number): KernelResult<RustPbrSurface> {
   const w = requireWasm();
-  if (!w.ok) return w;
-  const h = w.value.mk_surface_create(width, height);
-  if (h === 0n) return readLastError(w.value);
-  return ok(new RustPbrSurface(w.value, h, width, height));
+  if (w instanceof KernelError) return err(w);
+  const h = w.mk_surface_create(width, height);
+  if (h === 0n) return readLastError(w);
+  return ok(new RustPbrSurface(w, h, width, height));
 }
 
 // ---------------------------------------------------------------------------

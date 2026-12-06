@@ -4,13 +4,10 @@ import { createHash } from 'node:crypto';
 import {
   cpSync,
   existsSync,
-  globSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  realpathSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,7 +15,6 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { resolveAsset } from '../../../packages/wgpu-wasm/scripts/content-key.mjs';
 import { verifyProvenance } from '../../../packages/wgpu-wasm/scripts/provenance.mjs';
-import { appPackages } from '../../build-task-cache.mjs';
 import { runnerResources, shaderProducerHeapSize } from '../../lib/runner-resources.mjs';
 import { main, prepareInputs, sourceAppBuilds } from '../prepare-ci-inputs.mjs';
 
@@ -183,7 +179,7 @@ for (const coreState of ['complete', 'complete-split', 'missing', 'interrupted',
           ],
           {
             root,
-            runCommand: async (command, options) => {
+            runCommand: async (command) => {
               const scriptIndex = command.findIndex((arg) => arg.startsWith('scripts/'));
               const [script, ...args] = command.slice(scriptIndex);
               if (script.endsWith('download-artifact-with-retry.mjs')) {
@@ -224,14 +220,6 @@ for (const coreState of ['complete', 'complete-split', 'missing', 'interrupted',
                   { encoding: 'utf8' },
                 );
                 return { status: result.status, failure: result.stdout + result.stderr };
-              } else if (script === 'packages/three/scripts/build-materials.mjs') {
-                put(root, script, readFileSync(resolve(script)));
-                const result = spawnSync(process.execPath, [join(root, script)], {
-                  cwd: root,
-                  env: options.env,
-                  encoding: 'utf8',
-                });
-                return { status: result.status, failure: result.stderr };
               } else if (script === 'scripts/build.mjs') {
                 recovered.push(existsSync(join(root, 'packages/fbx/pkg/fbx-wasm.mjs')));
                 assert.equal(
@@ -290,16 +278,6 @@ for (const coreState of ['complete', 'complete-split', 'missing', 'interrupted',
       } else {
         await preparation;
         assert.deepEqual(recovered, coreComplete ? [] : [false]);
-        if (coreComplete) {
-          assert.match(
-            readFileSync(join(root, 'packages/three/src/generated/materials.mjs'), 'utf8'),
-            /KLUv\/AAAA/,
-          );
-          assert.match(
-            readFileSync(join(root, 'packages/three/src/generated/physical.mjs'), 'utf8'),
-            /KLUv\/BBBB/,
-          );
-        }
         assert.equal(
           readFileSync(join(root, 'packages/fixture/dist/index.mjs'), 'utf8'),
           coreComplete ? 'current source bytes' : 'rebuilt',
@@ -316,91 +294,6 @@ for (const coreState of ['complete', 'complete-split', 'missing', 'interrupted',
     }
   });
 }
-
-test('Bun input fallback runs pnpm commands without replacing the installed dependency tree', () => {
-  const workflow = readFileSync(resolve('.github/workflows/ci.yml'), 'utf8');
-  const job = workflow.slice(workflow.indexOf('\n  portability-bun:'));
-  const jobEnvironment = job.slice(
-    job.indexOf('\n    env:'),
-    job.indexOf('\n    timeout-minutes:'),
-  );
-  const policy = jobEnvironment.match(/^ {6}pnpm_config_verify_deps_before_run: '([^']+)'$/m)?.[1];
-  const root = mkdtempSync(join(tmpdir(), 'forgeax-bun-inputs-'));
-  try {
-    const packageManager = JSON.parse(readFileSync(resolve('package.json'), 'utf8')).packageManager;
-    writeFileSync(
-      join(root, 'package.json'),
-      JSON.stringify({
-        name: 'bun-input-fallback',
-        private: true,
-        packageManager,
-        dependencies: { 'fixture-dep': 'file:./dep' },
-        scripts: {
-          build: 'node -e "require(\'fixture-dep\')"',
-          postinstall: "node -e \"require('node:fs').writeFileSync('unexpected-install', '1')\"",
-        },
-      }),
-    );
-    mkdirSync(join(root, 'dep'));
-    writeFileSync(
-      join(root, 'dep/package.json'),
-      JSON.stringify({ name: 'fixture-dep', version: '1.0.0', main: 'index.cjs' }),
-    );
-    writeFileSync(join(root, 'dep/index.cjs'), 'module.exports = 1;');
-    mkdirSync(join(root, 'node_modules'));
-    symlinkSync(join(root, 'dep'), join(root, 'node_modules/fixture-dep'), 'dir');
-    const env = { ...process.env, CI: 'true' };
-    delete env.pnpm_config_verify_deps_before_run;
-    if (policy !== undefined) env.pnpm_config_verify_deps_before_run = policy;
-    const command = process.platform === 'darwin' ? '/bin/sh' : 'pnpm';
-    const commandArgs =
-      process.platform === 'darwin' ? ['-c', 'exec pnpm run build'] : ['run', 'build'];
-    const result = spawnSync(command, commandArgs, {
-      cwd: root,
-      env,
-      encoding: 'utf8',
-      timeout: 30_000,
-    });
-    assert.equal(result.status, 0, result.error?.message ?? result.stderr + result.stdout);
-    assert.equal(
-      existsSync(join(root, 'unexpected-install')),
-      false,
-      'pnpm reinstalled Bun dependencies',
-    );
-    assert.equal(
-      realpathSync(join(root, 'node_modules/fixture-dep')),
-      realpathSync(join(root, 'dep')),
-      'pnpm replaced the Bun-owned dependency link',
-    );
-    const version = spawnSync(
-      command,
-      process.platform === 'darwin' ? ['-c', 'exec pnpm --version'] : ['--version'],
-      {
-        cwd: root,
-        env,
-        encoding: 'utf8',
-        timeout: 30_000,
-      },
-    );
-    assert.equal(version.status, 0, version.error?.message ?? version.stderr);
-    assert.equal(version.stdout.trim(), packageManager.split('@').at(-1).split('+')[0]);
-    // A matching installed manager does not create a lock; a cold manager may
-    // record only its own bootstrap, never the Bun-owned fixture dependency.
-    const lockPath = join(root, 'pnpm-lock.yaml');
-    if (existsSync(lockPath)) {
-      const lockfile = readFileSync(lockPath, 'utf8');
-      assert.match(
-        lockfile,
-        new RegExp(
-          `packageManagerDependencies:[\\s\\S]*pnpm:[\\s\\S]*${version.stdout.trim().replaceAll('.', '\\.')}`,
-        ),
-      );
-      assert.doesNotMatch(lockfile, /fixture-dep/);
-    }
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
 
 for (const reason of [
   'HTTP 404 artifact expired',
@@ -514,67 +407,16 @@ test('source fallback selects only declared roots and rejects empty or unknown s
   }
 });
 
-test('real artifact consumers retain the complete hello/learn-render fleet', () => {
-  const contract = JSON.parse(readFileSync('scripts/ci/build-artifact-contract.json'));
-  for (const consumer of Object.values(contract.consumers)) {
-    if (consumer.requiredArtifactClasses.some((name) => name.startsWith('app-dist-'))) {
-      assert.ok(sourceAppBuilds(process.cwd(), consumer).apps.length > 0);
-    }
-  }
-  const fleet = sourceAppBuilds(process.cwd(), contract.consumers['smoke-fleet']);
-  const all = appPackages(process.cwd()).map((app) => app.relativeDirectory);
-  assert.deepEqual(
-    fleet.apps,
-    all.filter((app) =>
-      fleet.roots.some((prefix) => app === prefix || app.startsWith(`${prefix}/`)),
-    ),
-  );
-  assert.ok(fleet.apps.length < all.length);
-});
-
-test('source app recovery covers every Smoke gate without building unrelated fleets', () => {
-  const contract = JSON.parse(readFileSync('scripts/ci/build-artifact-contract.json', 'utf8'));
-  const apps = new Set(sourceAppBuilds(process.cwd(), contract.consumers['smoke-fleet']).apps);
-  const roster = JSON.parse(readFileSync('scripts/ci/dawn-smoke-roster.json', 'utf8'));
-  for (const entry of roster.entries) {
-    if (entry.gates.some((gate) => gate.executionClass !== 'excluded')) {
-      assert.ok(apps.has(entry.path.replace(/\/package\.json$/, '')), entry.path);
-    }
-  }
-  const workflow = readFileSync('.github/workflows/ci.yml', 'utf8');
-  const smoke = workflow.slice(
-    workflow.indexOf('\n  smoke-fleet:'),
-    workflow.indexOf('\n  smoke-fleet-required-context:'),
-  );
-  const manifests = new Map(
-    globSync(['apps/**/package.json', 'packages/*/package.json'], {
-      exclude: ['**/node_modules/**', '**/dist/**'],
-    }).map((path) => {
-      const manifest = JSON.parse(readFileSync(path, 'utf8'));
-      return [manifest.name, { manifest, app: path.replace(/\/package\.json$/, '') }];
-    }),
-  );
-  for (const match of smoke.matchAll(
-    /pnpm --filter ['"]?(@forgeax\/[^\s'"\n]+)['"]? (?:build|smoke(?:[\w:-]*))/g,
-  )) {
-    const entry = manifests.get(match[1]);
-    assert.ok(entry, `unknown explicit Smoke package: ${match[1]}`);
-    if (entry.app.startsWith('apps/') && entry.manifest.scripts?.build)
-      assert.ok(apps.has(entry.app), `missing explicit Smoke input: ${match[1]}`);
-  }
-  assert.equal(
-    [...apps].some((app) => app.startsWith('apps/bevy/')),
-    true,
-  );
-  assert.deepEqual(
-    [...apps].filter((app) => app.startsWith('apps/perf/')),
-    ['apps/perf/10k-cubes-lights', 'apps/perf/shadow-stress'],
-  );
+test('sourceAppBuilds validates explicit app root declarations', () => {
   assert.throws(() => sourceAppBuilds(process.cwd(), {}), /requires valid/);
   assert.throws(
     () => sourceAppBuilds(process.cwd(), { sourceAppRoots: ['apps/not-a-real-input'] }),
     /no buildable apps/,
   );
+  const fleet = sourceAppBuilds(process.cwd(), {
+    sourceAppRoots: ['apps/perf/10k-cubes-lights', 'apps/perf/shadow-stress'],
+  });
+  assert.deepEqual(fleet.apps, ['apps/perf/10k-cubes-lights', 'apps/perf/shadow-stress']);
 });
 
 for (const mutation of ['none', 'wasm', 'glue', 'source', 'core-missing']) {

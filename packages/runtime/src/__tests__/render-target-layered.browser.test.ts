@@ -2,7 +2,7 @@ import { attachRecorder } from '@forgeax/engine-rhi-debug';
 import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { it } from 'vitest';
 import { commands } from 'vitest/browser';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import {
   assertLayeredEvidence,
   assertReplayEvidence,
@@ -42,9 +42,10 @@ it('renders 3D slices and array layers, samples them in a material, reads back a
   canvas.width = canvas.height = LAYERED_CANVAS_SIZE;
   document.body.append(canvas);
   const recorder = attachRecorder(webgpu).unwrap();
-  const host = await constructRuntimeRendererHost(canvas, {
+  const host = await createKernelCompatRenderer(canvas, {
     rhi: recorder.backend.rhi,
     surfaceAlphaMode: 'premultiplied',
+    bundler: { shaderManifestUrl: '/shaders/manifest.json' },
   });
   if (!host.ok) throw host.error;
   try {

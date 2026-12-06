@@ -28,7 +28,9 @@ requested/applied plans, constraints, sources and submitted/completed revision.
 A texture-residency change returns `configuration-recreate-required` before any
 hot field applies; retain pending restart intent. A setter ACK or UI-only picture
 is not ready-scene evidence. Do not call `renderer.setProfile` to bypass a managed
-App's configuration. Verify A-to-B-to-A and replacement-realm adoption on actual
+App's configuration; `settings.rendering.renderPath` is startup-owned, so switching
+`renderPath` on a managed App requires recreating the App with the new configuration.
+Verify A-to-B-to-A and replacement-realm adoption on actual
 Browser/Worker frames; native assembly must resolve before constructing domains.
 
 ## Render happy path
@@ -36,7 +38,7 @@ Browser/Worker frames; native assembly must resolve before constructing domains.
 Supply optional host tools through the App host adapter. Keep environment and
 HMR interpretation in DevKit or the bundler adapter; App, Renderer and animation
 consume explicit capabilities and diagnostic subscriptions. Follow the
-[runtime boundary contracts](../../scripts/ci/README.md#runtime-and-tool-boundary-contracts)
+[runtime boundary contracts](../../scripts/ci/README.md)
 when adding an adapter or diagnosing a boundary gate failure.
 The built-in Water Scene plugin installs synchronous `WaterPontoonSet` physics
 between backend sync and simulation and publishes splash/wake only after

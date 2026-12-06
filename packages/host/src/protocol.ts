@@ -10,7 +10,7 @@ declare module '@forgeax/engine-plugin' {
   }
 }
 
-export const HOST_ASSEMBLY_SCHEMA_VERSION = 2 as const;
+const HOST_ASSEMBLY_SCHEMA_VERSION = 2 as const;
 export type HostAssemblySchemaVersion = typeof HOST_ASSEMBLY_SCHEMA_VERSION;
 
 export interface HostRootDescriptor {
@@ -112,7 +112,7 @@ export function canonicalHostJson(value: unknown): string {
     .map(([key, item]) => `${JSON.stringify(key)}:${canonicalHostJson(item)}`)
     .join(',')}}`;
 }
-export function hostRevision(value: unknown): string {
+function hostRevision(value: unknown): string {
   let hash = 2166136261;
   for (const char of canonicalHostJson(value)) {
     hash ^= char.codePointAt(0) ?? 0;

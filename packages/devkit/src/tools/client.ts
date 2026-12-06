@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { HostAssemblyError } from '@forgeax/engine-host';
 import { Context, createToolApiPlugin } from '@forgeax/engine-plugin';
+import { describeResourcePreviewFailure } from '@forgeax/engine-preview';
 import {
   createToolCommandRegistry,
   defineCommand,
@@ -13,6 +14,8 @@ import {
   type ToolCommandHelp,
   type ToolCommandRegistry,
   type ToolContribution,
+  type ToolDescriptor,
+  type ToolExecutionContext,
   type ToolJsonSchema,
   type ToolRunOptions,
   type ToolTerminal,
@@ -22,18 +25,15 @@ import type { ProjectCookers } from '../build/cookers.js';
 import { createOperationHistoryStore } from '../operation-history.js';
 import { readProjectFacts } from '../project.js';
 import { failCommand, failToolRun } from '../types.js';
-import {
-  createProjectToolCatalogAuthority,
-  describeTool,
-  listTools,
-  loadToolCatalog,
-  materializeToolDescriptorCatalog,
-  type ToolCatalogEntry,
-} from './catalog.js';
-import { decorateResourcePreviewTerminal } from './cli-adapter.js';
 import { mountToolProviders } from './execution.js';
-import { retiredPreviewTool } from './preview-catalog.js';
 import type { ProjectToolBinding, ProjectToolDiscoveryOptions } from './project-tools.js';
+
+export interface ToolCatalogEntry
+  extends Pick<ToolDescriptor, 'id' | 'title' | 'summary' | 'realm' | 'evidence'> {
+  readonly path: readonly string[];
+  readonly argsSchema?: string;
+  readonly resultSchema?: string;
+}
 
 export interface ToolRealmOwner
   extends Pick<ToolApiProviderInput, 'realm' | 'module'>,
@@ -78,6 +78,45 @@ interface ClientProviderInput
 interface HelpArgs {
   readonly path?: readonly string[];
   readonly tree?: boolean;
+}
+
+function projectDescriptor(descriptor: ToolDescriptor): ToolCatalogEntry {
+  return {
+    id: descriptor.id,
+    path: descriptor.path ?? operationCommandPath(descriptor.id),
+    title: descriptor.title,
+    summary: descriptor.summary,
+    realm: descriptor.realm,
+    evidence: [...descriptor.evidence],
+    ...(descriptor.argsSchema.describe === undefined
+      ? {}
+      : { argsSchema: descriptor.argsSchema.describe }),
+    ...(descriptor.resultSchema.describe === undefined
+      ? {}
+      : { resultSchema: descriptor.resultSchema.describe }),
+  };
+}
+
+function decorateResourcePreviewTerminal<TResult>(
+  terminal: ToolTerminal<TResult>,
+): ToolTerminal<TResult> {
+  if (terminal.outcome === 'succeeded') return terminal;
+  const recovery = describeResourcePreviewFailure(terminal.failure);
+  if (recovery === undefined) return terminal;
+  if (terminal.failure.code !== 'tool-domain-failed') return terminal;
+  return {
+    ...terminal,
+    failure: {
+      ...terminal.failure,
+      detail: {
+        ...terminal.failure.detail,
+        ...(recovery.suggestedOperation === undefined
+          ? {}
+          : { suggestedOperation: recovery.suggestedOperation }),
+        recovery: recovery.actions,
+      },
+    },
+  };
 }
 
 function missingTool(id: string): ToolTerminal<never> {
@@ -140,19 +179,114 @@ function uniqueContributions(
   });
 }
 
+function wrapContribution(
+  contribution: ToolContribution,
+  nativePreviewOwner: (id: string) => unknown,
+  projectRoot: string,
+): ToolContribution {
+  const descriptor = {
+    ...contribution.descriptor,
+    path: contribution.descriptor.path ?? operationCommandPath(contribution.descriptor.id),
+  };
+  if (nativePreviewOwner(descriptor.id) === undefined) return { ...contribution, descriptor };
+  return {
+    ...contribution,
+    descriptor,
+    // Native previews perform their per-run plugin/host activation in the domain owner.
+    // The Tool API still owns admission and the outer executor lifetime.
+    execute: async (args: unknown, context: ToolExecutionContext) => {
+      const nativePreview = await import('./native-preview.js');
+      return nativePreview.runNativePreviewTool(
+        contribution as ToolContribution<unknown, unknown>,
+        args,
+        {
+          signal: context.signal,
+          ...(context.snapshot === undefined ? {} : { snapshot: context.snapshot }),
+          ...(context.caller === undefined ? {} : { caller: context.caller }),
+        },
+        projectRoot,
+      );
+    },
+  };
+}
+
+async function resolveOwnerApi(
+  ownerContext: Context,
+  ownsContext: boolean,
+  suppliedApi: ToolApi | undefined,
+): Promise<ToolApi> {
+  if (ownsContext) {
+    if (suppliedApi === undefined) {
+      await ownerContext.plugin(createToolApiPlugin());
+    } else {
+      await ownerContext.plugin({
+        name: 'forgeax:devkit-supplied-tool-api',
+        apply(ctx) {
+          ctx.provide('toolApi', suppliedApi);
+        },
+      });
+    }
+  }
+  const api = suppliedApi ?? (ownerContext.get('toolApi', false) as ToolApi | undefined);
+  if (api === undefined)
+    throw new TypeError('DevKit ToolClient requires the ToolApi service from its Cordis owner');
+  if (suppliedApi !== undefined && !ownsContext) {
+    const contextApi = ownerContext.get('toolApi', false) as ToolApi | undefined;
+    if (contextApi !== undefined && contextApi !== suppliedApi)
+      throw new TypeError('DevKit ToolClient context and toolApi must identify the same owner');
+  }
+  return api;
+}
+
+function attachExtensionDiscoveryFailure<TResult>(
+  terminal: ToolTerminal<TResult>,
+  failure: unknown,
+): ToolTerminal<TResult> {
+  if (terminal.outcome !== 'succeeded') return terminal;
+  const reason = failure instanceof Error ? failure.message : String(failure);
+  const current = terminal.result;
+  return {
+    ...terminal,
+    result: {
+      ...(current !== null && typeof current === 'object' && !Array.isArray(current)
+        ? current
+        : { value: current }),
+      extensionDiscovery: failCommand(
+        'project-command-discovery-failed',
+        'project command contract modules to load without side effects',
+        'Repair the commandContract module; built-in commands remain available.',
+        { reason },
+      ),
+    },
+  } as ToolTerminal<TResult>;
+}
+
+const HELP_ARGS_SCHEMA = {
+  type: 'object',
+  properties: {
+    path: { type: 'array', items: { type: 'string' } },
+    tree: { type: 'boolean' },
+  },
+  additionalProperties: false,
+} satisfies ToolJsonSchema;
+
 export async function createToolClient(options: ToolClientOptions): Promise<ToolClient> {
   const projectDiscovery = options.projectDiscovery;
   let initialSources = options.inventory;
-  const { nativePreviewOwner } = await import('./preview-catalog.js');
+  const { nativePreviewOwner, nativePreviewTools } = await import('./preview-catalog.js');
   const builtins = options.baseContributions ?? [
-    ...(await import('./contributions.js')).createDefaultContributions(options.projectRoot, () => {
-      const taken = initialSources;
-      initialSources = undefined;
-      return taken;
-    }),
     ...(await import('./unified-contributions.js')).createUnifiedCommandContributions(
       options.projectRoot,
+      () => {
+        const taken = initialSources;
+        initialSources = undefined;
+        return taken;
+      },
     ),
+    ...(await import('./pack-contributions.js')).createPackAuthoringContributions(
+      options.projectRoot,
+    ),
+    ...nativePreviewTools,
   ];
   // Project command contracts are an extension surface. A malformed or
   // missing extension must not hide the built-in command tree: help, status,
@@ -188,14 +322,6 @@ export async function createToolClient(options: ToolClientOptions): Promise<Tool
     }
   }
   let commandRegistry: ReturnType<typeof createToolCommandRegistry>;
-  const helpArgsSchema = {
-    type: 'object',
-    properties: {
-      path: { type: 'array', items: { type: 'string' } },
-      tree: { type: 'boolean' },
-    },
-    additionalProperties: false,
-  } satisfies ToolJsonSchema;
   const helpContribution = defineCommand<HelpArgs, ToolCommandHelp>(
     {
       id: 'help',
@@ -203,12 +329,12 @@ export async function createToolClient(options: ToolClientOptions): Promise<Tool
       title: 'Show help',
       summary: 'Progressively discover commands and print the command tree.',
       realm: 'build',
-      argsSchema: toolJsonSchema<HelpArgs>(helpArgsSchema),
+      argsSchema: toolJsonSchema<HelpArgs>(HELP_ARGS_SCHEMA),
       resultSchema: toolJsonSchema<ToolCommandHelp>({ type: 'object' }),
       evidence: [],
       capabilities: [],
       errors: ['tool-invalid-args', 'tool-command-not-found'],
-      inputSchema: helpArgsSchema as JsonValue,
+      inputSchema: HELP_ARGS_SCHEMA as JsonValue,
     },
     (args) => commandRegistry.help(args.path ?? [], args.tree === true),
   );
@@ -228,42 +354,8 @@ export async function createToolClient(options: ToolClientOptions): Promise<Tool
     }
   }
   const contributions = [...builtins, ...projectContributions, ...liveContributions].map(
-    (contribution) => {
-      const descriptor = {
-        ...contribution.descriptor,
-        path: contribution.descriptor.path ?? operationCommandPath(contribution.descriptor.id),
-      };
-      if (nativePreviewOwner(descriptor.id) !== undefined) {
-        return {
-          ...contribution,
-          descriptor,
-          // Native previews perform their per-run plugin/host activation in
-          // the domain owner. The Tool API still owns admission and the
-          // outer executor lifetime; this adapter preserves that owner path.
-          execute: async (
-            args: unknown,
-            context: import('@forgeax/engine-tool-runtime').ToolExecutionContext,
-          ) => {
-            const nativePreview = await import('./native-preview.js');
-            return nativePreview.runNativePreviewTool(
-              contribution as ToolContribution<unknown, unknown>,
-              args,
-              {
-                signal: context.signal,
-                ...(context.snapshot === undefined ? {} : { snapshot: context.snapshot }),
-                ...(context.caller === undefined ? {} : { caller: context.caller }),
-              },
-              options.projectRoot,
-            );
-          },
-        };
-      }
-      return {
-        ...contribution,
-        descriptor,
-      };
-    },
-  ) as readonly ToolContribution[];
+    (contribution) => wrapContribution(contribution, nativePreviewOwner, options.projectRoot),
+  );
   const allContributions = [helpContribution, ...contributions] as readonly ToolContribution[];
   const realmOwnerContributions =
     options.realmOwners?.flatMap((owner) => owner.contributions) ?? [];
@@ -274,27 +366,7 @@ export async function createToolClient(options: ToolClientOptions): Promise<Tool
   commandRegistry = createToolCommandRegistry(catalogContributions);
   const ownsContext = options.context === undefined;
   const ownerContext = options.context ?? new Context();
-  if (ownsContext) {
-    if (options.toolApi === undefined) {
-      await ownerContext.plugin(createToolApiPlugin());
-    } else {
-      const suppliedApi = options.toolApi;
-      await ownerContext.plugin({
-        name: 'forgeax:devkit-supplied-tool-api',
-        apply(ctx) {
-          ctx.provide('toolApi', suppliedApi);
-        },
-      });
-    }
-  }
-  const api = options.toolApi ?? (ownerContext.get('toolApi', false) as ToolApi | undefined);
-  if (api === undefined)
-    throw new TypeError('DevKit ToolClient requires the ToolApi service from its Cordis owner');
-  if (options.toolApi !== undefined && options.context !== undefined) {
-    const contextApi = ownerContext.get('toolApi', false) as ToolApi | undefined;
-    if (contextApi !== undefined && contextApi !== options.toolApi)
-      throw new TypeError('DevKit ToolClient context and toolApi must identify the same owner');
-  }
+  const api = await resolveOwnerApi(ownerContext, ownsContext, options.toolApi);
   let buildSession: Promise<ProjectCookers> | undefined;
   const sourceId = `devkit-local:${crypto.randomUUID()}`;
   const ownerInputs: readonly ClientProviderInput[] =
@@ -325,20 +397,14 @@ export async function createToolClient(options: ToolClientOptions): Promise<Tool
     })),
     ownsContext,
   );
-  const descriptors = catalogContributions.map(({ descriptor }) => descriptor);
-  const loadedResult = await loadToolCatalog(
-    createProjectToolCatalogAuthority(options.projectRoot, descriptors),
-    descriptors,
-  );
-  const loaded = loadedResult.ok
-    ? loadedResult.value
-    : materializeToolDescriptorCatalog(descriptors, { authorityDigest: 'sha256:unbound-project' });
+  const catalogEntries = [...commandRegistry.contributions]
+    .map(({ descriptor }) => projectDescriptor(descriptor))
+    .sort((left, right) => left.id.localeCompare(right.id));
   const executeTool = async <TResult = unknown>(
     id: string,
     args: unknown,
     runOptions: ToolRunOptions = {},
   ): Promise<ToolTerminal<TResult>> => {
-    if (id === 'preview.run') return retiredPreviewTool() as ToolTerminal<TResult>;
     if (api.describe(id).length === 0) {
       if (project.some((binding) => binding.realm === 'host' && binding.declaration.id === id)) {
         try {
@@ -366,32 +432,13 @@ export async function createToolClient(options: ToolClientOptions): Promise<Tool
       }
       return missingTool(id) as ToolTerminal<TResult>;
     }
-    let terminal = await api.run<TResult>(id, args, mount.prefer(id, { ...runOptions })).terminal;
-    terminal = decorateResourcePreviewTerminal(terminal as ToolTerminal<TResult>);
-    if (id === 'asset.plugin.inspect' && projectDiscoveryFailure !== undefined) {
-      const reason =
-        projectDiscoveryFailure instanceof Error
-          ? projectDiscoveryFailure.message
-          : String(projectDiscoveryFailure);
-      if (terminal.outcome === 'succeeded') {
-        const current = terminal.result;
-        terminal = {
-          ...terminal,
-          result: {
-            ...(current !== null && typeof current === 'object' && !Array.isArray(current)
-              ? current
-              : { value: current }),
-            extensionDiscovery: failCommand(
-              'project-command-discovery-failed',
-              'project command contract modules to load without side effects',
-              'Repair the commandContract module; built-in commands remain available.',
-              { reason },
-            ),
-          },
-        } as ToolTerminal<TResult>;
-      }
-    }
-    return terminal as ToolTerminal<TResult>;
+    let terminal = decorateResourcePreviewTerminal(
+      (await api.run<TResult>(id, args, mount.prefer(id, { ...runOptions }))
+        .terminal) as ToolTerminal<TResult>,
+    );
+    if (id === 'asset.plugin.inspect' && projectDiscoveryFailure !== undefined)
+      terminal = attachExtensionDiscoveryFailure(terminal, projectDiscoveryFailure);
+    return terminal;
   };
   const runTool = async <TResult = unknown>(
     id: string,
@@ -407,8 +454,8 @@ export async function createToolClient(options: ToolClientOptions): Promise<Tool
     );
   };
   return {
-    list: () => listTools(loaded),
-    describe: (id) => describeTool(loaded, id),
+    list: () => catalogEntries,
+    describe: (id) => catalogEntries.find((entry) => entry.id === id),
     help: commandRegistry.help,
     tree: commandRegistry.tree,
     async runPath<TResult = unknown>(

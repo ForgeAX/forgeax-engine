@@ -243,7 +243,7 @@ test('Browser retains approximately eighty percent of measured work', () => {
   const weight = (values) => values.reduce((sum, file) => sum + browserFileWeight(file), 0);
   const ratio = weight(selected) / weight(files);
   assert.ok(ratio >= 0.75 && ratio <= 0.85, String(ratio));
-  for (const suffix of ['render', 'texture', 'shadow-directional']) {
+  for (const suffix of ['render', 'output', 'shadow-directional']) {
     assert.ok(selected.includes(`packages/three/src/__tests__/${suffix}.browser.test.ts`));
   }
 });

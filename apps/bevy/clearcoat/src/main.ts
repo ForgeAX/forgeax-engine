@@ -23,7 +23,7 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
   };
   const result = await createApp(
     target,
-    runtimeBinding === undefined ? {} : { assetRuntimeBinding: runtimeBinding },
+    { ...(runtimeBinding === undefined ? {} : { assetRuntimeBinding: runtimeBinding }) },
     bundler,
   );
   if (!result.ok) {

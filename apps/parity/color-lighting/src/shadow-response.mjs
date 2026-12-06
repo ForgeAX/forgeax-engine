@@ -1,4 +1,4 @@
-import { createPublicationAssets } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createPublicationAssets } from '@forgeax/engine-runtime/internal/asset-publication';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { createRenderer } from '@forgeax/engine';
 import { World } from '@forgeax/engine/ecs';

@@ -12,7 +12,12 @@ import {
 } from './pack-authoring.js';
 import { isDynamicImportCall, parseSourceAst, walkSourceAst } from './pack-authoring-literals.js';
 import { executePackBuild } from './pack-parameter-bindings.js';
-import { declarationPackageId, type ScanSourceDeclaration, scanInventory } from './scanner.js';
+import {
+  declarationPackageId,
+  isPathWithin,
+  type ScanSourceDeclaration,
+  scanInventory,
+} from './scanner.js';
 import { type LoadScriptablePackOptions, loadScriptablePack } from './scriptable-pack-node.js';
 import { relativeScriptableImportCandidates } from './scriptable-pack-relative-import.js';
 import { createScriptablePackSourceSnapshot } from './scriptable-pack-source-snapshot.js';
@@ -45,10 +50,6 @@ function invalid(path: string, reason: string): never {
 export function authorFileDigest(bytes: Uint8Array): string {
   return `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 }
-function inside(root: string, path: string): boolean {
-  const rel = relative(root, path);
-  return rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel);
-}
 async function localFile(from: string, specifier: string): Promise<string> {
   const plain = specifier.split('?')[0] ?? specifier;
   const alternatives = relativeScriptableImportCandidates(from, plain);
@@ -72,7 +73,7 @@ export async function collectAuthorPackClosure(
 ): Promise<AuthorPackClosure> {
   const root = await realpath(projectRoot);
   const entry = await realpath(resolve(root, sourcePath));
-  if (!inside(root, entry) || !/\.pack\.(?:json|ts)$/.test(entry))
+  if (!isPathWithin(root, entry) || !/\.pack\.(?:json|ts)$/.test(entry))
     invalid(sourcePath, 'expected a project-local Pack source');
   const snapshot = createScriptablePackSourceSnapshot();
   const scanned = await scanInventory(
@@ -212,7 +213,7 @@ export async function collectAuthorPackClosure(
     const path = await realpath(next);
     if (files.has(path)) continue;
     if (
-      !inside(root, path) ||
+      !isPathWithin(root, path) ||
       relative(root, path)
         .split('/')
         .some((part) => ['node_modules', '.forgeax', 'dist', '.git'].includes(part))

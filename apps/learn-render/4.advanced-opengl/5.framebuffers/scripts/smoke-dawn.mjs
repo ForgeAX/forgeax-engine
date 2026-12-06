@@ -90,8 +90,6 @@ if (!existsSync(manifest)) {
   originalConsoleError(`[smoke] FAIL - shader manifest missing at ${manifest}`);
   process.exit(1);
 }
-const manifestUrl = URL.createObjectURL(new Blob([readShaderManifestText(manifest)], { type: 'application/json' }));
-process.once('exit', () => URL.revokeObjectURL(manifestUrl));
 
 const { World } = await import('@forgeax/engine-ecs');
 const { Transform } = await import('@forgeax/engine-scene');
@@ -103,7 +101,7 @@ const {
   perspective,
 } = await import('@forgeax/engine-render');
 const { createFullscreenRenderFeature } = await import('@forgeax/engine-app');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 
 
 const EFFECT_ID = 'learn-render-4-5::framebuffer-smoke-effect';
@@ -133,7 +131,7 @@ const effect = createFullscreenRenderFeature({
 let renderer;
 let assets;
 try {
-  const host = await constructRuntimeRendererHost(canvas, { features: [effect] }, { shaderManifestUrl: manifestUrl });
+  const host = await createKernelCompatRenderer(canvas, { features: [effect] });
   if (!host.ok) throw host.error;
   renderer = host.value.renderer;
   assets = host.value.assets;

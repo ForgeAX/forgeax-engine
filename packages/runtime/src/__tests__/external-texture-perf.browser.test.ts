@@ -7,7 +7,7 @@ import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { testAssets } from './helpers/runtime-assets';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
@@ -34,32 +34,29 @@ async function measure(width: number, height: number, mode: 'zero-copy' | 'copy'
   document.body.append(display);
   const counters = { importExternal: 0, copies: 0 };
   const host = renderValue(
-    await constructRuntimeRendererHost(
-      display,
-      {
-        rhi: webgpu.rhi,
-        gpuPassTiming: { maxPassesPerFrame: 64, maxFramesInFlight: 2, retentionFrames: 8 },
-        rhiInstrumentation: {
-          resolveSurfaceDevice: (device) => {
-            const raw = webgpu._internal_getRawDevice(device);
-            if (raw !== undefined) {
-              const importExternal = raw.importExternalTexture.bind(raw);
-              raw.importExternalTexture = (descriptor) => {
-                counters.importExternal += 1;
-                return importExternal(descriptor);
-              };
-              const copy = raw.queue.copyExternalImageToTexture.bind(raw.queue);
-              raw.queue.copyExternalImageToTexture = (...args) => {
-                counters.copies += 1;
-                return copy(...args);
-              };
-            }
-            return ok(device);
-          },
+    await createKernelCompatRenderer(display, {
+      rhi: webgpu.rhi,
+      shaderManifestUrl: '/shaders/manifest.json',
+      gpuPassTiming: { maxPassesPerFrame: 64, maxFramesInFlight: 2, retentionFrames: 8 },
+      rhiInstrumentation: {
+        resolveSurfaceDevice: (device) => {
+          const raw = webgpu._internal_getRawDevice(device);
+          if (raw !== undefined) {
+            const importExternal = raw.importExternalTexture.bind(raw);
+            raw.importExternalTexture = (descriptor) => {
+              counters.importExternal += 1;
+              return importExternal(descriptor);
+            };
+            const copy = raw.queue.copyExternalImageToTexture.bind(raw.queue);
+            raw.queue.copyExternalImageToTexture = (...args) => {
+              counters.copies += 1;
+              return copy(...args);
+            };
+          }
+          return ok(device);
         },
       },
-      { shaderManifestUrl: '/shaders/manifest.json' },
-    ),
+    }),
   );
   const { renderer, assets } = host;
   assets.configurePackIndex('/__external-texture-material/pack-index.json');

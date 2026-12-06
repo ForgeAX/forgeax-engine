@@ -6,7 +6,7 @@ import {
 import { ok } from '@forgeax/engine-types';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { createAssetRuntimeAssembly } from '../assets-runtime-assembly';
+import { createAssetRuntimeAssembly } from '../asset-runtime-catalog';
 
 describe('AssetRegistry app assembly', () => {
   afterEach(() => vi.unstubAllGlobals());

@@ -151,7 +151,7 @@ const mockCanvas = {
 // --- 3. Drive engine ECS path --------------------------------------------
 
 const { World } = await import('@forgeax/engine-ecs');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const {
   Camera,
   DirectionalLight,
@@ -166,10 +166,6 @@ const { Transform } = await import('@forgeax/engine-scene');
 
 
 const CAMERA_PROJECTION_ORTHOGRAPHIC = 1;
-const { buildEngineShaderTemplateManifest } = await import('@forgeax/engine-vite-plugin-shader');
-const ENGINE_MANIFEST = await buildEngineShaderTemplateManifest();
-const ENGINE_MANIFEST_URL = URL.createObjectURL(new Blob([JSON.stringify(ENGINE_MANIFEST)], { type: 'application/json' }));
-process.once('exit', () => URL.revokeObjectURL(ENGINE_MANIFEST_URL));
 
 function buildCheckerboardRgba(side) {
   const w = side;
@@ -207,7 +203,7 @@ const SPRITE_SLOTS = [
 let renderer;
 let assets;
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: ENGINE_MANIFEST_URL });
+  const constructed = await createKernelCompatRenderer(mockCanvas);
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;

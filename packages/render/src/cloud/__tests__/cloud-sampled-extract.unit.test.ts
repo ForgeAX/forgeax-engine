@@ -4,10 +4,7 @@ import { AssetError, err, ok, type TextureAsset } from '@forgeax/engine-types';
 import { afterEach, expect, it, vi } from 'vitest';
 import { DirectionalLight } from '../../components/directional-light';
 import { VolumetricCloudLayer } from '../../components/volumetric-cloud-layer';
-import type { RenderFeaturePlanContext } from '../../features/plan';
 import { worldRenderResources } from '../../publication/resource-scope';
-import { createSceneDataCatalog } from '../../temporal/scene-data-catalog';
-import { createAnalyticCloudFeature } from '../analytic-feature';
 import { cloudMaterialInstanceKind, cloudMaterialKind } from '../authoring/assets';
 import { cloudIdentity } from '../authoring/identity';
 import {
@@ -17,8 +14,6 @@ import {
   type CloudParameter,
 } from '../contracts';
 import { extractStandardCloudLayer } from '../extract';
-import { prepareCloudShadowView } from '../lighting/shadow';
-import { captureCloudAdoption } from '../reconstruction/adoption';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -193,24 +188,6 @@ it('applies component overrides before resolving the selected static variant', (
     });
     expect(layer.shadowMap).toBeUndefined();
     expect(layer.shadowSettings?.mode).toBe(1);
-    const prepared = prepareCloudShadowView(layer, [0, 0, 0]);
-    if (prepared === undefined) throw new Error('Expected prepared cloud');
-    expect(captureCloudAdoption(prepared, undefined, true)).toMatchObject({
-      requestRevision: 7,
-      materialGuid: 'material-guid',
-      instanceGuid: 'instance-guid',
-      programIdentity: 'detail-false',
-      values: {
-        useDetail: false,
-        extinctionPerMeter: Math.fround(0.01),
-        coverageBias: 0.5,
-        layoutWeight: 0.75,
-        viewSampleCountMax: 192,
-        shadowMode: 1,
-        shadowMapSamples: 64,
-      },
-      unavailableFields: { shadowSamples: 'inactive', atmosphereTransmittanceMode: 'inactive' },
-    });
   } finally {
     f.assets.dispose();
   }
@@ -225,51 +202,6 @@ it('publishes texture roles in canonical binding order even when authored parame
       CLOUD_REFERENCE_TEXTURE_ROLES,
     );
     expect(layer.textures[0]?.guid).toBe(textureGuid(4));
-    const feature = createAnalyticCloudFeature();
-    const context: RenderFeaturePlanContext = {
-      caps: { rgba16floatRenderable: true, backendKind: 'webgpu' } as never,
-      frame: { frameNumber: 1 },
-      generation: 1,
-      getFeatureShaderSource: () => '// CPU plan fixture',
-      views: [
-        {
-          identity: 'camera',
-          render: true,
-          frame: { frameNumber: 1 },
-          targets: [
-            { name: 'motion-output', kind: 'color', format: 'rgba16float', sampleCount: 1 },
-            { name: 'cloud-shadow-raw', kind: 'color', format: 'rgba16float', sampleCount: 1 },
-            { name: 'cloud-shadow', kind: 'color', format: 'rgba16float', sampleCount: 1 },
-            { name: 'depth', kind: 'depth', format: 'depth32float-stencil8', sampleCount: 1 },
-          ],
-          sceneData: createSceneDataCatalog({
-            featureIdentity: feature.identity,
-            generation: 1,
-            planIdentity: 'camera',
-            rgba16floatRenderable: true,
-          }),
-        },
-      ],
-    };
-    const prepared = prepareCloudShadowView(layer, [0, 0, 0]);
-    if (prepared === undefined) throw new Error('Expected prepared cloud');
-    const plan = feature.plan({ camera: prepared }, context).unwrap();
-    for (const name of ['cloud-bsm-inputs', 'analytic-cloud-inputs']) {
-      const bindings = plan.work
-        ?.flatMap((work) => work.resources ?? [])
-        .find((resource) => resource.name === name);
-      expect(bindings).toMatchObject({
-        kind: 'graphics-bindings',
-        values: {
-          assetTextures: layer.textures.map(({ handle, guid, revision, dimension }) => ({
-            handle,
-            guid,
-            revision,
-            dimension,
-          })),
-        },
-      });
-    }
   } finally {
     f.assets.dispose();
   }

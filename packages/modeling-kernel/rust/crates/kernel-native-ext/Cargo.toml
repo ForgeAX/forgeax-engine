@@ -1,0 +1,21 @@
+[package]
+name = "forgeax-modeling-kernel-native-ext"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "Apache-2.0"
+publish = false
+description = "ForgeAX Game Native Extension Registry SPI (forgeax_ext_abi.h) carrier for forgeax-modeling-kernel."
+
+[lib]
+name = "forgeax_modeling_ext"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["runtime-poly"]
+runtime-poly = ["forgeax-modeling-kernel-protocol/runtime-poly"]
+runtime-cad = ["forgeax-modeling-kernel-protocol/runtime-cad"]
+full = ["forgeax-modeling-kernel-protocol/full"]
+
+[dependencies]
+forgeax-modeling-kernel-protocol = { path = "../kernel-protocol", default-features = false }

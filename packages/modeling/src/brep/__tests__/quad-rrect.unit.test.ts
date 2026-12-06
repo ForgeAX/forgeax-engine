@@ -1,11 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { must } from '../../../examples/brep-heal/damage';
 import { extrude } from '../build';
-import { faceLoops } from '../faces';
 import type { QuadResult } from '../quad';
 import { quadrangulate } from '../quad';
-import { roundRectOf } from '../quad-tri';
 import type { Shape } from '../types';
+import { faceLoops } from './support';
 
 /** Rounded rectangle polygon: `n` chord segments per corner, counter-clockwise from the right side. */
 function roundedRect(w: number, h: number, r: number, n: number): [number, number][] {
@@ -62,36 +61,4 @@ describe('rounded-rectangle planar caps mesh as all quads', () => {
       expect(q.report.scaledJacobian.min).toBeGreaterThanOrEqual(0.25);
     });
   }
-});
-
-describe('rounded-rectangle detection', () => {
-  /** First face whose outer loop has exactly `edges` coedges. */
-  function faceWith(shape: Shape, edges: number): number {
-    return shape.faces.findIndex((_, i) => faceLoops(shape, i).outer.length === edges);
-  }
-  const prism = (profile: [number, number][]) => must(extrude({ profile, depth: 1, label: 'p' }));
-
-  it('accepts a rounded rectangle cap', () => {
-    const shape = prism(roundedRect(6, 4, 1, 4));
-    expect(roundRectOf(shape, faceWith(shape, 20))).toBeDefined();
-  });
-
-  it('rejects a rectangle and an L, which have no corner runs', () => {
-    const box = prism([
-      [0, 0],
-      [4, 0],
-      [4, 3],
-      [0, 3],
-    ]);
-    expect(roundRectOf(box, faceWith(box, 4))).toBeUndefined();
-    const ell = prism([
-      [0, 0],
-      [6, 0],
-      [6, 2],
-      [2, 2],
-      [2, 6],
-      [0, 6],
-    ]);
-    expect(roundRectOf(ell, faceWith(ell, 6))).toBeUndefined();
-  });
 });

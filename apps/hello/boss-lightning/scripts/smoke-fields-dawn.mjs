@@ -20,7 +20,7 @@ import {
   toRgba8,
 } from '@forgeax/engine-rhi-debug';
 import * as webgpu from '@forgeax/engine-rhi-webgpu';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { scenePlugin } from '@forgeax/engine-scene';
 import { VFX_PARTICLE_CORE_LAYOUT, vfxParticleCoreField } from '@forgeax/engine-vfx';
 import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
@@ -293,18 +293,12 @@ if (performanceRun) {
 const profiler = performanceRun ? createProfiler() : undefined;
 const constructionStart = performance.now();
 const assembly = unwrap(
-  await constructRuntimeRendererHost(
-    shim.mockCanvas,
-    {
-      features: [host.feature],
+  await createKernelCompatRenderer(shim.mockCanvas, { features: [host.feature],
       rhi,
       ...(profiler ? { profiler } : {}),
       ...(recorder
         ? { rhiInstrumentation: { resolveSurfaceDevice: recorder.backend.unwrapDeviceForSurface } }
-        : { gpuPassTiming: {} }),
-    },
-    { shaderManifestUrl: processShaderManifestUrl(resolve(dist,'shaders/manifest.json')) },
-  ),
+        : { gpuPassTiming: {} }), bundler: { shaderManifestUrl: processShaderManifestUrl(resolve(dist,'shaders/manifest.json')) } }),
 );
 const { renderer, assets } = assembly;
 const world = new World({ assets });

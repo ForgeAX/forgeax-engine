@@ -257,38 +257,9 @@ export function waterInfoDescriptorBytes(context: WaterInfoContext): Uint8Array 
   view.setFloat32(44, context.extentXZ[1], true);
   return bytes;
 }
-export function waterInfoWorldToUv(
-  context: Pick<WaterInfoContext, 'centerXZ' | 'extentXZ'>,
-  worldXZ: Vec2,
-): Vec2 {
-  const minX = context.centerXZ[0] - context.extentXZ[0] * 0.5;
-  const minZ = context.centerXZ[1] - context.extentXZ[1] * 0.5;
-  return Object.freeze<Vec2>([
-    Math.max(0, Math.min(1, (worldXZ[0] - minX) / context.extentXZ[0])),
-    Math.max(0, Math.min(1, (worldXZ[1] - minZ) / context.extentXZ[1])),
-  ]);
-}
-export function decodeWaterInfoVelocity(
-  sample: readonly [number, number, number, number],
-  maxVelocityMPerSec: number,
-): Vec2 {
-  return Object.freeze<Vec2>([
-    (sample[0] - 0.5) * 2 * maxVelocityMPerSec,
-    (sample[1] - 0.5) * 2 * maxVelocityMPerSec,
-  ]);
-}
 export function decodeWaterInfoGroundHeight(
   sample: readonly [number, number, number, number],
   context: Pick<WaterInfoContext, 'groundYMinM' | 'waterYMaxM'>,
 ): number {
   return sample[3] * (context.waterYMaxM - context.groundYMinM) + context.groundYMinM;
-}
-export function decodeWaterInfoHeight(
-  sample: readonly [number, number, number, number],
-  context: Pick<WaterInfoContext, 'waterYMinM' | 'waterYMaxM' | 'groundYMinM'>,
-): number {
-  const ground = decodeWaterInfoGroundHeight(sample, context);
-  return sample[2] <= 0
-    ? ground - 2.56
-    : sample[2] * (context.waterYMaxM - context.waterYMinM) + context.waterYMinM;
 }

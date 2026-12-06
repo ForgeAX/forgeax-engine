@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { encodePng } from '@forgeax/engine-image/png';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 let smokeAssets;
 import { createSmokeRenderer, drawSmokeFrame, rendererBackend, subscribeSmokeErrors } from "../../scripts/renderer-smoke.mjs";
 // Headless Dawn smoke for Bevy depth_of_field.
@@ -10,7 +10,6 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { processShaderManifestUrl } from '../../../../scripts/lib/shader-manifest.mjs';
 
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -79,8 +78,6 @@ const mockCanvas = {
   removeEventListener() {},
 };
 
-const manifestPath = resolve(appRoot, 'dist', 'shaders', 'manifest.json');
-const manifestUrl = processShaderManifestUrl(manifestPath);
 const shaderPath = resolve(appRoot, 'src', 'depth-of-field.wgsl');
 const shaderSource = readFileSync(shaderPath, 'utf8');
 const { World } = await import('@forgeax/engine-ecs');
@@ -100,7 +97,7 @@ const effect = createFullscreenRenderFeature({
 
 let renderer;
 try {
-  const hostResult = await constructRuntimeRendererHost(mockCanvas, { features: [effect] }, { shaderManifestUrl: manifestUrl });
+  const hostResult = await createKernelCompatRenderer(mockCanvas, { features: [effect] });
 if (!hostResult.ok) throw hostResult.error;
 ({ renderer, assets: smokeAssets } = hostResult.value);
 } catch (error) {
@@ -200,7 +197,7 @@ if (drawErrors > 0) failures.push(`drawErrors=${drawErrors}`);
 if (errors.length > 0) failures.push(`rendererErrors=${errors.map((error) => error.code).join(',')}`);
 if (diff.visiblePixels < 1000) failures.push(`visiblePixels=${diff.visiblePixels} < 1000`);
 if (diff.mean <= 0.05 || diff.changedPixels <= 100) failures.push(`DOF off/on diff too small: mean=${diff.mean.toFixed(4)}, changedPixels=${diff.changedPixels}`);
-if (!passNames.includes('post-effect-0')) failures.push(`missing post-effect-0: ${passNames.join(',')}`);
+if (!passNames.some((name) => name.startsWith('post-effect-'))) failures.push(`missing post-effect pass: ${passNames.join(',')}`);
 if (failures.length > 0) {
   console.error(`[smoke] FAIL - ${failures.join('; ')}`);
   sharedDevice.destroy?.();

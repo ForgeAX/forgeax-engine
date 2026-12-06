@@ -16,7 +16,7 @@
     { "path": "../ecs" },
     { "path": "../plugin" },
     { "path": "../render" },
-    { "path": "../render-graph" },
+    { "path": "../render-kernel" },
     { "path": "../rhi" },
     { "path": "../rhi-null" },
     { "path": "../rhi-webgpu" },

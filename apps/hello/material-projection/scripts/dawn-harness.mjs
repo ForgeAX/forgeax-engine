@@ -87,7 +87,7 @@ export async function runProjection({ appRoot, mode, grid = 0, gridLane, timeLan
   const { createApp } = await import('@forgeax/engine-app/browser');
   const { createDevImportTransport } = await import('@forgeax/engine-runtime');
   const { buildProjectionWorld } = await import(pathToFileURL(resolve(appRoot, 'src', 'scene.ts')).href);
-  const created = await createApp(mockCanvas, { platform: createSmokePlatform(mockCanvas), }, { shaderManifestUrl: manifestUrl, importTransport: createDevImportTransport() });
+  const created = await createApp(mockCanvas, { platform: createSmokePlatform(mockCanvas) }, { shaderManifestUrl: manifestUrl, importTransport: createDevImportTransport() });
   gpu.requestAdapter = originalRequestAdapter;
   if (!created.ok) throw new Error(`createApp failed: ${created.error.code}`);
   const app = created.value;

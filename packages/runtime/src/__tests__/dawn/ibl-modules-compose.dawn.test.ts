@@ -5,9 +5,6 @@ import { brdfShaderImports } from '../../../../shader/src/__tests__/shader-libra
 // declares a unique #define_import_path; this test verifies that naga_oil
 // Composer can:
 //   (1) Register every module independently (no @group/@binding collision).
-//   (2) Compose ibl_shared + ibl_irradiance into a fragment entry that
-//       references ibl_irradiance helpers, exercising the texture_cube
-//       @group(1) binding path.
 //   (3) Compose ibl_shared + ibl_prefilter into a fragment entry, mirroring
 //       (2) but with the prefilter module's additional prefilterUniforms
 //       buffer to confirm dual-uniform @group(0) ordering.
@@ -75,40 +72,6 @@ describe('t41 (b) -- 6-module ibl-* family naga_oil composition', () => {
         {},
       );
       expect(composed).toContain('hammersley');
-      const parsed = await parse(composed);
-      expect(parsed).not.toBeNull();
-    },
-  );
-
-  it.skipIf(!dawnReady)(
-    '(b2) ibl_shared + ibl_irradiance compose (PMREM atlas @group(1))',
-    async () => {
-      const shared = readSourceSync('ibl-shared.wgsl');
-      const irradiance = readSourceSync('ibl-irradiance.wgsl');
-      // The irradiance module declares its own @group(0) faceUniforms +
-      // @group(1) envCube + sampler. Compose by importing irradianceConvolve_fs
-      // as the entry directly -- naga_oil inlines the module sources, the
-      // composed output exposes the entry. We call it via a thin re-entry.
-      const entry = [
-        '#import forgeax_pbr::ibl_shared::{radicalInverseVdC}',
-        '#import forgeax_pbr::ibl_irradiance',
-        '@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }',
-        '@fragment fn fs() -> @location(0) vec4<f32> {',
-        '  _ = radicalInverseVdC(11u);',
-        '  return vec4<f32>(1.0);',
-        '}',
-      ].join('\n');
-      const composed = await composeShader(
-        entry,
-        {
-          'forgeax_pbr::ibl_shared': shared,
-          ...brdfShaderImports,
-          'forgeax_pbr::ibl_irradiance': irradiance,
-          'forgeax_pbr::pmrem': readSourceSync('ibl-pmrem.wgsl'),
-        },
-        {},
-      );
-      expect(composed.length).toBeGreaterThan(0);
       const parsed = await parse(composed);
       expect(parsed).not.toBeNull();
     },

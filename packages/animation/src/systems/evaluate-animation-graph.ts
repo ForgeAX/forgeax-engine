@@ -13,7 +13,7 @@ import type { AnimationClip, AnimationGraph, AssetHandle } from '@forgeax/engine
 import { err, ok, toShared } from '@forgeax/engine-types';
 import { resolveAnimationMask } from '../animation-mask';
 import { AnimationPlayer } from '../animation-player';
-import { AnimationBlendError } from '../blend-errors';
+import { AnimationBlendError } from '../errors';
 import {
   clearPlaybackIntervals,
   type PlaybackInterval,

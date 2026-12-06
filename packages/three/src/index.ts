@@ -4,26 +4,32 @@ export type { RendererParameters, RenderItem } from 'three/src/renderers/common/
 export { ShaderChunk } from 'three/src/renderers/shaders/ShaderChunk.js';
 export { ShaderLib } from 'three/src/renderers/shaders/ShaderLib.js';
 export * from './cpu';
+export type {
+  DirectCompatibilityIssue,
+  DirectCompatibilityReport,
+  DirectCompatibilitySeverity,
+  DirectCompatibilitySubsystem,
+} from './direct/direct-compat-ledger';
 export { PostProcessing, RenderPipeline } from './direct/direct-render-pipeline';
 export type { DirectKernelInspectResult } from './direct/direct-renderer-host';
-export { ThreeCompatibilityError, type ThreeCompatibilityErrorCode } from './errors';
-export { ThreeFullscreenPass, type ThreeFullscreenProgram } from './fullscreen-pass';
-export { type MountThreeSceneOptions, mountThreeScene, type ThreeSceneMount } from './interop';
 export {
-  bindThreeSurface,
-  type SurfaceFailure,
-  ThreeSurfaceError,
-  type ThreeSurfaceRecipe,
-} from './node-surface';
+  createThreeSceneSource,
+  ThreeSceneSource,
+  type ThreeSceneSourceCameraOptions,
+  type ThreeSceneSourceOptions,
+  type ThreeSceneSourceSyncOptions,
+} from './direct/direct-scene-source';
+export {
+  syncTransformBindings,
+  type TransformBinding,
+  type TransformBindingAuthority,
+} from './direct/transform-binding';
+export { ThreeCompatibilityError, type ThreeCompatibilityErrorCode } from './errors';
 export type * from './node-types';
 export type { ThreeOutputEffectsOptions } from './output-effects';
-export { createThreePipeline } from './pipeline';
 export { QuadMesh } from './quad-mesh';
 export * from './renderer';
 export type { RendererErrorInfo } from './renderer-events';
-export type { ThreeSourceIdentity } from './scene';
-export { enableThreeSourceTracking } from './source-collections';
-export { setThreeSceneTracking } from './source-tracking';
 export type { ThreeVolumetricFogOptions } from './volumetric-fog-validate';
 export { CubeCamera, PMREMGenerator } from './webgl-environment';
 export { WebGLRenderer, type WebGLRendererParameters } from './webgl-renderer';

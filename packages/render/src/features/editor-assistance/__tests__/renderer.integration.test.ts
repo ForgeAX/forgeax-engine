@@ -1,36 +1,24 @@
+import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
-import { rhi } from '@forgeax/engine-rhi-null';
+import { type EditorAssistanceKernelFeatureHandle, ok } from '@forgeax/engine-render-kernel';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
-import { renderLifecycleManifestUrl } from '../../../__tests__/shader-manifest-fixture';
-import { createRenderer } from '../../../assembly/factory';
 import { Camera, MeshFilter, MeshRenderer } from '../../../components';
 import { Outline } from '../../../components/outline';
+import {
+  EcsEditorAssistanceSync,
+  type EditorAssistanceHostAdapter,
+} from '../../../kernel/ecs-editor-assistance-sync';
+import { extractWorldViewToKernel } from '../../../kernel/ecs-extract';
 import { editorAssistance } from '../state';
 
-function value<T>(
-  result:
-    | { readonly ok: true; readonly value: T }
-    | { readonly ok: false; readonly error: unknown },
-): T {
-  if (!result.ok) throw result.error;
-  return result.value;
-}
-
-it('keeps author outlines intact, admits editor passes and retires them when disabled', async () => {
-  const renderer = await createRenderer(
-    { width: 64, height: 64, getContext: () => null },
-    { rhi },
-    { shaderManifestUrl: renderLifecycleManifestUrl() },
-  );
-  const errors: unknown[] = [];
-  renderer.onError((error) => errors.push(error));
+it('keeps author outlines intact, admits editor overlays and retires them when disabled', () => {
+  const assets = new AssetRegistry();
+  const world = new World({ assets });
+  registerPropagateTransforms(world);
   try {
-    value(await renderer.initialization);
-    const world = new World({ assets: renderer.assetRegistry });
-    registerPropagateTransforms(world);
-    const mesh = renderer.assetRegistry.create(createBoxGeometry(1, 1, 1).unwrap()).unwrap();
+    const mesh = assets.create(createBoxGeometry(1, 1, 1).unwrap()).unwrap();
     const cube = world
       .spawn(
         { component: Transform, data: {} },
@@ -45,9 +33,40 @@ it('keeps author outlines intact, admits editor passes and retires them when dis
         { component: Outline, data: { entities: [cube], width: 2, visibleColor: [0, 0, 1] } },
       )
       .unwrap();
-    const lease = value(renderer.attach(world));
+
     const author = world.get(camera, Outline).unwrap();
     const assistance = editorAssistance(world);
+    const sync = new EcsEditorAssistanceSync();
+    let enableCalls = 0;
+    let overlayEnabled = false;
+    let uploadedAlwaysFloats = 0;
+    const handle: EditorAssistanceKernelFeatureHandle = {
+      feature: {
+        name: 'kernel.editor-assistance',
+        stage: 'after-transparent',
+        install: () => ok(undefined),
+      },
+      featureName: 'kernel.editor-assistance',
+      setGeometry(_occluded, always) {
+        uploadedAlwaysFloats = always.length;
+      },
+      clear() {
+        uploadedAlwaysFloats = 0;
+      },
+      dispose() {},
+    };
+    const host: EditorAssistanceHostAdapter = {
+      enableEditorAssistance() {
+        enableCalls++;
+        overlayEnabled = true;
+        return ok(handle);
+      },
+      setFeatureEnabled(_name, enabled) {
+        overlayEnabled = enabled;
+        return true;
+      },
+    };
+
     assistance.configure({ enabled: true, camera }).unwrap();
     assistance.select([cube]).unwrap();
     assistance
@@ -63,47 +82,41 @@ it('keeps author outlines intact, admits editor passes and retires them when dis
       ])
       .unwrap();
     world.update(1 / 60).unwrap();
-    let lastReceipt: import('../../../render-contract').FrameReceipt | undefined;
-    for (let attempt = 0; attempt < 8; attempt++) {
-      const result = renderer.draw({ source: lease });
-      if (result.ok && result.value !== undefined) lastReceipt = result.value;
-      if (!result.ok && attempt === 7) throw new Error(JSON.stringify(errors));
-      if (
-        lastReceipt?.presentation === 'ready' &&
-        renderer.perFramePassNames.some((name) => name.endsWith('editor-always'))
-      )
-        break;
-      if (result.ok && result.value?.preparationCompleted !== undefined)
-        value(await result.value.preparationCompleted);
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    }
-    expect(
-      lastReceipt?.editorAssistance,
-      JSON.stringify({
-        presentation: lastReceipt?.presentation,
-        reason: lastReceipt?.presentationPendingReason,
-        passes: renderer.perFramePassNames,
-        errors,
-      }),
-    ).toMatchObject({
-      frameId: lastReceipt?.frameId,
-      deviceGeneration: lastReceipt?.deviceGeneration,
+
+    const view = extractWorldViewToKernel(world, { width: 64, height: 64 });
+    sync.sync(world, host, {
+      width: 64,
+      height: 64,
+      camera: view.camera,
+      frameId: 1,
+    });
+
+    const submitted = sync.getLastSubmitted();
+    expect(enableCalls).toBe(1);
+    expect(overlayEnabled).toBe(true);
+    expect(uploadedAlwaysFloats).toBeGreaterThan(0);
+    expect(submitted).toMatchObject({
+      frameId: 1,
+      deviceGeneration: 1,
       sourceIdentity: world.identity,
     });
-    expect(lastReceipt?.editorAssistance?.views[0]?.hits.length).toBeGreaterThan(0);
-    expect(renderer.perFramePassNames, JSON.stringify(errors)).toContain(
-      'editor-outline-selection',
-    );
-    expect(renderer.perFramePassNames.some((name) => name.endsWith('editor-always'))).toBe(true);
-    expect(renderer.perFramePassNames).not.toContain('outline-selection');
+    expect(submitted?.views[0]?.hits.length).toBeGreaterThan(0);
     expect(world.get(camera, Outline).unwrap()).toEqual(author);
-    expect([...world.query({ with: [Transform] }).unwrap()].length).toBe(2);
+    expect([...world.query({ with: [Transform] }).unwrap()]).toHaveLength(2);
+
     assistance.clear();
-    value(renderer.draw({ source: lease }));
-    expect(renderer.perFramePassNames.some((name) => name.includes('editor-'))).toBe(false);
+    sync.sync(world, host, {
+      width: 64,
+      height: 64,
+      camera: view.camera,
+      frameId: 2,
+    });
+
+    expect(overlayEnabled).toBe(false);
+    expect(uploadedAlwaysFloats).toBe(0);
+    expect(sync.getLastSubmitted()).toBeUndefined();
     expect(world.get(camera, Outline).unwrap()).toEqual(author);
-    expect(renderer.perFramePassNames).toContain('outline-selection');
   } finally {
-    await renderer.dispose();
+    assets.dispose();
   }
 });

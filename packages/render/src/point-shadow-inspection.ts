@@ -4,9 +4,19 @@ import {
   materialShaderSourceMatches,
   materialShaderTemplateOffersPointShadows,
 } from '@forgeax/engine-shader';
-import type { SubmittedFrameInspection } from './record/frame-snapshot';
-import type { PointShadowSnapshot } from './render-system-extract';
 import { SHADOW_ATLAS_DEFAULT_LAYERS } from './shadow-atlas';
+
+export interface PointShadowSnapshotLike {
+  readonly shadowAtlasLayer: number;
+}
+
+export interface SubmittedPointShadowInspectionLike {
+  readonly forwardShadow?: {
+    readonly mode?: string;
+    readonly punctual?: { readonly point?: boolean };
+  };
+  readonly pointShadow?: PointShadowInspection;
+}
 
 /**
  * Detached point-shadow budget facts from one completed extract/record frame.
@@ -31,7 +41,7 @@ export interface PointShadowInspection {
 
 /** Project point-shadow snapshots to the public, JSON-safe inspection shape. */
 export function inspectPointShadow(
-  snapshots: readonly PointShadowSnapshot[],
+  snapshots: readonly PointShadowSnapshotLike[],
   shadowAtlasCapacity: number,
 ): PointShadowInspection {
   const requested = snapshots.length;
@@ -104,7 +114,7 @@ export function materialShadersSamplePointShadows(
  * when neither sampling path is available.
  */
 export function projectPointShadowInspection(
-  submitted: Pick<SubmittedFrameInspection, 'forwardShadow' | 'pointShadow'> | undefined,
+  submitted: SubmittedPointShadowInspectionLike | undefined,
   entries: Iterable<MaterialShaderManifestEntry>,
 ): PointShadowInspection | undefined {
   const forwardShadow = submitted?.forwardShadow;

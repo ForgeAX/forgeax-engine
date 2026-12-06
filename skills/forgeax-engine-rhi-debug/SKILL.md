@@ -135,7 +135,7 @@ exports images/HTML/AI JSON, and needs no replay device for structural inspectio
    On a complete Three case timeout, inspect its `three-render-phase` and
    `three-render-replay` receipts before selecting the next performance owner.
    For recorder fallback without a usable WebGPU adapter, use the
-   [Browser without WebGPU route](../../scripts/ci/README.md#browser-without-webgpu).
+   [Browser without WebGPU route](../../scripts/ci/README.md).
    Keep its Worker, sixty-frame and decoded-tape checks in the Browser owner.
 
 If capture, replay, or readback is blocked, preserve the attempted command,
@@ -417,7 +417,7 @@ Read the timing and result fields in `handoff-result.json`.
 the matching raw file against the test's
 readback layout in `screen-probe-support.dawn.test.ts`; the JSON also carries
 the downstream production-support result. Keep the 180-second case bound and
-all original controls. See the [CI artifact contract](../../scripts/ci/README.md#screen-probe-dawn-failure-evidence).
+all original controls. See the [CI artifact contract](../../scripts/ci/README.md).
 
 ## Verification
 

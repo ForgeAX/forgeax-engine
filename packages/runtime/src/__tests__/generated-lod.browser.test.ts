@@ -2,7 +2,7 @@ import { attachRecorder } from '@forgeax/engine-rhi-debug';
 import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { it } from 'vitest';
 import { commands } from 'vitest/browser';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { verifyGeneratedLods } from './generated-lod.fixture';
 import type { startGeneratedLodServer } from './generated-lod.server';
 
@@ -22,7 +22,7 @@ it('renders generated Mesh LODs through HTTP/Catalog and verifies fresh RHI repl
   document.body.append(canvas);
   const recorder = attachRecorder(webgpu).unwrap();
   try {
-    const host = await constructRuntimeRendererHost(canvas, { rhi: recorder.backend.rhi });
+    const host = await createKernelCompatRenderer(canvas, { rhi: recorder.backend.rhi });
     if (!host.ok) throw host.error;
     try {
       await verifyGeneratedLods(

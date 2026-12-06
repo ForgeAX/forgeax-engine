@@ -79,9 +79,6 @@
       "path": "../shader"
     },
     {
-      "path": "../render-graph"
-    },
-    {
       "path": "../pack"
     },
     {

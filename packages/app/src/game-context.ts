@@ -122,6 +122,34 @@ export interface GameHost {
    */
   readonly setPointerLockAllowed?: (allowed: boolean) => void;
   /**
+   * Optional presentation fullscreen control (present on native desktop hosts).
+   * Toggles borderless fullscreen on the active monitor and reports the current state.
+   */
+  readonly fullscreen?: {
+    read(): boolean;
+    set(fullscreen: boolean): boolean;
+  };
+  /**
+   * Optional desktop case-capture capability (present on native desktop hosts).
+   * Saves structured case metadata and a window screenshot to the local cases folder,
+   * copies the summary line to the clipboard, and can open the cases folder in the OS shell.
+   */
+  readonly caseCapture?: {
+    capture(payload: {
+      readonly caseId?: string;
+      readonly summaryLine: string;
+      readonly data: Record<string, unknown>;
+    }): Promise<{
+      readonly ok: boolean;
+      readonly caseId: string;
+      readonly caseDir: string;
+      readonly screenshotPath?: string;
+      readonly copiedToClipboard?: boolean;
+      readonly error?: string;
+    }>;
+    openFolder(): Promise<void>;
+  };
+  /**
    * Optional Play-only projection seam. A game registers its own action and read
    * capabilities here; the host may only discover/invoke/read those closures. It
    * is deliberately absent outside a host that can clear registrations on disposal.

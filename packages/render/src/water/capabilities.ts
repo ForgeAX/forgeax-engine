@@ -1,12 +1,69 @@
-import type { CompiledRenderGraphInfo } from '@forgeax/engine-render-graph';
 import type { RenderInspection } from '../render-contract.js';
-import type { sharedFeatureGraphInspection } from '../world/feature-graph-systems';
-import type { WaterInfoPublicationInspection } from './water-info-feature';
+import type {
+  WaterInfoDescriptorRow,
+  WaterInfoSourceAvailability,
+} from './water-info-publication-work';
+
+export interface WaterInfoPublicationInspection {
+  readonly viewIdentity: string;
+  readonly frameGeneration: number;
+  readonly deviceGeneration: number;
+  readonly graphResourceVersion: string;
+  readonly targets: readonly Readonly<{
+    targetName: string;
+    targetFormat: 'rgba16float' | 'rgba32float';
+    bank: 0 | 1;
+    epoch: number;
+    write: boolean;
+    sourceDigest: string;
+    contentFrameGeneration: number;
+    width: number;
+    height: number;
+    layers: number;
+    graphResourceVersion: string;
+  }>[];
+  readonly rows: readonly Omit<WaterInfoDescriptorRow, 'descriptor' | 'context'>[];
+  readonly unavailable: readonly WaterInfoSourceAvailability[];
+}
+
+export interface WaterGraphResourceDescriptor {
+  readonly kind: string;
+  readonly format?: string;
+  readonly usage?: number;
+  readonly size?: unknown;
+  readonly [key: string]: unknown;
+}
+
+export interface WaterGraphResourceInspection {
+  readonly label: string;
+  readonly origin?: string;
+  readonly physicalAllocationKey?: string;
+  readonly descriptor: WaterGraphResourceDescriptor;
+}
+
+export interface WaterGraphPassAccess {
+  readonly resource: string;
+  readonly usage: string;
+}
+
+export interface WaterGraphPassInspection {
+  readonly name: string;
+  readonly kind: string;
+  readonly executionIndex: number;
+  readonly dependencies?: readonly string[];
+  readonly accesses: readonly WaterGraphPassAccess[];
+}
+
+export interface WaterCompiledGraphInfo {
+  readonly generation: number;
+  readonly passes: readonly WaterGraphPassInspection[];
+  readonly resources: readonly WaterGraphResourceInspection[];
+}
 
 export interface WaterRenderGraphInspection {
   readonly generation: number;
-  readonly passes: CompiledRenderGraphInfo['passes'];
-  readonly resources: CompiledRenderGraphInfo['resources'];
+  readonly passes: readonly WaterGraphPassInspection[];
+  readonly resources: readonly WaterGraphResourceInspection[];
   readonly shared?: Readonly<{
     frameId: number;
     deviceGeneration: number;
@@ -17,8 +74,8 @@ export interface WaterRenderGraphInspection {
 
 /** Preserve actual resource descriptors and dependency edges, including imported owner bytes. */
 export function inspectWaterRenderGraph(
-  graph: CompiledRenderGraphInfo | undefined,
-  shared?: ReturnType<typeof sharedFeatureGraphInspection>,
+  graph: WaterCompiledGraphInfo | undefined,
+  shared?: Readonly<{ frameId: number; deviceGeneration: number; graph: WaterCompiledGraphInfo }>,
   waterInfo?: readonly WaterInfoPublicationInspection[],
 ): WaterRenderGraphInspection | undefined {
   if (graph === undefined) return undefined;
@@ -99,19 +156,11 @@ export function inspectWaterRenderCapabilities(inspection: RenderInspection) {
       );
     if (inlineSsr) return true;
     const trace = pass('water-ssr-trace');
-    const ssrOrigin = deferredGbuffer
-      ? trace !== undefined &&
-        edge('water-tile-classify', 'water-ssr-trace', 'water-tile-list', 'storage-write') &&
-        edge('water-slw-inner-color', 'water-ssr-trace', 'hdrp-depth', 'depth-stencil-write')
-      : ['water-normal-roughness', 'water-mask'].every((label) =>
-          edge('water-depth-prepass', 'water-ssr-trace', label, 'color-attachment'),
-        ) &&
-        edge(
-          'water-depth-prepass',
-          'water-ssr-trace',
-          'water-prepass-depth',
-          'depth-stencil-write',
-        );
+    const ssrOrigin =
+      deferredGbuffer &&
+      trace !== undefined &&
+      edge('water-tile-classify', 'water-ssr-trace', 'water-tile-list', 'storage-write') &&
+      edge('water-slw-inner-color', 'water-ssr-trace', 'hdrp-depth', 'depth-stencil-write');
     const ssrOutput =
       trace?.accesses.some(
         (write) =>
@@ -132,46 +181,22 @@ export function inspectWaterRenderCapabilities(inspection: RenderInspection) {
     const direct = compositePass === undefined && writesDirectColor;
     const singlePassDirect = deferredGbuffer || direct;
     const sceneCopy =
+      singlePassDirect &&
       edge(
         'water-no-water-color-copy',
         'water-slw-inner-color',
         'water-no-water-color-hdr',
         'copy-dst',
-      ) &&
-      (singlePassDirect ||
-        edge('water-depth-copy', 'water-depth-prepass', 'water-prepass-depth', 'copy-dst'));
-    const optics =
-      singlePassDirect ||
-      edge(
-        'water-slw-inner-color',
-        'water-reflection-composite',
-        'water-slw-optics-hdr',
-        'color-attachment',
       );
-    const captureSky =
-      singlePassDirect ||
-      edge(
-        'water-slw-inner-color',
-        'water-reflection-composite',
-        'water-capture-sky-hdr',
-        'color-attachment',
-      );
-    const visibility =
-      singlePassDirect ||
-      (edge('water-depth-prepass', 'water-slw-inner-color', 'water-mask', 'color-attachment') &&
-        access('water-depth-prepass', 'water-prepass-depth', 'depth-stencil-write'));
     const prepass =
-      (deferredGbuffer &&
-        access('water-slw-inner-color', 'standard-scene-temporal', 'color-attachment')) ||
-      (visibility &&
-        access('water-depth-prepass', 'water-normal-roughness', 'color-attachment') &&
-        access('water-depth-prepass', 'standard-scene-temporal', 'color-attachment'));
+      deferredGbuffer &&
+      access('water-slw-inner-color', 'standard-scene-temporal', 'color-attachment');
     return {
       sceneCopy,
-      optics,
-      captureSky,
+      optics: singlePassDirect,
+      captureSky: singlePassDirect,
       prepass,
-      visibility,
+      visibility: singlePassDirect,
       waterSurfaceSsr: inspectWaterSurfaceSsr(deferredGbuffer),
     };
   };
@@ -184,8 +209,7 @@ export function inspectWaterRenderCapabilities(inspection: RenderInspection) {
       ? shared.graph
       : undefined;
   const materialConsumer = (row: WaterRenderGraphInspection['passes'][number]) =>
-    row.kind === 'raster' &&
-    ['water-slw-inner-color', 'water-depth-prepass'].some((name) => row.name.endsWith(name));
+    row.kind === 'raster' && row.name.endsWith('water-slw-inner-color');
   const composedCompute = (needle: string) => {
     for (const owner of [graph, currentShared]) {
       if (owner === undefined) continue;

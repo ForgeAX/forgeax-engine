@@ -8,8 +8,8 @@ import {
   type WaterFluidTargetChannels,
   type WaterVec2,
 } from '@forgeax/engine-types';
+import { copyFrozenWaterPayload } from './asset-payload.js';
 import type { WaterDependencySnapshot } from './contracts.js';
-import { immutableClone } from './gpu-sim-lifecycle.js';
 import {
   asRecord,
   bool,
@@ -421,7 +421,7 @@ export function prepareWaterFluidFrame(
         impulse.lifetimeSeconds >
         impulse.elapsedSeconds - (impulse.kind === 'splash' ? impulse.startOffsetSeconds : 0),
     );
-  return immutableClone({
+  return copyFrozenWaterPayload({
     instance: input,
     sourceFrame,
     simulationGeneration,
@@ -633,7 +633,7 @@ export class WaterFluidSimulationSystem {
         'an impulse position inside the cached XZ grid admission circle',
       );
     const sequence = instance.nextSequence++;
-    instance.pendingImpulses.push(immutableClone({ ...impulse, sequence }));
+    instance.pendingImpulses.push(copyFrozenWaterPayload({ ...impulse, sequence }));
     return ok(sequence);
   }
 
@@ -721,7 +721,7 @@ export class WaterFluidSimulationSystem {
         },
         'the current simulation/device generation and a newer source frame with monotonic fluid time',
       );
-    instance.submitted = immutableClone(frame);
+    instance.submitted = copyFrozenWaterPayload(frame);
     instance.pendingImpulses = instance.pendingImpulses.filter(
       (i) => i.sequence > frame.consumedImpulseSequence,
     );
@@ -742,7 +742,7 @@ export class WaterFluidSimulationSystem {
           const common = {
             simulationGeneration: state.generation,
             queuedImpulses: state.pendingImpulses.length,
-            activeImpulses: immutableClone(state.activeImpulses),
+            activeImpulses: copyFrozenWaterPayload(state.activeImpulses),
           };
           const frame = state.submitted;
           const value: WaterFluidRuntimeState = !state.input.enabled

@@ -21,7 +21,7 @@ const rules = [
   ['RendererCreateOptions', 'T-M6-04', 'packages/runtime/src/createRenderer.ts'],
   ['RendererBackend', 'T-M6-04', 'packages/render/src/render-contract.ts'],
   ['GpuResourceStore', 'T-M6-04', 'packages/render/src/render-contract.ts'],
-  ['TONEMAP_POST_PROCESS_ID', 'T-M6-04', 'packages/render/src/render-graph-primitives.ts'],
+  ['TONEMAP_POST_PROCESS_ID', 'T-M6-04', 'packages/render/src/kernel/kernel-render-host.ts'],
   ['readRenderLease', 'T-M6-04', 'packages/render/src/render-contract.ts'],
   ['renderer.renderReadLease', 'T-M6-04', 'packages/render/src/render-contract.ts'],
   ['rawDevice', 'T-M6-04', 'packages/render/src/render-contract.ts'],
@@ -29,8 +29,8 @@ const rules = [
   ['rawEncoder', 'T-M6-04', 'packages/render/src/render-contract.ts'],
   ['render-v2', 'T-M6-04', 'packages/render/src/render-contract.ts'],
   ['host.device', 'T-M6-04', 'packages/app/src/internal/main-engine-profile.ts'],
-  ['host.assetRegistry', 'T-M6-04', 'packages/render/src/assembly/host-contract.ts'],
-  ['host._internal_', 'T-M6-04', 'packages/render/src/assembly/host-contract.ts'],
+  ['host.assetRegistry', 'T-M6-04', 'packages/render/src/kernel/kernel-render-host.ts'],
+  ['host._internal_', 'T-M6-04', 'packages/render/src/kernel/kernel-render-host.ts'],
 ];
 
 // RHI implementations own these raw names at the backend boundary. This is

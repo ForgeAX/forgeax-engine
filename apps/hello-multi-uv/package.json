@@ -49,7 +49,6 @@
     "@forgeax/engine-assets-runtime": "workspace:*",
     "@forgeax/engine-app": "workspace:*",
     "@forgeax/engine-pack": "workspace:*",
-    "@forgeax/engine-render-graph": "workspace:*",
     "@forgeax/engine-runtime": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
     "@forgeax/engine-scene": "workspace:*",

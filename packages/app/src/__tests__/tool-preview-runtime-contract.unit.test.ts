@@ -6,7 +6,7 @@ const bootstrapSource = readFileSync(
   'utf8',
 );
 const runtimeSource = readFileSync(
-  new URL('../internal/browser-rhi-debug-runtime.ts', import.meta.url),
+  new URL('../internal/recordable-rhi.ts', import.meta.url),
   'utf8',
 );
 

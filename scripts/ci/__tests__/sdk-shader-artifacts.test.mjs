@@ -197,7 +197,10 @@ function producerFixture() {
 test('one source publication and catalog share a capacity-qualified heavy execution owner', () => {
   const workflow = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
   const core = workflow.jobs['core-build'];
-  assert.match(core['runs-on'], /heavy/);
+  const coreRunsOn = Array.isArray(core['runs-on'])
+    ? core['runs-on'].join(',')
+    : String(core['runs-on'] ?? '');
+  assert.match(coreRunsOn, /heavy/);
   assert.equal(workflow.jobs['shared-app-inputs'], undefined);
   assert.ok(
     core.steps.some((step) => step.run?.includes('verify-runner-pool-capacity.mjs --pool heavy')),
@@ -648,39 +651,6 @@ test('same-head Core only seeds missing declaration inputs without importing JS 
     assert.throws(() => sdkCoreBuildRoot(f.root, join(f.staging, 'core')), /source SHA mismatch/);
   } finally {
     rmSync(f.directory, { recursive: true, force: true });
-  }
-});
-
-test('Three material preparation reuses admitted cooked and template publications', () => {
-  const root = mkdtempSync(join(tmpdir(), 'sdk-three-materials-'));
-  try {
-    const recipe = join(root, 'scripts', 'build-materials.mjs');
-    const core = join(root, 'core');
-    mkdirSync(dirname(recipe));
-    mkdirSync(core);
-    writeFileSync(recipe, readFileSync('packages/three/scripts/build-materials.mjs'));
-    const inputs = new Map([
-      ['materials.mjs', 'materialPrograms'],
-      ['physical.mjs', 'physicalTemplates'],
-    ]);
-    for (const [file, name] of inputs)
-      writeFileSync(join(core, file), `export const ${name} = "KLUv/AAAA";\n`);
-    const run = () =>
-      execFileSync(process.execPath, [recipe], {
-        env: { ...process.env, FORGEAX_THREE_PROGRAM_INPUT: core },
-        stdio: 'pipe',
-      });
-    run();
-    for (const [file, name] of inputs)
-      assert.ok(
-        readFileSync(join(root, 'src/generated', file), 'utf8').includes(
-          `export const ${name} = "KLUv/AAAA";`,
-        ),
-      );
-    writeFileSync(join(core, 'physical.mjs'), 'export const physicalTemplates = "invalid";\n');
-    assert.throws(run, /Invalid prepared Three program publication/);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
   }
 });
 

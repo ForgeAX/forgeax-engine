@@ -40,6 +40,40 @@ describe('engine startup configuration', () => {
     });
   });
 
+  it('projects cloud, atmosphere, subsurface, output, and volumetric fog policies from settings.rendering', () => {
+    const startup = resolveEngineStartup(
+      {
+        settings: {
+          rendering: {
+            renderPath: 'forward',
+            cloudMode0Model: 'ue5-desktop',
+            atmosphereLutModel: 'ue5-desktop',
+            realtimeSkyCapture: true,
+            outputContract: 'standard-output-v2',
+            subsurfaceQuality: 'low',
+            volumetricFog: { quality: 'low', depth: 48, tileSize: 16 },
+          },
+        },
+        quality: { base: { kind: 'device-default' } },
+      },
+      ios,
+    ).unwrap();
+    expect(startup.rendering.profile).toMatchObject({
+      renderPath: 'forward',
+      cloudMode0Model: 'ue5-desktop',
+      atmosphereLutModel: 'ue5-desktop',
+      realtimeSkyCapture: true,
+      outputContract: 'standard-output-v2',
+      subsurfaceQuality: 'low',
+      volumetricFog: { quality: 'low', depth: 48, tileSize: 16 },
+    });
+    const badCloud = resolveEngineStartup(
+      { settings: { rendering: { cloudMode0Model: 'invalid' as never } } },
+      ios,
+    );
+    expect(badCloud.ok).toBe(false);
+  });
+
   it('carries the project contact-shadow switch to the runtime profile', () => {
     const startup = resolveEngineStartup(
       { settings: { rendering: { contactShadows: false } } },

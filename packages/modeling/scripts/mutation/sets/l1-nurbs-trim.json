@@ -3,9 +3,9 @@
   "mutations": [
     {
       "id": "l1-old-trim-spacing",
-      "file": "src/brep/tessellate-trimmed.ts",
-      "old": "const COARSEST = 1 / 4;",
-      "new": "const COARSEST = 1 / 2;"
+      "file": "src/brep/tessellate.ts",
+      "old": "...(angle === undefined ? {} : { angle }),",
+      "new": "...(angle === undefined ? {} : { angle: Math.PI / 2 }),"
     }
   ]
 }

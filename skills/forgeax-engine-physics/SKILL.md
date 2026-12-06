@@ -2,7 +2,7 @@
 name: forgeax-engine-physics
 description: >-
   ForgeAX ECS physics and Rapier backend route. Use when adding bodies, colliders, character
-  movement, collision handling, managed joints or skeletal physics blending, or selecting and diagnosing a 2D/3D backend.
+  movement, collisions, joints, skeletal blending, retiring stopped colliders, or selecting a 2D/3D backend.
 ---
 
 # forgeax-engine-physics
@@ -10,6 +10,14 @@ description: >-
 [Simplified Chinese](SKILL.zh-CN.md)
 
 > Physics attaches `Transform + RigidBody + Collider` to an entity. Static/kinematic colliders synchronize resolved world TRS; dynamic bodies write simulated pose back to `Transform`. `@forgeax/engine-physics` defines component schemas (`RigidBody` / `Collider` / `CollidingEntities`), `PhysicsWorld` / `PhysicsWorld2D` resources, and the closed `PhysicsErrorCode` union. Implementations live in the WASM backends `@forgeax/engine-physics-rapier2d` and `@forgeax/engine-physics-rapier3d`. Import the default plugin from `@forgeax/engine/physics-rapier3d` or `@forgeax/engine/physics-rapier2d` and pass it in `createApp` plugins. The module statically selects one backend; activation initializes its WASM and installs the three-phase tick systems.
+
+## Remove the collider when simulation ends
+
+Many separate dynamic bodies share one solver island, and the cost follows how many of them are still being solved. When a body no longer needs to stay in the simulation, remove its `RigidBody` and `Collider` before `physicsSyncBackend` and publish the occupancy as one static voxel shape.
+
+To keep the occupancy, submit the complete shape on an existing static body through `prepareDerivedShapeCandidate` / `admitDerivedShapeCandidate`: the same `sourceKey` and a strictly increasing `revision`. Shape fields are in the Physics README, Compact voxel shapes. Do not edit the native collider directly.
+
+This only removes collision. Each mesh stays its own draw.
 
 ## Mental model
 
@@ -161,7 +169,7 @@ world.addSystem(FixedUpdate, defineSystem({
 ```
 
 > [!CAUTION]
-> Common pitfalls: compare boolean `grounded` with `=== true` (`!== 0` is always true). Spawn capsules at rest height (ground top + radius + halfHeight); embedding them in ground degenerates KCC contact. Check trajectory Y for continuous-slope snapping rather than relying on `computedGrounded()`. Guard asynchronous initialization with `if (!pw.hasBody(entity)) return;`, not by catching `body-not-found`. `physicsSyncBackend` skips kinematic mirroring for CharacterController archetypes to avoid double writes. Demo: `apps/hello/character`.
+> Common pitfalls: compare boolean `grounded` with `=== true` (`!== 0` is always true). A capsule's total height is `2 * (halfHeight + radius)` (not `2 * halfHeight`), and KCC adds `offset` clearance; spawn capsules at rest height (`groundTop + radius + halfHeight + offset`) so they do not embed in the floor. To resize a character collider at runtime (e.g. crouch), update `Collider.halfHeight` via `world.set` and call `pw.synchronizeCharacter(entity, { position, grounded })` to commit the resized capsule before the next `moveAndSlide`. Check trajectory Y for continuous-slope snapping rather than relying on `computedGrounded()`. Guard asynchronous initialization with `if (!pw.hasBody(entity)) return;`, not by catching `body-not-found`. `physicsSyncBackend` skips kinematic mirroring for CharacterController archetypes to avoid double writes. Demo: `apps/hello/character`.
 
 ## Moving supports and dynamic pushes
 

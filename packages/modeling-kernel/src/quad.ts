@@ -1,13 +1,17 @@
-import {
-  ensureModelingKernelWasm,
-  getModelingKernelWasm,
-  type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
+import type { ModelingKernelWasmExports } from '@forgeax/modeling-kernel-wasm';
 import { RustEditMesh } from './edit-mesh';
+import {
+  align4,
+  align8,
+  domainBlobResult,
+  readLastBlobBytes,
+  requireWasm,
+  reviveNumber,
+  stageBytes,
+  textDecoder,
+  textEncoder,
+} from './ffi-codec';
 import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
-
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
 
 const CF_FLAG_HAS_SHARP_DEGREES = 1 << 0;
 const CF_FLAG_CONSTRAIN = 1 << 1;
@@ -36,60 +40,13 @@ const DEFAULT_MAX_PLANARITY = 0.02;
 const DEFAULT_SUBDIVISION_DEPTH = 64;
 const DEFAULT_WORK_BUDGET = 200_000_000;
 
-function align4(n: number): number {
-  return (n + 3) & ~3;
-}
-
-function align8(n: number): number {
-  return (n + 7) & ~7;
-}
-
-function requireBundledWasm(): KernelResult<ModelingKernelWasmExports> {
-  try {
-    ensureModelingKernelWasm();
-  } catch (cause) {
-    return err(new KernelError('kernel-capability-unavailable', 'backend', String(cause)));
-  }
-  const wasm = getModelingKernelWasm();
-  if (wasm === undefined) {
-    return err(
-      new KernelError(
-        'kernel-capability-unavailable',
-        'backend',
-        'Rust WASM modeling kernel is not initialized; call initModelingKernelWasmSync() first',
-      ),
-    );
-  }
-  return ok(wasm);
-}
-
 function disposedMeshError(): KernelResult<never> {
   return err(new KernelError('kernel-invalid-handle', 'handle', 'EditMesh has been disposed'));
-}
-
-function reviveNumber(_key: string, value: unknown): unknown {
-  if (value === 'Infinity') return Number.POSITIVE_INFINITY;
-  if (value === '-Infinity') return Number.NEGATIVE_INFINITY;
-  if (value === 'NaN') return Number.NaN;
-  return value;
-}
-
-function readLastBlobBytes(wasm: ModelingKernelWasmExports): Uint8Array {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  return new Uint8Array(wasm.memory.buffer, ptr, len).slice();
 }
 
 function readLastBlobError(wasm: ModelingKernelWasmExports): RustQuadErrorPayload {
   const text = textDecoder.decode(readLastBlobBytes(wasm));
   return JSON.parse(text) as RustQuadErrorPayload;
-}
-
-function stagePacket(wasm: ModelingKernelWasmExports, packet: Uint8Array): number {
-  if (packet.byteLength === 0) return 0;
-  const ptr = align8(wasm.mk_scratch_ensure(packet.byteLength + 8));
-  new Uint8Array(wasm.memory.buffer, ptr, packet.byteLength).set(packet);
-  return ptr;
 }
 
 function toArray(values: ArrayLike<number> | Iterable<number>): readonly number[] {
@@ -419,15 +376,12 @@ export function rustQuadCrossField(
   mesh: RustTriMeshInput,
   options: RustQuadCrossFieldOptions = {},
 ): KernelResult<RustQuadDomainOutcome<RustCrossFieldResult>> {
-  const loaded = requireBundledWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   const packet = encodeQuadCrossFieldPacket(mesh, options);
-  const ptr = stagePacket(wasm, packet);
+  const ptr = stageBytes(wasm, packet);
   const status = wasm.mk_quad_cross_field(ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobError(wasm) });
-  return ok({ ok: true, value: decodeQuadCrossFieldOutput(readLastBlobBytes(wasm)) });
+  return domainBlobResult(wasm, status, decodeQuadCrossFieldOutput, readLastBlobError);
 }
 
 // ---- 2. Min-Cost Flow -------------------------------------------------------
@@ -480,9 +434,8 @@ export function rustQuadMinCostFlow(
     });
   }
 
-  const loaded = requireBundledWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
 
   const fromLen = problem.from.length;
   const toLen = problem.to.length;
@@ -529,7 +482,7 @@ export function rustQuadMinCostFlow(
     off += 4;
   }
 
-  const ptr = stagePacket(wasm, packet);
+  const ptr = stageBytes(wasm, packet);
   const status = wasm.mk_quad_min_cost_flow(ptr, packet.byteLength);
   if (status < 0) return err(readKernelError(wasm));
   if (status === 1) return ok({ ok: false, error: readLastBlobError(wasm) });
@@ -608,9 +561,8 @@ export function rustQuadIntegerFlow(
   field: RustPositionFieldInput,
   options: RustIntegerFlowOptions = {},
 ): KernelResult<RustQuadDomainOutcome<RustIntegerFlowResult>> {
-  const loaded = requireBundledWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
 
   const ori = field.orientation;
   let flags = 0;
@@ -660,7 +612,7 @@ export function rustQuadIntegerFlow(
   off = writeU32Array(dv, off, ori.mesh.triangles);
   writeU32Array(dv, off, field.vertexSource);
 
-  const ptr = stagePacket(wasm, packet);
+  const ptr = stageBytes(wasm, packet);
   const status = wasm.mk_quad_integer_flow(ptr, packet.byteLength);
   if (status < 0) return err(readKernelError(wasm));
   if (status === 1) return ok({ ok: false, error: readLastBlobError(wasm) });
@@ -850,7 +802,7 @@ export function rustQuadFeatureDeviation(
   off = writeI32Array(dv, off, faces);
   writeConstraintItems(packet, dv, off, encoded.items);
 
-  const ptr = stagePacket(wasm, packet);
+  const ptr = stageBytes(wasm, packet);
   const status = wasm.mk_quad_feature_deviation(mesh.rawHandle, ptr, packet.byteLength);
   if (status < 0) return err(readKernelError(wasm));
   return ok(decodeFeatureDeviationBlob(readLastBlobBytes(wasm)));
@@ -912,7 +864,7 @@ export function rustQuadFeatureDeviationGroups(
     }
   }
 
-  const ptr = stagePacket(wasm, packet);
+  const ptr = stageBytes(wasm, packet);
   const status = wasm.mk_quad_feature_deviation(mesh.rawHandle, ptr, packet.byteLength);
   if (status < 0) return err(readKernelError(wasm));
   return ok(decodeFeatureDeviationBlob(readLastBlobBytes(wasm)));
@@ -994,7 +946,7 @@ export function rustQuadRemesh(
   off = writeI32Array(dv, off, faceList);
   writeConstraintItems(packet, dv, off, encoded.items);
 
-  const ptr = stagePacket(wasm, packet);
+  const ptr = stageBytes(wasm, packet);
   const status = wasm.mk_quad_remesh(mesh.rawHandle, ptr, packet.byteLength);
   if (status < 0) return err(readKernelError(wasm));
   if (status === 1) return ok({ ok: false, error: readLastBlobError(wasm) });
@@ -1148,15 +1100,14 @@ export function rustLineField(
   triangles: Int32Array | ArrayLike<number>,
   options: RustLineFieldOptions = {},
 ): KernelResult<RustLineFieldResult> {
-  const loaded = requireBundledWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
 
   const validationError = validateLineFieldTriData(Math.floor(triangles.length / 3), options);
   if (validationError !== null) return err(validationError);
 
   const packet = encodeLineFieldPacket(positions, triangles, options);
-  const ptr = stagePacket(wasm, packet);
+  const ptr = stageBytes(wasm, packet);
   const status = wasm.mk_line_field(ptr, packet.byteLength);
   if (status < 0) return err(readKernelError(wasm));
 

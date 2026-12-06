@@ -1,27 +1,6 @@
 // @forgeax/engine-pack/build
 // Node-only catalog, source scanning, package finalization, and build evidence.
 
-export type {
-  AnimationClip,
-  AnimationGraph,
-  Asset,
-  AudioClipAsset,
-  EquirectAsset,
-  FontAsset,
-  MaterialAsset,
-  MeshAsset,
-  PackV2,
-  PackV2Error,
-  ParticleEffectAsset,
-  RenderPipelineAsset,
-  SamplerAsset,
-  SceneAsset,
-  SkeletonAsset,
-  SkinAsset,
-  TextureAsset,
-  TilesetAsset,
-  VideoAsset,
-} from '@forgeax/engine-types';
 export type { ArtifactPathContext } from './artifact-path.js';
 export { validateArtifactPath, visitPackArtifactDescriptors } from './artifact-path.js';
 export * from './author-closure.js';
@@ -42,7 +21,6 @@ export {
   type MaterialCookReceipt,
   type MaterialCookRecordError,
   type MaterialCookRefs,
-  projectCookedMaterialRecord,
   serializeCookedMaterialRecord,
   serializeMaterialCookReceipt,
   validateCookedMaterialRecord,

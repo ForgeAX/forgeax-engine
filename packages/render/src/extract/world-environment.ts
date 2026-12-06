@@ -20,6 +20,7 @@ import { selectCloudLightingEnvironment } from '../cloud/lighting/environment';
 import {
   Atmosphere,
   DirectionalLight,
+  LightFunction,
   LightProbe,
   PointLight,
   PointLightShadow,
@@ -58,6 +59,7 @@ import {
   type LightTextureSource,
   prepareCookieProjection,
 } from '../prepare/extended-lighting/spot-modifiers';
+import type { LightFunctionSnapshot } from '../prepare/light-function-atlas/types';
 import type {
   DirectionalCsmConfig,
   DirectionalLightSnapshot,
@@ -85,9 +87,11 @@ import {
 import type { EnvironmentLightingReader } from './environment-frame-gate';
 import {
   createEnvironmentQuery,
+  noteEnvironmentInputs,
   noteEnvironmentPose,
   readEnvironmentPose,
 } from './environment-gate';
+import { readDirectLightFunction } from './light-function';
 
 const extractDirectionalLightsQuery = createEnvironmentQuery({ read: [DirectionalLight] });
 const extractPointLightsQuery = createEnvironmentQuery({ read: [PointLight] });
@@ -240,7 +244,8 @@ function extractWorldLighting(
   },
   worldInternal: WorldInternalView,
 ): WorldLightingPart {
-  const sun = extractDirectionalLights(world, worldInternal);
+  noteEnvironmentInputs(world, [LightFunction]);
+  const sun = extractDirectionalLights(world, context.assets, worldInternal);
   const directionalShadowError = validateDirectionalShadow(sun, worldInternal);
 
   const iesProfiles = new Map<number, IesProfileSnapshot>();
@@ -249,7 +254,7 @@ function extractWorldLighting(
   // every consumer of the same asset reads the same prepared mip chain.
   const lightTextureSlices = new Map<number, number>();
   const cache = sourceLightingCache(world, context.environmentGate);
-  const points = extractPointLights(world, worldInternal, iesProfiles, cache);
+  const points = extractPointLights(world, context.assets, worldInternal, iesProfiles, cache);
   const spotSnapshots = extractSpotLights(
     world,
     context,
@@ -259,6 +264,7 @@ function extractWorldLighting(
   );
   const rectSnapshots = extractRectAreaLights(
     world,
+    context.assets,
     worldInternal,
     iesProfiles,
     lightTextureSlices,
@@ -402,7 +408,12 @@ function directionalShadowFieldsOf(columns: DirectionalColumns, row: number) {
  * never decides which light shadows. There is one CSM: further castShadow
  * lights are reported as `ignoredDirectionalShadowCasters` for the record-stage warn.
  */
-function extractDirectionalLights(world: World, worldInternal: WorldInternalView) {
+
+function extractDirectionalLights(
+  world: World,
+  assets: PreparedExtractContext['assets'],
+  worldInternal: WorldInternalView,
+) {
   let primary: DirectionalLightSnapshot | undefined;
   let shadowFields: ReturnType<typeof directionalShadowFieldsOf> | undefined;
   const additional: DirectionalLightSnapshot[] = [];
@@ -418,6 +429,7 @@ function extractDirectionalLights(world: World, worldInternal: WorldInternalView
       const entity = entities[row] as EntityHandle;
       const offset = row * 3;
       const intensity = columns.intensity[row] as number;
+      const lightFunction = readDirectLightFunction(world, entity, assets, worldInternal);
       const snapshot: DirectionalLightSnapshot = {
         kind: 'directional',
         lightingChannels: channels,
@@ -436,6 +448,7 @@ function extractDirectionalLights(world: World, worldInternal: WorldInternalView
         perPixelAtmosphereTransmittance: columns.perPixelAtmosphereTransmittance[row] === 1,
         contactShadowLength: columns.contactShadowLength[row] as number,
         sourceAngle: columns.sourceAngle[row] as number,
+        ...(lightFunction === undefined ? {} : { lightFunction }),
       };
       count++;
       const casts = columns.castShadow[row] === 1;
@@ -588,6 +601,7 @@ function reusablePointSnapshot(
   return (
     snapshot !== undefined &&
     snapshot.iesProfileHandle === undefined &&
+    snapshot.lightFunction === undefined &&
     snapshot.position === position &&
     snapshot.color === color &&
     Object.is(snapshot.intensity, intensity) &&
@@ -612,6 +626,22 @@ function pointSourceAxis(
   return length > 1e-8
     ? projectedPointVector(previous, x / length, y / length, z / length)
     : projectedPointVector(previous, 0, 1, 0);
+}
+
+/** The axis identity also carries the length: a new length is a new axis. */
+function pointSourceAxisForSnapshot(
+  snapshot: PointLightSnapshot | undefined,
+  sourceLength: number,
+  worldMat: ArrayLike<number> | undefined,
+  offset: number,
+): Vec3 | undefined {
+  if (!(sourceLength > 0)) return undefined;
+  const previous = snapshot?.sourceLength === sourceLength ? snapshot.sourceAxis : undefined;
+  return pointSourceAxis(previous, worldMat, offset);
+}
+
+function lightFunctionFields(lightFunction: LightFunctionSnapshot | undefined) {
+  return lightFunction === undefined ? undefined : { lightFunction };
 }
 
 /** IES profiles orient by the light's local X/Y axes. */
@@ -663,6 +693,7 @@ function projectedPointVector(previous: Vec3 | undefined, x: number, y: number, 
 /** Publish immutable rows in query order. An ordinary edit replaces only its row. */
 function extractPointLights(
   world: World,
+  assets: PreparedExtractContext['assets'],
   worldInternal: WorldInternalView,
   iesProfiles: Map<number, IesProfileSnapshot>,
   owner: SourceLightingCache,
@@ -700,6 +731,7 @@ function extractPointLights(
       const decay = Math.fround(sourceDecay);
       const invRangeSquared = computeInvRangeSquared(columns.range[row] as number);
       const profile = columns.iesProfile.get(row);
+      const lightFunction = readDirectLightFunction(world, entity, assets, worldInternal);
       let snapshot = previous[count];
       if (snapshot !== undefined && snapshot.entity !== entity && reordered === undefined) {
         reordered = new Map();
@@ -708,17 +740,10 @@ function extractPointLights(
       if (snapshot?.entity !== entity) snapshot = reordered?.get(entity);
       const position = projectedPointVector(snapshot?.position, x, y, z);
       const color = projectedPointVector(snapshot?.color, r, g, b);
-      // The axis identity also carries the length: a new length is a new axis.
-      const sourceAxis =
-        sourceLength > 0
-          ? pointSourceAxis(
-              snapshot?.sourceLength === sourceLength ? snapshot.sourceAxis : undefined,
-              pose,
-              offset,
-            )
-          : undefined;
+      const sourceAxis = pointSourceAxisForSnapshot(snapshot, sourceLength, pose, offset);
+      const hasLightProjection = Boolean(profile) || lightFunction !== undefined;
       if (
-        profile ||
+        hasLightProjection ||
         !reusablePointSnapshot(
           snapshot,
           position,
@@ -731,7 +756,7 @@ function extractPointLights(
           sourceAxis,
         )
       ) {
-        const axes = profile ? iesAxesOf(pose, offset) : undefined;
+        const axes = hasLightProjection ? iesAxesOf(pose, offset) : undefined;
         snapshot = {
           kind: 'point',
           entity,
@@ -746,6 +771,7 @@ function extractPointLights(
             ? resolveIesProfile(world, worldInternal, iesProfiles, profile, entity)
             : undefined),
           ...axes,
+          ...(lightFunction === undefined ? {} : { lightFunction }),
         };
       }
       if (next === undefined && snapshot !== previous[count]) next = previous.slice(0, count);
@@ -1045,6 +1071,8 @@ function extractSpotLights(
         );
       }
 
+      const lightFunction = readDirectLightFunction(world, entity, context.assets, worldInternal);
+
       spotSnapshots.push({
         kind: 'spot',
         lightingChannels: sLightingChannels,
@@ -1094,6 +1122,7 @@ function extractSpotLights(
         shadowFilter: c.shadowFilter[r] as number,
         shadowBiasMode: c.shadowBiasMode[r] as number,
         ...spotProjectorIdentityFields(projector),
+        ...lightFunctionFields(lightFunction),
       });
     }
   }
@@ -1166,6 +1195,7 @@ function resolveRectSourceTexture(
 
 function extractRectAreaLights(
   world: World,
+  assets: PreparedExtractContext['assets'],
   worldInternal: WorldInternalView,
   iesProfiles: Map<number, IesProfileSnapshot>,
   lightTextureSlices: Map<number, number>,
@@ -1219,6 +1249,7 @@ function extractRectAreaLights(
         lightSourceTexture !== undefined && Number(lightSourceTexture) > 0
           ? resolveRectSourceTexture(world, worldInternal, lightTextureSlices, lightSourceTexture)
           : {};
+      const lightFunction = readDirectLightFunction(world, entity, assets, worldInternal);
       rectSnapshots.push({
         kind: 'rect-area',
         entity,
@@ -1233,6 +1264,7 @@ function extractRectAreaLights(
         axisY: frame.axisY,
         ...resolveIesProfile(world, worldInternal, iesProfiles, lightIesProfile, entity),
         ...sourceTexture,
+        ...(lightFunction === undefined ? {} : { lightFunction }),
       });
     }
   }

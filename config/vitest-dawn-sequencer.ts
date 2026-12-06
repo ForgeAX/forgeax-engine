@@ -52,21 +52,26 @@ const localAuthoringOnly = new Set([
   ...nightlyDawnSmokeFiles(),
 ]);
 for (const group of DAWN_GATE_GROUPS) {
+  const activeFiles = coreValidationFiles(group.files).filter(
+    (file) => !localAuthoringOnly.has(file),
+  );
+  const coreProfile = process.env.FORGEAX_CI_CORE_VALIDATION === '1';
+  const corePartial =
+    coreProfile && activeFiles.length > 0 && activeFiles.length < group.files.length;
   if (group.files.length > 0) {
-    tailSeconds.set(
-      group.id,
-      tailSeconds.get(group.id) ??
-        coreValidationFiles(group.files)
-          .filter((file) => !localAuthoringOnly.has(file))
-          .reduce((sum, file) => sum + (fileSeconds.get(file) ?? unmeasuredFileSeconds), 0),
+    const activeSum = activeFiles.reduce(
+      (sum, file) => sum + (fileSeconds.get(file) ?? unmeasuredFileSeconds),
+      0,
     );
+    tailSeconds.set(group.id, corePartial ? activeSum : (tailSeconds.get(group.id) ?? activeSum));
   }
   // The split nightly has measured its remaining native work after smoke moves.
-  // Other profiles retain their existing owner forecasts and placement reserves.
+  // Full-profile placement reserves apply only outside the compact PR core profile.
   const observedSplitCost = splitSmokeOwnerSeconds.get(group.id);
   if (observedSplitCost !== undefined) {
     tailSeconds.set(group.id, observedSplitCost);
   } else if (
+    !coreProfile &&
     'placementReserveSeconds' in group &&
     typeof group.placementReserveSeconds === 'number'
   ) {
@@ -75,11 +80,7 @@ for (const group of DAWN_GATE_GROUPS) {
       Math.max(tailSeconds.get(group.id) ?? 0, group.placementReserveSeconds),
     );
   }
-  if (
-    !dawnMatrixOwnsGroup(group.id) ||
-    (group.files.length > 0 &&
-      coreValidationFiles(group.files).every((file) => localAuthoringOnly.has(file)))
-  ) {
+  if (!dawnMatrixOwnsGroup(group.id) || (group.files.length > 0 && activeFiles.length === 0)) {
     tailSeconds.set(group.id, 0);
   }
 }
@@ -93,6 +94,7 @@ export function planDawnShards(
   files: TestSpecification[],
   root: string,
   ordinaryWorkers: DawnOrdinaryWorkers = 1,
+  shardCount: 2 | 4 = 4,
 ): TestSpecification[][] {
   const byPath = new Map(
     files.map((file) => [relative(root, file.moduleId).replaceAll('\\', '/'), file]),
@@ -112,6 +114,7 @@ export function planDawnShards(
     files.filter((file) => !children.has(file)),
     root,
     ordinaryWorkers,
+    shardCount,
   ).map((lane) => lane.flatMap((file) => [file, ...(families.get(file) ?? [])]));
 }
 
@@ -119,10 +122,19 @@ function planDawnFileOwners(
   files: TestSpecification[],
   root: string,
   ordinaryWorkers: DawnOrdinaryWorkers = 1,
+  shardCount: 2 | 4 = 4,
 ): TestSpecification[][] {
   if (ordinaryWorkers !== 1 && ordinaryWorkers !== 2)
     throw new Error('Dawn planning requires exactly one or two ordinary workers');
-  const bins = dawnGateShards().map((owners) => ({
+  const configured = dawnGateShards();
+  const shardOwners =
+    shardCount === 2
+      ? [
+          [...configured[0], ...configured[2]],
+          [...configured[1], ...configured[3]],
+        ]
+      : configured;
+  const bins = shardOwners.map((owners) => ({
     acceptsExclusive: DAWN_GATE_GROUPS.some(
       (group) => owners.includes(group.id) && group.fullMemoryPhases === true,
     ),
@@ -140,10 +152,33 @@ function planDawnFileOwners(
   return partitionFiles(files, root, bins, fileSeconds, true, ordinaryWorkers);
 }
 
+type DawnPartitionBin = {
+  files: TestSpecification[];
+  seconds: number;
+  acceptsExclusive?: boolean;
+};
+
+function selectPartitionTarget(
+  exclusive: boolean,
+  bins: DawnPartitionBin[],
+  exclusiveBins: DawnPartitionBin[],
+  firstWave: Set<DawnPartitionBin>,
+  exclusiveWave: Set<DawnPartitionBin>,
+): DawnPartitionBin {
+  const candidates = exclusive ? exclusiveBins : bins;
+  const wave = exclusive && exclusiveWave.size > 0 ? exclusiveWave : firstWave;
+  const unoccupied = candidates.filter((bin) => wave.has(bin));
+  const eligible = unoccupied.length > 0 ? unoccupied : candidates;
+  const target = eligible.reduce((best, bin) => (bin.seconds < best.seconds ? bin : best));
+  firstWave.delete(target);
+  if (exclusive) exclusiveWave.delete(target);
+  return target;
+}
+
 function partitionFiles(
   files: TestSpecification[],
   root: string,
-  bins: { files: TestSpecification[]; seconds: number; acceptsExclusive?: boolean }[],
+  bins: DawnPartitionBin[],
   weights: ReadonlyMap<string, number>,
   spreadFirstWave = false,
   workers: DawnOrdinaryWorkers = 1,
@@ -173,6 +208,7 @@ function partitionFiles(
         ranked.filter((file) => !weights.has(file.path)),
       ]
     : [ranked];
+  const exclusiveBins = bins.filter((bin) => bin.acceptsExclusive);
   for (const [index, cohort] of cohorts.entries()) {
     // Native reserves must not admit several largest owners before peers.
     const occupied = new Set(
@@ -183,12 +219,15 @@ function partitionFiles(
         : [],
     );
     const firstWave = new Set(spreadFirstWave ? bins.filter((bin) => !occupied.has(bin)) : []);
+    const exclusiveWave = new Set(workers === 2 && bins.length === 2 ? exclusiveBins : []);
     for (const file of cohort) {
-      const candidates = file.exclusive ? bins.filter((bin) => bin.acceptsExclusive) : bins;
-      const unoccupied = candidates.filter((bin) => firstWave.has(bin));
-      const eligible = unoccupied.length > 0 ? unoccupied : candidates;
-      const target = eligible.reduce((best, bin) => (bin.seconds < best.seconds ? bin : best));
-      firstWave.delete(target);
+      const target = selectPartitionTarget(
+        file.exclusive,
+        bins,
+        exclusiveBins,
+        firstWave,
+        exclusiveWave,
+      );
       target.files.push(file.specification);
       target.seconds += file.exclusive ? file.seconds : file.seconds / workers;
     }
@@ -209,6 +248,44 @@ function modelingCoveragePartition(
   const selected = partitionFiles(files, root, bins, timings)[shard.index - 1];
   if (!selected) throw new Error(`Modeling shard index is outside ${shard.count} partitions`);
   return selected;
+}
+
+function resolveDawnShardLane(shard: { index: number; count: number }) {
+  if (shard.count !== DAWN_GATE_SHARDS.length && shard.count !== 2) {
+    throw new Error(`Dawn requires 2 or ${DAWN_GATE_SHARDS.length} complete ordinary partitions`);
+  }
+  const owner = `ordinary-${shard.index}`;
+  const lane =
+    shard.count === 2
+      ? shard.index - 1
+      : dawnGateShards().findIndex((owners) => owners.includes(owner));
+  if (lane < 0 || lane >= shard.count)
+    throw new Error(`Dawn ordinary owner has no native lane: ${owner}`);
+  return { owner, lane, shardCount: (shard.count === 2 ? 2 : 4) as 2 | 4 };
+}
+
+function resolveDawnOrdinaryWorkers(
+  files: TestSpecification[],
+  owner: string,
+  phase: string | undefined,
+): DawnOrdinaryWorkers {
+  if (
+    phase !== undefined &&
+    (!DAWN_GATE_GROUPS.find((group) => group.id === owner)?.serialOrdinary ||
+      (phase !== 'exclusive' && phase !== 'bounded'))
+  ) {
+    throw new Error(`Invalid Dawn memory phase ${phase} for ${owner}`);
+  }
+  const plannedWorkers = process.env.FORGEAX_DAWN_SERIAL_ORDINARY;
+  const workers =
+    phase !== undefined
+      ? 2
+      : plannedWorkers === undefined
+        ? files[0]?.project.config.maxWorkers
+        : Number(plannedWorkers);
+  if (workers !== 1 && workers !== 2)
+    throw new Error('Dawn project must resolve exactly one or two ordinary workers');
+  return workers;
 }
 
 export class DawnSequencer extends BaseSequencer {
@@ -257,32 +334,10 @@ export class DawnSequencer extends BaseSequencer {
       return super.shard(files);
     }
     if (!shard) return files;
-    if (shard.count !== DAWN_GATE_SHARDS.length) {
-      throw new Error(`Dawn requires ${DAWN_GATE_SHARDS.length} complete ordinary partitions`);
-    }
-    const owner = `ordinary-${shard.index}`;
-    const lane = dawnGateShards().findIndex((owners) => owners.includes(owner));
-    if (lane < 0) throw new Error(`Dawn ordinary owner has no native lane: ${owner}`);
-    // An OOM-affected lane can execute serially while every lane still uses
-    // the same admitted partition. The remaining lanes use their project pool.
+    const { owner, lane, shardCount } = resolveDawnShardLane(shard);
     const phase = process.env.FORGEAX_DAWN_ORDINARY_MEMORY_PHASE;
-    if (
-      phase !== undefined &&
-      (!DAWN_GATE_GROUPS.find((group) => group.id === owner)?.serialOrdinary ||
-        (phase !== 'exclusive' && phase !== 'bounded'))
-    )
-      throw new Error(`Invalid Dawn memory phase ${phase} for ${owner}`);
-    const plannedWorkers = process.env.FORGEAX_DAWN_SERIAL_ORDINARY;
-    // Both memory phases are admitted by the same two-worker parent.
-    const workers =
-      phase !== undefined
-        ? 2
-        : plannedWorkers === undefined
-          ? files[0]?.project.config.maxWorkers
-          : Number(plannedWorkers);
-    if (workers !== 1 && workers !== 2)
-      throw new Error('Dawn project must resolve exactly one or two ordinary workers');
-    const selected = planDawnShards(files, this.ctx.config.root, workers)[lane];
+    const workers = resolveDawnOrdinaryWorkers(files, owner, phase);
+    const selected = planDawnShards(files, this.ctx.config.root, workers, shardCount)[lane];
     if (!selected) throw new Error(`Dawn shard index is outside ${shard.count} partitions`);
     if (phase === undefined) return selected;
     return selected.filter(({ moduleId }) => {

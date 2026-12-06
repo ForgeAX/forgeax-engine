@@ -20,9 +20,9 @@
       "types": "./dist/assembly/backend-contract.d.ts",
       "import": "./dist/assembly/backend-contract.mjs"
     },
-    "./internal/construct-renderer": {
-      "types": "./dist/construct-renderer.d.ts",
-      "import": "./dist/construct-renderer.mjs"
+    "./internal/host-contract": {
+      "types": "./dist/host-contract.d.ts",
+      "import": "./dist/host-contract.mjs"
     },
     "./kernel": {
       "types": "./dist/kernel/index.d.ts",
@@ -59,7 +59,6 @@
     "@forgeax/engine-platform": "workspace:*",
     "@forgeax/engine-physics": "workspace:*",
     "@forgeax/engine-plugin": "workspace:*",
-    "@forgeax/engine-render-graph": "workspace:*",
     "@forgeax/engine-render-kernel": "workspace:*",
     "@forgeax/engine-rhi": "workspace:*",
     "@forgeax/engine-scene": "workspace:*",

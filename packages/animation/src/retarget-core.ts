@@ -1,8 +1,8 @@
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { quat, vec3 } from '@forgeax/engine-math';
 import { ChildOf } from '@forgeax/engine-scene';
+import { AnimationBindingError } from './errors';
 import { SkeletonPose } from './skeleton-pose';
-import { AnimationBindingError } from './solver-errors';
 
 export interface SkeletonRetargetOptions {
   readonly pairs: readonly { readonly source: EntityHandle; readonly target: EntityHandle }[];

@@ -17,8 +17,8 @@ import {
   PropagateTransformsFixed,
   Transform,
 } from '@forgeax/engine-scene';
+import { SplineIKError } from './errors';
 import { SkeletonPose } from './skeleton-pose';
-import { SplineIKError } from './spline-ik-errors';
 import { createSplineIKSolver, type SplineIKSolver } from './spline-ik-solver';
 import {
   AnimationGraphEvaluation,

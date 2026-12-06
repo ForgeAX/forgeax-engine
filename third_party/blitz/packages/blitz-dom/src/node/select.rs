@@ -96,6 +96,20 @@ impl BaseDocument {
                     && self.nodes[parent].attr(local_name!("disabled")).is_some()
             })
     }
+    /// Label used by both the painted control and host popup menus.
+    pub fn option_display_label(&self, option: NodeId) -> String {
+        let node = &self.nodes[option];
+        node
+            .attr(local_name!("label"))
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                node.text_content()
+                    .split_ascii_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+        })
+    }
     pub fn option_value(&self, id: NodeId) -> Option<String> {
         let node = self.get_node(id)?;
         if node.local_name() != "option" {
@@ -308,17 +322,7 @@ impl BaseDocument {
             f64::from(strut.height() / scale)
         };
         for option in options {
-            let node = &self.nodes[option];
-            let text = node
-                .attr(local_name!("label"))
-                .filter(|text| !text.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    node.text_content()
-                        .split_ascii_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                });
+            let text = self.option_display_label(option);
             let mut fonts = self.font_ctx.lock().unwrap();
             let mut builder = self
                 .layout_ctx
@@ -408,10 +412,10 @@ impl BaseDocument {
                         }
                     }
                 }
-            } else if !commit {
+            } else {
                 self.select_close(id);
             }
-        } else if !commit {
+        } else {
             let option = self
                 .select_options(id)
                 .and_then(|options| options.get(before.unwrap_or(-1) as usize).copied());

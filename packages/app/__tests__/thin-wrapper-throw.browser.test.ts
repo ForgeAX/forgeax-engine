@@ -15,7 +15,7 @@ import { testPlatform } from '../src/__tests__/platform-fixture';
 
 import { World } from '@forgeax/engine-ecs';
 import { type Renderer } from '@forgeax/engine-render';
-import { EngineEnvironmentError } from '@forgeax/engine-render/internal/construct-renderer';
+import { EngineEnvironmentError } from '@forgeax/engine-render/internal/backend-contract';
 import { describe, expect, it, vi } from 'vitest';
 
 const innerWebgpuError = new Error('navigator.gpu missing');
@@ -31,12 +31,10 @@ const constructionThrow = new EngineEnvironmentError(
   { webgpuError: innerWebgpuError as any },
 );
 
-vi.mock('@forgeax/engine-runtime/internal/renderer-host', () => {
-  return {
-    constructRuntimeRendererHost: (): Promise<never> => Promise.reject(constructionThrow),
-    loadRhiPack: vi.fn(),
-  };
-});
+vi.mock('@forgeax/engine-runtime', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@forgeax/engine-runtime')>()),
+  createKernelCompatRenderer: (): Promise<never> => Promise.reject(constructionThrow),
+}));
 
 describe('createApp(canvas) thin wrapper -- (A) path createRenderer throw (AC-01)', () => {
   it(
@@ -50,7 +48,7 @@ describe('createApp(canvas) thin wrapper -- (A) path createRenderer throw (AC-01
       canvas.height = 64;
       document.body.appendChild(canvas);
       try {
-        const result = await createApp(canvas);
+        const result = await createApp(canvas, { renderBackend: 'webgpu' });
         expect(result.ok).toBe(false);
         if (result.ok) return;
         const err = result.error;

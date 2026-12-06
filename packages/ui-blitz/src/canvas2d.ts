@@ -1,5 +1,12 @@
 // Standard HTML5 CanvasRenderingContext2D facade backed by Rust `NativeCanvas2D` (`vello_cpu`).
-// Eliminates external native canvas packages and PNG/base64 round-trips across all platforms.
+// Normal painting shares native pixels directly. PNG serialization is opt-in.
+
+import {
+  createNativeDOMMatrix2D,
+  type NativeDOMMatrix2D,
+  NativePath2D,
+  type Path2DTarget,
+} from './path2d.js';
 
 export interface NativeCanvas2DHandle {
   readonly width: number;
@@ -64,6 +71,8 @@ export interface NativeCanvas2DHandle {
   setTextAlign(align: string): void;
   setTextBaseline(baseline: string): void;
   beginPath(): void;
+  pushPath?(): void;
+  popPath?(): void;
   closePath(): void;
   moveTo(x: number, y: number): void;
   lineTo(x: number, y: number): void;
@@ -117,6 +126,7 @@ export interface NativeCanvas2DHandle {
   fillText(text: string, x: number, y: number, maxWidth?: number | null): void;
   strokeText(text: string, x: number, y: number, maxWidth?: number | null): void;
   getImageData(sx: number, sy: number, sw: number, sh: number): Uint8Array;
+  encodePngDataUrl(): string;
   putImageData(rgba: Uint8Array, w: number, h: number, dx: number, dy: number): void;
   uploadToKernel?(
     kernel: unknown,
@@ -177,6 +187,8 @@ interface SavedJsState {
   shadowOffsetX: number;
   shadowOffsetY: number;
   imageSmoothingEnabled: boolean;
+  filter: string;
+  transform: readonly [number, number, number, number, number, number];
 }
 
 function applyPaintToNative(
@@ -210,6 +222,15 @@ function applyPaintToNative(
       style.colors,
     );
   }
+}
+
+function isReplayablePath(value: unknown): value is { replayInto(target: Path2DTarget): void } {
+  return (
+    value instanceof NativePath2D ||
+    (typeof value === 'object' &&
+      value !== null &&
+      typeof (value as { replayInto?: unknown }).replayInto === 'function')
+  );
 }
 
 function resolveNativeHandle(source: unknown): NativeCanvas2DHandle | undefined {
@@ -249,6 +270,13 @@ export class NativeCanvasRenderingContext2D {
   shadowOffsetX = 0;
   shadowOffsetY = 0;
   imageSmoothingEnabled = true;
+  filter = 'none';
+  private matA = 1;
+  private matB = 0;
+  private matC = 0;
+  private matD = 1;
+  private matE = 0;
+  private matF = 0;
   private readonly jsStack: SavedJsState[] = [];
 
   constructor(canvas: unknown, native: NativeCanvas2DHandle) {
@@ -411,6 +439,8 @@ export class NativeCanvasRenderingContext2D {
       shadowOffsetX: this.shadowOffsetX,
       shadowOffsetY: this.shadowOffsetY,
       imageSmoothingEnabled: this.imageSmoothingEnabled,
+      filter: this.filter,
+      transform: [this.matA, this.matB, this.matC, this.matD, this.matE, this.matF],
     });
     this.h.save();
   }
@@ -436,38 +466,106 @@ export class NativeCanvasRenderingContext2D {
       this.shadowOffsetX = prev.shadowOffsetX;
       this.shadowOffsetY = prev.shadowOffsetY;
       this.imageSmoothingEnabled = prev.imageSmoothingEnabled;
+      this.filter = prev.filter;
+      [this.matA, this.matB, this.matC, this.matD, this.matE, this.matF] = prev.transform;
     }
     this.h.restore();
   }
 
+  getTransform(): NativeDOMMatrix2D {
+    return createNativeDOMMatrix2D(
+      this.matA,
+      this.matB,
+      this.matC,
+      this.matD,
+      this.matE,
+      this.matF,
+    );
+  }
+
+  private applyTransformValues(
+    a: number,
+    b: number,
+    c: number,
+    d: number,
+    e: number,
+    f: number,
+  ): void {
+    if (![a, b, c, d, e, f].every(Number.isFinite)) return;
+    const na = this.matA * a + this.matC * b;
+    const nb = this.matB * a + this.matD * b;
+    const nc = this.matA * c + this.matC * d;
+    const nd = this.matB * c + this.matD * d;
+    const ne = this.matA * e + this.matC * f + this.matE;
+    const nf = this.matB * e + this.matD * f + this.matF;
+    this.matA = na;
+    this.matB = nb;
+    this.matC = nc;
+    this.matD = nd;
+    this.matE = ne;
+    this.matF = nf;
+  }
+
   setTransform(a: number | DOMMatrix2DInit, b = 0, c = 0, d = 1, e = 0, f = 0): void {
+    let ma: number;
+    let mb: number;
+    let mc: number;
+    let md: number;
+    let me: number;
+    let mf: number;
     if (typeof a === 'object' && a !== null) {
-      this.h.setTransform(
-        a.a ?? a.m11 ?? 1,
-        a.b ?? a.m12 ?? 0,
-        a.c ?? a.m21 ?? 0,
-        a.d ?? a.m22 ?? 1,
-        a.e ?? a.m41 ?? 0,
-        a.f ?? a.m42 ?? 0,
-      );
-      return;
+      ma = a.a ?? a.m11 ?? 1;
+      mb = a.b ?? a.m12 ?? 0;
+      mc = a.c ?? a.m21 ?? 0;
+      md = a.d ?? a.m22 ?? 1;
+      me = a.e ?? a.m41 ?? 0;
+      mf = a.f ?? a.m42 ?? 0;
+    } else {
+      ma = a;
+      mb = b;
+      mc = c;
+      md = d;
+      me = e;
+      mf = f;
     }
-    this.h.setTransform(a, b, c, d, e, f);
+    if ([ma, mb, mc, md, me, mf].every(Number.isFinite)) {
+      this.matA = ma;
+      this.matB = mb;
+      this.matC = mc;
+      this.matD = md;
+      this.matE = me;
+      this.matF = mf;
+    }
+    this.h.setTransform(ma, mb, mc, md, me, mf);
   }
 
   resetTransform(): void {
+    this.matA = 1;
+    this.matB = 0;
+    this.matC = 0;
+    this.matD = 1;
+    this.matE = 0;
+    this.matF = 0;
     this.h.resetTransform();
   }
   transform(a: number, b: number, c: number, d: number, e: number, f: number): void {
+    this.applyTransformValues(a, b, c, d, e, f);
     this.h.transform(a, b, c, d, e, f);
   }
   translate(x: number, y: number): void {
+    this.applyTransformValues(1, 0, 0, 1, x, y);
     this.h.translate(x, y);
   }
   rotate(angle: number): void {
+    if (Number.isFinite(angle)) {
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      this.applyTransformValues(cos, sin, -sin, cos, 0, 0);
+    }
     this.h.rotate(angle);
   }
   scale(sx: number, sy: number): void {
+    this.applyTransformValues(sx, 0, 0, sy, 0, 0);
     this.h.scale(sx, sy);
   }
 
@@ -557,16 +655,103 @@ export class NativeCanvasRenderingContext2D {
     this.flushStyles();
     this.h.strokeRect(x, y, w, h);
   }
-  fill(fillRule?: string): void {
-    this.flushStyles();
-    this.h.fill(fillRule === 'evenodd');
+  private withReplayablePath(
+    path: { replayInto(target: Path2DTarget): void },
+    fn: () => void,
+  ): void {
+    const pushPath = this.h.pushPath;
+    const popPath = this.h.popPath;
+    if (typeof pushPath === 'function' && typeof popPath === 'function') {
+      pushPath.call(this.h);
+      try {
+        path.replayInto(this.h);
+        fn();
+      } finally {
+        popPath.call(this.h);
+      }
+      return;
+    }
+    this.h.beginPath();
+    try {
+      path.replayInto(this.h);
+      fn();
+    } finally {
+      this.h.beginPath();
+    }
   }
-  stroke(): void {
+
+  fill(pathOrRule?: NativePath2D | string, fillRule?: string): void {
     this.flushStyles();
+    if (isReplayablePath(pathOrRule)) {
+      this.withReplayablePath(pathOrRule, () => this.h.fill(fillRule === 'evenodd'));
+      return;
+    }
+    this.h.fill(pathOrRule === 'evenodd');
+  }
+  stroke(path?: NativePath2D): void {
+    this.flushStyles();
+    if (isReplayablePath(path)) {
+      this.withReplayablePath(path, () => this.h.stroke());
+      return;
+    }
     this.h.stroke();
   }
-  clip(fillRule?: string): void {
-    this.h.clip(fillRule === 'evenodd');
+  clip(pathOrRule?: NativePath2D | string, fillRule?: string): void {
+    if (isReplayablePath(pathOrRule)) {
+      this.withReplayablePath(pathOrRule, () => this.h.clip(fillRule === 'evenodd'));
+      return;
+    }
+    this.h.clip(pathOrRule === 'evenodd');
+  }
+
+  private resolveDrawImageRects(
+    args: readonly number[],
+    imgW: number,
+    imgH: number,
+  ): readonly [number, number, number, number, number, number, number, number] {
+    if (args.length === 2) {
+      return [0, 0, imgW, imgH, args[0] ?? 0, args[1] ?? 0, imgW, imgH];
+    }
+    if (args.length === 4) {
+      return [0, 0, imgW, imgH, args[0] ?? 0, args[1] ?? 0, args[2] ?? imgW, args[3] ?? imgH];
+    }
+    if (args.length >= 8) {
+      const sw = args[2] ?? imgW;
+      const sh = args[3] ?? imgH;
+      return [
+        args[0] ?? 0,
+        args[1] ?? 0,
+        sw,
+        sh,
+        args[4] ?? 0,
+        args[5] ?? 0,
+        args[6] ?? sw,
+        args[7] ?? sh,
+      ];
+    }
+    return [0, 0, imgW, imgH, 0, 0, imgW, imgH];
+  }
+
+  private drawImageSelfBlit(
+    sx: number,
+    sy: number,
+    sw: number,
+    sh: number,
+    dx: number,
+    dy: number,
+    dw: number,
+    dh: number,
+  ): void {
+    const cw = Math.max(1, Math.floor(this.h.width));
+    const ch = Math.max(1, Math.floor(this.h.height));
+    const rx = Math.max(0, Math.floor(Math.min(sx, sx + sw)));
+    const ry = Math.max(0, Math.floor(Math.min(sy, sy + sh)));
+    const rw = Math.min(cw, Math.ceil(Math.max(sx, sx + sw))) - rx;
+    const rh = Math.min(ch, Math.ceil(Math.max(sy, sy + sh))) - ry;
+    if (rw <= 0 || rh <= 0) return;
+    const snap = this.h.getImageData(rx, ry, rw, rh);
+    const bytes = new Uint8Array(snap.buffer, snap.byteOffset, snap.byteLength);
+    this.h.drawImageRgba(bytes, rw, rh, sx - rx, sy - ry, sw, sh, dx, dy, dw, dh);
   }
 
   drawImage(image: unknown, ...args: number[]): void {
@@ -583,24 +768,13 @@ export class NativeCanvasRenderingContext2D {
     const imgH = srcHandle ? srcHandle.height : Math.floor(rec.naturalHeight ?? rec.height ?? 0);
     if (imgW <= 0 || imgH <= 0) return;
 
-    let sx = 0;
-    let sy = 0;
-    let sw = imgW;
-    let sh = imgH;
-    let dx = 0;
-    let dy = 0;
-    let dw = imgW;
-    let dh = imgH;
-    if (args.length === 2) {
-      [dx = 0, dy = 0] = args;
-    } else if (args.length === 4) {
-      [dx = 0, dy = 0, dw = imgW, dh = imgH] = args;
-    } else if (args.length >= 8) {
-      [sx = 0, sy = 0, sw = imgW, sh = imgH, dx = 0, dy = 0, dw = sw, dh = sh] = args;
-    }
-
+    const [sx, sy, sw, sh, dx, dy, dw, dh] = this.resolveDrawImageRects(args, imgW, imgH);
     if (srcHandle) {
-      this.h.drawImageCanvas(srcHandle, sx, sy, sw, sh, dx, dy, dw, dh);
+      if (srcHandle === this.h) {
+        this.drawImageSelfBlit(sx, sy, sw, sh, dx, dy, dw, dh);
+      } else {
+        this.h.drawImageCanvas(srcHandle, sx, sy, sw, sh, dx, dy, dw, dh);
+      }
       return;
     }
     if (rec.data instanceof Uint8Array || rec.data instanceof Uint8ClampedArray) {

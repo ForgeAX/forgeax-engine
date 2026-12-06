@@ -8,10 +8,9 @@ import type { Renderer } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { assembledEngineProfile } from '../app-assembly';
-import type { AssetRuntimeAssembly } from '../assets-runtime-assembly';
-import { mainEngineProfile } from '../internal/main-engine-profile';
+import type { AssetRuntimeAssembly } from '../asset-runtime-catalog';
+import { engineProfile } from '../internal/engine-profile';
 import { remoteServerPlugin } from '../internal/remote-server-plugin';
-import { workerEngineProfile } from '../internal/worker-engine-profile';
 import { ownedRendererPlugin } from '../renderer-plugin';
 
 interface PluginMetadata {
@@ -94,13 +93,11 @@ describe('Engine built-in plugin profiles', () => {
     'host',
     'worker',
   ] as const)('forwards fixed animation cadence into the %s World profile', async (realm) => {
-    const options = {
-      renderer,
-      input,
-      audio,
-      animation: { cadence: 'fixed' as const },
-    };
-    const profile = realm === 'host' ? mainEngineProfile(options) : workerEngineProfile(options);
+    const profile = engineProfile(
+      realm === 'host'
+        ? { renderer, input, animation: { cadence: 'fixed' as const } }
+        : { input, audio, animation: { cadence: 'fixed' as const } },
+    );
     const assets = new AssetRegistry();
     const world = new World({ assets, time: { fixedDeltaSeconds: 1 / 60, maxStepsPerUpdate: 4 } });
     const context = await createWorldContext(
@@ -137,7 +134,7 @@ describe('Engine built-in plugin profiles', () => {
   });
 
   it('keeps browser-main capabilities in one acyclic declared graph', () => {
-    const profile = mainEngineProfile({
+    const profile = engineProfile({
       renderer,
       assetAssembly,
       input,
@@ -161,8 +158,7 @@ describe('Engine built-in plugin profiles', () => {
 
   it('keeps Worker and assembled selections acyclic without copying App wiring', () => {
     expectDag(
-      workerEngineProfile({
-        renderer,
+      engineProfile({
         assetAssembly,
         input,
         audio,

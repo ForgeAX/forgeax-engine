@@ -4,6 +4,7 @@ import type {
   ToolPreviewCaptureResult,
   ToolPreviewRecipe,
   ToolPreviewResourceRequest,
+  ToolPreviewRunResult,
 } from '@forgeax/engine-app';
 import { createResourcePreviewReport, type ResourcePreviewReport } from '@forgeax/engine-preview';
 import {
@@ -22,16 +23,21 @@ import {
   captureBrowserExecutionSurface,
   executionTargetFor,
   observeBrowserErrors,
-  openProjectViteServer,
   probeBrowserWebGpuAdapter,
   resolveChromiumLaunchOptions,
 } from '../browser-capture.js';
 import { launchChromiumBrowserServer } from '../chromium-sandbox.js';
+import { openProjectViteServer } from '../host/project-server.js';
 import { observeBrowserStartup, readStartupObservation } from '../host/startup-ui.js';
+import { createViteConfig } from '../host.js';
 import { readProjectFacts } from '../project.js';
-import type { BootstrapRoot, CaptureBackend } from '../types.js';
+import type { CaptureBackend, CaptureBackendObserved } from '../types.js';
 import { completeCommand, failCommand, rejectCommand } from '../types.js';
-import type { BrowserCarrierAttachment, BrowserExecutionTarget } from './display-carrier.js';
+import type {
+  BrowserCarrierAttachment,
+  BrowserCarrierTarget,
+  BrowserExecutionTarget,
+} from './display-carrier.js';
 import {
   artifactDigest,
   decodeArtifactDataUri,
@@ -40,7 +46,21 @@ import {
   projectArtifactUri,
   toolRunDirectory,
 } from './evidence-image.js';
-import type { PreviewHostResult } from './preview-host.js';
+
+/** The browser run result plus the host-observed carrier and backend lane. */
+export interface PreviewHostResult extends ToolPreviewRunResult {
+  readonly actualCarrier: 'headless-private' | 'headed-private' | 'visible-consumer';
+  /** Requested and observed browser adapter lane for host-owned captures. */
+  readonly backendRequested?: CaptureBackend;
+  readonly backendObserved?: CaptureBackendObserved;
+  readonly backendFallbackReason?: string;
+  /** Exact target identity when the headed page was borrowed from a display host. */
+  readonly carrierTarget?: BrowserCarrierTarget;
+  /** Explicit reason when the display host declined and private headed fallback ran. */
+  readonly carrierFallbackReason?: string;
+  /** A completed capture can still carry a truthful capability limitation. */
+  readonly capabilityFailure?: ToolDomainFailure;
+}
 
 export type BrowserHostResult =
   | { readonly ok: true; readonly value: PreviewHostResult }
@@ -313,11 +333,10 @@ function browserFailure(
 }
 
 function skinCapabilityFailure(
-  resourceKind: ToolPreviewResourceRequest['kind'] | undefined,
+  resourceKind: ToolPreviewResourceRequest['kind'],
   errors: readonly unknown[] | undefined,
 ): ToolDomainFailure | undefined {
-  if (resourceKind !== 'material') return undefined;
-  if (!Array.isArray(errors)) return undefined;
+  if (resourceKind !== 'material' || !Array.isArray(errors)) return undefined;
   const cause = errors.find(isSkinCapabilityError);
   if (cause === undefined) return undefined;
   return {
@@ -340,21 +359,226 @@ function isSkinCapabilityError(error: unknown): boolean {
   );
 }
 
-export async function runBrowserPreviewHost(
+function finalizePreviewHostResult(
+  raw: PreviewHostResult,
+  hostStartedAtMs: number,
+  meta: {
+    readonly headless: boolean;
+    readonly carrierAttachment: BrowserCarrierAttachment | undefined;
+    readonly carrierFallbackReason: string | undefined;
+    readonly requestedBackend: CaptureBackend;
+    readonly observedBackend: CaptureBackendObserved;
+    readonly captureCapabilityFailure: ToolDomainFailure | undefined;
+  },
+): PreviewHostResult {
+  const endedAtMs = performance.now();
+  const phases = raw.operationTiming.phases;
+  const observedDurationMs =
+    phases === undefined
+      ? 0
+      : Object.values(phases).reduce(
+          (total, observation) =>
+            total + (observation.status === 'observed' ? observation.durationMs : 0),
+          0,
+        );
+  const durationMs = endedAtMs - hostStartedAtMs;
+  return {
+    ...raw,
+    operationTiming: {
+      ...raw.operationTiming,
+      startedAtMs: hostStartedAtMs,
+      endedAtMs,
+      durationMs,
+      ...(phases === undefined
+        ? { unattributedMs: durationMs }
+        : {
+            phases: {
+              ...phases,
+              transport: {
+                status: 'observed',
+                durationMs: Math.max(0, durationMs - observedDurationMs),
+              },
+            },
+            unattributedMs: 0,
+          }),
+    },
+    actualCarrier: meta.headless
+      ? 'headless-private'
+      : meta.carrierAttachment === undefined
+        ? 'headed-private'
+        : 'visible-consumer',
+    ...(meta.carrierAttachment === undefined
+      ? {}
+      : { carrierTarget: meta.carrierAttachment.target }),
+    ...(meta.carrierFallbackReason === undefined
+      ? {}
+      : { carrierFallbackReason: meta.carrierFallbackReason }),
+    backendRequested: meta.requestedBackend,
+    backendObserved: meta.observedBackend,
+    ...(meta.captureCapabilityFailure === undefined
+      ? {}
+      : { capabilityFailure: meta.captureCapabilityFailure }),
+    ...(meta.requestedBackend === 'auto' && meta.observedBackend === 'software'
+      ? { backendFallbackReason: 'browser adapter reported a software implementation' }
+      : {}),
+  };
+}
+
+async function failPreviewWithCapture(
+  projectRoot: string,
+  runId: string,
+  phase: string,
+  cause: unknown,
+  pageErrors: readonly string[],
+  completedCapture: ToolPreviewCaptureResult | undefined,
+): Promise<Extract<BrowserHostResult, { ok: false }>> {
+  const failure = browserFailure(phase, cause, pageErrors);
+  if (!completedCapture) return failure;
+  try {
+    return {
+      ...failure,
+      artifacts: await publishFailedPreviewCapture(projectRoot, runId, completedCapture),
+    };
+  } catch (error) {
+    return {
+      ...failure,
+      error: {
+        ...failure.error,
+        detail: {
+          phase,
+          cause: transportCause(cause),
+          evidencePublicationError: transportCause(error),
+        },
+      },
+    };
+  }
+}
+
+async function ensureCapturePng(
+  captureExecution: BrowserExecutionTarget,
+  recipe: ToolPreviewRecipe,
+  captured: ToolPreviewCaptureResult,
+): Promise<ToolPreviewCaptureResult> {
+  if (captured.capturePng?.uri?.startsWith(PNG_DATA_URI)) return captured;
+  const surface = await captureBrowserExecutionSurface(
+    captureExecution,
+    Date.now() + 45_000,
+    recipe.viewport,
+  );
+  return {
+    ...captured,
+    capturePng: {
+      width: recipe.viewport.width,
+      height: recipe.viewport.height,
+      uri: PNG_DATA_URI + Buffer.from(surface).toString('base64'),
+    },
+  };
+}
+
+async function acquireVisiblePreviewCarrier(
+  headless: boolean,
+  recipe: ToolPreviewRecipe,
+  options: BrowserHostOptions,
+  captureUrl: string,
+  signal: AbortSignal,
+): Promise<{
+  readonly attachment?: BrowserCarrierAttachment | undefined;
+  readonly fallbackReason?: string | undefined;
+}> {
+  if (headless || recipe.presentation === 'hidden' || options.carrier === undefined) return {};
+  return await acquireRequiredBrowserCarrier(
+    options,
+    {
+      headless: false,
+      gpu: 'auto',
+      width: recipe.viewport.width,
+      height: recipe.viewport.height,
+      url: captureUrl,
+    },
+    {
+      signal,
+      releaseReason: 'tool-preview-attach-failed',
+      onMissingIdentity: () => {
+        throw new Error(
+          'browser host carrier requires carrierRun and carrierGeneration for a visible page',
+        );
+      },
+    },
+  );
+}
+
+function buildPreviewCaptureUrl(
+  port: number,
+  recipe: ToolPreviewRecipe,
+  snapshot: SnapshotRef,
+  runId: string,
+  resource: ToolPreviewResourceRequest,
+): URL {
+  const captureUrl = new URL(`http://127.0.0.1:${port}/`);
+  captureUrl.searchParams.set('forgeax-tool-recipe', JSON.stringify(recipe));
+  captureUrl.searchParams.set('forgeax-tool-snapshot', JSON.stringify(snapshot));
+  captureUrl.searchParams.set('forgeax-tool-run-id', runId);
+  captureUrl.searchParams.set('forgeax-resource-preview', JSON.stringify(resource));
+  return captureUrl;
+}
+
+function validateObservedCaptureBackend(
+  requestedBackend: CaptureBackend | 'auto',
+  observedCapture: Awaited<ReturnType<typeof probeBrowserWebGpuAdapter>>,
+): Extract<BrowserHostResult, { ok: false }> | undefined {
+  if (requestedBackend === 'auto' || observedCapture.observed === requestedBackend)
+    return undefined;
+  return failCommand(
+    'tool-preview-backend-unavailable',
+    `the explicitly requested ${requestedBackend} browser adapter`,
+    'Use backend: auto to allow fallback, or repair the requested browser backend.',
+    {
+      requested: requestedBackend,
+      actual: observedCapture.observed,
+      adapter: observedCapture.adapter as JsonValue,
+    },
+  );
+}
+
+function checkCaptureRuntimeErrors(
+  resourceKind: ToolPreviewResourceRequest['kind'],
+  captured: ToolPreviewCaptureResult,
+  pageErrors: readonly string[],
+): {
+  readonly captureCapabilityFailure: ToolDomainFailure | undefined;
+  readonly unexpectedFailure: Extract<BrowserHostResult, { ok: false }> | undefined;
+} {
+  const captureCapabilityFailure = skinCapabilityFailure(resourceKind, [
+    ...(Array.isArray(captured.appErrors) ? captured.appErrors : []),
+    ...pageErrors,
+  ]);
+  const unexpectedPageErrors =
+    captureCapabilityFailure === undefined
+      ? pageErrors
+      : pageErrors.filter((error) => !isSkinCapabilityError(error));
+  return {
+    captureCapabilityFailure,
+    unexpectedFailure:
+      unexpectedPageErrors.length > 0
+        ? browserFailure('capture-page-runtime', unexpectedPageErrors[0], unexpectedPageErrors)
+        : undefined,
+  };
+}
+
+export async function runBrowserResourcePreviewHost(
   projectRoot: string,
   recipe: ToolPreviewRecipe,
   snapshot: SnapshotRef,
   runId: string,
   signal: AbortSignal,
-  bootstrapRoot: BootstrapRoot = 'project-bootstrap',
-  resource?: ToolPreviewResourceRequest,
+  resource: ToolPreviewResourceRequest,
   options: BrowserHostOptions = {},
 ): Promise<BrowserHostResult> {
   const facts = await readProjectFacts(projectRoot);
   if (!facts.ok)
     return { ok: false, error: { ...facts.error, detail: facts.error.detail as never } };
-  const viteHandle = await openProjectViteServer(facts.value, {
-    bootstrapRoot,
+  const viteHandle = await openProjectViteServer(createViteConfig, facts.value, {
+    bootstrapRoot: 'resource-bootstrap',
     tempCachePrefix: '.browser-host-vite-',
     silent: true,
     forceOptimizeDeps: true,
@@ -370,30 +594,6 @@ export async function runBrowserPreviewHost(
   let carrierFallbackReason: string | undefined;
   let pageErrors: string[] = [];
   let completedCapture: ToolPreviewCaptureResult | undefined;
-  const failedWithCapture = async (
-    cause: unknown,
-  ): Promise<Extract<BrowserHostResult, { ok: false }>> => {
-    const failure = browserFailure(phase, cause, pageErrors);
-    if (!completedCapture) return failure;
-    try {
-      return {
-        ...failure,
-        artifacts: await publishFailedPreviewCapture(projectRoot, runId, completedCapture),
-      };
-    } catch (error) {
-      return {
-        ...failure,
-        error: {
-          ...failure.error,
-          detail: {
-            phase,
-            cause: transportCause(cause),
-            evidencePublicationError: transportCause(error),
-          },
-        },
-      };
-    }
-  };
   let removePageListeners: () => void = () => {};
   const requestedBackend = options.backend ?? 'auto';
   const launchBackend: CaptureBackend = requestedBackend === 'software' ? 'software' : 'hardware';
@@ -501,36 +701,17 @@ export async function runBrowserPreviewHost(
     if ((await server.transformRequest('/main.ts')) === null)
       throw new Error('Vite Browser Host entry transform returned no module');
 
-    const captureUrl = new URL(`http://127.0.0.1:${address.port}/`);
-    captureUrl.searchParams.set('forgeax-tool-recipe', JSON.stringify(recipe));
-    captureUrl.searchParams.set('forgeax-tool-snapshot', JSON.stringify(snapshot));
-    captureUrl.searchParams.set('forgeax-tool-run-id', runId);
-    if (resource !== undefined)
-      captureUrl.searchParams.set('forgeax-resource-preview', JSON.stringify(resource));
-    if (!headless && recipe.presentation !== 'hidden' && options.carrier !== undefined) {
-      phase = 'capture-carrier-select';
-      const acquired = await acquireRequiredBrowserCarrier(
-        options,
-        {
-          headless: false,
-          gpu: 'auto',
-          width: recipe.viewport.width,
-          height: recipe.viewport.height,
-          url: captureUrl.href,
-        },
-        {
-          signal,
-          releaseReason: 'tool-preview-attach-failed',
-          onMissingIdentity: () => {
-            throw new Error(
-              'browser host carrier requires carrierRun and carrierGeneration for a visible page',
-            );
-          },
-        },
-      );
-      carrierAttachment = acquired.attachment;
-      carrierFallbackReason = acquired.fallbackReason;
-    }
+    const captureUrl = buildPreviewCaptureUrl(address.port, recipe, snapshot, runId, resource);
+    phase = 'capture-carrier-select';
+    const acquired = await acquireVisiblePreviewCarrier(
+      headless,
+      recipe,
+      options,
+      captureUrl.href,
+      signal,
+    );
+    carrierAttachment = acquired.attachment;
+    carrierFallbackReason = acquired.fallbackReason;
     const captureExecution = await openToolPage(
       'capture',
       captureUrl,
@@ -544,47 +725,16 @@ export async function runBrowserPreviewHost(
       | { readonly ok: false; readonly error: ToolDomainFailure };
     if (!captured.ok) return browserFailure('capture-run', captured.error, pageErrors);
     completedCapture = captured.result;
-    const captureCapabilityFailure = skinCapabilityFailure(resource?.kind, [
-      ...(Array.isArray(captured.result.appErrors) ? captured.result.appErrors : []),
-      ...pageErrors,
-    ]);
-    const unexpectedPageErrors =
-      captureCapabilityFailure === undefined
-        ? pageErrors
-        : pageErrors.filter((error) => !isSkinCapabilityError(error));
-    if (unexpectedPageErrors.length > 0)
-      return browserFailure('capture-page-runtime', unexpectedPageErrors[0], unexpectedPageErrors);
+    const { captureCapabilityFailure, unexpectedFailure } = checkCaptureRuntimeErrors(
+      resource.kind,
+      captured.result,
+      pageErrors,
+    );
+    if (unexpectedFailure) return unexpectedFailure;
     const observedCapture = await probeBrowserWebGpuAdapter(captureRealm);
-    if (requestedBackend !== 'auto' && observedCapture.observed !== requestedBackend)
-      return failCommand(
-        'tool-preview-backend-unavailable',
-        `the explicitly requested ${requestedBackend} browser adapter`,
-        'Use backend: auto to allow fallback, or repair the requested browser backend.',
-        {
-          requested: requestedBackend,
-          actual: observedCapture.observed,
-          adapter: observedCapture.adapter as JsonValue,
-        },
-      );
-    const capturedResult =
-      resource !== undefined && captured.result.capturePng?.uri?.startsWith(PNG_DATA_URI)
-        ? captured.result
-        : {
-            ...captured.result,
-            capturePng: {
-              width: recipe.viewport.width,
-              height: recipe.viewport.height,
-              uri:
-                PNG_DATA_URI +
-                Buffer.from(
-                  await captureBrowserExecutionSurface(
-                    captureExecution,
-                    Date.now() + 45_000,
-                    recipe.viewport,
-                  ),
-                ).toString('base64'),
-            },
-          };
+    const backendMismatch = validateObservedCaptureBackend(requestedBackend, observedCapture);
+    if (backendMismatch) return backendMismatch;
+    const capturedResult = await ensureCapturePng(captureExecution, recipe, captured.result);
     completedCapture = capturedResult;
 
     await closeBrowserProcess();
@@ -602,87 +752,42 @@ export async function runBrowserPreviewHost(
     )) as
       | { readonly ok: true; readonly result: PreviewHostResult }
       | { readonly ok: false; readonly error: ToolDomainFailure };
-    if (!result.ok) return failedWithCapture(result.error);
+    if (!result.ok)
+      return failPreviewWithCapture(
+        projectRoot,
+        runId,
+        phase,
+        result.error,
+        pageErrors,
+        completedCapture,
+      );
     if (pageErrors.length > 0)
       return browserFailure('replay-page-runtime', pageErrors[0], pageErrors);
 
-    const endedAtMs = performance.now();
-    const phases = result.result.operationTiming.phases;
-    const observedDurationMs =
-      phases === undefined
-        ? 0
-        : Object.values(phases).reduce(
-            (total, observation) =>
-              total + (observation.status === 'observed' ? observation.durationMs : 0),
-            0,
-          );
-    const durationMs = endedAtMs - hostStartedAtMs;
-    const value: PreviewHostResult = {
-      ...result.result,
-      operationTiming: {
-        ...result.result.operationTiming,
-        startedAtMs: hostStartedAtMs,
-        endedAtMs,
-        durationMs,
-        ...(phases === undefined
-          ? { unattributedMs: durationMs }
-          : {
-              phases: {
-                ...phases,
-                transport: {
-                  status: 'observed',
-                  durationMs: Math.max(0, durationMs - observedDurationMs),
-                },
-              },
-              unattributedMs: 0,
-            }),
-      },
-      actualCarrier: headless
-        ? 'headless-private'
-        : carrierAttachment === undefined
-          ? 'headed-private'
-          : 'visible-consumer',
-      ...(carrierAttachment === undefined ? {} : { carrierTarget: carrierAttachment.target }),
-      ...(carrierFallbackReason === undefined ? {} : { carrierFallbackReason }),
-      backendRequested: requestedBackend,
-      backendObserved: observedCapture.observed,
-      ...(captureCapabilityFailure === undefined
-        ? {}
-        : { capabilityFailure: captureCapabilityFailure }),
-      ...(requestedBackend === 'auto' && observedCapture.observed === 'software'
-        ? { backendFallbackReason: 'browser adapter reported a software implementation' }
-        : {}),
-    };
+    const value = finalizePreviewHostResult(result.result, hostStartedAtMs, {
+      headless,
+      carrierAttachment,
+      carrierFallbackReason,
+      requestedBackend,
+      observedBackend: observedCapture.observed,
+      captureCapabilityFailure,
+    });
     phase = 'artifact-publish';
     return completeCommand(
       options.publish === false ? value : await publishPreviewArtifacts(projectRoot, runId, value),
     );
   } catch (cause) {
-    return await failedWithCapture(cause);
+    return await failPreviewWithCapture(
+      projectRoot,
+      runId,
+      phase,
+      cause,
+      pageErrors,
+      completedCapture,
+    );
   } finally {
     signal.removeEventListener('abort', abort);
     await closeBrowserProcess(true);
     await viteHandle.close();
   }
-}
-
-export function runBrowserResourcePreviewHost(
-  projectRoot: string,
-  recipe: ToolPreviewRecipe,
-  snapshot: SnapshotRef,
-  runId: string,
-  signal: AbortSignal,
-  resource: ToolPreviewResourceRequest,
-  options: BrowserHostOptions = {},
-): Promise<BrowserHostResult> {
-  return runBrowserPreviewHost(
-    projectRoot,
-    recipe,
-    snapshot,
-    runId,
-    signal,
-    'resource-bootstrap',
-    resource,
-    options,
-  );
 }

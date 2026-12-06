@@ -1,6 +1,6 @@
 import { type Quat, type Vec3, type Vec3Like, vec3 } from '@forgeax/engine-math';
 import { createPathSample, type PreparedPath } from '@forgeax/engine-path';
-import { SplineIKError } from './spline-ik-errors';
+import { SplineIKError } from './errors';
 
 /** Distance-space queries use the existing prepared curve; scratch belongs to one chain. */
 export class SplineCurveSampler {

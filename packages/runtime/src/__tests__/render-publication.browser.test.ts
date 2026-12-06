@@ -15,7 +15,7 @@ import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { page } from 'vitest/browser';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 
 function value<T>(
   result:
@@ -60,9 +60,9 @@ it('renders the same Standard scene through local World and transferred publicat
     canvas.height = 128;
     document.body.append(canvas);
   }
-  const local = value(await constructRuntimeRendererHost(canvases[0]));
+  const local = value(await createKernelCompatRenderer(canvases[0]));
   const remote = value(
-    await constructRuntimeRendererHost(canvases[1], { publicationSource: identity }),
+    await createKernelCompatRenderer(canvases[1], { publicationSource: identity }),
   );
   const assets = local.assets;
   const world = new World({ assets });

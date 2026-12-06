@@ -65,7 +65,7 @@ import { runtimeBinding } from 'virtual:forgeax/pack-runtime';
 ${target === 'wechat' ? "import { createWechatWasmHost } from '@forgeax/engine/platform-wechat';" : ''}
 import { initBasisTranscoder } from '@forgeax/engine/codec';
 ${physics.map((dimension) => `import { initializeNativeRapier${dimension}D } from '@forgeax/engine/physics-rapier${dimension}d/native';`).join('\n')}
-export async function activate({ app, graphics, ui, canvas, gameProjection, generation, signal, active, wasm, input, saves, files, audio }) {
+export async function activate({ app, graphics, ui, canvas, gameProjection, generation, signal, active, wasm, input, saves, files, audio, fullscreen, caseCapture }) {
   const wasmHost = ${target === 'wechat' ? "name => createWechatWasmHost({ wx, WXWebAssembly }, 'payload/wasm/' + name + '.wasm.br').unwrap()" : 'wasm'};
   await initBasisTranscoder(wasmHost('basis_transcoder'));
   ${physics.map((dimension) => `const physics${dimension} = await initializeNativeRapier${dimension}D(wasmHost('rapier${dimension}d')); if (physics${dimension}.code) throw physics${dimension};`).join('\n')}
@@ -81,7 +81,7 @@ export async function activate({ app, graphics, ui, canvas, gameProjection, gene
     if (failures.length) throw new AggregateError(failures, ${JSON.stringify(`${target} game cleanup failed`)});
   };
   try {
-    for (const plugin of [renderComponentsPlugin(), scenePlugin(), skinningPlugin(), animationPlugin(), statePlugin(), gameHostPlugin({ app, assets, canvas, drawingBufferSize: () => ({ width: canvas.width, height: canvas.height }), renderer: app.renderer, port: channel.port1, uiRoot: ui.document.querySelector('#game-ui'), gameProjection, startupTimeoutMs: ${startupTimeout}, ...(saves === undefined ? {} : { saves }), ...(files === undefined ? {} : { files }), ...(audio === undefined ? {} : { audio }), controlMode: ${target === 'desktop' ? 'input.controlMode' : "{ read: () => 'touch', subscribe: () => () => {} }"}, setPointerLockAllowed: allowed => input?.setPointerLockAllowed?.(allowed) })]) { const fiber = app.pluginContext.plugin(plugin); fibers.push(fiber); await fiber.await(); }
+    for (const plugin of [renderComponentsPlugin(), scenePlugin(), skinningPlugin(), animationPlugin(), statePlugin(), gameHostPlugin({ app, assets, canvas, drawingBufferSize: () => ({ width: canvas.width, height: canvas.height }), renderer: app.renderer, port: channel.port1, uiRoot: ui.document.querySelector('#game-ui'), gameProjection, startupTimeoutMs: ${startupTimeout}, ...(saves === undefined ? {} : { saves }), ...(files === undefined ? {} : { files }), ...(audio === undefined ? {} : { audio }), ...(fullscreen === undefined ? {} : { fullscreen }), ...(caseCapture === undefined ? {} : { caseCapture }), controlMode: ${target === 'desktop' ? 'input.controlMode' : "{ read: () => 'touch', subscribe: () => () => {} }"}, setPointerLockAllowed: allowed => input?.setPointerLockAllowed?.(allowed) })]) { const fiber = app.pluginContext.plugin(plugin); fibers.push(fiber); await fiber.await(); }
     if (engineRoot !== null) fibers.push((await activateExecutionRoot(app.pluginContext, { guid: engineRoot }, { signal: lifetime.signal, timeoutMs: ${startupTimeout} })).fiber);
     if (frontendRoot !== null && active()) {
       const frontend = app.pluginContext.isolate('assets').isolate('gameHost').isolate('pluginPrograms');
@@ -146,7 +146,7 @@ import { err, ok } from '@forgeax/engine/types';
 import { inputBackendPlugin } from '@forgeax/engine/input';
 import { createCatalogSource } from '@forgeax/engine/assets-runtime';
 import { createBlitzUi, gpuShaders } from '@forgeax/engine/ui-blitz';
-import { constructRuntimeRendererHost } from '@forgeax/engine/runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine/runtime';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { createPrograms as enginePrograms } from 'virtual:forgeax/plugin-programs/engine';
 import { runtimeBinding } from 'virtual:forgeax/pack-runtime';
@@ -156,7 +156,7 @@ import { createGameRenderFeatures } from './game-render-features${extension}';
 const value = result => { if (!result.ok) throw result.error; return result.value; };`,
     graphics: `const gameFeatures = createGameRenderFeatures();
   const gameVfx = createGameVfx({ dependencies: ${JSON.stringify(options.vfxDependencies ?? [])}, providers: gameFeatures.vfxProviders, providersForWorld: gameFeatures.vfxProvidersForWorld });
-  ${desktop ? 'const ' : ''}graphics = value(await constructRuntimeRendererHost(canvas, {
+  ${desktop ? 'const ' : ''}graphics = value(await createKernelCompatRenderer(canvas, {
     ${rhi}
     standardProfile: configured.standardProfile,
     assetBudgetBytes: configured.assetBudgetBytes,
@@ -171,9 +171,10 @@ const value = result => { if (!result.ok) throw result.error; return result.valu
     features: [gameVfx.feature, ...gameFeatures.features],
     ${!desktop && platform.cpuProfile ? 'profiler,' : ''}
     ui: { kind: 'sparse-strips', shaders: gpuShaders, paint: time => ui.paintGpu(time) },
-  }, {
-    ...forgeaxBundlerAdapter({ shaderManifestUrl: ${packageUrl} + 'shaders/manifest.json' }),
-    readShaderManifest: ${readShaderManifest},
+    bundler: {
+      ...forgeaxBundlerAdapter({ shaderManifestUrl: ${packageUrl} + 'shaders/manifest.json' }),
+      readShaderManifest: ${readShaderManifest},
+    },
   }));`,
     world: `const world = new World({ time: configured.time });
   if (plan.settings.simulation?.physics !== undefined)

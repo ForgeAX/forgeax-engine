@@ -9,10 +9,7 @@ import {
 } from '@forgeax/engine-vfx';
 import { cookParticleCodeProgram } from '@forgeax/engine-vfx-compiler';
 import { expect, it } from 'vitest';
-import {
-  MESH_GEOMETRY_MATERIAL_INSTANCE_VERTEX_BUFFERS,
-  particleMaterialInputVertexBuffers,
-} from '../../../render/src/assembly/webgpu-vertex-layouts';
+import { resolveCanonicalVertexLayouts } from '../../../render/src/kernel/feature-bridge-resources';
 import { runtimeEffectFixture } from '../../../vfx/src/__tests__/runtime-effect-fixture';
 import {
   gpuParticleRenderFeature,
@@ -280,9 +277,9 @@ it.each([
     if (resource?.kind !== 'buffer' || !(resource.data instanceof Float32Array))
       throw new Error('Missing vertex upload');
     const buffers = withInputs
-      ? particleMaterialInputVertexBuffers('mesh-geometry-material-input-instance', 1)
-      : MESH_GEOMETRY_MATERIAL_INSTANCE_VERTEX_BUFFERS;
-    const buffer = buffers?.[0];
+      ? resolveCanonicalVertexLayouts('mesh-geometry-material-input-instance', 1)
+      : resolveCanonicalVertexLayouts('mesh-geometry-material-instance');
+    const buffer = buffers[0];
     if (!buffer) throw new Error('Missing geometry layout');
     expect(resource.data.length).toBe(6 * 18);
     expect(buffer.arrayStride).toBe(18 * 4);
@@ -307,10 +304,10 @@ it.each([
         ]);
     }
     for (const lanes of [1, 2, 3, 4]) {
-      const locations =
-        particleMaterialInputVertexBuffers('mesh-geometry-material-input-instance', lanes)?.flatMap(
-          (b) => [...b.attributes].map((a) => a.shaderLocation),
-        ) ?? [];
+      const locations = resolveCanonicalVertexLayouts(
+        'mesh-geometry-material-input-instance',
+        lanes,
+      ).flatMap((b) => [...b.attributes].map((a) => a.shaderLocation));
       expect(locations.length).toBeGreaterThan(0);
       expect(new Set(locations).size).toBe(locations.length);
       expect(Math.max(...locations)).toBeLessThan(16);

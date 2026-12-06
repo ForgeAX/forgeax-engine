@@ -7260,7 +7260,7 @@ the feature-catalogue row; this contract does not restate them.
 
 | Fact | Behavior |
 |:--|:--|
-| Selection | A `standardTextureMask` projection bit (bit 31) on canonical pipelines: one variant, no extra batches. Sparse cooked roots without the override compare the declared u32 `material.displacementMode == 1u`; roots that do not declare it stay on the vertex path. |
+| Selection | A `standardTextureMask` projection bit (bit 31) on canonical pipelines: one variant, no extra batches. Sparse cooked roots without the override resolve parallax at cook time from their own `displacementMode` value (compile-time constant, keeping fragment `textureSampleBias` in uniform control flow on both direct and scene-indexed GPU lanes); roots that do not declare `displacementMode` stay on the vertex path. |
 | Derived layout projection | `STANDARD_DERIVED_LAYOUT_PROJECTIONS` (`@forgeax/engine-shader`) is the one table of split scalar-map pairs that host another author fact per mode; shared transmission and parallax both derive from it. In `parallax` mode the fragment height (the `displacementTexture` view and its sampler) binds at the `metallicTexture` pair (bindings 17/18). The canonical layout keeps all 16 fragment textures, the vertex displacement pair stays vertex-only, and there is no extra bind-group layout, so the physical budget tiers are unchanged. A sparse cooked root hosts the height only when it declares `normalTexture`, `displacementTexture`, `displacementMode` and `metallicTexture` (`standardParallaxSelectable`); otherwise parallax mode skips the vertex kernel and renders plain normal mapping. |
 | Transmission fallback | Below the dedicated transmission budget the shared-transmission projection owns the metallic pair, so parallax falls back to plain normal mapping. `materialSampledTextureBudget` reports `parallax: 'normal-mapping'`, and the material preview readiness facts carry a warning naming parallax, transmission and the selected tier. |
 | March | Tangent-space view ray in the `applyTBN` frame, metric UV-per-unit lengths from the screen Jacobian, object height scaled by `\|M^T n\|`. The slab `[min(bias, scale + bias), max(...)]` is entered from the face toward the camera; `clamp(reliefPixels, 4, 32)` linear steps plus 5 bisections, sampled with `textureSampleGrad`. |
@@ -11070,42 +11070,59 @@ struct Outputs {
 ```
 
 The application cooks and loads the material through the ordinary asset route.
-At renderer construction, `pipeline` accepts a `RenderPipeline` from
-`@forgeax/engine/render/authoring`. Its build callback declares resources and
-work in the existing renderer graph; it cannot submit or own a second frame loop.
-Omitting `pipeline` selects Standard. `standardProfile` continues to configure
-Standard policy and does not replace an explicitly supplied pipeline.
+Custom multi-target graph compositions use `KernelRenderPipeline` and
+`compileKernelRenderPipeline` from `@forgeax/engine/render-kernel`. Its `build`
+callback declares resources and passes in the kernel render graph and installs
+stage-ordered `KernelRenderFeature` hooks without owning a second frame loop.
 
 ```ts
 import {
-  addTypedScenePass, addTypedOutputTransformPass,
-  createRenderPipelineTarget, importRenderPipelineSurface,
-  type RenderPipeline,
-} from '@forgeax/engine/render/authoring';
+  compileKernelRenderPipeline,
+  createPipelineTargets,
+  ok,
+  type KernelRenderPipeline,
+  type ShaderProgramId,
+} from '@forgeax/engine/render-kernel';
 
-const pipeline: RenderPipeline = {
-  build({ graph, observationCaptureDomains }, topology) {
-    const targets = outputs.map(output => createRenderPipelineTarget(graph,
-      output.name, { format: output.format, size: 'surface' }).unwrap());
-    const depth = createRenderPipelineTarget(graph, 'depth', {
-      format: 'depth24plus-stencil8', size: 'surface',
-    }).unwrap();
-    const scene = addTypedScenePass(graph, {
-      name: 'mrt', color: targets[0]!, colorTargets: targets, depth,
-      selector: { LightMode: ['Forward'] },
-      colorClearValues: [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
+interface MrtFrame {
+  readonly outputShader: ShaderProgramId;
+}
+
+const pipeline: KernelRenderPipeline<MrtFrame> = {
+  name: 'mrt-custom-pipeline',
+  build(builder, features) {
+    const targets = outputs.map((output) =>
+      builder.createTexture(output.name, { format: output.format }).unwrap(),
+    );
+    const depth = builder
+      .createTexture('depth', { format: 'depth24plus-stencil8' })
+      .unwrap();
+    const scene = builder.addRasterPass('mrt', {
+      colorAttachments: targets.map((target) => ({
+        target,
+        loadOp: 'clear',
+        storeOp: 'store',
+        clearColor: [0, 0, 0, 0],
+      })),
+      depthAttachment: { target: depth, loadOp: 'clear', storeOp: 'store' },
+      encode: () => undefined,
     });
     if (!scene.ok) return scene;
-    // Additional passes use targets[1].view / targets[2].view with sampled-read.
+    // Additional passes sample targets[1] / targets[2] via `reads`.
     // Integer ID consumers use textureLoad with texture_2d<u32>.
-    const surface = importRenderPipelineSurface(graph, topology);
+    const surface = builder.importSurface('surface', { format: 'bgra8unorm' });
     if (!surface.ok) return surface;
-    // Forwarding the requested domains captures a final-display receipt here.
-    return addTypedOutputTransformPass(graph, targets[0]!, surface.value.storage,
-      { outputOnly: true, observationCaptureDomains });
+    const pipelineTargets = createPipelineTargets({
+      sceneColor: targets[0]!,
+      sceneDepth: depth,
+      outputTarget: surface.value,
+    });
+    const installed = builder.installFeatures('before-present', features, pipelineTargets);
+    if (!installed.ok) return installed;
+    return ok(undefined);
   },
 };
-// createRenderer(canvas, { pipeline }) installs this composition once.
+// compileKernelRenderPipeline(pipeline, features, { surfaceSize }) compiles this graph once.
 ```
 
 Attachments are matched by location and format, not by resource label. Keep all
@@ -11389,6 +11406,7 @@ Import `Materials` from `@forgeax/engine/render`. The consumer determines which 
 | --- | --- | --- |
 | `Materials.surface({ shadingModel, ... })` | Mesh material slot | Surface response, shading model and its parameters |
 | `Materials.decal({ roughness: 0.08 })` | `ProjectedDecal.material` | Writes only roughness. Color, normal and roughness can also use textures. |
+| `Materials.lightFunction({ module, parameters, values })` | `LightFunction.material` | A cooked Light Function shader module evaluated into the 2D Light Function Atlas to modulate direct light radiance |
 | `Materials.volume.cloud({ model, parameters })` | Cloud Pack cooker and `VolumetricCloudLayer.material` | A uniform participating medium or a programmable medium sample in meters |
 | `Materials.postProcess({ module })` | `Camera.postEffects` | A cooked fullscreen shader that samples the current color after tone mapping |
 

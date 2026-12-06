@@ -2,7 +2,7 @@ import { attachRecorder } from '@forgeax/engine-rhi-debug';
 import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { it } from 'vitest';
 import { commands } from 'vitest/browser';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import {
   SNAPSHOT_CANVAS,
   verifyFramebufferSnapshot,
@@ -17,7 +17,7 @@ async function host(publicationSource?: { source: string; epoch: number }) {
   document.body.append(canvas);
   const recorder = attachRecorder(webgpu).unwrap();
   const built = renderValue(
-    await constructRuntimeRendererHost(canvas, {
+    await createKernelCompatRenderer(canvas, {
       rhi: recorder.backend.rhi,
       ssrIdentity: gbufferReplayIdentity,
       surfaceAlphaMode: publicationSource === undefined ? 'opaque' : 'premultiplied',

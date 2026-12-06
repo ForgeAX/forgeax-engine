@@ -8,8 +8,8 @@ import {
 } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { cookMaterialAsset } from '../cook.js';
+import { lowerStandardContract } from '../lower-standard-contract.js';
 import { captureMaterialSourceSnapshot, createMaterialPackCooker } from '../pack-cooker.js';
-import { projectMaterial } from '../project.js';
 import { buildMaterialSourceCatalog } from '../source-catalog.js';
 import { DEFAULT_MATERIAL_VARIANT_CONTEXT } from '../variant-context.js';
 
@@ -203,27 +203,11 @@ describe('standard material cook integration', { timeout: 30_000 }, () => {
       else expect(source).not.toMatch(pattern);
     }
   }, 30_000);
-  it('uses one layer identity across compiler and renderer projections', () => {
-    const compilerPlan = deriveStandardLayerPlan(parameters, passes);
-    const material: MaterialAsset = {
-      kind: 'material',
-      staticSwitches: {
-        clearcoat: true,
-        anisotropy: true,
-        sheen: true,
-        iridescence: true,
-        diffuseTransmission: true,
-        transmission: true,
-        subsurfaceDiffusion: true,
-      },
-      parameters,
-      passes,
-    };
-    const projection = projectMaterial(material, { material: 'standard', mode: 'development' });
-    expect(projection.ok).toBe(true);
-    if (!projection.ok) return;
-    expect(projection.value.layerPlan).toEqual(compilerPlan);
-    expect(projection.value.layerPlan.identity).toContain('standard-layer-plan-v1:physical');
+  it('uses the shared Standard layer identity in the compiler contract', () => {
+    const rendererPlan = deriveStandardLayerPlan(parameters, passes);
+    const compilerPlan = lowerStandardContract(parameters, passes, 'standard').unwrap().layerPlan;
+    expect(compilerPlan).toEqual(rendererPlan);
+    expect(compilerPlan.identity).toContain('standard-layer-plan-v1:physical');
   });
 
   it('rejects a physical deferred pass before publication', () => {

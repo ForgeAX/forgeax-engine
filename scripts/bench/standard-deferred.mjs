@@ -160,29 +160,24 @@ const timingIntervals = options['gpu-timing']
   ? (await import(pathToFileURL(`${root}/packages/render/dist/internal.mjs`)))
       .summarizeGpuPassTimingIntervals
   : undefined;
-const { constructRuntimeRendererHost } = await import(
-  pathToFileURL(`${root}/packages/runtime/dist/renderer-host.mjs`)
+const { createKernelCompatRenderer } = await import(
+  pathToFileURL(`${root}/packages/runtime/dist/index.mjs`)
 );
 const constructionStart = performance.now();
 const host = value(
-  await constructRuntimeRendererHost(
-    canvas,
-    {
-      ...(profiler === undefined ? {} : { profiler }),
-      ...(timingIntervals === undefined ? {} : { gpuPassTiming: {} }),
-      ...(ssrIdentity === undefined ? {} : { ssrIdentity }),
-      standardProfile: {
-        ...DEFAULT_STANDARD_PROFILE,
-        renderPath: options.path,
-        ...(gbufferFormat === 'default' ? { gbufferFormat } : {}),
-        ...(options['projected-receiver']
-          ? { deferredDirectionalShadowReceiver: 'projected' }
-          : {}),
-        ambientOcclusion: { enabled: !plain, quality: 'medium' },
-      },
+  await createKernelCompatRenderer(canvas, {
+    ...(profiler === undefined ? {} : { profiler }),
+    ...(timingIntervals === undefined ? {} : { gpuPassTiming: {} }),
+    ...(ssrIdentity === undefined ? {} : { ssrIdentity }),
+    standardProfile: {
+      ...DEFAULT_STANDARD_PROFILE,
+      renderPath: options.path,
+      ...(gbufferFormat === 'default' ? { gbufferFormat } : {}),
+      ...(options['projected-receiver'] ? { deferredDirectionalShadowReceiver: 'projected' } : {}),
+      ambientOcclusion: { enabled: !plain, quality: 'medium' },
     },
-    { shaderManifestUrl },
-  ),
+    bundler: { shaderManifestUrl },
+  }),
 );
 const constructionMs = performance.now() - constructionStart;
 const { renderer, assets } = host;

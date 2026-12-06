@@ -240,7 +240,7 @@ async function generatedHost(
       initFn: () => Promise<unknown>;
     }) => Promise<unknown>,
     rhi: {},
-    constructRuntimeRendererHost: async (canvas: unknown) => {
+    createKernelCompatRenderer: async (canvas: unknown) => {
       rejectAt('graphics');
       usedCanvases.push(canvas);
       return {

@@ -10,7 +10,7 @@
       "@forgeax/engine-render/authoring": ["./src/authoring.ts"],
       "@forgeax/engine-render/internal": ["./src/internal.ts"],
       "@forgeax/engine-render/internal/temporal": ["./src/temporal/index.ts"],
-      "@forgeax/engine-render/internal/construct-renderer": ["./src/construct-renderer.ts"]
+      "@forgeax/engine-render/internal/host-contract": ["./src/host-contract.ts"]
     }
   },
   "include": ["src/**/*.ts", "src/**/*.json"],
@@ -27,7 +27,6 @@
     { "path": "../pack" },
     { "path": "../plugin" },
     { "path": "../profiler" },
-    { "path": "../render-graph" },
     { "path": "../rhi" },
     { "path": "../rhi-null" },
     { "path": "../rhi-webgpu" },

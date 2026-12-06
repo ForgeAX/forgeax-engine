@@ -17,9 +17,7 @@ export {
 } from './height-bounds.js';
 export {
   createTerrainLayerPlan,
-  TERRAIN_CHANNEL_TEXTURES,
   type TerrainMaterialChannels,
-  terrainMaterialChannels,
 } from './layer-plan.js';
 export { terrainLod, terrainVertexCoordinates } from './lod.js';
 export { terrainHeight, terrainHeightfield, terrainSampleHeight } from './query.js';

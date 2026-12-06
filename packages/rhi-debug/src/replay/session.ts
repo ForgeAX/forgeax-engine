@@ -26,7 +26,7 @@ import {
   type ReplayExecutionContext,
 } from './execute';
 import { bootstrapBlob } from './execute-support';
-import { replayThroughWork } from './prefix';
+import { isCommandClosureEvent, replayThroughWork } from './prefix';
 import {
   type ReadbackSubresource,
   type ReplayReadbackResult,
@@ -871,12 +871,6 @@ const MUTATING_KINDS = new Set<RhiCallEvent['kind']>([
   'writeBuffer',
   'writeTexture',
   'copyExternalImageToTexture',
-  'copyBufferToBuffer',
-  'copyBufferToTexture',
-  'copyTextureToBuffer',
-  'copyTextureToTexture',
-  'clearBuffer',
-  'resolveQuerySet',
   'destroyBuffer',
   'destroyTexture',
   'destroyQuerySet',
@@ -923,7 +917,8 @@ function collectRetainedBootstrap(tape: Tape, touched: ReadonlySet<string>): Set
 export function retainedReplayHandles(tape: Tape): ReadonlySet<string> {
   const touched = new Set<string>();
   for (const event of tape.events) {
-    if (MUTATING_KINDS.has(event.kind)) collectStrings(event, touched);
+    if (MUTATING_KINDS.has(event.kind) || isCommandClosureEvent(event))
+      collectStrings(event, touched);
   }
   const retained = collectRetainedBootstrap(tape, touched);
   for (const event of tape.events) {

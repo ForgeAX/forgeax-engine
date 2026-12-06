@@ -1,11 +1,16 @@
 import { ok, type Result } from '@forgeax/engine-types';
+import {
+  type RustBrepBranchPCurve,
+  type RustBrepIntersectionBranch,
+  type RustBrepLiftedPCurve,
+  rustBrepIntersectSurfaces,
+} from '@forgeax/modeling-kernel';
 import type { ModelingError } from '../errors';
-import { curvePoint, pcurveFor, pcurvePoint } from './curves';
-import { nurbsAnalyticSection, nurbsNurbsSection } from './intersect-nurbs-analytic';
-import { type IntersectionWindow, planeSection, type RawBranch } from './intersect-plane';
-import { quadricSection } from './intersect-quadric';
+import { checkSurface } from '../nurbs';
+import { curvePoint, pcurvePoint } from './curves';
+import { unwrapBrepDomain } from './ops';
 import type { SsiReason } from './ssi/types';
-import { frameDefect, surfaceDomain, surfaceInverse, surfacePoint } from './surfaces';
+import { frameDefect, surfaceDomain, surfaceInverse } from './surfaces';
 import { TOL_FLOOR } from './tolerance';
 import {
   type BrepDetailCode,
@@ -15,9 +20,13 @@ import {
   type PCurve,
   type Surface,
 } from './types';
-import { dist3, type P2, type P3 } from './vec';
+import type { P2, P3 } from './vec';
 
-export type { IntersectionWindow } from './intersect-plane';
+/** Bounding ball for unbounded analytic sections (such as plane-plane lines). */
+export interface IntersectionWindow {
+  readonly c: P3;
+  readonly r: number;
+}
 
 export interface IntersectOptions {
   readonly window?: IntersectionWindow;
@@ -66,21 +75,78 @@ export interface SurfaceIntersection {
   readonly partials: readonly IntersectionPartial[];
 }
 
+export const BOUND_SAFETY = 1.25;
+
+const LIFT_FALLBACK_SAMPLES = 512;
+const liftedTableCache = new WeakMap<object, RustBrepLiftedPCurve>();
+
 export function branchPCurvePoint(p: BranchPCurve, t: number): P2 {
   return p.kind === 'lifted' ? p.at(t) : pcurvePoint(p, t);
 }
 
-export const BOUND_SAFETY = 1.25;
-const BOUND_FLOOR = 1e-12;
-const LIFT_SAMPLES = 512;
-const CLOSED_SAMPLES = 256;
-const FITTED_SAMPLES = 2048;
-const PCURVE_SAMPLES = 33;
+function shiftPeriod(ref: number, x: number, period: number): number {
+  return period > 0 ? x + period * Math.round((ref - x) / period) : x;
+}
+
+function reconstructBranchPCurve(
+  bp: RustBrepBranchPCurve,
+  surface: Surface,
+  curve: Curve,
+): BranchPCurve {
+  if (bp.kind !== 'lifted') return bp as PCurve;
+  const last = bp.us.length - 1;
+  const liftedPc: BranchPCurve = {
+    kind: 'lifted',
+    at: (t: number): P2 => {
+      const i =
+        last <= 0 || bp.span === 0
+          ? 0
+          : Math.max(0, Math.min(last, Math.round(((t - bp.t0) / bp.span) * last)));
+      const inv = surfaceInverse(surface, curvePoint(curve, t));
+      return [
+        shiftPeriod(bp.us[i] as number, inv.u, bp.uPeriod),
+        shiftPeriod(bp.vs[i] as number, inv.v, bp.vPeriod),
+      ];
+    },
+  };
+  liftedTableCache.set(liftedPc, bp);
+  return liftedPc;
+}
+
+/** Convert a JS `BranchPCurve` back into a wire `RustBrepBranchPCurve` (reusing cached Rust tables). */
+export function toRustBranchPCurve(
+  bp: BranchPCurve,
+  surface: Surface,
+  t0: number,
+  t1: number,
+): RustBrepBranchPCurve {
+  if (bp.kind !== 'lifted') return bp;
+  const cached = liftedTableCache.get(bp);
+  if (cached !== undefined) return cached;
+  const dom = surfaceDomain(surface);
+  const span = t1 - t0;
+  const us: number[] = new Array(LIFT_FALLBACK_SAMPLES + 1);
+  const vs: number[] = new Array(LIFT_FALLBACK_SAMPLES + 1);
+  for (let i = 0; i <= LIFT_FALLBACK_SAMPLES; i++) {
+    const uv = bp.at(t0 + (span * i) / LIFT_FALLBACK_SAMPLES);
+    us[i] = uv[0];
+    vs[i] = uv[1];
+  }
+  return {
+    kind: 'lifted',
+    t0,
+    span,
+    uPeriod: dom.uPeriod,
+    vPeriod: dom.vPeriod,
+    us,
+    vs,
+  };
+}
 
 function surfaceError(s: unknown): string | undefined {
   const x = s as Surface | null;
   if (typeof x !== 'object' || x === null) return 'surface-not-object';
-  if (x.kind === 'nurbs') return undefined;
+  if (x.kind === 'nurbs') return checkSurface(x.surface).ok ? undefined : 'nurbs-surface';
   const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
   const defect = frameDefect(x.frame);
   if (defect !== undefined) return defect;
@@ -107,58 +173,14 @@ function surfaceError(s: unknown): string | undefined {
   }
 }
 
-function sampleDistance(curve: Curve, t0: number, t1: number, n: number, a: Surface, b: Surface) {
-  let worst = 0;
-  for (let i = 0; i <= n; i++) {
-    const p = curvePoint(curve, t0 + ((t1 - t0) * i) / n);
-    worst = Math.max(worst, surfaceInverse(a, p).dist, surfaceInverse(b, p).dist);
-  }
-  return worst;
-}
-
-function closedPCurve(s: Surface, raw: RawBranch, tol: number): PCurve | undefined {
-  const r = pcurveFor(s, raw.curve, raw.t0, raw.t1);
-  if (!r.ok) return undefined;
-  for (let i = 0; i < PCURVE_SAMPLES; i++) {
-    const t = raw.t0 + ((raw.t1 - raw.t0) * i) / (PCURVE_SAMPLES - 1);
-    const uv = pcurvePoint(r.value, t);
-    if (dist3(surfacePoint(s, uv[0], uv[1]), curvePoint(raw.curve, t)) > tol) return undefined;
-  }
-  return r.value;
-}
-
-/** The pcurve as a closure: the surface inverse of the curve point, unwrapped against a sample table. */
-function lifted(s: Surface, raw: RawBranch): BranchPCurve {
-  const dom = surfaceDomain(s);
-  const span = raw.t1 - raw.t0;
-  const us: number[] = [];
-  const vs: number[] = [];
-  const shift = (ref: number, x: number, period: number): number =>
-    period > 0 ? x + period * Math.round((ref - x) / period) : x;
-  for (let i = 0; i <= LIFT_SAMPLES; i++) {
-    const inv = surfaceInverse(s, curvePoint(raw.curve, raw.t0 + (span * i) / LIFT_SAMPLES));
-    us.push(i === 0 ? inv.u : shift(us[i - 1] as number, inv.u, dom.uPeriod));
-    vs.push(i === 0 ? inv.v : shift(vs[i - 1] as number, inv.v, dom.vPeriod));
-  }
-  return {
-    kind: 'lifted',
-    at: (t) => {
-      const i = Math.max(
-        0,
-        Math.min(LIFT_SAMPLES, Math.round(((t - raw.t0) / span) * LIFT_SAMPLES)),
-      );
-      const inv = surfaceInverse(s, curvePoint(raw.curve, t));
-      return [
-        shift(us[i] as number, inv.u, dom.uPeriod),
-        shift(vs[i] as number, inv.v, dom.vPeriod),
-      ];
-    },
-  };
-}
-
-function readOptions(options: IntersectOptions | undefined) {
+function readOptions(options: IntersectOptions | undefined): IntersectOptions | undefined {
   try {
-    return { window: options?.window, ids: options?.ids };
+    const bound = options?.window;
+    const ids = options?.ids;
+    const out: { -readonly [K in keyof IntersectOptions]?: IntersectOptions[K] } = {};
+    if (bound !== undefined) out.window = bound;
+    if (ids !== undefined) out.ids = ids;
+    return out;
   } catch {
     return undefined;
   }
@@ -177,21 +199,13 @@ function windowError(w: IntersectionWindow | undefined): boolean {
   );
 }
 
-/**
- * Intersection of two analytic surfaces in closed form where one exists. The plane against each
- * surface kind is supported (a plane-torus section must be perpendicular or parallel to the axis);
- * every other pair, and a tangent or coincident contact, returns a partial with its code and the
- * surface ids rather than guessing. An unbounded branch needs `options.window` and covers its ball.
- */
-export function intersectSurfaces(
+function validateInputs(
   a: Surface,
   b: Surface,
   tol: number,
-  options?: IntersectOptions,
-): Result<SurfaceIntersection, ModelingError> {
-  const read = readOptions(options);
-  if (read === undefined) return brepFail('brep-bad-argument', 'options are readable', {});
-  const ids: readonly [number, number] = read.ids ?? [0, 1];
+  read: { readonly window?: IntersectionWindow; readonly ids?: readonly [number, number] },
+): Result<void, ModelingError> {
+  const ids = read.ids ?? [0, 1];
   if (!Number.isFinite(tol) || tol < TOL_FLOOR) {
     return brepFail('brep-bad-argument', 'a finite tolerance >= 1e-9', { tol });
   }
@@ -205,72 +219,57 @@ export function intersectSurfaces(
   ) {
     return brepFail('brep-bad-argument', 'ids are two finite numbers', {});
   }
-  for (const [name, s] of [
-    ['a', a],
-    ['b', b],
-  ] as const) {
-    const why = surfaceError(s);
-    if (why !== undefined) {
-      return brepFail('brep-bad-argument', 'a valid analytic surface', {
-        surface: name,
-        reason: why,
-      });
-    }
-  }
-  const partial = (code: IntersectionPartialCode, gap: number | null, contact?: P3) =>
-    ({ code, surfaces: ids, gap, ...(contact === undefined ? {} : { contact }) }) as const;
-  if (a.kind === 'nurbs' && b.kind === 'nurbs') return nurbsNurbsSection(a, b, { tol, ids });
-  if (a.kind === 'nurbs' && b.kind !== 'nurbs')
-    return nurbsAnalyticSection(a, b, true, { region: read.window, tol, ids });
-  if (b.kind === 'nurbs' && a.kind !== 'nurbs')
-    return nurbsAnalyticSection(b, a, false, { region: read.window, tol, ids });
-  if (a.kind === 'nurbs' || b.kind === 'nurbs') {
-    return ok(deepFreeze({ branches: [], partials: [partial('brep-ssi-unsupported', null)] }));
-  }
-  const found =
-    a.kind !== 'plane' && b.kind !== 'plane'
-      ? quadricSection(a, b, tol, read.window)
-      : a.kind !== 'plane'
-        ? planeSection(b, a, tol, read.window)
-        : planeSection(a, b, tol, read.window);
-  if (!found.ok) return found;
-  const section = found.value;
-  if (section.unsupported === true) {
-    return ok(deepFreeze({ branches: [], partials: [partial('brep-ssi-unsupported', null)] }));
-  }
-  const branches: IntersectionBranch[] = [];
-  for (const raw of section.raws) {
-    const fitted = raw.curve.kind === 'nurbs';
-    const worst = sampleDistance(
-      raw.curve,
-      raw.t0,
-      raw.t1,
-      fitted ? FITTED_SAMPLES : CLOSED_SAMPLES,
-      a,
-      b,
-    );
-    const bound = Math.max(worst * BOUND_SAFETY, BOUND_FLOOR);
-    if (worst > tol) {
-      return brepFail('brep-tol-exceeded', 'a section within tolerance of both surfaces', {
-        curve: raw.curve.kind,
-        deviation: worst,
-        tol,
-      });
-    }
-    const trim = (s: Surface): BranchPCurve => closedPCurve(s, raw, tol) ?? lifted(s, raw);
-    branches.push({
-      curve: raw.curve,
-      t0: raw.t0,
-      t1: raw.t1,
-      closed: raw.closed,
-      onA: trim(a),
-      onB: trim(b),
-      receipt:
-        fitted || (section.offset ?? 0) > 0
-          ? { bound: Math.max(bound, section.offset ?? 0) }
-          : 'closed-form',
+  const errA = surfaceError(a);
+  if (errA !== undefined) {
+    return brepFail('brep-bad-argument', 'a valid analytic surface', {
+      surface: 'a',
+      reason: errA,
     });
   }
-  const partials = (section.touches ?? []).map((t) => partial(t.code, t.gap, t.contact));
-  return ok(deepFreeze({ branches, partials }));
+  const errB = surfaceError(b);
+  if (errB !== undefined) {
+    return brepFail('brep-bad-argument', 'a valid analytic surface', {
+      surface: 'b',
+      reason: errB,
+    });
+  }
+  return ok(undefined);
+}
+
+function hydrateBranch(
+  raw: RustBrepIntersectionBranch,
+  a: Surface,
+  b: Surface,
+): IntersectionBranch {
+  const curve = raw.curve as Curve;
+  return {
+    curve,
+    t0: raw.t0,
+    t1: raw.t1,
+    closed: raw.closed,
+    onA: reconstructBranchPCurve(raw.onA, a, curve),
+    onB: reconstructBranchPCurve(raw.onB, b, curve),
+    receipt: raw.receipt,
+  };
+}
+
+/**
+ * Intersection of two analytic or NURBS surfaces, delegated to the Rust/WASM kernel.
+ * Returns closed-form branches where available, marched cubic NURBS branches otherwise, and
+ * structured partials for tangent, coincident or unsupported pairs.
+ */
+export function intersectSurfaces(
+  a: Surface,
+  b: Surface,
+  tol: number,
+  options?: IntersectOptions,
+): Result<SurfaceIntersection, ModelingError> {
+  const read = readOptions(options);
+  if (read === undefined) return brepFail('brep-bad-argument', 'options are readable', {});
+  const checked = validateInputs(a, b, tol, read);
+  if (!checked.ok) return checked;
+  const res = unwrapBrepDomain(rustBrepIntersectSurfaces(a, b, tol, read));
+  if (!res.ok) return res;
+  const branches = res.value.branches.map((br) => hydrateBranch(br, a, b));
+  return ok(deepFreeze({ branches, partials: res.value.partials }));
 }

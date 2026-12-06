@@ -175,7 +175,7 @@ const mockCanvas = {
 // consumed directly (no Vite middleware). We import after the GPU shim is
 // installed so the engine sees navigator.gpu.
 const { World } = await import('@forgeax/engine-ecs');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { Camera, DirectionalLight, MeshFilter, MeshRenderer } = await import('@forgeax/engine-render');
 const { Name, Transform } = await import('@forgeax/engine-scene');
 
@@ -184,22 +184,22 @@ const { Name, Transform } = await import('@forgeax/engine-scene');
 // buildEngineShaderManifest helper (same composition path the plugin emits
 // at vite build time, charter P5 — the runtime no longer ships an inline
 // fallback shader so the manifest must carry both entries).
-const here = dirname(fileURLToPath(import.meta.url));
 const manifestArgument = process.argv.indexOf('--shader-manifest');
 if (manifestArgument >= 0 && !process.argv[manifestArgument + 1]) {
   throw new Error('--shader-manifest requires a publication file path');
 }
-const MANIFEST_PATH = manifestArgument < 0
-  ? resolve(here, '..', 'dist', 'shaders', 'manifest.json')
-  : resolve(process.argv[manifestArgument + 1]);
-const MANIFEST_URL = processShaderManifestUrl(MANIFEST_PATH);
+const MANIFEST_URL = manifestArgument < 0
+  ? undefined
+  : processShaderManifestUrl(resolve(process.argv[manifestArgument + 1]));
 
 let renderer;
 let assets;
 let renderDiagnostics;
 const rendererStartedAt = performance.now();
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+  const constructed = await createKernelCompatRenderer(mockCanvas, {
+    ...(manifestArgument >= 0 ? { bundler: { shaderManifestUrl: MANIFEST_URL } } : {}),
+  });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;

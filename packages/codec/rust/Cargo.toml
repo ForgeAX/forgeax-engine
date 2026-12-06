@@ -3,11 +3,20 @@ name = "forgeax-codec-native"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Zero-WASM native Basis Universal KTX2 transcoder for @forgeax/engine-codec (desktop & mobile)."
+description = "Native KTX2/Zstd/Draco/Meshopt decoding and optional H.264 video decoding for ForgeaX."
 
 [lib]
 name = "forgeax_codec_native"
 path = "src/lib.rs"
 
+[features]
+video = ["dep:mp4", "dep:openh264"]
+
+[dependencies]
+mp4 = { version = "0.14", optional = true }
+openh264 = { version = "0.9.10", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
 [build-dependencies]
-cc = "1.2"
+cc = { version = "1.2", features = ["parallel"] }

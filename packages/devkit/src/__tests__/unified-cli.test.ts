@@ -411,6 +411,7 @@ describe('unified CLI', () => {
       'engine',
       'help',
       'model',
+      'native',
       'preview',
       'profile',
       'project',

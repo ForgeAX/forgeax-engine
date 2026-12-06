@@ -1,4 +1,4 @@
-import { insertWaterSplinePoint, type WaterSplinePoint } from '@forgeax/engine/water';
+import type { WaterSplinePoint } from '@forgeax/engine/water';
 import { expect, it } from 'vitest';
 import {
   lakeShoreDistance,
@@ -7,6 +7,24 @@ import {
   WORLD_SPACING_M,
   watershedHeight,
 } from '../watershed';
+
+function sampleHermiteSegment(a: WaterSplinePoint, b: WaterSplinePoint, t: number) {
+  const positionM = ([0, 1, 2] as const).map(
+    (axis) =>
+      (2 * t ** 3 - 3 * t ** 2 + 1) * a.positionM[axis] +
+      (t ** 3 - 2 * t ** 2 + t) * a.leaveTangentM[axis] +
+      (-2 * t ** 3 + 3 * t ** 2) * b.positionM[axis] +
+      (t ** 3 - t ** 2) * b.arriveTangentM[axis],
+  ) as [number, number, number];
+  const tangentM = ([0, 1, 2] as const).map(
+    (axis) =>
+      (6 * t ** 2 - 6 * t) * a.positionM[axis] +
+      (3 * t ** 2 - 4 * t + 1) * a.leaveTangentM[axis] +
+      (-6 * t ** 2 + 6 * t) * b.positionM[axis] +
+      (3 * t ** 2 - 2 * t) * b.arriveTangentM[axis],
+  ) as [number, number, number];
+  return { positionM, tangentM, widthM: a.widthM * (1 - t) + b.widthM * t };
+}
 
 const points: WaterSplinePoint[] = RIVER_PATH.map((p, i) => {
   const before = RIVER_PATH[Math.max(0, i - 1)] ?? p;
@@ -69,11 +87,13 @@ function terrainRange(x: number, z: number, variant: number) {
 
 it.each([0, 1])('contains the curved descending river in Terrain variant %i', (variant) => {
   for (let segment = 0; segment < RIVER_PATH.length - 1; segment++) {
+    const start = points[segment];
+    const end = points[segment + 1];
+    if (!start || !end) throw new Error('Missing river control point');
     for (let step = 1; step <= 12; step++) {
-      const sample = insertWaterSplinePoint(points, segment + 1, step / 13).unwrap()[segment + 1];
-      if (!sample) throw new Error('Missing river sample');
+      const sample = sampleHermiteSegment(start, end, step / 13);
       const [x, y, z] = sample.positionM;
-      const tangent = sample.leaveTangentM;
+      const tangent = sample.tangentM;
       const length = Math.hypot(tangent[0], tangent[2]);
       expect(terrainRange(x, z, variant).max, `bed at ${segment}:${step}`).toBeLessThan(y - 0.3);
       // The terminal descent crosses the island shore and opens into the Ocean.

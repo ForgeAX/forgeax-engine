@@ -151,7 +151,7 @@ const MANIFEST_URL = URL.createObjectURL(
 process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
 
 const { createWorldContext, World } = await import('@forgeax/engine-ecs');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { renderComponentsPlugin, Skylight } = await import('@forgeax/engine-render');
 const { Camera, DirectionalLight, PointLight } = await import('@forgeax/engine-render');
 const { scenePlugin, Transform } = await import('@forgeax/engine-scene');
@@ -160,11 +160,7 @@ const { AssetGuid } = await import('@forgeax/engine-pack/guid');
 let renderer;
 let assets;
 try {
-  const constructed = await constructRuntimeRendererHost(
-    mockCanvas,
-    {},
-    { shaderManifestUrl: MANIFEST_URL },
-  );
+  const constructed = await createKernelCompatRenderer(mockCanvas, { bundler: { shaderManifestUrl: MANIFEST_URL } });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;

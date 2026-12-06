@@ -21,6 +21,7 @@ pub const CMD_DRAW_MESH: u16 = 0x13;
 pub const CMD_END_RENDER_PASS: u16 = 0x14;
 pub const CMD_SET_VIEWPORT: u16 = 0x15;
 pub const CMD_SET_SCISSOR: u16 = 0x16;
+pub const CMD_SET_STENCIL_REF: u16 = 0x17;
 pub const CMD_BEGIN_COMPUTE_PASS: u16 = 0x20;
 pub const CMD_DISPATCH: u16 = 0x21;
 pub const CMD_DISPATCH_INDIRECT: u16 = 0x22;
@@ -29,6 +30,7 @@ pub const CMD_COPY_TEXTURE: u16 = 0x30;
 pub const CMD_COPY_BUFFER: u16 = 0x31;
 pub const CMD_GENERATE_MIPS: u16 = 0x32;
 pub const CMD_REQUEST_READBACK: u16 = 0x33;
+pub const CMD_RASTER_NATIVE_UI: u16 = 0x34;
 pub const CMD_RHI_SET_PIPELINE: u16 = 0x40;
 pub const CMD_RHI_SET_BIND_GROUP: u16 = 0x41;
 pub const CMD_RHI_SET_VB: u16 = 0x42;
@@ -63,6 +65,8 @@ pub const PHYS_DRAW_FULLSCREEN: u16 = 0x95;
 pub const PHYS_DEF_BINDING_SET: u16 = 0x96;
 pub const PHYS_SET_VIEWPORT: u16 = 0x97;
 pub const PHYS_SET_SCISSOR: u16 = 0x98;
+pub const PHYS_SET_STENCIL_REF: u16 = 0x99;
+pub const PHYS_RASTER_NATIVE_UI: u16 = 0x9a;
 
 /// Handle bit flag distinguishing transient pool textures from persistent TextureIds in resolved stream.
 pub const TEMP_TEXTURE_TAG_BIT: u32 = 0x8000_0000;
@@ -396,7 +400,8 @@ pub(crate) fn plan_and_lower_frame(
                 }
                 pass_index += 1;
             }
-            CMD_GENERATE_MIPS | CMD_REQUEST_READBACK => {
+            CMD_RASTER_NATIVE_UI if word_len != 3 => return Err(PlanError::MalformedStream),
+            CMD_GENERATE_MIPS | CMD_REQUEST_READBACK | CMD_RASTER_NATIVE_UI => {
                 if word_len >= 2 {
                     let tex = input_cmds[cursor + 1];
                     if let Some(idx) = find_temp_idx(&temps, tex) {
@@ -497,12 +502,18 @@ pub(crate) fn plan_and_lower_frame(
                     let mip_layer = input_cmds[base + 1];
                     let load_store_ro = input_cmds[base + 2];
                     let load_op = load_store_ro & 0xFF;
-                    if load_op != 1 {
+                    let depth_read_only = ((load_store_ro >> 16) & 1) != 0;
+                    let has_stencil = ((load_store_ro >> 17) & 1) != 0;
+                    let stencil_load_op = (load_store_ro >> 18) & 1;
+                    let stencil_read_only = ((load_store_ro >> 20) & 1) != 0;
+                    if (!depth_read_only && load_op != 1)
+                        || (has_stencil && !stencil_read_only && stencil_load_op != 1)
+                    {
                         all_load = false;
                     }
                     resolved_sig.push(tex);
                     resolved_sig.push(mip_layer);
-                    resolved_sig.push(load_store_ro & 0x00FF_0000);
+                    resolved_sig.push(load_store_ro & 0x0013_0000);
                 }
 
                 let merged = if all_load {
@@ -671,6 +682,13 @@ pub(crate) fn plan_and_lower_frame(
                 out_phys_cmds.push(cmd_header(PHYS_SET_SCISSOR, 5));
                 out_phys_cmds.extend_from_slice(&input_cmds[cursor + 1..cursor + 5]);
             }
+            CMD_SET_STENCIL_REF => {
+                if word_len < 2 {
+                    return Err(PlanError::MalformedStream);
+                }
+                out_phys_cmds.push(cmd_header(PHYS_SET_STENCIL_REF, 2));
+                out_phys_cmds.push(input_cmds[cursor + 1]);
+            }
             CMD_BEGIN_COMPUTE_PASS => {
                 last_pass_sig = None;
                 stats.submitted_pass_count += 1;
@@ -707,6 +725,12 @@ pub(crate) fn plan_and_lower_frame(
                 last_pass_sig = None;
                 out_phys_cmds.push(cmd_header(PHYS_GENERATE_MIPS, 2));
                 out_phys_cmds.push(resolve_tex_handle(&temps, input_cmds[cursor + 1])?);
+            }
+            CMD_RASTER_NATIVE_UI => {
+                last_pass_sig = None;
+                out_phys_cmds.push(cmd_header(PHYS_RASTER_NATIVE_UI, 3));
+                out_phys_cmds.push(resolve_tex_handle(&temps, input_cmds[cursor + 1])?);
+                out_phys_cmds.push(input_cmds[cursor + 2]);
             }
             CMD_REQUEST_READBACK => {
                 last_pass_sig = None;

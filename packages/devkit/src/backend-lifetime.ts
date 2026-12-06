@@ -1,34 +1,32 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { sha256 } from '@forgeax/engine-types';
+import { acquirePollingLock, errnoCode, fileAgeMs, processAlive } from './file-lock.js';
 import { writeFileAtomic } from './filesystem-path.js';
+
+export { processAlive } from './file-lock.js';
 
 /** Process usage belongs beside the backend session, never in a project registry. */
 export function backendStateDirectory(root: string): string {
   return join(tmpdir(), 'forgeax-backend', sha256(resolve(root)));
 }
-/** Signal zero treats a process owned by another user as alive. */
-export function processAlive(pid: unknown): boolean {
-  if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (cause) {
-    return (cause as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
 
-const wait = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
 async function lock(base: string): Promise<() => Promise<void>> {
-  await mkdir(base, { recursive: true });
   const path = join(base, 'lock');
   const id = randomUUID();
-  for (;;) {
-    try {
-      await mkdir(path);
+  const release = await acquirePollingLock({
+    dir: base,
+    pollMs: 25,
+    tryAcquire: async () => {
+      try {
+        await mkdir(path);
+      } catch (error) {
+        if (errnoCode(error) === 'EEXIST') return undefined;
+        throw error;
+      }
       await writeFile(
         join(path, 'owner.tmp'),
         JSON.stringify({ pid: process.pid, identity: identity(process.pid), id }),
@@ -37,22 +35,21 @@ async function lock(base: string): Promise<() => Promise<void>> {
       return async () => {
         await rm(path, { recursive: true, force: true });
       };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    },
+    recoverStale: async () => {
       try {
         const owner = JSON.parse(await readFile(join(path, 'owner'), 'utf8'));
         if (!owner.identity || identity(owner.pid) !== owner.identity)
           await rm(path, { recursive: true, force: true });
       } catch (cause) {
-        if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause;
-        const metadata = await stat(path).catch(() => undefined);
+        if (errnoCode(cause) !== 'ENOENT') throw cause;
         // Recover a crash between mkdir and publishing its identity.
-        if (metadata && Date.now() - metadata.mtimeMs > 5000)
-          await rm(path, { recursive: true, force: true });
+        if ((await fileAgeMs(path, 0)) > 5000) await rm(path, { recursive: true, force: true });
       }
-      await wait(25);
-    }
-  }
+      return false;
+    },
+  });
+  return release as () => Promise<void>;
 }
 function identity(pid: number): string | undefined {
   if (!processAlive(pid)) return undefined;

@@ -406,8 +406,7 @@ void bootstrap(canvas);
 async function bootstrap(target: HTMLCanvasElement): Promise<void> {
   const appRes = await createApp(
     target,
-    {
-      features: [framebufferEffect, recoveryFeature],
+    { features: [framebufferEffect, recoveryFeature],
       ...(runtimeBinding === undefined ? {} : { assetRuntimeBinding: runtimeBinding }),
     },
     { ...forgeaxBundlerAdapter(), importTransport: createRuntimeAssetImportTransport(runtimeBinding) },

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "sourceSha256": "69936bf316eb01bfd161a3404ed999595288118b0606f6573a60eddf2ebc032b",
-  "wasmSha256": "98da031db47ab77085e32acee2e2431742cd8b3e8c1227a6d34cd220f0ce87dc",
-  "bytes": 8365898
+  "sourceSha256": "35581913bf0ae4e86aabe7047e4e49b7c6e8ebbbe468af9c8916a74d8f089db9",
+  "wasmSha256": "72f50d9a1893bb86d548b303540eca01cb0682f84c20c753f29d28b1a07a2af1",
+  "bytes": 9218805
 }

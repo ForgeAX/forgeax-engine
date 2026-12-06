@@ -1,8 +1,4 @@
-import {
-  ensureModelingKernelWasm,
-  getModelingKernelWasm,
-  type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
+import { align8, concatPackets, encodeUtf8String, reviveNumber, textDecoder } from './ffi-codec';
 import type {
   RustFfDomainOutcome,
   RustFfErrorPayload,
@@ -36,10 +32,8 @@ import {
   type RustNurbsSurface,
   type RustNurbsVec3,
 } from './nurbs';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
-
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
+import { invokeModelingRpc, prependU32 } from './protocol';
+import { type KernelResult, ok } from './result';
 
 // ---- Wire Constants (matched with packages/modeling-kernel-wasm/src/freeform_blend.rs) ----
 
@@ -332,17 +326,6 @@ interface EncodeFailure {
 
 type EncodeOutcome = { readonly ok: true; readonly bytes: Uint8Array } | EncodeFailure;
 
-function align8(n: number): number {
-  return (n + 7) & ~7;
-}
-
-function reviveNumber(_key: string, value: unknown): unknown {
-  if (value === 'Infinity') return Number.POSITIVE_INFINITY;
-  if (value === '-Infinity') return Number.NEGATIVE_INFINITY;
-  if (value === 'NaN') return Number.NaN;
-  return value;
-}
-
 function isNonNegU32Int(v: unknown): v is number {
   return typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 0xffff_ffff;
 }
@@ -351,40 +334,8 @@ function isPosU32Int(v: unknown): v is number {
   return typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 0xffff_ffff;
 }
 
-function requireFreeformBlendWasm(): KernelResult<ModelingKernelWasmExports> {
-  try {
-    ensureModelingKernelWasm();
-  } catch (cause) {
-    return err(new KernelError('kernel-capability-unavailable', 'backend', String(cause)));
-  }
-  const wasm = getModelingKernelWasm();
-  if (wasm === undefined) {
-    return err(
-      new KernelError(
-        'kernel-capability-unavailable',
-        'backend',
-        'Rust WASM modeling kernel is not initialized; call initModelingKernelWasmSync() first',
-      ),
-    );
-  }
-  return ok(wasm);
-}
-
-function stageBytes(wasm: ModelingKernelWasmExports, data: Uint8Array): number {
-  if (data.byteLength === 0) return 0;
-  const ptr = align8(wasm.mk_scratch_ensure(data.byteLength + 8));
-  new Uint8Array(wasm.memory.buffer, ptr, data.byteLength).set(data);
-  return ptr;
-}
-
-function readLastBlobBytes(wasm: ModelingKernelWasmExports): Uint8Array {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  return new Uint8Array(wasm.memory.buffer, ptr, len).slice();
-}
-
-function readLastBlobDomainError(wasm: ModelingKernelWasmExports): RustFfErrorPayload {
-  return JSON.parse(textDecoder.decode(readLastBlobBytes(wasm))) as RustFfErrorPayload;
+function decodeDomainError(bytes: Uint8Array): RustFfErrorPayload {
+  return JSON.parse(textDecoder.decode(bytes)) as RustFfErrorPayload;
 }
 
 function invalidArgOutcome<T = never>(
@@ -408,41 +359,14 @@ function encodeFail(expected: string, detail: Record<string, unknown> = {}): Enc
 }
 
 function invokeBlob<T>(
+  method: `rpc.ff_bl.${string}`,
   packet: Uint8Array,
-  call: (wasm: ModelingKernelWasmExports, ptr: number, len: number) => number,
   decode: (raw: Uint8Array) => T,
 ): KernelResult<RustFfDomainOutcome<T>> {
-  const loaded = requireFreeformBlendWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const ptr = stageBytes(wasm, packet);
-  const status = call(wasm, ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  return ok({ ok: true, value: decode(readLastBlobBytes(wasm)) });
-}
-
-function concatPackets(parts: readonly Uint8Array[]): Uint8Array {
-  let total = 0;
-  for (let i = 0; i < parts.length; i++) {
-    total += (parts[i] as Uint8Array).byteLength;
-  }
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (let i = 0; i < parts.length; i++) {
-    const part = parts[i] as Uint8Array;
-    out.set(part, off);
-    off += part.byteLength;
-  }
-  return out;
-}
-
-function encodeUtf8String(s: string): Uint8Array {
-  const bytes = textEncoder.encode(s);
-  const out = new Uint8Array(align8(4 + bytes.byteLength));
-  new DataView(out.buffer).setUint32(0, bytes.byteLength >>> 0, true);
-  out.set(bytes, 4);
-  return out;
+  const res = invokeModelingRpc(method, packet);
+  if (!res.ok) return res;
+  if (res.value.status === 1) return ok({ ok: false, error: decodeDomainError(res.value.bytes) });
+  return ok({ ok: true, value: decode(res.value.bytes) });
 }
 
 function encodeF64Array(values: readonly number[]): Uint8Array {
@@ -1078,11 +1002,7 @@ export function rustFfBlendSurfaces(
     encodeNurbsSurfacePacket(a),
     encodeNurbsSurfacePacket(b),
   ]);
-  return invokeBlob(
-    packet,
-    (wasm, ptr, len) => wasm.mk_ff_bl_blend_surfaces(ptr, len),
-    decodeBlendResult,
-  );
+  return invokeBlob('rpc.ff_bl.blend_surfaces', packet, decodeBlendResult);
 }
 
 function encodeResolveBlendsPayload(
@@ -1126,11 +1046,7 @@ export function rustFfResolveBlends(
 ): KernelResult<RustFfDomainOutcome<RustFfResolveBlendsResult>> {
   const encoded = encodeResolveBlendsPayload(patches, blends, corners);
   if (!encoded.ok) return invalidArgOutcome(encoded.expected, encoded.detail);
-  return invokeBlob(
-    encoded.bytes,
-    (wasm, ptr, len) => wasm.mk_ff_bl_resolve_blends(ptr, len),
-    decodeResolveBlendsOutput,
-  );
+  return invokeBlob('rpc.ff_bl.resolve_blends', encoded.bytes, decodeResolveBlendsOutput);
 }
 
 // ---- Layout Encoders --------------------------------------------------------
@@ -1611,14 +1527,10 @@ export function rustFfResolveLayout(
 ): KernelResult<RustFfDomainOutcome<RustFfResolvedLayout>> {
   const encoded = encodeLayoutSpec(spec);
   if (!encoded.ok) return invalidArgOutcome(encoded.expected, encoded.detail);
-  return invokeBlob(
-    encoded.bytes,
-    (wasm, ptr, len) => wasm.mk_ff_bl_layout_op(LAYOUT_OP_RESOLVE, ptr, len),
-    (blob) => {
-      const parsed = JSON.parse(textDecoder.decode(blob), reviveNumber) as ResolvedLayoutJson;
-      return { name: parsed.name, spec, edges: parsed.edges };
-    },
-  );
+  return invokeBlob('rpc.ff_bl.layout_op', prependU32(LAYOUT_OP_RESOLVE, encoded.bytes), (blob) => {
+    const parsed = JSON.parse(textDecoder.decode(blob), reviveNumber) as ResolvedLayoutJson;
+    return { name: parsed.name, spec, edges: parsed.edges };
+  });
 }
 
 interface BuildLayoutFitJson {
@@ -1663,8 +1575,8 @@ export function rustFfBuildLayout(
   const encoded = encodeResolvedLayout(layout);
   if (!encoded.ok) return invalidArgOutcome(encoded.expected, encoded.detail);
   return invokeBlob(
-    encoded.bytes,
-    (wasm, ptr, len) => wasm.mk_ff_bl_layout_op(LAYOUT_OP_BUILD, ptr, len),
+    'rpc.ff_bl.layout_op',
+    prependU32(LAYOUT_OP_BUILD, encoded.bytes),
     decodeBuildLayoutOutput,
   );
 }
@@ -1690,8 +1602,8 @@ export function rustFfLayoutPatches(
   const parts: Uint8Array[] = [hdr, layoutEnc.bytes];
   appendNamedSurfaceMap(parts, built);
   return invokeBlob(
-    concatPackets(parts),
-    (wasm, ptr, len) => wasm.mk_ff_bl_layout_op(LAYOUT_OP_PATCHES, ptr, len),
+    'rpc.ff_bl.layout_op',
+    prependU32(LAYOUT_OP_PATCHES, concatPackets(parts)),
     decodeLayoutPatchesOutput,
   );
 }
@@ -1822,8 +1734,8 @@ export function rustFfCheckLayout(
   const encoded = encodeCheckLayoutPayload(layout, lines, options, state);
   if (!encoded.ok) return invalidArgOutcome(encoded.expected, encoded.detail);
   return invokeBlob(
-    encoded.bytes,
-    (wasm, ptr, len) => wasm.mk_ff_bl_layout_op(LAYOUT_OP_CHECK, ptr, len),
+    'rpc.ff_bl.layout_op',
+    prependU32(LAYOUT_OP_CHECK, encoded.bytes),
     (blob) => JSON.parse(textDecoder.decode(blob), reviveNumber) as RustFfLayoutReport,
   );
 }

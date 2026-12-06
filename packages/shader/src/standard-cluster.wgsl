@@ -17,10 +17,11 @@
 #import forgeax_pbr::brdf::{DirectLobes, directLobesRadiance, scaleDirectLobes, prepareDirectSpecularView, DirectSpecularView, directLightingAlpha}
 
 #import forgeax_pbr::lighting_attenuation::{decodeSpotDecay}
-#import forgeax_pbr::lighting_punctual::{DirectSurface, evalDirectionalSlotLobes, evalPointLobes, evalPointFlat, evalSpotLobes, evalSpotFlat, evalSpotShadowedLobes, punctualRangeReaches, spotConeReaches, spotDefaultShadowParams}
+#import forgeax_pbr::lighting_punctual::{DirectSurface, evalDirectionalSlotLobes, evalPointLobes, evalPointFlat, evalSpotLobes, evalSpotFlat, evalSpotShadowedLobes, punctualRangeReaches, punctualSurfaceHemisphereReaches, spotConeReaches, spotDefaultShadowParams}
 #import forgeax_pbr::lighting_spot_modifiers::{spotModifierFactors}
 #import forgeax_pbr::lighting_ies_profile::{iesProfileFactor}
-#import forgeax_pbr::lighting_rect_area::{evalRectAreaLtcLobes}
+#import forgeax_pbr::lighting_light_function::{evaluateLightFunctionAtlas}
+#import forgeax_pbr::lighting_rect_area::{evalRectAreaLtcLobes, rectAreaReaches}
 #ifdef PROJECTOR_AVAILABLE
 #import forgeax_pbr::lighting_spot_projector::{sampleStandardSpotProjector}
 #endif
@@ -166,12 +167,15 @@ fn evaluate_cluster_light(
       && !punctualRangeReaches(light.position.xyz, world_pos, light.position.w)) {
     return DirectLobes(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
   }
+  let lf_index = (light.metadata.x >> 16u) & 0xffffu;
   if (kind == KIND_POINT) {
-#ifdef LEAN_LIGHTING
-    // LEAN_LIGHTING frames carry no IES slice: the factor is the identity.
-    let radiance = light.colorTimesIntensity.xyz;
-#else
-    let radiance = light.colorTimesIntensity.xyz * iesProfileFactor(
+    if (!flat_2d && !punctualSurfaceHemisphereReaches(light.position.xyz - world_pos, light.source, surface)) {
+      return DirectLobes(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+    }
+    let lf_factor = evaluateLightFunctionAtlas(world_pos, lf_index);
+    var radiance = light.colorTimesIntensity.xyz * lf_factor;
+#ifndef LEAN_LIGHTING
+    radiance *= iesProfileFactor(
       light.position.xyz, light.auxiliary.xyz, light.direction.xyz, world_pos, light.metadata.z,
     );
     if (flat_2d) {
@@ -182,6 +186,9 @@ fn evaluate_cluster_light(
       return DirectLobes(flat, flat, vec3<f32>(0.0));
     }
 #endif
+    if (all(radiance <= vec3<f32>(0.0))) {
+      return DirectLobes(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+    }
 #ifndef FORWARD_SCREEN_SHADOW_RECEIVER
 #ifdef POINT_SHADOW_AVAILABLE
     let layer = bitcast<i32>(light.metadata.y);
@@ -207,30 +214,38 @@ fn evaluate_cluster_light(
     );
   }
   if (kind == KIND_SPOT) {
-#ifndef LEAN_LIGHTING
-    if (flat_2d) {
-      let flat = evalSpotFlat(
-        light.position.xyz, light.direction.xyz, light.colorTimesIntensity.xyz,
-        light.colorTimesIntensity.w, light.direction.w, light.position.w, decodeSpotDecay(light.channels.y),
-        world_pos, surface.baseColor,
-      );
-      return DirectLobes(flat, flat, vec3<f32>(0.0));
-    }
-#endif
     if (!spotConeReaches(
       light.position.xyz, light.direction.xyz,
       light.colorTimesIntensity.w, light.direction.w, world_pos,
     )) {
       return DirectLobes(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
     }
+#ifndef LEAN_LIGHTING
+    if (flat_2d) {
+      let flat = evalSpotFlat(
+        light.position.xyz, light.direction.xyz,
+        light.colorTimesIntensity.xyz * evaluateLightFunctionAtlas(world_pos, lf_index),
+        light.colorTimesIntensity.w, light.direction.w, light.position.w, decodeSpotDecay(light.channels.y),
+        world_pos, surface.baseColor,
+      );
+      return DirectLobes(flat, flat, vec3<f32>(0.0));
+    }
+#endif
+    if (!punctualSurfaceHemisphereReaches(light.position.xyz - world_pos, light.source, surface)) {
+      return DirectLobes(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+    }
 #ifdef LEAN_LIGHTING
     // LEAN_LIGHTING frames carry no IES, Cookie or projector spot: every
     // modifier is the identity and the shadow lane is a plain tile or -1.
+    let spot_radiance = light.colorTimesIntensity.xyz * evaluateLightFunctionAtlas(world_pos, lf_index);
+    if (all(spot_radiance <= vec3<f32>(0.0))) {
+      return DirectLobes(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+    }
 #ifndef FORWARD_SCREEN_SHADOW_RECEIVER
     let tile = bitcast<i32>(light.metadata.y);
     if (receive_shadows && tile >= 0 && tile < 4) {
       return evalSpotShadowedLobes(
-        light.position.xyz, light.direction.xyz, light.colorTimesIntensity.xyz,
+        light.position.xyz, light.direction.xyz, spot_radiance,
         light.colorTimesIntensity.w, light.direction.w, light.position.w, decodeSpotDecay(light.channels.y), light.source,
         world_pos, surface, view.spotLightViewProj[tile], tile, light.auxiliary.x, light.auxiliary.y,
 #ifdef POINT_SHADOW_AVAILABLE
@@ -246,7 +261,7 @@ fn evaluate_cluster_light(
     }
 #endif
     return evalSpotLobes(
-      light.position.xyz, light.direction.xyz, light.colorTimesIntensity.xyz,
+      light.position.xyz, light.direction.xyz, spot_radiance,
       light.colorTimesIntensity.w, light.direction.w, light.position.w, decodeSpotDecay(light.channels.y), light.source,
       world_pos, surface,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
@@ -262,7 +277,14 @@ fn evaluate_cluster_light(
       light.auxiliary.w,
       light.metadata,
     );
-    let modifier = vec3<f32>(modifierFactors.x) * modifierFactors.yzw;
+    let baseModifier = vec3<f32>(modifierFactors.x) * modifierFactors.yzw;
+    if (all(baseModifier <= vec3<f32>(0.0))) {
+      return DirectLobes(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+    }
+    let modifier = baseModifier * evaluateLightFunctionAtlas(world_pos, lf_index);
+    if (all(modifier <= vec3<f32>(0.0))) {
+      return DirectLobes(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+    }
     let encoded_tile = bitcast<i32>(light.metadata.y);
     // The optional projector marker shares the non-negative shadow identity
     // lane. The direct-light packer keeps the lower tile bits intact.
@@ -320,9 +342,23 @@ fn evaluate_cluster_light(
   // LEAN_LIGHTING frames carry neither rect-area nor additional directional
   // slots; their decode is absent from that variant.
   if (kind == KIND_RECT_AREA) {
+    if (!rectAreaReaches(
+      light.position.xyz,
+      light.auxiliary.xyz,
+      light.direction.xyz,
+      light.colorTimesIntensity.w,
+      light.direction.w,
+      light.position.w,
+      world_pos,
+    )) {
+      return DirectLobes(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+    }
     let radiance = light.colorTimesIntensity.xyz * iesProfileFactor(
       light.position.xyz, light.auxiliary.xyz, light.direction.xyz, world_pos, light.metadata.z,
-    );
+    ) * evaluateLightFunctionAtlas(world_pos, lf_index);
+    if (all(radiance <= vec3<f32>(0.0))) {
+      return DirectLobes(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+    }
     return evalRectAreaLtcLobes(
       light.position.xyz,
       radiance,
@@ -343,12 +379,19 @@ fn evaluate_cluster_light(
     );
   }
   if (kind == KIND_DIRECTIONAL) {
+    if (!flat_2d && !punctualSurfaceHemisphereReaches(-light.direction.xyz, vec4<f32>(0.0), surface)) {
+      return DirectLobes(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+    }
+    let radiance = light.colorTimesIntensity.xyz * evaluateLightFunctionAtlas(world_pos, lf_index);
     if (flat_2d) {
-      let flat = surface.baseColor * light.colorTimesIntensity.xyz;
+      let flat = surface.baseColor * radiance;
       return DirectLobes(flat, flat, vec3<f32>(0.0));
     }
+    if (all(radiance <= vec3<f32>(0.0))) {
+      return DirectLobes(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+    }
     return evalDirectionalSlotLobes(
-      light.direction.xyz, light.colorTimesIntensity.xyz, surface,
+      light.direction.xyz, radiance, surface,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
       directDfgLut, directDfgSampler,
 #endif
@@ -392,10 +435,9 @@ fn evaluateStandardClusterLobes(
   // Binned point/spot/rect lights occupy slots [0, N); additional
   // DirectionalLights follow in [N, N + D) and are looped outside the grid.
   let binned_count = cluster_uniform.grid.w;
-#ifdef LEAN_LIGHTING
-  let directional_count = 0u;
-#else
-  let directional_count = cluster_uniform.cluster_layout.w;
+  var directional_count = 0u;
+#ifndef LEAN_LIGHTING
+  directional_count = cluster_uniform.cluster_layout.w;
 #endif
   if (binned_count == 0u && directional_count == 0u) {
     return DirectLobes(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
@@ -424,14 +466,16 @@ fn evaluateStandardClusterLobes(
   let cluster_idx = ndc_position_to_cluster(fragment_ndc, view_z, gx, gy, gz, near, far, log_far);
   let cluster_linear = cluster_idx.z * gy * gx + cluster_idx.y * gx + cluster_idx.x;
   let grid_offset = cluster_linear * cluster_uniform.cluster_layout.x;
+  var list_offset = 0u;
+  var list_count = 0u;
 #ifdef STORAGE_BUFFER_AVAILABLE
-  let list_offset = cluster_grid[grid_offset];
-  let list_count = select(
+  list_offset = cluster_grid[grid_offset];
+  list_count = select(
     0u, cluster_grid[grid_offset + cluster_uniform.cluster_layout.y], binned_count != 0u,
   );
 #else
-  let list_offset = load_cluster_word(cluster_uniform.texture.y + grid_offset);
-  let list_count = select(0u, load_cluster_word(
+  list_offset = load_cluster_word(cluster_uniform.texture.y + grid_offset);
+  list_count = select(0u, load_cluster_word(
     cluster_uniform.texture.y + grid_offset + cluster_uniform.cluster_layout.y,
   ), binned_count != 0u);
   let list_word_offset = cluster_uniform.texture.z;
@@ -457,10 +501,11 @@ fn evaluateStandardClusterLobes(
     normal, view_dir, base_color, metallic, alpha_sq, f0, transmission, ms, useDirectDfgLut,
   );
   for (var i = 0u; i < list_count; i = i + 1u) {
+    var light: DirectLightSlot;
 #ifdef STORAGE_BUFFER_AVAILABLE
-    let light = light_data[light_index_list[list_offset + i]];
+    light = light_data[light_index_list[list_offset + i]];
 #else
-    let light = load_cluster_light(load_cluster_word(list_word_offset + list_offset + i));
+    light = load_cluster_light(load_cluster_word(list_word_offset + list_offset + i));
 #endif
     if (!lightingChannelsMatch(select(light.channels.x, light.channels.z, projected_channels), receiver_channels)) { continue; }
     var contribution = evaluate_cluster_light(
@@ -481,10 +526,11 @@ fn evaluateStandardClusterLobes(
   }
 #ifndef LEAN_LIGHTING
   for (var d = 0u; d < directional_count; d = d + 1u) {
+    var light: DirectLightSlot;
 #ifdef STORAGE_BUFFER_AVAILABLE
-    let light = light_data[binned_count + d];
+    light = light_data[binned_count + d];
 #else
-    let light = load_cluster_light(binned_count + d);
+    light = load_cluster_light(binned_count + d);
 #endif
     if (!lightingChannelsMatch(select(light.channels.x, light.channels.z, projected_channels), receiver_channels)) { continue; }
     let contribution = evaluate_cluster_light(

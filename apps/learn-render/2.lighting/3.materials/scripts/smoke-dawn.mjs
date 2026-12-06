@@ -141,7 +141,7 @@ const mockCanvas = {
 const { World } = await import('@forgeax/engine-ecs');
 const { Camera, Materials, MeshRenderer } = await import('@forgeax/engine-render');
 const { PointLight } = await import('@forgeax/engine-render');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { MeshFilter } = await import('@forgeax/engine-render');
 const { Transform } = await import('@forgeax/engine-scene');
 
@@ -150,25 +150,19 @@ const { buildEngineShaderTemplateManifest } = await import(
   '@forgeax/engine-vite-plugin-shader'
 );
 const ENGINE_MANIFEST = await buildEngineShaderTemplateManifest();
-const MANIFEST_URL = URL.createObjectURL(new Blob([JSON.stringify(ENGINE_MANIFEST)], { type: 'application/json' }));
-process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
 
 // --- 4. Create renderer and scene ---
 
 let renderer;
 let assets;
 try {
-  const constructed = await constructRuntimeRendererHost(
-    mockCanvas,
-    {},
-    { shaderManifestUrl: MANIFEST_URL },
-  );
+  const constructed = await createKernelCompatRenderer(mockCanvas);
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;
 } catch (err) {
   console.error(
-    `[smoke] FAIL - constructRuntimeRendererHost failed: ${err instanceof Error ? err.message : String(err)}`,
+    `[smoke] FAIL - createKernelCompatRenderer failed: ${err instanceof Error ? err.message : String(err)}`,
   );
   process.exit(1);
 } finally {

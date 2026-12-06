@@ -196,6 +196,10 @@ impl BaseDocument {
     /// enclosing stacking context are replayed from `Node::sc_contribution_cache`.
     pub(crate) fn build_paint_tree(&mut self, root_id: NodeId) {
         self.build_paint_tree_impl(root_id, None);
+        for index in 0..self.modal_dialogs().len() {
+            let id = self.modal_dialogs()[index];
+            self.build_paint_tree_impl(id, None);
+        }
     }
 
     /// `stacking_context` is the entry list of the nearest ancestor stacking
@@ -264,8 +268,9 @@ impl BaseDocument {
             // cannot cross an intervening stacking context. Derive that owner
             // from the existing layout ancestry, without changing positioning.
             let owned_here = |doc: &Self, child_id: NodeId| -> bool {
-                doc.paint_parent(child_id)
-                    .is_none_or(|parent| parent == node_id)
+                !doc.nodes[child_id].is_modal_dialog()
+                    && doc.paint_parent(child_id)
+                        .is_none_or(|parent| parent == node_id)
             };
             // Boxes painted by this node from further down the tree, keyed by
             // the index of the layout child they descend from: they are visited

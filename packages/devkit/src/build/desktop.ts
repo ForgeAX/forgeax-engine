@@ -11,10 +11,10 @@ import {
   nativeConfigurationControlSource,
 } from '../host/engine-configuration.js';
 import { gameProjectionSource } from '../host/game-projection-source.js';
-import { hostStartupDocument, hostStartupScript } from '../host/startup-source.js';
+import { hostStartupScript, nativeStartupDocument } from '../host/startup-source.js';
 import type { DevKitAppOptions } from '../plugin-build.js';
 import type { BuildOptions, ProjectFacts } from '../types.js';
-import { desktopAddon, desktopRenderKernelAddon } from './desktop-addon.js';
+import { desktopAddon } from './desktop-addon.js';
 import { preflightDesktopStartup } from './desktop-configuration.js';
 import { staticPackTaskUrlSpecifier } from './execution-workers.js';
 import {
@@ -116,25 +116,6 @@ export async function emitDesktopAudioPayload(
   );
 }
 
-export type DesktopRendererChoice = 'native-kernel' | 'rhi-wgpu-native';
-
-/**
- * Selects the desktop renderer backend:
- * - Explicit option (`destination.desktopRenderer`) takes precedence.
- * - Next, `FORGEAX_DESKTOP_RENDERER` environment variable (`'native-kernel' | 'rhi-wgpu-native'`).
- * - Default: `'native-kernel'` when the target's `@forgeax/engine-render-kernel` native `.node`
- *   addon is available, falling back cleanly to `'rhi-wgpu-native'` otherwise.
- */
-export function resolveDesktopRendererChoice(
-  requested: DesktopRendererChoice | undefined,
-  envValue: string | undefined,
-  nativeKernelAvailable: boolean,
-): DesktopRendererChoice {
-  if (requested === 'native-kernel' || requested === 'rhi-wgpu-native') return requested;
-  if (envValue === 'native-kernel' || envValue === 'rhi-wgpu-native') return envValue;
-  return nativeKernelAvailable ? 'native-kernel' : 'rhi-wgpu-native';
-}
-
 export async function prepareDesktopBuild(
   facts: ProjectFacts,
   generated: string,
@@ -144,7 +125,6 @@ export async function prepareDesktopBuild(
     readonly authoredPacks: readonly AuthoredRuntimePack[];
     readonly platform?: BuildOptions['platform'];
     readonly arch?: BuildOptions['arch'];
-    readonly desktopRenderer?: DesktopRendererChoice;
   },
 ): Promise<{ readonly plugin: Plugin; readonly entry: string; readonly adapter: string }> {
   const dimensions = nativeGamePhysicsDimensions(inventory, facts.roots.engine);
@@ -157,23 +137,7 @@ export async function prepareDesktopBuild(
   const definition = engineConfigurationForAppOptions(options, 'browser');
   const preflight = preflightDesktopStartup(definition, platform);
   if (!preflight.ok) throw preflight.error;
-  const explicitNativeKernel =
-    destination.desktopRenderer === 'native-kernel' ||
-    (destination.desktopRenderer === undefined &&
-      process.env.FORGEAX_DESKTOP_RENDERER === 'native-kernel');
-  const kernelAddon = await desktopRenderKernelAddon(platform, arch, {
-    required: explicitNativeKernel,
-  });
-  const selectedRenderer = resolveDesktopRendererChoice(
-    destination.desktopRenderer,
-    process.env.FORGEAX_DESKTOP_RENDERER,
-    kernelAddon !== undefined,
-  );
-  const useNativeKernel = selectedRenderer === 'native-kernel';
-  const addon = useNativeKernel ? undefined : await desktopAddon(platform, arch);
-  const nativeFile = useNativeKernel
-    ? (kernelAddon as NonNullable<typeof kernelAddon>).fileName
-    : (addon as Awaited<ReturnType<typeof desktopAddon>>).fileName;
+  const addon = await desktopAddon(platform, arch);
   const adapter = existsSync(runtime)
     ? runtime
     : fileURLToPath(new URL('./desktop-platform.ts', import.meta.url));
@@ -182,7 +146,7 @@ export async function prepareDesktopBuild(
   await Promise.all([
     writeFile(
       entry,
-      desktopSource(facts, adapter, options, definition, nativeFile, taskWorker, useNativeKernel),
+      desktopSource(facts, adapter, options, definition, addon.fileName, taskWorker),
     ),
     writeFile(
       taskWorker,
@@ -212,24 +176,14 @@ serveTaskWorker(parentPort, runtimePackTaskKinds);
       name: 'forgeax:desktop-player',
       enforce: 'pre',
       resolveId(id) {
-        if (id === '@forgeax/engine-rhi-wgpu-native' && addon !== undefined) return addon.module;
-        if (id === '@forgeax/engine-render-kernel/native' && kernelAddon !== undefined)
-          return kernelAddon.module;
-        return null;
+        return id === '@forgeax/engine-rhi-wgpu-native' ? addon.module : null;
       },
       async buildStart() {
-        if (addon !== undefined)
-          this.emitFile({
-            type: 'asset',
-            fileName: `native/${addon.fileName}`,
-            source: await addon.read(),
-          });
-        if (kernelAddon !== undefined)
-          this.emitFile({
-            type: 'asset',
-            fileName: `native/${kernelAddon.fileName}`,
-            source: await kernelAddon.read(),
-          });
+        this.emitFile({
+          type: 'asset',
+          fileName: `native/${addon.fileName}`,
+          source: await addon.read(),
+        });
         await emitDesktopAudioPayload(platform, arch, (fileName, source) => {
           this.emitFile({ type: 'asset', fileName, source });
         });
@@ -267,28 +221,17 @@ function desktopSource(
   definition: EngineConfigurationDefinition,
   nativeFile: string,
   taskWorker: string,
-  useNativeKernel = false,
 ): string {
   const assembly = nativeHostSource(options, { target: 'desktop' });
-  const rhiImport = useNativeKernel
-    ? ''
-    : "import { createNativeWindow, installNavigatorGpu } from '@forgeax/engine-rhi-wgpu-native';\n";
-  const windowBootstrap = useNativeKernel
-    ? `const nativeHost = value(createNativeKernelDesktopHost({
-    window: { width: 1280, height: 720, title: ${JSON.stringify(facts.name)} },
-    addonPath: fileURLToPath(new URL(${JSON.stringify(`native/${nativeFile}`)}, base)),
-    headless: false,
-  }));
-  const window = { ...nativeHost.window, canvas: nativeHost.canvas, gamepads: () => ok(null) };
-  releases.push(() => value(window.close()));`
-    : `const window = value(createNativeWindow({ width: 1280, height: 720, title: ${JSON.stringify(facts.name)},
+  const desktopWidth = options.desktop?.width ?? 1280;
+  const desktopHeight = options.desktop?.height ?? 720;
+  const desktopFullscreen = options.desktop?.fullscreen === true;
+  const desktopPresentMode = options.desktop?.presentMode;
+  const windowBootstrap = `const window = value(createNativeWindow({ width: ${desktopWidth}, height: ${desktopHeight}, title: ${JSON.stringify(facts.name)},${desktopFullscreen ? ' fullscreen: true,' : ''}${desktopPresentMode === undefined ? '' : ` presentMode: ${JSON.stringify(desktopPresentMode)},`}
     addonPath: fileURLToPath(new URL(${JSON.stringify(`native/${nativeFile}`)}, base)),
   }));
   releases.push(() => value(window.close()));
   value(installNavigatorGpu(window.gpu));`;
-  const graphicsBootstrap = useNativeKernel
-    ? `const graphics = { renderer: nativeHost.renderer, assets: nativeHost.assets, initialization: nativeHost.initialization };`
-    : assembly.graphics;
   return `import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -298,7 +241,8 @@ import { fileURLToPath } from 'node:url';
 import { audioPlugin } from '@forgeax/engine/audio';
 import { WebAudioEngine, webAudioPlugin } from '@forgeax/engine/audio-webaudio';
 import { decodeDocumentText } from '@forgeax/engine/codec';
-${rhiImport}import { createDesktopFileStore, createDesktopGameSaves, createDesktopInput, createDesktopPackageFetcher, createDesktopPlatform, createDesktopPreferenceStorage, createDesktopRuntimePackCache, createDesktopRuntimePackTasks, createNativeKernelDesktopHost, desktopDeviceFacts, desktopPackageUrl, validateDesktopStartup } from ${JSON.stringify(adapter)};
+import { createNativeWindow, installNavigatorGpu } from '@forgeax/engine-rhi-wgpu-native';
+import { createDesktopCaseCapture, createDesktopFileStore, createDesktopGameSaves, createDesktopInput, createDesktopPackageFetcher, createDesktopPlatform, createDesktopPreferenceStorage, createDesktopRuntimePackCache, createDesktopRuntimePackTasks, desktopDeviceFacts, desktopPackageUrl, validateDesktopStartup } from ${JSON.stringify(adapter)};
 import taskWorkerUrl from ${JSON.stringify(staticPackTaskUrlSpecifier(taskWorker))};
 import { activate } from './desktop-game.ts';
 ${assembly.imports}
@@ -335,7 +279,7 @@ try {
   const platform = createDesktopPlatform(window, () => void close().catch(fail), fail, (event, pixelRatio) => input?.accept(event, pixelRatio));
   releases.push(() => platform.dispose());
   const display = value(platform.display());
-  const ui = await createBlitzUi({ wasm: wasm('ui'), html: ${JSON.stringify(hostStartupDocument(facts.name).replace('</head>', '<link rel="stylesheet" href="ui-fonts/index.css"></head>'))}, font: await readFile(new URL('ui-fonts/files/noto-sans-sc-latin-wght-normal.woff2', base)), fontFamily: 'Noto Sans SC Variable', width: display.drawingWidth, height: display.drawingHeight, pixelRatio: display.pixelRatio, resources: { baseUrl: desktopPackageUrl, read: async (url, signal) => { const response = await fetcher(url, { signal }); if (!response.ok) throw new Error('Cannot read UI resource: ' + url); return new Uint8Array(await response.arrayBuffer()); } } });
+  const ui = await createBlitzUi({ wasm: wasm('ui'), html: ${JSON.stringify(nativeStartupDocument(facts.name))}, font: await readFile(new URL('ui-fonts/files/noto-sans-sc-latin-wght-normal.woff2', base)), fontFamily: 'Noto Sans SC Variable', width: display.drawingWidth, height: display.drawingHeight, pixelRatio: display.pixelRatio, resources: { baseUrl: desktopPackageUrl, read: async (url, signal) => { const response = await fetcher(url, { signal }); if (!response.ok) throw new Error('Cannot read UI resource: ' + url); return new Uint8Array(await response.arrayBuffer()); } } });
   if (lifetime.signal.aborted) { ui.dispose(); throw lifetime.signal.reason; }
   releases.push(() => ui.dispose());
   const preedit = ui.document.createElement('div');
@@ -360,7 +304,7 @@ try {
     if (event.kind === 'visibility') { if (!event.visible) input.clear(); startup.visibilityChanged(); }
   })));
   const canvas = window.canvas;
-  ${graphicsBootstrap}
+  ${assembly.graphics}
   if (lifetime.signal.aborted) { graphics.renderer.dispose(); throw lifetime.signal.reason; }
   releases.push(() => graphics.renderer.dispose());
   releases.push(graphics.renderer.subscribe(event => {
@@ -405,7 +349,11 @@ try {
   releases.push(async () => (await activation?.catch(() => undefined))?.dispose());
   value(app.start()); value(await graphics.initialization); trace('renderer-ready');
   lifetime.signal.throwIfAborted();
-  activation = activate({ app, graphics, canvas, ui, input, wasm, audio, gameProjection, saves: gameSaves.saves, files, generation: 1, signal: lifetime.signal, active: () => !lifetime.signal.aborted });
+  const fullscreen = typeof window.setFullscreen === 'function'
+    ? { read: () => Boolean(window.facts().unwrap().fullscreen), set: next => value(window.setFullscreen(Boolean(next))) }
+    : undefined;
+  const caseCapture = createDesktopCaseCapture({ casesDirectory: join(homedir(), 'Desktop', 'ForgeaX-Cases') });
+  activation = activate({ app, graphics, canvas, ui, input, wasm, audio, gameProjection, saves: gameSaves.saves, files, fullscreen, caseCapture, generation: 1, signal: lifetime.signal, active: () => !lifetime.signal.aborted });
   await activation; lifetime.signal.throwIfAborted();
   ready = true; trace('project-roots-active'); startup.prepare();
   if (env.FORGEAX_DESKTOP_TRACE === '1') {

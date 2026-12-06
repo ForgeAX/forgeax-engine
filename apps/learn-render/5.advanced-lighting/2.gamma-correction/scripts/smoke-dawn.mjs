@@ -220,7 +220,7 @@ if (!existsSync(WOOD_SRC_PATH)) {
 
 const { World } = await import('@forgeax/engine-ecs');
 const { decodeImageFromFile } = await import('@forgeax/engine-image/decode-image-from-file');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const {
   Camera,
   MeshFilter,
@@ -256,11 +256,7 @@ try {
     source: GAMMA_EFFECT_WGSL,
     params: { byteSize: 16, defaultValue: new Uint8Array(16) },
   });
-  const constructed = await constructRuntimeRendererHost(
-    mockCanvas,
-    { features: [gammaFeature] },
-    { shaderManifestUrl: MANIFEST_URL },
-  );
+  const constructed = await createKernelCompatRenderer(mockCanvas, { features: [gammaFeature], bundler: { shaderManifestUrl: MANIFEST_URL } });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   var assets = constructed.value.assets;

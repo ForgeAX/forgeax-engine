@@ -56,6 +56,8 @@ with the HUD notice in the browser.
 
 ## Water
 
+For end-to-end water scene authoring (lakes, rivers, oceans, Single-Layer Water optics, foam, underwater, buoyancy, local fluid, caustics, and GPU/CPU WaterMesh switching), use [ForgeAX Water](../forgeax-engine-water/SKILL.md).
+
 Animated `before-medium` color features can use the optional
 `temporal-reactivity` MRT alias when temporal AA exposes it. Load the existing
 attachment, write alpha only (`writeMask: 8`) and merge with alpha `max`;
@@ -179,16 +181,6 @@ raw-empty-only held mesh bounds fallback and explicit component-bounds identity;
 filtered-out native geometry never grants fallback. The field scalar is the
 minimum accepted transform axis scale, while its coordinates use the full inverse.
 
-The v2 visual FFT child reuses this World OceanPatch feature but keeps its
-noise revision, scratch and `visualNormal` target separate from residual history.
-After a complete child pass roster submits, retain the same target allocation on
-held, paused and collision-pending frames only while parent generation, child
-revision, noise revision, size and device still match. A new revision/device
-must drop that resource; never declare a neutral visual texture current. Paused
-frames with a new child revision still run the visual producer at the held clock.
-The target is current only after matching completion. See the [v2 output
-lifecycle](../../packages/render/src/water/advanced-feature.ts).
-
 WaterInfo input wire v6 carries detached GPU WaterMesh sources, accepted WaveSet
 readiness and the source loader's exact owner-qualified
 availability alongside independent Body inputs. Prepared Water waits only for
@@ -304,14 +296,25 @@ Import components from `@forgeax/engine/render` and `Transform` from
   muted grade; presets in the SDK effects/lighting.md). `exposure` is Three's
   `toneMappingExposure` under every curve; Three WebGPU ignores `material.toneMapped`
   (see render README "Three material.toneMapped"). `antialias`
-  (`ANTIALIAS_FXAA`/`_MSAA`/`_TAA`/`_SMAA`, default none) and `bloom: BLOOM_ENABLED`
-  are Camera fields; see [Camera and built-in pipelines](#camera-and-built-in-pipelines).
+  (`ANTIALIAS_FXAA`/`_MSAA`/`_MSAA_FXAA`/`_SMAA`/`_TAA`/`_TSR`, default none) and
+  `bloom: BLOOM_ENABLED` are Camera fields; see [Camera and built-in pipelines](#camera-and-built-in-pipelines).
+  Use `ANTIALIAS_FXAA`/`ANTIALIAS_SMAA` as the portable lightweight default across
+  WebGPU/WebGL2/Deferred; use `ANTIALIAS_MSAA`/`ANTIALIAS_MSAA_FXAA` for crisp Forward
+  geometry edges where HDR MSAA is supported; use `ANTIALIAS_TAA`/`ANTIALIAS_TSR` (plus
+  mipmapped textures rather than sub-pixel vertex-colored micro-quads) when dense
+  distant geometry or Deferred shading causes temporal shimmer.
 - Colours and ambient units: write sRGB hex through
   `color.linearRgb(0xRRGGBB)` from `@forgeax/engine/math` (same as `THREE.Color`; `definePack` parameter defaults must stay literal linear `[r, g, b]`);
   bare tuples are already linear. Skylight is radiance, not irradiance, like Unreal
   `SkyLight`: Three `HemisphereLight`/`AmbientLight` intensity I is `intensity` I/π.
   Under `Atmosphere` the ambient is the sky's radiance, so it follows the sun
   (like Unreal's real-time SkyLight capture); Three's ambient stays fixed.
+  Without `Atmosphere` or an `equirect`, a solid-color `Skylight` radiates a
+  constant `color * intensity` in every direction (default `color` is `[1, 1, 1]`),
+  roughly 5–10× brighter than atmospheric sky radiance at the same `intensity`;
+  when removing `Atmosphere`, lower standalone `Skylight.intensity` (~0.2–0.4 with
+  a sky tint) and `DirectionalLight.intensity` (~2–4) so concrete and metals do
+  not blow out to white.
 - Shadows: set `castShadow: true` on the light, then choose
   `shadowFilter: DirectionalShadowFilterValue.<label>`; opt entities out with
   `ShadowParticipation`. See [Directional shadow entry](#directional-shadow-entry).
@@ -321,7 +324,8 @@ Import components from `@forgeax/engine/render` and `Transform` from
   changes do not choose this default. Recovery reselects on the new device;
   `renderer.inspect().profile.renderPath` reports the concrete choice. Explicit
   `'forward'`/`'deferred'` retain existing admission.
-  Diffuse GI needs Deferred capabilities. `CapsuleShadow` also supports Forward
+  Diffuse GI (`irradiance-field` / `screen-probe`, currently experimental) needs
+  Deferred capabilities. `CapsuleShadow` also supports Forward
   on WebGL2 through its cooked screen-data consumer. Deferred retains
   its later pass for Forward-only opaque materials. Stock Deferred AO uses the
   GBuffer before those writers; full-scene SceneData consumers still require

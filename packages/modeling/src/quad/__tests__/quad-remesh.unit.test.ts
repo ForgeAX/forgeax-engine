@@ -1,15 +1,24 @@
 import { describe, expect, it } from 'vitest';
-import type { Tuple3 } from '../../geom';
-import { EDGE_SHARP, EditMesh } from '../../mesh';
+import { atan2 } from '../../dmath';
+import { cross, dot, faceNormal, type Tuple3 } from '../../geom';
+import { EDGE_SHARP, EditMesh, NONE } from '../../mesh';
 import {
   constraintSegments,
-  dihedralOf,
   type FeatureConstraint,
   featureDeviation,
   featureDeviationForTest,
-  pointLineDistance,
 } from '../features';
 import { type QuadRemeshOptions, quadRemesh } from '../remesh';
+
+function dihedralOf(mesh: EditMesh, e: number): number {
+  const f0 = mesh.hFace[e * 2] as number;
+  const f1 = mesh.hFace[e * 2 + 1] as number;
+  if (f0 === NONE || f1 === NONE) return 0;
+  const n0 = faceNormal(mesh, f0);
+  const n1 = faceNormal(mesh, f1);
+  const c = cross(n0, n1);
+  return atan2(Math.sqrt(dot(c, c)), dot(n0, n1));
+}
 
 /** Closed unit box, 12 triangles; every edge is a 90 degree crease, flagged sharp. */
 function box(): EditMesh {
@@ -569,12 +578,6 @@ describe('quadRemesh feature preservation', () => {
     if (!constrained.ok) expect(constrained.error.code).toBe('model-partial');
   });
 
-  it('measures negative and beyond-end projections to the infinite line', () => {
-    expect(pointLineDistance([-1, 1, 0], [0, 0, 0], [1, 0, 0])).toBe(1);
-    expect(pointLineDistance([3, 1, 0], [0, 0, 0], [1, 0, 0])).toBe(1);
-    expect(pointLineDistance([-1, 0, 0], [0, 0, 0], [0, 0, 0])).toBe(1);
-  });
-
   it('matches brute-force feature verdicts over the seeded ordinary-scale corpus', () => {
     let state = 0x50504;
     const random = () => {
@@ -628,13 +631,6 @@ describe('quadRemesh feature preservation', () => {
       if (deviation.unresolved.includes('oracle') && oracleWithin) continue;
       expect(deviation.unresolved.includes('oracle')).toBe(!oracleWithin);
     }
-  });
-
-  it('returns finite distances across subnormal and huge magnitudes', () => {
-    expect(pointLineDistance([0, Number.MIN_VALUE * 8, 0], [0, 0, 0], [1e-300, 0, 0])).toBe(
-      Number.MIN_VALUE * 8,
-    );
-    expect(pointLineDistance([0, 1e300, 0], [0, 0, 0], [1e300, 0, 0])).toBe(1e300);
   });
 
   it('certifies clearly-inside tiny ordinary features and fails closed below the range', () => {

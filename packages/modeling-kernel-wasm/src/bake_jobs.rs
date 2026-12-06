@@ -2,6 +2,7 @@
 //! cage resolution, atlas dilation/mip-bleed, correspondence, map evaluation,
 //! and finding cluster assembly.
 
+use crate::ffi::{input_slice, json_f64, output_slice, pack_json_and_payload};
 use std::cell::RefCell;
 
 use crate::kernel_status;
@@ -10,8 +11,8 @@ use forgeax_modeling_kernel::bake::analytic::{
     AnalyticAttachInput, AnalyticPatch, AnalyticVerifyMode, AnalyticVerifyReport,
 };
 use forgeax_modeling_kernel::bake::full::{
-    encode_maps_f32, AnalyticOverride, AnalyticSubsampleQuery, EncodeParams, FullBakeSession,
-    ProbeQuery, ResampleTextureFull, GROUP_COUNTERS,
+    encode_maps_f32, AnalyticOverride, AnalyticSubsampleQuery, CagePlanOutput, EncodeParams,
+    FullBakeSession, ProbeQuery, ResampleTextureFull, GROUP_COUNTERS,
 };
 use forgeax_modeling_kernel::bake::full_cage::{
     clip_clusters_full, json_escape, merge_findings_full, miss_clusters_full, stray_clusters_full,
@@ -28,52 +29,6 @@ thread_local! {
     static BAKE_SESSIONS: RefCell<Arena<FullBakeSession>> = RefCell::new(Arena::new());
 }
 
-unsafe fn read_u8_slice<'a>(ptr: u32, len: u32) -> &'a [u8] {
-    if len == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(ptr as *const u8, len as usize)
-    }
-}
-
-unsafe fn read_u32_slice<'a>(ptr: u32, len: u32) -> &'a [u32] {
-    if len == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(ptr as *const u32, len as usize)
-    }
-}
-
-unsafe fn read_i32_slice<'a>(ptr: u32, len: u32) -> &'a [i32] {
-    if len == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(ptr as *const i32, len as usize)
-    }
-}
-
-unsafe fn read_f64_slice<'a>(ptr: u32, len: u32) -> &'a [f64] {
-    if len == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(ptr as *const f64, len as usize)
-    }
-}
-
-fn json_f64(v: f64) -> String {
-    if v.is_finite() {
-        format!("{v}")
-    } else if v.is_infinite() {
-        if v.is_sign_positive() {
-            "\"Infinity\"".to_string()
-        } else {
-            "\"-Infinity\"".to_string()
-        }
-    } else {
-        "\"NaN\"".to_string()
-    }
-}
-
 fn serialize_err(be: &BakeError) -> Vec<u8> {
     let hint = match &be.hint {
         Some(h) => json_escape(h),
@@ -87,15 +42,6 @@ fn serialize_err(be: &BakeError) -> Vec<u8> {
         hint
     )
     .into_bytes()
-}
-
-fn pack_json_and_payload(json: &str, payload: &[u8]) -> Vec<u8> {
-    let jb = json.as_bytes();
-    let mut out = Vec::with_capacity(4 + jb.len() + payload.len());
-    out.extend_from_slice(&(jb.len() as u32).to_le_bytes());
-    out.extend_from_slice(jb);
-    out.extend_from_slice(payload);
-    out
 }
 
 fn fmt_u32_array(vals: &[u32]) -> String {
@@ -616,8 +562,8 @@ pub extern "C" fn mk_atlas_bleed_report(
     kernel_status(|rt| {
         rt.clear_error();
         let texels = (width as usize) * (height as usize);
-        let owner = unsafe { read_i32_slice(owner_ptr, texels as u32) };
-        let chart = unsafe { read_u8_slice(chart_ptr, texels as u32) };
+        let owner = unsafe { input_slice::<i32>(owner_ptr, texels as u32 as usize) };
+        let chart = unsafe { input_slice::<u8>(chart_ptr, texels as u32 as usize) };
         let grid = AtlasGrid {
             width,
             height,
@@ -663,13 +609,13 @@ pub extern "C" fn mk_atlas_dilate_f64(
         if texels == 0 || maps == 0 {
             return Ok(0);
         }
-        let cat = unsafe { read_u8_slice(cat_ptr, map_count) };
+        let cat = unsafe { input_slice::<u8>(cat_ptr, map_count as usize) };
         let all_bufs = unsafe {
-            std::slice::from_raw_parts_mut(bufs_f64_ptr as *mut f64, maps * texels * 4)
+            output_slice::<f64>(bufs_f64_ptr, maps * texels * 4)
         };
-        let covered = unsafe { std::slice::from_raw_parts_mut(covered_ptr as *mut u8, texels) };
-        let owner = unsafe { std::slice::from_raw_parts_mut(owner_ptr as *mut i32, texels) };
-        let frame = unsafe { read_i32_slice(frame_ptr, texels as u32) };
+        let covered = unsafe { output_slice::<u8>(covered_ptr, texels) };
+        let owner = unsafe { output_slice::<i32>(owner_ptr, texels) };
+        let frame = unsafe { input_slice::<i32>(frame_ptr, texels as u32 as usize) };
         let stride = texels * 4;
         let mut buffers: Vec<AtlasBufferF64Mut<'_>> = Vec::with_capacity(maps);
         let mut rest = all_bufs;
@@ -692,6 +638,173 @@ pub extern "C" fn mk_atlas_dilate_f64(
     })
 }
 
+fn format_cage_plan_json(plan: &CagePlanOutput) -> Vec<u8> {
+    let groups_json: Vec<String> = plan
+        .groups
+        .iter()
+        .map(|g| {
+            format!(
+                "{{\"id\":{},\"offset\":{},\"maxRay\":{},\"aoDistance\":{},\"thicknessDistance\":{},\"direction\":{},\"triangles\":{},\"steep\":{},\"strayParts\":{},\"strayGap\":{},\"strayInfo\":{},\"extendedReach\":{}}}",
+                json_escape(&g.id),
+                json_f64(g.offset),
+                json_f64(g.max_ray),
+                json_f64(g.ao_distance),
+                json_f64(g.thickness_distance),
+                fmt_direction(&g.direction),
+                g.detail_triangles,
+                json_f64(g.steep),
+                g.stray_parts,
+                json_f64(g.stray_gap),
+                fmt_stray_info(&g.stray_info),
+                json_f64(g.extended_reach)
+            )
+        })
+        .collect();
+    let json = format!(
+        "{{\"diagonal\":{},\"heightRange\":[{},{}],\"positionBounds\":{{\"min\":{},\"max\":{}}},\"detailTriangles\":{},\"hardEdgesCount\":{},\"uvReady\":{},\"groups\":[{}]}}",
+        json_f64(plan.diagonal),
+        json_f64(plan.height_range[0]),
+        json_f64(plan.height_range[1]),
+        fmt_vec3(plan.position_min),
+        fmt_vec3(plan.position_max),
+        plan.detail_triangles,
+        plan.hard_edges_count,
+        if plan.uv_ready { "true" } else { "false" },
+        groups_json.join(",")
+    );
+    json.into_bytes()
+}
+
+fn pack_prepared_session(session: FullBakeSession) -> Vec<u8> {
+    let groups_json: Vec<String> = session
+        .groups
+        .iter()
+        .map(|g| {
+            format!(
+                "{{\"id\":{},\"offset\":{},\"maxRay\":{},\"aoDistance\":{},\"thicknessDistance\":{},\"direction\":{},\"triangles\":{},\"steep\":{},\"strayParts\":{},\"strayGap\":{},\"strayInfo\":{},\"extendedReach\":{},\"mapLen\":{},\"solidMapLen\":{}}}",
+                json_escape(&g.id),
+                json_f64(g.offset),
+                json_f64(g.max_ray),
+                json_f64(g.ao_distance),
+                json_f64(g.thickness_distance),
+                fmt_direction(&g.direction),
+                g.triangles,
+                json_f64(g.steep),
+                g.stray_parts,
+                json_f64(g.stray_gap),
+                fmt_stray_info(&g.stray_info),
+                json_f64(g.extended_reach),
+                g.map.len(),
+                g.solid_map.len()
+            )
+        })
+        .collect();
+
+    // Pack binary arrays needed by WebGPU / PreparedBake:
+    // [baseTriGroup i32][baseAveraged f64][baseShading f64][baseFace f64][baseTagged u8]
+    // [hardSegments f64][detailFaceNormals f64][detailFloater u8][rays f64]
+    // [atlasIslands i32][atlasCharts i32][group maps i32...][group solidMaps i32...]
+    let mut payload = Vec::new();
+    let base_tri_count = session.triangles.group.len();
+    push_i32s(&mut payload, &session.triangles.group);
+    push_f64s(&mut payload, &session.triangles.averaged);
+    push_f64s(&mut payload, &session.triangles.shading);
+    push_f64s(&mut payload, &session.triangles.face);
+    payload.extend_from_slice(&session.triangles.tagged);
+    let hard_seg_len = session.hard.as_ref().map_or(0, |h| h.segments.len());
+    if let Some(ref h) = session.hard {
+        push_f64s(&mut payload, &h.segments);
+    }
+    push_f64s(&mut payload, &session.detail_face_normals);
+    payload.extend_from_slice(&session.detail_floater);
+    push_f64s(&mut payload, &session.rays);
+    let (islands_len, charts_len, tiles) = match &session.atlas {
+        Some(a) => {
+            push_i32s(&mut payload, &a.islands);
+            push_i32s(&mut payload, &a.charts);
+            (a.islands.len(), a.charts.len(), a.tiles)
+        }
+        None => (0, 0, 0),
+    };
+    for g in &session.groups {
+        for &m in &g.map {
+            payload.extend_from_slice(&(m as i32).to_le_bytes());
+        }
+        for &m in &g.solid_map {
+            payload.extend_from_slice(&(m as i32).to_le_bytes());
+        }
+    }
+
+    let hard_radius = session.hard.as_ref().map_or(0.0, |h| h.radius);
+    let hard_count = session.hard.as_ref().map_or(0, |h| h.count());
+    let detail_triangles = session.detail_triangles;
+    let bvh_nodes = session.bvh_nodes;
+    let init_work = session.init_work_units;
+    let diagonal = session.diagonal;
+    let eps = session.eps;
+    let height_range = session.height_range;
+    let position_min = session.position_min;
+    let position_max = session.position_max;
+    let rays_len = session.rays.len();
+    let base_face_group_ids: Vec<String> = session
+        .base_face_group
+        .ids
+        .iter()
+        .map(|s| json_escape(s))
+        .collect();
+
+    let handle = BAKE_SESSIONS.with(|s| s.borrow_mut().insert(session));
+    let json = format!(
+        "{{\"handle\":{},\"workUnits\":{},\"bvhNodes\":{},\"diagonal\":{},\"eps\":{},\"heightRange\":[{},{}],\"positionBounds\":{{\"min\":{},\"max\":{}}},\"detailTriangles\":{},\"baseTriCount\":{},\"hardEdgesCount\":{},\"hardRadius\":{},\"hardSegLen\":{},\"raysLen\":{},\"islandsLen\":{},\"chartsLen\":{},\"tiles\":{},\"ids\":[{}],\"groups\":[{}]}}",
+        handle.0,
+        init_work,
+        bvh_nodes,
+        json_f64(diagonal),
+        json_f64(eps),
+        json_f64(height_range[0]),
+        json_f64(height_range[1]),
+        fmt_vec3(position_min),
+        fmt_vec3(position_max),
+        detail_triangles,
+        base_tri_count,
+        hard_count,
+        json_f64(hard_radius),
+        hard_seg_len,
+        rays_len,
+        islands_len,
+        charts_len,
+        tiles,
+        base_face_group_ids.join(","),
+        groups_json.join(",")
+    );
+    pack_json_and_payload(&json, &payload)
+}
+
+fn decode_bake_surfaces_and_params(
+    r: &mut BinReader<'_>,
+) -> Result<
+    (
+        Option<BakeSurfaceFull>,
+        BakeSurfaceFull,
+        BakeParamsFull,
+        Option<ResampleTextureFull>,
+    ),
+    BakeError,
+> {
+    let base_surf_len = r.u32()? as usize;
+    let base_surf_bytes = r.take(base_surf_len)?;
+    let detail_surf_len = r.u32()? as usize;
+    let detail_surf_bytes = r.take(detail_surf_len)?;
+    let params_len = r.u32()? as usize;
+    let params_bytes = r.take(params_len)?;
+    let base_surf = decode_surface(base_surf_bytes)?;
+    let detail_surf = decode_surface(detail_surf_bytes)?.ok_or_else(|| {
+        BakeError::invalid_arg("detail surface is required", "{}".to_string(), None)
+    })?;
+    let (params, resample) = decode_params(params_bytes)?;
+    Ok((base_surf, detail_surf, params, resample))
+}
+
 #[no_mangle]
 pub extern "C" fn mk_bake_cage_plan_full(
     base_fxem_ptr: u32,
@@ -707,53 +820,25 @@ pub extern "C" fn mk_bake_cage_plan_full(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let base_fxem = unsafe { read_u8_slice(base_fxem_ptr, base_fxem_len) };
-        let detail_fxem = unsafe { read_u8_slice(detail_fxem_ptr, detail_fxem_len) };
-        let base_surf_bytes = unsafe { read_u8_slice(base_surf_ptr, base_surf_len) };
-        let detail_surf_bytes = unsafe { read_u8_slice(detail_surf_ptr, detail_surf_len) };
-        let params_bytes = unsafe { read_u8_slice(params_ptr, params_len) };
+        let base_fxem = unsafe { input_slice::<u8>(base_fxem_ptr, base_fxem_len as usize) };
+        let detail_fxem = unsafe { input_slice::<u8>(detail_fxem_ptr, detail_fxem_len as usize) };
+        let base_surf_bytes = unsafe { input_slice::<u8>(base_surf_ptr, base_surf_len as usize) };
+        let detail_surf_bytes = unsafe { input_slice::<u8>(detail_surf_ptr, detail_surf_len as usize) };
+        let params_bytes = unsafe { input_slice::<u8>(params_ptr, params_len as usize) };
         let run = || -> Result<Vec<u8>, BakeError> {
             let base_surf = decode_surface(base_surf_bytes)?;
             let detail_surf = decode_surface(detail_surf_bytes)?.ok_or_else(|| {
                 BakeError::invalid_arg("detail surface is required", "{}".to_string(), None)
             })?;
             let (params, _) = decode_params(params_bytes)?;
-            let plan =
-                FullBakeSession::build_cage_plan(base_fxem, detail_fxem, base_surf, detail_surf, &params)?;
-            let groups_json: Vec<String> = plan
-                .groups
-                .iter()
-                .map(|g| {
-                    format!(
-                        "{{\"id\":{},\"offset\":{},\"maxRay\":{},\"aoDistance\":{},\"thicknessDistance\":{},\"direction\":{},\"triangles\":{},\"steep\":{},\"strayParts\":{},\"strayGap\":{},\"strayInfo\":{},\"extendedReach\":{}}}",
-                        json_escape(&g.id),
-                        json_f64(g.offset),
-                        json_f64(g.max_ray),
-                        json_f64(g.ao_distance),
-                        json_f64(g.thickness_distance),
-                        fmt_direction(&g.direction),
-                        g.detail_triangles,
-                        json_f64(g.steep),
-                        g.stray_parts,
-                        json_f64(g.stray_gap),
-                        fmt_stray_info(&g.stray_info),
-                        json_f64(g.extended_reach)
-                    )
-                })
-                .collect();
-            let json = format!(
-                "{{\"diagonal\":{},\"heightRange\":[{},{}],\"positionBounds\":{{\"min\":{},\"max\":{}}},\"detailTriangles\":{},\"hardEdgesCount\":{},\"uvReady\":{},\"groups\":[{}]}}",
-                json_f64(plan.diagonal),
-                json_f64(plan.height_range[0]),
-                json_f64(plan.height_range[1]),
-                fmt_vec3(plan.position_min),
-                fmt_vec3(plan.position_max),
-                plan.detail_triangles,
-                plan.hard_edges_count,
-                if plan.uv_ready { "true" } else { "false" },
-                groups_json.join(",")
-            );
-            Ok(json.into_bytes())
+            let plan = FullBakeSession::build_cage_plan(
+                base_fxem,
+                detail_fxem,
+                base_surf,
+                detail_surf,
+                &params,
+            )?;
+            Ok(format_cage_plan_json(&plan))
         };
         match run() {
             Ok(blob) => {
@@ -765,6 +850,53 @@ pub extern "C" fn mk_bake_cage_plan_full(
                 Ok(1)
             }
         }
+    })
+}
+
+fn run_bake_cage_plan_meshes(base_handle: u64, detail_handle: u64, config: &[u8]) -> i32 {
+    kernel_status(|rt| {
+        rt.clear_error();
+        let outcome = {
+            let base_mesh = rt.mesh(base_handle)?;
+            let detail_mesh = rt.mesh(detail_handle)?;
+            let mut r = BinReader::new(config);
+            decode_bake_surfaces_and_params(&mut r).and_then(
+                |(base_surf, detail_surf, params, _)| {
+                    let plan = FullBakeSession::build_cage_plan_meshes(
+                        base_mesh,
+                        detail_mesh,
+                        base_surf,
+                        detail_surf,
+                        &params,
+                    )?;
+                    Ok(format_cage_plan_json(&plan))
+                },
+            )
+        };
+        match outcome {
+            Ok(blob) => {
+                rt.last_blob = blob;
+                Ok(0)
+            }
+            Err(be) => {
+                rt.last_blob = serialize_err(&be);
+                Ok(1)
+            }
+        }
+    })
+}
+
+/// Build a full-contract bake cage plan directly from retained `EditMesh` handles (zero FXEM roundtrip).
+/// Config layout: `[u32 base_surf_len][base_surf][u32 detail_surf_len][detail_surf][u32 params_len][params]`.
+#[no_mangle]
+pub extern "C" fn mk_bake_cage_plan_meshes(
+    base_handle: u64,
+    detail_handle: u64,
+    config_ptr: u32,
+    config_len: u32,
+) -> i32 {
+    run_bake_cage_plan_meshes(base_handle, detail_handle, unsafe {
+        input_slice::<u8>(config_ptr, config_len as usize)
     })
 }
 
@@ -784,11 +916,11 @@ pub extern "C" fn mk_bake_prepare_full(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let base_fxem = unsafe { read_u8_slice(base_fxem_ptr, base_fxem_len) };
-        let detail_fxem = unsafe { read_u8_slice(detail_fxem_ptr, detail_fxem_len) };
-        let base_surf_bytes = unsafe { read_u8_slice(base_surf_ptr, base_surf_len) };
-        let detail_surf_bytes = unsafe { read_u8_slice(detail_surf_ptr, detail_surf_len) };
-        let params_bytes = unsafe { read_u8_slice(params_ptr, params_len) };
+        let base_fxem = unsafe { input_slice::<u8>(base_fxem_ptr, base_fxem_len as usize) };
+        let detail_fxem = unsafe { input_slice::<u8>(detail_fxem_ptr, detail_fxem_len as usize) };
+        let base_surf_bytes = unsafe { input_slice::<u8>(base_surf_ptr, base_surf_len as usize) };
+        let detail_surf_bytes = unsafe { input_slice::<u8>(detail_surf_ptr, detail_surf_len as usize) };
+        let params_bytes = unsafe { input_slice::<u8>(params_ptr, params_len as usize) };
         let run = || -> Result<Vec<u8>, BakeError> {
             let base_surf = decode_surface(base_surf_bytes)?;
             let detail_surf = decode_surface(detail_surf_bytes)?.ok_or_else(|| {
@@ -804,109 +936,7 @@ pub extern "C" fn mk_bake_prepare_full(
                 params,
                 budget_limit as u64,
             )?;
-
-            let groups_json: Vec<String> = session
-                .groups
-                .iter()
-                .map(|g| {
-                    format!(
-                        "{{\"id\":{},\"offset\":{},\"maxRay\":{},\"aoDistance\":{},\"thicknessDistance\":{},\"direction\":{},\"triangles\":{},\"steep\":{},\"strayParts\":{},\"strayGap\":{},\"strayInfo\":{},\"extendedReach\":{},\"mapLen\":{},\"solidMapLen\":{}}}",
-                        json_escape(&g.id),
-                        json_f64(g.offset),
-                        json_f64(g.max_ray),
-                        json_f64(g.ao_distance),
-                        json_f64(g.thickness_distance),
-                        fmt_direction(&g.direction),
-                        g.triangles,
-                        json_f64(g.steep),
-                        g.stray_parts,
-                        json_f64(g.stray_gap),
-                        fmt_stray_info(&g.stray_info),
-                        json_f64(g.extended_reach),
-                        g.map.len(),
-                        g.solid_map.len()
-                    )
-                })
-                .collect();
-
-            // Pack binary arrays needed by WebGPU / PreparedBake:
-            // [baseTriGroup i32][baseAveraged f64][baseShading f64][baseFace f64][baseTagged u8]
-            // [hardSegments f64][detailFaceNormals f64][detailFloater u8][rays f64]
-            // [atlasIslands i32][atlasCharts i32][group maps i32...][group solidMaps i32...]
-            let mut payload = Vec::new();
-            let base_tri_count = session.triangles.group.len();
-            push_i32s(&mut payload, &session.triangles.group);
-            push_f64s(&mut payload, &session.triangles.averaged);
-            push_f64s(&mut payload, &session.triangles.shading);
-            push_f64s(&mut payload, &session.triangles.face);
-            payload.extend_from_slice(&session.triangles.tagged);
-            let hard_seg_len = session.hard.as_ref().map_or(0, |h| h.segments.len());
-            if let Some(ref h) = session.hard {
-                push_f64s(&mut payload, &h.segments);
-            }
-            push_f64s(&mut payload, &session.detail_face_normals);
-            payload.extend_from_slice(&session.detail_floater);
-            push_f64s(&mut payload, &session.rays);
-            let (islands_len, charts_len, tiles) = match &session.atlas {
-                Some(a) => {
-                    push_i32s(&mut payload, &a.islands);
-                    push_i32s(&mut payload, &a.charts);
-                    (a.islands.len(), a.charts.len(), a.tiles)
-                }
-                None => (0, 0, 0),
-            };
-            for g in &session.groups {
-                for &m in &g.map {
-                    payload.extend_from_slice(&(m as i32).to_le_bytes());
-                }
-                for &m in &g.solid_map {
-                    payload.extend_from_slice(&(m as i32).to_le_bytes());
-                }
-            }
-
-            let hard_radius = session.hard.as_ref().map_or(0.0, |h| h.radius);
-            let hard_count = session.hard.as_ref().map_or(0, |h| h.count());
-            let detail_triangles = session.detail_triangles;
-            let bvh_nodes = session.bvh_nodes;
-            let init_work = session.init_work_units;
-            let diagonal = session.diagonal;
-            let eps = session.eps;
-            let height_range = session.height_range;
-            let position_min = session.position_min;
-            let position_max = session.position_max;
-            let rays_len = session.rays.len();
-            let base_face_group_ids: Vec<String> = session
-                .base_face_group
-                .ids
-                .iter()
-                .map(|s| json_escape(s))
-                .collect();
-
-            let handle = BAKE_SESSIONS.with(|s| s.borrow_mut().insert(session));
-            let json = format!(
-                "{{\"handle\":{},\"workUnits\":{},\"bvhNodes\":{},\"diagonal\":{},\"eps\":{},\"heightRange\":[{},{}],\"positionBounds\":{{\"min\":{},\"max\":{}}},\"detailTriangles\":{},\"baseTriCount\":{},\"hardEdgesCount\":{},\"hardRadius\":{},\"hardSegLen\":{},\"raysLen\":{},\"islandsLen\":{},\"chartsLen\":{},\"tiles\":{},\"ids\":[{}],\"groups\":[{}]}}",
-                handle.0,
-                init_work,
-                bvh_nodes,
-                json_f64(diagonal),
-                json_f64(eps),
-                json_f64(height_range[0]),
-                json_f64(height_range[1]),
-                fmt_vec3(position_min),
-                fmt_vec3(position_max),
-                detail_triangles,
-                base_tri_count,
-                hard_count,
-                json_f64(hard_radius),
-                hard_seg_len,
-                rays_len,
-                islands_len,
-                charts_len,
-                tiles,
-                base_face_group_ids.join(","),
-                groups_json.join(",")
-            );
-            Ok(pack_json_and_payload(&json, &payload))
+            Ok(pack_prepared_session(session))
         };
         match run() {
             Ok(blob) => {
@@ -918,6 +948,55 @@ pub extern "C" fn mk_bake_prepare_full(
                 Ok(1)
             }
         }
+    })
+}
+
+fn run_bake_prepare_meshes(base_handle: u64, detail_handle: u64, config: &[u8]) -> i32 {
+    kernel_status(|rt| {
+        rt.clear_error();
+        let outcome = {
+            let base_mesh = rt.mesh(base_handle)?;
+            let detail_mesh = rt.mesh(detail_handle)?;
+            let mut r = BinReader::new(config);
+            r.u32().and_then(|budget_limit| {
+                let (base_surf, detail_surf, params, resample) =
+                    decode_bake_surfaces_and_params(&mut r)?;
+                let session = FullBakeSession::prepare_meshes(
+                    base_mesh,
+                    detail_mesh,
+                    base_surf,
+                    detail_surf,
+                    resample,
+                    params,
+                    budget_limit as u64,
+                )?;
+                Ok(pack_prepared_session(session))
+            })
+        };
+        match outcome {
+            Ok(blob) => {
+                rt.last_blob = blob;
+                Ok(0)
+            }
+            Err(be) => {
+                rt.last_blob = serialize_err(&be);
+                Ok(1)
+            }
+        }
+    })
+}
+
+/// Prepare a full-contract bake session directly from retained `EditMesh` handles (zero FXEM roundtrip).
+/// Config layout: `[u32 budget_limit][u32 base_surf_len][base_surf][u32 detail_surf_len][detail_surf][u32 params_len][params]`.
+#[no_mangle]
+pub extern "C" fn mk_bake_prepare_meshes(
+    base_handle: u64,
+    detail_handle: u64,
+    config_ptr: u32,
+    config_len: u32,
+) -> i32 {
+    run_bake_prepare_meshes(base_handle, detail_handle, unsafe {
+        input_slice::<u8>(config_ptr, config_len as usize)
     })
 }
 
@@ -940,7 +1019,7 @@ pub extern "C" fn mk_bake_set_base_tangent_full(
         let src = if tangent_len == 0 {
             &[]
         } else {
-            unsafe { std::slice::from_raw_parts(tangent_ptr as *const f32, tangent_len as usize) }
+            unsafe { input_slice::<f32>(tangent_ptr, tangent_len as usize) }
         };
         let ok = BAKE_SESSIONS.with(|s| {
             let mut borrow = s.borrow_mut();
@@ -1029,8 +1108,8 @@ pub extern "C" fn mk_bake_rows_full(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let rows = unsafe { read_u32_slice(rows_ptr, rows_len) };
-        let ov_bytes = unsafe { read_u8_slice(overrides_ptr, overrides_len) };
+        let rows = unsafe { input_slice::<u32>(rows_ptr, rows_len as usize) };
+        let ov_bytes = unsafe { input_slice::<u8>(overrides_ptr, overrides_len as usize) };
         let res = run_bake_rows_full(
             handle,
             rows,
@@ -1104,8 +1183,8 @@ pub extern "C" fn mk_bake_finish_texture_full(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let eval_bytes = unsafe { read_u8_slice(eval_params_ptr, eval_params_len) };
-        let payload_bytes = unsafe { read_u8_slice(payload_ptr, payload_len) };
+        let eval_bytes = unsafe { input_slice::<u8>(eval_params_ptr, eval_params_len as usize) };
+        let payload_bytes = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
         let res = BAKE_SESSIONS.with(|s| -> Result<Vec<u8>, BakeError> {
             let borrow = s.borrow();
             let session = borrow.get(Handle(handle)).ok_or_else(|| {
@@ -1200,8 +1279,8 @@ pub extern "C" fn mk_bake_cluster_findings_full(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let counts = unsafe { read_f64_slice(counts_ptr, counts_len) };
-        let findings = unsafe { read_f64_slice(findings_ptr, findings_len) };
+        let counts = unsafe { input_slice::<f64>(counts_ptr, counts_len as usize) };
+        let findings = unsafe { input_slice::<f64>(findings_ptr, findings_len as usize) };
         let res = BAKE_SESSIONS.with(|s| -> Result<Vec<u8>, BakeError> {
             let borrow = s.borrow();
             let session = borrow.get(Handle(handle)).ok_or_else(|| {
@@ -1231,7 +1310,7 @@ pub extern "C" fn mk_bake_encode_maps_full(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let bytes = unsafe { read_u8_slice(payload_ptr, payload_len) };
+        let bytes = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
         let run = || -> Result<Vec<u8>, BakeError> {
             let mut r = BinReader::new(bytes);
             let map_count = r.u32()? as usize;
@@ -1287,7 +1366,7 @@ pub extern "C" fn mk_bake_probe_batch_full(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let bytes = unsafe { read_u8_slice(queries_ptr, queries_len) };
+        let bytes = unsafe { input_slice::<u8>(queries_ptr, queries_len as usize) };
         let res = BAKE_SESSIONS.with(|s| -> Result<Vec<u8>, BakeError> {
             let borrow = s.borrow();
             let session = borrow.get(Handle(handle)).ok_or_else(|| {
@@ -1350,8 +1429,8 @@ pub extern "C" fn mk_bake_stack_sample_full(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let q = unsafe { read_f64_slice(query_f64_ptr, 15) };
-        let out = unsafe { std::slice::from_raw_parts_mut(out_f64_ptr as *mut f64, 4) };
+        let q = unsafe { input_slice::<f64>(query_f64_ptr, 15 as usize) };
+        let out = unsafe { output_slice::<f64>(out_f64_ptr, 4) };
         let ok = BAKE_SESSIONS.with(|s| {
             let borrow = s.borrow();
             let Some(session) = borrow.get(Handle(handle)) else {
@@ -1388,8 +1467,8 @@ pub extern "C" fn mk_bake_raster_analytic_full(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let rows = unsafe { read_u32_slice(rows_ptr, rows_len) };
-        let active = unsafe { read_u8_slice(active_ptr, active_len) };
+        let rows = unsafe { input_slice::<u32>(rows_ptr, rows_len as usize) };
+        let active = unsafe { input_slice::<u8>(active_ptr, active_len as usize) };
         let res = BAKE_SESSIONS.with(|s| -> Result<Vec<u8>, BakeError> {
             let borrow = s.borrow();
             let session = borrow.get(Handle(handle)).ok_or_else(|| {
@@ -1437,7 +1516,7 @@ pub extern "C" fn mk_bake_correspond_full(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let ov_bytes = unsafe { read_u8_slice(overrides_ptr, overrides_len) };
+        let ov_bytes = unsafe { input_slice::<u8>(overrides_ptr, overrides_len as usize) };
         let res = BAKE_SESSIONS.with(|s| -> Result<Vec<u8>, BakeError> {
             let mut borrow = s.borrow_mut();
             let session = borrow.get_mut(Handle(handle)).ok_or_else(|| {
@@ -1486,7 +1565,7 @@ pub extern "C" fn mk_bake_eval_full(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let eval_bytes = unsafe { read_u8_slice(eval_params_ptr, eval_params_len) };
+        let eval_bytes = unsafe { input_slice::<u8>(eval_params_ptr, eval_params_len as usize) };
         let res = BAKE_SESSIONS.with(|s| -> Result<Vec<u8>, BakeError> {
             let borrow = s.borrow();
             let session = borrow.get(Handle(handle)).ok_or_else(|| {
@@ -1553,11 +1632,11 @@ pub extern "C" fn mk_bake_run_full(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let base_fxem = unsafe { read_u8_slice(base_fxem_ptr, base_fxem_len) };
-        let detail_fxem = unsafe { read_u8_slice(detail_fxem_ptr, detail_fxem_len) };
-        let base_surf_bytes = unsafe { read_u8_slice(base_surf_ptr, base_surf_len) };
-        let detail_surf_bytes = unsafe { read_u8_slice(detail_surf_ptr, detail_surf_len) };
-        let params_bytes = unsafe { read_u8_slice(params_ptr, params_len) };
+        let base_fxem = unsafe { input_slice::<u8>(base_fxem_ptr, base_fxem_len as usize) };
+        let detail_fxem = unsafe { input_slice::<u8>(detail_fxem_ptr, detail_fxem_len as usize) };
+        let base_surf_bytes = unsafe { input_slice::<u8>(base_surf_ptr, base_surf_len as usize) };
+        let detail_surf_bytes = unsafe { input_slice::<u8>(detail_surf_ptr, detail_surf_len as usize) };
+        let params_bytes = unsafe { input_slice::<u8>(params_ptr, params_len as usize) };
         let run = || -> Result<Vec<u8>, BakeError> {
             let base_surf = decode_surface(base_surf_bytes)?;
             let detail_surf = decode_surface(detail_surf_bytes)?.ok_or_else(|| {
@@ -1726,7 +1805,7 @@ pub extern "C" fn mk_bake_base_rays_full(
     kernel_status(|rt| {
         rt.clear_error();
         let count = sample_count as usize;
-        let bytes = unsafe { read_u8_slice(samples_ptr, sample_count.saturating_mul(24)) };
+        let bytes = unsafe { input_slice::<u8>(samples_ptr, sample_count.saturating_mul(24) as usize) };
         let res = BAKE_SESSIONS.with(|s| -> Result<Vec<u8>, BakeError> {
             let borrow = s.borrow();
             let session = borrow.get(Handle(session_handle)).ok_or_else(|| {
@@ -1936,8 +2015,9 @@ fn fmt_analytic_attach_json(
     )
 }
 
-fn run_bake_analytic_attach(session_handle: u64, bytes: &[u8]) -> Result<Vec<u8>, BakeError> {
-    let mut r = BinReader::new(bytes);
+fn decode_analytic_attach_header(
+    r: &mut BinReader<'_>,
+) -> Result<(AnalyticVerifyMode, CornerChannelKind, CornerChannelKind, u32, u64), BakeError> {
     let verify = match r.u8()? {
         0 => AnalyticVerifyMode::Off,
         1 => AnalyticVerifyMode::Sample,
@@ -1969,15 +2049,17 @@ fn run_bake_analytic_attach(session_handle: u64, bytes: &[u8]) -> Result<Vec<u8>
     let _pad = r.u8()?;
     let height_bits = r.u32()?;
     let budget_limit = r.u32()? as u64;
-    let detail_fxem_len = r.u32()? as usize;
-    let detail_fxem = r.take(detail_fxem_len)?;
+    Ok((verify, domain, detail_domain, height_bits, budget_limit))
+}
+
+fn decode_analytic_patches(r: &mut BinReader<'_>) -> Result<Vec<AnalyticPatch>, BakeError> {
     let patch_count = r.u32()? as usize;
     let mut patches = Vec::with_capacity(patch_count);
     for _ in 0..patch_count {
         let name = r.str()?;
         let chord = r.f64()?;
         let angle = r.f64()?;
-        let surface = decode_analytic_nurbs_surface(&mut r)?;
+        let surface = decode_analytic_nurbs_surface(r)?;
         patches.push(AnalyticPatch {
             name,
             surface,
@@ -1985,6 +2067,16 @@ fn run_bake_analytic_attach(session_handle: u64, bytes: &[u8]) -> Result<Vec<u8>
             angle,
         });
     }
+    Ok(patches)
+}
+
+fn run_bake_analytic_attach(session_handle: u64, bytes: &[u8]) -> Result<Vec<u8>, BakeError> {
+    let mut r = BinReader::new(bytes);
+    let (verify, domain, detail_domain, height_bits, budget_limit) =
+        decode_analytic_attach_header(&mut r)?;
+    let detail_fxem_len = r.u32()? as usize;
+    let detail_fxem = r.take(detail_fxem_len)?;
+    let patches = decode_analytic_patches(&mut r)?;
     BAKE_SESSIONS.with(|s| -> Result<Vec<u8>, BakeError> {
         let mut borrow = s.borrow_mut();
         let session = borrow.get_mut(Handle(session_handle)).ok_or_else(|| {
@@ -2002,6 +2094,57 @@ fn run_bake_analytic_attach(session_handle: u64, bytes: &[u8]) -> Result<Vec<u8>
         let state = session.analytic.as_ref().unwrap();
         let json = fmt_analytic_attach_json(&report, &state.plan.active, &state.plan.turn);
         Ok(json.into_bytes())
+    })
+}
+
+fn run_bake_analytic_attach_mesh(session_handle: u64, detail_handle: u64, bytes: &[u8]) -> i32 {
+    kernel_status(|rt| {
+        rt.clear_error();
+        let outcome = {
+            let detail_mesh = rt.mesh(detail_handle)?;
+            let mut r = BinReader::new(bytes);
+            decode_analytic_attach_header(&mut r).and_then(
+                |(verify, domain, detail_domain, height_bits, budget_limit)| {
+                    let patches = decode_analytic_patches(&mut r)?;
+                    BAKE_SESSIONS.with(|s| -> Result<Vec<u8>, BakeError> {
+                        let mut borrow = s.borrow_mut();
+                        let session = borrow.get_mut(Handle(session_handle)).ok_or_else(|| {
+                            BakeError::invalid_arg(
+                                "invalid bake session handle",
+                                "{}".to_string(),
+                                None,
+                            )
+                        })?;
+                        let report = session.attach_analytic_mesh(
+                            detail_mesh,
+                            domain,
+                            detail_domain,
+                            patches,
+                            height_bits,
+                            verify,
+                            budget_limit,
+                        )?;
+                        let state = session.analytic.as_ref().unwrap();
+                        let json = fmt_analytic_attach_json(
+                            &report,
+                            &state.plan.active,
+                            &state.plan.turn,
+                        );
+                        Ok(json.into_bytes())
+                    })
+                },
+            )
+        };
+        match outcome {
+            Ok(blob) => {
+                rt.last_blob = blob;
+                Ok(0)
+            }
+            Err(be) => {
+                rt.last_blob = serialize_err(&be);
+                Ok(1)
+            }
+        }
     })
 }
 
@@ -2083,7 +2226,7 @@ pub extern "C" fn mk_bake_analytic_attach(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let bytes = unsafe { read_u8_slice(payload_ptr, payload_len) };
+        let bytes = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
         match run_bake_analytic_attach(session_handle, bytes) {
             Ok(blob) => {
                 rt.last_blob = blob;
@@ -2097,6 +2240,19 @@ pub extern "C" fn mk_bake_analytic_attach(
     })
 }
 
+/// Attach analytic NURBS patches directly using a retained detail `EditMesh` handle (zero FXEM roundtrip).
+#[no_mangle]
+pub extern "C" fn mk_bake_analytic_attach_mesh(
+    session_handle: u64,
+    detail_handle: u64,
+    config_ptr: u32,
+    config_len: u32,
+) -> i32 {
+    run_bake_analytic_attach_mesh(session_handle, detail_handle, unsafe {
+        input_slice::<u8>(config_ptr, config_len as usize)
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn mk_bake_analytic_solve_samples(
     session_handle: u64,
@@ -2105,7 +2261,7 @@ pub extern "C" fn mk_bake_analytic_solve_samples(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let bytes = unsafe { read_u8_slice(payload_ptr, payload_len) };
+        let bytes = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
         match run_bake_analytic_solve_samples(session_handle, bytes) {
             Ok(blob) => {
                 rt.last_blob = blob;
@@ -2338,5 +2494,188 @@ mod tests {
         assert_eq!(ray_samples, 0.0);
 
         assert_eq!(mk_bake_dispose_full(handle), 0);
+    }
+
+    fn encode_surface_test(surface: Option<&BakeSurfaceFull>) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let Some(s) = surface else {
+            buf.push(0);
+            return buf;
+        };
+        buf.push(1);
+        buf.extend_from_slice(&((s.position.len() / 3) as u32).to_le_bytes());
+        buf.extend_from_slice(&((s.indices.len() / 3) as u32).to_le_bytes());
+        for &v in &s.position {
+            buf.extend_from_slice(&(v as f32).to_le_bytes());
+        }
+        for &v in &s.normal {
+            buf.extend_from_slice(&(v as f32).to_le_bytes());
+        }
+        for &v in &s.tangent {
+            buf.extend_from_slice(&(v as f32).to_le_bytes());
+        }
+        for &v in &s.uv {
+            buf.extend_from_slice(&(v as f32).to_le_bytes());
+        }
+        for &i in &s.indices {
+            buf.extend_from_slice(&i.to_le_bytes());
+        }
+        push_i32s(&mut buf, &s.vertex_corner);
+        push_i32s(&mut buf, &s.triangle_slot);
+        push_i32s(&mut buf, &s.triangle_face);
+        buf
+    }
+
+    fn encode_params_test(w: u32, h: u32) -> Vec<u8> {
+        let mut buf = Vec::new();
+        // 3 maps: Normal (0), Position (7), Height (6)
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&[0u8, 7, 6]);
+        buf.push(0); // target_vertex = false
+        buf.extend_from_slice(&w.to_le_bytes());
+        buf.extend_from_slice(&h.to_le_bytes());
+        buf.push(0); // wrap_u = None
+        buf.push(0); // wrap_v = None
+        // cage: offset=0.5, max_ray=1.0
+        buf.push(1);
+        buf.extend_from_slice(&0.5f64.to_le_bytes());
+        buf.push(1);
+        buf.extend_from_slice(&1.0f64.to_le_bytes());
+        buf.push(0); // direction = Averaged
+        buf.push(0); // group_prefix = None
+        buf.push(0); // floater_tag = None
+        buf.extend_from_slice(&0u32.to_le_bytes()); // group_overrides = 0
+        buf.push(1);
+        buf.extend_from_slice(&2u32.to_le_bytes()); // gutter = 2
+        buf.extend_from_slice(&0u32.to_le_bytes()); // protect_mip = 0
+        buf.extend_from_slice(&1u32.to_le_bytes()); // samples = 1
+        buf.push(0); // filter_bspline = false
+        buf.push(0); // raw_cage = false
+        // ao
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&0.0f64.to_le_bytes());
+        buf.push(1);
+        buf.extend_from_slice(&1.0f64.to_le_bytes());
+        buf.push(0); // ao_scope_all
+        buf.extend_from_slice(&0u32.to_le_bytes()); // ao_exclude
+        buf.push(1); // ao_linear
+        buf.push(0);
+        buf.extend_from_slice(&0.0f64.to_le_bytes()); // ao_floor
+        buf.extend_from_slice(&0i32.to_le_bytes()); // ao_denoise
+        // height_range = [-0.5, 0.5]
+        buf.push(1);
+        buf.extend_from_slice(&(-0.5f64).to_le_bytes());
+        buf.extend_from_slice(&0.5f64.to_le_bytes());
+        buf.push(0); // position_sphere = false
+        // thickness
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&0.0f64.to_le_bytes());
+        // edge_wear & cavity
+        push_f64s(&mut buf, &[0.0, 1.0, 0.1, 0.0]);
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        push_f64s(&mut buf, &[0.0, 1.0]);
+        // slots: 1 + fallback
+        let slot_f64s = [1.0, 1.0, 1.0, 1.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.9, 0.12, 0.1];
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        push_f64s(&mut buf, &slot_f64s);
+        push_f64s(&mut buf, &slot_f64s);
+        buf.push(0); // resample = None
+        buf
+    }
+
+    fn encode_attach_mesh_payload(patch_name: &str, patch_y: f64, verify_mode: u8) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.push(verify_mode);
+        buf.push(CornerChannelKind::Uv1 as u8);
+        buf.push(CornerChannelKind::Uv1 as u8);
+        buf.push(0);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&1_000_000u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        let nb = patch_name.as_bytes();
+        buf.extend_from_slice(&(nb.len() as u32).to_le_bytes());
+        buf.extend_from_slice(nb);
+        buf.extend_from_slice(&1e-3f64.to_le_bytes());
+        buf.extend_from_slice(&12.0f64.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.push(0);
+        let pts = [
+            -1.0, patch_y, 1.0,
+            -1.0, patch_y, -1.0,
+            1.0, patch_y, 1.0,
+            1.0, patch_y, -1.0,
+        ];
+        push_f64s(&mut buf, &pts);
+        push_f64s(&mut buf, &[0.0, 0.0, 1.0, 1.0]);
+        push_f64s(&mut buf, &[0.0, 0.0, 1.0, 1.0]);
+        buf
+    }
+
+    #[test]
+    fn bake_mesh_handles_cage_plan_prepare_and_analytic_attach_roundtrip() {
+        use crate::{mk_mesh_dispose, RT};
+
+        let base = make_quad_mesh(0.0, "panel");
+        let detail = make_quad_mesh(0.1, "panel");
+        let base_surf = export_bake_surface(&base);
+        let detail_surf = export_bake_surface(&detail);
+
+        let base_handle = RT.with(|rt| rt.borrow_mut().meshes.insert(base).0);
+        let detail_handle = RT.with(|rt| rt.borrow_mut().meshes.insert(detail).0);
+
+        let bs = encode_surface_test(Some(&base_surf));
+        let ds = encode_surface_test(Some(&detail_surf));
+        let ps = encode_params_test(16, 16);
+
+        // 1. mk_bake_cage_plan_meshes
+        let mut cage_cfg = Vec::new();
+        cage_cfg.extend_from_slice(&(bs.len() as u32).to_le_bytes());
+        cage_cfg.extend_from_slice(&bs);
+        cage_cfg.extend_from_slice(&(ds.len() as u32).to_le_bytes());
+        cage_cfg.extend_from_slice(&ds);
+        cage_cfg.extend_from_slice(&(ps.len() as u32).to_le_bytes());
+        cage_cfg.extend_from_slice(&ps);
+        assert_eq!(run_bake_cage_plan_meshes(base_handle, detail_handle, &cage_cfg), 0);
+        let cage_json = RT.with(|rt| String::from_utf8(rt.borrow().last_blob.clone()).unwrap());
+        assert!(cage_json.contains("\"uvReady\":true"));
+        assert!(cage_json.contains("\"detailTriangles\":2"));
+
+        // 2. mk_bake_prepare_meshes
+        let mut prep_cfg = Vec::new();
+        prep_cfg.extend_from_slice(&1_000_000u32.to_le_bytes());
+        prep_cfg.extend_from_slice(&cage_cfg);
+        assert_eq!(run_bake_prepare_meshes(base_handle, detail_handle, &prep_cfg), 0);
+        let prep_blob = RT.with(|rt| rt.borrow().last_blob.clone());
+        let prep_jlen = u32::from_le_bytes(prep_blob[0..4].try_into().unwrap()) as usize;
+        let prep_json = std::str::from_utf8(&prep_blob[4..4 + prep_jlen]).unwrap();
+        let h_start = prep_json.find("\"handle\":").unwrap() + 9;
+        let h_end = prep_json[h_start..].find(',').unwrap() + h_start;
+        let session_handle: u64 = prep_json[h_start..h_end].parse().unwrap();
+
+        // 3. mk_bake_analytic_attach_mesh
+        let attach_cfg = encode_attach_mesh_payload("panel", 0.1, 1);
+        assert_eq!(
+            run_bake_analytic_attach_mesh(session_handle, detail_handle, &attach_cfg),
+            0
+        );
+        let attach_json = RT.with(|rt| String::from_utf8(rt.borrow().last_blob.clone()).unwrap());
+        assert!(attach_json.contains("\"verify\":\"sample\""));
+        assert!(attach_json.contains("\"active\":[1]"));
+        assert!(attach_json.contains("\"analytic\":true"));
+        assert!(attach_json.contains("\"mismatches\":[]"));
+
+        // Invalid mesh handle -> < 0
+        assert_eq!(mk_mesh_dispose(base_handle), 0);
+        assert!(run_bake_cage_plan_meshes(base_handle, detail_handle, &cage_cfg) < 0);
+        assert!(run_bake_prepare_meshes(base_handle, detail_handle, &prep_cfg) < 0);
+        assert_eq!(mk_mesh_dispose(detail_handle), 0);
+        assert!(run_bake_analytic_attach_mesh(session_handle, detail_handle, &attach_cfg) < 0);
+        assert_eq!(mk_bake_dispose_full(session_handle), 0);
     }
 }

@@ -4,11 +4,13 @@
 
 import { mat4 } from '@forgeax/engine-math';
 import {
+  INSTANCES_FLAG_HAS_COLORS,
+  INSTANCES_FLAG_WRITE_INSTANCE_INDEX,
   type KernelError,
   type KernelPrimitiveTopology,
   KernelSceneMatrixPages,
   type KernelSceneMatrixSlot,
-  KernelScenePublication,
+  type KernelSceneSource,
   type KernelStandardLightInput,
   type KernelStandardSceneRenderer,
   type KernelUniformFallbackDraw,
@@ -24,53 +26,47 @@ import {
   type RenderKernelExecutionTarget,
   type RenderObjectId,
   type Result,
-  SCENE_DELTA_HEADER_BYTES,
+  type SceneInstancedBatchInput,
   type SceneInstanceParams,
   type UpsertObjectInput,
 } from '@forgeax/engine-render-kernel';
 import {
-  AdditiveBlending,
   type BufferGeometry,
-  CustomBlending,
   type InstancedMesh,
   type Material,
   Matrix4,
   type Mesh,
   MeshDepthMaterial,
   MeshNormalMaterial,
-  MultiplyBlending,
   type Object3D,
   Scene,
+  type Skeleton,
   type SkinnedMesh,
   type Sprite,
-  SubtractiveBlending,
 } from 'three/src/Three.Core.js';
-import { isShaderMaterial } from '../glsl-material';
-import { hasDirectCompileHook } from '../glsl-stock';
 import type {
-  DirectCustomAttrMeshEntry,
   DirectMaterialEntry,
   DirectMeshEntry,
-  DirectPointsMeshEntry,
   ThreeDirectAssetCache,
 } from './direct-asset-cache';
 import {
   type CollectedThreeLights,
   classifyThreeLight,
   createCollectedThreeLights,
+  type DirectShadowLightLike,
+  evaluateDirectShadowUpdates,
   extractDirectLighting,
   resetCollectedThreeLights,
 } from './direct-camera-env';
-import { hasCustomVertexAttributes } from './direct-points-sprite';
+import { type DirectCompatibilityLedger, describeThreeOwner } from './direct-compat-ledger';
+import { isTwoPassDoubleSideTransparentMaterial } from './direct-material-packing';
+import { type DirectReflectorBaseLike, hasAuthoredSurfaceNodes } from './direct-node-surface';
 import { DirectTransformCache } from './direct-transform-cache';
-
-function isGlslMaterial(material: Material): boolean {
-  return isShaderMaterial(material) || hasDirectCompileHook(material);
-}
 
 interface FastObject3D extends Object3D {
   isMesh?: boolean;
   isInstancedMesh?: boolean;
+  isBatchedMesh?: boolean;
   isSkinnedMesh?: boolean;
   isPoints?: boolean;
   isLine?: boolean;
@@ -88,23 +84,16 @@ interface FastObject3D extends Object3D {
   material?: Material | Material[];
 }
 
-export interface DirectGlslDrawCandidate {
-  readonly mesh: Object3D;
-  readonly geometry: BufferGeometry;
-  readonly material: Material;
-  readonly meshEntry: DirectMeshEntry;
-  readonly submeshIndex: number;
-  readonly worldMatrix: ArrayLike<number>;
-  readonly transparent: boolean;
-  readonly pointsMesh?: DirectPointsMeshEntry | undefined;
-  readonly customLayout?: DirectCustomAttrMeshEntry | undefined;
-  readonly instancedMesh?: InstancedMesh | undefined;
-  readonly castCustomShadow?: boolean | undefined;
-}
-
 const MAX_DENSE_OBJECT_ID = 262_144;
 const HIBERNATE_GRACE_FRAMES = 16;
 const MAX_HIBERNATED_ROWS = 2048;
+
+/**
+ * Reserved internal RenderKernel layer bit isolating reflector-sampling meshes (water/wet-deck/mirror)
+ * from same-frame planar capture sub-passes so a reflector target is never bound simultaneously as
+ * ColorAttachment and TextureBinding inside the same RenderPass.
+ */
+export const DIRECT_REFLECTOR_RECEIVER_LAYER_BIT = 0x4000_0000;
 
 interface TrackedRow extends KernelSceneMatrixSlot<Float64Array> {
   meshId: MeshId;
@@ -114,6 +103,9 @@ interface TrackedRow extends KernelSceneMatrixSlot<Float64Array> {
   objFlags: number;
   queue: number;
   skinSlot: number;
+  doubleSidePass?: 0 | 1 | 2 | undefined;
+  transmissionBack?: boolean | undefined;
+  isTransmission?: boolean | undefined;
   readonly entityOrder: number;
   localBoundsMin: readonly [number, number, number];
   localBoundsMax: readonly [number, number, number];
@@ -121,10 +113,12 @@ interface TrackedRow extends KernelSceneMatrixSlot<Float64Array> {
 
 interface TrackedMeshState {
   readonly threeId: number;
+  sourceObject: Object3D;
   lastEpoch: number;
   hiddenFrames: number;
   rows: TrackedRow[];
   params?: SceneInstanceParams;
+  paramsEpoch?: number;
   instances?: {
     readonly parentMatrix: Float64Array;
     matrix: InstancedMesh['instanceMatrix'];
@@ -132,20 +126,92 @@ interface TrackedMeshState {
     matrixVersion: number;
     colorVersion: number;
   };
+  instancedBatchCount?: number | undefined;
+  instancedBatchFlags?: number | undefined;
   lastGeometry: BufferGeometry | undefined;
   lastMeshEntry: DirectMeshEntry | undefined;
+  lastUvChannel?: number | undefined;
   lastMaterial: unknown;
   lastMatEntry: DirectMaterialEntry | undefined;
+  lastMirrored?: boolean | undefined;
+  lastSyncedWorldVer?: number | undefined;
+  lastReceiveShadow?: boolean | undefined;
+  lastObjectRefVal?: number | undefined;
+  renderOrder?: number | undefined;
+  groupOrder?: number | undefined;
+}
+
+function isMirroredMatrix(m: ArrayLike<number>): boolean {
+  const m0 = m[0] as number;
+  const m1 = m[1] as number;
+  const m2 = m[2] as number;
+  const m4 = m[4] as number;
+  const m5 = m[5] as number;
+  const m6 = m[6] as number;
+  const m8 = m[8] as number;
+  const m9 = m[9] as number;
+  const m10 = m[10] as number;
+  return m0 * (m5 * m10 - m6 * m9) - m4 * (m1 * m10 - m2 * m9) + m8 * (m1 * m6 - m2 * m5) < 0;
+}
+
+interface BatchedMeshInternal extends Mesh {
+  /** @internal */
+  readonly _geometryInfo?: readonly {
+    readonly active?: boolean;
+    readonly start: number;
+    readonly count: number;
+  }[];
+  /** @internal */
+  readonly _instanceInfo?: readonly {
+    readonly active: boolean;
+    readonly visible: boolean;
+    readonly geometryIndex: number;
+  }[];
+  /** @internal */
+  readonly _matricesTexture?: { readonly image?: { readonly data?: ArrayLike<number> } } | null;
+  /** @internal */
+  readonly _colorsTexture?: { readonly image?: { readonly data?: ArrayLike<number> } } | null;
+}
+
+function readMaterialUvChannel(material: unknown): number {
+  if (typeof material !== 'object' || material === null) return 0;
+  const m = material as {
+    readonly map?: { readonly channel?: number } | null;
+    readonly alphaMap?: { readonly channel?: number } | null;
+    readonly normalMap?: { readonly channel?: number } | null;
+    readonly roughnessMap?: { readonly channel?: number } | null;
+    readonly metalnessMap?: { readonly channel?: number } | null;
+    readonly emissiveMap?: { readonly channel?: number } | null;
+    readonly aoMap?: { readonly channel?: number } | null;
+  };
+  const ch =
+    m.map?.channel ??
+    m.alphaMap?.channel ??
+    m.normalMap?.channel ??
+    m.roughnessMap?.channel ??
+    m.metalnessMap?.channel ??
+    m.emissiveMap?.channel ??
+    m.aoMap?.channel ??
+    0;
+  return ch > 0 && ch <= 3 ? ch : 0;
 }
 
 export interface DirectSceneSyncOutput {
   readonly hasTransparent: boolean;
+  readonly transparentQueueCount?: number | undefined;
+  readonly hasTransmission?: boolean | undefined;
+  readonly transmissionPreEnd?: number | undefined;
+  readonly transmissionBackEnd?: number | undefined;
   readonly skinnedObjectCount: number;
   readonly shadowCastersRevision: number;
+  readonly skipShadowRender: boolean;
+  readonly pendingShadowLights: readonly DirectShadowLightLike[];
   readonly skipScene4BglDraw: boolean;
   readonly overrideMode?: 'normal' | 'depth' | undefined;
   readonly clippingPlane?: readonly [number, number, number, number] | undefined;
-  readonly customGlslDraws: readonly DirectGlslDrawCandidate[];
+  readonly clippingPlane1?: readonly [number, number, number, number] | undefined;
+  readonly clipIntersection?: boolean | undefined;
+  readonly stencilRef?: number | undefined;
   readonly lights: readonly KernelStandardLightInput[];
   readonly skylight: ReturnType<typeof extractDirectLighting>['skylight'];
   readonly fallbackDraws: readonly KernelUniformFallbackDraw[];
@@ -206,6 +272,24 @@ function copyMat16At(buf: Float64Array | Float32Array, off: number, src: ArrayLi
   buf[off + 15] = src[15] as number;
 }
 
+function resolveEffectiveRowQueue(
+  row: TrackedRow | undefined,
+  flags: number,
+  queue: number,
+): number {
+  if (
+    row !== undefined &&
+    (flags & OBJ_FLAG_TRANSPARENT) !== 0 &&
+    queue >= 3000 &&
+    queue < 4000 &&
+    row.queue >= 3000 &&
+    row.queue < 4000
+  ) {
+    return row.queue;
+  }
+  return queue;
+}
+
 function rowMetadataMatches(
   row: TrackedRow,
   meshId: MeshId,
@@ -231,12 +315,9 @@ const identityElements = new Float64Array(new Matrix4().elements);
 
 const INSTANCE_MATRICES = 1;
 const INSTANCE_COLORS = 2;
+const INSTANCE_PARENT = 4;
 
-function syncInstanceAttributes(
-  state: TrackedMeshState,
-  mesh: InstancedMesh,
-  newRows: boolean,
-): number {
+function syncInstanceAttributes(state: TrackedMeshState, mesh: InstancedMesh): number {
   const parentElems = mesh.matrixWorld.elements;
   state.instances ??= {
     parentMatrix: new Float64Array(16),
@@ -248,21 +329,39 @@ function syncInstanceAttributes(
   const instances = state.instances;
   const parentChanged = matsDiffer16At(instances.parentMatrix, 0, parentElems);
   const matricesDirty =
-    newRows ||
-    parentChanged ||
     instances.matrix !== mesh.instanceMatrix ||
     instances.matrixVersion !== mesh.instanceMatrix.version;
   const colorsDirty =
     (instances.color !== null || mesh.instanceColor !== null) &&
-    (newRows ||
-      instances.color !== mesh.instanceColor ||
+    (instances.color !== mesh.instanceColor ||
       instances.colorVersion !== (mesh.instanceColor?.version ?? -1));
   if (parentChanged) copyMat16At(instances.parentMatrix, 0, parentElems);
   instances.matrix = mesh.instanceMatrix;
   instances.matrixVersion = mesh.instanceMatrix.version;
   instances.color = mesh.instanceColor;
   instances.colorVersion = mesh.instanceColor?.version ?? -1;
-  return (matricesDirty ? INSTANCE_MATRICES : 0) | (colorsDirty ? INSTANCE_COLORS : 0);
+  return (
+    (matricesDirty ? INSTANCE_MATRICES : 0) |
+    (colorsDirty ? INSTANCE_COLORS : 0) |
+    (parentChanged ? INSTANCE_PARENT : 0)
+  );
+}
+
+function readObjectRefScalar(obj: Object3D, prop: string | undefined): number | undefined {
+  if (prop === undefined) return undefined;
+  const val = (obj as unknown as Record<string, unknown>)[prop];
+  return typeof val === 'number' && Number.isFinite(val) ? val : 0;
+}
+
+function readIndirectInstanceCount(geometry: BufferGeometry): number | undefined {
+  const g = geometry as unknown as {
+    readonly indirect?: { readonly array?: ArrayLike<number> } | null;
+    readonly indirectOffset?: number;
+  };
+  const arr = g.indirect?.array;
+  if (arr === undefined || arr === null) return undefined;
+  const u32Idx = ((g.indirectOffset ?? 0) >>> 2) + 1;
+  return Math.max(0, (arr[u32Idx] ?? 0) | 0);
 }
 
 function computeMeshFlags(obj: Object3D, mat: DirectMaterialEntry): number {
@@ -283,17 +382,11 @@ function buildSpriteBillboardMatrix(
   centerX: number,
   centerY: number,
   out: Float64Array,
+  sizeAttenuation = true,
+  cameraIsOrthographic = false,
 ): void {
-  const sx = Math.hypot(
-    spriteWorld[0] as number,
-    spriteWorld[1] as number,
-    spriteWorld[2] as number,
-  );
-  const sy = Math.hypot(
-    spriteWorld[4] as number,
-    spriteWorld[5] as number,
-    spriteWorld[6] as number,
-  );
+  let sx = Math.hypot(spriteWorld[0] as number, spriteWorld[1] as number, spriteWorld[2] as number);
+  let sy = Math.hypot(spriteWorld[4] as number, spriteWorld[5] as number, spriteWorld[6] as number);
   const rx0 = cameraWorld !== undefined ? (cameraWorld[0] as number) : 1;
   const rx1 = cameraWorld !== undefined ? (cameraWorld[1] as number) : 0;
   const rx2 = cameraWorld !== undefined ? (cameraWorld[2] as number) : 0;
@@ -306,6 +399,16 @@ function buildSpriteBillboardMatrix(
   const fx1 = cameraWorld !== undefined ? (cameraWorld[9] as number) : 0;
   const fx2 = cameraWorld !== undefined ? (cameraWorld[10] as number) : 1;
   const fLen = Math.hypot(fx0, fx1, fx2) || 1;
+  if (!sizeAttenuation && !cameraIsOrthographic && cameraWorld !== undefined) {
+    const dx = (cameraWorld[12] as number) - (spriteWorld[12] as number);
+    const dy = (cameraWorld[13] as number) - (spriteWorld[13] as number);
+    const dz = (cameraWorld[14] as number) - (spriteWorld[14] as number);
+    const viewDepth = (dx * fx0 + dy * fx1 + dz * fx2) / fLen;
+    if (viewDepth > 1e-5) {
+      sx *= viewDepth;
+      sy *= viewDepth;
+    }
+  }
 
   const rnx = rx0 / rLen;
   const rny = rx1 / rLen;
@@ -344,19 +447,183 @@ function buildSpriteBillboardMatrix(
   out[15] = 1;
 }
 
-const tempBindMat = new Matrix4();
+interface CachedSkinSlot {
+  readonly bindMat: ArrayLike<number>;
+  readonly bindInv: ArrayLike<number>;
+  readonly boneCount: number;
+  readonly boneMatsLength: number;
+  readonly slot: number;
+  readonly slice: Float32Array;
+}
+
+const skinMatScratch = new Float64Array(16);
+
+function matsEqual16(a: ArrayLike<number>, b: ArrayLike<number>): boolean {
+  for (let i = 0; i < 16; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function isAffineMat4(m: ArrayLike<number>, offset = 0): boolean {
+  return m[offset + 3] === 0 && m[offset + 7] === 0 && m[offset + 11] === 0 && m[offset + 15] === 1;
+}
+
+function writeAffineBindInvJoints(
+  out: Float32Array,
+  baseFloat: number,
+  bindInv: ArrayLike<number>,
+  boneMats: Float32Array,
+  boneCount: number,
+): void {
+  const a00 = bindInv[0] as number;
+  const a01 = bindInv[1] as number;
+  const a02 = bindInv[2] as number;
+  const a10 = bindInv[4] as number;
+  const a11 = bindInv[5] as number;
+  const a12 = bindInv[6] as number;
+  const a20 = bindInv[8] as number;
+  const a21 = bindInv[9] as number;
+  const a22 = bindInv[10] as number;
+  const a30 = bindInv[12] as number;
+  const a31 = bindInv[13] as number;
+  const a32 = bindInv[14] as number;
+  for (let b = 0; b < boneCount; b++) {
+    const src = b * 16;
+    const dst = baseFloat + src;
+    if (!isAffineMat4(boneMats, src)) {
+      mat4.multiply(out, bindInv, boneMats, src, 0, dst);
+      continue;
+    }
+    const b00 = boneMats[src] as number;
+    const b01 = boneMats[src + 1] as number;
+    const b02 = boneMats[src + 2] as number;
+    const b10 = boneMats[src + 4] as number;
+    const b11 = boneMats[src + 5] as number;
+    const b12 = boneMats[src + 6] as number;
+    const b20 = boneMats[src + 8] as number;
+    const b21 = boneMats[src + 9] as number;
+    const b22 = boneMats[src + 10] as number;
+    const b30 = boneMats[src + 12] as number;
+    const b31 = boneMats[src + 13] as number;
+    const b32 = boneMats[src + 14] as number;
+    out[dst] = a00 * b00 + a10 * b01 + a20 * b02;
+    out[dst + 1] = a01 * b00 + a11 * b01 + a21 * b02;
+    out[dst + 2] = a02 * b00 + a12 * b01 + a22 * b02;
+    out[dst + 3] = 0;
+    out[dst + 4] = a00 * b10 + a10 * b11 + a20 * b12;
+    out[dst + 5] = a01 * b10 + a11 * b11 + a21 * b12;
+    out[dst + 6] = a02 * b10 + a12 * b11 + a22 * b12;
+    out[dst + 7] = 0;
+    out[dst + 8] = a00 * b20 + a10 * b21 + a20 * b22;
+    out[dst + 9] = a01 * b20 + a11 * b21 + a21 * b22;
+    out[dst + 10] = a02 * b20 + a12 * b21 + a22 * b22;
+    out[dst + 11] = 0;
+    out[dst + 12] = a00 * b30 + a10 * b31 + a20 * b32 + a30;
+    out[dst + 13] = a01 * b30 + a11 * b31 + a21 * b32 + a31;
+    out[dst + 14] = a02 * b30 + a12 * b31 + a22 * b32 + a32;
+    out[dst + 15] = 1;
+  }
+}
+
+function writeSkinnedJoints(
+  out: Float32Array,
+  baseFloat: number,
+  bindInv: ArrayLike<number>,
+  bindMat: ArrayLike<number>,
+  boneMats: Float32Array,
+  boneCount: number,
+): void {
+  if (!matsDiffer16At(identityElements, 0, bindMat)) {
+    if (!matsDiffer16At(identityElements, 0, bindInv) && boneMats.length >= boneCount * 16) {
+      out.set(boneMats.subarray(0, boneCount * 16), baseFloat);
+      return;
+    }
+    if (isAffineMat4(bindInv)) {
+      writeAffineBindInvJoints(out, baseFloat, bindInv, boneMats, boneCount);
+      return;
+    }
+    for (let b = 0; b < boneCount; b++) {
+      const src = b * 16;
+      mat4.multiply(out, bindInv, boneMats, src, 0, baseFloat + src);
+    }
+    return;
+  }
+  for (let b = 0; b < boneCount; b++) {
+    const src = b * 16;
+    mat4.multiply(skinMatScratch, bindInv, boneMats, src, 0, 0);
+    mat4.multiply(out, skinMatScratch, bindMat, 0, 0, baseFloat + src);
+  }
+}
+
+function computeInstancedLocalBounds(
+  mesh: InstancedMesh,
+  baseMin: readonly [number, number, number],
+  baseMax: readonly [number, number, number],
+  count: number,
+): {
+  readonly min: readonly [number, number, number];
+  readonly max: readonly [number, number, number];
+} {
+  const bb = mesh.boundingBox;
+  if (bb !== null && Number.isFinite(bb.min.x) && Number.isFinite(bb.max.x)) {
+    return {
+      min: [bb.min.x, bb.min.y, bb.min.z],
+      max: [bb.max.x, bb.max.y, bb.max.z],
+    };
+  }
+  const cx = (baseMin[0] + baseMax[0]) * 0.5;
+  const cy = (baseMin[1] + baseMax[1]) * 0.5;
+  const cz = (baseMin[2] + baseMax[2]) * 0.5;
+  const hx = Math.abs(baseMax[0] - baseMin[0]) * 0.5;
+  const hy = Math.abs(baseMax[1] - baseMin[1]) * 0.5;
+  const hz = Math.abs(baseMax[2] - baseMin[2]) * 0.5;
+  const arr = mesh.instanceMatrix.array;
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let minZ = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  let maxZ = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < count; i++) {
+    const o = i * 16;
+    const m0 = arr[o] as number;
+    const m1 = arr[o + 1] as number;
+    const m2 = arr[o + 2] as number;
+    const m4 = arr[o + 4] as number;
+    const m5 = arr[o + 5] as number;
+    const m6 = arr[o + 6] as number;
+    const m8 = arr[o + 8] as number;
+    const m9 = arr[o + 9] as number;
+    const m10 = arr[o + 10] as number;
+    const tx = m0 * cx + m4 * cy + m8 * cz + (arr[o + 12] as number);
+    const ty = m1 * cx + m5 * cy + m9 * cz + (arr[o + 13] as number);
+    const tz = m2 * cx + m6 * cy + m10 * cz + (arr[o + 14] as number);
+    const ex = Math.abs(m0) * hx + Math.abs(m4) * hy + Math.abs(m8) * hz;
+    const ey = Math.abs(m1) * hx + Math.abs(m5) * hy + Math.abs(m9) * hz;
+    const ez = Math.abs(m2) * hx + Math.abs(m6) * hy + Math.abs(m10) * hz;
+    if (tx - ex < minX) minX = tx - ex;
+    if (ty - ey < minY) minY = ty - ey;
+    if (tz - ez < minZ) minZ = tz - ez;
+    if (tx + ex > maxX) maxX = tx + ex;
+    if (ty + ey > maxY) maxY = ty + ey;
+    if (tz + ez > maxZ) maxZ = tz + ez;
+  }
+  if (!Number.isFinite(minX)) return { min: baseMin, max: baseMax };
+  return { min: [minX, minY, minZ], max: [maxX, maxY, maxZ] };
+}
 
 export class ThreeDirectSceneSink {
-  private readonly kernel: RenderKernelExecutionTarget;
   private readonly renderer: KernelStandardSceneRenderer;
   private readonly assets: ThreeDirectAssetCache;
+  private readonly supportsNativeInstancedBatches: boolean;
   private readonly transformCache = new DirectTransformCache();
   private readonly stateById: (TrackedMeshState | undefined)[] = [];
   private readonly overflowStates = new Map<number, TrackedMeshState>();
   private readonly liveStates: TrackedMeshState[] = [];
   private readonly deferredSkinnedMeshes: Mesh[] = [];
-  private readonly customGlslDraws: DirectGlslDrawCandidate[] = [];
   private readonly collectedLights: CollectedThreeLights = createCollectedThreeLights();
+  private readonly pendingShadowLights: DirectShadowLightLike[] = [];
 
   private readonly matrices = new KernelSceneMatrixPages<Float64Array>(Float64Array);
   private readonly upserts: UpsertObjectInput[] = [];
@@ -367,38 +634,108 @@ export class ThreeDirectSceneSink {
   private transformIds = new Uint32Array(0);
   private transformMatrices = new Float32Array(0);
   private readonly params: SceneInstanceParams[] = [];
+  private readonly instancedBatches: SceneInstancedBatchInput[] = [];
   private readonly instanceMatScratch = new Float64Array(16);
   private readonly spriteMatScratch = new Float64Array(16);
+  private readonly morphWeightsScratch: number[] = [];
+  private readonly fallbackMatPool: Float32Array[] = [];
+  private fallbackMatCursor = 0;
+  private batchedColorScratch = new Float32Array(0);
+  private readonly transparentSortPool: {
+    row: TrackedRow;
+    id: number;
+    object: Object3D;
+    geometry: BufferGeometry | undefined;
+    material: unknown;
+    group: null;
+    z: number;
+    renderOrder: number;
+    groupOrder: number;
+    passOrder: number;
+    transBackTier: number;
+  }[] = [];
+  private readonly transparentSortScratch: {
+    row: TrackedRow;
+    id: number;
+    object: Object3D;
+    geometry: BufferGeometry | undefined;
+    material: unknown;
+    group: null;
+    z: number;
+    renderOrder: number;
+    groupOrder: number;
+    passOrder: number;
+    transBackTier: number;
+  }[] = [];
   private frameSkinJoints = new Float32Array(256 * 16);
+  private lastSkinJointsSlice: Float32Array | undefined;
+  private readonly frameUpdatedSkeletons = new Set<Skeleton>();
+  private readonly frameSkinSlots = new Map<Skeleton, CachedSkinSlot[]>();
 
-  private nextObjectId = 1;
+  private readonly sceneSource: KernelSceneSource;
+  private readonly ownsSceneSource: boolean;
   private frameEpoch = 0;
-  private readonly publication = new KernelScenePublication();
   private shadowCastersRevision = 0;
-  private frameCustomShadowHash = 0;
-  private prevCustomShadowHash = 0;
+  private lastCommittedShadowCastersRevision = -1;
   private activeCameraMatrixWorld: ArrayLike<number> | undefined;
+  private activeCameraProjMatrix: ArrayLike<number> | undefined;
+  private activeViewportWidth = 128;
+  private activeViewportHeight = 128;
+  private activePixelRatio = 1;
   private activeCameraLayerMask = 0xffff_ffff;
+  private activeSyncLayerMask = 0xffff_ffff;
   private activeShadowAutoUpdate = true;
   private activeOverrideMaterial: Material | null = null;
-  private activeOverrideMode: 'normal' | 'depth' | undefined;
   private activeClippingPlane: readonly [number, number, number, number] | undefined;
+  private activeClippingPlane1: readonly [number, number, number, number] | undefined;
+  private activeClipIntersection = false;
+  private frameStencilRef: number | undefined;
   private hasTransparent = false;
   private skinnedObjectCount = 0;
   private nextSkinSlotOffset = 0;
   private liveObjectCount = 0;
   private liveTriangleCount = 0;
   private live4BglCount = 0;
+  private currentGroupOrder = 0;
+  private activeCameraIsOrthographic = false;
   private retainedSceneRoot: Object3D | undefined;
+  private readonly activeReflectors = new Map<DirectReflectorBaseLike, Material>();
+  private lastReflectorScene: Object3D | undefined;
+  private readonly ledger: DirectCompatibilityLedger | undefined;
+
+  private static nextAnonymousSourceId = 1;
 
   constructor(
     kernel: RenderKernelExecutionTarget,
     renderer: KernelStandardSceneRenderer,
     assets: ThreeDirectAssetCache,
+    ledger?: DirectCompatibilityLedger,
+    sceneSource?: KernelSceneSource,
   ) {
-    this.kernel = kernel;
     this.renderer = renderer;
     this.assets = assets;
+    this.supportsNativeInstancedBatches = kernel.backendKind === 'rust-wgpu-native';
+    this.ledger = ledger;
+    if (sceneSource !== undefined) {
+      this.sceneSource = sceneSource;
+      this.ownsSceneSource = false;
+    } else {
+      const primary = renderer.createSceneSource('three');
+      if (primary.ok) {
+        this.sceneSource = primary.value;
+      } else {
+        const fallback = renderer.createSceneSource(
+          `three:${ThreeDirectSceneSink.nextAnonymousSourceId++}`,
+        );
+        if (!fallback.ok) throw new Error(fallback.error.hint);
+        this.sceneSource = fallback.value;
+      }
+      this.ownsSceneSource = true;
+    }
+  }
+
+  get partition(): KernelSceneSource {
+    return this.sceneSource;
   }
 
   private freeRow(row: TrackedRow): void {
@@ -406,17 +743,117 @@ export class ThreeDirectSceneSink {
       this.shadowCastersRevision += 1;
     }
     this.removed.push(row.objectId);
+    this.sceneSource.releaseObjectId(row.objectId);
     this.matrices.remove(row);
   }
 
-  private publishParams(state: TrackedMeshState, colors?: ArrayLike<number>): void {
+  private publishParams(
+    state: TrackedMeshState,
+    colors?: ArrayLike<number>,
+    instanceIndices?: boolean,
+    objectParamY?: number,
+    objectParamZ?: number,
+    startIndex = 0,
+  ): void {
     state.params ??= { rows: state.rows, colors };
     state.params.colors = colors;
-    if (this.params[this.params.length - 1] !== state.params) this.params.push(state.params);
+    state.params.instanceIndices = instanceIndices;
+    state.params.objectParamY = objectParamY;
+    state.params.objectParamZ = objectParamZ;
+    if (state.paramsEpoch === this.frameEpoch) {
+      const prevStart = state.params.startIndex ?? 0;
+      const merged = startIndex < prevStart ? startIndex : prevStart;
+      state.params.startIndex = merged > 0 ? merged : undefined;
+      return;
+    }
+    state.paramsEpoch = this.frameEpoch;
+    state.params.startIndex = startIndex > 0 ? startIndex : undefined;
+    this.params.push(state.params);
+  }
+
+  private recordMaterialReflectors(material: Material, matEntry: DirectMaterialEntry): void {
+    const reflectors = matEntry.tslPlan?.reflectors;
+    if (reflectors === undefined || reflectors.length === 0) return;
+    for (let i = 0; i < reflectors.length; i++) {
+      this.activeReflectors.set(reflectors[i] as DirectReflectorBaseLike, material);
+    }
+  }
+
+  private primeReflectorsWalk(obj: Object3D): void {
+    if (!obj.visible) return;
+    const fast = obj as FastObject3D;
+    if (fast.isMesh === true && fast.material !== undefined) {
+      const mats = Array.isArray(fast.material) ? fast.material : [fast.material];
+      const skinned = fast.isSkinnedMesh === true;
+      for (let i = 0; i < mats.length; i++) {
+        const m = mats[i] as Material | undefined;
+        if (m === undefined || m.visible === false || !hasAuthoredSurfaceNodes(m)) continue;
+        const entry = this.assets.ensureMaterial(m, skinned, 'triangle-list', fast.geometry);
+        if (entry !== undefined) this.recordMaterialReflectors(m, entry);
+      }
+    }
+    const children = obj.children;
+    for (let i = 0; i < children.length; i++) {
+      this.primeReflectorsWalk(children[i] as Object3D);
+    }
+  }
+
+  resolveReflectors(scene: Object3D): ReadonlyMap<DirectReflectorBaseLike, Material> {
+    if (scene !== this.lastReflectorScene) {
+      this.activeReflectors.clear();
+      this.primeReflectorsWalk(scene);
+      this.lastReflectorScene = scene;
+    }
+    return this.activeReflectors;
+  }
+
+  getRetainedSceneRoot(): Object3D | undefined {
+    return this.retainedSceneRoot;
+  }
+
+  /**
+   * Non-destructively warm shader/TSL compilation under a detached subtree
+   * (e.g. `renderer.compileAsync(subRoot, camera, mainScene)`) without despawning the main
+   * scene's retained objects, wiping `transformCache`, emitting a kernel SceneDelta, or
+   * pre-uploading detached mesh VB/IB buffers and textures into GPU VRAM.
+   */
+  warmSubtreeAssets(root: Object3D): number {
+    this.assets.beginFrameEpoch();
+    let warmed = 0;
+    const walk = (obj: Object3D): void => {
+      const fast = obj as FastObject3D;
+      const isLine = fast.isLine === true;
+      const isPoints = fast.isPoints === true;
+      if ((fast.isMesh === true || isLine || isPoints) && fast.geometry !== undefined) {
+        const topology: KernelPrimitiveTopology = isPoints
+          ? 'point-list'
+          : isLine
+            ? fast.isLineSegments === true
+              ? 'line-list'
+              : 'line-strip'
+            : 'triangle-list';
+        const skinned = fast.isSkinnedMesh === true;
+        const geo = fast.geometry;
+        const rawMat = fast.material;
+        const mats = Array.isArray(rawMat) ? rawMat : rawMat !== undefined ? [rawMat] : [];
+        for (let i = 0; i < mats.length; i++) {
+          const m = mats[i] as Material | undefined;
+          if (m === undefined || m.visible === false) continue;
+          this.assets.warmMaterialShadersOnly(m, skinned, topology, geo);
+        }
+        warmed += 1;
+      }
+      const children = obj.children;
+      for (let i = 0; i < children.length; i++) {
+        walk(children[i] as Object3D);
+      }
+    };
+    walk(root);
+    return warmed;
   }
 
   private shouldSkipNonCameraLayer(obj: Object3D): boolean {
-    if ((obj.layers.mask & this.activeCameraLayerMask) !== 0) return false;
+    if ((obj.layers.mask & this.activeSyncLayerMask) !== 0) return false;
     if (this.activeOverrideMaterial === null && this.activeShadowAutoUpdate) return false;
     const id = obj.id;
     const state =
@@ -427,6 +864,18 @@ export class ThreeDirectSceneSink {
     return true;
   }
 
+  private resolveRowLayerMask(obj: Object3D, matEntry: DirectMaterialEntry): number {
+    const raw = (obj.layers.mask >>> 0) & ~DIRECT_REFLECTOR_RECEIVER_LAYER_BIT;
+    if (
+      this.renderer.supportsScene4Bgl &&
+      matEntry.tslPlan !== undefined &&
+      matEntry.tslPlan.reflectors.length > 0
+    ) {
+      return (raw & this.activeCameraLayerMask) !== 0 ? DIRECT_REFLECTOR_RECEIVER_LAYER_BIT : 0;
+    }
+    return raw;
+  }
+
   private configureSceneOverride(scene: Object3D): 'normal' | 'depth' | undefined {
     const rawOverride = scene instanceof Scene ? scene.overrideMaterial : null;
     const overrideMode: 'normal' | 'depth' | undefined =
@@ -435,36 +884,63 @@ export class ThreeDirectSceneSink {
         : rawOverride instanceof MeshDepthMaterial
           ? 'depth'
           : undefined;
-    this.activeOverrideMode = overrideMode;
     this.activeOverrideMaterial = overrideMode === undefined ? rawOverride : null;
     return overrideMode;
   }
 
-  private resetSyncScratch(options: {
-    readonly shadowMapAutoUpdate?: boolean | undefined;
-    readonly cameraMatrixWorld?: ArrayLike<number> | undefined;
-    readonly cameraLayerMask?: number | undefined;
-  }): void {
+  private resetSyncScratch(
+    scene: Object3D,
+    options: {
+      readonly shadowMapAutoUpdate?: boolean | undefined;
+      readonly cameraMatrixWorld?: ArrayLike<number> | undefined;
+      readonly cameraProjectionMatrix?: ArrayLike<number> | undefined;
+      readonly viewportWidth?: number | undefined;
+      readonly viewportHeight?: number | undefined;
+      readonly pixelRatio?: number | undefined;
+      readonly cameraIsOrthographic?: boolean | undefined;
+      readonly cameraLayerMask?: number | undefined;
+      readonly extraSyncLayerMask?: number | undefined;
+      readonly preserveReflectors?: boolean | undefined;
+      readonly skipEnvIrradianceFallback?: boolean | undefined;
+    },
+  ): void {
     this.frameEpoch += 1;
     this.assets.beginFrameEpoch();
+    if (options.preserveReflectors !== true) {
+      this.activeReflectors.clear();
+      this.lastReflectorScene = scene;
+    }
     this.upserts.length = 0;
     this.removed.length = 0;
     this.fallbackDraws.length = 0;
+    this.fallbackMatCursor = 0;
     this.deferredSkinnedMeshes.length = 0;
-    this.customGlslDraws.length = 0;
     this.resetTransforms(this.liveObjectCount);
     this.params.length = 0;
+    this.instancedBatches.length = 0;
     this.hasTransparent = false;
     this.skinnedObjectCount = 0;
     this.nextSkinSlotOffset = 0;
+    this.frameUpdatedSkeletons.clear();
+    this.frameSkinSlots.clear();
     this.liveObjectCount = 0;
     this.liveTriangleCount = 0;
     this.live4BglCount = 0;
-    this.frameCustomShadowHash = 2166136261;
     this.activeCameraMatrixWorld = options.cameraMatrixWorld;
-    this.activeCameraLayerMask = options.cameraLayerMask ?? 0xffff_ffff;
+    this.activeCameraProjMatrix = options.cameraProjectionMatrix;
+    this.activeViewportWidth = options.viewportWidth ?? 128;
+    this.activeViewportHeight = options.viewportHeight ?? 128;
+    this.activePixelRatio = options.pixelRatio ?? 1;
+    this.activeCameraLayerMask = (options.cameraLayerMask ?? 0xffff_ffff) >>> 0;
+    this.activeSyncLayerMask =
+      (this.activeCameraLayerMask | ((options.extraSyncLayerMask ?? 0) >>> 0)) >>> 0;
+    this.activeCameraIsOrthographic = options.cameraIsOrthographic === true;
     this.activeShadowAutoUpdate = options.shadowMapAutoUpdate !== false;
+    this.currentGroupOrder = 0;
     this.activeClippingPlane = undefined;
+    this.activeClippingPlane1 = undefined;
+    this.activeClipIntersection = false;
+    this.frameStencilRef = undefined;
   }
 
   syncScene(
@@ -474,17 +950,38 @@ export class ThreeDirectSceneSink {
       readonly shadowMapAutoUpdate?: boolean | undefined;
       readonly updateMatrices: boolean;
       readonly cameraMatrixWorld?: ArrayLike<number> | undefined;
+      readonly cameraProjectionMatrix?: ArrayLike<number> | undefined;
+      readonly viewportWidth?: number | undefined;
+      readonly viewportHeight?: number | undefined;
+      readonly pixelRatio?: number | undefined;
+      readonly cameraIsOrthographic?: boolean | undefined;
+      readonly cameraViewProj?: Float32Array | undefined;
+      readonly sortObjects?: boolean | undefined;
+      readonly transparentSort?:
+        | ((
+            a: { id: number; z: number; renderOrder: number; groupOrder: number },
+            b: { id: number; z: number; renderOrder: number; groupOrder: number },
+          ) => number)
+        | null
+        | undefined;
       readonly cameraLayerMask?: number | undefined;
+      readonly extraSyncLayerMask?: number | undefined;
+      readonly preserveReflectors?: boolean | undefined;
+      readonly skipEnvIrradianceFallback?: boolean | undefined;
+      /** When false, skips writing Three.js lights into SceneDelta (used when another authority owns lights). */
+      readonly publishLights?: boolean | undefined;
+      /**
+       * When true and the backing kernel supports async pipelined submission, stages the FXK1
+       * SceneDelta to coalesce into the immediately following `submitExternalSceneFrameAsync` call.
+       */
+      readonly deferCommitDelta?: boolean | undefined;
     },
   ): Result<DirectSceneSyncOutput, KernelError> {
-    const retry = this.publication.retry(this.kernel);
-    if (retry && !retry.ok) return retry;
     const fuseMatrices =
       options.updateMatrices && (scene as FastObject3D).matrixWorldAutoUpdate !== false;
 
-    this.resetSyncScratch(options);
+    this.resetSyncScratch(scene, options);
     const overrideMode = this.configureSceneOverride(scene);
-
     resetCollectedThreeLights(this.collectedLights);
 
     const supports4Bgl = this.renderer.supportsScene4Bgl;
@@ -518,30 +1015,86 @@ export class ThreeDirectSceneSink {
       options.shadowMapEnabled,
       scene,
       options.cameraMatrixWorld,
+      options.skipEnvIrradianceFallback === true,
+      this.activeCameraLayerMask,
     );
+    const shadowUpdate = this.computeSyncShadowUpdate(preserveRetainedScene, options);
+    const transparentSortInfo =
+      !preserveRetainedScene &&
+      supports4Bgl &&
+      this.hasTransparent &&
+      options.preserveReflectors !== true
+        ? this.applyTransparentSortBuckets(
+            options.sortObjects === false ? null : options.transparentSort,
+            options.cameraViewProj,
+            options.sortObjects !== false,
+          )
+        : undefined;
     if (!preserveRetainedScene) {
-      this.retainedSceneRoot = scene;
-      this.despawnUnvisitedStates();
-      if (this.activeShadowAutoUpdate && this.frameCustomShadowHash !== this.prevCustomShadowHash) {
-        this.prevCustomShadowHash = this.frameCustomShadowHash;
-        this.shadowCastersRevision += 1;
-      }
-      if (supports4Bgl) {
-        const commitErr = this.commitDeltaIfNeeded(lighting.lights);
-        if (commitErr !== undefined) return commitErr;
-      }
+      const commitErr = this.finalizeRetainedSceneCommit(
+        scene,
+        supports4Bgl,
+        options.publishLights === false ? undefined : lighting.lights,
+        options.deferCommitDelta === true,
+      );
+      if (commitErr !== undefined) return commitErr;
     }
 
-    return ok({
+    return ok(
+      this.buildSyncSceneOutput(
+        overrideMode,
+        shadowUpdate.skipShadowRender,
+        transparentSortInfo,
+        preserveRetainedScene,
+        lighting,
+      ),
+    );
+  }
+
+  private buildSyncSceneOutput(
+    overrideMode: 'normal' | 'depth' | undefined,
+    skipShadowRender: boolean,
+    transparentSortInfo:
+      | {
+          readonly queueCount: number;
+          readonly hasTransmission: boolean;
+          readonly transmissionPreEnd: number;
+          readonly transmissionBackEnd: number;
+        }
+      | undefined,
+    preserveRetainedScene: boolean,
+    lighting: ReturnType<typeof extractDirectLighting>,
+  ): DirectSceneSyncOutput {
+    const transparentFields =
+      transparentSortInfo === undefined
+        ? {}
+        : {
+            transparentQueueCount: transparentSortInfo.queueCount,
+            ...(transparentSortInfo.hasTransmission
+              ? {
+                  hasTransmission: true,
+                  transmissionPreEnd: transparentSortInfo.transmissionPreEnd,
+                  transmissionBackEnd: transparentSortInfo.transmissionBackEnd,
+                }
+              : {}),
+          };
+    return {
       hasTransparent: this.hasTransparent,
+      ...transparentFields,
       skinnedObjectCount: this.skinnedObjectCount,
       shadowCastersRevision: this.shadowCastersRevision,
+      skipShadowRender,
+      pendingShadowLights: this.pendingShadowLights,
       skipScene4BglDraw: preserveRetainedScene,
       ...(overrideMode === undefined ? {} : { overrideMode }),
       ...(this.activeClippingPlane === undefined
         ? {}
         : { clippingPlane: this.activeClippingPlane }),
-      customGlslDraws: this.customGlslDraws,
+      ...(this.activeClippingPlane1 === undefined
+        ? {}
+        : { clippingPlane1: this.activeClippingPlane1 }),
+      ...(this.activeClipIntersection ? { clipIntersection: true } : {}),
+      ...(this.frameStencilRef === undefined ? {} : { stencilRef: this.frameStencilRef }),
       lights: lighting.lights,
       skylight: lighting.skylight,
       fallbackDraws: this.fallbackDraws,
@@ -551,37 +1104,266 @@ export class ThreeDirectSceneSink {
         upserts: this.upserts.length,
         dirtyTransforms: this.transformCount,
         removed: this.removed.length,
-        sceneRevision: this.publication.revision,
+        sceneRevision: this.sceneSource.sceneRevision,
       },
-    });
+    };
+  }
+
+  private collectTransparentSortItems(viewProj: Float32Array | undefined): {
+    readonly items: {
+      row: TrackedRow;
+      id: number;
+      object: Object3D;
+      geometry: BufferGeometry | undefined;
+      material: unknown;
+      group: null;
+      z: number;
+      renderOrder: number;
+      groupOrder: number;
+      passOrder: number;
+      transBackTier: number;
+    }[];
+    readonly hasTransmission: boolean;
+  } {
+    const items = this.transparentSortScratch;
+    items.length = 0;
+    let poolIdx = 0;
+    let hasTransmission = false;
+    const epoch = this.frameEpoch;
+    const camMask = (this.activeCameraLayerMask | DIRECT_REFLECTOR_RECEIVER_LAYER_BIT) >>> 0;
+    for (let i = 0; i < this.liveStates.length; i++) {
+      const state = this.liveStates[i] as TrackedMeshState;
+      if (state.lastEpoch !== epoch) continue;
+      for (let r = 0; r < state.rows.length; r++) {
+        const row = state.rows[r] as TrackedRow;
+        if ((row.objFlags & OBJ_FLAG_TRANSPARENT) === 0) continue;
+        if ((row.layerMask & camMask) === 0) continue;
+        if (row.isTransmission === true) hasTransmission = true;
+        let z = 0;
+        if (viewProj !== undefined) {
+          const x = row.world[row.offset + 12] as number;
+          const y = row.world[row.offset + 13] as number;
+          const pz = row.world[row.offset + 14] as number;
+          z =
+            (viewProj[2] as number) * x +
+            (viewProj[6] as number) * y +
+            (viewProj[10] as number) * pz +
+            (viewProj[14] as number);
+        }
+        let rec = this.transparentSortPool[poolIdx];
+        if (rec === undefined) {
+          rec = {
+            row,
+            id: state.threeId,
+            object: state.sourceObject,
+            geometry: state.lastGeometry,
+            material: state.lastMaterial,
+            group: null,
+            z,
+            renderOrder: state.renderOrder ?? 0,
+            groupOrder: state.groupOrder ?? 0,
+            passOrder: row.doubleSidePass ?? 0,
+            transBackTier: row.transmissionBack === true ? 0 : 1,
+          };
+          this.transparentSortPool.push(rec);
+        } else {
+          rec.row = row;
+          rec.id = state.threeId;
+          rec.object = state.sourceObject;
+          rec.geometry = state.lastGeometry;
+          rec.material = state.lastMaterial;
+          rec.z = z;
+          rec.renderOrder = state.renderOrder ?? 0;
+          rec.groupOrder = state.groupOrder ?? 0;
+          rec.passOrder = row.doubleSidePass ?? 0;
+          rec.transBackTier = row.transmissionBack === true ? 0 : 1;
+        }
+        poolIdx += 1;
+        items.push(rec);
+      }
+    }
+    return { items, hasTransmission };
+  }
+
+  private sortTransparentItems(
+    items: ReturnType<ThreeDirectSceneSink['collectTransparentSortItems']>['items'],
+    sortObjects: boolean,
+    transparentSort:
+      | ((
+          a: { id: number; z: number; renderOrder: number; groupOrder: number },
+          b: { id: number; z: number; renderOrder: number; groupOrder: number },
+        ) => number)
+      | null
+      | undefined,
+  ): void {
+    if (!sortObjects) {
+      items.sort((a, b) => a.transBackTier - b.transBackTier || a.passOrder - b.passOrder);
+      return;
+    }
+    if (transparentSort != null) {
+      items.sort(
+        (a, b) =>
+          a.transBackTier - b.transBackTier || transparentSort(a, b) || a.passOrder - b.passOrder,
+      );
+      return;
+    }
+    items.sort(
+      (a, b) =>
+        a.transBackTier - b.transBackTier ||
+        a.groupOrder - b.groupOrder ||
+        a.renderOrder - b.renderOrder ||
+        b.z - a.z ||
+        a.id - b.id ||
+        a.passOrder - b.passOrder,
+    );
+  }
+
+  private applyTransparentSortBuckets(
+    transparentSort:
+      | ((
+          a: { id: number; z: number; renderOrder: number; groupOrder: number },
+          b: { id: number; z: number; renderOrder: number; groupOrder: number },
+        ) => number)
+      | null
+      | undefined,
+    viewProj: Float32Array | undefined,
+    sortObjects = true,
+  ):
+    | {
+        readonly queueCount: number;
+        readonly hasTransmission: boolean;
+        readonly transmissionPreEnd: number;
+        readonly transmissionBackEnd: number;
+      }
+    | undefined {
+    const { items, hasTransmission } = this.collectTransparentSortItems(viewProj);
+    if (items.length === 0 || (items.length <= 1 && !hasTransmission)) {
+      return undefined;
+    }
+    this.sortTransparentItems(items, sortObjects, transparentSort);
+    const maxBuckets = Math.min(items.length, 1000);
+    let transmissionPreEnd = maxBuckets;
+    let transmissionBackEnd = 0;
+    for (let i = 0; i < items.length; i++) {
+      const row = (items[i] as (typeof items)[number]).row;
+      const bucketIdx = Math.min(i, maxBuckets - 1);
+      const targetQueue = 3000 + bucketIdx;
+      if (row.queue !== targetQueue) {
+        row.queue = targetQueue;
+        this.upserts.push(row);
+      }
+      if (row.isTransmission === true && bucketIdx < transmissionPreEnd) {
+        transmissionPreEnd = bucketIdx;
+      }
+      if (row.transmissionBack === true && bucketIdx + 1 > transmissionBackEnd) {
+        transmissionBackEnd = bucketIdx + 1;
+      }
+    }
+    if (!hasTransmission) {
+      return {
+        queueCount: maxBuckets,
+        hasTransmission: false,
+        transmissionPreEnd: 0,
+        transmissionBackEnd: 0,
+      };
+    }
+    return {
+      queueCount: maxBuckets,
+      hasTransmission: true,
+      transmissionPreEnd,
+      transmissionBackEnd: Math.max(transmissionBackEnd, transmissionPreEnd),
+    };
+  }
+
+  private computeSyncShadowUpdate(
+    preserveRetainedScene: boolean,
+    options: {
+      readonly shadowMapEnabled: boolean;
+      readonly shadowMapAutoUpdate?: boolean | undefined;
+      readonly preserveReflectors?: boolean | undefined;
+    },
+  ): { readonly skipShadowRender: boolean; readonly forceRevisionBump: boolean } {
+    if (preserveRetainedScene) {
+      this.pendingShadowLights.length = 0;
+      return { skipShadowRender: false, forceRevisionBump: false };
+    }
+    // Secondary planar-reflection passes often exclude NO_REFL_LAYER on their reflection
+    // camera; never let them steal a one-shot `shadow.needsUpdate = true` bake from the
+    // main camera or overwrite the cached shadow atlas with a restricted layer mask.
+    if (options.preserveReflectors === true) {
+      this.pendingShadowLights.length = 0;
+      return { skipShadowRender: true, forceRevisionBump: false };
+    }
+    const update = evaluateDirectShadowUpdates(
+      this.collectedLights,
+      options.shadowMapEnabled,
+      options.shadowMapAutoUpdate,
+      this.pendingShadowLights,
+    );
+    if (update.forceRevisionBump) this.shadowCastersRevision += 1;
+    return update;
+  }
+
+  private finalizeRetainedSceneCommit(
+    scene: Object3D,
+    supports4Bgl: boolean,
+    lights: readonly KernelStandardLightInput[] | undefined,
+    deferCommit = false,
+  ): Result<DirectSceneSyncOutput, KernelError> | undefined {
+    this.retainedSceneRoot = scene;
+    this.despawnUnvisitedStates();
+    if (!supports4Bgl) {
+      this.sceneSource.updateSyncMeta({
+        hasTransparent: this.hasTransparent,
+        skinnedObjectCount: this.skinnedObjectCount,
+        fallbackDraws: this.fallbackDraws,
+      });
+      return undefined;
+    }
+    return this.commitDeltaIfNeeded(lights, deferCommit);
   }
 
   private commitDeltaIfNeeded(
-    lights: readonly KernelStandardLightInput[],
+    lights: readonly KernelStandardLightInput[] | undefined,
+    deferCommit = false,
   ): Result<DirectSceneSyncOutput, KernelError> | undefined {
-    if (!this.kernel.beginSceneDelta || !this.kernel.commitSceneDelta) return undefined;
-    const writer = this.kernel.beginSceneDelta();
-    this.publication.begin(writer);
-    if (this.removed.length > 0) writer.removeObjects(this.removed);
-    if (this.upserts.length > 0) writer.upsertObjects(this.upserts);
-    writer.setTransforms(this.transformIds, this.transformMatrices, this.transformCount);
-    writer.setInstanceParams(this.params);
-    if (this.nextSkinSlotOffset > 0) {
-      writer.setSkinJoints(0, this.frameSkinJoints, this.nextSkinSlotOffset);
-    }
-    this.publication.lights(writer, lights);
-    if (writer.byteLength === SCENE_DELTA_HEADER_BYTES) return undefined;
-    const commit = this.kernel.commitSceneDelta(writer);
-    if (!commit.ok) {
-      this.publication.reject(writer);
-      return commit;
-    }
-    this.publication.accept(writer);
+    const shadowCastersChanged =
+      this.shadowCastersRevision !== this.lastCommittedShadowCastersRevision;
+    this.lastCommittedShadowCastersRevision = this.shadowCastersRevision;
+    const commit = this.sceneSource.commitSceneDelta(
+      (writer) => {
+        if (this.removed.length > 0) writer.removeObjects(this.removed);
+        if (this.upserts.length > 0) writer.upsertObjects(this.upserts);
+        writer.setTransforms(this.transformIds, this.transformMatrices, this.transformCount);
+        writer.setInstanceParams(this.params);
+        for (let i = 0; i < this.instancedBatches.length; i++) {
+          writer.setInstances(this.instancedBatches[i] as SceneInstancedBatchInput);
+        }
+        if (this.nextSkinSlotOffset > 0) {
+          writer.setSkinJoints(0, this.frameSkinJoints, this.nextSkinSlotOffset);
+        }
+      },
+      {
+        lights,
+        deferCommit,
+        meta: {
+          hasTransparent: this.hasTransparent,
+          skinnedObjectCount: this.skinnedObjectCount,
+          shadowCastersChanged,
+          upserts: this.upserts.length,
+          dirtyTransforms: this.transformCount,
+          removed: this.removed.length,
+        },
+      },
+    );
+    if (!commit.ok) return commit;
     return undefined;
   }
 
   private hideTrackedStateRows(state: TrackedMeshState): void {
+    state.lastSyncedWorldVer = 0;
     const rows = state.rows;
+    const isBulkBatch = state.instancedBatchCount !== undefined;
     for (let r = 0; r < rows.length; r++) {
       const row = rows[r] as TrackedRow;
       if (row.objFlags === 0 && row.layerMask === 0) continue;
@@ -591,7 +1373,7 @@ export class ThreeDirectSceneSink {
       row.objFlags = 0;
       row.layerMask = 0;
       this.upserts.push(row);
-      this.stageTransform(row);
+      if (!isBulkBatch) this.stageTransform(row);
     }
   }
 
@@ -632,13 +1414,17 @@ export class ThreeDirectSceneSink {
       if (
         isSecondaryPass &&
         firstRow !== undefined &&
-        (firstRow.layerMask & this.activeCameraLayerMask) === 0
+        (firstRow.layerMask &
+          (this.activeCameraLayerMask | DIRECT_REFLECTOR_RECEIVER_LAYER_BIT)) ===
+          0
       ) {
         continue;
       }
+      const isBulkInstanced =
+        state.instancedBatchCount !== undefined && state.instancedBatchCount > 0;
       if (
         state.instances !== undefined &&
-        rows.length > 1 &&
+        (rows.length > 1 || isBulkInstanced) &&
         state.hiddenFrames < HIBERNATE_GRACE_FRAMES &&
         hibernatedRows + rows.length <= MAX_HIBERNATED_ROWS
       ) {
@@ -651,27 +1437,72 @@ export class ThreeDirectSceneSink {
     }
   }
 
+  private dispatchMeshObject(
+    obj: Object3D,
+    rec: FastObject3D,
+    supports4Bgl: boolean,
+    assetEpoch: number,
+    skipMatrixCompare: boolean,
+    worldVer: number,
+  ): void {
+    if (rec.isInstancedMesh === true) {
+      this.syncInstancedMesh(obj as InstancedMesh, assetEpoch);
+    } else if (rec.isBatchedMesh === true) {
+      this.syncBatchedMesh(obj as BatchedMeshInternal);
+    } else if (rec.isSkinnedMesh === true) {
+      this.deferredSkinnedMeshes.push(obj as Mesh);
+    } else if (supports4Bgl && !Array.isArray((obj as Mesh).material)) {
+      this.syncSingleMaterialMeshFast(obj as Mesh, assetEpoch, skipMatrixCompare, worldVer);
+    } else {
+      this.syncMesh(obj as Mesh, false);
+    }
+  }
+
+  private captureClippingGroup(rec: FastObject3D): void {
+    if (
+      this.activeClippingPlane !== undefined ||
+      rec.isClippingGroup !== true ||
+      rec.enabled === false ||
+      rec.clippingPlanes === undefined ||
+      rec.clippingPlanes.length === 0
+    ) {
+      return;
+    }
+    const p0 = rec.clippingPlanes[0];
+    if (p0 !== undefined) {
+      this.activeClippingPlane = [p0.normal.x, p0.normal.y, p0.normal.z, p0.constant];
+    }
+    const p1 = rec.clippingPlanes[1];
+    if (p1 !== undefined) {
+      this.activeClippingPlane1 = [p1.normal.x, p1.normal.y, p1.normal.z, p1.constant];
+      this.activeClipIntersection =
+        (rec as FastObject3D & { readonly clipIntersection?: boolean }).clipIntersection === true;
+    }
+  }
+
   private dispatchSceneObject(
     obj: Object3D,
     rec: FastObject3D,
     supports4Bgl: boolean,
     assetEpoch: number,
     skipMatrixCompare: boolean,
+    worldVer: number,
   ): void {
     if (rec.isMesh === true) {
-      if (rec.isInstancedMesh === true) {
-        this.syncInstancedMesh(obj as InstancedMesh);
-      } else if (rec.isSkinnedMesh === true) {
-        this.deferredSkinnedMeshes.push(obj as Mesh);
-      } else if (supports4Bgl && !Array.isArray((obj as Mesh).material)) {
-        this.syncSingleMaterialMeshFast(obj as Mesh, assetEpoch, skipMatrixCompare);
-      } else {
-        this.syncMesh(obj as Mesh, false);
-      }
+      this.dispatchMeshObject(obj, rec, supports4Bgl, assetEpoch, skipMatrixCompare, worldVer);
       return;
     }
     if (rec.isLight === true) {
-      classifyThreeLight(obj, this.collectedLights);
+      if ((obj.layers.mask & this.activeSyncLayerMask) === 0) return;
+      if (!classifyThreeLight(obj, this.collectedLights)) {
+        this.ledger?.recordOnce(obj, {
+          severity: 'dropped',
+          subsystem: 'light',
+          code: 'unsupported-light-type',
+          detail: `${describeThreeOwner(obj)} is not supported by direct-kernel`,
+          owner: describeThreeOwner(obj),
+        });
+      }
       return;
     }
     if (rec.isPoints === true) {
@@ -679,31 +1510,16 @@ export class ThreeDirectSceneSink {
       return;
     }
     if (rec.isLine === true) {
-      if (rec.isLineSegments === true) {
-        this.syncPrimitiveObject(rec, 'line-list', false);
-      } else if (rec.isLineLoop === true) {
-        this.syncPrimitiveObject(rec, 'line-list', true);
-      } else {
-        this.syncPrimitiveObject(rec, 'line-strip', false);
-      }
+      const topo =
+        rec.isLineSegments === true || rec.isLineLoop === true ? 'line-list' : 'line-strip';
+      this.syncPrimitiveObject(rec, topo, rec.isLineLoop === true);
       return;
     }
     if (rec.isSprite === true) {
       this.syncSprite(obj as Sprite);
       return;
     }
-    if (
-      this.activeClippingPlane === undefined &&
-      rec.isClippingGroup === true &&
-      rec.enabled !== false &&
-      rec.clippingPlanes !== undefined &&
-      rec.clippingPlanes.length > 0
-    ) {
-      const p = rec.clippingPlanes[0];
-      if (p !== undefined) {
-        this.activeClippingPlane = [p.normal.x, p.normal.y, p.normal.z, p.constant];
-      }
-    }
+    this.captureClippingGroup(rec);
   }
 
   private walkObjectFused(
@@ -716,60 +1532,107 @@ export class ThreeDirectSceneSink {
     if (!obj.visible) return;
     const worldChanged = this.transformCache.syncNode(obj, parent, parentWorldVer, this.frameEpoch);
     const myWorldVer = this.transformCache.lastWorldVer;
-    const skipMatrixCompare = !worldChanged && obj.matrixAutoUpdate;
-    this.dispatchSceneObject(obj, obj as FastObject3D, supports4Bgl, assetEpoch, skipMatrixCompare);
+    const skipMatrixCompare =
+      !worldChanged && obj.matrixAutoUpdate && obj.matrixWorldAutoUpdate !== false;
+    const rec = obj as FastObject3D & { readonly isGroup?: boolean };
+    const prevGroupOrder = this.currentGroupOrder;
+    if (rec.isGroup === true) this.currentGroupOrder = obj.renderOrder;
+    this.dispatchSceneObject(obj, rec, supports4Bgl, assetEpoch, skipMatrixCompare, myWorldVer);
 
     const children = obj.children;
     const childCount = children.length;
     for (let i = 0; i < childCount; i++) {
       this.walkObjectFused(children[i] as Object3D, obj, myWorldVer, supports4Bgl, assetEpoch);
     }
+    this.currentGroupOrder = prevGroupOrder;
   }
 
   private walkObject(obj: Object3D, supports4Bgl: boolean, assetEpoch: number): void {
     if (!obj.visible) return;
-    this.dispatchSceneObject(obj, obj as FastObject3D, supports4Bgl, assetEpoch, false);
+    const rec = obj as FastObject3D & { readonly isGroup?: boolean };
+    const prevGroupOrder = this.currentGroupOrder;
+    if (rec.isGroup === true) this.currentGroupOrder = obj.renderOrder;
+    this.dispatchSceneObject(obj, rec, supports4Bgl, assetEpoch, false, 0);
 
     const children = obj.children;
     const childCount = children.length;
     for (let i = 0; i < childCount; i++) {
       this.walkObject(children[i] as Object3D, supports4Bgl, assetEpoch);
     }
+    this.currentGroupOrder = prevGroupOrder;
   }
+
+  private static readonly IDENTITY_MAT = new Float64Array([
+    1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+  ]);
 
   private syncPointsObject(obj: FastObject3D): void {
+    const geometry = obj.geometry;
     const rawMat =
       this.activeOverrideMaterial ?? (Array.isArray(obj.material) ? obj.material[0] : obj.material);
-    if (this.activeOverrideMode === undefined && rawMat !== undefined && isGlslMaterial(rawMat)) {
-      this.syncCustomPoints(obj, rawMat);
+    if (geometry === undefined || rawMat === undefined || rawMat.visible === false) return;
+    if (geometry.drawRange.count <= 0) return;
+    const pm = rawMat as Material & {
+      readonly isPointsMaterial?: boolean;
+      readonly isPointsNodeMaterial?: boolean;
+      readonly size?: number;
+      readonly sizeAttenuation?: boolean;
+      readonly map?: unknown;
+    };
+    const isStockPointsMat = pm.isPointsMaterial === true && pm.isPointsNodeMaterial !== true;
+    const pointSize = pm.size ?? 1;
+    const sizeAtten = pm.sizeAttenuation !== false;
+    const useBillboard = isStockPointsMat && (pm.map != null || sizeAtten || pointSize > 1);
+    if (!useBillboard) {
+      this.syncPrimitiveObject(obj, 'point-list', false);
       return;
     }
-    this.syncPrimitiveObject(obj, 'point-list', false);
-  }
-
-  private syncCustomPoints(obj: FastObject3D, threeMat: Material): void {
-    const geometry = obj.geometry;
-    if (geometry === undefined) return;
-    const pointsMesh = this.assets.ensureCustomPointsMesh(geometry);
-    if (pointsMesh === undefined || pointsMesh.pointCount <= 0) return;
-    const transparent =
-      threeMat.transparent === true ||
-      threeMat.blending === AdditiveBlending ||
-      threeMat.blending === MultiplyBlending ||
-      threeMat.blending === SubtractiveBlending ||
-      threeMat.blending === CustomBlending;
-    if (transparent) this.hasTransparent = true;
-    this.liveObjectCount += 1;
-    this.customGlslDraws.push({
-      mesh: obj,
+    const meshEntry = this.assets.ensurePointsBillboardMesh(
+      obj,
       geometry,
-      material: threeMat,
-      meshEntry: pointsMesh.meshEntry,
-      submeshIndex: 0,
-      worldMatrix: obj.matrixWorld.elements,
-      transparent,
-      pointsMesh,
-    });
+      obj.matrixWorld.elements,
+      this.activeCameraMatrixWorld,
+      this.activeCameraProjMatrix,
+      this.activeViewportWidth,
+      this.activeViewportHeight,
+      this.activePixelRatio,
+      pointSize,
+      sizeAtten,
+      this.activeCameraIsOrthographic,
+    );
+    if (meshEntry === undefined) return;
+    const matEntry = this.assets.ensureMaterial(rawMat, false, 'triangle-list');
+    if (matEntry === undefined) return;
+    if (matEntry.transparent) this.hasTransparent = true;
+    this.liveObjectCount += 1;
+    this.live4BglCount += 1;
+    if (!this.renderer.supportsScene4Bgl) {
+      this.pushFallbackDraw(
+        meshEntry,
+        0,
+        matEntry,
+        ThreeDirectSceneSink.IDENTITY_MAT,
+        obj.layers.mask,
+        obj.id,
+      );
+      return;
+    }
+    const state = this.getOrCreateState(obj);
+    this.trimTrackedRows(state, 1);
+    const layerMask = this.resolveRowLayerMask(obj, matEntry);
+    const flags = computeMeshFlags(obj, matEntry) & ~OBJ_FLAG_CAST_SHADOW;
+    this.syncTrackedRow(
+      state,
+      0,
+      meshEntry,
+      matEntry,
+      0,
+      layerMask,
+      flags,
+      matEntry.queue,
+      0,
+      ThreeDirectSceneSink.IDENTITY_MAT,
+    );
   }
 
   private syncPrimitiveObject(
@@ -780,7 +1643,7 @@ export class ThreeDirectSceneSink {
     const geometry = obj.geometry;
     const rawMat =
       this.activeOverrideMaterial ?? (Array.isArray(obj.material) ? obj.material[0] : obj.material);
-    if (geometry === undefined || rawMat === undefined) return;
+    if (geometry === undefined || rawMat === undefined || rawMat.visible === false) return;
     if (geometry.drawRange.count <= 0) return;
     const meshEntry = this.assets.ensureMesh(geometry, false, false, topology, closeLineLoop);
     if (meshEntry === undefined) return;
@@ -799,12 +1662,17 @@ export class ThreeDirectSceneSink {
         obj.matrixWorld.elements,
         obj.layers.mask,
         obj.id,
+        undefined,
+        0,
+        false,
+        undefined,
+        topology,
       );
       return;
     }
     const state = this.getOrCreateState(obj);
     this.trimTrackedRows(state, 1);
-    const layerMask = obj.layers.mask >>> 0;
+    const layerMask = this.resolveRowLayerMask(obj, matEntry);
     const flags = computeMeshFlags(obj, matEntry) & ~OBJ_FLAG_CAST_SHADOW;
     this.syncTrackedRow(
       state,
@@ -832,6 +1700,7 @@ export class ThreeDirectSceneSink {
     this.live4BglCount += 1;
 
     const rot = (rawMat as { rotation?: number }).rotation ?? 0;
+    const sizeAtten = (rawMat as { sizeAttenuation?: boolean }).sizeAttenuation !== false;
     buildSpriteBillboardMatrix(
       sprite.matrixWorld.elements,
       this.activeCameraMatrixWorld,
@@ -839,6 +1708,8 @@ export class ThreeDirectSceneSink {
       sprite.center?.x ?? 0.5,
       sprite.center?.y ?? 0.5,
       this.spriteMatScratch,
+      sizeAtten,
+      this.activeCameraIsOrthographic,
     );
 
     if (!this.renderer.supportsScene4Bgl) {
@@ -854,7 +1725,7 @@ export class ThreeDirectSceneSink {
     }
     const state = this.getOrCreateState(sprite);
     this.trimTrackedRows(state, 1);
-    const layerMask = sprite.layers.mask >>> 0;
+    const layerMask = this.resolveRowLayerMask(sprite, matEntry);
     const flags = computeMeshFlags(sprite, matEntry) & ~OBJ_FLAG_CAST_SHADOW;
     this.syncTrackedRow(
       state,
@@ -877,6 +1748,7 @@ export class ThreeDirectSceneSink {
     if (state === undefined) {
       state = {
         threeId,
+        sourceObject: obj,
         lastEpoch: this.frameEpoch,
         hiddenFrames: 0,
         rows: [],
@@ -884,6 +1756,8 @@ export class ThreeDirectSceneSink {
         lastMeshEntry: undefined,
         lastMaterial: undefined,
         lastMatEntry: undefined,
+        renderOrder: obj.renderOrder,
+        groupOrder: this.currentGroupOrder,
       };
       if (useDense) {
         this.stateById[threeId] = state;
@@ -893,7 +1767,10 @@ export class ThreeDirectSceneSink {
       this.liveStates.push(state);
       return state;
     }
+    state.sourceObject = obj;
     state.lastEpoch = this.frameEpoch;
+    state.renderOrder = obj.renderOrder;
+    state.groupOrder = this.currentGroupOrder;
     return state;
   }
 
@@ -901,12 +1778,20 @@ export class ThreeDirectSceneSink {
     state: TrackedMeshState,
     geometry: BufferGeometry,
     assetEpoch: number,
+    uvChannel = 0,
   ): DirectMeshEntry | undefined {
     const cached = state.lastMeshEntry;
-    if (state.lastGeometry === geometry && cached?.lastCheckedEpoch === assetEpoch) return cached;
-    const entry = this.assets.ensureMesh(geometry, false, false);
+    if (
+      state.lastGeometry === geometry &&
+      (state.lastUvChannel ?? 0) === uvChannel &&
+      cached?.lastCheckedEpoch === assetEpoch
+    ) {
+      return cached;
+    }
+    const entry = this.assets.ensureMesh(geometry, false, false, 'triangle-list', false, uvChannel);
     if (entry !== undefined) {
       state.lastGeometry = geometry;
+      state.lastUvChannel = uvChannel;
       state.lastMeshEntry = entry;
     }
     return entry;
@@ -916,12 +1801,35 @@ export class ThreeDirectSceneSink {
     state: TrackedMeshState,
     threeMat: Exclude<Mesh['material'], unknown[]>,
     assetEpoch: number,
+    geometry: BufferGeometry,
+    mirrored = false,
   ): DirectMaterialEntry | undefined {
     const cached = state.lastMatEntry;
-    if (state.lastMaterial === threeMat && cached?.lastCheckedEpoch === assetEpoch) return cached;
-    const entry = this.assets.ensureMaterial(threeMat, false);
+    const sameInputs =
+      cached !== undefined &&
+      state.lastMaterial === threeMat &&
+      state.lastGeometry === geometry &&
+      Boolean(state.lastMirrored) === mirrored;
+    if (
+      sameInputs &&
+      cached.lastCheckedEpoch === assetEpoch &&
+      cached.lastExternalTexVer === this.assets.externalTextureVersion
+    ) {
+      return cached;
+    }
+    const entry = sameInputs
+      ? this.assets.validateCachedMaterialEntry(
+          cached,
+          threeMat,
+          false,
+          'triangle-list',
+          geometry,
+          mirrored,
+        )
+      : this.assets.ensureMaterial(threeMat, false, 'triangle-list', geometry, mirrored);
     if (entry !== undefined) {
       state.lastMaterial = threeMat;
+      state.lastMirrored = mirrored;
       state.lastMatEntry = entry;
     }
     return entry;
@@ -936,121 +1844,181 @@ export class ThreeDirectSceneSink {
     );
   }
 
-  private pushCustomGlslDraw(
+  private addSubmeshTriangles(
+    meshEntry: DirectMeshEntry,
+    submeshIndex: number,
+    multiplier = 1,
+  ): void {
+    const sub = meshEntry.record.submeshes[submeshIndex];
+    const indexCount = sub?.indexCount ?? meshEntry.record.indexCount;
+    const count = indexCount > 0 ? indexCount : (sub?.vertexCount ?? meshEntry.record.vertexCount);
+    this.liveTriangleCount += Math.floor(count / 3) * multiplier;
+  }
+
+  private syncTwoPassDoubleSideFast(
+    state: TrackedMeshState,
     mesh: Mesh,
     geometry: BufferGeometry,
     threeMat: Material,
     meshEntry: DirectMeshEntry,
-    submeshIndex: number,
-    worldMatrix: readonly number[],
-    customLayout?: DirectCustomAttrMeshEntry,
-  ): void {
-    const transparent =
-      threeMat.transparent === true ||
-      threeMat.blending === AdditiveBlending ||
-      threeMat.blending === MultiplyBlending ||
-      threeMat.blending === SubtractiveBlending ||
-      threeMat.blending === CustomBlending;
-    if (transparent) this.hasTransparent = true;
-    this.liveObjectCount += 1;
-    this.customGlslDraws.push({
-      mesh,
+    mirrored: boolean,
+    matrixUnchanged: boolean,
+  ): boolean {
+    const backMat = this.assets.ensureMaterial(
+      threeMat,
+      false,
+      'triangle-list',
       geometry,
-      material: threeMat,
-      meshEntry: customLayout !== undefined ? customLayout.meshEntry : meshEntry,
-      submeshIndex,
-      worldMatrix,
-      transparent,
-      ...(customLayout !== undefined ? { customLayout } : {}),
-    });
-    if (this.renderer.supportsScene4Bgl && !transparent && mesh.castShadow) {
-      const dummyMat = this.assets.ensureShadowCasterDummyMaterial();
-      if (dummyMat !== undefined) {
-        this.live4BglCount += 1;
-        const state = this.getOrCreateState(mesh);
-        const layerMask = mesh.layers.mask >>> 0;
-        const flags =
-          OBJ_FLAG_VISIBLE |
-          OBJ_FLAG_CAST_SHADOW |
-          (mesh.frustumCulled ? OBJ_FLAG_FRUSTUM_CULLED : 0);
-        this.syncTrackedRow(
-          state,
-          submeshIndex,
-          meshEntry,
-          dummyMat,
-          submeshIndex,
-          layerMask,
-          flags,
-          5050,
-          0,
-          worldMatrix,
-        );
-      }
-    }
-  }
-
-  private addSubmeshTriangles(meshEntry: DirectMeshEntry, submeshIndex: number): void {
-    const sub = meshEntry.record.submeshes[submeshIndex];
-    const indexCount = sub?.indexCount ?? meshEntry.record.indexCount;
-    const count = indexCount > 0 ? indexCount : (sub?.vertexCount ?? meshEntry.record.vertexCount);
-    this.liveTriangleCount += Math.floor(count / 3);
-  }
-
-  private syncSingleMaterialMeshFast(
-    mesh: Mesh,
-    assetEpoch: number,
-    skipMatrixCompare: boolean,
-  ): void {
-    if (this.shouldSkipNonCameraLayer(mesh)) return;
-    const geometry = mesh.geometry as BufferGeometry | undefined;
-    const rawMat = mesh.material;
-    if (geometry === undefined || rawMat === undefined || Array.isArray(rawMat)) return;
-    const threeMat = this.activeOverrideMaterial ?? rawMat;
-    const hasMorph = this.meshHasMorphTargets(mesh, geometry);
-
-    if (this.activeOverrideMode === undefined && isGlslMaterial(threeMat)) {
-      const customLayout =
-        !hasMorph && hasCustomVertexAttributes(geometry)
-          ? this.assets.ensureCustomAttributeMesh(geometry, false)
-          : undefined;
-      const meshEntry = hasMorph
-        ? this.assets.ensureMorphTargetMesh(mesh, geometry, false, false)
-        : this.assets.ensureMesh(geometry, false, false);
-      if (meshEntry !== undefined) {
-        this.pushCustomGlslDraw(
-          mesh,
-          geometry,
-          threeMat,
-          meshEntry,
-          0,
-          mesh.matrixWorld.elements,
-          customLayout,
-        );
-      }
-      return;
-    }
-
-    const state = this.getOrCreateState(mesh);
-    const meshEntry = hasMorph
-      ? this.assets.ensureMorphTargetMesh(mesh, geometry, false, false)
-      : this.resolveCachedSingleMesh(state, geometry, assetEpoch);
-    if (meshEntry === undefined) return;
-    const matEntry = this.resolveCachedSingleMaterial(state, threeMat, assetEpoch);
-    if (matEntry === undefined) return;
-
-    if (matEntry.transparent) this.hasTransparent = true;
+      mirrored,
+      'front',
+    );
+    const frontMat = this.assets.ensureMaterial(
+      threeMat,
+      false,
+      'triangle-list',
+      geometry,
+      mirrored,
+      'back',
+    );
+    if (backMat === undefined || frontMat === undefined) return false;
+    this.recordMaterialReflectors(threeMat, backMat);
+    if (backMat.transparent) this.hasTransparent = true;
     this.liveObjectCount += 1;
     this.live4BglCount += 1;
     this.addSubmeshTriangles(meshEntry, 0);
-
-    const rows = state.rows;
-    if (rows.length > 1) {
-      this.trimTrackedRows(state, 1);
+    const hadRow = state.rows[0] !== undefined;
+    const layerMask = this.resolveRowLayerMask(mesh, backMat);
+    const flags = computeMeshFlags(mesh, backMat);
+    if (state.rows.length > 2) this.trimTrackedRows(state, 2);
+    const matElems =
+      matrixUnchanged && state.rows.length === 2 ? undefined : mesh.matrixWorld.elements;
+    this.syncTrackedRow(state, 0, meshEntry, backMat, 0, layerMask, flags, 3000, 0, matElems);
+    this.syncTrackedRow(state, 1, meshEntry, frontMat, 0, layerMask, flags, 3001, 0, matElems);
+    if (state.rows[0] !== undefined) {
+      state.rows[0].doubleSidePass = 1;
+      state.rows[0].transmissionBack = backMat.transmission > 0;
     }
+    if (state.rows[1] !== undefined) {
+      state.rows[1].doubleSidePass = 2;
+      state.rows[1].transmissionBack = false;
+    }
+    this.syncObjectRefParam(state, mesh, backMat, hadRow);
+    return true;
+  }
 
-    const layerMask = mesh.layers.mask >>> 0;
+  private resolveSingleMaterialMeshEntry(
+    state: TrackedMeshState,
+    mesh: Mesh,
+    geometry: BufferGeometry,
+    threeMat: Material,
+    assetEpoch: number,
+  ): DirectMeshEntry | undefined {
+    if (this.meshHasMorphTargets(mesh, geometry)) {
+      return this.assets.ensureMorphTargetMesh(mesh, geometry, false, false);
+    }
+    return this.resolveCachedSingleMesh(
+      state,
+      geometry,
+      assetEpoch,
+      readMaterialUvChannel(threeMat),
+    );
+  }
+
+  private steadySingleRowMatches(
+    row: TrackedRow,
+    mesh: Mesh,
+    meshEntry: DirectMeshEntry,
+    matEntry: DirectMaterialEntry,
+    state: TrackedMeshState,
+  ): boolean {
+    const layerMask = this.resolveRowLayerMask(mesh, matEntry);
     const flags = computeMeshFlags(mesh, matEntry);
+    if (
+      row.meshId !== meshEntry.record.meshId ||
+      row.submeshStart !== 0 ||
+      row.materialId !== matEntry.materialId ||
+      row.layerMask !== layerMask ||
+      row.objFlags !== flags ||
+      row.skinSlot !== 0
+    ) {
+      return false;
+    }
     const queue = matEntry.queue;
+    const queueMatches =
+      row.queue === queue ||
+      ((flags & OBJ_FLAG_TRANSPARENT) !== 0 &&
+        queue >= 3000 &&
+        queue < 4000 &&
+        row.queue >= 3000 &&
+        row.queue < 4000);
+    if (!queueMatches) return false;
+    if (state.lastReceiveShadow !== (mesh.receiveShadow !== false)) return false;
+    const objRefProp = matEntry.tslPlan?.objectRefProp;
+    return (
+      objRefProp === undefined || readObjectRefScalar(mesh, objRefProp) === state.lastObjectRefVal
+    );
+  }
+
+  private trySyncSteadySingleMesh(
+    state: TrackedMeshState,
+    mesh: Mesh,
+    geometry: BufferGeometry,
+    threeMat: Material,
+    assetEpoch: number,
+    matrixUnchanged: boolean,
+  ): boolean {
+    if (!matrixUnchanged || state.rows.length !== 1) return false;
+    const row = state.rows[0];
+    const meshEntry = state.lastMeshEntry;
+    const matEntry = state.lastMatEntry;
+    if (
+      row === undefined ||
+      (row.doubleSidePass ?? 0) !== 0 ||
+      state.lastGeometry !== geometry ||
+      state.lastMaterial !== threeMat ||
+      meshEntry === undefined ||
+      meshEntry.lastCheckedEpoch !== assetEpoch ||
+      matEntry === undefined ||
+      matEntry.lastCheckedEpoch !== assetEpoch ||
+      matEntry.lastExternalTexVer !== this.assets.externalTextureVersion
+    ) {
+      return false;
+    }
+    if (
+      this.meshHasMorphTargets(mesh, geometry) ||
+      (state.lastUvChannel ?? 0) !== readMaterialUvChannel(threeMat) ||
+      isTwoPassDoubleSideTransparentMaterial(threeMat) ||
+      !this.steadySingleRowMatches(row, mesh, meshEntry, matEntry, state)
+    ) {
+      return false;
+    }
+    if (matEntry.stencilWrite) this.frameStencilRef = matEntry.stencilRef;
+    this.recordMaterialReflectors(threeMat, matEntry);
+    if (matEntry.transparent) this.hasTransparent = true;
+    row.isTransmission = matEntry.transmission > 0;
+    this.liveObjectCount += 1;
+    this.live4BglCount += 1;
+    this.addSubmeshTriangles(meshEntry, 0);
+    return true;
+  }
+
+  private commitSingleMaterialMeshFast(
+    state: TrackedMeshState,
+    mesh: Mesh,
+    meshEntry: DirectMeshEntry,
+    matEntry: DirectMaterialEntry,
+    matrixUnchanged: boolean,
+  ): void {
+    const rows = state.rows;
+    const hadRow = rows[0] !== undefined;
+    const layerMask = this.resolveRowLayerMask(mesh, matEntry);
+    const flags = computeMeshFlags(mesh, matEntry);
+    if (rows.length > 1) this.trimTrackedRows(state, 1);
+    if (state.rows[0] !== undefined) {
+      state.rows[0].doubleSidePass = 0;
+      state.rows[0].transmissionBack = false;
+    }
+    const matElems = matrixUnchanged && hadRow ? undefined : mesh.matrixWorld.elements;
     this.syncTrackedRow(
       state,
       0,
@@ -1059,147 +2027,463 @@ export class ThreeDirectSceneSink {
       0,
       layerMask,
       flags,
-      queue,
+      matEntry.queue,
       0,
-      skipMatrixCompare && rows[0] !== undefined ? undefined : mesh.matrixWorld.elements,
+      matElems,
     );
+    this.syncObjectRefParam(state, mesh, matEntry, hadRow);
+  }
+
+  private syncSingleMaterialMeshFast(
+    mesh: Mesh,
+    assetEpoch: number,
+    skipMatrixCompare: boolean,
+    worldVer: number,
+  ): void {
+    if (this.shouldSkipNonCameraLayer(mesh)) return;
+    const geometry = mesh.geometry as BufferGeometry | undefined;
+    const rawMat = mesh.material;
+    if (geometry === undefined || rawMat === undefined || Array.isArray(rawMat)) return;
+    const indirectCount = readIndirectInstanceCount(geometry);
+    if (indirectCount !== undefined) {
+      this.syncIndirectMesh(mesh, geometry, indirectCount);
+      return;
+    }
+    const threeMat = this.activeOverrideMaterial ?? rawMat;
+    if (threeMat.visible === false) return;
+    if ((threeMat as Material & { wireframe?: boolean }).wireframe === true) {
+      this.syncWireframeMesh(mesh, geometry, threeMat);
+      return;
+    }
+    const state = this.getOrCreateState(mesh);
+    const firstRow = state.rows[0];
+    const matrixUnchanged =
+      firstRow !== undefined &&
+      (skipMatrixCompare
+        ? worldVer !== 0 && state.lastSyncedWorldVer === worldVer
+        : !matsDiffer16At(firstRow.world, firstRow.offset, mesh.matrixWorld.elements));
+    if (
+      this.trySyncSteadySingleMesh(state, mesh, geometry, threeMat, assetEpoch, matrixUnchanged)
+    ) {
+      return;
+    }
+    const meshEntry = this.resolveSingleMaterialMeshEntry(
+      state,
+      mesh,
+      geometry,
+      threeMat,
+      assetEpoch,
+    );
+    if (meshEntry === undefined) return;
+    const mirrored =
+      matrixUnchanged && state.lastMirrored !== undefined
+        ? state.lastMirrored
+        : isMirroredMatrix(mesh.matrixWorld.elements);
+    if (
+      isTwoPassDoubleSideTransparentMaterial(threeMat) &&
+      this.syncTwoPassDoubleSideFast(
+        state,
+        mesh,
+        geometry,
+        threeMat,
+        meshEntry,
+        mirrored,
+        matrixUnchanged,
+      )
+    ) {
+      state.lastSyncedWorldVer = worldVer;
+      return;
+    }
+    const matEntry = this.resolveCachedSingleMaterial(
+      state,
+      threeMat,
+      assetEpoch,
+      geometry,
+      mirrored,
+    );
+    if (matEntry === undefined) return;
+    this.recordMaterialReflectors(threeMat, matEntry);
+    if (matEntry.transparent) this.hasTransparent = true;
+    this.liveObjectCount += 1;
+    this.live4BglCount += 1;
+    this.addSubmeshTriangles(meshEntry, 0);
+    this.commitSingleMaterialMeshFast(state, mesh, meshEntry, matEntry, matrixUnchanged);
+    state.lastSyncedWorldVer = worldVer;
+  }
+
+  private syncWireframeMesh(mesh: Mesh, geometry: BufferGeometry, threeMat: Material): void {
+    const meshEntry = this.assets.ensureMesh(geometry, false, false, 'line-list', false, 0, true);
+    if (meshEntry === undefined) return;
+    const matEntry = this.assets.ensureMaterial(threeMat, false, 'line-list');
+    if (matEntry === undefined) return;
+    if (matEntry.transparent) this.hasTransparent = true;
+    this.liveObjectCount += 1;
+    this.live4BglCount += 1;
+    const state = this.getOrCreateState(mesh);
+    this.clearInstancedBatchIfActive(state);
+    state.lastSyncedWorldVer = 0;
+    this.trimTrackedRows(state, 1);
+    const layerMask = this.resolveRowLayerMask(mesh, matEntry);
+    const flags = computeMeshFlags(mesh, matEntry) & ~OBJ_FLAG_CAST_SHADOW;
+    this.syncTrackedRow(
+      state,
+      0,
+      meshEntry,
+      matEntry,
+      0,
+      layerMask,
+      flags,
+      matEntry.queue,
+      0,
+      mesh.matrixWorld.elements,
+    );
+  }
+
+  private syncObjectRefParam(
+    state: TrackedMeshState,
+    mesh: Mesh,
+    matEntry: DirectMaterialEntry,
+    hadRow: boolean,
+    isSkinned = false,
+  ): void {
+    const objRefVal = readObjectRefScalar(mesh, matEntry.tslPlan?.objectRefProp);
+    const recvShadow = mesh.receiveShadow !== false;
+    const refChanged = objRefVal !== undefined && (!hadRow || state.lastObjectRefVal !== objRefVal);
+    const recvChanged =
+      isSkinned ||
+      (!hadRow && !recvShadow) ||
+      (state.lastReceiveShadow !== undefined && state.lastReceiveShadow !== recvShadow);
+    state.lastReceiveShadow = recvShadow;
+    if (refChanged || recvChanged) {
+      if (objRefVal !== undefined) state.lastObjectRefVal = objRefVal;
+      const paramZ = isSkinned ? (recvShadow ? 1 : 2) : recvShadow ? 0 : -1;
+      this.publishParams(state, undefined, false, objRefVal, paramZ);
+    }
+  }
+
+  private ensureSkinJointCapacity(baseFloat: number, needed: number): void {
+    if (this.frameSkinJoints.length >= needed) return;
+    let nextLen = Math.max(256 * 16, this.frameSkinJoints.length);
+    while (nextLen < needed) nextLen *= 2;
+    const nextBuf = new Float32Array(nextLen);
+    nextBuf.set(this.frameSkinJoints.subarray(0, baseFloat), 0);
+    this.frameSkinJoints = nextBuf;
+  }
+
+  private findCachedSkinSlot(
+    skeleton: Skeleton,
+    bindMat: ArrayLike<number>,
+    bindInv: ArrayLike<number>,
+    boneCount: number,
+    boneMatsLength: number,
+  ): CachedSkinSlot | undefined {
+    const entries = this.frameSkinSlots.get(skeleton);
+    if (entries === undefined) return undefined;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i] as CachedSkinSlot;
+      if (
+        entry.boneCount === boneCount &&
+        entry.boneMatsLength === boneMatsLength &&
+        matsEqual16(entry.bindMat, bindMat) &&
+        matsEqual16(entry.bindInv, bindInv)
+      ) {
+        return entry;
+      }
+    }
+    return undefined;
   }
 
   private uploadSkinnedJoints(mesh: SkinnedMesh): number {
     const skeleton = mesh.skeleton;
     if (skeleton === undefined || skeleton.bones.length === 0) return 0;
-    skeleton.update();
+    if (!this.frameUpdatedSkeletons.has(skeleton)) {
+      skeleton.update();
+      this.frameUpdatedSkeletons.add(skeleton);
+    }
     const boneCount = skeleton.bones.length;
     const boneMats = skeleton.boneMatrices;
     if (boneMats === null) return 0;
+    const bindMat = mesh.bindMatrix.elements;
+    const bindInv = mesh.bindMatrixInverse.elements;
+    const cached = this.findCachedSkinSlot(skeleton, bindMat, bindInv, boneCount, boneMats.length);
+    if (cached !== undefined) {
+      this.lastSkinJointsSlice = cached.slice;
+      this.skinnedObjectCount += 1;
+      if (mesh.castShadow) {
+        this.shadowCastersRevision += 1;
+      }
+      return cached.slot;
+    }
     const slotOffset = this.nextSkinSlotOffset;
     const baseFloat = slotOffset * 16;
     const needed = baseFloat + boneCount * 16;
-    if (this.frameSkinJoints.length < needed) {
-      let nextLen = Math.max(256 * 16, this.frameSkinJoints.length);
-      while (nextLen < needed) nextLen *= 2;
-      const nextBuf = new Float32Array(nextLen);
-      nextBuf.set(this.frameSkinJoints.subarray(0, baseFloat), 0);
-      this.frameSkinJoints = nextBuf;
-    }
-    const bindElems = mesh.bindMatrix.elements;
-    const isIdentityBind =
-      bindElems[0] === 1 &&
-      bindElems[5] === 1 &&
-      bindElems[10] === 1 &&
-      bindElems[15] === 1 &&
-      bindElems[12] === 0 &&
-      bindElems[13] === 0 &&
-      bindElems[14] === 0;
-    if (isIdentityBind) {
-      this.frameSkinJoints.set(boneMats.subarray(0, boneCount * 16), baseFloat);
-    } else {
-      for (let b = 0; b < boneCount; b++) {
-        tempBindMat.fromArray(boneMats, b * 16).multiply(mesh.bindMatrix);
-        this.frameSkinJoints.set(tempBindMat.elements, baseFloat + b * 16);
-      }
-    }
+    this.ensureSkinJointCapacity(baseFloat, needed);
+    writeSkinnedJoints(this.frameSkinJoints, baseFloat, bindInv, bindMat, boneMats, boneCount);
     this.nextSkinSlotOffset += boneCount;
-    this.renderer.setSkinJoints(slotOffset, this.frameSkinJoints.subarray(baseFloat, needed));
+    const slice = this.frameSkinJoints.subarray(baseFloat, needed);
+    const slot = slotOffset + 1;
+    const record: CachedSkinSlot = {
+      bindMat,
+      bindInv,
+      boneCount,
+      boneMatsLength: boneMats.length,
+      slot,
+      slice,
+    };
+    const entries = this.frameSkinSlots.get(skeleton);
+    if (entries === undefined) {
+      this.frameSkinSlots.set(skeleton, [record]);
+    } else {
+      entries.push(record);
+    }
+    this.lastSkinJointsSlice = slice;
+    this.renderer.setSkinJoints(slotOffset, slice);
     this.skinnedObjectCount += 1;
     if (mesh.castShadow) {
       this.shadowCastersRevision += 1;
     }
-    return slotOffset + 1;
+    return slot;
   }
 
-  private tryPushCustomSubmesh(
+  private syncMeshSubmesh(
     mesh: Mesh,
     geometry: BufferGeometry,
-    threeMat: Material,
     meshEntry: DirectMeshEntry,
-    submeshIdx: number,
-    worldElems: readonly number[],
+    state: TrackedMeshState,
+    rowIdx: number,
+    submeshIndex: number,
+    threeMat: Material,
     isSkinned: boolean,
-    isMultiMat: boolean,
-  ): boolean {
-    if (isSkinned || this.activeOverrideMode !== undefined || !isGlslMaterial(threeMat)) {
-      return false;
-    }
-    const customLayout = hasCustomVertexAttributes(geometry)
-      ? this.assets.ensureCustomAttributeMesh(geometry, isMultiMat)
-      : undefined;
-    this.pushCustomGlslDraw(
-      mesh,
-      geometry,
+    _isMultiMat: boolean,
+    skinSlot: number,
+    skinJointsSlice: Float32Array | undefined,
+    worldElems: readonly number[],
+  ): void {
+    const matEntry = this.assets.ensureMaterial(
       threeMat,
-      meshEntry,
-      submeshIdx,
-      worldElems,
-      customLayout,
+      isSkinned,
+      'triangle-list',
+      geometry,
+      isMirroredMatrix(worldElems),
     );
-    return true;
+    if (matEntry === undefined) return;
+    this.recordMaterialReflectors(threeMat, matEntry);
+    if (matEntry.transparent) this.hasTransparent = true;
+    this.liveObjectCount += 1;
+    this.live4BglCount += 1;
+    this.addSubmeshTriangles(meshEntry, submeshIndex);
+
+    if (!this.renderer.supportsScene4Bgl) {
+      this.pushFallbackDraw(
+        meshEntry,
+        submeshIndex,
+        matEntry,
+        worldElems,
+        mesh.layers.mask,
+        mesh.id + submeshIndex,
+        undefined,
+        0,
+        isSkinned,
+        skinJointsSlice,
+      );
+      return;
+    }
+
+    const layerMask = this.resolveRowLayerMask(mesh, matEntry);
+    const flags = computeMeshFlags(mesh, matEntry);
+    const queue = isSkinned ? Math.max(2451, Math.min(2490, matEntry.queue)) : matEntry.queue;
+    const prevRow = state.rows[rowIdx];
+    this.syncTrackedRow(
+      state,
+      rowIdx,
+      meshEntry,
+      matEntry,
+      submeshIndex,
+      layerMask,
+      flags,
+      queue,
+      skinSlot,
+      worldElems,
+    );
+    this.syncObjectRefParam(state, mesh, matEntry, prevRow !== undefined, isSkinned);
+  }
+
+  private lookupExistingState(obj: Object3D): TrackedMeshState | undefined {
+    const threeId = obj.id;
+    const state =
+      threeId >= 0 && threeId < MAX_DENSE_OBJECT_ID
+        ? this.stateById[threeId]
+        : this.overflowStates.get(threeId);
+    if (state !== undefined) state.lastEpoch = this.frameEpoch;
+    return state;
+  }
+
+  private syncIndirectMesh(mesh: Mesh, geometry: BufferGeometry, count: number): void {
+    if (count === 0) {
+      const prev = this.lookupExistingState(mesh);
+      if (prev !== undefined) this.trimTrackedRows(prev, 0);
+      return;
+    }
+    const rawMat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+    const threeMat = this.activeOverrideMaterial ?? rawMat;
+    if (threeMat === undefined || threeMat.visible === false) return;
+    const state = this.getOrCreateState(mesh);
+    this.clearInstancedBatchIfActive(state);
+    state.lastSyncedWorldVer = 0;
+    this.trimTrackedRows(state, count);
+    const assetEpoch = this.assets.currentEpoch;
+    const meshEntry = this.resolveCachedSingleMesh(
+      state,
+      geometry,
+      assetEpoch,
+      readMaterialUvChannel(threeMat),
+    );
+    const mirrored = isMirroredMatrix(mesh.matrixWorld.elements);
+    const matEntry = this.resolveCachedSingleMaterial(
+      state,
+      threeMat,
+      assetEpoch,
+      geometry,
+      mirrored,
+    );
+    if (meshEntry === undefined || matEntry === undefined) return;
+    this.recordMaterialReflectors(threeMat, matEntry);
+    if (matEntry.transparent) this.hasTransparent = true;
+    this.liveObjectCount += count;
+    this.live4BglCount += count;
+    if (!this.renderer.supportsScene4Bgl) return;
+
+    const layerMask = this.resolveRowLayerMask(mesh, matEntry);
+    const flags = computeMeshFlags(mesh, matEntry);
+    const survivingCount = state.rows.length;
+    const first = state.rows[0];
+    const effectiveQueue = resolveEffectiveRowQueue(first, flags, matEntry.queue);
+    const baseMetadataMatches =
+      first !== undefined &&
+      rowMetadataMatches(
+        first,
+        meshEntry.record.meshId,
+        0,
+        matEntry.materialId,
+        layerMask,
+        flags,
+        effectiveQueue,
+        0,
+      );
+    const objRefVal = readObjectRefScalar(mesh, matEntry.tslPlan?.objectRefProp);
+    const needsTslInstParams = matEntry.tslPlan !== undefined;
+    const refChanged = objRefVal !== state.lastObjectRefVal;
+    const worldElems = mesh.matrixWorld.elements;
+
+    if (baseMetadataMatches && !refChanged) {
+      if (matsDiffer16At(first.world, first.offset, worldElems, 0)) {
+        for (let i = 0; i < survivingCount; i++) {
+          this.syncRowTransform(state.rows[i] as TrackedRow, worldElems);
+        }
+      }
+      if (survivingCount < count) {
+        for (let i = survivingCount; i < count; i++) {
+          this.syncTrackedRow(
+            state,
+            i,
+            meshEntry,
+            matEntry,
+            0,
+            layerMask,
+            flags,
+            matEntry.queue,
+            0,
+            worldElems,
+          );
+        }
+        this.publishIndirectTslParams(state, needsTslInstParams, objRefVal, survivingCount);
+      }
+      return;
+    }
+    state.lastObjectRefVal = objRefVal;
+    for (let i = 0; i < count; i++) {
+      this.syncTrackedRow(
+        state,
+        i,
+        meshEntry,
+        matEntry,
+        0,
+        layerMask,
+        flags,
+        matEntry.queue,
+        0,
+        worldElems,
+      );
+    }
+    this.publishIndirectTslParams(state, needsTslInstParams, objRefVal);
+  }
+
+  private publishIndirectTslParams(
+    state: TrackedMeshState,
+    needsTslInstParams: boolean,
+    objRefVal: number | undefined,
+    startIndex?: number,
+  ): void {
+    if (!needsTslInstParams && objRefVal === undefined) return;
+    this.publishParams(state, undefined, needsTslInstParams, objRefVal, undefined, startIndex);
   }
 
   private syncMesh(mesh: Mesh, isSkinned: boolean): void {
     if (this.shouldSkipNonCameraLayer(mesh)) return;
     const geometry = mesh.geometry as BufferGeometry | undefined;
     if (geometry === undefined) return;
+    if (!isSkinned) {
+      const indirectCount = readIndirectInstanceCount(geometry);
+      if (indirectCount !== undefined) {
+        this.syncIndirectMesh(mesh, geometry, indirectCount);
+        return;
+      }
+    }
     const isMultiMat = Array.isArray(mesh.material);
+    const firstMat =
+      this.activeOverrideMaterial ??
+      (Array.isArray(mesh.material) ? mesh.material[0] : mesh.material);
+    const uvChannel = readMaterialUvChannel(firstMat);
     const meshEntry = this.meshHasMorphTargets(mesh, geometry)
       ? this.assets.ensureMorphTargetMesh(mesh, geometry, isSkinned, isMultiMat)
-      : this.assets.ensureMesh(geometry, isSkinned, isMultiMat);
+      : this.assets.ensureMesh(geometry, isSkinned, isMultiMat, 'triangle-list', false, uvChannel);
     if (meshEntry === undefined) return;
 
+    this.lastSkinJointsSlice = undefined;
     const skinSlot = isSkinned ? this.uploadSkinnedJoints(mesh as SkinnedMesh) : 0;
+    const skinJointsSlice = isSkinned ? this.lastSkinJointsSlice : undefined;
     const mats = isMultiMat ? (mesh.material as Material[]) : [mesh.material as Material];
     const subCount = Math.max(1, meshEntry.record.submeshes.length);
     const state = this.getOrCreateState(mesh);
+    this.clearInstancedBatchIfActive(state);
+    state.lastSyncedWorldVer = 0;
     if (state.rows.length > subCount) {
       this.trimTrackedRows(state, subCount);
     }
 
     const worldElems = mesh.matrixWorld.elements;
+    let activeSubRow = 0;
     for (let s = 0; s < subCount; s++) {
       const matIdx = geometry.groups[s]?.materialIndex ?? 0;
       const threeMat = this.activeOverrideMaterial ?? mats[matIdx] ?? mats[0];
-      if (threeMat === undefined) continue;
-      if (
-        this.tryPushCustomSubmesh(
-          mesh,
-          geometry,
-          threeMat,
-          meshEntry,
-          s,
-          worldElems,
-          isSkinned,
-          isMultiMat,
-        )
-      ) {
-        continue;
-      }
-      const matEntry = this.assets.ensureMaterial(threeMat, isSkinned);
-      if (matEntry === undefined) continue;
-      if (matEntry.transparent) this.hasTransparent = true;
-      this.liveObjectCount += 1;
-      this.live4BglCount += 1;
-      this.addSubmeshTriangles(meshEntry, s);
-
-      if (!this.renderer.supportsScene4Bgl) {
-        this.pushFallbackDraw(meshEntry, s, matEntry, worldElems, mesh.layers.mask, mesh.id + s);
-        continue;
-      }
-
-      const layerMask = mesh.layers.mask >>> 0;
-      const flags = computeMeshFlags(mesh, matEntry);
-      const queue = isSkinned ? Math.max(2451, Math.min(2490, matEntry.queue)) : matEntry.queue;
-      this.syncTrackedRow(
-        state,
-        s,
+      if (threeMat === undefined || threeMat.visible === false) continue;
+      this.syncMeshSubmesh(
+        mesh,
+        geometry,
         meshEntry,
-        matEntry,
+        state,
+        activeSubRow++,
         s,
-        layerMask,
-        flags,
-        queue,
+        threeMat,
+        isSkinned,
+        isMultiMat,
         skinSlot,
+        skinJointsSlice,
         worldElems,
       );
+    }
+    if (state.rows.length > activeSubRow) {
+      this.trimTrackedRows(state, activeSubRow);
     }
   }
 
@@ -1211,104 +2495,360 @@ export class ThreeDirectSceneSink {
     state.rows.length = count;
   }
 
-  private syncInstancedGlslMesh(
+  private pushInstancedFallbackDraws(
+    mesh: InstancedMesh,
+    meshEntry: DirectMeshEntry,
+    matEntry: DirectMaterialEntry,
+    count: number,
+  ): void {
+    const parentElems = mesh.matrixWorld.elements;
+    const instArr = mesh.instanceMatrix.array;
+    const instColors = mesh.instanceColor?.array;
+    for (let i = 0; i < count; i++) {
+      const tint: [number, number, number, number] | undefined =
+        instColors !== undefined
+          ? [instColors[i * 3] ?? 1, instColors[i * 3 + 1] ?? 1, instColors[i * 3 + 2] ?? 1, 1]
+          : undefined;
+      this.pushFallbackDraw(
+        meshEntry,
+        0,
+        matEntry,
+        parentElems,
+        mesh.layers.mask >>> 0,
+        mesh.id + i,
+        instArr,
+        i * 16,
+        false,
+        undefined,
+        undefined,
+        tint,
+      );
+    }
+  }
+
+  private buildBatchedSubmeshes(
+    geometry: BufferGeometry,
+    geoInfo: readonly {
+      readonly active?: boolean;
+      readonly start: number;
+      readonly count: number;
+    }[],
+  ): {
+    readonly submeshes: readonly {
+      readonly firstIndex: number;
+      readonly indexCount: number;
+      readonly baseVertex: number;
+      readonly firstVertex: number;
+      readonly vertexCount: number;
+    }[];
+    readonly sig: string;
+  } {
+    const hasIndex = geometry.index !== null;
+    const submeshes: {
+      firstIndex: number;
+      indexCount: number;
+      baseVertex: number;
+      firstVertex: number;
+      vertexCount: number;
+    }[] = [];
+    let sig = hasIndex ? 'I:' : 'V:';
+    for (let g = 0; g < geoInfo.length; g++) {
+      const info = geoInfo[g];
+      const active = info !== undefined && info.active !== false && info.count > 0;
+      const start = active ? Math.max(0, info.start | 0) : 0;
+      const count = active ? Math.max(0, info.count | 0) : 0;
+      submeshes.push(
+        hasIndex
+          ? { firstIndex: start, indexCount: count, baseVertex: 0, firstVertex: 0, vertexCount: 0 }
+          : { firstIndex: 0, indexCount: 0, baseVertex: 0, firstVertex: start, vertexCount: count },
+      );
+      sig += `${start},${count};`;
+    }
+    return { submeshes, sig };
+  }
+
+  private emitBatchedMeshInstance(
+    state: TrackedMeshState,
+    mesh: BatchedMeshInternal,
+    meshEntry: DirectMeshEntry,
+    matEntry: DirectMaterialEntry,
+    instanceIndex: number,
+    rowIdx: number,
+    subIdx: number,
+    layerMask: number,
+    flags: number,
+    parentElems: ArrayLike<number>,
+    matData: ArrayLike<number> | undefined,
+    colData: ArrayLike<number> | undefined,
+    packedColors: Float32Array | undefined,
+  ): void {
+    if (matData !== undefined) {
+      mat4.multiply(this.instanceMatScratch, parentElems, matData, instanceIndex * 16, 0, 0);
+    } else {
+      copyMat16At(this.instanceMatScratch, 0, parentElems);
+    }
+    this.liveObjectCount += 1;
+    this.live4BglCount += 1;
+    this.addSubmeshTriangles(meshEntry, subIdx);
+    if (packedColors !== undefined && colData !== undefined) {
+      packedColors[rowIdx * 3] = colData[instanceIndex * 4] ?? 1;
+      packedColors[rowIdx * 3 + 1] = colData[instanceIndex * 4 + 1] ?? 1;
+      packedColors[rowIdx * 3 + 2] = colData[instanceIndex * 4 + 2] ?? 1;
+    }
+    if (!this.renderer.supportsScene4Bgl) {
+      const tint: [number, number, number, number] | undefined =
+        colData !== undefined
+          ? [
+              colData[instanceIndex * 4] ?? 1,
+              colData[instanceIndex * 4 + 1] ?? 1,
+              colData[instanceIndex * 4 + 2] ?? 1,
+              1,
+            ]
+          : undefined;
+      this.pushFallbackDraw(
+        meshEntry,
+        subIdx,
+        matEntry,
+        this.instanceMatScratch,
+        layerMask,
+        mesh.id + rowIdx,
+        undefined,
+        0,
+        false,
+        undefined,
+        undefined,
+        tint,
+      );
+      return;
+    }
+    this.syncTrackedRow(
+      state,
+      rowIdx,
+      meshEntry,
+      matEntry,
+      subIdx,
+      layerMask,
+      flags,
+      matEntry.queue,
+      0,
+      this.instanceMatScratch,
+    );
+  }
+
+  private resolveBatchedMeshResources(mesh: BatchedMeshInternal):
+    | {
+        readonly instInfo: NonNullable<BatchedMeshInternal['_instanceInfo']>;
+        readonly submeshCount: number;
+        readonly meshEntry: DirectMeshEntry;
+        readonly matEntry: DirectMaterialEntry;
+        readonly threeMat: Material;
+      }
+    | undefined {
+    const geometry = mesh.geometry as BufferGeometry | undefined;
+    const geoInfo = mesh._geometryInfo;
+    const instInfo = mesh._instanceInfo;
+    if (geometry === undefined || geoInfo === undefined || instInfo === undefined) return undefined;
+    const rawMat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+    const threeMat = this.activeOverrideMaterial ?? rawMat;
+    if (threeMat === undefined || threeMat.visible === false || geoInfo.length === 0)
+      return undefined;
+
+    const { submeshes, sig } = this.buildBatchedSubmeshes(geometry, geoInfo);
+    const meshEntry = this.assets.ensureBatchedMesh(geometry, submeshes, sig);
+    const matEntry = this.assets.ensureMaterial(threeMat, false, 'triangle-list', geometry);
+    if (meshEntry === undefined || matEntry === undefined) return undefined;
+    return { instInfo, submeshCount: submeshes.length, meshEntry, matEntry, threeMat };
+  }
+
+  private syncBatchedMesh(mesh: BatchedMeshInternal): void {
+    if (this.shouldSkipNonCameraLayer(mesh)) return;
+    const resolved = this.resolveBatchedMeshResources(mesh);
+    if (resolved === undefined) return;
+    const { instInfo, submeshCount, meshEntry, matEntry, threeMat } = resolved;
+    this.recordMaterialReflectors(threeMat, matEntry);
+    if (matEntry.transparent) this.hasTransparent = true;
+
+    const state = this.getOrCreateState(mesh);
+    const parentElems = mesh.matrixWorld.elements;
+    const matData = mesh._matricesTexture?.image?.data;
+    const colData = mesh._colorsTexture?.image?.data;
+    const layerMask = this.resolveRowLayerMask(mesh, matEntry);
+    const flags = computeMeshFlags(mesh, matEntry);
+    const neededColors = instInfo.length * 3;
+    if (colData !== undefined && this.batchedColorScratch.length < neededColors) {
+      this.batchedColorScratch = new Float32Array(neededColors);
+    }
+    const packedColors =
+      colData !== undefined ? this.batchedColorScratch.subarray(0, neededColors) : undefined;
+    let activeCount = 0;
+
+    for (let i = 0; i < instInfo.length; i++) {
+      const info = instInfo[i];
+      if (info === undefined || !info.active || !info.visible) continue;
+      const subIdx = info.geometryIndex;
+      if (subIdx < 0 || subIdx >= submeshCount) continue;
+      this.emitBatchedMeshInstance(
+        state,
+        mesh,
+        meshEntry,
+        matEntry,
+        i,
+        activeCount++,
+        subIdx,
+        layerMask,
+        flags,
+        parentElems,
+        matData,
+        colData,
+        packedColors,
+      );
+    }
+    this.trimTrackedRows(state, activeCount);
+    if (this.renderer.supportsScene4Bgl && packedColors !== undefined && activeCount > 0) {
+      this.publishParams(state, packedColors.subarray(0, activeCount * 3));
+    }
+  }
+
+  private syncInstancedMorphedMesh(
     mesh: InstancedMesh,
     geometry: BufferGeometry,
     threeMat: Material,
     count: number,
   ): void {
-    const customLayout = hasCustomVertexAttributes(geometry)
-      ? this.assets.ensureCustomAttributeMesh(geometry, false)
-      : undefined;
-    const meshEntry =
-      customLayout !== undefined
-        ? customLayout.meshEntry
-        : this.assets.ensureMesh(geometry, false, false);
-    if (meshEntry === undefined) return;
-    const transparent =
-      threeMat.transparent === true ||
-      threeMat.blending === AdditiveBlending ||
-      threeMat.blending === MultiplyBlending ||
-      threeMat.blending === SubtractiveBlending ||
-      threeMat.blending === CustomBlending;
-    if (transparent) this.hasTransparent = true;
-    this.liveObjectCount += 1;
-    const sub = meshEntry.record.submeshes[0];
-    const vertsOrIdx =
-      (sub?.indexCount ?? meshEntry.record.indexCount) ||
-      (sub?.vertexCount ?? meshEntry.record.vertexCount);
-    this.liveTriangleCount += Math.floor(vertsOrIdx / 3) * count;
-    const castCustomShadow = !transparent && mesh.castShadow;
-    const world = mesh.matrixWorld.elements;
-    if (castCustomShadow) {
-      let h = this.frameCustomShadowHash;
-      h = Math.imul(h ^ mesh.id, 16777619);
-      h = Math.imul(h ^ count, 16777619);
-      h = Math.imul(h ^ (mesh.instanceMatrix.version | 0), 16777619);
-      h = Math.imul(h ^ Math.round((world[12] as number) * 10), 16777619);
-      h = Math.imul(h ^ Math.round((world[13] as number) * 10), 16777619);
-      h = Math.imul(h ^ Math.round((world[14] as number) * 10), 16777619);
-      this.frameCustomShadowHash = h >>> 0;
+    const matEntry = this.assets.ensureMaterial(threeMat, false, 'triangle-list', geometry);
+    if (matEntry === undefined) return;
+    this.recordMaterialReflectors(threeMat, matEntry);
+    if (matEntry.transparent) this.hasTransparent = true;
+    const state = this.getOrCreateState(mesh);
+    this.clearInstancedBatchIfActive(state);
+    state.lastSyncedWorldVer = 0;
+    const prevRows = state.rows.length;
+    this.trimTrackedRows(state, count);
+    const instChanges = syncInstanceAttributes(state, mesh);
+    this.liveObjectCount += count;
+    this.live4BglCount += count;
+    const morphTex = mesh.morphTexture;
+    const morphData = morphTex?.image?.data as ArrayLike<number> | undefined;
+    const morphWidth = Math.max(1, morphTex?.image?.width ?? 1);
+    const targetCount = Math.max(
+      0,
+      Math.min(geometry.morphAttributes.position?.length ?? 0, morphWidth - 1),
+    );
+    const parentElems = mesh.matrixWorld.elements;
+    const instArr = mesh.instanceMatrix.array;
+    const layerMask = this.resolveRowLayerMask(mesh, matEntry);
+    const flags = computeMeshFlags(mesh, matEntry);
+    const affectsShadow = (flags & OBJ_FLAG_CAST_SHADOW) !== 0;
+    const weights = this.morphWeightsScratch;
+    weights.length = targetCount;
+    for (let i = 0; i < count; i++) {
+      for (let t = 0; t < targetCount; t++) {
+        weights[t] = morphData !== undefined ? (morphData[i * morphWidth + 1 + t] ?? 0) : 0;
+      }
+      const meshEntry = this.assets.ensureInstanceMorphMesh(
+        mesh,
+        i,
+        weights,
+        geometry,
+        affectsShadow,
+      );
+      if (meshEntry === undefined) continue;
+      mat4.multiply(this.instanceMatScratch, parentElems, instArr, i * 16, 0, 0);
+      this.syncTrackedRow(
+        state,
+        i,
+        meshEntry,
+        matEntry,
+        0,
+        layerMask,
+        flags,
+        matEntry.queue,
+        0,
+        this.instanceMatScratch,
+      );
     }
-    this.customGlslDraws.push({
-      mesh,
-      geometry,
-      material: threeMat,
-      meshEntry,
-      submeshIndex: 0,
-      worldMatrix: world,
-      transparent,
-      ...(customLayout !== undefined ? { customLayout } : {}),
-      instancedMesh: mesh,
-      ...(castCustomShadow ? { castCustomShadow: true } : {}),
-    });
+    if ((instChanges & INSTANCE_COLORS) !== 0 || prevRows < count) {
+      this.publishParams(state, mesh.instanceColor?.array);
+    }
   }
 
-  private syncInstancedMesh(mesh: InstancedMesh): void {
+  private syncInstancedMesh(mesh: InstancedMesh, assetEpoch: number): void {
     if (this.shouldSkipNonCameraLayer(mesh)) return;
     const geometry = mesh.geometry as BufferGeometry | undefined;
     const count = Math.max(0, mesh.count | 0);
     if (geometry === undefined || count === 0) return;
     const rawMat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
     const threeMat = this.activeOverrideMaterial ?? rawMat;
-    if (threeMat === undefined) return;
-    if (this.activeOverrideMode === undefined && isGlslMaterial(threeMat)) {
-      this.syncInstancedGlslMesh(mesh, geometry, threeMat, count);
+    if (threeMat === undefined || threeMat.visible === false) return;
+    if (
+      this.renderer.supportsScene4Bgl &&
+      mesh.morphTexture !== null &&
+      geometry.morphAttributes?.position !== undefined &&
+      geometry.morphAttributes.position.length > 0
+    ) {
+      this.syncInstancedMorphedMesh(mesh, geometry, threeMat, count);
       return;
     }
-    const meshEntry = this.assets.ensureMesh(geometry, false);
-    const matEntry = this.assets.ensureMaterial(threeMat, false);
-    if (meshEntry === undefined || matEntry === undefined) return;
-    if (matEntry.transparent) this.hasTransparent = true;
 
     const state = this.getOrCreateState(mesh);
-    this.trimTrackedRows(state, count);
+    const meshEntry = this.resolveCachedSingleMesh(
+      state,
+      geometry,
+      assetEpoch,
+      readMaterialUvChannel(threeMat),
+    );
+    const matEntry = this.resolveCachedSingleMaterial(state, threeMat, assetEpoch, geometry);
+    if (meshEntry === undefined || matEntry === undefined) return;
+    this.recordMaterialReflectors(threeMat, matEntry);
+    if (matEntry.transparent) this.hasTransparent = true;
 
-    const parentElems = mesh.matrixWorld.elements;
-    const instArr = mesh.instanceMatrix.array;
-    this.liveObjectCount += count;
-    this.live4BglCount += count;
     if (!this.renderer.supportsScene4Bgl) {
-      for (let i = 0; i < count; i++)
-        this.pushFallbackDraw(
-          meshEntry,
-          0,
-          matEntry,
-          parentElems,
-          mesh.layers.mask >>> 0,
-          mesh.id + i,
-          instArr,
-          i * 16,
-        );
+      this.clearInstancedBatchIfActive(state);
+      this.trimTrackedRows(state, count);
+      this.liveObjectCount += count;
+      this.live4BglCount += count;
+      this.pushInstancedFallbackDraws(mesh, meshEntry, matEntry, count);
       return;
     }
-    const newRows = state.rows.length !== count;
-    const changes = syncInstanceAttributes(state, mesh, newRows);
-    const layerMask = mesh.layers.mask >>> 0;
+    if (this.supportsNativeInstancedBatches && !matEntry.transparent && count >= 2) {
+      this.syncInstancedBatch4BglMesh(mesh, state, meshEntry, matEntry, count);
+      return;
+    }
+    this.clearInstancedBatchIfActive(state);
+    this.trimTrackedRows(state, count);
+    this.liveObjectCount += count;
+    this.live4BglCount += count;
+    this.syncInstanced4BglMesh(mesh, state, meshEntry, matEntry, count);
+  }
+
+  private clearInstancedBatchIfActive(state: TrackedMeshState): void {
+    if (state.instancedBatchCount === undefined) return;
+    const first = state.rows[0];
+    if (first !== undefined) {
+      this.instancedBatches.push({ objectId: first.objectId, instanceCount: 0 });
+    }
+    state.instancedBatchCount = undefined;
+    state.instancedBatchFlags = undefined;
+  }
+
+  private syncInstancedBatch4BglMesh(
+    mesh: InstancedMesh,
+    state: TrackedMeshState,
+    meshEntry: DirectMeshEntry,
+    matEntry: DirectMaterialEntry,
+    count: number,
+  ): void {
+    if (state.rows.length > 1) this.trimTrackedRows(state, 1);
+    this.liveObjectCount += 1;
+    this.live4BglCount += 1;
+    this.addSubmeshTriangles(meshEntry, 0, count);
+
+    const changes = syncInstanceAttributes(state, mesh);
+    const layerMask = this.resolveRowLayerMask(mesh, matEntry);
     const flags = computeMeshFlags(mesh, matEntry);
     const first = state.rows[0];
-    const metadataMatches =
-      !newRows &&
+    const effectiveQueue = resolveEffectiveRowQueue(first, flags, matEntry.queue);
+    const baseMetadataMatches =
       first !== undefined &&
       rowMetadataMatches(
         first,
@@ -1317,21 +2857,164 @@ export class ThreeDirectSceneSink {
         matEntry.materialId,
         layerMask,
         flags,
-        matEntry.queue,
+        effectiveQueue,
         0,
       );
-    if (metadataMatches && changes === 0) return;
+    const recvShadow = mesh.receiveShadow !== false;
+    const objRefVal = readObjectRefScalar(mesh, matEntry.tslPlan?.objectRefProp);
+    const countChanged = state.instancedBatchCount !== count;
+    const refChanged = objRefVal !== state.lastObjectRefVal;
+    const recvChanged = state.lastReceiveShadow !== recvShadow;
+    if (baseMetadataMatches && !countChanged && changes === 0 && !refChanged && !recvChanged) {
+      return;
+    }
+
+    const matricesDirty = (changes & INSTANCE_MATRICES) !== 0;
+    const colorsDirty = (changes & INSTANCE_COLORS) !== 0;
+    const parentDirty = (changes & INSTANCE_PARENT) !== 0;
+    const hadRow = first !== undefined;
+    const worldElems = !hadRow || parentDirty ? mesh.matrixWorld.elements : undefined;
+    this.syncTrackedRow(
+      state,
+      0,
+      meshEntry,
+      matEntry,
+      0,
+      layerMask,
+      flags,
+      effectiveQueue,
+      0,
+      worldElems,
+    );
+    const row = state.rows[0] as TrackedRow;
+    this.updateInstancedBatchBoundsAndPayload(
+      mesh,
+      state,
+      row,
+      meshEntry,
+      matEntry,
+      count,
+      flags,
+      hadRow,
+      baseMetadataMatches,
+      countChanged,
+      matricesDirty,
+      colorsDirty,
+      refChanged,
+      recvChanged,
+      objRefVal,
+      recvShadow,
+    );
+  }
+
+  private updateInstancedBatchBoundsAndPayload(
+    mesh: InstancedMesh,
+    state: TrackedMeshState,
+    row: TrackedRow,
+    meshEntry: DirectMeshEntry,
+    matEntry: DirectMaterialEntry,
+    count: number,
+    flags: number,
+    hadRow: boolean,
+    baseMetadataMatches: boolean,
+    countChanged: boolean,
+    matricesDirty: boolean,
+    colorsDirty: boolean,
+    refChanged: boolean,
+    recvChanged: boolean,
+    objRefVal: number | undefined,
+    recvShadow: boolean,
+  ): void {
+    if (!hadRow || matricesDirty || countChanged) {
+      const bounds = computeInstancedLocalBounds(
+        mesh,
+        meshEntry.record.boundsMin,
+        meshEntry.record.boundsMax,
+        count,
+      );
+      row.localBoundsMin = bounds.min;
+      row.localBoundsMax = bounds.max;
+      if (baseMetadataMatches && hadRow) this.upserts.push(row);
+      if ((flags & OBJ_FLAG_CAST_SHADOW) !== 0) this.shadowCastersRevision += 1;
+    }
+    const hasColors = mesh.instanceColor !== null;
+    const batchFlags =
+      (hasColors ? INSTANCES_FLAG_HAS_COLORS : 0) |
+      (matEntry.tslPlan !== undefined ? INSTANCES_FLAG_WRITE_INSTANCE_INDEX : 0);
+    const flagsChanged = state.instancedBatchFlags !== batchFlags;
+    if (
+      hadRow &&
+      state.instancedBatchCount !== undefined &&
+      !countChanged &&
+      !matricesDirty &&
+      !colorsDirty &&
+      !refChanged &&
+      !recvChanged &&
+      !flagsChanged
+    ) {
+      return;
+    }
+    this.instancedBatches.push({
+      objectId: row.objectId,
+      instanceCount: count,
+      paramY: objRefVal ?? 0,
+      paramZ: recvShadow ? 0 : -1,
+      flags: batchFlags,
+      matrices: mesh.instanceMatrix.array,
+      ...(hasColors ? { colors: mesh.instanceColor?.array } : {}),
+    });
+    state.instancedBatchCount = count;
+    state.instancedBatchFlags = batchFlags;
+    state.lastObjectRefVal = objRefVal;
+    state.lastReceiveShadow = recvShadow;
+  }
+
+  private syncInstanced4BglMesh(
+    mesh: InstancedMesh,
+    state: TrackedMeshState,
+    meshEntry: DirectMeshEntry,
+    matEntry: DirectMaterialEntry,
+    count: number,
+  ): void {
+    const survivingCount = state.rows.length;
+    const changes = syncInstanceAttributes(state, mesh);
+    const layerMask = this.resolveRowLayerMask(mesh, matEntry);
+    const flags = computeMeshFlags(mesh, matEntry);
+    const first = state.rows[0];
+    const effectiveQueue = resolveEffectiveRowQueue(first, flags, matEntry.queue);
+    const baseMetadataMatches =
+      first !== undefined &&
+      rowMetadataMatches(
+        first,
+        meshEntry.record.meshId,
+        0,
+        matEntry.materialId,
+        layerMask,
+        flags,
+        effectiveQueue,
+        0,
+      );
+    const objRefVal = readObjectRefScalar(mesh, matEntry.tslPlan?.objectRefProp);
+    const needsTslInstParams = matEntry.tslPlan !== undefined;
+    const refChanged = objRefVal !== state.lastObjectRefVal;
+    const appended = survivingCount < count;
+    if (baseMetadataMatches && !appended && changes === 0 && !refChanged) return;
+    state.lastObjectRefVal = objRefVal;
     this.syncInstancedRows(
       mesh,
       state,
       meshEntry,
       matEntry,
       count,
+      survivingCount,
       layerMask,
       flags,
-      (changes & INSTANCE_MATRICES) !== 0,
+      (changes & (INSTANCE_MATRICES | INSTANCE_PARENT)) !== 0,
       (changes & INSTANCE_COLORS) !== 0,
-      metadataMatches,
+      baseMetadataMatches,
+      needsTslInstParams,
+      refChanged,
+      objRefVal,
     );
   }
 
@@ -1341,28 +3024,90 @@ export class ThreeDirectSceneSink {
     meshEntry: DirectMeshEntry,
     matEntry: DirectMaterialEntry,
     count: number,
+    survivingCount: number,
     layerMask: number,
     flags: number,
     matricesDirty: boolean,
     colorsDirty: boolean,
-    metadataMatches: boolean,
+    baseMetadataMatches: boolean,
+    instanceIndices: boolean,
+    refChanged: boolean,
+    objectParamY?: number,
   ): void {
     const parentElems = mesh.matrixWorld.elements;
     const instArr = mesh.instanceMatrix.array;
     const colArr = mesh.instanceColor?.array;
-    if (colorsDirty || (!metadataMatches && colArr !== undefined))
-      this.publishParams(state, colArr);
+    const fullParamsNeeded =
+      colorsDirty ||
+      (!baseMetadataMatches && (colArr !== undefined || instanceIndices)) ||
+      (instanceIndices && refChanged);
+    if (fullParamsNeeded) {
+      this.publishParams(state, colArr, instanceIndices, objectParamY, undefined, 0);
+    } else if (survivingCount < count && (instanceIndices || colArr !== undefined)) {
+      this.publishParams(state, colArr, instanceIndices, objectParamY, undefined, survivingCount);
+    }
 
-    if (metadataMatches) {
-      if (matricesDirty) this.syncInstanceTransforms(mesh, state.rows);
+    if (baseMetadataMatches) {
+      if (matricesDirty && survivingCount > 0) {
+        this.syncInstanceTransformsRange(mesh, state.rows, survivingCount);
+      }
+      if (survivingCount === count) return;
+      this.syncInstancedRowRange(
+        state,
+        meshEntry,
+        matEntry,
+        survivingCount,
+        count,
+        layerMask,
+        flags,
+        parentElems,
+        instArr,
+        true,
+      );
       return;
     }
 
-    for (let i = 0; i < count; i++) {
+    this.syncInstancedRowRange(
+      state,
+      meshEntry,
+      matEntry,
+      0,
+      count,
+      layerMask,
+      flags,
+      parentElems,
+      instArr,
+      matricesDirty,
+    );
+  }
+
+  private syncInstancedRowRange(
+    state: TrackedMeshState,
+    meshEntry: DirectMeshEntry,
+    matEntry: DirectMaterialEntry,
+    start: number,
+    end: number,
+    layerMask: number,
+    flags: number,
+    parentElems: readonly number[],
+    instArr: ArrayLike<number>,
+    matricesDirty: boolean,
+  ): void {
+    const direct = !matsDiffer16At(identityElements, 0, parentElems);
+    for (let i = start; i < end; i++) {
       const prevRow = state.rows[i];
       const needsMat = prevRow === undefined || matricesDirty;
+      let worldArg: ArrayLike<number> | undefined;
+      let worldOffset = 0;
       if (needsMat) {
-        mat4.multiply(this.instanceMatScratch, parentElems, instArr, i * 16, 0, 0);
+        const offset = i * 16;
+        if (direct && finiteMatrix(instArr, offset)) {
+          worldArg = instArr;
+          worldOffset = offset;
+        } else {
+          mat4.multiply(this.instanceMatScratch, parentElems, instArr, offset, 0, 0);
+          worldArg = this.instanceMatScratch;
+        }
       }
       this.syncTrackedRow(
         state,
@@ -1374,16 +3119,21 @@ export class ThreeDirectSceneSink {
         flags,
         matEntry.queue,
         0,
-        needsMat ? this.instanceMatScratch : undefined,
+        worldArg,
+        worldOffset,
       );
     }
   }
 
-  private syncInstanceTransforms(mesh: InstancedMesh, rows: readonly TrackedRow[]): void {
+  private syncInstanceTransformsRange(
+    mesh: InstancedMesh,
+    rows: readonly TrackedRow[],
+    count: number,
+  ): void {
     const local = mesh.instanceMatrix.array;
     const parent = mesh.matrixWorld.elements;
     const direct = !matsDiffer16At(identityElements, 0, parent);
-    for (let i = 0; i < rows.length; i++) {
+    for (let i = 0; i < count; i++) {
       const row = rows[i] as TrackedRow;
       const offset = i * 16;
       if (direct && finiteMatrix(local, offset)) {
@@ -1446,8 +3196,12 @@ export class ThreeDirectSceneSink {
     queue: number,
     skinSlot: number,
     world: ArrayLike<number> | undefined,
+    worldOffset = 0,
   ): void {
+    if (mat.stencilWrite) this.frameStencilRef = mat.stencilRef;
+    const isTransmission = mat.transmission > 0;
     let row = state.rows[rowIdx];
+    const effectiveQueue = resolveEffectiveRowQueue(row, flags, queue);
     if (
       row !== undefined &&
       rowMetadataMatches(
@@ -1457,21 +3211,23 @@ export class ThreeDirectSceneSink {
         mat.materialId,
         layerMask,
         flags,
-        queue,
+        effectiveQueue,
         skinSlot,
       )
     ) {
-      if (world !== undefined) this.syncRowTransform(row, world);
+      row.isTransmission = isTransmission;
+      if (world !== undefined) this.syncRowTransform(row, world, worldOffset);
       return;
     }
     if (skinSlot !== (row?.skinSlot ?? 0)) this.publishParams(state);
     if (((flags | (row?.objFlags ?? 0)) & OBJ_FLAG_CAST_SHADOW) !== 0) this.shadowCastersRevision++;
+    const isNewRow = row === undefined;
     if (row === undefined) {
       row = this.matrices.add({
         world: this.matrices.empty,
         offset: 0,
         slot: 0,
-        objectId: this.nextObjectId++ as RenderObjectId,
+        objectId: this.sceneSource.allocateObjectId(),
         meshId: mesh.record.meshId,
         materialId: mat.materialId,
         submeshStart,
@@ -1479,12 +3235,15 @@ export class ThreeDirectSceneSink {
         objFlags: flags,
         queue,
         skinSlot,
+        isTransmission,
         entityOrder: (state.threeId + rowIdx) & 0xffff,
         localBoundsMin: mesh.record.boundsMin,
         localBoundsMax: mesh.record.boundsMax,
       });
       state.rows[rowIdx] = row;
     } else {
+      const keepInstancedBounds =
+        state.instancedBatchCount !== undefined && row.meshId === mesh.record.meshId;
       row.meshId = mesh.record.meshId;
       row.materialId = mat.materialId;
       row.submeshStart = submeshStart;
@@ -1492,11 +3251,26 @@ export class ThreeDirectSceneSink {
       row.objFlags = flags;
       row.queue = queue;
       row.skinSlot = skinSlot;
-      row.localBoundsMin = mesh.record.boundsMin;
-      row.localBoundsMax = mesh.record.boundsMax;
+      row.isTransmission = isTransmission;
+      if (!keepInstancedBounds) {
+        row.localBoundsMin = mesh.record.boundsMin;
+        row.localBoundsMax = mesh.record.boundsMax;
+      }
     }
     this.upserts.push(row);
-    this.stageTransform(row, world);
+    if (isNewRow || world !== undefined) {
+      this.stageTransform(row, world, worldOffset);
+    }
+  }
+
+  private acquireFallbackMatrix(): Float32Array {
+    const idx = this.fallbackMatCursor++;
+    let mat = this.fallbackMatPool[idx];
+    if (mat === undefined) {
+      mat = new Float32Array(16);
+      this.fallbackMatPool.push(mat);
+    }
+    return mat;
   }
 
   private pushFallbackDraw(
@@ -1508,10 +3282,14 @@ export class ThreeDirectSceneSink {
     entityOrder: number,
     instanceMatrices?: ArrayLike<number>,
     instanceOffset = 0,
+    skinned = false,
+    skinJoints?: Float32Array,
+    primitiveTopology?: KernelPrimitiveTopology,
+    tint?: readonly [number, number, number, number],
   ): void {
     const sub = meshEntry.record.submeshes[submeshIndex] ?? meshEntry.record.submeshes[0];
     if (sub === undefined) return;
-    const matCopy = new Float32Array(16);
+    const matCopy = this.acquireFallbackMatrix();
     if (instanceMatrices)
       mat4.multiply(matCopy, worldElems, instanceMatrices, instanceOffset, 0, 0);
     else copyMat16At(matCopy, 0, worldElems);
@@ -1526,30 +3304,62 @@ export class ThreeDirectSceneSink {
       baseVertex: sub.baseVertex,
       firstVertex: sub.firstVertex,
       transparent: matEntry.transparent,
+      additive: matEntry.additive,
+      masked: matEntry.masked,
+      alphaCutoff: matEntry.alphaCutoff,
+      doubleSided: matEntry.doubleSided,
+      cullMode: matEntry.cullMode,
+      depthWrite: matEntry.depthWrite,
       unlit: matEntry.unlit,
+      fog: matEntry.fog,
+      vertexColors: matEntry.vertexColors,
+      flipYBaseColor: matEntry.textures.mapTex?.external === true,
+      ...(primitiveTopology === undefined ? {} : { primitiveTopology }),
       baseColor: matEntry.baseColor,
+      ...(tint === undefined ? {} : { tint }),
       emissive: matEntry.emissive,
       roughness: matEntry.roughness,
       metallic: matEntry.metallic,
+      normalScale: matEntry.normalScale,
+      normalScaleY: matEntry.normalScaleY,
+      occlusionStrength: matEntry.occlusionStrength,
+      envMapIntensity: matEntry.envMapIntensity,
+      uvTransform: matEntry.uvTransform,
       worldMatrix: matCopy,
       baseColorTexId: matEntry.textures.mapTex?.textureId,
+      normalTexId: matEntry.textures.normTex?.textureId,
+      metallicRoughnessTexId: matEntry.textures.mrTex?.textureId,
+      emissiveTexId: matEntry.textures.emTex?.textureId,
+      occlusionTexId: matEntry.textures.aoTex?.textureId,
+      ...(matEntry.samplerId === undefined ? {} : { samplerId: matEntry.samplerId }),
+      ...(skinned ? { skinned: true } : {}),
+      ...(skinJoints !== undefined ? { skinJoints } : {}),
     });
   }
 
   dispose(): void {
     this.transformCache.dispose();
     this.params.length = 0;
-    this.publication.clear();
+    this.instancedBatches.length = 0;
+    if (this.ownsSceneSource) {
+      this.sceneSource.dispose();
+    }
     this.stateById.length = 0;
     this.overflowStates.clear();
     this.liveStates.length = 0;
     this.deferredSkinnedMeshes.length = 0;
-    this.customGlslDraws.length = 0;
+    this.frameUpdatedSkeletons.clear();
+    this.frameSkinSlots.clear();
     this.matrices.clear();
     this.resetTransforms(0);
     this.upserts.length = 0;
     this.removed.length = 0;
     this.fallbackDraws.length = 0;
+    this.fallbackMatPool.length = 0;
+    this.fallbackMatCursor = 0;
+    this.transparentSortPool.length = 0;
+    this.transparentSortScratch.length = 0;
+    this.batchedColorScratch = new Float32Array(0);
     this.activeCameraMatrixWorld = undefined;
     this.activeOverrideMaterial = null;
   }

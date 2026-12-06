@@ -1,0 +1,70 @@
+{
+  "name": "@forgeax/engine-platform-native",
+  "version": "0.0.0",
+  "private": false,
+  "type": "module",
+  "license": "Apache-2.0",
+  "sideEffects": false,
+  "description": "ForgeAX Layer 3 native platform adapter (Platform, NativeHostSpi, V8HostSpi, binary IDB/OPFS, bounded Worker pool, NativeBridge, zero node:* in runtime core).",
+  "main": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs"
+    },
+    "./node-spi": {
+      "types": "./dist/node-host-spi.d.ts",
+      "import": "./dist/node-host-spi.mjs"
+    },
+    "./vite": {
+      "types": "./dist/vite.d.ts",
+      "import": "./dist/vite.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "src",
+    "!src/**/__tests__/**",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "test": "vitest run",
+    "typecheck": "tsc -b"
+  },
+  "dependencies": {
+    "@forgeax/engine-codec": "workspace:*",
+    "@forgeax/engine-native-runtime": "workspace:*",
+    "@forgeax/engine-platform": "workspace:*",
+    "@forgeax/engine-render-kernel": "workspace:*",
+    "@forgeax/engine-types": "workspace:*",
+    "@forgeax/engine-ui": "workspace:*",
+    "@forgeax/engine-ui-blitz": "workspace:*"
+  },
+  "forgeax": {
+    "metrics": {
+      "bundle-size": {
+        "enabled": false,
+        "reason": "Native host adapter is measured in target native game bundles."
+      },
+      "fps": {
+        "enabled": false,
+        "reason": "Host callbacks do not establish rendering throughput; consumer native receipts own frame evidence."
+      },
+      "bench": {
+        "enabled": false,
+        "reason": "Host SPI overhead is measured in end-to-end native A/B benchmarks."
+      },
+      "gate": {
+        "enabled": false,
+        "reason": "Zero-node:* and SPI contract tests run via package unit tests and native verification gate."
+      },
+      "spike-report": {
+        "enabled": false,
+        "reason": "Production Layer 3 native platform package."
+      }
+    }
+  }
+}

@@ -1889,6 +1889,14 @@ export class AssetRecords implements AssetReferenceOwner {
       : this.borrowVersion<T>(handle, revision);
   }
 
+  /** Read the registered kind and payload together for synchronous domain edits. */
+  borrowEditTarget(
+    handle: number,
+    meshLayout: 'stored' | 'interleaved',
+  ): Result<Readonly<Pick<RecordEntry, 'target' | 'value'>>, AssetError> {
+    return meshLayout === 'stored' ? this.storedEntry(handle) : this.cpuEntry(handle);
+  }
+
   /** Synchronous layout-aware consumers borrow the admitted body without a CPU row conversion. */
   resolveStoredAsset<T = Asset>(handle: number, revision?: number): Result<T, AssetError> {
     if (revision !== undefined) return this.borrowVersion<T>(handle, revision);
@@ -2870,7 +2878,7 @@ export class AssetRecords implements AssetReferenceOwner {
     return captured.ok ? ok(captured.value.snapshot) : captured;
   }
 
-  borrowVersion<T>(handle: number, revision: number): Result<T, AssetError> {
+  private borrowVersion<T>(handle: number, revision: number): Result<T, AssetError> {
     const version = this.versions.get(`${handle}:${revision}`);
     return version === undefined
       ? err(failure('asset-reference-invalid', 'a retained exact asset version'))

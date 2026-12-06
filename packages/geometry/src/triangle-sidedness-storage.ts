@@ -32,15 +32,3 @@ export function validateTriangleSidedness(
     return distanceFieldFailure('triangle sidedness padding must be zero');
   return ok(undefined);
 }
-
-export function triangleSidednessAt(
-  words: Uint32Array,
-  count: number,
-  index: number,
-): Result<0 | 1, DistanceFieldError> {
-  const valid = validateTriangleSidedness(words, count);
-  if (!valid.ok) return valid;
-  if (!Number.isInteger(index) || index < 0 || index >= count)
-    return distanceFieldFailure('triangle sidedness index outside source');
-  return ok((((words[index >>> 5] ?? 0) >>> (index & 31)) & 1) as 0 | 1);
-}

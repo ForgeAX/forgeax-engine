@@ -31,7 +31,7 @@ describe('EditMeshStore and zero-clone production run path', () => {
     store.dispose();
   });
 
-  it('avoids EditMesh.clone() on Rust authority including m.try(), while TS fallback still clones', () => {
+  it('keeps single-authority Rust across m.editMesh reads and m.try() with zero EditMesh.clone()', () => {
     const prev = invariantChecksEnabled();
     checkInvariants(false);
     const cloneSpy = vi.spyOn(EditMesh.prototype, 'clone');
@@ -61,16 +61,29 @@ describe('EditMeshStore and zero-clone production run path', () => {
       expect(rustRestoreSpy).toHaveBeenCalledTimes(1);
       expect(m.snapshot()).toEqual(before);
 
-      // Touching m.editMesh switches to TS authority; m.try() falls back to EditMesh.clone().
-      void m.editMesh;
-      expect(m.store.backend).toBe('ts');
-      const beforeTs = m.snapshot();
-      const attemptTs = m.try((inner) => {
+      // Reading m.editMesh exposes a lazy mirror without demoting Model out of Rust authority.
+      const faceCountBefore = m.editMesh.faceCount;
+      expect(faceCountBefore).toBe(m.store.faceCount);
+      expect(m.store.backend).toBe('rust');
+      expect(m._liveRustStore()).toBeDefined();
+
+      const attemptAfterRead = m.try((inner) => {
         inner.extrude(sel.tag('missing'), { distance: 0.1, region: 'merged' });
       });
-      expect(attemptTs.ok).toBe(false);
-      expect(cloneSpy).toHaveBeenCalledTimes(1);
-      expect(m.snapshot()).toEqual(beforeTs);
+      expect(attemptAfterRead.ok).toBe(false);
+      expect(cloneSpy).toHaveBeenCalledTimes(0);
+      expect(rustTakeSpy).toHaveBeenCalledTimes(2);
+      expect(rustRestoreSpy).toHaveBeenCalledTimes(2);
+      expect(m.store.backend).toBe('rust');
+      expect(m.snapshot()).toEqual(before);
+
+      // Subsequent Rust edits are lazily reflected on m.editMesh.
+      expect(m.extrude(sel.facing('-z').one(), { distance: 0.2, region: 'merged' }).status).toBe(
+        'ok',
+      );
+      expect(m.store.backend).toBe('rust');
+      expect(m.editMesh.faceCount).toBe(faceCountBefore + 4);
+      expect(m.uv.project({ mode: 'box', scale: 1 }).status).toBe('ok');
       expect(m.finish({ key: 'test' }).ok).toBe(true);
     } finally {
       rustRestoreSpy.mockRestore();

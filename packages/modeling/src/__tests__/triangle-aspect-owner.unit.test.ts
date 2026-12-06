@@ -56,8 +56,8 @@ describe('M-B6 meshQuality rejects non-finite positions', () => {
     const m = model();
     m.sphere({ radius: 1, widthSegments: 12, heightSegments: 6 });
     m.triangulate(sel.all());
-    const mesh = m.editMesh;
-    mesh.pos[(mesh.vertices()[20] as number) * 3] = Number.NaN;
+    const v = m.editMesh.vertices()[20] as number;
+    m.store.views().pos[v * 3] = Number.NaN;
     const r = m.meshQuality();
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.error.code).toBe('model-degenerate');

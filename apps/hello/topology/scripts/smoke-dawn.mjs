@@ -102,7 +102,7 @@ const mockCanvas = {
 };
 
 const { World } = await import('@forgeax/engine-ecs');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { createMeshBuilder, createBoxGeometry, createEdgesGeometry, createWireframeGeometry } =
   await import('@forgeax/engine-geometry');
 const { Camera, Lines, Materials, MeshFilter, MeshRenderer, PointShapeValue, Points, perspective } =
@@ -123,7 +123,7 @@ try {
 let renderer;
 let hostAssets;
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: manifestUrl });
+  const constructed = await createKernelCompatRenderer(mockCanvas, { bundler: { shaderManifestUrl: manifestUrl } });
   if (!constructed.ok) {
     console.error(`[smoke] FAIL - renderer construction: ${constructed.error.code}`);
     process.exit(1);

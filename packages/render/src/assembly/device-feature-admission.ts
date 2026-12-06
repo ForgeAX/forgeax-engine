@@ -11,7 +11,8 @@ import type { RenderInspection } from '../render-contract';
 import type { MaterialSnapshot } from '../render-system-extract';
 import { CUSTOM_DATA_ATTACHMENT_BYTES, DEFERRED_ATTACHMENT_BYTES } from '../standard-attachments';
 import { standardTransmissionValue } from '../transmission/projection';
-import { STANDARD_PBR_REQUIRED_SAMPLED_TEXTURES } from './shader-prewarm-policy';
+
+const STANDARD_PBR_REQUIRED_SAMPLED_TEXTURES = 21;
 
 /** Stock Renderer programs require depth loads; RHI-only compatibility work does not. */
 export function rendererDeviceAdmission(device: Pick<RhiDevice, 'caps'>): RhiError | undefined {
@@ -95,7 +96,7 @@ export function standardParallaxAdmission(
  * provide it; lower-capability devices remain fail-closed at material
  * pipeline admission instead of receiving an invalid WebGPU layout.
  */
-export const STANDARD_PHYSICAL_REQUIRED_SAMPLED_TEXTURES = 29;
+export const STANDARD_PHYSICAL_REQUIRED_SAMPLED_TEXTURES = 30;
 
 export interface DeviceFeatureAdmission {
   readonly requiredFeatures: GPUFeatureName[];

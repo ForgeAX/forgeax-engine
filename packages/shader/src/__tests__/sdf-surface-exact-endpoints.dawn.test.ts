@@ -1,7 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { runSurfaceBufferWork } from '../../../render/src/__tests__/raytracing/sdf-surface-intersection.fixture';
 import { compileShader } from '../../../shader-compiler/src/index';
 import { exactEndpointCases } from './sdf-surface-exact-endpoints.data';
 import {
@@ -9,6 +8,7 @@ import {
   exactEndpointInput,
   exactEndpointVariants,
 } from './sdf-surface-exact-endpoints.fixture';
+import { runSurfaceBufferWork } from './sdf-surface-intersection.fixture';
 
 it('returns exact dyadic endpoint points only in the supported integer subdomain', async () => {
   const adapter = await navigator.gpu.requestAdapter();

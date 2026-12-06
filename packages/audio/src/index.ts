@@ -31,7 +31,6 @@ export {
 } from './acoustic-regions';
 export {
   type AudioClipIdentity,
-  admitAudioStream,
   audioContribution,
   validAudioStream,
 } from './assets/audio-decoder';

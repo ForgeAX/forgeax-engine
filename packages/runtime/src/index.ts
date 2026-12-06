@@ -26,10 +26,22 @@ export {
 } from '@forgeax/engine-types';
 export { defaultAssetDecoderContributions } from './asset-contributions';
 export * from './collect-scene-asset';
+export {
+  type CreateKernelCompatRendererOptions,
+  createKernelCompatRenderer,
+  type KernelCompatDebugDrawHost,
+  type KernelCompatFeatureHost,
+  type KernelCompatRendererHost,
+  type KernelCompatViewportHitPicker,
+} from './createKernelCompatRenderer';
+export {
+  type CreateKernelRendererOptions,
+  createKernelRenderer,
+  type KernelRuntimeRenderer,
+} from './createKernelRenderer';
 export { createRenderer } from './createRenderer';
 export { createDevImportTransport } from './dev-import-transport';
 export { SpriteAnimationInvalidError } from './errors/sprite-animation';
-export type { SpriteParamValues } from './sprite-param-values';
 export { spriteAnimationTickSystem } from './systems/sprite-animation-tick';
 export { WATER_BUOYANCY_RESOURCE, type WaterBuoyancyState } from './water-buoyancy';
 export { WATER_VISUAL_CONTACTS_RESOURCE } from './water-contact-probes';

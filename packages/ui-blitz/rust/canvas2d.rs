@@ -14,24 +14,82 @@ use vello_common::peniko::{
     RadialGradientPosition,
 };
 use vello_common::pixmap::Pixmap;
-use vello_cpu::{RasterizerSettings, RenderContext, RenderMode, Resources, TargetInit};
+use vello_cpu::{
+    RasterizerSettings, RenderContext, RenderMode, RenderSettings, Resources, TargetInit,
+};
 
 fn shared_font_ctx() -> &'static Mutex<FontContext> {
     static CTX: OnceLock<Mutex<FontContext>> = OnceLock::new();
     CTX.get_or_init(|| Mutex::new(FontContext::default()))
 }
 
-/// Register font bytes into the shared Canvas2D font registry (e.g. Inter, Saira, CJK system font).
-pub fn register_canvas_font(bytes: Vec<u8>) {
-    if bytes.is_empty() {
+struct SharedFontCache {
+    by_key: std::collections::HashMap<(usize, u64), Arc<Vec<u8>>>,
+    canvas_registered: std::collections::HashSet<(usize, u64)>,
+}
+
+fn shared_font_cache() -> &'static Mutex<SharedFontCache> {
+    static CACHE: OnceLock<Mutex<SharedFontCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(SharedFontCache {
+            by_key: std::collections::HashMap::new(),
+            canvas_registered: std::collections::HashSet::new(),
+        })
+    })
+}
+
+fn font_content_key(bytes: &[u8]) -> (usize, u64) {
+    let mut hash = 0xCBF29CE484222325u64;
+    for &b in bytes {
+        hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001B3);
+    }
+    (bytes.len(), hash)
+}
+
+/// `AsRef<[u8]>` wrapper around a shared `Arc<Vec<u8>>` font buffer for zero-copy `Bytes::from_owner`.
+#[derive(Clone)]
+pub struct SharedFontBytes(pub Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedFontBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+/// Interns raw or decoded font bytes by `(len, content_hash)` so identical fonts shared between
+/// Blitz `@font-face`, `UiDocument::add_font`, and Canvas2D occupy a single `Arc<Vec<u8>>`.
+pub fn intern_shared_font_bytes(mut bytes: Vec<u8>) -> Arc<Vec<u8>> {
+    let key = font_content_key(&bytes);
+    if let Ok(mut cache) = shared_font_cache().lock() {
+        if let Some(existing) = cache.by_key.get(&key) {
+            if existing.as_slice() == bytes.as_slice() {
+                return existing.clone();
+            }
+        }
+        bytes.shrink_to_fit();
+        let arc = Arc::new(bytes);
+        cache.by_key.insert(key, arc.clone());
+        return arc;
+    }
+    bytes.shrink_to_fit();
+    Arc::new(bytes)
+}
+
+/// Register already-decoded shared font bytes into the Canvas2D font registry without cloning.
+pub fn register_canvas_font_shared(decoded: Arc<Vec<u8>>) {
+    if decoded.is_empty() {
         return;
     }
-    let decoded = blitz_dom::decode_font_bytes(&bytes).into_owned();
+    let key = font_content_key(&decoded);
+    if let Ok(mut cache) = shared_font_cache().lock() {
+        if !cache.canvas_registered.insert(key) {
+            return;
+        }
+    }
     if let Ok(mut ctx) = shared_font_ctx().lock() {
         use parley::fontique::{Blob, GenericFamily};
-        let registered = ctx
-            .collection
-            .register_fonts(Blob::new(Arc::new(decoded)), None);
+        let registered = ctx.collection.register_fonts(Blob::new(decoded), None);
         let family_ids: Vec<_> = registered.into_iter().map(|(id, _)| id).collect();
         if !family_ids.is_empty() {
             for generic in [
@@ -45,6 +103,39 @@ pub fn register_canvas_font(bytes: Vec<u8>) {
             }
         }
     }
+}
+
+/// Register raw/compressed font bytes from a borrowed slice into the shared Canvas2D font
+/// registry without cloning if the payload has already been registered.
+pub fn register_canvas_font_slice(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let raw_key = font_content_key(bytes);
+    if let Ok(cache) = shared_font_cache().lock() {
+        if cache.canvas_registered.contains(&raw_key) {
+            return;
+        }
+    }
+    let decoded = blitz_dom::decode_font_bytes(bytes).into_owned();
+    let shared = intern_shared_font_bytes(decoded);
+    register_canvas_font_shared(shared);
+    if let Ok(mut cache) = shared_font_cache().lock() {
+        cache.canvas_registered.insert(raw_key);
+    }
+}
+
+/// Register font bytes into the shared Canvas2D font registry (e.g. Inter, Saira, CJK system font).
+pub fn register_canvas_font(bytes: Vec<u8>) {
+    if bytes.is_empty() {
+        return;
+    }
+    let decoded = match blitz_dom::decode_font_bytes(&bytes) {
+        std::borrow::Cow::Borrowed(_) => bytes,
+        std::borrow::Cow::Owned(v) => v,
+    };
+    let shared = intern_shared_font_bytes(decoded);
+    register_canvas_font_shared(shared);
 }
 
 #[derive(Clone, Debug)]
@@ -227,6 +318,7 @@ pub struct Canvas2D {
     path: BezPath,
     path_has_point: bool,
     path_last: Point,
+    path_stack: Vec<(BezPath, Point, bool)>,
     state: CanvasState,
     stack: Vec<CanvasState>,
     has_pending: bool,
@@ -237,18 +329,32 @@ pub struct Canvas2D {
 }
 
 impl Canvas2D {
+    fn single_thread_render_settings() -> RenderSettings {
+        RenderSettings {
+            // Use the single-threaded dispatcher per Canvas2D instance.
+            // `RenderSettings::default()` spawns a dedicated rayon ThreadPool
+            // (up to 8 OS threads + per-thread scratch buffers) for EVERY
+            // RenderContext, so procedural scenes holding 500+ CanvasTextures
+            // exhaust the OS thread limit (~4096 on macOS) and panic.
+            num_threads: 0,
+            ..RenderSettings::default()
+        }
+    }
+
     pub fn new(width: u32, height: u32) -> Self {
         let w = width.clamp(1, 4096) as u16;
         let h = height.clamp(1, 4096) as u16;
+        let settings = Self::single_thread_render_settings();
         Self {
             width: w,
             height: h,
             pixmap: Pixmap::new(w, h),
-            ctx: RenderContext::new(w, h),
+            ctx: RenderContext::new_with(w, h, settings),
             resources: Resources::new(),
             path: BezPath::new(),
             path_has_point: false,
             path_last: Point::ZERO,
+            path_stack: Vec::new(),
             state: CanvasState::default(),
             stack: Vec::new(),
             has_pending: false,
@@ -272,16 +378,29 @@ impl Canvas2D {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
+        let prev_area = u32::from(self.width) * u32::from(self.height);
         let w = width.clamp(1, 4096) as u16;
         let h = height.clamp(1, 4096) as u16;
+        let next_area = u32::from(w) * u32::from(h);
         self.width = w;
         self.height = h;
         self.pixmap = Pixmap::new(w, h);
-        self.ctx.reset_and_resize(w, h);
-        self.path.truncate(0);
+        if (w <= 1 && h <= 1) || next_area.saturating_mul(4) <= prev_area {
+            // Rebuilding the rasterizer on substantial shrink (including the
+            // `canvas.width = 0` release idiom) drops retained tile/strip scratch capacity.
+            self.ctx = RenderContext::new_with(w, h, Self::single_thread_render_settings());
+            self.resources = Resources::new();
+            self.path = BezPath::new();
+            self.path_stack = Vec::new();
+            self.stack = Vec::new();
+        } else {
+            self.ctx.reset_and_resize(w, h);
+            self.path.truncate(0);
+            self.path_stack.clear();
+            self.stack.clear();
+        }
         self.path_has_point = false;
         self.state = CanvasState::default();
-        self.stack.clear();
         self.has_pending = false;
         self.clear_before_flush = true;
         self.bump_revision();
@@ -572,6 +691,22 @@ impl Canvas2D {
         self.path_has_point = false;
     }
 
+    pub fn push_path(&mut self) {
+        let saved = std::mem::take(&mut self.path);
+        self.path_stack
+            .push((saved, self.path_last, self.path_has_point));
+        self.path_last = Point::ZERO;
+        self.path_has_point = false;
+    }
+
+    pub fn pop_path(&mut self) {
+        if let Some((saved, last, has_point)) = self.path_stack.pop() {
+            self.path = saved;
+            self.path_last = last;
+            self.path_has_point = has_point;
+        }
+    }
+
     pub fn close_path(&mut self) {
         if self.path_has_point {
             self.path.close_path();
@@ -812,20 +947,52 @@ impl Canvas2D {
     // ---- Drawing operations ----
 
     pub fn clear_rect(&mut self, x: f64, y: f64, w: f64, h: f64) {
-        if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+        if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w == 0.0 || h == 0.0
+        {
             return;
         }
-        let full_clear = self.state.transform == Affine::IDENTITY
-            && self.state.clip_count == 0
-            && self.stack.iter().all(|s| s.clip_count == 0)
-            && x <= 0.0
-            && y <= 0.0
-            && x + w >= f64::from(self.width)
-            && y + h >= f64::from(self.height);
-        if full_clear {
-            self.ctx.reset();
-            self.has_pending = false;
-            self.clear_before_flush = true;
+        let no_clips = self.state.clip_count == 0 && self.stack.iter().all(|s| s.clip_count == 0);
+        let c = self.state.transform.as_coeffs();
+        let axis_aligned = c[1].abs() <= 1e-6 && c[2].abs() <= 1e-6;
+        if no_clips && axis_aligned {
+            let x0 = x.min(x + w);
+            let x1 = x.max(x + w);
+            let y0 = y.min(y + h);
+            let y1 = y.max(y + h);
+            let p0 = self.state.transform * Point::new(x0, y0);
+            let p1 = self.state.transform * Point::new(x1, y1);
+            let dx0 = p0.x.min(p1.x);
+            let dx1 = p0.x.max(p1.x);
+            let dy0 = p0.y.min(p1.y);
+            let dy1 = p0.y.max(p1.y);
+            let canvas_w = f64::from(self.width);
+            let canvas_h = f64::from(self.height);
+            // Allow 0.51 device-pixel tolerance for DPR-scaled canvases whose physical buffer was
+            // rounded via `Math.round(cssW * dpr)` before `setTransform(dpr, 0, 0, dpr, 0, 0)`.
+            if dx0 <= 0.5 && dy0 <= 0.5 && dx1 >= canvas_w - 0.51 && dy1 >= canvas_h - 0.51 {
+                self.ctx.reset();
+                self.has_pending = false;
+                self.clear_before_flush = true;
+                self.bump_revision();
+                return;
+            }
+            // Partial axis-aligned clear: flush pending vector draws into `self.pixmap` first,
+            // then zero the cleared pixel rectangle directly so `TargetInit::SrcOver` on later
+            // flushes never resurrects pre-existing pixels.
+            self.flush();
+            let ix0 = (dx0.floor().max(0.0) as usize).min(usize::from(self.width));
+            let ix1 = (dx1.ceil().max(0.0) as usize).min(usize::from(self.width));
+            let iy0 = (dy0.floor().max(0.0) as usize).min(usize::from(self.height));
+            let iy1 = (dy1.ceil().max(0.0) as usize).min(usize::from(self.height));
+            if ix1 > ix0 && iy1 > iy0 {
+                let stride = usize::from(self.width) * 4;
+                let dst = self.pixmap.data_as_u8_slice_mut();
+                for row in iy0..iy1 {
+                    let start = row * stride + ix0 * 4;
+                    let end = row * stride + ix1 * 4;
+                    dst[start..end].fill(0);
+                }
+            }
             self.bump_revision();
             return;
         }
@@ -936,8 +1103,20 @@ impl Canvas2D {
         src.flush();
         let src_w = u32::from(src.width);
         let src_h = u32::from(src.height);
-        let premul = src.pixmap.data_as_u8_slice().to_vec();
-        self.draw_premul_image(&premul, src_w, src_h, sx, sy, sw, sh, dx, dy, dw, dh);
+        self.draw_image_pixels(
+            src.pixmap.data_as_u8_slice(),
+            src_w,
+            src_h,
+            true,
+            sx,
+            sy,
+            sw,
+            sh,
+            dx,
+            dy,
+            dw,
+            dh,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -955,27 +1134,89 @@ impl Canvas2D {
         dw: f64,
         dh: f64,
     ) {
-        let expected = (img_w as usize).saturating_mul(img_h as usize).saturating_mul(4);
-        if img_w == 0 || img_h == 0 || straight_rgba.len() < expected {
-            return;
+        self.draw_image_pixels(
+            straight_rgba,
+            img_w,
+            img_h,
+            false,
+            sx,
+            sy,
+            sw,
+            sh,
+            dx,
+            dy,
+            dw,
+            dh,
+        );
+    }
+
+    /// Computes the integer pixel sub-rectangle `[u0..u1, v0..v1]` inside a `(sub_w, sub_h)`
+    /// source region that can influence any pixel of the destination canvas `(canvas_w, canvas_h)`
+    /// under `total_xform = state.transform * paint_xform`.
+    ///
+    /// Returns `None` when the transformed destination quad is completely outside the canvas.
+    /// Falls back to the full `[0..sub_w, 0..sub_h]` when `total_xform` is singular/non-invertible.
+    fn clip_visible_source_subrect(
+        total_xform: Affine,
+        canvas_w: u16,
+        canvas_h: u16,
+        sub_w: u16,
+        sub_h: u16,
+    ) -> Option<(u32, u32, u32, u32)> {
+        let full_w = u32::from(sub_w);
+        let full_h = u32::from(sub_h);
+        let det = total_xform.determinant();
+        if !det.is_finite() || det.abs() <= 1e-12 {
+            return Some((0, 0, full_w, full_h));
         }
-        let mut premul = vec![0u8; expected];
-        for (dst, src) in premul.chunks_exact_mut(4).zip(straight_rgba[..expected].chunks_exact(4)) {
-            let a = u16::from(src[3]);
-            dst[0] = ((u16::from(src[0]) * a + 127) / 255) as u8;
-            dst[1] = ((u16::from(src[1]) * a + 127) / 255) as u8;
-            dst[2] = ((u16::from(src[2]) * a + 127) / 255) as u8;
-            dst[3] = src[3];
+        let inv = total_xform.inverse();
+        let w_f = f64::from(canvas_w);
+        let h_f = f64::from(canvas_h);
+        // Expand canvas bounds by 1px to cover edge anti-aliasing, then inverse-project
+        // all 4 corners to handle arbitrary rotation, shear, and negative/mirrored scales.
+        let corners = [
+            inv * Point::new(-1.0, -1.0),
+            inv * Point::new(w_f + 1.0, -1.0),
+            inv * Point::new(-1.0, h_f + 1.0),
+            inv * Point::new(w_f + 1.0, h_f + 1.0),
+        ];
+        let mut min_u = f64::INFINITY;
+        let mut max_u = f64::NEG_INFINITY;
+        let mut min_v = f64::INFINITY;
+        let mut max_v = f64::NEG_INFINITY;
+        for pt in corners {
+            if !pt.x.is_finite() || !pt.y.is_finite() {
+                return Some((0, 0, full_w, full_h));
+            }
+            min_u = min_u.min(pt.x);
+            max_u = max_u.max(pt.x);
+            min_v = min_v.min(pt.y);
+            max_v = max_v.max(pt.y);
         }
-        self.draw_premul_image(&premul, img_w, img_h, sx, sy, sw, sh, dx, dy, dw, dh);
+        let sub_w_f = f64::from(sub_w);
+        let sub_h_f = f64::from(sub_h);
+        if max_u < 0.0 || min_u > sub_w_f || max_v < 0.0 || min_v > sub_h_f {
+            return None;
+        }
+        // Keep a 2px source margin for ImageQuality::Medium bilinear filter taps.
+        const FILTER_MARGIN: f64 = 2.0;
+        let u0 = (min_u - FILTER_MARGIN).floor().clamp(0.0, sub_w_f) as u32;
+        let v0 = (min_v - FILTER_MARGIN).floor().clamp(0.0, sub_h_f) as u32;
+        let u1 = (max_u + FILTER_MARGIN).ceil().clamp(0.0, sub_w_f) as u32;
+        let v1 = (max_v + FILTER_MARGIN).ceil().clamp(0.0, sub_h_f) as u32;
+        if u1 <= u0 || v1 <= v0 {
+            return None;
+        }
+        Some((u0, v0, u1, v1))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_premul_image(
+    fn draw_image_pixels(
         &mut self,
-        premul: &[u8],
+        pixels: &[u8],
         img_w: u32,
         img_h: u32,
+        is_premul: bool,
         sx: f64,
         sy: f64,
         sw: f64,
@@ -1000,8 +1241,8 @@ impl Canvas2D {
         }
         let cw = img_w.min(4096) as u16;
         let ch = img_h.min(4096) as u16;
-        let expected = usize::from(cw) * usize::from(ch) * 4;
-        if premul.len() < expected {
+        let expected = (img_w as usize).saturating_mul(img_h as usize).saturating_mul(4);
+        if pixels.len() < expected {
             return;
         }
         // Crop source sub-rect if needed so edges never bleed outside (sx, sy, sw, sh).
@@ -1014,26 +1255,65 @@ impl Canvas2D {
         }
         let sub_w = (ex_i - sx_i) as u16;
         let sub_h = (ey_i - sy_i) as u16;
-        let mut sub_pixmap = Pixmap::new(sub_w, sub_h);
-        if sx_i == 0 && sy_i == 0 && sub_w == cw && sub_h == ch {
-            sub_pixmap
-                .data_as_u8_slice_mut()
-                .copy_from_slice(&premul[..expected]);
-        } else {
-            let sub = sub_pixmap.data_as_u8_slice_mut();
-            let src_stride = usize::from(cw) * 4;
-            let dst_stride = usize::from(sub_w) * 4;
-            for row in 0..usize::from(sub_h) {
-                let s_off = (sy_i as usize + row) * src_stride + (sx_i as usize) * 4;
-                let d_off = row * dst_stride;
-                sub[d_off..d_off + dst_stride].copy_from_slice(&premul[s_off..s_off + dst_stride]);
-            }
-        }
 
         let scale_x = dw / f64::from(sub_w);
         let scale_y = dh / f64::from(sub_h);
-        let paint_xform = Affine::translate(Vec2::new(dx, dy))
+        let base_paint_xform = Affine::translate(Vec2::new(dx, dy))
             * Affine::scale_non_uniform(scale_x, scale_y);
+        let total_xform = self.state.transform * base_paint_xform;
+        let Some((u0, v0, u1, v1)) =
+            Self::clip_visible_source_subrect(total_xform, self.width, self.height, sub_w, sub_h)
+        else {
+            return;
+        };
+
+        let crop_x = (sx_i + u0) as usize;
+        let crop_y = (sy_i + v0) as usize;
+        let crop_w = (u1 - u0) as u16;
+        let crop_h = (v1 - v0) as u16;
+        let mut sub_pixmap = Pixmap::new(crop_w, crop_h);
+        let sub = sub_pixmap.data_as_u8_slice_mut();
+        let src_stride = (img_w as usize) * 4;
+        let dst_stride = usize::from(crop_w) * 4;
+
+        if is_premul {
+            if crop_x == 0 && crop_y == 0 && u32::from(crop_w) == img_w && u32::from(crop_h) == img_h {
+                sub.copy_from_slice(&pixels[..sub.len()]);
+            } else {
+                for row in 0..usize::from(crop_h) {
+                    let s_off = (crop_y + row) * src_stride + crop_x * 4;
+                    let d_off = row * dst_stride;
+                    sub[d_off..d_off + dst_stride]
+                        .copy_from_slice(&pixels[s_off..s_off + dst_stride]);
+                }
+            }
+        } else {
+            for row in 0..usize::from(crop_h) {
+                let s_off = (crop_y + row) * src_stride + crop_x * 4;
+                let d_off = row * dst_stride;
+                let src_row = &pixels[s_off..s_off + dst_stride];
+                let dst_row = &mut sub[d_off..d_off + dst_stride];
+                for (dst_px, src_px) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                    let a = src_px[3];
+                    if a == 255 {
+                        dst_px.copy_from_slice(src_px);
+                    } else if a == 0 {
+                        dst_px.fill(0);
+                    } else {
+                        let a16 = u16::from(a);
+                        dst_px[0] = ((u16::from(src_px[0]) * a16 + 127) / 255) as u8;
+                        dst_px[1] = ((u16::from(src_px[1]) * a16 + 127) / 255) as u8;
+                        dst_px[2] = ((u16::from(src_px[2]) * a16 + 127) / 255) as u8;
+                        dst_px[3] = a;
+                    }
+                }
+            }
+        }
+
+        let paint_xform = Affine::translate(Vec2::new(
+            dx + f64::from(u0) * scale_x,
+            dy + f64::from(v0) * scale_y,
+        )) * Affine::scale_non_uniform(scale_x, scale_y);
         let brush = ImageBrush {
             image: ImageSource::Pixmap(Arc::new(sub_pixmap)),
             sampler: ImageSampler {
@@ -1062,6 +1342,9 @@ impl Canvas2D {
             return Layout::new();
         };
         let mut builder = self.layout_ctx.ranged_builder(&mut font_ctx, text, 1.0, true);
+        builder.push_default(StyleProperty::FontFamily(parley::FontFamily::Source(
+            std::borrow::Cow::Borrowed(self.state.font_family.as_str()),
+        )));
         builder.push_default(StyleProperty::FontSize(self.state.font_size));
         builder.push_default(StyleProperty::FontWeight(parley::FontWeight::new(
             self.state.font_weight,
@@ -1150,10 +1433,16 @@ impl Canvas2D {
                         out
                     })
                     .collect();
+                let norm_coords: Vec<i16> = run
+                    .normalized_coords()
+                    .iter()
+                    .map(|c| c.to_bits())
+                    .collect();
                 let run_builder = self
                     .ctx
                     .glyph_run(&mut self.resources, font)
-                    .font_size(font_size);
+                    .font_size(font_size)
+                    .normalized_coords(&norm_coords);
                 if is_stroke {
                     let _ = run_builder.stroke_glyphs(glyphs.into_iter());
                 } else {
@@ -1180,6 +1469,25 @@ impl Canvas2D {
         )
     }
 
+    #[inline]
+    fn unpremultiply_pixel(dst: &mut [u8], src: &[u8]) {
+        let a = src[3];
+        if a == 0 {
+            dst[0] = 0;
+            dst[1] = 0;
+            dst[2] = 0;
+            dst[3] = 0;
+        } else if a == 255 {
+            dst.copy_from_slice(src);
+        } else {
+            let a32 = u32::from(a);
+            dst[0] = ((u32::from(src[0]) * 255 + (a32 >> 1)) / a32).min(255) as u8;
+            dst[1] = ((u32::from(src[1]) * 255 + (a32 >> 1)) / a32).min(255) as u8;
+            dst[2] = ((u32::from(src[2]) * 255 + (a32 >> 1)) / a32).min(255) as u8;
+            dst[3] = a;
+        }
+    }
+
     pub fn snapshot_straight_rgba_arc(&mut self) -> (u32, u32, u64, Arc<Vec<u8>>) {
         self.flush();
         if let Some((rev, ref arc)) = self.cached_straight {
@@ -1190,21 +1498,7 @@ impl Canvas2D {
         let premul = self.pixmap.data_as_u8_slice();
         let mut straight = vec![0u8; premul.len()];
         for (dst, src) in straight.chunks_exact_mut(4).zip(premul.chunks_exact(4)) {
-            let a = src[3];
-            if a == 0 {
-                dst[0] = 0;
-                dst[1] = 0;
-                dst[2] = 0;
-                dst[3] = 0;
-            } else if a == 255 {
-                dst.copy_from_slice(src);
-            } else {
-                let a32 = u32::from(a);
-                dst[0] = ((u32::from(src[0]) * 255 + (a32 >> 1)) / a32).min(255) as u8;
-                dst[1] = ((u32::from(src[1]) * 255 + (a32 >> 1)) / a32).min(255) as u8;
-                dst[2] = ((u32::from(src[2]) * 255 + (a32 >> 1)) / a32).min(255) as u8;
-                dst[3] = a;
-            }
+            Self::unpremultiply_pixel(dst, src);
         }
         let arc = Arc::new(straight);
         self.cached_straight = Some((self.revision, Arc::clone(&arc)));
@@ -1212,11 +1506,46 @@ impl Canvas2D {
     }
 
     pub fn get_image_data(&mut self, sx: i32, sy: i32, sw: u32, sh: u32) -> Vec<u8> {
-        let (w, h, _, full) = self.snapshot_straight_rgba_arc();
+        self.flush();
+        let w = u32::from(self.width);
+        let h = u32::from(self.height);
         let sw = sw.max(1);
         let sh = sh.max(1);
+        // Reuse `cached_straight` only if Blitz UI already materialized it for this revision.
+        // Never populate `cached_straight` from `get_image_data`, because one-shot readbacks
+        // (e.g. `THREE.CanvasTexture` uploads) would otherwise retain a permanent duplicate
+        // RGBA8 buffer for every procedural canvas.
+        if let Some((rev, ref full)) = self.cached_straight {
+            if rev == self.revision {
+                if sx == 0 && sy == 0 && sw == w && sh == h {
+                    return (**full).clone();
+                }
+                let mut out = vec![0u8; (sw as usize) * (sh as usize) * 4];
+                for row in 0..sh as i32 {
+                    let src_y = sy + row;
+                    if src_y < 0 || src_y >= h as i32 {
+                        continue;
+                    }
+                    for col in 0..sw as i32 {
+                        let src_x = sx + col;
+                        if src_x < 0 || src_x >= w as i32 {
+                            continue;
+                        }
+                        let s_idx = ((src_y as usize) * (w as usize) + (src_x as usize)) * 4;
+                        let d_idx = ((row as usize) * (sw as usize) + (col as usize)) * 4;
+                        out[d_idx..d_idx + 4].copy_from_slice(&full[s_idx..s_idx + 4]);
+                    }
+                }
+                return out;
+            }
+        }
+        let premul = self.pixmap.data_as_u8_slice();
         if sx == 0 && sy == 0 && sw == w && sh == h {
-            return (*full).clone();
+            let mut out = vec![0u8; premul.len()];
+            for (dst, src) in out.chunks_exact_mut(4).zip(premul.chunks_exact(4)) {
+                Self::unpremultiply_pixel(dst, src);
+            }
+            return out;
         }
         let mut out = vec![0u8; (sw as usize) * (sh as usize) * 4];
         for row in 0..sh as i32 {
@@ -1231,7 +1560,7 @@ impl Canvas2D {
                 }
                 let s_idx = ((src_y as usize) * (w as usize) + (src_x as usize)) * 4;
                 let d_idx = ((row as usize) * (sw as usize) + (col as usize)) * 4;
-                out[d_idx..d_idx + 4].copy_from_slice(&full[s_idx..s_idx + 4]);
+                Self::unpremultiply_pixel(&mut out[d_idx..d_idx + 4], &premul[s_idx..s_idx + 4]);
             }
         }
         out
@@ -1308,6 +1637,10 @@ fn parse_composite_op(op: &str) -> BlendMode {
         "soft-light" => BlendMode::new(Mix::SoftLight, Compose::SrcOver),
         "difference" => BlendMode::new(Mix::Difference, Compose::SrcOver),
         "exclusion" => BlendMode::new(Mix::Exclusion, Compose::SrcOver),
+        "hue" => BlendMode::new(Mix::Hue, Compose::SrcOver),
+        "saturation" => BlendMode::new(Mix::Saturation, Compose::SrcOver),
+        "color" => BlendMode::new(Mix::Color, Compose::SrcOver),
+        "luminosity" => BlendMode::new(Mix::Luminosity, Compose::SrcOver),
         _ => BlendMode::default(),
     }
 }
@@ -1328,15 +1661,16 @@ fn parse_css_font(font: &str) -> (f32, f32, String) {
             }
         }
         let tl = t.to_ascii_lowercase();
-        if let Some(px) = tl.strip_suffix("px").and_then(|s| s.parse::<f32>().ok()) {
+        let size_tok = tl.split('/').next().unwrap_or(&tl);
+        if let Some(px) = size_tok.strip_suffix("px").and_then(|s| s.parse::<f32>().ok()) {
             if px.is_finite() && px > 0.0 {
                 size = px;
             }
-        } else if let Some(pt) = tl.strip_suffix("pt").and_then(|s| s.parse::<f32>().ok()) {
+        } else if let Some(pt) = size_tok.strip_suffix("pt").and_then(|s| s.parse::<f32>().ok()) {
             if pt.is_finite() && pt > 0.0 {
                 size = pt * 1.3333334;
             }
-        } else if let Some(rem) = tl.strip_suffix("rem").and_then(|s| s.parse::<f32>().ok()) {
+        } else if let Some(rem) = size_tok.strip_suffix("rem").and_then(|s| s.parse::<f32>().ok()) {
             if rem.is_finite() && rem > 0.0 {
                 size = rem * 16.0;
             }
@@ -1555,5 +1889,454 @@ mod tests {
         let mid = cv.get_image_data(32, 32, 1, 1);
         assert_eq!(mid[1], 255);
         assert_eq!(mid[3], 255);
+    }
+
+    #[test]
+    fn canvas2d_many_instances_use_single_threaded_dispatcher_without_thread_exhaustion() {
+        let mut canvases: Vec<Canvas2D> = (0..600).map(|_| Canvas2D::new(32, 32)).collect();
+        for cv in &canvases {
+            assert_eq!(cv.ctx.render_settings().num_threads, 0);
+        }
+        let last = canvases.last_mut().expect("non-empty canvas batch");
+        last.set_fill_color_css("#336699");
+        last.fill_rect(0.0, 0.0, 32.0, 32.0);
+        assert_eq!(last.get_image_data(16, 16, 1, 1), vec![0x33, 0x66, 0x99, 255]);
+    }
+
+    /// Reference unclipped full-image draw matching the legacy `draw_image_rgba` path.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_image_rgba_unclipped_ref(
+        cv: &mut Canvas2D,
+        straight_rgba: &[u8],
+        img_w: u32,
+        img_h: u32,
+        sx: f64,
+        sy: f64,
+        sw: f64,
+        sh: f64,
+        dx: f64,
+        dy: f64,
+        dw: f64,
+        dh: f64,
+    ) {
+        let expected = (img_w as usize) * (img_h as usize) * 4;
+        let mut premul = vec![0u8; expected];
+        for (dst, src) in premul.chunks_exact_mut(4).zip(straight_rgba[..expected].chunks_exact(4)) {
+            let a = u16::from(src[3]);
+            dst[0] = ((u16::from(src[0]) * a + 127) / 255) as u8;
+            dst[1] = ((u16::from(src[1]) * a + 127) / 255) as u8;
+            dst[2] = ((u16::from(src[2]) * a + 127) / 255) as u8;
+            dst[3] = src[3];
+        }
+        let sx_i = sx.floor().clamp(0.0, f64::from(img_w)) as u32;
+        let sy_i = sy.floor().clamp(0.0, f64::from(img_h)) as u32;
+        let ex_i = (sx + sw).ceil().clamp(0.0, f64::from(img_w)) as u32;
+        let ey_i = (sy + sh).ceil().clamp(0.0, f64::from(img_h)) as u32;
+        let sub_w = (ex_i - sx_i) as u16;
+        let sub_h = (ey_i - sy_i) as u16;
+        let mut sub_pixmap = Pixmap::new(sub_w, sub_h);
+        let sub = sub_pixmap.data_as_u8_slice_mut();
+        let src_stride = (img_w as usize) * 4;
+        let dst_stride = usize::from(sub_w) * 4;
+        for row in 0..usize::from(sub_h) {
+            let s_off = (sy_i as usize + row) * src_stride + (sx_i as usize) * 4;
+            let d_off = row * dst_stride;
+            sub[d_off..d_off + dst_stride].copy_from_slice(&premul[s_off..s_off + dst_stride]);
+        }
+        let scale_x = dw / f64::from(sub_w);
+        let scale_y = dh / f64::from(sub_h);
+        let paint_xform = Affine::translate(Vec2::new(dx, dy))
+            * Affine::scale_non_uniform(scale_x, scale_y);
+        let brush = ImageBrush {
+            image: ImageSource::Pixmap(Arc::new(sub_pixmap)),
+            sampler: ImageSampler {
+                x_extend: Extend::Pad,
+                y_extend: Extend::Pad,
+                quality: ImageQuality::Medium,
+                alpha: cv.state.global_alpha,
+            },
+        };
+        let dst_rect = Rect::new(dx, dy, dx + dw, dy + dh);
+        cv.ctx.set_transform(cv.state.transform);
+        cv.ctx.set_paint(PaintType::Image(brush));
+        cv.ctx.set_paint_transform(paint_xform);
+        cv.ctx.set_blend_mode(cv.state.blend_mode);
+        cv.ctx.fill_rect(&dst_rect);
+        cv.ctx.reset_paint_transform();
+        cv.ctx.set_blend_mode(BlendMode::default());
+        cv.has_pending = true;
+        cv.bump_revision();
+    }
+
+    fn make_pattern_rgba(w: u32, h: u32, with_alpha: bool) -> Vec<u8> {
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                buf[off] = ((x * 7 + y * 3) & 255) as u8;
+                buf[off + 1] = ((x * 5 + y * 11) & 255) as u8;
+                buf[off + 2] = (((x ^ y) * 13) & 255) as u8;
+                buf[off + 3] = if with_alpha {
+                    match (x / 8 + y / 8) % 4 {
+                        0 => 0,
+                        1 => 85,
+                        2 => 180,
+                        _ => 255,
+                    }
+                } else {
+                    255
+                };
+            }
+        }
+        buf
+    }
+
+    fn assert_canvas_pixels_close(a: &[u8], b: &[u8], max_diff: u8, label: &str) {
+        assert_eq!(a.len(), b.len(), "{label}: buffer length mismatch");
+        let mut worst = 0u8;
+        let mut mismatches = 0usize;
+        for (i, (&pa, &pb)) in a.iter().zip(b.iter()).enumerate() {
+            let d = pa.abs_diff(pb);
+            if d > worst {
+                worst = d;
+            }
+            if d > max_diff {
+                mismatches += 1;
+                if mismatches <= 5 {
+                    eprintln!("{label}: mismatch at byte {i}: clipped={pa} ref={pb} diff={d}");
+                }
+            }
+        }
+        assert_eq!(
+            mismatches, 0,
+            "{label}: {mismatches} channel mismatches > {max_diff} (worst={worst})"
+        );
+    }
+
+    #[test]
+    fn draw_image_clipped_matches_unclipped_for_rotated_scaled_and_mirrored_transforms() {
+        let img_w = 512u32;
+        let img_h = 512u32;
+        let opaque = make_pattern_rgba(img_w, img_h, false);
+        let alpha = make_pattern_rgba(img_w, img_h, true);
+
+        // 1. Opaque fast-path: rotated + translated + scaled large minimap drawn into 64x64 viewport
+        let mut fast = Canvas2D::new(64, 64);
+        let mut ref_cv = Canvas2D::new(64, 64);
+        for cv in [&mut fast, &mut ref_cv] {
+            cv.set_fill_color_css("#19373f");
+            cv.fill_rect(0.0, 0.0, 64.0, 64.0);
+            cv.translate(32.0, 32.0);
+            cv.rotate(0.73);
+            cv.translate(-260.0, -210.0);
+        }
+        fast.draw_image_rgba(&opaque, img_w, img_h, 0.0, 0.0, 512.0, 512.0, 0.0, 0.0, 640.0, 640.0);
+        draw_image_rgba_unclipped_ref(
+            &mut ref_cv, &opaque, img_w, img_h, 0.0, 0.0, 512.0, 512.0, 0.0, 0.0, 640.0, 640.0,
+        );
+        assert_canvas_pixels_close(
+            &fast.get_image_data(0, 0, 64, 64),
+            &ref_cv.get_image_data(0, 0, 64, 64),
+            1,
+            "rotated_scaled_opaque",
+        );
+
+        // 2. Non-opaque RGBA source with negative scale (flipX + flipZ) & rotation (tests 2px bilinear border)
+        let mut fast_a = Canvas2D::new(64, 64);
+        let mut ref_a = Canvas2D::new(64, 64);
+        for cv in [&mut fast_a, &mut ref_a] {
+            cv.set_fill_color_css("#224466");
+            cv.fill_rect(0.0, 0.0, 64.0, 64.0);
+            cv.translate(32.0, 32.0);
+            cv.rotate(-1.15);
+            cv.scale(-1.0, 1.0);
+            cv.translate(-180.0, -220.0);
+        }
+        fast_a.draw_image_rgba(&alpha, img_w, img_h, 32.0, 48.0, 400.0, 360.0, 10.0, 12.0, 500.0, 450.0);
+        draw_image_rgba_unclipped_ref(
+            &mut ref_a, &alpha, img_w, img_h, 32.0, 48.0, 400.0, 360.0, 10.0, 12.0, 500.0, 450.0,
+        );
+        assert_canvas_pixels_close(
+            &fast_a.get_image_data(0, 0, 64, 64),
+            &ref_a.get_image_data(0, 0, 64, 64),
+            1,
+            "mirrored_rotated_alpha_subrect",
+        );
+
+        // 3. FlipY negative scale (compare rendered premultiplied pixmap directly so
+        // 1-LSB f32 interpolation rounding at low alpha isn't amplified 3x by un-premultiplication)
+        let mut fast_fy = Canvas2D::new(64, 64);
+        let mut ref_fy = Canvas2D::new(64, 64);
+        for cv in [&mut fast_fy, &mut ref_fy] {
+            cv.translate(32.0, 32.0);
+            cv.scale(1.0, -1.0);
+            cv.translate(-120.0, -140.0);
+        }
+        fast_fy.draw_image_rgba(&alpha, img_w, img_h, 0.0, 0.0, 512.0, 512.0, 0.0, 0.0, 300.0, 300.0);
+        draw_image_rgba_unclipped_ref(
+            &mut ref_fy, &alpha, img_w, img_h, 0.0, 0.0, 512.0, 512.0, 0.0, 0.0, 300.0, 300.0,
+        );
+        fast_fy.flush();
+        ref_fy.flush();
+        assert_canvas_pixels_close(
+            fast_fy.pixmap.data_as_u8_slice(),
+            ref_fy.pixmap.data_as_u8_slice(),
+            1,
+            "flip_y_alpha_premul",
+        );
+
+        // 4. draw_image_canvas without full-canvas clone matches unclipped draw
+        let mut src_cv = Canvas2D::new(256, 256);
+        src_cv.set_fill_color_css("#cc5522");
+        src_cv.fill_rect(0.0, 0.0, 256.0, 256.0);
+        src_cv.set_fill_color_css("rgba(40, 220, 180, 0.6)");
+        src_cv.fill_rect(80.0, 80.0, 96.0, 96.0);
+        let mut dst_cv = Canvas2D::new(64, 64);
+        dst_cv.translate(32.0, 32.0);
+        dst_cv.rotate(0.4);
+        dst_cv.translate(-128.0, -128.0);
+        dst_cv.draw_image_canvas(&mut src_cv, 0.0, 0.0, 256.0, 256.0, 0.0, 0.0, 256.0, 256.0);
+        let center_px = dst_cv.get_image_data(32, 32, 1, 1);
+        assert!(center_px[1] > 120 && center_px[3] == 255, "expected blended teal center, got {center_px:?}");
+    }
+
+    #[test]
+    fn draw_image_handles_off_canvas_and_singular_transforms_safely() {
+        let img = make_pattern_rgba(256, 256, true);
+        let mut cv = Canvas2D::new(64, 64);
+        cv.set_fill_color_css("#112233");
+        cv.fill_rect(0.0, 0.0, 64.0, 64.0);
+        let before = cv.get_image_data(0, 0, 64, 64);
+
+        // Completely off-canvas target should early-return without modifying canvas
+        cv.draw_image_rgba(&img, 256, 256, 0.0, 0.0, 256.0, 256.0, 500.0, 500.0, 128.0, 128.0);
+        assert_eq!(cv.get_image_data(0, 0, 64, 64), before);
+
+        // Singular transform (zero X scale) must not panic or produce NaN
+        cv.save();
+        cv.scale(0.0, 1.0);
+        cv.draw_image_rgba(&img, 256, 256, 0.0, 0.0, 256.0, 256.0, 0.0, 0.0, 128.0, 128.0);
+        cv.restore();
+        assert_eq!(cv.get_image_data(0, 0, 64, 64), before);
+    }
+
+    #[test]
+    fn hsl_composite_operations_blend_correctly() {
+        // 1. "saturation" with #000 over a colorful destination must desaturate to grayscale
+        //    (preserving luminance, zero chroma) rather than painting opaque black (SrcOver).
+        //    Matches mobile minimap desaturation (`globalCompositeOperation = "saturation"`).
+        let mut cv = Canvas2D::new(16, 16);
+        cv.set_fill_color_css("#61adb5"); // cyan water (R=97, G=173, B=181)
+        cv.fill_rect(0.0, 0.0, 16.0, 16.0);
+        cv.set_global_composite_operation("saturation");
+        cv.set_fill_color_css("#000000");
+        cv.fill_rect(0.0, 0.0, 16.0, 16.0);
+        let sat_px = cv.get_image_data(8, 8, 1, 1);
+        assert_eq!(sat_px[3], 255, "alpha must remain opaque");
+        assert!(
+            sat_px[0] > 120 && sat_px[0] < 180,
+            "saturation(#000) over #61adb5 must preserve luminance (~151), got {sat_px:?}"
+        );
+        assert!(
+            (i32::from(sat_px[0]) - i32::from(sat_px[1])).abs() <= 2
+                && (i32::from(sat_px[1]) - i32::from(sat_px[2])).abs() <= 2,
+            "saturation(#000) must produce neutral gray (R≈G≈B), got {sat_px:?}"
+        );
+
+        // 2. "hue" replaces hue while keeping destination saturation & luminance.
+        let mut cv_hue = Canvas2D::new(16, 16);
+        cv_hue.set_fill_color_css("#20b030"); // green
+        cv_hue.fill_rect(0.0, 0.0, 16.0, 16.0);
+        cv_hue.set_global_composite_operation("hue");
+        cv_hue.set_fill_color_css("#ff0000"); // red hue
+        cv_hue.fill_rect(0.0, 0.0, 16.0, 16.0);
+        let hue_px = cv_hue.get_image_data(8, 8, 1, 1);
+        assert!(
+            hue_px[0] > hue_px[1] + 40 && hue_px[0] > hue_px[2] + 40,
+            "hue(#ff0000) over green must shift hue to red, got {hue_px:?}"
+        );
+
+        // 3. "color" preserves destination luminance while taking source hue & saturation.
+        let mut cv_col = Canvas2D::new(16, 16);
+        cv_col.set_fill_color_css("#b0b0b0"); // light gray
+        cv_col.fill_rect(0.0, 0.0, 16.0, 16.0);
+        cv_col.set_global_composite_operation("color");
+        cv_col.set_fill_color_css("#0000ff"); // saturated blue
+        cv_col.fill_rect(0.0, 0.0, 16.0, 16.0);
+        let col_px = cv_col.get_image_data(8, 8, 1, 1);
+        assert!(
+            col_px[2] > col_px[0] + 40 && col_px[0] > 80,
+            "color(#0000ff) over light gray must yield light blue preserving luma, got {col_px:?}"
+        );
+
+        // 4. "luminosity" preserves destination hue & saturation while taking source luminance.
+        let mut cv_lum = Canvas2D::new(16, 16);
+        cv_lum.set_fill_color_css("#203090"); // dark blue
+        cv_lum.fill_rect(0.0, 0.0, 16.0, 16.0);
+        cv_lum.set_global_composite_operation("luminosity");
+        cv_lum.set_fill_color_css("#d0d0d0"); // bright gray
+        cv_lum.fill_rect(0.0, 0.0, 16.0, 16.0);
+        let lum_px = cv_lum.get_image_data(8, 8, 1, 1);
+        assert!(
+            lum_px[2] > lum_px[0] + 30 && lum_px[0] > 140,
+            "luminosity(#d0d0d0) over dark blue must brighten while keeping blue chroma, got {lum_px:?}"
+        );
+    }
+
+    #[test]
+    fn get_image_data_does_not_cache_duplicate_rgba_and_shrink_resize_clears_state() {
+        let mut cv = Canvas2D::new(64, 64);
+        cv.set_fill_color_css("rgba(200, 100, 50, 0.5)");
+        cv.fill_rect(0.0, 0.0, 64.0, 64.0);
+        let px = cv.get_image_data(0, 0, 64, 64);
+        assert_eq!(px.len(), 64 * 64 * 4);
+        assert!(
+            cv.cached_straight.is_none(),
+            "one-shot get_image_data must not permanently retain a duplicate straight-RGBA buffer"
+        );
+        // Pixel unpremultiplication matches snapshot_straight_rgba_arc
+        let (_, _, _, snap) = cv.snapshot_straight_rgba_arc();
+        assert_eq!(px.as_slice(), snap.as_slice());
+        assert!(cv.cached_straight.is_some());
+
+        // Shrinking to 1x1 drops both pixmap and cached_straight
+        cv.resize(0, 0);
+        assert_eq!(cv.width(), 1);
+        assert_eq!(cv.height(), 1);
+        assert_eq!(cv.pixmap.data_as_u8_slice().len(), 4);
+        assert!(cv.cached_straight.is_none());
+    }
+
+    #[test]
+    fn fill_text_uses_at_font_face_fonts_and_parses_line_height_shorthand() {
+        let (sz, wt, fam) = parse_css_font("800 15.5px/1.2 \"Oswald\", sans-serif");
+        assert!((sz - 15.5).abs() < 1e-4, "size={sz}");
+        assert!((wt - 800.0).abs() < 1e-4, "weight={wt}");
+        assert_eq!(fam, "sans-serif");
+
+        // Loading a font solely via CSS @font-face resource_response must register it for Canvas2D.
+        let ttf = include_bytes!(
+            "../../../third_party/blitz/packages/blitz-dom/tests/fonts/dejavu-sans-ascii.ttf"
+        )
+        .to_vec();
+        let mut doc = crate::UiDocument::with_resources(
+            "<style>@font-face{font-family:Compass;src:url(compass.ttf)}</style><div>x</div>",
+            120,
+            60,
+            1.0,
+            Vec::new(),
+            None,
+            Some("https://example.test/".into()),
+        )
+        .unwrap();
+        let reqs = doc.resource_requests();
+        assert_eq!(reqs.len(), 1);
+        doc.resource_response(reqs[0], ttf).unwrap();
+
+        let mut cv = Canvas2D::new(240, 48);
+        cv.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        cv.clear_rect(0.0, 0.0, 240.0, 48.0);
+        cv.set_text_align("center");
+        cv.set_text_baseline("bottom");
+        cv.set_font("800 15.0px/1 \"Oswald\", \"Noto Sans SC\", sans-serif");
+        cv.set_fill_color_css("#f4f1ec");
+        let w = cv.measure_text("180");
+        assert!(w > 10.0, "expected positive text width, got {w}");
+        cv.fill_text("180", 120.0, 24.0, None);
+        let px = cv.get_image_data(0, 0, 240, 48);
+        let non_zero = px.chunks_exact(4).filter(|c| c[3] > 0).count();
+        assert!(non_zero > 20, "expected visible glyphs, got {non_zero}");
+    }
+
+    #[test]
+    fn single_side_rounded_border_and_dark_scheme_button_render_correctly() {
+        let ttf = include_bytes!(
+            "../../../third_party/blitz/packages/blitz-dom/tests/fonts/dejavu-sans-ascii.ttf"
+        )
+        .to_vec();
+        // 1. border-inline-start with border-radius > border-width must paint the gold accent edge.
+        let mut doc = crate::UiDocument::new(
+            "<style>body{margin:0;background:#000}.tip{position:absolute;left:10px;top:10px;width:200px;height:40px;border-inline-start:3px solid var(--rn-quest-gold, #ffd100);border-radius:4px;background:rgba(8,8,8,0.9);}</style><div class='tip'>hi</div>",
+            240,
+            80,
+            1.0,
+            ttf.clone(),
+        )
+        .unwrap();
+        let pixels = doc.paint().unwrap();
+        let yellow_px = pixels
+            .chunks_exact(4)
+            .filter(|c| c[0] > 200 && c[1] > 160 && c[2] < 40)
+            .count();
+        assert!(
+            yellow_px >= 90,
+            "single-side rounded border-inline-start must paint gold pixels, got {yellow_px}"
+        );
+
+        // 2. Unstyled <button> under `color-scheme: dark` must use dark UA surface instead of #EFEFEF.
+        let mut dark_doc = crate::UiDocument::new(
+            "<style>html,body{margin:0;color-scheme:dark;background:#000}button{position:absolute;left:10px;top:10px;width:80px;height:32px;}</style><button>Spray</button>",
+            120,
+            60,
+            1.0,
+            ttf,
+        )
+        .unwrap();
+        let dark_px = dark_doc.paint().unwrap();
+        // Sample inside button background near corner (14, 14) away from centered label text.
+        let idx = (14 * 120 + 14) * 4;
+        assert!(
+            dark_px[idx] < 100 && dark_px[idx + 1] < 100 && dark_px[idx + 2] < 100,
+            "dark color-scheme button background must be dark, got {:?}",
+            &dark_px[idx..idx + 4]
+        );
+    }
+
+    #[test]
+    fn clear_rect_erases_previous_frames_under_dpr_scale_and_partial_subrects() {
+        // 1. DPR-scaled canvas with Math.round physical buffer (e.g. compass at 1.5x DPR: 100.3 * 1.5 = 150.45 -> 151)
+        let mut cv = Canvas2D::new(151, 60);
+        cv.save();
+        cv.set_transform(1.5, 0.0, 0.0, 1.5, 0.0, 0.0);
+        cv.clear_rect(0.0, 0.0, 100.3, 40.0);
+        cv.set_fill_color_css("#ffffff");
+        cv.fill_rect(10.0, 10.0, 20.0, 20.0);
+        cv.restore();
+        let (_, _, _, frame1) = cv.snapshot_premultiplied_rgba();
+        assert_eq!(frame1[(20 * 151 + 20) * 4 + 3], 255);
+
+        // Next frame clears at DPR transform and draws elsewhere: previous frame pixels must be 0.
+        cv.save();
+        cv.set_transform(1.5, 0.0, 0.0, 1.5, 0.0, 0.0);
+        cv.clear_rect(0.0, 0.0, 100.3, 40.0);
+        cv.set_fill_color_css("#ff0000");
+        cv.fill_rect(60.0, 10.0, 20.0, 20.0);
+        cv.restore();
+        let (_, _, _, frame2) = cv.snapshot_premultiplied_rgba();
+        assert_eq!(
+            &frame2[(20 * 151 + 20) * 4..(20 * 151 + 20) * 4 + 4],
+            &[0, 0, 0, 0],
+            "DPR-scaled full clear_rect must erase prior frame pixels instead of smearing"
+        );
+        assert_eq!(frame2[(20 * 151 + 100) * 4 + 3], 255);
+
+        // 2. Partial axis-aligned clear_rect must erase only the sub-rect from already-flushed pixels.
+        cv.clear_rect(65.0, 15.0, 10.0, 10.0); // transform is identity after restore()
+        // Re-apply 1.5x transform and clear a sub-rect inside the red box [60..80] -> device [90..120]
+        cv.save();
+        cv.set_transform(1.5, 0.0, 0.0, 1.5, 0.0, 0.0);
+        cv.clear_rect(65.0, 15.0, 10.0, 10.0); // device [97..113) x [22..38)
+        cv.restore();
+        let (_, _, _, frame3) = cv.snapshot_premultiplied_rgba();
+        assert_eq!(
+            &frame3[(28 * 151 + 105) * 4..(28 * 151 + 105) * 4 + 4],
+            &[0, 0, 0, 0],
+            "partial clear_rect must erase flushed pixels inside cleared sub-rect"
+        );
+        assert_eq!(
+            frame3[(18 * 151 + 92) * 4 + 3],
+            255,
+            "pixels outside partial clear_rect must stay intact"
+        );
     }
 }

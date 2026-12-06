@@ -20,6 +20,7 @@ const imports = Object.fromEntries(
     'lighting-attenuation',
     'lighting-directional',
     'lighting-ies-profile',
+    'lighting-light-function',
     'lighting-probe',
     'lighting-punctual',
     'lighting-rect-area',
@@ -95,10 +96,9 @@ ${source.slice(blockStart, blockEnd)}
     const directionStart = source.lastIndexOf('  let direction =', captureStart);
     const capture = water
       ? `struct Input { positionWS: vec3<f32> }
-struct Behind { depthM: f32 }
 fn capture(normal: vec3<f32>, toCamera: vec3<f32>, roughness: f32, worldPosition: vec3<f32>) -> vec3<f32> {
   let input = Input(worldPosition);
-  let behind = Behind(8.0);
+  let behindDepthM = 8.0;
   let surfaceDepthM = 2.0;
   let envBrdf = 0.0;
 ${skyColorStart < 0 ? '' : source.slice(skyColorStart, diffuseStart)}
@@ -167,7 +167,7 @@ ${capture}
     size: 96,
     usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
   });
-  const view = device.createBuffer({ size: 1408, usage: GPUBufferUsage.UNIFORM });
+  const view = device.createBuffer({ size: 1424, usage: GPUBufferUsage.UNIFORM });
   const skySh = device.createBuffer({
     size: 112,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,

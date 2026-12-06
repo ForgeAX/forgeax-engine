@@ -2,11 +2,19 @@ import { err, ok, type Result } from '@forgeax/engine-types';
 import { maxOf, minOf } from '../../arrays';
 import { atan2 } from '../../dmath';
 import type { ModelingError } from '../../errors';
-import { groupMembers } from '../adjacency';
 import { measureContinuity } from '../continuity';
 import type { QuadResult } from '../quad';
 import type { Shape } from '../types';
 import { cross3, dot3, len3, type P3, sub3 } from '../vec';
+
+function groupMembers<K, V>(groups: Map<K, V[]>, key: K): V[] {
+  let members = groups.get(key);
+  if (members === undefined) {
+    members = [];
+    groups.set(key, members);
+  }
+  return members;
+}
 
 /**
  * How well quad rows run through the tangent-continuous (G1 / G2) seams of a quad layout. At every mesh vertex on a

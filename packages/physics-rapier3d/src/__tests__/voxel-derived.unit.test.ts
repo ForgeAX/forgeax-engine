@@ -103,19 +103,6 @@ it('publishes compact voxel holes, isolates inputs, rolls back paired refusal an
     f.world.update(1 / 60).unwrap();
     expect(ray()).toBeUndefined();
     expect(f.physics.getDerivedBodyMass(f.entity)).toBeCloseTo(7, 5);
-    const snapshot = f.physics.captureDerivedPhysicsState();
-    restored.physics.restoreDerivedPhysicsState(snapshot).unwrap();
-    restored.world.update(1 / 60).unwrap();
-    expect(restored.physics.getDerivedBodyMass(restored.entity)).toBeCloseTo(7, 5);
-    expect(
-      restored.physics.raycast(vec3.create(1.5, -1, -0.5), vec3.create(0, 1, 0), 4)?.entity,
-    ).toBe(restored.entity);
-    const saved = snapshot.bodies[0]?.shapes[0];
-    if (saved?.kind !== 'voxels') throw Error('Missing voxel snapshot');
-    saved.regions.fill(500);
-    expect(f.physics.captureDerivedPhysicsState().bodies[0]?.shapes[0]).toMatchObject({
-      regions: Int32Array.from([1, 0, -1, 2, 1, 0]),
-    });
   } finally {
     await restored.dispose();
     await f.dispose();
@@ -255,7 +242,6 @@ it('does not retain a changed sensor policy even when the producer repeats a sha
       .unwrap();
     f.world.update(1 / 60).unwrap();
     expect(create).toHaveBeenCalledTimes(1);
-    expect(f.physics.captureDerivedPhysicsState().bodies[0]?.shapes[0]?.isSensor).toBe(true);
     const sensors: boolean[] = [];
     f.physics.raw.forEachCollider((c: { isSensor(): boolean }) => sensors.push(c.isSensor()));
     expect(sensors).toEqual([true]);

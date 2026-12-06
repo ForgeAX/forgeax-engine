@@ -1,38 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import {
-  createRealmCapabilityMatrix,
-  validateRealmBootstrapPayload,
-} from '../src/capability.js';
 import { createToolRuntime, defineTool, defineToolCapability } from '../src/index.js';
 
 const answerCapability = defineToolCapability<{ readonly value: number }>('fixture.answer');
 
-describe('realm capability contract', () => {
-  it('publishes one explicit capability entry for each supported realm', () => {
-    const matrix = createRealmCapabilityMatrix({
-      catalogDigest: 'sha256:catalog',
-      supported: { build: true, host: true, engine: true, frontend: true },
-    });
-
-    expect(matrix).toEqual({
-      catalogDigest: 'sha256:catalog',
-      realms: {
-        build: { realm: 'build', supported: true },
-        host: { realm: 'host', supported: true },
-        engine: { realm: 'engine', supported: true },
-        frontend: { realm: 'frontend', supported: true },
-      },
-    });
-  });
-
-  it('refuses a non-clone-safe bootstrap payload before module evaluation', () => {
-    const liveHandle = { port: new MessageChannel().port1 };
-    expect(validateRealmBootstrapPayload(liveHandle)).toEqual({
-      ok: false,
-      error: expect.objectContaining({ code: 'tool-bootstrap-not-clone-safe' }),
-    });
-  });
-
+describe('tool capability contract', () => {
   it('resolves a typed capability only through the execution context', async () => {
     const answer = { value: 42 };
     const contribution = defineTool(

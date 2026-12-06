@@ -25,6 +25,11 @@ and execute the nearest production Dawn gate before claiming pixels accepted.
 
 ## Water Material Entry
 
+For a new open ocean, choose Engine Content's `ocean-surf` and
+`ocean-surf-lod` materials for the Ocean and Ocean LOD slots. The preset
+uses the runtime-generated `surf-foam` texture and analytic crest foam
+persistence. Existing Ocean materials retain their established asset identities.
+
 For coast integration, use the [R8 entry](../../apps/water/r8-integration-acceptance/README.md).
 For missing water after Mesh storage changes, inspect actual WaterInfo work and
 the accepted immutable dependency. Runtime attribute arrays are layout declarations;
@@ -480,6 +485,7 @@ Run `pnpm --dir apps/preview dev:shading-models` and open `/?shadingModel=head-p
 | Baked object-space normal map | `Materials.standard({ normalTexture, normalMapSpace: 'object' })` |
 | Height relief on a flat polygon (trim bakes, grout, panel lines) | `Materials.standard({ normalTexture, displacementTexture, displacementScale, displacementBias, displacementMode: 'parallax' })`; geometry, shadows and bounds stay at the base mesh. Parallax constraints: needs `normalTexture` (`bumpTexture` ignored); no independent `metallicTexture` (use `metallicRoughnessTexture`); with transmission below the dedicated budget it falls back to normal mapping, reported in the material sampled-texture budget |
 | Mirror/polished floor reflecting the scene | Pack-cooked `Materials.standard({ ..., planarReflection: true })` plus Camera `PlanarReflection` on the same plane; leave `target` unset for a Renderer-owned mirror sized by `resolutionScale` (render README §Planar reflection capture) |
+| Code-authored skinned mesh (non-glTF `Skin` + `SkeletonAsset`) | Pass `skinned: true` to `Materials.standard({ ..., skinned: true })` or `Materials.surface({ ..., skinned: true })` so non-shadow passes route to `forgeax::pbr-skin` (distinct from the `preintegrated-skin` subsurface shading model); never work around `skin-receipt-mismatch` by forcing direct-lane rendering on an unskinned shader |
 | Glossy / brushed floor with a blurred reflection | Same, with `PlanarReflection.generateMipmaps: true`: roughness picks the mirror mip (`roughness × (levels − 1)`) instead of fading it out |
 | Wet ground / rain puddles (ripple-distorted reflection) | Custom Standard Surface with `planarReflection: true`: ripple `normalWS` from `frameTime`, per-pixel `roughness` for wetness; set `PlanarReflection.distortion` (normal distortion radius in world units) on the camera |
 | Diffuse only, no highlight | `Materials.lambert({ baseColor, ... })` |

@@ -107,7 +107,7 @@ const mockCanvas = {
 
 // Import engine.
 const { createWorldContext, World } = await import('@forgeax/engine-ecs');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { AssetGuid } = await import('@forgeax/engine-pack/guid');
 const { Materials, renderComponentsPlugin, SceneInstance } = await import('@forgeax/engine-render');
 const { Camera, MeshFilter, MeshRenderer } = await import('@forgeax/engine-render');
@@ -117,19 +117,10 @@ const { worldDespawnScene, worldInstantiateScene, worldSetSceneAssetResolver } =
 );
 const { err: errResult, ok: okResult } = await import('@forgeax/engine-types');
 
-const { buildEngineShaderTemplateManifest } = await import('@forgeax/engine-vite-plugin-shader');
-const ENGINE_MANIFEST = await buildEngineShaderTemplateManifest();
-const MANIFEST_URL = URL.createObjectURL(new Blob([JSON.stringify(ENGINE_MANIFEST)], { type: 'application/json' }));
-process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
-
 let renderer;
 let assets;
 try {
-  const host = await constructRuntimeRendererHost(
-    mockCanvas,
-    {},
-    { shaderManifestUrl: MANIFEST_URL },
-  );
+  const host = await createKernelCompatRenderer(mockCanvas);
   if (!host.ok) throw host.error;
   ({ renderer, assets } = host.value);
 } catch (err) {

@@ -15,7 +15,7 @@ import {
 } from '@forgeax/engine-tool-runtime';
 import { encodeBase64, err, ok, type Result, sha256Async } from '@forgeax/engine-types';
 import { createApp } from '../browser';
-import { createBrowserRhiDebugRuntime } from '../internal/browser-rhi-debug-runtime';
+import { createBrowserRhiDebugRuntime } from '../internal/recordable-rhi';
 import type { App, BundlerOptions, CreateAppOptions } from '../types';
 import {
   createToolPreviewRecipe,
@@ -681,7 +681,6 @@ export async function createToolPreviewHost(
       profileSession.error,
     );
   }
-  const detach = runtime.attachRenderer(app.renderer);
   const trace: ToolPreviewTrace = {
     events: ['canvas-created', 'rhi-debug-armed', 'renderer-created'],
     presentation: recipe.presentation,
@@ -836,7 +835,7 @@ export async function createToolPreviewHost(
     async dispose() {
       if (disposed) return ok(undefined);
       disposed = true;
-      detach();
+      // renderer instrumentation owns frame boundaries directly
       unsubscribeAppErrors();
       let disposeError: unknown;
       try {

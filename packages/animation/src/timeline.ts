@@ -1,6 +1,6 @@
 import type { World } from '@forgeax/engine-ecs';
 import type { AnimationClip, AnimationTimelineKey } from '@forgeax/engine-types';
-import { AnimationPlaybackError } from './playback-errors';
+import { AnimationPlaybackError } from './errors';
 import type { PlaybackInterval } from './playback-interval';
 import { isAnimationTargetId } from './target-id';
 

@@ -265,7 +265,7 @@ const mockCanvas = {
 };
 
 const { World } = await import('@forgeax/engine-ecs');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { Transform } = await import('@forgeax/engine-scene');
 const { MeshFilter, MeshRenderer, DirectionalLight, Camera, perspective } = await import('@forgeax/engine-render');
 
@@ -274,7 +274,7 @@ const MANIFEST_URL = `data:application/json,${encodeURIComponent(
   readShaderManifestText(resolve(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'shaders', 'manifest.json')),
 )}`;
 
-const created = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+const created = await createKernelCompatRenderer(mockCanvas, { bundler: { shaderManifestUrl: MANIFEST_URL } });
 if (!created.ok) throw created.error;
 const renderer = created.value.renderer;
 const inspection = renderer.inspect();

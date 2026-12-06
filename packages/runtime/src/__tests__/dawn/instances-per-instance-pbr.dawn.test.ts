@@ -38,7 +38,7 @@ import { Transform } from '@forgeax/engine-scene';
 import type { MaterialAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../../renderer-host';
+import { createKernelCompatRenderer } from '../../createKernelCompatRenderer';
 import { drawPublished } from '../draw-published';
 
 const WIDTH = 512;
@@ -154,15 +154,14 @@ describe('w2 -- PBR dual-state dawn smoke (AC-01 / AC-06)', () => {
       removeEventListener() {},
     } as unknown as HTMLCanvasElement;
 
-    let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+    let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
-      host = await constructRuntimeRendererHost(
-        mockCanvas,
-        {},
-        {
+      host = await createKernelCompatRenderer(mockCanvas, {
+        outputFormat: 'rgba8unorm',
+        bundler: {
           shaderManifestUrl: ENGINE_MANIFEST_URL,
         },
-      );
+      });
     } finally {
       globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
     }
@@ -446,15 +445,14 @@ describe('w2 -- PBR dual-state dawn smoke (AC-01 / AC-06)', () => {
       removeEventListener() {},
     } as unknown as HTMLCanvasElement;
 
-    let host2: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+    let host2: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
-      host2 = await constructRuntimeRendererHost(
-        mockCanvas2,
-        {},
-        {
+      host2 = await createKernelCompatRenderer(mockCanvas2, {
+        outputFormat: 'rgba8unorm',
+        bundler: {
           shaderManifestUrl: ENGINE_MANIFEST_URL,
         },
-      );
+      });
     } finally {
       globalThis.navigator.gpu.requestAdapter = origReqAdapter2;
     }

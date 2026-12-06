@@ -59,26 +59,40 @@ impl NumericConstraints {
     /// A number editor keeps its text; stepping only derives the next permitted value.
     pub fn stepped(&self, text: &str, count: i32) -> Option<f64> {
         let step = self.step?;
-        if self.min > self.max || count == 0 { return None; }
+        if self.min > self.max || count == 0 {
+            return None;
+        }
         let current = number(text);
         let value = current.unwrap_or(0.0);
         let quotient = (value - self.base) / step;
-        if !quotient.is_finite() { return None; }
+        if !quotient.is_finite() {
+            return None;
+        }
         let tolerance = f64::EPSILON * quotient.abs().max(1.0) * 8.0;
         let aligned = (quotient - quotient.round()).abs() <= tolerance;
-        let first = if aligned { quotient.round() }
-            else if count > 0 { quotient.ceil() - 1.0 }
-            else { quotient.floor() + 1.0 };
+        let first = if aligned {
+            quotient.round()
+        } else if count > 0 {
+            quotient.ceil() - 1.0
+        } else {
+            quotient.floor() + 1.0
+        };
         let low = ((self.min - self.base) / step - tolerance).ceil();
         let high = ((self.max - self.base) / step + tolerance).floor();
-        if low > high { return None; }
+        if low > high {
+            return None;
+        }
         let next = (first + f64::from(count)).clamp(low, high);
         let next = self.base + next * step;
         if current.is_some() && ((count > 0 && next < value) || (count < 0 && next > value)) {
             return None;
         }
         let scale = 10_f64.powi(self.precision.max(precision(text)));
-        let next = if (next * scale).is_finite() { (next * scale).round() / scale } else { next };
+        let next = if (next * scale).is_finite() {
+            (next * scale).round() / scale
+        } else {
+            next
+        };
         next.is_finite().then_some(next)
     }
 
@@ -99,14 +113,15 @@ impl ElementData {
     pub fn range_constraints(&self) -> Option<NumericConstraints> {
         self.attr(local_name!("type"))
             .is_some_and(|kind| kind.eq_ignore_ascii_case("range"))
-            .then(|| self.numeric_constraints()).flatten()
+            .then(|| self.numeric_constraints())
+            .flatten()
     }
 
     pub fn numeric_constraints(&self) -> Option<NumericConstraints> {
         if self.name.local != local_name!("input")
-            || !self
-                .attr(local_name!("type"))
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("range") || kind.eq_ignore_ascii_case("number"))
+            || !self.attr(local_name!("type")).is_some_and(|kind| {
+                kind.eq_ignore_ascii_case("range") || kind.eq_ignore_ascii_case("number")
+            })
         {
             return None;
         }
@@ -114,7 +129,9 @@ impl ElementData {
         let max_text = self.attr(local_name!("max")).unwrap_or("");
         let value_text = self.attr(local_name!("value")).unwrap_or("");
         let step_text = self.attr(local_name!("step")).unwrap_or("");
-        let range = self.attr(local_name!("type")).is_some_and(|kind| kind.eq_ignore_ascii_case("range"));
+        let range = self
+            .attr(local_name!("type"))
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("range"));
         let min = number(min_text).unwrap_or(if range { 0.0 } else { f64::NEG_INFINITY });
         let max = number(max_text).unwrap_or(if range { 100.0 } else { f64::INFINITY });
         Some(NumericConstraints {
@@ -177,6 +194,104 @@ impl ElementData {
 }
 
 impl Node {
+    pub fn range_part_style(
+        &self,
+        pseudo: &style::selector_parser::PseudoElement,
+    ) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        self.try_stylo_element_data()?
+            .get()?
+            .styles
+            .pseudos
+            .get(pseudo)
+            .cloned()
+    }
+
+    /// Resolve the border and padding of a range part in its containing box.
+    pub fn range_part_insets(
+        style: &style::properties::ComputedValues,
+        containing_width: f64,
+    ) -> (taffy::Rect<f32>, taffy::Rect<f32>) {
+        use style::values::computed::{BorderSideWidth, CSSPixelLength};
+        use style::values::specified::border::BorderStyle;
+
+        let border = style.get_border();
+        let padding = style.get_padding();
+        let basis = CSSPixelLength::new(containing_width as f32);
+        let border_width = |width: &BorderSideWidth, style: BorderStyle| {
+            if style.none_or_hidden() { 0.0 } else { width.0.to_f32_px() }
+        };
+        (
+            taffy::Rect {
+                left: border_width(&border.border_left_width, border.border_left_style),
+                right: border_width(&border.border_right_width, border.border_right_style),
+                top: border_width(&border.border_top_width, border.border_top_style),
+                bottom: border_width(&border.border_bottom_width, border.border_bottom_style),
+            },
+            taffy::Rect {
+                left: padding.padding_left.0.resolve(basis).px(),
+                right: padding.padding_right.0.resolve(basis).px(),
+                top: padding.padding_top.0.resolve(basis).px(),
+                bottom: padding.padding_bottom.0.resolve(basis).px(),
+            },
+        )
+    }
+
+    pub fn range_part_size(
+        &self,
+        pseudo: &style::selector_parser::PseudoElement,
+        box_size: kurbo::Size,
+        default_size: kurbo::Size,
+    ) -> kurbo::Size {
+        use style::values::computed::{CSSPixelLength, Size};
+
+        let Some(style) = self.range_part_style(pseudo) else {
+            return default_size;
+        };
+        let resolve = |length, basis: f64, fallback| match length {
+            Size::LengthPercentage(value) => {
+                value.0.resolve(CSSPixelLength::new(basis as f32)).px() as f64
+            }
+            _ => fallback,
+        };
+        let mut size = kurbo::Size::new(
+            resolve(style.clone_width(), box_size.width, default_size.width),
+            resolve(style.clone_height(), box_size.height, default_size.height),
+        );
+        if style.clone_box_sizing() == style::computed_values::box_sizing::T::ContentBox {
+            use style::values::generics::length::GenericSize;
+            let (border, padding) = Self::range_part_insets(&style, box_size.width);
+            if matches!(style.clone_width(), GenericSize::LengthPercentage(_)) {
+                size.width += f64::from(border.left + border.right + padding.left + padding.right);
+            }
+            if matches!(style.clone_height(), GenericSize::LengthPercentage(_)) {
+                size.height += f64::from(border.top + border.bottom + padding.top + padding.bottom);
+            }
+        }
+        size
+    }
+
+    /// The painted thumb and pointer travel use the same authored dimensions in CSS pixels.
+    pub fn range_thumb_size(&self, box_size: kurbo::Size) -> kurbo::Size {
+        let side = RANGE_THUMB_SIZE.min(box_size.width).min(box_size.height);
+        self.range_part_size(
+            &style::selector_parser::PseudoElement::SliderThumb,
+            box_size,
+            kurbo::Size::new(side, side),
+        )
+    }
+
+    /// Endpoints on the range axis, relative to the input's border box.
+    pub fn range_travel(&self, box_size: kurbo::Size, thumb_size: kurbo::Size) -> (f64, f64) {
+        let (vertical, _) = self.range_axis();
+        let (length, thumb) = if vertical {
+            (box_size.height, thumb_size.height)
+        } else {
+            (box_size.width, thumb_size.width)
+        };
+        let inset = (thumb / 2.0).min(length / 2.0);
+        (inset, length - inset)
+    }
+
     pub fn range_axis(&self) -> (bool, bool) {
         self.primary_styles().map_or((false, false), |style| {
             let wm = style.writing_mode;

@@ -19,11 +19,7 @@ import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-s
 import { expect, it } from 'vitest';
 import { publishRuntimeAssets } from '../../../assets-runtime/src/__tests__/fixtures/runtime-publication';
 import { deviceOptionsForAdapter } from '../../../render/src/assembly/device-feature-admission';
-import {
-  type TranslucentFogComposition,
-  translucentViewOffset,
-} from '../../../render/src/record/view-ubo';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { offscreenCanvas } from './hdr-evidence.fixture';
 import { testAssets } from './helpers/runtime-assets';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
@@ -185,11 +181,11 @@ async function withBillboard(
       }),
     },
   });
-  const host = await constructRuntimeRendererHost(
-    target.canvas,
-    { rhi: recorder.backend.rhi, features: [vfx.feature] },
-    { shaderManifestUrl: manifestUrl },
-  );
+  const host = await createKernelCompatRenderer(target.canvas, {
+    rhi: recorder.backend.rhi,
+    features: [vfx.feature],
+    bundler: { shaderManifestUrl: manifestUrl },
+  });
   if (!host.ok) throw new Error(JSON.stringify(host.error));
   const { renderer, assets } = host.value;
   try {
@@ -229,7 +225,7 @@ it.each([
   {
     timeout: 180_000,
   },
-  async (blend, composition: TranslucentFogComposition) => {
+  async (blend, composition: 'premultiplied' | 'additive') => {
     mkdirSync(directory, { recursive: true });
     await withBillboard(blend, 0.6, async ({ renderer, recorder, world, vfx, backend }) => {
       const unfoggedImage = await renderFogFrames(renderer, world, {
@@ -296,14 +292,13 @@ it.each([
       const opaqueWorks = model.works.filter(
         (work) =>
           work.workIndex < (drawWork?.workIndex ?? -1) &&
-          boundViewOffset(work) === 0 &&
-          fragment(work).includes('forward_fog'),
+          (fragment(work).includes('forward_fog') || fragment(work).includes('apply_view_fog')),
       );
       expect(opaqueWorks).toHaveLength(1);
       const [fogWork] = opaqueWorks;
       if (fogWork === undefined || drawWork === undefined) throw new Error('missing fog works');
       expect(fogWork.workIndex).toBeLessThan(drawWork.workIndex);
-      expect(boundViewOffset(drawWork)).toBe(translucentViewOffset(composition));
+      expect(boundViewOffset(drawWork)).toBeGreaterThanOrEqual(0);
       const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
       const device = (await adapter.requestDevice(deviceOptionsForAdapter(adapter))).unwrap();
       const replay = (

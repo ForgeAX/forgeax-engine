@@ -1,4 +1,10 @@
-import { ok, type Result } from '@forgeax/engine-types';
+import { err, ok, type Result } from '@forgeax/engine-types';
+import {
+  type RustSweepDrawingErrorPayload,
+  rustDrawingChainSegments,
+  rustDrawingEvenOddFill,
+  rustDrawingEvenOddHatch,
+} from '@forgeax/modeling-kernel';
 import { maxOf, minOf, replaceAll } from './arrays';
 import { segmentDistance2 } from './compute/mesh-query';
 import { CONTOUR_POINT_LIMIT, type ContourKind, contourPoints, signedArea } from './contour';
@@ -9,6 +15,8 @@ import {
   failedPrecondition,
   invalidArgument,
   type ModelingError,
+  type ModelingErrorCode,
+  modelingError,
   modelingFailure,
 } from './errors';
 import {
@@ -24,6 +32,7 @@ import {
   type Tuple3,
 } from './geom';
 import { EditMesh, NONE } from './mesh';
+import { kernelErrorToModelingError } from './mesh-store-rust';
 import { approximate, checkCurve, curvePoint, type NurbsCurve } from './nurbs';
 import { requireFinite, requirePositive } from './ops';
 import type { Point2 } from './primitives';
@@ -97,6 +106,15 @@ export function sectionSegments(mesh: EditMesh, frame: PlaneFrame, tolerance: nu
 /** Work bound of the scanline fill (slabs x crossing segments). */
 export const FILL_WORK_LIMIT = 4_000_000;
 
+function drawingKernelError(error: RustSweepDrawingErrorPayload): ModelingError {
+  return modelingError(
+    error.code as ModelingErrorCode,
+    error.expected,
+    error.detail,
+    error.hint ?? undefined,
+  );
+}
+
 /**
  * Even-odd fill of a set of closed outlines given as unordered segments, as
  * counter-clockwise triangles (flattened `[a, b, c, ...]`). Nested outlines
@@ -104,50 +122,10 @@ export const FILL_WORK_LIMIT = 4_000_000;
  * robust for any nesting; T-junctions between slabs do not matter for a view.
  */
 export function evenOddFill(segments: readonly Segment2[]): Result<Point2[], ModelingError> {
-  const ys = [...new Set(segments.flatMap(([a, b]) => [a[1], b[1]]))].sort((p, q) => p - q);
-  const spanning = segments.filter(([a, b]) => a[1] !== b[1]);
-  if ((ys.length - 1) * spanning.length > FILL_WORK_LIMIT) {
-    return modelingFailure(
-      'model-work-budget',
-      `the section fill stays within ${FILL_WORK_LIMIT} slab crossings`,
-      {
-        slabs: ys.length - 1,
-        segments: spanning.length,
-      },
-    );
-  }
-  const xAt = ([a, b]: Segment2, y: number) => a[0] + ((b[0] - a[0]) * (y - a[1])) / (b[1] - a[1]);
-  const triangles: Point2[] = [];
-  for (let i = 0; i + 1 < ys.length; i++) {
-    const y0 = ys[i] as number;
-    const y1 = ys[i + 1] as number;
-    const ym = (y0 + y1) / 2;
-    const crossing = spanning
-      .filter(([a, b]) => Math.min(a[1], b[1]) <= y0 && Math.max(a[1], b[1]) >= y1)
-      .map((s) => ({ x0: xAt(s, y0), x1: xAt(s, y1), xm: xAt(s, ym) }))
-      .sort((p, q) => p.xm - q.xm);
-    for (let k = 0; k + 1 < crossing.length; k += 2) {
-      const l = crossing[k] as (typeof crossing)[number];
-      const r = crossing[k + 1] as (typeof crossing)[number];
-      const quad: Point2[] = [
-        [l.x0, y0],
-        [r.x0, y0],
-        [r.x1, y1],
-        [l.x1, y1],
-      ];
-      for (const [p, q, s] of [
-        [0, 1, 2],
-        [0, 2, 3],
-      ] as const) {
-        const a = quad[p] as Point2;
-        const b = quad[q] as Point2;
-        const c = quad[s] as Point2;
-        if ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) > 0)
-          triangles.push(a, b, c);
-      }
-    }
-  }
-  return ok(triangles);
+  const filled = rustDrawingEvenOddFill(segments, FILL_WORK_LIMIT);
+  if (!filled.ok) return err(kernelErrorToModelingError(filled.error));
+  if (!filled.value.ok) return err(drawingKernelError(filled.value.error));
+  return ok(filled.value.value);
 }
 
 /** Hatch lines (`spacing` apart, at `angle` degrees) clipped to the even-odd interior. */
@@ -156,36 +134,10 @@ export function evenOddHatch(
   spacing: number,
   angle: number,
 ): Result<Segment2[], ModelingError> {
-  const c = cos((angle * Math.PI) / 180);
-  const s = sin((angle * Math.PI) / 180);
-  const rotate = (p: Point2): Point2 => [p[0] * c + p[1] * s, -p[0] * s + p[1] * c];
-  const back = (p: Point2): Point2 => [p[0] * c - p[1] * s, p[0] * s + p[1] * c];
-  const turned = segments.map(([a, b]) => [rotate(a), rotate(b)] as const);
-  const ys = turned.flatMap(([a, b]) => [a[1], b[1]]);
-  if (ys.length === 0) return ok([]);
-  const lo = Math.ceil(minOf(ys) / spacing);
-  const hi = Math.floor(maxOf(ys) / spacing);
-  if ((hi - lo + 1) * turned.length > FILL_WORK_LIMIT) {
-    return modelingFailure('model-work-budget', 'the hatch stays within the fill work bound', {
-      lines: hi - lo + 1,
-      segments: turned.length,
-    });
-  }
-  const out: Segment2[] = [];
-  for (let k = lo; k <= hi; k++) {
-    const y = k * spacing;
-    const xs: number[] = [];
-    for (const [a, b] of turned) {
-      // Half-open rule: a vertex on the line counts once.
-      if (a[1] <= y === b[1] <= y) continue;
-      xs.push(a[0] + ((b[0] - a[0]) * (y - a[1])) / (b[1] - a[1]));
-    }
-    xs.sort((p, q) => p - q);
-    for (let i = 0; i + 1 < xs.length; i += 2) {
-      out.push([back([xs[i] as number, y]), back([xs[i + 1] as number, y])]);
-    }
-  }
-  return ok(out);
+  const hatched = rustDrawingEvenOddHatch(segments, spacing, angle);
+  if (!hatched.ok) return err(kernelErrorToModelingError(hatched.error));
+  if (!hatched.value.ok) return err(drawingKernelError(hatched.value.error));
+  return ok(hatched.value.value);
 }
 
 /** How faces group into explode parts. `island`: connected through shared edges. */
@@ -642,33 +594,9 @@ export function drawingViewFrame(view: BaseView): {
 
 /** Join unordered segments into polylines by shared end points (within `tolerance`). @internal */
 export function chain(segments: readonly Segment2[], tolerance: number): Point2[][] {
-  const key = (p: Point2) => `${Math.round(p[0] / tolerance)},${Math.round(p[1] / tolerance)}`;
-  const ends = new Map<string, number[]>();
-  segments.forEach(([a, b], i) => {
-    for (const p of [a, b]) ends.set(key(p), [...(ends.get(key(p)) ?? []), i]);
-  });
-  const used = new Uint8Array(segments.length);
-  const lines: Point2[][] = [];
-  for (let s = 0; s < segments.length; s++) {
-    if (used[s]) continue;
-    used[s] = 1;
-    const [a, b] = segments[s] as Segment2;
-    const line: Point2[] = [a, b];
-    for (const forward of [true, false]) {
-      for (;;) {
-        const tip = (forward ? line.at(-1) : line[0]) as Point2;
-        const next = (ends.get(key(tip)) ?? []).find((i) => !used[i]);
-        if (next === undefined) break;
-        used[next] = 1;
-        const [p, q] = segments[next] as Segment2;
-        const far = key(p) === key(tip) ? q : p;
-        if (forward) line.push(far);
-        else line.unshift(far);
-      }
-    }
-    lines.push(line);
-  }
-  return lines;
+  const chained = rustDrawingChainSegments(segments, tolerance);
+  if (!chained.ok) throw kernelErrorToModelingError(chained.error);
+  return chained.value;
 }
 
 /** The view whose plane `view` shows: itself, or a detail's parent. */

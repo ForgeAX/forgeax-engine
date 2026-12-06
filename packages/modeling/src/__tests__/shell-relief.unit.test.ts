@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { triangleDistance } from '../compute/clearance';
 import type { Tuple3 } from '../geom';
+import { triangleDistance } from '../interference';
 import { type Model, model } from '../model';
 import type { NurbsSurface } from '../nurbs';
 import { sel } from '../selectors';

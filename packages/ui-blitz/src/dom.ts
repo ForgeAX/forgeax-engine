@@ -11,6 +11,15 @@ import {
   NativeCanvasRenderingContext2D,
 } from './canvas2d.js';
 
+const HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml';
+
+function canvasDimension(attribute: string | null, defaultValue: number): number {
+  const digits = attribute?.match(/^[\t\n\f\r ]*\+?([0-9]+)/)?.[1];
+  if (digits === undefined) return defaultValue;
+  const value = Number(digits);
+  return value <= 0xffff_ffff ? value : defaultValue;
+}
+
 type UiDiagnostics = ReturnType<typeof parseHtmlAuthoring>['diagnostics'];
 
 type Listener = EventListenerOrEventListenerObject;
@@ -152,14 +161,128 @@ export interface PointerCaptureController {
   has(element: UiElement, pointerId: number): boolean;
 }
 
+/** Constructed sheets share their CSS with each document or shadow root that adopts them. */
+export class UiStyleSheet {
+  private text = '';
+  private readonly copies = new Set<WeakRef<UiElement>>();
+
+  replaceSync(text: string): void {
+    this.text = String(text);
+    for (const reference of this.copies) {
+      const copy = reference.deref();
+      if (copy) copy.textContent = this.text;
+      else this.copies.delete(reference);
+    }
+  }
+
+  adopt(root: UiNode): UiElement {
+    const style = root.realm.root.createElement('style');
+    style.textContent = this.text;
+    root.appendChild(style);
+    this.copies.add(new WeakRef(style));
+    return style;
+  }
+}
+
+class AdoptedStyleSheets {
+  sheets: UiStyleSheet[] = [];
+  private elements: UiElement[] = [];
+
+  replace(root: UiNode, sheets: UiStyleSheet[]): void {
+    for (const sheet of sheets)
+      if (!(sheet instanceof UiStyleSheet))
+        throw new TypeError('Expected a constructed stylesheet');
+    for (const element of this.elements) element.remove();
+    this.sheets = Array.from(sheets);
+    this.elements = this.sheets.map((sheet) => sheet.adopt(root));
+  }
+}
+
+type CustomElement = UiElement & {
+  connectedCallback?(): void;
+  disconnectedCallback?(): void;
+};
+type CustomElementConstructor = new (...args: never[]) => CustomElement;
+let constructingElement: readonly [BlitzDocument, bigint] | undefined;
+
+class UiCustomElementRegistry {
+  private readonly constructors = new Map<string, CustomElementConstructor>();
+  private readonly lifecycle = new Map<WeakRef<CustomElement>, boolean>();
+
+  get(name: string): CustomElementConstructor | undefined {
+    return this.constructors.get(name);
+  }
+
+  define(name: string, ctor: CustomElementConstructor): void {
+    if (!/^[a-z][a-z0-9._-]*-[a-z0-9._-]*$/.test(name))
+      throw new SyntaxError('Invalid custom element name');
+    if (this.constructors.has(name) || Array.from(this.constructors.values()).includes(ctor))
+      throw new Error('Custom element already registered');
+    this.constructors.set(name, ctor);
+  }
+
+  create(document: BlitzDocument, id: bigint, name: string): UiElement {
+    const ctor = this.get(name);
+    if (!ctor) return new UiElement(document, id);
+    const previous = constructingElement;
+    constructingElement = [document, id];
+    try {
+      const element = new ctor();
+      if (!(element instanceof UiElement) || element.realm !== document || element.coreId !== id)
+        throw new TypeError('Custom element must extend HTMLElement');
+      if (element.connectedCallback || element.disconnectedCallback)
+        this.lifecycle.set(new WeakRef(element), false);
+      return element;
+    } finally {
+      constructingElement = previous;
+    }
+  }
+
+  reconcile(): void {
+    for (const [reference, connected] of this.lifecycle) {
+      const element = reference.deref();
+      if (!element) {
+        this.lifecycle.delete(reference);
+        continue;
+      }
+      const nowConnected = element.isConnected;
+      if (connected === nowConnected) continue;
+      this.lifecycle.set(reference, nowConnected);
+      try {
+        if (nowConnected) element.connectedCallback?.();
+        else element.disconnectedCallback?.();
+      } catch (cause) {
+        element.realm.reportError(cause);
+      }
+    }
+  }
+}
+
 /** The cache retains facade identity, never parent/child/value/layout state. */
 export class BlitzDocument {
   readonly nodes = new Map<bigint, WeakRef<UiNode>>();
+  private detachedDirty = true;
+  private retainedScratch = new BigUint64Array(256);
+  private readonly nodeFinalizer: FinalizationRegistry<bigint> | null =
+    typeof FinalizationRegistry === 'function'
+      ? new FinalizationRegistry<bigint>((id) => {
+          if (this.disposed) return;
+          const ref = this.nodes.get(id);
+          if (ref !== undefined && ref.deref() === undefined) {
+            this.nodes.delete(id);
+          }
+          this.detachedDirty = true;
+        })
+      : null;
   readonly listenerNodes = new Set<UiNode>();
-  readonly canvases = new Set<UiElement>();
+  private readonly canvasRefs = new Set<WeakRef<UiElement>>();
+  private readonly canvasRefByEl = new WeakMap<UiElement, WeakRef<UiElement>>();
+  private readonly connectedCanvasesCache: UiElement[] = [];
+  private canvasesDirty = false;
   /** Connected `<canvas>` elements promoted to independent GPU compositor layers (never dirty Blitz DOM). */
   readonly promotedCanvases = new Set<UiElement>();
   readonly root: UiDocumentNode;
+  readonly customElements = new UiCustomElementRegistry();
   readonly portableCheck: boolean;
   readonly nativeCanvas: NativeCanvas2DConstructor | undefined;
   pointerCapture: PointerCaptureController | null = null;
@@ -169,21 +292,90 @@ export class BlitzDocument {
   }
   readonly focusListeners = new Set<() => void>();
   readonly formResetListeners = new Set<(form: UiElement) => void>();
+  private textEpoch = 0;
+  private layoutEpoch = 0;
   private focusRevision = 0;
   time = 0;
+  get textMutationEpoch(): number {
+    return this.textEpoch;
+  }
+  get layoutMutationEpoch(): number {
+    return this.layoutEpoch;
+  }
+  bumpTextMutationEpoch(): void {
+    this.textEpoch++;
+    this.layoutEpoch++;
+  }
+  bumpLayoutMutationEpoch(): void {
+    this.layoutEpoch++;
+  }
   constructor(
     readonly core: UiDocument,
     readonly reportError: (error: unknown) => void,
     portableCheck = true,
     nativeCanvas?: NativeCanvas2DConstructor,
+    readonly baseUrl?: string,
   ) {
     this.portableCheck = portableCheck;
     this.nativeCanvas = nativeCanvas;
     this.root = this.wrap(core.root()) as UiDocumentNode;
   }
+  registerCanvas(el: UiElement): void {
+    if (this.disposed || this.canvasRefByEl.has(el)) return;
+    const ref = new WeakRef(el);
+    this.canvasRefs.add(ref);
+    this.canvasRefByEl.set(el, ref);
+    try {
+      if (el.isConnected) this.markCanvasesDirty();
+    } catch {
+      this.unregisterCanvas(el);
+    }
+  }
+  unregisterCanvas(el: UiElement): void {
+    const ref = this.canvasRefByEl.get(el);
+    if (ref !== undefined) {
+      this.canvasRefs.delete(ref);
+      this.canvasRefByEl.delete(el);
+      this.markCanvasesDirty();
+    }
+  }
+  hasRegisteredCanvas(el: UiElement): boolean {
+    return this.canvasRefByEl.has(el);
+  }
+  markCanvasesDirty(): void {
+    this.canvasesDirty = true;
+    this.connectedCanvasesCache.length = 0;
+  }
+  /** Returns currently DOM-connected `<canvas>` elements, pruning GC'd off-screen canvases lazily. */
+  activeCanvases(): readonly UiElement[] {
+    if (this.disposed || this.canvasRefs.size === 0) {
+      this.connectedCanvasesCache.length = 0;
+      this.canvasesDirty = false;
+      return this.connectedCanvasesCache;
+    }
+    if (!this.canvasesDirty) return this.connectedCanvasesCache;
+    this.connectedCanvasesCache.length = 0;
+    for (const ref of this.canvasRefs) {
+      const el = ref.deref();
+      if (!el) {
+        this.canvasRefs.delete(ref);
+        continue;
+      }
+      try {
+        if (el.isConnected) this.connectedCanvasesCache.push(el);
+      } catch {
+        this.canvasRefs.delete(ref);
+        this.canvasRefByEl.delete(el);
+      }
+    }
+    this.canvasesDirty = false;
+    return this.connectedCanvasesCache;
+  }
   /** Zero-copy Rust sync for all connected `<canvas>` elements with a native 2D backing store. */
   syncCanvases(): boolean {
-    if (this.canvases.size === 0 || this.disposed) return false;
+    if (this.canvasRefs.size === 0 || this.disposed) return false;
+    const active = this.activeCanvases();
+    if (active.length === 0) return false;
     const syncFn = (
       this.core as unknown as {
         sync_canvas_node?: (id: bigint, canvas: NativeCanvas2DHandle) => boolean;
@@ -191,15 +383,15 @@ export class BlitzDocument {
     ).sync_canvas_node;
     if (typeof syncFn !== 'function') return false;
     let anyChanged = false;
-    for (const el of this.canvases) {
+    for (let i = 0; i < active.length; i++) {
+      const el = active[i] as UiElement;
       if (this.promotedCanvases.has(el)) continue;
       const handle = el.nativeCanvasHandle;
       if (!handle) continue;
       try {
-        if (!el.isConnected) continue;
         if (syncFn.call(this.core, el.coreId, handle)) anyChanged = true;
       } catch {
-        this.canvases.delete(el);
+        this.unregisterCanvas(el);
       }
     }
     return anyChanged;
@@ -220,13 +412,18 @@ export class BlitzDocument {
       type === 9
         ? new UiDocumentNode(this, id)
         : type === 1
-          ? new UiElement(this, id)
+          ? this.customElements.create(
+              this,
+              id,
+              this.read('localName', (core) => core.tag_name(id)),
+            )
           : type === 11
             ? this.core.shadow_host(id) === 0n
               ? new UiFragment(this, id)
               : new UiShadowRoot(this, id)
             : new UiNode(this, id);
     this.nodes.set(id, new WeakRef(node));
+    this.nodeFinalizer?.register(node, id);
     return node;
   }
   focused(): UiElement | null {
@@ -234,6 +431,10 @@ export class BlitzDocument {
     if (id === 0n) return null;
     const element = this.wrap(id) as UiElement;
     return ['html', 'body'].includes(element.localName) && element.tabIndex < 0 ? null : element;
+  }
+  activeModal(): UiElement | null {
+    const id = this.read('activeModal', (core) => core.active_modal());
+    return id === 0n ? null : (this.wrap(id) as UiElement);
   }
   focus(element: UiElement | null, source: FocusSource = 'script'): boolean {
     if (element && isInert(element)) return false;
@@ -246,6 +447,7 @@ export class BlitzDocument {
       this.read('focus', (core) => core.focus(element?.coreId ?? 0n, source === 'pointer'));
       return this.focused() === element;
     }
+    this.bumpLayoutMutationEpoch();
     const revision = ++this.focusRevision;
     if (previous) {
       this.read('focus', (core) => core.focus(0n, source === 'pointer'));
@@ -290,12 +492,24 @@ export class BlitzDocument {
   }
   /** Mutations can detach or disable an editor without dispatching a blur event. */
   reconcileFocus(): void {
+    this.markCanvasesDirty();
+    this.customElements.reconcile();
     const current = this.focused();
     if (current && (!current.isConnected || current.disabled || isInert(current))) this.focus(null);
     else this.notifyFocus();
   }
+  markDetachedDirty(): void {
+    this.detachedDirty = true;
+  }
+  isDetachedDirty(): boolean {
+    return this.detachedDirty;
+  }
   /** Called at the App frame boundary, after all script mutations have returned. */
-  collect(): number {
+  collect(force = false): number {
+    if (!force && this.nodeFinalizer !== null && !this.detachedDirty) {
+      return 0;
+    }
+    this.detachedDirty = false;
     const coreAny = this.core as unknown as { has_detached_candidates?: () => boolean };
     const hasDetached = coreAny.has_detached_candidates;
     if (
@@ -304,12 +518,19 @@ export class BlitzDocument {
     ) {
       return 0;
     }
-    const retained: bigint[] = [];
+    const maxCount = this.nodes.size;
+    if (this.retainedScratch.length < maxCount) {
+      let cap = this.retainedScratch.length || 256;
+      while (cap < maxCount) cap *= 2;
+      this.retainedScratch = new BigUint64Array(cap);
+    }
+    let count = 0;
     for (const [id, reference] of this.nodes) {
-      if (reference.deref()) retained.push(id);
+      if (reference.deref()) this.retainedScratch[count++] = id;
       else this.nodes.delete(id);
     }
-    return this.read('collect', (core) => core.collect_detached(BigUint64Array.from(retained)));
+    const retained = this.retainedScratch.subarray(0, count);
+    return this.read('collect', (core) => core.collect_detached(retained));
   }
   dispose(): void {
     if (this.disposed) return;
@@ -317,10 +538,14 @@ export class BlitzDocument {
       this.focus(null);
     } finally {
       this.disposed = true;
+      this.detachedDirty = false;
       this.focusListeners.clear();
       this.formResetListeners.clear();
       for (const node of this.listenerNodes) node.releaseListeners();
       this.listenerNodes.clear();
+      this.canvasRefs.clear();
+      this.connectedCanvasesCache.length = 0;
+      this.promotedCanvases.clear();
       this.nodes.clear();
       this.core.free();
     }
@@ -328,7 +553,26 @@ export class BlitzDocument {
 }
 
 export class UiNode {
+  static readonly ELEMENT_NODE = 1;
+  static readonly TEXT_NODE = 3;
+  static readonly COMMENT_NODE = 8;
+  static readonly DOCUMENT_NODE = 9;
+  static readonly DOCUMENT_FRAGMENT_NODE = 11;
+
+  get nodeValue(): string | null {
+    return this.nodeType === UiNode.TEXT_NODE || this.nodeType === UiNode.COMMENT_NODE
+      ? this.textContent
+      : null;
+  }
+  set nodeValue(value: string | null) {
+    if (this.nodeType === UiNode.TEXT_NODE || this.nodeType === UiNode.COMMENT_NODE)
+      this.textContent = value;
+  }
+
   private readonly subscriptions = new Map<string, Subscription[]>();
+  private cachedNodeType: number | undefined;
+  private textCache: string | undefined;
+  private textCacheEpoch = -1;
   constructor(
     readonly realm: BlitzDocument,
     readonly coreId: bigint,
@@ -340,7 +584,10 @@ export class UiNode {
     return this.nodeType === 9 ? null : this.realm.root;
   }
   get nodeType(): number {
-    return this.read('nodeType', (core) => core.node_type(this.coreId));
+    if (this.cachedNodeType !== undefined) return this.cachedNodeType;
+    const type = this.read('nodeType', (core) => core.node_type(this.coreId));
+    this.cachedNodeType = type;
+    return type;
   }
   get nodeName(): string {
     return this.nodeType === 1
@@ -405,23 +652,58 @@ export class UiNode {
     return this.getRootNode({ composed: true }) === this.realm.root;
   }
   get textContent(): string {
-    return this.read('textContent', (core) => core.text_content(this.coreId));
+    if (this.textCacheEpoch === this.realm.textMutationEpoch && this.textCache !== undefined) {
+      return this.textCache;
+    }
+    const text = this.read('textContent', (core) => core.text_content(this.coreId));
+    this.textCache = text;
+    this.textCacheEpoch = this.realm.textMutationEpoch;
+    return text;
   }
   set textContent(value: string | null) {
+    const nextText = value ?? '';
+    if (this.textCacheEpoch === this.realm.textMutationEpoch && this.textCache === nextText) {
+      return;
+    }
     if (this.realm.portableCheck) {
       if (this instanceof UiElement && this.localName === 'style')
-        checkCss(value ?? '', 'textContent');
+        checkCss(nextText, 'textContent');
       else if (this.parentElement?.localName === 'style') {
         checkCss(
           this.parentElement.childNodes
-            .map((node) => (node === this ? (value ?? '') : node.textContent))
+            .map((node) => (node === this ? nextText : node.textContent))
             .join(''),
           'textContent',
         );
       }
     }
-    this.read('textContent', (core) => core.set_text_content(this.coreId, value ?? ''));
+    this.setTextContentAndTrackDetached(nextText);
+    this.realm.bumpTextMutationEpoch();
+    this.textCache = nextText;
+    this.textCacheEpoch = this.realm.textMutationEpoch;
     this.realm.reconcileFocus();
+  }
+  private setTextContentAndTrackDetached(nextText: string): void {
+    const isContainer = this instanceof UiElement || this instanceof UiFragment;
+    if (!isContainer || this.realm.isDetachedDirty()) {
+      this.realm.read('textContent', (core) => core.set_text_content(this.coreId, nextText));
+      return;
+    }
+    if (nextText === '') {
+      this.realm.read('textContent', (core) => core.set_text_content(this.coreId, nextText));
+      this.realm.markDetachedDirty();
+      return;
+    }
+    const prevChildren = this.realm.read('textContent', (core) => core.children(this.coreId));
+    this.realm.read('textContent', (core) => core.set_text_content(this.coreId, nextText));
+    if (prevChildren.length !== 1) {
+      this.realm.markDetachedDirty();
+      return;
+    }
+    const afterChildren = this.realm.read('textContent', (core) => core.children(this.coreId));
+    if (afterChildren.length !== 1 || afterChildren[0] !== prevChildren[0]) {
+      this.realm.markDetachedDirty();
+    }
   }
   getRootNode(options: GetRootNodeOptions = {}): UiNode {
     let root: UiNode = this;
@@ -442,7 +724,9 @@ export class UiNode {
     );
   }
   cloneNode(deep = false): UiNode {
-    return this.realm.wrap(this.read('cloneNode', (core) => core.clone_node(this.coreId, deep)));
+    const id = this.read('cloneNode', (core) => core.clone_node(this.coreId, deep));
+    this.realm.markDetachedDirty();
+    return this.realm.wrap(id);
   }
   appendChild<T extends UiNode>(node: T): T {
     return this.insertBefore(node, null);
@@ -454,7 +738,7 @@ export class UiNode {
         'Cross-document adoption is outside the portable UI subset',
       );
     }
-    if (this instanceof UiElement && this.localName === 'style') {
+    if (this.realm.portableCheck && this instanceof UiElement && this.localName === 'style') {
       const children = this.childNodes.filter((child) => child !== node);
       const position = before === null ? children.length : children.indexOf(before);
       children.splice(Math.max(position, 0), 0, node);
@@ -466,6 +750,10 @@ export class UiNode {
       this.read('insertBefore', (core) =>
         core.insert(this.coreId, node.coreId, before?.coreId ?? 0n),
       );
+    this.realm.bumpTextMutationEpoch();
+    this.realm.markDetachedDirty();
+    this.realm.markCanvasesDirty();
+    this.realm.customElements.reconcile();
     return node;
   }
   append(...nodes: (UiNode | string)[]): void {
@@ -486,7 +774,7 @@ export class UiNode {
     return node;
   }
   replaceChildren(...nodes: (UiNode | string)[]): void {
-    if (this instanceof UiElement && this.localName === 'style')
+    if (this.realm.portableCheck && this instanceof UiElement && this.localName === 'style')
       checkCss(
         nodes.map((node) => (typeof node === 'string' ? node : node.textContent)).join(''),
         'replaceChildren:style',
@@ -496,6 +784,8 @@ export class UiNode {
   }
   remove(): void {
     this.read('remove', (core) => core.remove(this.coreId));
+    this.realm.bumpTextMutationEpoch();
+    this.realm.markDetachedDirty();
     this.realm.reconcileFocus();
   }
   before(...nodes: (UiNode | string)[]): void {
@@ -678,7 +968,126 @@ export class UiNode {
   }
 }
 
+export const UiNodeFilter = {
+  FILTER_ACCEPT: 1,
+  FILTER_REJECT: 2,
+  FILTER_SKIP: 3,
+  SHOW_ALL: 0xffffffff,
+  SHOW_ELEMENT: 0x1,
+  SHOW_TEXT: 0x4,
+  SHOW_COMMENT: 0x80,
+  SHOW_DOCUMENT: 0x100,
+  SHOW_DOCUMENT_FRAGMENT: 0x400,
+} as const;
+
+type TreeFilter = (node: UiNode) => number;
+
+class UiTreeWalker {
+  currentNode: UiNode;
+  constructor(
+    readonly root: UiNode,
+    readonly whatToShow: number,
+    readonly filter: TreeFilter | null,
+  ) {
+    this.currentNode = root;
+  }
+
+  nextNode(): UiNode | null {
+    let node = this.currentNode;
+    let enterChildren = true;
+    for (;;) {
+      const child = enterChildren ? node.firstChild : null;
+      if (child) node = child;
+      else {
+        while (node !== this.root && !node.nextSibling) {
+          const parent = node.parentNode;
+          if (!parent) return null;
+          node = parent;
+        }
+        if (node === this.root) return null;
+        const sibling = node.nextSibling;
+        if (!sibling) return null;
+        node = sibling;
+      }
+      const result =
+        (this.whatToShow & (1 << (node.nodeType - 1))) !== 0
+          ? (this.filter?.(node) ?? UiNodeFilter.FILTER_ACCEPT)
+          : UiNodeFilter.FILTER_SKIP;
+      if (result === UiNodeFilter.FILTER_ACCEPT) {
+        this.currentNode = node;
+        return node;
+      }
+      enterChildren = result !== UiNodeFilter.FILTER_REJECT;
+    }
+  }
+}
+
+/** Minimal Web `FontFaceSet` implementation exposed as `document.fonts`. */
+export class UiFontFaceSet extends EventTarget {
+  private readonly faces = new Set<unknown>();
+  status: 'loading' | 'loaded' = 'loaded';
+  onloading: ((event: Event) => void) | null = null;
+  onloadingdone: ((event: Event) => void) | null = null;
+  onloadingerror: ((event: Event) => void) | null = null;
+
+  get ready(): Promise<UiFontFaceSet> {
+    return Promise.resolve(this);
+  }
+  get size(): number {
+    return this.faces.size;
+  }
+  add(face: unknown): this {
+    this.faces.add(face);
+    return this;
+  }
+  delete(face: unknown): boolean {
+    return this.faces.delete(face);
+  }
+  clear(): void {
+    this.faces.clear();
+  }
+  has(face: unknown): boolean {
+    return this.faces.has(face);
+  }
+  forEach(callback: (value: unknown, value2: unknown, set: UiFontFaceSet) => void): void {
+    for (const face of this.faces) callback(face, face, this);
+  }
+  [Symbol.iterator](): IterableIterator<unknown> {
+    return this.faces[Symbol.iterator]();
+  }
+  check(_font: string, _text?: string): boolean {
+    return true;
+  }
+  load(_font: string, _text?: string): Promise<readonly unknown[]> {
+    return Promise.resolve([]);
+  }
+  notifyLoaded(): void {
+    this.status = 'loaded';
+    const event = new Event('loadingdone');
+    this.onloadingdone?.(event);
+    this.dispatchEvent(event);
+  }
+}
+
 class UiDocumentNode extends UiNode {
+  private readonly adoptedStyles = new AdoptedStyleSheets();
+  readonly fonts = new UiFontFaceSet();
+  get adoptedStyleSheets(): UiStyleSheet[] {
+    return this.adoptedStyles.sheets;
+  }
+  set adoptedStyleSheets(sheets: UiStyleSheet[]) {
+    this.adoptedStyles.replace(this.head ?? this, sheets);
+  }
+
+  createTreeWalker(
+    root: UiNode,
+    whatToShow: number = UiNodeFilter.SHOW_ALL,
+    filter: TreeFilter | { acceptNode: TreeFilter } | null = null,
+  ): UiTreeWalker {
+    const accept = typeof filter === 'function' ? filter : filter?.acceptNode.bind(filter);
+    return new UiTreeWalker(root, whatToShow, accept ?? null);
+  }
+
   get documentElement(): UiElement {
     return this.realm.wrap(
       this.read('documentElement', (core) => core.document_element()),
@@ -718,20 +1127,26 @@ class UiDocumentNode extends UiNode {
         },
       ]);
     }
-    return this.realm.wrap(
-      this.read('createElement', (core) => core.create_element(String(tag))),
-    ) as UiElement;
+    const id = this.read('createElement', (core) => core.create_element(String(tag)));
+    this.realm.markDetachedDirty();
+    return this.realm.wrap(id) as UiElement;
   }
-  createElementNS(_namespace: string | null, tag: string): UiElement {
-    return this.createElement(tag);
+  createElementNS(namespace: string | null, tag: string): UiElement {
+    const id = this.read('createElementNS', (core) =>
+      core.create_element_ns(namespace, String(tag)),
+    );
+    this.realm.markDetachedDirty();
+    return this.realm.wrap(id) as UiElement;
   }
   createTextNode(text: string): UiNode {
-    return this.realm.wrap(this.read('createTextNode', (core) => core.create_text(String(text))));
+    const id = this.read('createTextNode', (core) => core.create_text(String(text)));
+    this.realm.markDetachedDirty();
+    return this.realm.wrap(id);
   }
   createDocumentFragment(): UiFragment {
-    return this.realm.wrap(
-      this.read('createDocumentFragment', (core) => core.create_fragment()),
-    ) as UiFragment;
+    const id = this.read('createDocumentFragment', (core) => core.create_fragment());
+    this.realm.markDetachedDirty();
+    return this.realm.wrap(id) as UiFragment;
   }
   importNode(node: UiNode, deep = false): UiNode {
     if (node.realm !== this.realm)
@@ -750,12 +1165,25 @@ class UiFragment extends UiNode {
   set innerHTML(html: string) {
     if (this.realm.portableCheck) checkHtml(String(html), 'innerHTML');
     this.read('innerHTML', (core) => core.set_inner_html(this.coreId, String(html)));
+    this.realm.bumpTextMutationEpoch();
+    this.realm.markDetachedDirty();
     this.realm.reconcileFocus();
+  }
+  getElementById(id: string): UiElement | null {
+    return this.querySelectorAll('[id]').find((node) => node.id === id) ?? null;
   }
 }
 
-class UiShadowRoot extends UiFragment {
+export class UiShadowRoot extends UiFragment {
   readonly mode = 'open';
+  private readonly adoptedStyles = new AdoptedStyleSheets();
+  get adoptedStyleSheets(): UiStyleSheet[] {
+    return this.adoptedStyles.sheets;
+  }
+  set adoptedStyleSheets(sheets: UiStyleSheet[]) {
+    this.adoptedStyles.replace(this, sheets);
+  }
+
   get host(): UiElement {
     return this.realm.wrap(this.read('host', (core) => core.shadow_host(this.coreId))) as UiElement;
   }
@@ -781,27 +1209,77 @@ const validNumber = (value: string): boolean =>
 
 /** Inertness follows the composed ancestry while the attribute remains native DOM state. */
 export function isInert(node: UiNode | null): boolean {
+  const modal = node?.realm.activeModal();
   for (
     let current = node;
     current;
     current = current instanceof UiShadowRoot ? current.host : current.parentNode
   ) {
     if (current instanceof UiElement && current.inert) return true;
+    if (current === modal) return false;
   }
-  return false;
+  return modal != null;
+}
+
+type ElementEventType = 'click' | 'change' | 'cancel' | 'close';
+type ElementEventHandler<E extends Event = Event> = (this: UiElement, event: E) => unknown;
+type ElementEventHandlerSlot = { handler: ElementEventHandler; listener: EventListener };
+
+function isCacheableAttr(name: string): boolean {
+  return name !== 'value' && name !== 'checked' && name !== 'open' && name === name.toLowerCase();
+}
+
+const NON_VISUAL_METADATA_ATTRS = new Set([
+  'title',
+  'aria-valuenow',
+  'aria-valuemin',
+  'aria-valuemax',
+  'aria-valuetext',
+  'aria-label',
+  'aria-labelledby',
+  'aria-describedby',
+  'aria-live',
+  'aria-atomic',
+  'aria-relevant',
+  'aria-roledescription',
+  'aria-controls',
+  'aria-owns',
+  'aria-flowto',
+  'aria-errormessage',
+  'aria-details',
+  'aria-keyshortcuts',
+  'aria-placeholder',
+  'aria-colcount',
+  'aria-rowcount',
+  'aria-colindex',
+  'aria-rowindex',
+  'aria-posinset',
+  'aria-setsize',
+  'aria-level',
+]);
+
+function isNonVisualMetadataAttr(attribute: string): boolean {
+  return NON_VISUAL_METADATA_ATTRS.has(attribute);
 }
 
 export class UiElement extends UiNode {
   private resetting = false;
+  private dialogReturnValue = '';
+  private dialogPreviousFocus: WeakRef<UiElement> | undefined;
+  private eventHandlers?: Map<ElementEventType, ElementEventHandlerSlot>;
   private canvasBacking: NativeCanvas2DHandle | undefined;
   private canvasCtx2d: NativeCanvasRenderingContext2D | undefined;
-  private canvasWidth = 300;
-  private canvasHeight = 150;
+  private attrCache: Map<string, string | null> | undefined;
+  private styleCache: Map<string, string> | undefined;
   readonly dataset: DOMStringMap;
   readonly style: CSSStyleDeclaration;
   readonly classList: DOMTokenList;
-  constructor(document: BlitzDocument, id: bigint) {
-    super(document, id);
+  constructor(document?: BlitzDocument, id?: bigint) {
+    const creation = constructingElement;
+    const owner = document ?? creation?.[0];
+    const node = id ?? creation?.[1];
+    if (!owner || node === undefined) throw new TypeError('Illegal HTMLElement constructor');
+    super(owner, node);
     this.dataset = new Proxy({} as DOMStringMap, {
       get: (_, name) =>
         typeof name === 'string'
@@ -831,21 +1309,39 @@ export class UiElement extends UiNode {
         return '';
       },
       setProperty: (name: string, value: string | null, priority = '') => {
+        const nextVal = value ?? '';
+        const cacheKey = `${name}\0${priority}`;
+        if (this.styleCache?.get(cacheKey) === nextVal) return;
         if (this.realm.portableCheck && value)
           checkCss(
             `${name}:${value}${priority ? ` !${priority}` : ''}`,
             'style.setProperty',
             'declaration',
           );
-        return this.read('style.setProperty', (core) =>
-          core.set_style(this.coreId, name, value ?? '', priority),
+        this.read('style.setProperty', (core) =>
+          core.set_style(this.coreId, name, nextVal, priority),
         );
+        this.realm.bumpLayoutMutationEpoch();
+        this.styleCache ??= new Map();
+        this.styleCache.set(cacheKey, nextVal);
+        this.attrCache?.delete('style');
       },
       getPropertyValue: (name: string) =>
         this.read('style.getPropertyValue', (core) => core.style_value(this.coreId, name)),
       removeProperty: (name: string) => {
+        const plainKey = `${name}\0`;
+        const importantKey = `${name}\0important`;
+        if (this.styleCache?.get(plainKey) === '' && !this.styleCache.has(importantKey)) {
+          return '';
+        }
         const old = style.getPropertyValue(name);
+        if (old === '') {
+          this.styleCache ??= new Map();
+          this.styleCache.set(plainKey, '');
+          return '';
+        }
         style.setProperty(name, '');
+        this.styleCache?.delete(importantKey);
         return old;
       },
     };
@@ -902,19 +1398,24 @@ export class UiElement extends UiNode {
       contains: (token: string) => tokens().includes(token),
       add: (...values: string[]) => {
         validate(values);
-        this.className = [...new Set([...tokens(), ...values])].join(' ');
+        const cur = tokens();
+        if (values.every((v) => cur.includes(v))) return;
+        this.className = [...new Set([...cur, ...values])].join(' ');
       },
       remove: (...values: string[]) => {
         validate(values);
-        this.className = tokens()
-          .filter((token) => !values.includes(token))
-          .join(' ');
+        const cur = tokens();
+        if (values.every((v) => !cur.includes(v))) return;
+        this.className = cur.filter((token) => !values.includes(token)).join(' ');
       },
       toggle: (token: string, force?: boolean) => {
         validate([token]);
-        const next = force ?? !tokens().includes(token);
-        if (next) this.classList.add(token);
-        else this.classList.remove(token);
+        const cur = tokens();
+        const has = cur.includes(token);
+        const next = force ?? !has;
+        if (next === has) return next;
+        if (next) this.className = [...cur, token].join(' ');
+        else this.className = cur.filter((t) => t !== token).join(' ');
         return next;
       },
       item: (index: number) => tokens()[index] ?? null,
@@ -924,59 +1425,90 @@ export class UiElement extends UiNode {
   get localName(): string {
     return this.read('localName', (core) => core.tag_name(this.coreId));
   }
+  get namespaceURI(): string | null {
+    return this.read('namespaceURI', (core) => core.namespace_uri(this.coreId)) ?? null;
+  }
   get tagName(): string {
-    return this.localName.toUpperCase();
+    return this.namespaceURI === HTML_NAMESPACE ? this.localName.toUpperCase() : this.localName;
   }
   getAttribute(name: string): string | null {
-    return (
-      this.read('getAttribute', (core) => core.attribute(this.coreId, name.toLowerCase())) ?? null
-    );
+    if (isCacheableAttr(name) && this.attrCache?.has(name)) {
+      return this.attrCache.get(name) ?? null;
+    }
+    const val = this.read('getAttribute', (core) => core.attribute(this.coreId, name)) ?? null;
+    if (isCacheableAttr(name)) {
+      this.attrCache ??= new Map();
+      this.attrCache.set(name, val);
+    }
+    return val;
   }
   getAttributeNames(): string[] {
     return this.read('getAttributeNames', (core) => core.attribute_names(this.coreId));
   }
   setAttribute(name: string, value: string): void {
     const attribute = name.toLowerCase();
+    const strVal = String(value);
+    const cacheable = isCacheableAttr(name);
+    if (cacheable && this.attrCache?.get(name) === strVal) {
+      return;
+    }
     if (this.realm.portableCheck) {
-      if (attribute === 'style') checkCss(String(value), 'setAttribute:style', 'declarationList');
+      if (attribute === 'style') checkCss(strVal, 'setAttribute:style', 'declarationList');
       else {
         const tag = ['input', 'select', 'option'].includes(this.localName) ? this.localName : 'div';
         checkHtml(
-          `<${tag} ${name}="${escapeAttribute(String(value))}">${tag === 'input' ? '' : `</${tag}>`}`,
+          `<${tag} ${name}="${escapeAttribute(strVal)}">${tag === 'input' ? '' : `</${tag}>`}`,
           'setAttribute',
         );
       }
     }
-    this.read('setAttribute', (core) =>
-      core.set_attribute(this.coreId, name.toLowerCase(), String(value)),
-    );
-    if (attribute === 'width' && this.canvasBacking) {
-      const n = Math.max(1, Math.floor(Number(value) || 300));
-      this.canvasWidth = n;
-      this.canvasBacking.resize(this.canvasWidth, this.canvasHeight);
-    } else if (attribute === 'height' && this.canvasBacking) {
-      const n = Math.max(1, Math.floor(Number(value) || 150));
-      this.canvasHeight = n;
-      this.canvasBacking.resize(this.canvasWidth, this.canvasHeight);
+    this.read('setAttribute', (core) => core.set_attribute(this.coreId, name, strVal));
+    if (!isNonVisualMetadataAttr(attribute)) {
+      this.realm.bumpLayoutMutationEpoch();
     }
+    if (cacheable) {
+      this.attrCache ??= new Map();
+      this.attrCache.set(name, strVal);
+    } else {
+      this.attrCache?.delete(attribute);
+    }
+    if (attribute === 'style') this.styleCache?.clear();
+    this.resizeCanvasForAttribute(attribute);
     if (
-      name.toLowerCase() === 'disabled' ||
-      name.toLowerCase() === 'hidden' ||
-      name.toLowerCase() === 'inert' ||
-      name.toLowerCase() === 'style'
+      attribute === 'disabled' ||
+      attribute === 'hidden' ||
+      attribute === 'inert' ||
+      attribute === 'style'
     )
       this.realm.reconcileFocus();
   }
   removeAttribute(name: string): void {
-    this.read('removeAttribute', (core) =>
-      core.set_attribute(this.coreId, name.toLowerCase(), undefined),
-    );
+    const attribute = name.toLowerCase();
+    const cacheable = isCacheableAttr(name);
+    if (cacheable && this.attrCache?.has(name) && this.attrCache.get(name) === null) {
+      return;
+    }
+    const hadAttribute = this.canvasBacking && this.hasAttribute(name);
+    this.read('removeAttribute', (core) => core.set_attribute(this.coreId, name, undefined));
+    if (!isNonVisualMetadataAttr(attribute)) {
+      this.realm.bumpLayoutMutationEpoch();
+    }
+    if (cacheable) {
+      this.attrCache ??= new Map();
+      this.attrCache.set(name, null);
+    } else {
+      this.attrCache?.delete(attribute);
+    }
+    if (attribute === 'style') this.styleCache?.clear();
+    if (hadAttribute) this.resizeCanvasForAttribute(attribute);
   }
   hasAttribute(name: string): boolean {
     return this.getAttribute(name) !== null;
   }
   toggleAttribute(name: string, force?: boolean): boolean {
-    const next = force ?? !this.hasAttribute(name);
+    const has = this.hasAttribute(name);
+    const next = force ?? !has;
+    if (next === has) return next;
     if (next) this.setAttribute(name, '');
     else this.removeAttribute(name);
     return next;
@@ -998,6 +1530,8 @@ export class UiElement extends UiNode {
       else checkHtml(String(html), 'innerHTML', this.localName);
     }
     this.read('innerHTML', (core) => core.set_inner_html(this.coreId, String(html)));
+    this.realm.bumpTextMutationEpoch();
+    this.realm.markDetachedDirty();
     this.realm.reconcileFocus();
   }
   insertAdjacentHTML(position: InsertPosition, html: string): void {
@@ -1021,44 +1555,95 @@ export class UiElement extends UiNode {
   get nativeCanvasHandle(): NativeCanvas2DHandle | undefined {
     return this.canvasBacking;
   }
+  private setEventHandler(type: ElementEventType, handler: ElementEventHandler | null): void {
+    const previous = this.eventHandlers?.get(type);
+    if (typeof handler !== 'function') {
+      if (previous) {
+        this.removeEventListener(type, previous.listener);
+        this.eventHandlers?.delete(type);
+      }
+      return;
+    }
+    if (previous) {
+      previous.handler = handler;
+      return;
+    }
+    const slot: ElementEventHandlerSlot = {
+      handler,
+      listener: (event) => {
+        if (slot.handler.call(this, event) === false) event.preventDefault();
+      },
+    };
+    const handlers = this.eventHandlers ?? new Map<ElementEventType, ElementEventHandlerSlot>();
+    this.eventHandlers = handlers;
+    handlers.set(type, slot);
+    this.addEventListener(type, slot.listener);
+  }
+  get onclick(): ElementEventHandler<MouseEvent> | null {
+    return this.eventHandlers?.get('click')?.handler ?? null;
+  }
+  set onclick(handler: ElementEventHandler<MouseEvent> | null) {
+    this.setEventHandler('click', handler as ElementEventHandler | null);
+  }
+  get onchange(): ElementEventHandler | null {
+    return this.eventHandlers?.get('change')?.handler ?? null;
+  }
+  set onchange(handler: ElementEventHandler | null) {
+    this.setEventHandler('change', handler);
+  }
+  get oncancel(): ElementEventHandler | null {
+    return this.eventHandlers?.get('cancel')?.handler ?? null;
+  }
+  set oncancel(handler: ElementEventHandler | null) {
+    this.setEventHandler('cancel', handler);
+  }
+  get onclose(): ElementEventHandler | null {
+    return this.eventHandlers?.get('close')?.handler ?? null;
+  }
+  set onclose(handler: ElementEventHandler | null) {
+    this.setEventHandler('close', handler);
+  }
   get [NATIVE_CANVAS_HANDLE](): NativeCanvas2DHandle | undefined {
     return this.canvasBacking;
   }
   get width(): number {
-    if (this.canvasBacking) return this.canvasWidth;
-    const attr = this.getAttribute('width');
-    return attr !== null ? Number.parseInt(attr, 10) || 300 : this.canvasWidth;
+    return canvasDimension(this.getAttribute('width'), 300);
   }
   set width(value: number) {
-    const next = Math.max(1, Math.floor(Number(value) || 300));
-    this.canvasWidth = next;
-    this.setAttribute('width', String(next));
-    if (this.canvasBacking) this.canvasBacking.resize(this.canvasWidth, this.canvasHeight);
+    this.setAttribute('width', String(value >>> 0));
   }
   get height(): number {
-    if (this.canvasBacking) return this.canvasHeight;
-    const attr = this.getAttribute('height');
-    return attr !== null ? Number.parseInt(attr, 10) || 150 : this.canvasHeight;
+    return canvasDimension(this.getAttribute('height'), 150);
   }
   set height(value: number) {
-    const next = Math.max(1, Math.floor(Number(value) || 150));
-    this.canvasHeight = next;
-    this.setAttribute('height', String(next));
-    if (this.canvasBacking) this.canvasBacking.resize(this.canvasWidth, this.canvasHeight);
+    this.setAttribute('height', String(value >>> 0));
+  }
+  private resizeCanvasForAttribute(attribute: string): void {
+    if (this.canvasBacking && (attribute === 'width' || attribute === 'height')) {
+      this.canvasBacking.resize(this.width, this.height);
+    }
   }
   getContext(kind: string): NativeCanvasRenderingContext2D | null {
     if (kind !== '2d' || this.localName !== 'canvas') return null;
     if (this.canvasCtx2d) return this.canvasCtx2d;
     const Ctor = this.realm.nativeCanvas;
     if (!Ctor) return null;
-    const attrW = this.getAttribute('width');
-    const attrH = this.getAttribute('height');
-    if (attrW !== null) this.canvasWidth = Math.max(1, Number.parseInt(attrW, 10) || 300);
-    if (attrH !== null) this.canvasHeight = Math.max(1, Number.parseInt(attrH, 10) || 150);
-    this.canvasBacking = new Ctor(this.canvasWidth, this.canvasHeight);
+    this.canvasBacking = new Ctor(this.width, this.height);
     this.canvasCtx2d = new NativeCanvasRenderingContext2D(this, this.canvasBacking);
-    this.realm.canvases.add(this);
+    this.realm.registerCanvas(this);
     return this.canvasCtx2d;
+  }
+  /** PNG is the supported serialization format and the standard fallback for other types. */
+  toDataURL(_type?: string, _quality?: unknown): string {
+    if (this.localName !== 'canvas') throw new UiDomError('toDataURL', 'Expected canvas');
+    const width = this.width;
+    const height = this.height;
+    if (width === 0 || height === 0) return 'data:,';
+    const Ctor = this.realm.nativeCanvas;
+    if (!Ctor) throw new UiDomError('toDataURL', 'Native Canvas2D is unavailable');
+    const backing = this.canvasBacking ?? new Ctor(width, height);
+    if (backing.width !== width || backing.height !== height) return 'data:,';
+    return backing.encodePngDataUrl();
   }
   get content(): UiFragment {
     if (this.localName !== 'template') throw new UiDomError('content', 'Expected template');
@@ -1087,6 +1672,49 @@ export class UiElement extends UiNode {
   }
   set open(value: boolean) {
     this.toggleAttribute('open', Boolean(value));
+  }
+  get returnValue(): string {
+    return this.dialogReturnValue;
+  }
+  set returnValue(value: string) {
+    this.dialogReturnValue = String(value);
+  }
+  show(): void {
+    if (this.localName !== 'dialog') throw new UiDomError('show', 'Expected dialog');
+    if (this.open) return;
+    this.setAttribute('open', '');
+    this.realm.reconcileFocus();
+  }
+  showModal(): void {
+    if (this.localName !== 'dialog') throw new UiDomError('showModal', 'Expected dialog');
+    if (!this.isConnected) {
+      throw new UiDomError('showModal', 'InvalidStateError: dialog is not connected');
+    }
+    const previous = this.realm.focused();
+    if (!this.read('showModal', (core) => core.show_modal(this.coreId))) return;
+    if (previous) this.dialogPreviousFocus = new WeakRef(previous);
+    this.realm.reconcileFocus();
+    if (this.realm.activeModal() !== this || this.realm.focused()) return;
+    const autofocus = this.querySelector('[autofocus]');
+    if (autofocus && this.realm.focus(autofocus)) return;
+    const first = this.read('showModal.focus', (core) => core.sequential_focus_target(false));
+    if (first !== 0n) this.realm.focus(this.realm.wrap(first) as UiElement);
+  }
+  close(returnValue?: string): void {
+    if (this.localName !== 'dialog') throw new UiDomError('close', 'Expected dialog');
+    if (!this.open) return;
+    const wasActive = this.realm.activeModal() === this;
+    const focused = this.realm.focused();
+    if (returnValue !== undefined) this.dialogReturnValue = String(returnValue);
+    this.removeAttribute('open');
+    this.realm.reconcileFocus();
+    const previous = this.dialogPreviousFocus?.deref();
+    this.dialogPreviousFocus = undefined;
+    const current = this.realm.focused();
+    if (wasActive && (current === focused || current === null)) {
+      if (!this.realm.focus(previous?.isConnected ? previous : null)) this.realm.focus(null);
+    }
+    this.dispatchEvent(new UiEvent('close'));
   }
   add(element: UiNode, before?: UiNode | number | null): void {
     if (typeof before === 'number') {
@@ -1121,6 +1749,15 @@ export class UiElement extends UiNode {
     if (value < 0) throw new UiDomError('maxLength', 'IndexSizeError');
     this.setAttribute('maxlength', String(value));
   }
+  get draggable(): boolean {
+    const value = this.getAttribute('draggable')?.toLowerCase();
+    if (value === 'true') return true;
+    if (value === 'false') return false;
+    return this.localName === 'img' || (this.localName === 'a' && this.hasAttribute('href'));
+  }
+  set draggable(value: boolean) {
+    this.setAttribute('draggable', String(Boolean(value)));
+  }
   get id(): string {
     return this.getAttribute('id') ?? '';
   }
@@ -1132,6 +1769,18 @@ export class UiElement extends UiNode {
   }
   set className(value: string) {
     this.setAttribute('class', value);
+  }
+  get src(): string {
+    const value = this.getAttribute('src');
+    if (value === null) return '';
+    try {
+      return new URL(value, this.realm.baseUrl).href;
+    } catch {
+      return value;
+    }
+  }
+  set src(value: string) {
+    this.setAttribute('src', value);
   }
   get title(): string {
     return this.getAttribute('title') ?? '';
@@ -1183,6 +1832,7 @@ export class UiElement extends UiNode {
   }
   set checked(value: boolean) {
     this.read('checked', (core) => core.set_input_checked(this.coreId, Boolean(value)));
+    this.realm.bumpLayoutMutationEpoch();
   }
   get defaultChecked(): boolean {
     return this.hasAttribute('checked');
@@ -1196,6 +1846,51 @@ export class UiElement extends UiNode {
       (id) => this.realm.wrap(id) as UiElement,
     );
   }
+  get tBodies(): UiElement[] {
+    return this.localName === 'table'
+      ? this.children.filter((child) => child.localName === 'tbody')
+      : [];
+  }
+  get tHead(): UiElement | null {
+    return this.localName === 'table'
+      ? (this.children.find((child) => child.localName === 'thead') ?? null)
+      : null;
+  }
+  get tFoot(): UiElement | null {
+    return this.localName === 'table'
+      ? (this.children.find((child) => child.localName === 'tfoot') ?? null)
+      : null;
+  }
+  get rows(): UiElement[] | number {
+    if (this.localName === 'textarea') {
+      const parsed = Number.parseInt(this.getAttribute('rows') ?? '', 10);
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 2;
+    }
+    if (this.localName === 'thead' || this.localName === 'tbody' || this.localName === 'tfoot') {
+      return this.children.filter((child) => child.localName === 'tr');
+    }
+    if (this.localName !== 'table') return [];
+    const headRows: UiElement[] = [];
+    const bodyRows: UiElement[] = [];
+    const footRows: UiElement[] = [];
+    for (const child of this.children) {
+      if (child.localName === 'thead') {
+        headRows.push(...child.children.filter((row) => row.localName === 'tr'));
+      } else if (child.localName === 'tbody') {
+        bodyRows.push(...child.children.filter((row) => row.localName === 'tr'));
+      } else if (child.localName === 'tr') {
+        bodyRows.push(child);
+      } else if (child.localName === 'tfoot') {
+        footRows.push(...child.children.filter((row) => row.localName === 'tr'));
+      }
+    }
+    return [...headRows, ...bodyRows, ...footRows];
+  }
+  get cells(): UiElement[] {
+    return this.localName === 'tr'
+      ? this.children.filter((child) => child.localName === 'td' || child.localName === 'th')
+      : [];
+  }
   get selectedOptions(): UiElement[] {
     return this.options.filter((option) => option.selected);
   }
@@ -1204,12 +1899,14 @@ export class UiElement extends UiNode {
   }
   set selectedIndex(value: number) {
     this.read('selectedIndex', (core) => core.set_select_index(this.coreId, Number(value) | 0));
+    this.realm.bumpLayoutMutationEpoch();
   }
   get selected(): boolean {
     return this.read('selected', (core) => core.option_selected(this.coreId));
   }
   set selected(value: boolean) {
     this.read('selected', (core) => core.set_option_selected(this.coreId, Boolean(value)));
+    this.realm.bumpLayoutMutationEpoch();
   }
   get defaultSelected(): boolean {
     return this.hasAttribute('selected');
@@ -1299,6 +1996,7 @@ export class UiElement extends UiNode {
     this.read('value', (core) =>
       core.set_input_value(this.coreId, this.type === 'number' && !validNumber(text) ? '' : text),
     );
+    this.realm.bumpLayoutMutationEpoch();
   }
   get valueAsNumber(): number {
     return ['number', 'range'].includes(this.type) && validNumber(this.value)
@@ -1314,6 +2012,7 @@ export class UiElement extends UiNode {
   }
   stepUp(count = 1): void {
     this.read('stepUp', (core) => core.input_step(this.coreId, count));
+    this.realm.bumpLayoutMutationEpoch();
   }
   stepDown(count = 1): void {
     this.stepUp(-count);
@@ -1501,8 +2200,10 @@ export class UiElement extends UiNode {
     this.read('scrollTo', (core) =>
       core.scroll_to(this.coreId, Number.isFinite(left) ? left : 0, Number.isFinite(top) ? top : 0),
     );
-    if (before[0] !== this.scrollLeft || before[1] !== this.scrollTop)
+    if (before[0] !== this.scrollLeft || before[1] !== this.scrollTop) {
+      this.realm.bumpLayoutMutationEpoch();
       this.dispatchEvent(new UiEvent('scroll'));
+    }
   }
   scroll(x: number | ScrollToOptions = {}, y?: number): void {
     this.scrollTo(x, y);
@@ -1523,6 +2224,7 @@ export class UiElement extends UiNode {
     const changed = this.read('scrollIntoView', (core) =>
       core.scroll_into_view(this.coreId, block, inline),
     );
+    if (changed.length > 0) this.realm.bumpLayoutMutationEpoch();
     for (const id of changed) {
       if (this.realm.isDisposed) break;
       this.realm.wrap(id).dispatchEvent(new UiEvent('scroll'));
@@ -1580,6 +2282,7 @@ export class UiElement extends UiNode {
         !this.realm.isDisposed
       ) {
         this.read('reset', (core) => core.reset_form(this.coreId));
+        this.realm.bumpTextMutationEpoch();
         for (const listener of [...this.realm.formResetListeners]) {
           if (this.realm.isDisposed) return;
           if (this.realm.formResetListeners.has(listener)) listener(this);
@@ -1637,8 +2340,8 @@ export class UiElement extends UiNode {
         'Only open shadow roots without delegated focus or manual slots are supported',
       );
     }
-    return this.realm.wrap(
-      this.read('attachShadow', (core) => core.attach_shadow(this.coreId)),
-    ) as UiShadowRoot;
+    const id = this.read('attachShadow', (core) => core.attach_shadow(this.coreId));
+    this.realm.markDetachedDirty();
+    return this.realm.wrap(id) as UiShadowRoot;
   }
 }

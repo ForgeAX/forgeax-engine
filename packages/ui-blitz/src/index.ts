@@ -1,8 +1,10 @@
 import type { UiGpuFrame } from '@forgeax/engine-types';
 import { parseHtmlAuthoring } from '@forgeax/engine-ui/authoring';
 import type { NativeCanvas2DConstructor } from './canvas2d.js';
-import { assertUiSupport, BlitzDocument, type UiElement } from './dom.js';
+import { assertUiSupport, BlitzDocument, UiElement } from './dom.js';
 import { type BlitzDesktopInput, BlitzInput } from './input.js';
+import { ensureGlobalPath2D, NativePath2D } from './path2d.js';
+import { createResizeObservers } from './resize-observer.js';
 import { BlitzResources, type UiResources } from './resources.js';
 
 export type {
@@ -11,13 +13,34 @@ export type {
   UiKeyInput,
   UiPointerInput,
   UiTextEditor,
+  UiWheelInput,
 } from './input.js';
+export { UiWheelEvent } from './input.js';
 
 import type { UiWasmHost } from './wasm-host.js';
 
 export * from './canvas2d.js';
-export { UiDomError, UiElement, UiNode } from './dom.js';
+export { escapeCssIdentifier } from './css.js';
+export {
+  UiDomError,
+  UiElement,
+  UiEvent,
+  UiNode,
+  UiNodeFilter,
+  UiShadowRoot,
+  UiStyleSheet,
+} from './dom.js';
 export { gpuShaders } from './gpu-shaders.js';
+export { createSessionHistory } from './history.js';
+
+export { createNativeImage, type NativeImagePixels } from './image.js';
+export {
+  createNativeDOMMatrix2D,
+  ensureGlobalPath2D,
+  type NativeDOMMatrix2D,
+  NativePath2D,
+  type Path2DTarget,
+} from './path2d.js';
 export { UiResourceError, type UiResources } from './resources.js';
 export type { UiWasmHost } from './wasm-host.js';
 
@@ -56,21 +79,44 @@ export interface BlitzUiOptions {
 
 export interface BlitzCanvasLayer {
   readonly texId: number;
+  /** Geometry in physical UI viewport pixels. */
   readonly x: number;
   readonly y: number;
   readonly width: number;
   readonly height: number;
   readonly borderRadius: number;
+  /** [x, y, width, height] relative to the UI viewport, with a top-left origin. */
+  readonly viewportRect: readonly [number, number, number, number];
+}
+
+export interface UiSafeAreaInsets {
+  readonly top: number;
+  readonly right: number;
+  readonly bottom: number;
+  readonly left: number;
 }
 
 export interface BlitzUi {
   readonly document: Document;
+  readonly customElements: BlitzDocument['customElements'];
+  readonly ResizeObserver: typeof ResizeObserver;
+  readonly Path2D: typeof NativePath2D;
   readonly input: BlitzDesktopInput;
   loadResources(): Promise<void>;
+  setCanvasTexture(
+    element: Element,
+    texture: { id: number; width: number; height: number } | null,
+  ): void;
   addFont(bytes: Uint8Array, familyName?: string): void;
   paint(timeMs: number): Uint8Array | null;
   /** Zero-JS-copy Rust paint + pipelined GPU UI handoff into RenderKernel. Returns true if dirty & queued. */
-  paintIntoKernel(timeMs: number, kernel: unknown, texId: number, revision: number): boolean;
+  paintIntoKernel(
+    timeMs: number,
+    kernel: unknown,
+    texId: number,
+    revision: number,
+    backdrop?: boolean,
+  ): boolean;
   /**
    * Synchronizes all connected `<canvas>` elements as decoupled GPU compositor layers.
    * Each canvas uploads directly to its own small `DynamicTexture` only when its revision
@@ -83,17 +129,20 @@ export interface BlitzUi {
   ): readonly BlitzCanvasLayer[];
   /** Active native Blitz raster backend ('vello_gpu' | 'vello_cpu' | 'wasm'). */
   paintBackend(): string;
-  /** Optional native paint phase timing profile (`resolveUs`, `paintSceneUs`, `uploadedImageBytes`, `imageCount`, `dirtyPaints`). */
+  /** Last native paint phase timings and cumulative attempt and queue counts. */
   paintProfile?(): {
     readonly resolveUs: number;
     readonly paintSceneUs: number;
     readonly uploadedImageBytes: number;
     readonly imageCount: number;
     readonly dirtyPaints: number;
+    readonly paintAttempts: number | null;
   } | null;
   paintGpu(timeMs: number): UiGpuFrame | null;
   resize(width: number, height: number, pixelRatio?: number): void;
   setReducedMotion(reduce: boolean): void;
+  /** Supply viewport safe-area insets in CSS pixels for the native document. */
+  setSafeAreaInsets(insets: UiSafeAreaInsets): void;
   elementFromPoint(x: number, y: number): Element | null;
   getComputedStyle(element: Element): Pick<CSSStyleDeclaration, 'getPropertyValue'>;
   dispose(): void;
@@ -106,6 +155,8 @@ interface PromotedCanvasState {
   lastUploadedRev: number;
   uploadSeq: number;
   destroyFn: (texId: number) => void;
+  lastLayoutEpoch: number;
+  lastLayerRect: Float64Array | undefined;
 }
 
 interface PromotedCanvasCoreOps {
@@ -113,26 +164,14 @@ interface PromotedCanvasCoreOps {
   element_layer_rect?: (id: bigint) => Float64Array;
 }
 
-function isElementConnected(dom: BlitzDocument, el: UiElement): boolean {
-  try {
-    return el.isConnected;
-  } catch {
-    dom.canvases.delete(el);
-    return false;
-  }
-}
-
 function retireDetachedPromotedCanvases(
   dom: BlitzDocument,
   promotedState: Map<UiElement, PromotedCanvasState>,
+  activeCanvases: readonly UiElement[],
 ): void {
+  if (promotedState.size === 0) return;
   for (const [el, st] of promotedState) {
-    let connected = false;
-    try {
-      connected = el.isConnected && dom.canvases.has(el);
-    } catch {
-      connected = false;
-    }
+    const connected = activeCanvases.includes(el) && dom.hasRegisteredCanvas(el);
     if (!connected) {
       try {
         st.destroyFn(st.texId);
@@ -162,6 +201,8 @@ function ensurePromotedCanvasState(
       lastUploadedRev: -1,
       uploadSeq: 1,
       destroyFn: destroyTexture,
+      lastLayoutEpoch: -1,
+      lastLayerRect: undefined,
     };
     promotedState.set(el, st);
   } else if (st.texWidth !== cw || st.texHeight !== ch) {
@@ -183,7 +224,6 @@ function syncSinglePromotedCanvas(
 ): BlitzCanvasLayer | undefined {
   const handle = el.nativeCanvasHandle;
   if (!handle || typeof handle.uploadToKernel !== 'function') return undefined;
-  if (!isElementConnected(dom, el)) return undefined;
 
   if (!dom.promotedCanvases.has(el)) {
     dom.promotedCanvases.add(el);
@@ -194,16 +234,28 @@ function syncSinglePromotedCanvas(
     }
   }
 
+  const layoutEpoch = dom.layoutMutationEpoch;
+  const existing = promotedState.get(el);
   let rect: Float64Array | undefined;
-  try {
-    rect = coreAny.element_layer_rect?.(el.coreId);
-  } catch {
-    return undefined;
+  if (
+    existing !== undefined &&
+    existing.lastLayoutEpoch === layoutEpoch &&
+    existing.lastLayerRect !== undefined
+  ) {
+    rect = existing.lastLayerRect;
+  } else {
+    try {
+      rect = coreAny.element_layer_rect?.(el.coreId);
+    } catch {
+      return undefined;
+    }
   }
   if (!rect) return undefined;
-  const width = rect[2] ?? 0;
-  const height = rect[3] ?? 0;
+  const [x = 0, y = 0, width = 0, height = 0, borderRadius = 0, viewportWidth, viewportHeight] =
+    rect;
   if (width <= 0.5 || height <= 0.5) return undefined;
+  if (!viewportWidth || !viewportHeight)
+    throw new Error('Promoted canvas geometry requires the native UI viewport dimensions');
 
   const st = ensurePromotedCanvasState(
     promotedState,
@@ -213,6 +265,8 @@ function syncSinglePromotedCanvas(
     allocateTexture,
     destroyTexture,
   );
+  st.lastLayoutEpoch = layoutEpoch;
+  st.lastLayerRect = rect;
   const nextRev = handle.uploadToKernel(targetKernel, st.texId, st.uploadSeq, st.lastUploadedRev);
   if (nextRev !== st.lastUploadedRev) {
     st.lastUploadedRev = nextRev;
@@ -220,11 +274,17 @@ function syncSinglePromotedCanvas(
   }
   return {
     texId: st.texId,
-    x: rect[0] ?? 0,
-    y: rect[1] ?? 0,
+    x,
+    y,
     width,
     height,
-    borderRadius: rect[4] ?? 0,
+    borderRadius,
+    viewportRect: [
+      x / viewportWidth,
+      y / viewportHeight,
+      width / viewportWidth,
+      height / viewportHeight,
+    ],
   };
 }
 
@@ -241,6 +301,7 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
   }
   type BlitzCoreDoc = ConstructorParameters<typeof BlitzDocument>[0];
   let core: BlitzCoreDoc;
+  const baseUrl = options.resources?.baseUrl ?? 'https://forgeax-ui.invalid/';
   if (options.native) {
     core = options.native.with_resources(
       options.html,
@@ -249,7 +310,7 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
       options.pixelRatio ?? 1,
       options.font ?? new Uint8Array(),
       options.fontFamily ?? null,
-      options.resources?.baseUrl ?? 'https://forgeax-ui.invalid/',
+      baseUrl,
     ) as BlitzCoreDoc;
   } else {
     if (!options.wasm) {
@@ -265,25 +326,29 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
       options.pixelRatio ?? 1,
       options.font ?? new Uint8Array(),
       options.fontFamily,
-      options.resources?.baseUrl ?? 'https://forgeax-ui.invalid/',
+      baseUrl,
     ) as unknown as BlitzCoreDoc;
   }
   const resources = new BlitzResources(core, options.resources);
   let dom: BlitzDocument;
   try {
     if (options.reducedMotion !== undefined) core.set_reduced_motion(options.reducedMotion);
-    dom = new BlitzDocument(core, options.onError, portableCheck, options.nativeCanvas);
+    if (options.nativeCanvas !== undefined) ensureGlobalPath2D();
+    dom = new BlitzDocument(core, options.onError, portableCheck, options.nativeCanvas, baseUrl);
   } catch (cause) {
     core.free();
     throw cause;
   }
   const input = new BlitzInput(dom);
+  let deviceScale = options.pixelRatio ?? 1;
+  const resizeObservers = createResizeObservers(dom, () => deviceScale);
   const promotedState = new Map<UiElement, PromotedCanvasState>();
   const activeLayers: BlitzCanvasLayer[] = [];
   let disposed = false;
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    resizeObservers.dispose();
     for (const st of promotedState.values()) {
       try {
         st.destroyFn(st.texId);
@@ -323,12 +388,39 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
         };
         if (typeof k.add_font === 'function') k.add_font(bytes, familyName ?? null);
       });
+      dom.bumpLayoutMutationEpoch();
+      dom.root.fonts.notifyLoaded();
     },
     document: dom.root as unknown as Document,
+    customElements: dom.customElements,
+    ResizeObserver: resizeObservers.ResizeObserver,
+    Path2D: NativePath2D,
+    setCanvasTexture(element, texture) {
+      if (
+        !(element instanceof UiElement) ||
+        element.realm !== dom ||
+        element.localName !== 'canvas'
+      )
+        throw new TypeError('Expected a canvas owned by this Blitz document');
+      dom.read('canvasTexture', (core) => {
+        const native = core as typeof core & {
+          set_canvas_texture?: (id: bigint, texture: number, width: number, height: number) => void;
+        };
+        if (native.set_canvas_texture === undefined)
+          throw new Error('Canvas textures require the native GPU painter');
+        native.set_canvas_texture(
+          element.coreId,
+          texture?.id ?? 0,
+          texture?.width ?? 0,
+          texture?.height ?? 0,
+        );
+      });
+    },
     paint(timeMs: number): Uint8Array | null {
       dom.syncCanvases();
       dom.read('paint', (kernel) => kernel.set_time(timeMs));
       dom.time = timeMs;
+      resizeObservers.flush();
       dom.collect();
       const bytes = dom.read('paint', (kernel) => kernel.paint());
       if (bytes.length > 0) resources.start(options.onError);
@@ -339,17 +431,24 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
       targetKernel: unknown,
       texId: number,
       revision: number,
+      backdrop = false,
     ): boolean {
       dom.syncCanvases();
       dom.read('paintIntoKernel', (kernel) => kernel.set_time(timeMs));
       dom.time = timeMs;
+      resizeObservers.flush();
       dom.collect();
       const painted = dom.read('paintIntoKernel', (kernel) => {
         const k = kernel as unknown as {
-          paint_into_kernel?: (target: unknown, id: number, rev: number) => boolean;
+          paint_into_kernel?: (
+            target: unknown,
+            id: number,
+            rev: number,
+            backdrop: boolean,
+          ) => boolean;
         };
         if (typeof k.paint_into_kernel === 'function') {
-          return k.paint_into_kernel(targetKernel, texId, revision);
+          return k.paint_into_kernel(targetKernel, texId, revision, backdrop);
         }
         return false;
       });
@@ -362,7 +461,9 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
       destroyTexture: (texId: number) => void,
     ): readonly BlitzCanvasLayer[] {
       activeLayers.length = 0;
-      if (disposed || dom.canvases.size === 0) return activeLayers;
+      if (disposed) return activeLayers;
+      const activeCanvases = dom.activeCanvases();
+      if (activeCanvases.length === 0 && promotedState.size === 0) return activeLayers;
       const coreAny = dom.core as unknown as PromotedCanvasCoreOps;
       if (
         typeof coreAny.set_canvas_layer_promoted !== 'function' ||
@@ -371,8 +472,9 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
         return activeLayers;
       }
 
-      retireDetachedPromotedCanvases(dom, promotedState);
-      for (const el of dom.canvases) {
+      retireDetachedPromotedCanvases(dom, promotedState, activeCanvases);
+      for (let i = 0; i < activeCanvases.length; i++) {
+        const el = activeCanvases[i] as UiElement;
         const layer = syncSinglePromotedCanvas(
           dom,
           coreAny,
@@ -403,6 +505,7 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
           uploadedImageBytes: p[2] ?? 0,
           imageCount: p[3] ?? 0,
           dirtyPaints: p[4] ?? 0,
+          paintAttempts: Number.isFinite(p[5]) ? (p[5] ?? null) : null,
         };
       });
     },
@@ -410,16 +513,29 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
       dom.syncCanvases();
       dom.read('paintGpu', (kernel) => kernel.set_time(timeMs));
       dom.time = timeMs;
+      resizeObservers.flush();
       dom.collect();
       const frame = dom.read('paintGpu', (kernel) => kernel.paint_gpu()) as UiGpuFrame | null;
       if (frame !== null) resources.start(options.onError);
       return frame;
     },
+    setSafeAreaInsets({ top, right, bottom, left }: UiSafeAreaInsets): void {
+      dom.read('setSafeAreaInsets', (kernel) => {
+        const binding = kernel as BlitzCoreDoc & {
+          set_safe_area_insets(top: number, right: number, bottom: number, left: number): void;
+        };
+        binding.set_safe_area_insets(top, right, bottom, left);
+      });
+      dom.bumpLayoutMutationEpoch();
+    },
     setReducedMotion(reduce: boolean): void {
       dom.read('setReducedMotion', (kernel) => kernel.set_reduced_motion(reduce));
+      dom.bumpLayoutMutationEpoch();
     },
     resize(width: number, height: number, pixelRatio = 1): void {
+      deviceScale = pixelRatio;
       dom.read('resize', (kernel) => kernel.set_viewport(width, height, pixelRatio));
+      dom.bumpLayoutMutationEpoch();
     },
     elementFromPoint(x: number, y: number): Element | null {
       const id = dom.read('elementFromPoint', (kernel) => kernel.hit(x, y));
@@ -428,10 +544,18 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
     getComputedStyle(element: Element): Pick<CSSStyleDeclaration, 'getPropertyValue'> {
       const node = element as unknown as { readonly realm: BlitzDocument; readonly coreId: bigint };
       if (node.realm !== dom) throw new TypeError('Element belongs to a different UI document');
-      return {
-        getPropertyValue: (property) =>
-          dom.read('getComputedStyle', (kernel) => kernel.computed_style(node.coreId, property)),
-      };
+      const getPropertyValue = (property: string) =>
+        dom.read('getComputedStyle', (kernel) => kernel.computed_style(node.coreId, property));
+      return new Proxy(
+        { getPropertyValue },
+        {
+          get(target, name) {
+            if (name === 'getPropertyValue') return target.getPropertyValue;
+            if (typeof name !== 'string') return undefined;
+            return getPropertyValue(name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`));
+          },
+        },
+      );
     },
     dispose,
   };

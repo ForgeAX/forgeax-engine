@@ -1,12 +1,8 @@
-import { normalize as unit3 } from '../geom';
-
-export { unit3 };
-
-// Plain indexed triangle mesh used by the field stages, with the half-edge topology they need.
-// Half-edge h = 3 t + k runs from triangles[3t+k] to triangles[3t+(k+1)%3].
+// Plain indexed triangle mesh contract shared by the quad-meshing stages, plus half-edge helpers
+// used by quad-field visual examples.
 
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { atan2, cos } from '../dmath';
+import { cos } from '../dmath';
 import {
   degenerateGeometry,
   failedPrecondition,
@@ -14,9 +10,13 @@ import {
   type ModelingError,
   modelingError,
 } from '../errors';
-import { cross as cross3, dot as dot3, length as norm3, sub as sub3 } from '../geom';
-
-export { cross3, dot3, norm3, sub3 };
+import {
+  cross as cross3,
+  dot as dot3,
+  length as norm3,
+  sub as sub3,
+  normalize as unit3,
+} from '../geom';
 
 export interface TriMesh {
   /** x, y, z per vertex. */
@@ -52,15 +52,11 @@ export function vec(values: Float64Array, i: number): Vec3 {
   return [values[o] as number, values[o + 1] as number, values[o + 2] as number];
 }
 
-export function corner(mesh: TriMesh, h: number): number {
-  return mesh.triangles[h] as number;
-}
-
-export function nextHalfedge(h: number): number {
+function nextHalfedge(h: number): number {
   return h % 3 === 2 ? h - 2 : h + 1;
 }
 
-export function prevHalfedge(h: number): number {
+function prevHalfedge(h: number): number {
   return h % 3 === 0 ? h + 2 : h - 1;
 }
 
@@ -189,8 +185,6 @@ export function triTopology(mesh: TriMesh): Result<TriTopology, ModelingError> {
   });
 }
 
-// Distance from the origin, not the centroid: coordinates far from the origin relative to the mesh
-// size lose the relative precision the angle and area computations rely on.
 function rangeIssue(mesh: TriMesh, diag: number): ModelingError | null {
   const n = mesh.positions.length / 3;
   for (let v = 0; v < n; v++)
@@ -206,8 +200,14 @@ function rangeIssue(mesh: TriMesh, diag: number): ModelingError | null {
   return null;
 }
 
-/** Unit normal of each triangle, 3 numbers per triangle. */
-export function faceNormals(mesh: TriMesh): Float64Array {
+function triangleCross(mesh: TriMesh, t: number): Vec3 {
+  const a = vec(mesh.positions, mesh.triangles[3 * t] as number);
+  const b = vec(mesh.positions, mesh.triangles[3 * t + 1] as number);
+  const c = vec(mesh.positions, mesh.triangles[3 * t + 2] as number);
+  return cross3(sub3(b, a), sub3(c, a));
+}
+
+function faceNormals(mesh: TriMesh): Float64Array {
   const faceCount = mesh.triangles.length / 3;
   const normals = new Float64Array(3 * faceCount);
   for (let t = 0; t < faceCount; t++) {
@@ -217,39 +217,11 @@ export function faceNormals(mesh: TriMesh): Float64Array {
   return normals;
 }
 
-export function triangleCross(mesh: TriMesh, t: number): Vec3 {
-  const a = vec(mesh.positions, mesh.triangles[3 * t] as number);
-  const b = vec(mesh.positions, mesh.triangles[3 * t + 1] as number);
-  const c = vec(mesh.positions, mesh.triangles[3 * t + 2] as number);
-  return cross3(sub3(b, a), sub3(c, a));
-}
-
 export function faceAreas(mesh: TriMesh): Float64Array {
   const faceCount = mesh.triangles.length / 3;
   const areas = new Float64Array(faceCount);
   for (let t = 0; t < faceCount; t++) areas[t] = norm3(triangleCross(mesh, t)) / 2;
   return areas;
-}
-
-/** Interior angle of the triangle at the tail of half-edge h. */
-export function cornerAngle(mesh: TriMesh, h: number): number {
-  const p = vec(mesh.positions, corner(mesh, h));
-  const a = sub3(vec(mesh.positions, headOf(mesh, h)), p);
-  const b = sub3(vec(mesh.positions, corner(mesh, prevHalfedge(h))), p);
-  return atan2(norm3(cross3(a, b)), dot3(a, b));
-}
-
-/** Angle defect 2 pi - sum of corner angles at each interior vertex; boundary vertices get 0. */
-export function angleDefects(mesh: TriMesh, topo: TriTopology): Float64Array {
-  const defects = new Float64Array(topo.vertexCount);
-  for (let v = 0; v < topo.vertexCount; v++) {
-    if (topo.boundary[v] === 1 || topo.ringStart[v] === topo.ringStart[v + 1]) continue;
-    let sum = 0;
-    for (let i = topo.ringStart[v] as number; i < (topo.ringStart[v + 1] as number); i++)
-      sum += cornerAngle(mesh, topo.ring[i] as number);
-    defects[v] = 2 * Math.PI - sum;
-  }
-  return defects;
 }
 
 export interface FeatureOptions {
@@ -293,7 +265,6 @@ export function featureEdges(
       lookup.set((mesh.triangles[h] as number) * topo.vertexCount + headOf(mesh, h), h);
     const id = (v: number) => Number.isInteger(v) && v >= 0 && v < topo.vertexCount;
     for (const [a, b] of options.edges) {
-      // Out-of-range ids would alias another edge's a * V + b key.
       const h =
         !id(a) || !id(b)
           ? undefined

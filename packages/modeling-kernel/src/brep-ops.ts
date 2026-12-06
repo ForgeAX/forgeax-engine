@@ -1,27 +1,30 @@
-import {
-  ensureModelingKernelWasm,
-  getModelingKernelWasm,
-  type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
+import type { ModelingKernelWasmExports } from '@forgeax/modeling-kernel-wasm';
 import {
   decodeFxbr,
-  encodeFxbr,
   type RustBrepCurve,
   type RustBrepDomainOutcome,
-  type RustBrepErrorPayload,
   type RustBrepFrame,
   type RustBrepP2,
   type RustBrepP3,
   type RustBrepShape,
   type RustBrepSurface,
   rustBrepAttachHandle,
-  rustBrepGetCachedHandle,
 } from './brep';
+import { decodeShapeEnvelope, ensureShapeHandle, readLastBlobDomainError } from './brep-ffi';
+import { RustEditMesh } from './edit-mesh';
+import {
+  BinReader,
+  BinWriter,
+  domainBlobResult,
+  readLastBlobBytes,
+  requireWasm,
+  stageBytes,
+  textDecoder,
+  textEncoder,
+} from './ffi-codec';
 import type { RustNurbsCurve, RustNurbsSurface } from './nurbs';
+import type { RustFxemNames } from './query-export';
 import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
-
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
 
 // ---- Wire Constants (matched with packages/modeling-kernel-wasm/src/brep_ops.rs) ----
 
@@ -65,9 +68,6 @@ const SOLID_OP_TUB = 3;
 const SOLID_OP_LOFT = 4;
 const SOLID_OP_SWEEP = 5;
 const SOLID_OP_REVOLVE_PROFILE = 6;
-const SOLID_OP_RAIL_SHELL = 7;
-const SOLID_OP_RING_TRIM_CURVE = 8;
-const SOLID_OP_FIT_RING_U_CURVE = 9;
 
 const LOFT_FLAG_TOL = 1 << 0;
 const LOFT_FLAG_MAX_TOL = 1 << 1;
@@ -92,15 +92,6 @@ const REVOLVE_PROF_FLAG_FRAME = 1 << 2;
 const REVOLVE_PROF_FLAG_LABEL = 1 << 3;
 const REVOLVE_PROF_FLAG_ROLE = 1 << 4;
 const REVOLVE_PROF_FLAG_ANGLE = 1 << 5;
-
-const RAIL_FLAG_TOL = 1 << 0;
-const RAIL_FLAG_MAX_TOL = 1 << 1;
-const RAIL_FLAG_ROLE = 1 << 2;
-const RAIL_FLAG_CLOSED = 1 << 3;
-
-const TRIMMED_FLAG_CHORD = 1 << 0;
-const TRIMMED_FLAG_MIN_ANGLE = 1 << 1;
-const TRIMMED_FLAG_SPACING = 1 << 2;
 
 const TESS_FLAG_ANGLE = 1 << 0;
 const TESS_FLAG_CHORD = 1 << 1;
@@ -276,64 +267,6 @@ export interface RustBrepRevolveProfileOptions extends RustBrepCommonTolLabel {
   readonly role?: string;
 }
 
-export interface RustBrepRailShellOptions {
-  readonly size: number;
-  readonly tol?: number;
-  readonly maxTol?: number;
-  readonly stationProfiles: readonly (readonly (readonly RustBrepP3[])[])[];
-  readonly startFrame: RustBrepFrame;
-  readonly endFrame: RustBrepFrame;
-  readonly stationParams: readonly number[];
-  readonly pathDegree: number;
-  readonly closed: boolean;
-  readonly label: string;
-  readonly role?: string;
-}
-
-export type RustBrepCdtFailure =
-  | 'duplicate-point'
-  | 'point-outside'
-  | 'point-on-constraint'
-  | 'vertex-on-segment'
-  | 'segments-cross'
-  | 'recovery-limit'
-  | 'point-cap';
-
-export interface RustBrepCdtError {
-  readonly reason: RustBrepCdtFailure;
-  readonly at: number;
-}
-
-export type RustBrepCdtOutcome =
-  | { readonly ok: true; readonly value: readonly (readonly [number, number, number])[] }
-  | { readonly ok: false; readonly error: RustBrepCdtError };
-
-export interface RustBrepTrimRing {
-  readonly uv: readonly RustBrepP2[];
-  readonly ids: readonly number[];
-}
-
-export interface RustBrepTrimmedOptions {
-  readonly angle: number;
-  readonly chord?: number;
-  readonly maxPoints: number;
-  readonly minAngle?: number;
-  readonly spacing?: number;
-}
-
-export interface RustBrepTrimmedTriangulation {
-  readonly interior: readonly RustBrepP2[];
-  readonly triangles: readonly (readonly [number, number, number])[];
-}
-
-export type RustBrepTrimmedFailure =
-  | { readonly reason: RustBrepCdtFailure; readonly point: number }
-  | { readonly reason: 'non-finite-metric' | 'empty-region' };
-
-export type RustBrepTrimmedOutcome =
-  | { readonly ok: true; readonly value: RustBrepTrimmedTriangulation }
-  | { readonly ok: false; readonly error: RustBrepTrimmedFailure };
-
 export interface RustBrepUvOptions {
   readonly zones?: Readonly<Record<string, readonly [number, number]>>;
   readonly gutter?: number;
@@ -348,6 +281,13 @@ export interface RustBrepTessellateOptions {
 
 export interface RustBrepTessellateSampledResult {
   readonly fxem: Uint8Array;
+  readonly samples: ReadonlyMap<number, readonly number[]>;
+  readonly owner: readonly number[];
+}
+
+export interface RustBrepTessellateMeshResult {
+  readonly mesh: RustEditMesh;
+  readonly names: RustFxemNames;
   readonly samples: ReadonlyMap<number, readonly number[]>;
   readonly owner: readonly number[];
 }
@@ -395,75 +335,6 @@ export interface RustBrepColliderFitReport {
 
 // ---- Low-Level WASM Staging & Binary Writer / Reader ------------------------
 
-function align8(n: number): number {
-  return (n + 7) & ~7;
-}
-
-function requireBrepOpsWasm(): KernelResult<ModelingKernelWasmExports> {
-  try {
-    ensureModelingKernelWasm();
-  } catch (cause) {
-    return err(new KernelError('kernel-capability-unavailable', 'backend', String(cause)));
-  }
-  const wasm = getModelingKernelWasm();
-  if (wasm === undefined) {
-    return err(
-      new KernelError(
-        'kernel-capability-unavailable',
-        'backend',
-        'Rust WASM modeling kernel is not initialized; call initModelingKernelWasmSync() first',
-      ),
-    );
-  }
-  return ok(wasm);
-}
-
-function stageBytes(wasm: ModelingKernelWasmExports, data: Uint8Array): number {
-  if (data.byteLength === 0) return 0;
-  const ptr = align8(wasm.mk_scratch_ensure(data.byteLength + 8));
-  new Uint8Array(wasm.memory.buffer, ptr, data.byteLength).set(data);
-  return ptr;
-}
-
-function readLastBlobBytes(wasm: ModelingKernelWasmExports): Uint8Array {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  return new Uint8Array(wasm.memory.buffer, ptr, len).slice();
-}
-
-function readLastBlobDomainError(wasm: ModelingKernelWasmExports): RustBrepErrorPayload {
-  return JSON.parse(textDecoder.decode(readLastBlobBytes(wasm))) as RustBrepErrorPayload;
-}
-
-function readU64Le(bytes: Uint8Array, offset = 0): bigint {
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  return dv.getBigUint64(offset, true);
-}
-
-function ensureShapeHandle(
-  wasm: ModelingKernelWasmExports,
-  shape: RustBrepShape,
-): KernelResult<bigint> {
-  const cached = rustBrepGetCachedHandle(shape);
-  if (cached !== undefined) return ok(cached);
-  const fxbr = encodeFxbr(shape);
-  const ptr = stageBytes(wasm, fxbr);
-  const status = wasm.mk_brep_import_fxbr_unchecked(ptr, fxbr.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  const handle = readU64Le(readLastBlobBytes(wasm));
-  rustBrepAttachHandle(shape, handle);
-  return ok(handle);
-}
-
-function decodeShapeEnvelope(blob: Uint8Array): RustBrepShape {
-  const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
-  const handle = dv.getBigUint64(0, true);
-  const fxbrLen = dv.getUint32(8, true);
-  const shape = decodeFxbr(blob.subarray(16, 16 + fxbrLen));
-  rustBrepAttachHandle(shape, handle);
-  return shape;
-}
-
 function decodeShapeListEnvelope(blob: Uint8Array): readonly RustBrepShape[] {
   const r = new BinReader(blob);
   const count = r.u32();
@@ -482,181 +353,14 @@ function decodeShapeListEnvelope(blob: Uint8Array): readonly RustBrepShape[] {
   return shapes;
 }
 
-class BinWriter {
-  private buf: Uint8Array;
-  private dv: DataView;
-  private pos = 0;
-
-  constructor(initialCapacity = 256) {
-    this.buf = new Uint8Array(initialCapacity);
-    this.dv = new DataView(this.buf.buffer);
-  }
-
-  private ensure(extra: number): void {
-    const needed = this.pos + extra;
-    if (needed <= this.buf.byteLength) return;
-    let next = this.buf.byteLength;
-    while (next < needed) next *= 2;
-    const grown = new Uint8Array(next);
-    grown.set(this.buf.subarray(0, this.pos));
-    this.buf = grown;
-    this.dv = new DataView(this.buf.buffer);
-  }
-
-  u8(v: number): void {
-    this.ensure(1);
-    this.buf[this.pos] = v & 0xff;
-    this.pos += 1;
-  }
-
-  u16(v: number): void {
-    this.ensure(2);
-    this.dv.setUint16(this.pos, v >>> 0, true);
-    this.pos += 2;
-  }
-
-  u32(v: number): void {
-    this.ensure(4);
-    this.dv.setUint32(this.pos, v >>> 0, true);
-    this.pos += 4;
-  }
-
-  i32(v: number): void {
-    this.ensure(4);
-    this.dv.setInt32(this.pos, v | 0, true);
-    this.pos += 4;
-  }
-
-  u64(v: bigint): void {
-    this.ensure(8);
-    this.dv.setBigUint64(this.pos, v, true);
-    this.pos += 8;
-  }
-
-  f64(v: number): void {
-    this.ensure(8);
-    this.dv.setFloat64(this.pos, v, true);
-    this.pos += 8;
-  }
-
-  p2(p: RustBrepP2): void {
-    this.f64(p[0]);
-    this.f64(p[1]);
-  }
-
-  p3(p: RustBrepP3): void {
-    this.f64(p[0]);
-    this.f64(p[1]);
-    this.f64(p[2]);
-  }
-
-  frame(f: RustBrepFrame): void {
-    this.p3(f.o);
-    this.p3(f.x);
-    this.p3(f.y);
-    this.p3(f.z);
-  }
-
-  bytes(data: Uint8Array): void {
-    this.ensure(data.byteLength);
-    this.buf.set(data, this.pos);
-    this.pos += data.byteLength;
-  }
-
-  pad8(): void {
-    const rem = this.pos & 7;
-    if (rem === 0) return;
-    const pad = 8 - rem;
-    this.ensure(pad);
-    this.buf.fill(0, this.pos, this.pos + pad);
-    this.pos += pad;
-  }
-
-  finish(): Uint8Array {
-    return this.buf.slice(0, this.pos);
-  }
-}
-
-class BinReader {
-  private readonly bytes: Uint8Array;
-  private readonly dv: DataView;
-  private pos = 0;
-
-  constructor(bytes: Uint8Array, offset = 0) {
-    this.bytes = bytes;
-    this.dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    this.pos = offset;
-  }
-
-  u8(): number {
-    const v = this.dv.getUint8(this.pos);
-    this.pos += 1;
-    return v;
-  }
-
-  u32(): number {
-    const v = this.dv.getUint32(this.pos, true);
-    this.pos += 4;
-    return v;
-  }
-
-  i32(): number {
-    const v = this.dv.getInt32(this.pos, true);
-    this.pos += 4;
-    return v;
-  }
-
-  u64(): bigint {
-    const v = this.dv.getBigUint64(this.pos, true);
-    this.pos += 8;
-    return v;
-  }
-
-  f64(): number {
-    const v = this.dv.getFloat64(this.pos, true);
-    this.pos += 8;
-    return v;
-  }
-
-  p2(): RustBrepP2 {
-    return [this.f64(), this.f64()];
-  }
-
-  p3(): [number, number, number] {
-    return [this.f64(), this.f64(), this.f64()];
-  }
-
-  frame(): RustBrepFrame {
-    return { o: this.p3(), x: this.p3(), y: this.p3(), z: this.p3() };
-  }
-
-  slice(len: number): Uint8Array {
-    const sub = this.bytes.subarray(this.pos, this.pos + len);
-    this.pos += len;
-    return sub;
-  }
-
-  skip(n: number): void {
-    this.pos += n;
-  }
-
-  skipPad8(): void {
-    const rem = this.pos & 7;
-    if (rem !== 0) this.pos += 8 - rem;
-  }
-}
-
 function invokeOp<T>(
   invoke: (wasm: ModelingKernelWasmExports) => number,
   decode: (blob: Uint8Array) => T,
 ): KernelResult<RustBrepDomainOutcome<T>> {
-  const loaded = requireBrepOpsWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   const status = invoke(wasm);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  return ok({ ok: true, value: decode(readLastBlobBytes(wasm)) });
+  return domainBlobResult(wasm, status, decode, readLastBlobDomainError);
 }
 
 function invokeWithShape<T>(
@@ -664,15 +368,12 @@ function invokeWithShape<T>(
   invoke: (wasm: ModelingKernelWasmExports, handle: bigint) => number,
   decode: (blob: Uint8Array) => T,
 ): KernelResult<RustBrepDomainOutcome<T>> {
-  const loaded = requireBrepOpsWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   const h = ensureShapeHandle(wasm, shape);
-  if (!h.ok) return h;
-  const status = invoke(wasm, h.value);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  return ok({ ok: true, value: decode(readLastBlobBytes(wasm)) });
+  if (h instanceof KernelError) return err(h);
+  const status = invoke(wasm, h);
+  return domainBlobResult(wasm, status, decode, readLastBlobDomainError);
 }
 
 // ---- Shared Geometry Record Codecs ------------------------------------------
@@ -702,14 +403,6 @@ function readNurbsCurveBody(
   const knots: number[] = new Array(knotCount);
   for (let i = 0; i < knotCount; i++) knots[i] = r.f64();
   return weights !== undefined ? { degree, points, weights, knots } : { degree, points, knots };
-}
-
-function readStandaloneNurbsCurve(r: BinReader): RustNurbsCurve {
-  const degree = r.u32();
-  const hasWeights = r.u32() !== 0;
-  const pointCount = r.u32();
-  const knotCount = r.u32();
-  return readNurbsCurveBody(r, degree, hasWeights, pointCount, knotCount);
 }
 
 function writeCurveRecord(w: BinWriter, curve: RustBrepCurve): void {
@@ -936,17 +629,14 @@ export function rustBrepBooleanSolids(
   b: RustBrepShape,
   op: RustBrepBooleanOp,
 ): KernelResult<RustBrepDomainOutcome<RustBrepShape>> {
-  const loaded = requireBrepOpsWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   const ha = ensureShapeHandle(wasm, a);
-  if (!ha.ok) return ha;
+  if (ha instanceof KernelError) return err(ha);
   const hb = ensureShapeHandle(wasm, b);
-  if (!hb.ok) return hb;
-  const status = wasm.mk_brep_op_boolean(ha.value, hb.value, booleanOpTag(op));
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  return ok({ ok: true, value: decodeShapeEnvelope(readLastBlobBytes(wasm)) });
+  if (hb instanceof KernelError) return err(hb);
+  const status = wasm.mk_brep_op_boolean(ha, hb, booleanOpTag(op));
+  return domainBlobResult(wasm, status, decodeShapeEnvelope, readLastBlobDomainError);
 }
 
 /** Exact rectangular housing with unioned cylindrical boss and subtracted through-bore. */
@@ -1043,29 +733,26 @@ export function rustBrepApplyPattern(
   tools: readonly RustBrepShape[],
   op: RustBrepBooleanOp,
 ): KernelResult<RustBrepDomainOutcome<RustBrepShape>> {
-  const loaded = requireBrepOpsWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   const hBase = ensureShapeHandle(wasm, base);
-  if (!hBase.ok) return hBase;
+  if (hBase instanceof KernelError) return err(hBase);
   const w = new BinWriter(8 + tools.length * 8);
   w.u32(booleanOpTag(op));
   w.u32(tools.length);
   for (let i = 0; i < tools.length; i++) {
     const ht = ensureShapeHandle(wasm, tools[i] as RustBrepShape);
-    if (!ht.ok) return ht;
-    w.u64(ht.value);
+    if (ht instanceof KernelError) return err(ht);
+    w.u64(ht);
   }
   const payload = w.finish();
   const status = wasm.mk_brep_op_pattern(
     PATTERN_OP_APPLY,
-    hBase.value,
+    hBase,
     stageBytes(wasm, payload),
     payload.byteLength,
   );
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  return ok({ ok: true, value: decodeShapeEnvelope(readLastBlobBytes(wasm)) });
+  return domainBlobResult(wasm, status, decodeShapeEnvelope, readLastBlobDomainError);
 }
 
 // ---- 2. Filleted Builders, Edge Blends & Surface Offset ---------------------
@@ -1575,201 +1262,6 @@ export function rustBrepRevolveProfile(
   return runSolidFeatureShape(SOLID_OP_REVOLVE_PROFILE, w.finish());
 }
 
-function encodeRailShellFlags(options: RustBrepRailShellOptions): number {
-  let flags = 0;
-  if (options.tol !== undefined) flags |= RAIL_FLAG_TOL;
-  if (options.maxTol !== undefined) flags |= RAIL_FLAG_MAX_TOL;
-  if (options.role !== undefined) flags |= RAIL_FLAG_ROLE;
-  if (options.closed) flags |= RAIL_FLAG_CLOSED;
-  return flags;
-}
-
-function writeRailStationRings(w: BinWriter, rings: readonly (readonly RustBrepP3[])[]): void {
-  for (let ri = 0; ri < rings.length; ri++) {
-    const ring = rings[ri] as readonly RustBrepP3[];
-    w.u32(ring.length);
-    w.u32(0);
-    for (let pi = 0; pi < ring.length; pi++) w.p3(ring[pi] as RustBrepP3);
-  }
-}
-
-/** Assemble a rail-shell solid from station polygon rings, rail parameters, and end frames. */
-export function rustBrepBuildRailShell(
-  options: RustBrepRailShellOptions,
-): KernelResult<RustBrepDomainOutcome<RustBrepShape>> {
-  const labelBytes = textEncoder.encode(options.label);
-  const roleBytes =
-    options.role !== undefined ? textEncoder.encode(options.role) : new Uint8Array(0);
-  const stationCount = options.stationProfiles.length;
-  const ringCount = options.stationProfiles[0]?.length ?? 0;
-  const w = new BinWriter(384 + stationCount * 128);
-  w.u32(encodeRailShellFlags(options));
-  w.u32(options.pathDegree);
-  w.u32(stationCount);
-  w.u32(ringCount);
-  w.u32(labelBytes.byteLength);
-  w.u32(roleBytes.byteLength);
-  w.f64(options.size);
-  w.f64(options.tol ?? 0);
-  w.f64(options.maxTol ?? 0);
-  w.frame(options.startFrame);
-  w.frame(options.endFrame);
-  w.bytes(labelBytes);
-  w.bytes(roleBytes);
-  w.pad8();
-  for (let i = 0; i < stationCount; i++) w.f64(options.stationParams[i] as number);
-  for (let s = 0; s < stationCount; s++) {
-    writeRailStationRings(w, options.stationProfiles[s] as readonly (readonly RustBrepP3[])[]);
-  }
-  return runSolidFeatureShape(SOLID_OP_RAIL_SHELL, w.finish());
-}
-
-/** Build the Chebyshev-Lobatto spline ring trim curve `[u(theta), v, 0]` for a revolved NURBS face. */
-export function rustBrepRingTrimCurve(
-  radius: number,
-  tol: number,
-  v: number,
-): KernelResult<RustBrepDomainOutcome<RustNurbsCurve>> {
-  const w = new BinWriter(24);
-  w.f64(radius);
-  w.f64(tol);
-  w.f64(v);
-  const payload = w.finish();
-  return invokeOp(
-    (wasm) =>
-      wasm.mk_brep_op_solid_feature(
-        SOLID_OP_RING_TRIM_CURVE,
-        stageBytes(wasm, payload),
-        payload.byteLength,
-      ),
-    (blob) => readStandaloneNurbsCurve(new BinReader(blob)),
-  );
-}
-
-/** Collocation fit of `theta -> u` over `[0, 2*pi]` for `subdivisions` sub-intervals per quarter. */
-export function rustBrepFitRingUCurve(
-  subdivisions: number,
-): KernelResult<RustNurbsCurve | undefined> {
-  const loaded = requireBrepOpsWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const w = new BinWriter(8);
-  w.u32(subdivisions);
-  w.u32(0);
-  const payload = w.finish();
-  const status = wasm.mk_brep_op_solid_feature(
-    SOLID_OP_FIT_RING_U_CURVE,
-    stageBytes(wasm, payload),
-    payload.byteLength,
-  );
-  if (status < 0) return err(readKernelError(wasm));
-  const r = new BinReader(readLastBlobBytes(wasm));
-  const present = r.u32();
-  r.skip(4);
-  if (present === 0) return ok(undefined);
-  return ok(readStandaloneNurbsCurve(r));
-}
-
-// ---- 4. CDT, Trimmed Triangulation, Tessellation & Collider Fit -------------
-
-function decodeTriangles(r: BinReader, count: number): [number, number, number][] {
-  const tris: [number, number, number][] = new Array(count);
-  for (let i = 0; i < count; i++) {
-    tris[i] = [r.u32(), r.u32(), r.u32()];
-  }
-  return tris;
-}
-
-/** Build the Constrained Delaunay Triangulation of closed 2D vertex rings. */
-export function rustBrepTriangulateRings(
-  points: readonly RustBrepP2[],
-  rings: readonly (readonly number[])[],
-): KernelResult<RustBrepCdtOutcome> {
-  const loaded = requireBrepOpsWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const w = new BinWriter(16 + points.length * 16 + rings.length * 32);
-  w.u32(points.length);
-  w.u32(rings.length);
-  for (let i = 0; i < points.length; i++) w.p2(points[i] as RustBrepP2);
-  for (let ri = 0; ri < rings.length; ri++) {
-    const ring = rings[ri] as readonly number[];
-    w.u32(ring.length);
-    for (let j = 0; j < ring.length; j++) w.u32(ring[j] as number);
-  }
-  const payload = w.finish();
-  const status = wasm.mk_brep_op_cdt(stageBytes(wasm, payload), payload.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) {
-    const parsed = readLastBlobDomainError(wasm);
-    const detail = parsed.detail as { readonly reason: RustBrepCdtFailure; readonly at: number };
-    return ok({ ok: false, error: { reason: detail.reason, at: detail.at } });
-  }
-  const r = new BinReader(readLastBlobBytes(wasm));
-  const triCount = r.u32();
-  r.skip(4);
-  return ok({ ok: true, value: decodeTriangles(r, triCount) });
-}
-
-function encodeTrimmedFlags(options: RustBrepTrimmedOptions): number {
-  let flags = 0;
-  if (options.chord !== undefined) flags |= TRIMMED_FLAG_CHORD;
-  if (options.minAngle !== undefined) flags |= TRIMMED_FLAG_MIN_ANGLE;
-  if (options.spacing !== undefined) flags |= TRIMMED_FLAG_SPACING;
-  return flags;
-}
-
-function writeTrimRing(w: BinWriter, ring: RustBrepTrimRing): void {
-  w.u32(ring.uv.length);
-  w.u32(ring.ids.length);
-  for (let i = 0; i < ring.uv.length; i++) w.p2(ring.uv[i] as RustBrepP2);
-  for (let i = 0; i < ring.ids.length; i++) w.i32(ring.ids[i] as number);
-  w.pad8();
-}
-
-function decodeTrimmedFailure(payload: RustBrepErrorPayload): RustBrepTrimmedFailure {
-  const detail = payload.detail as { readonly reason: string; readonly point?: number };
-  if (detail.reason === 'non-finite-metric' || detail.reason === 'empty-region') {
-    return { reason: detail.reason };
-  }
-  return { reason: detail.reason as RustBrepCdtFailure, point: detail.point ?? 0 };
-}
-
-/** Anisotropic metric CDT refinement of a trimmed curved face. */
-export function rustBrepTriangulateTrimmed(
-  surface: RustBrepSurface,
-  rings: readonly RustBrepTrimRing[],
-  options: RustBrepTrimmedOptions,
-): KernelResult<RustBrepTrimmedOutcome> {
-  const loaded = requireBrepOpsWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const w = new BinWriter(256 + rings.length * 128);
-  w.u32(encodeTrimmedFlags(options));
-  w.u32(options.maxPoints);
-  w.u32(rings.length);
-  w.u32(0);
-  w.f64(options.angle);
-  w.f64(options.chord ?? 0);
-  w.f64(options.minAngle ?? 0);
-  w.f64(options.spacing ?? 0);
-  writeSurfaceRecord(w, surface);
-  for (let i = 0; i < rings.length; i++) writeTrimRing(w, rings[i] as RustBrepTrimRing);
-  const payload = w.finish();
-  const status = wasm.mk_brep_op_triangulate_trimmed(stageBytes(wasm, payload), payload.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) {
-    return ok({ ok: false, error: decodeTrimmedFailure(readLastBlobDomainError(wasm)) });
-  }
-  const r = new BinReader(readLastBlobBytes(wasm));
-  const interiorLen = r.u32();
-  const triLen = r.u32();
-  const interior: RustBrepP2[] = new Array(interiorLen);
-  for (let i = 0; i < interiorLen; i++) interior[i] = r.p2();
-  const triangles = decodeTriangles(r, triLen);
-  return ok({ ok: true, value: { interior, triangles } });
-}
-
 function encodeTessellateFlags(options: RustBrepTessellateOptions): number {
   let flags = 0;
   if (options.angle !== undefined) flags |= TESS_FLAG_ANGLE;
@@ -1851,6 +1343,50 @@ export function rustBrepTessellateSampledFxem(
     (wasm, h) => wasm.mk_brep_op_tessellate(h, 1, stageBytes(wasm, payload), payload.byteLength),
     decodeSampledTessellate,
   );
+}
+
+interface TessellateToMeshMetaJson {
+  readonly samples: readonly (readonly [number, readonly number[]])[];
+  readonly owner: readonly number[];
+  readonly names: RustFxemNames;
+}
+
+function decodeTessellateToMesh(
+  wasm: ModelingKernelWasmExports,
+  blob: Uint8Array,
+): RustBrepTessellateMeshResult {
+  const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+  const meshHandle = dv.getBigUint64(0, true);
+  const jsonLen = dv.getUint32(8, true);
+  const meta = JSON.parse(
+    textDecoder.decode(blob.subarray(12, 12 + jsonLen)),
+  ) as TessellateToMeshMetaJson;
+  const mesh = new RustEditMesh(wasm, meshHandle);
+  const samples = new Map<number, readonly number[]>(meta.samples);
+  return { mesh, names: meta.names, samples, owner: meta.owner };
+}
+
+/**
+ * Tessellate a retained B-Rep shape directly into a retained `RustEditMesh` handle without
+ * FXEM encoding/decoding, returning the handle, name tables, edge samples, and face owners.
+ */
+export function rustBrepTessellateToMesh(
+  shape: RustBrepShape,
+  options?: RustBrepTessellateOptions,
+): KernelResult<RustBrepDomainOutcome<RustBrepTessellateMeshResult>> {
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
+  const shapeHandle = ensureShapeHandle(wasm, shape);
+  if (shapeHandle instanceof KernelError) return err(shapeHandle);
+  const payload = encodeTessellatePayload(options);
+  const status = wasm.mk_brep_tessellate_to_mesh(
+    shapeHandle,
+    stageBytes(wasm, payload),
+    payload.byteLength,
+  );
+  if (status < 0) return err(readKernelError(wasm));
+  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
+  return ok({ ok: true, value: decodeTessellateToMesh(wasm, readLastBlobBytes(wasm)) });
 }
 
 function readColliderCandidate(r: BinReader): RustBrepColliderCandidate {

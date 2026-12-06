@@ -121,7 +121,7 @@ const mockCanvas = {
   removeEventListener() {},
 };
 
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { World } = await import('@forgeax/engine-ecs');
 const { GlyphText } = await import('@forgeax/engine-render/authoring');
 const { BLOOM_ENABLED, Camera, DirectionalLight, MeshFilter, MeshRenderer, perspective, TONEMAP_REINHARD_EXTENDED } = await import('@forgeax/engine-render');
@@ -144,7 +144,7 @@ const MANIFEST_URL = URL.createObjectURL(
 );
 process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
 
-const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+const constructed = await createKernelCompatRenderer(mockCanvas, { bundler: { shaderManifestUrl: MANIFEST_URL } });
 if (!constructed.ok) throw constructed.error;
 const { renderer, assets } = constructed.value;
 globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;

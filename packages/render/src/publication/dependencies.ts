@@ -133,15 +133,24 @@ export function forEachLightAsset(
   roster: ExtractedFrame['lights'],
   add: (handle: number | undefined) => void,
 ): void {
+  add(roster.directional?.lightFunction?.materialHandle);
+  for (const light of roster.additionalDirectional ?? []) {
+    add(light.lightFunction?.materialHandle);
+  }
   for (const light of roster.spot) {
     add(light.iesProfileHandle);
     add(light.cookieHandle);
     add(light.projectorHandle);
+    add(light.lightFunction?.materialHandle);
   }
-  for (const light of roster.point) add(light.iesProfileHandle);
+  for (const light of roster.point) {
+    add(light.iesProfileHandle);
+    add(light.lightFunction?.materialHandle);
+  }
   for (const light of roster.rect) {
     add(light.iesProfileHandle);
     add(light.sourceTextureHandle);
+    add(light.lightFunction?.materialHandle);
   }
 }
 

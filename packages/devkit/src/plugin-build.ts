@@ -20,6 +20,7 @@ export { withBuildGpuDevice } from './node-gpu.js';
 import type { CreateAppOptions, ExecutionWorkersOptions } from '@forgeax/engine-app';
 import type { ImporterRegistry } from '@forgeax/engine-import';
 import type { NativeCookerRegistry } from '@forgeax/engine-pack/native-cooker';
+import type { NativePresentMode } from '@forgeax/engine-rhi-wgpu-native';
 import type { LoadProgressLabelInput } from '@forgeax/engine-types';
 import type { StartupUiOptions } from './host/startup-ui.js';
 
@@ -55,6 +56,17 @@ export type DevKitAppOptions = Pick<
   readonly wechat?: {
     /** Fixed scene short-axis budget; default 720, 0 selects native resolution. UI stays native. */
     readonly maxRenderShortSide?: number;
+  };
+  /** Native Desktop Host window defaults, independent of browser/WeChat targets. */
+  readonly desktop?: {
+    /** Initial physical window width in pixels; defaults to 1280. */
+    readonly width?: number;
+    /** Initial physical window height in pixels; defaults to 720. */
+    readonly height?: number;
+    /** Start in borderless fullscreen on the active monitor; defaults to false. */
+    readonly fullscreen?: boolean;
+    /** Optional native surface present mode (e.g. 'auto-no-vsync' or 'fifo'). */
+    readonly presentMode?: NativePresentMode;
   };
   /**
    * Default sealed publications in flight between simulation, preparation and

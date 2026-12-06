@@ -221,13 +221,14 @@ async function readback(device, texture) {
   return { data, bytesPerRow };
 }
 
-async function capturePhase(scene, diagnostics, device, texture) {
+async function capturePhase(scene, renderer, device, texture) {
   const frame = await readback(device, texture);
+  const inspection = renderer.inspect();
   return {
     frame,
     scene: scene.evidence(),
-    explicitlyHidden: diagnostics.visibilityStats.explicitlyHidden,
-    shadowPasses: diagnostics.perFramePassNames.filter((name) => name.includes('shadow')),
+    explicitlyHidden: inspection.visibilityStats?.explicitlyHidden ?? 0,
+    shadowPasses: inspection.perFramePassNames.filter((name) => name.includes('shadow')),
   };
 }
 
@@ -254,21 +255,14 @@ export async function runVisibilityDawnSmoke({ frames = 60 } = {}) {
     import('@forgeax/engine-scene'),
     import('@forgeax/engine-assets-runtime'),
   ]);
-  const { buildEngineShaderTemplateManifest } = await import('@forgeax/engine-vite-plugin-shader');
-  const engineManifest = await buildEngineShaderTemplateManifest();
-  const manifestUrl = URL.createObjectURL(new Blob([JSON.stringify(engineManifest)], { type: 'application/json' }));
-  process.once('exit', () => URL.revokeObjectURL(manifestUrl));
-  const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
-  const created = await constructRuntimeRendererHost(canvas, {}, { shaderManifestUrl: manifestUrl });
+  const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
+  const created = await createKernelCompatRenderer(canvas);
   if (!created.ok) throw new Error(JSON.stringify(describeStructuredError(created.error)));
   const renderer = created.value.renderer;
   const assets = created.value.assets;
   const world = { value: new World({ assets }), scene: scenePackage, assets, cube: assets.create(primitiveSourceCube).unwrap() };
   await createWorldContext(world.value, [scenePackage.scenePlugin()]);
   const scene = spawnScene(world, render, scenePackage);
-  // These are intentionally low-level harness diagnostics; the public
-  // Renderer exposes only POD inspection and receipt-bound observation.
-  const diagnostics = created.value.debugDrawHost;
   gpu.requestAdapter = originalRequestAdapter;
   const attachment = renderer.attach(world.value);
   if (!attachment.ok) throw new Error(JSON.stringify(describeStructuredError(attachment.error)));
@@ -293,7 +287,7 @@ export async function runVisibilityDawnSmoke({ frames = 60 } = {}) {
     await drawReadyFrame(renderer, { source: attachment.value });
     for (const [phase, captureFrame] of Object.entries(captureFrames)) {
       if (frame === captureFrame) {
-        captures[phase] = await capturePhase(scene, diagnostics, sharedDevice.value, renderTarget.value);
+        captures[phase] = await capturePhase(scene, renderer, sharedDevice.value, renderTarget.value);
       }
     }
   }

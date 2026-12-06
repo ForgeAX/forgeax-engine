@@ -1,7 +1,6 @@
 // Pure graphics helpers; native GlyphText and Tilemap rendering belong to Render.
 
 export {
-  buildGlyphFamilyMeshAsset,
   buildGlyphMeshAsset,
   conservativeCubeAabb,
   type GlyphFamilyLayout,

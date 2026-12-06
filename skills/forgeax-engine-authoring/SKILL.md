@@ -158,7 +158,7 @@ the plan to save time is the usual cause of hand-rolled replacements and of capa
 | Scene, imported files, code-first packs, GUID loading | `forgeax-engine-assets`; discover operations through `forgeax-engine-cli` | `asset verify`, build catalog, runtime load by GUID |
 | Code-authored props, hard-surface parts and kit meshes | `forgeax-engine-modeling` | `m.validate()` closed/volume facts, exported MeshAsset, browser pixels |
 | PBR, textures, custom WGSL | `forgeax-engine-material`, then `forgeax-engine-shader` | Shader check, material readiness, browser pixels |
-| Lake, waves, water queries or buoyancy (explicit opt-in) | [Water](../forgeax-engine-render-pipeline/SKILL.md#water) | Verify the lake in a completed browser frame before adding interactions |
+| Lakes, rivers, oceans, waves, foam, underwater, queries, buoyancy, fluid, caustics, or GPU WaterMesh (explicit opt-in) | [`forgeax-engine-water`](../forgeax-engine-water/SKILL.md) | Verify water surface, shoreline/junction continuity, foam, underwater, and GPU/CPU modes in completed browser frames |
 | Lighting, shadows, sky, fog, AA, post effects, custom passes | `forgeax-engine-render-pipeline` | Requested pipeline active and real GPU/browser evidence |
 | Programmable volumetric clouds, cloud material instances, moving cloud shadows | [Volumetric clouds](../forgeax-engine-render-pipeline/SKILL.md#volumetric-clouds) | Completed material adoption, visible clouds and shadows, temporal motion and fallback |
 | Match a cloud reference or bake a new cloud texture set | [Cloud Authoring](../forgeax-engine-cloud-authoring/SKILL.md) | Hardware bake and Cook hashes agree for four slots; verify adoption and compare completed hardware frames at fixed runtime controls |

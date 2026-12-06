@@ -86,7 +86,7 @@ const sceneDepthResource = () => {
 
 const { createWorldContext, World } = await import('@forgeax/engine-ecs');
 const { mat4 } = await import('@forgeax/engine-math');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { Camera, DirectionalLight, MeshFilter, MeshRenderer } = await import('@forgeax/engine-render');
 
 const { Transform, scenePlugin } = await import('@forgeax/engine-scene');
@@ -132,11 +132,7 @@ const host = createVfxRuntimeHost({
     }),
   ],
 });
-const constructed = await constructRuntimeRendererHost(
-  shim.mockCanvas,
-  { features: falsifier === 'strike-only' ? [] : [host.feature] },
-  { shaderManifestUrl: processShaderManifestUrl(resolve(distRoot, 'shaders/manifest.json')) },
-);
+const constructed = await createKernelCompatRenderer(shim.mockCanvas, { features: falsifier === 'strike-only' ? [] : [host.feature], bundler: { shaderManifestUrl: processShaderManifestUrl(resolve(distRoot, 'shaders/manifest.json')) } });
 if (!constructed.ok) throw constructed.error;
 (await constructed.value.initialization).unwrap();
 const renderer = constructed.value.renderer;
@@ -365,11 +361,7 @@ if (m35Mode) {
       },
     }),
   ]);
-  const createdHealthy = await constructRuntimeRendererHost(
-    healthyCanvas,
-    { features: [feature] },
-  { shaderManifestUrl: processShaderManifestUrl(resolve(distRoot, 'shaders/manifest.json')) },
-  );
+  const createdHealthy = await createKernelCompatRenderer(healthyCanvas, { features: [feature], bundler: { shaderManifestUrl: processShaderManifestUrl(resolve(distRoot, 'shaders/manifest.json')) } });
   if (!createdHealthy.ok) throw createdHealthy.error;
   healthyRenderer = createdHealthy.value.renderer;
   const initializedHealthy = await createdHealthy.value.initialization;

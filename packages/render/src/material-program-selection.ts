@@ -24,7 +24,7 @@ import type {
 } from '@forgeax/engine-types';
 import { materialPassLightMode, materialProgramUsesSkin } from '@forgeax/engine-types';
 import { runtimeMaterialShaderIdForMaterial } from './material-resource';
-import { isCanonicalStandardPbrMaterialShader } from './pbr-pipeline';
+import { isCanonicalStandardPbrMaterialShader } from './pbr-shader-ids';
 import type { RenderProfile } from './render-contract';
 import type { MaterialSceneIndexProgramKey, MaterialSnapshot } from './render-system-extract';
 

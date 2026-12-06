@@ -38,7 +38,7 @@ import { meshIrToMeshAsset, parseGltf } from '@forgeax/engine-gltf';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import { Camera, MeshFilter, MeshRenderer, SceneInstance } from '@forgeax/engine-render';
 import { ChildOf, Children, Transform } from '@forgeax/engine-scene';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import type { SceneAsset } from '@forgeax/engine-types';
 import { afterAll, describe, expect, it } from 'vitest';
 
@@ -158,13 +158,12 @@ describe('hello-gltf w28 - dawn drawIndexed real GPU spine (AC-15)', () => {
       removeEventListener() {},
     } as unknown as HTMLCanvasElement;
 
-    let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+    let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
-      host = await constructRuntimeRendererHost(
-        mockCanvas,
-        {},
-        { shaderManifestUrl: ENGINE_MANIFEST_URL },
-      );
+      host = await createKernelCompatRenderer(mockCanvas, {
+        outputFormat: 'rgba8unorm',
+        bundler: { shaderManifestUrl: ENGINE_MANIFEST_URL },
+      });
     } finally {
       globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
     }

@@ -141,6 +141,8 @@ const ENGINE_IMPORT_FILES = {
   'forgeax_pbr::lighting_directional': 'lighting-directional.wgsl',
   'forgeax_pbr::lighting_punctual': 'lighting-punctual.wgsl',
   'forgeax_pbr::lighting_spot_modifiers': 'lighting-spot-modifiers.wgsl',
+  'forgeax_pbr::lighting_light_function': 'lighting-light-function.wgsl',
+  'forgeax_material::light_function_v1': 'light-function_v1.wgsl',
   'forgeax_pbr::lighting_ies_profile': 'lighting-ies-profile.wgsl',
   'forgeax_pbr::lighting_rect_area': 'lighting-rect-area.wgsl',
   'forgeax_pbr::lighting_probe': 'lighting-probe.wgsl',

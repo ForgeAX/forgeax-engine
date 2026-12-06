@@ -1,12 +1,10 @@
 import { ok, type Result } from '@forgeax/engine-types';
-import { pushAll } from '../../arrays';
+import { rustBrepSectionByPlane } from '@forgeax/modeling-kernel';
 import type { ModelingError } from '../../errors';
-import { surfacePoint } from '../surfaces';
-import { brepFail, type Shape, type Surface } from '../types';
+import { unwrapBrepDomain } from '../ops';
+import { brepFail, type Shape } from '../types';
 import { len3, type P3, scale3 } from '../vec';
-import { contourFace, type FaceCurve } from './contour';
-import { type JoinedCurve, stitch } from './stitch';
-import { trimIndexOf } from './trim-index';
+import type { JoinedCurve } from './stitch';
 
 export interface Plane {
   readonly origin: P3;
@@ -47,52 +45,11 @@ export function sectionByPlane(
   plane: Plane,
   options: SectionOptions = {},
 ): Result<PlaneSection, ModelingError> {
-  const pl = unitPlane(plane);
-  if (!pl.ok) return pl;
-  const res = options.resolution ?? 64;
-  if (!Number.isInteger(res) || res < 2 || res > 1024)
+  const res = options.resolution;
+  if (res !== undefined && (!Number.isInteger(res) || res < 2 || res > 1024)) {
     return brepFail('brep-bad-argument', 'an integer resolution in [2, 1024]', {
       reason: 'section-resolution',
     });
-  const flatTol = options.flatTol ?? shape.tol;
-  const { origin, normal } = pl.value;
-  const curves: FaceCurve[] = [];
-  const coplanar: number[] = [];
-  let residual = 0;
-  let chordResidual = 0;
-  for (let f = 0; f < shape.faces.length; f++) {
-    const surface = shape.surfaces[(shape.faces[f] as Shape['faces'][number]).surface] as Surface;
-    const trim = trimIndexOf(shape, f);
-    if (!trim.ok) return trim;
-    const height = (u: number, v: number): number => {
-      const p = surfacePoint(surface, u, v);
-      return (
-        (p[0] - origin[0]) * normal[0] +
-        (p[1] - origin[1]) * normal[1] +
-        (p[2] - origin[2]) * normal[2]
-      );
-    };
-    const c = contourFace(f, surface, trim.value, height, res, flatTol);
-    if (c.flat) {
-      coplanar.push(f);
-      continue;
-    }
-    pushAll(curves, c.curves);
-    residual = Math.max(residual, c.residual);
-    chordResidual = Math.max(chordResidual, c.chordResidual);
   }
-  return ok({
-    plane: pl.value,
-    curves: stitch(curves, Math.max(shape.tol, 1e-6 * extentOf(shape))),
-    coplanarFaces: coplanar,
-    residual,
-    chordResidual,
-  });
-}
-
-function extentOf(shape: Shape): number {
-  let m = 0;
-  for (const v of shape.vertices)
-    m = Math.max(m, Math.abs(v.p[0]), Math.abs(v.p[1]), Math.abs(v.p[2]));
-  return Math.max(m, 1e-300);
+  return unwrapBrepDomain(rustBrepSectionByPlane(shape, plane, options));
 }

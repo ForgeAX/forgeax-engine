@@ -12,9 +12,7 @@ import { AssetGuid, isValidPackSourceKey, PackageId } from './guid.js';
 import { isRecord, guidJsonValue as jsonValue } from './internal-json.js';
 import {
   type AnyScriptablePackDefinition,
-  createPackAuthoringGateway,
   type DirectPackAssetProjection,
-  type DirectPackJsonAsset,
   type PackAuthoringError,
   type PackAuthoringErrorCode,
   type PackAuthoringGatewayPort,
@@ -36,12 +34,20 @@ import {
   createFileSystemPackDrafts,
   type FileSystemPackDraftOptions,
 } from './pack-authoring-drafts-node.js';
+import { packSourceJson } from './pack-authoring-json.js';
 import {
   packSourceFailure,
   packSourceRevision,
   readPackAuthoringDeclaration,
 } from './pack-authoring-literals.js';
-import { type ScanInventory, type ScanOptions, type ScanResult, scanInventory } from './scanner.js';
+import {
+  isPathWithin,
+  type ScanInventory,
+  type ScanOptions,
+  type ScanResult,
+  scanInventory,
+  toPosixRelative,
+} from './scanner.js';
 import { projectPackParameters } from './scriptable-pack-wire.js';
 
 export interface FileSystemPackAuthoringOptions {
@@ -212,11 +218,10 @@ function confinedPath(
     );
   const root = resolve(gameRoot);
   const absolute = resolve(root, candidate);
-  const relativePath = relative(root, absolute).split(sep).join('/');
+  const relativePath = toPosixRelative(root, absolute);
   if (
     relativePath.length === 0 ||
-    relativePath === '..' ||
-    relativePath.startsWith('../') ||
+    !isPathWithin(root, absolute) ||
     (!relativePath.endsWith('.pack.ts') && !relativePath.endsWith('.pack.json'))
   )
     return opFail(
@@ -1299,13 +1304,6 @@ function revisionConflict(
   );
 }
 
-function directJson(
-  packageId: PackageId,
-  assets: Readonly<Record<string, DirectPackJsonAsset>>,
-): Record<string, unknown> {
-  return { schemaVersion: '3.0.0', packageId: PackageId.format(packageId), assets };
-}
-
 function packSourceScaffold(
   packageId: PackageId,
   parameters: readonly PackParameterDefinition[] | undefined,
@@ -1482,23 +1480,28 @@ async function ensureNewSourceTarget(
   );
 }
 
+function hasInstanceFields(operation: PackAuthoringOperation): boolean {
+  return (
+    operation.parent !== undefined ||
+    operation.parentPackageId !== undefined ||
+    operation.values !== undefined
+  );
+}
+
 function directCreateSource(
   packageId: PackageId,
   operation: PackAuthoringOperation,
 ): Result<string, PackAuthoringError> {
-  if (
-    operation.parameters !== undefined ||
-    operation.parent !== undefined ||
-    operation.parentPackageId !== undefined ||
-    operation.values !== undefined
-  )
+  if (operation.parameters !== undefined || hasInstanceFields(operation))
     return opFail(
       operation,
       'pack-parameter-invalid',
       'direct create to contain assets only',
       'use pack.ts for a ScriptablePack source or create-instance for parent+values',
     );
-  const parsed = parsePackSourceJson(directJson(packageId, operation.initialAssets ?? {}));
+  const parsed = parsePackSourceJson(
+    packSourceJson(packageId, { assets: operation.initialAssets ?? {} }),
+  );
   if (!parsed.ok) return parsed;
   if (parsed.value.format !== 'direct')
     return opFail(
@@ -1507,7 +1510,9 @@ function directCreateSource(
       'direct create to produce a direct v3 Pack document',
       'use create-instance for parent + values instead of direct assets',
     );
-  return ok(`${JSON.stringify(directJson(packageId, parsed.value.assets), null, 2)}\n`);
+  return ok(
+    `${JSON.stringify(packSourceJson(packageId, { assets: parsed.value.assets }), null, 2)}\n`,
+  );
 }
 
 /** Validates requested parameters; undefined means a zero-parameter source. */
@@ -1522,11 +1527,7 @@ function scriptCreateParameters(
       'a pack.ts source to define its outputs in build()',
       'use pack.json for direct assets or omit initialAssets when creating a pack.ts source',
     );
-  if (
-    operation.parent !== undefined ||
-    operation.parentPackageId !== undefined ||
-    operation.values !== undefined
-  )
+  if (hasInstanceFields(operation))
     return opFail(
       operation,
       'pack-parameter-invalid',
@@ -1669,13 +1670,9 @@ async function instanceSource(
   const serializedValues = jsonValue(candidate.values) as Readonly<Record<string, unknown>>;
   const resolved = await resolveInstance(snapshot, candidate);
   if (!resolved.ok) return err(resolved.error);
+  const parent = PackageId.format(candidate.parent);
   const source = `${JSON.stringify(
-    {
-      schemaVersion: '3.0.0',
-      packageId: PackageId.format(candidate.packageId),
-      parent: PackageId.format(candidate.parent),
-      values: serializedValues,
-    },
+    packSourceJson(candidate.packageId, { parent, values: serializedValues }),
     null,
     2,
   )}\n`;
@@ -1683,7 +1680,7 @@ async function instanceSource(
     source,
     extra: {
       format: 'instance',
-      parentPackageId: PackageId.format(candidate.parent),
+      parentPackageId: parent,
       values: serializedValues,
       effectiveValues: jsonValue(resolved.value.values) as Readonly<Record<string, unknown>>,
       parentChain: resolved.value.parentChain,
@@ -1878,49 +1875,113 @@ async function executeRaw(
   }
 }
 
-export function createFileSystemPackAuthoringPort(
+async function runGatewayOperation(
   options: FileSystemPackAuthoringOptions,
-): PackAuthoringGatewayPort<PackAuthoringOperationResult> {
-  const drafts = createFileSystemPackDrafts({ gameRoot: options.gameRoot, ...options.drafts });
-  return {
-    dispose: () => drafts.dispose(),
-    async execute(operation) {
-      if (operation.operation !== 'asset.source.draft') return executeRaw(options, operation);
-      if (!operation.draft)
-        return authoringFailure(
-          'pack-parameter-invalid',
-          'a draft request',
-          'supply a draft action',
-          {},
-        );
-      try {
-        return ok({
-          operation: operation.operation,
-          requestId: operation.requestId,
-          draft: await drafts.execute(operation.draft),
-        });
-      } catch (cause) {
-        if (
-          cause !== null &&
-          typeof cause === 'object' &&
-          'code' in cause &&
-          'expected' in cause &&
-          'hint' in cause
-        )
-          return err(cause as PackAuthoringError);
-        return authoringFailure(
-          'pack-source-write-failed',
-          'a successful draft source operation',
-          'repair the source or filesystem error and retry',
-          { reason: cause instanceof Error ? cause.message : String(cause) },
-        );
-      }
-    },
-  };
+  drafts: ReturnType<typeof createFileSystemPackDrafts>,
+  operation: PackAuthoringOperation,
+): Promise<Result<PackAuthoringOperationResult, PackAuthoringError>> {
+  if (operation.operation !== 'asset.source.draft') return executeRaw(options, operation);
+  if (!operation.draft)
+    return authoringFailure(
+      'pack-parameter-invalid',
+      'a draft request',
+      'supply a draft action',
+      {},
+    );
+  try {
+    return ok({
+      operation: operation.operation,
+      requestId: operation.requestId,
+      draft: await drafts.execute(operation.draft),
+    });
+  } catch (cause) {
+    if (
+      cause !== null &&
+      typeof cause === 'object' &&
+      'code' in cause &&
+      'expected' in cause &&
+      'hint' in cause
+    )
+      return err(cause as PackAuthoringError);
+    return authoringFailure(
+      'pack-source-write-failed',
+      'a successful draft source operation',
+      'repair the source or filesystem error and retry',
+      { reason: cause instanceof Error ? cause.message : String(cause) },
+    );
+  }
 }
 
 export function createFileSystemPackAuthoringGateway(
   options: FileSystemPackAuthoringOptions,
 ): PackAuthoringGatewayPort<PackAuthoringOperationResult> {
-  return createPackAuthoringGateway(createFileSystemPackAuthoringPort(options));
+  const drafts = createFileSystemPackDrafts({ gameRoot: options.gameRoot, ...options.drafts });
+  const requests = new Map<
+    string,
+    {
+      fingerprint: string;
+      result: Promise<Result<PackAuthoringOperationResult, PackAuthoringError>>;
+    }
+  >();
+  return {
+    dispose() {
+      requests.clear();
+      drafts.dispose();
+    },
+    execute(operation) {
+      if (typeof operation.requestId !== 'string' || operation.requestId.trim().length === 0)
+        return Promise.resolve(
+          authoringFailure(
+            'pack-source-revision-conflict',
+            'a non-empty caller-minted requestId',
+            'mint a new requestId and retry',
+            { requestId: operation.requestId },
+          ),
+        );
+      let fingerprint: string;
+      try {
+        fingerprint = JSON.stringify(operation);
+      } catch (cause) {
+        return Promise.resolve(
+          authoringFailure(
+            'pack-parameter-invalid',
+            'a JSON-serialisable authoring operation',
+            'remove non-serialisable operation fields and retry with a new requestId',
+            {
+              requestId: operation.requestId,
+              cause: cause instanceof Error ? cause.message : String(cause),
+            },
+          ),
+        );
+      }
+      const previous = requests.get(operation.requestId);
+      if (previous !== undefined) {
+        if (previous.fingerprint === fingerprint) return previous.result;
+        return Promise.resolve(
+          authoringFailure(
+            'pack-source-revision-conflict',
+            'one immutable operation per requestId',
+            'read the original result or mint a new requestId',
+            { requestId: operation.requestId },
+          ),
+        );
+      }
+      const result = Promise.resolve()
+        .then(() => runGatewayOperation(options, drafts, operation))
+        .catch(
+          (cause): Result<PackAuthoringOperationResult, PackAuthoringError> =>
+            authoringFailure(
+              'pack-parameter-invalid',
+              'the Pack authoring port to return a structured Result',
+              'repair the gateway port failure, then retry with a new requestId',
+              {
+                requestId: operation.requestId,
+                cause: cause instanceof Error ? cause.message : String(cause),
+              },
+            ),
+        );
+      requests.set(operation.requestId, { fingerprint, result });
+      return result;
+    },
+  };
 }

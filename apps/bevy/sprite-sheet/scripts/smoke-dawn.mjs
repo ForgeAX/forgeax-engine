@@ -1,12 +1,11 @@
 #!/usr/bin/env node
 import { encodePng } from '@forgeax/engine-image/png';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { createSmokeRenderer, drawSmokeFrame, rendererBackend, subscribeSmokeErrors } from "../../scripts/renderer-smoke.mjs";
 // Dawn smoke for Bevy `sprite_sheet`: only source-sheet frames 1 through 6 animate.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { processShaderManifestUrl } from '../../../../scripts/lib/shader-manifest.mjs';
 
 
 const frames = Number.parseInt(process.env.SMOKE_MIN_FRAMES ?? '60', 10);
@@ -32,8 +31,7 @@ const { createRenderer } = await import('@forgeax/engine-runtime');
 const { SpriteAnimation } = await import('@forgeax/engine-render/authoring');
 const { propagateTransforms } = await import('@forgeax/engine-scene');
 const { animationRegions, buildSpriteSheetWorld, makeSpriteSheetPixels, SHEET_HEIGHT, SHEET_WIDTH, tickSpriteSheet, ANIMATION_FRAME_COUNT, FIRST_ANIMATION_FRAME, LAST_ANIMATION_FRAME } = await import(resolve(here, '..', 'src', 'sprite-sheet.ts'));
-const manifestPath = resolve(here, '..', 'dist', 'shaders', 'manifest.json');
-const hostResult = await constructRuntimeRendererHost(canvas, {}, { shaderManifestUrl: processShaderManifestUrl(manifestPath) });
+const hostResult = await createKernelCompatRenderer(canvas);
 if (!hostResult.ok) throw hostResult.error;
 const { renderer, assets: smokeAssets } = hostResult.value;
 gpu.requestAdapter = originalRequestAdapter;

@@ -49,6 +49,11 @@ never the reverse.
   returns the nearest world point, distance, barycentric weights, entity,
   triangle index, and optional Catalog GUID, or reports `unavailable` when
   CPU geometry or a valid current skinned pose cannot be tested.
+  Requires CPU mesh residency: scenes loaded with `{ usage: 'render' }` (such as
+  the `game-3d` template default) release CPU vertex/index buffers after upload
+  and return `{ status: 'unavailable', reason: 'cpu-geometry-unavailable' }`;
+  omit `{ usage: 'render' }` or load target meshes with default usage when using
+  `pickTriangle` or `pickVertex`.
 - **`pickVertexOnEntity` / `pickVertex`** — per-triangle vertex-level queries
   (editor vertex-snapping workflow). Three-state static-dispatch overload:
   without options -> `VertexHit | undefined`; with `{ limit: N }` -> `VertexHit[]`

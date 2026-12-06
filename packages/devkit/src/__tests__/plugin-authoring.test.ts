@@ -1,11 +1,10 @@
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Context } from '@forgeax/engine-plugin';
 import { build } from 'vite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { pluginRuntimeProjection } from '../build/plugin-programs.js';
-import { migrateStaticGroups, pluginMigrateCommand } from '../plugin/migration.js';
 import {
   pluginCreateCommand,
   pluginInspectCommand,
@@ -226,47 +225,6 @@ describe('plugin asset authoring', () => {
         })
       ).ok,
     ).toBe(false);
-  });
-});
-describe('one-shot schema migration', () => {
-  it('rejects dot-prefixed child outputs as part of the original project', async () => {
-    const { root } = await fixture('2.0.0');
-    const result = await pluginMigrateCommand({ root, output: resolve(root, '..candidate') });
-    expect(result).toMatchObject({
-      ok: false,
-      error: { detail: { reason: 'output must be outside the original project' } },
-    });
-    expect(await readdir(root)).not.toContain('..candidate');
-  });
-
-  it('compiles a candidate without executing plugins or changing the original', async () => {
-    const { root, output } = await fixture('2.0.0');
-    const before = await readFile(resolve(root, 'forge.json'), 'utf8');
-    const result = await pluginMigrateCommand({ root, output });
-    expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
-    expect(await readFile(resolve(root, 'forge.json'), 'utf8')).toBe(before);
-    expect(JSON.parse(await readFile(resolve(output, 'forge.json'), 'utf8'))).toMatchObject({
-      schemaVersion: '3.0.0',
-      roots: { engine: expect.any(String) },
-    });
-    expect((await pluginMigrateCommand({ root, output })).ok).toBe(false);
-  }, 30_000);
-  it('rejects missing module exports before publishing any candidate', async () => {
-    const { root, output, parent } = await fixture('2.0.0');
-    await writeFile(resolve(root, 'assets/game.ts'), 'export const wrong = {};');
-    expect((await pluginMigrateCommand({ root, output })).ok).toBe(false);
-    expect(await readdir(parent)).toEqual(['original']);
-  }, 30_000);
-  it('converts literal composition and reports dynamic state instead of guessing', () => {
-    const input = `import { definePluginGroup, usePlugin } from '@forgeax/engine/plugin';
-    import child from './child'; export default definePluginGroup({ name: 'game', children: () => [usePlugin(child, { speed: 3 }, { key: 'child' })] });`;
-    expect(migrateStaticGroups(input, 'assets/game.ts')).toContain(
-      'ctx.plugin(child, { speed: 3 })',
-    );
-    expect(migrateStaticGroups(input, 'assets/game.ts')).not.toContain('definePluginGroup');
-    expect(() =>
-      migrateStaticGroups(input.replace('{ speed: 3 }', 'config'), 'assets/game.ts'),
-    ).toThrow();
   });
 });
 

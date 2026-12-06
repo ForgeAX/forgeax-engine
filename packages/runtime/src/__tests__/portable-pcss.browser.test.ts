@@ -4,7 +4,7 @@ import * as wgpu from '@forgeax/engine-rhi-wgpu';
 import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { base64Bytes } from './helpers/forward-gtao-capture';
 import { PCSS_SIZE, verifyPortablePcss } from './helpers/portable-pcss';
 
@@ -15,7 +15,7 @@ it.each(['webgpu', 'wgpu-webgl2'] as const)('qualifies PCSS blocker-distance pen
   canvas.width = canvas.height = PCSS_SIZE;
   document.body.append(canvas);
   const recorder = attachRecorder(backend === 'webgpu' ? webgpu : wgpu).unwrap();
-  const created = await constructRuntimeRendererHost(canvas, {
+  const created = await createKernelCompatRenderer(canvas, {
     rhi: recorder.backend.rhi,
     rhiInstrumentation: {
       resolveSurfaceDevice: (device) =>

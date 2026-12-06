@@ -18,6 +18,7 @@ import {
   type KernelMeshDesc,
   type KernelSamplerDesc,
   type KernelShaderProgramDesc,
+  type KernelSubmeshDesc,
   type KernelTextureDesc,
   type KernelVisibleLightSummary,
   type RenderKernel,
@@ -40,6 +41,20 @@ import type {
 } from './handles.js';
 import { RhiPhysicalExecutor } from './rhi-replay.js';
 import { SceneDeltaWriter } from './scene-delta.js';
+
+function packKernelSubmeshes(submeshes: readonly KernelSubmeshDesc[]): Uint32Array {
+  const packed = new Uint32Array(submeshes.length * 5);
+  for (let i = 0; i < submeshes.length; i++) {
+    const s = submeshes[i];
+    if (s === undefined) continue;
+    packed[i * 5] = (s.firstIndex ?? 0) >>> 0;
+    packed[i * 5 + 1] = (s.indexCount ?? 0) >>> 0;
+    packed[i * 5 + 2] = (s.baseVertex ?? 0) | 0;
+    packed[i * 5 + 3] = (s.firstVertex ?? 0) >>> 0;
+    packed[i * 5 + 4] = (s.vertexCount ?? 0) >>> 0;
+  }
+  return packed;
+}
 
 export interface WasmKernelModule {
   default: (
@@ -96,42 +111,55 @@ export async function loadRenderKernelWasm(
       };
       let input: BufferSource | URL | undefined = wasmBytes;
       if (input === undefined) {
-        const defaultRel = import.meta.url.endsWith('/src/wasm-kernel.ts')
-          ? '../dist/forgeax_render_kernel_wasm_bg.wasm'
-          : './forgeax_render_kernel_wasm_bg.wasm';
-        const wasmUrl = new URL(defaultRel, import.meta.url);
+        // Use a static string literal in `new URL(...)` so Vite's `asset-import-meta-url`
+        // plugin bundles `forgeax_render_kernel_wasm_bg.wasm` into consumer app `dist/assets/`.
+        const wasmUrl = import.meta.url.endsWith('/src/wasm-kernel.ts')
+          ? new URL('../dist/forgeax_render_kernel_wasm_bg.wasm', import.meta.url)
+          : new URL('./forgeax_render_kernel_wasm_bg.wasm', import.meta.url);
         const proc = (globalThis as unknown as { process?: NodeProcessLike }).process;
-        if (typeof proc?.versions?.node === 'string') {
+        if (wasmUrl.protocol === 'data:') {
+          input = decodeDataUrlBytes(wasmUrl);
+        } else if (typeof proc?.versions?.node === 'string') {
           const fsModuleId = 'node:fs/promises';
           const fs = (await import(/* @vite-ignore */ fsModuleId)) as unknown as NodeFsLike;
+          // Keep Node fallback paths dynamic so Vite/DevKit static `new URL('...', import.meta.url)`
+          // scanners do not resolve dev-only `../wasm/` paths absent from built `dist/` artifacts.
           const candidateRels = [
-            defaultRel,
             './forgeax_render_kernel_wasm_bg.wasm',
             '../dist/forgeax_render_kernel_wasm_bg.wasm',
             '../wasm/forgeax_render_kernel_wasm_bg.wasm',
           ];
+          const candidateUrls: URL[] = [
+            wasmUrl,
+            ...candidateRels.map((rel) => new URL(rel, import.meta.url)),
+          ];
           let lastError: unknown;
-          for (const rel of candidateRels) {
+          for (const candidate of candidateUrls) {
+            if (candidate.protocol !== 'file:') continue;
             try {
-              input = await fs.readFile(new URL(rel, import.meta.url));
+              input = await fs.readFile(candidate);
               break;
             } catch (error) {
               lastError = error;
             }
           }
-          if (input === undefined) throw lastError;
-        } else if (wasmUrl.protocol === 'data:') {
-          input = decodeDataUrlBytes(wasmUrl);
-        } else if (wasmUrl.protocol === 'http:' || wasmUrl.protocol === 'https:') {
+          if (input === undefined)
+            throw lastError ?? new Error(`cannot read WASM at ${wasmUrl.href}`);
+        } else if (
+          wasmUrl.protocol === 'http:' ||
+          wasmUrl.protocol === 'https:' ||
+          wasmUrl.protocol === 'forgeax-resource:' ||
+          wasmUrl.protocol === 'blob:'
+        ) {
           input = wasmUrl;
         } else {
-          // Single-HTML (`forgeax-resource:`), `file:`, and `blob:` bundles do not serve loose
-          // `.wasm` siblings; decline cleanly without issuing a missing-resource fetch.
+          // Unsupported non-fetchable URL schemes (`file:` outside Node, etc.)
+          // decline cleanly without issuing an invalid resource fetch.
           cachedWasmPromise = undefined;
           return kernelErr(
             'kernel-capability-unsupported',
             'loadRenderKernelWasm',
-            'http/https/data URL or explicit wasmBytes',
+            'http/https/data/blob/forgeax-resource URL or explicit wasmBytes',
             `unsupported protocol ${wasmUrl.protocol}`,
           );
         }
@@ -332,7 +360,9 @@ export class WasmRenderKernel extends WasmFrameStaging<RawWasmKernel> implements
   private createAssetApi(): KernelAssetApi {
     const disposedErr = () =>
       kernelErr('kernel-disposed', 'WasmRenderKernel', 'live kernel', 'disposed');
+    const sceneLightFunctions = this.executor.createSceneLightFunctions();
     return {
+      ...(sceneLightFunctions === undefined ? {} : { sceneLightFunctions }),
       createMesh: (desc: KernelMeshDesc, vertexBytes: Uint8Array, indexBytes?: Uint8Array) => {
         if (this.disposed) return disposedErr();
         const idRes = wrapWasmCall('WasmRenderKernel.createMesh', () =>
@@ -346,17 +376,7 @@ export class WasmRenderKernel extends WasmFrameStaging<RawWasmKernel> implements
         );
         if (!idRes.ok) return idRes;
         if (desc.submeshes !== undefined && desc.submeshes.length > 0) {
-          const packed = new Uint32Array(desc.submeshes.length * 5);
-          for (let i = 0; i < desc.submeshes.length; i++) {
-            const s = desc.submeshes[i];
-            if (s === undefined) continue;
-            packed[i * 5] = (s.firstIndex ?? 0) >>> 0;
-            packed[i * 5 + 1] = (s.indexCount ?? 0) >>> 0;
-            packed[i * 5 + 2] = (s.baseVertex ?? 0) | 0;
-            packed[i * 5 + 3] = (s.firstVertex ?? 0) >>> 0;
-            packed[i * 5 + 4] = (s.vertexCount ?? 0) >>> 0;
-          }
-          this.raw.set_mesh_submeshes(idRes.value, packed);
+          this.raw.set_mesh_submeshes(idRes.value, packKernelSubmeshes(desc.submeshes));
         }
         const r = this.executor.createMesh(idRes.value, desc, vertexBytes, indexBytes);
         if (!r.ok) {
@@ -368,6 +388,18 @@ export class WasmRenderKernel extends WasmFrameStaging<RawWasmKernel> implements
       updateMeshVertices: (id: MeshId, vertexBytes: Uint8Array) => {
         if (this.disposed) return disposedErr();
         return this.executor.updateMeshVertices(id, vertexBytes);
+      },
+      updateMeshIndices: (id: MeshId, indexBytes: Uint8Array, byteOffset = 0) => {
+        if (this.disposed) return disposedErr();
+        return this.executor.updateMeshIndices(id, indexBytes, byteOffset);
+      },
+      updateMeshSubmeshes: (id: MeshId, submeshes: readonly KernelSubmeshDesc[]) => {
+        if (this.disposed) return disposedErr();
+        return wrapWasmCall(
+          'WasmRenderKernel.updateMeshSubmeshes',
+          () => this.raw.set_mesh_submeshes(id, packKernelSubmeshes(submeshes)),
+          id,
+        );
       },
       destroyMesh: (id: MeshId) => {
         if (this.disposed) return disposedErr();
@@ -575,15 +607,37 @@ export class WasmRenderKernel extends WasmFrameStaging<RawWasmKernel> implements
         view: TextureView,
         width: number,
         height: number,
-      ) => this.executor.registerExternalSurface(texture, view, width, height) as SurfaceId,
+        format?: GPUTextureFormat,
+      ) => this.executor.registerExternalSurface(texture, view, width, height, format) as SurfaceId,
       updateExternalSurface: (
         id: SurfaceId,
         texture: Texture,
         view: TextureView,
         width: number,
         height: number,
+        format?: GPUTextureFormat,
       ) => {
-        this.executor.updateExternalSurface(id, texture, view, width, height);
+        this.executor.updateExternalSurface(id, texture, view, width, height, format);
+      },
+      registerBorrowedTexture: (
+        texture: Texture,
+        view: TextureView,
+        width: number,
+        height: number,
+        format?: GPUTextureFormat,
+      ) => this.executor.registerBorrowedTexture(texture, view, width, height, format) as TextureId,
+      updateBorrowedTexture: (
+        id: TextureId,
+        texture: Texture,
+        view: TextureView,
+        width: number,
+        height: number,
+        format?: GPUTextureFormat,
+      ) => {
+        this.executor.updateBorrowedTexture(id, texture, view, width, height, format);
+      },
+      unregisterBorrowedTexture: (id: TextureId) => {
+        this.executor.unregisterBorrowedTexture(id);
       },
       registerExternalPipeline: (pipeline) =>
         this.executor.registerExternalPipeline(pipeline) as PipelineId,
@@ -720,6 +774,7 @@ export class WasmRenderKernel extends WasmFrameStaging<RawWasmKernel> implements
     const physLen = this.raw.resolved_cmds_len();
     const physView = new Uint32Array(this.mem(), physPtr, physLen);
     const execRes = this.executor.executePhysicalStream(physView, recorder.uniformDataSlice);
+    this.executor.endLightFunctionFrame();
     if (!execRes.ok) return execRes;
 
     const rPtr = this.raw.receipt_ptr();

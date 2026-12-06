@@ -15,7 +15,7 @@ import {
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 
 // A thin card faces the camera and the sun shines straight through it toward
 // the camera, so the visible face only receives the diffuse-transmission lobe
@@ -37,7 +37,7 @@ async function backlitCardRadiance(
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 64;
   document.body.append(canvas);
-  const host = await constructRuntimeRendererHost(canvas);
+  const host = await createKernelCompatRenderer(canvas);
   if (!host.ok) throw host.error;
   const { renderer } = host.value;
   const errors: unknown[] = [];

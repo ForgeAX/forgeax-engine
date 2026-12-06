@@ -144,10 +144,6 @@
       "import": "./dist/addons/postprocessing/TexturePass.mjs"
     },
     "./package.json": "./package.json",
-    "./build": {
-      "types": "./dist/build/materials.d.ts",
-      "import": "./dist/build/index.mjs"
-    },
     "./addons/utils/BufferGeometryUtils.js": {
       "types": "./dist/addons/utils/BufferGeometryUtils.d.ts",
       "import": "./dist/addons/utils/BufferGeometryUtils.mjs"
@@ -347,6 +343,14 @@
     "./addons/loaders/KTX2Loader.js": {
       "types": "./dist/addons/loaders/KTX2Loader.d.ts",
       "import": "./dist/addons/loaders/KTX2Loader.mjs"
+    },
+    "./addons/loaders/DRACOLoader.js": {
+      "types": "./dist/addons/loaders/DRACOLoader.d.ts",
+      "import": "./dist/addons/loaders/DRACOLoader.mjs"
+    },
+    "./addons/libs/meshopt_decoder.module.js": {
+      "types": "./dist/addons/libs/meshopt_decoder.module.d.ts",
+      "import": "./dist/addons/libs/meshopt_decoder.module.mjs"
     },
     "./addons/loaders/EXRLoader.js": {
       "types": "./dist/addons/loaders/EXRLoader.d.ts",
@@ -631,7 +635,7 @@
     "LICENSE-THREE"
   ],
   "scripts": {
-    "build": "node scripts/build-materials.mjs && tsup",
+    "build": "tsup",
     "test": "vitest run",
     "audit:api": "node scripts/audit-api.mjs",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",

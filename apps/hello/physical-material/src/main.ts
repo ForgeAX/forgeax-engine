@@ -4,11 +4,13 @@ import { configureRuntimeAssetCatalog, createRuntimeAssetImportTransport, runtim
 import { type EntityHandle, World } from '@forgeax/engine-ecs';
 import { createBoxGeometry, packInterleavedVertexAttributes } from '@forgeax/engine-geometry';
 import { Camera, DirectionalLight, MeshFilter, MeshRenderer, Materials, Skylight, perspective, type FrameReceipt, type RenderFeature, type RenderFrameInput } from '@forgeax/engine-render';
-import type { RendererLegacyHostAdapter } from '@forgeax/engine-render/internal/construct-renderer';
 import { Transform } from '@forgeax/engine-scene';
 import { Skin, skinningPlugin } from '@forgeax/engine-skinning';
-import { EngineEnvironmentError } from '@forgeax/engine-runtime';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import {
+  createKernelCompatRenderer,
+  EngineEnvironmentError,
+  type KernelCompatDebugDrawHost,
+} from '@forgeax/engine-runtime';
 import { readbackTexturePixels } from '@forgeax/engine-rhi-debug';
 import { ok, resolveMaterialAsset } from '@forgeax/engine-types';
 import type { MaterialAsset, TextureAsset } from '@forgeax/engine-types';
@@ -247,9 +249,11 @@ async function bootstrap(canvas: HTMLCanvasElement): Promise<void> {
     };
   }
   if (evidence) evidence.stage = 'construct-renderer';
-  const constructed = await constructRuntimeRendererHost(canvas, {}, {
-    ...forgeaxBundlerAdapter(),
-    importTransport: createRuntimeAssetImportTransport(runtimeBinding),
+  const constructed = await createKernelCompatRenderer(canvas, {
+    bundler: {
+      ...forgeaxBundlerAdapter(),
+      importTransport: createRuntimeAssetImportTransport(runtimeBinding),
+    },
   });
   if (!constructed.ok) throw new Error(`renderer construction failed: ${String(constructed.error)}`);
   if (evidence) evidence.stage = 'load-material';
@@ -369,8 +373,8 @@ if (!(sceneAssets instanceof AssetRegistry)) throw new Error('Scene requires its
   if (!appResult.ok) throw new Error(`createApp failed: ${appResult.error.code}`);
   if (evidence) evidence.stage = 'create-mutant';
   const app = appResult.value;
-  const observationHost = debugDrawHost as unknown as RendererLegacyHostAdapter;
-  const sampledTextureLimit = debugDrawHost.device.limits.maxSampledTexturesPerShaderStage;
+  const observationHost = debugDrawHost;
+  const sampledTextureLimit = debugDrawHost.device!.limits.maxSampledTexturesPerShaderStage;
   renderer.subscribe((event) => {
     if (event.kind === 'error' && evidence) {
       evidence.errors.push(`renderer:${event.error.code}`);
@@ -383,7 +387,7 @@ if (!(sceneAssets instanceof AssetRegistry)) throw new Error('Scene requires its
     }
   });
   let mutantRenderer: typeof renderer | undefined;
-  let mutantObservationHost: (RendererLegacyHostAdapter & typeof debugDrawHost) | undefined;
+  let mutantObservationHost: KernelCompatDebugDrawHost | undefined;
   let mutantFrameRequest: RenderFrameInput | undefined;
   let mutantReceipt:
     | { identifier: string; sourceClosureDigest: string; productManifestDigest: string; productClosure: false } | undefined;
@@ -412,12 +416,13 @@ if (!(sceneAssets instanceof AssetRegistry)) throw new Error('Scene requires its
     };
     const mutantManifestUrl = `data:application/json,${encodeURIComponent(mutantManifestBytes)}`;
     if (evidence) evidence.stage = 'construct-mutant';
-    const constructedMutant = await constructRuntimeRendererHost(mutantCanvas, {
+    const constructedMutant = await createKernelCompatRenderer(mutantCanvas, {
       features: [mutantMaterialPrewarmFeature],
-    }, {
-      ...forgeaxBundlerAdapter(),
-      shaderManifestUrl: mutantManifestUrl,
-      importTransport: createRuntimeAssetImportTransport(runtimeBinding),
+      bundler: {
+        ...forgeaxBundlerAdapter(),
+        shaderManifestUrl: mutantManifestUrl,
+        importTransport: createRuntimeAssetImportTransport(runtimeBinding),
+      },
     });
     if (!constructedMutant.ok) throw new Error(`mutant renderer construction failed: ${String(constructedMutant.error)}`);
     const mutantAssets = constructedMutant.value.assets;
@@ -430,7 +435,7 @@ if (!(sceneAssets instanceof AssetRegistry)) throw new Error('Scene requires its
     const mutantNativeDevice = mutantRenderer.nativeDevice();
     if (mutantNativeDevice.ok && evidence) captureGpuErrors(mutantNativeDevice.value, evidence.errors);
     if (evidence) evidence.stage = 'prepare-mutant';
-    mutantObservationHost = constructedMutant.value.debugDrawHost as unknown as RendererLegacyHostAdapter & typeof debugDrawHost;
+    mutantObservationHost = constructedMutant.value.debugDrawHost;
     mutantRenderer.subscribe((event) => {
       if (event.kind === 'error') evidence?.errors.push(`mutant-renderer:${event.error.code}`);
     });
@@ -461,7 +466,21 @@ if (!(sceneAssets instanceof AssetRegistry)) throw new Error('Scene requires its
     const frameMaterials = requireFrameMaterials(receipt, renderer.inspect(), world.identity, expectedMaterials());
     const observed = await observationHost.observeCurrentFrame({
       semantic: 'linear-hdr',
-      readback: async (lease) => ok(await readbackTexturePixels(debugDrawHost.device, lease.descriptor.texture, lease.descriptor.size.width, lease.descriptor.size.height, { bytesPerTexel: 8 })),
+      readback: async (lease: {
+        readonly descriptor: {
+          readonly texture: Parameters<typeof readbackTexturePixels>[1];
+          readonly size: { readonly width: number; readonly height: number };
+        };
+      }) =>
+        ok(
+          await readbackTexturePixels(
+            debugDrawHost.device!,
+            lease.descriptor.texture,
+            lease.descriptor.size.width,
+            lease.descriptor.size.height,
+            { bytesPerTexel: 8 },
+          ),
+        ),
     });
     if (!observed.ok) throw new Error(`readback failed: ${observed.error.code}`);
     if (observed.value.metadata.frameId + 1 !== receipt.frameId) throw new Error('linear HDR observation frame mismatch');
@@ -556,7 +575,21 @@ if (!(sceneAssets instanceof AssetRegistry)) throw new Error('Scene requires its
       requireFrameMaterials(drawn.value, mutantRenderer.inspect(), world.identity, expectedMaterials());
       const observed = await mutantObservationHost.observeCurrentFrame({
         semantic: 'linear-hdr',
-        readback: async (lease) => ok(await readbackTexturePixels(mutantObservationHost.device, lease.descriptor.texture, lease.descriptor.size.width, lease.descriptor.size.height, { bytesPerTexel: 8 })),
+        readback: async (lease: {
+          readonly descriptor: {
+            readonly texture: Parameters<typeof readbackTexturePixels>[1];
+            readonly size: { readonly width: number; readonly height: number };
+          };
+        }) =>
+          ok(
+            await readbackTexturePixels(
+              mutantObservationHost.device!,
+              lease.descriptor.texture,
+              lease.descriptor.size.width,
+              lease.descriptor.size.height,
+              { bytesPerTexel: 8 },
+            ),
+          ),
       });
       if (!observed.ok || observed.value.metadata.format !== 'rgba16float') {
         evidence?.errors.push(`mutant-readback:${observed.ok ? 'format-invalid' : observed.error.code}`);

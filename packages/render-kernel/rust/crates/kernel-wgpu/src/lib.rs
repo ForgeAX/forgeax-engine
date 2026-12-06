@@ -1,16 +1,59 @@
 //! Native Rust wgpu 30 backend and dedicated OS render thread for ForgeAX RenderKernel.
 //! Consumes the exact same `PHYS_*` resolved command stream produced by `kernel-core`.
 
+pub mod android_policy;
 pub mod executor;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod pipeline_cache;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod present_mode;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod spirv_cache;
+pub mod scene_accel;
 pub mod scene_gpu;
+pub(crate) mod shader_label;
+pub(crate) mod staging_ring;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod thread;
 pub mod types;
+#[cfg(feature = "vello-gpu")]
+pub mod ui_backdrop_blur;
 
+pub use android_policy::{
+    evaluate_android_vulkan_policy, is_conservative_android_vulkan_gpu,
+    is_known_broken_android_vulkan_gpu, query_android_api_level, AndroidBackendPolicy,
+    AndroidDeviceProfile, AndroidVulkanDecision, AndroidVulkanWatchdog, WatchdogState,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use android_policy::{probe_adapter_info, run_one_frame_selftest};
 pub use executor::WgpuKernelExecutor;
+#[cfg(not(target_arch = "wasm32"))]
+pub use pipeline_cache::{resolve_pipeline_cache_dir, set_pipeline_cache_dir};
+#[cfg(not(target_arch = "wasm32"))]
+pub use present_mode::{
+    parse_present_mode, resolve_preferred_present_mode, select_surface_present_mode,
+    set_preferred_present_mode, set_preferred_present_mode_str,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use spirv_cache::{
+    clear_aot_spirv_packs, register_aot_spirv_pack_bytes, set_aot_spirv_pack_path,
+    CachedSpirvPair, SpirvCacheKey, SpirvCacheStats, SpirvPackArchive, SpirvPackBuilder,
+    SpirvPackError, SpirvPackHeader, SpirvTargetProfile,
+};
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(target_os = "android", target_os = "linux", feature = "aot-spv-bake")
+))]
+pub use spirv_cache::compile_wgsl_to_separate_spirv;
+pub use scene_accel::{
+    RayQueryCaps, SceneAccelStats, SceneRtCullConfig, RT_INSTANCE_MASK_MASKED,
+    RT_INSTANCE_MASK_OPAQUE, RT_INSTANCE_MASK_TRANSPARENT, SCENE_RT_INSTANCE_STRIDE_BYTES,
+};
 pub use scene_gpu::{Scene4BglState, SceneSyncStats};
 #[cfg(not(target_arch = "wasm32"))]
 pub use thread::DedicatedNativeRenderThread;
+#[cfg(feature = "vello-gpu")]
+pub use ui_backdrop_blur::UiBackdropBlurRect;
 pub use types::{
     format_to_webgpu_str, NativeBufferDesc, NativeColorTargetDesc, NativeCullRequest,
     NativeCullSummary, NativeDepthStencilDesc, NativeFrameReceipt, NativeKernelError,
@@ -31,6 +74,7 @@ pub fn run_core_frame_on_wgpu(
     core.submit_frame(input_cmds)
         .map_err(|e| NativeKernelError::CoreError(format!("{e:?}")))?;
     executor.sync_scene_gpu_buffers(&mut core.scene, &core.draw_instance_rows);
+    executor.prepare_scene_acceleration(&core.scene, &core.resolved_phys_cmds);
     executor.execute_physical_stream(&core.resolved_phys_cmds, uniform_bytes)
 }
 
@@ -222,6 +266,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     occlusion_texture_id: None,
                     sampler_id: None,
                     dynamic_texture_ids: Vec::new(),
+                    custom_bindings: Vec::new(),
                     label: Some("mat0".to_owned()),
                 },
                 vec![0u8; 16],
@@ -600,6 +645,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     occlusion_texture_id: None,
                     sampler_id: None,
                     dynamic_texture_ids: Vec::new(),
+                    custom_bindings: Vec::new(),
                     label: Some("mat-red".to_owned()),
                 },
                 red_bytes,
@@ -620,6 +666,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     occlusion_texture_id: None,
                     sampler_id: None,
                     dynamic_texture_ids: Vec::new(),
+                    custom_bindings: Vec::new(),
                     label: Some("mat-blue".to_owned()),
                 },
                 blue_bytes,
@@ -909,6 +956,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     occlusion_texture_id: None,
                     sampler_id: None,
                     dynamic_texture_ids: vec![dyn_tex],
+                    custom_bindings: Vec::new(),
                     label: Some("mat-parity".to_owned()),
                 },
                 vec![0u8; 16],
@@ -928,5 +976,671 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         assert!(rt.upload_dynamic_texture(dyn_tex, 2, 8, 8, vec![64u8; 256]).unwrap());
         rt.destroy_material(mat).unwrap();
         rt.destroy_dynamic_texture(dyn_tex).unwrap();
+    }
+
+    #[test]
+    fn native_scene_acceleration_ray_query_end_to_end() {
+        use forgeax_render_kernel_core::scene::OP_REMOVE_OBJECTS;
+
+        const WGSL_RAY_QUERY_PROBE: &str = r#"
+enable wgpu_ray_query;
+
+struct SceneRtInstance {
+  world: mat4x4<f32>,
+  prev_world: mat4x4<f32>,
+  ids: vec4<u32>,
+  flags: vec4<u32>,
+  albedo_roughness: vec4<f32>,
+  emissive_metallic: vec4<f32>,
+  geom: vec4<u32>,
+};
+
+struct ProbeOut {
+  hit_flag: u32,
+  object_id: u32,
+  mesh_id: u32,
+  scene_row: u32,
+  hit_t: f32,
+  world_z: f32,
+  prev_world_z: f32,
+  normal_z: f32,
+  albedo_r: f32,
+  roughness: f32,
+  emissive_g: f32,
+  metallic: f32,
+};
+
+@group(0) @binding(0) var scene_tlas: acceleration_structure;
+@group(0) @binding(1) var<storage, read> scene_rt_instances: array<SceneRtInstance>;
+@group(0) @binding(2) var<storage, read> scene_rt_triangles: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> probe: ProbeOut;
+
+@compute @workgroup_size(1)
+fn cs_main() {
+  var rq: ray_query;
+  rayQueryInitialize(
+    &rq,
+    scene_tlas,
+    RayDesc(0u, 0xFFu, 0.01, 100.0, vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0))
+  );
+  rayQueryProceed(&rq);
+  let inter = rayQueryGetCommittedIntersection(&rq);
+  if (inter.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
+    let inst = scene_rt_instances[inter.instance_custom_data];
+    let n = scene_rt_triangles[inst.geom.x + inter.primitive_index];
+    probe.hit_flag = 1u;
+    probe.object_id = inst.ids.y;
+    probe.mesh_id = inst.ids.z;
+    probe.scene_row = inst.ids.x;
+    probe.hit_t = inter.t;
+    probe.world_z = inst.world[3].z;
+    probe.prev_world_z = inst.prev_world[3].z;
+    probe.normal_z = n.z;
+    probe.albedo_r = inst.albedo_roughness.x;
+    probe.roughness = inst.albedo_roughness.w;
+    probe.emissive_g = inst.emissive_metallic.y;
+    probe.metallic = inst.emissive_metallic.w;
+  } else {
+    probe.hit_flag = 0u;
+    probe.object_id = 0u;
+    probe.mesh_id = 0u;
+    probe.scene_row = 0u;
+    probe.hit_t = -1.0;
+    probe.world_z = 0.0;
+    probe.prev_world_z = 0.0;
+    probe.normal_z = 0.0;
+    probe.albedo_r = 0.0;
+    probe.roughness = 0.0;
+    probe.emissive_g = 0.0;
+    probe.metallic = 0.0;
+  }
+}
+"#;
+
+        fn pack_delta(
+            revision: u32,
+            base_revision: u32,
+            flags: u32,
+            op_count: u32,
+            payload: &[u8],
+        ) -> Vec<u8> {
+            let mut out = Vec::with_capacity(64 + payload.len());
+            out.extend_from_slice(&SCENE_DELTA_MAGIC.to_le_bytes());
+            out.extend_from_slice(&SCENE_DELTA_VERSION.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&revision.to_le_bytes());
+            out.extend_from_slice(&base_revision.to_le_bytes());
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&op_count.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0.0f64.to_le_bytes());
+            out.extend_from_slice(&0.016f64.to_le_bytes());
+            out.extend_from_slice(&0.0f64.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn build_upsert_and_z_delta(
+            revision: u32,
+            base_revision: u32,
+            flags: u32,
+            object_id: u32,
+            mesh_id: u32,
+            mat_id: u32,
+            tz: f32,
+        ) -> Vec<u8> {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&(OP_UPSERT_OBJECTS as u32).to_le_bytes());
+            payload.extend_from_slice(&1u32.to_le_bytes());
+            payload.extend_from_slice(&object_id.to_le_bytes());
+            payload.extend_from_slice(&mesh_id.to_le_bytes());
+            payload.extend_from_slice(&1u32.to_le_bytes());
+            payload.extend_from_slice(&mat_id.to_le_bytes());
+            payload.extend_from_slice(&1u32.to_le_bytes());
+            payload.extend_from_slice(&OBJ_FLAG_VISIBLE.to_le_bytes());
+            payload.extend_from_slice(&0u32.to_le_bytes());
+            payload.extend_from_slice(&((1000u32 << 16) | 1u32).to_le_bytes());
+            for f in [-2.0f32, -2.0, -0.5, 2.0, 2.0, 0.5] {
+                payload.extend_from_slice(&f.to_le_bytes());
+            }
+            payload.extend_from_slice(&(OP_SET_TRANSFORMS as u32).to_le_bytes());
+            payload.extend_from_slice(&1u32.to_le_bytes());
+            payload.extend_from_slice(&object_id.to_le_bytes());
+            let mat: [f32; 16] = [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, tz, 1.0,
+            ];
+            for f in mat {
+                payload.extend_from_slice(&f.to_le_bytes());
+            }
+            pack_delta(revision, base_revision, flags, 2, &payload)
+        }
+
+        fn build_move_z_delta(revision: u32, base_revision: u32, object_id: u32, tz: f32) -> Vec<u8> {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&(OP_SET_TRANSFORMS as u32).to_le_bytes());
+            payload.extend_from_slice(&1u32.to_le_bytes());
+            payload.extend_from_slice(&object_id.to_le_bytes());
+            let mat: [f32; 16] = [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, tz, 1.0,
+            ];
+            for f in mat {
+                payload.extend_from_slice(&f.to_le_bytes());
+            }
+            pack_delta(revision, base_revision, 0, 1, &payload)
+        }
+
+        fn build_remove_delta(revision: u32, base_revision: u32, object_id: u32) -> Vec<u8> {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&(OP_REMOVE_OBJECTS as u32).to_le_bytes());
+            payload.extend_from_slice(&1u32.to_le_bytes());
+            payload.extend_from_slice(&object_id.to_le_bytes());
+            pack_delta(revision, base_revision, 0, 1, &payload)
+        }
+
+        let Ok(rt) = DedicatedNativeRenderThread::spawn_headless(2) else {
+            return;
+        };
+
+        // Create a large triangle centered at (0, 0, 0) in local space covering the +Z ray.
+        let verts: [f32; 9] = [-2.0, -2.0, 0.0, 2.0, -2.0, 0.0, 0.0, 2.0, 0.0];
+        let indices: [u16; 3] = [0, 1, 2];
+        let vbytes: Vec<u8> = verts.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let ibytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let mesh = rt
+            .create_mesh(
+                NativeMeshDesc {
+                    vertex_layout_id: 1,
+                    vertex_count: 3,
+                    index_count: 3,
+                    is_uint32_index: false,
+                    topology: 0,
+                    submeshes: Vec::new(),
+                    label: Some("rt-tri".to_owned()),
+                },
+                vbytes,
+                Some(ibytes),
+            )
+            .unwrap();
+        let red_tex = rt
+            .create_texture(
+                NativeTextureDesc {
+                    width: 2,
+                    height: 2,
+                    array_layer_count: 1,
+                    mip_level_count: 1,
+                    format_code: 1, // Rgba8Unorm
+                    usage: 0x04 | 0x02,
+                    dimension: None,
+                    sample_count: 1,
+                    label: Some("rt-red-tex".to_owned()),
+                },
+                Some(vec![204, 0, 0, 255, 204, 0, 0, 255, 204, 0, 0, 255, 204, 0, 0, 255]),
+            )
+            .unwrap();
+        let mat_shader = rt
+            .register_shader_program(NativeShaderProgramDesc {
+                code: WGSL_TRI.to_owned(),
+                vertex_entry_point: Some("vs_main".to_owned()),
+                fragment_entry_point: Some("fs_main".to_owned()),
+                layout_family_id: 1,
+                color_formats: vec!["rgba8unorm".to_owned()],
+                label: Some("rt-mat-shader".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut pbr_params = Vec::with_capacity(48);
+        // Matches KERNEL_STANDARD_MATERIAL_UNIFORM:
+        // albedo = [0.5, 1.0, 1.0, 1.0], pbr_params = [0.25 (rough), 0.75 (metal), 0.0 (cutoff), 0.0 (flags)], emissive_occ = [0.0, 0.35, 0.0, 1.0]
+        for f in [0.5f32, 1.0, 1.0, 1.0, 0.25, 0.75, 0.0, 0.0, 0.0, 0.35, 0.0, 1.0] {
+            pbr_params.extend_from_slice(&f.to_le_bytes());
+        }
+        let mat_id = rt
+            .create_material(
+                NativeMaterialDesc {
+                    shader_program_id: mat_shader,
+                    layout_family_id: 1,
+                    render_state_bits: 1,
+                    variant_flags: 0,
+                    queue: 1000,
+                    base_color_texture_id: Some(red_tex),
+                    normal_texture_id: None,
+                    metallic_roughness_texture_id: None,
+                    emissive_texture_id: None,
+                    occlusion_texture_id: None,
+                    sampler_id: None,
+                    dynamic_texture_ids: Vec::new(),
+                    custom_bindings: Vec::new(),
+                    label: Some("rt-pbr-mat".to_owned()),
+                },
+                pbr_params,
+            )
+            .unwrap();
+        rt.commit_scene_delta(build_upsert_and_z_delta(
+            1,
+            0,
+            DELTA_FLAG_BASELINE,
+            101,
+            mesh,
+            mat_id,
+            5.0,
+        ))
+        .unwrap();
+
+        // 0. Non-RT frame must allocate ZERO BLAS/TLAS resources.
+        rt.begin_frame(1, 16, 16).unwrap();
+        rt.submit_frame_sync(Vec::new(), Vec::new()).unwrap();
+        let idle_stats = rt.stats();
+        assert_eq!(idle_stats.rt_blas_count, 0);
+        assert_eq!(idle_stats.rt_tlas_instance_count, 0);
+
+        if !idle_stats.ray_query {
+            eprintln!(
+                "[kernel-wgpu] adapter '{}' ({}) does not expose EXPERIMENTAL_RAY_QUERY; skipping GPU ray-query assertions",
+                idle_stats.adapter_name, idle_stats.backend_name
+            );
+            return;
+        }
+
+        let rq_shader = rt
+            .register_shader_program(NativeShaderProgramDesc {
+                code: WGSL_RAY_QUERY_PROBE.to_owned(),
+                compute_entry_point: Some("cs_main".to_owned()),
+                layout_family_id: 0,
+                label: Some("rt-probe".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        // STORAGE | COPY_SRC | COPY_DST
+        let out_buf = rt
+            .create_buffer(
+                NativeBufferDesc {
+                    size: 48,
+                    usage: 0x0080 | 0x0004 | 0x0008,
+                    label: Some("rt-probe-out".to_owned()),
+                },
+                Some(vec![0u8; 48]),
+            )
+            .unwrap();
+
+        let dispatch_probe = |frame_id: u64| -> (u32, u32, u32, u32, f32, f32, f32, f32, f32, f32, f32, f32) {
+            rt.begin_frame(frame_id, 16, 16).unwrap();
+            let mut cmds = Vec::<u32>::new();
+            // Binding set 1: slot 0 = SCENE_TLAS (6), slot 1 = SCENE_RT_INSTANCES (7), slot 2 = SCENE_RT_TRIANGLES (8), slot 3 = BUFFER (3)
+            cmds.push(cmd_header(CMD_DEF_BINDING_SET, 3 + 4 * 3));
+            cmds.push(1); // set_id
+            cmds.push(4); // count
+            cmds.push((6u32 << 16) | 0);
+            cmds.push(0);
+            cmds.push(0);
+            cmds.push((7u32 << 16) | 1);
+            cmds.push(0);
+            cmds.push(0);
+            cmds.push((8u32 << 16) | 2);
+            cmds.push(0);
+            cmds.push(0);
+            cmds.push((3u32 << 16) | 3);
+            cmds.push(out_buf);
+            cmds.push(0);
+
+            cmds.push(cmd_header(CMD_BEGIN_COMPUTE_PASS, 2));
+            cmds.push(1);
+            cmds.push(cmd_header(CMD_DISPATCH, 8));
+            cmds.push(rq_shader);
+            cmds.push(1); // set_id
+            cmds.push(0);
+            cmds.push(0);
+            cmds.push(1);
+            cmds.push(1);
+            cmds.push(1);
+            cmds.push(cmd_header(CMD_END_COMPUTE_PASS, 1));
+
+            rt.submit_frame_sync(cmds, Vec::new()).unwrap();
+            let raw = rt.readback_buffer(out_buf, 0, 48).unwrap();
+            let u = |i: usize| u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+            let f = |i: usize| f32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+            (
+                u(0), u(1), u(2), u(3), f(4), f(5), f(6), f(7), f(8), f(9), f(10), f(11),
+            )
+        };
+
+        // Frame 2: initial RT hit at z = 5.0 with prev_world_z == 5.0, unit +Z face normal, and PBR + tex albedo.
+        let (hit, obj_id, m_id, row, t, wz, pwz, nz, albedo_r, rough, em_g, metal) = dispatch_probe(2);
+        assert_eq!(hit, 1, "expected triangle hit on initial RT frame");
+        assert_eq!(obj_id, 101);
+        assert_eq!(m_id, mesh);
+        assert_eq!(row, 0);
+        assert!((t - 5.0).abs() < 1e-3, "expected t≈5.0, got {t}");
+        assert!((wz - 5.0).abs() < 1e-4);
+        assert!((pwz - 5.0).abs() < 1e-4);
+        assert!((nz - 1.0).abs() < 1e-4, "expected triangle face normal_z=+1.0, got {nz}");
+        // albedo.r (0.5) * tex_avg.r (204/255 = 0.8) = 0.4
+        assert!((albedo_r - 0.4).abs() < 1e-2, "expected tinted albedo_r≈0.4, got {albedo_r}");
+        assert!((rough - 0.25).abs() < 1e-4);
+        assert!((em_g - 0.35).abs() < 1e-4);
+        assert!((metal - 0.75).abs() < 1e-4);
+        let active_stats = rt.stats();
+        assert_eq!(active_stats.rt_blas_count, 1);
+        assert_eq!(active_stats.rt_tlas_instance_count, 1);
+        assert_eq!(active_stats.rt_triangle_count, 1);
+
+        // Frame 3: move object to z = 2.5 -> t == 2.5, world_z == 2.5, prev_world_z == 5.0.
+        // Also flush GPU so static BLAS async compaction preparation completes cleanly by Frame 4.
+        rt.flush().unwrap();
+        rt.commit_scene_delta(build_move_z_delta(2, 1, 101, 2.5)).unwrap();
+        let (hit, _, _, _, t, wz, pwz, _, _, _, _, _) = dispatch_probe(3);
+        assert_eq!(hit, 1);
+        assert!((t - 2.5).abs() < 1e-3, "expected moved t≈2.5, got {t}");
+        assert!((wz - 2.5).abs() < 1e-4);
+        assert!((pwz - 5.0).abs() < 1e-4, "expected prev_world_z=5.0, got {pwz}");
+        assert_eq!(rt.stats().rt_compacted_blas_count, 1, "expected static BLAS to compact asynchronously");
+
+        // Frame 4: object stops moving (no scene delta) -> prev_world_z settles to 2.5.
+        let (hit, _, _, _, t, wz, pwz, _, _, _, _, _) = dispatch_probe(4);
+        assert_eq!(hit, 1);
+        assert!((t - 2.5).abs() < 1e-3);
+        assert!((wz - 2.5).abs() < 1e-4);
+        assert!((pwz - 2.5).abs() < 1e-4, "expected settled prev_world_z=2.5, got {pwz}");
+
+        // Frame 4b: distance TLAS culling (camera at z = -10, object center at z = 2.5 with radius ≈ 2.87 -> dist - r ≈ 9.63 > 5.0) -> culled -> miss!
+        rt.set_rt_cull_config(SceneRtCullConfig {
+            camera_pos: [0.0, 0.0, -10.0],
+            max_distance: 5.0,
+            min_solid_angle_rad: 0.0,
+        })
+        .unwrap();
+        let (hit, _, _, _, _, _, _, _, _, _, _, _) = dispatch_probe(5);
+        assert_eq!(hit, 0, "expected miss when object exceeds max_distance TLAS cull");
+        assert_eq!(rt.stats().rt_tlas_instance_count, 0);
+        // Disable cull again -> object returns to TLAS.
+        rt.set_rt_cull_config(SceneRtCullConfig::default()).unwrap();
+
+        // Frame 6: remove object -> empty TLAS -> ray miss.
+        rt.commit_scene_delta(build_remove_delta(3, 2, 101)).unwrap();
+        let (hit, _, _, _, _, _, _, _, _, _, _, _) = dispatch_probe(6);
+        assert_eq!(hit, 0, "expected miss after removing sole occluder");
+        assert_eq!(rt.stats().rt_tlas_instance_count, 0);
+
+        // Frame 7: respawn at z = 3.25 AND mutate mesh vertices (+0.5 in local Z, flipped winding) -> hit at t = 3.75 with normal_z = -1.0!
+        let moved_verts: [f32; 9] = [-2.0, -2.0, 0.5, 0.0, 2.0, 0.5, 2.0, -2.0, 0.5];
+        let moved_vbytes: Vec<u8> = moved_verts.iter().flat_map(|f| f.to_le_bytes()).collect();
+        rt.update_mesh_vertices(mesh, moved_vbytes).unwrap();
+        rt.commit_scene_delta(build_upsert_and_z_delta(4, 3, 0, 101, mesh, mat_id, 3.25))
+            .unwrap();
+        let (hit, obj_id, _, _, t, wz, pwz, nz, _, _, _, _) = dispatch_probe(7);
+        assert_eq!(hit, 1, "expected hit after respawn + BLAS rebuild");
+        assert_eq!(obj_id, 101);
+        assert!((t - 3.75).abs() < 1e-3, "expected BLAS-rebuilt t≈3.75, got {t}");
+        assert!((wz - 3.25).abs() < 1e-4);
+        assert!((pwz - 3.25).abs() < 1e-4, "expected fresh respawn prev_world_z=3.25, got {pwz}");
+        assert!((nz + 1.0).abs() < 1e-4, "expected updated face normal_z=-1.0 after vertex mutation, got {nz}");
+    }
+
+    #[test]
+    fn native_lumen_hwrt_gi_bounce_color_bleeding_and_shadow_occlusion() {
+        const WGSL_GI_BOUNCE_TEST: &str = r#"
+enable wgpu_ray_query;
+
+struct SceneRtInstance {
+  world: mat4x4<f32>,
+  prev_world: mat4x4<f32>,
+  ids: vec4<u32>,
+  flags: vec4<u32>,
+  albedo_roughness: vec4<f32>,
+  emissive_metallic: vec4<f32>,
+  geom: vec4<u32>,
+};
+
+@group(0) @binding(0) var scene_tlas: acceleration_structure;
+@group(0) @binding(1) var<storage, read> scene_rt_instances: array<SceneRtInstance>;
+@group(0) @binding(2) var<storage, read> scene_rt_triangles: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> out_radiance: vec4<f32>;
+
+@compute @workgroup_size(1)
+fn cs_main() {
+  // Receiver probe at origin looking along +Z toward a large sun-lit red bounce wall at z = 3.0.
+  let origin = vec3<f32>(0.0, 0.0, 0.0);
+  let ray_dir = vec3<f32>(0.0, 0.0, 1.0);
+  let sun_to_light = normalize(vec3<f32>(1.0, 0.0, -1.0));
+  var rq: ray_query;
+  rayQueryInitialize(&rq, scene_tlas, RayDesc(0u, 0x03u, 0.01, 50.0, origin, ray_dir));
+  rayQueryProceed(&rq);
+  let inter = rayQueryGetCommittedIntersection(&rq);
+  if (inter.kind != RAY_QUERY_INTERSECTION_TRIANGLE) {
+    out_radiance = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    return;
+  }
+  let inst = scene_rt_instances[inter.instance_custom_data];
+  let tri_n = scene_rt_triangles[inst.geom.x + inter.primitive_index].xyz;
+  var hit_n = normalize((inst.world * vec4<f32>(tri_n, 0.0)).xyz);
+  if (dot(hit_n, ray_dir) > 0.0) {
+    hit_n = -hit_n;
+  }
+  let hit_pos = origin + ray_dir * inter.t;
+  let ndotl = max(dot(hit_n, sun_to_light), 0.0);
+  // Secondary 1-hit HWRT shadow ray toward the sun.
+  var sq: ray_query;
+  rayQueryInitialize(
+    &sq,
+    scene_tlas,
+    RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0x03u, 0.04, 50.0, hit_pos + hit_n * 0.05, sun_to_light)
+  );
+  rayQueryProceed(&sq);
+  let vis = select(1.0, 0.0, rayQueryGetCommittedIntersection(&sq).kind == RAY_QUERY_INTERSECTION_TRIANGLE);
+  let direct = inst.albedo_roughness.rgb * (1.0 / 3.14159265) * (10.0 * ndotl * vis);
+  let bounce = inst.emissive_metallic.rgb + direct;
+  out_radiance = vec4<f32>(bounce, vis);
+}
+"#;
+
+        fn pack_delta(rev: u32, base_rev: u32, flags: u32, op_count: u32, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(64 + payload.len());
+            out.extend_from_slice(&SCENE_DELTA_MAGIC.to_le_bytes());
+            out.extend_from_slice(&SCENE_DELTA_VERSION.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&rev.to_le_bytes());
+            out.extend_from_slice(&base_rev.to_le_bytes());
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&op_count.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0.0f64.to_le_bytes());
+            out.extend_from_slice(&0.016f64.to_le_bytes());
+            out.extend_from_slice(&0.0f64.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn build_wall_delta(
+            rev: u32,
+            base_rev: u32,
+            flags: u32,
+            object_id: u32,
+            mesh_id: u32,
+            mat_id: u32,
+            tx: f32,
+            tz: f32,
+        ) -> Vec<u8> {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&(OP_UPSERT_OBJECTS as u32).to_le_bytes());
+            payload.extend_from_slice(&1u32.to_le_bytes());
+            payload.extend_from_slice(&object_id.to_le_bytes());
+            payload.extend_from_slice(&mesh_id.to_le_bytes());
+            payload.extend_from_slice(&1u32.to_le_bytes());
+            payload.extend_from_slice(&mat_id.to_le_bytes());
+            payload.extend_from_slice(&1u32.to_le_bytes());
+            payload.extend_from_slice(&OBJ_FLAG_VISIBLE.to_le_bytes());
+            payload.extend_from_slice(&0u32.to_le_bytes());
+            payload.extend_from_slice(&((1000u32 << 16) | 1u32).to_le_bytes());
+            for f in [-3.0f32, -3.0, -0.5, 3.0, 3.0, 0.5] {
+                payload.extend_from_slice(&f.to_le_bytes());
+            }
+            payload.extend_from_slice(&(OP_SET_TRANSFORMS as u32).to_le_bytes());
+            payload.extend_from_slice(&1u32.to_le_bytes());
+            payload.extend_from_slice(&object_id.to_le_bytes());
+            let mat: [f32; 16] = [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, tx, 0.0, tz, 1.0,
+            ];
+            for f in mat {
+                payload.extend_from_slice(&f.to_le_bytes());
+            }
+            pack_delta(rev, base_rev, flags, 2, &payload)
+        }
+
+        let Ok(rt) = DedicatedNativeRenderThread::spawn_headless(2) else {
+            return;
+        };
+        if !rt.stats().ray_query {
+            return;
+        }
+
+        // Quad wall in XY plane (2 triangles, 6 indices)
+        let verts: [f32; 12] = [
+            -3.0, -3.0, 0.0, 3.0, -3.0, 0.0, 3.0, 3.0, 0.0, -3.0, 3.0, 0.0,
+        ];
+        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let mesh = rt
+            .create_mesh(
+                NativeMeshDesc {
+                    vertex_layout_id: 1,
+                    vertex_count: 4,
+                    index_count: 6,
+                    is_uint32_index: false,
+                    topology: 0,
+                    submeshes: Vec::new(),
+                    label: Some("gi-wall".to_owned()),
+                },
+                verts.iter().flat_map(|f| f.to_le_bytes()).collect(),
+                Some(indices.iter().flat_map(|i| i.to_le_bytes()).collect()),
+            )
+            .unwrap();
+
+        let dummy_shader = rt
+            .register_shader_program(NativeShaderProgramDesc {
+                code: WGSL_TRI.to_owned(),
+                vertex_entry_point: Some("vs_main".to_owned()),
+                fragment_entry_point: Some("fs_main".to_owned()),
+                layout_family_id: 1,
+                color_formats: vec!["rgba8unorm".to_owned()],
+                label: Some("gi-mat-shader".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        // Matches MaterialUniform: albedo(0..16), pbr_params[roughness,metallic,cutoff,flags](16..32), emissive_occ(32..48)
+        let red_params: Vec<u8> = [0.95f32, 0.05, 0.05, 1.0, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        let red_mat = rt
+            .create_material(
+                NativeMaterialDesc {
+                    shader_program_id: dummy_shader,
+                    layout_family_id: 1,
+                    render_state_bits: 1,
+                    variant_flags: 0,
+                    queue: 1000,
+                    base_color_texture_id: None,
+                    normal_texture_id: None,
+                    metallic_roughness_texture_id: None,
+                    emissive_texture_id: None,
+                    occlusion_texture_id: None,
+                    sampler_id: None,
+                    dynamic_texture_ids: Vec::new(),
+                    custom_bindings: Vec::new(),
+                    label: Some("gi-red-wall".to_owned()),
+                },
+                red_params,
+            )
+            .unwrap();
+
+        let gi_shader = rt
+            .register_shader_program(NativeShaderProgramDesc {
+                code: WGSL_GI_BOUNCE_TEST.to_owned(),
+                compute_entry_point: Some("cs_main".to_owned()),
+                layout_family_id: 0,
+                label: Some("gi-bounce-probe".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        let out_buf = rt
+            .create_buffer(
+                NativeBufferDesc {
+                    size: 16,
+                    usage: 0x0080 | 0x0004 | 0x0008,
+                    label: Some("gi-bounce-out".to_owned()),
+                },
+                Some(vec![0u8; 16]),
+            )
+            .unwrap();
+
+        let run_probe = |frame_id: u64| -> [f32; 4] {
+            rt.begin_frame(frame_id, 16, 16).unwrap();
+            let mut cmds = Vec::new();
+            cmds.push(cmd_header(CMD_DEF_BINDING_SET, 3 + 4 * 3));
+            cmds.push(1);
+            cmds.push(4);
+            cmds.push((6u32 << 16) | 0);
+            cmds.push(0);
+            cmds.push(0);
+            cmds.push((7u32 << 16) | 1);
+            cmds.push(0);
+            cmds.push(0);
+            cmds.push((8u32 << 16) | 2);
+            cmds.push(0);
+            cmds.push(0);
+            cmds.push((3u32 << 16) | 3);
+            cmds.push(out_buf);
+            cmds.push(0);
+            cmds.push(cmd_header(CMD_BEGIN_COMPUTE_PASS, 2));
+            cmds.push(1);
+            cmds.push(cmd_header(CMD_DISPATCH, 8));
+            cmds.push(gi_shader);
+            cmds.push(1);
+            cmds.push(0);
+            cmds.push(0);
+            cmds.push(1);
+            cmds.push(1);
+            cmds.push(1);
+            cmds.push(cmd_header(CMD_END_COMPUTE_PASS, 1));
+            rt.submit_frame_sync(cmds, Vec::new()).unwrap();
+            let raw = rt.readback_buffer(out_buf, 0, 16).unwrap();
+            [
+                f32::from_le_bytes(raw[0..4].try_into().unwrap()),
+                f32::from_le_bytes(raw[4..8].try_into().unwrap()),
+                f32::from_le_bytes(raw[8..12].try_into().unwrap()),
+                f32::from_le_bytes(raw[12..16].try_into().unwrap()),
+            ]
+        };
+
+        // Frame 1: red wall at (0, 0, 3) unobstructed from sun -> strong red indirect color bleed!
+        rt.commit_scene_delta(build_wall_delta(
+            1,
+            0,
+            DELTA_FLAG_BASELINE,
+            201,
+            mesh,
+            red_mat,
+            0.0,
+            3.0,
+        ))
+        .unwrap();
+        let lit = run_probe(1);
+        assert!(lit[3] > 0.9, "expected unobstructed sun visibility=1.0, got {}", lit[3]);
+        assert!(
+            lit[0] > 1.5 && lit[0] > lit[1] * 10.0,
+            "expected strong red GI color bleeding, got rgba={lit:?}"
+        );
+
+        // Frame 2: spawn blocker wall at (4.0, 0.0, 1.5) (x in [1, 7], so primary ray at x=0 still
+        // hits wall 201 at (0,0,3), while secondary shadow ray along (+1,0,-1) hits blocker at (1.45,0,1.5))!
+        rt.commit_scene_delta(build_wall_delta(2, 1, 0, 202, mesh, red_mat, 4.0, 1.5))
+            .unwrap();
+        let shadowed = run_probe(2);
+        assert!(
+            shadowed[3] < 0.1 && shadowed[0] < 0.05,
+            "expected secondary HWRT shadow ray to occlude GI bounce, got rgba={shadowed:?}"
+        );
     }
 }

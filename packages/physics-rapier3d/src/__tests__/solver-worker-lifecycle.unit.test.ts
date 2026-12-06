@@ -112,7 +112,6 @@ describe('solver Worker lifetime and results clock', () => {
         ],
       };
       const prepared = f.physics.prepareDerivedShapeCandidate(candidateInput).unwrap();
-      const snapshot = f.physics.captureDerivedPhysicsState();
       const nativeReads = vi.spyOn(f.physics.raw, 'getRigidBody');
       f.world
         .addSystem(
@@ -138,21 +137,9 @@ describe('solver Worker lifetime and results clock', () => {
               for (const result of [
                 f.physics.prepareDerivedShapeCandidate(candidateInput),
                 f.physics.prepareDerivedShapeCandidates([candidateInput]),
-                f.physics.prepareDerivedBodyTypeCandidates([]),
                 f.physics.admitDerivedShapeCandidate(prepared),
                 f.physics.admitDerivedShapeCandidates([prepared]),
-                f.physics.admitDerivedShapeCandidateGroups([[prepared]]),
-                f.physics.admitDerivedShapeCandidatesGuarded([prepared], () => true),
                 f.physics.cancelDerivedShapeCandidate(prepared),
-                f.physics.applyDerivedImpulse({
-                  entity: f.entity,
-                  sourceKey: 'motion-fence',
-                  revision: 1,
-                  impulse: [1, 0, 0],
-                  point: [0, 0, 0],
-                }),
-                f.physics.restoreDerivedPhysicsState(snapshot),
-                f.physics.removeDerivedConstraint('motion-fence'),
               ])
                 expect(result).toMatchObject({
                   ok: false,

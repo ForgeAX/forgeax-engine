@@ -17,10 +17,9 @@ import type {
   PackDraftUpdate,
 } from '@forgeax/engine-pack/source';
 import { isScriptablePackAssetKind } from '@forgeax/engine-pack/source';
-import type { Plugin } from '@forgeax/engine-plugin';
 import type { TextureViewControl } from '@forgeax/engine-preview';
-import { Camera } from '@forgeax/engine-render';
-import { worldDespawnScene, worldSceneEntityAddressOf } from '@forgeax/engine-scene';
+import { Camera, perspective } from '@forgeax/engine-render';
+import { Transform, worldDespawnScene, worldSceneEntityAddressOf } from '@forgeax/engine-scene';
 import type { ToolCallerIdentity } from '@forgeax/engine-tool-runtime';
 import {
   type Asset,
@@ -30,8 +29,22 @@ import {
   materialGuidText,
   type SceneAsset,
 } from '@forgeax/engine-types';
-import { ensureFallbackCamera } from './fallback-camera';
 import type { App } from './types';
+
+function ensureFallbackCamera(world: World, aspect = 1): ReturnType<World['spawn']> | undefined {
+  for (const span of world
+    .query({ with: [Camera] })
+    .unwrap()
+    .spans()
+    .unwrap()) {
+    if (span.length > 0) return undefined;
+  }
+  return world.spawn(
+    { component: Transform, data: { pos: [0, 0.6, 5] } },
+    { component: Camera, data: perspective({ fov: Math.PI / 3, aspect, far: 1000 }) },
+  );
+}
+
 import {
   createWorkspaceAssetAuthoring,
   type WorkspaceAssetFieldWrite,
@@ -49,13 +62,23 @@ import type {
 } from './workspace-scene-preview';
 import type { EngineWorkspaceTargetTools } from './workspace-target-tools';
 
-/**
- * Engine-owned workspace plugin identity. A frontend plugin consumes
- * the workspace through its Host plugin; it does not implement a second asset
- * registry, scene loader, camera controller, or renderer.
- */
-export const ENGINE_WORKSPACE_PLUGIN_ID = 'forgeax:engine-workspace';
 export const ENGINE_WORKSPACE_API_VERSION = 'forgeax.engine.workspace/2';
+/** Keep a structured error hint readable: String() would reduce objects to "[object Object]". */
+export function workspaceHintText(value: unknown, fallback?: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value !== undefined && value !== null) {
+    try {
+      return JSON.stringify(value) ?? String(value);
+    } catch {
+      return String(value);
+    }
+  }
+  return fallback !== undefined
+    ? typeof fallback === 'string'
+      ? fallback
+      : String(fallback)
+    : String(value);
+}
 /** Host transport topic used to dispatch commands into the browser realm. */
 export const ENGINE_WORKSPACE_COMMAND_TOPIC = 'engine.workspace.command';
 /** Host transport service used by the browser realm to return command results. */
@@ -2232,23 +2255,6 @@ export function createEngineWorkspaceAppTarget(
     },
   };
   return preview;
-}
-
-/**
- * Public Cordis plugin seam. A host assembles one runtime and provides it to
- * consumers; no global registry or second lifecycle is introduced.
- */
-export function engineWorkspacePlugin(runtime: EngineWorkspaceRuntime): Plugin {
-  if (!runtime || runtime.apiVersion !== ENGINE_WORKSPACE_API_VERSION)
-    throw new TypeError('engine workspace plugin requires a matching runtime');
-  return {
-    name: ENGINE_WORKSPACE_PLUGIN_ID,
-    provide: ['engineWorkspace'],
-    apply(ctx) {
-      ctx.provide('engineWorkspace', runtime);
-      ctx.effect(() => async () => runtime.dispose(), 'engine/workspace');
-    },
-  };
 }
 
 /** Bounded inspection facts from the current Registry payload, without transporting buffers. */

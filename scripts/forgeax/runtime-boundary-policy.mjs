@@ -60,14 +60,9 @@ export const SOURCE_ASSET_PRODUCERS = new Map([
     'Render tsup text loader owns Terrain WGSL inlining',
   ],
   [
-    'packages/shader/src/scene-velocity-source.ts',
-    'Shader tsup text loader owns velocity WGSL inlining',
-  ],
-  [
     'packages/shader/src/embedded-wgsl.ts',
     'Shader tsup text loader embeds standalone runtime WGSL',
   ],
-  ['packages/shader/src/tsr-source.ts', 'Shader tsup text loader owns TSR WGSL inlining'],
 ]);
 
 export const TOOL_SOURCE_SCOPES = new Map([
@@ -140,9 +135,7 @@ const PACK_NODE_EXPORTS = new Set([
   'build',
   'cli-asset',
   'native-cooker',
-  'resolve',
   'scanner',
-  'schema-build',
   'source-node',
 ]);
 

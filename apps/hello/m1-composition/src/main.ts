@@ -39,8 +39,7 @@ if (!canvas || !status) throw new Error('m1-composition: missing browser host el
 
 const appResult = await createApp(
   canvas,
-  {
-    time: { fixedDeltaSeconds: 0.05, maxStepsPerUpdate: 2, maxDeltaSeconds: 0.2 },
+  { time: { fixedDeltaSeconds: 0.05, maxStepsPerUpdate: 2, maxDeltaSeconds: 0.2 },
     plugins: [
       {
         name: 'm1-live-composition',

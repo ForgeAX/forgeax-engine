@@ -388,8 +388,7 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
   markBootstrapStage('csm.createApp');
   const appRes = await createApp(
     target,
-    {
-      features: [csmOverlayFeature],
+    { features: [csmOverlayFeature],
       ...(runtimeBinding === undefined ? {} : { assetRuntimeBinding: runtimeBinding }),
     },
     { ...forgeaxBundlerAdapter(), importTransport: createRuntimeAssetImportTransport(runtimeBinding) },

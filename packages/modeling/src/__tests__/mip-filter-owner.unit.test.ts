@@ -16,7 +16,7 @@ function sources(dir = SRC): string[] {
 }
 
 describe('one mip filter (R6: mipChain owns every texel mip chain)', () => {
-  it('no source outside texture.ts averages a 2x2 footprint into a mip level', () => {
+  it('no TypeScript source duplicates 2x2 texel mip averaging and texture.ts delegates to @forgeax/modeling-kernel', () => {
     // A texel mip loop walks the 2x2 offset table and divides the sum by 4 right after it
     // (the chart-ownership pyramid in the bake walks the table but merges ids, not values).
     const table = /\[0, 0\],\s*\[1, 0\],\s*\[0, 1\],\s*\[1, 1\],/g;
@@ -26,7 +26,12 @@ describe('one mip filter (R6: mipChain owns every texel mip chain)', () => {
         /\/ 4\b/.test(code.slice(m.index, m.index + 900)),
       );
     });
-    expect(owners.map((f) => f.slice(SRC.length))).toEqual(['texture.ts']);
+    expect(owners).toEqual([]);
+
+    const textureSource = readFileSync(join(SRC, 'texture.ts'), 'utf8');
+    expect(textureSource).toContain("from '@forgeax/modeling-kernel'");
+    expect(textureSource).toContain('rustTexMipChain');
+    expect(textureSource).toContain('rustTexPackFloat32');
   });
 
   it('r16Texture packs the shared linear box chain as 16-bit texels', () => {

@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import { fillBoundaryLoops, nonplanarCaps, traceBoundaryLoops } from '../connect';
 import type { PlaneCutOptions } from '../cut';
 import { model } from '../model';
 import { sel } from '../selectors';
@@ -195,36 +194,55 @@ describe('bisect and planeCut', () => {
   });
 
   it('planeCut and fillHoles share one non-planar cap measure', () => {
-    const m = model();
-    m.box({ size: [1, 1, 1] });
-    m.delete(sel.facing('+y'));
-    const mesh = m.editMesh;
-    const corner = mesh
-      .vertices()
-      .find(
-        (v) =>
-          mesh.position(v)[0] === 0.5 && mesh.position(v)[1] === 0.5 && mesh.position(v)[2] === 0.5,
-      );
-    mesh.setPosition(corner as number, 0.5, 0.51, 0.5);
-    const loops = traceBoundaryLoops(
-      mesh,
-      mesh.edges().filter((e) => mesh.isBoundaryEdge(e)),
-    );
-    expect(loops.ok).toBe(true);
-    if (!loops.ok) return;
-    const filled = fillBoundaryLoops(
-      mesh,
-      loops.value,
-      { label: 0, material: 0, tag: -1 },
-      undefined,
-    );
-    expect(filled.ok).toBe(true);
-    if (!filled.ok) return;
-    expect(filled.value.counts).toEqual({ cap: 1 });
-    expect(filled.value.caps).toHaveLength(1);
-    expect(filled.value.caps[0]?.deviation).toBeCloseTo(0.0025, 5);
-    expect(nonplanarCaps(filled.value.caps, 1e-5)).toBe(1);
-    expect(nonplanarCaps(filled.value.caps, 1e-3)).toBe(0);
+    const fillBentTop = (tolerance: number) => {
+      const m = model({ tolerance });
+      m.box({ size: [1, 1, 1] });
+      m.delete(sel.facing('+y'));
+      const mesh = m.editMesh;
+      const corner = mesh
+        .vertices()
+        .find(
+          (v) =>
+            mesh.position(v)[0] === 0.5 &&
+            mesh.position(v)[1] === 0.5 &&
+            mesh.position(v)[2] === 0.5,
+        );
+      mesh.setPosition(corner as number, 0.5, 0.51, 0.5);
+      return m.fillHoles(sel.edges.meshBoundary());
+    };
+    const tight = fillBentTop(1e-5);
+    expect(tight.status, tight.error?.message).toBe('ok');
+    expect(tight.roles).toEqual({ cap: 1 });
+    expect(tight.repair).toMatchObject({
+      op: 'fillHoles',
+      changed: 1,
+      largestLoop: 4,
+      nonplanar: 1,
+    });
+    expect(tight.repair?.sites[0]?.deviation).toBeCloseTo(0.0025, 5);
+
+    const loose = fillBentTop(1e-3);
+    expect(loose.status, loose.error?.message).toBe('ok');
+    expect(loose.roles).toEqual({ cap: 1 });
+    expect(loose.repair).toMatchObject({
+      op: 'fillHoles',
+      changed: 1,
+      largestLoop: 4,
+      nonplanar: 0,
+    });
+    expect(loose.repair?.sites[0]?.deviation).toBeCloseTo(0.0025, 5);
+
+    const cut = model({ tolerance: 1e-5 });
+    cut.box({ size: [1, 1, 1] });
+    const cutOp = cut.planeCut({
+      point: [0, 0, 0],
+      normal: [0, 1, 0],
+      keep: 'negative',
+      fillHoles: true,
+    });
+    expect(cutOp.status).toBe('ok');
+    expect(cutOp.roles.cap).toBe(1);
+    expect(cutOp.diagnostics).toBeUndefined();
   });
 
   it('planeCut splits a concave face at all four crossings', () => {

@@ -9,6 +9,8 @@ import type {
   ShaderModule,
 } from '@forgeax/engine-rhi';
 
+export { EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES } from '@forgeax/engine-render-kernel';
+
 /** Optional host hooks for recorder and device-lifecycle capabilities. */
 export interface RhiBackendInstrumentation {
   /** Pure recorder query; never registers an unknown opaque resource. */

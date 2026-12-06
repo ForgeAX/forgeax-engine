@@ -11,16 +11,16 @@ import {
 } from '@forgeax/engine-vfx';
 import { cookParticleCodeEffect } from '@forgeax/engine-vfx-compiler';
 import { expect, it } from 'vitest';
-import {
-  abortFeatureFrame,
-  prepareFeatureFrame,
-  submitFeatureFrame,
-} from '../../../render/src/__tests__/feature-frame-driver';
-import { createRenderFeatureHost } from '../../../render/src/features/host';
 import { createRenderFeatureGpuWorkOwner } from '../../../render/src/features/prepared-gpu-work';
 import type { RenderFeatureWork } from '../../../render/src/features/types';
 import { encodeEventBuffer } from '../feature/event-resources';
 import { gpuParticleRenderFeature } from '../feature/gpu-particle-feature';
+import {
+  abortFeatureFrame,
+  createVfxTestFeatureHost,
+  prepareFeatureFrame,
+  submitFeatureFrame,
+} from './vfx-feature-test-host';
 
 const camera = {
   position: new Float32Array(3),
@@ -204,7 +204,7 @@ fn vfx_update(ctx:VfxUpdateContext,p:ptr<function,VfxParticle>,c:ptr<function,Vf
         return planned;
       },
     },
-    host = createRenderFeatureHost([feature]).unwrap();
+    host = createVfxTestFeatureHost([feature]).unwrap();
   let sequence = 0;
   const frame = (generation = 0) => {
     const frameNumber = ++sequence;

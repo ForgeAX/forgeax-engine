@@ -60,33 +60,6 @@ describe('real Rapier heightfield admission', () => {
       expect(
         physics.raycast(vec3.create(0.5, 5, 0.5), vec3.create(0, -1, 0), 10)?.point[1],
       ).toBeCloseTo(0, 5);
-      const snapshot = physics.captureDerivedPhysicsState();
-      const fresh = createRapier3DPhysicsWorld(await loadRapier3D());
-      try {
-        fresh.ensureBody(
-          1,
-          {
-            position: { x: 0, y: 0, z: 0 },
-            rotation: { x: 0, y: 0, z: 0, w: 1 },
-            scale: { x: 1, y: 1, z: 1 },
-          },
-          { type: 0, mass: 1, linearDamping: 0, angularDamping: 0, gravityScale: 0, ccdEnabled: 0 },
-          undefined,
-        );
-        fresh.restoreDerivedPhysicsState(snapshot).unwrap();
-        fresh.step(1 / 60);
-        expect(
-          fresh.raycast(vec3.create(0.5, 5, 0.5), vec3.create(0, -1, 0), 10)?.point[1],
-        ).toBeCloseTo(0, 5);
-      } finally {
-        fresh.dispose();
-      }
-      expect(snapshot.bodies[0]?.shapes[0]).toMatchObject({
-        kind: 'heightfield',
-        rows: 1,
-        columns: 1,
-        scale: [1, 1, 1],
-      });
       expect(physics.getDerivedShapes(1)[0]).toMatchObject({
         kind: 'heightfield',
       });

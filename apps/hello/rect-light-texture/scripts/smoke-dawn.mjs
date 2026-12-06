@@ -127,15 +127,11 @@ const mockCanvas = {
 };
 
 const { World } = await import('@forgeax/engine-ecs');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { DEFAULT_STANDARD_PROFILE } = await import('@forgeax/engine-render');
 
 const manifest = readShaderManifestText(resolve(here, '..', 'dist', 'shaders', 'manifest.json'));
-const constructed = await constructRuntimeRendererHost(
-  mockCanvas,
-  { standardProfile: DEFAULT_STANDARD_PROFILE },
-  { shaderManifestUrl: `data:application/octet-stream;base64,${Buffer.from(manifest).toString('base64')}` },
-).catch((err) => fail(`renderer host threw: ${err instanceof Error ? err.message : String(err)}`));
+const constructed = await createKernelCompatRenderer(mockCanvas, { standardProfile: DEFAULT_STANDARD_PROFILE, bundler: { shaderManifestUrl: `data:application/octet-stream;base64,${Buffer.from(manifest).toString('base64')}` } }).catch((err) => fail(`renderer host threw: ${err instanceof Error ? err.message : String(err)}`));
 gpu.requestAdapter = originalRequestAdapter;
 if (!constructed.ok) fail(`renderer host: ${constructed.error.code} - ${constructed.error.hint}`);
 const renderer = constructed.value.renderer;

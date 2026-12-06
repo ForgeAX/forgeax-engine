@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createToolRuntime, defineTool, isSerializableValue } from '../src/index.js';
-import { validateMigrationPayload } from '../src/capability.js';
 
 async function terminal(value: unknown) {
   const schema = { parse: (input: unknown) => ({ ok: true as const, value: input }) };
@@ -12,11 +11,10 @@ async function terminal(value: unknown) {
 }
 
 describe('portable tool JSON admission', () => {
-  it('accepts repeated acyclic data through terminal and migration boundaries', async () => {
+  it('accepts repeated acyclic data through terminal boundaries', async () => {
     const child = { value: 1 };
     const value = { first: child, second: child, items: [child, child] };
     expect(isSerializableValue(value)).toBe(true);
-    expect(validateMigrationPayload(value)).toEqual({ ok: true });
     expect(await terminal(value)).toMatchObject({ outcome: 'succeeded', result: value });
   });
 
@@ -24,7 +22,6 @@ describe('portable tool JSON admission', () => {
     const getter = vi.fn(() => 'hidden execution');
     const value = Object.defineProperty({}, 'value', { enumerable: true, get: getter });
     expect(isSerializableValue(value)).toBe(false);
-    expect(validateMigrationPayload(value).ok).toBe(false);
     expect(await terminal(value)).toMatchObject({
       outcome: 'failed', failure: { detail: { code: 'terminal-not-serializable' } },
     });

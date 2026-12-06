@@ -168,7 +168,7 @@ it.each([
     expect(source).toContain('Game 1.2.3 | Engine ');
     const { plan, configured } = generatedWechatConfiguration(source);
     const call = source.slice(
-      source.indexOf('graphics = value(await constructRuntimeRendererHost('),
+      source.indexOf('graphics = value(await createKernelCompatRenderer('),
       source.indexOf('releases.push(() => graphics.renderer.dispose());'),
     );
     const options = await runInNewContext(
@@ -176,7 +176,7 @@ it.each([
       {
         plan,
         configured,
-        constructRuntimeRendererHost: async (_canvas: unknown, options: unknown) => ({
+        createKernelCompatRenderer: async (_canvas: unknown, options: unknown) => ({
           ok: true,
           value: options,
         }),

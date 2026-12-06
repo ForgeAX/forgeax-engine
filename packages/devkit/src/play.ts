@@ -3020,10 +3020,10 @@ async function playLocked(
   if (toolRun.signal?.aborted === true) cancel();
   toolRun.signal?.addEventListener('abort', cancel, { once: true });
   const browser = setup.host === undefined ? createBrowserCapture(setup.root) : undefined;
-  // The previous run of the same script is replaced so every path in the result is current.
-  await clearPreviousRun(outputDir, run.reportPath);
-  await mkdir(outputDir, { recursive: true });
   try {
+    // The previous run of the same script is replaced so every path in the result is current.
+    await clearPreviousRun(outputDir, run.reportPath);
+    await mkdir(outputDir, { recursive: true });
     await runPlayPhases(run, browser);
   } finally {
     run.abort.abort();
@@ -3032,9 +3032,11 @@ async function playLocked(
       if (run.restoreViewport !== undefined)
         await run.session?.page.setViewportSize(run.restoreViewport).catch(() => undefined);
     } else {
-      await run.session?.close().catch(() => undefined);
-      await browser.close();
-      await run.releaseServer?.close().catch(() => undefined);
+      try {
+        await browser.close();
+      } finally {
+        await run.releaseServer?.close().catch(() => undefined);
+      }
     }
     run.restoreConsole?.(!run.scriptSettled);
   }

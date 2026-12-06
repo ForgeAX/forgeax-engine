@@ -1,11 +1,23 @@
-import { ok, type Result } from '@forgeax/engine-types';
-import { TriangleBvh } from './compute/bvh';
+import { err, ok, type Result } from '@forgeax/engine-types';
+import {
+  createRustTriangleBvh,
+  type RustTriangleBvh,
+  type RustTriBvhVisibilityBatchResult,
+  type RustTriBvhVisibilityQuery,
+  rustMeshAuditVisibility,
+} from '@forgeax/modeling-kernel';
 import { cos, sin } from './dmath';
-import { invalidArgument as fail, type ModelingError } from './errors';
+import {
+  invalidArgument as fail,
+  MODELING_ERROR_HINTS,
+  type ModelingError,
+  type ModelingErrorCode,
+  modelingError,
+} from './errors';
 import { occlusionFaces } from './face-triangles';
-import { dot, faceCentroid, faceNewell, length, normalize, sub, type Tuple3 } from './geom';
-import { type EditMesh, PART_ROLES, type PartRole, partRole } from './mesh';
-import { vertexComponents } from './mesh-topology';
+import { dot, length, sub, type Tuple3 } from './geom';
+import { type EditMesh, PART_ROLES, type PartRole } from './mesh';
+import { kernelErrorToModelingError, syncTsToRust } from './mesh-store-rust';
 
 export interface VisibilityOptions {
   /** Viewpoints on a Fibonacci sphere around the bounding box (default 96). */
@@ -49,40 +61,142 @@ export interface VisibilityAudit {
   readonly byRole: Readonly<Record<PartRole, { parts: number; area: number; visibleArea: number }>>;
 }
 
+export interface VisibilitySceneSampler {
+  (
+    point: Tuple3,
+    face: number,
+    normal: Tuple3,
+    exposure: { facing: number; seen: number },
+    seenViews?: Uint8Array,
+    otherFace?: number,
+    otherNormal?: Tuple3,
+  ): void;
+  /** Vectorized batch visibility query over all eyes in a single Rust FFI call. */
+  sampleBatch(
+    queries: readonly RustTriBvhVisibilityQuery[],
+    recordSeen?: boolean,
+  ): RustTriBvhVisibilityBatchResult;
+  /** Release the underlying Rust BVH handle early (also freed on GC). */
+  dispose(): void;
+}
+
 export const DEFAULT_VIEWS = 96;
 export const MAX_VIEWS = 4096;
-const MAX_FACES = 32;
 /** A viewpoint counts as facing a face when it is this far (cosine) above the face plane. */
 export const FACING = 0.15;
 const RANGE = 2;
+const VALID_ERROR_CODES = new Set<string>(Object.keys(MODELING_ERROR_HINTS));
 
-export function visibilityScene(mesh: EditMesh, blocking: readonly PartRole[], views: number) {
-  const { positions, indices, triangleFace, lo, hi } = occlusionFaces(mesh, mesh.faces(), blocking);
+function parseAuditError(errorText: string): ModelingError {
+  try {
+    const parsed = JSON.parse(errorText) as {
+      readonly code?: string;
+      readonly expected?: string;
+      readonly message?: string;
+      readonly detail?: Readonly<Record<string, unknown>>;
+      readonly hint?: string | null;
+    };
+    if (parsed !== null && typeof parsed === 'object') {
+      const code =
+        parsed.code !== undefined && VALID_ERROR_CODES.has(parsed.code)
+          ? (parsed.code as ModelingErrorCode)
+          : 'model-internal';
+      const expected = parsed.expected ?? parsed.message ?? 'visibility audit failed';
+      return modelingError(code, expected, parsed.detail, parsed.hint ?? undefined);
+    }
+  } catch {
+    // Plain-text fallback below.
+  }
+  return modelingError('model-invalid-argument', errorText, {});
+}
+
+function buildFibonacciEyes(
+  lo: Tuple3,
+  hi: Tuple3,
+  views: number,
+): { readonly eyes: Tuple3[]; readonly eyesFlat: Float64Array } {
   const diagonal = Math.max(1e-9, length(sub(hi, lo)));
   const center: Tuple3 = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2];
-  const bvh = indices.length === 0 ? undefined : new TriangleBvh(positions, indices);
-
   const golden = Math.PI * (3 - Math.sqrt(5));
-  const eyes = Array.from({ length: views }, (_, i): Tuple3 => {
+  const eyes: Tuple3[] = new Array(views);
+  const eyesFlat = new Float64Array(views * 3);
+  for (let i = 0; i < views; i++) {
     const y = 1 - (2 * (i + 0.5)) / views;
     const r = Math.sqrt(Math.max(0, 1 - y * y));
-    return [
-      center[0] + cos(golden * i) * r * RANGE * diagonal,
-      center[1] + y * RANGE * diagonal,
-      center[2] + sin(golden * i) * r * RANGE * diagonal,
-    ];
-  });
-  const direction: Tuple3 = [0, 0, 0];
-  const scratch = { inverse: [0, 0, 0], stack: [] as number[] };
-  let excluded = -1,
-    otherExcluded = -1;
-  const accept = (triangle: number) => {
-    const source = triangleFace[triangle];
-    return source !== excluded && source !== otherExcluded;
-  };
+    const x = center[0] + cos(golden * i) * r * RANGE * diagonal;
+    const py = center[1] + y * RANGE * diagonal;
+    const z = center[2] + sin(golden * i) * r * RANGE * diagonal;
+    eyes[i] = [x, py, z];
+    eyesFlat[i * 3] = x;
+    eyesFlat[i * 3 + 1] = py;
+    eyesFlat[i * 3 + 2] = z;
+  }
+  return { eyes, eyesFlat };
+}
 
-  /** Accumulate viewpoints for this sample. The scene owns the synchronous ray traversal scratch. */
-  return (
+function sampleBatchWithoutOccluders(
+  eyes: readonly Tuple3[],
+  queries: readonly RustTriBvhVisibilityQuery[],
+  recordSeen: boolean,
+): RustTriBvhVisibilityBatchResult {
+  const exposures = new Uint32Array(queries.length * 2);
+  const seenViews = recordSeen ? new Uint8Array(eyes.length) : undefined;
+  const dir: Tuple3 = [0, 0, 0];
+  for (let qi = 0; qi < queries.length; qi++) {
+    const q = queries[qi] as RustTriBvhVisibilityQuery;
+    let facing = 0;
+    for (let v = 0; v < eyes.length; v++) {
+      const eye = eyes[v] as Tuple3;
+      dir[0] = eye[0] - q.point[0];
+      dir[1] = eye[1] - q.point[1];
+      dir[2] = eye[2] - q.point[2];
+      const dist = length(dir);
+      if (dist > 0) {
+        dir[0] /= dist;
+        dir[1] /= dist;
+        dir[2] /= dist;
+      } else {
+        dir[0] = 0;
+        dir[1] = 0;
+        dir[2] = 0;
+      }
+      if (
+        dot(dir, q.normal) < FACING &&
+        (q.otherNormal === undefined || dot(dir, q.otherNormal) < FACING)
+      ) {
+        continue;
+      }
+      facing++;
+      if (seenViews !== undefined) seenViews[v] = 1;
+    }
+    exposures[qi * 2] = facing;
+    exposures[qi * 2 + 1] = facing;
+  }
+  return seenViews === undefined ? { exposures } : { exposures, seenViews };
+}
+
+export function visibilityScene(
+  mesh: EditMesh,
+  blocking: readonly PartRole[],
+  views: number,
+): VisibilitySceneSampler {
+  const { positions, indices, triangleFace, lo, hi } = occlusionFaces(mesh, mesh.faces(), blocking);
+  const { eyes, eyesFlat } = buildFibonacciEyes(lo, hi, views);
+  let bvh: RustTriangleBvh | undefined;
+  if (indices.length > 0) {
+    const created = createRustTriangleBvh(positions, indices);
+    if (!created.ok) throw kernelErrorToModelingError(created.error);
+    const attached = created.value.setGroups(triangleFace);
+    if (!attached.ok) {
+      created.value.dispose();
+      throw kernelErrorToModelingError(attached.error);
+    }
+    bvh = created.value;
+  }
+  const direction: Tuple3 = [0, 0, 0];
+
+  /** Accumulate viewpoints for this sample using Rust BVH `anyHit` raycasts. */
+  const sample = (
     point: Tuple3,
     face: number,
     normal: Tuple3,
@@ -91,8 +205,6 @@ export function visibilityScene(mesh: EditMesh, blocking: readonly PartRole[], v
     otherFace = -1,
     otherNormal?: Tuple3,
   ) => {
-    excluded = face;
-    otherExcluded = otherFace;
     for (let v = 0; v < eyes.length; v++) {
       const eye = eyes[v] as Tuple3;
       direction[0] = eye[0] - point[0];
@@ -107,43 +219,44 @@ export function visibilityScene(mesh: EditMesh, blocking: readonly PartRole[], v
       if (dot(direction, normal) < FACING && (!otherNormal || dot(direction, otherNormal) < FACING))
         continue;
       exposure.facing++;
-      if (bvh?.raycast(point, direction, distance, true, accept, undefined, scratch) !== undefined)
-        continue;
+      if (bvh !== undefined) {
+        const hit = bvh.raycastExclude(point, direction, distance, face, otherFace, {
+          anyHit: true,
+        });
+        if (!hit.ok) throw kernelErrorToModelingError(hit.error);
+        if (hit.value !== undefined) continue;
+      }
       exposure.seen++;
       if (seenViews) seenViews[v] = 1;
     }
   };
+
+  const sampleBatch = (
+    queries: readonly RustTriBvhVisibilityQuery[],
+    recordSeen = false,
+  ): RustTriBvhVisibilityBatchResult => {
+    if (bvh === undefined) return sampleBatchWithoutOccluders(eyes, queries, recordSeen);
+    const res = bvh.visibilityBatch(eyesFlat, queries, FACING, { recordSeen });
+    if (!res.ok) throw kernelErrorToModelingError(res.error);
+    return res.value;
+  };
+
+  const dispose = () => {
+    bvh?.dispose();
+  };
+
+  return Object.assign(sample, { sampleBatch, dispose });
 }
 
-function samplePoints(mesh: EditMesh, f: number, count: 1 | 4): Tuple3[] {
-  const c = faceCentroid(mesh, f);
-  if (count === 1) return [c];
-  const points = [c];
-  const n = mesh.fLen[f] as number;
-  let half = mesh.fHalf[f] as number;
-  for (let i = 0; i < n; i++) {
-    if (i === 0 || i === Math.floor(n / 3) || i === Math.floor((2 * n) / 3)) {
-      const at = 3 * (mesh.hVert[half] as number);
-      points.push([
-        (c[0] + (mesh.pos[at] as number)) / 2,
-        (c[1] + (mesh.pos[at + 1] as number)) / 2,
-        (c[2] + (mesh.pos[at + 2] as number)) / 2,
-      ]);
-    }
-    half = mesh.hNext[half] as number;
-  }
-  return points;
-}
-
-/**
- * Measure, from a sphere of viewpoints, how much of each part (vertex-connected component)
- * can be seen, and report parts whose role disagrees with it. Reads the mesh only.
- */
-export function auditVisibility(
-  mesh: EditMesh,
-  faces: readonly number[],
-  options: VisibilityOptions,
-): Result<VisibilityAudit, ModelingError> {
+function validateVisibilityOptions(options: VisibilityOptions): Result<
+  {
+    readonly views: number;
+    readonly samples: 1 | 4;
+    readonly minVisible: number;
+    readonly blocking: readonly PartRole[];
+  },
+  ModelingError
+> {
   const views = options.views ?? DEFAULT_VIEWS;
   if (!Number.isInteger(views) || views < 6 || views > MAX_VIEWS)
     return fail(`views is an integer in [6, ${MAX_VIEWS}]`, { code: 'views', views });
@@ -160,73 +273,72 @@ export function auditVisibility(
       code: 'occluders',
       unknown,
     });
+  return ok({ views, samples, minVisible, blocking });
+}
 
+function remapAuditFaces(report: VisibilityAudit, srcFaces: readonly number[]): VisibilityAudit {
+  if (report.findings.length === 0) return report;
+  return {
+    ...report,
+    findings: report.findings.map((f) => ({
+      ...f,
+      faces: f.faces.map((rf) => srcFaces[rf] ?? rf),
+    })),
+  };
+}
+
+/**
+ * Measure, from a sphere of viewpoints, how much of each part (vertex-connected component)
+ * can be seen, and report parts whose role disagrees with it. Reads the mesh only.
+ */
+export function auditVisibility(
+  mesh: EditMesh,
+  faces: readonly number[],
+  options: VisibilityOptions,
+): Result<VisibilityAudit, ModelingError> {
+  const checked = validateVisibilityOptions(options);
+  if (!checked.ok) return checked;
+  const { views, samples, minVisible, blocking } = checked.value;
   const byRole = {
     form: { parts: 0, area: 0, visibleArea: 0 },
     detail: { parts: 0, area: 0, visibleArea: 0 },
     tool: { parts: 0, area: 0, visibleArea: 0 },
   };
   if (faces.length === 0) return ok({ views, parts: [], findings: [], byRole });
-  const parts: PartVisibility[] = [];
-  const findings: VisibilityFinding[] = [];
-  const sample = visibilityScene(mesh, blocking, views);
-  const byPartRole: Record<PartRole, number[]> = { form: [], detail: [], tool: [] };
-  for (const f of faces) byPartRole[partRole(mesh, f)].push(f);
-  const components = PART_ROLES.flatMap((role) => vertexComponents(mesh, byPartRole[role])).sort(
-    (a, b) => (a[0] as number) - (b[0] as number),
-  );
-  components.forEach((component, part) => {
-    const role = partRole(mesh, component[0] as number);
-    let area = 0;
-    let exposed = 0;
-    const seen = new Uint8Array(views);
-    const tags = new Set<string>();
-    for (const f of component) {
-      for (let t = 0; t < mesh.tagNames.length; t++)
-        if (mesh.hasTag(f, t)) tags.add(mesh.tagNames[t] as string);
-      const newell = faceNewell(mesh, f);
-      const a = length(newell) / 2;
-      const n = normalize(newell);
-      const points = samplePoints(mesh, f, samples);
-      const exposure = { facing: 0, seen: 0 };
-      for (const p of points) sample(p, f, n, exposure, seen);
-      area += a;
-      if (exposure.facing > 0) exposed += (a * exposure.seen) / exposure.facing;
+
+  const srcFaces = mesh.faces();
+  const hasHoles = srcFaces.length !== mesh.faceHighWater;
+  let rustFaces: number[];
+  if (!hasHoles) {
+    rustFaces = [...faces];
+  } else {
+    const origToRust = new Int32Array(mesh.faceHighWater).fill(-1);
+    for (let i = 0; i < srcFaces.length; i++) origToRust[srcFaces[i] as number] = i;
+    rustFaces = [];
+    for (const f of faces) {
+      const rf = origToRust[f];
+      if (rf !== undefined && rf >= 0) rustFaces.push(rf);
     }
-    const visible = area === 0 ? 0 : exposed / area;
-    const seenViews = seen.reduce((s, x) => s + x, 0);
-    parts.push({
-      part,
-      role,
-      faces: component.length,
-      area,
-      visible,
-      views: seenViews,
-      tags: [...tags].sort(),
-    });
-    byRole[role].parts++;
-    byRole[role].area += area;
-    byRole[role].visibleArea += exposed;
-    const finding = (code: VisibilityFindingCode, hint: string, list: readonly number[]) =>
-      findings.push({ code, part, role, visible, faces: list.slice(0, MAX_FACES), hint });
-    if (role === 'form' && visible < minVisible)
-      finding(
-        'form-hidden',
-        'interior form part: the low keeps and unwraps it; mark it detail or delete it',
-        component,
-      );
-    if (role === 'detail' && visible >= minVisible)
-      finding(
-        'detail-seen',
-        'the low drops this part: the silhouette changes unless the bake covers it',
-        component,
-      );
-    if (role === 'tool' && visible >= minVisible)
-      finding(
-        'tool-seen',
-        'a cutter left in the session shows from outside: delete it or mark it detail',
-        component,
-      );
-  });
-  return ok({ views, parts, findings, byRole });
+    if (rustFaces.length === 0) return ok({ views, parts: [], findings: [], byRole });
+  }
+
+  const synced = syncTsToRust(mesh);
+  if (!synced.ok) return synced;
+  const store = synced.value;
+  try {
+    const payload = {
+      views,
+      occluders: blocking,
+      samples,
+      minVisible,
+      faces: rustFaces,
+    };
+    const res = rustMeshAuditVisibility(store.rustMesh, JSON.stringify(payload));
+    if (!res.ok) return err(kernelErrorToModelingError(res.error));
+    if (!res.value.ok) return err(parseAuditError(res.value.errorText));
+    const report = JSON.parse(res.value.json) as VisibilityAudit;
+    return ok(hasHoles ? remapAuditFaces(report, srcFaces) : report);
+  } finally {
+    store.dispose();
+  }
 }

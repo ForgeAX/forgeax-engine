@@ -139,6 +139,20 @@ impl FilterLayerPlacement {
         src_y: 0,
     };
 
+    /// Place a filter that samples an existing layer in the same coordinate space.
+    pub(crate) fn backdrop(bounds: RectU16, filter: &FilterData, viewport: RectU16) -> Self {
+        let pixmap_bbox = bounds
+            .expand(filter.source_padding)
+            .snap_to_tile_coordinates()
+            .intersect(viewport);
+        Self {
+            pixmap_bbox,
+            dest_bbox: bounds,
+            src_x: bounds.x0 - pixmap_bbox.x0,
+            src_y: bounds.y0 - pixmap_bbox.y0,
+        }
+    }
+
     pub(crate) fn new(bbox: RectU16, filter_plan: &FilterData) -> Self {
         if bbox.is_empty() {
             return Self::EMPTY;

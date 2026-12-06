@@ -63,7 +63,6 @@ import {
   type WaterAdvancedRecipe,
   type WaterAdvancedSimulation,
   type WaterAdvancedTextureReadback,
-  type WaterBakedQueryGrid,
   type WaterOceanPatchTextureReadback,
   WaterQueryFlags,
   type WaterSystem,
@@ -817,31 +816,26 @@ async function main() {
           revision: assets.revision(gridTextureHandle).unwrap(),
           asset: assets.read(gridTextureHandle).unwrap(),
         };
-        let grid: WaterBakedQueryGrid;
-        if (metadata.version === 'water-river-bake/2') {
-          normalTextureHandle = (await assets.load(metadata.normalTextureGuid, 'texture')).unwrap();
-          const normalTextureSource = assets.source(normalTextureHandle).unwrap();
-          if (!normalTextureSource)
-            throw new Error(
-              'Loaded River Bake solver-normal texture has no Runtime source identity',
-            );
-          const loadedNormal = {
-            kind: 'loaded-texture-asset' as const,
-            handle: normalTextureHandle,
-            guid: normalTextureSource.guid,
-            revision: assets.revision(normalTextureHandle).unwrap(),
-            asset: assets.read(normalTextureHandle).unwrap(),
-          };
-          grid = decodeWaterRiverBake(recipe, {
-            version: 'water-river-bake/2',
-            grid: loadedGrid,
-            normal: loadedNormal,
-          }).unwrap();
-        } else
-          grid = decodeWaterRiverBake(recipe, {
-            version: 'water-river-bake/1',
-            grid: loadedGrid,
-          }).unwrap();
+        if (metadata.version !== 'water-river-bake/2')
+          throw new Error(`Unsupported River Bake metadata version: ${metadata.version}`);
+        normalTextureHandle = (await assets.load(metadata.normalTextureGuid, 'texture')).unwrap();
+        const normalTextureSource = assets.source(normalTextureHandle).unwrap();
+        if (!normalTextureSource)
+          throw new Error(
+            'Loaded River Bake solver-normal texture has no Runtime source identity',
+          );
+        const loadedNormal = {
+          kind: 'loaded-texture-asset' as const,
+          handle: normalTextureHandle,
+          guid: normalTextureSource.guid,
+          revision: assets.revision(normalTextureHandle).unwrap(),
+          asset: assets.read(normalTextureHandle).unwrap(),
+        };
+        const grid = decodeWaterRiverBake(recipe, {
+          version: 'water-river-bake/2',
+          grid: loadedGrid,
+          normal: loadedNormal,
+        }).unwrap();
         const snapshot = waterSceneSnapshot(world, body.entity);
         if (!snapshot) return;
         const published = normalTextureHandle

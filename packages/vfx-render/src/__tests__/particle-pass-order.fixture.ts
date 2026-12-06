@@ -1,13 +1,23 @@
-import { RenderGraphBuilder } from '@forgeax/engine-render-graph';
-import type { RhiCommandEncoder } from '@forgeax/engine-rhi';
-import { createShaderModule, requestAdapterFrom } from '@forgeax/engine-rhi-webgpu';
+import {
+  type BindingSetId,
+  createRenderKernel,
+  gpuTextureFormatToCode,
+  KernelRenderGraphBuilder,
+} from '@forgeax/engine-render-kernel';
+import { createShaderModuleImmediate, requestAdapterFrom } from '@forgeax/engine-rhi-webgpu';
 import { expect } from 'vitest';
 import { particleRendererRenderState } from '../feature/particle-resources';
 import { coalesceVfxRasterPasses } from '../feature/raster-passes';
 
+const GPU_BUF_UNIFORM = 0x40;
+const GPU_BUF_COPY_DST = 0x08;
+const GPU_TEX_RENDER_ATTACHMENT = 0x10;
+const GPU_TEX_COPY_SRC = 0x01;
+
 // This isolates the real particle blend contract and ordered scene-attachment
-// writes. The managed VFX/Host companion test proves which emitter order the
-// producer supplies; this gate does not pretend to run a cooked VFX kernel.
+// writes directly on KernelRenderGraph. The managed VFX/Host companion test proves
+// which emitter order the producer supplies; this gate does not pretend to run a
+// cooked VFX kernel.
 export async function verifyParticleRasterCoalescing() {
   // Keep both handles at the public provider seam, within this package's
   // production test compilation boundary (no foreign test-fixture import).
@@ -32,91 +42,80 @@ export async function verifyParticleRasterCoalescing() {
   const device = (await adapter.requestDevice()).unwrap();
   if (native === undefined) throw new Error('Particle provider did not create a native device');
   native.pushErrorScope('validation');
-  const width = 8,
-    height = 8;
-  const shader = (
-    await createShaderModule(device, {
-      code: `
-    @group(0) @binding(0) var<uniform> tint: vec4<f32>;
-    @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-      var points = array<vec2<f32>,3>(vec2<f32>(-1,-1),vec2<f32>(3,-1),vec2<f32>(-1,3));
-      return vec4<f32>(points[i],0,1);
-    }
-    @fragment fn fragment() -> @location(0) vec4<f32> { return tint; }
-  `,
+  const kernel = (
+    await createRenderKernel({
+      device,
+      createShaderModuleImmediate,
     })
   ).unwrap();
-  const layout = device
-    .createBindGroupLayout({
-      entries: [{ binding: 0, visibility: 2, buffer: { type: 'uniform' } }],
-    })
-    .unwrap();
+  const width = 8;
+  const height = 8;
   const state = particleRendererRenderState('billboard', undefined, undefined);
-  const pipeline = device
-    .createRenderPipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }).unwrap(),
-      vertex: { module: shader, entryPoint: 'vertex', buffers: [] },
-      fragment: {
-        module: shader,
-        entryPoint: 'fragment',
-        targets: [
-          { format: 'rgba8unorm', ...(state?.blend === undefined ? {} : { blend: state.blend }) },
-        ],
-      },
-      primitive: { topology: 'triangle-list', cullMode: 'none' },
+  const shaderId = kernel.assets
+    .registerShaderProgram({
+      code: `
+        @group(0) @binding(0) var<uniform> tint: vec4<f32>;
+        @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+          var points = array<vec2<f32>,3>(vec2<f32>(-1,-1),vec2<f32>(3,-1),vec2<f32>(-1,3));
+          return vec4<f32>(points[i],0,1);
+        }
+        @fragment fn fragment() -> @location(0) vec4<f32> { return tint; }
+      `,
+      vertexEntryPoint: 'vertex',
+      fragmentEntryPoint: 'fragment',
+      layoutFamilyId: 0,
+      colorFormats: ['rgba8unorm'],
+      cullMode: 'none',
+      primitiveTopology: 'triangle-list',
+      ...(state?.blend === undefined ? {} : { blendState: state.blend }),
+      label: 'vfx.particle-pass-order.tint',
     })
     .unwrap();
+
   const colors = [
     [0.5, 0, 0, 0.5],
     [0, 0, 0.5, 0.5],
   ];
-  const buffers = colors.map((color) => {
-    const buffer = device.createBuffer({ size: 16, usage: 64 | 8 }).unwrap();
-    device.queue.writeBuffer(buffer, 0, Float32Array.from(color)).unwrap();
-    return buffer;
-  });
-  const bindings = buffers.map((buffer) =>
-    device
-      .createBindGroup({
-        layout,
-        entries: [
-          { binding: 0, resource: { kind: 'buffer', value: { buffer, offset: 0, size: 16 } } },
-        ],
+  const colorBuffers = colors.map((color, idx) => {
+    const id = kernel.assets
+      .createBuffer({
+        size: 16,
+        usage: GPU_BUF_UNIFORM | GPU_BUF_COPY_DST,
+        label: `vfx.particle-pass-order.tint.${idx}`,
       })
-      .unwrap(),
-  );
-  const readback = device.createBuffer({ size: 256 * height, usage: 1 | 8 }).unwrap();
+      .unwrap();
+    kernel.assets.writeBuffer(id, 0, new Uint8Array(Float32Array.from(color).buffer)).unwrap();
+    return id;
+  });
+
+  let nextTicket = 1;
   try {
     const render = async (order: readonly number[], coalesced: boolean) => {
-      const target = device
+      const targetTexId = kernel.assets
         .createTexture({
-          size: { width, height },
-          format: 'rgba8unorm',
-          usage: 1 | 16,
-          textureBindingViewDimension: undefined,
+          width,
+          height,
+          format: gpuTextureFormatToCode('rgba8unorm'),
+          usage: GPU_TEX_RENDER_ATTACHMENT | GPU_TEX_COPY_SRC,
+          label: 'vfx.particle-pass-order.scene-color',
         })
         .unwrap();
-      const graph = new RenderGraphBuilder<{ readonly encoder: RhiCommandEncoder }>();
-      const imported = graph
-        .importTexture(
-          'scene-color',
-          {
-            size: { width, height },
-            format: 'rgba8unorm',
-            usage: 1 | 16,
-          },
-          () => target,
-        )
-        .unwrap();
-      const view = graph.view(imported).unwrap();
+      const ticketId = nextTicket++;
       const commands: number[] = [];
-      graph
+      const builder = new KernelRenderGraphBuilder<undefined>();
+      const sceneColor = builder
+        .importTexture('scene-color', { width, height, format: 'rgba8unorm' }, () => targetTexId)
+        .unwrap();
+
+      builder
         .addRasterPass('clear', {
-          colorAttachments: [{ view, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] }],
-          accesses: [{ resource: view, usage: 'color-attachment' }],
+          colorAttachments: [
+            { target: sceneColor, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 0] },
+          ],
           encode: () => {},
         })
         .unwrap();
+
       const declarations: Parameters<typeof coalesceVfxRasterPasses>[0] = order.map((color) => ({
         kind: 'raster',
         name: `emitter-${color}.raster`,
@@ -132,48 +131,54 @@ export async function verifyParticleRasterCoalescing() {
       }));
       const raster = coalesced ? coalesceVfxRasterPasses(declarations, 'blended') : declarations;
       expect(raster).toHaveLength(coalesced ? 1 : order.length);
-      for (const declaration of raster)
-        graph
+
+      for (const declaration of raster) {
+        const preparedSets: BindingSetId[] = [];
+        builder
           .addRasterPass(declaration.name, {
-            colorAttachments: [{ view, loadOp: 'load', storeOp: 'store' }],
-            accesses: [{ resource: view, usage: 'color-attachment' }],
-            encode: ({ pass }) => {
+            colorAttachments: [{ target: sceneColor, loadOp: 'load', storeOp: 'store' }],
+            prepare: (_frame, resources) => {
+              preparedSets.length = 0;
               for (const draw of declaration.draws) {
                 const color = Number(draw.bindings[0]);
-                commands.push(color);
-                pass.setPipeline(pipeline);
-                const binding = bindings[color];
-                if (binding === undefined) throw new Error('Missing particle color binding');
-                pass.setBindGroup(0, binding);
-                pass.draw(3);
+                const bufId = colorBuffers[color];
+                if (bufId === undefined) throw new Error('Missing particle color binding');
+                preparedSets.push(resources.beginBindingSet().bindBuffer(0, bufId, 0).finish());
+              }
+            },
+            encode: (enc) => {
+              for (let idx = 0; idx < declaration.draws.length; idx += 1) {
+                const draw = declaration.draws[idx];
+                const setId = preparedSets[idx];
+                if (draw === undefined || setId === undefined) continue;
+                commands.push(Number(draw.bindings[0]));
+                enc.drawFullscreen(shaderId, setId);
               }
             },
           })
           .unwrap();
-      const compiled = graph.compile({ device, surfaceSize: { width, height } }).unwrap();
+      }
+
+      builder
+        .addReadbackPass('readback', {
+          source: sceneColor,
+          ticketId,
+        })
+        .unwrap();
+
+      const compiled = builder.compile({ surfaceSize: { width, height } }).unwrap();
       try {
-        const encoder = device.createCommandEncoder().unwrap();
-        compiled.execute({ encoder }).unwrap();
-        encoder.copyTextureToBuffer(
-          { texture: target },
-          { buffer: readback, bytesPerRow: 256, rowsPerImage: height },
-          { width, height, depthOrArrayLayers: 1 },
-        );
-        device.queue.submit([encoder.finish().unwrap()]).unwrap();
-        await device.queue.onSubmittedWorkDone();
-        const mapped = (await readback.mapAsync(1)).unwrap();
-        const bytes = new Uint8Array(mapped.getMappedRange().unwrap());
-        const pixels = Array.from({ length: height }, (_, y) =>
-          Array.from(bytes.slice(y * 256, y * 256 + width * 4)),
-        ).flat();
-        mapped.unmap();
+        compiled.execute(kernel, undefined).unwrap();
+        const rb = (await kernel.readbackTicket?.(ticketId))?.unwrap();
+        if (rb === undefined) throw new Error('Kernel does not support texture readbackTicket');
+        const pixels = Array.from(rb.pixels);
         expect(commands).toEqual(order);
         return pixels;
       } finally {
-        await compiled.retire();
-        device.destroyTexture(target).unwrap();
+        kernel.assets.destroyTexture(targetTexId).unwrap();
       }
     };
+
     const queued = await render([0, 1], true);
     const retainedFirst = await render([1, 0], true);
     expect(queued).toEqual(await render([0, 1], false));
@@ -190,8 +195,9 @@ export async function verifyParticleRasterCoalescing() {
     expect(queued).not.toEqual(retainedFirst);
     expect(await native.popErrorScope()).toBeNull();
   } finally {
-    device.destroyBuffer(readback).unwrap();
-    for (const buffer of buffers) device.destroyBuffer(buffer).unwrap();
+    for (const id of colorBuffers) kernel.assets.destroyBuffer(id);
+    kernel.assets.destroyShaderProgram(shaderId);
+    kernel.dispose();
     native.destroy();
   }
 }

@@ -12,11 +12,6 @@ import {
 } from '@forgeax/engine-vfx';
 import { expect, it, vi } from 'vitest';
 import {
-  prepareFeatureFrame,
-  submitFeatureFrame,
-} from '../../../render/src/__tests__/feature-frame-driver';
-import { createRenderFeatureHost } from '../../../render/src/features/host';
-import {
   cloneOwnedRenderFeaturePlanSignatureSnapshot,
   cloneRenderFeaturePlanSignatureSnapshot,
   type RenderFeaturePlanSignatureSnapshot,
@@ -28,6 +23,11 @@ import { createRenderFeatureGpuWorkOwner } from '../../../render/src/features/pr
 import { cookedEffectFixture } from '../../../vfx/src/__tests__/cooked-effect-fixture';
 import { runtimeEffectFixture } from '../../../vfx/src/__tests__/runtime-effect-fixture';
 import { gpuParticleRenderFeature } from '../feature/gpu-particle-feature';
+import {
+  createVfxTestFeatureHost,
+  prepareFeatureFrame,
+  submitFeatureFrame,
+} from './vfx-feature-test-host';
 
 const camera = {
   position: new Float32Array(3),
@@ -160,7 +160,7 @@ it('distinguishes actual managed VFX queued/retained ordering from tick-count to
     getShaderModuleFactory: () => ({ createShaderModule: () => ok(shader) }),
   });
   const feature = gpuParticleRenderFeature({ camera: { read: () => camera } });
-  const host = createRenderFeatureHost([feature]).unwrap();
+  const host = createVfxTestFeatureHost([feature]).unwrap();
   const frame = (frameNumber: number, label: string) => {
     const queued = runtime.snapshot().map((i) => ({
       player: Number(i.player),
@@ -293,7 +293,7 @@ it('keeps managed module snapshots exact without reserializing shared programs',
     getDevice: () => device,
     getShaderModuleFactory: () => ({ createShaderModule: () => ok(shader) }),
   });
-  const host = createRenderFeatureHost([
+  const host = createVfxTestFeatureHost([
     gpuParticleRenderFeature({ camera: { read: () => camera } }),
   ]).unwrap();
   let previousFrame: RenderFeaturePlanSignatureSnapshot | undefined;

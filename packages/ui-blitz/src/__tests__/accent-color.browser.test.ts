@@ -48,13 +48,18 @@ it('matches authored accent inheritance and live native painting against browser
       for (const selector of ['#check', '#radio', '#range']) {
         const rect = required(ui.document.querySelector(selector)).getBoundingClientRect();
         let dark = 0;
+        let accent = 0;
         for (let y = Math.ceil(rect.y); y < Math.floor(rect.bottom); y++) {
           for (let x = Math.ceil(rect.x); x < Math.floor(rect.right); x++) {
             const offset = (y * width + x) * 4;
             if ([0, 1, 2].every((channel) => pixels[offset + channel] === 59)) dark++;
+            if (color.every((channel, index) => pixels[offset + index] === channel)) accent++;
           }
         }
-        if (name === 'gold') expect(dark, `${selector} dark contrast`).toBeGreaterThan(5);
+        expect(accent, `${selector} accent ink`).toBeGreaterThan(20);
+        // Light-scheme checked radios keep a white face rather than painting a dark contrast plate.
+        if (name === 'gold' && selector !== '#radio')
+          expect(dark, `${selector} dark contrast`).toBeGreaterThan(5);
         else expect(dark, `${selector} light contrast`).toBe(0);
       }
 

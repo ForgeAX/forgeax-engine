@@ -48,7 +48,6 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
-import { processShaderManifestUrl } from '../../../../scripts/lib/shader-manifest.mjs';
 import { createDistAssetFetch } from '../../../../scripts/lib/dist-asset-fetch.mjs';
 
 
@@ -221,24 +220,17 @@ const mockCanvas = {
 
 const { World } = await import('@forgeax/engine-ecs');
 const { AssetGuid } = await import('@forgeax/engine-pack/guid');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { Camera, DirectionalLight, MeshFilter, MeshRenderer } = await import('@forgeax/engine-render');
 const { Transform } = await import('@forgeax/engine-scene');
 
 
 const { reelGameBlobKind, reelGameBlobDecoder } = await import('../src/reel-game-blob-loader.ts');
 
-const MANIFEST_PATH = resolve(distDir, 'shaders', 'manifest.json');
-if (!existsSync(MANIFEST_PATH)) {
-  console.error(`[smoke] FAIL - dist/shaders/manifest.json missing (${MANIFEST_PATH})`);
-  process.exit(1);
-}
-const MANIFEST_URL = processShaderManifestUrl(MANIFEST_PATH);
-
 let renderer;
 let assets;
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+  const constructed = await createKernelCompatRenderer(mockCanvas);
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;

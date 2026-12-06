@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { CURVED_CASES } from '../../../examples/qf-curved-baseline/shapes';
-import { faceLoops } from '../faces';
 import { quadrangulate } from '../quad';
 import { validate } from '../validate';
+import { faceLoops } from './support';
 
 // M-QF3 baseline gate: the curved holed solids are valid closed B-reps, and without the opt-in every trimmed mode fails
 // closed on their holed curved face with `trimmed-loop`. The opt-in iso layout is gated in quad-iso-quadric.unit.test.ts.

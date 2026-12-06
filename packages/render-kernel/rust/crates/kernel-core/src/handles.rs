@@ -98,6 +98,36 @@ impl<T> SlotTable<T> {
         Ok(pack_handle(slot, 1))
     }
 
+    /// Inserts a value at a caller-reserved generational handle (allocated by `HandlePool`).
+    /// Fails if the handle is invalid/zero-generation or the slot is already occupied.
+    pub fn insert_at(&mut self, handle: u32, value: T) -> Result<(), HandleError> {
+        if handle == INVALID_HANDLE {
+            return Err(HandleError::Invalid);
+        }
+        let slot = handle_slot(handle);
+        let gen = handle_generation(handle);
+        if gen == 0 {
+            return Err(HandleError::Invalid);
+        }
+        if slot > SLOT_MASK as usize {
+            return Err(HandleError::CapacityExceeded);
+        }
+        if slot >= self.entries.len() {
+            self.entries.resize_with(slot + 1, || SlotEntry {
+                generation: 1,
+                value: None,
+            });
+        }
+        let entry = &mut self.entries[slot];
+        if entry.value.is_some() {
+            return Err(HandleError::Invalid);
+        }
+        entry.generation = gen;
+        entry.value = Some(value);
+        self.live_count += 1;
+        Ok(())
+    }
+
     pub fn get(&self, handle: u32) -> Result<&T, HandleError> {
         if handle == INVALID_HANDLE {
             return Err(HandleError::Invalid);
@@ -125,6 +155,13 @@ impl<T> SlotTable<T> {
     }
 
     pub fn remove(&mut self, handle: u32) -> Result<T, HandleError> {
+        let val = self.remove_reserved(handle)?;
+        self.free_list.push(handle_slot(handle) as u32);
+        Ok(val)
+    }
+
+    /// Removes a handle without pushing to the internal free list (for tables paired with `HandlePool`).
+    pub fn remove_reserved(&mut self, handle: u32) -> Result<T, HandleError> {
         if handle == INVALID_HANDLE {
             return Err(HandleError::Invalid);
         }
@@ -136,7 +173,6 @@ impl<T> SlotTable<T> {
         }
         let val = entry.value.take().ok_or(HandleError::AlreadyDestroyed)?;
         entry.generation = next_generation(entry.generation);
-        self.free_list.push(slot as u32);
         self.live_count -= 1;
         Ok(val)
     }
@@ -160,6 +196,84 @@ impl<T> SlotTable<T> {
             if let Some(val) = entry.value.as_mut() {
                 f(pack_handle(slot as u32, entry.generation), val);
             }
+        }
+    }
+}
+
+struct PoolSlot {
+    generation: u32,
+    allocated: bool,
+}
+
+/// Lightweight generational handle allocator decoupled from resource storage so caller threads can
+/// reserve handles without stalling on the render thread, while the render thread recycles slots
+/// strictly after completing destroy.
+#[derive(Default)]
+pub struct HandlePool {
+    slots: Vec<PoolSlot>,
+    free_list: Vec<u32>,
+    live_count: usize,
+}
+
+impl HandlePool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn live_count(&self) -> usize {
+        self.live_count
+    }
+
+    pub fn allocate(&mut self) -> Result<u32, HandleError> {
+        if let Some(slot) = self.free_list.pop() {
+            let entry = &mut self.slots[slot as usize];
+            entry.allocated = true;
+            self.live_count += 1;
+            return Ok(pack_handle(slot, entry.generation));
+        }
+        if self.slots.len() > SLOT_MASK as usize {
+            return Err(HandleError::CapacityExceeded);
+        }
+        let slot = self.slots.len() as u32;
+        self.slots.push(PoolSlot {
+            generation: 1,
+            allocated: true,
+        });
+        self.live_count += 1;
+        Ok(pack_handle(slot, 1))
+    }
+
+    /// Releases a handle back into the free list with an incremented generation.
+    /// Returns `false` (no-op) for invalid, stale-generation, or already-released handles.
+    pub fn release(&mut self, handle: u32) -> bool {
+        if handle == INVALID_HANDLE {
+            return false;
+        }
+        let slot = handle_slot(handle);
+        let gen = handle_generation(handle);
+        let Some(entry) = self.slots.get_mut(slot) else {
+            return false;
+        };
+        if !entry.allocated || entry.generation != gen {
+            return false;
+        }
+        entry.allocated = false;
+        entry.generation = next_generation(entry.generation);
+        self.free_list.push(slot as u32);
+        self.live_count -= 1;
+        true
+    }
+
+    /// Resets all slots after device recovery while advancing every slot's generation so any stale
+    /// pre-recovery `release(old_handle)` calls are safely ignored.
+    pub fn reset(&mut self) {
+        self.free_list.clear();
+        self.live_count = 0;
+        for (slot, entry) in self.slots.iter_mut().enumerate().rev() {
+            entry.allocated = false;
+            entry.generation = next_generation(entry.generation);
+            self.free_list.push(slot as u32);
         }
     }
 }

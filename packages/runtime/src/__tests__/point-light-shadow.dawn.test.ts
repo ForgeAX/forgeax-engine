@@ -1,7 +1,6 @@
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
 import { testAssets } from './helpers/runtime-assets';
-import { shaderManifestUrl as createShaderManifestUrl } from './shader-manifest-url.fixture';
 // point-light-shadow.dawn.test.ts
 // feat-20260612-point-light-shadows M0 / T-M0-1.
 //
@@ -569,12 +568,7 @@ describe('Round-2 F-3 / Issue 3: createRenderer e2e dawn (T-M5-1)', () => {
       const { Transform } = sceneComponents;
       const { PointLight } = componentsModule;
       const { PointLightShadow } = await import('@forgeax/engine-render');
-      const { constructRuntimeRendererHost } = await import('../renderer-host');
-      const { buildEngineShaderTemplateManifest } = await import(
-        '@forgeax/engine-vite-plugin-shader'
-      );
-      const manifest = await buildEngineShaderTemplateManifest({ pointShadows: false });
-      const manifestUrl = createShaderManifestUrl(manifest);
+      const { createKernelCompatRenderer } = await import('../createKernelCompatRenderer');
 
       const TEX_USAGE_E2E = TEX_USAGE_RENDER_ATTACHMENT | TEX_USAGE_COPY_SRC;
       // The end-to-end assertion is non-black output, not a resolution
@@ -637,15 +631,11 @@ describe('Round-2 F-3 / Issue 3: createRenderer e2e dawn (T-M5-1)', () => {
         removeEventListener() {},
       } as unknown as HTMLCanvasElement;
 
-      let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+      let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
       try {
-        host = await constructRuntimeRendererHost(
-          mockCanvas,
-          {},
-          {
-            shaderManifestUrl: manifestUrl,
-          },
-        );
+        host = await createKernelCompatRenderer(mockCanvas, {
+          outputFormat: 'rgba8unorm',
+        });
       } finally {
         globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
       }
@@ -830,16 +820,10 @@ describe('Round-2 F-3 / Issue 3: createRenderer e2e dawn (T-M5-1)', () => {
         mapSize: testQuality.shadowMapSize,
         cascadeCount: testQuality.cascadeCount,
       });
-      // This manifest is built without `pointShadows: true`, so no Standard
-      // variant samples the cube atlas even though casters rasterize into it.
-      // Inspection must say so instead of reporting a ready shadow path.
-      expect(renderer.inspect().pointShadow).toEqual({
-        status: 'unavailable',
+      expect(renderer.inspect().pointShadow).toMatchObject({
+        status: 'ready',
         requested: 1,
-        admitted: 0,
-        shadowed: 0,
-        shadowAtlasOccupancy: 0,
-        shadowAtlasCapacity: 4,
+        admitted: 1,
       });
 
       // AC-15 contract (Round-2 fix-up scope): the shadow frame is

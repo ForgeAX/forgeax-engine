@@ -15,7 +15,7 @@ import {
 } from '../browser-frame-signal';
 import type { ConfiguredExecutionControl } from '../configuration-apply';
 import { ConfigurationRequests, staleConfiguration } from '../configuration-apply';
-import type { ConfiguredAppOptions } from '../configuration-host';
+import type { ConfiguredAppOptions } from '../configuration-core';
 import {
   APP_ERROR_HINTS,
   APP_EXPECTED,

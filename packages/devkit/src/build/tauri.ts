@@ -1,5 +1,6 @@
 import { mkdir, readdir, rename, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { FORGEAX_ICON_SVG } from '../default-icon.js';
 import type { ProjectFacts } from '../types.js';
 import { tauriBuildScript, tauriLibrarySource, tauriSmokeScript } from './tauri-source.js';
 
@@ -350,8 +351,7 @@ export async function writeTauriProject(facts: ProjectFacts, outDir: string): Pr
     'src-tauri/android/loopback-network.xml': `<?xml version="1.0" encoding="utf-8"?>\n<network-security-config><base-config cleartextTrafficPermitted="false" /><domain-config cleartextTrafficPermitted="true"><domain includeSubdomains="false">127.0.0.1</domain><domain includeSubdomains="false">${tauriResourceProtocol}.localhost</domain></domain-config></network-security-config>\n`,
     'scripts/build.mjs': tauriBuildScript,
     'scripts/smoke.mjs': tauriSmokeScript,
-    'icon.svg':
-      '<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><rect width="512" height="512" rx="96" fill="#10151d"/><path d="M108 360 256 88l148 272h-78l-70-132-70 132z" fill="#81d4fa"/></svg>\n',
+    'icon.svg': FORGEAX_ICON_SVG,
     '.gitignore': 'node_modules/\nsrc-tauri/target/\nsrc-tauri/icons/\nsrc-tauri/gen/\nreport/\n',
     'README.md': `# ${facts.name}
 

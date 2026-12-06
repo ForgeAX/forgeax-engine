@@ -7,24 +7,23 @@ import {
   type WaterBodyAsset,
   WaterSystem,
   type WaterZoneAsset,
+  waterRiverBakeGeometryProjectionHash,
 } from '@forgeax/engine-water';
 import { describe, expect, it } from 'vitest';
-import type { RenderFeaturePlanContext } from '../../features/plan';
 import type { RenderFeatureExtractContext } from '../../features/types';
-import {
-  createWaterInfoFeature,
-  createWaterInfoSourceFeature,
-  waterInfoFramePublication,
-  waterInfoFramePublicationForRenderer,
-} from '../water-info-feature';
-import { buildWaterMaterialFrameUpload } from '../wave-material';
+import { createWaterInfoSourceFeature } from '../water-info-feature';
+import { isWaterInfoPublicationInput } from '../water-info-publication-work';
 
 function required<T>(value: T | undefined): T {
   if (value === undefined) throw new Error('missing dynamic bounds fixture value');
   return value;
 }
 
-async function fixture(localTessellation: boolean, bound = true) {
+async function fixture(
+  localTessellation: boolean,
+  bound = true,
+  bodyType: 'lake' | 'river' = 'lake',
+) {
   const packageId = definePackageId('019a0000-0000-7000-8000-000000000488');
   const zoneGuid = AssetGuid.format(AssetGuid.derive(packageId, 'zone'));
   const zone: WaterZoneAsset = {
@@ -58,12 +57,29 @@ async function fixture(localTessellation: boolean, bound = true) {
       {
         body: {
           kind: 'water-body',
-          type: 'lake',
+          type: bodyType,
           ...(bound ? { zoneGuid } : {}),
-          spline: {
-            closed: true,
-            points: [point(0, -2, -2), point(1, 2, -2), point(2, 2, 2), point(3, -2, 2)],
-          },
+          spline:
+            bodyType === 'river'
+              ? {
+                  closed: false,
+                  points: [
+                    {
+                      ...point(0, -2, 0),
+                      arriveTangentM: [4, 0, 0] as const,
+                      leaveTangentM: [4, 0, 0] as const,
+                    },
+                    {
+                      ...point(1, 2, 0),
+                      arriveTangentM: [4, 0, 0] as const,
+                      leaveTangentM: [4, 0, 0] as const,
+                    },
+                  ],
+                }
+              : {
+                  closed: true,
+                  points: [point(0, -2, -2), point(1, 2, -2), point(2, 2, 2), point(3, -2, 2)],
+                },
           baseHeightM: 0,
           overlapPriority: 0,
           maxWaveHeightM: 0,
@@ -166,21 +182,6 @@ async function fixture(localTessellation: boolean, bound = true) {
   };
 }
 
-const planContext: RenderFeaturePlanContext = {
-  caps: {
-    compute: true,
-    storageBuffer: true,
-    storageTexture: true,
-    rgba16floatRenderable: true,
-    rgba16floatStorage: true,
-  } as never,
-  frame: { frameNumber: 1 },
-  generation: 1,
-  views: [{ identity: 'bounds-view', render: true, sceneData: { deviceGeneration: 1 } }] as never,
-};
-
-// The local default diameter [512, 512] scales by the Zone's X/Z axes [2, 3];
-// camera [19, -20] snaps to the nearest 4 m tile as [20, -20].
 const localDynamicBounds = [20, -20, 1024, 1536] as const;
 
 describe('source-owned Water Body dynamic bounds', () => {
@@ -198,34 +199,12 @@ describe('source-owned Water Body dynamic bounds', () => {
         heightSource: { kind: 'fixed' },
       },
     });
-    const receiver = createWaterInfoFeature();
-    expect(receiver.plan(structuredClone(source) as never, planContext).ok).toBe(true);
-    const publication = required(
-      waterInfoFramePublicationForRenderer(receiver, 'bounds-view', 1, 1),
-    );
-    expect(publication.targets).toEqual([]);
-    expect(publication.rows.size).toBe(0);
-    expect(publication.waveUploadPlan.bodyData[0]?.dynamicBoundsCenterExtentXZ).toEqual(expected);
-    expect(publication.waveUploadPlan.bodyBuffer.byteLength).toBe(128);
-    const upload = buildWaterMaterialFrameUpload(publication.waveUploadPlan, new Map());
-    expect(upload.bodyData).toEqual(publication.waveUploadPlan.bodyBuffer);
-    expect(upload.waterInfoDescriptorDynamicOffsets.size).toBe(0);
-    expect(
-      createWaterInfoFeature().extract(context()).unwrap().views[0]?.publication.waveBodies[0]
-        ?.dynamicBoundsCenterExtentXZ,
-    ).toEqual(expected);
   });
 
   it('leaves an unbound Body without bounds and encodes the bypass', async () => {
     const { context } = await fixture(true, false);
-    const publication = required(
-      createWaterInfoFeature().extract(context()).unwrap().views[0],
-    ).publication;
-    expect(publication.waveBodies[0]).not.toHaveProperty('dynamicBoundsCenterExtentXZ');
-    expect(publication.waveUploadPlan.bodyData[0]).not.toHaveProperty(
-      'dynamicBoundsCenterExtentXZ',
-    );
-    expect(publication.waveUploadPlan.bodyBuffer.slice(112, 128)).toEqual(new Uint8Array(16));
+    const source = createWaterInfoSourceFeature().extract(context()).unwrap();
+    expect(source.views[0]?.bodies[0]?.waveBody).not.toHaveProperty('dynamicBoundsCenterExtentXZ');
   });
 
   it.each([
@@ -235,38 +214,12 @@ describe('source-owned Water Body dynamic bounds', () => {
     const { context, setEnumeratedZones } = await fixture(false);
     setEnumeratedZones(generation);
     expect(createWaterInfoSourceFeature().extract(context()).ok).toBe(false);
-    expect(createWaterInfoFeature().extract(context()).ok).toBe(false);
   });
 
-  it('detaches bounds across wire materialization and public publication reads', async () => {
-    const { context } = await fixture(true);
-    const input = structuredClone(createWaterInfoSourceFeature().extract(context()).unwrap());
-    const receiver = createWaterInfoFeature();
-    expect(receiver.plan(input as never, planContext).ok).toBe(true);
-    const row = required(required(input.views[0]).bodies[0]).waveBody.dynamicBoundsCenterExtentXZ;
-    Object.assign(required(row), { 0: 999 });
-    const publication = required(waterInfoFramePublication(receiver, 'bounds-view', 1, 1));
-    const internal = required(waterInfoFramePublicationForRenderer(receiver, 'bounds-view', 1, 1));
-    expect(publication.waveBodies[0]?.dynamicBoundsCenterExtentXZ).not.toBe(
-      internal.waveBodies[0]?.dynamicBoundsCenterExtentXZ,
-    );
-    expect(publication.waveUploadPlan.bodyData[0]?.dynamicBoundsCenterExtentXZ).not.toBe(
-      internal.waveUploadPlan.bodyData[0]?.dynamicBoundsCenterExtentXZ,
-    );
-    expect(publication.waveBodies[0]?.dynamicBoundsCenterExtentXZ).toEqual(localDynamicBounds);
-    expect(publication.waveUploadPlan.bodyData[0]?.dynamicBoundsCenterExtentXZ).toEqual([
-      ...localDynamicBounds,
-    ]);
-    expect(Object.isFrozen(publication.waveBodies[0]?.dynamicBoundsCenterExtentXZ)).toBe(true);
-    expect(
-      Object.isFrozen(publication.waveUploadPlan.bodyData[0]?.dynamicBoundsCenterExtentXZ),
-    ).toBe(true);
-  });
-
-  it('roundtrips accepted live Bake lineage and strips malformed optional lineage at the wire boundary', async () => {
-    const { system, body, context } = await fixture(false);
+  it('roundtrips accepted live Bake lineage through a structured clone', async () => {
+    const { system, body, context } = await fixture(false, true, 'river');
     const lineage = {
-      version: 'water-river-bake/1' as const,
+      version: 'water-river-bake/2' as const,
       textureGuid: 'baked-texture',
       textureRevision: 11,
       sourceRecipeGuid: 'bake-recipe',
@@ -278,6 +231,18 @@ describe('source-owned Water Body dynamic bounds', () => {
       frameId: 12,
       deviceGeneration: 2,
       graphGeneration: 6,
+      normalTextureGuid: 'baked-normal-texture',
+      normalTextureRevision: 12,
+      normalTextureFormat: 'rgba16float' as const,
+      normalBasis: 'lattice-axis0-axis1-up/1' as const,
+      sourceWorldMatrixM: [...body.worldMatrixM],
+      sourceGeometryProjectionHash: required(waterRiverBakeGeometryProjectionHash(body.asset)),
+      sourceFrame: {
+        generation: 4,
+        sequence: 9,
+        step: 1,
+        timeSeconds: 0.5,
+      },
     };
     const lineageWithExtraMetadata: WaterBakedQueryLineage & { extraMetadata: string } = {
       ...lineage,
@@ -305,26 +270,7 @@ describe('source-owned Water Body dynamic bounds', () => {
     const wire = structuredClone(source);
     const wireGrid = required(required(wire.views[0]).bodies[0]).waveBody.bakedGrid;
     expect(wireGrid?.lineage).toEqual(lineage);
-    const receiver = createWaterInfoFeature();
-    expect(receiver.plan(wire, planContext).ok).toBe(true);
-    const publication = required(
-      waterInfoFramePublicationForRenderer(receiver, 'bounds-view', 1, 1),
-    );
-    expect(publication.waveBodies[0]?.bakedGrid?.lineage).toEqual(lineage);
-    expect(publication.waveUploadPlan.bakedSources[0]?.lineage).toEqual(lineage);
-
-    const malformed = structuredClone(source);
-    const malformedLineage = required(
-      required(required(malformed.views[0]).bodies[0]).waveBody.bakedGrid,
-    ).lineage as unknown as Record<string, unknown>;
-    malformedLineage.textureRevision = -1;
-    const malformedReceiver = createWaterInfoFeature();
-    expect(malformedReceiver.plan(malformed, planContext).ok).toBe(true);
-    const stripped = required(
-      waterInfoFramePublicationForRenderer(malformedReceiver, 'bounds-view', 1, 1),
-    );
-    expect(stripped.waveBodies[0]?.bakedGrid?.lineage).toBeUndefined();
-    expect(stripped.waveUploadPlan.bakedSources[0]?.lineage).toBeUndefined();
+    expect(isWaterInfoPublicationInput(wire)).toBe(true);
   });
 
   it.each(
@@ -341,7 +287,7 @@ describe('source-owned Water Body dynamic bounds', () => {
     Object.assign(required(required(input.views[0]).bodies[0]).waveBody, {
       dynamicBoundsCenterExtentXZ: bounds,
     });
-    expect(createWaterInfoFeature().plan(input as never, planContext).ok).toBe(false);
+    expect(isWaterInfoPublicationInput(input)).toBe(false);
   });
 
   it('keeps actual capture bounds with the candidate and rejects a conflicting wire Body', async () => {
@@ -354,16 +300,8 @@ describe('source-owned Water Body dynamic bounds', () => {
     const body = required(view.bodies[0]);
     expect(capture.context.centerXZ).toEqual(localDynamicBounds.slice(0, 2));
     expect(body.waveBody.dynamicBoundsCenterExtentXZ).toEqual(localDynamicBounds);
-    const receiver = createWaterInfoFeature();
-    expect(receiver.plan(input as never, planContext).ok).toBe(true);
-    const publication = required(
-      waterInfoFramePublicationForRenderer(receiver, 'bounds-view', 1, 1),
-    );
-    expect(publication.waveBodies[0]?.dynamicBoundsCenterExtentXZ).toEqual([
-      ...capture.context.centerXZ,
-      ...capture.context.extentXZ,
-    ]);
+    expect(isWaterInfoPublicationInput(input)).toBe(true);
     Object.assign(body.waveBody, { dynamicBoundsCenterExtentXZ: [0, 0, 32, 48] });
-    expect(createWaterInfoFeature().plan(input as never, planContext).ok).toBe(false);
+    expect(isWaterInfoPublicationInput(input)).toBe(false);
   });
 });

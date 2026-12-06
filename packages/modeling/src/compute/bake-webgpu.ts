@@ -1,3 +1,4 @@
+import { rustBakeSolidOcclusionBvhFull } from '@forgeax/modeling-kernel';
 import type { BakeRows, PreparedBake, TextureBakeFilterInput } from './bake-ts';
 
 const STORAGE = 0x80;
@@ -516,22 +517,15 @@ export function prepareBakeOcclusion(
     height > device.limits.maxComputeWorkgroupsPerDimension
   )
     return undefined;
-  let nodeCount = 0;
-  let triangleCount = 0;
-  for (const { solid } of groups) {
-    if (solid.indices.length === 0) continue;
-    nodeCount += solid.nodes;
-    triangleCount += solid.indices.length / 3;
-  }
+  const bvhRes = rustBakeSolidOcclusionBvhFull(baker.handle);
+  if (!bvhRes.ok || !bvhRes.value.ok) return undefined;
+  const { nodes, triangles, roots } = bvhRes.value.value;
   if (
-    nodeCount === 0 ||
-    Math.max(nodeCount * 32, triangleCount * 48) > device.limits.maxStorageBufferBindingSize
+    nodes.length === 0 ||
+    triangles.length === 0 ||
+    Math.max(nodes.byteLength, triangles.byteLength) > device.limits.maxStorageBufferBindingSize
   )
     return undefined;
-  const nodes = new Float32Array(nodeCount * 8);
-  const triangles = new Float32Array(triangleCount * 12);
-  const cursor = { node: 0, triangle: 0 };
-  const roots = groups.map(({ solid }) => solid._appendOcclusionTree(nodes, triangles, cursor));
   const sampleGroups = new Int32Array(width * height).fill(-1);
   const { offset, rays } = baker.occlusionInputs();
   return {
@@ -542,9 +536,7 @@ export function prepareBakeOcclusion(
           new Uint32Array(data).set([width, height, ao.rays]);
           new Float32Array(data)[3] = offset;
         });
-        const nodeData = input(nodes.byteLength, (data) =>
-          new Uint32Array(data).set(new Uint32Array(nodes.buffer)),
-        );
+        const nodeData = input(nodes.byteLength, (data) => new Uint32Array(data).set(nodes));
         const triangleData = input(triangles.byteLength, (data) =>
           new Float32Array(data).set(triangles),
         );

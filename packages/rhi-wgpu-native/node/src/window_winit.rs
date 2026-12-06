@@ -19,7 +19,22 @@ use winit::event::{
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::pump_events::EventLoopExtPumpEvents;
-use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
+#[cfg(not(target_os = "macos"))]
+use winit::window::Fullscreen;
+use winit::window::{CursorGrabMode, Icon, Window, WindowAttributes, WindowId};
+
+const DEFAULT_WINDOW_ICON_RGBA: &[u8] = include_bytes!("default_icon_32.rgba");
+#[cfg(any(target_os = "windows", test))]
+const DEFAULT_TASKBAR_ICON_RGBA: &[u8] = include_bytes!("default_icon_64.rgba");
+
+fn default_window_icon() -> Option<Icon> {
+    Icon::from_rgba(DEFAULT_WINDOW_ICON_RGBA.to_vec(), 32, 32).ok()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn default_taskbar_icon() -> Option<Icon> {
+    Icon::from_rgba(DEFAULT_TASKBAR_ICON_RGBA.to_vec(), 64, 64).ok()
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -29,6 +44,8 @@ pub(super) struct WindowOptions {
     pub height: u32,
     #[serde(default)]
     pub present_mode: Option<String>,
+    #[serde(default)]
+    pub fullscreen: bool,
 }
 
 struct WindowState {
@@ -317,12 +334,25 @@ pub(super) struct WinitWindow(Rc<RefCell<WindowState>>);
 
 impl WinitWindow {
     pub fn new(options: WindowOptions) -> Result<Self> {
+        let mut attrs = Window::default_attributes()
+            .with_title(options.title)
+            .with_inner_size(PhysicalSize::new(options.width, options.height));
+        if let Some(icon) = default_window_icon() {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            if let Some(icon) = default_taskbar_icon() {
+                attrs = attrs.with_taskbar_icon(Some(icon));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        if options.fullscreen {
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
         let state = with_host(|host| {
-            host.events.pending = Some(
-                Window::default_attributes()
-                    .with_title(options.title)
-                    .with_inner_size(PhysicalSize::new(options.width, options.height)),
-            );
+            host.events.pending = Some(attrs);
             host.pump();
             host.events
                 .created
@@ -330,6 +360,13 @@ impl WinitWindow {
                 .ok_or_else(|| failure("native window did not resume"))?
                 .map_err(failure)
         })?;
+        #[cfg(target_os = "macos")]
+        if options.fullscreen {
+            use winit::platform::macos::WindowExtMacOS;
+            if let Some(window) = state.borrow().window.as_ref() {
+                window.set_simple_fullscreen(true);
+            }
+        }
         Ok(Self(state))
     }
 }
@@ -369,11 +406,19 @@ impl NativeWindowHost for WinitWindow {
             .as_ref()
             .ok_or_else(|| failure("native window is closed"))?;
         let size = window.inner_size();
+        #[cfg(target_os = "macos")]
+        let fullscreen = {
+            use winit::platform::macos::WindowExtMacOS;
+            window.simple_fullscreen() || window.fullscreen().is_some()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let fullscreen = window.fullscreen().is_some();
         Ok(NativeWindowFacts {
             width: size.width,
             height: size.height,
             scale_factor: window.scale_factor(),
             visible: state.visible && window.is_visible().unwrap_or(true),
+            fullscreen,
         })
     }
 
@@ -399,6 +444,50 @@ impl NativeWindowHost for WinitWindow {
 
     fn set_pointer_lock(&self, locked: bool) -> Result<bool> {
         self.0.borrow_mut().set_pointer_lock(locked)
+    }
+
+    fn set_fullscreen(&self, fullscreen: bool) -> Result<bool> {
+        #[allow(unused_mut)]
+        let mut state = self.0.borrow_mut();
+        let window = state
+            .window
+            .as_ref()
+            .ok_or_else(|| failure("native window is closed"))?;
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::WindowExtMacOS;
+            if window.fullscreen().is_some() && !fullscreen {
+                window.set_fullscreen(None);
+            }
+            if window.simple_fullscreen() != fullscreen {
+                window.set_simple_fullscreen(fullscreen);
+            }
+            window.set_visible(true);
+            window.focus_window();
+            window.request_redraw();
+            let active = window.simple_fullscreen() || window.fullscreen().is_some();
+            state.visible = true;
+            return Ok(active);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let current = window.fullscreen().is_some();
+            if current == fullscreen {
+                return Ok(current);
+            }
+            if fullscreen {
+                // Entering borderless fullscreen while maximized can leave inconsistent
+                // Win32 frame metrics on restore; clear maximized state first if needed.
+                if window.is_maximized() {
+                    window.set_maximized(false);
+                }
+                window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            } else {
+                window.set_fullscreen(None);
+            }
+            window.request_redraw();
+            Ok(window.fullscreen().is_some())
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -444,10 +533,16 @@ impl NativeWindowHost for WinitWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{key_transition, push_window_event};
+    use super::{default_taskbar_icon, default_window_icon, key_transition, push_window_event};
     use serde_json::{json, Value};
     use winit::event::ElementState;
     use winit::keyboard::{KeyCode, PhysicalKey};
+
+    #[test]
+    fn default_forgeax_window_and_taskbar_icons_decode() {
+        assert!(default_window_icon().is_some());
+        assert!(default_taskbar_icon().is_some());
+    }
 
     #[test]
     fn input_transitions_keep_order_while_window_facts_coalesce() {

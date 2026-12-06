@@ -1,4 +1,4 @@
-import type { RenderFeatureWorkPlan } from '../../../render/src/features/plan.js';
+import type { RenderFeatureWorkPlan } from '@forgeax/engine-render';
 
 type RasterPass = Extract<RenderFeatureWorkPlan['passes'][number], { kind: 'raster' }>;
 

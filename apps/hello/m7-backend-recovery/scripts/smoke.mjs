@@ -58,13 +58,13 @@ try {
     'smoke:browser-device-loss',
   ]);
 
-  run('Dawn unsupported fallback rejection', [
+  run('Dawn device-loss recovery', [
     'exec',
     'vitest',
     'run',
     '--project',
     'dawn',
-    'packages/runtime/src/__tests__/video-extract-bindgroup.dawn.test.ts',
+    'packages/runtime/src/__tests__/renderer-device-loss-recovery.dawn.test.ts',
   ]);
 
   run('Dawn resize/resource churn', ['--filter', '@forgeax/hello-bloom', 'smoke']);

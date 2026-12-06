@@ -1,4 +1,4 @@
-export { SplineIKError, type SplineIKErrorCode } from './spline-ik-errors';
+export { SplineIKError, type SplineIKErrorCode } from './errors';
 export { SplineIK, SplineIKLength, splineIKPlugin } from './spline-ik-plugin';
 export * from './spline-ik-solver';
 

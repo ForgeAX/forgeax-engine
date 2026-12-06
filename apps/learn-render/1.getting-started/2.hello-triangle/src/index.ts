@@ -51,8 +51,7 @@ import { captureCanvasPixels } from '@forgeax/apps-shared/canvas-capture';
 
 import { Transform } from '@forgeax/engine-scene';
 import { Camera, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
-import { EngineEnvironmentError } from '@forgeax/engine-runtime';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer, EngineEnvironmentError } from '@forgeax/engine-runtime';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 
@@ -64,14 +63,15 @@ type CaptureHook = () => Promise<Uint8Array>;
 
 function reportBootstrapError(
   label: string,
-  error: EngineEnvironmentError | { readonly code: string; readonly hint?: string },
+  error: EngineEnvironmentError | Error | { readonly code: string; readonly hint?: string },
 ): void {
   console.error(label, error);
   const bus = window.__learnRenderErrors;
-  if (bus !== undefined && 'code' in error) {
+  if (bus !== undefined && 'code' in error && typeof error.code === 'string') {
+    const hint = 'hint' in error && typeof error.hint === 'string' ? error.hint : undefined;
     bus.push({
       code: error.code,
-      ...(error.hint !== undefined ? { hint: error.hint } : {}),
+      ...(hint !== undefined ? { hint } : {}),
     });
   }
 }
@@ -142,7 +142,7 @@ void bootstrap(canvas);
 
 async function bootstrap(target: HTMLCanvasElement): Promise<void> {
   try {
-    const created = await constructRuntimeRendererHost(target, {}, forgeaxBundlerAdapter());
+    const created = await createKernelCompatRenderer(target, { bundler: forgeaxBundlerAdapter() });
     if (!created.ok) {
       reportBootstrapError('[learn-render 1.2 hello-triangle] renderer construction failed:', created.error);
       return;

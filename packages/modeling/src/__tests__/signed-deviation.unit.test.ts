@@ -1,6 +1,41 @@
 import { describe, expect, it } from 'vitest';
-import { type Soup, sampleDistances, signedDeviation } from '../compute/mesh-query';
+import { TriangleBvh } from '../compute/bvh';
+import { type Soup, signedDeviation } from '../compute/mesh-query';
 import type { Tuple3 } from '../geom';
+
+function maxUnsignedDistance(from: Soup, to: Soup): number {
+  const bvh = new TriangleBvh(to.points, to.corners);
+  const at = (i: number): Tuple3 => [
+    from.points[i * 3] as number,
+    from.points[i * 3 + 1] as number,
+    from.points[i * 3 + 2] as number,
+  ];
+  let worst = 0;
+  const check = (p: Tuple3) => {
+    const hit = bvh.nearest(p);
+    if (hit !== undefined) worst = Math.max(worst, Math.sqrt(hit.distanceSquared));
+  };
+  const seen = new Set<number>();
+  for (let t = 0; t < from.corners.length; t += 3) {
+    const ia = from.corners[t] as number;
+    const ib = from.corners[t + 1] as number;
+    const ic = from.corners[t + 2] as number;
+    for (const v of [ia, ib, ic]) {
+      if (!seen.has(v)) {
+        seen.add(v);
+        check(at(v));
+      }
+    }
+    const a = at(ia);
+    const b = at(ib);
+    const c = at(ic);
+    check([(a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3, (a[2] + b[2] + c[2]) / 3]);
+    check([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2]);
+    check([(b[0] + c[0]) / 2, (b[1] + c[1]) / 2, (b[2] + c[2]) / 2]);
+    check([(c[0] + a[0]) / 2, (c[1] + a[1]) / 2, (c[2] + a[2]) / 2]);
+  }
+  return worst;
+}
 
 /** Welded, outward-oriented box soup over [lo, hi]. */
 function box(lo: Tuple3, hi: Tuple3): Soup {
@@ -38,7 +73,7 @@ describe('signedDeviation', () => {
     const r = signedDeviation(from, cube);
     expect(r.outside.max).toBeCloseTo(0.03, 12);
     expect(r.inside.max).toBeCloseTo(0.02, 12);
-    const unsigned = Math.max(...sampleDistances(from, cube).distance);
+    const unsigned = maxUnsignedDistance(from, cube);
     expect(Math.max(r.inside.max, r.outside.max)).toBe(unsigned);
   });
 
@@ -71,8 +106,7 @@ describe('signedDeviation', () => {
       corners: Int32Array.from([0, 1, 2]),
     };
     // Falsifier: the fixture's closest triangle is the upper face, whose normal points away.
-    const sampled = sampleDistances(from, wedge);
-    const tri = sampled.closest[0] as number;
+    const tri = new TriangleBvh(wedge.points, wedge.corners).nearest(p)?.triangle as number;
     expect(tri).toBeLessThan(2);
     expect(p[0] * upper[0] + p[1] * upper[1]).toBeLessThan(0);
     const r = signedDeviation(from, wedge);

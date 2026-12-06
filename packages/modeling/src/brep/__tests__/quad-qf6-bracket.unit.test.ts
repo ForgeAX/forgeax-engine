@@ -3,7 +3,6 @@ import { bracketFixture } from '../../../examples/qf-m6-bracket/fixture';
 import type { EditMesh } from '../../mesh';
 import type { QuadResult } from '../quad';
 import { quadrangulate } from '../quad';
-import { thinWallEdges } from '../quad-counts';
 import { g1RowContinuity } from './quad-g1-metric-support';
 
 const SIZE = 0.5;
@@ -69,10 +68,6 @@ function webRows(result: QuadResult): number {
 }
 
 describe('QF-M6 filleted bracket with thin web', () => {
-  it('detects the thin web as thin-wall edges', () => {
-    expect(thinWallEdges(bracketFixture(), SIZE).size).toBeGreaterThan(0);
-  });
-
   it('keeps at least one row of quads across the thin web (measured floor)', () => {
     expect(webRows(run())).toBeGreaterThanOrEqual(1);
   });

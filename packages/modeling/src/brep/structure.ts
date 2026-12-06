@@ -1,18 +1,13 @@
+import { type RustBrepErrorPayload, rustBrepStructureError } from '@forgeax/modeling-kernel';
 import type { ModelingError } from '../errors';
-import { checkCurve, checkSurface } from '../nurbs';
-import { tally } from './ops';
-import { frameDefect } from './surfaces';
-import { TOL_FLOOR } from './tolerance';
-import { type BrepDetailCode, brepError, type Loop, type Shape } from './types';
+import { kernelErrorToModelingError } from '../mesh-store-rust';
+import { brepKernelError } from './ops';
+import { type BrepDetailCode, brepError, type Shape } from './types';
 
 export interface BrepIssue {
   readonly code: BrepDetailCode;
   readonly message: string;
   readonly ids: Readonly<Record<string, number>>;
-}
-
-function inRange(i: number, n: number): boolean {
-  return Number.isInteger(i) && i >= 0 && i < n;
 }
 
 const SURFACE_KINDS: ReadonlySet<string> = new Set([
@@ -25,201 +20,218 @@ const SURFACE_KINDS: ReadonlySet<string> = new Set([
 ]);
 const CURVE_KINDS: ReadonlySet<string> = new Set(['line', 'circle', 'ellipse', 'nurbs']);
 const PCURVE_KINDS: ReadonlySet<string> = new Set(['line', 'circle', 'nurbs']);
-const DEPTH = 8;
+const LIST_FIELDS = [
+  'vertices',
+  'curves',
+  'surfaces',
+  'edges',
+  'coedges',
+  'loops',
+  'faces',
+  'shells',
+] as const;
 
-/** True when a number anywhere inside `value` is not finite; typed arrays count, strings and booleans do not. */
-function hasNonFinite(value: unknown, depth = 0): boolean {
-  if (typeof value === 'number') {
-    tally('finiteChecks');
-    return !Number.isFinite(value);
-  }
-  if (typeof value !== 'object' || value === null || depth > DEPTH) return false;
-  if (ArrayBuffer.isView(value)) {
-    const view = value as unknown as ArrayLike<number>;
-    for (let i = 0; i < view.length; i++) {
-      tally('finiteChecks');
-      if (!Number.isFinite(view[i])) return true;
-    }
-    return false;
-  }
-  for (const x of Object.values(value)) if (hasNonFinite(x, depth + 1)) return true;
-  return false;
+function isP3Shape(v: unknown): boolean {
+  return Array.isArray(v) && v.length === 3 && v.every((x) => typeof x === 'number');
 }
 
-/** Field types and kinds, finiteness and frame sanity: everything later stages index into without guarding. */
-function checkFields(shape: Shape, issues: BrepIssue[]): void {
-  const bad = (message: string, ids: Record<string, number> = {}) =>
-    issues.push({ code: 'brep-bad-argument', message, ids });
-  const lists = [
-    'vertices',
-    'curves',
-    'surfaces',
-    'edges',
-    'coedges',
-    'loops',
-    'faces',
-    'shells',
-  ] as const;
-  for (const name of lists) {
+function isFrameShape(f: unknown): boolean {
+  if (typeof f !== 'object' || f === null) return false;
+  const r = f as Record<string, unknown>;
+  return isP3Shape(r.o) && isP3Shape(r.x) && isP3Shape(r.y) && isP3Shape(r.z);
+}
+
+function isNurbsCurveShape(nc: unknown): boolean {
+  if (typeof nc !== 'object' || nc === null) return false;
+  const c = nc as Record<string, unknown>;
+  return (
+    typeof c.degree === 'number' &&
+    Array.isArray(c.points) &&
+    Array.isArray(c.knots) &&
+    (c.weights === undefined || Array.isArray(c.weights))
+  );
+}
+
+function isNurbsSurfaceShape(ns: unknown): boolean {
+  if (typeof ns !== 'object' || ns === null) return false;
+  const s = ns as Record<string, unknown>;
+  return (
+    typeof s.degreeU === 'number' &&
+    typeof s.degreeV === 'number' &&
+    Array.isArray(s.points) &&
+    Array.isArray(s.knotsU) &&
+    Array.isArray(s.knotsV) &&
+    (s.weights === undefined || Array.isArray(s.weights))
+  );
+}
+
+function precheckTables(shape: Record<string, unknown>): BrepIssue | undefined {
+  for (const name of LIST_FIELDS) {
     if (!Array.isArray(shape[name])) {
-      bad(`${name} is an array`);
-      return;
+      return { code: 'brep-bad-argument', message: `${name} is an array`, ids: {} };
     }
   }
-  if (
-    !(Number.isFinite(shape.tol) && Number.isFinite(shape.maxTol)) ||
-    shape.tol < TOL_FLOOR ||
-    shape.maxTol < shape.tol
-  ) {
-    bad('finite tol >= 1e-9 and maxTol >= tol');
+  return undefined;
+}
+
+function precheckGeometry(shape: Shape): BrepIssue | undefined {
+  for (let i = 0; i < shape.vertices.length; i++) {
+    const v = shape.vertices[i] as unknown as Record<string, unknown> | undefined;
+    if (typeof v?.tol !== 'number' || !(v.tol >= 0) || !isP3Shape(v.p)) {
+      return { code: 'brep-bad-argument', message: 'vertex p and tol', ids: { vertex: i } };
+    }
   }
-  if (shape.shells.length === 0) bad('at least one shell');
-  if (hasNonFinite(shape.vertices)) bad('finite vertex coordinates and tolerances');
-  if (hasNonFinite(shape.curves)) bad('finite curve parameters');
-  if (hasNonFinite(shape.surfaces)) bad('finite surface parameters');
-  if (hasNonFinite(shape.edges)) bad('finite edge parameters');
-  if (hasNonFinite(shape.coedges)) bad('finite pcurve parameters');
-  shape.vertices.forEach((v, i) => {
-    if (typeof v.tol !== 'number' || !(v.tol >= 0) || !Array.isArray(v.p) || v.p.length !== 3)
-      bad('vertex p and tol', { vertex: i });
-  });
-  shape.edges.forEach((e, i) => {
-    if (typeof e.tol !== 'number' || !(e.tol >= 0)) bad('edge tol', { edge: i });
-  });
-  shape.surfaces.forEach((surface, i) => {
-    if (!SURFACE_KINDS.has(surface?.kind)) {
-      bad('a known surface kind', { surface: i });
-      return;
+  for (let i = 0; i < shape.edges.length; i++) {
+    const e = shape.edges[i] as unknown as Record<string, unknown> | undefined;
+    if (typeof e?.tol !== 'number' || !(e.tol >= 0)) {
+      return { code: 'brep-bad-argument', message: 'edge tol', ids: { edge: i } };
     }
-    if (surface.kind === 'nurbs') {
-      if (!checkSurface(surface.surface).ok) bad('a valid NURBS surface', { surface: i });
-      return;
-    }
-    const defect = frameDefect(surface.frame);
-    if (defect !== undefined)
-      bad(`surface frame is right-handed orthonormal (${defect})`, { surface: i });
-  });
-  shape.curves.forEach((c, i) => {
-    if (!CURVE_KINDS.has(c?.kind)) {
-      bad('a known curve kind', { curve: i });
-      return;
-    }
-    if (c.kind === 'circle' || c.kind === 'ellipse') {
-      const defect = frameDefect(c.frame);
-      if (defect !== undefined)
-        bad(`curve frame is right-handed orthonormal (${defect})`, { curve: i });
-    }
-  });
-  shape.coedges.forEach((c, i) => {
-    if (!PCURVE_KINDS.has(c?.pcurve?.kind)) bad('a known pcurve kind', { coedge: i });
-    else if (c.pcurve.kind === 'nurbs' && !checkCurve(c.pcurve.curve).ok)
-      bad('a valid NURBS pcurve', { coedge: i });
-  });
-  shape.faces.forEach((f, i) => {
-    if (typeof f.label !== 'string' || typeof f.role !== 'string')
-      bad('string label and role', { face: i });
-  });
+  }
+  return precheckKinds(shape);
 }
 
-function checkIndices(shape: Shape, issues: BrepIssue[]): void {
-  const bad = (message: string, ids: Record<string, number>) =>
-    issues.push({ code: 'brep-index-range', message, ids });
-  shape.edges.forEach((e, i) => {
-    if (
-      (e.curve !== -1 && !inRange(e.curve, shape.curves.length)) ||
-      !inRange(e.v0, shape.vertices.length) ||
-      !inRange(e.v1, shape.vertices.length)
-    ) {
-      bad('edge indices inside their arrays', { edge: i });
+function precheckKinds(shape: Shape): BrepIssue | undefined {
+  for (let i = 0; i < shape.surfaces.length; i++) {
+    const s = shape.surfaces[i] as unknown as Record<string, unknown> | undefined;
+    if (typeof s?.kind !== 'string' || !SURFACE_KINDS.has(s.kind)) {
+      return { code: 'brep-bad-argument', message: 'a known surface kind', ids: { surface: i } };
     }
-  });
-  shape.coedges.forEach((c, i) => {
-    if (!inRange(c.edge, shape.edges.length))
-      bad('coedge edge inside the edge array', { coedge: i });
-  });
-  shape.loops.forEach((l, i) => {
-    if (l.coedges.some((c) => !inRange(c, shape.coedges.length)))
-      bad('loop coedges inside the coedge array', { loop: i });
-  });
-  shape.faces.forEach((f, i) => {
-    if (
-      !inRange(f.surface, shape.surfaces.length) ||
-      f.loops.some((l) => !inRange(l, shape.loops.length))
-    ) {
-      bad('face surface and loops inside their arrays', { face: i });
+    if (s.kind === 'nurbs' ? !isNurbsSurfaceShape(s.surface) : !isFrameShape(s.frame)) {
+      return { code: 'brep-bad-argument', message: 'a valid surface', ids: { surface: i } };
     }
-  });
-  shape.shells.forEach((s, i) => {
-    if (s.faces.some((f) => !inRange(f, shape.faces.length)))
-      bad('shell faces inside the face array', { shell: i });
-  });
+  }
+  for (let i = 0; i < shape.curves.length; i++) {
+    const c = shape.curves[i] as unknown as Record<string, unknown> | undefined;
+    if (typeof c?.kind !== 'string' || !CURVE_KINDS.has(c.kind)) {
+      return { code: 'brep-bad-argument', message: 'a known curve kind', ids: { curve: i } };
+    }
+    if (c.kind === 'nurbs' && !isNurbsCurveShape(c.curve)) {
+      return { code: 'brep-bad-argument', message: 'a valid NURBS curve', ids: { curve: i } };
+    }
+  }
+  return precheckCoedgesAndFaces(shape);
 }
 
-/** Every face in exactly one shell, every loop in exactly one face, every coedge in exactly one loop, one outer loop per face. */
-function checkOwnership(shape: Shape, issues: BrepIssue[]): void {
-  const count = (n: number) => new Array<number>(n).fill(0);
-  const inShell = count(shape.faces.length);
-  for (const s of shape.shells) for (const f of s.faces) inShell[f] = (inShell[f] as number) + 1;
-  inShell.forEach((n, face) => {
-    if (n !== 1)
-      issues.push({
-        code: 'brep-edge-use',
-        message: 'every face in exactly one shell',
-        ids: { face, shells: n },
-      });
-  });
-  const loopUses = count(shape.loops.length);
-  shape.faces.forEach((f, face) => {
-    let outer = 0;
-    for (const l of f.loops) {
-      loopUses[l] = (loopUses[l] as number) + 1;
-      if ((shape.loops[l] as Loop).outer) outer++;
+function isInt(v: unknown): boolean {
+  return typeof v === 'number' && Number.isInteger(v);
+}
+
+function isIntArray(v: unknown): boolean {
+  return Array.isArray(v) && v.every((x) => isInt(x));
+}
+
+function precheckCoedgesAndFaces(shape: Shape): BrepIssue | undefined {
+  for (let i = 0; i < shape.edges.length; i++) {
+    const e = shape.edges[i] as unknown as Record<string, unknown> | undefined;
+    if (!isInt(e?.curve) || !isInt(e?.v0) || !isInt(e?.v1)) {
+      return { code: 'brep-bad-argument', message: 'integer edge indices', ids: { edge: i } };
     }
-    if (outer !== 1)
-      issues.push({
-        code: 'brep-orientation',
-        message: 'exactly one outer loop per face',
-        ids: { face, outer },
-      });
-  });
-  loopUses.forEach((n, loop) => {
-    if (n !== 1)
-      issues.push({
-        code: 'brep-loop-open',
-        message: 'every loop used by exactly one face',
-        ids: { loop, uses: n },
-      });
-  });
-  const coedgeUses = count(shape.coedges.length);
-  for (const l of shape.loops)
-    for (const c of l.coedges) coedgeUses[c] = (coedgeUses[c] as number) + 1;
-  coedgeUses.forEach((n, coedge) => {
-    if (n > 1)
-      issues.push({
-        code: 'brep-edge-use',
-        message: 'every coedge in at most one loop',
-        ids: { coedge, uses: n },
-      });
-  });
+  }
+  for (let i = 0; i < shape.coedges.length; i++) {
+    const ce = shape.coedges[i] as unknown as Record<string, unknown> | undefined;
+    const pc = ce?.pcurve as Record<string, unknown> | undefined;
+    if (!isInt(ce?.edge)) {
+      return { code: 'brep-bad-argument', message: 'integer coedge edge', ids: { coedge: i } };
+    }
+    if (typeof pc?.kind !== 'string' || !PCURVE_KINDS.has(pc.kind)) {
+      return { code: 'brep-bad-argument', message: 'a known pcurve kind', ids: { coedge: i } };
+    }
+    if (pc.kind === 'nurbs' && !isNurbsCurveShape(pc.curve)) {
+      return { code: 'brep-bad-argument', message: 'a valid NURBS pcurve', ids: { coedge: i } };
+    }
+  }
+  return precheckLoopsFacesShells(shape);
+}
+
+function precheckLoopsFacesShells(shape: Shape): BrepIssue | undefined {
+  for (let i = 0; i < shape.loops.length; i++) {
+    const l = shape.loops[i] as unknown as Record<string, unknown> | undefined;
+    if (!isIntArray(l?.coedges)) {
+      return { code: 'brep-bad-argument', message: 'integer loop coedges', ids: { loop: i } };
+    }
+  }
+  for (let i = 0; i < shape.faces.length; i++) {
+    const f = shape.faces[i] as unknown as Record<string, unknown> | undefined;
+    if (!isInt(f?.surface) || !isIntArray(f?.loops)) {
+      return { code: 'brep-bad-argument', message: 'integer face indices', ids: { face: i } };
+    }
+    if (typeof f?.label !== 'string' || typeof f?.role !== 'string') {
+      return { code: 'brep-bad-argument', message: 'string label and role', ids: { face: i } };
+    }
+  }
+  for (let i = 0; i < shape.shells.length; i++) {
+    const s = shape.shells[i] as unknown as Record<string, unknown> | undefined;
+    if (!isIntArray(s?.faces)) {
+      return { code: 'brep-bad-argument', message: 'integer shell faces', ids: { shell: i } };
+    }
+  }
+  return undefined;
+}
+
+/** Fast JS-side guard ensuring `shape` is safely encodable to FXBR before crossing into Rust. */
+export function precheckJsShape(shape: unknown): BrepIssue | undefined {
+  if (typeof shape !== 'object' || shape === null) {
+    return { code: 'brep-bad-argument', message: 'a well-formed Shape value', ids: {} };
+  }
+  try {
+    const tableIssue = precheckTables(shape as Record<string, unknown>);
+    if (tableIssue !== undefined) return tableIssue;
+    return precheckGeometry(shape as Shape);
+  } catch {
+    return { code: 'brep-bad-argument', message: 'a well-formed Shape value', ids: {} };
+  }
+}
+
+const validStructure = new WeakSet<Shape>();
+
+function isImmutableShape(shape: Shape): boolean {
+  return (
+    Object.isFrozen(shape) &&
+    Object.isFrozen(shape.vertices) &&
+    Object.isFrozen(shape.curves) &&
+    Object.isFrozen(shape.surfaces) &&
+    Object.isFrozen(shape.edges) &&
+    Object.isFrozen(shape.coedges) &&
+    Object.isFrozen(shape.loops) &&
+    Object.isFrozen(shape.faces) &&
+    Object.isFrozen(shape.shells)
+  );
+}
+
+/** Record an immutable Shape already validated by Rust so later `structureError` checks skip re-scanning. */
+export function markValidStructure(shape: Shape): void {
+  if (isImmutableShape(shape)) validStructure.add(shape);
+}
+
+function payloadToIssue(payload: RustBrepErrorPayload): BrepIssue {
+  const detail = payload.detail ?? {};
+  const code = (
+    typeof detail.brep === 'string' ? detail.brep : 'brep-bad-argument'
+  ) as BrepDetailCode;
+  const ids: Record<string, number> = {};
+  for (const [k, v] of Object.entries(detail)) {
+    if (k !== 'brep' && typeof v === 'number') ids[k] = v;
+  }
+  return { code, message: payload.expected, ids };
 }
 
 /** Fields, indices and ownership: what every consumer indexes into without guarding; never throws. */
 export function structureIssues(shape: Shape): BrepIssue[] {
-  const issues: BrepIssue[] = [];
-  try {
-    checkFields(shape, issues);
-    if (issues.length > 0) return issues;
-    checkIndices(shape, issues);
-    if (issues.length > 0) return issues;
-    checkOwnership(shape, issues);
-  } catch {
-    issues.push({ code: 'brep-bad-argument', message: 'a well-formed Shape value', ids: {} });
-  }
-  return issues;
+  const guard = precheckJsShape(shape);
+  if (guard !== undefined) return [guard];
+  const res = rustBrepStructureError(shape);
+  if (!res.ok) return [{ code: 'brep-bad-argument', message: res.error.reason, ids: {} }];
+  return res.value.ok ? [] : [payloadToIssue(res.value.error)];
 }
 
 /** The first structural issue as a ModelingError, or `undefined` when the Shape is safe to index. */
 export function structureError(shape: Shape): ModelingError | undefined {
-  const first = structureIssues(shape)[0];
-  return first === undefined ? undefined : brepError(first.code, first.message, first.ids);
+  if (typeof shape === 'object' && shape !== null && validStructure.has(shape)) return undefined;
+  const guard = precheckJsShape(shape);
+  if (guard !== undefined) return brepError(guard.code, guard.message, guard.ids);
+  const res = rustBrepStructureError(shape);
+  if (!res.ok) return kernelErrorToModelingError(res.error);
+  if (!res.value.ok) return brepKernelError(res.value.error);
+  markValidStructure(shape);
+  return undefined;
 }

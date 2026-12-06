@@ -12,7 +12,7 @@ it('marches furthest mip zero, refines on it and retires mirror and glossy SSR a
     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
   });
   const view = device.createBuffer({
-    size: 1408,
+    size: 1424,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
   const output = device.createBuffer({
@@ -141,7 +141,7 @@ it('hits foreground geometry over sky on furthest HZB for water rays and rejects
     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
   });
   const view = device.createBuffer({
-    size: 1408,
+    size: 1424,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
   const output = device.createBuffer({

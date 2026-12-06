@@ -2,7 +2,6 @@ import type { World } from '@forgeax/engine-ecs';
 import { type Vec3, vec3 } from '@forgeax/engine-math';
 import {
   ColliderShapeValue,
-  type PairIsolationInput,
   type PhysicsBodyDynamics,
   type PhysicsMassProperties,
   type PhysicsQuaternion,
@@ -34,14 +33,6 @@ export interface PhysicsEntityRecord {
   authoredDensity: number | undefined;
   /** Native geometry's accepted Scene scale, unavailable from primitive dimensions alone. */
   scale: PhysicsVector;
-}
-
-export interface IsolatedPair {
-  readonly input: PairIsolationInput;
-  readonly generation: number;
-  readonly bodyA: PhysicsEntityRecord;
-  readonly bodyB: PhysicsEntityRecord;
-  readonly leases: Set<object>;
 }
 
 export interface Rapier3DKinematicControllerState {

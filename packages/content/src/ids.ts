@@ -1,6 +1,6 @@
 import { AssetGuid, PackageId } from '@forgeax/engine-pack/guid';
 import type { AssetGuid as AssetGuidBytes } from '@forgeax/engine-types';
-import { WATER_MATERIAL_FAMILY_KEYS, type WaterMaterialFamilyKey } from '@forgeax/engine-water';
+import { WATER_MATERIAL_FAMILY_KEYS } from '@forgeax/engine-water';
 
 function packageId(text: string): PackageId {
   const parsed = PackageId.parse(text);
@@ -34,13 +34,19 @@ export const CONTENT_MESH_NAMES = [
 ] as const;
 
 export type ContentMeshName = (typeof CONTENT_MESH_NAMES)[number];
-export const CONTENT_WATER_MATERIAL_NAMES = WATER_MATERIAL_FAMILY_KEYS;
+export const CONTENT_WATER_MATERIAL_NAMES = [
+  ...WATER_MATERIAL_FAMILY_KEYS,
+  'ocean-surf',
+  'ocean-surf-lod',
+] as const;
+type ContentWaterMaterialName = (typeof CONTENT_WATER_MATERIAL_NAMES)[number];
 export const CONTENT_WATER_TEXTURE_NAMES = [
   'normal',
   'river-diffuse',
   'river-normal',
   'foam',
   'foam-normal',
+  'surf-foam',
   'noise',
   'volume-noise',
   'impulse-noise',
@@ -52,7 +58,7 @@ export const CONTENT_SOURCE_KEYS = Object.freeze({
   checkerTexture: 'texture/checker',
   checkerSampler: 'sampler/checker',
   defaultMaterial: 'material/default',
-  waterMaterial: (name: WaterMaterialFamilyKey) => `material/water/${name}`,
+  waterMaterial: (name: ContentWaterMaterialName) => `material/water/${name}`,
   waterTexture: (name: ContentWaterTextureName) => `texture/water/${name}`,
   waterSampler: 'sampler/water-repeat',
 });

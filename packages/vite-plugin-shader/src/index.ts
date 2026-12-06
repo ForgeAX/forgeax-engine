@@ -216,7 +216,9 @@ function removeMaterialShaders(
  * The returned object is the `{schemaVersion, entries}` shape consumed by
  * `@forgeax/engine-shader.ShaderRegistry.loadManifest`. Wrap it in
  * `URL.createObjectURL(new Blob([JSON.stringify(payload)], { type: "application/json" }))`
- * to feed into `createRenderer({shaderManifestUrl})`; revoke after renderer disposal.
+ * to feed into `createRenderer(canvas, {}, { shaderManifestUrl })` or
+ * `createKernelCompatRenderer(canvas, { bundler: { shaderManifestUrl } })`;
+ * revoke after renderer disposal.
  * Percent-encoded data URLs can exceed the JavaScript string limit for a complete fleet.
  */
 export interface BuildEngineShaderManifestOptions {
@@ -638,11 +640,7 @@ async function appendCookedMaterialPackages(
         publisher.entry(
           {
             ...primary.manifestEntry,
-            hash: primary.manifestEntry.hash,
-            wgsl: primary.manifestEntry.wgsl,
             glsl: '' as const,
-            bindings: primary.manifestEntry.bindings,
-            uvSetCount: primary.manifestEntry.uvSetCount,
             compilerProfile: MATERIAL_WGSL_PROFILE,
           },
           prepared.moduleId,
@@ -652,11 +650,7 @@ async function appendCookedMaterialPackages(
         identifier: prepared.moduleId,
         sourcePath: prepared.sourcePath,
         ...publisher.variant(
-          {
-            ...compiledArtifactProjection(primary.manifestEntry),
-            composedWgsl: primary.manifestEntry.wgsl,
-            ...(primary.receipt === undefined ? {} : { receipt: primary.receipt }),
-          },
+          authoredVariantArtifact(primary, primary.manifestEntry.wgsl),
           prepared.moduleId,
         ),
         paramSchema: JSON.stringify(prepared.paramSchema),
@@ -665,9 +659,7 @@ async function appendCookedMaterialPackages(
             {
               definesKey: variant.definesKey,
               defines: variant.defines,
-              ...compiledArtifactProjection(variant.manifestEntry),
-              composedWgsl: variant.manifestEntry.wgsl,
-              ...(variant.receipt === undefined ? {} : { receipt: variant.receipt }),
+              ...authoredVariantArtifact(variant, variant.manifestEntry.wgsl),
             },
             variant.definesKey,
           ),
@@ -1028,6 +1020,14 @@ interface CompiledUserMaterialVariant {
   readonly receipt?: MaterialProgramAbi;
 }
 
+function authoredVariantArtifact(variant: CompiledUserMaterialVariant, composedWgsl: string) {
+  return {
+    ...compiledArtifactProjection(variant.manifestEntry),
+    composedWgsl,
+    ...(variant.receipt === undefined ? {} : { receipt: variant.receipt }),
+  };
+}
+
 function materialManifestEntry(
   identifier: string,
   sourcePath: string,
@@ -1035,11 +1035,8 @@ function materialManifestEntry(
   primary: CompiledUserMaterialVariant,
   variants: readonly CompiledUserMaterialVariant[],
 ): MaterialShaderManifestEntry {
-  const artifact = (variant: CompiledUserMaterialVariant) => ({
-    ...compiledArtifactProjection(variant.manifestEntry),
-    composedWgsl: `./${variant.manifestEntry.hash}.composed.wgsl`,
-    ...(variant.receipt === undefined ? {} : { receipt: variant.receipt }),
-  });
+  const artifact = (variant: CompiledUserMaterialVariant) =>
+    authoredVariantArtifact(variant, `./${variant.manifestEntry.hash}.composed.wgsl`);
   return {
     identifier,
     sourcePath,

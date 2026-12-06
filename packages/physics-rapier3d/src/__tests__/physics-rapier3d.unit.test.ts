@@ -1246,7 +1246,7 @@ describe('incremental physics ECS reconciliation', () => {
         RigidBodyTypeValue.static,
       );
       expect(rapierBodyFor(pw, entity)?.translation()).toMatchObject({ x: 0, y: 0, z: 0 });
-      expect(pw.getDerivedBodyType(entity)).toBe('static');
+      expect(rapierBodyFor(pw, entity)?.isFixed()).toBe(true);
       expect(pw.getDerivedPublication(entity)).toBe(publication);
       expect(pw.getDerivedFailure(entity)).toMatchObject({
         candidateId: publication?.candidateId,
@@ -1339,7 +1339,6 @@ describe('incremental physics ECS reconciliation', () => {
           worldIdentity: world,
           bodyType: 'dynamic',
           velocityPolicy: 'preserve',
-          constraints: [],
           massProperties: {
             mode: 'explicit',
             mass: 2,

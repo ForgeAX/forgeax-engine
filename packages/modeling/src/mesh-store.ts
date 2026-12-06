@@ -73,6 +73,7 @@ export interface EditMeshStore {
   removeFace(f: number): void;
   findHalf(a: number, b: number): number;
   ensureChannel(name: CornerChannelName): void;
+  deleteChannel(name: CornerChannelName): void;
   setCorner(name: CornerChannelName, h: number, value: ArrayLike<number>): void;
 
   internTag(name: string, create: boolean): number;
@@ -194,6 +195,10 @@ export class TsEditMeshStore implements EditMeshStore {
 
   ensureChannel(name: CornerChannelName): void {
     this.mesh.channel(name);
+  }
+
+  deleteChannel(name: CornerChannelName): void {
+    this.mesh.channels.delete(name);
   }
 
   setCorner(name: CornerChannelName, h: number, value: ArrayLike<number>): void {

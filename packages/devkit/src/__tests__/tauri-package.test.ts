@@ -54,6 +54,9 @@ it('exports sealed projects for all five platforms without native tools or sourc
       });
       const output = resolve(root, `release/fixture-tauri-${platform}`);
       expect((await verifyDist(output)).ok).toBe(true);
+      const iconSvg = await readFile(resolve(output, 'icon.svg'), 'utf8');
+      expect(iconSvg).toContain('#e8692c');
+      expect(iconSvg).not.toContain('#81d4fa');
       const before = await readFile(resolve(output, 'web/index.html'), 'utf8');
       expect(await packageTauriProject(facts, { platform, prepareOnly: true })).toMatchObject({
         ok: false,

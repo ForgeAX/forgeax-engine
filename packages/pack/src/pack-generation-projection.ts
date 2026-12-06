@@ -58,7 +58,25 @@ const namedImports: Readonly<Record<string, ReadonlySet<string>>> = {
     'CAMERA_EXPOSURE_MODE_AUTO',
     'CAMERA_EXPOSURE_MODE_MANUAL',
   ]),
-  scene: new Set(['Name', 'Transform', 'ChildOf', 'Children', 'Mobility']),
+  scene: new Set([
+    'Name',
+    'Transform',
+    'ChildOf',
+    'Children',
+    'Mobility',
+    'WaterZoneInstance',
+    'WaterBodyInstance',
+    'WaterTerrainProvider',
+  ]),
+  terrain: new Set(['Terrain']),
+  water: new Set([
+    'SIMPLE_GERSTNER_WAVE_GENERATOR_ID',
+    'WATER_MATERIAL_FAMILY_KEYS',
+    'WATER_SURFACE_PARAMETERS',
+    'WATER_UNDERWATER_PARAMETERS',
+    'buildWaterMaterialFamily',
+    'waterMaterialFamilySlots',
+  ]),
   physics: new Set([
     'CharacterController',
     'Collider',
@@ -137,7 +155,7 @@ export function projectPackGenerationModules(
       throw {
         ...packSourceFailure(path, `live generation isolation: ${reason}`),
         expected: 'live generation imports',
-        hint: reason,
+        hint: `${reason}; Packs declaring parameters run in live generation isolation — remove parameters or move runtime-only imports into a separate Pack without parameters`,
       };
     };
     walkSourceAst(file, (node) => {

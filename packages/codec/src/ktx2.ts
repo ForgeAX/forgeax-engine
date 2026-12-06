@@ -10,6 +10,7 @@
 import type { TranscodedMip, TranscodedTexture } from './basis-transcoder.js';
 import type { CodecError, CodecResult, Ktx2NativeRejection } from './errors.js';
 import { codecError } from './errors.js';
+import { getNativeCodecHost } from './native-host.js';
 import type { TranscodeChannels } from './transcode.js';
 import { decompressZstd } from './zstd.js';
 
@@ -533,4 +534,143 @@ export async function ktx2NativeTexture(
     mips.push({ level, width: w, height: h, data });
   }
   return { ok: true, value: { format: output, width, height, mips } };
+}
+
+// ---------------------------------------------------------------------------
+// General non-Basis pre-compressed & uncompressed Zstd KTX2 payloads
+// (BC1/BC2/BC3/BC4/BC5/BC7, ETC2, ASTC 4x4, RGBA8, RG8)
+// ---------------------------------------------------------------------------
+
+export type Ktx2PrecompressedFormat =
+  | 'rg8unorm'
+  | 'rgba8unorm'
+  | 'rgba8unorm-srgb'
+  | 'bc1-rgba-unorm'
+  | 'bc1-rgba-unorm-srgb'
+  | 'bc2-rgba-unorm'
+  | 'bc2-rgba-unorm-srgb'
+  | 'bc3-rgba-unorm'
+  | 'bc3-rgba-unorm-srgb'
+  | 'bc4-r-unorm'
+  | 'bc5-rg-unorm'
+  | 'bc7-rgba-unorm'
+  | 'bc7-rgba-unorm-srgb'
+  | 'etc2-rgb8unorm'
+  | 'etc2-rgb8unorm-srgb'
+  | 'etc2-rgba8unorm'
+  | 'etc2-rgba8unorm-srgb'
+  | 'astc-4x4-unorm'
+  | 'astc-4x4-unorm-srgb';
+
+interface PrecompressedFormatSpec {
+  readonly format: Ktx2PrecompressedFormat;
+  readonly blockSize: 1 | 4;
+  readonly bytesPerUnit: 2 | 4 | 8 | 16;
+}
+
+const PRECOMPRESSED_FORMATS: Readonly<Record<number, PrecompressedFormatSpec>> = {
+  16: { format: 'rg8unorm', blockSize: 1, bytesPerUnit: 2 },
+  37: { format: 'rgba8unorm', blockSize: 1, bytesPerUnit: 4 },
+  43: { format: 'rgba8unorm-srgb', blockSize: 1, bytesPerUnit: 4 },
+  131: { format: 'bc1-rgba-unorm', blockSize: 4, bytesPerUnit: 8 },
+  132: { format: 'bc1-rgba-unorm-srgb', blockSize: 4, bytesPerUnit: 8 },
+  133: { format: 'bc1-rgba-unorm', blockSize: 4, bytesPerUnit: 8 },
+  134: { format: 'bc1-rgba-unorm-srgb', blockSize: 4, bytesPerUnit: 8 },
+  135: { format: 'bc2-rgba-unorm', blockSize: 4, bytesPerUnit: 16 },
+  136: { format: 'bc2-rgba-unorm-srgb', blockSize: 4, bytesPerUnit: 16 },
+  137: { format: 'bc3-rgba-unorm', blockSize: 4, bytesPerUnit: 16 },
+  138: { format: 'bc3-rgba-unorm-srgb', blockSize: 4, bytesPerUnit: 16 },
+  139: { format: 'bc4-r-unorm', blockSize: 4, bytesPerUnit: 8 },
+  141: { format: 'bc5-rg-unorm', blockSize: 4, bytesPerUnit: 16 },
+  145: { format: 'bc7-rgba-unorm', blockSize: 4, bytesPerUnit: 16 },
+  146: { format: 'bc7-rgba-unorm-srgb', blockSize: 4, bytesPerUnit: 16 },
+  147: { format: 'etc2-rgb8unorm', blockSize: 4, bytesPerUnit: 8 },
+  148: { format: 'etc2-rgb8unorm-srgb', blockSize: 4, bytesPerUnit: 8 },
+  151: { format: 'etc2-rgba8unorm', blockSize: 4, bytesPerUnit: 16 },
+  152: { format: 'etc2-rgba8unorm-srgb', blockSize: 4, bytesPerUnit: 16 },
+  157: { format: 'astc-4x4-unorm', blockSize: 4, bytesPerUnit: 16 },
+  158: { format: 'astc-4x4-unorm-srgb', blockSize: 4, bytesPerUnit: 16 },
+};
+
+export function ktx2PrecompressedFormat(parsed: Ktx2Parsed): Ktx2PrecompressedFormat | undefined {
+  return PRECOMPRESSED_FORMATS[parsed.header.vkFormat]?.format;
+}
+
+function precompressedLevelBytes(
+  spec: PrecompressedFormatSpec,
+  width: number,
+  height: number,
+): number {
+  if (spec.blockSize === 1) return width * height * spec.bytesPerUnit;
+  return Math.ceil(width / 4) * Math.ceil(height / 4) * spec.bytesPerUnit;
+}
+
+/**
+ * Unpack any non-Basis pre-compressed or uncompressed KTX2 container
+ * (`BC1/BC2/BC3/BC4/BC5/BC7`, `ETC2`, `ASTC 4x4`, `RGBA8`, `RG8`, scheme 0 or Zstd scheme 2).
+ * Uses `NativeCodecHost.unpackNativeKtx2Async` (native C Zstd on OS threadpool) when available,
+ * and falls back transparently to `decompressZstd` on Web.
+ */
+export async function unpackKtx2Precompressed(
+  parsed: Ktx2Parsed,
+): Promise<CodecResult<TranscodedTexture>> {
+  const spec = PRECOMPRESSED_FORMATS[parsed.header.vkFormat];
+  if (!spec) return nativeError(parsed.header.vkFormat, 'format');
+  const { header, levelIndex } = parsed;
+  const width = header.pixelWidth;
+  const height = header.pixelHeight;
+  const levelCount = levelIndex.length;
+  if (
+    width === 0 ||
+    height === 0 ||
+    header.pixelDepth !== 0 ||
+    header.layerCount > 1 ||
+    header.faceCount !== 1 ||
+    levelCount > Math.floor(Math.log2(Math.max(width, height))) + 1
+  ) {
+    return nativeError(header.vkFormat, 'shape');
+  }
+  const scheme = header.supercompressionScheme;
+  if (scheme !== 0 && scheme !== 2) return nativeError(header.vkFormat, 'scheme');
+
+  const nativeHost = getNativeCodecHost();
+  if (nativeHost?.unpackNativeKtx2Async) {
+    try {
+      const unpacked = await nativeHost.unpackNativeKtx2Async(parsed.rawBytes);
+      const mips: TranscodedMip[] = [];
+      let offset = 0;
+      for (let i = 0; i < unpacked.levels.length; i++) {
+        const lvl = unpacked.levels[i];
+        if (!lvl) continue;
+        mips.push({
+          level: i,
+          width: lvl.width,
+          height: lvl.height,
+          data: unpacked.data.subarray(offset, offset + lvl.byteLength),
+        });
+        offset += lvl.byteLength;
+      }
+      return {
+        ok: true,
+        value: { format: unpacked.format, width: unpacked.width, height: unpacked.height, mips },
+      };
+    } catch (error) {
+      return codecError('ktx2-parse-failed', {
+        reason: `native KTX2 unpack failed: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+  }
+
+  const mips: TranscodedMip[] = [];
+  for (let level = 0; level < levelCount; level++) {
+    const bytes = await ktx2LevelsToRGBA(parsed, level);
+    if (!bytes.ok) return bytes;
+    const w = Math.max(1, width >> level);
+    const h = Math.max(1, height >> level);
+    if (bytes.value.byteLength !== precompressedLevelBytes(spec, w, h)) {
+      return nativeError(header.vkFormat, 'level-length');
+    }
+    mips.push({ level, width: w, height: h, data: bytes.value });
+  }
+  return { ok: true, value: { format: spec.format, width, height, mips } };
 }

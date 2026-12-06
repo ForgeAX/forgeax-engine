@@ -12,15 +12,15 @@ import {
 } from '@forgeax/engine-vfx';
 import { cookParticleCodeEffect } from '@forgeax/engine-vfx-compiler';
 import { expect, it } from 'vitest';
-import {
-  prepareFeatureFrame,
-  submitFeatureFrame,
-} from '../../../render/src/__tests__/feature-frame-driver';
-import { createRenderFeatureHost } from '../../../render/src/features/host';
 import { createRenderFeatureGpuWorkOwner } from '../../../render/src/features/prepared-gpu-work';
 import type { RenderFeatureWork } from '../../../render/src/features/types';
 import { gpuParticleRenderFeature } from '../feature/gpu-particle-feature';
 import { reorderStreamTickBlocks } from '../feature/plan-order';
+import {
+  createVfxTestFeatureHost,
+  prepareFeatureFrame,
+  submitFeatureFrame,
+} from './vfx-feature-test-host';
 
 type Camera = {
   position: Float32Array;
@@ -140,7 +140,7 @@ fn vfx_update(ctx:VfxUpdateContext,p:ptr<function,VfxParticle>){(*p).age+=ctx.de
       return planned;
     },
   };
-  const host = createRenderFeatureHost([feature]).unwrap();
+  const host = createVfxTestFeatureHost([feature]).unwrap();
   let frameNumber = 0;
   const frame = (options: { camera?: Camera; generation?: number } = {}) => {
     current = options.camera ?? current;

@@ -32,7 +32,6 @@ import {
   type MaterialError,
   ok,
   projectMaterialParameterSchema,
-  STANDARD_DISPLACEMENT_MODES,
   STANDARD_MATERIAL_PARAM_SCHEMA,
   STANDARD_PHYSICAL_TEXTURE_FIELDS,
   STANDARD_TRANSMISSION_PARAMETER_NAMES,
@@ -336,6 +335,8 @@ export function lowerStandardPhysicalBindings(
       .replace(/\bbumpTexture\b/g, 'normalTexture');
   }
   const cookedParallax = standardParallaxSelectable((name) => names.has(name));
+  const parallaxSelected =
+    (cookedProjection & STANDARD_PARALLAX_DISPLACEMENT_BIT) !== 0 && names.has('displacementMode');
   // A cooked root is already sparse. The shared engine entry keeps its stable
   // BGL, but the GPU compiler can eliminate absent sampling paths at PSO creation.
   // Both the runtime mask and these bit positions derive from the same schema.
@@ -346,11 +347,13 @@ export function lowerStandardPhysicalBindings(
       if (!names.has(entry.name)) return '';
       const name = entry.name[0]?.toUpperCase() + entry.name.slice(1);
       // A sparse cooked parallax root lends its declared metallic pair to the
-      // height; parallax admission forbids a metallic value in that mode.
+      // height; parallax admission forbids a metallic value in that mode. Keep
+      // the selector compile-time constant so fragment textureSampleBias stays
+      // in uniform control flow on both direct and scene-indexed GPU lanes.
       const value = specializeTextures
         ? `(standardTextureMask & ${2 ** index}u) != 0u`
         : entry.name === STANDARD_PARALLAX_HEIGHT_PAIR.host && cookedParallax
-          ? `material.displacementMode != ${STANDARD_DISPLACEMENT_MODES.parallax}u`
+          ? String(!parallaxSelected)
           : 'true';
       return `fn standardUses${name}() -> bool { return ${value}; }`;
     })
@@ -386,13 +389,11 @@ export function lowerStandardPhysicalBindings(
     )
     .join('\n');
   // Parallax changes vertex and fragment control flow. Specialized entries read
-  // the pipeline constant; a sparse cooked root has no override, so its declared
-  // closed u32 selects the path and mode 0 keeps the unchanged vertex kernel.
+  // the pipeline constant; a sparse cooked root has no override, so its own
+  // cooked projection bit selects the path as a compile-time uniform constant.
   const parallaxValue = specializeTextures
     ? `(standardTextureMask & ${STANDARD_PARALLAX_DISPLACEMENT_BIT}u) != 0u`
-    : names.has('displacementMode')
-      ? `material.displacementMode == ${STANDARD_DISPLACEMENT_MODES.parallax}u`
-      : 'false';
+    : String(parallaxSelected);
   const parallaxFunction = names.has('displacementTexture')
     ? `\nfn standardUsesParallaxDisplacement() -> bool { return ${parallaxValue}; }`
     : '';

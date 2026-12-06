@@ -1,4 +1,4 @@
-import { isStandardPbrMaterialShader } from '../pbr-pipeline';
+import { isStandardPbrMaterialShader } from '../pbr-shader-ids';
 import type { CameraSnapshot } from '../render-contract';
 /**
  * Consumer-only SSR M0 admission.
@@ -693,8 +693,17 @@ function admitSsrCapabilities(
   environment: SsrSpatialEnvironment,
   viewRange: number,
 ): SsrSpatialAdmission | undefined {
+  if (environment.lane === 'forward') {
+    return rejectSpatial(
+      environment.lane,
+      viewRange,
+      'capability-unavailable',
+      ['Forward inline SSR'],
+      { inline: false },
+    );
+  }
   const cap = environment.capabilities;
-  const rasterAttachments = environment.lane === 'deferred' ? 3 : 4;
+  const rasterAttachments = 3;
   const raster =
     cap.r32floatSampledRender === true &&
     (cap.maxColorAttachments ?? 0) >= rasterAttachments &&

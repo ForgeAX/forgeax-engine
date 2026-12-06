@@ -8,9 +8,10 @@ use forgeax_render_kernel_core::cull::CullParams;
 use forgeax_render_kernel_core::scene::{MaterialMeta, MeshMeta, SubmeshRange};
 use forgeax_render_kernel_core::{KernelCoreError, RenderKernelCore};
 use forgeax_render_kernel_wgpu::types::{
-    NativeBlendState, NativeBufferDesc, NativeColorTargetDesc, NativeDepthStencilDesc,
-    NativeKernelError, NativeMaterialDesc, NativeMeshDesc, NativeSamplerDesc,
-    NativeShaderProgramDesc, NativeSubmeshDesc, NativeTextureDesc, NativeVertexBufferLayout,
+    NativeBlendState, NativeBufferDesc, NativeColorTargetDesc, NativeCustomMaterialLayoutEntry,
+    NativeDepthStencilDesc, NativeKernelError, NativeMaterialDesc, NativeMeshDesc,
+    NativeSamplerDesc, NativeShaderProgramDesc, NativeSubmeshDesc, NativeTextureDesc,
+    NativeVertexBufferLayout,
 };
 use forgeax_render_kernel_wgpu::WgpuKernelExecutor;
 use serde::Deserialize;
@@ -23,6 +24,10 @@ struct JsExtraPipelineState {
     color_targets: Vec<NativeColorTargetDesc>,
     #[serde(default)]
     depth_stencil: Option<NativeDepthStencilDesc>,
+    #[serde(default)]
+    alpha_to_coverage: Option<bool>,
+    #[serde(default)]
+    custom_material_layout: Option<Vec<NativeCustomMaterialLayoutEntry>>,
     #[serde(default)]
     blend_state: Option<NativeBlendState>,
     #[serde(default)]
@@ -215,6 +220,7 @@ impl WasmWgpuRenderKernel {
             usage,
             mip_level_count: mip_level_count.max(1),
             array_layer_count: array_layer_count.max(1),
+            dimension: None,
             sample_count: sample_count.max(1),
             label,
         };
@@ -365,12 +371,14 @@ impl WasmWgpuRenderKernel {
             fragment_entry_point,
             compute_entry_point,
             layout_family_id,
+            custom_material_layout: extra.custom_material_layout,
             vertex_buffer_layouts,
             color_formats,
             color_targets: extra.color_targets,
             depth_format,
             depth_stencil: extra.depth_stencil,
             sample_count: sample_count.max(1),
+            alpha_to_coverage: extra.alpha_to_coverage,
             blend_mode,
             blend_state: extra.blend_state,
             cull_mode: extra.cull_mode,
@@ -432,6 +440,7 @@ impl WasmWgpuRenderKernel {
             occlusion_texture_id: opt(occlusion_texture_id),
             sampler_id: opt(sampler_id),
             dynamic_texture_ids: Vec::new(),
+            custom_bindings: Vec::new(),
             label,
         };
         self.executor.create_material(id, &desc, param_bytes);

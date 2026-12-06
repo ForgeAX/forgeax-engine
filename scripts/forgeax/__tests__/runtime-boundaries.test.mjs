@@ -274,7 +274,6 @@ test('source asset transforms require an owned producer and may not survive into
   const source = 'import text from "./shader.wgsl?raw";';
   assert.ok(codes(source).includes('runtime-tool-resource'));
   for (const file of [
-    'packages/shader/src/tsr-source.ts',
     'packages/shader/src/embedded-wgsl.ts',
     'packages/render/src/terrain/layer-bake.ts',
   ]) {

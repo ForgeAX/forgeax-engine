@@ -1,7 +1,7 @@
 import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { CONTACT_SHADOW_SIZE } from './contact-shadow.fixture';
 import { offscreenCanvas } from './hdr-evidence.fixture';
 import { verifyForwardContactShadow } from './helpers/forward-contact-shadow';
@@ -11,15 +11,14 @@ it('preserves directional Forward contact shadow receiver and lighting isolation
   timeout: 180_000,
 }, async () => {
   const target = offscreenCanvas(CONTACT_SHADOW_SIZE);
-  const created = await constructRuntimeRendererHost(
-    target.canvas,
-    { rhi: webgpu.rhi },
-    {
+  const created = await createKernelCompatRenderer(target.canvas, {
+    rhi: webgpu.rhi,
+    bundler: {
       shaderManifestUrl: shaderManifestUrl(
         await buildEngineShaderTemplateManifest({ pointShadows: true }),
       ),
     },
-  );
+  });
   if (!created.ok) {
     target.destroy();
     throw created.error;

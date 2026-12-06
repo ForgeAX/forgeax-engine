@@ -1,4 +1,3 @@
-import type { ImportedTextureDescriptor } from '@forgeax/engine-render-graph';
 import type {
   RhiDevice,
   RhiError,
@@ -15,6 +14,7 @@ import {
   GPU_TEXTURE_USAGE_STORAGE_BINDING,
   GPU_TEXTURE_USAGE_TEXTURE_BINDING,
 } from '../gpu-texture-usage';
+import type { ImportedTextureDescriptor } from '../graph-types';
 
 const FEATURE_TEXTURE_USAGE = {
   sampled: GPU_TEXTURE_USAGE_TEXTURE_BINDING,

@@ -4,12 +4,12 @@
 #import forgeax_view::common::{iesProfileTexture, spotModifierSampler}
 #endif
 
-// The cooked Type-C grid includes both polar endpoints and one periodic turn
-// of azimuth. Sample their texel centers so the repeating shared sampler never
-// blends opposite poles or shifts an asymmetric profile by half a texel.
-fn sampleIesProfile(localDirection : vec3<f32>, slice : u32) -> f32 {
-#ifdef EXTENDED_LIGHTING_AVAILABLE
-  if (slice == 0xffffffffu) { return 1.0; }
+fn sampleIesTexture(
+  profiles: texture_2d_array<f32>,
+  linearSampler: sampler,
+  localDirection: vec3<f32>,
+  slice: u32,
+) -> f32 {
   let lengthSquared = dot(localDirection, localDirection);
   if (lengthSquared <= 1e-12) { return 1.0; }
   let outgoing = localDirection * inverseSqrt(lengthSquared);
@@ -19,7 +19,27 @@ fn sampleIesProfile(localDirection : vec3<f32>, slice : u32) -> f32 {
   }
   let polar = acos(clamp(outgoing.z, -1.0, 1.0)) / 3.14159265;
   let uv = vec2<f32>(azimuth + 0.5 / 256.0, (polar * 127.0 + 0.5) / 128.0);
-  return max(textureSampleLevel(iesProfileTexture, spotModifierSampler, uv, slice, 0.0).r, 0.0);
+  return max(textureSampleLevel(profiles, linearSampler, uv, slice, 0.0).r, 0.0);
+}
+
+fn lightModifierLocalDirection(outgoing: vec3<f32>, axisX: vec3<f32>, axisY: vec3<f32>) -> vec3<f32> {
+  let normal = cross(axisX, axisY);
+  if (dot(axisX, axisX) <= 1e-12 || dot(normal, normal) <= 1e-12) {
+    return vec3<f32>(0.0);
+  }
+  let x = normalize(axisX);
+  let z = normalize(normal);
+  let y = cross(z, x);
+  return vec3<f32>(dot(outgoing, x), dot(outgoing, y), dot(outgoing, z));
+}
+
+// The cooked Type-C grid includes both polar endpoints and one periodic turn
+// of azimuth. Sample their texel centers so the repeating shared sampler never
+// blends opposite poles or shifts an asymmetric profile by half a texel.
+fn sampleIesProfile(localDirection : vec3<f32>, slice : u32) -> f32 {
+#ifdef EXTENDED_LIGHTING_AVAILABLE
+  if (slice == 0xffffffffu) { return 1.0; }
+  return sampleIesTexture(iesProfileTexture, spotModifierSampler, localDirection, slice);
 #else
   return 1.0;
 #endif
@@ -33,13 +53,8 @@ fn iesProfileFactor(
 ) -> f32 {
 #ifdef EXTENDED_LIGHTING_AVAILABLE
   if (slice == 0xffffffffu) { return 1.0; }
-  let normal = cross(axisX, axisY);
-  if (dot(axisX, axisX) <= 1e-12 || dot(normal, normal) <= 1e-12) { return 1.0; }
-  let x = normalize(axisX);
-  let z = normalize(normal);
-  let y = cross(z, x);
-  let outgoing = worldPos - lightPos;
-  return sampleIesProfile(vec3<f32>(dot(outgoing, x), dot(outgoing, y), dot(outgoing, z)), slice);
+  let direction = lightModifierLocalDirection(worldPos - lightPos, axisX, axisY);
+  return sampleIesProfile(direction, slice);
 #else
   return 1.0;
 #endif

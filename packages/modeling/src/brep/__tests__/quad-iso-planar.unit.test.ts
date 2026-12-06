@@ -5,7 +5,6 @@ import { holeBoundaryMetrics } from '../../../examples/qf-curved-baseline/metric
 import { box } from '../build';
 import { applyPattern, linearPattern } from '../pattern';
 import { quadrangulate } from '../quad';
-import { discGrid } from '../quad-iso-quadric';
 import type { Shape } from '../types';
 import { boxWithThroughHole } from './boolean-hole-support';
 
@@ -140,20 +139,6 @@ describe('isoQuadric on holed planar faces', () => {
       // Without the one-cell disc clearance this size meshes a folded strip (iso-strip-folded) instead; size 1 now
       // lays out on a finer circle (20696 quads, minSJ 0.547).
       expect(reasonOf(quadrangulate(flange('bolt6'), iso(2)))).toBe('iso-hole-no-room');
-    });
-
-    it('fails closed with iso-outer-count-odd when the circle count is not a multiple of 4', () => {
-      const ring = Array.from({ length: 18 }, (_, k): [number, number] => [k, 0]);
-      const made = discGrid(ring, [0, 0], 10);
-      expect(made.ok).toBe(false);
-      if (!made.ok) expect(made.error).toBe('iso-outer-count-odd');
-    });
-
-    it('a disc too small for its strip band fails closed with iso-outer-disc-unfit', () => {
-      const ring = Array.from({ length: 16 }, (_, k): [number, number] => [k, 0]);
-      const made = discGrid(ring, [0, 0], 1);
-      expect(made.ok).toBe(false);
-      if (!made.ok) expect(made.error).toBe('iso-outer-disc-unfit');
     });
   });
 

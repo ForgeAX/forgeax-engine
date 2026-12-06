@@ -2,14 +2,15 @@ import type { FrameArena, MemoryError, World } from '@forgeax/engine-ecs';
 import { type box3, mat4 } from '@forgeax/engine-math';
 import type { MeshAsset, Result } from '@forgeax/engine-types';
 import { ok } from '@forgeax/engine-types';
+import type { MaterialFrameLike as MaterialFrame } from '../graph-types';
 import {
   type InstanceBoundsCacheInspection,
   writeInstancesUnionBounds,
 } from '../instances-derived-bounds';
+import { getOpaqueResourceIdentity } from '../opaque-resource-identity';
 import { expandPointsLinesBounds } from '../points-lines/bounds';
 import type { PointsLinesRetainedSnapshot } from '../points-lines/snapshot';
 import type { RenderResourceScope } from '../publication/resource-scope';
-import { getOpaqueResourceIdentity } from '../record/frame-snapshot';
 import type { RenderableSnapshot } from '../render-system-extract';
 import { expandDisplacementBounds } from '../standard-displacement-bounds';
 import {
@@ -19,7 +20,6 @@ import {
 } from './captured-transform';
 import type { RetainedRowFacts } from './frame-list';
 import { FrameSet } from './frame-set';
-import type { MaterialFrame } from './material-dispatch';
 import { slotContent, slotDrawSnapshot, slotPoseColumn, slotPoseOffset } from './mesh-draw';
 import { MeshFrame, type MeshGeometry } from './mesh-frame';
 import {

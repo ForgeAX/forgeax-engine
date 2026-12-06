@@ -161,6 +161,7 @@ glTF extension 经同字段导入，越界为 gltf-material-physical-invalid。
 | baked object-space normal | normalTexture、normalMapSpace:'object'。 |
 | 平面 relief/trim/grout/panel line | normalTexture、displacementTexture/Scale/Bias、displacementMode:'parallax'；geometry/shadow/bounds 不变。要 normalTexture，忽略 bumpTexture；无 independent metallicTexture，用 metallicRoughnessTexture；transmission 预算不足退 normal mapping，budget 中报告。 |
 | mirror/polished floor | Pack-cooked planarReflection:true，Camera PlanarReflection 同平面；target 不设由 Renderer 按 resolutionScale 管理。 |
+| 代码创建骨骼蒙皮网格（非 glTF 的 `Skin` + `SkeletonAsset`） | 在 `Materials.standard({ ..., skinned: true })` 或 `Materials.surface({ ..., skinned: true })` 传 `skinned: true` 把非 shadow pass 路由到 `forgeax::pbr-skin`（与 `preintegrated-skin` 皮肤次表面着色模型无关）；勿用强切 direct 路径绕过 `skin-receipt-mismatch`。 |
 | blurred glossy/brushed floor | 同上，generateMipmaps:true，roughness*(levels-1)选 mip，不是淡出。 |
 | wet ground/ripple puddle | custom Standard Surface planarReflection:true，frameTime 生 ripple normalWS、pixel roughness 控湿度；camera distortion 为米制法线扭曲半径。 |
 | diffuse 无 highlight | Materials.lambert({baseColor,...}) |

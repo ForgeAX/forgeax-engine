@@ -1,6 +1,7 @@
 import type { RhiCaps } from '@forgeax/engine-rhi';
 import type { CloudParameterValue } from './contracts';
-import type { CloudShadowFormat } from './lighting/shadow-format';
+
+type CloudShadowFormat = 'rg11b10ufloat' | 'rgba16float' | 'rgba32float';
 /** Evidence level for bytes owned by the prepared GPU path. */
 export type CloudGpuResourceEvidence = 'unavailable' | 'declared' | 'measured';
 

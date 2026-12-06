@@ -22,7 +22,7 @@ import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { offscreenCanvas } from './hdr-evidence.fixture';
 import { testAssets } from './helpers/runtime-assets';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
@@ -248,11 +248,12 @@ it.skipIf(process.env.LIGHTING_CHANNEL_PERF !== '1')(
       const profiler = createProfiler();
       const outer = nativeOuterProbe();
       const host = renderValue(
-        await constructRuntimeRendererHost(
-          target.canvas,
-          { gpuPassTiming: {}, profiler, rhiInstrumentation: outer.instrumentation },
-          { shaderManifestUrl: manifest },
-        ),
+        await createKernelCompatRenderer(target.canvas as unknown as HTMLCanvasElement, {
+          gpuPassTiming: {},
+          profiler,
+          rhiInstrumentation: outer.instrumentation,
+          bundler: { shaderManifestUrl: manifest },
+        }),
       );
       const renderer = host.renderer;
       const world = new World();

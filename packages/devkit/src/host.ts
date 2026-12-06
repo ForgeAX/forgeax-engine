@@ -41,9 +41,7 @@ import {
 } from '@forgeax/engine-shader-compiler';
 import {
   createStandaloneRuntimeAssetBinding,
-  DEFAULT_LOAD_PROGRESS_LABELS,
   type Importer,
-  type LoadProgressLabels,
   resolveLoadProgressLabels,
   sha256,
 } from '@forgeax/engine-types';
@@ -63,7 +61,6 @@ import { vitePluginRhiDebug } from '@forgeax/engine-vite-plugin-rhi-debug';
 import { forgeaxShader, type ShaderPreparationProgress } from '@forgeax/engine-vite-plugin-shader';
 import {
   createLogger,
-  createServer as createViteServer,
   type Environment,
   type HotUpdateOptions,
   type InlineConfig,
@@ -132,6 +129,7 @@ import { gameVfxSource } from './game-vfx-source.js';
 import { engineConfigurationForAppOptions } from './host/engine-configuration';
 import { materialBuildCapabilityGuard } from './host/engine-configuration.js';
 import { gameProjectionSource } from './host/game-projection-source.js';
+import { openProjectViteServer, type ProjectViteServerHandle } from './host/project-server.js';
 import {
   gameRenderFeaturesSource,
   renderFeatureSourceInputs,
@@ -143,11 +141,9 @@ import {
   vfxCameraReadSource,
   workspacePreviewSource,
 } from './host/resource-presentation-source.js';
-import { createStartupCacheIdentity, startupCacheHttp } from './host/startup-cache-http.js';
-import { startupEntrySource } from './host/startup-cache-source.js';
-import { hostStartupDocument, hostStartupScript } from './host/startup-source.js';
-import type { StartupUiOptions } from './host/startup-ui.js';
-import { type HostVersions, hostVersions } from './host/versions.js';
+import { startupCacheHttp } from './host/startup-cache-http.js';
+import { browserStartupDocument } from './host/startup-source.js';
+import { hostVersions } from './host/versions.js';
 import {
   adoptProjectConfig,
   composeBoundHostAssembly,
@@ -160,7 +156,6 @@ import {
 } from './host-binding.js';
 import { createSessionImporters, DEFAULT_IMPORTERS } from './importers.js';
 import { GPU_PASS_TIMING_PARAM, LIVE_BRIDGE_OWNER_PARAM } from './live-bridge-url.js';
-import { materializeViteDevPort } from './loopback.js';
 import { createPlayClock } from './play-clock.js';
 import type { DevKitAppOptions } from './plugin-build.js';
 import { commandError, readProjectFacts, readProjectStartupTimeoutMs } from './project.js';
@@ -1403,7 +1398,7 @@ const appBootstrapPlugin = {
             ...(gpuPassTiming === undefined ? {} : { gpuPassTiming }), ...(shadowWorkload === undefined ? {} : { shadowWorkload }),
             ...(geometryLane === undefined ? {} : { geometryLane }), ...(gbufferBatchOrderDiagnostic === undefined ? {} : { gbufferBatchOrderDiagnostic }),
             ...(featureReadOnlyDepthBatchDiagnostic === undefined ? {} : { featureReadOnlyDepthBatchDiagnostic }),
-            renderTaskYield, ...(query.get('forgeax-browser-presentation') === '1' ? { browserRenderPresentation: true } : {}), renderPipelineCapacity,
+            renderTaskYield, renderPipelineCapacity,
           },
         },
         ${appDeviceSource}
@@ -1675,45 +1670,6 @@ async function readBuildHtmlHead(
   return readFile(resolve(facts.root, htmlHead), 'utf8');
 }
 
-function htmlSource(
-  title: string,
-  startupScreen = true,
-  labels: LoadProgressLabels = DEFAULT_LOAD_PROGRESS_LABELS,
-  versions?: HostVersions,
-  head = '',
-  projectId = title,
-  revision?: string,
-  startupUi?: StartupUiOptions,
-  entry = './main.ts',
-): string {
-  const identity =
-    versions === undefined
-      ? undefined
-      : createStartupCacheIdentity({
-          ...versions,
-          project: projectId,
-          ...(revision === undefined ? {} : { revision }),
-        });
-  return hostStartupDocument(title, labels, versions, startupUi)
-    .replace('  </head>', `${head}\n  </head>`)
-    .replace(
-      '  </body>',
-      `    <script>${hostStartupScript(startupScreen, 'undefined', labels, identity, startupUi)}</script>
-    <script>
-      (() => {
-        // This inert marker keeps generated pages inspectable by older hosts
-        // that only parse the fatal diagnostic hook.
-        const startupFailureText = 'ForgeAX game failed to start.\\n' + 'Unable to start the game.';
-        void startupFailureText;
-      })();
-    </script>
-    <script type="module">
-      ${startupEntrySource(identity, entry)}
-    </script>
-  </body>`,
-    );
-}
-
 async function prepareProjectBuildOutput(
   facts: ProjectFacts,
   options: BuildOptions,
@@ -1901,52 +1857,37 @@ export async function startDevProjectWithHost(
     if (!facts.ok) return facts;
     const previous = process.cwd();
     let changedDirectory = false;
-    let server: Awaited<ReturnType<typeof createViteServer>> | undefined;
-    let closed = false;
+    let hosted: ProjectViteServerHandle | undefined;
     const closeServer = async (): Promise<void> => {
-      if (closed) return;
-      closed = true;
       try {
-        await server?.close();
+        await hosted?.close();
       } finally {
-        if (changedDirectory) process.chdir(previous);
+        if (changedDirectory) {
+          changedDirectory = false;
+          process.chdir(previous);
+        }
       }
     };
     try {
-      const port = resolveProjectPort(options.port);
-      const vitePort = {
-        ...port,
-        host: '127.0.0.1' as const,
-        port: await materializeViteDevPort(port.port),
-      };
       process.chdir(facts.value.root);
       changedDirectory = true;
-      const config = await traceDevStartup('live-vite-config', () =>
-        createViteConfig(facts.value, 'serve', '/', {
-          server: vitePort,
-          ...(options.reuse === undefined ? {} : { generatedRoot: options.reuse.generatedRoot }),
-          ...(options.viewportDebugView === true ? { viewportDebugView: true } : {}),
-        }),
-      );
-      server = await traceDevStartup('live-vite-create', () =>
-        adoptProjectConfig(config, () =>
-          createViteServer(
-            options.reuse ? { ...config, cacheDir: options.reuse.viteCacheDir } : config,
-          ),
-        ),
-      );
-      // Vite invokes configureServer before listen but does not wait
-      // for async producer work started by that hook. The Pack plugin
-      // owns the accepted Catalog/DDC generation; fence the dev host
-      // on that owner before exposing a URL to the live browser. This
-      // prevents a slow software adapter from observing the raw scan
-      // (Catalog row present, Pack body absent) during cold startup.
-      await traceDevStartup('live-pack-ready', async () => {
-        await servingPackPlugin(server)?.ready?.();
+      hosted = await openProjectViteServer(createViteConfig, facts.value, {
+        ...resolveProjectPort(options.port),
+        ...(options.reuse === undefined
+          ? {}
+          : {
+              generatedRoot: options.reuse.generatedRoot,
+              viteCacheDir: options.reuse.viteCacheDir,
+            }),
+        ...(options.viewportDebugView === true ? { viewportDebugView: true } : {}),
+        // Complete initial Pack publication before the live browser is admitted.
+        beforeListen: (server) =>
+          traceDevStartup('live-pack-ready', async () => {
+            await servingPackPlugin(server)?.ready?.();
+          }),
       });
       ctx.effect(() => closeServer, 'devkit/dev-server');
-      const listeningServer = server;
-      await traceDevStartup('live-vite-listen', () => listeningServer.listen(vitePort.port));
+      const { server } = hosted;
       if (observeInputs) {
         const session = preparedProjectSession(server.config);
         if (session) observeInputs(session.inputPaths());
@@ -2745,7 +2686,7 @@ export async function createViteConfig(
         return [
           writeFile(
             resolve(generated, game ? 'game.html' : 'index.html'),
-            htmlSource(
+            browserStartupDocument(
               facts.name,
               game || bootstrapRoot === 'project-bootstrap',
               labels,

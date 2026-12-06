@@ -51,7 +51,7 @@ export interface DdcBrowserError
   readonly recoveryActions: readonly BrowserDdcRecoveryAction[];
 }
 
-export function projectDdcRecoveryActionsForBrowser(
+function projectDdcRecoveryActionsForBrowser(
   actions: readonly DdcRecoveryAction[],
 ): readonly BrowserDdcRecoveryAction[] {
   return actions.map(({ exactTarget: _exactTarget, ...action }) => action);

@@ -13,13 +13,13 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs"
     },
-    "./hot-path": {
-      "types": "./dist/hot-path.d.ts",
-      "import": "./dist/hot-path.mjs"
-    },
     "./native": {
       "types": "./dist/desktop/index.d.ts",
       "import": "./dist/desktop/index.mjs"
+    },
+    "./native-cabi": {
+      "types": "./dist/native-cabi.d.ts",
+      "import": "./dist/native-cabi.mjs"
     },
     "./package.json": "./package.json"
   },
@@ -33,11 +33,11 @@
   "scripts": {
     "build": "node scripts/ensure-wasm.mjs && tsup",
     "build:wasm": "bash ./build-wasm.sh",
-    "build:native": "node scripts/build-native-addon.mjs",
     "test": "vitest run",
     "test:rust": "cargo test --manifest-path rust/Cargo.toml"
   },
   "dependencies": {
+    "@forgeax/engine-native-runtime": "workspace:*",
     "@forgeax/engine-rhi": "workspace:*",
     "@forgeax/engine-types": "workspace:*"
   },

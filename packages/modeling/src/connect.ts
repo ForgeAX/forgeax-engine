@@ -1,13 +1,10 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { mergeFlags } from './crease';
 import { type ModelingError, modelingError } from './errors';
-import { add, dot, newell, normalize, sub, type Tuple3 } from './geom';
-import { EDGE_SHARP, type EditMesh, NONE } from './mesh';
+import { add, type Tuple3 } from './geom';
+import type { EditMesh } from './mesh';
 import {
   type Attribution,
   edgeFlagsBetween,
-  markRole,
-  type RepairSite,
   type RoleCounts,
   requireFinite,
   setEdgeFlags,
@@ -102,130 +99,4 @@ export function append(
   }
   copyEdgeIntent(source, mesh, loops, (v) => vertexOf.get(v) as number);
   return ok({ part: faces.length });
-}
-
-/** Trace the free (faceless) halves of the selected boundary edges into closed loops. */
-export function traceBoundaryLoops(
-  mesh: EditMesh,
-  edges: readonly number[],
-): Result<number[][], ModelingError> {
-  const startOf = new Map<number, number>();
-  for (const e of edges) {
-    const free = (mesh.hFace[e * 2] as number) === NONE ? e * 2 : e * 2 + 1;
-    if ((mesh.hFace[free] as number) !== NONE) {
-      return err(
-        modelingError(
-          'model-precondition',
-          'bridge joins open boundary loops',
-          { edge: e },
-          'delete the faces to bridge first, then select their boundary with sel.edges.meshBoundary()',
-        ),
-      );
-    }
-    const a = mesh.hVert[free] as number;
-    if (startOf.has(a)) {
-      return err(
-        modelingError('model-precondition', 'each boundary vertex starts one selected edge', {
-          vertex: a,
-        }),
-      );
-    }
-    startOf.set(a, free);
-  }
-  const loops: number[][] = [];
-  const used = new Set<number>();
-  for (const first of [...startOf.values()].sort((x, y) => x - y)) {
-    if (used.has(first)) continue;
-    const loop: number[] = [];
-    let h = first;
-    while (!used.has(h)) {
-      used.add(h);
-      loop.push(mesh.hVert[h] as number);
-      const next = startOf.get(mesh.hVert[h ^ 1] as number);
-      if (next === undefined) {
-        return err(
-          modelingError(
-            'model-precondition',
-            'the selected boundary edges form closed loops',
-            { vertex: mesh.hVert[h ^ 1] },
-            'select whole boundary loops, for example sel.edges.meshBoundary()',
-          ),
-        );
-      }
-      h = next;
-    }
-    loops.push(loop);
-  }
-  return ok(loops);
-}
-
-/**
- * Close boundary loops (vertex lists in free-half order) with one n-gon cap each,
- * role `cap`, sharp rim. The cap takes `material` or the single slot its rim faces
- * use, and the tags they all share. Each cap reports its Newell deviation (`caps`, in
- * loop order): the largest corner distance from the plane through its centroid.
- */
-export function fillBoundaryLoops(
-  mesh: EditMesh,
-  loops: readonly (readonly number[])[],
-  attribution: Attribution,
-  material: number | undefined,
-): Result<{ readonly counts: RoleCounts; readonly caps: readonly RepairSite[] }, ModelingError> {
-  const plans = [];
-  for (const loop of loops) {
-    const rim = loop.map((v, i) => {
-      const w = loop[(i + 1) % loop.length] as number;
-      return mesh.hFace[mesh.findHalf(w, v)] as number;
-    });
-    const slots = new Set(rim.map((f) => mesh.fMaterial[f] as number));
-    if (material === undefined && slots.size > 1) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'the cap material is unambiguous',
-          { slots: [...slots].map((m) => mesh.materialNames[m]) },
-          'pass material: <slot> to fill openings whose rim uses several material slots',
-        ),
-      );
-    }
-    plans.push({ loop, rim, material: material ?? ([...slots][0] as number) });
-  }
-  const caps: number[] = [];
-  const sites: RepairSite[] = [];
-  for (const plan of plans) {
-    const added = mesh.addFace(plan.loop, plan.material);
-    if (!added.ok) return added;
-    const f = added.value;
-    for (let w = 0; w < mesh.tagWords; w++) {
-      let shared = 0xffffffff;
-      for (const r of plan.rim) shared &= mesh.fTags[r * mesh.tagWords + w] as number;
-      mesh.fTags[f * mesh.tagWords + w] = shared >>> 0;
-    }
-    if (attribution.tag >= 0) mesh.addTag(f, attribution.tag);
-    for (const h of mesh.faceHalves(f)) {
-      mesh.eFlags[h >> 1] = mergeFlags(mesh.eFlags[h >> 1] as number, EDGE_SHARP);
-    }
-    sites.push(newellDeviation(plan.loop.map((v) => mesh.position(v))));
-    caps.push(f);
-  }
-  const counts: RoleCounts = {};
-  markRole(mesh, caps, attribution.label, 'cap', counts);
-  return ok({ counts, caps: sites });
-}
-
-/** The centroid of a polygon and its largest corner distance from the Newell plane through it. */
-function newellDeviation(points: readonly Tuple3[]): RepairSite {
-  const at: Tuple3 = [0, 0, 0];
-  for (const p of points) {
-    for (let k = 0; k < 3; k++) at[k] = (at[k] as number) + (p[k] as number) / points.length;
-  }
-  const n = normalize(newell(points));
-  let deviation = 0;
-  for (const p of points) deviation = Math.max(deviation, Math.abs(dot(n, sub(p, at))));
-  return { at, deviation };
-}
-
-/** How many caps lie farther than 10 x `tolerance` from their Newell plane. */
-export function nonplanarCaps(caps: readonly RepairSite[], tolerance: number): number {
-  return caps.filter((c) => c.deviation > tolerance * 10).length;
 }

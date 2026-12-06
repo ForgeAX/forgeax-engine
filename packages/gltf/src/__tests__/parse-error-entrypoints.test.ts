@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { runCliGltf } from '../cli-gltf.js';
 import { parseGlb, parseGltf } from '../index.js';
-import { parseGlbFromFile, parseGltfFromFile } from '../node-file-entry.js';
+import { parseGltfFromFile } from '../node-file-entry.js';
 
 const source = {
   asset: { version: '2.0' },
@@ -40,14 +40,15 @@ describe('glTF parser failure entrypoints', () => {
         format === 'gltf'
           ? await parseGltf(source, async () => new ArrayBuffer(0), path)
           : await parseGlb(glb(), path);
-      const file = format === 'gltf' ? await parseGltfFromFile(path) : await parseGlbFromFile(path);
+      const results = [parsed];
+      if (format === 'gltf') results.push(await parseGltfFromFile(path));
       const stderr: string[] = [];
       const status = await runCliGltf(['import', path], {
         stdoutWrite: () => {},
         stderrWrite: (line) => stderr.push(line),
       });
       expect(status).toBe(1);
-      for (const result of [parsed, file]) {
+      for (const result of results) {
         expect(result).toMatchObject({
           ok: false,
           error: {

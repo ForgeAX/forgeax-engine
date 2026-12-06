@@ -1,150 +1,5 @@
-import type { PhysicsContactObservation } from '@forgeax/engine-physics';
 import type { Collider, RigidBody, World } from '../pkg/rapier.mjs';
-import type { DerivedBodyRecord, DerivedShapeRecord } from './derived-candidate-records.js';
 import { isolationKey, type Rapier3DCollisionEvent } from './physics-entity-records.js';
-
-interface Owner {
-  readonly entity: number;
-  readonly id?: string;
-  readonly grouped?: boolean;
-  readonly groupIndex?: number;
-}
-interface Pair {
-  readonly handleA: number;
-  readonly handleB: number;
-  readonly groupA?: number;
-  readonly groupB?: number;
-}
-interface LogicalPair {
-  readonly observation: Omit<PhysicsContactObservation, 'phase' | 'fixedStep'>;
-  readonly pairs: Map<string, Pair>;
-}
-
-/** Only opted-in multi-collider shapes enter this ledger. Coalesce a complete
- * native drain, so migration/replacement between groups is not a logical stop/start.
- * Membership is bounded by the native contact pairs; retired entities clear it. */
-export class GroupedContactEvents {
-  private readonly logical = new Map<string, LogicalPair>();
-  private readonly native = new Map<string, string>();
-  private readonly changes = new Map<string, { before: boolean; pair: Pair }>();
-
-  get active(): boolean {
-    return this.logical.size > 0;
-  }
-
-  /** Admission-only seeding of an already active whole collider before splitting. */
-  seed(handleA: number, handleB: number, a: Owner, b: Owner): void {
-    this.consume(handleA, handleB, true, { ...a, grouped: true }, b);
-    this.changes.clear();
-  }
-
-  consume(handleA: number, handleB: number, started: boolean, a?: Owner, b?: Owner): boolean {
-    if (this.logical.size === 0 && !a?.grouped && !b?.grouped) return false;
-    const nativeKey = handleA < handleB ? `${handleA}/${handleB}` : `${handleB}/${handleA}`;
-    let key = this.native.get(nativeKey);
-    let pair: Pair = { handleA, handleB };
-    if (key === undefined) {
-      if (a === undefined || b === undefined) return false;
-      const ak = JSON.stringify([a.entity, a.id ?? ['native', handleA]]);
-      const bk = JSON.stringify([b.entity, b.id ?? ['native', handleB]]);
-      const reversed = ak > bk;
-      key = reversed ? `${bk}/${ak}` : `${ak}/${bk}`;
-      if (!a.grouped && !b.grouped && !this.logical.has(key)) return false;
-      if (!this.logical.has(key)) {
-        const first = reversed ? b : a,
-          second = reversed ? a : b;
-        this.logical.set(key, {
-          observation: {
-            entityA: first.entity,
-            entityB: second.entity,
-            ...(first.id === undefined ? {} : { shapeA: first.id }),
-            ...(second.id === undefined ? {} : { shapeB: second.id }),
-          },
-          pairs: new Map(),
-        });
-      }
-      pair = reversed
-        ? {
-            handleA: handleB,
-            handleB: handleA,
-            groupA: b.groupIndex ?? 0,
-            groupB: a.groupIndex ?? 0,
-          }
-        : { handleA, handleB, groupA: a.groupIndex ?? 0, groupB: b.groupIndex ?? 0 };
-    } else {
-      pair = this.logical.get(key)?.pairs.get(nativeKey) ?? pair;
-    }
-    const state = this.logical.get(key);
-    if (state === undefined) throw new Error('Missing logical contact owner');
-    if (!this.changes.has(key)) this.changes.set(key, { before: state.pairs.size > 0, pair });
-    if (started) {
-      state.pairs.set(nativeKey, pair);
-      this.native.set(nativeKey, key);
-    } else {
-      state.pairs.delete(nativeKey);
-      this.native.delete(nativeKey);
-    }
-    return true;
-  }
-
-  drain(
-    fixedStep: number,
-    emit: (observation: PhysicsContactObservation, a: number, b: number) => void,
-  ): void {
-    for (const [key, change] of this.changes) {
-      const state = this.logical.get(key);
-      if (state === undefined) throw new Error('Missing logical contact owner');
-      const active = state.pairs.size > 0;
-      if (change.before !== active) {
-        let pair = active ? (state.pairs.values().next().value ?? change.pair) : change.pair;
-        if (active) {
-          // Stable spatial roster order, independent of Native event queue order.
-          for (const candidate of state.pairs.values())
-            if (
-              (candidate.groupA ?? 0) < (pair.groupA ?? 0) ||
-              ((candidate.groupA ?? 0) === (pair.groupA ?? 0) &&
-                (candidate.groupB ?? 0) < (pair.groupB ?? 0))
-            )
-              pair = candidate;
-        }
-        emit(
-          { ...state.observation, phase: active ? 'started' : 'stopped', fixedStep },
-          pair.handleA,
-          pair.handleB,
-        );
-      }
-      if (!active) this.logical.delete(key);
-    }
-    this.changes.clear();
-  }
-
-  private removeWhere(predicate: (obs: LogicalPair['observation']) => boolean): void {
-    for (const [key, state] of this.logical) {
-      if (!predicate(state.observation)) continue;
-      for (const native of state.pairs.keys()) this.native.delete(native);
-      this.logical.delete(key);
-      this.changes.delete(key);
-    }
-  }
-
-  removeEntity(entity: number): void {
-    this.removeWhere((obs) => obs.entityA === entity || obs.entityB === entity);
-  }
-
-  removeShapes(entity: number, shapes: ReadonlySet<string>): void {
-    this.removeWhere(
-      (obs) =>
-        (obs.entityA === entity && obs.shapeA !== undefined && shapes.has(obs.shapeA)) ||
-        (obs.entityB === entity && obs.shapeB !== undefined && shapes.has(obs.shapeB)),
-    );
-  }
-
-  clear(): void {
-    this.logical.clear();
-    this.native.clear();
-    this.changes.clear();
-  }
-}
 
 interface StoppedPair {
   readonly a: number;
@@ -264,53 +119,13 @@ function touchingPair(
   return undefined;
 }
 
-/** One-time layout transition fence. Seed only contacts that were already active
- * before the whole collider is disabled. Native started/stopped ordering then
- * cannot turn an internal replacement into a new logical impact. No scene scan. */
-export function primeGroupedContacts(
-  world: World,
-  previous: DerivedBodyRecord | undefined,
-  next: readonly DerivedShapeRecord[],
-  owners: ReadonlyMap<number, { entity: number; id: string; grouped?: boolean }>,
-  ledger: GroupedContactEvents,
-): void {
-  if (!previous || !next.some((shape) => (shape.colliderHandles?.length ?? 0) > 1)) return;
-  let visits = 0;
-  for (const shape of previous.shapes) {
-    if (
-      shape.colliderHandles ||
-      !next.some((row) => row.input.id === shape.input.id && row.colliderHandles)
-    )
-      continue;
-    const collider = world.getCollider(shape.colliderHandle);
-    if (!collider || collider.handle !== shape.colliderHandle || !collider.isEnabled()) continue;
-    const seed = (other: typeof collider) => {
-      if (++visits > 4096)
-        throw new Error('compound layout contact transition exceeds 4096 neighbors');
-      if (!other?.isEnabled()) return;
-      const parent = other.parent();
-      if (typeof parent?.userData !== 'number') return;
-      if (hasActiveColliderContact(world, collider, other, 'compound layout contact transition'))
-        ledger.seed(
-          collider.handle,
-          other.handle,
-          { entity: previous.entity, id: shape.input.id },
-          { entity: parent.userData, ...owners.get(other.handle) },
-        );
-    };
-    world.contactPairsWith(collider, seed);
-    world.intersectionPairsWith(collider, seed);
-  }
-}
-
 /** Publish contact restorations after the existing native event drain. */
-export function restoreStaticContactObservations(
+export function restoreStaticContactEvents(
   transitions: StaticContactTransitions,
   raw: World,
   fixedStep: number,
   addPair: (a: number, b: number) => boolean,
   shapeId: (handle: number) => string | undefined,
-  observe: (observation: PhysicsContactObservation, first: number, second: number) => void,
   publish: (event: Rapier3DCollisionEvent) => void,
 ): void {
   transitions.reconcile(raw, (a, b, first, second) => {
@@ -321,7 +136,6 @@ export function restoreStaticContactObservations(
       ...(shapeA === undefined ? {} : { shapeA }),
       ...(shapeB === undefined ? {} : { shapeB }),
     };
-    observe({ phase: 'started', fixedStep, entityA: a, entityB: b, ...shapes }, first, second);
     publish({ type: 'started', fixedStep, entityA: a, entityB: b, ...shapes });
   });
 }

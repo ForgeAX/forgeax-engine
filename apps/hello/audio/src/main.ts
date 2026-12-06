@@ -75,8 +75,7 @@ if (!canvas) throw new Error('hello-audio: missing <canvas id="app"> in index.ht
 // M3 (w16): input is now in the canvas-form default set (D-2); audioPlugin()
 // provides the Host-owned backend before the ECS audio consumer activates.
 const hostAudio = new WebAudioEngine();
-const appRes = await createApp(canvas, {
-  ...(runtimeBinding !== undefined && import.meta.env.DEV ? { assetRuntimeBinding: runtimeBinding } : {}),
+const appRes = await createApp(canvas, { ...(runtimeBinding !== undefined && import.meta.env.DEV ? { assetRuntimeBinding: runtimeBinding } : {}),
   plugins: [webAudioPlugin(hostAudio), audioPlugin(), physics3d],
 }, {
   ...forgeaxBundlerAdapter(),

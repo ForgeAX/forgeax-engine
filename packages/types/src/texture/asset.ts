@@ -1,5 +1,9 @@
 /** Public sampled texture contract shared by producers and GPU consumers. */
 
+/** Canonical face layer order for native `'cube'` textures. */
+export const CUBE_TEXTURE_FACES = ['+X', '-X', '+Y', '-Y', '+Z', '-Z'] as const;
+export type CubeTextureFace = (typeof CUBE_TEXTURE_FACES)[number];
+
 export type TextureShape =
   | {
       readonly viewDimension: '2d';
@@ -8,6 +12,10 @@ export type TextureShape =
   | {
       readonly viewDimension: '2d-array';
       readonly extent: { readonly width: number; readonly height: number; readonly layers: number };
+    }
+  | {
+      readonly viewDimension: 'cube';
+      readonly extent: { readonly width: number; readonly height: number; readonly layers: 6 };
     }
   | {
       readonly viewDimension: '3d';

@@ -1,4 +1,3 @@
-import { CLOUD_SHADOW_SPATIAL_PASSES } from '../../cloud/lighting/shadow-spatial-layout';
 import { pmremLevelCount } from '../../ibl/pmrem';
 import type { GpuPassTimingEntry, GpuPassTimingFrame } from './contract';
 import { summarizeGpuPassTimingIntervals } from './parser';
@@ -10,6 +9,7 @@ import {
   atmospherePrefilterCopyPass,
   atmospherePrefilterPass,
   atmosphereSkyCubePass,
+  CLOUD_SHADOW_SPATIAL_PASSES,
   SkyPass,
   SkyShPass,
 } from './sky-pass-names';

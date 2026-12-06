@@ -1,10 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createWaterCapabilityReport, type WaterCapabilityRequest } from '../capability-report.js';
-import {
-  estimateWaterResourceBudget,
-  type WaterBudgetResource,
-  WaterQualityBudgetPolicy,
-} from '../resource-budget.js';
+import { estimateWaterResourceBudget, type WaterBudgetResource } from '../resource-budget.js';
 
 const request = (): WaterCapabilityRequest => ({
   quality: 'Q0',
@@ -299,28 +295,5 @@ describe('Water resource closure budget', () => {
     expect(result.physicalVram).toBe('unmeasured');
     expect(estimateWaterResourceBudget([...resources, resources[0]]).ok).toBe(false);
     expect(estimateWaterResourceBudget([{ ...resources[3], lastUseFence: null }]).ok).toBe(false);
-  });
-  it('uses explicit consecutive observations and separate up/down thresholds', () => {
-    const policy = new WaterQualityBudgetPolicy({
-      lowerBytes: 100,
-      upperBytes: 200,
-      consecutiveFrames: 3,
-    });
-    expect([201, 220, 150, 220, 220, 220].map((value) => policy.observe(value))).toEqual([
-      'hold',
-      'hold',
-      'hold',
-      'hold',
-      'hold',
-      'lower-quality',
-    ]);
-    expect([99, 99, NaN, 99, 99, 99].map((value) => policy.observe(value))).toEqual([
-      'hold',
-      'hold',
-      'hold',
-      'hold',
-      'hold',
-      'raise-quality',
-    ]);
   });
 });

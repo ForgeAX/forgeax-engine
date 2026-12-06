@@ -1,6 +1,5 @@
 import { semanticBuildKey } from '@forgeax/engine-ddc';
 import {
-  type CookProduct,
   canonicalScriptableSourcePath,
   finalizeImportProducts,
   ImportError,
@@ -18,6 +17,7 @@ import {
 import { type CatalogBuildResult, RUNTIME_PACK_SUFFIX } from '@forgeax/engine-pack/build';
 import type { NativeCooker } from '@forgeax/engine-pack/native-cooker';
 import type {
+  CookProduct,
   ImportedAsset,
   ImportProduct,
   PackIndexEntry,

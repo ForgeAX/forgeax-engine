@@ -11,7 +11,7 @@ import {
   EXTERNAL_TEXTURE_MATERIAL_GUID,
   externalTextureMaterialFixture,
 } from '../../../../scripts/test/external-texture-material-fixture';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { testAssets } from './helpers/runtime-assets';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
@@ -89,11 +89,10 @@ it('imports a caller GPUTexture on Dawn, binds it into texture_external, and rep
   const base = server.resolvedUrls?.local[0];
   if (base === undefined) throw new Error('missing external texture fixture server');
   const host = renderValue(
-    await constructRuntimeRendererHost(
-      canvas,
-      { rhi: webgpu.rhi },
-      { shaderManifestUrl: manifestUrl },
-    ),
+    await createKernelCompatRenderer(canvas, {
+      rhi: webgpu.rhi,
+      shaderManifestUrl: manifestUrl,
+    }),
   );
   const { renderer, assets } = host;
   const errors: RenderError[] = [];

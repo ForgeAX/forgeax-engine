@@ -39,7 +39,7 @@ export interface VfxRenderInspectInput {
   readonly gpuTiming: unknown;
 }
 
-/** Bounded receipt of VFX work that reached render-graph submission. */
+/** Bounded receipt of VFX work that reached KernelRenderGraph submission. */
 export interface VfxRenderObservation {
   readonly frameNumber: number;
   readonly dispatches: number;

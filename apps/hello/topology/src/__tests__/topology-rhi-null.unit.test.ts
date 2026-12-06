@@ -4,28 +4,11 @@ import {
   createBoxGeometry,
   createWireframeGeometry,
 } from '@forgeax/engine-geometry';
-import { constructRendererHost } from '@forgeax/engine-render/internal/construct-renderer';
 import { Camera, MeshFilter, MeshRenderer, perspective } from '@forgeax/engine-render';
 import { RhiNullDevice, rhi } from '@forgeax/engine-rhi-null';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
-
-const manifest = `data:application/json,${encodeURIComponent(JSON.stringify({
-  entries: [
-    { hash: 'pbr00000', wgsl: '/* pbr stub */', glsl: '', bindings: '' },
-    { hash: 'unlit000', wgsl: '/* unlit stub */', glsl: '', bindings: '' },
-    { hash: 'tonemap0', wgsl: '/* tonemap stub */', glsl: '', bindings: '' },
-  ],
-  materialShaders: [
-    {
-      identifier: 'forgeax::default-unlit',
-      sourcePath: 'forgeax::default-unlit.wgsl',
-      composedWgsl: '/* unlit stub */',
-      paramSchema: '[]',
-      variants: [],
-    },
-  ],
-}))}`;
 
 function canvas(): HTMLCanvasElement {
   return {
@@ -57,11 +40,7 @@ describe('hello-topology RhiNull structural consumer', () => {
       pixelVerdict: 'missing',
     });
 
-    const hostResult = await constructRendererHost(
-      canvas(),
-      { rhi },
-      { shaderManifestUrl: manifest },
-    );
+    const hostResult = await createKernelCompatRenderer(canvas(), { rhi });
     if (!hostResult.ok) throw hostResult.error;
     const device = hostResult.value.debugDrawHost.device;
     expect(device).toBeInstanceOf(RhiNullDevice);
@@ -115,7 +94,9 @@ describe('hello-topology RhiNull structural consumer', () => {
     expect(pipelineDescriptors).toEqual(
       expect.arrayContaining([{ topology: 'line-list' }]),
     );
-    expect(hostResult.value.renderer.inspect().perFramePassNames).toContain('main');
+    expect(hostResult.value.renderer.inspect().perFramePassNames).toContain(
+      'standard-forward-opaque',
+    );
     await hostResult.value.renderer.dispose();
   });
 });

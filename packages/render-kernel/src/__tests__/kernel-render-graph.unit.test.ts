@@ -378,6 +378,39 @@ describe('KernelRenderGraph (declarative cross-backend RenderGraph + custom Rend
     );
   });
 
+  it('tracks both native UI accesses and rejects a backdrop that aliases its output', () => {
+    const builder = new KernelRenderGraphBuilder<undefined>();
+    const format = { format: 'rgba8unorm' } as const;
+    const backdrop = builder.createTexture('scene', format).unwrap();
+    const ui = builder.importTexture('ui', format, () => 1 as never).unwrap();
+    expect(builder.addNativeUiPass('alias', { backdrop: ui, output: ui }).ok).toBe(false);
+    expect(builder.addNativeUiPass('transient', { backdrop: ui, output: backdrop }).ok).toBe(false);
+    builder
+      .addRasterPass('draw-scene', {
+        colorAttachments: [{ target: backdrop, loadOp: 'clear' }],
+        encode() {},
+      })
+      .unwrap();
+    builder.addNativeUiPass('draw-ui', { backdrop, output: ui }).unwrap();
+    builder
+      .addRasterPass('composite', {
+        colorAttachments: [{ target: backdrop, loadOp: 'load' }],
+        reads: [ui],
+        encode() {},
+      })
+      .unwrap();
+    const { dependencies } = builder
+      .compile({ surfaceSize: { width: 64, height: 64 } })
+      .unwrap()
+      .inspect();
+    expect(dependencies).toEqual(
+      expect.arrayContaining([
+        { kind: 'RAW', resource: 'scene', fromPass: 'draw-scene', toPass: 'draw-ui' },
+        { kind: 'RAW', resource: 'ui', fromPass: 'draw-ui', toPass: 'composite' },
+      ]),
+    );
+  });
+
   const runNative = isNativeRenderKernelAvailable() ? it : it.skip;
   runNative(
     'executes a 5-pass Shadow + 2-MRT + MipGen + Custom KernelRenderFeature + Readback pipeline on Native wgpu (Metal/DX12/Vulkan) and matches Dawn WebGPU pixels',

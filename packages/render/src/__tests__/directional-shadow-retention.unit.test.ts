@@ -146,6 +146,52 @@ describe('directional shadow guard-band retention', () => {
       assertReceiverCoverage(view, next.lightViewProj, next.splitPlanes);
     }
   });
+
+  it('keeps static world receivers texel-aligned across camera motion and page jumps', () => {
+    for (const mapSize of [1024, 1500, 2048]) {
+      const sized: DirectionalCsmConfig = {
+        ...config,
+        mapSize,
+        cascadeCount: 4,
+        shadowDistance: 36,
+      };
+      const first = computeDirectionalCsm(direction, sized, camera(0, 0));
+      assert(first);
+      const probe = vec3.create(1.37, 0.0, -4.82);
+      const baselineTexels = Array.from({ length: 4 }, (_, cascade) => {
+        const clip = mat4.transformVec3(
+          vec3.create(),
+          first.lightViewProj[cascade] as never,
+          probe,
+        );
+        return [
+          ((clip[0] as number) * 0.5 + 0.5) * mapSize,
+          (-(clip[1] as number) * 0.5 + 0.5) * mapSize,
+        ] as const;
+      });
+      let retained = first.lightViewProj;
+      for (let step = 1; step <= 40; step++) {
+        const view = camera(step * 0.35, Math.sin(step * 0.17) * 0.6);
+        const next = computeDirectionalCsm(direction, sized, view, retained);
+        assert(next);
+        for (let cascade = 0; cascade < 4; cascade++) {
+          const clip = mat4.transformVec3(
+            vec3.create(),
+            next.lightViewProj[cascade] as never,
+            probe,
+          );
+          const u = ((clip[0] as number) * 0.5 + 0.5) * mapSize;
+          const v = (-(clip[1] as number) * 0.5 + 0.5) * mapSize;
+          const baseline = baselineTexels[cascade];
+          assert(baseline);
+          const [u0, v0] = baseline;
+          expect(Math.abs(u - u0 - Math.round(u - u0))).toBeLessThan(1e-3);
+          expect(Math.abs(v - v0 - Math.round(v - v0))).toBeLessThan(1e-3);
+        }
+        retained = next.lightViewProj;
+      }
+    }
+  });
 });
 
 it('keeps an explicit shadow camera independent of display movement and CSM retention', () => {

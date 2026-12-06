@@ -255,21 +255,6 @@ function selectedPresentationSource(
   return sample(world, entity, state);
 }
 
-/** Copy the presentation matrix into caller-owned storage without a transient view. */
-export function copyPresentationWorldMatrix(
-  world: World,
-  entity: EntityHandle,
-  target: Float32Array | number[],
-): boolean {
-  if (target.length < 16) return false;
-  const source = selectedPresentationSource(world, entity, refreshedState(world));
-  if (source === undefined) return false;
-  if (typeof source === 'string')
-    return world[worldRead].copyArray(entity, GlobalTransform, source, target) === 16;
-  for (let lane = 0; lane < 16; lane++) target[lane] = source[lane] as number;
-  return true;
-}
-
 /** Borrow the selected F32 column and offset until the next lookup or World mutation. */
 export function createPresentationMatrixReader(world: World) {
   const lookup = createEntityLookup(

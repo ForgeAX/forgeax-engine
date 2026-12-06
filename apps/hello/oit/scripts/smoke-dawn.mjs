@@ -2,7 +2,7 @@
 // hello-oit dawn-node smoke: weighted blended OIT on a cyclic interpenetrating
 // triple, with pixel readback against the WBOIT reference and a sorted falsifier.
 //
-//   1. constructRuntimeRendererHost over dawn-node with a mock canvas.
+//   1. createKernelCompatRenderer over dawn-node with a mock canvas.
 //   2. Spawn the scene from scripts/oit-scene.mjs (same World as src/main.ts).
 //   3. Run the frame budget (default 60) in four phases:
 //        OIT order A, OIT reversed order, sorted order A, sorted reversed order.
@@ -17,18 +17,13 @@
 //        (e) no renderer error events.
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { emitSmokeReceipt, smokeFrameBudget } from '../../../shared/scripts/smoke-receipt.mjs';
-import { processShaderManifestUrl } from '../../../../scripts/lib/shader-manifest.mjs';
 
 const SIZE = 128;
 const EPSILON = Number.parseFloat(process.env.SMOKE_PIXEL_THRESHOLD ?? '0.05');
 const ORDER_EPSILON = 0.01;
 const FALSIFY_MIN_DELTA = 0.1;
 const FRAMES = smokeFrameBudget();
-
-const here = dirname(fileURLToPath(import.meta.url));
 
 let create;
 let globals;
@@ -80,14 +75,10 @@ const mockCanvas = {
 
 const { World } = await import('@forgeax/engine-ecs');
 const { propagateTransforms } = await import('@forgeax/engine-scene');
-const { constructRuntimeRendererHost } = await import(
-  '@forgeax/engine-runtime/internal/renderer-host'
-);
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { OIT_PROBES, probePixel, probeReference, spawnOitScene } = await import('./oit-scene.mjs');
 
-const manifestPath = resolve(here, '..', 'dist', 'shaders', 'manifest.json');
-const shaderManifestUrl = processShaderManifestUrl(manifestPath);
-const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl });
+const constructed = await createKernelCompatRenderer(mockCanvas, { outputFormat: 'rgba8unorm' });
 if (!constructed.ok) {
   console.error(`[smoke] FAIL - renderer construction: ${JSON.stringify(constructed.error)}`);
   process.exit(1);

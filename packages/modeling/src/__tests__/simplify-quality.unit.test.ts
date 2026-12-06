@@ -86,9 +86,11 @@ describe('lowpoly voxel loss report (M-B1a)', () => {
   it('does not report a material lost while output faces still carry it', () => {
     const m = hubPlates();
     const mesh = m.editMesh;
-    const steel = mesh.nameIndex(mesh.materialNames, 'steel');
+    const store = m.store;
+    const steel = store.internMaterial('steel');
     const plate = mesh.tagIndex('plate0p', false);
-    for (const f of mesh.faces()) if (mesh.hasTag(f, plate)) mesh.fMaterial[f] = steel;
+    const views = store.views();
+    for (const f of mesh.faces()) if (mesh.hasTag(f, plate)) views.fMaterial[f] = steel;
     expect(m.lowpoly(undefined, VOXEL).status).toBe('ok');
     const out = m.editMesh;
     const carried = out
@@ -102,11 +104,11 @@ describe('lowpoly voxel loss report (M-B1a)', () => {
 
   it('reports the seams the rebuild drops', () => {
     const m = hubPlates();
-    const mesh = m.editMesh;
+    const views = m.store.views();
     let seams = 0;
-    for (const e of mesh.edges()) {
+    for (const e of m.editMesh.edges()) {
       if (seams < 4) {
-        mesh.eFlags[e] = (mesh.eFlags[e] as number) | EDGE_SEAM;
+        views.eFlags[e] = (views.eFlags[e] as number) | EDGE_SEAM;
         seams++;
       }
     }
@@ -119,11 +121,11 @@ describe('lowpoly voxel loss report (M-B1a)', () => {
 
   it('reports the part roles the rebuild drops', () => {
     const m = hubPlates();
-    const mesh = m.editMesh;
+    const views = m.store.views();
     let flagged = 0;
-    for (const f of mesh.faces()) {
+    for (const f of m.editMesh.faces()) {
       if (flagged < 6) {
-        mesh.fFlags[f] = (mesh.fFlags[f] as number) | 0b0100;
+        views.fFlags[f] = (views.fFlags[f] as number) | 0b0100;
         flagged++;
       }
     }

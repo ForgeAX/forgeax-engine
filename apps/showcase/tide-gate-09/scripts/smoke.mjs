@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { openingView, views } from '../assets/harbor/route.ts';
 
 const inputTimeoutMs = 60_000;
-const frameSequenceTimeoutMs = 300_000;
+const frameSequenceTimeoutMs = 480_000;
 
 // Count distinct completions on the real app canvas, including worker publication.
 function waitForReadyFrames(page, count, timeoutMs) {

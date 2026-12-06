@@ -204,12 +204,26 @@ export function selectDawnShard(value, environment = process.env) {
   if (match === null) throw new Error('Dawn shard must use INDEX/TOTAL');
   const index = Number(match[1]);
   const total = Number(match[2]);
+  const shards = dawnGateShards(environment);
+  // Support 2-shard PR mode by pairing lanes (0+2) and (1+3) into two balanced
+  // shards while keeping the 4-lane Nightly layout unchanged.
+  if (total === 2 && (index === 1 || index === 2)) {
+    const pairedLanes = index === 1 ? [shards[0], shards[2]] : [shards[1], shards[3]];
+    const pairedIds = new Set([...pairedLanes[0], ...pairedLanes[1]]);
+    const ordinaryTemplate = DAWN_GATE_GROUPS.find((group) => group.id === `ordinary-${index}`);
+    const nativeGroups = DAWN_GATE_GROUPS.filter(
+      (group) => group.vitestShard === undefined && pairedIds.has(group.id),
+    );
+    return [...nativeGroups, { ...ordinaryTemplate, vitestShard: `${index}/2` }].sort(
+      dawnGateGroupPriority,
+    );
+  }
   if (total !== DAWN_GATE_SHARDS.length || index < 1 || index > total) {
     throw new Error(
       `Dawn shard ${value} is outside the configured ${DAWN_GATE_SHARDS.length} lanes`,
     );
   }
-  const ids = new Set(dawnGateShards(environment)[index - 1]);
+  const ids = new Set(shards[index - 1]);
   return DAWN_GATE_GROUPS.filter((group) => ids.has(group.id)).sort(dawnGateGroupPriority);
 }
 
@@ -250,7 +264,9 @@ export function dawnOrdinaryInvocations(group, env, ordinaryWorkers) {
     {
       group,
       label: `Dawn ${group.id} exclusive`,
-      env: { ...env, FORGEAX_DAWN_ORDINARY_MEMORY_PHASE: 'exclusive' },
+      // The exclusive phase runs a single Vitest worker (--maxWorkers=1); give
+      // its sole Lavapipe instance 6 raster threads instead of the 2-worker cap.
+      env: { ...env, FORGEAX_DAWN_ORDINARY_MEMORY_PHASE: 'exclusive', LP_NUM_THREADS: '6' },
     },
     {
       group: { ...group, serialOrdinary: false },

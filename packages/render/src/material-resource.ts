@@ -1,7 +1,6 @@
 import { runtimeMaterialShaderId } from '@forgeax/engine-assets-runtime';
 import { freezeJson, isDeepFrozenJson, type MaterialPass } from '@forgeax/engine-types';
 import { materialAlphaMask } from './material-alpha-mask';
-import { prepareMaterialLayoutIdentity } from './material-layout-facts';
 import type { DispatchEntry, MaterialSnapshot } from './render-system-extract';
 import type { StandardSceneDataContributorProgramFact } from './temporal/scene-data';
 import { standardTransmissionValue } from './transmission/projection';
@@ -93,10 +92,6 @@ export function prepareMaterialProgramSnapshot(
     sameProgramData(snapshot, previous);
   const prepared = Object.freeze(
     Object.assign(snapshot, unchanged ? programData(previous) : captureProgramData(snapshot)),
-  );
-  prepareMaterialLayoutIdentity(
-    prepared.materialShaderId ?? 'forgeax::default-standard-pbr',
-    prepared.materialParamSchema,
   );
   resources.set(prepared, {
     resource: undefined,

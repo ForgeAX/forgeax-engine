@@ -301,17 +301,6 @@ export interface ShaderRegistryDevice {
  */
 export const FORGEAX_RESERVED_PATH_PREFIX = 'forgeax::' as const;
 
-/** Stable build-time module ids for the shared depth pyramid producer. */
-export const DEPTH_PYRAMID_SHADER_MODULES = Object.freeze({
-  seed: 'forgeax_depth_pyramid::seed',
-  reduce: 'forgeax_depth_pyramid::reduce',
-} as const);
-
-/** Stable build-time module ids for the M1 spatial SSR artifact set. */
-export const SSR_SHADER_MODULES = Object.freeze({
-  trace: 'forgeax_ssr::trace',
-} as const);
-
 /**
  * Material shader admission input accepted by
  * `installMaterialArtifact(identifier, entry)`. `findMaterialArtifact`

@@ -8,7 +8,7 @@ import {
   type Result,
 } from '@forgeax/engine-types';
 import type { UiAsset } from './asset.js';
-import { isUiBrowserExtensions } from './browser-extensions.js';
+import { isUiBrowserExtensions } from './asset.js';
 import type { UiResult } from './errors.js';
 import { uiError } from './errors.js';
 import { isUiLocalization } from './localization/resources.js';

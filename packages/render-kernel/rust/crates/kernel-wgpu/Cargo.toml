@@ -9,6 +9,14 @@ description = "Native Rust wgpu 30 backend and dedicated render thread for Forge
 [features]
 default = []
 vello-gpu = ["dep:vello_gpu", "dep:vello_common"]
+# Enables cross-platform offline WGSL -> Vulkan SPIR-V 1.3 AOT `.spvpack` baking
+# (activates Naga `spv-out` via workspace feature unification with zero Vulkan runtime dep).
+aot-spv-bake = ["dep:naga"]
+
+[[bin]]
+name = "forgeax-spvpack-bake"
+path = "src/bin/forgeax_spvpack_bake.rs"
+required-features = ["aot-spv-bake"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -16,6 +24,7 @@ forgeax-render-kernel-core = { path = "../kernel-core" }
 vello_gpu = { path = "../../../../ui-blitz/vendor/vello_gpu", version = "=0.3.0", default-features = false, features = ["wgpu", "text", "std"], optional = true }
 vello_common = { version = "=0.3.0", default-features = false, features = ["std"], optional = true }
 wgpu = { version = "=30.0.1", path = "../../../../../third_party/wgpu/wgpu", default-features = false, features = ["std", "wgsl"] }
+naga = { version = "=30.0.1", path = "../../../../../third_party/wgpu/naga", default-features = false, features = ["wgsl-in", "spv-out"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster = "0.4"
@@ -25,9 +34,11 @@ wgpu = { version = "=30.0.1", path = "../../../../../third_party/wgpu/wgpu", def
 wgpu = { version = "=30.0.1", path = "../../../../../third_party/wgpu/wgpu", default-features = false, features = ["webgl", "wgsl"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
 wgpu = { version = "=30.0.1", path = "../../../../../third_party/wgpu/wgpu", default-features = false, features = ["metal"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
+objc2 = "0.6"
 wgpu = { version = "=30.0.1", path = "../../../../../third_party/wgpu/wgpu", default-features = false, features = ["metal"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

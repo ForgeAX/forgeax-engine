@@ -3,7 +3,7 @@ import { Camera, CameraView, type Renderer } from '@forgeax/engine-render';
 import type { RhiInstance } from '@forgeax/engine-rhi';
 import { expect } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { createDisplayP3Scene, pixelAt } from './display-p3.fixture';
 
 function value<T>(result: { ok: true; value: T } | { ok: false; error: unknown }): T {
@@ -78,35 +78,32 @@ export async function verifyCpuUiComposition(
   let submissions = 0;
   const errors: unknown[] = [];
   const host = value(
-    await constructRuntimeRendererHost(
-      canvas,
-      {
-        ...(rhi === undefined ? {} : { rhi }),
-        ui: {
-          kind: 'rgba',
-          paint(_time, width, height) {
-            expect([width, height]).toEqual([64, 64]);
-            painted += 1;
-            const pixels = dirty;
-            dirty = null;
-            return pixels;
-          },
-        },
-        rhiInstrumentation: {
-          beforeSubmit: () => {
-            submissions += 1;
-            return undefined;
-          },
+    await createKernelCompatRenderer(canvas as never, {
+      ...(rhi === undefined ? {} : { rhi }),
+      ui: {
+        kind: 'rgba',
+        paint(_time, width, height) {
+          expect([width, height]).toEqual([64, 64]);
+          painted += 1;
+          const pixels = dirty;
+          dirty = null;
+          return pixels;
         },
       },
-      {
+      rhiInstrumentation: {
+        beforeSubmit: () => {
+          submissions += 1;
+          return undefined;
+        },
+      },
+      bundler: {
         shaderManifestUrl: manifestUrl,
         readShaderManifest: async (url) => {
           await deferred;
           return (await fetch(url)).text();
         },
       },
-    ),
+    }),
   );
   const renderer = host.renderer;
   const boot = new World();
@@ -201,20 +198,17 @@ export async function verifyCpuUiFailure(
   });
   let dirty: Uint8Array | null = uiPixels();
   const host = value(
-    await constructRuntimeRendererHost(
-      canvas,
-      {
-        ui: {
-          kind: 'rgba',
-          paint() {
-            const pixels = dirty;
-            dirty = null;
-            return pixels;
-          },
+    await createKernelCompatRenderer(canvas as never, {
+      ui: {
+        kind: 'rgba',
+        paint() {
+          const pixels = dirty;
+          dirty = null;
+          return pixels;
         },
       },
-      { shaderManifestUrl: '/delayed-failure.json', readShaderManifest: () => deferred },
-    ),
+      bundler: { shaderManifestUrl: '/delayed-failure.json', readShaderManifest: () => deferred },
+    }),
   );
   const world = new World();
   try {

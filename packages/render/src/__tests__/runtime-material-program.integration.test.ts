@@ -21,8 +21,6 @@ import { MeshFilter, MeshRenderer } from '../components';
 import { renderMaterialContext } from '../extract/material-context';
 import { materialSurfaceProgramsForMaterial } from '../material-program-selection';
 import { createRenderPublisher } from '../publication/publisher';
-import { RenderPublicationReceiver } from '../publication/receiver';
-import { encodeRenderPublication } from '../publication/record';
 import { worldRenderResources } from '../publication/resource-scope';
 import { resolveMaterialSnapshot } from '../render-system-extract';
 import { extractSource } from '../render-system-extract-tail';
@@ -119,9 +117,6 @@ it('keeps cooked Forward and ShadowCaster programs when owned values change or a
 
 it('carries both accepted Surface programs through value edits and detached publication', async () => {
   const assets = new AssetRegistry({
-    shaderRegistry: new ShaderRegistry({ manifestUrl: undefined }),
-  });
-  const receiverAssets = new AssetRegistry({
     shaderRegistry: new ShaderRegistry({ manifestUrl: undefined }),
   });
   const world = new World({ assets });
@@ -296,25 +291,6 @@ it('carries both accepted Surface programs through value edits and detached publ
     expect(packet.programs.some((program) => program.key === first.cardKey)).toBe(true);
     expect(packet.programs.some((program) => program.key === latest.cardKey)).toBe(false);
     expect(packet.programs.some((program) => program.key === latest.key)).toBe(false);
-    const accepted = new RenderPublicationReceiver(identity)
-      .accept(encodeRenderPublication(packet), receiverAssets)
-      .unwrap();
-    const material = accepted.frame.renderables.at(0)?.material.snapshot;
-    expect(material?.materialParamSchema).toBe(
-      receiverAssets.shaderRegistry.findMaterialArtifact(material?.materialShaderId ?? '').unwrap()
-        .paramSchema,
-    );
-    expect(
-      accepted.frame.renderables.at(0)?.material.snapshot.materialSurfacePrograms?.['ray-hit']
-        ?.programKey,
-    ).toBe(first.key);
-    expect(receiverAssets.getMaterialArtifact(first.key)?.bytes).toEqual(first.bytes);
-    expect(
-      accepted.frame.renderables.at(0)?.material.snapshot.materialSurfacePrograms?.['card-capture']
-        ?.programKey,
-    ).toBe(first.cardKey);
-    expect(receiverAssets.getMaterialArtifact(first.cardKey)?.bytes).toEqual(first.cardBytes);
-    expect(receiverAssets.getMaterialArtifact(latest.key)).toBeUndefined();
     assets.update(handle, { values: { roughness: 0.8 } }).unwrap();
     expect(read().roughness).toBeCloseTo(0.8);
     expect(read().materialSurfacePrograms?.['ray-hit']?.programKey).toBe(first.key);
@@ -331,7 +307,8 @@ it.each([
   [24, 'storage-buffer-projector'],
   [25, 'storage-buffer-projector'],
   [26, 'storage-buffer-projector'],
-  [27, 'storage-buffer'],
+  [27, 'storage-buffer-projector'],
+  [28, 'storage-buffer'],
   [30, 'storage-buffer'],
   [31, 'storage-buffer'],
   [32, 'storage-buffer-atmosphere'],

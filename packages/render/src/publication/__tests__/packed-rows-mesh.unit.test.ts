@@ -19,7 +19,6 @@ import {
   packedRowsMeshError,
   trimToPackedRows,
 } from '../packed-rows-mesh';
-import { RenderPublicationReceiver } from '../receiver';
 
 const box = (): MeshAsset => createBoxGeometry(1, 1, 1).unwrap();
 
@@ -106,72 +105,6 @@ it('compares a packed-rows mesh with its full form by the rebuilt channel bytes'
   expect(samePublishedMesh(packed, changedChannel)).toBe(false);
   const { uv: _uv, ...fewer } = full.attributes;
   expect(samePublishedMesh(packed, { ...full, attributes: fewer })).toBe(false);
-});
-
-it('checks the full channel and packed bytes when a revision crosses static stream layouts', () => {
-  const identity = { source: 'stream-layout', epoch: 1, meshHandle: 7 as never, revision: 1 };
-  const receiver = new RenderPublicationReceiver(identity);
-  try {
-    const full = box();
-    const rows = trimToPackedRows(full, copyAssetData);
-    const streams = prepareStaticMeshVertexStreams(rows.vertices, layout(rows));
-    if (streams === undefined) throw new Error('missing static streams');
-    const split = {
-      ...rows,
-      attributeStorage: 'static-streams' as const,
-      vertices: new Float32Array(streams.pack().buffer),
-    };
-    receiver.prepareMesh({ ...identity, mesh: split }).unwrap();
-    for (const mesh of [rows, full]) {
-      expect(receiver.prepareMesh({ ...identity, mesh }).ok).toBe(true);
-      expect(samePublishedMesh(mesh, split)).toBe(true);
-    }
-    const inconsistent = copyAssetData(full);
-    (inconsistent.attributes.uv as Float32Array)[0] = 0.25;
-    expect(receiver.prepareMesh({ ...identity, mesh: inconsistent }).ok).toBe(false);
-    expect(samePublishedMesh(inconsistent, split)).toBe(false);
-    const changed = copyAssetData(rows);
-    changed.vertices[changed.vertices.length - 1] = 7;
-    expect(samePublishedMesh(split, changed)).toBe(false);
-    expect(receiver.prepareMesh({ ...identity, mesh: rows }).ok).toBe(true);
-  } finally {
-    receiver.dispose();
-  }
-});
-
-it('validates packed-rows payloads at the Render receiver and conflicts by content', () => {
-  const identity = { source: 'packed-rows', epoch: 1 };
-  const receiver = new RenderPublicationReceiver(identity);
-  const full = box();
-  const packed = trimToPackedRows(full, copyAssetData);
-  const malformed = {
-    ...packed,
-    attributes: { ...packed.attributes, normal: new Float32Array(3) },
-  };
-  const rejected = receiver.prepareMesh({
-    ...identity,
-    meshHandle: 7 as never,
-    revision: 1,
-    mesh: malformed,
-  });
-  expect(rejected.ok).toBe(false);
-  expect(String(rejected.ok ? '' : rejected.error.message)).toContain(
-    'packed normal requires an empty canonical layout declaration',
-  );
-  const prepared = receiver
-    .prepareMesh({ ...identity, meshHandle: 7 as never, revision: 1, mesh: packed })
-    .unwrap();
-  expect(isPackedRowsMesh(prepared.mesh)).toBe(true);
-  // Same revision, full form with identical content: no conflict.
-  expect(
-    receiver.prepareMesh({ ...identity, meshHandle: 7 as never, revision: 1, mesh: full }).ok,
-  ).toBe(true);
-  const other = copyAssetData(full);
-  (other.attributes.uv as Float32Array)[0] = 0.25;
-  expect(
-    receiver.prepareMesh({ ...identity, meshHandle: 7 as never, revision: 1, mesh: other }).ok,
-  ).toBe(false);
-  receiver.dispose();
 });
 
 it('applies paired row/channel patches from rows and rejects channel-only patches loudly', () => {

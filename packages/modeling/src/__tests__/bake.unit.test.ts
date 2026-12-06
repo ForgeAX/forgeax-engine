@@ -5,6 +5,7 @@ import {
 } from '@forgeax/engine-geometry';
 import { NativeCookerRegistry } from '@forgeax/engine-pack/native-cooker';
 import type { TextureAsset } from '@forgeax/engine-types';
+import { rustBakeSolidOcclusionBvhFull } from '@forgeax/modeling-kernel';
 import { describe, expect, it } from 'vitest';
 import {
   type BakeExecutor,
@@ -17,7 +18,6 @@ import {
   type BakeSurface,
   bakePhases,
   bakeSurface,
-  ensureGroupBvhs,
   MATERIAL_ID_PALETTE,
   prepareBake,
 } from '../compute/bake-ts';
@@ -489,13 +489,19 @@ describe('bake job contract', () => {
         inputs: [base.snapshot(), detail.snapshot()],
         params,
       };
-      for (const deferDetailBvh of [false, true]) {
-        const bake = prepareBake(request, new WorkMeter(1e8), { deferDetailBvh }).unwrap();
-        ensureGroupBvhs(bake);
+      const bake = prepareBake(request, new WorkMeter(1e8)).unwrap();
+      try {
         const [group] = bake.groups;
         expect(group?.map === group?.solidMap).toBe(!mixed);
-        expect(group?.bvh === group?.solid).toBe(!mixed);
         if (mixed) expect(group?.solidMap.length).toBeLessThan(group?.map.length as number);
+        const solidBvh = rustBakeSolidOcclusionBvhFull(bake.baker.handle);
+        expect(solidBvh.ok && solidBvh.value.ok).toBe(true);
+        if (solidBvh.ok && solidBvh.value.ok) {
+          expect(solidBvh.value.value.triangles.length / 12).toBe(group?.solidMap.length);
+          expect(solidBvh.value.value.roots[0]).toBeGreaterThanOrEqual(0);
+        }
+      } finally {
+        bake.baker.dispose();
       }
     };
     check(false);

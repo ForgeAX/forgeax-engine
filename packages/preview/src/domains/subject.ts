@@ -53,7 +53,7 @@ export interface PreviewHost {
 
 export const previewHostCapability = defineToolCapability<PreviewHost>('preview.host');
 
-export function previewHostPlugin(host: PreviewHost): Plugin {
+function previewHostPlugin(host: PreviewHost): Plugin {
   return {
     name: 'forgeax-preview-host',
     provide: previewHostCapability.id,
@@ -129,7 +129,7 @@ export const RESOURCE_PREVIEW_DEFAULT_SIZE = 512;
 export const RESOURCE_PREVIEW_MIN_SIZE = 64;
 export const RESOURCE_PREVIEW_MAX_SIZE = 4096;
 
-export function isResourcePreviewSize(value: unknown): value is number {
+function isResourcePreviewSize(value: unknown): value is number {
   return (
     typeof value === 'number' &&
     Number.isSafeInteger(value) &&
@@ -161,7 +161,7 @@ function isResourcePreviewResult(value: unknown): boolean {
   return Array.isArray(value.artifacts);
 }
 
-export const resourcePreviewResultSchema: ToolSchema<unknown> = {
+const resourcePreviewResultSchema: ToolSchema<unknown> = {
   parse(value) {
     return isResourcePreviewResult(value)
       ? { ok: true, value }
@@ -193,9 +193,7 @@ export const resourcePreviewArgsSchema: ToolSchema<ResourcePreviewArgs> = {
   describe: `{"type":"object","required":["guid"],"properties":{"guid":{"type":"string"},"size":{"type":"integer","minimum":${RESOURCE_PREVIEW_MIN_SIZE},"maximum":${RESOURCE_PREVIEW_MAX_SIZE},"description":"square power-of-two screenshot edge; defaults to ${RESOURCE_PREVIEW_DEFAULT_SIZE}"}}}`,
 };
 
-export function subjectDescriptor(
-  kind: PreviewSubjectKind,
-): ToolDescriptor<ResourcePreviewArgs, unknown> {
+function subjectDescriptor(kind: PreviewSubjectKind): ToolDescriptor<ResourcePreviewArgs, unknown> {
   return {
     id: `asset.${kind}.preview`,
     title: `Preview ${kind}`,

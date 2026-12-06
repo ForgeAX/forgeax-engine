@@ -2,6 +2,7 @@ import type {
   MaterialAsset,
   MaterialCookProgramContext,
   MaterialCookRasterContext,
+  MaterialLightFunctionDeclaration,
   MaterialParameter,
   MaterialPass,
   MaterialProgramAbi,
@@ -18,6 +19,7 @@ import type {
 import {
   deriveStandardLayerPlan,
   err,
+  isMaterialLightFunctionDeclaration,
   isMaterialProgramAbi,
   isMaterialRootDomain,
   isMaterialStaticSwitches,
@@ -153,6 +155,7 @@ export interface CookedMaterialRecord {
     readonly values: Readonly<Record<string, MaterialValue | null>>;
     readonly domain?: import('@forgeax/engine-types').MaterialRootDomain;
     readonly surface?: MaterialSurfaceDeclaration;
+    readonly lightFunction?: MaterialLightFunctionDeclaration;
     readonly staticSwitches?: MaterialStaticSwitches;
   };
   readonly refs: MaterialCookRefs;
@@ -266,6 +269,7 @@ export function collectMaterialCookRefs(material: Partial<MaterialAsset>): Mater
       ...(material.passes ?? []).map((pass) => pass.program.module),
       ...(material.surface === undefined ? [] : [material.surface.module]),
       ...(material.surface?.deformation === undefined ? [] : [material.surface.deformation.module]),
+      ...(material.lightFunction === undefined ? [] : [material.lightFunction.module]),
     ]),
   };
 }
@@ -493,6 +497,7 @@ function validateResolvedMaterial(
     ['values', isRecord],
     ['domain', (v) => v === undefined || isMaterialRootDomain(v)],
     ['surface', (v) => v === undefined || isMaterialSurfaceDeclaration(v)],
+    ['lightFunction', (v) => v === undefined || isMaterialLightFunctionDeclaration(v)],
     ['staticSwitches', (v) => v === undefined || isMaterialStaticSwitches(v)],
   ];
   for (const [field, predicate] of checks) {
@@ -1046,18 +1051,6 @@ export function rebindMaterialPublicationGeneration(
       identity: { ...record.receipt.identity, cookGeneration: generation },
     },
   });
-}
-
-export function projectCookedMaterialRecord(
-  record: CookedMaterialRecord,
-): Omit<CookedMaterialRecord, 'guid' | 'authored'> {
-  return {
-    resolved: record.resolved,
-    refs: record.refs,
-    programs: record.programs,
-    receipt: record.receipt,
-    schemaVersion: record.schemaVersion,
-  };
 }
 
 /** Canonical context key shared by publication validation and runtime selection. */

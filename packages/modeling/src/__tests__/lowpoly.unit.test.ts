@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import { surfaceSamples } from '../compute/mesh-query';
 import { encodeSnapshot } from '../fxem';
 import { faceNormal, facesVolume } from '../geom';
 import { EDGE_SHARP } from '../mesh';
@@ -8,6 +7,35 @@ import { type Model, model } from '../model';
 import { sel } from '../selectors';
 
 type T3 = [number, number, number];
+
+function surfaceSamples(points: Float64Array, corners: Int32Array): T3[] {
+  const at = (i: number): T3 => [
+    points[i * 3] as number,
+    points[i * 3 + 1] as number,
+    points[i * 3 + 2] as number,
+  ];
+  const out: T3[] = [];
+  const seen = new Set<number>();
+  for (let t = 0; t < corners.length; t += 3) {
+    const ia = corners[t] as number;
+    const ib = corners[t + 1] as number;
+    const ic = corners[t + 2] as number;
+    for (const v of [ia, ib, ic]) {
+      if (!seen.has(v)) {
+        seen.add(v);
+        out.push(at(v));
+      }
+    }
+    const a = at(ia);
+    const b = at(ib);
+    const c = at(ic);
+    out.push([(a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3, (a[2] + b[2] + c[2]) / 3]);
+    out.push([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2]);
+    out.push([(b[0] + c[0]) / 2, (b[1] + c[1]) / 2, (b[2] + c[2]) / 2]);
+    out.push([(c[0] + a[0]) / 2, (c[1] + a[1]) / 2, (c[2] + a[2]) / 2]);
+  }
+  return out;
+}
 
 /**
  * A 1 m hub with six 1.1 x 1.1 x 0.1 m plates flush on its faces, shifted by 5 cm so each
@@ -93,19 +121,10 @@ describe('lowpoly', () => {
     m.box({ size: [1, 1, 1], tag: 'a' });
     m.box({ size: [1, 1, 1], center: [1, 1, 0], tag: 'edge' });
     m.box({ size: [1, 1, 1], center: [6, 0, 0], tag: 'far' });
-    const mesh = m.editMesh;
-    const steel = mesh.nameIndex(mesh.materialNames, 'steel');
-    const paint = mesh.nameIndex(mesh.materialNames, 'paint');
-    const far = mesh.tagIndex('far', false);
-    const edge = mesh.tagIndex('edge', false);
-    let edgeFaces = 0;
-    for (const f of mesh.faces()) {
-      if (mesh.hasTag(f, far)) mesh.fMaterial[f] = steel;
-      if (mesh.hasTag(f, edge)) {
-        mesh.fMaterial[f] = paint;
-        edgeFaces++;
-      }
-    }
+    m.assign(sel.tag('far'), 'steel');
+    m.assign(sel.tag('edge'), 'paint');
+    const steel = m.editMesh.materialNames.indexOf('steel');
+    const edgeFaces = m.count(sel.tag('edge'));
     expect(m.lowpoly(undefined, { targetFaces: 200, union: { voxelSize: 0.1 } }).status).toBe('ok');
     const info = lowpolyInfo(m);
     expect(info).toMatchObject({

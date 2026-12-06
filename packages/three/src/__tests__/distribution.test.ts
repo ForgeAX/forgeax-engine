@@ -44,7 +44,7 @@ it('keeps upstream GPU renderers out of all emitted JavaScript chunks', async ()
   for (const name of maps)
     sources.push(...JSON.parse(await readFile(new URL(name, directory), 'utf8')).sources);
   for (const source of sources)
-    expect(source).not.toMatch(/three\/.*(?:WebGLRenderer|WebGPURenderer|NodeBuilder)\./);
+    expect(source).not.toMatch(/three\/.*(?:WebGLRenderer|WebGPURenderer)\./);
 });
 
 it('keeps the public build compiler outside the player import closure', async () => {
@@ -66,9 +66,6 @@ it('keeps the public build compiler outside the player import closure', async ()
     }
   }
   expect(visited.size).toBeGreaterThan(2);
-  expect(await readFile(new URL('../../dist/build/index.mjs', import.meta.url), 'utf8')).toMatch(
-    /@forgeax\/engine-shader-compiler['"]/,
-  );
 });
 
 it('shares original TSL functions and node constructors through the public subpath', () => {
@@ -113,6 +110,11 @@ it('keeps every focused CPU addon independent of the native renderer and cooked 
     sourceCache.set(module.href, loaded);
     return loaded;
   };
+  const codecAddons = new Set([
+    './addons/loaders/KTX2Loader.js',
+    './addons/loaders/DRACOLoader.js',
+    './addons/libs/meshopt_decoder.module.js',
+  ]);
   for (const [name, target] of Object.entries(entries)) {
     if (!name.startsWith('./addons/')) continue;
     const entry = target as { import: string };
@@ -124,13 +126,12 @@ it('keeps every focused CPU addon independent of the native renderer and cooked 
       visited.add(module.href);
       expect(module.pathname).not.toMatch(/\/(?:materials|physical)\.mjs$/);
       const source = await readCached(module);
-      // KTX2Loader intentionally delegates KTX2 parsing and Basis transcoding to
+      // Codec addons intentionally delegate KTX2/Draco/Meshopt decoding to
       // `@forgeax/engine-codec` while remaining independent of the native renderer,
       // cooked programs, and Node builtins.
-      const forbidden =
-        name === './addons/loaders/KTX2Loader.js'
-          ? /@forgeax\/engine-(?!codec['"])|from\s*['"]node:/
-          : /@forgeax\/engine-|from\s*['"]node:/;
+      const forbidden = codecAddons.has(name)
+        ? /@forgeax\/engine-(?!codec['"])|from\s*['"]node:/
+        : /@forgeax\/engine-|from\s*['"]node:/;
       expect(source, name).not.toMatch(forbidden);
       for (const match of source.matchAll(
         /(?:from\s*|import\s*\(?\s*)(['"])(\.{1,2}\/[^'"]+\.mjs)\1/g,

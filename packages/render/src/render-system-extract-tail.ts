@@ -53,7 +53,6 @@ import {
   createWaterMeshLayoutReceipt,
   waterZoneMeshViewForRenderer,
 } from '@forgeax/engine-water/internal';
-import { materialRasterSourceFacts } from './assembly/material/assembly';
 import { buildCameraFrusta } from './camera-frusta';
 import { setPlanarCaptureDemand } from './capture/planar-material';
 import {
@@ -73,6 +72,7 @@ import {
 } from './components';
 import { CAMERA_VIEW_DEFAULTS, cameraViewExtent } from './components/camera-view';
 import { GpuMeshVertexSource } from './components/gpu-mesh-vertex-source';
+import { readLightFunctionAtlasSettings } from './components/light-function';
 import { validateChannelMask } from './components/lighting-channels';
 import { type StereoEye, stereoEyeCameras, stereoEyeViewport } from './components/stereo-camera';
 import { ProjectedDecalInvalidError } from './decals/component';
@@ -90,14 +90,14 @@ import {
   SpriteInstancesMutuallyExclusiveWithInstancesError,
   SpriteInstancesRequiresSpriteShaderError,
 } from './errors/component-validation';
-import { GpuDrivenPreparationError } from './errors/gpu-driven';
 import {
   createLightResourceUnavailable,
+  MaterialDomainMismatchError,
   MaterialSkinAttrMissingError,
   SkinMaterialMismatchError,
 } from './errors/render';
+import { WaterMeshSourceUnavailableError } from './errors/water-mesh';
 import { createEnvironmentQuery } from './extract/environment-gate';
-import { buildGpuDrivenDraws } from './extract/gpu-driven';
 import { extractWorldEnvironment } from './extract/world-environment';
 import { captureHiddenEntities, NO_HIDDEN_ENTITY_REPORTS } from './features/hidden-entity-reports';
 import { MotionBlurValidationError } from './features/motion-blur/motion-blur-params';
@@ -121,7 +121,7 @@ import {
   resolveMeshMaterialBindings,
 } from './mesh-material-bindings';
 import { morphChannels } from './morph-attributes';
-import { isStandardPbrSkinMaterialShader } from './pbr-pipeline';
+import { isStandardPbrSkinMaterialShader } from './pbr-shader-ids';
 import { expandPointsLinesBounds } from './points-lines/bounds';
 import type { PointsLinesRetainedSnapshot, PointsLinesStyle } from './points-lines/snapshot';
 import { IES_SLICE_CAPACITY } from './prepare/extended-lighting/resources';
@@ -224,7 +224,6 @@ function routeExtractError(
 const SOURCE_EXTRACT_FORWARD_KEYS = [
   'materialContext',
   'materialProgramDemand',
-  'getMaterialShaderArtifact',
   'instanceCollections',
   'environmentGate',
   'cameraSource',
@@ -559,6 +558,7 @@ export function extractFrame(world: World, context: PreparedExtractContext): Ext
     cubeCameras: environment.cubeCameras,
     reflectionProbes: environment.reflectionProbes,
     lights: environment.lights,
+    lightFunctionAtlasSettings: readLightFunctionAtlasSettings(world),
     environment: environment.environment,
     environmentReady: true,
     ...(environment.volumetricFog === undefined
@@ -1173,9 +1173,8 @@ function routeWaterPrepError(
 ): void {
   routeExtractError(
     scope,
-    new GpuDrivenPreparationError('resource-not-ready', {
+    new WaterMeshSourceUnavailableError({
       reason: 'water-mesh-publication-missing',
-      owner: 'geometry',
       expected,
       ...(actual === undefined ? {} : { actual }),
     }),
@@ -1803,18 +1802,14 @@ function extractWaterMeshSources(scope: WorldExtraction, water: WaterSystem | un
       const missing = materialFailure.kind === 'missing';
       routeExtractError(
         scope,
-        new GpuDrivenPreparationError(
-          missing ? 'resource-not-ready' : 'material-resolution-failed',
-          {
-            reason: missing ? 'material-resource-missing' : 'material-resolution-failed',
-            owner: 'material',
-            expected: missing
-              ? 'every WaterMesh draw material resolves as a material asset'
-              : 'the WaterMesh material produces a valid renderer snapshot',
-            actual: materialFailure.key,
-            ...(materialFailure.kind === 'invalid' ? { cause: materialFailure.cause } : {}),
-          },
-        ),
+        new WaterMeshSourceUnavailableError({
+          reason: missing ? 'material-resource-missing' : 'material-resolution-failed',
+          expected: missing
+            ? 'every WaterMesh draw material resolves as a material asset'
+            : 'the WaterMesh material produces a valid renderer snapshot',
+          actual: materialFailure.key,
+          ...(materialFailure.kind === 'invalid' ? { cause: materialFailure.cause } : {}),
+        }),
         'water-mesh-material',
       );
     }
@@ -2429,6 +2424,28 @@ function adoptCachedMaterial(
   return entry;
 }
 
+/** MeshRenderer only consumes surface-domain (or legacy unclassified) materials. */
+function admitMeshRendererMaterialDomain(
+  scope: WorldExtraction,
+  read: MeshRendererRowRead,
+  handle: number,
+  material: MaterialAsset,
+): boolean {
+  if (material.domain === undefined || material.domain === 'surface') return true;
+  routeExtractError(
+    scope,
+    new MaterialDomainMismatchError({
+      entity: read.entity,
+      materialHandle: handle,
+      consumer: 'MeshRenderer',
+      expectedDomains: ['surface'],
+      actualDomain: material.domain,
+    }),
+    'material-domain-mismatch',
+  );
+  return false;
+}
+
 /** Programs and values come from the same accepted runtime material. */
 function resolveFreshMaterial(
   scope: WorldExtraction,
@@ -2458,6 +2475,7 @@ function resolveFreshMaterial(
   }
   const material = resolved.value;
   if (material.kind !== 'material') return { snapshot: defaultMaterialSnapshot(handle) };
+  if (!admitMeshRendererMaterialDomain(scope, read, handle, material)) return undefined;
   let programs: MaterialRasterPrograms;
   try {
     programs = captureMaterialRasterPrograms(
@@ -2569,18 +2587,30 @@ function routeMissingSkinAttributes(
   return true;
 }
 
-/** Skin-bearing entities need a skin program and skin-program meshes need skin attributes. */
-function admitSkinMaterial(
+/** Skin-bearing entities need a skin program on color passes and skin-program meshes need skin attributes. */
+export function admitSkinMaterial(
   scope: WorldExtraction,
   read: MeshRendererRowRead,
   shader: string | undefined,
   selections: readonly MaterialProgramSelection[] | undefined,
 ): boolean {
-  const wantsSkin =
+  const colorSelections = selections?.filter((selection) => selection.pass !== 'shadow-caster');
+  const primarySelections =
+    colorSelections !== undefined && colorSelections.length > 0 ? colorSelections : selections;
+  const primaryUsesSkin =
+    primarySelections !== undefined && primarySelections.length > 0
+      ? primarySelections.every((selection) => materialProgramUsesSkin(selection.abi))
+      : isStandardPbrSkinMaterialShader(shader);
+  const anyUsesSkin =
     selections?.some((selection) => materialProgramUsesSkin(selection.abi)) === true ||
     isStandardPbrSkinMaterialShader(shader);
   const skeleton = read.skinSkeleton;
-  if (read.skinSkeleton !== undefined && skeleton !== undefined && skeleton !== 0 && !wantsSkin) {
+  if (
+    read.skinSkeleton !== undefined &&
+    skeleton !== undefined &&
+    skeleton !== 0 &&
+    !primaryUsesSkin
+  ) {
     routeExtractError(
       scope,
       new SkinMaterialMismatchError(read.entity, shader),
@@ -2588,7 +2618,7 @@ function admitSkinMaterial(
     );
     return false;
   }
-  if (!wantsSkin || read.meshHandle === undefined || read.meshHandle === 0) return true;
+  if (!anyUsesSkin || read.meshHandle === undefined || read.meshHandle === 0) return true;
   const current = runtimeAssets(scope.world.assets).meshDraw(read.meshHandle);
   return !current.ok || !routeMissingSkinAttributes(scope, read.entity, current.value);
 }
@@ -2623,8 +2653,12 @@ function publishRenderable(
         | undefined)
     : readPresentationWorldMatrix(scope.world, read.entity);
   if (worldView === undefined) return;
+  const submeshMaterials = resolveSubmeshMaterials(scope, read, materials);
+  if (submeshMaterials === undefined) {
+    pending.length = 0;
+    return;
+  }
   const transform = scope.poses.capture(worldView);
-  const submeshMaterials = resolveSubmeshMaterials(scope, materials);
   // Without authored ShadowParticipation, a mesh whose every material blends
   // (transparent, additive) casts no shadow, like Three.js castShadow=false.
   if (
@@ -2780,8 +2814,9 @@ function resolveLaneMaterialSnapshot(
  */
 function resolveSubmeshMaterials(
   scope: WorldExtraction,
+  read: MeshRendererRowRead,
   materials: EntityMaterials,
-): MaterialSnapshot[] {
+): MaterialSnapshot[] | undefined {
   const resolved: MaterialSnapshot[] = [materials.primary.snapshot];
   const assets = scope.assets;
   if (assets == null) return resolved;
@@ -2789,9 +2824,24 @@ function resolveSubmeshMaterials(
   const lane = materials.lane;
   for (let index = 1; index < handles.length; index += 1) {
     const handle = handles[index] ?? 0;
-    resolved.push(
-      lane.cache.get(handle)?.snapshot ?? resolveLaneMaterialSnapshot(scope, lane, assets, handle),
-    );
+    const cached = lane.cache.get(handle);
+    if (cached !== undefined) {
+      resolved.push(cached.snapshot);
+      continue;
+    }
+    if (handle !== 0) {
+      const assetRes = runtimeAssets(scope.world.assets).resolveAsset(
+        handle as AssetHandle<'material'>,
+      );
+      if (
+        assetRes.ok &&
+        assetRes.value.kind === 'material' &&
+        !admitMeshRendererMaterialDomain(scope, read, handle, assetRes.value)
+      ) {
+        return undefined;
+      }
+    }
+    resolved.push(resolveLaneMaterialSnapshot(scope, lane, assets, handle));
   }
   return resolved;
 }
@@ -3084,7 +3134,7 @@ function composeRenderable(
     materialOverrides: captureEntityMaterialOverrides(scope, materials),
     materialBindingDiagnostics: materials.bindings.diagnostics,
     entityKey: read.entity,
-    ...renderableAttachments(scope, read, materials, submeshMaterials, geometry, skinBinding),
+    ...renderableAttachments(scope, read, materials, geometry, skinBinding),
   };
 }
 
@@ -3109,7 +3159,6 @@ function renderableAttachments(
   scope: WorldExtraction,
   read: MeshRendererRowRead,
   materials: EntityMaterials,
-  submeshMaterials: readonly MaterialSnapshot[],
   geometry: RenderableGeometry,
   skinBinding: SkinBindingInput | undefined,
 ): Pick<
@@ -3121,7 +3170,6 @@ function renderableAttachments(
   | 'instances'
   | 'spriteInstances'
   | 'pointsLines'
-  | 'gpuDrivenDraws'
   | 'waterOwner'
 > {
   const pointsLines = pointsLinesSnapshotOf(read, materials, geometry);
@@ -3167,17 +3215,6 @@ function renderableAttachments(
       ? { spriteInstances: geometry.spriteInstances }
       : {}),
     ...(pointsLines !== undefined ? { pointsLines } : {}),
-    ...gpuDrivenRenderableFields(
-      scope,
-      pointsLines !== undefined ||
-        read.layout?.cloth === true ||
-        read.layout?.flesh === true ||
-        read.layout?.gpuVertex === true,
-      materials,
-      submeshMaterials,
-      geometry,
-      skinBinding,
-    ),
   };
 }
 
@@ -3201,55 +3238,6 @@ function pointsLinesSnapshotOf(
     viewport: { width: 0, height: 0, dpr: 1 },
     projection: identityProjection(),
   };
-}
-
-function gpuDrivenRenderableFields(
-  scope: WorldExtraction,
-  usesDirectGeometry: boolean,
-  materials: EntityMaterials,
-  submeshMaterials: readonly MaterialSnapshot[],
-  geometry: RenderableGeometry,
-  skinBinding: SkinBindingInput | undefined,
-): Pick<RenderableSnapshot, 'gpuDrivenDraws'> | undefined {
-  // Dynamic vertex streams are bound by their direct draw owner.
-  if (usesDirectGeometry) return undefined;
-  const { lods } = geometry;
-  const getMaterialShaderArtifact = scope.context.getMaterialShaderArtifact;
-  const gpuDrivenDraws = buildGpuDrivenDraws({
-    mesh: materials.bindings.mesh,
-    materials: submeshMaterials,
-    fallbackMaterial: materials.primary.snapshot,
-    deformation: skinBinding === undefined ? 'rigid' : 'skin',
-    ...(getMaterialShaderArtifact === undefined
-      ? {}
-      : {
-          getMaterialShaderArtifact: (id, request) =>
-            scope.assets?.shaderRegistry.isSourceBackedMaterialArtifact(id) === true
-              ? materialRasterSourceFacts(scope.assets.shaderRegistry, id, request)
-              : getMaterialShaderArtifact(id, request),
-        }),
-    ...(lods === undefined
-      ? {}
-      : {
-          lodMeshes: lods.map((lod) => {
-            const handle =
-              typeof lod.mesh === 'number'
-                ? lod.mesh
-                : worldRenderResources(scope.world).handleForGuid(AssetGuid.format(lod.mesh));
-            if (handle === undefined) return undefined;
-            const lower = runtimeAssets(scope.world.assets).meshDraw(handle);
-            return lower.ok ? lower.value : undefined;
-          }),
-        }),
-  });
-  for (const draw of gpuDrivenDraws) {
-    if (draw.preparationError === undefined) continue;
-    scope.worldInternal._routeError(draw.preparationError, {
-      severity: Severity.Error,
-      systemName: `RenderSystem.extract (gpu-driven-preparation:${draw.preparationError.code})`,
-    });
-  }
-  return gpuDrivenDraws.length > 0 ? { gpuDrivenDraws } : undefined;
 }
 
 function filterShadowCasterDispatch(pending: DispatchEntry[], keepShadow: boolean): void {

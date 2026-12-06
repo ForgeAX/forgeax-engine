@@ -104,13 +104,7 @@ export function captureMeshPipelinePreparation(input: {
     };
     for (const material of row.materials)
       for (const key of publicationMaterialProgramKeys(material.snapshot)) captureProgram(key);
-    const {
-      entityKey: _entityKey,
-      transform,
-      gpuDrivenDraws: _gpuDraws,
-      materialOverrides: _overrides,
-      ...snapshot
-    } = row;
+    const { entityKey: _entityKey, transform, materialOverrides: _overrides, ...snapshot } = row;
     const materials: MeshPipelinePreparation['materials'][number][] = [];
     const ids = new Map<RenderableSnapshot['material'], number>();
     const materialId = (resource: RenderableSnapshot['material']) => {

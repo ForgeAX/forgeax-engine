@@ -37,7 +37,6 @@ export {
   materialProgramContextForPass,
   materialProgramContextKey,
   materialRasterSourceSelection,
-  projectCookedMaterialRecord,
   rebindMaterialPublicationGeneration,
   type SourceCookedMaterialRecord,
   serializeCookedMaterialRecord,

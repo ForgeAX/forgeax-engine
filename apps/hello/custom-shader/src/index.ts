@@ -9,17 +9,14 @@ import { World } from '@forgeax/engine-ecs';
 import { Name, Transform } from '@forgeax/engine-scene';
 
 import { Camera, DirectionalLight, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
-import type { RendererLegacyHostAdapter } from '@forgeax/engine-render/internal/construct-renderer';
 import { perspective } from '@forgeax/engine-render';
-import { EngineEnvironmentError } from '@forgeax/engine-runtime';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer, EngineEnvironmentError } from '@forgeax/engine-runtime';
 
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { toMaterialAsset, type GltfMaterialIr } from '@forgeax/engine-gltf';
 import {
   createMaterialLoader,
   installMaterialReadyShaders,
-  MaterialGenerationCache,
   type MaterialReady,
 } from '@forgeax/engine-assets-runtime';
 import { readbackTexturePixels } from '@forgeax/engine-rhi-debug';
@@ -28,12 +25,14 @@ import { decodeMaterialProgramWire, type RuntimePackEnvelope } from '@forgeax/en
 import type {
   AssetHandle,
   MaterialAsset,
+  MaterialErrorFor,
   MaterialGenerationVector,
   MaterialTextureValue,
   MaterialValue,
+  Result,
   TextureAsset,
 } from '@forgeax/engine-types';
-import { err, ok } from '@forgeax/engine-types';
+import { createMaterialError, err, ok } from '@forgeax/engine-types';
 
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 
@@ -244,13 +243,15 @@ bootstrap(canvas).catch((err: unknown) => {
 });
 
 async function bootstrap(target: HTMLCanvasElement): Promise<void> {
-  const constructed = await constructRuntimeRendererHost(target, {}, {
-    ...forgeaxBundlerAdapter(),
-    importTransport: createRuntimeAssetImportTransport(runtimeBinding),
+  const constructed = await createKernelCompatRenderer(target, {
+    bundler: {
+      ...forgeaxBundlerAdapter(),
+      importTransport: createRuntimeAssetImportTransport(runtimeBinding),
+    },
   });
   if (!constructed.ok) throw constructed.error;
   const { renderer, debugDrawHost, assets } = constructed.value;
-  const legacyDebugDrawHost = debugDrawHost as unknown as RendererLegacyHostAdapter;
+  const legacyDebugDrawHost = debugDrawHost;
   const rendererErrorCodes: string[] = [];
   const drawErrorCodes: string[] = [];
   let frameObservationCount = 0;
@@ -263,7 +264,18 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
   const baseColorTextureHandle = (await assets.load(BASE_COLOR_TEXTURE_GUID, 'texture')).unwrap();
   const normalTextureHandle = (await assets.load(NORMAL_TEXTURE_GUID, 'texture')).unwrap();
   const baseColorTexturePayload = assets.read(baseColorTextureHandle).unwrap();
-  const materialCache = new MaterialGenerationCache();
+  const dependencyGenerations = new Map<string, number>();
+  const materialGenerationErrors = new Map<string, MaterialErrorFor<'material-specialization-stale-generation'>>();
+  const bumpMaterialDependency = (dep: string) =>
+    dependencyGenerations.set(dep, (dependencyGenerations.get(dep) ?? 0) + 1);
+  const snapshotGenerationVector = (): MaterialGenerationVector =>
+    Object.freeze({
+      dependencies: Object.freeze(
+        Object.fromEntries(
+          MATERIAL_GENERATION_DEPENDENCIES.map((dep) => [dep, dependencyGenerations.get(dep) ?? 0]),
+        ),
+      ),
+    });
   let packRead = 0;
   let lastMaterialGeneration: MaterialGenerationVector | undefined;
   let catalogPack: { digest: string; body: Promise<RuntimePackEnvelope> } | undefined;
@@ -339,19 +351,42 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
     const projection = installMaterialReadyShaders(assets.shaderRegistry, loaded, assets.materialArtifactRegistry);
     return { record: loaded.record, projection };
   };
-  const loadCachedMaterial = (guid: string, destabilize = false) =>
-    materialCache.resolve(guid, guid, () =>
-      materialCache.loadWithGeneration(
-        guid,
-        MATERIAL_GENERATION_DEPENDENCIES,
-        async (generation) => {
-          lastMaterialGeneration = generation;
-          const loaded = await loadCookedMaterial(guid);
-          if (destabilize) materialCache.bump(MATERIAL_GENERATION_DEPENDENCIES[0]);
-          return { generation, value: loaded };
-        },
-      ),
-    );
+  const loadCachedMaterial = async (
+    guid: string,
+    destabilize = false,
+  ): Promise<Result<MaterialPublication, MaterialErrorFor<'material-specialization-stale-generation'>>> => {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const observed = snapshotGenerationVector();
+      lastMaterialGeneration = observed;
+      const loaded = await loadCookedMaterial(guid);
+      if (destabilize) bumpMaterialDependency(MATERIAL_GENERATION_DEPENDENCIES[0]);
+      const current = snapshotGenerationVector();
+      const unchanged = MATERIAL_GENERATION_DEPENDENCIES.every(
+        (dep) => observed.dependencies[dep] === current.dependencies[dep],
+      );
+      if (unchanged) {
+        materialGenerationErrors.delete(guid);
+        return ok(loaded);
+      }
+      if (attempt === 1) {
+        const error = Object.freeze(
+          createMaterialError(
+            'material-specialization-stale-generation',
+            Object.freeze({
+              code: 'material-specialization-stale-generation' as const,
+              material: guid,
+              dependencies: Object.freeze([...MATERIAL_GENERATION_DEPENDENCIES]),
+              observed,
+              current,
+            }),
+          ),
+        );
+        materialGenerationErrors.set(guid, error);
+        return err(error);
+      }
+    }
+    throw new Error('[custom-shader] unreachable generation retry state');
+  };
   const [rootResult, derivedResult] = await Promise.all([
     loadCachedMaterial(ACTIVE_ROOT_MATERIAL_GUID),
     loadCachedMaterial(ACTIVE_DERIVED_MATERIAL_GUID),
@@ -631,7 +666,7 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
 
   const runStaleGenerationProbe = async (): Promise<unknown> => {
     if (staleEvidence !== undefined) return staleEvidence;
-    materialCache.bump(MATERIAL_GENERATION_DEPENDENCIES[1]);
+    bumpMaterialDependency(MATERIAL_GENERATION_DEPENDENCIES[1]);
     const stale = await loadCachedMaterial(DERIVED_MATERIAL_GUID, true);
     staleEvidence = stale.ok
       ? {
@@ -644,7 +679,7 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
           status: 'stale',
           published: false,
           error: { code: stale.error.code, detail: stale.error.detail },
-          diagnostic: materialCache.generationError(DERIVED_MATERIAL_GUID)?.detail,
+          diagnostic: materialGenerationErrors.get(DERIVED_MATERIAL_GUID)?.detail,
           staleArtifactDigest: derivedReady.record.artifactDigest,
           siblingArtifactDigest: rootReady.record.artifactDigest,
           currentMaterialHandle: currentDerivedHandle,
@@ -656,7 +691,7 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
 
   const publishRecookedMaterial = async (): Promise<unknown> => {
     if (freshEvidence !== undefined) return freshEvidence;
-    materialCache.bump(MATERIAL_GENERATION_DEPENDENCIES[1]);
+    bumpMaterialDependency(MATERIAL_GENERATION_DEPENDENCIES[1]);
     const fresh = await loadCachedMaterial(DERIVED_MATERIAL_GUID);
     if (!fresh.ok) {
       freshEvidence = {
@@ -699,7 +734,7 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
       artifactDigest: fresh.value.record.artifactDigest,
       inputDigest: fresh.value.record.receipt.identity.cookIdentity,
       generation: lastMaterialGeneration,
-      diagnostic: materialCache.generationError(DERIVED_MATERIAL_GUID),
+      diagnostic: materialGenerationErrors.get(DERIVED_MATERIAL_GUID),
       oldArtifactDigest: derivedReady.record.artifactDigest,
       siblingArtifactDigest: rootReady.record.artifactDigest,
       currentMaterialHandle: currentDerivedHandle,
@@ -767,8 +802,16 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
         void legacyDebugDrawHost
           .observeCurrentFrame({
             semantic: 'linear-hdr',
-            readback: async (lease) => {
+            readback: async (lease: {
+              readonly descriptor: {
+                readonly texture: Parameters<typeof readbackTexturePixels>[1];
+                readonly size: { readonly width: number; readonly height: number };
+              };
+            }) => {
               try {
+                if (debugDrawHost.device === undefined) {
+                  return err(new Error('RHI device unavailable'));
+                }
                 return ok(
                   await readbackTexturePixels(
                     debugDrawHost.device,

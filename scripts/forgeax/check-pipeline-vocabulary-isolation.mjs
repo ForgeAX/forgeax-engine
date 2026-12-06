@@ -52,7 +52,6 @@ const BANLIST_PACKAGES = [
   'packages/types',
   'packages/ecs',
   'packages/rhi',
-  'packages/render-graph',
   'packages/shader',
   'packages/console',
   'packages/pack',

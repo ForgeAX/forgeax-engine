@@ -18,10 +18,7 @@
 // the smoke feeds viewport coordinates straight in.
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 
-import { dirname, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
-import { readShaderManifestText } from '../../../../scripts/lib/shader-manifest.mjs';
 
 const SMOKE_DURATION_MS = Number.parseInt(process.env.SMOKE_DURATION_MS ?? '5000', 10);
 const SMOKE_MIN_FRAMES = Number.parseInt(process.env.SMOKE_MIN_FRAMES ?? '60', 10);
@@ -116,7 +113,7 @@ const mockCanvas = {
 // --- 3. Drive engine ECS path ---
 
   const { World } = await import('@forgeax/engine-ecs');
-  const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+  const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
   const { createBoxGeometry } = await import('@forgeax/engine-geometry');
   const { pick } = await import('@forgeax/engine-picking');
 const { Materials } = await import('@forgeax/engine-render');
@@ -129,17 +126,10 @@ const { Materials } = await import('@forgeax/engine-render');
   } = await import('@forgeax/engine-render');
   const { propagateTransforms, Transform } = await import('@forgeax/engine-scene');
 
-const here = dirname(fileURLToPath(import.meta.url));
-const MANIFEST_PATH = resolve(here, '..', 'dist', 'shaders', 'manifest.json');
-const MANIFEST_URL = URL.createObjectURL(
-  new Blob([readShaderManifestText(MANIFEST_PATH)], { type: 'application/json' }),
-);
-process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
-
 let renderer;
 let assets;
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+  const constructed = await createKernelCompatRenderer(mockCanvas);
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;

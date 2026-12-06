@@ -2577,6 +2577,32 @@ const PHASE1_RUST_OPS: readonly Case[] = [
       radius: 0.05,
     });
   }),
+  c('surface: bilinear NURBS patch', 'rust', (m) => {
+    m.surface({
+      patches: [
+        {
+          name: 'patch',
+          surface: {
+            degreeU: 1,
+            degreeV: 1,
+            points: [
+              [
+                [0, 0, 0],
+                [0, 1, 0],
+              ],
+              [
+                [1, 0, 0],
+                [1, 1, 0],
+              ],
+            ],
+            knotsU: [0, 0, 1, 1],
+            knotsV: [0, 0, 1, 1],
+          },
+        },
+      ],
+      chord: 0.05,
+    });
+  }),
 ];
 
 const GROUPS: readonly (readonly [string, readonly Case[]])[] = [
@@ -2627,6 +2653,7 @@ const PARITY_HELD_ELSEWHERE: ReadonlySet<string> = new Set([
   'disconnect',
   'dissolve',
   'duplicate',
+  'extrudeContour',
   'extrudePolygon',
   'fromShape',
   'hole',

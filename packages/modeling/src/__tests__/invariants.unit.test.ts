@@ -18,7 +18,8 @@ describe('debugValidate', () => {
     expect(invariantChecksEnabled()).toBe(true);
     const m = model();
     m.box({ size: [1, 1, 1] });
-    m.editMesh.hNext[0] = m.editMesh.hNext[0] === 2 ? 4 : 2;
+    const v = m.store.views();
+    v.hNext[0] = v.hNext[0] === 2 ? 4 : 2;
     expect(() => m.translate(sel.all(), [1, 0, 0])).toThrow(InvariantError);
   });
 
@@ -87,7 +88,7 @@ describe('debugValidate', () => {
       inner.extrude(sel.tag('none'), { distance: 1, region: 'merged' });
     });
     const f = m.editMesh.faces()[0] as number;
-    m.editMesh.fGen[f] = 0x80000000;
+    m.store.views().fGen[f] = 0x80000000;
     expect(() => m.translate(sel.all(), [1, 0, 0])).toThrow(InvariantError);
   });
 

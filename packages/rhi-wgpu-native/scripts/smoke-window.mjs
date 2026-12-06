@@ -4,22 +4,17 @@
 // part of the default SDK build, and performs no readback-to-canvas presentation.
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
 import { createNativeWindow, installNavigatorGpu, nativeWgpuVersion } from '../dist/index.mjs';
-import { readShaderManifestText } from '../../../scripts/lib/shader-manifest.mjs';
 import { drawReadyFrame } from '../../../scripts/test/ready-render-frame.mjs';
 import { nativeTriangleDraws, nativeTrianglePixels } from './native-window-pixels.mjs';
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const output = resolve(process.env.NATIVE_WINDOW_EVIDENCE ?? 'artifacts/native-window');
 await mkdir(output, { recursive: true });
-const manifestPath = resolve(root, 'apps/hello/triangle/dist/shaders/manifest.json');
-const shaderManifestUrl = `data:application/json,${encodeURIComponent(readShaderManifestText(manifestPath))}`;
 const window = createNativeWindow({ title: 'ForgeAX native TypeScript World', width: 640, height: 360 }).unwrap();
 installNavigatorGpu(window.gpu).unwrap();
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { World } = await import('@forgeax/engine-ecs');
 const { Camera, MeshFilter, MeshRenderer, perspective } = await import('@forgeax/engine-render');
 const { propagateTransforms, Transform } = await import('@forgeax/engine-scene');
@@ -43,12 +38,12 @@ const checkpoint = async (name, frameId) => {
   if (hold > 0) await delay(hold);
 };
 try {
-  const constructed = await constructRuntimeRendererHost(window.canvas, {
+  const constructed = await createKernelCompatRenderer(window.canvas, {
     rhi: recording?.backend.rhi ?? window.rhi,
     ...(recording ? { rhiInstrumentation: {
       resolveSurfaceDevice: (device) => recording.backend.unwrapDeviceForSurface(device),
     } } : {}),
-  }, { shaderManifestUrl });
+  });
   if (!constructed.ok) throw constructed.error;
   const host = constructed.value;
   renderer = host.renderer;

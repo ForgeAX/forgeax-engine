@@ -22,7 +22,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { page } from 'vitest/browser';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { pickDisplay } from '../../../picking/src/display-picking';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { testAssets } from './helpers/runtime-assets';
 
 const WIDTH = 128;
@@ -530,11 +530,9 @@ describe('barrel distortion real output in Browser WebGPU', () => {
     canvas.style.height = `${HEIGHT}px`;
     document.body.append(canvas);
     const host = await runBarrelBrowserStage('construct-baseline-host', () =>
-      constructRuntimeRendererHost(
-        activeCanvas(),
-        {},
-        { shaderManifestUrl: '/shaders/manifest.json' },
-      ),
+      createKernelCompatRenderer(activeCanvas(), {
+        bundler: { shaderManifestUrl: '/shaders/manifest.json' },
+      }),
     );
     expect(host.ok).toBe(true);
     if (!host.ok) throw host.error;
@@ -647,11 +645,9 @@ describe('barrel distortion real output in Browser WebGPU', () => {
     canvas.style.height = `${HEIGHT}px`;
     document.body.append(canvas);
     const host = await runBarrelBrowserStage('construct-observation-host', () =>
-      constructRuntimeRendererHost(
-        activeCanvas(),
-        {},
-        { shaderManifestUrl: '/shaders/manifest.json' },
-      ),
+      createKernelCompatRenderer(activeCanvas(), {
+        bundler: { shaderManifestUrl: '/shaders/manifest.json' },
+      }),
     );
     expect(host.ok).toBe(true);
     if (!host.ok) throw host.error;
@@ -781,11 +777,9 @@ describe('barrel distortion real output in Browser WebGPU', () => {
     canvas.style.height = `${HEIGHT}px`;
     document.body.append(canvas);
     const host = await runBarrelBrowserStage('construct-fxaa-edge-host', () =>
-      constructRuntimeRendererHost(
-        activeCanvas(),
-        {},
-        { shaderManifestUrl: '/shaders/manifest.json' },
-      ),
+      createKernelCompatRenderer(activeCanvas(), {
+        bundler: { shaderManifestUrl: '/shaders/manifest.json' },
+      }),
     );
     expect(host.ok).toBe(true);
     if (!host.ok) throw host.error;
@@ -901,11 +895,9 @@ describe('barrel distortion real output in Browser WebGPU', () => {
     canvas.style.height = `${HEIGHT}px`;
     document.body.append(canvas);
     const host = await runBarrelBrowserStage('construct-volume-composition', () =>
-      constructRuntimeRendererHost(
-        activeCanvas(),
-        {},
-        { shaderManifestUrl: '/shaders/manifest.json' },
-      ),
+      createKernelCompatRenderer(activeCanvas(), {
+        bundler: { shaderManifestUrl: '/shaders/manifest.json' },
+      }),
     );
     if (!host.ok) throw host.error;
     renderer = host.value.renderer;
@@ -1016,11 +1008,9 @@ describe('barrel distortion real output in Browser WebGPU', () => {
     canvas.style.height = `${HEIGHT * 2}px`;
     document.body.append(canvas);
     const host = await runBarrelBrowserStage('construct-picking-host', () =>
-      constructRuntimeRendererHost(
-        activeCanvas(),
-        {},
-        { shaderManifestUrl: '/shaders/manifest.json' },
-      ),
+      createKernelCompatRenderer(activeCanvas(), {
+        bundler: { shaderManifestUrl: '/shaders/manifest.json' },
+      }),
     );
     expect(host.ok).toBe(true);
     if (!host.ok) throw host.error;

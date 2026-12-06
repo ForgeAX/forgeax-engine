@@ -1,14 +1,20 @@
 // Complete public RenderKernel V1 contract backed by the unified Rust `kernel-core` state machine.
 
 import type {
+  BindGroup as RhiBindGroup,
+  Buffer as RhiBuffer,
   RhiCaps,
   RhiDevice,
   RhiError,
+  ExternalTexture as RhiExternalTexture,
   ShaderModule,
   Texture,
   TextureView,
 } from '@forgeax/engine-rhi';
 import type { FrameRecorder } from './command-stream.js';
+
+/** Required sampled-texture limit for the extended lighting scene layout. */
+export const EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES = 28;
 
 export type KernelCreateShaderModuleImmediate = (
   device: RhiDevice,
@@ -22,6 +28,7 @@ import type {
 } from './dynamic-texture.js';
 import type { KernelError, Result } from './errors.js';
 import type {
+  BindingSetId,
   BufferId,
   CullId,
   DynamicTextureId,
@@ -71,6 +78,10 @@ export interface KernelTextureDesc {
   readonly mipLevelCount?: number;
   readonly arrayLayerCount?: number;
   readonly sampleCount?: 1 | 4;
+  /** Texture dimensionality (defaults to `'2d'`; `'3d'` uses `arrayLayerCount` as depth slices). */
+  readonly dimension?: '2d' | '3d';
+  /** Cube sampling on the RHI compatibility profile requires a cube binding view. */
+  readonly textureBindingViewDimension?: 'cube';
   readonly label?: string;
 }
 
@@ -107,6 +118,13 @@ export interface KernelColorTargetDesc {
   readonly writeMask?: number;
 }
 
+export interface KernelStencilFaceState {
+  readonly compare?: GPUCompareFunction;
+  readonly failOp?: GPUStencilOperation;
+  readonly depthFailOp?: GPUStencilOperation;
+  readonly passOp?: GPUStencilOperation;
+}
+
 export interface KernelDepthStencilDesc {
   readonly format: GPUTextureFormat;
   readonly depthWriteEnabled?: boolean;
@@ -114,7 +132,58 @@ export interface KernelDepthStencilDesc {
   readonly depthBias?: number;
   readonly depthBiasSlopeScale?: number;
   readonly depthBiasClamp?: number;
+  readonly stencilFront?: KernelStencilFaceState;
+  readonly stencilBack?: KernelStencilFaceState;
+  readonly stencilReadMask?: number;
+  readonly stencilWriteMask?: number;
 }
+
+export interface KernelCustomMaterialLayoutEntry {
+  readonly binding: number;
+  readonly visibility: 'vertex' | 'fragment' | 'vertex-fragment';
+  readonly kind:
+    | 'uniform-buffer'
+    | 'read-only-storage-buffer'
+    | 'texture-2d'
+    | 'texture-3d'
+    | 'texture-cube'
+    | 'texture-2d-array'
+    | 'texture-depth-2d'
+    | 'texture-external'
+    | 'sampler-filtering'
+    | 'sampler-non-filtering'
+    | 'sampler-comparison';
+}
+
+export type KernelExternalTextureBindingResource =
+  | { readonly kind: 'externalTexture'; readonly value: RhiExternalTexture }
+  | { readonly kind: 'textureView'; readonly value: TextureView };
+
+export type KernelCustomMaterialBinding =
+  | {
+      readonly binding: number;
+      readonly kind: 'texture';
+      readonly textureId?: TextureId | undefined;
+      readonly cubeView?: boolean | undefined;
+    }
+  | {
+      readonly binding: number;
+      readonly kind: 'external-texture';
+      /** Per-frame resolver returning a zero-copy RHI `ExternalTexture` or a fallback 2D `TextureView`. */
+      readonly resolve?: (() => KernelExternalTextureBindingResource | undefined) | undefined;
+    }
+  | {
+      readonly binding: number;
+      readonly kind: 'sampler';
+      readonly samplerId?: SamplerId | undefined;
+    }
+  | {
+      readonly binding: number;
+      readonly kind: 'buffer';
+      readonly bufferId?: BufferId | undefined;
+      readonly offset?: number | undefined;
+      readonly size?: number | undefined;
+    };
 
 export interface KernelShaderProgramDesc {
   readonly code: string;
@@ -122,6 +191,12 @@ export interface KernelShaderProgramDesc {
   readonly fragmentEntryPoint?: string;
   readonly computeEntryPoint?: string;
   readonly layoutFamilyId: number;
+  /**
+   * Optional extra `@group(1)` bindings (`binding >= 1`) for `LAYOUT_FAMILY_SCENE_4BGL` shaders.
+   * `@group(1) @binding(0)` remains the per-material uniform buffer; `@group(0/2/3)` stay shared
+   * with standard 4-BGL pipelines.
+   */
+  readonly customMaterialLayout?: readonly KernelCustomMaterialLayoutEntry[];
   readonly vertexBufferLayouts?: readonly GPUVertexBufferLayout[];
   readonly colorFormats?: readonly GPUTextureFormat[];
   /** Per-target MRT color state descriptors (overrides `colorFormats` when present). */
@@ -164,6 +239,8 @@ export interface KernelMaterialDesc {
   readonly occlusionTextureId?: TextureId;
   readonly samplerId?: SamplerId;
   readonly dynamicTextureIds?: readonly DynamicTextureId[];
+  /** Custom `@group(1)` bindings matching the shader's `customMaterialLayout` (`binding >= 1`). */
+  readonly customBindings?: readonly KernelCustomMaterialBinding[];
   readonly label?: string;
 }
 
@@ -224,6 +301,15 @@ export interface KernelOwnedAssetApi {
     indexBytes?: Uint8Array,
   ): Result<MeshId, KernelError>;
   updateMeshVertices?(id: MeshId, vertexBytes: Uint8Array): Result<void, KernelError>;
+  updateMeshIndices?(
+    id: MeshId,
+    indexBytes: Uint8Array,
+    byteOffset?: number,
+  ): Result<void, KernelError>;
+  updateMeshSubmeshes?(
+    id: MeshId,
+    submeshes: readonly KernelSubmeshDesc[],
+  ): Result<void, KernelError>;
   destroyMesh(id: MeshId): Result<void, KernelError>;
 
   createTexture(desc: KernelTextureDesc, initialBytes?: Uint8Array): Result<TextureId, KernelError>;
@@ -261,6 +347,7 @@ export interface KernelOwnedAssetApi {
 }
 
 export interface KernelAssetApi extends KernelOwnedAssetApi {
+  readonly sceneLightFunctions?: KernelSceneLightFunctions;
   updateMaterialParams?(id: MaterialId, paramBytes: Uint8Array): Result<void, KernelError>;
 
   /** Uploads GPU skeletal joint palette matrices (64B mat4 per slot) for skinned 4-BGL meshes. */
@@ -271,6 +358,7 @@ export interface KernelAssetApi extends KernelOwnedAssetApi {
     view: TextureView,
     width: number,
     height: number,
+    format?: GPUTextureFormat,
   ): SurfaceId;
   /** Replaces the backing texture/view of an existing external surface handle in-place (zero growth). */
   updateExternalSurface?(
@@ -279,8 +367,57 @@ export interface KernelAssetApi extends KernelOwnedAssetApi {
     view: TextureView,
     width: number,
     height: number,
+    format?: GPUTextureFormat,
   ): void;
+  /** Registers a caller-owned or borrowed RHI texture/view without taking GPU destruction ownership. */
+  registerBorrowedTexture?(
+    texture: Texture,
+    view: TextureView,
+    width: number,
+    height: number,
+    format?: GPUTextureFormat,
+  ): TextureId;
+  /** Updates a borrowed texture's backing RHI texture/view in place and invalidates referencing bind groups. */
+  updateBorrowedTexture?(
+    id: TextureId,
+    texture: Texture,
+    view: TextureView,
+    width: number,
+    height: number,
+    format?: GPUTextureFormat,
+  ): void;
+  /** Removes a borrowed texture handle without destroying its underlying GPU texture. */
+  unregisterBorrowedTexture?(id: TextureId): void;
   registerExternalPipeline(pipeline: import('@forgeax/engine-rhi').RenderPipeline): PipelineId;
+}
+
+export interface KernelLightFunctionAtlasBindings {
+  readonly atlasView: TextureView;
+  readonly infoBuffer: RhiBuffer;
+  readonly infoBufferByteSize: number;
+}
+
+export interface KernelLightModifierBindings {
+  readonly iesView: TextureView | undefined;
+  readonly cookieView: TextureView | undefined;
+  readonly sampler: import('@forgeax/engine-rhi').Sampler;
+  readonly infoBuffer: RhiBuffer;
+  readonly infoBufferByteSize: number;
+}
+
+/** Light-function resources borrowed by the RHI-backed scene for the current view. */
+export interface KernelSceneLightFunctions {
+  readonly device: RhiDevice;
+  readonly createShaderModule: KernelCreateShaderModuleImmediate;
+  setProjectionSource(wgsl: string): void;
+  setBindings(bindings: KernelLightFunctionAtlasBindings | undefined): void;
+  setModifiers(bindings: KernelLightModifierBindings | undefined): void;
+  bindGroupForFrame(id: BindingSetId, group: RhiBindGroup): void;
+  textureView(
+    id: TextureId,
+    dimension?: boolean | '2d' | '2d-array' | '3d' | 'cube',
+  ): TextureView | undefined;
+  flush(): void;
 }
 
 export interface KernelDirectCustomDrawTexture {
@@ -336,6 +473,8 @@ export interface RenderKernelExecutionTarget {
   readonly assets?: Partial<KernelAssetApi>;
   /** Whether this backend supports the fixed 4-BGL storage-buffer scene layout (`LAYOUT_FAMILY_SCENE_4BGL`). */
   readonly supportsScene4Bgl?: boolean | (() => boolean);
+  /** Physical extent of a backend-owned window, independent of the scene render extent. */
+  getWindowPhysicalSize?(): Result<readonly [number, number], KernelError>;
   beginSceneDelta?(minBytes?: number): SceneDeltaWriter;
   commitSceneDelta?(writer: SceneDeltaWriter): Result<number, KernelError>;
   beginFrame(

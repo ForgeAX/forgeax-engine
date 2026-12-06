@@ -214,7 +214,6 @@ test('nightly Dawn covers original GI cases once across the existing native and 
   for (const [id, originalLane, nightlyLane] of [
     ['gi-4', 3, 4],
     ['gi-6', 2, 4],
-    ['three-surface-expression', 2, 4],
     ['screen-probe', 3, 1],
   ]) {
     for (const [env, lane] of [

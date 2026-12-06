@@ -5,8 +5,10 @@ import {
   KERNEL_CORNER_CHANNELS,
   type KernelError,
   type RustEditMesh,
+  rustMeshDecodeFxem,
 } from '@forgeax/modeling-kernel';
 import { type ModelingError, type ModelingErrorCode, modelingError } from './errors';
+import { encodeDenseSnapshotWithMaps } from './fxem';
 import { debugValidate, InvariantError, invariantChecksEnabled } from './invariants';
 import { type CornerChannelName, EditMesh, NONE, takeMeshState } from './mesh';
 import {
@@ -152,6 +154,10 @@ export class RustEditMeshStore implements EditMeshStore {
     // Channels allocate lazily on first setCorner in Rust EditMesh.
   }
 
+  deleteChannel(name: CornerChannelName): void {
+    this.rustMesh.deleteChannel(name);
+  }
+
   setCorner(name: CornerChannelName, h: number, value: ArrayLike<number>): void {
     this.rustMesh.setCorner(name, h, value);
   }
@@ -202,12 +208,7 @@ export class RustEditMeshStore implements EditMeshStore {
   }
 
   /** Register names already interned in Rust `EditMesh` so JS mirror tables stay 1:1. */
-  registerRustNames(names: {
-    readonly tags?: readonly string[];
-    readonly labels?: readonly string[];
-    readonly roles?: readonly string[];
-    readonly materials?: readonly string[];
-  }): void {
+  registerRustNames(names: RustNameTableSnapshot): void {
     if (names.tags !== undefined) {
       for (const name of names.tags) this.internTag(name, true);
     }
@@ -219,6 +220,25 @@ export class RustEditMeshStore implements EditMeshStore {
     }
     if (names.materials !== undefined) {
       for (const name of names.materials) this.internMaterial(name);
+    }
+  }
+
+  /**
+   * Synchronize JS name-table mirrors directly from Rust's canonical name tables without
+   * issuing per-name FFI calls. Used after handle-returning or in-place Rust ops.
+   */
+  syncNamesFromRust(names: RustNameTableSnapshot): void {
+    if (names.tags !== undefined) {
+      replaceNameTable(this.tagNames, this.tagIndexMap, names.tags, undefined);
+    }
+    if (names.labels !== undefined) {
+      replaceNameTable(this.labelNames, this.labelIndexMap, names.labels, '');
+    }
+    if (names.roles !== undefined) {
+      replaceNameTable(this.roleNames, this.roleIndexMap, names.roles, '');
+    }
+    if (names.materials !== undefined) {
+      replaceNameTable(this.materialNames, this.materialIndexMap, names.materials, 'Default');
     }
   }
 
@@ -286,6 +306,73 @@ export class RustEditMeshStore implements EditMeshStore {
   }
 }
 
+export interface RustNameTableSnapshot {
+  readonly tags?: readonly string[];
+  readonly labels?: readonly string[];
+  readonly roles?: readonly string[];
+  readonly materials?: readonly string[];
+}
+
+function replaceNameTable(
+  target: string[],
+  indexMap: Map<string, number>,
+  incoming: readonly string[],
+  defaultZero: string | undefined,
+): void {
+  target.length = 0;
+  indexMap.clear();
+  if (incoming.length === 0 && defaultZero !== undefined) {
+    target.push(defaultZero);
+    indexMap.set(defaultZero, 0);
+    return;
+  }
+  for (let i = 0; i < incoming.length; i++) {
+    const name = incoming[i] ?? '';
+    target.push(name);
+    if (!indexMap.has(name)) indexMap.set(name, i);
+  }
+}
+
+/**
+ * Adopt an already-populated `RustEditMesh` handle directly into a `RustEditMeshStore`,
+ * populating JS mirror name tables with zero vertex/face/corner iteration and zero per-name FFI.
+ */
+export function adoptRustMesh(
+  rustMesh: RustEditMesh,
+  names?: RustNameTableSnapshot,
+): RustEditMeshStore {
+  const store = new RustEditMeshStore(rustMesh);
+  if (names !== undefined) store.syncNamesFromRust(names);
+  return store;
+}
+
+/** Decode FXEM v1 bytes directly into a fresh `RustEditMeshStore` without JS `EditMesh` decoding. */
+export function decodeFxemToRustStore(bytes: Uint8Array): Result<RustEditMeshStore, ModelingError> {
+  const created = createRustEditMesh();
+  if (!created.ok) return err(kernelErrorToModelingError(created.error));
+  const decoded = rustMeshDecodeFxem(created.value, bytes);
+  if (!decoded.ok) {
+    created.value.dispose();
+    return err(kernelErrorToModelingError(decoded.error));
+  }
+  if (!decoded.value.ok) {
+    created.value.dispose();
+    const e = decoded.value.error;
+    return err(
+      modelingError(e.code as ModelingErrorCode, e.message, e.detail, e.hint ?? undefined),
+    );
+  }
+  return ok(adoptRustMesh(created.value, decoded.value.names));
+}
+
+function tryBulkSyncTsToRust(source: EditMesh): RustEditMeshStore | undefined {
+  const { freeVertices, freeEdges, freeFaces } = source._bookkeeping();
+  if (freeVertices.length > 0 || freeEdges.length > 0 || freeFaces.length > 0) return undefined;
+  const { bytes } = encodeDenseSnapshotWithMaps(source);
+  const decoded = decodeFxemToRustStore(bytes);
+  return decoded.ok ? decoded.value : undefined;
+}
+
 /** Create an `EditMeshStore` honoring `policy` (`'auto' | 'rust' | 'ts'`). */
 export function createEditMeshStore(
   policy: KernelPolicy = 'auto',
@@ -309,6 +396,10 @@ export function syncTsToRust(
   source: EditMesh,
   selection?: MeshSelectionMapping,
 ): Result<RustEditMeshStore, ModelingError> {
+  if (selection === undefined && source.faceCount >= 64) {
+    const bulk = tryBulkSyncTsToRust(source);
+    if (bulk !== undefined) return ok(bulk);
+  }
   const created = createRustEditMesh();
   if (!created.ok) return err(kernelErrorToModelingError(created.error));
   const store = new RustEditMeshStore(created.value);

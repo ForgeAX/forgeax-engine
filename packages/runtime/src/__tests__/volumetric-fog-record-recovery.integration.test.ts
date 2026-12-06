@@ -16,12 +16,6 @@ import { Transform } from '@forgeax/engine-scene';
 import { err, type Result, type TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import {
-  nativeOutputShaderFixture,
-  renderLifecycleManifestJson,
-  standardPbrManifestRow,
-  waterInfoShaderFixture,
-} from '../../../render/src/__tests__/shader-manifest-fixture';
 import { createRenderer } from '../createRenderer';
 import { testAssets } from './helpers/runtime-assets';
 
@@ -37,8 +31,6 @@ function required<T>(
 const VOLUME_MANIFEST = `data:application/json,${encodeURIComponent(
   JSON.stringify({
     entries: [
-      ...waterInfoShaderFixture.entries,
-      ...nativeOutputShaderFixture.entries,
       { hash: 'pbr', wgsl: 'f_schlick', glsl: '', bindings: '' },
       { hash: 'unlit', wgsl: 'unlit', glsl: '', bindings: '' },
       { hash: 'tonemap', wgsl: 'struct TonemapParams {}', glsl: '', bindings: '' },
@@ -47,11 +39,7 @@ const VOLUME_MANIFEST = `data:application/json,${encodeURIComponent(
       { hash: 'volume-temporal', wgsl: 'fn volume_temporal() {}', glsl: '', bindings: '' },
       { hash: 'volume-composite', wgsl: 'fn volume_fs() {}', glsl: '', bindings: '' },
     ],
-    materialShaders: [
-      ...waterInfoShaderFixture.materialShaders,
-      ...nativeOutputShaderFixture.materialShaders,
-      standardPbrManifestRow('f_schlick'),
-    ],
+    materialShaders: [],
   }),
 )}`;
 
@@ -307,7 +295,11 @@ it.each([
   'encode',
   'submit',
 ] as const)('rolls back a shared volume, DoF and barrel resize after %s failure, then accepts the retry', async (stage) => {
-  const manifest = JSON.parse(renderLifecycleManifestJson());
+  const manifest: {
+    entries: Array<{ hash: string; wgsl: string; glsl: string; bindings: string }>;
+  } = {
+    entries: [],
+  };
   const volume = JSON.parse(
     decodeURIComponent(VOLUME_MANIFEST.slice('data:application/json,'.length)),
   );

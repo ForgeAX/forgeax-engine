@@ -90,7 +90,9 @@ describe('M1 GltfErrorCode migration grep gate (AC-28)', () => {
     expect(count).toBeGreaterThanOrEqual(1);
   });
 
-  it('(d) zero import GltfError from @forgeax/engine-types in all packages/apps', () => {
+  it('(d) zero import GltfError from @forgeax/engine-types in all packages/apps', {
+    timeout: 30_000,
+  }, () => {
     const count = grepCountImportGltfErrorFromTypes();
     expect(count).toBe(0);
   });

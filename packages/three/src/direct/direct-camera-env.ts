@@ -17,9 +17,11 @@ import {
   CubeTexture,
   DataUtils,
   type DirectionalLight,
+  Euler,
   Fog,
   FogExp2,
   type HemisphereLight,
+  LinearFilter,
   Matrix4,
   NeutralToneMapping,
   NoToneMapping,
@@ -34,24 +36,35 @@ import {
   WebGPUCoordinateSystem,
 } from 'three/src/Three.Core.js';
 
-import { filteredEnvironmentSource } from '../render-targets';
+import { filteredEnvironmentSource } from '../environment-source';
+import { ThreeCompatibilityError } from '../errors';
+import { type DirectCompatibilityLedger, describeThreeOwner } from './direct-compat-ledger';
+
+export interface RectAreaLightLike extends Object3D {
+  readonly color: Color;
+  readonly intensity: number;
+  readonly width: number;
+  readonly height: number;
+}
 
 export interface CollectedThreeLights {
   readonly directional: DirectionalLight[];
   readonly point: PointLight[];
   readonly spot: SpotLight[];
+  readonly rect: RectAreaLightLike[];
   readonly ambient: AmbientLight[];
   readonly hemisphere: HemisphereLight[];
 }
 
 export function createCollectedThreeLights(): CollectedThreeLights {
-  return { directional: [], point: [], spot: [], ambient: [], hemisphere: [] };
+  return { directional: [], point: [], spot: [], rect: [], ambient: [], hemisphere: [] };
 }
 
 export function resetCollectedThreeLights(lights: CollectedThreeLights): void {
   lights.directional.length = 0;
   lights.point.length = 0;
   lights.spot.length = 0;
+  lights.rect.length = 0;
   lights.ambient.length = 0;
   lights.hemisphere.length = 0;
 }
@@ -61,6 +74,7 @@ export function classifyThreeLight(obj: Object3D, out: CollectedThreeLights): bo
     isDirectionalLight?: boolean;
     isPointLight?: boolean;
     isSpotLight?: boolean;
+    isRectAreaLight?: boolean;
     isAmbientLight?: boolean;
     isHemisphereLight?: boolean;
   };
@@ -74,6 +88,10 @@ export function classifyThreeLight(obj: Object3D, out: CollectedThreeLights): bo
   }
   if (rec.isSpotLight) {
     out.spot.push(obj as SpotLight);
+    return true;
+  }
+  if (rec.isRectAreaLight) {
+    out.rect.push(obj as RectAreaLightLike);
     return true;
   }
   if (rec.isAmbientLight) {
@@ -100,8 +118,41 @@ const tempMat4 = new Matrix4();
 const tempProjMat4 = new Matrix4();
 const tempVecA = new Vector3();
 const tempVecB = new Vector3();
+const tempVecUp = new Vector3();
 const projScratch = new Float32Array(16);
 const viewScratch = new Float32Array(16);
+const dirShadowCascadeVpScratches = [
+  new Float32Array(16),
+  new Float32Array(16),
+  new Float32Array(16),
+  new Float32Array(16),
+] as const;
+
+function resolveOptionalCameraPostFields(options: {
+  readonly clearColorOp?: 'clear' | 'load' | undefined;
+  readonly clearDepthOp?: 'clear' | 'load' | undefined;
+  readonly viewport?: readonly [number, number, number, number] | undefined;
+  readonly scissor?: readonly [number, number, number, number] | undefined;
+  readonly clippingPlane?: readonly [number, number, number, number] | undefined;
+  readonly sampleCount?: 1 | 4 | undefined;
+  readonly ao?: KernelStandardCameraInput['ao'] | undefined;
+  readonly bloom?: KernelStandardCameraInput['bloom'] | undefined;
+  readonly fxaa?: boolean | undefined;
+  readonly outputEffects?: KernelStandardCameraInput['outputEffects'] | undefined;
+}): Partial<KernelStandardCameraInput> {
+  return {
+    ...(options.clearColorOp === undefined ? {} : { clearColorOp: options.clearColorOp }),
+    ...(options.clearDepthOp === undefined ? {} : { clearDepthOp: options.clearDepthOp }),
+    ...(options.viewport === undefined ? {} : { viewport: options.viewport }),
+    ...(options.scissor === undefined ? {} : { scissor: options.scissor }),
+    ...(options.clippingPlane === undefined ? {} : { clippingPlane: options.clippingPlane }),
+    ...(options.sampleCount === undefined ? {} : { sampleCount: options.sampleCount }),
+    ...(options.ao === undefined ? {} : { ao: options.ao }),
+    ...(options.bloom === undefined ? {} : { bloom: options.bloom }),
+    ...(options.fxaa === undefined ? {} : { fxaa: options.fxaa }),
+    ...(options.outputEffects === undefined ? {} : { outputEffects: options.outputEffects }),
+  };
+}
 
 export function extractDirectCameraInput(
   camera: Camera,
@@ -125,13 +176,11 @@ export function extractDirectCameraInput(
     readonly isRenderTarget: boolean;
   },
 ): KernelStandardCameraInput {
-  if (camera.parent === null) {
+  if (camera.parent === null && camera.matrixWorldAutoUpdate === true) {
     camera.updateMatrixWorld();
   }
-  camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
   projScratch.set(camera.projectionMatrix.elements, 0);
   if (camera.coordinateSystem !== WebGPUCoordinateSystem) {
-    // Remap WebGL NDC Z [-1, 1] -> WebGPU [0, 1] without mutating the caller's camera.
     projScratch[2] = 0.5 * (projScratch[2] as number) + 0.5 * (projScratch[3] as number);
     projScratch[6] = 0.5 * (projScratch[6] as number) + 0.5 * (projScratch[7] as number);
     projScratch[10] = 0.5 * (projScratch[10] as number) + 0.5 * (projScratch[11] as number);
@@ -141,7 +190,12 @@ export function extractDirectCameraInput(
   tempMat4.multiplyMatrices(tempProjMat4, camera.matrixWorldInverse);
   viewProjOut.set(tempMat4.elements, 0);
 
-  tempVecA.setFromMatrixPosition(camera.matrixWorld);
+  if (camera.matrixWorldAutoUpdate === false) {
+    tempMat4.copy(camera.matrixWorldInverse).invert();
+    tempVecA.setFromMatrixPosition(tempMat4);
+  } else {
+    tempVecA.setFromMatrixPosition(camera.matrixWorld);
+  }
   let clearR = options.clearColor.r;
   let clearG = options.clearColor.g;
   let clearB = options.clearColor.b;
@@ -154,72 +208,302 @@ export function extractDirectCameraInput(
   }
 
   viewScratch.set(camera.matrixWorldInverse.elements, 0);
+  const premul = options.isRenderTarget === true ? 1 : clearA;
   return {
     viewProj: viewProjOut,
     view: viewScratch,
     proj: projScratch,
     position: [tempVecA.x, tempVecA.y, tempVecA.z],
-    clearColor: [clearR, clearG, clearB, clearA],
-    ...(options.clearColorOp === undefined ? {} : { clearColorOp: options.clearColorOp }),
-    ...(options.clearDepthOp === undefined ? {} : { clearDepthOp: options.clearDepthOp }),
-    ...(options.viewport === undefined ? {} : { viewport: options.viewport }),
-    ...(options.scissor === undefined ? {} : { scissor: options.scissor }),
-    ...(options.clippingPlane === undefined ? {} : { clippingPlane: options.clippingPlane }),
+    clearColor: [clearR * premul, clearG * premul, clearB * premul, clearA],
     exposure:
       options.isRenderTarget || options.toneMapping === NoToneMapping
         ? 1.0
         : options.toneMappingExposure,
     tonemap: options.isRenderTarget ? 'none' : mapThreeToneMapping(options.toneMapping),
     cullMask: camera.layers.mask >>> 0,
-    ...(options.sampleCount === undefined ? {} : { sampleCount: options.sampleCount }),
-    ...(options.ao === undefined ? {} : { ao: options.ao }),
-    ...(options.bloom === undefined ? {} : { bloom: options.bloom }),
-    ...(options.fxaa === undefined ? {} : { fxaa: options.fxaa }),
-    ...(options.outputEffects === undefined ? {} : { outputEffects: options.outputEffects }),
+    ...resolveOptionalCameraPostFields(options),
   };
 }
 
-export function extractDirectFogInput(scene: Object3D): KernelStandardFogInput | undefined {
-  if (!(scene instanceof Scene) || scene.fog == null) return undefined;
-  if (scene.fog instanceof Fog) {
-    return {
-      mode: 'linear',
-      color: [scene.fog.color.r, scene.fog.color.g, scene.fog.color.b],
-      near: scene.fog.near,
-      far: scene.fog.far,
-      maxOpacity: 1,
-    };
+function enqueueNodeRecordChildren(rec: Record<string, unknown>, queue: unknown[]): void {
+  for (const v of Object.values(rec)) {
+    if (v == null || typeof v !== 'object') continue;
+    if (Array.isArray(v)) {
+      for (let i = 0; i < v.length && i < 6; i++) queue.push(v[i]);
+    } else if ((v as Record<string, unknown>).isNode === true) {
+      queue.push(v);
+    }
   }
-  if (scene.fog instanceof FogExp2) {
-    return {
-      mode: 'exp2',
-      color: [scene.fog.color.r, scene.fog.color.g, scene.fog.color.b],
-      density: scene.fog.density,
-      maxOpacity: 1,
-    };
-  }
-  return undefined;
 }
 
-export function extractDirectBackgroundTexture(scene: Object3D): Texture | undefined {
-  if (!(scene instanceof Scene) || scene.background == null || scene.background instanceof Color) {
+function readNodeColorSample(val: unknown): readonly [number, number, number] | undefined {
+  if (val instanceof Color) return [val.r, val.g, val.b];
+  if (!(val instanceof Vector3)) return undefined;
+  if (val.x < 0 || val.y < 0 || val.z < 0 || val.x > 1.5 || val.y > 1.5 || val.z > 1.5) {
+    return undefined;
+  }
+  if (val.x <= 0.002 && val.y <= 0.002 && val.z <= 0.002) return undefined;
+  if (Math.abs(val.x + val.y + val.z - 1.0) <= 0.01) return undefined;
+  // Skip unit direction vectors (sunDir / cityDir) and tiny offsets.
+  const lenSq = val.x * val.x + val.y * val.y + val.z * val.z;
+  if (Math.abs(lenSq - 1.0) <= 0.02) return undefined;
+  return [val.x, val.y, val.z];
+}
+
+function extractColorFromNodeGraph(root: unknown): [number, number, number] | undefined {
+  if (root == null || typeof root !== 'object') return undefined;
+  const seen = new Set<object>();
+  const queue: unknown[] = [root];
+  let steps = 0;
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  let count = 0;
+  while (queue.length > 0 && steps < 96) {
+    const cur = queue.shift();
+    if (cur == null || typeof cur !== 'object' || seen.has(cur)) continue;
+    seen.add(cur);
+    steps++;
+    const rec = cur as Record<string, unknown>;
+    const sample = readNodeColorSample(rec.value);
+    if (sample !== undefined) {
+      sumR += sample[0];
+      sumG += sample[1];
+      sumB += sample[2];
+      count++;
+      continue;
+    }
+    enqueueNodeRecordChildren(rec, queue);
+  }
+  if (count === 0) return undefined;
+  return [sumR / count, sumG / count, sumB / count];
+}
+
+function applyFogNodeSample(
+  rec: Record<string, unknown>,
+  state: { density: number; heightFalloff: number; maxOpacity: number; foundDensity: boolean },
+): void {
+  if (typeof rec.value !== 'number' || !Number.isFinite(rec.value)) return;
+  const v = rec.value;
+  if (rec.isUniformNode === true) {
+    if (!state.foundDensity && v >= 0.0001 && v <= 0.04) {
+      state.density = v;
+      state.foundDensity = true;
+    } else if (v >= 0.4 && v <= 0.98) {
+      state.maxOpacity = v;
+    }
+    return;
+  }
+  if (rec.isConstNode === true && v <= -0.01 && v >= -0.25) {
+    state.heightFalloff = -v;
+  }
+}
+
+function extractFogDensityFromNodeGraph(root: unknown): {
+  readonly density: number;
+  readonly heightFalloff: number;
+  readonly maxOpacity: number;
+} {
+  const state = { density: 0.0025, heightFalloff: 0.04, maxOpacity: 0.85, foundDensity: false };
+  if (root == null || typeof root !== 'object') {
+    return {
+      density: state.density,
+      heightFalloff: state.heightFalloff,
+      maxOpacity: state.maxOpacity,
+    };
+  }
+  const seen = new Set<object>();
+  const queue: unknown[] = [root];
+  let steps = 0;
+  while (queue.length > 0 && steps < 96) {
+    const cur = queue.shift();
+    if (cur == null || typeof cur !== 'object' || seen.has(cur)) continue;
+    seen.add(cur);
+    steps++;
+    const rec = cur as Record<string, unknown>;
+    applyFogNodeSample(rec, state);
+    enqueueNodeRecordChildren(rec, queue);
+  }
+  return {
+    density: state.density,
+    heightFalloff: state.heightFalloff,
+    maxOpacity: state.maxOpacity,
+  };
+}
+
+export function extractDirectFogInput(
+  scene: Object3D,
+  ledger?: DirectCompatibilityLedger,
+): KernelStandardFogInput | undefined {
+  if (!(scene instanceof Scene)) return undefined;
+  if (scene.fog != null) {
+    if (scene.fog instanceof Fog) {
+      return {
+        mode: 'linear',
+        color: [scene.fog.color.r, scene.fog.color.g, scene.fog.color.b],
+        near: scene.fog.near,
+        far: scene.fog.far,
+        maxOpacity: 1,
+      };
+    }
+    if (scene.fog instanceof FogExp2) {
+      return {
+        mode: 'exp2',
+        color: [scene.fog.color.r, scene.fog.color.g, scene.fog.color.b],
+        density: scene.fog.density,
+        maxOpacity: 1,
+      };
+    }
+    ledger?.recordOnce(scene.fog, {
+      severity: 'dropped',
+      subsystem: 'scene',
+      code: 'unsupported-fog-type',
+      detail: `${describeThreeOwner(scene.fog)} is not supported by direct-kernel`,
+      owner: describeThreeOwner(scene),
+    });
+    return undefined;
+  }
+  const fogNode = (scene as unknown as { readonly fogNode?: Record<string, unknown> | null })
+    .fogNode;
+  if (fogNode == null || typeof fogNode !== 'object') return undefined;
+  const rawInputs = Array.isArray(fogNode.rawInputs) ? fogNode.rawInputs : undefined;
+  const colorRoot = rawInputs?.[0] ?? fogNode.colorNode;
+  const factorRoot = rawInputs?.[1] ?? fogNode.factorNode;
+  const color = extractColorFromNodeGraph(colorRoot);
+  if (color === undefined) {
+    ledger?.recordOnce(fogNode, {
+      severity: 'dropped',
+      subsystem: 'scene',
+      code: 'fog-node-unsupported',
+      detail: 'scene.fogNode color/density could not be extracted for direct-kernel fog',
+      owner: describeThreeOwner(scene),
+    });
+    return undefined;
+  }
+  const { density, heightFalloff, maxOpacity } = extractFogDensityFromNodeGraph(factorRoot);
+  ledger?.recordOnce(fogNode, {
+    severity: 'approximated',
+    subsystem: 'scene',
+    code: 'fog-node-approximated',
+    detail: `scene.fogNode approximated as exponential height fog (density=${density.toFixed(4)}, heightFalloff=${heightFalloff.toFixed(3)})`,
+    owner: describeThreeOwner(scene),
+  });
+  return {
+    mode: 'exp',
+    color,
+    density,
+    heightFalloff,
+    maxOpacity,
+  };
+}
+
+export function extractDirectBackgroundTexture(
+  scene: Object3D,
+  ledger?: DirectCompatibilityLedger,
+): Texture | undefined {
+  if (!(scene instanceof Scene)) return undefined;
+  const bgNode = (scene as unknown as { readonly backgroundNode?: object | null }).backgroundNode;
+  if (bgNode != null && typeof bgNode === 'object') {
+    ledger?.recordOnce(bgNode, {
+      severity: 'dropped',
+      subsystem: 'scene',
+      code: 'background-node-unsupported',
+      detail: 'scene.backgroundNode TSL background is not lowered by direct-kernel',
+      owner: describeThreeOwner(scene),
+    });
+  }
+  if (scene.background == null || scene.background instanceof Color) {
     return undefined;
   }
   const bg = scene.background as unknown as { isTexture?: boolean };
   return bg.isTexture === true ? (scene.background as Texture) : undefined;
 }
 
-export function extractDirectEnvironmentTexture(scene: Object3D): {
+export type EnvRotationMatrix3Rows = readonly [
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+];
+
+export interface DirectEnvironmentTextureInfo {
   readonly texture: Texture | undefined;
   readonly intensity: number;
+  /** Row-major 3x3 transpose (= inverse) of `makeRotationFromEuler(scene.environmentRotation)`, or `undefined` when identity. */
+  readonly rotationRows?: EnvRotationMatrix3Rows | undefined;
+  readonly rotationKey?: string | undefined;
+}
+
+const tempEnvRotMat4 = new Matrix4();
+const tempEnvRotEuler = new Euler();
+
+function extractEnvironmentRotation(scene: Scene): {
+  readonly rotationRows?: EnvRotationMatrix3Rows | undefined;
+  readonly rotationKey?: string | undefined;
 } {
+  const rot = (
+    scene as Scene & {
+      readonly environmentRotation?: {
+        readonly x?: number;
+        readonly y?: number;
+        readonly z?: number;
+        readonly order?: string;
+      };
+    }
+  ).environmentRotation;
+  if (rot === undefined || rot === null) return {};
+  const rx = Number.isFinite(rot.x) ? (rot.x as number) : 0;
+  const ry = Number.isFinite(rot.y) ? (rot.y as number) : 0;
+  const rz = Number.isFinite(rot.z) ? (rot.z as number) : 0;
+  if (Math.abs(rx) < 1e-6 && Math.abs(ry) < 1e-6 && Math.abs(rz) < 1e-6) {
+    return {};
+  }
+  const order = typeof rot.order === 'string' && rot.order.length === 3 ? rot.order : 'XYZ';
+  tempEnvRotEuler.set(rx, ry, rz, order as Euler['order']);
+  // Match Three.js `materialEnvRotation`: transpose (= inverse) of `makeRotationFromEuler(rotation)`.
+  tempEnvRotMat4.makeRotationFromEuler(tempEnvRotEuler).transpose();
+  const e = tempEnvRotMat4.elements;
+  if (
+    Math.abs((e[0] as number) - 1) < 1e-6 &&
+    Math.abs((e[5] as number) - 1) < 1e-6 &&
+    Math.abs((e[10] as number) - 1) < 1e-6
+  ) {
+    return {};
+  }
+  const rows: EnvRotationMatrix3Rows = [
+    e[0] as number,
+    e[4] as number,
+    e[8] as number,
+    e[1] as number,
+    e[5] as number,
+    e[9] as number,
+    e[2] as number,
+    e[6] as number,
+    e[10] as number,
+  ];
+  const key = rows.map((v) => Math.round(v * 1e5)).join(',');
+  return { rotationRows: rows, rotationKey: key };
+}
+
+export function extractDirectEnvironmentTexture(scene: Object3D): DirectEnvironmentTextureInfo {
   if (!(scene instanceof Scene) || scene.environment == null) {
     return { texture: undefined, intensity: 0 };
   }
   const intensity = Number.isFinite(scene.environmentIntensity)
     ? Math.max(0, scene.environmentIntensity)
     : 1;
-  return { texture: scene.environment, intensity };
+  const rot = extractEnvironmentRotation(scene);
+  return {
+    texture: scene.environment,
+    intensity,
+    ...(rot.rotationRows === undefined ? {} : { rotationRows: rot.rotationRows }),
+    ...(rot.rotationKey === undefined ? {} : { rotationKey: rot.rotationKey }),
+  };
 }
 
 interface CachedEnvIrradiance {
@@ -243,6 +527,7 @@ function sampleDataTextureHemisphere(
   width: number,
   height: number,
   scale: number,
+  flipY: boolean,
 ): { readonly sky: [number, number, number]; readonly ground: [number, number, number] } {
   const totalPx = width * height;
   const channels = Math.max(1, Math.min(4, Math.floor(data.length / Math.max(1, totalPx))));
@@ -259,13 +544,14 @@ function sampleDataTextureHemisphere(
   const halfH = height * 0.5;
   for (let y = 0; y < height; y += stepY) {
     const wRow = Math.sin(((y + 0.5) / height) * Math.PI);
+    const isSky = flipY ? y < halfH : y >= halfH;
     for (let x = 0; x < width; x += stepX) {
       const idx = (y * width + x) * channels;
       const r = (data[idx] ?? 0) * scale;
       const g = (channels >= 2 ? (data[idx + 1] ?? 0) : (data[idx] ?? 0)) * scale;
       const b = (channels >= 3 ? (data[idx + 2] ?? 0) : (data[idx] ?? 0)) * scale;
       if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) continue;
-      if (y < halfH) {
+      if (isSky) {
         skyR += r * wRow;
         skyG += g * wRow;
         skyB += b * wRow;
@@ -290,6 +576,7 @@ function sampleHalfFloatTextureHemisphere(
   data: Uint16Array,
   width: number,
   height: number,
+  flipY: boolean,
 ): { readonly sky: [number, number, number]; readonly ground: [number, number, number] } {
   const totalPx = width * height;
   const channels = Math.max(1, Math.min(4, Math.floor(data.length / Math.max(1, totalPx))));
@@ -306,13 +593,14 @@ function sampleHalfFloatTextureHemisphere(
   const halfH = height * 0.5;
   for (let y = 0; y < height; y += stepY) {
     const wRow = Math.sin(((y + 0.5) / height) * Math.PI);
+    const isSky = flipY ? y < halfH : y >= halfH;
     for (let x = 0; x < width; x += stepX) {
       const idx = (y * width + x) * channels;
       const r = DataUtils.fromHalfFloat(data[idx] ?? 0);
       const g = channels >= 2 ? DataUtils.fromHalfFloat(data[idx + 1] ?? 0) : r;
       const b = channels >= 3 ? DataUtils.fromHalfFloat(data[idx + 2] ?? 0) : r;
       if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) continue;
-      if (y < halfH) {
+      if (isSky) {
         skyR += r * wRow;
         skyG += g * wRow;
         skyB += b * wRow;
@@ -339,6 +627,7 @@ function estimateEnvironmentIrradiance(env: Texture): CachedEnvIrradiance {
   if (cached !== undefined && cached.version === source.version) return cached;
   let sky: [number, number, number] = [0.22, 0.24, 0.28];
   let ground: [number, number, number] = [0.12, 0.12, 0.14];
+  const flipY = source.flipY !== false;
   const img = source.image as
     | { width?: number; height?: number; data?: ArrayBufferView }
     | unknown[]
@@ -353,15 +642,15 @@ function estimateEnvironmentIrradiance(env: Texture): CachedEnvIrradiance {
     const w = Math.max(1, Math.floor(img.width ?? 0));
     const h = Math.max(1, Math.floor(img.height ?? 0));
     if (img.data instanceof Float32Array) {
-      const s = sampleDataTextureHemisphere(img.data, w, h, 1);
+      const s = sampleDataTextureHemisphere(img.data, w, h, 1, flipY);
       sky = s.sky;
       ground = s.ground;
     } else if (img.data instanceof Uint16Array) {
-      const s = sampleHalfFloatTextureHemisphere(img.data, w, h);
+      const s = sampleHalfFloatTextureHemisphere(img.data, w, h, flipY);
       sky = s.sky;
       ground = s.ground;
     } else if (img.data instanceof Uint8Array || img.data instanceof Uint8ClampedArray) {
-      const s = sampleDataTextureHemisphere(img.data, w, h, 1 / 255);
+      const s = sampleDataTextureHemisphere(img.data, w, h, 1 / 255, flipY);
       sky = s.sky;
       ground = s.ground;
     }
@@ -371,35 +660,317 @@ function estimateEnvironmentIrradiance(env: Texture): CachedEnvIrradiance {
   return entry;
 }
 
+function resolveShadowLayerMask(
+  shadowCam: { readonly layers: { readonly mask: number } } | undefined,
+  cameraLayerMask: number | undefined,
+): number | undefined {
+  if (shadowCam === undefined) {
+    return cameraLayerMask === undefined ? undefined : cameraLayerMask >>> 0;
+  }
+  const mask = shadowCam.layers.mask >>> 0;
+  // Match Three.js ShadowNode.updateShadow(): inherit the main camera's layers
+  // whenever shadow.camera.layers has only the default layer 0 bit enabled.
+  if (cameraLayerMask !== undefined && (mask & 0xffff_fffe) === 0) {
+    return cameraLayerMask >>> 0;
+  }
+  return mask;
+}
+
+function buildDirectionalShadowViewProj(
+  cam: DirectionalLight['shadow']['camera'],
+  eye: Vector3,
+  target: Vector3,
+  dirY: number,
+  out: Float32Array,
+): Float32Array | undefined {
+  if (
+    !Number.isFinite(cam.left) ||
+    !Number.isFinite(cam.right) ||
+    !Number.isFinite(cam.bottom) ||
+    !Number.isFinite(cam.top) ||
+    !Number.isFinite(cam.near) ||
+    !Number.isFinite(cam.far) ||
+    cam.right <= cam.left ||
+    cam.top <= cam.bottom ||
+    cam.far <= cam.near
+  ) {
+    return undefined;
+  }
+  const zoom = cam.zoom > 0 && Number.isFinite(cam.zoom) ? cam.zoom : 1;
+  const dxHalf = (cam.right - cam.left) / (2 * zoom);
+  const dyHalf = (cam.top - cam.bottom) / (2 * zoom);
+  const cx = (cam.right + cam.left) * 0.5;
+  const cy = (cam.top + cam.bottom) * 0.5;
+  if (Math.abs(dirY) > 0.999) {
+    tempVecUp.set(0, 0, 1);
+  } else {
+    tempVecUp.copy(cam.up);
+    if (tempVecUp.lengthSq() < 1e-6) tempVecUp.set(0, 1, 0);
+  }
+  tempMat4.identity();
+  tempMat4.lookAt(eye, target, tempVecUp);
+  tempMat4.setPosition(eye);
+  tempMat4.invert();
+  tempProjMat4.makeOrthographic(
+    cx - dxHalf,
+    cx + dxHalf,
+    cy + dyHalf,
+    cy - dyHalf,
+    cam.near,
+    cam.far,
+    WebGPUCoordinateSystem,
+  );
+  tempProjMat4.multiply(tempMat4);
+  out.set(tempProjMat4.elements, 0);
+  return out;
+}
+
+function directionalShadowHalfExtent(
+  cam: DirectionalLight['shadow']['camera'] | undefined,
+): number | undefined {
+  if (
+    cam === undefined ||
+    !Number.isFinite(cam.left) ||
+    !Number.isFinite(cam.right) ||
+    !Number.isFinite(cam.bottom) ||
+    !Number.isFinite(cam.top) ||
+    !Number.isFinite(cam.near) ||
+    !Number.isFinite(cam.far) ||
+    cam.right <= cam.left ||
+    cam.top <= cam.bottom ||
+    cam.far <= cam.near
+  ) {
+    return undefined;
+  }
+  const zoom = cam.zoom > 0 && Number.isFinite(cam.zoom) ? cam.zoom : 1;
+  return Math.max(cam.right - cam.left, cam.top - cam.bottom) / (2 * zoom);
+}
+
+function isShadowOnlyDirectionalLight(dir: DirectionalLight): boolean {
+  const c = dir.color;
+  const zeroColor = c !== undefined && c.r <= 1e-6 && c.g <= 1e-6 && c.b <= 1e-6;
+  const flagged =
+    (dir.userData as { readonly shadowOnly?: boolean } | undefined)?.shadowOnly === true;
+  return zeroColor || flagged;
+}
+
+function isDynamicOnlyShadowLight(dir: DirectionalLight): boolean {
+  return (dir.shadow as { readonly _dynShadowOnly?: boolean } | undefined)?._dynShadowOnly === true;
+}
+
+function readDirectionalLightAxis(
+  dir: DirectionalLight,
+  eyeOut: Vector3,
+  targetOut: Vector3,
+): { readonly direction: [number, number, number]; readonly len: number } {
+  dir.target.updateMatrixWorld();
+  eyeOut.setFromMatrixPosition(dir.matrixWorld);
+  targetOut.setFromMatrixPosition(dir.target.matrixWorld);
+  const dx = targetOut.x - eyeOut.x;
+  const dy = targetOut.y - eyeOut.y;
+  const dz = targetOut.z - eyeOut.z;
+  const len = Math.hypot(dx, dy, dz);
+  return {
+    direction: len > 1e-5 ? [dx / len, dy / len, dz / len] : [0, -1, 0],
+    len,
+  };
+}
+
+interface DirectionalCascadeMember {
+  readonly light: DirectionalLight;
+  readonly halfExtent: number;
+  readonly eye: [number, number, number];
+  readonly target: [number, number, number];
+  readonly direction: [number, number, number];
+}
+
+interface DirectionalCascadePlan {
+  readonly primary: DirectionalLight;
+  readonly primaryHalfExtent: number | undefined;
+  readonly auxiliaries: readonly DirectionalCascadeMember[];
+}
+
+function tryBuildAuxiliaryCascadeMember(
+  aux: DirectionalLight,
+  primary: DirectionalLight,
+  primaryHalf: number,
+  pDir: readonly [number, number, number],
+): DirectionalCascadeMember | undefined {
+  if (aux === primary || !aux.castShadow || aux.intensity <= 0) return undefined;
+  if ((aux.shadow?.intensity ?? 1) <= 0 || !isShadowOnlyDirectionalLight(aux)) return undefined;
+  if (isDynamicOnlyShadowLight(aux) || aux.target === undefined) return undefined;
+  const auxHalf = directionalShadowHalfExtent(aux.shadow?.camera);
+  if (auxHalf === undefined || auxHalf <= primaryHalf * 1.05) return undefined;
+  const auxAxis = readDirectionalLightAxis(aux, tempVecA, tempVecB);
+  if (auxAxis.len <= 1e-5) return undefined;
+  const dot =
+    auxAxis.direction[0] * pDir[0] +
+    auxAxis.direction[1] * pDir[1] +
+    auxAxis.direction[2] * pDir[2];
+  if (dot <= 0.999) return undefined;
+  return {
+    light: aux,
+    halfExtent: auxHalf,
+    eye: [tempVecA.x, tempVecA.y, tempVecA.z],
+    target: [tempVecB.x, tempVecB.y, tempVecB.z],
+    direction: auxAxis.direction,
+  };
+}
+
+function collectDirectionalCascadePlan(
+  directional: readonly DirectionalLight[],
+): DirectionalCascadePlan | undefined {
+  let primary: DirectionalLight | undefined;
+  for (const dir of directional) {
+    if (!dir.castShadow || dir.intensity <= 0) continue;
+    if (!isShadowOnlyDirectionalLight(dir)) {
+      primary = dir;
+      break;
+    }
+    primary ??= dir;
+  }
+  if (primary === undefined) return undefined;
+  if (primary.target === undefined) {
+    return { primary, primaryHalfExtent: undefined, auxiliaries: [] };
+  }
+  const primaryAxis = readDirectionalLightAxis(primary, tempVecA, tempVecB);
+  const primaryHalf = directionalShadowHalfExtent(primary.shadow?.camera);
+  if (primaryHalf === undefined || primaryAxis.len <= 1e-5) {
+    return { primary, primaryHalfExtent: primaryHalf, auxiliaries: [] };
+  }
+  const candidates: DirectionalCascadeMember[] = [];
+  for (const aux of directional) {
+    const member = tryBuildAuxiliaryCascadeMember(aux, primary, primaryHalf, primaryAxis.direction);
+    if (member !== undefined) candidates.push(member);
+  }
+  candidates.sort((a, b) => a.halfExtent - b.halfExtent);
+  return {
+    primary,
+    primaryHalfExtent: primaryHalf,
+    auxiliaries: candidates.length > 3 ? candidates.slice(0, 3) : candidates,
+  };
+}
+
+function packDirectionalCascades(
+  primaryEye: [number, number, number],
+  primaryVp: Float32Array,
+  primaryLayerMask: number | undefined,
+  plan: DirectionalCascadePlan,
+  cameraLayerMask: number | undefined,
+):
+  | {
+      readonly cascadeCount: number;
+      readonly shadowCascadeVps: readonly Float32Array[];
+      readonly shadowCascadePositions: readonly (readonly [number, number, number])[];
+      readonly shadowCascadeSplits: readonly number[];
+      readonly shadowCascadeLayerMasks: readonly number[];
+    }
+  | undefined {
+  if (plan.auxiliaries.length === 0 || plan.primaryHalfExtent === undefined) return undefined;
+  const vps: Float32Array[] = [primaryVp];
+  const positions: [number, number, number][] = [primaryEye];
+  const splits: number[] = [Math.max(4, plan.primaryHalfExtent)];
+  const layerMasks: number[] = [(primaryLayerMask ?? 0xffff_ffff) >>> 0];
+  for (const aux of plan.auxiliaries) {
+    const slot = vps.length;
+    if (slot >= 4) break;
+    const auxCam = aux.light.shadow?.camera;
+    if (auxCam === undefined) continue;
+    tempVecA.set(aux.eye[0], aux.eye[1], aux.eye[2]);
+    tempVecB.set(aux.target[0], aux.target[1], aux.target[2]);
+    const auxVp = buildDirectionalShadowViewProj(
+      auxCam,
+      tempVecA,
+      tempVecB,
+      aux.direction[1],
+      dirShadowCascadeVpScratches[slot] as Float32Array,
+    );
+    if (auxVp === undefined) continue;
+    vps.push(auxVp);
+    positions.push(aux.eye);
+    splits.push(Math.max(4, aux.halfExtent));
+    layerMasks.push((resolveShadowLayerMask(auxCam, cameraLayerMask) ?? 0xffff_ffff) >>> 0);
+  }
+  if (vps.length <= 1) return undefined;
+  return {
+    cascadeCount: vps.length,
+    shadowCascadeVps: vps,
+    shadowCascadePositions: positions,
+    shadowCascadeSplits: splits,
+    shadowCascadeLayerMasks: layerMasks,
+  };
+}
+
+function resolveDirectionalShadowBiasFields(
+  dir: DirectionalLight,
+): { shadowBias: number; shadowNormalBias: number } | undefined {
+  const rawBias = dir.shadow?.bias ?? 0;
+  const rawNormalBias = dir.shadow?.normalBias ?? 0;
+  if (rawBias === 0 && rawNormalBias === 0) return undefined;
+  return { shadowBias: -rawBias, shadowNormalBias: rawNormalBias };
+}
+
 function appendDirectionalLights(
   directional: readonly DirectionalLight[],
   shadowMapEnabled: boolean,
   lights: KernelStandardLightInput[],
   state: { nextId: number; nextShadowSlot: number },
+  cameraLayerMask?: number,
 ): void {
+  const cascadePlan =
+    shadowMapEnabled && state.nextShadowSlot === 0
+      ? collectDirectionalCascadePlan(directional)
+      : undefined;
   for (const dir of directional) {
-    dir.target.updateMatrixWorld();
-    tempVecA.setFromMatrixPosition(dir.matrixWorld);
-    tempVecB.setFromMatrixPosition(dir.target.matrixWorld);
-    const dx = tempVecB.x - tempVecA.x;
-    const dy = tempVecB.y - tempVecA.y;
-    const dz = tempVecB.z - tempVecA.z;
-    const len = Math.hypot(dx, dy, dz);
-    const direction: [number, number, number] =
-      len > 1e-5 ? [dx / len, dy / len, dz / len] : [0, -1, 0];
+    const axis = readDirectionalLightAxis(dir, tempVecA, tempVecB);
+    const eye: [number, number, number] = [tempVecA.x, tempVecA.y, tempVecA.z];
+    const target: [number, number, number] = [tempVecB.x, tempVecB.y, tempVecB.z];
     const cam = dir.shadow?.camera;
-    const shadowDist = cam !== undefined ? Math.max(4, Math.abs(cam.right - cam.left)) : 24;
-    const castShadow = shadowMapEnabled && dir.castShadow && state.nextShadowSlot === 0;
-    if (castShadow) state.nextShadowSlot = 1;
+    const shadowDist =
+      cam !== undefined
+        ? Math.max(4, Math.abs(cam.right - cam.left), Math.abs(cam.top - cam.bottom))
+        : 24;
+    const isPrimaryCaster = cascadePlan !== undefined && dir === cascadePlan.primary;
+    const shadowViewProj =
+      isPrimaryCaster && cam !== undefined && axis.len > 1e-5
+        ? buildDirectionalShadowViewProj(
+            cam,
+            tempVecA,
+            tempVecB,
+            axis.direction[1],
+            dirShadowCascadeVpScratches[0],
+          )
+        : undefined;
+    const shadowLayerMask = resolveShadowLayerMask(cam, cameraLayerMask);
+    const packedCascades =
+      isPrimaryCaster && shadowViewProj !== undefined
+        ? packDirectionalCascades(
+            eye,
+            shadowViewProj,
+            shadowLayerMask,
+            cascadePlan,
+            cameraLayerMask,
+          )
+        : undefined;
+    if (isPrimaryCaster) {
+      state.nextShadowSlot = packedCascades !== undefined ? packedCascades.cascadeCount : 1;
+    }
+    const biasFields = resolveDirectionalShadowBiasFields(dir);
     lights.push({
       id: state.nextId++,
       kind: 'directional',
-      direction,
+      position: eye,
+      direction: axis.direction,
       color: [dir.color.r, dir.color.g, dir.color.b],
       intensity: dir.intensity,
-      castShadow,
+      castShadow: isPrimaryCaster,
       shadowDistance: shadowDist,
-      shadowTarget: [tempVecB.x, tempVecB.y, tempVecB.z],
+      shadowTarget: target,
+      shadowIntensity: dir.shadow?.intensity ?? 1.0,
+      ...(shadowViewProj !== undefined ? { shadowViewProj } : {}),
+      ...(shadowLayerMask !== undefined ? { shadowLayerMask } : {}),
+      ...(packedCascades !== undefined ? packedCascades : {}),
+      ...(biasFields ?? {}),
     });
   }
 }
@@ -435,9 +1006,11 @@ function pushPointLightInput(
   shadowMapEnabled: boolean,
   lights: KernelStandardLightInput[],
   state: { nextId: number; nextShadowSlot: number },
+  cameraLayerMask?: number,
 ): void {
   tempVecA.setFromMatrixPosition(pt.matrixWorld);
   const castShadow = shadowMapEnabled && pt.castShadow && pt.intensity > 0;
+  const shadowLayerMask = resolveShadowLayerMask(pt.shadow?.camera, cameraLayerMask);
   lights.push({
     id: state.nextId++,
     kind: 'point',
@@ -451,6 +1024,8 @@ function pushPointLightInput(
     cascadeCount: 0,
     shadowNear: pt.shadow?.camera?.near,
     shadowDistance: pt.shadow?.camera?.far ?? (pt.distance > 0 ? pt.distance : 30),
+    shadowIntensity: pt.shadow?.intensity ?? 1.0,
+    ...(shadowLayerMask !== undefined ? { shadowLayerMask } : {}),
   });
 }
 
@@ -459,7 +1034,23 @@ function pushSpotLightInput(
   shadowMapEnabled: boolean,
   lights: KernelStandardLightInput[],
   state: { nextId: number; nextShadowSlot: number },
+  cameraLayerMask?: number,
 ): void {
+  const spExt = sp as SpotLight & { readonly iesMap?: Texture | null };
+  if (sp.map != null && sp.map.magFilter !== LinearFilter) {
+    throw new ThreeCompatibilityError(
+      'three-invalid-value',
+      'SpotLight.map requires LinearFilter magnification',
+      'Set SpotLight.map.magFilter = THREE.LinearFilter before rendering.',
+    );
+  }
+  if (spExt.iesMap != null) {
+    throw new ThreeCompatibilityError(
+      'three-unsupported',
+      'IESSpotLight.iesMap photometry maps are unsupported',
+      'Remove IESSpotLight.iesMap or use standard SpotLight attenuation.',
+    );
+  }
   sp.target.updateMatrixWorld();
   tempVecA.setFromMatrixPosition(sp.matrixWorld);
   tempVecB.setFromMatrixPosition(sp.target.matrixWorld);
@@ -472,6 +1063,7 @@ function pushSpotLightInput(
   const slotOneBased = castShadow ? ++state.nextShadowSlot : 0;
   const outerCos = Math.cos(sp.angle);
   const innerCos = Math.cos(sp.angle * (1 - sp.penumbra));
+  const shadowLayerMask = resolveShadowLayerMask(sp.shadow?.camera, cameraLayerMask);
   lights.push({
     id: state.nextId++,
     kind: 'spot',
@@ -488,6 +1080,8 @@ function pushSpotLightInput(
     shadowNear: sp.shadow?.camera?.near,
     shadowTarget: [tempVecB.x, tempVecB.y, tempVecB.z],
     shadowDistance: sp.shadow?.camera?.far ?? (sp.distance > 0 ? sp.distance : 40),
+    shadowIntensity: sp.shadow?.intensity ?? 1.0,
+    ...(shadowLayerMask !== undefined ? { shadowLayerMask } : {}),
   });
 }
 
@@ -498,12 +1092,17 @@ function appendLocalLights(
   lights: KernelStandardLightInput[],
   state: { nextId: number; nextShadowSlot: number },
   cameraMatrixWorld?: ArrayLike<number>,
+  cameraLayerMask?: number,
 ): void {
   const total = point.length + spot.length;
   if (total === 0) return;
   if (cameraMatrixWorld === undefined || total <= 1) {
-    for (const pt of point) pushPointLightInput(pt, shadowMapEnabled, lights, state);
-    for (const sp of spot) pushSpotLightInput(sp, shadowMapEnabled, lights, state);
+    for (const pt of point) {
+      pushPointLightInput(pt, shadowMapEnabled, lights, state, cameraLayerMask);
+    }
+    for (const sp of spot) {
+      pushSpotLightInput(sp, shadowMapEnabled, lights, state, cameraLayerMask);
+    }
     return;
   }
   const ranked: RankedLocalLight[] = [];
@@ -542,9 +1141,9 @@ function appendLocalLights(
   ranked.sort((a, b) => Number(b.castShadow) - Number(a.castShadow) || b.score - a.score);
   for (const item of ranked) {
     if (item.kind === 'point' && item.pt !== undefined) {
-      pushPointLightInput(item.pt, shadowMapEnabled, lights, state);
+      pushPointLightInput(item.pt, shadowMapEnabled, lights, state, cameraLayerMask);
     } else if (item.sp !== undefined) {
-      pushSpotLightInput(item.sp, shadowMapEnabled, lights, state);
+      pushSpotLightInput(item.sp, shadowMapEnabled, lights, state, cameraLayerMask);
     }
   }
 }
@@ -552,6 +1151,7 @@ function appendLocalLights(
 function extractDirectSkylight(
   collected: CollectedThreeLights,
   scene?: Object3D,
+  skipEnvIrradianceFallback = false,
 ): KernelStandardSkylightInput {
   let skyR = 0;
   let skyG = 0;
@@ -569,6 +1169,10 @@ function extractDirectSkylight(
     gndG += amb.color.g * s;
     gndB += amb.color.b * s;
   }
+  let hemiDirX = 0;
+  let hemiDirY = 0;
+  let hemiDirZ = 0;
+  let hemiWeight = 0;
   for (const hemi of collected.hemisphere) {
     const s = hemi.intensity * invPi;
     skyR += hemi.color.r * s;
@@ -577,9 +1181,25 @@ function extractDirectSkylight(
     gndR += hemi.groundColor.r * s;
     gndG += hemi.groundColor.g * s;
     gndB += hemi.groundColor.b * s;
+    tempVecA.setFromMatrixPosition(hemi.matrixWorld);
+    const len = tempVecA.length();
+    if (len > 1e-6) {
+      const w = Math.max(hemi.intensity, 1e-4);
+      hemiDirX += (tempVecA.x / len) * w;
+      hemiDirY += (tempVecA.y / len) * w;
+      hemiDirZ += (tempVecA.z / len) * w;
+      hemiWeight += w;
+    }
+  }
+  let direction: readonly [number, number, number] | undefined;
+  if (hemiWeight > 0) {
+    const dLen = Math.hypot(hemiDirX, hemiDirY, hemiDirZ);
+    if (dLen > 1e-6) {
+      direction = [hemiDirX / dLen, hemiDirY / dLen, hemiDirZ / dLen];
+    }
   }
   let hasEnv = false;
-  if (scene instanceof Scene && scene.environment != null) {
+  if (!skipEnvIrradianceFallback && scene instanceof Scene && scene.environment != null) {
     const envIntensity = Number.isFinite(scene.environmentIntensity)
       ? Math.max(0, scene.environmentIntensity)
       : 1;
@@ -596,8 +1216,44 @@ function extractDirectSkylight(
   }
   const hasAmbient = hasEnv || collected.ambient.length > 0 || collected.hemisphere.length > 0;
   return hasAmbient
-    ? { skyColor: [skyR, skyG, skyB], groundColor: [gndR, gndG, gndB], intensity: 1.0 }
+    ? {
+        skyColor: [skyR, skyG, skyB],
+        groundColor: [gndR, gndG, gndB],
+        intensity: 1.0,
+        ...(direction === undefined ? {} : { direction }),
+      }
     : { skyColor: [0, 0, 0], groundColor: [0, 0, 0], intensity: 0 };
+}
+
+function appendRectAreaLights(
+  rects: readonly RectAreaLightLike[],
+  lights: KernelStandardLightInput[],
+  state: { nextId: number },
+): void {
+  for (let i = 0; i < rects.length && lights.length < 48; i++) {
+    const r = rects[i] as RectAreaLightLike;
+    if (r.intensity <= 0 || r.width <= 0 || r.height <= 0) continue;
+    const e = r.matrixWorld.elements;
+    const rx = e[0] as number;
+    const ry = e[1] as number;
+    const rz = e[2] as number;
+    const rLen = Math.hypot(rx, ry, rz) || 1;
+    const ux = e[4] as number;
+    const uy = e[5] as number;
+    const uz = e[6] as number;
+    const uLen = Math.hypot(ux, uy, uz) || 1;
+    lights.push({
+      id: state.nextId++,
+      kind: 'rect',
+      position: [e[12] as number, e[13] as number, e[14] as number],
+      direction: [rx / rLen, ry / rLen, rz / rLen],
+      range: r.width * 0.5,
+      rectHalfHeight: [ux / uLen, uy / uLen, uz / uLen, r.height * 0.5],
+      color: [r.color.r, r.color.g, r.color.b],
+      intensity: r.intensity,
+      castShadow: false,
+    });
+  }
 }
 
 export function extractDirectLighting(
@@ -605,13 +1261,15 @@ export function extractDirectLighting(
   shadowMapEnabled: boolean,
   scene?: Object3D,
   cameraMatrixWorld?: ArrayLike<number>,
+  skipEnvIrradianceFallback = false,
+  cameraLayerMask?: number,
 ): {
   readonly lights: readonly KernelStandardLightInput[];
   readonly skylight: KernelStandardSkylightInput;
 } {
   const lights: KernelStandardLightInput[] = [];
   const state = { nextId: 1, nextShadowSlot: 0 };
-  appendDirectionalLights(collected.directional, shadowMapEnabled, lights, state);
+  appendDirectionalLights(collected.directional, shadowMapEnabled, lights, state, cameraLayerMask);
   appendLocalLights(
     collected.point,
     collected.spot,
@@ -619,6 +1277,100 @@ export function extractDirectLighting(
     lights,
     state,
     cameraMatrixWorld,
+    cameraLayerMask,
   );
-  return { lights, skylight: extractDirectSkylight(collected, scene) };
+  appendRectAreaLights(collected.rect, lights, state);
+  return {
+    lights,
+    skylight: extractDirectSkylight(collected, scene, skipEnvIrradianceFallback),
+  };
+}
+
+export interface DirectShadowLightLike {
+  readonly castShadow: boolean;
+  readonly intensity?: number | undefined;
+  readonly shadow?: { autoUpdate?: boolean; needsUpdate?: boolean } | undefined;
+}
+
+export interface DirectShadowUpdateState {
+  readonly skipShadowRender: boolean;
+  readonly forceRevisionBump: boolean;
+}
+
+function scanShadowLights(
+  lights: readonly DirectShadowLightLike[],
+  outPending: DirectShadowLightLike[],
+  acc: { hasCaster: boolean; anyAuto: boolean; slottedNeedsUpdate: boolean },
+  maxCasters = Number.POSITIVE_INFINITY,
+): void {
+  let matched = 0;
+  for (let i = 0; i < lights.length; i++) {
+    const light = lights[i];
+    if (light === undefined || !light.castShadow || (light.intensity ?? 1) <= 0) continue;
+    matched += 1;
+    const sh = light.shadow;
+    if (sh?.needsUpdate === true) outPending.push(light);
+    if (matched > maxCasters) continue;
+    acc.hasCaster = true;
+    if (sh === undefined || sh.autoUpdate !== false) acc.anyAuto = true;
+    if (sh?.needsUpdate === true) acc.slottedNeedsUpdate = true;
+  }
+}
+
+function scanDirectionalShadowLights(
+  directional: readonly DirectionalLight[],
+  outPending: DirectShadowLightLike[],
+  acc: { hasCaster: boolean; anyAuto: boolean; slottedNeedsUpdate: boolean },
+): void {
+  const plan = collectDirectionalCascadePlan(directional);
+  const slotted = new Set<DirectionalLight>();
+  if (plan !== undefined) {
+    slotted.add(plan.primary);
+    for (const aux of plan.auxiliaries) slotted.add(aux.light);
+  }
+  for (let i = 0; i < directional.length; i++) {
+    const light = directional[i];
+    if (light === undefined || !light.castShadow || (light.intensity ?? 1) <= 0) continue;
+    const sh = light.shadow;
+    if (sh?.needsUpdate === true) outPending.push(light);
+    if (!slotted.has(light)) continue;
+    acc.hasCaster = true;
+    if (sh === undefined || sh.autoUpdate !== false) acc.anyAuto = true;
+    if (sh?.needsUpdate === true) acc.slottedNeedsUpdate = true;
+  }
+}
+
+export function evaluateDirectShadowUpdates(
+  collected: CollectedThreeLights,
+  shadowMapEnabled: boolean,
+  shadowMapAutoUpdate: boolean | undefined,
+  outPending: DirectShadowLightLike[],
+): DirectShadowUpdateState {
+  outPending.length = 0;
+  if (!shadowMapEnabled) {
+    return { skipShadowRender: false, forceRevisionBump: false };
+  }
+  if (shadowMapAutoUpdate === false) {
+    return { skipShadowRender: true, forceRevisionBump: false };
+  }
+  const acc = { hasCaster: false, anyAuto: false, slottedNeedsUpdate: false };
+  // Only the primary directional light and its packed aligned far cascades occupy directional
+  // shadow slots, so unslotted secondary lights (e.g. dynamic-only smaller overlays) must not
+  // force full-atlas re-renders when the slotted cascades are cached.
+  scanDirectionalShadowLights(collected.directional, outPending, acc);
+  scanShadowLights(collected.point, outPending, acc);
+  scanShadowLights(collected.spot, outPending, acc);
+  return {
+    skipShadowRender: acc.hasCaster && !acc.anyAuto && !acc.slottedNeedsUpdate,
+    forceRevisionBump: acc.slottedNeedsUpdate,
+  };
+}
+
+export function clearPendingShadowUpdates(pending: readonly DirectShadowLightLike[]): void {
+  for (let i = 0; i < pending.length; i++) {
+    const sh = pending[i]?.shadow;
+    if (sh?.needsUpdate) {
+      sh.needsUpdate = false;
+    }
+  }
 }

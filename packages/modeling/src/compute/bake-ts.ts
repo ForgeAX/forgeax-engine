@@ -5,21 +5,27 @@ import {
 import { err, ok, type Result } from '@forgeax/engine-types';
 import {
   type RustAnalyticOverride,
+  type RustBakeAnalyticAttachResult,
+  type RustBakeCageGroupPlan,
+  type RustBakeCagePlanFull,
   type RustBakeFullParams,
   type RustBakeGroupReportJson,
-  type RustBakeProbeQuery,
+  type RustBakePreparedSession,
   type RustBakeResolvedSlot,
   type RustBakeSurfaceInput,
   type RustFullOpError,
   registerBakeSessionFinalizer,
+  rustBakeAnalyticAttachFull,
+  rustBakeAnalyticAttachMesh,
+  rustBakeAnalyticSolveSamplesFull,
   rustBakeCagePlanFull,
+  rustBakeCagePlanMeshes,
   rustBakeClusterFindingsFull,
   rustBakeDisposeFull,
   rustBakeEncodeMapsFull,
   rustBakeFinishTextureFull,
   rustBakePrepareFull,
-  rustBakeProbeBatchFull,
-  rustBakeRasterAnalyticFull,
+  rustBakePrepareMeshes,
   rustBakeRowsFull,
   rustBakeRunFull,
   rustBakeSetBaseTangentFull,
@@ -33,37 +39,20 @@ import { cos, sin } from '../dmath';
 import { type ModelingError, type ModelingErrorCode, modelingError } from '../errors';
 import { exportMesh, type NormalMode } from '../finish';
 import { decodeSnapshot, encodeSnapshot } from '../fxem';
-import { cross, length, newell, normalize, sub, type Tuple3 } from '../geom';
-import { type EditMesh, NONE } from '../mesh';
+import { length, newell, sub, type Tuple3 } from '../geom';
+import { EditMesh, NONE } from '../mesh';
+import {
+  adoptRustMesh,
+  kernelErrorToModelingError,
+  type RustEditMeshStore,
+} from '../mesh-store-rust';
+import { canExportInRust, rustStoreExportMesh } from '../rust-mesh-export';
 import { decodeSrgb } from '../texture';
-import {
-  type AnalyticPlan,
-  type AnalyticRules,
-  angleBetween,
-  Deviations,
-  limitOf,
-  normalStep,
-  planAnalytic,
-  type Steps,
-  solveSample,
-  stratifiedSamples,
-} from './bake-analytic';
-import {
-  averagedPart,
-  type BaseTriangles,
-  FACING_MIN,
-  floaterFaces,
-  HardEdges,
-  rayDirection,
-} from './bake-cage';
+import type { BaseTriangles } from './bake-cage';
 import { TS_BACKEND_IDENTITY } from './boolean-ts';
-import { TriangleBvh } from './bvh';
 import type {
-  AnalyticMap,
-  AnalyticPatch,
   BackendOutput,
   BakeAnalyticReport,
-  BakeBounds,
   BakeCage,
   BakeDirection,
   BakeGroupReport,
@@ -73,7 +62,6 @@ import type {
   BakeMapKind,
   BakeSlot,
   BakeStack,
-  BranchCounts,
   ComputeBackend,
   ComputeJobKind,
   ComputeJobRequest,
@@ -100,10 +88,7 @@ export const BAKE_MAP_KINDS: readonly BakeMapKind[] = [
 const CURVATURE_MAPS: readonly BakeMapKind[] = ['curvature', 'cavity', 'edgeWear'];
 /** Texels per side of a bake tile. */
 export const BAKE_TILE = 32;
-const OWN_SIDE_COS = 0.5;
 export const GROUP_COUNTERS = 11;
-export const STACK_HEIGHT = 0.02;
-export const STACK_ANGLE = 5;
 
 /** Material-id colors in slot order (linear RGB), cycled past the end. */
 export const MATERIAL_ID_PALETTE: readonly (readonly [number, number, number])[] = [
@@ -138,25 +123,9 @@ export function bakeSurface(
   mesh: EditMesh,
   normals: NormalMode | BakeJobNormals,
 ): Result<BakeSurface, ModelingError> {
-  let mode: NormalMode;
-  if (normals.mode !== 'transfer') {
-    mode = normals;
-  } else if (typeof normals.from !== 'string') {
-    mode = { ...normals, from: normals.from };
-  } else {
-    const from = fromBase64(normals.from);
-    if (from === undefined) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'a transfer source in job params is base64 FXEM',
-          {},
-        ),
-      );
-    }
-    mode = { ...normals, from };
-  }
-  const exported = exportMesh(mesh, { normals: mode });
+  const mode = resolveNormalMode(normals);
+  if (!mode.ok) return mode;
+  const exported = exportMesh(mesh, { normals: mode.value });
   if (!exported.ok) return exported;
   const asset = exported.value.mesh;
   const attributes = unpackInterleavedVertexAttributes(
@@ -757,56 +726,20 @@ export function mapRustBakeError(e: RustFullOpError, work?: WorkMeter): Modeling
   );
 }
 
-/** A hovering detail part's static facts (audit A3). */
-export interface StrayPart {
-  readonly gap: number;
-  readonly bounds: BakeBounds;
-  /** Detail faces of the part, ascending. */
-  readonly faces: readonly number[];
-}
-
-/** One bake group's resolved cage, direction, and metadata (CPU BVH owned by Rust session). */
-export interface GroupBake {
-  readonly id: string;
-  readonly offset: number;
-  readonly maxRay: number;
-  readonly direction: BakeDirection;
-  /** @internal Lazy TriangleBvh materialized only if WebGPU fallback uploads JS BVH nodes. */
-  bvh: TriangleBvh;
+interface GroupBake extends RustBakeCageGroupPlan {
   readonly map: Int32Array;
-  /** @internal Lazy TriangleBvh materialized only if WebGPU fallback uploads JS BVH nodes. */
-  solid: TriangleBvh;
   readonly solidMap: Int32Array;
-  /** @internal True while JS TriangleBvh construction is deferred. */
-  deferredBvh?: boolean;
-  readonly triangles: number;
-  readonly aoDistance: number;
-  readonly thicknessDistance: number;
-  readonly steep: number;
   readonly stray: Uint8Array;
-  readonly strayParts: number;
-  readonly strayGap: number;
-  readonly strayInfo: readonly StrayPart[];
-  readonly extendedReach: number;
-  samples: number;
-  rayHits: number;
-  nearest: number;
-  clipped: number;
-  strayHits: number;
-  analyticSamples: number;
-  raySamples: number;
-  branches: BranchCounts;
 }
 
 /** Thin adapter over a Rust `FullBakeSession` handle (zero JS BVH or raycasting). */
-export class Baker {
+class Baker {
   private readonly sessionHandle: bigint;
   private disposed = false;
   readonly nodes: number;
   readonly detail: BakeSurface;
   readonly params: BakeJobParams;
-  readonly groups: readonly GroupBake[];
-  readonly floater: Uint8Array;
+  private readonly floater: Uint8Array;
   private readonly faceNormal: Float64Array;
   private readonly eps: number;
   private readonly rays: Float64Array;
@@ -818,7 +751,6 @@ export class Baker {
     bvhNodes: number,
     detail: BakeSurface,
     params: BakeJobParams,
-    groups: readonly GroupBake[],
     faceNormal: Float64Array,
     floater: Uint8Array,
     eps: number,
@@ -829,7 +761,6 @@ export class Baker {
     this.nodes = bvhNodes;
     this.detail = detail;
     this.params = params;
-    this.groups = groups;
     this.faceNormal = faceNormal;
     this.floater = floater;
     this.eps = eps;
@@ -874,16 +805,6 @@ export class Baker {
     return res.value;
   }
 
-  /** Batch analytic verification probes via Rust (`mk_bake_probe_batch_full`). */
-  probeBatch(queries: readonly RustBakeProbeQuery[], work: WorkMeter) {
-    const remaining = Math.max(0, work.budget - work.units);
-    const res = rustBakeProbeBatchFull(this.sessionHandle, queries, remaining);
-    if (!res.ok) return err(modelingError('model-internal', res.error.reason));
-    if (!res.value.ok) return err(mapRustBakeError(res.value.error, work));
-    if (!work.spend(res.value.value.workUnits)) return err(work.failure as ModelingError);
-    return ok(res.value.value.results);
-  }
-
   /** Lightweight view rebinding slot/AO/encoding metadata for WebGPU `evaluateBakeMapsWithGpu`. */
   withEvalParams(params: BakeJobParams): Baker {
     const rays =
@@ -895,7 +816,6 @@ export class Baker {
       this.nodes,
       this.detail,
       params,
-      this.groups,
       this.faceNormal,
       this.floater,
       this.eps,
@@ -938,54 +858,26 @@ function buildConeRays(count: number, cone: number): Float64Array {
   return rays;
 }
 
-const EMPTY_BVH = new TriangleBvh([], []);
+type PreparedCagePlan = Pick<RustBakeCagePlanFull, 'groups' | 'diagonal' | 'uvReady'> & {
+  readonly encoding: Pick<Encoding, 'heightRange' | 'positionBounds'>;
+};
 
-function subsetBvh(
-  surface: { readonly position: ArrayLike<number>; readonly indices: ArrayLike<number> },
-  triangles: ArrayLike<number>,
-): TriangleBvh {
-  const local = new Uint32Array(triangles.length * 3);
-  for (let i = 0; i < triangles.length; i++) {
-    const t = triangles[i] as number;
-    for (let k = 0; k < 3; k++) local[i * 3 + k] = surface.indices[t * 3 + k] as number;
-  }
-  return new TriangleBvh(surface.position, local);
+function cagePlan(plan: RustBakeCagePlanFull): PreparedCagePlan {
+  return {
+    groups: plan.groups,
+    diagonal: plan.diagonal,
+    uvReady: plan.uvReady,
+    encoding: {
+      heightRange: plan.heightRange,
+      positionBounds: {
+        min: [...plan.positionBounds.min],
+        max: [...plan.positionBounds.max],
+      },
+    },
+  };
 }
 
-/** Materialize JS TriangleBvhs on demand only when a WebGPU path uploads JS BVH nodes. */
-export function ensureGroupBvhs(prepared: PreparedBake): void {
-  const ds = prepared.baker.detail;
-  for (const g of prepared.groups) {
-    if (!g.deferredBvh) continue;
-    const all = subsetBvh(ds, g.map);
-    g.bvh = all;
-    g.solid = g.solidMap.length === g.map.length ? all : subsetBvh(ds, g.solidMap);
-    g.deferredBvh = false;
-  }
-}
-
-export interface PreparedCagePlan {
-  readonly groups: readonly GroupBake[];
-  readonly ids: readonly string[];
-  readonly directions: readonly BakeDirection[];
-  readonly diagonal: number;
-  readonly encoding: Encoding;
-  readonly detailTriangles: number;
-  readonly uvReady: boolean;
-}
-
-export interface AnalyticRun {
-  readonly plan: AnalyticPlan;
-  readonly rules: readonly AnalyticRules[];
-  readonly verify: 'off' | 'sample' | 'all';
-  readonly kinds: readonly AnalyticMap[];
-  readonly needRay: boolean;
-  readonly steps: Steps;
-  readonly deviations: Deviations;
-  readonly tolerance: Record<AnalyticMap, number>;
-  readonly verified: number[];
-  readonly mismatches: BakeAnalyticReport['mismatches'][number][];
-}
+export type AnalyticRun = RustBakeAnalyticAttachResult;
 
 export interface PreparedBake {
   readonly params: BakeJobParams;
@@ -994,9 +886,7 @@ export interface PreparedBake {
   readonly base: EditMesh;
   readonly detailSlots: readonly string[];
   readonly detailTriangles: number;
-  readonly directions: readonly BakeDirection[];
   readonly triangles: BaseTriangles;
-  readonly hard: HardEdges | undefined;
   readonly hardEdgesCount: number;
   readonly encoding: Encoding;
   readonly analytic?: AnalyticRun;
@@ -1005,7 +895,6 @@ export interface PreparedBake {
     readonly islands: Int32Array;
     readonly charts: Int32Array;
     readonly tiles: number;
-    readonly bins: readonly (readonly number[])[];
   };
 }
 
@@ -1179,302 +1068,47 @@ export function resolveBakeCagePlan(
   );
   if (!res.ok) return err(modelingError('model-internal', res.error.reason));
   if (!res.value.ok) return err(mapRustBakeError(res.value.error));
-  const plan = res.value.value;
-  const groups: GroupBake[] = plan.groups.map((g) => ({
-    id: g.id,
-    offset: g.offset,
-    maxRay: g.maxRay,
-    direction: g.direction as BakeDirection,
-    bvh: EMPTY_BVH,
-    map: new Int32Array(0),
-    solid: EMPTY_BVH,
-    solidMap: new Int32Array(0),
-    deferredBvh: true,
-    triangles: g.triangles,
-    aoDistance: g.aoDistance,
-    thicknessDistance: g.thicknessDistance,
-    steep: g.steep,
-    stray: new Uint8Array(0),
-    strayParts: g.strayParts,
-    strayGap: g.strayGap,
-    strayInfo: g.strayInfo.map((s) => ({
-      gap: s.gap,
-      faces: [...s.faces],
-      bounds: { min: [...s.bounds.min] as Tuple3, max: [...s.bounds.max] as Tuple3 },
-    })),
-    extendedReach: g.extendedReach,
-    samples: 0,
-    rayHits: 0,
-    nearest: 0,
-    clipped: 0,
-    strayHits: 0,
-    analyticSamples: 0,
-    raySamples: 0,
-    branches: { cage: 0, base: 0, extended: 0, flat: 0 },
-  }));
-  return ok({
-    groups,
-    ids: groups.map((g) => g.id),
-    directions: groups.map((g) => g.direction),
-    diagonal: plan.diagonal,
-    encoding: {
-      heightRange: plan.heightRange,
-      positionBounds: {
-        min: [...plan.positionBounds.min] as Tuple3,
-        max: [...plan.positionBounds.max] as Tuple3,
-      },
-      params: request.params,
-    },
-    detailTriangles: plan.detailTriangles,
-    uvReady: plan.uvReady,
-  });
+  return ok(cagePlan(res.value.value));
 }
 
-function attributeAt(
-  b: BakeSurface,
-  a: ArrayLike<number>,
-  width: number,
-  t: number,
-  w: readonly number[],
-  c: number,
-): number {
-  let s = 0;
-  for (let k = 0; k < 3; k++)
-    s += (w[k] as number) * (a[(b.indices[t * 3 + k] as number) * width + c] as number);
-  return s;
-}
-
-export function baseSurfaceAt(
-  b: BakeSurface,
-  triangles: BaseTriangles,
-  directions: readonly BakeDirection[],
-  hard: HardEdges | undefined,
-) {
-  return (t: number, w: readonly number[]) => {
-    const g = triangles.group[t] as number;
-    const direction = directions[g] as BakeDirection;
-    const pos = [0, 1, 2].map((c) => attributeAt(b, b.position, 3, t, w, c)) as Tuple3;
-    const nrm = normalize([0, 1, 2].map((c) => attributeAt(b, b.normal, 3, t, w, c)) as Tuple3);
-    const tan = [0, 1, 2].map((c) => attributeAt(b, b.tangent, 4, t, w, c)) as Tuple3;
-    const hand = attributeAt(b, b.tangent, 4, t, w, 3);
-    const ray = direction === 'shading' ? nrm : rayDirection(triangles, t, w, direction, pos, hard);
-    return {
-      g,
-      pos,
-      nrm,
-      tan,
-      hand,
-      ray,
-      averaged: averagedPart(triangles, t, direction, pos, hard),
-    };
-  };
-}
-
-const ANALYTIC_KINDS: Readonly<Partial<Record<BakeMapKind, AnalyticMap>>> = {
-  position: 'position',
-  normal: 'normal',
-  normalObject: 'normal',
-  height: 'height',
-};
-const VERIFY_SAMPLES = 256;
-
-export function triangleSide(triangles: BaseTriangles, t: number): Tuple3 {
-  return [
-    triangles.face[t * 3] as number,
-    triangles.face[t * 3 + 1] as number,
-    triangles.face[t * 3 + 2] as number,
-  ];
-}
-
-function detailFaceGroupForAnalytic(
-  mesh: EditMesh,
-  ids: readonly string[],
-  prefix: string | undefined,
-): Int32Array {
-  const out = new Int32Array(mesh.faceHighWater).fill(NONE);
-  const idIndex = new Map(ids.map((id, g) => [id, g]));
-  const tags: { tag: number; id: string }[] = [];
-  if (prefix !== undefined) {
-    for (const [tag, name] of mesh.tagNames.entries()) {
-      if (name.startsWith(prefix)) tags.push({ tag, id: name.slice(prefix.length) });
-    }
-  }
-  for (const f of mesh.faces()) {
-    let id = '';
-    for (const t of tags) {
-      if (mesh.hasTag(f, t.tag)) {
-        id = t.id;
-        break;
-      }
-    }
-    out[f] = idIndex.get(id) ?? NONE;
-  }
-  return out;
-}
-
-function verifyAnalytic(
-  run: AnalyticRun,
-  prepared: {
-    readonly params: BakeJobParams;
-    readonly baker: Baker;
-    readonly triangles: BaseTriangles;
-    readonly surface: BakeSurface;
-    readonly surfaceAt: ReturnType<typeof baseSurfaceAt>;
-  },
-  groups: readonly GroupBake[],
+function attachAnalyticToSession(
+  handle: bigint,
+  detailFxem: Uint8Array,
+  params: BakeJobParams,
   work: WorkMeter,
-): ModelingError | undefined {
-  const { plan, kinds } = run;
-  const { baker, triangles, surface: b, surfaceAt, params } = prepared;
-  const { w: width, h: height } = gridOf(params);
-  const grid = Math.round(Math.sqrt(params.samples));
-  const worst = new Map<
-    string,
-    { group: number; patch: number; map: AnalyticMap; worst: number; count: number }
-  >();
-  const note = (g: number, patch: number, map: AnalyticMap, x: number, limit: number) => {
-    if (!(x > limit)) return;
-    const key = `${g}/${patch}/${map}`;
-    const entry = worst.get(key) ?? { group: g, patch, map, worst: 0, count: 0 };
-    entry.worst = Math.max(entry.worst, x);
-    entry.count++;
-    worst.set(key, entry);
-  };
-  for (const [g] of groups.entries()) {
-    if (plan.active[g] !== 1) continue;
-    const covered: number[] = [];
-    for (let t = 0; t < triangles.group.length; t++) {
-      if (triangles.group[t] === g && (plan.start[t + 1] as number) > (plan.start[t] as number))
-        covered.push(t);
-    }
-    let samples: { index: number; w: readonly number[] }[] = [];
-    if (run.verify === 'all') {
-      for (const [index, t] of covered.entries()) {
-        const uv = [0, 1, 2].map((k) => {
-          const i = b.indices[t * 3 + k] as number;
-          return [(b.uv[i * 2] as number) * width, (b.uv[i * 2 + 1] as number) * height];
-        }) as [number, number][];
-        const [p0, p1, p2] = uv as [[number, number], [number, number], [number, number]];
-        const area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
-        if (area === 0) continue;
-        const xs = uv.map((q) => q[0]);
-        const ys = uv.map((q) => q[1]);
-        for (
-          let y = Math.max(0, Math.floor(minOf(ys)));
-          y <= Math.min(height - 1, Math.floor(maxOf(ys)));
-          y++
-        ) {
-          for (
-            let x = Math.max(0, Math.floor(minOf(xs)));
-            x <= Math.min(width - 1, Math.floor(maxOf(xs)));
-            x++
-          ) {
-            for (let k = 0; k < grid * grid; k++) {
-              const px = x + ((k % grid) + 0.5) / grid;
-              const py = y + (Math.floor(k / grid) + 0.5) / grid;
-              const w1 = ((px - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (py - p0[1])) / area;
-              const w2 = ((p1[0] - p0[0]) * (py - p0[1]) - (px - p0[0]) * (p1[1] - p0[1])) / area;
-              if (w1 < 0 || w2 < 0 || 1 - w1 - w2 < 0) continue;
-              samples.push({ index, w: [1 - w1 - w2, w1, w2] });
-            }
-          }
-        }
-      }
-    } else {
-      const areas = covered.map((t) => {
-        const q = [0, 1, 2].map((k) => {
-          const i = b.indices[t * 3 + k] as number;
-          return [0, 1, 2].map((c) => b.position[i * 3 + c] as number) as Tuple3;
-        }) as [Tuple3, Tuple3, Tuple3];
-        return length(cross(sub(q[1], q[0]), sub(q[2], q[0])));
-      });
-      samples = stratifiedSamples(areas, VERIFY_SAMPLES).map((x) => ({ index: x.index, w: x.w }));
-    }
-    const solved: {
-      exact: NonNullable<ReturnType<typeof solveSample>>;
-      query: RustBakeProbeQuery;
-    }[] = [];
-    for (const s of samples) {
-      const t = covered[s.index] as number;
-      const at = surfaceAt(t, s.w);
-      const exact = solveSample(
-        plan,
-        t,
-        s.w,
-        at.pos,
-        at.ray,
-        at.nrm,
-        triangleSide(triangles, t),
-        run.rules[g] as AnalyticRules,
-        at.averaged,
-      );
-      if (exact === undefined) continue;
-      solved.push({
-        exact,
-        query: { p: at.pos, n: at.nrm, cage: at.ray, group: g, averaged: at.averaged },
-      });
-    }
-    if (solved.length === 0) {
-      if (!work.spend(1)) return work.failure as ModelingError;
-      continue;
-    }
-    const probed = baker.probeBatch(
-      solved.map((x) => x.query),
-      work,
-    );
-    if (!probed.ok) return probed.error;
-    for (let i = 0; i < solved.length; i++) {
-      const exact = solved[i]?.exact as NonNullable<ReturnType<typeof solveSample>>;
-      const ray = probed.value[i];
-      if (ray === undefined) continue;
-      const limit = limitOf(plan, exact.patch, run.steps);
-      run.verified[g] = (run.verified[g] as number) + 1;
-      if (kinds.includes('position')) {
-        const d = length(sub(ray.point, exact.point));
-        run.deviations.add('position', d);
-        note(g, exact.patch, 'position', d, limit.position);
-      }
-      if (kinds.includes('normal') && ray.facet !== undefined) {
-        const d = angleBetween(ray.facet, exact.normal);
-        run.deviations.add('normal', d);
-        note(g, exact.patch, 'normal', d, limit.normal);
-      }
-      if (kinds.includes('height')) {
-        const d = Math.abs(ray.height - exact.height);
-        run.deviations.add('height', d);
-        note(g, exact.patch, 'height', d, limit.height);
-      }
-    }
-  }
-  for (const e of [...worst.values()].sort(
-    (a, c) => a.group - c.group || a.patch - c.patch || a.map.localeCompare(c.map),
-  )) {
-    const patch = plan.patches[e.patch] as AnalyticPatch;
-    run.mismatches.push({
-      group: groups[e.group]?.id ?? '',
-      patch: patch.name,
-      map: e.map,
-      worst: e.worst,
-      tolerance: limitOf(plan, e.patch, run.steps)[e.map],
-      count: e.count,
-    });
-    plan.active[e.group] = 0;
-    plan.reason[e.group] = 'mismatch';
-  }
-  return undefined;
+): Result<AnalyticRun, ModelingError> {
+  const req = params.analytic as NonNullable<BakeJobParams['analytic']>;
+  const remaining = Math.max(0, work.budget - work.units);
+  const res = rustBakeAnalyticAttachFull(handle, {
+    detailFxem,
+    domain: req.domain,
+    detailDomain: req.detailDomain,
+    patches: req.patches.map((p) => ({
+      name: p.name,
+      surface: p.surface,
+      chord: p.chord,
+      angle: p.angle,
+    })),
+    heightBits: params.height.bits,
+    verify: req.verify,
+    budgetLimit: remaining,
+  });
+  if (!res.ok) return err(modelingError('model-internal', res.error.reason));
+  if (!res.value.ok) return err(mapRustBakeError(res.value.error, work));
+  const attached = res.value.value;
+  if (!work.spend(attached.workUnits)) return err(work.failure as ModelingError);
+  return ok(attached);
 }
 
 /** Prepare a Rust-backed bake session (`mk_bake_prepare_full`) for serial, parallel, or WebGPU baking. */
 export function prepareBake(
   request: ComputeJobRequest<'bake'>,
   work: WorkMeter,
-  _options?: { readonly deferDetailBvh?: boolean },
 ): Result<PreparedBake, ModelingError> {
   if (!work.spend(0)) return err(work.failure as ModelingError);
   const prep = prepareSurfaces(request, { allowMissingUv: false, validateTexture: true });
   if (!prep.ok) return prep;
-  const { baseMesh, detailMesh, baseFxem, detailFxem, baseSurface, detailSurface, resample } =
-    prep.value;
+  const { baseMesh, baseFxem, detailFxem, baseSurface, detailSurface, resample } = prep.value;
   const params = request.params;
   const rustParams = buildRustBakeParams(params, detailSurface.slots, resample);
   const remaining = Math.max(0, work.budget - work.units);
@@ -1493,246 +1127,27 @@ export function prepareBake(
     rustBakeDisposeFull(session.handle);
     return err(work.failure as ModelingError);
   }
-  const groups: GroupBake[] = session.groups.map((g) => {
-    let stray = new Uint8Array(0);
-    if (g.strayParts > 0) {
-      const strayFaces = new Set<number>();
-      for (const s of g.strayInfo) for (const f of s.faces) strayFaces.add(f);
-      stray = new Uint8Array(session.detailTriangles);
-      for (let i = 0; i < g.solidMap.length; i++) {
-        const dt = g.solidMap[i] as number;
-        const face = detailSurface.triangleFace[dt % detailSurface.triangleFace.length] as number;
-        if (strayFaces.has(face)) stray[dt] = 1;
-      }
-    }
-    const map = g.map;
-    const solidMap = g.solidMap.length === map.length ? map : g.solidMap;
-    return {
-      id: g.id,
-      offset: g.offset,
-      maxRay: g.maxRay,
-      direction: g.direction as BakeDirection,
-      bvh: EMPTY_BVH,
-      map,
-      solid: EMPTY_BVH,
-      solidMap,
-      deferredBvh: true,
-      triangles: g.triangles,
-      aoDistance: g.aoDistance,
-      thicknessDistance: g.thicknessDistance,
-      steep: g.steep,
-      stray,
-      strayParts: g.strayParts,
-      strayGap: g.strayGap,
-      strayInfo: g.strayInfo.map((s) => ({
-        gap: s.gap,
-        faces: [...s.faces],
-        bounds: { min: [...s.bounds.min] as Tuple3, max: [...s.bounds.max] as Tuple3 },
-      })),
-      extendedReach: g.extendedReach,
-      samples: 0,
-      rayHits: 0,
-      nearest: 0,
-      clipped: 0,
-      strayHits: 0,
-      analyticSamples: 0,
-      raySamples: 0,
-      branches: { cage: 0, base: 0, extended: 0, flat: 0 },
-    };
-  });
-  const directions = groups.map((g) => g.direction);
-  const hard =
-    session.hardRadius > 0 ? new HardEdges(session.hardSegments, session.hardRadius) : undefined;
-  const triangles: BaseTriangles = {
-    position: baseSurface === undefined ? baseMesh.pos : baseSurface.position,
-    indices: baseSurface === undefined ? new Uint32Array(0) : baseSurface.indices,
-    group: session.baseTriGroup,
-    averaged: session.baseAveraged,
-    shading: session.baseShading,
-    face: session.baseFace,
-    tagged: session.baseTagged,
-  };
-  const encoding: Encoding = {
-    heightRange: session.heightRange,
-    positionBounds: {
-      min: [...session.positionBounds.min] as Tuple3,
-      max: [...session.positionBounds.max] as Tuple3,
-    },
-    params,
-  };
-  const baker = new Baker(
-    session.handle,
-    session.bvhNodes,
-    detailSurface,
-    params,
-    groups,
-    session.detailFaceNormals,
-    session.detailFloater,
-    session.eps,
-    session.rays,
-  );
-  let atlas: PreparedBake['atlas'];
-  if (baseSurface !== undefined) {
-    const b = baseSurface;
-    const { w, h } = gridOf(params);
-    const tiles = session.tiles;
-    const tileRows = Math.ceil(h / BAKE_TILE);
-    const bins: number[][] = Array.from({ length: tiles * tileRows }, () => []);
-    const count = b.indices.length / 3;
-    for (let t = 0; t < count; t++) {
-      const xs: number[] = [];
-      const ys: number[] = [];
-      for (let k = 0; k < 3; k++) {
-        const i = b.indices[t * 3 + k] as number;
-        xs.push((b.uv[i * 2] as number) * w);
-        ys.push((b.uv[i * 2 + 1] as number) * h);
-      }
-      const x0 = Math.max(0, Math.floor(minOf(xs) / BAKE_TILE));
-      const x1 = Math.min(tiles - 1, Math.floor(maxOf(xs) / BAKE_TILE));
-      const y0 = Math.max(0, Math.floor(minOf(ys) / BAKE_TILE));
-      const y1 = Math.min(tileRows - 1, Math.floor(maxOf(ys) / BAKE_TILE));
-      for (let ty = y0; ty <= y1; ty++)
-        for (let tx = x0; tx <= x1; tx++) (bins[ty * tiles + tx] as number[]).push(t);
-    }
-    atlas = { surface: b, islands: session.islands, charts: session.charts, tiles, bins };
+  const prepared = buildPreparedFromSession(params, session, baseSurface, detailSurface, baseMesh);
+  if (prepared.atlas === undefined || params.analytic === undefined) return ok(prepared);
+  const analytic = attachAnalyticToSession(session.handle, detailFxem, params, work);
+  if (!analytic.ok) {
+    prepared.baker.dispose();
+    return analytic;
   }
-  let analytic: AnalyticRun | undefined;
-  if (atlas !== undefined && params.analytic !== undefined) {
-    const req = params.analytic;
-    const detailFaceGroup = detailFaceGroupForAnalytic(
-      detailMesh,
-      session.ids,
-      params.tags?.groupPrefix,
-    );
-    const floaterFace = floaterFaces(detailMesh, params.tags?.floater);
-    const analyticPlan = planAnalytic({
-      base: baseMesh,
-      detail: detailMesh,
-      domain: req.domain,
-      detailDomain: req.detailDomain,
-      patches: req.patches,
-      groups: session.ids.length,
-      indices: atlas.surface.indices,
-      vertexCorner: atlas.surface.vertexCorner,
-      triangleFace: atlas.surface.triangleFace,
-      triangleGroup: triangles.group,
-      detailFaceGroup,
-      floater: floaterFace,
-      tiled: typeof params.wrap?.u === 'object' || typeof params.wrap?.v === 'object',
-    });
-    const bounds = encoding.positionBounds;
-    const extent = maxOf(
-      [0, 1, 2].map((c) => (bounds.max[c] as number) - (bounds.min[c] as number)),
-    );
-    const steps: Steps = {
-      height: (encoding.heightRange[1] - encoding.heightRange[0]) / ((1 << params.height.bits) - 1),
-      position: extent / 255,
-      normal: normalStep(),
-    };
-    const limits = req.patches.map((_, k) => limitOf(analyticPlan, k, steps));
-    const kinds = [
-      ...new Set(params.maps.flatMap((m) => ANALYTIC_KINDS[m] ?? [])),
-    ] as AnalyticMap[];
-    analytic = {
-      plan: analyticPlan,
-      rules: groups.map((g) => ({
-        lo: g.offset - g.maxRay,
-        hi: g.offset,
-        facingMin: FACING_MIN,
-        residual: 1e-7 * session.diagonal,
-        ...(params.rawCage === true ? {} : { ownSideCos: OWN_SIDE_COS }),
-      })),
-      verify: req.verify,
-      kinds,
-      needRay: params.maps.some((m) => ANALYTIC_KINDS[m] === undefined),
-      steps,
-      deviations: new Deviations(),
-      tolerance: {
-        position: limits.reduce((a, l) => Math.max(a, l.position), steps.position),
-        normal: limits.reduce((a, l) => Math.max(a, l.normal), steps.normal),
-        height: limits.reduce((a, l) => Math.max(a, l.height), steps.height),
-      },
-      verified: groups.map(() => 0),
-      mismatches: analyticPlan.stale.map((x) => ({
-        group: groups[x.group]?.id ?? '',
-        patch: (req.patches[x.patch] as AnalyticPatch).name,
-        map: 'position' as const,
-        worst: x.guard.worst,
-        tolerance: (req.patches[x.patch] as AnalyticPatch).chord,
-        count: x.guard.moved,
-      })),
-    };
-    if (req.verify !== 'off') {
-      const failure = verifyAnalytic(
-        analytic,
-        {
-          params,
-          baker,
-          triangles,
-          surface: atlas.surface,
-          surfaceAt: baseSurfaceAt(atlas.surface, triangles, directions, hard),
-        },
-        groups,
-        work,
-      );
-      if (failure !== undefined) {
-        baker.dispose();
-        return err(failure);
-      }
-    }
-  }
-  return ok({
-    params,
-    baker,
-    groups,
-    base: baseMesh,
-    detailSlots: detailSurface.slots,
-    detailTriangles: session.detailTriangles,
-    directions,
-    triangles,
-    hard,
-    hardEdgesCount: session.hardEdgesCount,
-    encoding,
-    ...(analytic === undefined ? {} : { analytic }),
-    ...(atlas === undefined ? {} : { atlas }),
-  });
+  return ok({ ...prepared, analytic: analytic.value });
 }
 
-/** @internal Compute exact NURBS analytic overrides for active groups on `rows`. */
+/** @internal Compute exact NURBS analytic overrides for active groups on `rows` in Rust. */
 export function computeAnalyticOverrides(
   prepared: PreparedBake,
   rows: readonly number[],
 ): Result<readonly RustAnalyticOverride[], ModelingError> {
   const analytic = prepared.analytic;
-  if (analytic === undefined) return ok([]);
-  const hasActive = analytic.plan.active.some((a) => a === 1);
-  if (!hasActive) return ok([]);
-  const raster = rustBakeRasterAnalyticFull(prepared.baker.handle, rows, analytic.plan.active);
-  if (!raster.ok) return err(modelingError('model-internal', raster.error.reason));
-  const overrides: RustAnalyticOverride[] = [];
-  for (const s of raster.value) {
-    const exact = solveSample(
-      analytic.plan,
-      s.tri,
-      s.w,
-      s.pos,
-      s.ray,
-      s.nrm,
-      triangleSide(prepared.triangles, s.tri),
-      analytic.rules[s.group] as AnalyticRules,
-      s.averaged,
-    );
-    if (exact !== undefined) {
-      overrides.push({
-        texel: s.texel,
-        subS: s.subS,
-        point: exact.point,
-        normal: exact.normal,
-        height: exact.height,
-      });
-    }
-  }
-  return ok(overrides);
+  if (analytic === undefined || !analytic.active.some((a) => a === 1)) return ok([]);
+  const solved = rustBakeAnalyticSolveSamplesFull(prepared.baker.handle, { kind: 'rows', rows });
+  if (!solved.ok) return err(modelingError('model-internal', solved.error.reason));
+  if (!solved.value.ok) return err(mapRustBakeError(solved.value.error));
+  return ok(solved.value.value);
 }
 
 /** Sample tile rows of a prepared texture bake in Rust (`mk_bake_rows_full`). */
@@ -1746,18 +1161,11 @@ export function bakeRows(
   if (prepared.atlas !== undefined) {
     rustBakeSetBaseTangentFull(prepared.baker.handle, prepared.atlas.surface.tangent);
   }
-  let overrides: readonly RustAnalyticOverride[] = [];
-  if (prepared.analytic !== undefined) {
-    const ov = computeAnalyticOverrides(prepared, rows);
-    if (!ov.ok) return ov;
-    overrides = ov.value;
-  }
   const remaining = Math.max(0, work.budget - work.units);
   const res = rustBakeRowsFull(prepared.baker.handle, rows, {
     budgetLimit: remaining,
     analyticEnabled: prepared.analytic !== undefined,
     analyticNeedRay: prepared.analytic?.needRay === true,
-    overrides,
     wantOcclusionGroups: occlusionGroups !== undefined,
   });
   if (!res.ok) return err(modelingError('model-internal', res.error.reason));
@@ -1909,13 +1317,13 @@ function analyticReport(
 ): BakeAnalyticReport | undefined {
   const run = prepared.analytic;
   if (run === undefined) return undefined;
-  const groups = prepared.groups.map((g, k) => ({
+  const groups = run.groups.map((g, k) => ({
     id: g.id,
-    patches: run.plan.names[k] as string[],
-    analytic: run.plan.active[k] === 1,
-    ...(run.plan.reason[k] === undefined ? {} : { reason: run.plan.reason[k] }),
-    verified: run.verified[k] as number,
-    guarded: run.plan.guarded[k] as number,
+    patches: [...g.patches],
+    analytic: g.analytic,
+    ...(g.reason === undefined ? {} : { reason: g.reason }),
+    verified: g.verified,
+    guarded: g.guarded,
     analyticSamples: counts[k * GROUP_COUNTERS + 5] as number,
     raySamples: counts[k * GROUP_COUNTERS + 6] as number,
   })) as BakeAnalyticReport['groups'][number][];
@@ -1923,13 +1331,15 @@ function analyticReport(
     verify: run.verify,
     analyticSamples: groups.reduce((n, g) => n + g.analyticSamples, 0),
     raySamples: groups.reduce((n, g) => n + g.raySamples, 0),
-    maps: run.kinds.map((map) => ({
-      map,
-      ...run.deviations.summary(map),
-      tolerance: run.tolerance[map],
+    maps: run.maps.map((m) => ({
+      map: m.map,
+      verified: m.verified,
+      max: m.max,
+      p99: m.p99,
+      tolerance: m.tolerance,
     })),
     groups,
-    mismatches: run.mismatches,
+    mismatches: run.mismatches.map((m) => ({ ...m })),
   };
 }
 
@@ -2145,6 +1555,53 @@ export function finishBake(
   );
 }
 
+function runSingleShotRustBake(
+  baseFxem: Uint8Array,
+  detailFxem: Uint8Array,
+  baseSurface: BakeSurface | undefined,
+  detailSurface: BakeSurface,
+  params: BakeJobParams,
+  rustParams: RustBakeFullParams,
+  work: WorkMeter,
+): Result<BackendOutput<'bake'>, ModelingError> {
+  const remaining = Math.max(0, work.budget - work.units);
+  const res = rustBakeRunFull(
+    baseFxem,
+    detailFxem,
+    toRustSurface(baseSurface),
+    toRustSurface(detailSurface) as RustBakeSurfaceInput,
+    rustParams,
+    remaining,
+  );
+  if (!res.ok) return err(modelingError('model-internal', res.error.reason));
+  if (!res.value.ok) return err(mapRustBakeError(res.value.error, work));
+  const out = res.value.value;
+  if (!work.spend(out.workUnits)) return err(work.failure as ModelingError);
+  const { stack, handedness } = unpackStackTuple(out.stack);
+  return ok(
+    assembleBakeOutput({
+      params,
+      detailSlots: detailSurface.slots,
+      detailTriangles: out.detailTriangles,
+      baseTriangles: out.baseTriangles,
+      bvhNodes: out.bvhNodes,
+      hardEdges: out.hardEdges,
+      heightRange: out.heightRange,
+      positionBounds: {
+        min: [...out.positionBounds.min] as Tuple3,
+        max: [...out.positionBounds.max] as Tuple3,
+      },
+      values: out.values,
+      covered: out.covered,
+      curvatureRange: out.curvatureRange,
+      bleed: out.bleed,
+      stack,
+      handedness,
+      groupReports: out.groups,
+    }),
+  );
+}
+
 /** Run the complete CPU bake job in Rust (`mk_bake_run_full`, or phased when analytic NURBS is enabled). */
 export function runBakeJob(
   request: ComputeJobRequest<'bake'>,
@@ -2168,42 +1625,438 @@ export function runBakeJob(
   if (!prep.ok) return prep;
   const { baseFxem, detailFxem, baseSurface, detailSurface, resample } = prep.value;
   const rustParams = buildRustBakeParams(request.params, detailSurface.slots, resample);
-  const remaining = Math.max(0, work.budget - work.units);
-  const res = rustBakeRunFull(
+  return runSingleShotRustBake(
     baseFxem,
     detailFxem,
-    toRustSurface(baseSurface),
-    toRustSurface(detailSurface) as RustBakeSurfaceInput,
+    baseSurface,
+    detailSurface,
+    request.params,
     rustParams,
-    remaining,
+    work,
   );
-  if (!res.ok) return err(modelingError('model-internal', res.error.reason));
-  if (!res.value.ok) return err(mapRustBakeError(res.value.error, work));
-  const out = res.value.value;
-  if (!work.spend(out.workUnits)) return err(work.failure as ModelingError);
-  const { stack, handedness } = unpackStackTuple(out.stack);
-  return ok(
-    assembleBakeOutput({
-      params: request.params,
-      detailSlots: detailSurface.slots,
-      detailTriangles: out.detailTriangles,
-      baseTriangles: out.baseTriangles,
-      bvhNodes: out.bvhNodes,
-      hardEdges: out.hardEdges,
-      heightRange: out.heightRange,
-      positionBounds: {
-        min: [...out.positionBounds.min] as Tuple3,
-        max: [...out.positionBounds.max] as Tuple3,
-      },
-      values: out.values,
-      covered: out.covered,
-      curvatureRange: out.curvatureRange,
-      bleed: out.bleed,
-      stack,
-      handedness,
-      groupReports: out.groups,
-    }),
+}
+
+const ALIVE = 0x80000000;
+
+function resolveNormalMode(
+  normals: NormalMode | BakeJobNormals,
+): Result<NormalMode, ModelingError> {
+  if (normals.mode !== 'transfer') return ok(normals);
+  if (typeof normals.from !== 'string') return ok({ ...normals, from: normals.from });
+  const from = fromBase64(normals.from);
+  if (from === undefined) {
+    return err(
+      modelingError('model-invalid-argument', 'a transfer source in job params is base64 FXEM', {}),
+    );
+  }
+  return ok({ ...normals, from });
+}
+
+/** Export a bake surface directly from a live `RustEditMeshStore` (zero JS `EditMesh` sync). */
+export function bakeSurfaceFromRustStore(
+  store: RustEditMeshStore,
+  normals: NormalMode | BakeJobNormals,
+): Result<BakeSurface, ModelingError> {
+  const mode = resolveNormalMode(normals);
+  if (!mode.ok) return mode;
+  if (!canExportInRust({ normals: mode.value })) {
+    return err(
+      modelingError('model-precondition', 'rust bake surface export supports this normal mode', {
+        mode: mode.value.mode,
+      }),
+    );
+  }
+  const exported = rustStoreExportMesh(store, { normals: mode.value }, false);
+  if (!exported.ok) return exported;
+  const asset = exported.value.mesh;
+  const attributes = unpackInterleavedVertexAttributes(
+    asset.vertices,
+    deriveVertexLayoutProjection(asset.attributes),
+  ) as Record<string, Float32Array> | undefined;
+  if (
+    attributes?.position === undefined ||
+    attributes.normal === undefined ||
+    attributes.tangent === undefined ||
+    attributes.uv === undefined ||
+    asset.indices === undefined
+  ) {
+    return err(
+      modelingError(
+        'model-degenerate',
+        'the exported mesh carries position, normal, tangent, uv',
+        {},
+      ),
+    );
+  }
+  const slots = exported.value.report.materialSlots;
+  const slotIndex = new Map(slots.map((name, i) => [name, i]));
+  const v = store.views();
+  const triangleSlot = Int32Array.from(exported.value.sidecar.triangleFace, (f) => {
+    const name = store.materialNames[v.fMaterial[f] ?? 0] ?? 'Default';
+    return slotIndex.get(name) as number;
+  });
+  return ok({
+    position: attributes.position,
+    normal: attributes.normal,
+    tangent: attributes.tangent,
+    uv: attributes.uv,
+    indices: Uint32Array.from(asset.indices),
+    vertexCorner: exported.value.sidecar.vertexCorner,
+    triangleSlot,
+    triangleFace: Int32Array.from(exported.value.sidecar.triangleFace),
+    slots,
+  });
+}
+
+function storeHasCompleteUv0(store: RustEditMeshStore): boolean {
+  const uv0 = store.channelViews('uv0');
+  if (uv0 === undefined) return false;
+  const v = store.views();
+  for (let f = 0; f < v.faceHighWater; f++) {
+    if (((v.fGen[f] ?? 0) & ALIVE) === 0) continue;
+    const start = v.fHalf[f] ?? NONE;
+    if (start === NONE) continue;
+    let h = start;
+    do {
+      if ((uv0.set[h] ?? 0) === 0) return false;
+      h = v.hNext[h] ?? NONE;
+    } while (h !== start && h !== NONE);
+  }
+  return true;
+}
+
+function projectFaceBoxUvOnStore(
+  v: ReturnType<RustEditMeshStore['views']>,
+  start: number,
+  writes: [number, number, number][],
+): void {
+  const halves: number[] = [];
+  const pts: Tuple3[] = [];
+  let h = start;
+  do {
+    halves.push(h);
+    const vid = v.hVert[h] ?? 0;
+    pts.push([v.pos[vid * 3] ?? 0, v.pos[vid * 3 + 1] ?? 0, v.pos[vid * 3 + 2] ?? 0]);
+    h = v.hNext[h] ?? NONE;
+  } while (h !== start && h !== NONE);
+  const n = newell(pts);
+  const ax = Math.abs(n[0]);
+  const ay = Math.abs(n[1]);
+  const az = Math.abs(n[2]);
+  const [i, j] = ax >= ay && ax >= az ? [1, 2] : ay >= az ? [2, 0] : [0, 1];
+  for (let k = 0; k < halves.length; k++) {
+    const p = pts[k] as Tuple3;
+    writes.push([halves[k] as number, p[i] as number, p[j] as number]);
+  }
+}
+
+function ensureDetailUvOnRustStore(
+  detailStore: RustEditMeshStore,
+): Result<{ readonly store: RustEditMeshStore; readonly owned: boolean }, ModelingError> {
+  if (storeHasCompleteUv0(detailStore)) return ok({ store: detailStore, owned: false });
+  const cloned = detailStore.rustMesh.clone();
+  if (!cloned.ok) return err(kernelErrorToModelingError(cloned.error));
+  const copy = adoptRustMesh(cloned.value, {
+    tags: detailStore.tagNames,
+    labels: detailStore.labelNames,
+    roles: detailStore.roleNames,
+    materials: detailStore.materialNames,
+  });
+  const v = copy.views();
+  const writes: [number, number, number][] = [];
+  for (let f = 0; f < v.faceHighWater; f++) {
+    if (((v.fGen[f] ?? 0) & ALIVE) === 0) continue;
+    const start = v.fHalf[f] ?? NONE;
+    if (start !== NONE) projectFaceBoxUvOnStore(v, start, writes);
+  }
+  for (const [h, u, w] of writes) copy.setCorner('uv0', h, [u, w]);
+  return ok({ store: copy, owned: true });
+}
+
+/** Preflight cage plan directly from live `RustEditMeshStore`s (`mk_bake_cage_plan_meshes`). */
+export function resolveBakeCagePlanMeshes(
+  baseStore: RustEditMeshStore,
+  detailStore: RustEditMeshStore,
+  params: BakeJobParams,
+  options?: { readonly allowMissingUv?: boolean },
+): Result<PreparedCagePlan, ModelingError> {
+  const invalid = invalidParams(params, 2);
+  if (invalid !== undefined) return err(invalid);
+  const ensured = ensureDetailUvOnRustStore(detailStore);
+  if (!ensured.ok) return ensured;
+  const effDetail = ensured.value.store;
+  try {
+    const detailSurface = bakeSurfaceFromRustStore(effDetail, params.detailNormals);
+    if (!detailSurface.ok) return detailSurface;
+    let baseSurface: BakeSurface | undefined;
+    if (params.target === 'texture') {
+      const surface = bakeSurfaceFromRustStore(baseStore, params.baseNormals);
+      if (!surface.ok) {
+        if (options?.allowMissingUv !== true) {
+          const cause = surface.error;
+          return err(
+            modelingError(
+              cause.code,
+              cause.expected,
+              { ...cause.detail, input: 'base' },
+              'give the base complete uv0 (m.uv.auto or m.uv.unwrap + m.uv.pack) before baking',
+            ),
+          );
+        }
+      } else {
+        baseSurface = surface.value;
+      }
+    }
+    const rustParams = buildRustBakeParams(params, detailSurface.value.slots, undefined);
+    const res = rustBakeCagePlanMeshes(baseStore.rustMesh, effDetail.rustMesh, {
+      baseSurface: toRustSurface(baseSurface),
+      detailSurface: toRustSurface(detailSurface.value) as RustBakeSurfaceInput,
+      params: rustParams,
+    });
+    if (!res.ok) return err(modelingError('model-internal', res.error.reason));
+    if (!res.value.ok) return err(mapRustBakeError(res.value.error));
+    return ok(cagePlan(res.value.value));
+  } finally {
+    if (ensured.value.owned) effDetail.dispose();
+  }
+}
+
+function validateMeshBakeResample(
+  detailStore: RustEditMeshStore,
+  params: BakeJobParams,
+  resampleData: Uint8Array | undefined,
+): Result<
+  (NonNullable<BakeJobParams['resample']> & { readonly data: Uint8Array }) | undefined,
+  ModelingError
+> {
+  const resample =
+    params.resample === undefined || resampleData === undefined
+      ? undefined
+      : { ...params.resample, data: resampleData };
+  if (
+    resample !== undefined &&
+    (!(resample.width >= 1 && resample.height >= 1) ||
+      resample.data.length !== resample.width * resample.height * 4)
+  ) {
+    return err(
+      modelingError('model-invalid-argument', 'the resample texels are width x height x 4 bytes', {
+        width: resample.width,
+        height: resample.height,
+        bytes: resample.data.length,
+      }),
+    );
+  }
+  if (params.maps.includes('resample') && !storeHasCompleteUv0(detailStore)) {
+    return err(
+      modelingError(
+        'model-precondition',
+        'a resample bake reads the detail uv0 on every face',
+        {},
+        'unwrap or project the detail before baking its texture',
+      ),
+    );
+  }
+  return ok(resample);
+}
+
+function attachAnalyticMeshAndFinish(
+  prepared: PreparedBake,
+  session: RustBakePreparedSession,
+  effDetail: RustEditMeshStore,
+  params: BakeJobParams,
+  work: WorkMeter,
+): Result<BackendOutput<'bake'>, ModelingError> {
+  if (prepared.atlas !== undefined && params.analytic !== undefined) {
+    const req = params.analytic;
+    const aRes = rustBakeAnalyticAttachMesh(session.handle, effDetail.rustMesh, {
+      domain: req.domain,
+      detailDomain: req.detailDomain,
+      patches: req.patches.map((p) => ({
+        name: p.name,
+        surface: p.surface,
+        chord: p.chord,
+        angle: p.angle,
+      })),
+      heightBits: params.height.bits,
+      verify: req.verify,
+      budgetLimit: Math.max(0, work.budget - work.units),
+    });
+    if (!aRes.ok) return err(modelingError('model-internal', aRes.error.reason));
+    if (!aRes.value.ok) return err(mapRustBakeError(aRes.value.error, work));
+    if (!work.spend(aRes.value.value.workUnits)) return err(work.failure as ModelingError);
+    const withAnalytic: PreparedBake = { ...prepared, analytic: aRes.value.value };
+    const rows = bakeRows(withAnalytic, allRows(params), work);
+    if (!rows.ok) return rows;
+    return finishBake(withAnalytic, [rows.value], work);
+  }
+  if (params.target === 'vertex') return finishBake(prepared, [], work);
+  const rows = bakeRows(prepared, allRows(params), work);
+  if (!rows.ok) return rows;
+  return finishBake(prepared, [rows.value], work);
+}
+
+function resolveMeshBakeBaseSurface(
+  baseStore: RustEditMeshStore,
+  params: BakeJobParams,
+): Result<BakeSurface | undefined, ModelingError> {
+  if (params.target !== 'texture') return ok(undefined);
+  const surface = bakeSurfaceFromRustStore(baseStore, params.baseNormals);
+  if (surface.ok) return ok(surface.value);
+  const cause = surface.error;
+  return err(
+    modelingError(
+      cause.code,
+      cause.expected,
+      { ...cause.detail, input: 'base' },
+      'give the base complete uv0 (m.uv.auto or m.uv.unwrap + m.uv.pack) before baking',
+    ),
   );
+}
+
+/**
+ * Run a complete CPU texture bake directly on live `RustEditMeshStore` handles,
+ * eliminating JS `decodeSnapshot` and JS `exportMesh`. Non-analytic texture bakes run in
+ * a single `mk_bake_run_full` call so high-resolution (e.g. 2048x2048) intermediate
+ * Float64 texel accumulators never round-trip across the WASM boundary.
+ */
+export function runBakeJobMeshes(
+  baseStore: RustEditMeshStore,
+  detailStore: RustEditMeshStore,
+  params: BakeJobParams,
+  resampleData: Uint8Array | undefined,
+  work: WorkMeter,
+  preEncodedFxem?: { readonly baseFxem: Uint8Array; readonly detailFxem: Uint8Array },
+): Result<BackendOutput<'bake'>, ModelingError> {
+  if (!work.spend(0)) return err(work.failure as ModelingError);
+  const invalid = invalidParams(params, resampleData === undefined ? 2 : 3);
+  if (invalid !== undefined) return err(invalid);
+  const resampleRes = validateMeshBakeResample(detailStore, params, resampleData);
+  if (!resampleRes.ok) return resampleRes;
+  const ensured = ensureDetailUvOnRustStore(detailStore);
+  if (!ensured.ok) return ensured;
+  const effDetail = ensured.value.store;
+  try {
+    const detailSurface = bakeSurfaceFromRustStore(effDetail, params.detailNormals);
+    if (!detailSurface.ok) return detailSurface;
+    const baseSurface = resolveMeshBakeBaseSurface(baseStore, params);
+    if (!baseSurface.ok) return baseSurface;
+    const rustParams = buildRustBakeParams(params, detailSurface.value.slots, resampleRes.value);
+    if (
+      params.target === 'texture' &&
+      params.analytic === undefined &&
+      preEncodedFxem !== undefined
+    ) {
+      return runSingleShotRustBake(
+        preEncodedFxem.baseFxem,
+        preEncodedFxem.detailFxem,
+        baseSurface.value,
+        detailSurface.value,
+        params,
+        rustParams,
+        work,
+      );
+    }
+    const res = rustBakePrepareMeshes(baseStore.rustMesh, effDetail.rustMesh, {
+      baseSurface: toRustSurface(baseSurface.value),
+      detailSurface: toRustSurface(detailSurface.value) as RustBakeSurfaceInput,
+      params: rustParams,
+      budgetLimit: Math.max(0, work.budget - work.units),
+    });
+    if (!res.ok) return err(modelingError('model-internal', res.error.reason));
+    if (!res.value.ok) return err(mapRustBakeError(res.value.error, work));
+    const session = res.value.value;
+    if (!work.spend(session.workUnits)) {
+      rustBakeDisposeFull(session.handle);
+      return err(work.failure as ModelingError);
+    }
+    const prepared = buildPreparedFromSession(
+      params,
+      session,
+      baseSurface.value,
+      detailSurface.value,
+      new EditMesh(),
+    );
+    try {
+      return attachAnalyticMeshAndFinish(prepared, session, effDetail, params, work);
+    } finally {
+      prepared.baker.dispose();
+    }
+  } finally {
+    if (ensured.value.owned) effDetail.dispose();
+  }
+}
+
+function buildPreparedFromSession(
+  params: BakeJobParams,
+  session: RustBakePreparedSession,
+  baseSurface: BakeSurface | undefined,
+  detailSurface: BakeSurface,
+  baseMesh: EditMesh,
+): PreparedBake {
+  const groups: GroupBake[] = session.groups.map((g) => {
+    let stray = new Uint8Array(0);
+    if (g.strayParts > 0) {
+      const strayFaces = new Set<number>();
+      for (const s of g.strayInfo) for (const f of s.faces) strayFaces.add(f);
+      stray = new Uint8Array(session.detailTriangles);
+      for (let i = 0; i < g.solidMap.length; i++) {
+        const dt = g.solidMap[i] as number;
+        const face = detailSurface.triangleFace[dt % detailSurface.triangleFace.length] as number;
+        if (strayFaces.has(face)) stray[dt] = 1;
+      }
+    }
+    const map = g.map;
+    const solidMap = g.solidMap.length === map.length ? map : g.solidMap;
+    return { ...g, map, solidMap, stray };
+  });
+  const triangles: BaseTriangles = {
+    position: baseSurface === undefined ? baseMesh.pos : baseSurface.position,
+    indices: baseSurface === undefined ? new Uint32Array(0) : baseSurface.indices,
+    group: session.baseTriGroup,
+    averaged: session.baseAveraged,
+    shading: session.baseShading,
+    face: session.baseFace,
+    tagged: session.baseTagged,
+  };
+  const encoding: Encoding = {
+    heightRange: session.heightRange,
+    positionBounds: {
+      min: [...session.positionBounds.min] as Tuple3,
+      max: [...session.positionBounds.max] as Tuple3,
+    },
+    params,
+  };
+  const baker = new Baker(
+    session.handle,
+    session.bvhNodes,
+    detailSurface,
+    params,
+    session.detailFaceNormals,
+    session.detailFloater,
+    session.eps,
+    session.rays,
+  );
+  const atlas: PreparedBake['atlas'] =
+    baseSurface === undefined
+      ? undefined
+      : {
+          surface: baseSurface,
+          islands: session.islands,
+          charts: session.charts,
+          tiles: session.tiles,
+        };
+  return {
+    params,
+    baker,
+    groups,
+    base: baseMesh,
+    detailSlots: detailSurface.slots,
+    detailTriangles: session.detailTriangles,
+    triangles,
+    hardEdgesCount: session.hardEdgesCount,
+    encoding,
+    ...(atlas === undefined ? {} : { atlas }),
+  };
 }
 
 /** @internal Bake phases for parallel Workers (`bakeMapsParallel`). */

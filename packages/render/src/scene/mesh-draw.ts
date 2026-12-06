@@ -1,4 +1,3 @@
-import { meshGeometryDraws } from '../gpu-driven/mesh-batches';
 import { getOpaqueResourceIdentity } from '../opaque-resource-identity';
 import type { RenderableSnapshot } from '../render-system-extract';
 import { offsetWaterMeshSource } from '../water/mesh-source-admission';
@@ -73,7 +72,7 @@ class MeshDrawShape extends BoundMeshMaterials {
     const ordinary = this.read();
     if (ordinary !== this.binding || this.shape === undefined) {
       const materials = meshDrawMaterialsWithWaterSource(content, ordinary);
-      this.shape = projectMeshDrawSnapshot(content, this.mesh, materials, ordinary.materials);
+      this.shape = projectMeshDrawSnapshot(content, this.mesh, materials);
       this.binding = ordinary;
     }
     return this.shape;
@@ -279,20 +278,14 @@ export function meshDrawSnapshot(
   const mesh = meshes.get(source.assetHandle);
   if (mesh === undefined) return source;
   const ordinary = effectiveMeshMaterials(source, mesh, meshMaterialGeometry(source));
-  return projectMeshDrawSnapshot(
-    source,
-    mesh,
-    meshDrawMaterialsWithWaterSource(source, ordinary),
-    ordinary.materials,
-  );
+  return projectMeshDrawSnapshot(source, mesh, meshDrawMaterialsWithWaterSource(source, ordinary));
 }
 
 /** Fixed shared geometry/material projection used by Source and ordinary rows. */
-export function projectMeshDrawSnapshot<T extends RowContent>(
+function projectMeshDrawSnapshot<T extends RowContent>(
   source: T,
   mesh: MeshGeometry,
   materials: Pick<RenderableSnapshot, 'material' | 'materials'>,
-  geometryMaterials = materials.materials,
 ): T {
   const authored: RowContent = source;
   const { lods: _lods, lodHysteresis: _hysteresis, localAabb: _bounds, ...current } = authored;
@@ -300,13 +293,6 @@ export function projectMeshDrawSnapshot<T extends RowContent>(
   // Borrowed getter inputs can select the source itself, preserving their second spread/read.
   const result: { -readonly [Key in keyof RowContent]: RowContent[Key] } =
     materials === source ? { ...current, ...materials } : Object.assign(current, materials);
-  if (source.gpuDrivenDraws !== undefined) {
-    result.gpuDrivenDraws = meshGeometryDraws(
-      mesh,
-      geometryMaterials,
-      source.skinBinding === undefined ? 'rigid' : 'skin',
-    );
-  }
   // Morphed rows keep their weight-expanded producer bounds.
   if (source.morph !== undefined) {
     if (source.localAabb !== undefined) result.localAabb = source.localAabb;

@@ -176,7 +176,7 @@ trackLearnRenderTestBootstrap(bootstrapPromise, canvas);
 async function bootstrap(target: HTMLCanvasElement): Promise<void> {
   const appRes = await createApp(
     target,
-    runtimeBinding === undefined ? {} : { assetRuntimeBinding: runtimeBinding },
+    { ...(runtimeBinding === undefined ? {} : { assetRuntimeBinding: runtimeBinding }) },
     { ...forgeaxBundlerAdapter(), importTransport: createRuntimeAssetImportTransport(runtimeBinding) },
   );
   if (!appRes.ok) {

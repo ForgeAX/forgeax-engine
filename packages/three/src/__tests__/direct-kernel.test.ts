@@ -36,12 +36,7 @@ import {
   UnsignedByteType,
 } from 'three/src/Three.Core.js';
 import { describe, expect, it, vi } from 'vitest';
-import {
-  setThreeOutline,
-  setThreePlanarReflection,
-  ThreeCompatibilityError,
-  WebGPURenderer,
-} from '../index';
+import { WebGPURenderer } from '../index';
 
 function sampleRgba(
   bytes: Uint8Array,
@@ -535,17 +530,8 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
       const cam = new PerspectiveCamera(50, 1, 0.1, 20);
       cam.position.set(0, 0, 3);
 
-      // Explicit boundary: ECS-only APIs must throw three-direct-kernel-unsupported
-      expect(() => setThreeOutline(renderer, cam, { objects: [] })).toThrowError(
-        ThreeCompatibilityError,
-      );
-      try {
-        setThreePlanarReflection(renderer, cam, null);
-        expect.unreachable();
-      } catch (error) {
-        expect(error).toBeInstanceOf(ThreeCompatibilityError);
-        expect((error as ThreeCompatibilityError).code).toBe('three-direct-kernel-unsupported');
-      }
+      // Unified direct-kernel renderer exposes the underlying KernelStandardSceneRenderer
+      expect(renderer.getKernelSceneRenderer()).toBeDefined();
 
       renderer.render(scene, cam);
       renderer.render(scene, cam);
@@ -757,6 +743,59 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
 
       await renderer.dispose();
       kernel.dispose();
+    });
+
+    it('releases native GPU meshes, textures, materials, and render targets on Three.js dispose()', async () => {
+      const kernel = createNativeRenderKernel().unwrap();
+      const renderer = new WebGPURenderer({
+        forgeax: { mode: 'direct-kernel', kernel, headless: true },
+      });
+      try {
+        await renderer.init();
+        renderer.setSize(64, 64, false);
+
+        const tex = makeCheckerTexture(64);
+        expect(renderer.hasUploadedTexture(tex)).toBe(false);
+
+        const geo = new BoxGeometry(1, 1, 1);
+        const mat = new MeshStandardMaterial({ map: tex });
+        const mesh = new Mesh(geo, mat);
+        const rt = new RenderTarget(64, 64);
+
+        const scene = new Scene();
+        scene.add(mesh);
+        const cam = new PerspectiveCamera(60, 1, 0.1, 20);
+        cam.position.set(0, 0, 3);
+
+        renderer.setRenderTarget(rt);
+        renderer.render(scene, cam);
+        renderer.setRenderTarget(null);
+        renderer.render(scene, cam);
+        kernel.flushDeferredCommands?.();
+
+        expect(renderer.hasUploadedTexture(tex)).toBe(true);
+        const before = renderer.inspectDirectKernel().renderer;
+        expect(before.meshCount).toBeGreaterThanOrEqual(1);
+        expect(before.textureCount).toBeGreaterThanOrEqual(1);
+        expect(before.materialCount).toBeGreaterThanOrEqual(1);
+
+        scene.remove(mesh);
+        geo.dispose();
+        mat.dispose();
+        tex.dispose();
+        rt.dispose();
+        renderer.render(scene, cam);
+        kernel.flushDeferredCommands?.();
+
+        expect(renderer.hasUploadedTexture(tex)).toBe(false);
+        const after = renderer.inspectDirectKernel().renderer;
+        expect(after.meshCount).toBeLessThan(before.meshCount);
+        expect(after.textureCount).toBeLessThan(before.textureCount);
+        expect(after.materialCount).toBeLessThan(before.materialCount);
+      } finally {
+        await renderer.dispose();
+        kernel.dispose();
+      }
     });
   },
 );

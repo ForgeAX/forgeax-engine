@@ -21,6 +21,7 @@
   ],
   "scripts": {
     "build": "tsup",
+    "build:native": "node scripts/build-native-ext.mjs",
     "test": "vitest run"
   },
   "dependencies": {

@@ -27,6 +27,10 @@ it('shadows only direct air scattering with geometry and cloud visibility on the
     )
   ).unwrap();
   expect(compiled.wgsl).toContain('textureSampleCompareLevel');
+  const viewLayout = compiled.reflection?.boundGlobals.find(
+    ({ group, binding }) => group === VIEW_ABI.group && binding === VIEW_ABI.binding,
+  );
+  if (viewLayout?.span === undefined) throw new Error('Missing atmosphere visibility View layout');
   const adapter = await navigator.gpu.requestAdapter();
   if (adapter === null) throw new Error('Dawn adapter unavailable');
   const device = await adapter.requestDevice();
@@ -36,7 +40,7 @@ it('shadows only direct air scattering with geometry and cloud visibility on the
     owned.push(b);
     return b;
   };
-  const view = buffer(VIEW_ABI.byteLength, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+  const view = buffer(viewLayout.span, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
   const result = buffer(32, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
   const readback = buffer(32, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
   const texture = () => {

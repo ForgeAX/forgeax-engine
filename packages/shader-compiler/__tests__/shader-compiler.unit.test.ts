@@ -1226,6 +1226,7 @@ beforeAll(async () => {
     'forgeax_depth_pyramid::sample': readSrc('depth-pyramid-sample.wgsl'),
     'forgeax_ssr::ray': readSrc('ssr-ray.wgsl'),
     'forgeax_pbr::lighting_spot_modifiers': readSrc('lighting-spot-modifiers.wgsl'),
+    'forgeax_pbr::lighting_light_function': readSrc('lighting-light-function.wgsl'),
     'forgeax_pbr::lighting_ies_profile': readSrc('lighting-ies-profile.wgsl'),
     'forgeax_pbr::lighting_rect_area': readSrc('lighting-rect-area.wgsl'),
     'forgeax_pbr::lighting_attenuation': LIGHTING_ATTENUATION,

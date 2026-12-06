@@ -11,11 +11,14 @@ import {
   materialProgramContextForPass,
   materialProgramContextKey,
 } from '@forgeax/engine-pack/material-cook';
-import type { NativeCooker } from '@forgeax/engine-pack/native-cooker';
-import { admitRayMaterial } from '@forgeax/engine-shader';
+import type { NativeCookDraft, NativeCooker } from '@forgeax/engine-pack/native-cooker';
+import { admitRayMaterial, createMaterialProgramArtifactReceipt } from '@forgeax/engine-shader';
 import {
   assertMaterialAsset,
+  LIGHT_FUNCTION_ATLAS_FORMATS,
   type MaterialAsset,
+  type MaterialPass,
+  type MaterialPassList,
   type MaterialTable,
   materialPassLightMode,
   resolveMaterialAsset,
@@ -23,12 +26,19 @@ import {
 } from '@forgeax/engine-types';
 import { shaderModuleId } from '../module-path.js';
 import { stockShaderVariants } from '../stock-shader-families.js';
-import type {
-  MaterialCookedPass,
-  MaterialCookRequest,
-  MaterialSurfacePreparation,
+import {
+  cookLightFunctionMaterial,
+  type MaterialCookedPass,
+  type MaterialCookRequest,
+  type MaterialSurfacePreparation,
 } from './cook.js';
 import { ENGINE_MODULE_ALIASES } from './engine-material-contract.js';
+import {
+  LIGHT_FUNCTION_FRAGMENT_ENTRY,
+  LIGHT_FUNCTION_TEMPLATE_MODULE,
+  LIGHT_FUNCTION_VERTEX_ENTRY,
+  lightFunctionBakePassName,
+} from './light-function-contract.js';
 import { withNodeMaterialWorkers } from './node-material-cooker.js';
 import { createNodeMaterialProgramCompiler, mapMaterialVariants } from './node-program-compiler.js';
 import {
@@ -45,7 +55,7 @@ import {
 } from './pack-variant-reuse.js';
 import { cookedRecord, materialPrograms, rayMaterialProgram } from './publication.js';
 import type { CookedRayMaterial } from './ray-material.js';
-import { buildMaterialSourceCatalog } from './source-catalog.js';
+import { buildMaterialSourceCatalog, type MaterialSourceCatalog } from './source-catalog.js';
 import {
   MATERIAL_RASTER_SOURCES_PATH,
   publishMaterialRasterSources,
@@ -252,7 +262,7 @@ export async function collectMaterialSources(
       ...record,
       moduleId: alias,
       source: record.source.replace(
-        /^\s*#define_import_path\s+[^\s]+/m,
+        /^[^\S\r\n\u2028\u2029]*#define_import_path[ \t]+[^\s]+/m,
         `#define_import_path ${alias}`,
       ),
     });
@@ -388,7 +398,10 @@ async function materialModuleAliases(
     aliases.set(moduleId, {
       ...source,
       moduleId,
-      source: source.source.replace(/^(\s*#define_import_path\s+)[^\n]+/m, `$1${moduleId}`),
+      source: source.source.replace(
+        /^([^\S\r\n\u2028\u2029]*#define_import_path[ \t]+)[^\n]+/m,
+        (_match, prefix: string) => `${prefix}${moduleId}`,
+      ),
     });
   }
   return [...aliases.values()];
@@ -568,6 +581,122 @@ function materialRasterRequests(
   return rasterRequests;
 }
 
+async function cookLightFunctionPack(
+  input: MaterialPackCookInput,
+  resolvedAsset: MaterialAsset,
+  table: MaterialTable,
+  sources: MaterialSourceCatalog,
+  profile: MaterialPackCookProfile | undefined,
+): Promise<NativeCookDraft> {
+  assertMaterialAsset(resolvedAsset, input.guid);
+  const cookedLf = await cookLightFunctionMaterial(
+    { material: input.guid, table, sources: sources },
+    compile,
+  );
+  if (!cookedLf.ok) throw cookedLf.error;
+  const lf = cookedLf.value;
+  const lfPasses: MaterialPass[] = LIGHT_FUNCTION_ATLAS_FORMATS.map((format) => ({
+    name: lightFunctionBakePassName(format),
+    program: {
+      module: LIGHT_FUNCTION_TEMPLATE_MODULE,
+      vertexEntry: LIGHT_FUNCTION_VERTEX_ENTRY,
+      fragmentEntry: LIGHT_FUNCTION_FRAGMENT_ENTRY,
+    },
+    outputs: [{ name: 'color', format }],
+    renderState: {
+      cullMode: 'none',
+      depthWriteEnabled: false,
+      tags: { LightMode: 'LightFunctionBake' },
+    },
+  }));
+  const cookedPasses: MaterialCookedPass[] = LIGHT_FUNCTION_ATLAS_FORMATS.map((format) => {
+    const variant =
+      format === 'r8unorm'
+        ? lf.variants.r8unorm
+        : format === 'rgba8unorm'
+          ? lf.variants.rgba8unorm
+          : lf.variants.rgba16float;
+    const baseAbi = createMaterialProgramArtifactReceipt({
+      schema: lf.paramSchema,
+      directEntry: variant.vertexEntry,
+      vertexInputs: [],
+    });
+    return {
+      pass: lightFunctionBakePassName(format),
+      module: LIGHT_FUNCTION_TEMPLATE_MODULE,
+      context: DEFAULT_MATERIAL_VARIANT_CONTEXT,
+      parameters: lf.parameters,
+      paramSchema: lf.paramSchema,
+      generatedModule: lf.generatedModule,
+      sourceClosure: variant.sourceClosure,
+      sourceClosureDigest: variant.sourceClosureDigest,
+      compile: variant.compile,
+      layoutIdentity: lf.layoutIdentity,
+      abi: {
+        ...baseAbi,
+        ...(variant.compile.reflection.entryPoints === undefined
+          ? {}
+          : { entryPoints: variant.compile.reflection.entryPoints }),
+      },
+    };
+  });
+  if (lf.resolved.asset.parent !== undefined) {
+    throw new Error('material resolution retained a parent');
+  }
+  const resolvedWithPasses: MaterialAsset = {
+    ...lf.resolved.asset,
+    domain: 'light-function',
+    passes: lfPasses as unknown as MaterialPassList,
+  };
+  assertMaterialAsset(resolvedWithPasses, input.guid);
+  const programs = materialPrograms(cookedPasses, input);
+  const sourceClosure = unique([
+    ...(input.sourcePath === undefined ? [] : [input.sourcePath]),
+    ...lf.sourceClosure,
+  ]);
+  const record = cookedRecord(
+    profile !== undefined ? { ...input, profile: `${profile}-validation/v1` } : input,
+    resolvedWithPasses,
+    sourceClosure,
+    lf.layoutIdentity,
+    programs,
+    lf.sourceClosureDigest,
+    'light-function/1',
+  );
+  const producerFingerprint = `sha256:${createHash('sha256')
+    .update(
+      `material-light-function-variants/1:${record.receipt.identity.cookIdentity}${profile === undefined ? '' : `:${profile}`}`,
+    )
+    .digest('hex')}`;
+  return {
+    guid: input.guid,
+    payload: {
+      ...input.source,
+      cooked: record,
+    },
+    refs: unique([
+      ...(input.refs ?? []),
+      ...record.refs.parent,
+      ...record.refs.textures,
+      ...record.refs.samplers,
+    ]),
+    artifacts: Object.fromEntries(
+      record.programs.map(({ artifact }) => [
+        artifact.path,
+        { mediaType: artifact.mediaType, bytes: artifact.bytes },
+      ]),
+    ),
+    inputFingerprint: producerFingerprint,
+    sourceDependencies: unique(
+      sourceClosure.flatMap((source) => {
+        if (isAbsolute(source)) return [source];
+        const recordEntry = sources.get(source);
+        return recordEntry.ok && recordEntry.value.virtual !== true ? [recordEntry.value.path] : [];
+      }),
+    ),
+  };
+}
+
 /** Build a Pack NativeCooker for authored WGSL material rows. */
 export function createMaterialPackCooker(
   roots: readonly string[] = [],
@@ -726,10 +855,19 @@ export function createMaterialPackCooker(
         templateAliases,
         input,
       });
+      const preResolved = resolveMaterialAsset(normalizedInput.guid, table);
+      if (!preResolved.ok) throw preResolved.error;
+      if (preResolved.value.asset.domain === 'light-function')
+        return cookLightFunctionPack(
+          normalizedInput,
+          preResolved.value.asset,
+          table,
+          catalog.value,
+          options.profile,
+        );
       if (selectsMaterialTemplate(input, options.profile))
         return createMaterialTemplateDraft({ ...normalizedInput, table }, catalog.value);
-      const resolved = resolveMaterialAsset(normalizedInput.guid, table);
-      if (!resolved.ok) throw resolved.error;
+      const resolved = preResolved;
       // The source catalog and material inputs are fixed for this publication.
       // Variant selection and native validation still run for each actual program.
       const preparedSurfaces: MaterialSurfacePreparation = {

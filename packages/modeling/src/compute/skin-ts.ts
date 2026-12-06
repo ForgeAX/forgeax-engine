@@ -1,9 +1,9 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { rustExtSkinBindReport } from '@forgeax/modeling-kernel';
+import { rustFxemSkinBindJob } from '@forgeax/modeling-kernel';
+import { fullOpErrorToModelingError } from '../bevel';
 import { type ModelingError, modelingError } from '../errors';
-import { decodeSnapshot } from '../fxem';
 import type { Tuple3 } from '../geom';
-import { kernelErrorToModelingError, syncTsToRust } from '../mesh-store-rust';
+import { kernelErrorToModelingError } from '../mesh-store-rust';
 import { TS_BACKEND_IDENTITY } from './boolean-ts';
 import type {
   BackendOutput,
@@ -22,7 +22,7 @@ function rejectParams(expected: string, detail: Record<string, unknown>) {
   return err(modelingError('model-invalid-argument', expected, detail));
 }
 
-function checkParams(p: SkinBindJobParams, vertexCount: number): Result<void, ModelingError> {
+function checkParamTypes(p: SkinBindJobParams): Result<void, ModelingError> {
   const finite = (x: unknown) => typeof x === 'number' && Number.isFinite(x);
   if (!Array.isArray(p.bones) || p.bones.length === 0 || p.bones.length > 0xffff) {
     return rejectParams('one to 65535 bones', { bones: p.bones?.length });
@@ -66,14 +66,7 @@ function checkParams(p: SkinBindJobParams, vertexCount: number): Result<void, Mo
   for (let i = 0; i < pins.length; i += 2) {
     const v = pins[i] as number;
     const b = pins[i + 1] as number;
-    if (
-      !Number.isInteger(v) ||
-      v < 0 ||
-      v >= vertexCount ||
-      !Number.isInteger(b) ||
-      b < 0 ||
-      b >= p.bones.length
-    ) {
+    if (!Number.isInteger(v) || v < 0 || !Number.isInteger(b) || b < 0 || b >= p.bones.length) {
       return rejectParams('pins name input vertices and bones', { pin: i / 2, vertex: v, bone: b });
     }
   }
@@ -81,88 +74,58 @@ function checkParams(p: SkinBindJobParams, vertexCount: number): Result<void, Mo
 }
 
 /**
- * `skin.bind` built-in backend backed by the Rust modeling kernel. Input: one FXEM;
- * output 0: Uint16 bone indices and output 1: Float32 weights, SKIN_INFLUENCES per input
- * vertex in FXEM vertex order, sorted by weight (unused slots 0 / 0).
+ * `skin.bind` built-in backend backed directly by the Rust FXEM kernel (`mk_fxem_skin_bind_job`).
+ * Input: one FXEM; output 0: Uint16 bone indices and output 1: Float32 weights,
+ * SKIN_INFLUENCES per input vertex in FXEM vertex order, sorted by weight (unused slots 0 / 0).
  */
 export function runSkinBindJob(
   request: ComputeJobRequest<'skin.bind'>,
   work: WorkMeter,
 ): Result<BackendOutput<'skin.bind'>, ModelingError> {
+  if (!work.spend(0)) return err(work.failure as ModelingError);
   if (request.inputs.length !== 1) {
     return rejectParams('skin.bind takes one FXEM input', { inputs: request.inputs.length });
   }
-  const decoded = decodeSnapshot(request.inputs[0] as Uint8Array);
-  if (!decoded.ok) return decoded;
-  const mesh = decoded.value;
   const params = request.params;
-  const vertexCount = mesh.vertexCount;
-  const checked = checkParams(params, vertexCount);
+  const checked = checkParamTypes(params);
   if (!checked.ok) return checked;
-  if (vertexCount === 0 || mesh.faceCount === 0) {
-    return err(modelingError('model-degenerate', 'the skinned region has faces', {}));
-  }
-  const bones = params.bones;
-  // Pre-meter dense vertex x bone storage before touching WASM memory.
-  if (!work.spend(vertexCount * bones.length)) return err(work.failure as ModelingError);
-  const remainingBudget = Math.max(0, work.budget - work.units);
-  const synced = syncTsToRust(mesh);
-  if (!synced.ok) return synced;
-  const store = synced.value;
-  try {
-    const res = rustExtSkinBindReport(store.rustMesh, bones, {
-      ...(params.pins === undefined ? {} : { pins: params.pins }),
-      resolution: params.resolution,
-      stiffness: params.stiffness,
-      smoothing: params.smoothing,
-      smoothingStrength: params.smoothingStrength,
-      maxInfluences: params.maxInfluences,
-      prune: params.prune,
-      workBudget: remainingBudget,
-    });
-    if (!res.ok) {
-      if (res.error.code === 'kernel-precondition' && res.error.field === 'work-budget') {
-        return err(
-          modelingError('model-work-budget', 'compute job stays within its work budget', {
-            budget: work.budget,
-          }),
-        );
-      }
-      return err(kernelErrorToModelingError(res.error));
+  const remaining = Math.max(0, work.budget - work.units);
+  const res = rustFxemSkinBindJob(request.inputs[0] as Uint8Array, {
+    bones: params.bones,
+    ...(params.pins === undefined ? {} : { pins: params.pins }),
+    resolution: params.resolution,
+    stiffness: params.stiffness,
+    smoothing: params.smoothing,
+    smoothingStrength: params.smoothingStrength,
+    maxInfluences: params.maxInfluences,
+    prune: params.prune,
+    workBudget: remaining,
+  });
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
+  if (!res.value.ok) {
+    if (res.value.error.code === 'model-work-budget') {
+      work.spend(Math.max(1, work.budget - work.units + 1));
+      if (work.failure !== undefined) return err(work.failure);
     }
-    const rep = res.value;
-    const locations: ComputeLocation[] = rep.unreachedVerts.map((v, i) => ({
-      reason: 'unreached',
-      position: [
-        rep.unreachedPos[i]?.[0] ?? 0,
-        rep.unreachedPos[i]?.[1] ?? 0,
-        rep.unreachedPos[i]?.[2] ?? 0,
-      ] as Tuple3,
-      detail: { vertex: v },
-    }));
-    return ok({
-      status: rep.unreached > 0 ? 'partial' : 'ok',
-      outputs: [new Uint8Array(rep.joints.buffer), new Uint8Array(rep.weights.buffer)],
-      provenance: null,
-      metrics: {
-        vertices: rep.vertices,
-        bones: bones.length,
-        cells: rep.cells,
-        domainCells: rep.domainCells,
-        cellSize: rep.cellSize,
-        unreached: rep.unreached,
-        meanInfluences: rep.meanInfluences,
-        maxInfluences: rep.maxInfluences,
-        pruned: rep.pruned,
-      },
-      locations,
-    });
-  } finally {
-    store.dispose();
+    return err(fullOpErrorToModelingError(res.value.error));
   }
+  const rep = res.value.value;
+  if (!work.spend(rep.workSpent)) return err(work.failure as ModelingError);
+  const locations: ComputeLocation[] = rep.locations.map((l) => ({
+    reason: l.reason as ComputeLocation['reason'],
+    position: [l.position[0], l.position[1], l.position[2]] as Tuple3,
+    ...(l.detail === undefined ? {} : { detail: l.detail }),
+  }));
+  return ok({
+    status: rep.status,
+    outputs: [rep.jointsBytes, rep.weightsBytes],
+    provenance: null,
+    metrics: rep.metrics,
+    locations,
+  });
 }
 
-/** Built-in `skin.bind` compute backend backed by the Rust modeling kernel. */
+/** Built-in `skin.bind` compute backend backed directly by the Rust FXEM kernel. */
 export const tsSkinBackend: ComputeBackend = {
   name: 'ts',
   identity: TS_BACKEND_IDENTITY,

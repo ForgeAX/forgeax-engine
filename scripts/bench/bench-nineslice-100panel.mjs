@@ -271,13 +271,11 @@ async function main() {
 
   // 3. Drive engine ECS + 100 panel grid path.
   let engineMod;
-  let renderMod;
   let ecsMod;
   let manifestMod;
   try {
     ecsMod = await import('@forgeax/engine-ecs');
     engineMod = await import('@forgeax/engine-runtime');
-    renderMod = await import('@forgeax/engine-render/internal/construct-renderer');
     manifestMod = await import('@forgeax/engine-vite-plugin-shader');
   } catch (err) {
     const payload = errPayload('pixel-parity-capture-failed', {
@@ -310,11 +308,9 @@ async function main() {
   let renderer;
   let assets;
   try {
-    const host = await renderMod.constructRendererHost(
-      mockCanvas,
-      {},
-      { shaderManifestUrl: ENGINE_MANIFEST_URL },
-    );
+    const host = await engineMod.createKernelCompatRenderer(mockCanvas, {
+      bundler: { shaderManifestUrl: ENGINE_MANIFEST_URL },
+    });
     if (!host.ok) throw host.error;
     renderer = host.value.renderer;
     assets = host.value.assets;

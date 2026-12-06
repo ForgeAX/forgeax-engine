@@ -5,9 +5,6 @@ members = [
     "crates/kernel-wasm",
     "crates/kernel-wgpu",
 ]
-exclude = [
-    "crates/kernel-napi",
-]
 
 [profile.release]
 opt-level = 3

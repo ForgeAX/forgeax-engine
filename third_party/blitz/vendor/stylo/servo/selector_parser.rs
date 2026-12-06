@@ -52,6 +52,8 @@ pub enum PseudoElement {
     // Also, make sure the UA sheet has the !important rules some of the
     // APPLIES_TO_PLACEHOLDER properties expect!
     FirstLetter,
+    SliderThumb,
+    SliderTrack,
 
     // Non-eager pseudos.
     Backdrop,
@@ -65,8 +67,6 @@ pub enum PseudoElement {
     FileSelectorButton,
     Placeholder,
     SliderFill,
-    SliderThumb,
-    SliderTrack,
     MozProgressBar,
 
     // Private, Servo-specific implemented pseudos. Only matchable in UA sheet.
@@ -125,7 +125,7 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
 }
 
 /// The number of eager pseudo-elements. Keep this in sync with cascade_type.
-pub const EAGER_PSEUDO_COUNT: usize = 4;
+pub const EAGER_PSEUDO_COUNT: usize = 6;
 
 impl PseudoElement {
     /// Gets the canonical index of this eagerly-cascaded pseudo-element.
@@ -254,7 +254,9 @@ impl PseudoElement {
             PseudoElement::After
             | PseudoElement::Before
             | PseudoElement::FirstLetter
-            | PseudoElement::Selection => PseudoElementCascadeType::Eager,
+            | PseudoElement::Selection
+            | PseudoElement::SliderThumb
+            | PseudoElement::SliderTrack => PseudoElementCascadeType::Eager,
             PseudoElement::Backdrop
             | PseudoElement::ColorSwatch
             | PseudoElement::FileSelectorButton
@@ -262,8 +264,6 @@ impl PseudoElement {
             | PseudoElement::Placeholder
             | PseudoElement::DetailsContent
             | PseudoElement::SliderFill
-            | PseudoElement::SliderThumb
-            | PseudoElement::SliderTrack
             | PseudoElement::MozProgressBar
             | PseudoElement::ServoTextControlInnerContainer
             | PseudoElement::ServoTextControlInnerEditor => PseudoElementCascadeType::Lazy,
@@ -712,8 +712,8 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
                 ServoTextControlInnerEditor
             },
             "slider-fill" => SliderFill,
-            "slider-thumb" => SliderThumb,
-            "slider-track" => SliderTrack,
+            "slider-thumb" | "-webkit-slider-thumb" => SliderThumb,
+            "slider-track" | "-webkit-slider-runnable-track" => SliderTrack,
             "-moz-progress-bar" => MozProgressBar,
             "-servo-anonymous-box" => {
                 if !self.in_user_agent_stylesheet() {

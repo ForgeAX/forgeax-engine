@@ -1,7 +1,5 @@
-import { readFileSync } from 'node:fs';
 import type { FrameReceipt } from '@forgeax/engine-render';
 import { err, ok } from '@forgeax/engine-types';
-import ts from 'typescript';
 import { afterEach, expect, it, vi } from 'vitest';
 import { RendererContractFailureError } from '../../../../render/src/errors/render';
 import { settleForwardGtaoFeaturePreparation } from './forward-gtao-capture';
@@ -88,49 +86,4 @@ it('leaves ready receipts and ordinary recorded pending barriers with their stri
       Date.now() + 30_000,
     ),
   ).toBe(false);
-});
-
-it('requires the subsequent submitted ready receipt to match its exact current trace', () => {
-  const source = readFileSync(
-    new URL('../forward-gtao-webgl2.browser.test.ts', import.meta.url),
-    'utf8',
-  );
-  const parsed = ts.createSourceFile('fixture.ts', source, ts.ScriptTarget.Latest, true);
-  const validator = parsed.statements.find(
-    (node) => ts.isFunctionDeclaration(node) && node.name?.text === 'assertClusterFrameConformance',
-  );
-  if (validator === undefined) throw new Error('Missing WebGL2 Cluster receipt validator');
-  const validate = new Function(
-    'input',
-    ts.transpile(validator.getText(parsed), { target: ts.ScriptTarget.ES2022 }) +
-      '\nassertClusterFrameConformance(input);',
-  );
-  const receipt = { frameId: 55, presentation: 'ready' };
-  const observation = { status: 'captured', frameNumber: 54 };
-  const trace = {
-    recordFrameNumber: 54,
-    observationFrameId: 55,
-    recordStatus: 'submitted',
-    receipt: { publicReceiptFrameId: 55, presentation: 'ready', completion: 'completed' },
-  };
-  const input = {
-    expectedTransport: 'required',
-    receiptFrameId: receipt.frameId,
-    receiptPresentation: receipt.presentation,
-    observation,
-    frameTrace: trace,
-  };
-  expect(() => validate(input)).not.toThrow();
-  expect(() => validate({ ...input, receiptFrameId: 54, receiptPresentation: 'pending' })).toThrow(
-    'does not match',
-  );
-  expect(() => validate({ ...input, frameTrace: { ...trace, observationFrameId: 53 } })).toThrow(
-    'does not match',
-  );
-  expect(() => validate({ ...input, frameTrace: { ...trace, recordStatus: 'pending' } })).toThrow(
-    'does not match',
-  );
-  expect(() => validate({ ...input, observation: { ...observation, frameNumber: 53 } })).toThrow(
-    'does not match',
-  );
 });

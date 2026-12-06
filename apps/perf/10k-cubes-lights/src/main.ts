@@ -1,6 +1,6 @@
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { defineSystem, Update, type World } from '@forgeax/engine-ecs';
-import { createApp } from '@forgeax/engine-app/browser';
+import { createApp, createKernelBrowserApp } from '@forgeax/engine-app/browser';
 
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import {
@@ -197,6 +197,95 @@ function observeShadowProjection(
   });
 }
 
+interface PerfHostHandle {
+  readonly useLegacy: boolean;
+  readonly world: World;
+  readonly assets: import('@forgeax/engine-assets-runtime').AssetRegistry;
+  readonly legacyRenderer: Renderer | undefined;
+  readonly errors: PerfEvidence['appRendererErrors'];
+  start(): { readonly ok: boolean; readonly error?: unknown };
+  inspectRenderer(): unknown;
+}
+
+async function createPerfHost(
+  target: HTMLCanvasElement,
+  useLegacy: boolean,
+  profiler: ReturnType<typeof createProfiler> | undefined,
+  rendererConfig: ReturnType<typeof projectionConfig>['rendererConfig'],
+): Promise<PerfHostHandle | undefined> {
+  const errors: PerfEvidence['appRendererErrors'] = [];
+  if (useLegacy) {
+    const appResult = await createApp(
+      target,
+      { ...(profiler === undefined ? {} : { profiler }),
+        ...rendererConfig,
+        time: { fixedDeltaSeconds: 1 / 60, maxStepsPerUpdate: 4, maxDeltaSeconds: 0.1 },
+      },
+      forgeaxBundlerAdapter(),
+    );
+    if (!appResult.ok) {
+      console.error(`[perf-10k-cubes-lights] createApp ${errorText(appResult.error)}`);
+      return undefined;
+    }
+    const app = appResult.value;
+    if (app.assets === undefined) throw new Error('App asset service is unavailable');
+    app.onError((error) => {
+      const record = {
+        code: error.code,
+        hint: `${error instanceof Error ? error.message : errorText(error)}${errorDetailText(error)}`,
+      };
+      errors.push(record);
+      console.error(`[perf-10k-cubes-lights] engine error ${record.code}: ${record.hint}`);
+    });
+    return {
+      useLegacy: true,
+      world: app.world,
+      assets: app.assets,
+      legacyRenderer: app.renderer,
+      errors,
+      start: () => app.start(),
+      inspectRenderer: () => {
+        const inspection = app.renderer.inspect();
+        return {
+          engine: 'legacy',
+          frustumStats: inspection.frustumStats,
+          visibilityStats: inspection.visibilityStats,
+          renderScene: inspection.renderScene,
+          standardLighting: inspection.standardLighting,
+          perFramePassNames: inspection.perFramePassNames,
+        };
+      },
+    };
+  }
+  const appResult = await createKernelBrowserApp(target, {
+    ...(profiler === undefined ? {} : { profiler }),
+    onError: (error) => {
+      const record = { code: 'kernel-runtime-error', hint: error.message };
+      errors.push(record);
+      console.error(`[perf-10k-cubes-lights] engine error ${record.code}: ${record.hint}`);
+    },
+  });
+  if (!appResult.ok) {
+    console.error(`[perf-10k-cubes-lights] createKernelBrowserApp ${errorText(appResult.error)}`);
+    return undefined;
+  }
+  const app = appResult.value;
+  return {
+    useLegacy: false,
+    world: app.world,
+    assets: app.renderer.assets,
+    legacyRenderer: undefined,
+    errors,
+    start: () => app.start(),
+    inspectRenderer: () => ({
+      engine: 'kernel',
+      backendKind: app.renderer.backendKind,
+      ecsSync: app.host.ecsSource.lastSyncStats,
+      graph: app.host.inspectGraph(),
+    }),
+  };
+}
+
 async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): Promise<void> {
   const bootstrapStart = performance.now();
   const { projection, projectedSun, rendererConfig, sunConfig, spotConfig } = projectionConfig(params);
@@ -205,32 +294,13 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
   const profiler = profilingEnabled
     ? createProfiler({ allocationReport: profilerAllocations })
     : undefined;
-  const appResult = await createApp(
-    target,
-    {
-      ...(profiler === undefined ? {} : { profiler }),
-      ...rendererConfig,
-      time: { fixedDeltaSeconds: 1 / 60, maxStepsPerUpdate: 4, maxDeltaSeconds: 0.1 },
-    },
-    forgeaxBundlerAdapter(),
-  );
-  if (!appResult.ok) {
-    console.error(`[perf-10k-cubes-lights] createApp ${errorText(appResult.error)}`);
-    return;
-  }
-  const app = appResult.value;
-  const assets = app.assets;
-  if (assets === undefined) throw new Error('App asset service is unavailable');
+  const useLegacy = params.get('engine') === 'legacy' || projection !== undefined;
+  const host = await createPerfHost(target, useLegacy, profiler, rendererConfig);
+  if (host === undefined) return;
+  const { world, assets, errors, legacyRenderer } = host;
+  const startApp = () => host.start();
+  const inspectRenderer = () => host.inspectRenderer();
   const demoPrimitive = assets.create(createPrimitiveMesh('cube').unwrap()).unwrap();
-  const errors: PerfEvidence['appRendererErrors'] = [];
-  app.onError((error) => {
-    const record = {
-      code: error.code,
-      hint: `${error instanceof Error ? error.message : errorText(error)}${errorDetailText(error)}`,
-    };
-    errors.push(record);
-    console.error(`[perf-10k-cubes-lights] engine error ${record.code}: ${record.hint}`);
-  });
   const materialHandle = assets
     .create({
       kind: 'material',
@@ -247,7 +317,7 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
   const positions = cubePositions(options);
   for (let index = 0; index < options.cubeCount; index++) {
     const base = index * 3;
-    app.world
+    world
       .spawn(
         {
           component: Transform,
@@ -263,7 +333,7 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
       .unwrap();
   }
 
-  app.world
+  world
     .spawn({
       component: DirectionalLight,
       data: {
@@ -280,7 +350,7 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
     const x = -18 + lightRandom() * 36;
     const y = -10 + lightRandom() * 20;
     const z = -18 + lightRandom() * 36;
-    app.world
+    world
       .spawn(
         { component: Transform, data: { pos: [x, y, z], quat: [0, 0, 0, 1] } },
         {
@@ -303,7 +373,7 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
     const y = -10 + lightRandom() * 20;
     const z = -18 + lightRandom() * 36;
     const length = Math.hypot(x, y, z) || 1;
-    app.world
+    world
       .spawn(
         { component: Transform, data: { pos: [x, y, z], quat: [0, 0, 0, 1] } },
         {
@@ -326,7 +396,7 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
       .unwrap();
   }
 
-  app.world
+  world
     .spawn(
       { component: Transform, data: { pos: [0, 0, 0], quat: [0, 0, 0, 1] } },
       {
@@ -341,7 +411,7 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
     )
     .unwrap();
 
-  const postSpawn = inspectSpawnedWorld(app.world, demoPrimitive, materialHandle);
+  const postSpawn = inspectSpawnedWorld(world, demoPrimitive, materialHandle);
   const evidence: PerfEvidence = {
     backend: 'webgpu',
     bootstrapMs: performance.now() - bootstrapStart,
@@ -364,7 +434,9 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
     rendererInspection: null,
   };
   Object.assign(globalThis, { __forgeaxPerf: evidence });
-  observeShadowProjection(app.renderer, evidence, projection);
+  if (legacyRenderer !== undefined) {
+    observeShadowProjection(legacyRenderer, evidence, projection);
+  }
   const capture = profiler?.startCapture({
     frameLimit: profileFrameLimit,
     eventLimit: PROFILE_EVENT_LIMIT,
@@ -421,18 +493,11 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
         // profiler window has closed. Calling inspect() every frame would
         // perturb the workload we are measuring.
         if (evidence.frameProgress === profileFrameLimit + 1) {
-          const inspection = app.renderer.inspect();
-          evidence.rendererInspection = {
-            frustumStats: inspection.frustumStats,
-            visibilityStats: inspection.visibilityStats,
-            renderScene: inspection.renderScene,
-            standardLighting: inspection.standardLighting,
-            perFramePassNames: inspection.perFramePassNames,
-          };
+          evidence.rendererInspection = inspectRenderer();
         }
       },
     });
-app.world
+  world
     .addSystem(Update, systemToken1)
     .unwrap();
   const systemToken2 = defineSystem({
@@ -443,16 +508,16 @@ app.world
         for (const row of results[0] ?? []) row.mut(Transform).quat.set(quaternion);
       },
     });
-app.world
+  world
     .addSystem(Update, systemToken2)
     .unwrap();
-  const started = app.start();
+  const started = startApp();
   if (!started.ok) {
     console.error(`[perf-10k-cubes-lights] app.start ${errorText(started.error)}`);
     return;
   }
   console.warn(
-    `[perf-10k-cubes-lights] running fingerprint=${evidence.workloadFingerprint} Standard cubes=${options.cubeCount} pointLights=${options.pointLightCount} spotLights=${options.spotLightCount}`,
+    `[perf-10k-cubes-lights] running engine=${useLegacy ? 'legacy' : 'kernel'} fingerprint=${evidence.workloadFingerprint} Standard cubes=${options.cubeCount} pointLights=${options.pointLightCount} spotLights=${options.spotLightCount}`,
   );
 }
 

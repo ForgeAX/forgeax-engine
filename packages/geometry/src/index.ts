@@ -13,7 +13,7 @@
 
 export type { VertexAttributePackDetail } from '@forgeax/engine-types';
 export { decodeMeshBinary, normalizeMeshPayload } from './assets/mesh-binary';
-export { meshAssetContribution, meshAssetDecoder, meshAssetKind } from './assets/mesh-decoder';
+export { meshAssetContribution, meshAssetDecoder } from './assets/mesh-decoder';
 export * from './assets/primitive-mesh';
 export { MeshBinAssetError, type UnpackedMeshBin, unpackMeshBin } from './assets/unpack-mesh-bin';
 export {
@@ -122,7 +122,6 @@ export {
   VertexAttributePackError,
   type VertexLayoutProjection,
   type VertexLayoutProjectionAttribute,
-  type VertexLayoutProjectionMaskError,
   vertexLayoutHasColor,
   visitStaticMeshWordSpans,
   visitVertexUvAliases,

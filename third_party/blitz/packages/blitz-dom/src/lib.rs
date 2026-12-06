@@ -143,6 +143,15 @@ pub fn build_single_font_ctx_with_family(
     font_data: &[u8],
     family_name: Option<&str>,
 ) -> Result<FontContext, String> {
+    build_font_ctx_with_family(font_data, family_name, false)
+}
+
+/// Build an author-font collection with optional platform font discovery.
+pub fn build_font_ctx_with_family(
+    font_data: &[u8],
+    family_name: Option<&str>,
+    system_fonts: bool,
+) -> Result<FontContext, String> {
     use parley::fontique::{
         Blob, Collection, CollectionOptions, FontInfoOverride, GenericFamily, SourceCache,
     };
@@ -152,7 +161,7 @@ pub fn build_single_font_ctx_with_family(
         source_cache: SourceCache::new_shared(),
         collection: Collection::new(CollectionOptions {
             shared: false,
-            system_fonts: false,
+            system_fonts,
         }),
     };
     let decoded = decode_font_bytes(font_data).into_owned();
@@ -175,6 +184,29 @@ pub fn build_single_font_ctx_with_family(
     ] {
         ctx.collection
             .append_generic_families(generic, family_ids.iter().copied());
+    }
+    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+    if system_fonts {
+        use parley::fontique::{Script, ScriptExt};
+
+        // Fontique selects a platform family per script. Common-script symbols
+        // can need a different system family, even when shaped inside Latin or Han.
+        #[cfg(target_vendor = "apple")]
+        let symbol_names = ["Apple Symbols", "Zapf Dingbats", "Arial Unicode MS"];
+        #[cfg(target_os = "android")]
+        let symbol_names = ["Noto Sans Symbols", "Noto Sans Symbols 2"];
+
+        let symbol_families: Vec<_> = symbol_names
+            .into_iter()
+            .filter_map(|name| ctx.collection.family_id(name))
+            .collect();
+        for script in [Script::from_bytes(*b"Zyyy")]
+            .into_iter()
+            .chain(Script::all_samples().iter().map(|(script, _)| *script))
+        {
+            let _ = ctx.collection.fallback_families(script).count();
+            ctx.collection.append_fallbacks(script, symbol_families.iter().copied());
+        }
     }
     Ok(ctx)
 }

@@ -145,28 +145,14 @@ const mockCanvas = {
 };
 
 const { World } = await import('@forgeax/engine-ecs');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { Camera, MeshFilter, MeshRenderer, perspective } = await import('@forgeax/engine-render');
 const { Transform } = await import('@forgeax/engine-scene');
-
-const MANIFEST_PATH = resolve(here, '..', 'dist', 'shaders', 'manifest.json');
-let MANIFEST_URL;
-try {
-  MANIFEST_URL = URL.createObjectURL(new Blob([readShaderManifestText(MANIFEST_PATH)], { type: 'application/json' }));
-  process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
-} catch (err) {
-  console.error(
-    `[smoke] FAIL - missing built manifest at ${MANIFEST_PATH}: ` +
-      `${err instanceof Error ? err.message : String(err)}`,
-  );
-  console.error('  run `pnpm --filter @forgeax/hello-multi-material build` first');
-  process.exit(1);
-}
 
 let renderer;
 let assets;
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+  const constructed = await createKernelCompatRenderer(mockCanvas);
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;

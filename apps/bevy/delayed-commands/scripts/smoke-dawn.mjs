@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 let smokeAssets;
 import { createSmokeRenderer, drawSmokeFrame, rendererBackend, subscribeSmokeErrors } from "../../scripts/renderer-smoke.mjs";
 // bevy-delayed-commands headless dawn smoke (structural-only).
@@ -57,7 +57,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const MANIFEST = processShaderManifestUrl(resolve(here, '..', 'dist', 'shaders', 'manifest.json'));
 
 let renderer;
-try { const hostResult = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST });
+try { const hostResult = await createKernelCompatRenderer(mockCanvas);
 if (!hostResult.ok) throw hostResult.error;
 ({ renderer, assets: smokeAssets } = hostResult.value); }
 finally { globalThis.navigator.gpu.requestAdapter = origReqAdapter; }

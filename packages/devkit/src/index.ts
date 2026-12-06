@@ -26,47 +26,14 @@ export type {
   BrowserLaunchProfile,
   CapturePixelWitness,
 } from './browser-capture.js';
-export {
-  captureBrowserExecutionSurface,
-  createBrowserCapture,
-} from './browser-capture.js';
-export {
-  type DesktopRenderKernelAddonHandle,
-  desktopRenderKernelAddon,
-} from './build/desktop-addon.js';
-export * from './build/desktop-native-kernel.js';
+export { createBrowserCapture } from './browser-capture.js';
 export { createNodePackProgramHost } from './build/pack-program-host.js';
 export { createNodePackProgramImports } from './build/pack-program-imports.js';
 export {
-  assetAddCommand,
-  assetGuidCommand,
-  assetInspectCommand,
-  assetListCommand,
-  assetVerifyCommand,
-  browserCaptureCommand,
-  buildCommand,
-  createCliRhiDebugOperationContext,
-  devCommand,
-  doctorCommand,
   engineDoctorCommand,
-  engineStatusCommand,
   engineUnlinkCommand,
   engineUseLocalCommand,
-  initCommand,
-  newCommand,
-  packageCommand,
-  pluginCreateCommand,
-  pluginInspectCommand,
-  pluginRootCommand,
-  previewCommand,
-  projectLintCommand,
-  sdkInstallCommand,
-  shaderCheckCommand,
-  skillInstallCommand,
-  skillVerifyCommand,
-  testCommand,
 } from './commands.js';
-export { verifyDist, writeDistManifest } from './dist.js';
 export type {
   EngineBinding,
   EngineBindingCommandOptions,
@@ -75,20 +42,19 @@ export type {
   EngineStatusReport,
   EngineWorkspaceStatus,
 } from './engine-binding.js';
-export {
-  ENGINE_BINDING_SCHEMA_VERSION,
-  inspectEngineWorkspace,
-  readEngineBinding,
-} from './engine-binding.js';
+export { inspectEngineWorkspace } from './engine-binding.js';
 export { createViteConfig } from './host.js';
-export {
-  composeBoundHostAssembly,
-  type DevKitHostBinding,
-  hostBindingError,
-  validateHostBinding,
-} from './host-binding.js';
+export type { DevKitHostBinding } from './host-binding.js';
 export { createInitPlan } from './init.js';
-export * from './known-projects.js';
+export type {
+  KnownProject,
+  KnownProjectEntry,
+  KnownProjectError,
+  KnownProjectErrorCode,
+  KnownProjectResult,
+  ProjectDirectoryEntry,
+  ProjectDirectoryListing,
+} from './known-projects.js';
 export type {
   LiveDevBackend,
   LiveDevDaemonOptions,
@@ -97,11 +63,21 @@ export type {
 export {
   liveDevControl,
   liveDevStatus,
-  removeLiveDevSession,
   runLiveDevDaemon,
-  runLiveProjectProcess,
   startLiveDev,
 } from './live-dev.js';
+export type {
+  NativeDoctorReport,
+  NodeImportScanReport,
+  NodeImportViolation,
+  ScaffoldedMobileHostReceipt,
+  ScaffoldMobileHostOptions,
+} from './native-host-scaffold.js';
+export {
+  inspectNativeToolchainDoctor,
+  scaffoldMobileCommercialHost,
+  scanBundleForNodeImports,
+} from './native-host-scaffold.js';
 export * from './operation-history.js';
 export type {
   PlayAdvanceOptions,
@@ -123,23 +99,12 @@ export type {
   PlayWaitOptions,
   PlayWarning,
 } from './play.js';
-export { playCommand } from './play.js';
-export { type PluginMigrationOptions, pluginMigrateCommand } from './plugin/migration.js';
-export type {
-  ProjectLintDiagnostic,
-  ProjectLintError,
-  ProjectLintReport,
-  ProjectLintResult,
-  ProjectLintRuleId,
-  ProjectOwnershipGraph,
-  ProjectOwnershipNode,
-} from './project/lint.js';
 export { readProjectFacts } from './project.js';
+export { createCliRhiDebugOperationContext } from './rhi-debug/cli-context.js';
 export type {
   ArtifactRef,
   CapturedRhiTape,
   ReplayBackendLease,
-  RhiCaptureFrameValue,
   RhiDebugOperationContext,
   RhiDebugOperationDescriptor,
   RhiDebugOperationInput,
@@ -151,38 +116,14 @@ export type {
   RhiSummaryOutput,
 } from './rhi-debug/operations.js';
 export {
-  createRhiDebugOperationContext,
   discoverRhiDebugOperations,
-  RHI_DEBUG_OPERATION_MANIFEST,
-  recoverRhiDebugError,
-  renderRhiDebugHelp,
   runRhiDebugOperation,
 } from './rhi-debug/operations.js';
-export * from './single-html.js';
-export { assetSourceImportCommand, type SourceTransferOptions } from './source-transfer.js';
-export * from './tools/index.js';
 export type {
-  AssetAddOptions,
-  AssetInspectOptions,
-  AssetListOptions,
   BootstrapRoot,
-  BrowserCaptureOptions,
-  BuildOptions,
-  CaptureBackend,
   CommandError,
   CommandResult,
-  InitOptions,
-  NewOptions,
-  PackageFormat,
-  PackageOptions,
-  PluginCreateOptions,
-  PluginInspectOptions,
-  PluginRootOptions,
-  PreviewOptions,
-  ProjectCommandOptions,
   ProjectFacts,
-  ShaderCheckOptions,
-  TauriPlatform,
 } from './types.js';
 export { resolveProjectPort } from './types.js';
 export { runUnifiedCli, type UnifiedCliResult } from './unified-cli.js';

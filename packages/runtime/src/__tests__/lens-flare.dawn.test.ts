@@ -4,7 +4,7 @@ import { attachRecorder } from '@forgeax/engine-rhi-debug';
 import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { verifyLensFlare } from './lens-flare.fixture';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
@@ -45,18 +45,15 @@ it.each(
   };
   const recorder = attachRecorder(webgpu).unwrap();
   const host = renderValue(
-    await constructRuntimeRendererHost(
-      canvas,
-      {
-        rhi: recorder.backend.rhi,
-        standardProfile: {
-          ...DEFAULT_STANDARD_PROFILE,
-          renderPath,
-          outputContract: portable ? 'standard-output-v1' : 'standard-output-v2',
-        },
+    await createKernelCompatRenderer(canvas as unknown as HTMLCanvasElement, {
+      rhi: recorder.backend.rhi,
+      standardProfile: {
+        ...DEFAULT_STANDARD_PROFILE,
+        renderPath,
+        outputContract: portable ? 'standard-output-v1' : 'standard-output-v2',
       },
-      { shaderManifestUrl: manifestUrl },
-    ),
+      bundler: { shaderManifestUrl: manifestUrl },
+    }),
   );
   const directory = `artifacts/lens-flare/dawn-${renderPath}${portable ? '-portable' : ''}${whiteBalance ? '-wb' : ''}`;
   mkdirSync(directory, { recursive: true });

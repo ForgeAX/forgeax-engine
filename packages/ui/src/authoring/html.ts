@@ -7,7 +7,7 @@ import {
   type ParserOptions,
   type Token,
 } from 'parse5';
-import type { UiBrowserExtension } from '../browser-extensions.js';
+import type { UiBrowserExtension } from '../asset.js';
 import { parseCssAuthoring } from './css.js';
 import { sourceRange, type UiAuthoringParse } from './diagnostics.js';
 import {

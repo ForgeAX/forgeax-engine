@@ -139,27 +139,15 @@ function simulation(source = recipe()) {
   ).unwrap();
 }
 
-it('reads previous saved simulation labels into the current contract without mutating input', () => {
+it('rejects unknown simulation algorithm labels', () => {
   for (const river of [false, true]) {
     const current = recipe(river);
-    const previous = {
-      ...current,
-      shallowStageConfig: {
-        ...current.shallowStageConfig,
-        stageProfile: river ? 'ue-5.8.1-river' : 'ue-5.8.1-water-body',
-      },
-      oceanPatchConfig: { ...current.oceanPatchConfig, algorithm: 'ue-5.8.1-niagara-fft' },
-    };
-    const before = structuredClone(previous);
-    const checked = validateWaterAsset(previous);
-    expect(checked.ok, checked.ok ? '' : JSON.stringify(checked.error)).toBe(true);
-    expect(checked.unwrap()).toEqual(current);
-    expect(previous).toEqual(before);
+    expect(validateWaterAsset(current).ok).toBe(true);
     expect(
       validateWaterAsset({
-        ...previous,
+        ...current,
         oceanPatchConfig: {
-          ...previous.oceanPatchConfig,
+          ...current.oceanPatchConfig,
           algorithm: 'ocean-spectrum-fft/99',
         },
       }).ok,
@@ -1018,37 +1006,6 @@ describe('River Bake completion and original lattice', () => {
         },
       }).ok,
     ).toBe(false);
-    const riverBakeConfig = candidate.recipe.riverBakeConfig;
-    if (!riverBakeConfig) throw new Error('Expected a River Bake recipe configuration');
-    const legacyRecipe = {
-      ...candidate.recipe,
-      riverBakeConfig: {
-        ...riverBakeConfig,
-        bakedGrid: {
-          version: 'water-river-bake/1' as const,
-          textureGuid: metadata.textureGuid,
-          sourceRecipeGuid: metadata.sourceRecipeGuid,
-          sourceRecipeVersion: metadata.sourceRecipeVersion,
-          sourceBodyGuid: metadata.sourceBodyGuid,
-          sourceBodyGeneration: metadata.sourceBodyGeneration,
-          simulationGeneration: metadata.simulationGeneration,
-          sequence: metadata.sequence,
-          frameId: metadata.frameId,
-          deviceGeneration: metadata.deviceGeneration,
-          graphGeneration: metadata.graphGeneration,
-          width: metadata.width,
-          height: metadata.height,
-          originXZ: metadata.originXZ,
-          originYM: metadata.originYM,
-          spacingXZ: metadata.spacingXZ,
-        },
-      },
-    };
-    const legacyGrid = decodeWaterRiverBake(legacyRecipe, {
-      version: 'water-river-bake/1',
-      grid: loadedBakePair(candidate).grid,
-    }).unwrap();
-    expect(legacyGrid.lineage?.version).toBe('water-river-bake/1');
     sim.reset();
     expect(prepareWaterRiverBake(sim, definePackageId(RECIPE)).ok).toBe(false);
   });

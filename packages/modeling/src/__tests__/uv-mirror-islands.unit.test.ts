@@ -467,16 +467,27 @@ describe('pairing edge cases (BK54, audit 3)', () => {
 describe('asymmetric pairs (BK54)', () => {
   it('a material slot that differs between partners is warned about by name', () => {
     const m = planned({ mirror: 'mirrored' });
-    const mesh = m.editMesh;
-    const pairs = mirrorPairs(mesh, mesh.faces(), 1e-5);
-    const [first] = [...pairs.partner.keys()];
-    mesh.fMaterial[first as number] = (mesh.fMaterial[first as number] as number) + 1;
-    const odd = mirrorPairs(mesh, mesh.faces(), 1e-5).asymmetric;
-    expect(odd).toEqual([first]);
+    const alt = m.store.internMaterial('alt');
+    const views = m.store.views();
+    let storeFirst = -1;
+    for (let f = 0; f < views.faceHighWater; f++) {
+      if (
+        ((views.fGen[f] ?? 0) & 0x80000000) !== 0 &&
+        ((views.fFlags[f] ?? 0) & FACE_MIRRORED) !== 0
+      ) {
+        storeFirst = f;
+        break;
+      }
+    }
+    expect(storeFirst).toBeGreaterThanOrEqual(0);
+    views.fMaterial[storeFirst] = alt;
+    m.store.bumpShapeStamp();
+    const odd = mirrorPairs(m.editMesh, m.editMesh.faces(), 1e-5).asymmetric;
+    expect(odd.length).toBe(1);
     const r = m.uv.pack({ ...PACK, stack: 'mirrored' });
     const w = (r.diagnostics ?? []).find((d) => d.severity === 'warn');
     expect(w?.message).toContain('another material or tag set');
-    expect((w?.detail?.faces as { face: number }[])[0]?.face).toBe(first);
+    expect((w?.detail?.faces as { face: number }[])[0]?.face).toBe(storeFirst);
   });
 });
 

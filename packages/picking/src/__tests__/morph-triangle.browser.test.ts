@@ -3,7 +3,7 @@ import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { it } from 'vitest';
 import { commands, page } from 'vitest/browser';
 
-import { constructRuntimeRendererHost } from '../../../runtime/src/renderer-host';
+import { createKernelCompatRenderer } from '../../../runtime/src/createKernelCompatRenderer';
 import {
   measureDeformedFrames,
   renderValue,
@@ -31,9 +31,11 @@ it.each([
   document.body.append(surface);
   const recorder = attachRecorder(webgpu).unwrap();
   const host = renderValue(
-    await constructRuntimeRendererHost(canvas, {
+    await createKernelCompatRenderer(canvas, {
       rhi: recorder.backend.rhi,
       surfaceAlphaMode: 'premultiplied',
+      width: SKIN_PICK_SIZE,
+      height: SKIN_PICK_SIZE,
       // Functional pixel/picking/replay checks do not consume GPU timestamps.
       ...(measurePerformance ? { gpuPassTiming: {} } : {}),
     }),

@@ -115,7 +115,7 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
         expect(quality.ok).toBe(true);
         expect(m.store.backend).toBe('rust');
         const facesAfterTri = m.editMesh.faceCount;
-        expect(m.store.backend).toBe('ts');
+        expect(m.store.backend).toBe('rust');
         expect(facesAfterTri).toBe(facesAfterLayer);
 
         // Run subdivide (Rust WASM via tsSubdivideBackend) and then a Rust-authority op

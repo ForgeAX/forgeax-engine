@@ -1,5 +1,3 @@
-import { requireWaterValue } from './required-value.js';
-
 // Dynamic fields are read only behind object and closed-key schema checks.
 // biome-ignore lint/suspicious/noExplicitAny: closed-schema validation narrows dynamic records field by field
 export type ValidationRecord = Record<string, any>;
@@ -115,6 +113,7 @@ export const vec =
   (size: number, item: ValidationRule = finite): ValidationRule =>
   (value) =>
     Array.isArray(value) && value.length === size && value.every(item);
+export const positiveVec2 = vec(2, positive);
 export const arr =
   (item: ValidationRule, min = 0, max = Number.POSITIVE_INFINITY): ValidationRule =>
   (value) =>
@@ -148,32 +147,3 @@ export const openRecord = (
   fields: Readonly<Record<string, ValidationRule>>,
   extra?: (record: ValidationRecord) => boolean,
 ) => recordSchema(fields, false, extra);
-
-export function isInvertibleAffineMatrix(
-  matrix: unknown,
-  affineTolerance: number,
-  requireXZDeterminant = false,
-): boolean {
-  if (!finiteVec(matrix, 16)) return false;
-  if (
-    Math.abs(requireWaterValue(matrix[3])) > affineTolerance ||
-    Math.abs(requireWaterValue(matrix[7])) > affineTolerance ||
-    Math.abs(requireWaterValue(matrix[11])) > affineTolerance ||
-    Math.abs(requireWaterValue(matrix[15]) - 1) > affineTolerance
-  )
-    return false;
-  const a = requireWaterValue(matrix[0]),
-    d = requireWaterValue(matrix[1]),
-    g = requireWaterValue(matrix[2]);
-  const b = requireWaterValue(matrix[4]),
-    e = requireWaterValue(matrix[5]),
-    h = requireWaterValue(matrix[6]);
-  const c = requireWaterValue(matrix[8]),
-    f = requireWaterValue(matrix[9]),
-    i = requireWaterValue(matrix[10]);
-  const det = a * (e * i - h * f) + d * (h * c - b * i) + g * (b * f - e * c);
-  if (!Number.isFinite(det) || Math.abs(det) <= 1e-12) return false;
-  if (!requireXZDeterminant) return true;
-  const xzDet = a * i - c * g;
-  return Number.isFinite(xzDet) && Math.abs(xzDet) > 1e-12;
-}

@@ -1,10 +1,9 @@
 import {
-  createAtomicPreviewPublisher,
-  createMaterialPreviewContribution,
+  createPreviewArtifactManifest,
+  createResourcePreviewReport,
   type PreviewArtifactManifest,
   validatePreviewArtifactManifest,
 } from '@forgeax/engine/preview';
-import { createToolRuntime } from '@forgeax/engine/tool-runtime';
 import { defineFeature } from '../../lab/feature';
 
 type Entry = PreviewArtifactManifest['artifacts'][number];
@@ -57,14 +56,19 @@ export default defineFeature({
   catalog: 'Preview evidence artifacts',
   kind: 'headless',
   summary:
-    'A manifest-v2 preview report binds RHI tape, PNG capture and profile-capture entries to one run/snapshot/subject/frame identity; the atomic publisher commits only a complete, internally consistent stage, and the default material preview refuses instead of synthesizing evidence.',
+    'A manifest-v2 preview report binds RHI tape, PNG capture and profile-capture entries to one run/snapshot/subject/frame identity and validates every role, kind, and lineage edge.',
   expect:
-    'a complete manifest validates; a missing role, a role/kind mismatch, a dangling derivedFrom and a v1 schema are tool-artifact-manifest-invalid; a partial stage never becomes published; the default material.preview terminal fails with preview-runtime-unavailable and zero artifacts.',
+    'a complete manifest validates and constructs cleanly; a missing role, a role/kind mismatch, a dangling derivedFrom and a v1 schema are tool-artifact-manifest-invalid; createResourcePreviewReport stamps schemaVersion 1.0.0 and copies artifacts.',
   async run(checks) {
     checks.equal(
       'complete manifest',
       reason(validatePreviewArtifactManifest(manifest, REQUIRED)),
       'ok',
+    );
+    checks.equal(
+      'created manifest version',
+      createPreviewArtifactManifest(manifest).schemaVersion,
+      '2.0.0',
     );
     const broken: [string, PreviewArtifactManifest, string][] = [
       [
@@ -103,43 +107,32 @@ export default defineFeature({
       );
     }
 
-    const publisher = createAtomicPreviewPublisher();
-    publisher.stage({ ...manifest, artifacts: manifest.artifacts.slice(0, 1) });
-    const partial = publisher.publish(REQUIRED);
-    checks.ok(
-      'partial stage refused',
-      !partial.ok && publisher.published() === undefined,
-      reason(partial),
-    );
-    publisher.stage(manifest);
-    const committed = publisher.publish(REQUIRED);
+    const report = createResourcePreviewReport({
+      runId: 'lab-run',
+      snapshot: { revision: 1, digest: 'sha256:snapshot' },
+      subject: { kind: 'material', guid: 'mat-001', digest: 'sha256:subject' },
+      presentation: {
+        kind: 'lit-asset',
+        geometry: 'handle-sphere',
+        skylight: 'engine-canonical',
+        directionalLight: 'engine-canonical',
+        skybox: 'engine-canonical',
+      },
+      oracle: {
+        status: 'passed',
+        subjectBound: true,
+        drawCalls: 1,
+        dispatches: 0,
+        rendererHealthy: true,
+        detail: { kind: 'material', rendererHealthy: true },
+      },
+      artifacts: manifest.artifacts,
+    });
     checks.equal(
-      'complete stage published',
-      publisher.published()?.identity.captureId,
-      committed.ok ? 'capture-0001' : 'refused',
+      'report mediaType',
+      report.mediaType,
+      'application/vnd.forgeax.resource-preview+json',
     );
-
-    const material = createMaterialPreviewContribution();
-    checks.equal('material descriptor id', material.descriptor.id, 'asset.material.preview');
-    checks.equal(
-      'material required evidence',
-      [...material.descriptor.evidence].sort().join(','),
-      'png,profile-capture,rhi-tape',
-    );
-    const terminal = await createToolRuntime([material]).run(material, {
-      subject: { kind: 'MaterialAsset', guid: 'mat-001' },
-      snapshot: { revision: 1, digest: 'sha256:mat' },
-      binding: { guid: 'mat-001', programDigest: 'sha256:program', bindings: ['baseColor'] },
-    }).terminal;
-    const failure = terminal.outcome === 'failed' ? terminal.failure : undefined;
-    const domain = (failure?.detail as { code?: string } | undefined)?.code;
-    checks.ok(
-      'default preview fails closed',
-      failure !== undefined &&
-        terminal.artifacts.length === 0 &&
-        (domain === 'preview-runtime-unavailable' ||
-          JSON.stringify(failure).includes('preview-runtime-unavailable')),
-      JSON.stringify(failure).slice(0, 240),
-    );
+    checks.equal('report artifacts copied', report.artifacts.length, manifest.artifacts.length);
   },
 });

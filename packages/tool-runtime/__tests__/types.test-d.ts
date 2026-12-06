@@ -46,7 +46,5 @@ expectTypeOf<ToolRuntimeError['code']>().toEqualTypeOf<
   | 'tool-run-terminal'
   | 'tool-cleanup-failed'
   | 'tool-domain-failed'
-  | 'tool-bootstrap-not-clone-safe'
-  | 'tool-migration-live-state'
   | 'tool-artifact-manifest-invalid'
 >();

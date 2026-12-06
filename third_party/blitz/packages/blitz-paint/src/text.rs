@@ -159,7 +159,8 @@ struct DecorationStackEntry {
 
 /// Resolve the cached style values for a single node into a [`DecorationStackEntry`].
 fn resolve_decoration_entry(doc: &BaseDocument, node_id: NodeId) -> DecorationStackEntry {
-    let Some(styles) = doc.get_node(node_id).and_then(|node| node.primary_styles()) else {
+    let node = doc.get_node(node_id);
+    let Some(styles) = node.and_then(|node| node.primary_styles()) else {
         return DecorationStackEntry {
             node_id,
             text_color: Color::BLACK,
@@ -169,7 +170,21 @@ fn resolve_decoration_entry(doc: &BaseDocument, node_id: NodeId) -> DecorationSt
 
     let itext = styles.get_inherited_text();
     let text = styles.get_text();
-    let text_color = itext.color.as_color_color();
+    // Layout-only boxes cache inherited color when built. Generated pseudo-elements
+    // use the same node kind but have their own computed color.
+    let mut owner = node;
+    while let Some(anonymous) = owner.filter(|node| node.is_anonymous()) {
+        let parent = anonymous.parent.and_then(|id| doc.get_node(id));
+        if parent.is_some_and(|parent| {
+            parent.before() == Some(anonymous.id) || parent.after() == Some(anonymous.id)
+        }) {
+            break;
+        }
+        owner = parent;
+    }
+    let text_color = owner
+        .and_then(|node| node.primary_styles())
+        .map_or_else(|| itext.color.as_color_color(), |style| style.clone_color().as_color_color());
 
     let drawn_lines = TextDecorationLine::UNDERLINE
         | TextDecorationLine::OVERLINE
@@ -655,10 +670,11 @@ pub(crate) fn stroke_text<'a>(
                         None,
                     );
                 }
+                // Positive font slant leans right at the top in paint's y-down coordinates.
                 let glyph_xform = run
                     .synthesis()
                     .skew()
-                    .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0));
+                    .map(|angle| Affine::skew(-angle.to_radians().tan() as f64, 0.0));
                 let embolden = glyph_embolden(font_size, scale, run.synthesis().embolden());
                 let stroke =
                     Stroke::new(styles.clone__webkit_text_stroke_width().to_f64_px() * scale);
@@ -738,7 +754,7 @@ pub(crate) fn stroke_text<'a>(
                 let synthesis = run.synthesis();
                 let glyph_xform = synthesis
                     .skew()
-                    .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0));
+                    .map(|angle| Affine::skew(-angle.to_radians().tan() as f64, 0.0));
 
                 let css_font_size = font_size as f64 / scale;
 

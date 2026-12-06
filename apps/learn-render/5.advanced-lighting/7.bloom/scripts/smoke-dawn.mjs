@@ -187,7 +187,7 @@ if (!existsSync(WOOD_SRC_PATH) || !existsSync(CONTAINER2_SRC_PATH)) {
 
 const { World } = await import('@forgeax/engine-ecs');
 const { decodeImageFromFile } = await import('@forgeax/engine-image/decode-image-from-file');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { Materials } = await import('@forgeax/engine/render');
 const { BLOOM_ENABLED, Camera, MeshFilter, MeshRenderer, PointLight, TONEMAP_REINHARD_EXTENDED } = await import('@forgeax/engine/render');
 const { Transform } = await import('@forgeax/engine-scene');
@@ -226,11 +226,7 @@ let renderer;
 let assets;
 let debugDrawHost;
 try {
-  const constructed = await constructRuntimeRendererHost(
-    mockCanvas,
-    {},
-    { shaderManifestUrl: MANIFEST_URL },
-  );
+  const constructed = await createKernelCompatRenderer(mockCanvas, { bundler: { shaderManifestUrl: MANIFEST_URL } });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;

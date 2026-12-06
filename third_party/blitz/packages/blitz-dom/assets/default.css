@@ -76,6 +76,11 @@ input[type="hidden" i] {
     display: none !important;
 }
 
+input[type="checkbox" i],
+input[type="radio" i] {
+    background: transparent;
+}
+
 input[type="checkbox"] {
     box-sizing: border-box;
     margin: 3px 3px 3px 4px;
@@ -140,11 +145,11 @@ input[type="submit"],
 input[type="reset"],
 input[type="button"] {
     box-sizing: border-box;
-    border: 2px solid #999;
+    border: 2px solid light-dark(#999, #767676);
     border-radius: 2px;
     padding: 1px 6px;
-    color: black;
-    background-color: #EFEFEF;
+    color: light-dark(black, white);
+    background-color: light-dark(#EFEFEF, #3B3B3B);
     text-align: center;
     display: inline-flex;
     align-items: center;

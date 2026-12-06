@@ -234,7 +234,7 @@ if (
 const { World } = await import('@forgeax/engine-ecs');
 const { decodeImageFromFile } = await import('@forgeax/engine-image/decode-image-from-file');
 const enginePkg = await import('@forgeax/engine-runtime');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { Camera, MeshFilter, MeshRenderer, PointLight } = await import('@forgeax/engine-render');
 const { Transform } = await import('@forgeax/engine-scene');
 const { unwrapHandle } = await import('@forgeax/engine-types');
@@ -268,11 +268,7 @@ try {
     debugInst = attachRecorder(backend).unwrap();
     rendererOptions = { rhi: debugInst.backend.rhi };
   }
-  const constructed = await constructRuntimeRendererHost(
-    mockCanvas,
-    rendererOptions,
-    { shaderManifestUrl: EMPTY_MANIFEST_URL },
-  );
+  const constructed = await createKernelCompatRenderer(mockCanvas, { ...(rendererOptions), bundler: { shaderManifestUrl: EMPTY_MANIFEST_URL } });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;

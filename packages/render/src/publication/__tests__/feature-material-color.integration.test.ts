@@ -12,8 +12,6 @@ import { renderMaterialContext } from '../../extract/material-context';
 import type { RenderFeature } from '../../features/types';
 import { materialProgramSelectionsForMaterial } from '../../material-program-selection';
 import { createRenderPublisher } from '../publisher';
-import { RenderPublicationReceiver } from '../receiver';
-import { encodeRenderPublication } from '../record';
 
 async function fixture(includePlain: boolean) {
   const assets = new AssetRegistry({
@@ -102,33 +100,6 @@ async function fixture(includePlain: boolean) {
   const publisher = createRenderPublisher(world, assets, identity, device.caps, [feature]);
   return { world, assets, material, publisher, identity, programs, context };
 }
-
-it.each([
-  false,
-  true,
-])('transports the feature material ABI closure without guessing a Mesh binding (plain=%s)', async (includePlain) => {
-  const f = await fixture(includePlain);
-  const receiver = new RenderPublicationReceiver(f.identity);
-  const receiving = new AssetRegistry({
-    shaderRegistry: new ShaderRegistry({ manifestUrl: undefined }),
-  });
-  try {
-    const candidate = f.publisher.prepare(0).unwrap();
-    const packet = structuredClone(candidate.packet);
-    const keys = f.programs.map((program) => program.specializationKey).sort();
-    expect(packet.programs.map((program) => program.key).sort()).toEqual(keys);
-    expect(receiver.accept(encodeRenderPublication(packet), receiving).ok).toBe(true);
-    for (const key of keys)
-      expect(receiving.shaderRegistry.findMaterialArtifact(key).ok).toBe(true);
-    candidate.accept();
-    const unchanged = f.publisher.prepare(0).unwrap();
-    expect(unchanged.packet.programs).toEqual([]);
-    unchanged.discard();
-  } finally {
-    receiver.dispose();
-    f.publisher.dispose();
-  }
-});
 
 it('keeps color-unavailable material selection fail closed after feature publication', async () => {
   const f = await fixture(false);

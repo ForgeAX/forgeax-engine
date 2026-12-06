@@ -10,6 +10,9 @@ export type OitIneligibleReason =
   | 'depth-write-enabled'
   | 'program-without-oit-output';
 
+export const OIT_ACCUMULATE_PASS = 'oit-accumulate';
+export const OIT_COMPOSITE_PASS = 'oit-composite';
+
 export const OIT_INELIGIBLE_REASONS: readonly OitIneligibleReason[] = Object.freeze([
   'blend-not-eligible',
   'depth-write-enabled',

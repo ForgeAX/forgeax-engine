@@ -52,6 +52,15 @@ describe('live generation isolation imports', () => {
     expect(() => project(source('@forgeax/engine-import'))).toThrow();
   });
 
+  it('admits pure Terrain and Water scene authoring descriptors while rejecting runtime water plugins', () => {
+    const sceneWater = source('@forgeax/engine/scene').replace(
+      "import { model, sel } from '@forgeax/engine/scene';",
+      `import { WaterZoneInstance, WaterBodyInstance, WaterTerrainProvider } from '@forgeax/engine/scene';\nimport { Terrain } from '@forgeax/engine/terrain';\nimport { SIMPLE_GERSTNER_WAVE_GENERATOR_ID, waterMaterialFamilySlots } from '@forgeax/engine/water';`,
+    );
+    expect(() => project(sceneWater)).not.toThrow();
+    expect(() => project(sceneWater.replace('waterMaterialFamilySlots', 'waterPlugin'))).toThrow();
+  });
+
   it('keeps rejecting packages outside the pure generation surface', () => {
     let failure: unknown;
     try {
@@ -61,6 +70,7 @@ describe('live generation isolation imports', () => {
     }
     expect(failure).toMatchObject({
       code: 'pack-source-mutation-unsupported',
+      hint: expect.stringContaining('Packs declaring parameters run in live generation isolation'),
       detail: {
         reason:
           'live generation isolation: import @forgeax/engine/runtime is not a pure generation dependency',

@@ -1,19 +1,21 @@
 import {
   buildRectAreaWorldFrame,
+  createLightResourceUnavailable,
   rectAreaFacesPoint,
+} from '@forgeax/engine-render/internal';
+import {
   DeviceScope,
   PROBE_BLEND_RECORD_CAPACITY,
   admitProbeContributors,
   blendLightProbes,
   createExtendedLightingState,
-  createLightResourceUnavailable,
   deriveLtcResourcePlan,
   projectExtendedLightingInspection,
   promoteExtendedLightingCandidate,
   recordExtendedLightingFailure,
   scaledProbeWeight,
   type ExtendedLightingResourceCandidate,
-} from '@forgeax/engine-render/internal';
+} from './extended-lighting-contract';
 import {
   LTC_TABLES,
 } from '@forgeax/engine-shader';

@@ -206,13 +206,9 @@ const { createRenderer } = enginePkg;
 const { Transform } = await import('@forgeax/engine-scene');
 const { Camera, DirectionalLight, MeshFilter, MeshRenderer } = await import('@forgeax/engine-render');
 
-const { createPublicationAssets } = await import('@forgeax/engine-runtime/internal/renderer-host');
-const ASSETS_MANIFEST_URL = URL.createObjectURL(
-  new Blob([readShaderManifestText(new URL('../dist/shaders/manifest.json', import.meta.url))], { type: 'application/json' }),
-);
+const { AssetRegistry } = await import('@forgeax/engine-assets-runtime');
 process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
-process.once('exit', () => URL.revokeObjectURL(ASSETS_MANIFEST_URL));
-const assets = await createPublicationAssets({shaderManifestUrl: ASSETS_MANIFEST_URL});
+const assets = new AssetRegistry();
 const world = new World({assets});
 const baseColorTextureHandle = assets.create(solidTexture([255, 128, 64, 255])).unwrap();
 const detailTextureHandle = assets.create(solidTexture([64, 192, 255, 255])).unwrap();

@@ -274,6 +274,7 @@ pub struct NativeDevice {
     errors: ErrorSink,
     lost: Arc<Mutex<Option<(String, String)>>>,
     pipeline_owner: PipelineOwner,
+    poll_lock: Arc<Mutex<()>>,
     poller: AsyncPollDriver,
     last_submission: RefCell<Option<(u64, wgpu::SubmissionIndex)>>,
     next_submission_seq: Cell<u64>,
@@ -329,7 +330,9 @@ impl NativeDevice {
                 slot.get_or_insert((reason.to_owned(), message));
             }
         });
-        let poller = AsyncPollDriver::new(device.clone(), pipeline_owner.clone());
+        let poll_lock = Arc::new(Mutex::new(()));
+        let poller =
+            AsyncPollDriver::new(device.clone(), pipeline_owner.clone(), poll_lock.clone());
         Self {
             device,
             queue,
@@ -338,6 +341,7 @@ impl NativeDevice {
             errors,
             lost,
             pipeline_owner,
+            poll_lock,
             poller,
             last_submission: RefCell::new(None),
             next_submission_seq: Cell::new(1),
@@ -377,6 +381,7 @@ impl NativeDevice {
     }
 
     fn wait(&self) {
+        let _poll_guard = self.poll_lock.lock();
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 
@@ -904,9 +909,8 @@ impl NativeDevice {
                 Command::PushDebugGroup { label } => encoder.push_debug_group(label),
                 Command::PopDebugGroup => encoder.pop_debug_group(),
                 Command::InsertDebugMarker { label } => encoder.insert_debug_marker(label),
-                Command::BuildAccelerationStructures { blas, tlas } => {
-                    self.build_acceleration_structures(table, &mut encoder, blas, tlas, tlas_binary)?
-                }
+                Command::BuildAccelerationStructures { blas, tlas } => self
+                    .build_acceleration_structures(table, &mut encoder, blas, tlas, tlas_binary)?,
                 _ => return Err("pass command recorded outside a pass".to_owned()),
             }
         }
@@ -1420,7 +1424,10 @@ impl NativeDevice {
             entry.raw.prepare_compaction_async(move |result| {
                 let _ = tx.send(result);
             });
-            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            {
+                let _poll_guard = self.poll_lock.lock();
+                let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            }
             match rx.recv_timeout(std::time::Duration::from_secs(10)) {
                 Ok(Ok(())) => Ok(entry.raw.ready_for_compaction()),
                 Ok(Err(e)) => Err(format!("BLAS compaction preparation failed: {e:?}")),

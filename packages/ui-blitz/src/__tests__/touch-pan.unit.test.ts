@@ -131,3 +131,29 @@ it('rejects unimplemented directional and zoom policies instead of silently admi
       control.style.touchAction = value;
     }).toThrow(UiDomError);
 });
+
+it('lets a canvas receive wheel and release capture during the pointerup callback', async () => {
+  const ui = await createBlitzUi({
+    wasm,
+    html: '<style>body{margin:0}canvas{width:80px;height:80px}</style><canvas></canvas>',
+    width: 180,
+    height: 120,
+    onError: (error) => {
+      throw error;
+    },
+  });
+  live.push(ui);
+  const canvas = required(ui.document.querySelector('canvas'));
+  const trace: (number | string)[] = [];
+  canvas.addEventListener('wheel', (event) => {
+    event.preventDefault();
+    trace.push(event.deltaY);
+  });
+  canvas.addEventListener('pointerdown', (event) => canvas.setPointerCapture(event.pointerId));
+  canvas.addEventListener('pointerup', (event) => canvas.releasePointerCapture(event.pointerId));
+  canvas.addEventListener('lostpointercapture', () => trace.push('lostpointercapture'));
+  expect(ui.input.wheel({ x: 20, y: 20, deltaX: 0, deltaY: 30 })).toBe(true);
+  ui.input.pointer({ phase: 'down', pointerId: 1, pointerType: 'mouse', x: 20, y: 20 });
+  ui.input.pointer({ phase: 'up', pointerId: 1, pointerType: 'mouse', x: 95, y: 20 });
+  expect(trace).toEqual([30, 'lostpointercapture']);
+});

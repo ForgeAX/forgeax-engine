@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "1.0.0",
+  "kind": "external-asset-package",
+  "importer": "video",
+  "source": "wall-projection.webm",
+  "importSettings": {},
+  "subAssets": [
+    {
+      "guid": "019fc100-7000-7000-8000-000000000004",
+      "sourceIndex": 0,
+      "sourceKey": "media/wall-projection-webm",
+      "name": "Wall Projection Video (WebM VP9)",
+      "kind": "video"
+    }
+  ]
+}

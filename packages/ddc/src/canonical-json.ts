@@ -236,18 +236,22 @@ export function captureCanonicalDdcJson(value: unknown): {
 
 export function canonicalDdcDigest(value: unknown): string {
   const hash = createHash('sha256');
+  for (const chunk of batchHashChunks(canonicalDdcChunks(value))) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+function* batchHashChunks(chunks: Iterable<string>): Generator<string> {
   // Small scalar/punctuation chunks must not cross the native hash boundary
   // individually. Bound the joined text while retaining exactly the same bytes.
   let pending = '';
-  writeCanonicalDdcJson(value, (chunk) => {
+  for (const chunk of chunks) {
     pending += chunk;
     if (pending.length >= CHUNK_SIZE) {
-      hash.update(pending);
+      yield pending;
       pending = '';
     }
-  });
-  if (pending.length > 0) hash.update(pending);
-  return hash.digest('hex');
+  }
+  if (pending.length > 0) yield pending;
 }
 
 /** Only reader-owned JSON/bytes: source callbacks must stay on the synchronous path. */
@@ -293,19 +297,13 @@ export function canonicalDdcCapturedDigest(
 
 async function digestChunks(chunks: Iterable<string>): Promise<string> {
   const hash = createHash('sha256');
-  let pending = '';
   let yieldedAt = performance.now();
-  for (const chunk of chunks) {
-    pending += chunk;
-    if (pending.length >= CHUNK_SIZE) {
-      hash.update(pending);
-      pending = '';
-      if (performance.now() - yieldedAt >= 8) {
-        await setImmediate();
-        yieldedAt = performance.now();
-      }
+  for (const chunk of batchHashChunks(chunks)) {
+    hash.update(chunk);
+    if (chunk.length >= CHUNK_SIZE && performance.now() - yieldedAt >= 8) {
+      await setImmediate();
+      yieldedAt = performance.now();
     }
   }
-  if (pending.length > 0) hash.update(pending);
   return hash.digest('hex');
 }

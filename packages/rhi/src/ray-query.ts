@@ -33,7 +33,7 @@ export interface Tlas {
  *   `EXPERIMENTAL_RAY_QUERY` (Vulkan without VK_KHR_ray_query, Metal before
  *   macOS 15 / iOS 18).
  */
-export type RhiRayQueryUnsupportedReason = 'backend-has-no-ray-query' | 'adapter-lacks-feature';
+type RhiRayQueryUnsupportedReason = 'backend-has-no-ray-query' | 'adapter-lacks-feature';
 
 /** Admitted acceleration-structure limits of a Ray Query device. */
 export interface RhiRayQueryLimits {
@@ -106,7 +106,7 @@ export type AccelerationStructureUpdateMode = 'rebuild' | 'refit';
 export type BlasVertexFormat = 'float32x3';
 
 /** Size and opacity declaration of one triangle geometry, fixed at BLAS creation. */
-export interface BlasTriangleGeometrySize {
+interface BlasTriangleGeometrySize {
   readonly vertexFormat: BlasVertexFormat;
   readonly vertexCount: number;
   /** Default true. False exposes actual triangle candidates for shader qualification. */

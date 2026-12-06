@@ -3,6 +3,10 @@ import { toShared } from '@forgeax/engine-types';
 import { createRapier3DPhysicsWorld } from '../../rapier-physics-world-3d.js';
 import { loadRapier3D } from '../../wasm-loader.js';
 
+const BOX_POINTS = new Float32Array([
+  -1, -1, -1, -1, -1, 1, -1, 1, -1, -1, 1, 1, 1, -1, -1, 1, -1, 1, 1, 1, -1, 1, 1, 1,
+]);
+
 export async function derivedAdmissionFixture(residentBodies = 2) {
   const module = await loadRapier3D();
   if ('code' in module) throw module;
@@ -31,31 +35,52 @@ export async function derivedAdmissionFixture(residentBodies = 2) {
         solverGroups: 0xffffffff,
       },
     );
-    const points = new Float32Array([
-      -1, -1, -1, -1, -1, 1, -1, 1, -1, -1, 1, 1, 1, -1, -1, 1, -1, 1, 1, 1, -1, 1, 1, 1,
-    ]);
     const candidate = physics
       .prepareDerivedShapeCandidate({
         entity,
         sourceKey: `body:${entity}`,
         revision: 1,
         bodyType: entity <= 2 ? 'dynamic' : 'static',
-        shapes: [{ id: 'box', revision: 1, kind: 'convex-compound', pieces: [points] }],
+        shapes: [{ id: 'box', revision: 1, kind: 'convex-compound', pieces: [BOX_POINTS] }],
       })
       .unwrap();
     physics.admitDerivedShapeCandidate(candidate).unwrap();
     if (entity % 32 === 0) physics.step(1 / 60);
   }
   physics.step(1 / 60);
-  const prepare = () =>
-    physics
-      .prepareDerivedBodyTypeCandidates(
-        [1, 2].map((entity) => {
-          const publication = physics.getDerivedPublication(entity);
-          if (!publication) throw Error('missing receipt');
-          return { publication, bodyType: 'static' as const };
-        }),
+  let revision = 1;
+  const prepareSingle = (entity = 1, bodyType: 'static' | 'dynamic' = 'static') => {
+    revision += 1;
+    return physics
+      .prepareDerivedShapeCandidate({
+        entity,
+        sourceKey: `body:${entity}`,
+        revision,
+        bodyType,
+        shapes: [{ id: 'box', revision: 1, kind: 'convex-compound', pieces: [BOX_POINTS] }],
+      })
+      .unwrap();
+  };
+  const prepare = () => {
+    revision += 1;
+    return physics
+      .prepareDerivedShapeCandidates(
+        [1, 2].map((entity) => ({
+          entity,
+          sourceKey: `body:${entity}`,
+          revision,
+          bodyType: 'static' as const,
+          shapes: [
+            { id: 'box', revision: 1, kind: 'convex-compound' as const, pieces: [BOX_POINTS] },
+          ],
+        })),
       )
       .unwrap();
-  return { physics, prepare };
+  };
+  const bodyTypeOf = (entity: number) => {
+    const handle = physics.getBodyHandle(entity);
+    const body = handle === undefined ? undefined : physics.raw.getRigidBody(handle);
+    return body?.isDynamic() ? 'dynamic' : body?.isFixed() ? 'static' : 'kinematic';
+  };
+  return { physics, prepare, prepareSingle, bodyTypeOf };
 }

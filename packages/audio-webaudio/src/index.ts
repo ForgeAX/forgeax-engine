@@ -20,7 +20,6 @@ export { AUDIO_ENGINE_RESOURCE_KEY, type AudioBackend } from '@forgeax/engine-au
 export * from './host-audio-consumer';
 export type { AudioStreamState } from './pcm-stream-player';
 export {
-  type AudioOutputDevice,
   audioListenerSyncSystem,
   syncListenerFromWorldMatrix,
   WebAudioEngine,

@@ -1,5 +1,5 @@
-import type { ColorValueDomain } from '@forgeax/engine-render-graph';
 import type { RenderPipelineAsset } from '@forgeax/engine-types';
+import type { ColorValueDomain } from '../../graph-types';
 
 export type StandardOutputContract = NonNullable<
   NonNullable<RenderPipelineAsset['config']>['outputContract']

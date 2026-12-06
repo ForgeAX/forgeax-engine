@@ -19,7 +19,7 @@ Windows 源码检出缺 native compiler 时用 source-bound [Windows artifact pr
 
 可选 producer 的非 main branch push 同时构建 addon/desktop conformance artifact；分别验证加载/物理 GPU 路径。preview SM 6.10 是基础 setup 之外的显式 maintainer diagnostic，见 [hit-vertex-return](../../packages/rhi-wgpu-native/README.md#optional-dx12-hit-vertex-return-diagnostics)。
 
-Windows qualification 中 Rust desktop owner 与 Node addon 均选 DX12、链接 DXC。先验证 adapter Dx12 身份/实际 Ray Query，再跑 acceleration/world-traversal、Renderer GI。同 Node device 关闭 Ray Query 提供 Global SDF control。保留平台报告，Metal 不等于 DX12。Windows 本地 GPU 也通过已有 lease，见[并发会话](../../scripts/ci/README.md#concurrent-local-sessions-and-the-gpu-lease)。
+Windows qualification 中 Rust desktop owner 与 Node addon 均选 DX12、链接 DXC。先验证 adapter Dx12 身份/实际 Ray Query，再跑 acceleration/world-traversal、Renderer GI。同 Node device 关闭 Ray Query 提供 Global SDF control。保留平台报告，Metal 不等于 DX12。Windows 本地 GPU 也通过已有 lease，见[并发会话](../../scripts/ci/README.md)。
 
 计数器过时或倒置时，以 FORGEAX_WEBGPU_NODE=wgpu-native 经既有 Dawn setup 跑 packages/rhi-wgpu-native/src/__tests__/timestamps.dawn.test.ts。保留 draw、clear-only、zero-draw、dispatch、empty compute 的 raw reused-query、adapter、validation errors；包含 zero/indirect compute、中间 copy 的多次 resolve、省略 stride 且非零 offset 的单行 texel copy。native-ray-query foundation 发布 receipt。fresh counter 不能证明独占 pass 成本；接受预算前验证 boundary scope/observer overhead。
 
@@ -36,11 +36,11 @@ RHI 遵循四项规则，契约以 AGENTS 的 RHI form rules 为准：
 - 无数学依赖：接受 POD、ArrayBuffer/Float32Array，不依赖 engine-math。
 - 实现共同发布：rhi-webgpu/rhi-wgpu 同步 release，createRenderer 根据 navigator.gpu 选运行路径，不要求游戏作者选择。
 
-功能用 device.caps.X 准入，字段以 RhiCaps 为准，不在此复制。Windows native source-pin 变化用[可选 artifact producer](../../scripts/ci/README.md#windows-native-ray-query-artifact-producer)，addon load/独立 conformance executable 是不同路径，保留完整 terminal report（unsupported、upstream/performance cases、真实 array readback），exit 0 不等于 API qualification。可选 upstream diagnostic 用固定 source/fixture bundle，在本地 GPU lease 下运行 packages/rhi-wgpu-native/scripts/run-wgpu-upstream-prebuilt.mjs。原 test name、截图阈值、timeout 保留，不重设 fixture baseline。producer Naga CPU 与物理 DX12 GPU 结果分开；native paired-query benchmark 不是 Renderer GI 性能。wgpu pin 变化触发 build/windows-dx12-desktop producer，等待新 source-bound artifact，不能复用旧 pin 结果。
+功能用 device.caps.X 准入，字段以 RhiCaps 为准，不在此复制。Windows native source-pin 变化用[可选 artifact producer](../../scripts/ci/README.md)，addon load/独立 conformance executable 是不同路径，保留完整 terminal report（unsupported、upstream/performance cases、真实 array readback），exit 0 不等于 API qualification。可选 upstream diagnostic 用固定 source/fixture bundle，在本地 GPU lease 下运行 packages/rhi-wgpu-native/scripts/run-wgpu-upstream-prebuilt.mjs。原 test name、截图阈值、timeout 保留，不重设 fixture baseline。producer Naga CPU 与物理 DX12 GPU 结果分开；native paired-query benchmark 不是 Renderer GI 性能。wgpu pin 变化触发 build/windows-dx12-desktop producer，等待新 source-bound artifact，不能复用旧 pin 结果。
 
 WebGL2 device loss 用 backend device.lost 和现有 Renderer recovery。renderer.recover() 前恢复 retained browser context；App split Render Worker 替换 realm/canvas。真实 GL loss、host injected loss、OS reset 分开。无 DOM event native canvas 仅证明 active-queue detection，见[后端契约](../../packages/rhi-wgpu/README.md#device-loss)。
 
-Rust owner PR 改 WASM 时，stable/WebKit consumer 用既有 source-qualified preparation action。缺 main-only release asset 不是 GPU 失败，应验证或构建当前源码，不复用旧字节。见 [CI preparation](../../scripts/ci/README.md#pinned-webgpu-compatibility)，各 carrier 断言/期限不变。
+Rust owner PR 改 WASM 时，stable/WebKit consumer 用既有 source-qualified preparation action。缺 main-only release asset 不是 GPU 失败，应验证或构建当前源码，不复用旧字节。见 [CI preparation](../../scripts/ci/README.md)，各 carrier 断言/期限不变。
 
 ## 核心 API 速查
 
@@ -345,7 +345,7 @@ RenderFeature.capture 按 Feature 决定录入哪些视面，目前 planar mirro
 
 ## WebGPU 兼容性改动
 
-native calls、RHI input forms、descriptor/enum、可选行为、WGSL、record/replay conversion 改动先读 [CI compatibility contract](../../scripts/ci/README.md#pinned-webgpu-compatibility)。跑 `node scripts/ci/check-webgpu-compatibility.mjs` 检查当前 PR 改动面，命中时在 PR 描述或提交信息记录 `WebGPU-Compatibility-Review: <decision>`（无集中快照文件，不产生合并冲突）；它是 review tripwire，不是执行证明。使用 owner red/green regression、真实 byte/pixel 结果。保留 TypedArray 元素单位、DataView/ArrayBuffer 字节单位、source subview、显式零；复用 bufferWriteRange，不重复算区间。四个 Ubuntu lane 覆盖 native Chrome/Linux WebKit fallback，Android/iOS 认证独立，不能从 UA、launch、typecheck、Null、CPU-provider 推断。
+native calls、RHI input forms、descriptor/enum、可选行为、WGSL、record/replay conversion 改动先读 [CI compatibility contract](../../scripts/ci/README.md)。跑 `node scripts/ci/check-webgpu-compatibility.mjs` 检查当前 PR 改动面，命中时在 PR 描述或提交信息记录 `WebGPU-Compatibility-Review: <decision>`（无集中快照文件，不产生合并冲突）；它是 review tripwire，不是执行证明。使用 owner red/green regression、真实 byte/pixel 结果。保留 TypedArray 元素单位、DataView/ArrayBuffer 字节单位、source subview、显式零；复用 bufferWriteRange，不重复算区间。四个 Ubuntu lane 覆盖 native Chrome/Linux WebKit fallback，Android/iOS 认证独立，不能从 UA、launch、typecheck、Null、CPU-provider 推断。
 
 在固定 Ubuntu carrier 跑 node scripts/ci/run-webgpu-compatibility.mjs。software Vulkan carrier 同时选 software ANGLE 保证 swapchain 互操作。SharedImage backing failure 先诊断 carrier，不能先改 shader；保留 sandbox、完整 scene assertions。stable 还跑 native minimum、真实 Compatibility Mode、带 fresh-device pipeline-archive import 的变化 Renderer scene；WebKit 跑支持的 WebGL2 scene。四 job、浏览器执行十分钟预算不变，preparation/GPU queue time 分报。不能恢复 diagnostic limit/driver overrides 让 policy phase 通过。featureLevel 仅标准 adapter request hint，实际执行 mode 由真实 device feature set 证明。
 

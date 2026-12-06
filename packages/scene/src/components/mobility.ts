@@ -58,12 +58,7 @@ function createHierarchyReader(world: World) {
 const hierarchyReaders = new WeakMap<World, ReturnType<typeof createHierarchyReader>>();
 const MAX_MOBILITY_ANCESTORS = 64;
 
-/** Nearest current declaration, including the entity itself and up to 64 ancestors. */
-export function readInheritedMobility(world: World, entity: EntityHandle): MobilityKind {
-  return readDeclarations(world, entity, 0);
-}
-
-/** Continue the same bounded hierarchy walk from a row whose columns are already located. */
+/** Continue the bounded hierarchy walk from a row whose columns are already located. */
 export function mobilityFromRow(
   world: World,
   kind: number | undefined,

@@ -87,6 +87,8 @@ mod wire_descriptors {
         pub array_layer_count: u32,
         #[serde(default = "default_one")]
         pub sample_count: u32,
+        #[serde(default)]
+        pub dimension: Option<String>,
         pub label: Option<String>,
     }
 
@@ -157,6 +159,19 @@ mod wire_descriptors {
         pub write_mask: Option<u32>,
     }
 
+    #[derive(Debug, Clone, Default, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsStencilFaceState {
+        #[serde(default)]
+        pub compare: Option<String>,
+        #[serde(default)]
+        pub fail_op: Option<String>,
+        #[serde(default)]
+        pub depth_fail_op: Option<String>,
+        #[serde(default)]
+        pub pass_op: Option<String>,
+    }
+
     #[derive(Debug, Clone, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct JsDepthStencilDesc {
@@ -171,6 +186,41 @@ mod wire_descriptors {
         pub depth_bias_slope_scale: Option<f32>,
         #[serde(default)]
         pub depth_bias_clamp: Option<f32>,
+        #[serde(default)]
+        pub stencil_front: Option<JsStencilFaceState>,
+        #[serde(default)]
+        pub stencil_back: Option<JsStencilFaceState>,
+        #[serde(default)]
+        pub stencil_read_mask: Option<u32>,
+        #[serde(default)]
+        pub stencil_write_mask: Option<u32>,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsCustomMaterialLayoutEntry {
+        pub binding: u32,
+        pub visibility: String,
+        pub kind: String,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsCustomMaterialBinding {
+        pub binding: u32,
+        pub kind: String,
+        #[serde(default)]
+        pub texture_id: Option<u32>,
+        #[serde(default)]
+        pub cube_view: Option<bool>,
+        #[serde(default)]
+        pub sampler_id: Option<u32>,
+        #[serde(default)]
+        pub buffer_id: Option<u32>,
+        #[serde(default)]
+        pub offset: Option<u64>,
+        #[serde(default)]
+        pub size: Option<u64>,
     }
 
     #[derive(Debug, Clone, Default, Deserialize)]
@@ -182,6 +232,8 @@ mod wire_descriptors {
         pub compute_entry_point: Option<String>,
         pub layout_family_id: u32,
         #[serde(default)]
+        pub custom_material_layout: Option<Vec<JsCustomMaterialLayoutEntry>>,
+        #[serde(default)]
         pub vertex_buffer_layouts: Vec<JsVertexBufferLayout>,
         #[serde(default)]
         pub color_formats: Vec<String>,
@@ -192,6 +244,8 @@ mod wire_descriptors {
         pub depth_stencil: Option<JsDepthStencilDesc>,
         #[serde(default = "default_one")]
         pub sample_count: u32,
+        #[serde(default)]
+        pub alpha_to_coverage: Option<bool>,
         #[serde(default)]
         pub blend_mode: Option<String>,
         #[serde(default)]
@@ -229,6 +283,8 @@ mod wire_descriptors {
         pub sampler_id: Option<u32>,
         #[serde(default)]
         pub dynamic_texture_ids: Vec<u32>,
+        #[serde(default)]
+        pub custom_bindings: Vec<JsCustomMaterialBinding>,
         pub label: Option<String>,
     }
 }
@@ -237,9 +293,12 @@ mod wire_descriptors {
 pub use wire_descriptors::{
     JsBlendComponent as NativeBlendComponent, JsBlendState as NativeBlendState,
     JsBufferDesc as NativeBufferDesc, JsColorTargetDesc as NativeColorTargetDesc,
+    JsCustomMaterialBinding as NativeCustomMaterialBinding,
+    JsCustomMaterialLayoutEntry as NativeCustomMaterialLayoutEntry,
     JsDepthStencilDesc as NativeDepthStencilDesc, JsMaterialDesc as NativeMaterialDesc,
     JsMeshDesc as NativeMeshDesc, JsSamplerDesc as NativeSamplerDesc,
-    JsShaderProgramDesc as NativeShaderProgramDesc, JsSubmeshDesc as NativeSubmeshDesc,
+    JsShaderProgramDesc as NativeShaderProgramDesc, JsStencilFaceState as NativeStencilFaceState,
+    JsSubmeshDesc as NativeSubmeshDesc,
     JsTextureDesc as NativeTextureDesc, JsVertexAttribute as NativeVertexAttribute,
     JsVertexBufferLayout as NativeVertexBufferLayout,
 };
@@ -287,7 +346,8 @@ pub struct NativeFrameReceipt {
     pub submitted_bitmap: Vec<u32>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NativeThreadStats {
     pub submitted_frames: u64,
     pub completed_frames: u64,
@@ -297,6 +357,24 @@ pub struct NativeThreadStats {
     pub total_encode_submit_us: f64,
     pub last_plan_us: f64,
     pub last_encode_submit_us: f64,
+    pub total_sync_gpu_us: f64,
+    pub total_encode_us: f64,
+    pub total_vello_ui_us: f64,
+    pub total_submit_us: f64,
+    pub total_gpu_wait_us: f64,
+    pub last_sync_gpu_us: f64,
+    pub last_encode_us: f64,
+    pub last_vello_ui_us: f64,
+    pub last_submit_us: f64,
+    pub last_gpu_wait_us: f64,
+    pub last_pass_count: u32,
+    pub last_draw_count: u32,
+    pub vello_ui_raster_count: u64,
+    pub gpu_mesh_count: u32,
+    pub gpu_texture_count: u32,
+    pub gpu_material_count: u32,
+    pub gpu_pool_texture_count: u32,
+    pub frame_bg_cache_len: u32,
     pub dirty_rows_uploaded: u64,
     pub dirty_range_writes: u64,
     pub material_uploads: u64,
@@ -311,6 +389,15 @@ pub struct NativeThreadStats {
     pub texture_compression_bc: bool,
     pub texture_compression_etc2: bool,
     pub texture_compression_astc: bool,
+    pub max_texture_array_layers: u32,
+    pub ray_query: bool,
+    pub max_blas_primitive_count: u32,
+    pub max_blas_geometry_count: u32,
+    pub max_tlas_instance_count: u32,
+    pub rt_blas_count: u32,
+    pub rt_compacted_blas_count: u32,
+    pub rt_tlas_instance_count: u32,
+    pub rt_triangle_count: u32,
 }
 
 pub fn decode_format_code(code: u8) -> wgpu::TextureFormat {
@@ -347,6 +434,22 @@ pub fn decode_format_code(code: u8) -> wgpu::TextureFormat {
         },
         28 => wgpu::TextureFormat::Astc {
             block: wgpu::AstcBlock::B4x4,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        29 => wgpu::TextureFormat::Bc1RgbaUnorm,
+        30 => wgpu::TextureFormat::Bc1RgbaUnormSrgb,
+        31 => wgpu::TextureFormat::Bc2RgbaUnorm,
+        32 => wgpu::TextureFormat::Bc2RgbaUnormSrgb,
+        33 => wgpu::TextureFormat::Bc3RgbaUnorm,
+        34 => wgpu::TextureFormat::Bc3RgbaUnormSrgb,
+        35 => wgpu::TextureFormat::Etc2Rgb8Unorm,
+        36 => wgpu::TextureFormat::Etc2Rgb8UnormSrgb,
+        37 => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B6x6,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        38 => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B6x6,
             channel: wgpu::AstcChannel::UnormSrgb,
         },
         _ => wgpu::TextureFormat::Rgba8Unorm,
@@ -389,6 +492,22 @@ pub fn parse_texture_format(name: &str) -> wgpu::TextureFormat {
             block: wgpu::AstcBlock::B4x4,
             channel: wgpu::AstcChannel::UnormSrgb,
         },
+        "bc1-rgba-unorm" => wgpu::TextureFormat::Bc1RgbaUnorm,
+        "bc1-rgba-unorm-srgb" => wgpu::TextureFormat::Bc1RgbaUnormSrgb,
+        "bc2-rgba-unorm" => wgpu::TextureFormat::Bc2RgbaUnorm,
+        "bc2-rgba-unorm-srgb" => wgpu::TextureFormat::Bc2RgbaUnormSrgb,
+        "bc3-rgba-unorm" => wgpu::TextureFormat::Bc3RgbaUnorm,
+        "bc3-rgba-unorm-srgb" => wgpu::TextureFormat::Bc3RgbaUnormSrgb,
+        "etc2-rgb8unorm" => wgpu::TextureFormat::Etc2Rgb8Unorm,
+        "etc2-rgb8unorm-srgb" => wgpu::TextureFormat::Etc2Rgb8UnormSrgb,
+        "astc-6x6-unorm" => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B6x6,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        "astc-6x6-unorm-srgb" => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B6x6,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
         _ => wgpu::TextureFormat::Rgba8Unorm,
     }
 }
@@ -417,11 +536,26 @@ pub fn format_to_webgpu_str(format: wgpu::TextureFormat) -> &'static str {
         wgpu::TextureFormat::Bc6hRgbUfloat => "bc6h-rgb-ufloat",
         wgpu::TextureFormat::Bc5RgUnorm => "bc5-rg-unorm",
         wgpu::TextureFormat::Bc4RUnorm => "bc4-r-unorm",
+        wgpu::TextureFormat::Bc1RgbaUnorm => "bc1-rgba-unorm",
+        wgpu::TextureFormat::Bc1RgbaUnormSrgb => "bc1-rgba-unorm-srgb",
+        wgpu::TextureFormat::Bc2RgbaUnorm => "bc2-rgba-unorm",
+        wgpu::TextureFormat::Bc2RgbaUnormSrgb => "bc2-rgba-unorm-srgb",
+        wgpu::TextureFormat::Bc3RgbaUnorm => "bc3-rgba-unorm",
+        wgpu::TextureFormat::Bc3RgbaUnormSrgb => "bc3-rgba-unorm-srgb",
         wgpu::TextureFormat::Etc2Rgb8Unorm => "etc2-rgb8unorm",
         wgpu::TextureFormat::Etc2Rgb8UnormSrgb => "etc2-rgb8unorm-srgb",
         wgpu::TextureFormat::Etc2Rgba8Unorm => "etc2-rgba8unorm",
         wgpu::TextureFormat::Etc2Rgba8UnormSrgb => "etc2-rgba8unorm-srgb",
+        wgpu::TextureFormat::EacR11Unorm => "eac-r11unorm",
         wgpu::TextureFormat::EacRg11Unorm => "eac-rg11unorm",
+        wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B6x6,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        } => "astc-6x6-unorm-srgb",
+        wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B6x6,
+            ..
+        } => "astc-6x6-unorm",
         wgpu::TextureFormat::Astc {
             channel: wgpu::AstcChannel::UnormSrgb,
             ..
@@ -524,4 +658,26 @@ pub fn parse_compare_function(name: Option<&str>) -> Option<wgpu::CompareFunctio
         "always" => Some(wgpu::CompareFunction::Always),
         _ => None,
     }
+}
+
+pub fn parse_stencil_operation(name: Option<&str>) -> wgpu::StencilOperation {
+    match name {
+        Some("zero") => wgpu::StencilOperation::Zero,
+        Some("replace") => wgpu::StencilOperation::Replace,
+        Some("invert") => wgpu::StencilOperation::Invert,
+        Some("increment-clamp") => wgpu::StencilOperation::IncrementClamp,
+        Some("decrement-clamp") => wgpu::StencilOperation::DecrementClamp,
+        Some("increment-wrap") => wgpu::StencilOperation::IncrementWrap,
+        Some("decrement-wrap") => wgpu::StencilOperation::DecrementWrap,
+        _ => wgpu::StencilOperation::Keep,
+    }
+}
+
+pub fn format_has_stencil(format: wgpu::TextureFormat) -> bool {
+    matches!(
+        format,
+        wgpu::TextureFormat::Depth24PlusStencil8
+            | wgpu::TextureFormat::Depth32FloatStencil8
+            | wgpu::TextureFormat::Stencil8
+    )
 }

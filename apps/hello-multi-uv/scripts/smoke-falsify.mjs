@@ -194,8 +194,8 @@ const { createRenderer } = enginePkg;
 const { Transform } = await import('@forgeax/engine-scene');
 const { Camera, DirectionalLight, MeshFilter, MeshRenderer } = await import('@forgeax/engine-render');
 
-const { createPublicationAssets } = await import('@forgeax/engine-runtime/internal/renderer-host');
-const assets = await createPublicationAssets({shaderManifestUrl: processShaderManifestUrl(new URL('../dist/shaders/manifest.json', import.meta.url))});
+const { AssetRegistry } = await import('@forgeax/engine-assets-runtime');
+const assets = new AssetRegistry();
 const world = new World({assets});
 const DEMO_MATERIAL_SHADER_PATH = 'hello-multi-uv::multi-uv-demo';
 const baseColorTextureHandle = assets.create(solidTexture([255, 128, 64, 255])).unwrap();

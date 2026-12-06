@@ -238,9 +238,7 @@ export async function createGiRenderer({
   maxPasses = 2048,
   onDevice = () => {},
 }) {
-  const { constructRuntimeRendererHost } = await import(
-    '@forgeax/engine-runtime/internal/renderer-host'
-  );
+  const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
   const errors = [];
   const canvas = createCanvas(width, height, (device) => {
     device.addEventListener('uncapturederror', (event) => errors.push(event.error.message));
@@ -263,14 +261,8 @@ export async function createGiRenderer({
       onDeviceLost: () => recorder.deviceLost(),
     };
   }
-  const constructed = await constructRuntimeRendererHost(
-    canvas,
-    {
-      ...rhiOptions,
-      ...(timing ? { gpuPassTiming: { maxPassesPerFrame: maxPasses } } : {}),
-    },
-    { shaderManifestUrl: await engineManifestUrl() },
-  );
+  const constructed = await createKernelCompatRenderer(canvas, { ...rhiOptions,
+      ...(timing ? { gpuPassTiming: { maxPassesPerFrame: maxPasses } } : {}), bundler: { shaderManifestUrl: await engineManifestUrl() } });
   if (!constructed.ok)
     throw new Error(`renderer bootstrap failed: ${JSON.stringify(constructed.error)}`);
   const { renderer, assets } = constructed.value;

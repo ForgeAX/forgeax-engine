@@ -23,15 +23,6 @@ import {
   type AppErrorCode,
   type AppErrorDetail,
 } from '../src/errors';
-import type {
-  LoadGameDetailImportFailed,
-  LoadGameDetailInvalidFormat,
-  LoadGameDetailModuleNotFound,
-  LoadGameError,
-  LoadGameErrorCode,
-  LoadGameErrorDetail,
-} from '../src/load-game-errors';
-import { LoadGameError as LoadGameErrorConstructor } from '../src/load-game-errors';
 import type { GameHost } from '../src/game-context';
 
 it('GameHost distinguishes Host controls from source World services', () => {
@@ -221,96 +212,6 @@ describe('error detail unions derive from their code resolvers', () => {
       | AppDetailRendererInspectionUnavailable
     >();
   });
-
-  it('preserves the complete LoadGameError detail union', () => {
-    expectTypeOf<LoadGameErrorDetail>().toEqualTypeOf<
-  LoadGameDetailModuleNotFound
-      | LoadGameDetailInvalidFormat
-      | LoadGameDetailImportFailed
-    >();
-  });
-});
-
-describe('LoadGameError is a code-derived correlated union', () => {
-  it('matches the exact three-code owner', () => {
-    expectTypeOf<LoadGameErrorCode>().toEqualTypeOf<
-      'module-not-found' | 'invalid-format' | 'import-failed'
-    >();
-    expectTypeOf<'module-not-found'>().toMatchTypeOf<LoadGameErrorCode>();
-    expectTypeOf<'invalid-format'>().toMatchTypeOf<LoadGameErrorCode>();
-    expectTypeOf<'import-failed'>().toMatchTypeOf<LoadGameErrorCode>();
-    // @ts-expect-error -- unknown load-game codes are outside the closed union.
-    const _badCode: LoadGameErrorCode = 'unknown';
-    void _badCode;
-  });
-
-  it('preserves constructor inference and code-driven detail narrowing', () => {
-    const moduleNotFound = new LoadGameErrorConstructor({
-      code: 'module-not-found',
-      expected: '',
-      hint: '',
-      detail: { slug: 'game-default' },
-    });
-    const invalidFormat = new LoadGameErrorConstructor({
-      code: 'invalid-format',
-      expected: '',
-      hint: '',
-      detail: { exportKeys: ['default'] },
-    });
-    const importFailed = new LoadGameErrorConstructor({
-      code: 'import-failed',
-      expected: '',
-      hint: '',
-      detail: { cause: new Error('network') },
-    });
-    if (moduleNotFound.code === 'module-not-found') {
-      expectTypeOf(moduleNotFound.detail).toMatchTypeOf<LoadGameDetailModuleNotFound>();
-      expectTypeOf<LoadGameDetailModuleNotFound>().toMatchTypeOf<typeof moduleNotFound.detail>();
-    }
-    if (invalidFormat.code === 'invalid-format') {
-      expectTypeOf(invalidFormat.detail).toMatchTypeOf<LoadGameDetailInvalidFormat>();
-      expectTypeOf<LoadGameDetailInvalidFormat>().toMatchTypeOf<typeof invalidFormat.detail>();
-    }
-    if (importFailed.code === 'import-failed') {
-      expectTypeOf(importFailed.detail).toMatchTypeOf<LoadGameDetailImportFailed>();
-      expectTypeOf<LoadGameDetailImportFailed>().toMatchTypeOf<typeof importFailed.detail>();
-    }
-  });
-
-  it('rejects invalid code/detail pairs at construction', () => {
-    const _wrongModuleDetail = new LoadGameErrorConstructor({
-      code: 'module-not-found',
-      expected: '',
-      hint: '',
-      // @ts-expect-error -- module-not-found requires the slug detail.
-      detail: { exportKeys: [] },
-    });
-    const _wrongFormatDetail = new LoadGameErrorConstructor({
-      code: 'invalid-format',
-      expected: '',
-      hint: '',
-      // @ts-expect-error -- invalid-format requires the exportKeys detail.
-      detail: { cause: new Error('wrong') },
-    });
-    void _wrongModuleDetail;
-    void _wrongFormatDetail;
-  });
-
-  it('supports exhaustive LoadGameError consumption without a default arm', () => {
-    function classify(error: LoadGameError): string {
-      switch (error.code) {
-        case 'module-not-found':
-          return error.detail.slug;
-        case 'invalid-format':
-          return error.detail.exportKeys.join(',');
-        case 'import-failed':
-          return error.detail.cause instanceof Error ? error.detail.cause.message : 'unknown';
-      }
-      const _unreachable: never = error;
-      return _unreachable;
-    }
-    expectTypeOf(classify).toBeFunction();
-  });
 });
 
 describe('exhaustive switch over (AppError | RhiError) compiles with no default arm (AC-07)', () => {
@@ -318,8 +219,7 @@ describe('exhaustive switch over (AppError | RhiError) compiles with no default 
     // The `never` return on the unreachable tail is what asserts
     // exhaustiveness: if a future commit adds a code without updating
     // this switch, the assignment to `_unreachable: never` fails tsc.
-    function classify(err: AppError | RhiError): string {
-      const code = err.code;
+    function classifyApp(code: AppError['code']): string {
       switch (code) {
         case 'app-not-started':
           return 'a';
@@ -340,6 +240,12 @@ describe('exhaustive switch over (AppError | RhiError) compiles with no default 
         case 'app-execution-rebuild-failed':
         case 'app-plugin-activation-failed':
           return 'f';
+      }
+      const _unreachable: never = code;
+      return _unreachable;
+    }
+    function classifyRhi(code: RhiError['code']): string {
+      switch (code) {
         case 'adapter-unavailable':
         case 'feature-not-enabled':
         case 'limit-exceeded':
@@ -350,25 +256,49 @@ describe('exhaustive switch over (AppError | RhiError) compiles with no default 
         case 'render-pass-not-ended':
         case 'queue-submit-failed':
         case 'queue-write-buffer-out-of-bounds':
+        case 'device-lost':
+        case 'oom':
+          return 'rhi-device';
+        default:
+          return classifyRhiResource(code);
+      }
+    }
+    function classifyRhiResource(
+      code: Exclude<
+        RhiError['code'],
+        | 'adapter-unavailable'
+        | 'feature-not-enabled'
+        | 'limit-exceeded'
+        | 'shader-compile-failed'
+        | 'rhi-not-available'
+        | 'webgpu-runtime-error'
+        | 'command-encoder-finished'
+        | 'render-pass-not-ended'
+        | 'queue-submit-failed'
+        | 'queue-write-buffer-out-of-bounds'
+        | 'device-lost'
+        | 'oom'
+      >,
+    ): string {
+      switch (code) {
         case 'render-system-no-camera':
         case 'render-system-multi-camera':
         case 'render-system-multi-light':
         case 'asset-not-registered':
-        case 'device-lost':
-        case 'oom':
         case 'internal-error':
         case 'hierarchy-broken':
         case 'destroy-after-destroy':
         case 'rhi-descriptor-invalid':
         case 'instancing-exceeds-uniform-cap':
         case 'rhi-texture-format-capability-unavailable':
-          return 'rhi';
+          return 'rhi-resource';
       }
-      // Unreachable: tsc narrows `code` to `never` once every union arm
-      // is consumed above. Assigning it back to `never` is the
-      // exhaustiveness guard.
       const _unreachable: never = code;
       return _unreachable;
+    }
+    function classify(err: AppError | RhiError): string {
+      if (err instanceof AppError) return classifyApp(err.code);
+      return classifyRhi(err.code);
     }
     expectTypeOf(classify).toBeFunction();
   });

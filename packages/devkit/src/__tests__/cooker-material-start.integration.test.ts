@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { createCatalogSource } from '@forgeax/engine-assets-runtime';
 import { AssetGuid, PackageId } from '@forgeax/engine-pack/guid';
-import { createPublicationAssets } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createPublicationAssets } from '@forgeax/engine-runtime/internal/asset-publication';
 import { afterEach, expect, it } from 'vitest';
 import { openShaderManifestPublication } from '../../../../scripts/lib/shader-manifest.mjs';
 import { buildProject } from '../host.js';

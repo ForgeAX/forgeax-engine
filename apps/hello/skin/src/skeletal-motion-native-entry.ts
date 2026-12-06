@@ -11,7 +11,7 @@ export { Collider, RigidBody, RigidBodyTypeValue, PhysicsSync, PhysicsSimulation
 export { Camera, MeshFilter, renderComponentsPlugin } from '@forgeax/engine/render';
 export { attachRecorder } from '@forgeax/engine/rhi-debug';
 export * as backend from '@forgeax/engine/rhi-webgpu';
-export { constructRuntimeRendererHost } from '@forgeax/engine/runtime/internal/renderer-host';
+export { createKernelCompatRenderer } from '@forgeax/engine/runtime';
 export { scenePlugin, Transform, PropagateTransforms, PropagateTransformsFixed } from '@forgeax/engine/scene';
 export { skinningPlugin } from '@forgeax/engine/skinning';
 export { loadSkeletalMotionScene } from './skeletal-motion-scene';

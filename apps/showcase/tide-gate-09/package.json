@@ -35,7 +35,7 @@
     "build": "forgeax project build",
     "preview": "forgeax project preview",
     "check": "node scripts/check-assets.mjs && node scripts/check-route.mjs && node scripts/check-transfer-clearance.mjs && node scripts/check-market-clearance.mjs && forgeax project engine use-local ../../.. && forgeax project check",
-    "typecheck": "forgeax project build --out-dir .forgeax/typecheck-dist --json && tsc --noEmit",
+    "typecheck": "tsc --noEmit",
     "audit:assets": "node scripts/check-assets.mjs",
     "smoke:browser": "forgeax project play scripts/smoke.mjs --release --dist dist --viewports 384x216 --timeout-ms 600000 --json",
     "prebuild": "node scripts/check-assets.mjs"

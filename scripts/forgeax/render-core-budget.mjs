@@ -472,7 +472,9 @@ export async function collectBudgetInventory(rootDir = ROOT) {
   const internal = resolve(rootDir, 'packages/render/src/internal.ts');
   const construct = resolve(rootDir, 'packages/render/src/construct-renderer.ts');
   const rendererFiles = productionFiles.filter((path) =>
-    /(?:\/construct-renderer\.ts|\/assembly\/host-contract\.ts)$/u.test(path),
+    /(?:\/construct-renderer\.ts|\/assembly\/host-contract\.ts|\/internal\/host-contract\.ts|\/kernel\/kernel-render-host\.ts)$/u.test(
+      path,
+    ),
   );
   const rendererGroups = rendererFiles.length;
   const graph = buildImportGraph(productionFiles, sources);

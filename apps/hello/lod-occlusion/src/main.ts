@@ -18,8 +18,7 @@ import {
   Visibility,
   VisibilityStateValue,
 } from '@forgeax/engine-render';
-import { EngineEnvironmentError } from '@forgeax/engine-runtime';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer, EngineEnvironmentError } from '@forgeax/engine-runtime';
 import { scenePlugin, Transform } from '@forgeax/engine-scene';
 import type { AssetHandle, MeshAsset } from '@forgeax/engine-types';
 import lodMeta from '../assets/lod-scene.gltf.meta.json' with { type: 'json' };
@@ -58,14 +57,12 @@ bootstrap(canvas).catch((error: unknown) => {
 });
 
 async function bootstrap(target: HTMLCanvasElement): Promise<void> {
-  const constructed = await constructRuntimeRendererHost(
-    target,
-    {},
-    {
+  const constructed = await createKernelCompatRenderer(target, {
+    bundler: {
       ...forgeaxBundlerAdapter(),
       importTransport: createRuntimeAssetImportTransport(runtimeBinding),
     },
-  );
+  });
   if (!constructed.ok) throw constructed.error;
   const { renderer, assets } = constructed.value;
   configureRuntimeAssetCatalog(assets, runtimeBinding);

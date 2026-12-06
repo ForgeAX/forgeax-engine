@@ -1,5 +1,6 @@
 //! Extended C-ABI WASM exports for full boolean, remesh, bevel, panel-line, and shell jobs.
 
+use crate::ffi::{input_slice, output_slice, quote_basic_json};
 use std::collections::HashSet;
 
 use forgeax_modeling_kernel::arena::Handle;
@@ -15,25 +16,7 @@ use forgeax_modeling_kernel::ops::remesh_job::{
 };
 use forgeax_modeling_kernel::ops::remesh_query::{Flow as RemeshFlow, RemeshGuide};
 
-use super::{kernel_status, read_i32_slice};
-
-#[inline]
-unsafe fn read_f64_slice<'a>(ptr: u32, count: u32) -> &'a [f64] {
-    if count == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(ptr as *const f64, count as usize)
-    }
-}
-
-#[inline]
-unsafe fn read_u32_slice<'a>(ptr: u32, count: u32) -> &'a [u32] {
-    if count == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(ptr as *const u32, count as usize)
-    }
-}
+use super::{kernel_status};
 
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
@@ -64,10 +47,10 @@ pub extern "C" fn mk_boolean_job(
         let mut prov: Vec<i32> = Vec::new();
         let mut locs: Vec<(u8, u8, [f64; 3])> = Vec::new();
         let f = unsafe {
-            std::slice::from_raw_parts_mut(out_f64_ptr as *mut f64, 1 + BOOLEAN_MAX_LOCATIONS * 3)
+            output_slice::<f64>(out_f64_ptr, 1 + BOOLEAN_MAX_LOCATIONS * 3)
         };
         let iv = unsafe {
-            std::slice::from_raw_parts_mut(out_i32_ptr as *mut i32, 24 + BOOLEAN_MAX_LOCATIONS * 2)
+            output_slice::<i32>(out_i32_ptr, 24 + BOOLEAN_MAX_LOCATIONS * 2)
         };
         f[0] = rep.work_spent;
         iv[0] = rep.input_triangles as i32;
@@ -129,7 +112,7 @@ pub extern "C" fn mk_boolean_cavity_fault(
             };
             cavity_fault(m, eps, work_budget)?
         };
-        let iv = unsafe { std::slice::from_raw_parts_mut(out_i32_ptr as *mut i32, 4) };
+        let iv = unsafe { output_slice::<i32>(out_i32_ptr, 4) };
         match fault {
             None => {
                 iv[0] = 0;
@@ -161,11 +144,11 @@ pub extern "C" fn mk_boolean_close_soup(
     out_i32_ptr: u32,
 ) -> i32 {
     kernel_status(|rt| {
-        let lens = unsafe { read_u32_slice(loop_lens_ptr, loop_count) };
+        let lens = unsafe { input_slice::<u32>(loop_lens_ptr, loop_count as usize) };
         let total_ids: u32 = lens.iter().sum();
-        let flat = unsafe { read_i32_slice(loops_flat_ptr, total_ids) };
-        let srcs_raw = unsafe { read_i32_slice(sources_ptr, loop_count) };
-        let pos_raw = unsafe { read_f64_slice(pos_ptr, pos_count * 3) };
+        let flat = unsafe { input_slice::<i32>(loops_flat_ptr, total_ids as usize) };
+        let srcs_raw = unsafe { input_slice::<i32>(sources_ptr, loop_count as usize) };
+        let pos_raw = unsafe { input_slice::<f64>(pos_ptr, (pos_count * 3) as usize) };
         let mut ids = Vec::with_capacity(loop_count as usize);
         let mut off = 0usize;
         for &l in lens {
@@ -179,7 +162,7 @@ pub extern "C" fn mk_boolean_close_soup(
             .map(|c| [c[0], c[1], c[2]])
             .collect();
         let res = close_soup(&ids, &sources, &positions, eps);
-        let iv = unsafe { std::slice::from_raw_parts_mut(out_i32_ptr as *mut i32, 4) };
+        let iv = unsafe { output_slice::<i32>(out_i32_ptr, 4) };
         iv[0] = res.loops.len() as i32;
         iv[1] = res.slivers as i32;
         iv[2] = res.inserted as i32;
@@ -210,9 +193,9 @@ pub extern "C" fn mk_bsp_split_poly(
     out_f64_ptr: u32, // front_pts, back_pts, coplanar_pts (max 3 * (pt_count + 2) * 3)
 ) -> i32 {
     kernel_status(|_rt| {
-        let pl = unsafe { read_f64_slice(plane_ptr, 4) };
-        let ppl = unsafe { read_f64_slice(poly_plane_ptr, 4) };
-        let pts_raw = unsafe { read_f64_slice(pts_ptr, pt_count * 3) };
+        let pl = unsafe { input_slice::<f64>(plane_ptr, 4 as usize) };
+        let ppl = unsafe { input_slice::<f64>(poly_plane_ptr, 4 as usize) };
+        let pts_raw = unsafe { input_slice::<f64>(pts_ptr, (pt_count * 3) as usize) };
         let plane = BspPlane {
             n: [pl[0], pl[1], pl[2]],
             w: pl[3],
@@ -229,7 +212,7 @@ pub extern "C" fn mk_bsp_split_poly(
             source: 0,
         };
         let sp = split_poly_band(plane, poly, eps, settle != 0);
-        let iv = unsafe { std::slice::from_raw_parts_mut(out_i32_ptr as *mut i32, 4) };
+        let iv = unsafe { output_slice::<i32>(out_i32_ptr, 4) };
         let fl = sp.front.as_ref().map_or(0, |p| p.points.len());
         let bl = sp.back.as_ref().map_or(0, |p| p.points.len());
         let cl = sp.coplanar.as_ref().map_or(0, |p| p.points.len());
@@ -239,7 +222,7 @@ pub extern "C" fn mk_bsp_split_poly(
         iv[3] = i32::from(sp.aligned);
         let total = (fl + bl + cl) * 3;
         if total > 0 {
-            let out = unsafe { std::slice::from_raw_parts_mut(out_f64_ptr as *mut f64, total) };
+            let out = unsafe { output_slice::<f64>(out_f64_ptr, total) };
             let mut k = 0usize;
             for opt in [&sp.front, &sp.back, &sp.coplanar] {
                 if let Some(p) = opt {
@@ -295,14 +278,14 @@ pub extern "C" fn mk_remesh_job(
         let faces = if faces_len == u32::MAX {
             None
         } else {
-            let raw = unsafe { read_i32_slice(faces_ptr, faces_len) };
+            let raw = unsafe { input_slice::<i32>(faces_ptr, faces_len as usize) };
             Some(raw.to_vec())
         };
-        let sc = unsafe { read_f64_slice(scalars_ptr, 12) };
+        let sc = unsafe { input_slice::<f64>(scalars_ptr, 12 as usize) };
         let opt_f = |x: f64| if x.is_nan() { None } else { Some(x) };
         let opt_u = |x: f64| if x.is_nan() { None } else { Some(x.max(0.0) as usize) };
         let eyes = if eyes_count > 0 {
-            let raw = unsafe { read_f64_slice(eyes_ptr, eyes_count * 3) };
+            let raw = unsafe { input_slice::<f64>(eyes_ptr, (eyes_count * 3) as usize) };
             raw.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect()
         } else {
             Vec::new()
@@ -315,7 +298,7 @@ pub extern "C" fn mk_remesh_job(
             None
         } else {
             let constrain = if constrain_len > 0 {
-                unsafe { read_i32_slice(constrain_ptr, constrain_len) }.to_vec()
+                unsafe { input_slice::<i32>(constrain_ptr, constrain_len as usize) }.to_vec()
             } else {
                 Vec::new()
             };
@@ -323,14 +306,14 @@ pub extern "C" fn mk_remesh_job(
             let guides = if dir_mode == 1 {
                 RemeshDirectionGuides::Principal
             } else {
-                let meta = unsafe { read_i32_slice(guide_meta_ptr, guide_count * 5) };
+                let meta = unsafe { input_slice::<i32>(guide_meta_ptr, (guide_count * 5) as usize) };
                 let gfaces = if guide_faces_total > 0 {
-                    unsafe { read_i32_slice(guide_faces_ptr, guide_faces_total) }
+                    unsafe { input_slice::<i32>(guide_faces_ptr, guide_faces_total as usize) }
                 } else {
                     &[]
                 };
                 let gf64 = if guide_f64_total > 0 {
-                    unsafe { read_f64_slice(guide_f64_ptr, guide_f64_total) }
+                    unsafe { input_slice::<f64>(guide_f64_ptr, guide_f64_total as usize) }
                 } else {
                     &[]
                 };
@@ -421,7 +404,7 @@ pub extern "C" fn mk_remesh_job(
         }
         rt.last_blob = blob;
 
-        let mv = unsafe { std::slice::from_raw_parts_mut(out_metrics_ptr as *mut f64, 27) };
+        let mv = unsafe { output_slice::<f64>(out_metrics_ptr, 27) };
         let m = &rep.metrics;
         let opt_u_f = |o: Option<usize>| o.map_or(f64::NAN, |v| v as f64);
         let opt_f_f = |o: Option<f64>| o.unwrap_or(f64::NAN);
@@ -456,23 +439,6 @@ pub extern "C" fn mk_remesh_job(
     })
 }
 
-fn json_escape_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 fn json_f64(v: f64) -> String {
     if v.is_finite() {
         format!("{v}")
@@ -487,13 +453,13 @@ fn json_vec3(v: [f64; 3]) -> String {
 
 fn serialize_bevel_error(err: &forgeax_modeling_kernel::ops::bevel_full::BevelError) -> String {
     let hint = match &err.hint {
-        Some(h) => json_escape_str(h),
+        Some(h) => quote_basic_json(h),
         None => "null".to_string(),
     };
     format!(
         "{{\"code\":{},\"message\":{},\"detail\":{},\"hint\":{}}}",
-        json_escape_str(err.code),
-        json_escape_str(&err.message),
+        quote_basic_json(err.code),
+        quote_basic_json(&err.message),
         err.detail_json,
         hint
     )
@@ -503,14 +469,14 @@ fn serialize_bevel_report(rep: &forgeax_modeling_kernel::ops::bevel_full::BevelF
     let counts: Vec<String> = rep
         .counts
         .iter()
-        .map(|(k, v)| format!("{}:{}", json_escape_str(k), v))
+        .map(|(k, v)| format!("{}:{}", quote_basic_json(k), v))
         .collect();
     let created: Vec<String> = rep
         .created
         .iter()
         .map(|(k, fs)| {
             let ids: Vec<String> = fs.iter().map(|f| f.to_string()).collect();
-            format!("{}:[{}]", json_escape_str(k), ids.join(","))
+            format!("{}:[{}]", quote_basic_json(k), ids.join(","))
         })
         .collect();
     let clamped_edges: Vec<String> = rep
@@ -535,7 +501,7 @@ fn serialize_bevel_report(rep: &forgeax_modeling_kernel::ops::bevel_full::BevelF
         .iter()
         .map(|&p| json_vec3(p))
         .collect();
-    let channels: Vec<String> = rep.channels.iter().map(|c| json_escape_str(c)).collect();
+    let channels: Vec<String> = rep.channels.iter().map(|c| quote_basic_json(c)).collect();
     format!(
         "{{\"counts\":{{{}}},\"created\":{{{}}},\"requested\":{},\"totalEdges\":{},\"clampedCount\":{},\"minWidth\":{},\"clampedEdges\":[{}],\"crossingTotal\":{},\"crossingPairs\":[{}],\"crossingPoints\":[{}],\"planarizedFaces\":{},\"channels\":[{}]}}",
         counts.join(","),
@@ -579,12 +545,12 @@ pub extern "C" fn mk_bevel_full(
     use std::collections::BTreeMap;
 
     kernel_status(|rt| {
-        let edges = unsafe { read_i32_slice(edges_ptr, edge_count) }.to_vec();
-        let pe_ids = unsafe { read_i32_slice(per_edge_ids_ptr, per_edge_count) };
-        let pe_widths = unsafe { read_f64_slice(per_edge_widths_ptr, per_edge_count) };
+        let edges = unsafe { input_slice::<i32>(edges_ptr, edge_count as usize) }.to_vec();
+        let pe_ids = unsafe { input_slice::<i32>(per_edge_ids_ptr, per_edge_count as usize) };
+        let pe_widths = unsafe { input_slice::<f64>(per_edge_widths_ptr, per_edge_count as usize) };
         let roles_raw = if per_edge_roles_len > 0 {
             let bytes = unsafe {
-                std::slice::from_raw_parts(per_edge_roles_ptr as *const u8, per_edge_roles_len as usize)
+                input_slice::<u8>(per_edge_roles_ptr, per_edge_roles_len as usize)
             };
             std::str::from_utf8(bytes).unwrap_or("")
         } else {
@@ -662,7 +628,7 @@ pub extern "C" fn mk_panel_line_full(
     };
 
     kernel_status(|rt| {
-        let ids = unsafe { read_i32_slice(ids_ptr, id_count) }.to_vec();
+        let ids = unsafe { input_slice::<i32>(ids_ptr, id_count as usize) }.to_vec();
         let target = if target_kind == 0 {
             PanelTarget::Edges(ids)
         } else {
@@ -695,7 +661,7 @@ pub extern "C" fn mk_panel_line_full(
                 let counts: Vec<String> = rep
                     .counts
                     .iter()
-                    .map(|(k, v)| format!("{}:{}", json_escape_str(k), v))
+                    .map(|(k, v)| format!("{}:{}", quote_basic_json(k), v))
                     .collect();
                 let bevel_json = match &rep.bevel_report {
                     Some(b) => serialize_bevel_report(b),
@@ -731,7 +697,7 @@ pub extern "C" fn mk_unit_offsets_full(handle: u64, faces_ptr: u32, face_count: 
     use forgeax_modeling_kernel::ops::shell_full::unit_offsets_full;
 
     kernel_status(|rt| {
-        let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
+        let faces = unsafe { input_slice::<i32>(faces_ptr, face_count as usize) }.to_vec();
         let m = rt.mesh(handle)?;
         match unit_offsets_full(m, &faces) {
             Ok(rep) => {
@@ -797,12 +763,12 @@ pub extern "C" fn mk_shell_full(
     use std::collections::HashSet;
 
     kernel_status(|rt| {
-        let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let open = unsafe { read_i32_slice(open_ptr, open_count) }.to_vec();
+        let faces = unsafe { input_slice::<i32>(faces_ptr, face_count as usize) }.to_vec();
+        let open = unsafe { input_slice::<i32>(open_ptr, open_count as usize) }.to_vec();
         let f_count = fold_count as usize;
-        let folds_f64 = unsafe { read_f64_slice(folds_f64_ptr, fold_count * 4) };
-        let fold_spans = unsafe { read_i32_slice(fold_at_spans_ptr, fold_count * 2) };
-        let fold_faces = unsafe { read_i32_slice(fold_at_faces_ptr, fold_at_faces_count) };
+        let folds_f64 = unsafe { input_slice::<f64>(folds_f64_ptr, (fold_count * 4) as usize) };
+        let fold_spans = unsafe { input_slice::<i32>(fold_at_spans_ptr, (fold_count * 2) as usize) };
+        let fold_faces = unsafe { input_slice::<i32>(fold_at_faces_ptr, fold_at_faces_count as usize) };
         let mut folds = Vec::with_capacity(f_count);
         for i in 0..f_count {
             let start = fold_spans[i * 2];
@@ -842,7 +808,7 @@ pub extern "C" fn mk_shell_full(
                 let counts: Vec<String> = rep
                     .counts
                     .iter()
-                    .map(|(k, v)| format!("{}:{}", json_escape_str(k), v))
+                    .map(|(k, v)| format!("{}:{}", quote_basic_json(k), v))
                     .collect();
                 let inner: Vec<String> = rep.inner.iter().map(|v| v.to_string()).collect();
                 let rims: Vec<String> = rep.rims.iter().map(|v| v.to_string()).collect();
@@ -852,8 +818,8 @@ pub extern "C" fn mk_shell_full(
                     .map(|d| {
                         format!(
                             "{{\"severity\":{},\"message\":{},\"detail\":{}}}",
-                            json_escape_str(d.severity),
-                            json_escape_str(&d.message),
+                            quote_basic_json(d.severity),
+                            quote_basic_json(&d.message),
                             d.detail_json
                         )
                     })

@@ -103,7 +103,9 @@ try {
   await writeFile(join(pkg, 'ui-native.mjs'), derived);
   await writeFile(join(pkg, 'ui-native.d.mts'), nativeDeclarations);
   const metadata = JSON.parse(
-    run(cargo, [`+${rustToolchain}`, 'metadata', '--locked', '--format-version', '1']),
+    run(cargo, [`+${rustToolchain}`, 'metadata', '--locked', '--format-version', '1'], {
+      maxBuffer: 64 * 1024 * 1024,
+    }),
   );
   const resolved = metadata.resolve.nodes
     .map((node) => ({ id: node.id, features: node.features }))

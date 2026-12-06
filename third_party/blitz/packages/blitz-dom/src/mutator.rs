@@ -32,7 +32,7 @@ pub enum AppendTextErr {
 enum SpecialOp {
     LoadImage(NodeId),
     LoadIframe(NodeId),
-    LoadStylesheet(NodeId),
+    LoadLink(NodeId),
     UnloadStylesheet(NodeId),
     LoadCustomPaintSource(NodeId),
     ProcessButtonInput(NodeId),
@@ -212,11 +212,11 @@ impl DocumentMutator<'_> {
             node.mark_ancestors_dirty();
             let parent_id = node.parent;
 
-            // Also insert damage on the parent element, since text content changes
-            // affect the parent's layout (text may wrap differently, change size, etc.)
+            // Also insert damage on the parent element (or shadow host when the
+            // parent is a ShadowRoot), since text content changes affect the
+            // container's layout (text may wrap differently, change size, etc.)
             if let Some(parent_id) = parent_id {
-                let parent = &mut self.doc.nodes[parent_id];
-                parent.insert_damage(ALL_DAMAGE);
+                self.damage_container(parent_id, false);
             }
 
             self.maybe_record_node(parent_id);
@@ -289,7 +289,10 @@ impl DocumentMutator<'_> {
             // TODO: make this fine grained / conditional based on ElementSelectorFlags
             let parent = node.parent;
             if let Some(parent_id) = parent {
-                let parent = &mut self.doc.nodes[parent_id];
+                let target_id = self.doc.nodes[parent_id]
+                    .shadow_host_id()
+                    .unwrap_or(parent_id);
+                let parent = &mut self.doc.nodes[target_id];
                 if let Some(mut data) = parent
                     .try_stylo_element_data_mut()
                     .and_then(|s| s.get_mut())
@@ -432,10 +435,8 @@ impl DocumentMutator<'_> {
             self.load_image(node_id);
         } else if (tag, attr) == tag_and_attr!("canvas", "src") {
             self.load_custom_paint_src(node_id);
-        } else if (tag, attr) == tag_and_attr!("link", "href")
-            || (tag, attr) == tag_and_attr!("link", "rel")
-        {
-            self.load_linked_stylesheet(node_id);
+        } else if *tag == local_name!("link") && matches!(attr.as_ref(), "href" | "rel" | "as") {
+            self.load_link(node_id);
         } else if (tag, attr) == tag_and_attr!("iframe", "src")
             || (tag, attr) == tag_and_attr!("iframe", "srcdoc")
         {
@@ -444,6 +445,9 @@ impl DocumentMutator<'_> {
     }
 
     pub fn clear_attribute(&mut self, node_id: NodeId, name: QualName) {
+        if name.local == local_name!("open") && self.doc.nodes[node_id].is_modal_dialog() {
+            self.doc.set_dialog_modal(node_id, false);
+        }
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         if node_is_in_document {
             self.doc.snapshot_node(node_id);
@@ -610,9 +614,35 @@ impl DocumentMutator<'_> {
         self.mutations_occurred |= node_is_in_document;
     }
 
+    /// Mark a child-list container as damaged and (optionally) needing subtree
+    /// restyle. When `container_id` is a `ShadowRoot`, it owns the DOM child
+    /// list while its shadow host owns the Stylo `ElementData` and layout box,
+    /// so `RestyleDamage` and `RestyleHint` must be recorded on the host.
+    fn damage_container(&mut self, container_id: NodeId, restyle_subtree: bool) {
+        let target_id = self.doc.nodes[container_id]
+            .shadow_host_id()
+            .unwrap_or(container_id);
+        let target = &mut self.doc.nodes[target_id];
+        target.insert_damage(ALL_DAMAGE);
+        if restyle_subtree && target.flags.is_in_document() {
+            if let Some(mut data) = target
+                .try_stylo_element_data_mut()
+                .and_then(|s| s.get_mut())
+            {
+                data.hint |= RestyleHint::restyle_subtree();
+            }
+            // Mark ancestors dirty so the style traversal visits this subtree.
+            // Use `container_id` so that a ShadowRoot also marks its host.
+            self.doc.nodes[container_id].mark_ancestors_dirty();
+        }
+    }
+
     /// Remove the node from it's parent but don't drop it
     pub fn remove_node(&mut self, node_id: NodeId) {
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
+        if node_is_in_document {
+            self.doc.invalidate_relative_tree_change(node_id, true);
+        }
         // Process the subtree *before* severing the parent link so that
         // interaction state referencing removed nodes can retarget to the
         // nearest surviving ancestor.
@@ -623,11 +653,10 @@ impl DocumentMutator<'_> {
         // Update child_idx values
         if let Some(parent_id) = node.parent.take() {
             self.mutations_occurred |= node_is_in_document;
-            let parent = &mut self.doc.nodes[parent_id];
-            parent.insert_damage(ALL_DAMAGE);
+            self.doc.nodes[parent_id].children.retain(|id| *id != node_id);
+            self.damage_container(parent_id, false);
             // Mark ancestors dirty so the style traversal visits this subtree.
-            parent.mark_ancestors_dirty();
-            parent.children.retain(|id| *id != node_id);
+            self.doc.nodes[parent_id].mark_ancestors_dirty();
             self.doc.reconcile_select(parent_id);
             self.maybe_record_node(parent_id);
         }
@@ -645,6 +674,9 @@ impl DocumentMutator<'_> {
         on_drop: &mut dyn FnMut(NodeId),
     ) -> Option<Node> {
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
+        if node_is_in_document {
+            self.doc.invalidate_relative_tree_change(node_id, true);
+        }
         self.process_removed_subtree(node_id);
 
         let node = self.doc.drop_node_ignoring_parent_with(node_id, on_drop);
@@ -652,23 +684,9 @@ impl DocumentMutator<'_> {
 
         // Update child_idx values
         if let Some(parent_id) = node.as_ref().and_then(|node| node.parent) {
-            let parent = &mut self.doc.nodes[parent_id];
-            parent.insert_damage(ALL_DAMAGE);
-            let parent_is_in_doc = parent.flags.is_in_document();
-
+            self.doc.nodes[parent_id].children.retain(|id| *id != node_id);
             // TODO: make this fine grained / conditional based on ElementSelectorFlags
-            if parent_is_in_doc {
-                if let Some(mut data) = parent
-                    .try_stylo_element_data_mut()
-                    .and_then(|s| s.get_mut())
-                {
-                    data.hint |= RestyleHint::restyle_subtree();
-                }
-                // Mark ancestors dirty so the style traversal visits this subtree.
-                parent.mark_ancestors_dirty();
-            }
-
-            parent.children.retain(|id| *id != node_id);
+            self.damage_container(parent_id, true);
             self.doc.reconcile_select(parent_id);
             self.maybe_record_node(parent_id);
         }
@@ -677,23 +695,16 @@ impl DocumentMutator<'_> {
     }
 
     pub fn remove_and_drop_all_children(&mut self, node_id: NodeId) {
-        let parent = &mut self.doc.nodes[node_id];
-        let parent_is_in_doc = parent.flags.is_in_document();
-
-        // TODO: make this fine grained / conditional based on ElementSelectorFlags
+        let parent_is_in_doc = self.doc.nodes[node_id].flags.is_in_document();
         if parent_is_in_doc {
-            if let Some(mut data) = parent
-                .try_stylo_element_data_mut()
-                .and_then(|s| s.get_mut())
-            {
-                data.hint |= RestyleHint::restyle_subtree();
+            for child in &self.doc.nodes[node_id].children {
+                self.doc.invalidate_relative_tree_change(*child, true);
             }
-            // Mark ancestors dirty so the style traversal visits this subtree.
-            parent.mark_ancestors_dirty();
         }
-
-        let children = mem::take(&mut parent.children);
+        let children = mem::take(&mut self.doc.nodes[node_id].children);
         self.mutations_occurred |= parent_is_in_doc && !children.is_empty();
+        // TODO: make this fine grained / conditional based on ElementSelectorFlags
+        self.damage_container(node_id, true);
         for child_id in children {
             self.process_removed_subtree(child_id);
             let _ = self.doc.drop_node_ignoring_parent(child_id);
@@ -756,6 +767,9 @@ impl DocumentMutator<'_> {
         // child list that still contains the moved nodes.
         for child_id in child_ids.iter().copied() {
             self.doc.focus_navigation_removing(child_id);
+            if self.doc.nodes[child_id].flags.is_in_document() {
+                self.doc.invalidate_relative_tree_change(child_id, true);
+            }
             let child = &mut self.doc.nodes[child_id];
             let child_was_in_doc = child.flags.is_in_document();
             self.mutations_occurred |= child_was_in_doc;
@@ -763,39 +777,17 @@ impl DocumentMutator<'_> {
                 continue;
             };
 
-            let old_parent = &mut self.doc.nodes[old_parent_id];
-            old_parent.insert_damage(ALL_DAMAGE);
-
+            self.doc.nodes[old_parent_id]
+                .children
+                .retain(|id| *id != child_id);
             // TODO: make this fine grained / conditional based on ElementSelectorFlags
-            if child_was_in_doc {
-                if let Some(mut data) = old_parent
-                    .try_stylo_element_data_mut()
-                    .and_then(|s| s.get_mut())
-                {
-                    data.hint |= RestyleHint::restyle_subtree();
-                }
-                // Mark ancestors dirty so the style traversal visits this subtree.
-                old_parent.mark_ancestors_dirty();
-            }
-
-            old_parent.children.retain(|id| *id != child_id);
+            self.damage_container(old_parent_id, child_was_in_doc);
             self.maybe_record_node(old_parent_id);
         }
 
-        let new_parent = &mut self.doc.nodes[parent_id];
-        new_parent.insert_damage(ALL_DAMAGE);
-
         // TODO: make this fine grained / conditional based on ElementSelectorFlags
-        if new_parent_is_in_document {
-            if let Some(mut data) = new_parent
-                .try_stylo_element_data_mut()
-                .and_then(|s| s.get_mut())
-            {
-                data.hint |= RestyleHint::restyle_subtree();
-            }
-            // Mark ancestors dirty so the style traversal visits this subtree.
-            new_parent.mark_ancestors_dirty();
-        }
+        self.damage_container(parent_id, new_parent_is_in_document);
+        let new_parent = &mut self.doc.nodes[parent_id];
 
         insert_children_fn(new_parent, child_ids);
         if let Some(index) = child_ids
@@ -822,6 +814,9 @@ impl DocumentMutator<'_> {
                 self.process_added_subtree(child_id);
             } else if !new_parent_is_in_document && child_was_in_doc {
                 self.process_removed_subtree(child_id);
+            }
+            if new_parent_is_in_document {
+                self.doc.invalidate_relative_tree_change(child_id, false);
             }
             let checked: Vec<_> =
                 crate::traversal::TreeTraverser::new_with_root(self.doc, child_id)
@@ -1045,7 +1040,7 @@ impl<'doc> DocumentMutator<'doc> {
             match op {
                 SpecialOp::LoadImage(node_id) => self.load_image(node_id),
                 SpecialOp::LoadIframe(node_id) => self.load_iframe(node_id),
-                SpecialOp::LoadStylesheet(node_id) => self.load_linked_stylesheet(node_id),
+                SpecialOp::LoadLink(node_id) => self.load_link(node_id),
                 SpecialOp::UnloadStylesheet(node_id) => self.unload_stylesheet(node_id),
                 SpecialOp::LoadCustomPaintSource(node_id) => self.load_custom_paint_src(node_id),
                 SpecialOp::ProcessButtonInput(node_id) => self.process_button_input(node_id),
@@ -1089,7 +1084,7 @@ impl<'doc> DocumentMutator<'doc> {
                     self.style_nodes.insert(node_id);
                 }
                 _ if has_custom_widget => {}
-                "link" => self.eager_op_queue.push(SpecialOp::LoadStylesheet(node_id)),
+                "link" => self.eager_op_queue.push(SpecialOp::LoadLink(node_id)),
                 "img" => self.eager_op_queue.push(SpecialOp::LoadImage(node_id)),
                 "iframe" => self.eager_op_queue.push(SpecialOp::LoadIframe(node_id)),
                 "canvas" => self
@@ -1124,6 +1119,9 @@ impl<'doc> DocumentMutator<'doc> {
     fn process_removed_subtree(&mut self, node_id: NodeId) {
         self.doc.focus_navigation_removing(node_id);
         self.doc.iter_subtree_mut(node_id, |node_id, doc| {
+            if doc.nodes[node_id].is_modal_dialog() {
+                doc.set_dialog_modal(node_id, false);
+            }
             doc.nodes[node_id]
                 .flags
                 .set(NodeFlags::IS_IN_DOCUMENT, false);
@@ -1214,7 +1212,7 @@ impl<'doc> DocumentMutator<'doc> {
         }
     }
 
-    fn load_linked_stylesheet(&mut self, target_id: NodeId) {
+    fn load_link(&mut self, target_id: NodeId) {
         let node = &self.doc.nodes[target_id];
 
         let mut is_in_head = false;
@@ -1233,11 +1231,30 @@ impl<'doc> DocumentMutator<'doc> {
         let (Some(rels), Some(href)) = (rel_attr, href_attr) else {
             return;
         };
-        if !rels.split_ascii_whitespace().any(|rel| rel == "stylesheet") {
+        if href.is_empty() {
+            return;
+        }
+        let url = self.doc.resolve_url(href);
+        if !rels
+            .split_ascii_whitespace()
+            .any(|rel| rel.eq_ignore_ascii_case("stylesheet"))
+        {
+            let preload = rels
+                .split_ascii_whitespace()
+                .any(|rel| rel.eq_ignore_ascii_case("preload"));
+            let as_image = node
+                .attr(local_name!("as"))
+                .is_some_and(|value| value.eq_ignore_ascii_case("image"));
+            if preload
+                && as_image
+                && !self.doc.image_cache.contains_key(url.as_str())
+                && !self.doc.pending_images.contains_key(url.as_str())
+            {
+                self.request_image(url, Vec::new());
+            }
             return;
         }
 
-        let url = self.doc.resolve_url(href);
         let handler = ResourceHandler::new(
             self.doc.tx.clone(),
             self.doc.id(),
@@ -1315,26 +1332,24 @@ impl<'doc> DocumentMutator<'doc> {
                     return;
                 }
 
-                // Start fetch and track as pending
-                #[cfg(feature = "tracing")]
-                tracing::info!("Fetching image {src_string}");
-                self.doc
-                    .pending_images
-                    .insert(src_string.to_string(), vec![(target_id, ImageType::Image)]);
-
-                self.doc.net_provider.fetch(
-                    self.doc.id(),
-                    self.doc.build_request(src),
-                    ResourceHandler::boxed(
-                        self.doc.tx.clone(),
-                        self.doc.id(),
-                        None, // Don't pass node_id, we'll handle it via pending_images
-                        self.doc.shell_provider.clone(),
-                        ImageHandler::new(ImageType::Image),
-                    ),
-                );
+                self.request_image(src, vec![(target_id, ImageType::Image)]);
             }
         }
+    }
+
+    fn request_image(&mut self, url: url::Url, waiting: Vec<(NodeId, ImageType)>) {
+        self.doc.pending_images.insert(url.to_string(), waiting);
+        self.doc.net_provider.fetch(
+            self.doc.id(),
+            self.doc.build_request(url),
+            ResourceHandler::boxed(
+                self.doc.tx.clone(),
+                self.doc.id(),
+                None,
+                self.doc.shell_provider.clone(),
+                ImageHandler::new(ImageType::Image),
+            ),
+        );
     }
 
     fn load_iframe(&mut self, target_id: NodeId) {
@@ -1380,6 +1395,7 @@ impl<'doc> DocumentMutator<'doc> {
                 self.recompute_is_animating = true;
                 let canvas_data = SpecialElementData::Canvas(CanvasData {
                     custom_paint_source_id,
+                    texture_size: None,
                 });
                 node.element_data_mut().unwrap().special_data = canvas_data;
             }

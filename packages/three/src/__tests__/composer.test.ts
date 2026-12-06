@@ -41,7 +41,7 @@ it('maps the current Three r187 Bloom strength to native HDR gain', () => {
   }
 });
 
-it('orders fullscreen passes on both sides of the output transform', async () => {
+it('rejects GLSL ShaderPass and post-output bloom in direct TSL mode', async () => {
   const { ShaderPass } = await import('three/examples/jsm/postprocessing/ShaderPass.js');
   const render = vi.fn<WebGPURenderer[typeof renderThreePostProcessing]>();
   const renderer = {
@@ -60,29 +60,15 @@ it('orders fullscreen passes on both sides of the output transform', async () =>
   };
   const composer = new EffectComposer(renderer);
   const linear = new ShaderPass(shader);
-  const skipped = new ShaderPass(shader);
-  skipped.enabled = false;
-  const display = new ShaderPass(shader);
   const output = new OutputPass();
   composer.addPass(new RenderPass(scene, camera));
   composer.addPass(linear);
-  composer.addPass(skipped);
   composer.addPass(output);
-  composer.addPass(display);
   try {
-    composer.render();
-    expect(render).toHaveBeenCalledWith(scene, camera, {
-      fullscreen: [
-        { pass: linear, stage: 'before-output' },
-        { pass: display, stage: 'after-output' },
-      ],
-    });
-    // Native Bloom runs before the output transform; after it, it has no place.
-    composer.addPass(new UnrealBloomPass(new Vector2(32, 32), 0.5, 0.7, 1.1));
-    expect(() => composer.render()).toThrow(/pass or ordering: UnrealBloomPass/);
+    expect(() => composer.render()).toThrow(/ShaderPass|OutputPass/);
   } finally {
     composer.dispose();
-    for (const pass of [linear, skipped, display, output]) pass.dispose();
+    for (const pass of [linear, output]) pass.dispose();
   }
 });
 

@@ -73,6 +73,7 @@ pub(super) struct ExtraDeviceData {
     prefers_reduced_motion: bool,
     /// Whether the host enables scripting for this document.
     scripting_enabled: bool,
+    safe_area_insets: SideOffsets2D<f32, CSSPixel>,
     /// The capabilities of the primary pointer input
     #[ignore_malloc_size_of = "Pure stack type"]
     primary_pointer_capabilities: PointerCapabilities,
@@ -125,6 +126,7 @@ impl Device {
                 prefers_color_scheme,
                 prefers_reduced_motion: false,
                 scripting_enabled: false,
+                safe_area_insets: SideOffsets2D::zero(),
                 primary_pointer_capabilities,
                 all_pointer_capabilities,
                 font_metrics_provider,
@@ -190,6 +192,12 @@ impl Device {
             Au::from_f32_px(self.extra.viewport_size.width),
             Au::from_f32_px(self.extra.viewport_size.height),
         )
+    }
+
+    /// Preserve viewport dependencies of element styles retained across device rebuilds.
+    pub fn inherit_viewport_size_usage(&self, previous: &Self) {
+        self.used_viewport_size
+            .store(previous.used_viewport_size(), Ordering::Relaxed);
     }
 
     /// Like the above, but records that we've used viewport units.
@@ -359,7 +367,8 @@ impl Device {
         self.extra.all_pointer_capabilities
     }
 
-    pub(crate) fn is_dark_color_scheme(&self, color_scheme_flags: ColorSchemeFlags) -> bool {
+    /// Returns whether this element uses the dark color scheme.
+    pub fn is_dark_color_scheme(&self, color_scheme_flags: ColorSchemeFlags) -> bool {
         // Inspired by
         // https://searchfox.org/firefox-main/rev/0a7f146ccac85b8f413264042dcd764028d419ec/widget/nsXPLookAndFeel.cpp#1296
         let supports_dark_mode = color_scheme_flags.contains(ColorSchemeFlags::DARK);
@@ -498,7 +507,12 @@ impl Device {
 
     /// Returns safe area insets
     pub fn safe_area_insets(&self) -> SideOffsets2D<f32, CSSPixel> {
-        SideOffsets2D::zero()
+        self.extra.safe_area_insets
+    }
+
+    /// Updates the embedder-provided insets in CSS pixels.
+    pub fn set_safe_area_insets(&mut self, insets: SideOffsets2D<f32, CSSPixel>) {
+        self.extra.safe_area_insets = insets;
     }
 
     /// Returns true if the given MIME type is supported

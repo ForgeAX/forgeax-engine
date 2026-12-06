@@ -32,7 +32,7 @@ const retiredTokens = [
   'forgeax.assets',
 ];
 
-const allowedContractFiles = new Set(['packages/devkit/src/project/lint.ts']);
+const allowedContractFiles = new Set();
 
 function isHistoricalInput(file) {
   return file.includes('/__tests__/');

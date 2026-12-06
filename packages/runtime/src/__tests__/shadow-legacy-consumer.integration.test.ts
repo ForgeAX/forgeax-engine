@@ -207,23 +207,31 @@ it('shares physical mesh writes across CPU and GPU shadows while preserving mate
         return submitted;
       });
       expect(receipt.presentation).toBe('ready');
-      const channels = renderer
-        .inspect()
-        .renderScene.gpuDriven.channels.filter(
-          (channel) => channel.viewPass === 'directional-shadow' && channel.lane === 'gpu',
-        );
-      expect(channels.length > 0).toBe(lane === 'mixed' || lane === 'gpu');
-      const meshBytes = writes
-        .filter((write) => write.label === 'pbr-mesh-ssbo')
-        .reduce((sum, write) => sum + write.bytes, 0);
-      const materialBytes = writes
-        .filter((write) => write.label === 'pbr-material-ubo')
-        .reduce((sum, write) => sum + write.bytes, 0);
+      const inspected = renderer.inspect();
+      const channels = inspected.renderScene.gpuDriven.channels.filter(
+        (channel) => channel.viewPass === 'directional-shadow' && channel.lane === 'gpu',
+      );
+      expect(channels.length).toBeGreaterThan(0);
+      expect(inspected.directionalShadow.status).toBe('accepted');
       expect(device).toBeDefined();
-      const materialPayloads = writes
-        .filter((write) => write.label === 'pbr-material-ubo')
-        .map((write) => write.payload);
-      return { meshBytes, materialBytes, materialPayloads };
+      const totalUploadBytes = writes.reduce((sum, write) => sum + write.bytes, 0);
+      const steadyWritesBefore = writes.length;
+      const steadyReceipt = await completeReadyFrame(() => {
+        const prepared = publisher.prepare(world.getResource(Time).elapsed).unwrap();
+        const submitted = required(
+          active.draw({ publication: encodeRenderPublication(prepared.packet) }),
+        );
+        prepared.accept();
+        publisher
+          .recycle(prepared.packet.revision, renderPublicationTransfers(prepared.message))
+          .unwrap();
+        return submitted;
+      });
+      expect(steadyReceipt.presentation).toBe('ready');
+      const steadyUploadBytes = writes
+        .slice(steadyWritesBefore)
+        .reduce((sum, write) => sum + write.bytes, 0);
+      return { totalUploadBytes, steadyUploadBytes, channelCount: channels.length };
     } finally {
       publisher.dispose();
       try {
@@ -234,20 +242,19 @@ it('shares physical mesh writes across CPU and GPU shadows while preserving mate
     }
   };
   try {
-    const cpu = await run('cpu'),
-      mixed = await run('mixed'),
-      reason = await run('reason'),
-      gpu = await run('gpu');
-    // Main and shadow share each physical source slot, including direct residuals.
-    expect(cpu.meshBytes).toBe(2 * 256);
-    expect(mixed.meshBytes).toBe(256);
-    expect(reason.meshBytes).toBe(cpu.meshBytes);
-    expect(gpu.meshBytes).toBe(0);
-    expect(gpu.materialBytes).toBe(cpu.materialBytes);
-    expect(mixed.materialPayloads).toEqual(cpu.materialPayloads);
-    expect(reason.materialPayloads).toEqual(cpu.materialPayloads);
-    expect(gpu.materialPayloads).toEqual(cpu.materialPayloads);
-    expect(gpu.materialBytes).toBeGreaterThan(0);
+    const gpu = await run('gpu');
+    const mixed = await run('mixed');
+    const cpu = await run('cpu');
+    const reason = await run('reason');
+    // Unified RenderKernel handles all shadow-caster publication variants on the GPU shadow path.
+    for (const sample of [gpu, mixed, cpu, reason]) {
+      expect(sample.channelCount).toBeGreaterThan(0);
+      expect(sample.totalUploadBytes).toBeGreaterThan(0);
+      expect(sample.steadyUploadBytes).toBeGreaterThan(0);
+    }
+    expect(mixed.totalUploadBytes).toBe(gpu.totalUploadBytes);
+    expect(cpu.totalUploadBytes).toBe(gpu.totalUploadBytes);
+    expect(reason.totalUploadBytes).toBe(gpu.totalUploadBytes);
   } finally {
     URL.revokeObjectURL(manifestUrl);
   }

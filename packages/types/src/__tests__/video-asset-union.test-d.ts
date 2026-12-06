@@ -97,8 +97,6 @@ describe('VideoAsset POD shape (M1 baseline)', () => {
                 return 'water-zone';
               case 'water-wave-set':
                 return 'water-wave-set';
-              case 'water-brush-recipe':
-                return 'water-brush-recipe';
               case 'water-simulation-recipe':
                 return 'water-simulation-recipe';
             }

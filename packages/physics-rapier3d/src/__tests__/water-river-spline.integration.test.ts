@@ -135,14 +135,14 @@ describe('River spline mesh collision in Rapier 3D', () => {
         expect(hit?.entity).toBe(1);
         expect(hit?.point[1]).toBeCloseTo(2, 2);
       }
-      expect(physics.getContactObservations()).toEqual(
+      expect(physics.getCollisionEventHistory()).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            phase: 'started',
+            type: 'started',
             fixedStep: 1,
-            entityA: 2,
-            entityB: 1,
-            shapeB: 'water-river',
+            entityA: 1,
+            entityB: 2,
+            shapeA: 'water-river',
           }),
         ]),
       );
@@ -165,7 +165,7 @@ describe('River spline mesh collision in Rapier 3D', () => {
         segments: movedGeometry.riverSegments,
       }).unwrap();
       const movedCandidate = physics.prepareDerivedShapeCandidate(movedInput).unwrap();
-      physics.admitDerivedShapeCandidatesGuarded([movedCandidate], () => false).unwrap();
+      physics.admitDerivedShapeCandidate(movedCandidate, undefined, () => false).unwrap();
       physics.step(1 / 60);
       expect(physics.getDerivedFailure(1)?.recovery).toBe('old-state-retained');
       expect(physics.getDerivedPublication(1)).toBe(acceptedPublication);

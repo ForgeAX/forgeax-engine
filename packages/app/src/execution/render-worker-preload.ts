@@ -1,5 +1,14 @@
-import type { RenderWorkerConnection } from './render-worker-browser-channel';
-import type { RenderWorkerInput } from './render-worker-protocol';
+import type { RenderWorkerInput, RenderWorkerOutput } from './render-worker-protocol';
+
+/** Ordered publication connection to a Render Worker. */
+export interface RenderWorkerConnection {
+  onerror: ((event: ErrorEvent) => void) | null;
+  onmessage: ((event: MessageEvent<RenderWorkerOutput>) => void) | null;
+  postMessage(message: RenderWorkerInput, transfer?: Transferable[]): void;
+  addEventListener(type: 'message', listener: (event: MessageEvent) => void): void;
+  removeEventListener(type: 'message', listener: (event: MessageEvent) => void): void;
+  terminate(): void;
+}
 
 export interface RenderWorkerPreload {
   readonly worker: RenderWorkerConnection | undefined;

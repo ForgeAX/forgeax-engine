@@ -23,12 +23,16 @@ import {
   type EngineWorkspaceRuntime,
   type EngineWorkspaceTarget,
   requireWorkspaceCapability,
+  workspaceHintText,
 } from './workspace';
 import type { EngineWorkspaceAssistanceIntent } from './workspace-editor-assistance';
 import type { MaterialPreviewMesh } from './workspace-material-preview';
 import type { EngineWorkspaceRuntimePackRequest } from './workspace-runtime-pack';
 import type { ScenePreviewLightingUpdate } from './workspace-scene-preview';
-import type { EngineWorkspacePickGranularity } from './workspace-target-tools';
+import {
+  type EngineWorkspacePickGranularity,
+  workspacePickRequest,
+} from './workspace-target-tools';
 
 export const ENGINE_WORKSPACE_TOOL_SOURCE = 'engine-workspace';
 export const ENGINE_WORKSPACE_STATE_TOPIC = 'engine.workspace.state';
@@ -201,17 +205,6 @@ function posInt(value: unknown, message: string): number {
   return value;
 }
 
-/** Keep a structured hint readable: String() would reduce it to "[object Object]". */
-function workspaceHintText(value: unknown): string {
-  if (typeof value === 'string') return value;
-  if (value === undefined || value === null) return String(value);
-  try {
-    return JSON.stringify(value) ?? String(value);
-  } catch {
-    return String(value);
-  }
-}
-
 function validateExpectedProject(expectedProject: unknown): void {
   if (expectedProject === undefined) return;
   if (
@@ -368,13 +361,18 @@ export function createEngineWorkspaceTools(
       );
     return current;
   };
-  const assertSameTarget = (
+  const completeTargetOperation = async <T>(
     owner: EngineWorkspacePreview | EngineWorkspacePlay,
     args: Args,
-    expected: string,
-  ) => {
+    operation: T | Promise<T>,
+    expected = 'The same target',
+    signal?: AbortSignal,
+  ): Promise<T> => {
+    const result = await operation;
+    signal?.throwIfAborted();
     if (owner !== preview(args))
       throw new EngineWorkspaceError('engine-workspace-target-stale', expected);
+    return result;
   };
   const assertTargetAlive = (
     owner: EngineWorkspacePreview | EngineWorkspacePlay,
@@ -563,21 +561,22 @@ export function createEngineWorkspaceTools(
         requireWorkspaceCapability(owner.tools?.pick, 'Display picking tools');
         if (typeof args.x !== 'number' || typeof args.y !== 'number')
           throw new TypeError('Picking requires output pixels');
-        const result = await owner.tools.pick({
-          x: args.x,
-          y: args.y,
-          ...(typeof args.frameId === 'number' ? { frameId: args.frameId } : {}),
-          ...(typeof args.deviceGeneration === 'number'
-            ? { deviceGeneration: args.deviceGeneration }
-            : {}),
-          ...(typeof args.viewIdentity === 'string' ? { viewIdentity: args.viewIdentity } : {}),
-          ...(args.granularity === 'visible-entity' ? { signal: context.signal } : {}),
-          ...(args.granularity === undefined
-            ? {}
-            : { granularity: args.granularity as EngineWorkspacePickGranularity }),
-        });
-        assertSameTarget(owner, args, 'The same target');
-        return result;
+        const input = workspacePickRequest(
+          {
+            x: args.x,
+            y: args.y,
+            ...(typeof args.frameId === 'number' ? { frameId: args.frameId } : {}),
+            ...(typeof args.deviceGeneration === 'number'
+              ? { deviceGeneration: args.deviceGeneration }
+              : {}),
+            ...(typeof args.viewIdentity === 'string' ? { viewIdentity: args.viewIdentity } : {}),
+            ...(args.granularity === undefined
+              ? {}
+              : { granularity: args.granularity as EngineWorkspacePickGranularity }),
+          },
+          context.signal,
+        );
+        return completeTargetOperation(owner, args, owner.tools.pick(input));
       },
     },
     'target.assistance': {
@@ -588,13 +587,16 @@ export function createEngineWorkspaceTools(
         requireWorkspaceCapability(owner.tools?.assistance, 'Editor assistance tools');
         if (args.intent === null || typeof args.intent !== 'object')
           throw new TypeError('An editor assistance intent');
-        const result = await owner.tools.assistance({
-          intent: args.intent as EngineWorkspaceAssistanceIntent,
-          ...(context.caller === undefined ? {} : { connectionId: context.caller.connectionId }),
-        });
-        context.signal.throwIfAborted();
-        assertSameTarget(owner, args, 'The same target owner after the presentation request');
-        return result;
+        return completeTargetOperation(
+          owner,
+          args,
+          owner.tools.assistance({
+            intent: args.intent as EngineWorkspaceAssistanceIntent,
+            ...(context.caller === undefined ? {} : { connectionId: context.caller.connectionId }),
+          }),
+          'The same target owner after the presentation request',
+          context.signal,
+        );
       },
     },
     'target.control': {
@@ -612,9 +614,7 @@ export function createEngineWorkspaceTools(
         const owner = preview(args);
         const vp = owner.tools?.viewportOutput;
         if (!vp) return defaultViewportOutputInspection();
-        const result = await vp.get();
-        assertSameTarget(owner, args, 'The same target');
-        return result;
+        return completeTargetOperation(owner, args, vp.get());
       },
     },
     'viewport.output.set': {
@@ -627,9 +627,7 @@ export function createEngineWorkspaceTools(
         requireWorkspaceCapability(vp, 'Viewport output visualization tools');
         if (!isViewportOutputMode(args.mode))
           throw new TypeError(`Unsupported viewport output mode: ${String(args.mode)}`);
-        const result = await vp.set({ mode: args.mode });
-        assertSameTarget(owner, args, 'The same target');
-        return result;
+        return completeTargetOperation(owner, args, vp.set({ mode: args.mode }));
       },
     },
     'entity.highlight': {
@@ -740,12 +738,11 @@ export function createEngineWorkspaceTools(
             args.uvChannel > 7)
         )
           throw new TypeError('uvChannel must be an integer from 0 to 7');
-        const result = await owner.display.get({
+        const result = owner.display.get({
           signal: context.signal,
           ...(typeof args.uvChannel === 'number' ? { uvChannel: args.uvChannel } : {}),
         });
-        assertSameTarget(owner, args, 'The same preview target');
-        return result;
+        return completeTargetOperation(owner, args, result, 'The same preview target');
       },
     },
     'preview.display.set': {
@@ -764,7 +761,7 @@ export function createEngineWorkspaceTools(
         for (const key of ['collision', 'bounds'])
           if (args[key] !== undefined && typeof args[key] !== 'boolean')
             throw new TypeError(`${key} must be boolean`);
-        const result = await owner.display.set(
+        const result = owner.display.set(
           {
             ...(args.mode === 'material' || args.mode === 'wireframe' ? { mode: args.mode } : {}),
             ...(typeof args.collision === 'boolean' ? { collision: args.collision } : {}),
@@ -779,8 +776,7 @@ export function createEngineWorkspaceTools(
           },
           { signal: context.signal },
         );
-        assertSameTarget(owner, args, 'The same preview target');
-        return result;
+        return completeTargetOperation(owner, args, result, 'The same preview target');
       },
     },
     'preview.capture': {

@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import { boxPoints } from '../../../../scripts/test/convex-geometry-fixture.mjs';
 import {
   cloneDerivedPhysicsInput,
-  normalizeConvexCompoundShapeInput,
   preserveCenterOfMassVelocity,
   validateMassProperties,
 } from '../derived-physics';
@@ -22,14 +21,20 @@ const shape = (id = 'left') => ({
 describe('derived physics data contract', () => {
   it('copies points and normalizes a local orientation before native preparation', () => {
     const input = shape();
-    const result = normalizeConvexCompoundShapeInput({ ...input, rotation: [0, 0, 0, 2] });
+    const result = cloneDerivedPhysicsInput({
+      entity: 7,
+      revision: 1,
+      sourceKey: 'body:7',
+      shapes: [{ ...input, rotation: [0, 0, 0, 2] }],
+    });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
+    const copied = result.value.shapes[0];
     const sourcePoints = input.pieces[0];
     if (sourcePoints === undefined) throw new Error('missing source points');
     sourcePoints[0] = 99;
-    expect(result.value.kind === 'convex-compound' && result.value.pieces[0]?.[0]).toBe(-1);
-    expect(result.value.rotation[3]).toBeCloseTo(1);
+    expect(copied?.kind === 'convex-compound' && copied.pieces[0]?.[0]).toBe(-1);
+    expect(copied?.rotation?.[3]).toBeCloseTo(1);
   });
 
   it('retains a validated affine source matrix as the single pose authority', () => {

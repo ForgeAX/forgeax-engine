@@ -1,4 +1,5 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { rustMeshEdgeConnectedFaceGroups, rustUvOrientation2d } from '@forgeax/modeling-kernel';
 import { maxOf, minOf } from './arrays';
 import {
   type ComputeBackend,
@@ -12,7 +13,7 @@ import {
 } from './compute/job';
 import { tsUvBackend } from './compute/uv-backend';
 import { type PartList, partDensities, partList } from './compute/uv-parts';
-import { decodeCornerUvs, measureUv, orientation } from './compute/uv-ts';
+import { decodeCornerUvs, measureUv } from './compute/uv-ts';
 import { cos } from './dmath';
 import {
   degenerateGeometry,
@@ -24,22 +25,19 @@ import {
 import { localFaceTriangles } from './face-triangles';
 import { isRespectSharp, type NormalMode, shadingHard } from './finish';
 import { encodeCompactedSnapshot } from './fxem';
-import {
-  cross,
-  dot,
-  faceArea,
-  faceNewell,
-  faceNormal,
-  length,
-  normalize,
-  sub,
-  type Tuple3,
-} from './geom';
+import { cross, dot, length, newell, normalize, sub, type Tuple3, triangulateLoop } from './geom';
 import { EDGE_SEAM, EDGE_SHARP, type EditMesh, NONE } from './mesh';
-import { edgeConnectedFaces, faceVertexSet, joinedCornerEdge } from './mesh-topology';
+import type { EditMeshSoaViews } from './mesh-store';
+import {
+  kernelErrorToModelingError,
+  type RustEditMeshStore,
+  syncTsToRust,
+} from './mesh-store-rust';
+import { joinedCornerEdge } from './mesh-topology';
 import { mirrorPairs } from './mirror-pairing';
 import type { Model } from './model';
 import { definedProps, jobRunOptions, pickDefined } from './model-helpers';
+import { storeFaceHalves, storePosition } from './model-rust-jobs';
 import type { OpDiagnostic, RoleCounts } from './ops';
 import { orient2d } from './predicates';
 import type { EdgeSelector } from './selectors';
@@ -1178,6 +1176,71 @@ export interface SwatchUvOptions {
   readonly channel?: UvChannel;
 }
 
+function inspectStoreFaceUvOrientation(
+  values: Float32Array,
+  halves: readonly number[],
+  indices: readonly number[],
+): { readonly zero: boolean; readonly inverted: boolean } {
+  let zero = false;
+  let inverted = false;
+  for (let i = 0; i < indices.length; i += 3) {
+    const h0 = halves[indices[i] as number] as number;
+    const h1 = halves[indices[i + 1] as number] as number;
+    const h2 = halves[indices[i + 2] as number] as number;
+    const turn = orient2d(
+      values[h0 * 2] ?? 0,
+      values[h0 * 2 + 1] ?? 0,
+      values[h1 * 2] ?? 0,
+      values[h1 * 2 + 1] ?? 0,
+      values[h2 * 2] ?? 0,
+      values[h2 * 2 + 1] ?? 0,
+    );
+    if (turn === 0) zero = true;
+    if (turn < 0) inverted = true;
+  }
+  return { zero, inverted };
+}
+
+/** Soft effect assertion directly on a `RustEditMeshStore`: zero-area and inverted UV triangles. */
+export function checkWrittenOnRustStore(
+  store: RustEditMeshStore,
+  faces: readonly number[],
+  channel: UvChannel,
+  op: string,
+  diagnostics: OpDiagnostic[],
+  mirrored: ReadonlySet<number> = new Set(),
+  reflected: ReadonlySet<number> = new Set(),
+): number[] {
+  const v = store.views();
+  const ch = store.channelViews(channel);
+  if (ch === undefined) return [];
+  let flat = 0;
+  let flipped = 0;
+  const reflectedInverted: number[] = [];
+  for (const f of faces) {
+    const halves = storeFaceHalves(v, f);
+    if (halves.length < 3) continue;
+    const pts = halves.map((h) => storePosition(v, v.hVert[h] ?? 0));
+    const indices = halves.length === 3 ? [0, 1, 2] : triangulateLoop(pts);
+    if (indices === undefined) continue;
+    const check = inspectStoreFaceUvOrientation(ch.values, halves, indices);
+    if (check.zero) flat++;
+    if (reflected.has(f)) {
+      if (check.inverted) reflectedInverted.push(f);
+    } else if (check.inverted !== mirrored.has(f)) {
+      flipped++;
+    }
+  }
+  if (flat > 0 || flipped > 0) {
+    diagnostics.push({
+      severity: 'warn',
+      message: `${op}: ${flat} face(s) have zero-area and ${flipped} face(s) inverted UV triangles; add seams or check the faces for slivers`,
+      detail: { zeroArea: flat, flipped },
+    });
+  }
+  return reflectedInverted;
+}
+
 /** Relative extent overshoot a 'metric' axis still accepts (float noise of exact fits). */
 const FIT_SLACK = 1e-6;
 /** Relative difference of measured and planned texel density that reveals a non-planar instance. */
@@ -1210,26 +1273,6 @@ function checkRegion(region: TrimRegion): Result<TrimRegion, ModelingError> {
   return ok(region);
 }
 
-/**
- * Instances: faces connected across shared edges that are neither seams nor sharp and
- * whose normals turn by at most `split` degrees, in order of their lowest face.
- */
-function components(mesh: EditMesh, faces: readonly number[], split: number): number[][] {
-  const normals = new Map<number, Tuple3>();
-  for (const f of faces) {
-    normals.set(f, faceNormal(mesh, f));
-  }
-  const limit = cos((split * Math.PI) / 180);
-  return edgeConnectedFaces(
-    mesh,
-    faces,
-    (h, f, other) =>
-      ((mesh.eFlags[h >> 1] as number) & (EDGE_SEAM | EDGE_SHARP)) === 0 &&
-      !(dot(normals.get(f) as Tuple3, normals.get(other) as Tuple3) < limit),
-    'ascending',
-  );
-}
-
 /** An orthonormal pair spanning the plane of unit `n`. */
 function planeBasis(n: Tuple3): [Tuple3, Tuple3] {
   const helper: Tuple3 =
@@ -1256,18 +1299,37 @@ interface InstanceFrame {
   readonly t: Tuple3;
 }
 
+function storeFaceNewell(v: EditMeshSoaViews, f: number): Tuple3 {
+  const halves = storeFaceHalves(v, f);
+  const pts = halves.map((h) => storePosition(v, v.hVert[h] ?? 0));
+  return newell(pts);
+}
+
+function storeFaceArea(v: EditMeshSoaViews, f: number): number {
+  const n = storeFaceNewell(v, f);
+  return 0.5 * Math.sqrt(dot(n, n));
+}
+
+function storeFaceVertexSet(v: EditMeshSoaViews, faces: readonly number[]): Set<number> {
+  const verts = new Set<number>();
+  for (const f of faces) {
+    for (const h of storeFaceHalves(v, f)) verts.add(v.hVert[h] ?? 0);
+  }
+  return verts;
+}
+
 /**
- * The instance's plane frame: area-weighted normal, s along `axis` (or the long side of
- * the minimal rectangle) and t = n x s, so (s, t) maps to (u, v) without mirroring.
+ * The instance's plane frame on `EditMeshSoaViews`: area-weighted normal, s along `axis`
+ * (or the long side of the minimal rectangle via `rustUvOrientation2d`) and t = n x s.
  */
-function instanceFrame(
-  mesh: EditMesh,
+function instanceFrameOnViews(
+  v: EditMeshSoaViews,
   faces: readonly number[],
   axis: 'longest' | Tuple3,
 ): Result<InstanceFrame, ModelingError> {
   const sum: Tuple3 = [0, 0, 0];
   for (const f of faces) {
-    const a = faceNewell(mesh, f);
+    const a = storeFaceNewell(v, f);
     sum[0] += a[0];
     sum[1] += a[1];
     sum[2] += a[2];
@@ -1281,19 +1343,18 @@ function instanceFrame(
   let s: Tuple3;
   if (axis === 'longest') {
     const [e1, e2] = planeBasis(n);
-    const vertices = [...faceVertexSet(mesh, faces)];
-    const d = orientation(
-      vertices.map((v) => {
-        const p = mesh.position(v) as Tuple3;
-        return [dot(p, e1), dot(p, e2)];
-      }),
-    );
+    const vertices = [...storeFaceVertexSet(v, faces)];
+    const pts = new Float64Array(vertices.length * 2);
+    for (let i = 0; i < vertices.length; i++) {
+      const p = storePosition(v, vertices[i] as number);
+      pts[i * 2] = dot(p, e1);
+      pts[i * 2 + 1] = dot(p, e2);
+    }
+    const oriented = rustUvOrientation2d(pts);
+    if (!oriented.ok) return err(kernelErrorToModelingError(oriented.error));
+    const { dx, dy } = oriented.value;
     s = canonicalSign(
-      normalize([
-        d[0] * e1[0] + d[1] * e2[0],
-        d[0] * e1[1] + d[1] * e2[1],
-        d[0] * e1[2] + d[1] * e2[2],
-      ]),
+      normalize([dx * e1[0] + dy * e2[0], dx * e1[1] + dy * e2[1], dx * e1[2] + dy * e2[2]]),
     );
   } else {
     const along = sub(axis, [n[0] * dot(axis, n), n[1] * dot(axis, n), n[2] * dot(axis, n)]);
@@ -1398,69 +1459,49 @@ function familyOf(
   return ok(list);
 }
 
-/**
- * Map faces into a trim region or family: each connected instance is
- * projected onto its own plane frame, takes the family's bucket nearest its size and a
- * variant, and is laid into that region per axis (metric, fit or tile), with optional
- * per-instance rotation, mirroring, phase and hash channel. The info diagnostic
- * reports instances and texel density against the regions; warnings report density
- * deviation above `tolerance` and non-planar instances.
- */
-export function trimUv(
-  mesh: EditMesh,
-  faces: readonly number[],
+interface ValidatedTrimConfig {
+  readonly members: readonly TrimRegion[];
+  readonly head: TrimRegion;
+  readonly buckets: readonly number[];
+  readonly baseSize: readonly [number, number];
+  readonly channel: UvChannel;
+  readonly axis: 'longest' | Tuple3;
+  readonly fitU: TrimFit;
+  readonly fitV: Exclude<TrimFit, 'tile'>;
+  readonly offset: readonly [number, number];
+  readonly anchor: 'instance' | 'world';
+  readonly split: number;
+  readonly inset: number;
+  readonly tolerance: number;
+  readonly seed: number;
+  readonly variant: 'hash' | number;
+  readonly rotate: 'hash' | 0 | 90 | 180 | 270;
+  readonly mirror: 'hash' | boolean;
+  readonly phase: 'hash' | undefined;
+  readonly hashTo: boolean;
+}
+
+interface TrimInstanceReport {
+  readonly face: number;
+  readonly faces: number;
+  readonly region: string;
+  readonly densityU: number;
+  readonly densityV: number;
+  readonly deviation: number;
+  readonly projectionError: number;
+  readonly turn: number;
+  readonly mirrored: boolean;
+}
+
+function validateTrimVariation(
   options: TrimUvOptions,
-  diagnostics: OpDiagnostic[],
-): Result<RoleCounts, ModelingError> {
-  const family = familyOf(options.region);
-  if (!family.ok) return family;
-  const members = family.value;
-  const head = members[0] as TrimRegion;
-  const channel = options.channel ?? 'uv0';
-  const axis = options.axis ?? 'longest';
-  if (
-    axis !== 'longest' &&
-    !(Array.isArray(axis) && axis.length === 3 && axis.every((v) => Number.isFinite(v)))
-  ) {
-    return invalidArgument("axis is 'longest' or a world direction [x, y, z]", {
-      axis,
-    });
-  }
-  const buckets = [...new Set(members.map((r) => r.scale))].sort((a, b) => a - b);
-  const sized = buckets.length > 1;
-  const fitU = options.fit?.u ?? (head.tiling === 'u' ? 'tile' : sized ? 'fit' : 'metric');
-  const fitV = options.fit?.v ?? (sized ? 'fit' : 'metric');
-  if (!['metric', 'fit', 'tile'].includes(fitU) || !['metric', 'fit'].includes(fitV)) {
-    return invalidArgument("fit.u is 'metric', 'fit' or 'tile'; fit.v is 'metric' or 'fit'", {
-      fit: options.fit,
-    });
-  }
-  if (fitU === 'tile' && head.tiling !== 'u') {
-    return invalidArgument(
-      "fit.u 'tile' maps into a region with tiling 'u'",
-      { region: head.id, tiling: head.tiling },
-      "declare the module with tiling: 'u' (a strip across the sheet), or use 'metric' / 'fit'",
-    );
-  }
-  const offset = options.offset ?? [0, 0];
-  if (!(offset.length === 2 && offset.every((v) => Number.isFinite(v)))) {
-    return invalidArgument('offset is [u, v] in meters', { offset });
-  }
-  const anchor = options.anchor ?? 'instance';
-  if (anchor !== 'instance' && anchor !== 'world') {
-    return invalidArgument("anchor is 'instance' or 'world'", { anchor });
-  }
-  const split = options.split ?? 30;
-  if (!(Number.isFinite(split) && split >= 0 && split <= 180)) {
-    return invalidArgument('split is an angle in [0, 180] degrees', {
-      split,
-    });
-  }
-  const inset = head.inset;
-  const tolerance = options.tolerance ?? 0.1;
-  if (!(Number.isFinite(tolerance) && tolerance >= 0)) {
-    return invalidArgument('tolerance is a fraction >= 0', { tolerance });
-  }
+  members: readonly TrimRegion[],
+  head: TrimRegion,
+  fitU: TrimFit,
+): Result<
+  Pick<ValidatedTrimConfig, 'seed' | 'variant' | 'rotate' | 'mirror' | 'phase' | 'hashTo'>,
+  ModelingError
+> {
   const variation = options.variation ?? {};
   const seed = variation.seed ?? 0;
   const variantCount = maxOf(members.map((r) => r.variant)) + 1;
@@ -1491,163 +1532,324 @@ export function trimUv(
       "use rotate: 180 or 'hash' (which keeps to half turns on non-square regions)",
     );
   }
-  const baseSize = [head.size[0] / head.scale, head.size[1] / head.scale] as const;
-  const writes: [number, [number, number]][] = [];
-  const colors: [number, number][] = [];
-  const mirroredFaces = new Set<number>();
-  const used = new Set<string>();
-  const reports: {
-    face: number;
-    faces: number;
-    region: string;
-    densityU: number;
-    densityV: number;
-    deviation: number;
-    projectionError: number;
-    turn: number;
-    mirrored: boolean;
-  }[] = [];
-  for (const group of components(mesh, faces, split)) {
-    const first = group[0] as number;
-    const frame = instanceFrame(mesh, group, axis);
-    if (!frame.ok) return frame;
-    const { s, t } = frame.value;
-    const coords = new Map<number, [number, number]>();
-    const centroid: Tuple3 = [0, 0, 0];
-    let [a0, a1, b0, b1] = [Infinity, -Infinity, Infinity, -Infinity];
-    for (const f of group) {
-      for (const v of mesh.faceVertices(f)) {
-        if (coords.has(v)) continue;
-        const p = mesh.position(v) as Tuple3;
-        const ab: [number, number] = [dot(p, s), dot(p, t)];
-        coords.set(v, ab);
-        for (let k = 0; k < 3; k++) centroid[k] = (centroid[k] as number) + (p[k] as number);
-        a0 = Math.min(a0, ab[0]);
-        a1 = Math.max(a1, ab[0]);
-        b0 = Math.min(b0, ab[1]);
-        b1 = Math.max(b1, ab[1]);
-      }
-    }
-    for (let k = 0; k < 3; k++) centroid[k] = (centroid[k] as number) / coords.size;
-    const hash = (stream: number) => instanceHash(centroid, seed, stream);
-    const k = Math.sqrt(((a1 - a0) * (b1 - b0)) / (baseSize[0] * baseSize[1]));
-    const ratio = (b: number) => (k > 0 ? Math.max(k / b, b / k) : b);
-    const bucket = buckets.reduce(
-      (best, b) => (ratio(b) < ratio(best) ? b : best),
-      buckets[0] as number,
-    );
-    const candidates = members
-      .filter((r) => r.scale === bucket)
-      .sort((a, b) => a.variant - b.variant);
-    const pick =
-      variant === 'hash'
-        ? Math.floor(hash(1) * candidates.length)
-        : Math.min(variant, candidates.length - 1);
-    const region = candidates[pick] as TrimRegion;
-    used.add(region.id);
-    const [x, y, w, h] = region.rect as [number, number, number, number];
-    const res = region.resolution;
-    const iu = fitU === 'tile' ? 0 : inset;
-    if (2 * iu >= w || 2 * inset >= h) {
-      return invalidArgument('inset leaves part of the region', {
-        inset,
-        rect: region.rect,
-      });
-    }
-    const [u0, v0, u1, v1] = [
-      (x + iu) / res,
-      (y + inset) / res,
-      (x + w - iu) / res,
-      (y + h - inset) / res,
-    ];
-    const [lengthU, lengthV] = region.size as [number, number];
-    const [densityU, densityV] = region.density as [number, number];
-    const world = anchor === 'world';
-    let startU = offset[0] as number;
-    if (variation.phase === 'hash' && fitU === 'tile' && region.period !== undefined) {
-      const repeats = Math.round(lengthU / region.period);
-      startU += Math.floor(hash(2) * repeats) * region.period;
-    }
-    const mu = axisMap(fitU, a0, a1, lengthU, startU, world && fitU !== 'fit', 'u', first);
-    if (!mu.ok) return mu;
-    const mv = axisMap(
-      fitV,
-      b0,
-      b1,
-      lengthV,
-      offset[1] as number,
-      world && fitV !== 'fit',
-      'v',
-      first,
-    );
-    if (!mv.ok) return mv;
-    const mirrored = mirror === 'hash' ? hash(3) < 0.5 : mirror;
-    const turns =
-      fitU === 'tile' ? [0, 180] : region.rect[2] === region.rect[3] ? [0, 90, 180, 270] : [0, 180];
-    const turn =
-      rotate === 'hash'
-        ? (turns[Math.floor(hash(4) * turns.length)] as number)
-        : fitU === 'tile'
-          ? 0
-          : rotate;
-    const place = (ab: readonly [number, number]): [number, number] => {
-      let x = (ab[0] - mu.value.lo) * mu.value.scale + mu.value.start;
-      let y = (ab[1] - mv.value.lo) * mv.value.scale + mv.value.start;
-      if (mirrored) x = fitU === 'tile' ? -x : 1 - x;
-      if (turn === 90) [x, y] = [1 - y, x];
-      else if (turn === 180) [x, y] = fitU === 'tile' ? [-x, 1 - y] : [1 - x, 1 - y];
-      else if (turn === 270) [x, y] = [y, 1 - x];
-      return [u0 + x * (u1 - u0), v0 + y * (v1 - v0)];
-    };
-    let area3d = 0;
-    let areaUv = 0;
-    const tint = variation.hashTo === true ? hash(5) : undefined;
-    for (const f of group) {
-      const halves = mesh.faceHalves(f);
-      const uvs = halves.map((h) => place(coords.get(mesh.hVert[h] as number) as [number, number]));
-      for (const [i, h] of halves.entries()) {
-        writes.push([h, uvs[i] as [number, number]]);
-        if (tint !== undefined) colors.push([h, tint]);
-      }
-      if (mirrored) mirroredFaces.add(f);
-      area3d += faceArea(mesh, f);
-      let twice = 0;
-      for (let i = 0; i < uvs.length; i++) {
-        const p = uvs[i] as [number, number];
-        const q = uvs[(i + 1) % uvs.length] as [number, number];
-        twice += p[0] * q[1] - q[0] * p[1];
-      }
-      areaUv += Math.abs(twice) / 2;
-    }
-    const du = ((w - 2 * iu) / lengthU) * mu.value.factor;
-    const dv = ((h - 2 * inset) / lengthV) * mv.value.factor;
-    const nominal = (densityU + densityV) / 2;
-    const measured =
-      area3d > 0 ? Math.sqrt((areaUv * region.resolution * region.resolution) / area3d) : 0;
-    reports.push({
-      face: first,
-      faces: group.length,
-      region: region.id,
-      densityU: du,
-      densityV: dv,
-      deviation: Math.max(Math.abs(du / nominal - 1), Math.abs(dv / nominal - 1)),
-      projectionError: Math.abs(measured / Math.sqrt(du * dv) - 1),
-      turn,
-      mirrored,
+  return ok({
+    seed,
+    variant,
+    rotate,
+    mirror,
+    phase: variation.phase,
+    hashTo: variation.hashTo === true,
+  });
+}
+
+function validateTrimFitAndAxis(
+  options: TrimUvOptions,
+  head: TrimRegion,
+  sized: boolean,
+): Result<
+  {
+    readonly axis: 'longest' | Tuple3;
+    readonly fitU: TrimFit;
+    readonly fitV: Exclude<TrimFit, 'tile'>;
+  },
+  ModelingError
+> {
+  const axis = options.axis ?? 'longest';
+  if (
+    axis !== 'longest' &&
+    !(Array.isArray(axis) && axis.length === 3 && axis.every((v) => Number.isFinite(v)))
+  ) {
+    return invalidArgument("axis is 'longest' or a world direction [x, y, z]", { axis });
+  }
+  const fitU = options.fit?.u ?? (head.tiling === 'u' ? 'tile' : sized ? 'fit' : 'metric');
+  const fitV = options.fit?.v ?? (sized ? 'fit' : 'metric');
+  if (!['metric', 'fit', 'tile'].includes(fitU) || !['metric', 'fit'].includes(fitV)) {
+    return invalidArgument("fit.u is 'metric', 'fit' or 'tile'; fit.v is 'metric' or 'fit'", {
+      fit: options.fit,
     });
   }
-  for (const [h, uv] of writes) mesh.setCorner(channel, h, uv);
-  for (const [h, value] of colors) {
-    const color = Array.from(mesh.corner('color', h) ?? [1, 1, 1, 1]);
-    color[3] = value;
-    mesh.setCorner('color', h, color);
+  if (fitU === 'tile' && head.tiling !== 'u') {
+    return invalidArgument(
+      "fit.u 'tile' maps into a region with tiling 'u'",
+      { region: head.id, tiling: head.tiling },
+      "declare the module with tiling: 'u' (a strip across the sheet), or use 'metric' / 'fit'",
+    );
   }
-  checkWritten(mesh, faces, channel, 'uv.trim', diagnostics, mirroredFaces);
-  const deviating = reports.filter((r) => r.deviation > tolerance);
+  return ok({ axis, fitU, fitV });
+}
+
+function validateTrimOptions(options: TrimUvOptions): Result<ValidatedTrimConfig, ModelingError> {
+  const family = familyOf(options.region);
+  if (!family.ok) return family;
+  const members = family.value;
+  const head = members[0] as TrimRegion;
+  const buckets = [...new Set(members.map((r) => r.scale))].sort((a, b) => a - b);
+  const fitAxis = validateTrimFitAndAxis(options, head, buckets.length > 1);
+  if (!fitAxis.ok) return fitAxis;
+  const offset = options.offset ?? [0, 0];
+  if (!(offset.length === 2 && offset.every((v) => Number.isFinite(v)))) {
+    return invalidArgument('offset is [u, v] in meters', { offset });
+  }
+  const anchor = options.anchor ?? 'instance';
+  if (anchor !== 'instance' && anchor !== 'world') {
+    return invalidArgument("anchor is 'instance' or 'world'", { anchor });
+  }
+  const split = options.split ?? 30;
+  if (!(Number.isFinite(split) && split >= 0 && split <= 180)) {
+    return invalidArgument('split is an angle in [0, 180] degrees', { split });
+  }
+  const tolerance = options.tolerance ?? 0.1;
+  if (!(Number.isFinite(tolerance) && tolerance >= 0)) {
+    return invalidArgument('tolerance is a fraction >= 0', { tolerance });
+  }
+  const vari = validateTrimVariation(options, members, head, fitAxis.value.fitU);
+  if (!vari.ok) return vari;
+  return ok({
+    members,
+    head,
+    buckets,
+    baseSize: [head.size[0] / head.scale, head.size[1] / head.scale],
+    channel: options.channel ?? 'uv0',
+    ...fitAxis.value,
+    offset,
+    anchor,
+    split,
+    inset: head.inset,
+    tolerance,
+    ...vari.value,
+  });
+}
+
+function projectInstanceCoords(
+  v: EditMeshSoaViews,
+  group: readonly number[],
+  s: Tuple3,
+  t: Tuple3,
+) {
+  const coords = new Map<number, [number, number]>();
+  const centroid: Tuple3 = [0, 0, 0];
+  let a0 = Infinity;
+  let a1 = -Infinity;
+  let b0 = Infinity;
+  let b1 = -Infinity;
+  for (const f of group) {
+    for (const h of storeFaceHalves(v, f)) {
+      const vid = v.hVert[h] ?? 0;
+      if (coords.has(vid)) continue;
+      const p = storePosition(v, vid);
+      const ab: [number, number] = [dot(p, s), dot(p, t)];
+      coords.set(vid, ab);
+      centroid[0] += p[0];
+      centroid[1] += p[1];
+      centroid[2] += p[2];
+      a0 = Math.min(a0, ab[0]);
+      a1 = Math.max(a1, ab[0]);
+      b0 = Math.min(b0, ab[1]);
+      b1 = Math.max(b1, ab[1]);
+    }
+  }
+  centroid[0] /= coords.size;
+  centroid[1] /= coords.size;
+  centroid[2] /= coords.size;
+  return { coords, centroid, a0, a1, b0, b1 };
+}
+
+function pickInstanceRegion(
+  cfg: ValidatedTrimConfig,
+  a0: number,
+  a1: number,
+  b0: number,
+  b1: number,
+  hash1: number,
+): TrimRegion {
+  const k = Math.sqrt(((a1 - a0) * (b1 - b0)) / (cfg.baseSize[0] * cfg.baseSize[1]));
+  const ratio = (b: number) => (k > 0 ? Math.max(k / b, b / k) : b);
+  const bucket = cfg.buckets.reduce(
+    (best, b) => (ratio(b) < ratio(best) ? b : best),
+    cfg.buckets[0] as number,
+  );
+  const candidates = cfg.members
+    .filter((r) => r.scale === bucket)
+    .sort((a, b) => a.variant - b.variant);
+  const pick =
+    cfg.variant === 'hash'
+      ? Math.floor(hash1 * candidates.length)
+      : Math.min(cfg.variant, candidates.length - 1);
+  return candidates[pick] as TrimRegion;
+}
+
+function placeTrimPoint(
+  ab: readonly [number, number],
+  mu: AxisMap,
+  mv: AxisMap,
+  fitU: TrimFit,
+  mirrored: boolean,
+  turn: number,
+  u0: number,
+  v0: number,
+  u1: number,
+  v1: number,
+): [number, number] {
+  let x = (ab[0] - mu.lo) * mu.scale + mu.start;
+  let y = (ab[1] - mv.lo) * mv.scale + mv.start;
+  if (mirrored) x = fitU === 'tile' ? -x : 1 - x;
+  if (turn === 90) [x, y] = [1 - y, x];
+  else if (turn === 180) [x, y] = fitU === 'tile' ? [-x, 1 - y] : [1 - x, 1 - y];
+  else if (turn === 270) [x, y] = [y, 1 - x];
+  return [u0 + x * (u1 - u0), v0 + y * (v1 - v0)];
+}
+
+function mapTrimInstanceOnViews(
+  v: EditMeshSoaViews,
+  group: readonly number[],
+  cfg: ValidatedTrimConfig,
+  writes: [number, [number, number]][],
+  colors: [number, number][],
+  mirroredFaces: Set<number>,
+  used: Set<string>,
+): Result<TrimInstanceReport, ModelingError> {
+  const first = group[0] as number;
+  const frame = instanceFrameOnViews(v, group, cfg.axis);
+  if (!frame.ok) return frame;
+  const { coords, centroid, a0, a1, b0, b1 } = projectInstanceCoords(
+    v,
+    group,
+    frame.value.s,
+    frame.value.t,
+  );
+  const hash = (stream: number) => instanceHash(centroid, cfg.seed, stream);
+  const region = pickInstanceRegion(cfg, a0, a1, b0, b1, hash(1));
+  used.add(region.id);
+  const [x, y, w, h] = region.rect as [number, number, number, number];
+  const iu = cfg.fitU === 'tile' ? 0 : cfg.inset;
+  if (2 * iu >= w || 2 * cfg.inset >= h) {
+    return invalidArgument('inset leaves part of the region', {
+      inset: cfg.inset,
+      rect: region.rect,
+    });
+  }
+  const [u0, v0, u1, v1] = [
+    (x + iu) / region.resolution,
+    (y + cfg.inset) / region.resolution,
+    (x + w - iu) / region.resolution,
+    (y + h - cfg.inset) / region.resolution,
+  ];
+  const [lengthU, lengthV] = region.size as [number, number];
+  const [densityU, densityV] = region.density as [number, number];
+  const world = cfg.anchor === 'world';
+  let startU = cfg.offset[0] as number;
+  if (cfg.phase === 'hash' && cfg.fitU === 'tile' && region.period !== undefined) {
+    const repeats = Math.round(lengthU / region.period);
+    startU += Math.floor(hash(2) * repeats) * region.period;
+  }
+  const mu = axisMap(cfg.fitU, a0, a1, lengthU, startU, world && cfg.fitU !== 'fit', 'u', first);
+  if (!mu.ok) return mu;
+  const mv = axisMap(
+    cfg.fitV,
+    b0,
+    b1,
+    lengthV,
+    cfg.offset[1] as number,
+    world && cfg.fitV !== 'fit',
+    'v',
+    first,
+  );
+  if (!mv.ok) return mv;
+  const mirrored = cfg.mirror === 'hash' ? hash(3) < 0.5 : cfg.mirror;
+  const turns = cfg.fitU === 'tile' ? [0, 180] : w === h ? [0, 90, 180, 270] : [0, 180];
+  const turn =
+    cfg.rotate === 'hash'
+      ? (turns[Math.floor(hash(4) * turns.length)] as number)
+      : cfg.fitU === 'tile'
+        ? 0
+        : cfg.rotate;
+  const tint = cfg.hashTo ? hash(5) : undefined;
+  let area3d = 0;
+  let areaUv = 0;
+  for (const f of group) {
+    const halves = storeFaceHalves(v, f);
+    const uvs = halves.map((he) =>
+      placeTrimPoint(
+        coords.get(v.hVert[he] ?? 0) as [number, number],
+        mu.value,
+        mv.value,
+        cfg.fitU,
+        mirrored,
+        turn,
+        u0,
+        v0,
+        u1,
+        v1,
+      ),
+    );
+    for (const [i, he] of halves.entries()) {
+      writes.push([he, uvs[i] as [number, number]]);
+      if (tint !== undefined) colors.push([he, tint]);
+    }
+    if (mirrored) mirroredFaces.add(f);
+    area3d += storeFaceArea(v, f);
+    let twice = 0;
+    for (let i = 0; i < uvs.length; i++) {
+      const p = uvs[i] as [number, number];
+      const q = uvs[(i + 1) % uvs.length] as [number, number];
+      twice += p[0] * q[1] - q[0] * p[1];
+    }
+    areaUv += Math.abs(twice) / 2;
+  }
+  const du = ((w - 2 * iu) / lengthU) * mu.value.factor;
+  const dv = ((h - 2 * cfg.inset) / lengthV) * mv.value.factor;
+  const nominal = (densityU + densityV) / 2;
+  const measured =
+    area3d > 0 ? Math.sqrt((areaUv * region.resolution * region.resolution) / area3d) : 0;
+  return ok({
+    face: first,
+    faces: group.length,
+    region: region.id,
+    densityU: du,
+    densityV: dv,
+    deviation: Math.max(Math.abs(du / nominal - 1), Math.abs(dv / nominal - 1)),
+    projectionError: Math.abs(measured / Math.sqrt(du * dv) - 1),
+    turn,
+    mirrored,
+  });
+}
+
+function writeTrimColorsOnStore(
+  store: RustEditMeshStore,
+  colors: readonly [number, number][],
+): void {
+  if (colors.length === 0) return;
+  const existing = store.channelViews('color');
+  const rgbaWrites: [number, [number, number, number, number]][] = colors.map(([h, alpha]) => {
+    if (existing !== undefined && (existing.set[h] ?? 0) !== 0) {
+      const base = h * existing.dim;
+      return [
+        h,
+        [
+          existing.values[base] ?? 1,
+          existing.values[base + 1] ?? 1,
+          existing.values[base + 2] ?? 1,
+          alpha,
+        ],
+      ];
+    }
+    return [h, [1, 1, 1, alpha]];
+  });
+  for (const [h, rgba] of rgbaWrites) store.setCorner('color', h, rgba);
+}
+
+function emitTrimDiagnostics(
+  cfg: ValidatedTrimConfig,
+  faces: readonly number[],
+  reports: readonly TrimInstanceReport[],
+  used: ReadonlySet<string>,
+  diagnostics: OpDiagnostic[],
+): void {
+  const deviating = reports.filter((r) => r.deviation > cfg.tolerance);
   if (deviating.length > 0) {
     diagnostics.push({
       severity: 'warn',
-      message: `uv.trim: ${deviating.length} instance(s) deviate more than ${Math.round(tolerance * 100)}% from their region's texel density; map them metric, or declare a region (or scale bucket) at their size`,
+      message: `uv.trim: ${deviating.length} instance(s) deviate more than ${Math.round(cfg.tolerance * 100)}% from their region's texel density; map them metric, or declare a region (or scale bucket) at their size`,
       detail: { instances: deviating.slice(0, ISLAND_DETAIL_LIMIT) },
     });
   }
@@ -1662,16 +1864,16 @@ export function trimUv(
   const densities = reports.flatMap((r) => [r.densityU, r.densityV]);
   diagnostics.push({
     severity: 'info',
-    message: `uv.trim mapped ${reports.length} instance(s) into ${used.size} region(s) of ${head.family} on sheet ${head.sheet}`,
+    message: `uv.trim mapped ${reports.length} instance(s) into ${used.size} region(s) of ${cfg.head.family} on sheet ${cfg.head.sheet}`,
     detail: {
-      region: head.id,
-      family: head.family,
-      sheet: head.sheet,
+      region: cfg.head.id,
+      family: cfg.head.family,
+      sheet: cfg.head.sheet,
       metrics: {
         instances: reports.length,
         faces: faces.length,
         regionsUsed: used.size,
-        regionDensity: (head.density[0] + head.density[1]) / 2,
+        regionDensity: (cfg.head.density[0] + cfg.head.density[1]) / 2,
         densityMin: minOf(densities),
         densityMax: maxOf(densities),
         densityDeviation: Math.max(0, maxOf(reports.map((r) => r.deviation))),
@@ -1682,7 +1884,155 @@ export function trimUv(
       instances: reports.slice(0, ISLAND_DETAIL_LIMIT),
     },
   });
+}
+
+/** Handle-resident `uv.trim` directly on `RustEditMeshStore` (zero FXEM round-trip). */
+export function trimUvOnRustStore(
+  store: RustEditMeshStore,
+  faces: readonly number[],
+  options: TrimUvOptions,
+  diagnostics: OpDiagnostic[],
+): Result<RoleCounts, ModelingError> {
+  const valid = validateTrimOptions(options);
+  if (!valid.ok) return valid;
+  const cfg = valid.value;
+  let groups: readonly (readonly number[])[];
+  if (faces.length <= 1) {
+    groups = faces.length === 0 ? [] : [[faces[0] as number]];
+  } else {
+    const grouped = rustMeshEdgeConnectedFaceGroups(store.rustMesh, {
+      faces,
+      rule: {
+        kind: 'normal-angle',
+        cosLimit: cos((cfg.split * Math.PI) / 180),
+        respectSeam: true,
+        respectSharp: true,
+      },
+      order: 'ascending',
+    });
+    if (!grouped.ok) return err(kernelErrorToModelingError(grouped.error));
+    groups = grouped.value.map((g) => Array.from(g));
+  }
+  const v = store.views();
+  const writes: [number, [number, number]][] = [];
+  const colors: [number, number][] = [];
+  const mirroredFaces = new Set<number>();
+  const used = new Set<string>();
+  const reports: TrimInstanceReport[] = [];
+  for (const group of groups) {
+    const mapped = mapTrimInstanceOnViews(v, group, cfg, writes, colors, mirroredFaces, used);
+    if (!mapped.ok) return mapped;
+    reports.push(mapped.value);
+  }
+  for (const [h, uv] of writes) store.setCorner(cfg.channel, h, uv);
+  writeTrimColorsOnStore(store, colors);
+  checkWrittenOnRustStore(store, faces, cfg.channel, 'uv.trim', diagnostics, mirroredFaces);
+  emitTrimDiagnostics(cfg, faces, reports, used, diagnostics);
   return ok({ trimmed: faces.length });
+}
+
+/** Handle-resident `uv.swatch` directly on `RustEditMeshStore` (zero FXEM round-trip). */
+export function swatchUvOnRustStore(
+  store: RustEditMeshStore,
+  faces: readonly number[],
+  options: SwatchUvOptions,
+  diagnostics: OpDiagnostic[],
+): Result<RoleCounts, ModelingError> {
+  const checked = checkRegion(options.region);
+  if (!checked.ok) return checked;
+  const region = checked.value;
+  const inset = region.inset;
+  const channel = options.channel ?? 'uv0';
+  const cell: TrimRegion = { ...region, tiling: 'none' };
+  for (const f of faces) {
+    const mapped = trimUvOnRustStore(
+      store,
+      [f],
+      { region: cell, fit: { u: 'fit', v: 'fit' }, channel },
+      [],
+    );
+    if (!mapped.ok) return mapped;
+  }
+  checkWrittenOnRustStore(store, faces, channel, 'uv.swatch', diagnostics);
+  diagnostics.push({
+    severity: 'info',
+    message: `uv.swatch mapped ${faces.length} face(s) into region ${region.id} of sheet ${region.sheet}`,
+    detail: { region: region.id, sheet: region.sheet, metrics: { faces: faces.length, inset } },
+  });
+  return ok({ swatched: faces.length });
+}
+
+function copyTrimCornersBack(
+  store: RustEditMeshStore,
+  mesh: EditMesh,
+  faces: readonly number[],
+  faceMap: readonly number[],
+  channel: UvChannel,
+  copyColor: boolean,
+): void {
+  const views = store.views();
+  const uvCh = store.channelViews(channel);
+  const colCh = copyColor ? store.channelViews('color') : undefined;
+  for (const f of faces) {
+    const rf = faceMap[f];
+    if (rf === undefined) continue;
+    const dstHalves = mesh.faceHalves(f);
+    const srcHalves = storeFaceHalves(views, rf);
+    const count = Math.min(dstHalves.length, srcHalves.length);
+    for (let i = 0; i < count; i++) {
+      const sh = srcHalves[i] as number;
+      const dh = dstHalves[i] as number;
+      if (uvCh !== undefined && (uvCh.set[sh] ?? 0) !== 0) {
+        mesh.setCorner(channel, dh, [
+          uvCh.values[sh * 2] as number,
+          uvCh.values[sh * 2 + 1] as number,
+        ]);
+      }
+      if (colCh !== undefined && (colCh.set[sh] ?? 0) !== 0) {
+        const base = sh * colCh.dim;
+        mesh.setCorner('color', dh, [
+          colCh.values[base] as number,
+          colCh.values[base + 1] as number,
+          colCh.values[base + 2] as number,
+          colCh.values[base + 3] as number,
+        ]);
+      }
+    }
+  }
+}
+
+/**
+ * Map faces into a trim region or family: each connected instance is
+ * projected onto its own plane frame, takes the family's bucket nearest its size and a
+ * variant, and is laid into that region per axis (metric, fit or tile), with optional
+ * per-instance rotation, mirroring, phase and hash channel.
+ */
+export function trimUv(
+  mesh: EditMesh,
+  faces: readonly number[],
+  options: TrimUvOptions,
+  diagnostics: OpDiagnostic[],
+): Result<RoleCounts, ModelingError> {
+  const faceMap: number[] = [];
+  const synced = syncTsToRust(mesh, { domain: 'face', ids: faceMap });
+  if (!synced.ok) return synced;
+  const store = synced.value;
+  try {
+    const rustFaces = faces.map((f) => faceMap[f]).filter((rf): rf is number => rf !== undefined);
+    const res = trimUvOnRustStore(store, rustFaces, options, diagnostics);
+    if (!res.ok) return res;
+    copyTrimCornersBack(
+      store,
+      mesh,
+      faces,
+      faceMap,
+      options.channel ?? 'uv0',
+      options.variation?.hashTo === true,
+    );
+    return res;
+  } finally {
+    store.dispose();
+  }
 }
 
 /**
@@ -1696,27 +2046,17 @@ export function swatchUv(
   options: SwatchUvOptions,
   diagnostics: OpDiagnostic[],
 ): Result<RoleCounts, ModelingError> {
-  const checked = checkRegion(options.region);
-  if (!checked.ok) return checked;
-  const region = checked.value;
-  const inset = region.inset;
-  const channel = options.channel ?? 'uv0';
-  const cell: TrimRegion = { ...region, tiling: 'none' };
-  for (const f of faces) {
-    const scratch: OpDiagnostic[] = [];
-    const mapped = trimUv(
-      mesh,
-      [f],
-      { region: cell, fit: { u: 'fit', v: 'fit' }, channel },
-      scratch,
-    );
-    if (!mapped.ok) return mapped;
+  const faceMap: number[] = [];
+  const synced = syncTsToRust(mesh, { domain: 'face', ids: faceMap });
+  if (!synced.ok) return synced;
+  const store = synced.value;
+  try {
+    const rustFaces = faces.map((f) => faceMap[f]).filter((rf): rf is number => rf !== undefined);
+    const res = swatchUvOnRustStore(store, rustFaces, options, diagnostics);
+    if (!res.ok) return res;
+    copyTrimCornersBack(store, mesh, faces, faceMap, options.channel ?? 'uv0', false);
+    return res;
+  } finally {
+    store.dispose();
   }
-  checkWritten(mesh, faces, channel, 'uv.swatch', diagnostics);
-  diagnostics.push({
-    severity: 'info',
-    message: `uv.swatch mapped ${faces.length} face(s) into region ${region.id} of sheet ${region.sheet}`,
-    detail: { region: region.id, sheet: region.sheet, metrics: { faces: faces.length, inset } },
-  });
-  return ok({ swatched: faces.length });
 }

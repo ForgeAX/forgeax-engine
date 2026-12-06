@@ -4,12 +4,6 @@ import type { RenderReadLease } from '@forgeax/engine-ecs/projection';
 import type { Vec3 } from '@forgeax/engine-math';
 import type { ProfileFrameToken, Profiler } from '@forgeax/engine-profiler';
 import type {
-  ColorValueDomain,
-  RenderGraphError,
-  RenderGraphGenerationAllocationInspection,
-  RenderGraphResourceAllocationInspection,
-} from '@forgeax/engine-render-graph';
-import type {
   BindGroupLayout,
   Buffer,
   Result,
@@ -46,15 +40,43 @@ import type { LensFlareSnapshot } from './components/lens-flare.js';
 import type { LightShaftsSnapshot } from './components/light-shafts.js';
 import type { ScreenSpaceReflectionData } from './components/screen-space-reflection.js';
 import type { EnvironmentInspection } from './environment/inspection.js';
-import type { GpuDrivenPreparationError } from './errors/gpu-driven.js';
 import type { RecoveryOutcome, RecoveryPhase } from './errors/recover.js';
 import type { RenderError } from './errors/render.js';
+import type { WaterMeshSourceUnavailableError } from './errors/water-mesh.js';
 import type {
   DepthOfFieldParams,
   DepthOfFieldRequestFailure,
 } from './features/depth-of-field/depth-of-field-params.js';
 import type { RenderFeature, RenderFeatureDiagnostics } from './features/types.js';
-import type { PostProcessShaderEntry } from './fullscreen-post-process-pass.js';
+import type {
+  ColorValueDomain,
+  RenderGraphError,
+  RenderGraphGenerationAllocationInspection,
+  RenderGraphResourceAllocationInspection,
+} from './graph-types.js';
+
+export interface PostProcessShaderEntry {
+  readonly chain?: true;
+  readonly vertexLayout?: 'clip-position-color';
+  readonly depthSampleCount?: 1 | 4;
+  readonly source: string;
+  readonly stage?: import('./features/plan').FullscreenRenderFeatureStage;
+  readonly fragmentEntryPoint?: string | undefined;
+  readonly depthOutput?: GPUTextureFormat | undefined;
+  readonly stencilMask?: 'write' | 'test';
+  readonly params?: { readonly byteSize: number; readonly defaultValue: Uint8Array } | undefined;
+  readonly paramsSource?: 'current-view' | undefined;
+  readonly frameParams?: Uint8Array | undefined;
+  readonly reads?:
+    | readonly (
+        | string
+        | { readonly key: string; readonly sampleType?: string; readonly primary?: true }
+      )[]
+    | undefined;
+  readonly usesView?: boolean | undefined;
+  readonly storageBindings?: readonly number[] | undefined;
+}
+
 import type {
   BloomInspection,
   DepthOfFieldInspection,
@@ -124,7 +146,6 @@ import type {
   IblBindingInspection,
   MeshMaterialBindingObservation,
 } from './mesh-material-bindings.js';
-import type { StandardLightingInspection } from './pipeline/standard-lighting/inspection.js';
 import type { AutoExposureInspection } from './pipeline/standard-output/auto-exposure/inspection.js';
 import type { StandardLutState } from './pipeline/standard-output/lut-state.js';
 import type { StandardProfile } from './pipeline/standard-profile.js';
@@ -136,6 +157,7 @@ import type {
   GpuPassTimingPassIdentity,
 } from './record/gpu-pass-timing/index.js';
 import type { VolumeTimingObservation } from './record/gpu-timing.js';
+import type { StandardLightingInspection } from './standard-lighting-inspection.js';
 import type { SurfaceDynamicInputFrame } from './surface/dynamic-input.js';
 import type { TemporalView } from './temporal/view.js';
 import type { VolumetricFogInspection } from './volume/inspection.js';
@@ -430,7 +452,10 @@ interface RenderPipelineRuntime {
       ) => void)
     | undefined;
   /** Runtime-owned shader module factory used by built-in graph producers. */
-  readonly shaderModuleFactory?: import('./pipeline-builder').PipelineBuilderShaderModuleFactory;
+  readonly shaderModuleFactory?: (
+    device: RhiDevice,
+    desc: { readonly label?: string | undefined; readonly code: string },
+  ) => Promise<Result<import('@forgeax/engine-rhi').ShaderModule, RhiError>>;
   /** Immediate factory used by same-frame built-in producers after runtime warm-up. */
   readonly immediateShaderModuleFactory?: {
     createShaderModule(input: {
@@ -1378,7 +1403,18 @@ export interface RenderInspection {
       readonly retiringBytes: number;
     };
   };
-  readonly textureGeneration?: import('./device/texture-generators').TextureGeneratorInspection;
+  readonly textureGeneration?: {
+    readonly reservedBytes: number;
+    readonly groups: readonly {
+      readonly guid: string;
+      readonly world: string;
+      readonly status: 'preparing' | 'queued' | 'generating' | 'ready' | 'failed';
+      readonly acceptedGeneration?: number;
+      readonly candidateGeneration?: number;
+      readonly hasAccepted: boolean;
+      readonly error?: { readonly code: string; readonly expected: string; readonly hint: string };
+    }[];
+  };
   readonly renderScene: RenderSceneInspection;
   /** Detached logical allocation facts for graph-created render targets. */
   readonly renderGraphResourceAllocation?: RenderGraphResourceAllocationInspection;
@@ -1420,8 +1456,8 @@ export interface RenderInspection {
    * Recovery evidence projected from production owners. Graph, residency,
    * submit, and receipt fields are observations, not recovery test fixtures.
    */
-  readonly recoveryEvidence: import('./view-inspection').RecoveryProductionEvidence & {
-    readonly receipts: import('./view-inspection').RecoveryProductionEvidence['submissions'];
+  readonly recoveryEvidence: import('./graph-types').RecoveryProductionEvidence & {
+    readonly receipts: import('./graph-types').RecoveryProductionEvidence['submissions'];
   };
   /**
    * Output-transform facts from the same committed graph and physical surface.
@@ -1434,11 +1470,9 @@ export interface RenderInspection {
   readonly temporal: TemporalInspection;
   readonly dynamicResolution?: import('./pipeline/dynamic-resolution').DynamicResolutionInspection;
   readonly diffuseGi?:
-    | import('./raytracing/renderer-diffuse').RayDiffuseInspection
-    | import('./raytracing/renderer-irradiance-field').IrradianceFieldInspection
-    | import('./raytracing/renderer-screen-probe').ScreenProbeInspection
-    | import('./raytracing/renderer-baked-field').BakedFieldInspection;
-  readonly probePlacement?: import('./raytracing/renderer-probe-placement').ProbePlacementInspection;
+    | import('./raytracing/renderer-baked-field').BakedFieldInspection
+    | Readonly<Record<string, unknown>>;
+  readonly probePlacement?: Readonly<Record<string, unknown>>;
   readonly bloom: BloomInspection;
   /** Candidate/accepted/LKG facts for the single extendedLighting topology. */
   readonly extendedLighting: LightInspection;
@@ -1560,7 +1594,7 @@ export type RendererError =
   | RenderGraphError
   | ImageError
   | RenderError
-  | GpuDrivenPreparationError
+  | WaterMeshSourceUnavailableError
   | AssetRuntimeError
   | SkinError
   | PostProcessError;
@@ -1647,42 +1681,6 @@ export const RENDER_SCENE_STATE_PHASE_CATALOG = [
 ] as const;
 
 /**
- * GPU-driven production preparation: plan re-derivation on a topology or
- * payload change, main/shadow filtered plans (LOD selection and visibility),
- * and per-light shadow view updates.
- */
-export const RENDER_GPU_DRIVEN_PREPARE_PHASE_CATALOG = [
-  'record/gpu-driven-prepare',
-  'record/gpu-driven-prepare/plan',
-  'record/gpu-driven-prepare/plan/rows',
-  'record/gpu-driven-prepare/plan/admission',
-  'record/gpu-driven-prepare/filter',
-  'record/gpu-driven-prepare/shadow-views',
-  'record/gpu-driven-prepare/filter/lod',
-  'record/gpu-driven-prepare/filter/lod/projection',
-  'record/gpu-driven-prepare/filter/lod/selection',
-  'record/gpu-driven-prepare/filter/lod/identity',
-  'record/gpu-driven-prepare/filter/main-plan',
-  'record/gpu-driven-prepare/filter/main-plan/groups',
-  'record/gpu-driven-prepare/filter/main-plan/groups/key',
-  'record/gpu-driven-prepare/filter/main-plan/batches',
-  'record/gpu-driven-prepare/filter/counts',
-  'record/gpu-driven-prepare/filter/shadow-ownership',
-  'record/gpu-driven-prepare/filter/shadow-plan',
-  'record/gpu-driven-prepare/filter/shadow-plan/groups',
-  'record/gpu-driven-prepare/filter/shadow-plan/groups/key',
-  'record/gpu-driven-prepare/filter/shadow-plan/batches',
-  'record/gpu-driven-prepare/filter/admission',
-  'record/gpu-driven-prepare/shadow-views/caster-classes',
-  'record/gpu-driven-prepare/shadow-views/project-view',
-  'record/gpu-driven-prepare/shadow-views/project-view/cache-update',
-  'record/gpu-driven-prepare/shadow-views/project-view/lod',
-  'record/gpu-driven-prepare/shadow-views/project-view/lod/projection',
-  'record/gpu-driven-prepare/shadow-views/project-view/lod/selection',
-  'record/gpu-driven-prepare/shadow-views/project-view/lod/identity',
-] as const;
-
-/**
  * Opt-in boundaries inside one `Renderer.draw` call. The observer is a
  * diagnostics seam only: it receives wall-time boundaries and must never be
  * required for rendering correctness. The stage names mirror the existing
@@ -1711,7 +1709,6 @@ export const RENDER_RECORD_PHASE_CATALOG = [
   'record/validation/residency/index-equality',
   'record/validation/residency/index-write',
   'record/validation/residency/ownership-copy',
-  ...RENDER_GPU_DRIVEN_PREPARE_PHASE_CATALOG,
   'record/dispatch-plan',
   'record/uploads',
   'record/bind-groups',
@@ -1764,7 +1761,11 @@ export type RenderPhaseSkipReason =
   | 'camera-unavailable';
 
 /** First-version options bag (intentionally empty; reserved for v0.1). */
+export type AndroidBackendPolicy = 'conservative' | 'permissive';
+
 export interface RendererOptions {
+  /** Android native backend selection policy; defaults to 'permissive'. */
+  readonly androidBackendPolicy?: AndroidBackendPolicy;
   /** Fixed display-scene short-axis cap in pixels; default 0 (uncapped). Canvas, UI and explicit RenderTargets retain their sizes. */
   readonly maxRenderShortSide?: number;
   /** Default-off receipt-owned CPU shadow workload; no additional GPU operations. */
@@ -1818,8 +1819,6 @@ export interface RendererOptions {
    * At least one level always remains. Other textures keep their full chain.
    */
   readonly textureMipSkip?: number;
-  /** Construction-time graph composition; resources and submission remain renderer-owned. */
-  readonly pipeline?: import('./render-pipeline.js').RenderPipeline;
   /** Bind a source session before receiving any publication. */
   readonly publicationSource?: RenderPublicationIdentity;
   /** Producer-owned features installed by the renderer host. */

@@ -49,6 +49,36 @@ function validateLoadingLabels(value: unknown): void {
     );
 }
 
+const DESKTOP_PRESENT_MODES = new Set([
+  'fifo',
+  'fifo-relaxed',
+  'mailbox',
+  'immediate',
+  'auto-vsync',
+  'auto-no-vsync',
+]);
+
+function validateDesktopOptions(desktop: DevKitAppOptions['desktop']): void {
+  if (desktop === undefined) return;
+  if (
+    typeof desktop !== 'object' ||
+    desktop === null ||
+    Array.isArray(desktop) ||
+    Object.keys(desktop).some(
+      (key) => key !== 'width' && key !== 'height' && key !== 'fullscreen' && key !== 'presentMode',
+    ) ||
+    (desktop.width !== undefined &&
+      (!Number.isInteger(desktop.width) || desktop.width <= 0 || desktop.width > 0xffff_ffff)) ||
+    (desktop.height !== undefined &&
+      (!Number.isInteger(desktop.height) || desktop.height <= 0 || desktop.height > 0xffff_ffff)) ||
+    (desktop.fullscreen !== undefined && typeof desktop.fullscreen !== 'boolean') ||
+    (desktop.presentMode !== undefined && !DESKTOP_PRESENT_MODES.has(desktop.presentMode))
+  )
+    throw new TypeError(
+      'devkitAppOptions.desktop must contain only positive integer width/height, boolean fullscreen, and valid presentMode',
+    );
+}
+
 function validateWechatOptions(wechat: DevKitAppOptions['wechat']): void {
   if (wechat !== undefined) {
     if (
@@ -147,6 +177,7 @@ const appOptionChecks: OptionChecks<Required<DevKitAppOptions>> = {
   },
   backgroundPipelineLibraryConcurrency: validateBackgroundPipelineLibraryConcurrency,
   wechat: validateWechatOptions,
+  desktop: validateDesktopOptions,
   time: validateTimeOptions,
   loadingLabels: validateLoadingLabels,
   startupUi: validateStartupUi,

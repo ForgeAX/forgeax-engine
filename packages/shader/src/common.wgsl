@@ -249,6 +249,12 @@ struct View {
   // TAA/TSR integrates stochastic coverage (both zero otherwise). W = 1 on a
   // planar reflection capture: fog starts at the mirror (fog.wgsl).
   surfaceMipBias : vec4<f32>,
+#ifdef LIGHT_FUNCTION_ATLAS_BINDINGS
+  // Optional Light Function Atlas descriptor at [1408..1424).
+  // x = bitcast<f32>(primaryDirLfIndex), y = (slotRes - 1.0) / atlasRes,
+  // z = bitcast<f32>(formatFlags) (0=rgba8 sqrt, 1=r8 sqrt, 2=rgba16f linear), w = 0.0.
+  lightFunctionAtlas : vec4<f32>,
+#endif
 };
 
 // The mirror-only route fades to the environment twice as early as GGX.

@@ -22,7 +22,7 @@ import { stagePublicationShaders } from '@forgeax/engine-runtime/internal/shader
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { type AssetHandle, err, ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
-import { createAssetRuntimeAssembly } from '../src/assets-runtime-assembly';
+import { createAssetRuntimeAssembly } from '../src/asset-runtime-catalog';
 import { RenderMeshResidency } from '../src/execution/render-mesh-residency';
 import { SourceMeshResidency } from '../src/execution/source-mesh-residency';
 import { assembleRuntimePacks } from '../src/runtime-packs';

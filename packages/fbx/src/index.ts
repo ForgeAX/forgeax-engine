@@ -24,7 +24,6 @@ export {
   fbxErr,
 } from './errors.js';
 export {
-  applyFbxImportSettingsBounds,
   deriveFbxSourceKeys,
   fbxImporter,
   sourceKeyForFbxOutput,
@@ -45,6 +44,5 @@ export {
 export { type FbxRawSkeletonDoc, parseSkeleton } from './parse-skeleton.js';
 export { type FbxRawSkinDoc, parseSkin } from './parse-skin.js';
 export { type FbxRawTexture, type FbxRawTextures, parseTextures } from './parse-texture.js';
-export * from './resolve-texture-path.js';
 export { toAssetPack } from './to-asset-pack.js';
 export { initFbxWasm, isFbxWasmReady, parseFbx, parseFbxToObject } from './wasm.js';

@@ -8,7 +8,14 @@ import {
 } from '@forgeax/engine-types';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
-import { IrradianceFieldProbeState } from './irradiance-field';
+
+const IrradianceFieldProbeState = {
+  untraced: 0,
+  active: 1,
+  inside: 2,
+  relocated: 3,
+} as const;
+
 import {
   IRRADIANCE_FIELD_MAX_PROBES,
   IRRADIANCE_FIELD_OCT,

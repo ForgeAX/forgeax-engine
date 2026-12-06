@@ -5,15 +5,13 @@ import {
   type PhysicsContactManifold,
   type PhysicsContactNeighborsSnapshot,
   type PhysicsContactNormalFilter,
-  type PhysicsContactObservation,
   type PhysicsContactPointVelocities,
   type PhysicsVector,
 } from '@forgeax/engine-physics';
 import { err, ok, type Result } from '@forgeax/engine-types';
-import type { RigidBody, TempContactManifold, World } from '../pkg/rapier.mjs';
+import type { RigidBody, World } from '../pkg/rapier.mjs';
 import { isRigidDynamic } from './body-type.js';
-import { isFiniteVec3, rotateVecByQuat, toRapierVec3 } from './physics-entity-records.js';
-import type { Rapier3DModule } from './wasm-loader.js';
+import { isFiniteVec3, toRapierVec3 } from './physics-entity-records.js';
 
 const limit = 4096;
 type ContactOwner = { readonly entity: number; readonly shape?: string; readonly body: RigidBody };
@@ -306,58 +304,6 @@ export interface ContactQueryHost {
   readonly deltaTime: number;
 }
 
-/** One synchronous completed-step batch shares owner validation, never across mutations. */
-export function readContactNeighborsBatch(
-  host: ContactQueryHost,
-  requests: readonly {
-    readonly entity: number;
-    readonly filterMask?: number;
-    readonly normalFilter?: PhysicsContactNormalFilter;
-  }[],
-): Result<readonly PhysicsContactNeighborsSnapshot[], ManagedPhysicsFailure> {
-  if (requests.length > 4096)
-    return err(unavailable('current contact batch exceeds 4096 requests'));
-  if (!host.available()) return err(unavailable(UNAVAILABLE_STEP));
-  try {
-    // Consume caller-owned configuration before retaining any owner evidence.
-    const inputs = requests.map((r) => ({
-      entity: r.entity,
-      filterMask: r.filterMask,
-      normalFilter:
-        r.normalFilter === undefined
-          ? undefined
-          : {
-              direction: [...r.normalFilter.direction] as [number, number, number],
-              minimumDot: r.normalFilter.minimumDot,
-            },
-    }));
-    const owners = new Map<number, ReturnType<ResolveOwner>>();
-    const cachedHost: ContactQueryHost = {
-      ...host,
-      owner: (collider, parent) => {
-        if (owners.has(collider)) return owners.get(collider);
-        const value = host.owner(collider, parent);
-        owners.set(collider, value);
-        return value;
-      },
-    };
-    const snapshots: PhysicsContactNeighborsSnapshot[] = [];
-    for (const input of inputs) {
-      const result = readContactNeighborSnapshot(
-        cachedHost,
-        input.entity,
-        input.filterMask,
-        input.normalFilter,
-      );
-      if (!result.ok) return result;
-      snapshots.push(result.value);
-    }
-    return ok(snapshots);
-  } catch (cause) {
-    return catchContactError(cause, 'current contact batch failed');
-  }
-}
-
 export function readContactNeighborSnapshot(
   host: ContactQueryHost,
   entity: number,
@@ -374,71 +320,4 @@ export function readContactNeighborSnapshot(
       entities: queryContactNeighbors(host.raw, body, host.owner, entity, filterMask, normalFilter),
     }),
   );
-}
-
-/** Detached representative contact data. A retired native handle may have no sample. */
-export function readContactObservation(
-  world: World,
-  RAPIER: Rapier3DModule,
-  observation: PhysicsContactObservation,
-  handleA: number,
-  handleB: number,
-): PhysicsContactObservation {
-  let point: PhysicsVector | undefined;
-  let normal: PhysicsVector | undefined;
-  let geometricPoint: PhysicsVector | undefined;
-  let geometricNormal: PhysicsVector | undefined;
-  try {
-    const colliderA = world.getCollider(handleA);
-    const colliderB = world.getCollider(handleB);
-    if (colliderA?.handle === handleA && colliderB?.handle === handleB) {
-      const types = RAPIER.ShapeType;
-      const rotated: [number, number, number] = [0, 0, 0];
-      world.contactPair(colliderA, colliderB, (manifold: TempContactManifold, flipped: boolean) => {
-        const dir = flipped ? -1 : 1;
-        if (
-          manifold.numSolverContacts() === 0 &&
-          geometricPoint === undefined &&
-          manifold.numContacts() > 0
-        ) {
-          const first = flipped ? colliderB : colliderA;
-          const second = flipped ? colliderA : colliderB;
-          for (const [collider, local] of [
-            [first, manifold.localContactPoint1(0)],
-            [second, manifold.localContactPoint2(0)],
-          ] as const) {
-            if (
-              local == null ||
-              ![types.Ball, types.Cuboid, types.Capsule].includes(collider.shapeType())
-            )
-              continue;
-            const q = collider.rotation();
-            rotateVecByQuat(rotated, q.x, q.y, q.z, q.w, local.x, local.y, local.z);
-            const p = collider.translation();
-            geometricPoint = [rotated[0] + p.x, rotated[1] + p.y, rotated[2] + p.z];
-            const n = manifold.normal();
-            geometricNormal = [n.x * dir, n.y * dir, n.z * dir];
-            break;
-          }
-        }
-        if (manifold.numSolverContacts?.() > 0) {
-          const c = manifold.solverContactPoint(0);
-          const n = manifold.normal();
-          if (c != null) point = [c.x, c.y, c.z];
-          if (n != null) normal = [n.x * dir, n.y * dir, n.z * dir];
-        }
-      });
-    }
-  } catch {
-    // Contact events remain useful without optional manifold sampling.
-  }
-  if (point === undefined && geometricPoint !== undefined) {
-    point = geometricPoint;
-    normal = geometricNormal;
-  }
-  return Object.freeze({
-    ...observation,
-    ...(point === undefined ? {} : { point: Object.freeze(point) }),
-    ...(normal === undefined ? {} : { normal: Object.freeze(normal) }),
-  });
 }

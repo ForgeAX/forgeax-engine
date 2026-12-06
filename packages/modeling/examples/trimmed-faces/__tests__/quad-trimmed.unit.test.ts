@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { extrude } from '../../../src/brep/build';
 import { quadrangulate } from '../../../src/brep/quad';
-import { quadrangulateTrimmed } from '../../../src/brep/quad-trimmed';
 import type { P2 } from '../../../src/brep/vec';
 
 function ring(cx: number, cy: number, r: number, n: number): P2[] {
@@ -35,24 +34,5 @@ describe('trimmed-face Blossom-Quad', () => {
     const r = quadrangulate(holedPlate(24), { size: 4, trimmed: 'reject' });
     expect(r.ok).toBe(false);
     expect(JSON.stringify(r)).toContain('trimmed-loop');
-  });
-
-  it('fails closed on an odd total ring-vertex count', () => {
-    const ring3 = {
-      uv: [
-        [0, 0],
-        [1, 0],
-        [0, 1],
-      ] as P2[],
-      ids: [0, 1, 2],
-    };
-    const r = quadrangulateTrimmed(
-      { kind: 'plane' } as never,
-      [ring3],
-      () => [0, 0, 0],
-      () => 0,
-      { angle: Math.PI / 6, maxPoints: 4096, maxTriangles: 1500 },
-    );
-    expect(r).toEqual({ ok: false, error: { reason: 'odd-ring-count', count: 3 } });
   });
 });

@@ -111,17 +111,7 @@ export interface RenderFeatureViewContext {
 
 /** Normal frame projection consumed by feature owners at extract time. */
 export interface RenderFeatureFrameContext {
-  readonly cloudLayer?: import('../cloud/extract').ExtractedCloudLayer;
-  /** Selected sun facts from the same View owner that writes the cloud View binding. */
-  readonly cloudSun?: Pick<
-    import('../render-system-extract').DirectionalLightSnapshot,
-    'direction' | 'intensity'
-  > &
-    Partial<Pick<import('../render-system-extract').DirectionalLightSnapshot, 'color'>>;
   readonly view?: RenderFeatureViewContext;
-  /** Captured selected atmosphere parameters; excludes continuous camera/sun motion. */
-  readonly aerialPerspectiveIdentity?: string;
-  readonly waterFoamMaterials?: readonly import('../water/fluid-foam').WaterFluidFoamMaterial[];
 }
 
 /** A producer's structured report for one hidden render candidate. */

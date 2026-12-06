@@ -55,7 +55,6 @@ const packageOnlyUnitFiles = new Set([
   'packages/import/src/__tests__/meta-pack-ddc.integration.test.ts',
   'packages/pack/src/__tests__/runtime-publication.unit.test.ts',
   'packages/devkit/src/tools/__tests__/model-render-target.unit.test.ts',
-  'packages/render/src/__tests__/managed-scene-recording.integration.test.ts',
   ...[
     'manifest-reflection-sharing',
     'manifest-publication',

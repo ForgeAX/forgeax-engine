@@ -12,7 +12,16 @@ import type {
 import { freezeDiffuseGi, validateDiffuseGi } from './irradiance-field-plan';
 import { DEFAULT_LITE_REFLECTIONS } from './reflections-plan';
 import type { RayReferenceError } from './scene';
-import { SCREEN_PROBE_DEFAULTS } from './screen-probe-plan';
+
+const SCREEN_PROBE_DEFAULTS = Object.freeze({
+  downsample: 16,
+  adaptiveFraction: 0.5,
+  importance: 'brdf',
+  screenTrace: Object.freeze({ maxSteps: 50, thickness: 0.02 }),
+  filterPasses: 3,
+  shortRangeAo: 0.5,
+  maxFrames: 10,
+}) as import('../pipeline/standard-profile').StandardScreenProbes;
 
 /** Closed diffuse GI quality ladder (UE sg.GlobalIlluminationQuality 0..3). */
 export type DiffuseGiTier = 'low' | 'medium' | 'high' | 'epic';

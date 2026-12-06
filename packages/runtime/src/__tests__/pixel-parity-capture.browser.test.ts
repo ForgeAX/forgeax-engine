@@ -1,19 +1,21 @@
 import { PointLight, type StandardProfile } from '@forgeax/engine-render';
 import { expect, it, vi } from 'vitest';
 import { page } from 'vitest/browser';
-import type { RendererHostAssembly } from '../renderer-host';
+import type { KernelCompatRendererAssembly } from '../createKernelCompatRenderer';
 
 // Observe real host admission and retire the fixture's native resources.
-const hosts = vi.hoisted(() => [] as { host: RendererHostAssembly; profile: StandardProfile }[]);
+const hosts = vi.hoisted(
+  () => [] as { host: KernelCompatRendererAssembly; profile: StandardProfile }[],
+);
 const submissions = vi.hoisted(() => ({ active: 0, peak: 0 }));
-vi.mock('@forgeax/engine-runtime/internal/renderer-host', async (original) => {
-  const runtime = await original<typeof import('../renderer-host')>();
+vi.mock('@forgeax/engine-runtime', async (original) => {
+  const runtime = await original<typeof import('../index')>();
   return {
     ...runtime,
-    async constructRuntimeRendererHost(
-      ...args: Parameters<typeof runtime.constructRuntimeRendererHost>
+    async createKernelCompatRenderer(
+      ...args: Parameters<typeof runtime.createKernelCompatRenderer>
     ) {
-      const result = await runtime.constructRuntimeRendererHost(...args);
+      const result = await runtime.createKernelCompatRenderer(...args);
       if (result.ok) {
         const profile = args[1]?.standardProfile;
         if (profile === undefined) throw new Error('Standard parity profile is required');

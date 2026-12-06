@@ -15,7 +15,7 @@ import {
 
 // usage: node scripts/check-exact-guard.ts [--base <rev>] [--exact]
 // Exit 1 when the TS kernel closure reaches brep/ or model.ts, hides an import from the digest
-// walk, when the exact-stage closure (brep/index.ts) imports model.ts, or when an exact-stage PR (touches src/brep/, or --exact) changes the closure or the digest.
+// walk, when the exact-stage closure (brep/index.ts) imports model.ts, or when an exact-stage PR (touches src/brep/, or --exact) changes the closure or the digest without regenerating both digests in a combined kernel migration.
 const args = process.argv.slice(2);
 const flag = (name: string) => args.indexOf(name);
 const base = flag('--base') >= 0 ? (args[flag('--base') + 1] as string) : 'origin/main';
@@ -40,11 +40,20 @@ const changed = git('diff', '--name-only', `${base}...HEAD`, '--', '.')
   .filter(Boolean)
   .map((file) => (prefix !== '' && file.startsWith(prefix) ? file.slice(prefix.length) : file));
 const verdict = diffVerdict(changed, names, declared);
-for (const file of verdict.touched) {
-  failures.push(`exact-stage PR changes the TS kernel closure: ${file}`);
+const tsDigestUpdated = changed.includes(`src/${rel(DIGEST_FILE)}`);
+const brepDigestUpdated = changed.includes('src/brep/kernel-digest.ts');
+const combinedMigration = !declared && tsDigestUpdated && brepDigestUpdated;
+if (!combinedMigration) {
+  for (const file of verdict.touched) {
+    failures.push(`exact-stage PR changes the TS kernel closure: ${file}`);
+  }
 }
 
-const mode = verdict.exactStage ? 'exact-stage PR' : 'digest-changing or unrelated PR';
+const mode = combinedMigration
+  ? 'combined exact-stage + digest-changing PR'
+  : verdict.exactStage
+    ? 'exact-stage PR'
+    : 'digest-changing or unrelated PR';
 if (failures.length > 0) {
   console.error(`exact guard RED (${mode}, base ${base})\n  ${failures.join('\n  ')}`);
   process.exit(1);

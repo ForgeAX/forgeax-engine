@@ -3,8 +3,8 @@ import { register } from 'node:module';
 const owner = new URL('../../backend-lifetime.ts', import.meta.url);
 const sourceResolution = `
   export function resolve(specifier, context, nextResolve) {
-    if (context.parentURL === ${JSON.stringify(owner.href)} && specifier === './filesystem-path.js')
-      return nextResolve('./filesystem-path.ts', context);
+    if (context.parentURL === ${JSON.stringify(owner.href)} && (specifier === './filesystem-path.js' || specifier === './file-lock.js'))
+      return nextResolve(specifier.replace(/\\.js$/, '.ts'), context);
     return nextResolve(specifier, context);
   }
 `;

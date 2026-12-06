@@ -29,7 +29,14 @@ import type {
   MaterialTable,
   Result,
 } from '@forgeax/engine-types';
-import { AssetError, err, ImportError, materialGuidText, ok } from '@forgeax/engine-types';
+import {
+  AssetError,
+  collectWaterAssetReferences,
+  err,
+  ImportError,
+  materialGuidText,
+  ok,
+} from '@forgeax/engine-types';
 import {
   createImportProduct,
   flattenAssetArtifacts,
@@ -57,7 +64,6 @@ import type {
 } from './scriptable-pack.js';
 import { scriptablePackFingerprintAsync as digest } from './scriptable-pack-fingerprint.js';
 import {
-  collectWaterReferences,
   materialAssetOutputProducer,
   projectNativeMaterial,
 } from './scriptable-pack-output-producers.js';
@@ -286,16 +292,23 @@ export function waterPackReferenceKindFailure(
   asset: unknown,
   knownKinds: ReadonlyMap<string, string>,
 ): PackAuthoringError | undefined {
-  for (const [reference, expectedKind, field] of collectWaterReferences(asset)) {
+  for (const [reference, expectedKind, field] of collectWaterAssetReferences(asset)) {
     const normalized = reference.toLowerCase();
     const actualKind = knownKinds.get(normalized);
-    if (actualKind !== undefined && actualKind !== expectedKind)
+    const matches =
+      typeof expectedKind === 'string'
+        ? actualKind === expectedKind
+        : actualKind !== undefined && expectedKind.includes(actualKind);
+    if (actualKind !== undefined && !matches) {
+      const expectedLabel =
+        typeof expectedKind === 'string' ? expectedKind : expectedKind.join(' or ');
       return packError(
         'pack-output-reference-kind-invalid',
-        `${field} to reference a ${expectedKind} output in the available published or staged closure`,
+        `${field} to reference a ${expectedLabel} output in the available published or staged closure`,
         'repair the Water source reference kind before publishing this Pack',
-        { sourcePath, sourceKey, guid: normalized, field, expectedKind, actualKind },
+        { sourcePath, sourceKey, guid: normalized, field, expectedKind: expectedLabel, actualKind },
       );
+    }
   }
   return undefined;
 }
@@ -1530,7 +1543,7 @@ export async function buildScriptablePackWorklist(
           .map((read) => read.guid.toLowerCase()),
       );
       for (const output of product.stagedOutputs)
-        for (const [reference] of collectWaterReferences(output.asset)) {
+        for (const [reference] of collectWaterAssetReferences(output.asset)) {
           const guid = reference.toLowerCase();
           if (!knownGuid(guid) && !contentReads.has(guid)) missingReferences.add(guid);
         }

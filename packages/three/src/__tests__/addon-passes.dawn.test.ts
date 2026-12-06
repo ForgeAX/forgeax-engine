@@ -1,36 +1,23 @@
 import * as THREE from '@forgeax/engine/three';
-import { BloomPass } from '@forgeax/engine/three/addons/postprocessing/BloomPass.js';
-import { BokehPass } from '@forgeax/engine/three/addons/postprocessing/BokehPass.js';
-import { ClearPass } from '@forgeax/engine/three/addons/postprocessing/ClearPass.js';
-import { DotScreenPass } from '@forgeax/engine/three/addons/postprocessing/DotScreenPass.js';
 import { EffectComposer } from '@forgeax/engine/three/addons/postprocessing/EffectComposer.js';
-import { FilmPass } from '@forgeax/engine/three/addons/postprocessing/FilmPass.js';
-import { FXAAPass } from '@forgeax/engine/three/addons/postprocessing/FXAAPass.js';
-import { GlitchPass } from '@forgeax/engine/three/addons/postprocessing/GlitchPass.js';
-import { HalftonePass } from '@forgeax/engine/three/addons/postprocessing/HalftonePass.js';
-import { LUTPass } from '@forgeax/engine/three/addons/postprocessing/LUTPass.js';
-import { OutlinePass } from '@forgeax/engine/three/addons/postprocessing/OutlinePass.js';
+import { GTAOPass } from '@forgeax/engine/three/addons/postprocessing/GTAOPass.js';
 import { OutputPass } from '@forgeax/engine/three/addons/postprocessing/OutputPass.js';
-import type { Pass } from '@forgeax/engine/three/addons/postprocessing/Pass.js';
 import { RenderPass } from '@forgeax/engine/three/addons/postprocessing/RenderPass.js';
-import { RenderPixelatedPass } from '@forgeax/engine/three/addons/postprocessing/RenderPixelatedPass.js';
-import { SAOPass } from '@forgeax/engine/three/addons/postprocessing/SAOPass.js';
-import { SavePass } from '@forgeax/engine/three/addons/postprocessing/SavePass.js';
-import { SSAOPass } from '@forgeax/engine/three/addons/postprocessing/SSAOPass.js';
-import { SSRPass } from '@forgeax/engine/three/addons/postprocessing/SSRPass.js';
-import { TexturePass } from '@forgeax/engine/three/addons/postprocessing/TexturePass.js';
+import { ShaderPass } from '@forgeax/engine/three/addons/postprocessing/ShaderPass.js';
+import { UnrealBloomPass } from '@forgeax/engine/three/addons/postprocessing/UnrealBloomPass.js';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
 import { offscreenCanvas } from '../../../runtime/src/__tests__/hdr-evidence.fixture';
 import { shaderManifestUrl } from '../../../runtime/src/__tests__/shader-manifest-url.fixture';
 
 /**
- * r187 passes the native frame does not express run as written, each a chain
- * of render targets and GLSL programs drawn by the compatibility renderer.
- * This gate covers that they compile and run frame after frame; their pixels
- * are r187's own programs and are not compared here.
+ * Direct-Kernel EffectComposer runs built-in native post-processing passes
+ * (RenderPass + GTAOPass + UnrealBloomPass + OutputPass) and rejects legacy
+ * GLSL ShaderPass cleanly with a structured error.
  */
-it('runs r187 post-processing passes as written on dawn', { timeout: 300000 }, async () => {
+it('runs native EffectComposer passes and rejects GLSL ShaderPass on dawn', {
+  timeout: 120000,
+}, async () => {
   const surface = offscreenCanvas(64);
   const renderer = new THREE.WebGLRenderer({
     canvas: surface.canvas as unknown as OffscreenCanvas,
@@ -39,85 +26,44 @@ it('runs r187 post-processing passes as written on dawn', { timeout: 300000 }, a
     },
   });
   renderer.setSize(64, 64, false);
-  const lut = new THREE.Data3DTexture(new Uint8Array(32).fill(255), 2, 2, 2);
-  lut.needsUpdate = true;
-  const image = new THREE.DataTexture(new Uint8Array([255, 0, 0, 255]), 1, 1);
-  image.needsUpdate = true;
-  const passes: [string, (scene: THREE.Scene, camera: THREE.Camera) => Pass][] = [
-    ['FilmPass', () => new FilmPass(0.5, true)],
-    ['DotScreenPass', () => new DotScreenPass()],
-    ['GlitchPass', () => new GlitchPass()],
-    ['HalftonePass', () => new HalftonePass({})],
-    ['RenderPixelatedPass', (scene, camera) => new RenderPixelatedPass(4, scene, camera)],
-    ['TexturePass', () => new TexturePass(image)],
-    ['ClearPass', () => new ClearPass()],
-    ['SavePass', () => new SavePass()],
-    ['BloomPass', () => new BloomPass()],
-    ['LUTPass', () => new LUTPass({ lut, intensity: 1 })],
-    ['FXAAPass', () => new FXAAPass()],
-    [
-      'BokehPass',
-      (scene, camera) => new BokehPass(scene, camera, { focus: 3, aperture: 0.025, maxblur: 0.01 }),
-    ],
-    ['SSAOPass', (scene, camera) => new SSAOPass(scene, camera, 64, 64)],
-    ['SAOPass', (scene, camera) => new SAOPass(scene, camera)],
-    [
-      'SSRPass',
-      (scene, camera) =>
-        new SSRPass({
-          renderer: renderer as never,
-          scene,
-          camera,
-          width: 64,
-          height: 64,
-          selects: null,
-          groundReflector: null,
-        }),
-    ],
-    [
-      'OutlinePass',
-      (scene, camera) =>
-        new OutlinePass(new THREE.Vector2(64, 64), scene, camera, [...scene.children]),
-    ],
-  ];
-  const results: Record<string, string> = {};
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 50);
+  camera.position.z = 3;
+  const box = new THREE.Mesh(
+    new THREE.BoxGeometry(),
+    new THREE.MeshStandardMaterial({ color: 0xffffff }),
+  );
+  scene.add(box, new THREE.DirectionalLight(0xffffff, 2), new THREE.AmbientLight(0xffffff, 0.3));
+  const nativeComposer = new EffectComposer(renderer);
+  nativeComposer.addPass(new RenderPass(scene, camera));
+  nativeComposer.addPass(new GTAOPass(scene, camera, 64, 64));
+  nativeComposer.addPass(new UnrealBloomPass(new THREE.Vector2(64, 64), 0.35, 0.4, 0.8));
+  nativeComposer.addPass(new OutputPass());
+
+  const glslComposer = new EffectComposer(renderer);
+  glslComposer.addPass(new RenderPass(scene, camera));
+  glslComposer.addPass(
+    new ShaderPass({
+      uniforms: { tDiffuse: { value: null } },
+      vertexShader:
+        'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+      fragmentShader:
+        'uniform sampler2D tDiffuse; varying vec2 vUv; void main(){ gl_FragColor = texture2D(tDiffuse, vUv); }',
+    }),
+  );
+  glslComposer.addPass(new OutputPass());
   try {
-    for (const [name, make] of passes) {
-      renderer.autoClear = true;
-      const scene = new THREE.Scene();
-      const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 50);
-      camera.position.z = 3;
-      const box = new THREE.Mesh(
-        new THREE.BoxGeometry(),
-        new THREE.MeshStandardMaterial({ color: 0xffffff }),
-      );
-      scene.add(
-        box,
-        new THREE.DirectionalLight(0xffffff, 2),
-        new THREE.AmbientLight(0xffffff, 0.3),
-      );
-      const composer = new EffectComposer(renderer);
-      composer.addPass(new RenderPass(scene, camera));
-      composer.addPass(make(scene, camera));
-      composer.addPass(new OutputPass());
-      try {
-        for (let frame = 0; frame < 60; frame++) {
-          composer.render();
-          await new Promise((resolve) => setTimeout(resolve, 5));
-        }
-        results[name] = 'ran';
-      } catch (error) {
-        results[name] = String(error instanceof Error ? error.message : error).split('\n')[0] ?? '';
-      } finally {
-        composer.dispose();
-        box.geometry.dispose();
-        box.material.dispose();
-      }
+    for (let frame = 0; frame < 60; frame++) {
+      nativeComposer.render();
+      await renderer.waitForGPU();
     }
-    expect(results).toEqual(Object.fromEntries(passes.map(([name]) => [name, 'ran'])));
+    expect(renderer.inspect().receipt?.presentation).toBe('ready');
+    expect(() => glslComposer.render()).toThrow(/EffectComposer GLSL ShaderPass is not supported/);
   } finally {
-    lut.dispose();
-    image.dispose();
+    nativeComposer.dispose();
+    glslComposer.dispose();
+    box.geometry.dispose();
+    box.material.dispose();
     await renderer.dispose();
     surface.destroy();
   }

@@ -56,7 +56,6 @@ describe('Asset union covers all engine-known kinds', () => {
       | 'water-body'
       | 'water-zone'
       | 'water-wave-set'
-      | 'water-brush-recipe'
       | 'water-simulation-recipe'
     >();
   });

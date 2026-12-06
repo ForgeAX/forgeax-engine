@@ -1,23 +1,33 @@
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { collectCameraSnapshots } from './extract/cameras';
 import type { EnvironmentCameraReader } from './extract/environment-frame-gate';
-import type { GpuDrawSelection } from './gpu-driven/draw-selection';
 import { type MaterialProgramInputs, materialProgramInputs } from './material-program-inputs';
+
 import {
   captureMaterialSource,
   type MaterialSourceSnapshot,
   materialSourceMatchesCurrent,
 } from './material-source';
 import type { FrameList } from './scene/frame-list';
-import type { AcceptedMaterial, DispatchList } from './scene/material-dispatch';
 import { MaterialSourceEntries } from './scene/material-source-entries';
 import { spriteUvRegion } from './sprite-region';
+
+export type DispatchList = FrameList<DispatchEntry>;
+
+interface AcceptedMaterial {
+  readonly resource: unknown;
+  readonly snapshot: MaterialSnapshot;
+  readonly passes: readonly unknown[];
+  readonly bindings: number;
+  readonly programs?: unknown;
+}
+
 import {
   requireWaterMaterialConsumers,
   waterMaterialNeedsSourceSnapshot,
 } from './water/material-admission';
 
-export type { DispatchList } from './scene/material-dispatch';
+// DispatchList defined locally above.
 
 import {
   runtimeAssetRegistry,
@@ -27,6 +37,7 @@ import {
 import type { MaterialCookRasterContext } from '@forgeax/engine-pack/material-cook';
 import type { AssetHandle, MeshAsset, SampledTextureAsset } from '@forgeax/engine-types';
 import { compareBufferBytes } from './buffer-bytes';
+import { computeProjectionMatrix } from './camera-projection-matrix';
 import { planarCaptureDemanded, planarRoutedPasses } from './capture/planar-material';
 import { buildPlanarReflectionView } from './capture/planar-view';
 import {
@@ -47,7 +58,7 @@ import {
   runtimeMaterialShaderIdForMaterial,
 } from './material-resource';
 import type { LightTextureSource } from './prepare/extended-lighting/spot-modifiers';
-import { computeProjectionMatrix } from './record/helpers';
+import type { LightFunctionSnapshot } from './prepare/light-function-atlas/types';
 
 // @forgeax/engine-runtime - RenderSystem Extract stage (D-S2 + plan-strategy R-15
 // fallback split). Pure ECS query phase: walks Camera / DirectionalLight /
@@ -159,7 +170,6 @@ import {
   DEFAULT_SPRITE_PARAM_SCHEMA,
   DEFAULT_STANDARD_PBR_PARAM_SCHEMA,
   DEFAULT_STANDARD_SURFACE_MODULE,
-  type MaterialShaderArtifact,
   STANDARD_PIPELINE_PARAM_SCHEMA,
   standardProjectionMask,
   standardSampleReuseMask,
@@ -223,7 +233,6 @@ import {
   queryEnvironment,
   readEnvironmentPose,
 } from './extract/environment-gate';
-import type { GpuDrivenDrawSnapshot } from './extract/gpu-driven';
 import { resolveVisibility, type VisibilitySnapshot } from './extract/visibility';
 import type { RenderFeatureHiddenEntityReport } from './features/types';
 import type { InstanceCollectionId, InstanceProjectionStore } from './instances';
@@ -235,7 +244,7 @@ import type {
 import {
   isCanonicalStandardPbrMaterialShader,
   isStandardPbrSkinMaterialShader,
-} from './pbr-pipeline';
+} from './pbr-shader-ids';
 import type { PointsLinesRetainedSnapshot } from './points-lines/snapshot';
 import { type RenderResourceScope, renderAssetRevision } from './publication/resource-scope';
 import type { ReflectionProbeFact } from './reflection/projection';
@@ -294,6 +303,8 @@ export interface DirectionalLightSnapshot {
   readonly contactShadowLength: number;
   /** Apparent light-disc diameter in degrees; 0 is a point light. */
   readonly sourceAngle?: number;
+  /** Optional companion LightFunction projection attached to this light entity. */
+  readonly lightFunction?: LightFunctionSnapshot | undefined;
 }
 
 /** Resolved immutable IES asset and its composition-local GPU layer. */
@@ -311,6 +322,8 @@ interface PunctualLightBase extends IesProfileSnapshot {
   readonly color: Vec3;
   readonly intensity: number;
   readonly invRangeSquared: number;
+  /** Optional companion LightFunction projection attached to this light entity. */
+  readonly lightFunction?: LightFunctionSnapshot | undefined;
 }
 
 interface PunctualShadowCommon {
@@ -723,7 +736,6 @@ export interface RenderableSnapshot {
   /** Authored hierarchical visibility; retained hidden rows remain addressable. */
   readonly authorVisible?: boolean;
   /** Internal source-session partition. Residency never overrides authored visibility. */
-  readonly residencyGroup?: import('./gpu-driven/batch-residency').RenderResidencyGroup;
   readonly assetHandle?: number;
   readonly transform: TransformSnapshot;
   /** Producer-authored lower-detail references projected from MeshAsset. */
@@ -732,7 +744,6 @@ export interface RenderableSnapshot {
   /** Finite producer-owned local bounds retained for persistent CPU view work. */
   readonly localAabb?: Float32Array;
   /** Indexed single-submesh facts consumed by the first GPU-driven rigid lane. */
-  readonly gpuDrivenDraws?: readonly GpuDrivenDrawSnapshot[];
   /** Shared renderer resource bindings. Recording reads their accepted snapshots. */
   readonly material: MaterialResource;
   readonly materials: readonly MaterialResource[];
@@ -836,8 +847,6 @@ export interface MorphSnapshot {
   readonly weights: Float32Array;
   readonly targetCount: number;
 }
-
-export type { GpuDrivenDrawSnapshot } from './extract/gpu-driven';
 
 interface InstancesSnapshotBase {
   /** Packed column-major mat4 transforms (16 f32 per instance). */
@@ -1128,20 +1137,6 @@ export function materialSnapshotContext(
   return context.cache;
 }
 
-export function gpuDrivenMaterialResourceClass(material: MaterialSnapshot): string {
-  const textures = [...(material.textureHandles?.entries() ?? [])]
-    .map(([name, handle]) => [name, Number(handle)] as const)
-    .sort(([left], [right]) => left.localeCompare(right));
-  const samplers = [...(material.samplerHandles?.entries() ?? [])]
-    .map(([name, handle]) => [name, Number(handle)] as const)
-    .sort(([left], [right]) => left.localeCompare(right));
-  return JSON.stringify({
-    textures,
-    samplers,
-    video: [...(material.videoTextureFields?.keys() ?? [])].sort(),
-  });
-}
-
 // === DispatchEntry — M3 / w26 single dispatch list (feat-20260526-material-asset-multipass-renderstate) ===
 //
 // Plan-strategy D-3: single dispatch list sorted by queue value,
@@ -1257,59 +1252,6 @@ export function appendMaterialDispatchEntries(
   }
 }
 
-/**
- * Row access for an uncompacted GPU-lane frame. Every row outside
- * `residual(selection)` is drawn by `selection`, so frame consumers visit
- * residual rows and changes, never the whole frame.
- */
-export interface GpuOwnedFrame {
-  /** Draw rows keeping a CPU-recorded draw under `selection`, in slot order. */
-  residual(selection: GpuDrawSelection): FrameList<RenderableSnapshot>;
-  /** Slot set of the same residual rows, retained from topology and selection diffs. */
-  residualSet(selection: GpuDrawSelection): import('./scene/frame-set').FrameSet;
-  /** Scene rows of the same residual set; readers of Scene facts never resolve frame rows. */
-  residualSlots(
-    selection: GpuDrawSelection,
-  ): FrameList<import('./scene/render-scene-types').RenderSceneSlot>;
-  /** CPU Skin rows of this frame's selection, derived from fixed sparse and residual membership. */
-  residualSkin?(): Iterable<RenderableSnapshot>;
-  /** Whether the frame's material query gives a row a display (non-ShadowCaster) Pass. */
-  displays(row: RenderableSnapshot): boolean;
-  /** One frame row by source identity, without enumerating the frame. */
-  row(entity: number): RenderableSnapshot | undefined;
-  /** The slot roster the frame covers. */
-  readonly slots: import('./scene/scene-slots').SceneSlotFrame;
-  /** The committed raster selection the cull tested residual rows under. */
-  readonly selection: GpuDrawSelection;
-}
-
-/**
- * Fixed evidence of one frame's camera admission. Between two frames of the
- * same cull, `cameraVisible` can answer differently only for slots in either
- * `hidden` diff or `residual` diff, and, when `frusta` differ, for slots
- * outside `residual`, whose rows are tested on demand.
- */
-export interface ResidualCameraAdmission {
-  /** Residual slots the camera rejects. */
-  readonly hidden: import('./scene/frame-set').FrameSet;
-  /** Slots the residual cull tests. */
-  readonly residual: import('./scene/frame-set').FrameSet;
-  /** Equal identities carry equal camera frusta. */
-  readonly frusta: object;
-}
-
-/** A CPU camera has already tested every ordinary Scene slot against the current views. */
-export type CameraAdmission =
-  | ResidualCameraAdmission
-  | {
-      readonly sceneOwner: object;
-      readonly residency:
-        | import('./gpu-driven/batch-residency').RenderResidencySelection
-        | undefined;
-      readonly hidden: import('./scene/frame-set').FrameSet;
-      readonly residual?: undefined;
-    };
-
 export interface WaterMeshSourceState {
   readonly system: object | undefined;
   readonly inputKey: string;
@@ -1350,6 +1292,10 @@ export interface ExtractedFrame {
   /** Reflection probe facts projected from the same World extraction. */
   readonly reflectionProbes?: readonly ReflectionProbeFact[];
   readonly lights: LightRoster;
+  /** World-level Light Function Atlas runtime settings read at the frame boundary. */
+  readonly lightFunctionAtlasSettings?:
+    | import('./components/light-function').LightFunctionAtlasSettingsData
+    | undefined;
   /** Resource-owner environment facts selected once at the extract boundary. */
   readonly environment: EnvironmentFrame | undefined;
   /** False when the resource-owner world failed environment/fog selection. */
@@ -1385,9 +1331,7 @@ export interface ExtractedFrame {
   /** Current camera-frustum rejects kept in persistent GPU admission. */
   readonly cameraVisible?: ((source: RenderableSnapshot) => boolean) | undefined;
   /** Fixed evidence of `cameraVisible`: what may answer differently since another frame. */
-  readonly cameraAdmission?: CameraAdmission | undefined;
   /** Present when an uncompacted GPU-lane frame leaves GPU-owned rows unenumerated. */
-  readonly gpuOwned?: GpuOwnedFrame;
   /** Candidate entities rejected by author visibility before resource parsing. */
   readonly visibilityStats: { readonly explicitlyHidden: number };
   /** Detached material-source probe accounting for this extraction. */
@@ -2699,6 +2643,13 @@ export interface DirectionalCsmResult {
 /** Pages per directional cascade edge; a cascade center snaps to whole pages. */
 const DIRECTIONAL_SHADOW_PAGES = 16;
 
+/** Exact integer texel stride per page so every page jump stays texel-aligned. */
+function directionalShadowPageTexels(mapSize: number): number {
+  return mapSize >= DIRECTIONAL_SHADOW_PAGES
+    ? Math.floor(mapSize / DIRECTIONAL_SHADOW_PAGES)
+    : mapSize / DIRECTIONAL_SHADOW_PAGES;
+}
+
 /** Five matrices and eleven vectors share one private, invocation-owned backing. */
 function createCsmScratch() {
   const buffer = new ArrayBuffer((5 * 16 + 11 * 3) * Float32Array.BYTES_PER_ELEMENT);
@@ -2954,7 +2905,7 @@ function computeDirectionalCsmWithScratch(
     scratch.slice,
     scratch.sphere,
   ).radius;
-  const pageTexels = config.mapSize / DIRECTIONAL_SHADOW_PAGES;
+  const pageTexels = directionalShadowPageTexels(config.mapSize);
   const usableTexels = config.mapSize - 2 * pageTexels;
   const center = scratch.center;
   const orthoProj = scratch.ortho;
@@ -3065,19 +3016,6 @@ export interface PreparedExtractContext {
     readonly mesh: MeshAsset;
   };
   readonly visibility: VisibilitySnapshot;
-  /** Producer-owned artifact lookup; extraction only, never record-time asset reads. */
-  readonly getMaterialShaderArtifact:
-    | ((
-        materialShaderId: string,
-        request?: {
-          readonly vertexColorAvailable?: boolean;
-          readonly deformation?: 'rigid' | 'skin';
-          readonly variantSet?: string;
-          readonly pass?: 'forward' | 'shadow' | 'depth';
-          readonly address?: 'direct' | 'scene-index';
-        },
-      ) => MaterialShaderArtifact | undefined)
-    | undefined;
   /** Renderer-private projection of World-authored instance matrices. */
   readonly instanceCollections: InstanceProjectionStore | undefined;
   /** Retains this World's environment entries until one of their inputs changes. */
@@ -3373,7 +3311,6 @@ export function prepareExtractContext(
     retainHidden: options.retainHidden ?? false,
     ...(options.preparationMesh === undefined ? {} : { preparationMesh: options.preparationMesh }),
     visibility: renderables === 'none' ? ALL_VISIBLE : resolveVisibility(world),
-    getMaterialShaderArtifact: options.getMaterialShaderArtifact,
     instanceCollections: options.instanceCollections,
     ...(options.environmentGate === undefined ? {} : { environmentGate: options.environmentGate }),
     ...(options.environmentLightingOnly ? { environmentLightingOnly: true } : {}),
@@ -3488,6 +3425,19 @@ function resolveVolumeDensity(
     return null;
   }
   const densityAsset = resolved.value;
+  if (densityAsset.shape.viewDimension === 'cube') {
+    worldInternal._routeError(
+      new RhiError({
+        code: 'asset-not-registered',
+        expected:
+          "VolumetricFog.density resolves to a 2D, 2D-array, or 3D TextureAsset, or sampling is 'uniform'",
+        hint: "assign a '2d', '2d-array', or '3d' texture to VolumetricFog.density rather than a cubemap",
+        detail: { assetHandle: Number(densityHandle) },
+      }),
+      { severity: Severity.Error, systemName: 'RenderSystem.extract (volumetric-density)' },
+    );
+    return null;
+  }
   const guid = assets?.guidOf(densityHandle) ?? `handle:${Number(densityHandle)}`;
   const revision = densityAsset.kind === 'gpu-texture' ? records.version(densityHandle) : undefined;
   const generation = revision?.ok ? revision.value : 1;
@@ -3501,13 +3451,15 @@ function resolveVolumeDensity(
             viewDimension: '3d',
             extent: { width: extent.width, height: extent.height, depth: extent.depth },
           }
-        : {
-            viewDimension,
-            extent:
-              viewDimension === '2d-array'
-                ? { width: extent.width, height: extent.height, layers: extent.layers }
-                : { width: extent.width, height: extent.height },
-          },
+        : viewDimension === '2d-array'
+          ? {
+              viewDimension: '2d-array',
+              extent: { width: extent.width, height: extent.height, layers: extent.layers },
+            }
+          : {
+              viewDimension: '2d',
+              extent: { width: extent.width, height: extent.height },
+            },
     format: densityAsset.format,
     colorSpace: densityAsset.colorSpace,
   };

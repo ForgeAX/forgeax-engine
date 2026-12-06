@@ -1,0 +1,56 @@
+{
+  "name": "@forgeax/app-light-function",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.15.0",
+  "description": "Nighttime Light Function Courtyard showcase built with ForgeaX Engine.",
+  "license": "Apache-2.0",
+  "scripts": {
+    "check": "forgeax project check",
+    "typecheck": "tsc --noEmit",
+    "build": "FORGEAX_EXECUTION_WORKERS='{\"engine\":false,\"render\":false,\"kernels\":false}' forgeax project build",
+    "dev": "FORGEAX_EXECUTION_WORKERS='{\"engine\":false,\"render\":false,\"kernels\":false}' forgeax dev start",
+    "dev:timing": "FORGEAX_EXECUTION_WORKERS='{\"engine\":false,\"render\":false,\"kernels\":false}' FORGEAX_GPU_PASS_TIMING=1 forgeax dev start",
+    "preview": "forgeax project preview",
+    "play": "FORGEAX_EXECUTION_WORKERS='{\"engine\":false,\"render\":false,\"kernels\":false}' forgeax project play scripts/smoke-browser.mjs --require-ui",
+    "smoke:browser": "FORGEAX_EXECUTION_WORKERS='{\"engine\":false,\"render\":false,\"kernels\":false}' forgeax project play scripts/smoke-browser.mjs --release --require-ui --viewports 1280x720 --backend auto --headless true --json",
+    "package": "FORGEAX_EXECUTION_WORKERS='{\"engine\":false,\"render\":false,\"kernels\":false}' forgeax project package --format web-zip"
+  },
+  "forgeax": {
+    "assetRoots": ["../../forgeax-engine-assets/demo-assets/light-function"],
+    "pointShadows": true,
+    "startupTimeoutMs": 120000,
+    "frameTimeoutMs": 45000,
+    "metrics": {
+      "bundle-size": {
+        "enabled": false,
+        "reason": "The release packages cooked assets and multiple generated chunks without one bundle-size entry."
+      },
+      "fps": {
+        "enabled": false,
+        "reason": "The completed-frame playthrough checks Light Function Atlas behavior without a fixed frame-rate baseline."
+      },
+      "bench": {
+        "enabled": false,
+        "reason": "Light Function rendering performance benchmarks belong to the Engine renderer."
+      },
+      "gate": {
+        "enabled": true,
+        "command": "pnpm --filter @forgeax/app-light-function typecheck"
+      },
+      "spike-report": {
+        "enabled": false,
+        "reason": "This workspace ships a deployable authoring showcase rather than a spike report."
+      }
+    }
+  },
+  "dependencies": {
+    "@forgeax/engine": "workspace:*",
+    "@forgeax-assets/light-function": "file:../../forgeax-engine-assets/demo-assets/light-function"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.40",
+    "typescript": "6.0.3"
+  }
+}

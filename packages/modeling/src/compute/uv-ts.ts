@@ -8,16 +8,14 @@ import {
 import { fullOpErrorToModelingError } from '../bevel';
 import { type ModelingError, modelingError } from '../errors';
 import { encodeDenseSnapshotWithMaps } from '../fxem';
-import { triangulateLoop } from '../geom';
 import { type CornerChannelName, type EditMesh, NONE } from '../mesh';
 import { kernelErrorToModelingError } from '../mesh-store-rust';
-import { UnionFind } from '../mesh-topology';
-import {
-  type BackendOutput,
-  type ComputeJobRequest,
-  type UvIslandMetrics,
-  type UvPackJobParams,
-  type UvPlacement,
+import type {
+  BackendOutput,
+  ComputeJobRequest,
+  UvIslandMetrics,
+  UvPackJobParams,
+  UvPlacement,
   WorkMeter,
 } from './job';
 import { MAX_PART_RATIO, validParts } from './uv-parts';
@@ -50,179 +48,6 @@ export function decodeCornerUvs(mesh: EditMesh, bytes: Uint8Array): Map<number, 
     }
   }
   return out;
-}
-
-/** One island: faces, their corner elements and the canonical triangles over elements. */
-export interface Island {
-  readonly faces: number[];
-  /** Mesh vertex per local element. */
-  readonly vertexOf: number[];
-  /** Local element per half-edge of the island's faces. */
-  readonly element: Map<number, number>;
-  /** Element triples, three per triangle. */
-  readonly triangles: number[];
-  /** Halves whose edge bounds the island (seam, island change or mesh boundary). */
-  readonly boundary: number[];
-}
-
-/** Islands of a complete UV channel: faces joined where both corner values match bit for bit. */
-export function channelIslands(
-  mesh: EditMesh,
-  channel: CornerChannelName,
-  work = new WorkMeter(Infinity),
-): Result<{ islands: Island[]; faceIsland: Int32Array }, ModelingError> {
-  const value = (h: number) => mesh.corner(channel, h);
-  const faces = mesh.faces();
-  for (const f of faces) {
-    for (const h of mesh.faceHalves(f)) {
-      if (value(h) === undefined) {
-        return err(
-          modelingError(
-            'model-precondition',
-            `every face has ${channel}`,
-            { face: f, channel },
-            'unwrap (m.uv.unwrap) or project (m.uv.project) the faces first',
-          ),
-        );
-      }
-    }
-  }
-  const same = (a: number, b: number) => {
-    const x = value(a) as Float32Array;
-    const y = value(b) as Float32Array;
-    return x[0] === y[0] && x[1] === y[1];
-  };
-  const joined = (h: number) =>
-    same(h, mesh.hNext[h ^ 1] as number) && same(mesh.hNext[h] as number, h ^ 1);
-
-  const faceLocal = new Map<number, number>();
-  const halfLocal = new Map<number, number>();
-  for (const f of faces) {
-    faceLocal.set(f, faceLocal.size);
-    for (const h of mesh.faceHalves(f)) halfLocal.set(h, halfLocal.size);
-  }
-  if (!work.spend(halfLocal.size)) return err(work.failure as ModelingError);
-  const faceSets = new UnionFind(faceLocal.size);
-  const corners = new UnionFind(halfLocal.size);
-  for (const f of faces) {
-    for (const h of mesh.faceHalves(f)) {
-      const t = h ^ 1;
-      const g = faceLocal.get(mesh.hFace[t] as number);
-      if (g === undefined || !joined(h)) continue;
-      faceSets.union(faceLocal.get(f) as number, g);
-      corners.union(halfLocal.get(h) as number, halfLocal.get(mesh.hNext[t] as number) as number);
-      corners.union(halfLocal.get(mesh.hNext[h] as number) as number, halfLocal.get(t) as number);
-    }
-  }
-  const index = new Map<number, number>();
-  const faceIsland = new Int32Array(mesh.faceHighWater).fill(NONE);
-  const islands: Island[] = [];
-  const locals: Map<number, number>[] = [];
-  for (const f of faces) {
-    const root = faceSets.find(faceLocal.get(f) as number);
-    let i = index.get(root);
-    if (i === undefined) {
-      i = islands.length;
-      index.set(root, i);
-      islands.push({ faces: [], vertexOf: [], element: new Map(), triangles: [], boundary: [] });
-      locals.push(new Map());
-    }
-    faceIsland[f] = i;
-    const island = islands[i] as Island;
-    const local = locals[i] as Map<number, number>;
-    island.faces.push(f);
-    const halves = mesh.faceHalves(f);
-    for (const h of halves) {
-      const croot = corners.find(halfLocal.get(h) as number);
-      let k = local.get(croot);
-      if (k === undefined) {
-        k = island.vertexOf.length;
-        local.set(croot, k);
-        island.vertexOf.push(mesh.hVert[h] as number);
-      }
-      island.element.set(h, k);
-    }
-    const indices = triangulateLoop(halves.map((h) => mesh.position(mesh.hVert[h] as number)));
-    if (indices === undefined) {
-      return err(
-        modelingError(
-          'model-degenerate',
-          'every face triangulates in its best-fit plane',
-          { face: f },
-          'the face overlaps itself; split or repair it before unwrapping',
-        ),
-      );
-    }
-    for (const k of indices)
-      island.triangles.push(island.element.get(halves[k] as number) as number);
-  }
-  for (const island of islands) {
-    for (const f of island.faces) {
-      for (const h of mesh.faceHalves(f)) {
-        const g = mesh.hFace[h ^ 1] as number;
-        if (g === NONE || !joined(h) || faceIsland[g] !== faceIsland[f]) island.boundary.push(h);
-      }
-    }
-  }
-  return ok({ islands, faceIsland });
-}
-
-function hull(points: readonly Uv[]): Uv[] {
-  const sorted = [...points].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-  if (sorted.length < 3) return sorted;
-  const turn = (o: Uv, a: Uv, b: Uv) =>
-    (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
-  const lower: Uv[] = [];
-  for (const p of sorted) {
-    while (
-      lower.length >= 2 &&
-      turn(lower[lower.length - 2] as Uv, lower[lower.length - 1] as Uv, p) <= 0
-    )
-      lower.pop();
-    lower.push(p);
-  }
-  const upper: Uv[] = [];
-  for (let i = sorted.length - 1; i >= 0; i--) {
-    const p = sorted[i] as Uv;
-    while (
-      upper.length >= 2 &&
-      turn(upper[upper.length - 2] as Uv, upper[upper.length - 1] as Uv, p) <= 0
-    )
-      upper.pop();
-    upper.push(p);
-  }
-  return [...lower.slice(0, -1), ...upper.slice(0, -1)];
-}
-
-/** Orientation of the minimal-area bounding rectangle, wider than tall; unit direction mapped onto +u. */
-export function orientation(points: readonly Uv[]): Uv {
-  const h = hull(points);
-  let best: Uv = [1, 0];
-  let bestArea = Infinity;
-  let bestWide = true;
-  for (let i = 0; i < h.length; i++) {
-    const a = h[i] as Uv;
-    const b = h[(i + 1) % h.length] as Uv;
-    const len = Math.sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]));
-    if (!(len > 0)) continue;
-    const d: Uv = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
-    let [x0, x1, y0, y1] = [Infinity, -Infinity, Infinity, -Infinity];
-    for (const p of h) {
-      const x = p[0] * d[0] + p[1] * d[1];
-      const y = d[0] * p[1] - d[1] * p[0];
-      x0 = Math.min(x0, x);
-      x1 = Math.max(x1, x);
-      y0 = Math.min(y0, y);
-      y1 = Math.max(y1, y);
-    }
-    const area = (x1 - x0) * (y1 - y0);
-    if (area < bestArea * (1 - 1e-9)) {
-      bestArea = area;
-      best = d;
-      bestWide = x1 - x0 >= y1 - y0;
-    }
-  }
-  return bestWide ? best : [-best[1], best[0]];
 }
 
 /** Distortion facts of a whole UV channel (islands from equal corner values). */

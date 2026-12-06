@@ -13,12 +13,14 @@ default = ["wasm"]
 wasm = ["dep:wasm-bindgen", "dep:serde-wasm-bindgen"]
 multithreading = ["anyrender_vello_cpu/multithreading"]
 gpu-wgpu = ["vello_gpu/wgpu", "vello_gpu/text", "vello_gpu/std"]
+scrollbars = ["blitz-paint/scrollbars"]
 
 [dependencies]
 blitz-dom = { path = "../../third_party/blitz/packages/blitz-dom", default-features = false, features = ["woff", "raster", "svg"] }
 blitz-html = { path = "../../third_party/blitz/packages/blitz-html", default-features = false }
 blitz-paint = { path = "../../third_party/blitz/packages/blitz-paint", default-features = false, features = ["svg"] }
 blitz-traits = { path = "../../third_party/blitz/packages/blitz-traits", default-features = false }
+cursor-icon = "1"
 anyrender = "=0.14.0"
 vello_gpu = { path = "vendor/vello_gpu", version = "=0.3.0", default-features = false, features = ["portable"] }
 vello_common = { version = "=0.3.0", default-features = false, features = ["std"] }
@@ -30,6 +32,9 @@ serde-wasm-bindgen = { version = "0.6", optional = true }
 anyrender_vello_cpu = { version = "=0.18.0", default-features = false, features = ["filters"] }
 wasm-bindgen = { version = "=0.2.129", optional = true }
 data-url = "=0.3.2"
+
+[target.'cfg(any(target_vendor = "apple", target_os = "android"))'.dependencies]
+blitz-dom = { path = "../../third_party/blitz/packages/blitz-dom", default-features = false, features = ["system-fonts"] }
 
 [profile.release]
 opt-level = "s"

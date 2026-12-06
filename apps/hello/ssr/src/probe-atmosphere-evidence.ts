@@ -62,7 +62,7 @@ export async function verifyProbeAtmosphere(
       const reflectionMrt = (inspection.reflectionProbes.reflectionFallbacks?.length ?? 0) > 0;
       if (!reflectionMrt && (!gpu.submitted || gpu.indirectDrawCount === 0 || gpu.cpuFallbackDrawItems !== 0))
         throw new Error(`Atmosphere/AO lost GPU-driven lighting outside reflection MRT: ${JSON.stringify(gpu)}`);
-      if (reflectionMrt && inspection.standardLighting?.producer !== 'gpu')
+      if (reflectionMrt && inspection.standardLighting?.producer !== 'gpu-compute')
         throw new Error('Reflection MRT lost GPU cluster lighting');
       const work = inspection.perFramePassNames.filter(name => /^reflection-probe\.\d+\.(capture|pmrem)\./.test(name)).length;
       // The atlas copy is part of this filter step, never a second scheduled probe.

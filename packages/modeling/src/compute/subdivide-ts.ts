@@ -1,9 +1,8 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { rustExtSubdivideReport } from '@forgeax/modeling-kernel';
+import { rustFxemSubdivideJob } from '@forgeax/modeling-kernel';
+import { fullOpErrorToModelingError } from '../bevel';
 import type { ModelingError } from '../errors';
-import { decodeSnapshot, encodeSnapshotWithMaps } from '../fxem';
-import { NONE } from '../mesh';
-import { kernelErrorToModelingError, syncRustToTs, syncTsToRust } from '../mesh-store-rust';
+import { kernelErrorToModelingError } from '../mesh-store-rust';
 import { TS_BACKEND_IDENTITY } from './boolean-ts';
 import type {
   BackendOutput,
@@ -36,59 +35,37 @@ function runSubdivide(
   request: ComputeJobRequest<'subdivide'>,
   work: WorkMeter,
 ): Result<BackendOutput<'subdivide'>, ModelingError> {
+  if (!work.spend(0)) return err(work.failure as ModelingError);
   const params: SubdivideJobParams = request.params;
-  const decoded = decodeSnapshot(request.inputs[0] as Uint8Array);
-  if (!decoded.ok) return decoded;
-  const mesh = decoded.value;
-  const inputFaces = mesh.faces();
-  const selectedIds =
-    params.faces === 'all' ? inputFaces : params.faces.map((i) => inputFaces[i] as number);
-  let corners = 0;
-  for (const f of selectedIds) corners += mesh.fLen[f] as number;
-  const untouched = inputFaces.length - selectedIds.length;
-  const estimate = subdividedFaceCount(corners, untouched, params.levels, Infinity);
-  if (!work.spend(estimate * 4)) return err(work.failure as ModelingError);
-  const synced = syncTsToRust(mesh);
-  if (!synced.ok) return synced;
-  const store = synced.value;
-  try {
-    const res = rustExtSubdivideReport(store.rustMesh, selectedIds, {
-      levels: params.levels,
-      scheme: params.scheme,
-      boundary: params.boundary,
-      ...(params.creaseSharpness === undefined ? {} : { creaseSharpness: params.creaseSharpness }),
-      originCapacity: Math.min(0x0100_0000, estimate),
-    });
-    if (!res.ok) return err(kernelErrorToModelingError(res.error));
-    syncRustToTs(store, mesh);
-    const { bytes, faceMap } = encodeSnapshotWithMaps(mesh);
-    const outFaces = mesh.faces();
-    const face = new Int32Array(mesh.faceCount).fill(NONE);
-    const origin = res.value.origin;
-    if (origin !== undefined) {
-      for (let i = 0; i < outFaces.length; i++) {
-        const f = outFaces[i] as number;
-        face[faceMap[f] as number] = origin[i] ?? NONE;
-      }
+  const remaining = Math.max(0, work.budget - work.units);
+  const res = rustFxemSubdivideJob(request.inputs[0] as Uint8Array, {
+    ...(params.faces === 'all' ? {} : { faces: params.faces }),
+    levels: params.levels,
+    scheme: params.scheme === 'simple' ? 'simple' : 'catmull-clark',
+    boundary: params.boundary === 'edgeAndCorner' ? 'edge-and-corner' : 'edge-only',
+    ...(params.creaseSharpness === undefined ? {} : { creaseSharpness: params.creaseSharpness }),
+    workBudget: remaining,
+  });
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
+  if (!res.value.ok) {
+    if (res.value.error.code === 'model-work-budget') {
+      work.spend(Math.max(1, work.budget - work.units + 1));
+      if (work.failure !== undefined) return err(work.failure);
     }
-    return ok({
-      status: 'ok',
-      outputs: [bytes],
-      provenance: [{ face }],
-      metrics: {
-        inputFaces: inputFaces.length,
-        refinedFaces: selectedIds.length,
-        outputFaces: mesh.faceCount,
-        outputVertices: mesh.vertexCount,
-      },
-      locations: [],
-    });
-  } finally {
-    store.dispose();
+    return err(fullOpErrorToModelingError(res.value.error));
   }
+  const rep = res.value.value;
+  if (!work.spend(rep.workSpent)) return err(work.failure as ModelingError);
+  return ok({
+    status: rep.status,
+    outputs: [rep.output],
+    provenance: [{ face: rep.faceProvenance }],
+    metrics: rep.metrics,
+    locations: [],
+  });
 }
 
-/** Built-in `subdivide` compute backend backed by the Rust modeling kernel. */
+/** Built-in `subdivide` compute backend backed directly by the Rust FXEM kernel. */
 export const tsSubdivideBackend: ComputeBackend = {
   name: 'ts',
   identity: TS_BACKEND_IDENTITY,

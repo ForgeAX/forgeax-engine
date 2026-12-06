@@ -10,16 +10,13 @@ import {
   MeshRenderer,
 } from '@forgeax/engine-render';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { testAssets } from './helpers/runtime-assets';
-import { shaderManifestUrl } from './shader-manifest-url.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
 const SIZE = 64;
-const manifestUrl = shaderManifestUrl(await buildEngineShaderTemplateManifest());
 
 /**
  * A closed box cut by a camera plane: without caps the cut shows the hollow
@@ -50,9 +47,7 @@ it('caps clipped closed Standard meshes in forward and deferred, direct and GPU-
       getCurrentTexture: () => target,
     }),
   };
-  const host = renderValue(
-    await constructRuntimeRendererHost(canvas, {}, { shaderManifestUrl: manifestUrl }),
-  );
+  const host = renderValue(await createKernelCompatRenderer(canvas));
   const { renderer } = host;
   const errors: unknown[] = [];
   const unsubscribe = renderer.subscribe((event) => {

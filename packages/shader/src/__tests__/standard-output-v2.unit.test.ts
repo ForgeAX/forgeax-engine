@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import { compileShader } from '../../../shader-compiler/src/compile';
-import { STANDARD_OUTPUT_V2_PARAMS_LAYOUT } from '../standard-output';
 import { TONEMAP_PARAMS_LAYOUT } from '../tonemap';
+import { STANDARD_OUTPUT_V2_PARAMS_LAYOUT } from './standard-output-layout.fixture';
 
 const source = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
 const imports = {

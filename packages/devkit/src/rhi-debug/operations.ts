@@ -81,14 +81,6 @@ export interface CapturedRhiTape extends ArtifactRef {
   readonly bytes: Uint8Array;
 }
 
-export interface RhiCaptureFrameValue {
-  readonly kind: typeof RHI_TAPE_ARTIFACT_KIND;
-  readonly digest: string;
-  readonly bytes: Uint8Array;
-  readonly source?: string;
-  readonly path?: string;
-}
-
 export interface RhiCaptureInput {
   readonly signal?: AbortSignal;
 }
@@ -247,32 +239,6 @@ export interface RhiDebugOperationContext extends RhiTimingHostHooks {
   readonly createReplayBackend?: (tape: V7Tape) => Promise<CommandResult<ReplayBackendLease>>;
   /** Writes `rhi.read` PNG previews; hosts without a filesystem omit it. */
   readonly writeFile?: (path: string, bytes: Uint8Array) => Promise<CommandResult<string>>;
-}
-
-export interface RhiDebugOperationHost extends Omit<RhiDebugOperationContext, 'captureFrame'> {
-  readonly captureFrame: (
-    input?: RhiCaptureInput,
-  ) => Promise<Result<RhiCaptureFrameValue, RhiDebugError>>;
-}
-
-export function createRhiDebugOperationContext(
-  host: RhiDebugOperationHost,
-): RhiDebugOperationContext {
-  return {
-    ...host,
-    async captureFrame(input) {
-      const captured = await host.captureFrame(input);
-      if (!captured.ok) return captured;
-      const { digest, source, path, bytes } = captured.value;
-      return ok({
-        kind: RHI_TAPE_ARTIFACT_KIND,
-        digest,
-        source: source ?? 'rhi.capture',
-        ...(path === undefined ? {} : { path }),
-        bytes,
-      });
-    },
-  };
 }
 
 export interface RhiDebugOperationDescriptor {
@@ -503,36 +469,6 @@ export const RHI_DEBUG_OPERATION_MANIFEST: RhiDebugOperationManifest = {
 
 export function discoverRhiDebugOperations(): readonly RhiDebugOperationDescriptor[] {
   return RHI_DEBUG_OPERATION_MANIFEST.operations;
-}
-
-export function renderRhiDebugHelp(): string {
-  return [
-    'forgeax rhi <capture|summary|inspect|read|timing>',
-    ...discoverRhiDebugOperations().map((operation) => `  ${operation.name}: ${operation.summary}`),
-    'Usage:',
-    '  forgeax rhi summary --artifact PATH --passes --json   (one row per pass: label, targets, work and pipeline counts; no replay)',
-    '  forgeax rhi summary --artifact PATH --label "planar|reflection" --json   (passes and resources whose label matches)',
-    '  forgeax rhi summary --artifact PATH --json   (work list)',
-    `  forgeax rhi inspect --artifact PATH --work-index N --fields '["pipeline","bindings","outputs"]' --json`,
-    `  forgeax rhi read --artifact PATH --reads '[{"binding":{"group":0,"binding":2},"workIndex":N,"image":{"format":"rgba16float","width":W,"height":H,"tile":{"tileWidth":8,"tileHeight":8,"index":0},"png":"probe.png"}}]' --json`,
-    `  forgeax rhi read --artifact PATH --reads '[{"output":"depth","workIndex":N,"image":{"depth":{"near":0.1,"far":100,"reverseZ":true},"range":"auto","png":"shadow.png"}}]' --json`,
-    `  forgeax rhi read --artifact PATH --reads '[{"binding":{"group":0,"binding":3},"workIndex":N,"records":{"layout":{"stride":16,"fields":[{"name":"radiance","offset":0,"type":"f32","components":4}]},"first":0,"count":64}}]' --json`,
-    '  forgeax rhi timing PATH   (table: frame union p50 with 95% interval, drift, top passes, preflight; --json for the full result)',
-    '  forgeax rhi timing PATH --ci-ms 0.1 --max-repeat 200   (extend repeat until the union p50 interval is at most 0.1 ms)',
-    '  forgeax rhi timing CANDIDATE --compare BASELINE   (both tapes interleaved in ABBA chunks; candidate minus baseline with a bootstrap verdict)',
-    '  forgeax rhi timing PATH --restore reload --pipeline-depth 0   (old per-replay re-upload; clocks drift, compare only within a run)',
-    "  forgeax rhi timing --artifact PATH --skip 'shadow' --json   (base and ablated replays interleave; delta is a cost estimate, the ablated image is wrong)",
-    "  forgeax rhi timing --artifact PATH --skip-passes '[3]' --skip-works '[120,121]' --isolate --json   (isolate: submit+wait per pass, sum >= real frame)",
-    'Records decode rows [first, first+count) of stride bytes inside the selected buffer window (binding range or subresource {offset,size}); a mappable staging buffer returns readback-unsupported, so read the buffer it was copied from.',
-    'summary, and inspect with fields pipeline/bindings only, read the tape and need no replay; pixels, outputs, read and timing replay on the optional upstream Dawn Node WebGPU provider.',
-    'Replay uses Dawn; a tape that builds acceleration structures needs FORGEAX_WEBGPU_NODE=wgpu-native from a contributor checkout with @forgeax/engine-rhi-wgpu-native built (otherwise replay-backend-unavailable).',
-    'Read requests: one of resourceId, binding or output (binding/output need workIndex); records {layout,first,count}; image {format,width,height,offset,bytesPerRow,tile,depth,exposure,range,tonemap,png}.',
-    'Optional --digest verifies the file against an expected sha256 digest.',
-    'Inspect fields: pipeline, bindings, pixels, outputs. Use summary.works[].workIndex.',
-    'Outputs name what a work wrote: colorN, depth, @group(G)@binding(B) (writable storage); pixels fall back to depth or a storage texture.',
-    'ArtifactRef schema:',
-    JSON.stringify(RHI_DEBUG_OPERATION_MANIFEST.artifactRefSchema),
-  ].join('\n');
 }
 
 const RHI_ERROR_RECOVERY: Record<string, (d: Record<string, unknown> | undefined) => string> = {

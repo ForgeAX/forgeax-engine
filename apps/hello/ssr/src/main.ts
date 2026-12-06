@@ -763,8 +763,7 @@ async function bootstrap(canvas: HTMLCanvasElement): Promise<void> {
     : undefined;
   const created = await createApp(
     canvas,
-    {
-      ssrIdentity,
+    { ssrIdentity,
       ...(new URLSearchParams(location.search).has('timings') ? { gpuPassTiming: {} } : {}),
       captureReflectionFallbackReadback: reflectionEvidence && import.meta.env.VITE_REFLECTION_PROBE_EVIDENCE === '1',
       ...(reflectionEvidence

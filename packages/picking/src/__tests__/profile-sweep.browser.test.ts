@@ -5,7 +5,7 @@ import { MorphWeights, propagateTransforms, Transform } from '@forgeax/engine-sc
 import { expect, it } from 'vitest';
 import { commands, page } from 'vitest/browser';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
-import { constructRuntimeRendererHost } from '../../../runtime/src/renderer-host';
+import { createKernelCompatRenderer } from '../../../runtime/src/createKernelCompatRenderer';
 import { morphScene } from './morph-scene.fixture';
 import { renderValue } from './skinned-triangle-gpu.fixture';
 
@@ -15,7 +15,7 @@ it('renders distance UV on uneven and closed transported profiles for 60 complet
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = testQuality.squareSize;
   document.body.append(canvas);
-  const host = renderValue(await constructRuntimeRendererHost(canvas));
+  const host = renderValue(await createKernelCompatRenderer(canvas));
   const errors: unknown[] = [];
   const unsubscribe = host.renderer.subscribe((e) => {
     if (e.kind === 'error') errors.push(e.error);

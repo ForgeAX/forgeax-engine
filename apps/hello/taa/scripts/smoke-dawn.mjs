@@ -305,7 +305,7 @@ const adapterFacts = {
 };
 const { World } = await import('@forgeax/engine-ecs');
 await import('@forgeax/engine-runtime');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const assets = await import('@forgeax/engine-assets-runtime');
 const render = await import('@forgeax/engine-render');
 const scene = await import('@forgeax/engine-scene');
@@ -702,13 +702,12 @@ async function runDawnFeatureWorkload(kind) {
   const lutSidecar = await readAuthoritativeLutSidecar();
   const originalFetch = installFixtureFetch();
 
-  const hostResult = await constructRuntimeRendererHost(
-    shim.mockCanvas,
-    timingCaptureEnabled
+  const hostResult = await createKernelCompatRenderer(shim.mockCanvas, {
+    ...(timingCaptureEnabled
       ? { gpuPassTiming: { maxPassesPerFrame: 64, maxFramesInFlight: 8, retentionFrames: 8 } }
-      : {},
-    { shaderManifestUrl },
-  );
+      : {}),
+    bundler: { shaderManifestUrl },
+  });
   if (!hostResult.ok) throw hostResult.error;
   const renderer = hostResult.value.renderer;
   const assetRegistry = hostResult.value.assets;
@@ -854,7 +853,7 @@ if (workloadKind !== 'none') {
 }
 
 const { renderer, assets: sceneAssets, errors } = await bootRenderer({
-  createRenderer: constructRuntimeRendererHost,
+  createRenderer: (canvas, opts, bundler) => createKernelCompatRenderer(canvas, { ...opts, bundler }),
   mockCanvas: shim.mockCanvas,
   shaderManifestUrl,
 });

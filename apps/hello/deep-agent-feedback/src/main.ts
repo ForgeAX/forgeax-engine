@@ -10,7 +10,7 @@ if (canvas === null || status === null) throw new Error('deep-agent-feedback: re
 const fixture = new URLSearchParams(globalThis.location.search).get('fixture') ?? 'baseline';
 const appResult = await createApp(
   canvas,
-  fixture === 'point-shadow-recipe' ? { plugins: [pointShadowPlugin()] } : {},
+  { ...(fixture === 'point-shadow-recipe' ? { plugins: [pointShadowPlugin()] } : {}) },
   forgeaxBundlerAdapter(),
 );
 if (!appResult.ok) {

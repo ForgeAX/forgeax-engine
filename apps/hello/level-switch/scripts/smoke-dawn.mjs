@@ -123,7 +123,7 @@ const mockCanvas = {
 
 const { createWorldContext, Entity, World } = await import('@forgeax/engine-ecs');
 const { ok: okResult } = await import('@forgeax/engine-types');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { Materials } = await import('@forgeax/engine-render');
 const {
   Camera,
@@ -161,14 +161,9 @@ const { defineComponent } = await import('@forgeax/engine-ecs');
 const Player = defineComponent('Player', {});
 
 // Boot renderer.
-const { buildEngineShaderTemplateManifest } = await import('@forgeax/engine-vite-plugin-shader');
-const ENGINE_MANIFEST = await buildEngineShaderTemplateManifest();
-const MANIFEST_URL = URL.createObjectURL(new Blob([JSON.stringify(ENGINE_MANIFEST)], { type: 'application/json' }));
-process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
-
 let renderer;
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+  const constructed = await createKernelCompatRenderer(mockCanvas);
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   var hostAssets = constructed.value.assets;

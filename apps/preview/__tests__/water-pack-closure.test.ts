@@ -3,7 +3,6 @@ import { scanInventory, STANDARD_SCRIPTABLE_PACK_SCAN_OPTIONS } from '@forgeax/e
 import { describe, expect, it } from 'vitest';
 import terrainPack from '../assets/water-r0-base-terrain.pack';
 import recipePack from '../assets/water-r0-recipes.pack';
-import { waterR0TerrainGuid } from '../src/surface-standard-evidence-identity';
 
 describe('Water R0 Pack closure', () => {
   it('admits Water packs and template player/world through the same Catalog scan', async () => {
@@ -21,7 +20,7 @@ describe('Water R0 Pack closure', () => {
     expect(inventory.value.declarations.size).toBe(4);
   });
 
-  it('publishes the built Terrain root at the GUID used by the BrushRecipe', async () => {
+  it('publishes the built Terrain root and Water R0 wave recipes', async () => {
     const terrain = await terrainPack.build(undefined as never);
     const recipes = await recipePack.build(undefined as never);
     expect(terrain.ok).toBe(true);
@@ -31,6 +30,6 @@ describe('Water R0 Pack closure', () => {
     expect(Object.keys(terrain.value)).toContain('terrain/base');
     expect(Object.keys(terrain.value)).not.toContain('terrain');
     expect(terrain.value['terrain/base']).toMatchObject({ kind: 'terrain', columns: 8, rows: 8, spacing: 1 });
-    expect(recipes.value['water/brush/river']).toMatchObject({ baseTerrainGuid: waterR0TerrainGuid('terrain/base') });
+    expect(recipes.value['water/wave-set/calm']).toMatchObject({ kind: 'water-wave-set' });
   });
 });

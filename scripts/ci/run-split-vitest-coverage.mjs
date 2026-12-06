@@ -136,8 +136,9 @@ const projectPartitions = new Map([
       weight: 945,
     },
   ],
-  ['@forgeax/engine-devkit', { count: 2, weight: 685, coverageOnly: true }],
-  ['@forgeax/engine-render', { count: 2, weight: 755, coverageOnly: true }],
+  ['@forgeax/engine-devkit', { count: 4, weight: 340, coverageOnly: true }],
+  ['@forgeax/engine-render', { count: 8, weight: 195, coverageOnly: true }],
+  ['@forgeax/engine-runtime', { count: 2, weight: 310, coverageOnly: true }],
 ]);
 const devkitNativeWorkers = {
   project: '@forgeax/engine-devkit',
@@ -194,17 +195,6 @@ const isolatedCoverageFileSets = [
     project: '@forgeax/engine-three',
     files: ['packages/three/src/__tests__/api-audit.test.ts'],
     batch: 'source-contracts',
-    weight: 30,
-  },
-  {
-    // Run 43758622089 crossed this unchanged 30 s admission bound while the
-    // broad Runtime child overlapped Modeling. Keep the whole Null-RHI case
-    // with the existing serial CPU contracts; no source cooking or GPU lease.
-    project: '@forgeax/engine-runtime',
-    files: ['packages/runtime/src/__tests__/gtao-deferred-admission.integration.test.ts'],
-    batch: 'source-contracts',
-    batchReceiptLabel:
-      '@forgeax/engine-app,@forgeax/engine-codec,@forgeax/engine-three:packages/app/__tests__/builtin-systems.test.ts,packages/codec/scripts/__tests__/fetch-basis.test.mjs,packages/three/src/__tests__/api-audit.test.ts',
     weight: 30,
   },
   {
@@ -274,19 +264,6 @@ const isolatedCoverageFileSets = [
     weight: 240,
   },
   {
-    // Retain both workloads in the existing exclusive child. The direct
-    // Surface case in run 44402862972 timed out with seven shader workers;
-    // account for its real material cooks with the bounded source compiler.
-    project: '@forgeax/engine-render',
-    files: [
-      'packages/render/src/__tests__/gpu-driven-batch-topology-pbr.unit.test.ts',
-      'packages/render/src/__tests__/direct-shadow-preparation.integration.test.ts',
-    ],
-    weight: 90,
-    sourceCompilation: true,
-    packagesOnly: true,
-  },
-  {
     // Run 40653718555 crossed the unchanged 5 s budget while hashing the
     // complete 30 + 3 MiB source-identity oracle beside platform coverage.
     // Preserve the whole file; this exclusive placement weight is an estimate.
@@ -302,24 +279,9 @@ const isolatedCoverageFileSets = [
     // beside Modeling. Keep their complete files in this same cold-producer owner.
     project: '@forgeax/engine-render',
     files: [
-      'packages/render/src/__tests__/gpu-driven-production.integration.test.ts',
-      'packages/render/src/__tests__/raytracing/probe-global.unit.test.ts',
-      'packages/render/src/__tests__/direct-preparation.integration.test.ts',
-      'packages/render/src/__tests__/vertex-color-program.integration.test.ts',
-      // Run 44024988647 crossed the unchanged 30/60/120-second cold cooker
-      // bounds beside broad instrumented Render/Modeling work. Retain every
-      // complete file in this existing exclusive producer owner.
       'packages/render/src/__tests__/mesh-builder-stock-material-inputs.integration.test.ts',
-      'packages/render/src/__tests__/skin-candidate-host.unit.test.ts',
-      'packages/render/src/__tests__/standard-scene-data-runtime.integration.test.ts',
       'packages/render/src/__tests__/planar-receiver-routing.unit.test.ts',
-      'packages/render/src/__tests__/raytracing/renderer-diffuse-retained.unit.test.ts',
-      'packages/render/src/raytracing/__tests__/scene-field-projection.integration.test.ts',
     ],
-    // Retain the original two-file timing identity; the extra cooking work is
-    // an explicit reservation, not a restamped historical measurement.
-    receiptLabel:
-      'packages/render/src/__tests__/gpu-driven-production.integration.test.ts,packages/render/src/__tests__/raytracing/probe-global.unit.test.ts',
     weight: 100,
     // Added reservations are forecasts, not timing samples of this larger owner.
     reservationWeight: 520,
@@ -376,13 +338,6 @@ const isolatedCoverageFileSets = [
     project: '@forgeax/engine-scene',
     files: ['packages/scene/src/__tests__/flat-propagation.contract.test.ts'],
     weight: 10,
-  },
-  {
-    // The same run's real 50k cold admission/prepare took 8.679 s while the
-    // eight-project Scene/compiler child ran beside it (previous run 4.458 s).
-    project: '@forgeax/engine-render',
-    files: ['packages/render/src/__tests__/managed-production-batches.unit.test.ts'],
-    weight: 25,
   },
   {
     // Keep the cold compiler and Worker parity cases exclusive, with their
@@ -499,7 +454,6 @@ const isolatedCoverageFileSets = [
     files: [
       'packages/ecs/src/__tests__/errors.unit.test.ts',
       'packages/ecs/src/__tests__/source-scan.unit.test.ts',
-      'packages/ecs/scripts/__tests__/grep-no-string-view-import.test.mjs',
     ],
     weight: 10,
   },
@@ -541,17 +495,6 @@ const isolatedCoverageFileSets = [
     // not yet a CI measurement.
     files: ['packages/devkit/src/__tests__/project-play.e2e.test.ts'],
     weight: 120,
-  },
-  {
-    // Run 37342840315 exceeded both 5 s GI fixture budgets while this child
-    // shared eight CPUs with DevKit. Keep the real compiler fixtures exclusive;
-    // its complete isolated cost is included below.
-    project: '@forgeax/engine-render',
-    files: [
-      'packages/render/src/__tests__/raytracing/diffuse-gi.unit.test.ts',
-      'packages/render/src/__tests__/raytracing/gi-view.unit.test.ts',
-    ],
-    weight: 70,
   },
   {
     // Run 44190189587 crossed both original 15 s Standard/Skin cold-cook
@@ -620,6 +563,17 @@ export function isExclusiveCoverageGroup(group) {
   // Explicit file sets own repository scans, cold compiler or real Browser work. Do not let
   // an unrelated instrumented child consume their CPU/memory headroom.
   return group.files.length > 0;
+}
+
+export function isExclusiveUnitGroup(group) {
+  // Uninstrumented unit shards have no V8 coverage memory pressure; retain
+  // exclusivity only for GPU-lease, cold shader-compilation, and contract batches.
+  return (
+    group.gpuLease === true ||
+    group.sourceCompilation === true ||
+    group.batch === 'source-contracts' ||
+    group.batch === 'scriptable-publications'
+  );
 }
 // Current complete project costs from run 41215740814 raise the retained
 // medians from CI runs 38313136540 and 38316658619, excluding
@@ -806,11 +760,11 @@ export function parseArgs(argv) {
       `--shard-index must be below --shard-count ${options.shardCount}, got ${options.shardIndex}`,
     );
   }
-  if (!options.coverage && (options.shardCount > 1 || options.mergeShards !== null)) {
-    throw new Error('coverage shards and --merge-shards require coverage mode');
+  if (!options.coverage && options.mergeShards !== null) {
+    throw new Error('--merge-shards requires coverage mode');
   }
   validateTypecheckOnlyOptions(options);
-  if (options.shardCount > 1 && options.shardOutputDir === null) {
+  if (options.coverage && options.shardCount > 1 && options.shardOutputDir === null) {
     throw new Error('--shard-count above 1 requires --shard-output-dir');
   }
   if (options.mergeShards !== null && (options.shardCount > 1 || options.shardOutputDir !== null)) {
@@ -943,6 +897,7 @@ function coalesceCoverageBatches(groups) {
     if (!entry) {
       const combined = {
         ...group,
+        batch,
         projects: [],
         files: [],
         weight: 0,
@@ -1036,7 +991,6 @@ export function coverageGroups(
         ),
       };
     })
-    .filter(({ files }) => !files.every((file) => deferredCoverage.has(file)))
     .flatMap((group) => {
       if (
         !projects.includes('@forgeax/engine-water') ||
@@ -1062,7 +1016,12 @@ export function coverageGroups(
           packagesOnly: true,
         },
       ];
-    });
+    })
+    .map((group) => ({
+      ...group,
+      files: group.files.filter((file) => !deferredCoverage.has(file)),
+    }))
+    .filter(({ files }) => files.length > 0);
   const excludes = [...fileSets.flatMap(({ files }) => files), ...deferredCoverage];
   const groups = projectGroups(projects, size).flatMap((group) => [
     {
@@ -1239,9 +1198,10 @@ export function scheduledGroupOrder(
   groups,
   { coverage, localGpuLease, typecheck = false, coverageOrder },
 ) {
-  const order = coverage
-    ? [...(coverageOrder ?? coverageGroupOrder(groups, typecheck))]
-    : groups.map((_group, index) => index);
+  const order =
+    coverage || coverageOrder
+      ? [...(coverageOrder ?? coverageGroupOrder(groups, typecheck))]
+      : groups.map((_group, index) => index);
   const isNative = (index) =>
     groups[index].gpuLease === true ||
     groups[index].files?.some((file) => devkitNativeUnitFiles.includes(file));
@@ -1533,11 +1493,10 @@ function hasCoverageChildSlot(inputs, assignment, index, shard) {
 
 // Broad project halves span jobs; fine partitions retain both spread quotas
 // and source headroom while complete-child placement balances measured work.
-function admitsCoverageWorkerPolicy(group, shard, shardCount) {
-  // Run 43693841655 spent 1233.27 s importing/executing 559 Render files
-  // on a one-worker job. Jobs zero/two already admit two ordinary workers;
-  // use that existing budget without increasing concurrency or case bounds.
-  return shardCount !== 4 || group.requiresTwoWorkerJob !== true || shard === 0 || shard === 2;
+function admitsCoverageWorkerPolicy(_group, _shard, _shardCount) {
+  // All four unit-tests shards run with --max-workers=2; spread partitioned
+  // render, devkit, and runtime shards evenly across every job.
+  return true;
 }
 
 function canPlaceCoverageGroup(groups, assignment, index, shard, shardCount) {
@@ -2456,7 +2415,7 @@ export function coverageGroupMaxWorkers(
   groupConcurrency,
   availableBytes = resources.memoryBytes,
 ) {
-  if (!options.coverage) return options.maxWorkers;
+  if (!options.coverage) return isExclusiveUnitGroup(group) ? 1 : options.maxWorkers;
   if (isExclusiveCoverageGroup(group)) return 1;
   const requested =
     group.shard && group.projects.length === 1 && group.projects[0] === '@forgeax/engine-modeling'
@@ -2523,6 +2482,7 @@ export function buildGroupArgs({
   group,
   maxWorkers,
   coverage,
+  typecheck = true,
   vitestArgs = [],
   coverageDir,
   reportPath,
@@ -2538,6 +2498,7 @@ export function buildGroupArgs({
   if (!coverage) {
     return [
       ...args,
+      ...(!typecheck ? ['--typecheck.enabled=false'] : []),
       ...group.excludes.map(
         (file) => `--exclude=${path.resolve(rootDir, file).replaceAll('\\', '/')}`,
       ),
@@ -2580,6 +2541,7 @@ async function runGroup({
   groupIndex,
   maxWorkers,
   coverage,
+  typecheck = true,
   vitestArgs,
   runChildImpl = runChild,
 }) {
@@ -2593,6 +2555,7 @@ async function runGroup({
     group,
     maxWorkers,
     coverage,
+    typecheck,
     vitestArgs,
     coverageDir,
     reportPath,
@@ -2859,7 +2822,7 @@ function groupExecutionConcurrency(options, resources) {
     options.groupConcurrency === 'auto'
       ? coverageGroupConcurrency(resources)
       : options.groupConcurrency;
-  if (!options.coverage && concurrency > 1 && options.maxWorkers > 1) {
+  if (options.coverage && concurrency > 1 && options.maxWorkers > 1) {
     throw new Error(
       'concurrent groups require --max-workers=1 to preserve the isolated coverage memory bound',
     );
@@ -2880,7 +2843,9 @@ async function coverageShardBaseline(options, groups) {
 
 async function main(options) {
   const projects = resolveProjects(options);
-  const groups = coverageGroups(projects, options.groupSize, { isolateFiles: options.coverage });
+  const groups = coverageGroups(projects, options.groupSize, {
+    isolateFiles: options.coverage || options.shardCount > 1,
+  });
   if (options.mergeShards !== null) {
     mergeShards({ options, groups });
     return;
@@ -2953,7 +2918,9 @@ async function main(options) {
       groups: selectedGroups,
       concurrency: groupConcurrency,
       order: groupOrder,
-      isExclusive: isExclusiveCoverageGroup,
+      // Uninstrumented unit shards have no V8 coverage memory pressure; retain
+      // exclusivity only for GPU-lease, cold shader-compilation, and contract batches.
+      isExclusive: options.coverage ? isExclusiveCoverageGroup : isExclusiveUnitGroup,
       canOverlap: (group) => {
         if (!options.coverage) return true;
         const available = availableRunnerMemory(resources);
@@ -2990,6 +2957,9 @@ async function main(options) {
           groupConcurrency,
           availableRunnerMemory(resources),
         );
+        const exclusive = options.coverage
+          ? isExclusiveCoverageGroup(group)
+          : isExclusiveUnitGroup(group);
         const shaderWorkers = group.sourceCompilation
           ? coverageSourceCompilerBudget(
               group,
@@ -2999,7 +2969,7 @@ async function main(options) {
           : shaderCompileWorkers(
               resources,
               process.env.FORGEAX_SHADER_COMPILE_WORKERS,
-              (isExclusiveCoverageGroup(group) ? 1 : groupConcurrency) * maxWorkers,
+              (exclusive ? 1 : groupConcurrency) * maxWorkers,
             );
         const runBrowserCommandImpl =
           group.gpuLease && localGpuLease
@@ -3015,6 +2985,7 @@ async function main(options) {
             groupIndex: index + 1,
             maxWorkers,
             coverage: options.coverage,
+            typecheck: options.typecheck,
             vitestArgs: options.vitestArgs,
             runChildImpl: (args, tempDir) => {
               // Copy after local GPU admission so the child inherits its held lease.

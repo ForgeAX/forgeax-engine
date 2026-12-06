@@ -40,7 +40,6 @@ export type * from './contact-query.js';
 export * from './derived-physics.js';
 export * from './fixed-dynamics.js';
 export * from './managed-joints.js';
-export * from './pair-isolation.js';
 export { PhysicsWorld2DResource, PhysicsWorldResource } from './physics-world';
 export type {
   CharacterSynchronization,
@@ -55,7 +54,6 @@ export type {
   SphereSweepHit,
 } from './physics-world.js';
 export * from './plugin-factory.js';
-export * from './shape-query.js';
 export * from './simulation-control.js';
 export type {
   SoftBodyAnisotropicWeave,

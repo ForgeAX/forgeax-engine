@@ -1,10 +1,7 @@
 import { World } from '@forgeax/engine-ecs';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
-import { prepareExtractContext } from '../../render-system-extract';
-import { extractFrame } from '../../render-system-extract-tail';
-import { fitDirectionalCascades, renderLightsOf } from '../../world/render-lights';
-import { createRenderWorld } from '../../world/render-world';
+import { extractWorldViewToKernel } from '../../kernel/ecs-extract';
 import { Camera, perspective } from '../camera';
 import { DirectionalLight } from '../directional-light';
 import {
@@ -44,34 +41,27 @@ describe('punctual light defaults', () => {
       .unwrap();
     world.spawn({ component: Transform, data: {} }, { component: PointLight, data: {} }).unwrap();
     world.update(0).unwrap();
-    const extract = () => extractFrame(world, prepareExtractContext(world));
+    const extract = () => extractWorldViewToKernel(world, { width: 64, height: 64 }).lights;
     const off = extract();
     expect(validateDirectionalLightData({ direction: [0, -1, 0], mapSize: 0 }).ok).toBe(true);
     expect(validateSpotLightData({ direction: [0, -1, 0], mapSize: 0 }).ok).toBe(true);
     expect(world.get(sun, DirectionalLight).unwrap().castShadow).toBe(false);
     expect(world.get(spot, SpotLight).unwrap().castShadow).toBe(false);
-    expect(off.lights.directional).toBeDefined();
-    expect(off.lights.directionalCsmConfig).toBeUndefined();
-    expect(fitDirectionalCascades(off.lights, { camera: off.cameras[0] })).toBeUndefined();
-    expect(off.lights.spot[0]).toMatchObject({ castShadow: false, shadowAtlasTile: -1 });
-    expect(off.lights.spot[0]?.lightViewProj).toBeUndefined();
-    expect(off.lights.pointShadow).toHaveLength(0);
+    expect(off.find((light) => light.kind === 'directional')?.castShadow).toBe(false);
+    expect(off.find((light) => light.kind === 'spot')?.castShadow).toBeUndefined();
+    expect(off.find((light) => light.kind === 'point')?.castShadow).toBeUndefined();
+
     world.set(sun, DirectionalLight, { castShadow: true }).unwrap();
     world.set(spot, SpotLight, { castShadow: true }).unwrap();
     const on = extract();
-    expect(on.lights.directionalCsmConfig).toBeDefined();
-    expect(fitDirectionalCascades(on.lights, { camera: on.cameras[0] })?.splitPlanes).toBeDefined();
-    // Extraction requests the shadow; the Render World assigns the light's tile.
-    expect(on.lights.spot[0]).toMatchObject({ castShadow: true, shadowAtlasTile: -1 });
-    expect(on.lights.spot[0]?.lightViewProj).toBeDefined();
-    const lightOwner = renderLightsOf(createRenderWorld());
-    lightOwner.adopt(on.lights);
-    expect(lightOwner.roster.spot[0]?.shadowAtlasTile).toBe(0);
+    expect(on.find((light) => light.kind === 'directional')?.castShadow).toBe(true);
+    expect(on.find((light) => light.kind === 'spot')?.castShadow).toBe(true);
+
     world.set(sun, DirectionalLight, { castShadow: false }).unwrap();
     world.set(spot, SpotLight, { castShadow: false }).unwrap();
     const disabled = extract();
-    expect(disabled.lights.directionalCsmConfig).toBeUndefined();
-    expect(disabled.lights.spot[0]?.shadowAtlasTile).toBe(-1);
+    expect(disabled.find((light) => light.kind === 'directional')?.castShadow).toBe(false);
+    expect(disabled.find((light) => light.kind === 'spot')?.castShadow).toBeUndefined();
   });
 
   it('transports no cutoff and a full-falloff 60-degree spot through actual extraction', () => {
@@ -88,11 +78,14 @@ describe('punctual light defaults', () => {
     world.update(0).unwrap();
     expect(world.get(point, PointLight).unwrap().range).toBe(Infinity);
     expect(validateSpotLightData(world.get(spot, SpotLight).unwrap()).ok).toBe(true);
-    const frame = extractFrame(world, prepareExtractContext(world));
-    expect(frame.lights.point[0]?.invRangeSquared).toBe(0);
-    expect(frame.lights.spot[0]).toMatchObject({ invRangeSquared: 0 });
-    expect(frame.lights.spot[0]?.cosInner).toBeCloseTo(1, 6);
-    expect(frame.lights.spot[0]?.cosOuter).toBeCloseTo(0.5, 6);
+    const lights = extractWorldViewToKernel(world, { width: 64, height: 64 }).lights;
+    const extractedPoint = lights.find((light) => light.kind === 'point');
+    const extractedSpot = lights.find((light) => light.kind === 'spot');
+    expect(extractedPoint?.range).toBeGreaterThanOrEqual(1e9);
+    expect(extractedSpot?.range).toBeGreaterThanOrEqual(1e9);
+    expect(extractedSpot?.innerConeCos).toBeCloseTo(1, 6);
+    expect(extractedSpot?.outerConeCos).toBeCloseTo(0.5, 6);
+    expect(computeInvRangeSquared(Infinity)).toBe(0);
     expect(computeInvRangeSquared(10)).toBe(0.01);
   });
 
@@ -121,20 +114,15 @@ describe('punctual light defaults', () => {
       )
       .unwrap();
     world.update(0).unwrap();
-    const frame = extractFrame(world, prepareExtractContext(world));
-    const point = frame.lights.pointShadow[0];
-    const spot = frame.lights.spot[0];
+    const lights = extractWorldViewToKernel(world, { width: 64, height: 64 }).lights;
+    const point = lights.find((light) => light.kind === 'point');
+    const spot = lights.find((light) => light.kind === 'spot');
     if (point === undefined || spot === undefined) throw new Error('Missing shadow projection');
-    expect(point.nearPlane).toBe(0.5);
-    expect(spot.nearPlane).toBe(0.5);
-    expect(point.farPlane).toBe(expected);
-    expect(spot.farPlane).toBe(expected);
-    // Exercise the submitted spot projection, including coverage beyond the old 50 m limit.
-    const m = spot.lightViewProj;
-    if (m === undefined) throw new Error('Missing spot matrix');
-    const depthAt = (distance: number) => ((m[14] ?? NaN) - (m[10] ?? NaN) * distance) / distance;
-    expect(depthAt(expected * 0.9)).toBeGreaterThan(0);
-    expect(depthAt(expected * 1.1)).toBeLessThan(0);
+    expect(point.shadowNear).toBe(0.5);
+    expect(spot.shadowNear).toBe(0.5);
+    expect(point.shadowDistance).toBe(expected);
+    expect(spot.shadowDistance).toBe(expected);
+    expect(resolvePunctualShadowFarPlane(range, 0.5, fallback ?? 500).unwrap()).toBe(expected);
   });
 
   it.each([0.1, 0.5])('rejects a finite shadow range %s at or inside the near plane', (range) => {
@@ -147,14 +135,17 @@ describe('punctual light defaults', () => {
     );
   });
 
-  it('extracts a 10 x 10 area emitter without a distance cutoff', () => {
+  it('defaults RectAreaLight to a 10 x 10 emitter without a distance cutoff', () => {
     const world = new World();
-    world
+    const area = world
       .spawn({ component: Transform, data: {} }, { component: RectAreaLight, data: {} })
       .unwrap();
     world.update(0).unwrap();
-    const frame = extractFrame(world, prepareExtractContext(world));
-    expect(frame.lights.rect[0]).toMatchObject({ halfWidth: 5, halfHeight: 5, invRangeSquared: 0 });
+    const stored = world.get(area, RectAreaLight).unwrap();
+    expect(stored.width).toBe(10);
+    expect(stored.height).toBe(10);
+    expect(stored.range).toBe(Infinity);
+    expect(computeInvRangeSquared(stored.range)).toBe(0);
   });
 
   it.each([true, false])('validates cone geometry independently of castShadow=%s', (castShadow) => {

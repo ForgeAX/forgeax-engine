@@ -1,0 +1,21 @@
+# Android arm64-v8a V8 13.6 Monolith GN args (NDK r27+/r30, libc++_shared, 16KB compatible, Maglev + WebAssembly)
+target_os = "android"
+target_cpu = "arm64"
+is_debug = false
+is_official_build = false
+dcheck_always_on = false
+is_component_build = false
+v8_monolithic = true
+v8_use_external_startup_data = false
+use_custom_libcxx = false
+v8_enable_pointer_compression = false
+v8_enable_sandbox = false
+v8_enable_maglev = true
+v8_enable_turbofan = true
+v8_enable_webassembly = true
+v8_enable_i18n_support = false
+v8_enable_gdbjit = false
+symbol_level = 0
+treat_warnings_as_errors = false
+use_siso = false
+android64_ndk_api_level = 24

@@ -5,6 +5,7 @@ import {
 } from '@forgeax/engine-render/internal/backend-contract';
 import { RhiError } from '@forgeax/engine-rhi';
 import * as rhiWebgpu from '@forgeax/engine-rhi-webgpu';
+import { isAndroidBrowserHost, resolveAndroidBrowserBackend } from './android-backend-policy';
 
 /** Runtime preserves module instrumentation fallback over the Render helper. */
 export function loadRhiPack(
@@ -47,14 +48,23 @@ export async function loadBackendPack(
     preference !== 'webgl2' &&
     (nativeAvailable || preference === 'webgpu')
   ) {
-    return {
-      ok: true,
-      kind: 'webgpu',
-      value: loadRhiPack(
-        rhiWebgpu as unknown as Record<string, unknown>,
-        options?.rhiInstrumentation,
-      ),
-    };
+    let allowWebGpu = true;
+    if (preference === 'auto' && nativeAvailable && isAndroidBrowserHost()) {
+      const resolution = await resolveAndroidBrowserBackend({
+        policy: options?.androidBackendPolicy ?? 'permissive',
+      });
+      allowWebGpu = resolution.backend === 'webgpu';
+    }
+    if (allowWebGpu) {
+      return {
+        ok: true,
+        kind: 'webgpu',
+        value: loadRhiPack(
+          rhiWebgpu as unknown as Record<string, unknown>,
+          options?.rhiInstrumentation,
+        ),
+      };
+    }
   }
   try {
     const mod = (await import('@forgeax/engine-rhi-wgpu')) as Record<string, unknown>;

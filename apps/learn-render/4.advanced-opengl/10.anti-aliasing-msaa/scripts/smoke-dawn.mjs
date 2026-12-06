@@ -42,7 +42,6 @@ import { drawReadyFrame } from '../../../../../scripts/test/ready-render-frame.m
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { processShaderManifestUrl } from '../../../../../scripts/lib/shader-manifest.mjs';
 
 const WIDTH = 800;
 const HEIGHT = 600;
@@ -145,23 +144,21 @@ const mockCanvas = {
 // --- 3. Engine imports + renderer bootstrap ---------------------------------
 
 const { World } = await import('@forgeax/engine-ecs');
-const { constructRuntimeRendererHost, createPublicationAssets } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { AssetRegistry } = await import('@forgeax/engine-assets-runtime');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { ANTIALIAS_MSAA, ANTIALIAS_NONE, Camera, DirectionalLight, MeshFilter, MeshRenderer, perspective } = await import('@forgeax/engine-render');
 const { Transform } = await import('@forgeax/engine-scene');
 const { createPrimitiveMesh } = await import('@forgeax/engine-geometry');
 
-const MANIFEST_PATH = resolve(here, '..', 'dist', 'shaders', 'manifest.json');
-const MANIFEST_URL = processShaderManifestUrl(MANIFEST_PATH);
-
 let renderer;
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+  const constructed = await createKernelCompatRenderer(mockCanvas);
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   var hostAssets = constructed.value.assets;
 } catch (err) {
   console.error(
-    `[smoke] FAIL - constructRuntimeRendererHost failed: ${err instanceof Error ? err.message : String(err)}`,
+    `[smoke] FAIL - createKernelCompatRenderer failed: ${err instanceof Error ? err.message : String(err)}`,
   );
   process.exit(1);
 } finally {
@@ -333,7 +330,7 @@ await renderPass(worldNone, leaseNone);
 const pixelsNone = await doReadPixels();
 
 // Pass 2: ANTIALIAS_MSAA (or ANTIALIAS_NONE under FALSIFY).
-const worldMsaa = new World({ assets: await createPublicationAssets({ shaderManifestUrl: MANIFEST_URL }) });
+const worldMsaa = new World({ assets: new AssetRegistry() });
 const worldAttachment2 = renderer.attach(worldMsaa);
 if (!worldAttachment2.ok) throw worldAttachment2.error;
 const leaseMsaa = worldAttachment2.value;

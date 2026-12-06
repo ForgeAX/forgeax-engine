@@ -2,7 +2,7 @@ import { attachRecorder } from '@forgeax/engine-rhi-debug';
 import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { it } from 'vitest';
 import { commands, page } from 'vitest/browser';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { CHANNEL_SIZE } from './lighting-channels.fixture';
 import { channelHostLoss, verifyChannelLifecycle } from './lighting-channels-lifecycle.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
@@ -16,9 +16,10 @@ it('retains browser channel facts across mutations, World replacement and host r
   const recorder = attachRecorder(webgpu).unwrap();
   const loss = channelHostLoss(recorder);
   const host = renderValue(
-    await constructRuntimeRendererHost(canvas, {
+    await createKernelCompatRenderer(canvas, {
       rhi: recorder.backend.rhi,
       rhiInstrumentation: loss.instrumentation,
+      outputFormat: 'rgba8unorm',
     }),
   );
   const save = async (name: string, bytes: Uint8Array) => {

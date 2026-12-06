@@ -5,8 +5,10 @@ import type { NurbsSurface } from '../../nurbs';
 import { type LoopEdge, ShapeAssembler } from '../assembler';
 import { measure } from '../measure';
 import { MAX_TRIM_POINTS, tessellate } from '../tessellate';
-import { inTrim, windingNumber } from '../trim';
 import type { Coedge, PCurve, Shape } from '../types';
+import { validate } from '../validate';
+import { boundaryEdges, inTrim, meshEuler } from './support';
+import { linearPCurve, nurbsCube, nurbsTube, obliqueCylinder } from './trim-support';
 
 type NurbsCoedge = Coedge & { pcurve: Extract<PCurve, { kind: 'nurbs' }> };
 
@@ -15,10 +17,6 @@ function firstNurbsCoedge(shape: Shape): NurbsCoedge {
   for (const c of shape.coedges) if (c.pcurve.kind === 'nurbs') return c as NurbsCoedge;
   throw new Error('expected a NURBS pcurve');
 }
-
-import { validate } from '../validate';
-import { boundaryEdges, meshEuler } from './support';
-import { linearPCurve, nurbsCube, nurbsTube, obliqueCylinder } from './trim-support';
 
 function mustMesh(shape: Shape, opts = {}): EditMesh {
   const r = tessellate(shape, opts);
@@ -31,60 +29,6 @@ function expectValid(shape: Shape): void {
   expect(report.issues).toEqual([]);
   expect(report.ok).toBe(true);
 }
-
-describe('windingNumber and inTrim', () => {
-  const square: [number, number][] = [
-    [0, 0],
-    [1, 0],
-    [1, 1],
-    [0, 1],
-  ];
-
-  it('is +1 inside a CCW square, 0 outside, -1 for the same square traversed CW', () => {
-    expect(windingNumber(square, [0.5, 0.5])).toBe(1);
-    expect(windingNumber(square, [1.5, 0.5])).toBe(0);
-    expect(windingNumber([...square].reverse(), [0.5, 0.5])).toBe(-1);
-  });
-
-  it('classifies a non-rectangular outer loop with a hole', () => {
-    const outer = {
-      points: [
-        [0, 0],
-        [4, 0],
-        [2, 3],
-      ] as [number, number][],
-      outer: true,
-    };
-    const hole = {
-      points: [
-        [1.8, 0.5],
-        [2.2, 0.5],
-        [2, 1],
-      ] as [number, number][],
-      outer: false,
-    };
-    const periods = { u: 0, v: 0 };
-    expect(inTrim([outer, hole], [2, 2], periods)).toBe(true);
-    expect(inTrim([outer, hole], [2, 0.7], periods)).toBe(false);
-    expect(inTrim([outer, hole], [0.2, 2.9], periods)).toBe(false);
-  });
-
-  it('wraps a point across a periodic seam through integer period shifts', () => {
-    const band = {
-      points: [
-        [0.8, 0],
-        [1, 0],
-        [1, 1],
-        [0.8, 1],
-      ] as [number, number][],
-      outer: true,
-    };
-    // Shift the point by one period (u = 2 pi wraps it onto the band at u = 0.9 + ...).
-    expect(inTrim([band], [0.9 + 2 * Math.PI, 0.5], { u: 2 * Math.PI, v: 0 })).toBe(true);
-    expect(inTrim([band], [0.9, 0.5], { u: 0, v: 0 })).toBe(true);
-    expect(inTrim([band], [0.9 + 2 * Math.PI, 0.5], { u: 0, v: 0 })).toBe(false);
-  });
-});
 
 describe('oblique cylinder: non-rectangular analytic trim (falsifier a)', () => {
   const alpha = 1.5;

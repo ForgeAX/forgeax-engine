@@ -1,0 +1,72 @@
+{
+  "name": "@forgeax/engine-native-runtime",
+  "version": "0.0.0",
+  "private": false,
+  "type": "module",
+  "license": "Apache-2.0",
+  "sideEffects": false,
+  "description": "ForgeAX Layer 1 unified Rust native aggregation runtime, single-source C-ABI schema/codegen, and FXC2/FXU1 binary batch encoders.",
+  "main": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs"
+    },
+    "./batch": {
+      "types": "./dist/batch.d.ts",
+      "import": "./dist/batch.mjs"
+    },
+    "./cabi": {
+      "types": "./dist/cabi.d.ts",
+      "import": "./dist/cabi.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "src",
+    "!src/**/__tests__/**",
+    "include",
+    "schema",
+    "README.md"
+  ],
+  "scripts": {
+    "codegen": "node codegen/generate.mjs",
+    "codegen:check": "node codegen/generate.mjs --check",
+    "build": "tsup",
+    "build:native": "node scripts/build-native-runtime.mjs",
+    "build:android-aar": "node scripts/build-android-aar.mjs",
+    "build:xcframework": "node scripts/build-xcframework.mjs",
+    "test": "vitest run",
+    "test:rust": "cargo test --manifest-path rust/Cargo.toml --no-default-features --features canvas2d,io",
+    "typecheck": "tsc -b"
+  },
+  "dependencies": {
+    "@forgeax/engine-types": "workspace:*"
+  },
+  "forgeax": {
+    "metrics": {
+      "bundle-size": {
+        "enabled": false,
+        "reason": "Native runtime loader and batch encoders are measured in target native bundles."
+      },
+      "fps": {
+        "enabled": false,
+        "reason": "Frame throughput is measured in consumer native smoke and A/B benchmarks."
+      },
+      "bench": {
+        "enabled": false,
+        "reason": "Batch encoder and native ABI overhead are covered by consumer frame benchmarks."
+      },
+      "gate": {
+        "enabled": false,
+        "reason": "Schema drift and Rust C-ABI tests run via codegen:check and cargo test."
+      },
+      "spike-report": {
+        "enabled": false,
+        "reason": "Production Layer 1 native aggregation package."
+      }
+    }
+  }
+}

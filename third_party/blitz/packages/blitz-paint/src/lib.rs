@@ -19,6 +19,14 @@ use anyrender::{PaintScene, Scene};
 use blitz_dom::{BaseDocument, NodeId, util::Color};
 use render::BlitzDomPainter;
 
+/// A renderer-owned texture in a canvas content box.
+#[derive(Clone, Copy)]
+pub struct CanvasTexture {
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
 const FONT_EMBOLDEN_ENABLED: bool = cfg!(any(
     feature = "font-embolden",
     all(feature = "apple-font-embolden", target_os = "macos"),

@@ -5,8 +5,14 @@
  * caps), fills take even-odd coverage from sub-scanlines, and `max` coverage combines
  * overlapping primitives so overlaps do not darken.
  */
-import { hypot2 } from './dmath';
+import {
+  rustRaster2dFillDisk,
+  rustRaster2dFillRings,
+  rustRaster2dStrokePolyline,
+  rustRaster2dStrokeRing,
+} from '@forgeax/modeling-kernel';
 import { type ModelingError, modelingError } from './errors';
+import { kernelErrorToModelingError } from './mesh-store-rust';
 
 export interface Rgba {
   readonly r: number;
@@ -63,6 +69,88 @@ export interface Canvas {
   readonly rgba: Uint8ClampedArray;
 }
 
+interface CanvasRoi {
+  readonly bx0: number;
+  readonly by0: number;
+  readonly width: number;
+  readonly height: number;
+  readonly rgba: Uint8ClampedArray;
+  readonly full: boolean;
+}
+
+function extractRoi(
+  canvas: Canvas,
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number,
+): CanvasRoi | undefined {
+  if (
+    !Number.isFinite(minX) ||
+    !Number.isFinite(minY) ||
+    !Number.isFinite(maxX) ||
+    !Number.isFinite(maxY)
+  ) {
+    return undefined;
+  }
+  const bx0 = Math.max(0, Math.floor(minX));
+  const by0 = Math.max(0, Math.floor(minY));
+  const bx1 = Math.min(canvas.width - 1, Math.ceil(maxX));
+  const by1 = Math.min(canvas.height - 1, Math.ceil(maxY));
+  if (bx1 < bx0 || by1 < by0) return undefined;
+  const width = bx1 - bx0 + 1;
+  const height = by1 - by0 + 1;
+  if (width * height * 2 >= canvas.width * canvas.height) {
+    return {
+      bx0: 0,
+      by0: 0,
+      width: canvas.width,
+      height: canvas.height,
+      rgba: canvas.rgba,
+      full: true,
+    };
+  }
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  const stride = canvas.width * 4;
+  const rowBytes = width * 4;
+  for (let y = 0; y < height; y++) {
+    const start = (by0 + y) * stride + bx0 * 4;
+    rgba.set(canvas.rgba.subarray(start, start + rowBytes), y * rowBytes);
+  }
+  return { bx0, by0, width, height, rgba, full: false };
+}
+
+function commitRoi(canvas: Canvas, roi: CanvasRoi): void {
+  if (roi.full) return;
+  const stride = canvas.width * 4;
+  const rowBytes = roi.width * 4;
+  for (let y = 0; y < roi.height; y++) {
+    const dst = (roi.by0 + y) * stride + roi.bx0 * 4;
+    canvas.rgba.set(roi.rgba.subarray(y * rowBytes, (y + 1) * rowBytes), dst);
+  }
+}
+
+function ringBounds(rings: readonly Ring[]): readonly [number, number, number, number] {
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  for (const ring of rings) {
+    for (const [x, y] of ring) {
+      if (x < x0) x0 = x;
+      if (y < y0) y0 = y;
+      if (x > x1) x1 = x;
+      if (y > y1) y1 = y;
+    }
+  }
+  return [x0, y0, x1, y1];
+}
+
+function shiftRing(ring: Ring, dx: number, dy: number): Ring {
+  if (dx === 0 && dy === 0) return ring;
+  return ring.map(([x, y]): [number, number] => [x - dx, y - dy]);
+}
+
 export function invalidRaster(expected: string, detail: Record<string, unknown>): ModelingError {
   return modelingError('model-invalid-argument', expected, detail);
 }
@@ -90,49 +178,6 @@ export function newCanvas(width: number, height: number, background: Rgba): Canv
   return { width, height, rgba };
 }
 
-/** Composite a color with coverage over the pixel (source-over, opaque destination). */
-function blend(canvas: Canvas, x: number, y: number, c: Rgba, coverage: number): void {
-  const alpha = coverage * c.a;
-  if (alpha <= 0) return;
-  const i = (y * canvas.width + x) * 4;
-  const d = canvas.rgba;
-  d[i] = (d[i] as number) * (1 - alpha) + c.r * alpha;
-  d[i + 1] = (d[i + 1] as number) * (1 - alpha) + c.g * alpha;
-  d[i + 2] = (d[i + 2] as number) * (1 - alpha) + c.b * alpha;
-}
-
-/** Distance from p to the segment a-b. */
-function segmentDistance(
-  px: number,
-  py: number,
-  ax: number,
-  ay: number,
-  bx: number,
-  by: number,
-): number {
-  const dx = bx - ax;
-  const dy = by - ay;
-  const len2 = dx * dx + dy * dy;
-  let t = len2 === 0 ? 0 : ((px - ax) * dx + (py - ay) * dy) / len2;
-  t = t < 0 ? 0 : t > 1 ? 1 : t;
-  const ex = ax + dx * t - px;
-  const ey = ay + dy * t - py;
-  return hypot2(ex, ey);
-}
-
-/** Whether arc length `s` lies in an "on" run; `dash` alternates on/off lengths, cycling. */
-function dashAt(s: number, dash: readonly number[]): boolean {
-  const period = dash.reduce((a, b) => a + b, 0);
-  if (period <= 0) return true;
-  let u = s % period;
-  for (let k = 0; k < dash.length; k++) {
-    const len = dash[k] as number;
-    if (u < len) return k % 2 === 0;
-    u -= len;
-  }
-  return true;
-}
-
 /**
  * Stroke a polyline with round caps and joins. Coverage per pixel is the distance-field
  * coverage of the nearest segment, so a pixel on the edge of a thin line gets partial alpha.
@@ -146,127 +191,55 @@ export function strokePolyline(
   dash: readonly number[] | undefined,
   closed: boolean,
 ): void {
-  const pts =
-    closed && points.length > 0 ? [...points, points[0] as readonly [number, number]] : points;
-  if (pts.length === 0) return;
-  const half = width / 2;
-  // Bounding box of the stroke, padded by the half width and one pixel of AA.
-  let x0 = Infinity;
-  let y0 = Infinity;
-  let x1 = -Infinity;
-  let y1 = -Infinity;
-  for (const [x, y] of pts) {
-    if (x < x0) x0 = x;
-    if (y < y0) y0 = y;
-    if (x > x1) x1 = x;
-    if (y > y1) y1 = y;
-  }
-  const pad = half + 1;
-  const bx0 = Math.max(0, Math.floor(x0 - pad));
-  const by0 = Math.max(0, Math.floor(y0 - pad));
-  const bx1 = Math.min(canvas.width - 1, Math.ceil(x1 + pad));
-  const by1 = Math.min(canvas.height - 1, Math.ceil(y1 + pad));
-  if (bx1 < bx0 || by1 < by0) return;
-  // Arc length at each vertex, for dashes.
-  const arc: number[] = [0];
-  for (let i = 1; i < pts.length; i++) {
-    const [ax, ay] = pts[i - 1] as readonly [number, number];
-    const [bx, by] = pts[i] as readonly [number, number];
-    arc.push((arc[i - 1] as number) + hypot2(bx - ax, by - ay));
-  }
-  for (let py = by0; py <= by1; py++) {
-    for (let px = bx0; px <= bx1; px++) {
-      const cx = px + 0.5;
-      const cy = py + 0.5;
-      let best = Infinity;
-      let s = 0;
-      for (let i = 0; i < pts.length - 1; i++) {
-        const [ax, ay] = pts[i] as readonly [number, number];
-        const [bx, by] = pts[i + 1] as readonly [number, number];
-        const d = segmentDistance(cx, cy, ax, ay, bx, by);
-        if (d < best) {
-          best = d;
-          const seg = hypot2(bx - ax, by - ay);
-          const t =
-            seg === 0
-              ? 0
-              : Math.max(
-                  0,
-                  Math.min(1, ((cx - ax) * (bx - ax) + (cy - ay) * (by - ay)) / (seg * seg)),
-                );
-          s = (arc[i] as number) + t * seg;
-        }
-      }
-      if (best === Infinity) continue;
-      if (dash !== undefined && !dashAt(s, dash)) continue;
-      const coverage = Math.max(0, Math.min(1, half + 0.5 - best));
-      if (coverage > 0) blend(canvas, px, py, color, coverage);
-    }
-  }
+  if (points.length === 0 || canvas.width === 0 || canvas.height === 0 || color.a <= 0) return;
+  const [x0, y0, x1, y1] = ringBounds([points]);
+  const pad = width / 2 + 1;
+  const roi = extractRoi(canvas, x0 - pad, y0 - pad, x1 + pad, y1 + pad);
+  if (roi === undefined) return;
+  const res = rustRaster2dStrokePolyline(
+    roi.rgba,
+    roi.width,
+    roi.height,
+    shiftRing(points, roi.bx0, roi.by0),
+    width,
+    color,
+    dash,
+    closed,
+  );
+  if (!res.ok) throw kernelErrorToModelingError(res.error);
+  commitRoi(canvas, roi);
 }
 
 /** Fill one or more rings with the even-odd rule at 4 sub-scanlines per pixel row. */
 export function fillRings(canvas: Canvas, rings: readonly Ring[], color: Rgba): void {
-  const samples = 4;
-  let y0 = Infinity;
-  let y1 = -Infinity;
-  for (const ring of rings) {
-    for (const [, y] of ring) {
-      if (y < y0) y0 = y;
-      if (y > y1) y1 = y;
-    }
-  }
-  if (!Number.isFinite(y0)) return;
-  const py0 = Math.max(0, Math.floor(y0));
-  const py1 = Math.min(canvas.height - 1, Math.ceil(y1));
-  for (let py = py0; py <= py1; py++) {
-    // Coverage accumulates per x over sub-scanlines: an array of hit counts per pixel column.
-    const hits = new Float64Array(canvas.width);
-    for (let sub = 0; sub < samples; sub++) {
-      const sy = py + (sub + 0.5) / samples;
-      const xs: number[] = [];
-      for (const ring of rings) {
-        for (let i = 0; i < ring.length; i++) {
-          const [ax, ay] = ring[i] as readonly [number, number];
-          const [bx, by] = ring[(i + 1) % ring.length] as readonly [number, number];
-          if ((ay <= sy && by > sy) || (by <= sy && ay > sy)) {
-            xs.push(ax + ((sy - ay) * (bx - ax)) / (by - ay));
-          }
-        }
-      }
-      xs.sort((p, q) => p - q);
-      for (let k = 0; k + 1 < xs.length; k += 2) {
-        const xa = xs[k] as number;
-        const xb = xs[k + 1] as number;
-        const ia = Math.max(0, Math.floor(xa));
-        const ib = Math.min(canvas.width - 1, Math.floor(xb));
-        for (let px = ia; px <= ib; px++) {
-          const left = Math.max(xa, px);
-          const right = Math.min(xb, px + 1);
-          if (right > left) hits[px] = (hits[px] as number) + (right - left) / samples;
-        }
-      }
-    }
-    for (let px = 0; px < canvas.width; px++) {
-      const c = hits[px] as number;
-      if (c > 0) blend(canvas, px, py, color, Math.min(1, c));
-    }
-  }
+  if (rings.length === 0 || canvas.width === 0 || canvas.height === 0 || color.a <= 0) return;
+  const [x0, y0, x1, y1] = ringBounds(rings);
+  const roi = extractRoi(canvas, x0, y0, x1, y1);
+  if (roi === undefined) return;
+  const shifted =
+    roi.bx0 === 0 && roi.by0 === 0 ? rings : rings.map((ring) => shiftRing(ring, roi.bx0, roi.by0));
+  const res = rustRaster2dFillRings(roi.rgba, roi.width, roi.height, shifted, color);
+  if (!res.ok) throw kernelErrorToModelingError(res.error);
+  commitRoi(canvas, roi);
 }
 
 /** Fill a disk with anti-aliased edges. */
 export function fillDisk(canvas: Canvas, cx: number, cy: number, r: number, color: Rgba): void {
-  const bx0 = Math.max(0, Math.floor(cx - r - 1));
-  const by0 = Math.max(0, Math.floor(cy - r - 1));
-  const bx1 = Math.min(canvas.width - 1, Math.ceil(cx + r + 1));
-  const by1 = Math.min(canvas.height - 1, Math.ceil(cy + r + 1));
-  for (let py = by0; py <= by1; py++) {
-    for (let px = bx0; px <= bx1; px++) {
-      const d = hypot2(px + 0.5 - cx, py + 0.5 - cy);
-      const coverage = Math.max(0, Math.min(1, r + 0.5 - d));
-      if (coverage > 0) blend(canvas, px, py, color, coverage);
-    }
-  }
+  if (canvas.width === 0 || canvas.height === 0 || color.a <= 0) return;
+  const reach = r + 1;
+  const roi = extractRoi(canvas, cx - reach, cy - reach, cx + reach, cy + reach);
+  if (roi === undefined) return;
+  const res = rustRaster2dFillDisk(
+    roi.rgba,
+    roi.width,
+    roi.height,
+    cx - roi.bx0,
+    cy - roi.by0,
+    r,
+    color,
+  );
+  if (!res.ok) throw kernelErrorToModelingError(res.error);
+  commitRoi(canvas, roi);
 }
 
 /** Stroke a circle outline of `width` with anti-aliased edges; exact at any radius. */
@@ -278,19 +251,22 @@ export function strokeRing(
   width: number,
   color: Rgba,
 ): void {
-  const half = width / 2;
-  const reach = r + half + 1;
-  const bx0 = Math.max(0, Math.floor(cx - reach));
-  const by0 = Math.max(0, Math.floor(cy - reach));
-  const bx1 = Math.min(canvas.width - 1, Math.ceil(cx + reach));
-  const by1 = Math.min(canvas.height - 1, Math.ceil(cy + reach));
-  for (let py = by0; py <= by1; py++) {
-    for (let px = bx0; px <= bx1; px++) {
-      const d = Math.abs(hypot2(px + 0.5 - cx, py + 0.5 - cy) - r);
-      const coverage = Math.max(0, Math.min(1, half + 0.5 - d));
-      if (coverage > 0) blend(canvas, px, py, color, coverage);
-    }
-  }
+  if (canvas.width === 0 || canvas.height === 0 || color.a <= 0) return;
+  const reach = r + width / 2 + 1;
+  const roi = extractRoi(canvas, cx - reach, cy - reach, cx + reach, cy + reach);
+  if (roi === undefined) return;
+  const res = rustRaster2dStrokeRing(
+    roi.rgba,
+    roi.width,
+    roi.height,
+    cx - roi.bx0,
+    cy - roi.by0,
+    r,
+    width,
+    color,
+  );
+  if (!res.ok) throw kernelErrorToModelingError(res.error);
+  commitRoi(canvas, roi);
 }
 
 /** Parse the attribute list of one SVG start tag into a record. */

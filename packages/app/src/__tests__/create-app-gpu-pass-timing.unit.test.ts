@@ -1,17 +1,19 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { GpuPassTimingOptions } from '@forgeax/engine-render';
-import type { RendererHostAssembly } from '@forgeax/engine-runtime/internal/renderer-host';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 import type { CreateAppOptions } from '../types';
 
-const constructRuntimeRendererHost = vi.hoisted(() => vi.fn());
+const createKernelCompatRenderer = vi.hoisted(() => vi.fn());
 
-vi.mock('@forgeax/engine-runtime/internal/renderer-host', () => ({
-  constructRuntimeRendererHost,
-  loadRhiPack: vi.fn(),
-}));
+vi.mock('@forgeax/engine-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@forgeax/engine-runtime')>();
+  return {
+    ...actual,
+    createKernelCompatRenderer,
+  };
+});
 
 import { createApp } from '../browser';
 // Load the local fixture graph before the runner starts the assertions.
@@ -33,17 +35,23 @@ function rendererStub() {
 }
 
 describe('app GPU pass timing forwarding', () => {
-  it('accepts the same option shape and forwards its identity unchanged', async () => {
+  it('accepts the same option shape and forwards its identity unchanged on KernelRenderHost', async () => {
     const gpuPassTiming = { retentionFrames: 4 } satisfies GpuPassTimingOptions;
     const options = { gpuPassTiming } satisfies CreateAppOptions;
-    constructRuntimeRendererHost.mockResolvedValue({
+    createKernelCompatRenderer.mockResolvedValue({
       ok: true,
       value: {
         renderer: rendererStub(),
         assets: undefined,
-        initialization: Promise.resolve(
-          ok(undefined),
-        ) satisfies RendererHostAssembly['initialization'],
+        debugDrawHost: {
+          initialization: Promise.resolve(ok(undefined)),
+          _internal_setRenderOverlay: () => undefined,
+        },
+        featureHost: {
+          installRenderFeature: async () => ok(undefined),
+          uninstallRenderFeature: async () => ok(undefined),
+        },
+        initialization: Promise.resolve(ok(undefined)),
       },
     });
     const canvas = { tagName: 'canvas', isConnected: true } as HTMLCanvasElement;
@@ -51,7 +59,8 @@ describe('app GPU pass timing forwarding', () => {
     const result = await createApp(canvas, options);
 
     expect(result.ok).toBe(true);
-    expect(constructRuntimeRendererHost.mock.calls[0]?.[1].gpuPassTiming).toBe(gpuPassTiming);
+    expect(createKernelCompatRenderer).toHaveBeenCalledTimes(1);
+    expect(createKernelCompatRenderer.mock.calls[0]?.[1].gpuPassTiming).toBe(gpuPassTiming);
   });
 
   it('keeps GPU timing realm-bound when an execution bootstrap is selected', async () => {

@@ -289,7 +289,6 @@ export function waterScenePlugin(options: WaterScenePluginOptions = {}): Plugin 
         fn: () => {
           if (!states.get(world)?.disposing) {
             reconcileWaterScene(world, assetAccess, system, status);
-            system.updateAudioState();
           }
         },
       });
@@ -1147,17 +1146,12 @@ function admitWaterCollision(
       sourceMatches(native)
     );
   };
-  const result = requireWaterValue(physics.admitDerivedShapeCandidatesGuarded).call(
+  return requireWaterValue(physics.admitDerivedShapeCandidate).call(
     physics,
-    [prepared],
-    guard,
+    prepared,
     commit,
+    guard,
   );
-  if (!result.ok) return result;
-  const first = result.value[0];
-  return first
-    ? ok(first)
-    : err(new Error('Physics returned an empty guarded River admission roster'));
 }
 
 function retireSupersededBake(
@@ -1497,7 +1491,7 @@ function publishWaterCollision(
     };
     if (
       guardedCollision &&
-      (!physics.admitDerivedShapeCandidatesGuarded ||
+      (!physics.admitDerivedShapeCandidate ||
         !physics.getDerivedAdmission ||
         (existing !== undefined && !physics.getBodyMotion))
     )
@@ -3282,7 +3276,6 @@ function invalidateWaterMeshDependency(
   dirty: Set<WaterDirtyKind>,
 ) {
   if (field === 'collisionMeshGuid' || field === 'collision.meshGuid') dirty.add('collision');
-  if (field === 'brushShapeMeshGuid') dirty.add('terrainBrush');
   if (field === 'waterInfoMeshGuid' || field === 'dilatedWaterInfoMeshGuid') {
     dirty.add('waterInfo');
     dirty.add('geometry');
@@ -3461,13 +3454,6 @@ export function waterExclusionIntersectsBody(
   halfExtentsM: readonly number[],
   exclusionWorldMatrixM: readonly number[],
 ): boolean {
-  if (
-    !validMatrix(bodyWorldMatrixM) ||
-    !validMatrix(exclusionWorldMatrixM) ||
-    centerM.length !== 3 ||
-    halfExtentsM.length !== 3
-  )
-    return false;
   const query = waterBodyQueryPrismParts(body);
   if (!query.ok) return false;
   return waterExclusionIntersectsQueryPrismParts(

@@ -84,6 +84,7 @@ function loadEngineImports(): Record<string, string> {
     'forgeax_pbr::gbuffer': read('standard-gbuffer.wgsl'),
     'forgeax_pbr::gbuffer_output': read('standard-gbuffer-output.wgsl'),
     'forgeax_pbr::lighting_spot_modifiers': read('lighting-spot-modifiers.wgsl'),
+    'forgeax_pbr::lighting_light_function': read('lighting-light-function.wgsl'),
     'forgeax_pbr::lighting_ies_profile': read('lighting-ies-profile.wgsl'),
     'forgeax_pbr::lighting_rect_area': read('lighting-rect-area.wgsl'),
     'forgeax_pbr::lighting_attenuation': read('lighting-attenuation.wgsl'),

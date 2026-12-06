@@ -326,10 +326,8 @@ fn ssrLuminanceWeight(rgb : vec3<f32>) -> vec3<f32> {
   return rgb / (1.0 + max(0.0, ssrLuminance(rgb)));
 }
 
-fn evaluateSsrTrace(globalId : vec3<u32>, context : texture_2d<u32>, compact : bool, historyOnly : bool) -> SsrTraceOutput {
+fn evaluateSsrTrace(globalId : vec3<u32>, context : texture_2d<u32>, compact : bool) -> SsrTraceOutput {
   var output = SsrTraceOutput(vec4<f32>(0.0), 0.0);
-  // The history-only Forward pass leaves environment lighting intact on a reset.
-  if (historyOnly && view.ssrParams.w < 2.5) { return output; }
   let fullSize = textureDimensions(sceneDepth, 0);
   let traceScale = select(1.0, view.ssrQuality.x, view.ssrQuality.x > 0.0);
   let traceSize = max(vec2<u32>(vec2<f32>(fullSize) * traceScale), vec2<u32>(1u));
@@ -368,7 +366,7 @@ fn evaluateSsrTrace(globalId : vec3<u32>, context : texture_2d<u32>, compact : b
     if (textureLoad(sceneDepth, sourcePixel, 0) <= 0.0) { continue; }
     var weight = ssrVignette(hit.uv);
     var color = vec3f(0.0);
-    if (historyOnly || (glossy && view.temporalPreviousCameraPos.w > 0.5 && view.ssrParams.w > 3.5)) {
+    if (glossy && view.temporalPreviousCameraPos.w > 0.5 && view.ssrParams.w > 3.5) {
       let previousUv = ssrPreviousHitUv(hit, sourcePixel);
       weight = min(weight, ssrVignette(previousUv));
       color = sampleSsrSceneColor(sceneColorHistory, previousUv);
@@ -391,18 +389,15 @@ fn evaluateSsrTrace(globalId : vec3<u32>, context : texture_2d<u32>, compact : b
   return vec4<f32>(positions[index], 0.0, 1.0);
 }
 @fragment fn ssr_trace_fragment(@builtin(position) position : vec4<f32>) -> SsrTraceOutput {
-  return evaluateSsrTrace(vec3<u32>(vec2<u32>(position.xy), 0u), sceneNormal, false, false);
-}
-@fragment fn ssr_trace_fragment_history(@builtin(position) position : vec4<f32>) -> SsrTraceOutput {
-  return evaluateSsrTrace(vec3<u32>(vec2<u32>(position.xy), 0u), sceneNormal, false, true);
+  return evaluateSsrTrace(vec3<u32>(vec2<u32>(position.xy), 0u), sceneNormal, false);
 }
 @fragment fn ssr_trace_fragment_compact(@builtin(position) position : vec4<f32>) -> SsrTraceOutput {
-  return evaluateSsrTrace(vec3<u32>(vec2<u32>(position.xy), 0u), defaultGBufferB, true, false);
+  return evaluateSsrTrace(vec3<u32>(vec2<u32>(position.xy), 0u), defaultGBufferB, true);
 }
 #else
 fn storeOpaqueSsrTrace(globalId : vec3<u32>, context : texture_2d<u32>, compact : bool) {
   if (any(globalId.xy >= textureDimensions(traceOutput))) { return; }
-  let output = evaluateSsrTrace(globalId, context, compact, false);
+  let output = evaluateSsrTrace(globalId, context, compact);
   textureStore(traceOutput, vec2<i32>(globalId.xy), output.color);
   textureStore(hitReactivityOutput, vec2<i32>(globalId.xy), vec4<f32>(output.reactivity));
 }

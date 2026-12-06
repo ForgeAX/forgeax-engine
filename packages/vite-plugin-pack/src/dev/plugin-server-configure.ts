@@ -15,6 +15,7 @@ import type { CatalogDelta, CatalogDiagnostic, RuntimeAssetBinding } from '@forg
 import { resolvePackBuildInputs } from '../build-inputs.js';
 import {
   createPluginPackFailure,
+  logWorkspaceTiming,
   projectFailureCause,
   type projectRuntimeDiagnostics,
 } from '../errors.js';
@@ -359,13 +360,11 @@ export function createConfigureServer(input: ConfigureServerInput) {
     const runtimeBinding = overrideRuntimeBinding ?? opts.runtimeBinding;
     const session = productionBridge.session;
     const startedAt = performance.now();
-    const timing = (stage: string): void => {
-      if (process.env.FORGEAX_WORKSPACE_TIMING !== '1') return;
-      console.error(
-        '[forgeax.pack-startup.timing]',
-        JSON.stringify({ stage, totalMs: Math.round(performance.now() - startedAt) }),
-      );
-    };
+    const timing = (stage: string): void =>
+      logWorkspaceTiming('[forgeax.pack-startup.timing]', {
+        stage,
+        totalMs: Math.round(performance.now() - startedAt),
+      });
     const activeDevSession = createDevSession({
       generation: 1,
       productionSession: session,

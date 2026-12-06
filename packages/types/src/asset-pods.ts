@@ -3,36 +3,6 @@ import type { AnimationTransformChannel } from './animation-contracts.js';
 import type { SkeletonAsset } from './media-contracts.js';
 import type { MorphTarget } from './mesh-contracts.js';
 
-// === Sub-asset POD SSOT (feat-20260615-fbx-importer-via-sdk M1 / t9) ===========
-//
-// Importer-independent pure-data IR types shared across glTF / FBX / future
-// format importers. These are pre-kind, pre-guid data carriers — each importer
-// writes these Pods from its format-specific JSON POD, and `to-asset-pack`
-// promotes them to registry-ready Asset handles.
-//
-// Design axioms:
-// - SSOT (architecture-principles #1): defined once in @forgeax/engine-types,
-//   consumed via import by gltf / fbx / future importer packages.
-// - Derive, don't duplicate (#2): gltf/fbx drop their local MeshIr/MeshRecord
-//   and import MeshPod — no per-package copy.
-// - No format prefix (plan-strategy section 8): Pod types are named after the
-//   *asset kind* they represent, not the source format. AI users write code
-//   that reads MeshPod regardless of whether the source was FBX or glTF.
-// - Pre-kind data (charter P4): Pods carry raw geometric/material data without
-//   `kind` discriminant fields. The importer bridge layer adds `kind` when
-//   converting Pod -> Asset handle.
-//
-// Pod roster (AC-01..AC-07):
-//   MeshPod          — vertices/indices/attributes/submeshes
-//   MaterialPod      — PBR parameter values (baseColor/metallic/roughness)
-//   ScenePod         — entity hierarchy + mount points
-//   TexturePod       — external file path (cross-platform normalized)
-//   SkeletonPod      — joint count + inverse bind matrices
-//   SkinPod          — joint paths + vertex influences
-//   AnimationClipPod — duration + channels + samplers
-
-// === AC-01: MeshPod — pure geometric data ===
-
 /** Per-submesh descriptor within a MeshPod. */
 export interface MeshSubmeshPod {
   /** Vertex count for this submesh (draw count when non-indexed). */
@@ -66,8 +36,6 @@ export interface MeshPod {
   /** Source mesh index within the original document (for diagnostic mapping). */
   readonly sourceIndex: number;
 }
-
-// === AC-02: MaterialPod — PBR parameter values ===
 
 /** MaterialPod: pre-kind PBR material data IR shared across importers. */
 export const MATERIAL_TEXTURE_SLOTS = [
@@ -118,8 +86,6 @@ export interface MaterialPod {
   readonly textureBindings?: readonly MaterialTextureBindingPod[];
 }
 
-// === AC-03: ScenePod — entity hierarchy ===
-
 /** A single entity node within a ScenePod hierarchy. */
 export interface SceneEntityPod {
   /** Entity name (for Name component attachment). */
@@ -146,8 +112,6 @@ export interface ScenePod {
   readonly rootEntityIndex: number;
 }
 
-// === AC-04: TexturePod — external file path ===
-
 /** TexturePod: external texture reference IR shared across importers. */
 export interface TexturePod {
   /** Optional texture name. */
@@ -166,15 +130,11 @@ export interface TexturePod {
   readonly sourceIndex: number;
 }
 
-// === AC-05: SkeletonPod — joint hierarchy ===
-
 /** SkeletonPod: skeleton joint data IR shared across importers. */
 export interface SkeletonPod extends Omit<SkeletonAsset, 'kind'> {
   /** Per-joint name path from scene root (parallel to joints array). */
   readonly jointPaths: readonly string[];
 }
-
-// === AC-06: SkinPod — vertex skinning data ===
 
 /** Per-vertex joint influence descriptor. */
 export interface SkinVertexInfluencePod {
@@ -193,8 +153,6 @@ export interface SkinPod {
   /** Per-vertex joint influences (4 joints per vertex). */
   readonly influences: readonly SkinVertexInfluencePod[];
 }
-
-// === AC-07: AnimationClipPod — keyframe animation ===
 
 /** AnimationClipPod: keyframe animation clip IR shared across importers. */
 export interface AnimationClipPod {

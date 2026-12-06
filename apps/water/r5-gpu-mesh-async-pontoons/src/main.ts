@@ -30,7 +30,6 @@ import {
   ANTIALIAS_TAA,
   Camera,
   CameraView,
-  createWaterFluidFeature,
   DirectionalLight,
   type FrameReceipt,
   perspective,
@@ -133,11 +132,6 @@ async function main() {
       canvas,
       {
         plugins: [physics3d],
-        features: [
-          createWaterFluidFeature({
-            contactFoam: { resolution: 512, decayPerSecond: 1.8, strengthPerMps: 0.08 },
-          }),
-        ],
         uiRoot: node('controls-panel'),
         pointerLockAllowed: () => false,
         ...(__WATER_R5_SSR_IDENTITY__ === null ? {} : { ssrIdentity: __WATER_R5_SSR_IDENTITY__ }),

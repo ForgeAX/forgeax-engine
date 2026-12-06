@@ -1578,10 +1578,6 @@
       "form": "built-in"
     },
     {
-      "name": "Optional tool service contract",
-      "form": "opt-in"
-    },
-    {
       "name": "Project preview",
       "form": "development"
     },
@@ -1615,10 +1611,6 @@
     },
     {
       "name": "VFX preview",
-      "form": "development"
-    },
-    {
-      "name": "Preview lexical session",
       "form": "development"
     },
     {

@@ -1,13 +1,13 @@
+import { align8, concatPackets, textDecoder } from './ffi-codec';
 import {
-  ensureModelingKernelWasm,
-  getModelingKernelWasm,
-  type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
+  createModelingProtocolClient,
+  invokeModelingRpc,
+  type ModelingProtocolTransport,
+  prependU32,
+} from './protocol';
+import { err, KernelError, type KernelResult, ok } from './result';
 
-const textDecoder = new TextDecoder();
-
-// ---- Wire Constants (matched with packages/modeling-kernel-wasm/src/nurbs.rs) ----
+// ---- Wire Constants (matched with packages/modeling-kernel/rust/crates/kernel-protocol/src/rpc/nurbs.rs) ----
 
 const CURVE_FLAG_HAS_WEIGHTS = 1 << 0;
 const CURVE_FLAG_EXPLICIT_WEIGHTS_LEN = 1 << 1;
@@ -29,7 +29,6 @@ const CURVE_OP_INSERT_KNOT = 0;
 const CURVE_OP_SPLIT = 1;
 const CURVE_OP_REFINE = 2;
 const CURVE_OP_ELEVATE = 3;
-const CURVE_OP_REMOVE_KNOT = 4;
 const CURVE_OP_NORMALIZE = 5;
 const CURVE_OP_COMPATIBLE = 6;
 
@@ -41,7 +40,6 @@ const SURFACE_OP_REVERSE = 4;
 const SURFACE_OP_NORMALIZE = 5;
 const SURFACE_OP_COMPATIBLE = 6;
 const SURFACE_OP_TRANSPOSE = 7;
-const SURFACE_OP_CONFORM = 8;
 const SURFACE_OP_FRAME = 9;
 const SURFACE_OP_EXTEND = 10;
 
@@ -293,47 +291,26 @@ export interface RustNurbsBirailResult {
   readonly railGap: readonly [number, number];
 }
 
-// ---- Low-Level WASM & Staging Helpers ---------------------------------------
+// ---- Protocol RPC Helpers ---------------------------------------------------
 
-function align8(n: number): number {
-  return (n + 7) & ~7;
+function decodeDomainError(bytes: Uint8Array): RustNurbsErrorPayload {
+  return JSON.parse(textDecoder.decode(bytes)) as RustNurbsErrorPayload;
 }
 
-function requireNurbsWasm(): KernelResult<ModelingKernelWasmExports> {
-  try {
-    ensureModelingKernelWasm();
-  } catch (cause) {
-    return err(new KernelError('kernel-capability-unavailable', 'backend', String(cause)));
-  }
-  const wasm = getModelingKernelWasm();
-  if (wasm === undefined) {
-    return err(
-      new KernelError(
-        'kernel-capability-unavailable',
-        'backend',
-        'Rust WASM modeling kernel is not initialized; call initModelingKernelWasmSync() first',
-      ),
-    );
-  }
-  return ok(wasm);
+function invokeNurbsRpc(
+  method: `rpc.nurbs.${string}`,
+  packet: Uint8Array,
+): KernelResult<RustNurbsDomainOutcome<Uint8Array>> {
+  const res = invokeModelingRpc(method, packet);
+  if (!res.ok) return res;
+  if (res.value.status === 1) return ok({ ok: false, error: decodeDomainError(res.value.bytes) });
+  return ok({ ok: true, value: res.value.bytes });
 }
 
-function stageBytes(wasm: ModelingKernelWasmExports, data: Uint8Array): number {
-  if (data.byteLength === 0) return 0;
-  const ptr = align8(wasm.mk_scratch_ensure(data.byteLength + 8));
-  new Uint8Array(wasm.memory.buffer, ptr, data.byteLength).set(data);
-  return ptr;
-}
-
-function readLastBlobBytes(wasm: ModelingKernelWasmExports): Uint8Array {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  return new Uint8Array(wasm.memory.buffer, ptr, len).slice();
-}
-
-function readLastBlobDomainError(wasm: ModelingKernelWasmExports): RustNurbsErrorPayload {
-  const text = textDecoder.decode(readLastBlobBytes(wasm));
-  return JSON.parse(text) as RustNurbsErrorPayload;
+function encodeHandleU64(handle: bigint): Uint8Array {
+  const buf = new Uint8Array(8);
+  new DataView(buf.buffer).setBigUint64(0, handle, true);
+  return buf;
 }
 
 function invalidArgOutcome<T = never>(
@@ -402,21 +379,6 @@ function writeP3Array(dv: DataView, off: number, pts: readonly RustNurbsVec3[]):
     off += 24;
   }
   return off;
-}
-
-function concatPackets(parts: readonly Uint8Array[]): Uint8Array {
-  let total = 0;
-  for (let i = 0; i < parts.length; i++) {
-    total += (parts[i] as Uint8Array).byteLength;
-  }
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (let i = 0; i < parts.length; i++) {
-    const part = parts[i] as Uint8Array;
-    out.set(part, off);
-    off += part.byteLength;
-  }
-  return out;
 }
 
 function encodeGridPacket(rows: readonly (readonly RustNurbsVec3[])[]): {
@@ -717,18 +679,13 @@ export function rustNurbsCheckCurve(
   if (!isNonNegU32Int(curve.degree)) {
     return invalidArgOutcome('curve degree is an integer >= 1', { degree: curve.degree });
   }
-  const loaded = requireNurbsWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const packet = encodeNurbsCurvePacket(curve);
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_nurbs_check_curve(ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
+  const res = invokeNurbsRpc('rpc.nurbs.check_curve', encodeNurbsCurvePacket(curve));
+  if (!res.ok) return res;
+  if (!res.value.ok) return ok(res.value);
   return ok({ ok: true, value: undefined });
 }
 
-/** Validate a NURBS surface's dimensions, degrees, knots, points, and weights in Rust/WASM. */
+/** Validate a NURBS surface's dimensions, degrees, knots, points, and weights in Rust. */
 export function rustNurbsCheckSurface(
   surface: RustNurbsSurface,
 ): KernelResult<RustNurbsDomainOutcome<void>> {
@@ -738,19 +695,13 @@ export function rustNurbsCheckSurface(
   if (!isNonNegU32Int(surface.degreeV)) {
     return invalidArgOutcome('surface v degree is an integer >= 1', { degree: surface.degreeV });
   }
-  const loaded = requireNurbsWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const packet = encodeNurbsSurfacePacket(surface);
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_nurbs_check_surface(ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
+  const res = invokeNurbsRpc('rpc.nurbs.check_surface', encodeNurbsSurfacePacket(surface));
+  if (!res.ok) return res;
+  if (!res.value.ok) return ok(res.value);
   return ok({ ok: true, value: undefined });
 }
 
 function runEvalBatchRaw(
-  wasm: ModelingKernelWasmExports,
   mode: number,
   order: number,
   count: number,
@@ -763,12 +714,10 @@ function runEvalBatchRaw(
   dv.setUint32(4, order >>> 0, true);
   dv.setUint32(8, count >>> 0, true);
   dv.setUint32(12, validate ? EVAL_FLAG_VALIDATE : 0, true);
-  const packet = concatPackets([header, body]);
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_nurbs_eval_batch(ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  const raw = readLastBlobBytes(wasm);
+  const res = invokeNurbsRpc('rpc.nurbs.eval_batch', concatPackets([header, body]));
+  if (!res.ok) return res;
+  if (!res.value.ok) return ok(res.value);
+  const raw = res.value.value;
   return ok({
     ok: true,
     value: new Float64Array(raw.buffer, raw.byteOffset, raw.byteLength >> 3),
@@ -781,13 +730,10 @@ export function rustNurbsCurvePoints(
   params: ArrayLike<number>,
   validate = false,
 ): KernelResult<RustNurbsDomainOutcome<Float64Array>> {
-  const loaded = requireNurbsWasm();
-  if (!loaded.ok) return loaded;
   const curveBytes = encodeNurbsCurvePacket(curve);
   const pBytes = new Uint8Array(params.length * 8);
   writeF64Array(new DataView(pBytes.buffer), 0, params);
   return runEvalBatchRaw(
-    loaded.value,
     EVAL_MODE_CURVE_POINT,
     0,
     params.length,
@@ -819,13 +765,10 @@ export function rustNurbsCurveDerivativesBatch(
   if (!isNonNegU32Int(order)) {
     return invalidArgOutcome('order is an integer >= 0', { order });
   }
-  const loaded = requireNurbsWasm();
-  if (!loaded.ok) return loaded;
   const curveBytes = encodeNurbsCurvePacket(curve);
   const pBytes = new Uint8Array(params.length * 8);
   writeF64Array(new DataView(pBytes.buffer), 0, params);
   return runEvalBatchRaw(
-    loaded.value,
     EVAL_MODE_CURVE_DERIVATIVES,
     order,
     params.length,
@@ -858,13 +801,10 @@ export function rustNurbsCurveCurvatureBatch(
   params: ArrayLike<number>,
   validate = false,
 ): KernelResult<RustNurbsDomainOutcome<readonly RustNurbsCurveCurvature[]>> {
-  const loaded = requireNurbsWasm();
-  if (!loaded.ok) return loaded;
   const curveBytes = encodeNurbsCurvePacket(curve);
   const pBytes = new Uint8Array(params.length * 8);
   writeF64Array(new DataView(pBytes.buffer), 0, params);
   const res = runEvalBatchRaw(
-    loaded.value,
     EVAL_MODE_CURVE_CURVATURE,
     2,
     params.length,
@@ -910,13 +850,10 @@ export function rustNurbsSurfacePoints(
   if (uvs.length % 2 !== 0) {
     return err(new KernelError('kernel-invalid-value', 'uvs', 'uvs length must be even'));
   }
-  const loaded = requireNurbsWasm();
-  if (!loaded.ok) return loaded;
   const surfBytes = encodeNurbsSurfacePacket(surface);
   const uvBytes = new Uint8Array(uvs.length * 8);
   writeF64Array(new DataView(uvBytes.buffer), 0, uvs);
   return runEvalBatchRaw(
-    loaded.value,
     EVAL_MODE_SURFACE_POINT,
     0,
     uvs.length >> 1,
@@ -955,13 +892,10 @@ export function rustNurbsSurfaceDerivativesBatch(
   if (uvs.length % 2 !== 0) {
     return err(new KernelError('kernel-invalid-value', 'uvs', 'uvs length must be even'));
   }
-  const loaded = requireNurbsWasm();
-  if (!loaded.ok) return loaded;
   const surfBytes = encodeNurbsSurfacePacket(surface);
   const uvBytes = new Uint8Array(uvs.length * 8);
   writeF64Array(new DataView(uvBytes.buffer), 0, uvs);
   return runEvalBatchRaw(
-    loaded.value,
     EVAL_MODE_SURFACE_DERIVATIVES,
     order,
     uvs.length >> 1,
@@ -1004,14 +938,11 @@ export function rustNurbsSurfaceCurvatureBatch(
   if (uvs.length % 2 !== 0) {
     return err(new KernelError('kernel-invalid-value', 'uvs', 'uvs length must be even'));
   }
-  const loaded = requireNurbsWasm();
-  if (!loaded.ok) return loaded;
   const surfBytes = encodeNurbsSurfacePacket(surface);
   const uvBytes = new Uint8Array(uvs.length * 8);
   writeF64Array(new DataView(uvBytes.buffer), 0, uvs);
   const count = uvs.length >> 1;
   const res = runEvalBatchRaw(
-    loaded.value,
     EVAL_MODE_SURFACE_CURVATURE,
     2,
     count,
@@ -1068,14 +999,11 @@ export function rustNurbsSurfaceNormalCurvatureBatch(
       new KernelError('kernel-invalid-value', 'queries', 'queries length must be a multiple of 5'),
     );
   }
-  const loaded = requireNurbsWasm();
-  if (!loaded.ok) return loaded;
   const surfBytes = encodeNurbsSurfacePacket(surface);
   const qBytes = new Uint8Array(queries.length * 8);
   writeF64Array(new DataView(qBytes.buffer), 0, queries);
   const count = queries.length / 5;
   const res = runEvalBatchRaw(
-    loaded.value,
     EVAL_MODE_SURFACE_NORMAL_CURVATURE,
     2,
     count,
@@ -1108,8 +1036,6 @@ export function rustNurbsBasisDerivativesBatch(
       order,
     });
   }
-  const loaded = requireNurbsWasm();
-  if (!loaded.ok) return loaded;
   const body = new Uint8Array(16 + (knots.length + params.length) * 8);
   const dv = new DataView(body.buffer);
   dv.setUint32(0, controlCount >>> 0, true);
@@ -1120,14 +1046,7 @@ export function rustNurbsBasisDerivativesBatch(
   off = writeF64Array(dv, off, knots);
   writeF64Array(dv, off, params);
 
-  const res = runEvalBatchRaw(
-    loaded.value,
-    EVAL_MODE_BASIS_DERIVATIVES,
-    order,
-    params.length,
-    validate,
-    body,
-  );
+  const res = runEvalBatchRaw(EVAL_MODE_BASIS_DERIVATIVES, order, params.length, validate, body);
   if (!res.ok) return res;
   if (!res.value.ok) return ok(res.value);
   const f = res.value.value;
@@ -1155,9 +1074,15 @@ export function rustNurbsBasisDerivativesBatch(
 
 const locatorLeakRegistry =
   typeof FinalizationRegistry !== 'undefined'
-    ? new FinalizationRegistry<{ wasm: ModelingKernelWasmExports; handle: bigint }>((entry) => {
-        entry.wasm.mk_nurbs_locator_free(entry.handle);
-      })
+    ? new FinalizationRegistry<{ transport: ModelingProtocolTransport; handle: bigint }>(
+        (entry) => {
+          try {
+            entry.transport.invoke('rpc.nurbs.locator_free', encodeHandleU64(entry.handle));
+          } catch {
+            // Ignore errors during GC finalization after runtime teardown.
+          }
+        },
+      )
     : undefined;
 
 function disposedLocatorError(): KernelResult<never> {
@@ -1172,11 +1097,11 @@ export class RustSurfaceLocator {
   private disposed = false;
 
   constructor(
-    private readonly wasm: ModelingKernelWasmExports,
+    private readonly transport: ModelingProtocolTransport,
     handle: bigint,
   ) {
     this.handle = handle;
-    locatorLeakRegistry?.register(this, { wasm, handle }, this);
+    locatorLeakRegistry?.register(this, { transport, handle }, this);
   }
 
   get rawHandle(): bigint {
@@ -1191,7 +1116,11 @@ export class RustSurfaceLocator {
     if (this.disposed) return;
     this.disposed = true;
     locatorLeakRegistry?.unregister(this);
-    this.wasm.mk_nurbs_locator_free(this.handle);
+    try {
+      this.transport.invoke('rpc.nurbs.locator_free', encodeHandleU64(this.handle));
+    } catch {
+      // Ignore dispose errors if host runtime was already reset.
+    }
     this.handle = 0n;
   }
 
@@ -1215,12 +1144,18 @@ export class RustSurfaceLocator {
       );
     }
     const count = points.length / 3;
-    const pBytes = new Uint8Array(points.length * 8);
-    writeF64Array(new DataView(pBytes.buffer), 0, points);
-    const ptr = stageBytes(this.wasm, pBytes);
-    const status = this.wasm.mk_nurbs_locator_locate(this.handle, ptr, count >>> 0);
-    if (status < 0) return err(readKernelError(this.wasm));
-    return ok(decodeFootArray(readLastBlobBytes(this.wasm), count));
+    const payload = new Uint8Array(12 + points.length * 8);
+    const dv = new DataView(payload.buffer);
+    dv.setBigUint64(0, this.handle, true);
+    dv.setUint32(8, count >>> 0, true);
+    writeF64Array(dv, 12, points);
+    try {
+      const reply = this.transport.invoke('rpc.nurbs.locator_locate', payload);
+      return ok(decodeFootArray(reply.slice(1), count));
+    } catch (cause) {
+      if (cause instanceof KernelError) return err(cause);
+      return err(new KernelError('kernel-internal', 'rpc.nurbs.locator_locate', String(cause)));
+    }
   }
 }
 
@@ -1232,19 +1167,19 @@ export function createRustSurfaceLocator(
   if (!isNonNegU32Int(samples)) {
     return invalidArgOutcome('samples is an integer >= 0', { samples });
   }
-  const loaded = requireNurbsWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const packet = encodeNurbsSurfacePacket(surface);
-  const ptr = stageBytes(wasm, packet);
-  const handle = wasm.mk_nurbs_locator_create(ptr, packet.byteLength, samples >>> 0);
-  if (handle === 0n) {
-    if (wasm.mk_last_blob_len() > 0) {
-      return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-    }
-    return err(readKernelError(wasm));
+  try {
+    const transport = createModelingProtocolClient().transport;
+    const packet = prependU32(samples, encodeNurbsSurfacePacket(surface));
+    const reply = transport.invoke('rpc.nurbs.locator_create', packet);
+    const status = reply[0] ?? 0;
+    const bytes = reply.slice(1);
+    if (status === 1) return ok({ ok: false, error: decodeDomainError(bytes) });
+    const handle = new DataView(bytes.buffer, bytes.byteOffset, 8).getBigUint64(0, true);
+    return ok({ ok: true, value: new RustSurfaceLocator(transport, handle) });
+  } catch (cause) {
+    if (cause instanceof KernelError) return err(cause);
+    return err(new KernelError('kernel-internal', 'rpc.nurbs.locator_create', String(cause)));
   }
-  return ok({ ok: true, value: new RustSurfaceLocator(wasm, handle) });
 }
 
 /** One-shot batch closest-point query on a NURBS surface (`points` is flat `[x0, y0, z0, ...]`). */
@@ -1261,9 +1196,6 @@ export function rustNurbsSurfaceClosestBatch(
       new KernelError('kernel-invalid-value', 'points', 'points length must be a multiple of 3'),
     );
   }
-  const loaded = requireNurbsWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
   const count = points.length / 3;
   const hdr = new Uint8Array(8);
   const dv = new DataView(hdr.buffer);
@@ -1273,12 +1205,10 @@ export function rustNurbsSurfaceClosestBatch(
   const pBytes = new Uint8Array(points.length * 8);
   writeF64Array(new DataView(pBytes.buffer), 0, points);
 
-  const packet = concatPackets([hdr, surfBytes, pBytes]);
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_nurbs_surface_closest(ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  return ok({ ok: true, value: decodeFootArray(readLastBlobBytes(wasm), count) });
+  const res = invokeNurbsRpc('rpc.nurbs.surface_closest', concatPackets([hdr, surfBytes, pBytes]));
+  if (!res.ok) return res;
+  if (!res.value.ok) return ok(res.value);
+  return ok({ ok: true, value: decodeFootArray(res.value.value, count) });
 }
 
 /** One-shot closest-point query on a NURBS surface for a single 3D point. */
@@ -1299,14 +1229,7 @@ function runCurveOpRaw(
   opId: number,
   packet: Uint8Array,
 ): KernelResult<RustNurbsDomainOutcome<Uint8Array>> {
-  const loaded = requireNurbsWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_nurbs_curve_op(opId >>> 0, ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  return ok({ ok: true, value: readLastBlobBytes(wasm) });
+  return invokeNurbsRpc('rpc.nurbs.curve_op', prependU32(opId, packet));
 }
 
 /** Insert knot `t` up to `times` times into `curve` (A5.1). */
@@ -1382,28 +1305,6 @@ export function rustNurbsElevateCurve(
   return ok({ ok: true, value: decodeNurbsCurvePacket(res.value.value).curve });
 }
 
-/** Remove one copy of interior knot `u` when homogeneous deviation <= `tol` (A5.8), or `null`. */
-export function rustNurbsRemoveKnot(
-  curve: RustNurbsCurve,
-  u: number,
-  tol: number,
-): KernelResult<RustNurbsDomainOutcome<RustNurbsCurve | null>> {
-  const hdr = new Uint8Array(16);
-  const dv = new DataView(hdr.buffer);
-  dv.setFloat64(0, u, true);
-  dv.setFloat64(8, tol, true);
-  const res = runCurveOpRaw(
-    CURVE_OP_REMOVE_KNOT,
-    concatPackets([hdr, encodeNurbsCurvePacket(curve)]),
-  );
-  if (!res.ok) return res;
-  if (!res.value.ok) return ok(res.value);
-  const raw = res.value.value;
-  const found = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint32(0, true);
-  if (found === 0) return ok({ ok: true, value: null });
-  return ok({ ok: true, value: decodeNurbsCurvePacket(raw, 8).curve });
-}
-
 /** Reparametrize `curve` to clamped `[0, 1]` domain. */
 export function rustNurbsNormalizeCurve(
   curve: RustNurbsCurve,
@@ -1447,14 +1348,7 @@ function runSurfaceOpRaw(
   opId: number,
   packet: Uint8Array,
 ): KernelResult<RustNurbsDomainOutcome<Uint8Array>> {
-  const loaded = requireNurbsWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_nurbs_surface_op(opId >>> 0, ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  return ok({ ok: true, value: readLastBlobBytes(wasm) });
+  return invokeNurbsRpc('rpc.nurbs.surface_op', prependU32(opId, packet));
 }
 
 /** Insert knot `t` along `dir` up to `times` times into `surface`. */
@@ -1630,42 +1524,6 @@ export function rustNurbsSurfaceTranspose(
   return ok({ ok: true, value: decodeNurbsSurfacePacket(res.value.value).surface });
 }
 
-/** Lift `surface` to degrees `(degreeU, degreeV)` and refine to optional target knot vectors. */
-export function rustNurbsSurfaceConform(
-  surface: RustNurbsSurface,
-  degreeU: number,
-  degreeV: number,
-  uKnots?: ArrayLike<number>,
-  vKnots?: ArrayLike<number>,
-): KernelResult<RustNurbsDomainOutcome<RustNurbsSurface>> {
-  if (!isNonNegU32Int(degreeU) || !isNonNegU32Int(degreeV)) {
-    return invalidArgOutcome('degreeU and degreeV are non-negative integers', { degreeU, degreeV });
-  }
-  const nUk = uKnots?.length ?? 0;
-  const nVk = vKnots?.length ?? 0;
-  let flags = 0;
-  if (uKnots !== undefined) flags |= 1;
-  if (vKnots !== undefined) flags |= 2;
-  const hdr = new Uint8Array(24 + (nUk + nVk) * 8);
-  const dv = new DataView(hdr.buffer);
-  dv.setUint32(0, degreeU >>> 0, true);
-  dv.setUint32(4, degreeV >>> 0, true);
-  dv.setUint32(8, flags >>> 0, true);
-  dv.setUint32(12, 0, true);
-  dv.setUint32(16, nUk >>> 0, true);
-  dv.setUint32(20, nVk >>> 0, true);
-  let off = 24;
-  if (uKnots !== undefined) off = writeF64Array(dv, off, uKnots);
-  if (vKnots !== undefined) writeF64Array(dv, off, vKnots);
-  const res = runSurfaceOpRaw(
-    SURFACE_OP_CONFORM,
-    concatPackets([hdr, encodeNurbsSurfacePacket(surface)]),
-  );
-  if (!res.ok) return res;
-  if (!res.value.ok) return ok(res.value);
-  return ok({ ok: true, value: decodeNurbsSurfacePacket(res.value.value).surface });
-}
-
 /** Bring `side` to the start of `axis`, or undo that framing when `inverse` is `true`. */
 export function rustNurbsSurfaceFrame(
   surface: RustNurbsSurface,
@@ -1724,14 +1582,7 @@ function runConstructOpRaw(
   opId: number,
   packet: Uint8Array,
 ): KernelResult<RustNurbsDomainOutcome<Uint8Array>> {
-  const loaded = requireNurbsWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_nurbs_construct_op(opId >>> 0, ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  return ok({ ok: true, value: readLastBlobBytes(wasm) });
+  return invokeNurbsRpc('rpc.nurbs.construct_op', prependU32(opId, packet));
 }
 
 /** Global B-spline curve interpolation through `points` (A9.1). */
@@ -2270,15 +2121,13 @@ export function rustNurbsFitSurface(
   const validated = validateFitGridSizes(options);
   if (!validated.ok) return validated;
   if (!validated.value.ok) return ok(validated.value);
-  const loaded = requireNurbsWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const packet = encodeFitSurfacePacket(rows, options, validated.value.value);
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_nurbs_fit_surface(ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  return ok({ ok: true, value: decodeFitSurfaceResult(readLastBlobBytes(wasm)) });
+  const res = invokeNurbsRpc(
+    'rpc.nurbs.fit_surface',
+    encodeFitSurfacePacket(rows, options, validated.value.value),
+  );
+  if (!res.ok) return res;
+  if (!res.value.ok) return ok(res.value);
+  return ok({ ok: true, value: decodeFitSurfaceResult(res.value.value) });
 }
 
 /** Fair a non-rational NURBS surface in place via sparse Jacobi-preconditioned CG. */
@@ -2299,15 +2148,13 @@ export function rustNurbsFairSurface(
   dv.setFloat64(16, options.fair.bend ?? 0, true);
   dv.setFloat64(24, options.fair.rate ?? 0, true);
 
-  const loaded = requireNurbsWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const packet = concatPackets([hdr, encodeNurbsSurfacePacket(surface)]);
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_nurbs_fair_surface(ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  return ok({ ok: true, value: decodeNurbsSurfacePacket(readLastBlobBytes(wasm)).surface });
+  const res = invokeNurbsRpc(
+    'rpc.nurbs.fair_surface',
+    concatPackets([hdr, encodeNurbsSurfacePacket(surface)]),
+  );
+  if (!res.ok) return res;
+  if (!res.value.ok) return ok(res.value);
+  return ok({ ok: true, value: decodeNurbsSurfacePacket(res.value.value).surface });
 }
 
 function encodeMatchHeader(
@@ -2375,20 +2222,14 @@ export function rustNurbsMatchSurfaces(
   if (!hdrRes.ok) return hdrRes;
   if (!hdrRes.value.ok) return ok(hdrRes.value);
 
-  const loaded = requireNurbsWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const packet = concatPackets([
-    hdrRes.value.value,
-    encodeNurbsSurfacePacket(a),
-    encodeNurbsSurfacePacket(b),
-  ]);
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_nurbs_match_surfaces(ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
+  const res = invokeNurbsRpc(
+    'rpc.nurbs.match_surfaces',
+    concatPackets([hdrRes.value.value, encodeNurbsSurfacePacket(a), encodeNurbsSurfacePacket(b)]),
+  );
+  if (!res.ok) return res;
+  if (!res.value.ok) return ok(res.value);
 
-  const raw = readLastBlobBytes(wasm);
+  const raw = res.value.value;
   const rows = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint32(0, true);
   const decA = decodeNurbsSurfacePacket(raw, 8);
   const decB = decodeNurbsSurfacePacket(raw, decA.nextOffset);
@@ -2429,16 +2270,14 @@ export function rustNurbsOffsetSurface(
   dv.setFloat64(16, distance, true);
   dv.setFloat64(24, tolVal, true);
 
-  const loaded = requireNurbsWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const packet = concatPackets([hdr, encodeNurbsSurfacePacket(surface)]);
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_nurbs_offset_surface(ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
+  const res = invokeNurbsRpc(
+    'rpc.nurbs.offset_surface',
+    concatPackets([hdr, encodeNurbsSurfacePacket(surface)]),
+  );
+  if (!res.ok) return res;
+  if (!res.value.ok) return ok(res.value);
 
-  const raw = readLastBlobBytes(wasm);
+  const raw = res.value.value;
   const odv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const netU = odv.getUint32(0, true);
   const netV = odv.getUint32(4, true);
@@ -2527,16 +2366,11 @@ export function rustNurbsSweepSurface(
     parts.push(encodeNurbsCurvePacket(sections[i] as RustNurbsCurve));
   }
 
-  const loaded = requireNurbsWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const packet = concatPackets(parts);
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_nurbs_sweep_surface(ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
+  const res = invokeNurbsRpc('rpc.nurbs.sweep_surface', concatPackets(parts));
+  if (!res.ok) return res;
+  if (!res.value.ok) return ok(res.value);
 
-  const raw = readLastBlobBytes(wasm);
+  const raw = res.value.value;
   const odv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const stations = odv.getUint32(0, true);
   const converged = odv.getUint32(4, true) !== 0;
@@ -2607,16 +2441,11 @@ export function rustNurbsBirailSurface(
     parts.push(encodeNurbsCurvePacket(sections[i] as RustNurbsCurve));
   }
 
-  const loaded = requireNurbsWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const packet = concatPackets(parts);
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_nurbs_birail_surface(ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
+  const res = invokeNurbsRpc('rpc.nurbs.birail_surface', concatPackets(parts));
+  if (!res.ok) return res;
+  if (!res.value.ok) return ok(res.value);
 
-  const raw = readLastBlobBytes(wasm);
+  const raw = res.value.value;
   const odv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const stations = odv.getUint32(0, true);
   const converged = odv.getUint32(4, true) !== 0;

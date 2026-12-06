@@ -28,16 +28,16 @@ import { assetInspectCommand, readProjectCatalog } from '../assets.js';
 import { readProjectFacts } from '../project.js';
 import { beforeDeadline } from '../startup-budget.js';
 import type { CaptureBackend } from '../types.js';
-import { failToolRun } from '../types.js';
+import { failToolRun, isRecord } from '../types.js';
 import {
   type BrowserHostResult,
+  type PreviewHostResult,
   publishPreviewArtifacts,
   type ResourcePreviewReportInput,
   runBrowserResourcePreviewHost,
 } from './browser-host.js';
 import { previewArtifactRef } from './evidence-image.js';
 import { nativePreviewOwner } from './preview-catalog.js';
-import type { PreviewHostResult } from './preview-host.js';
 
 const DEFAULT_NATIVE_PREVIEW_TIMEOUT_MS = 120_000;
 
@@ -55,10 +55,6 @@ interface NativePreviewCatalogRow {
   readonly lifecycle?: unknown;
   readonly projection?: unknown;
   readonly publication?: unknown;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 function adapterUnavailable(value: unknown, depth = 0): boolean {

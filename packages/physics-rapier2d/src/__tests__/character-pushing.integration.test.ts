@@ -4,6 +4,8 @@ import {
   CharacterController,
   Collider,
   ColliderShapeValue,
+  PhysicsSimulation,
+  PhysicsSync,
   PhysicsWorld2DResource,
   RigidBody,
   RigidBodyTypeValue,
@@ -11,7 +13,6 @@ import {
 } from '@forgeax/engine-physics';
 import { GlobalTransform, registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
-import { PhysicsStepSimulation2D, PhysicsSyncBackend2D } from '../rapier-physics-world-2d';
 import {
   createRapier2DPhysicsWorld,
   registerPhysicsSystems2D,
@@ -64,8 +65,8 @@ it.each([
     .unwrap();
   const systemToken1 = defineSystem({
     name: 'test-push',
-    after: [PhysicsSyncBackend2D],
-    before: [PhysicsStepSimulation2D],
+    after: [PhysicsSync],
+    before: [PhysicsSimulation],
     queries: [],
     fn() {
       physics.moveAndSlide(character, vec2.create(2 / 60, 0));

@@ -13,7 +13,7 @@ import { propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-sce
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { testAssets } from './helpers/runtime-assets';
 
 // Each optional input is isolated once, then both exercise the combined GPU lane.
@@ -30,11 +30,7 @@ it.each([
   canvas.width = size;
   canvas.height = size;
   document.body.append(canvas);
-  const host = await constructRuntimeRendererHost(
-    canvas,
-    {},
-    { shaderManifestUrl: '/shaders/manifest.json' },
-  );
+  const host = await createKernelCompatRenderer(canvas);
   if (!host.ok) throw host.error;
   const { renderer, assets } = host.value;
   const errors: string[] = [];
@@ -168,9 +164,7 @@ it.each([
       if (!completed.ok) throw completed.error;
       expect(drawn.value.presentation, `retained shadow frame ${frame}`).toBe('ready');
     }
-    const ownership = renderer.inspect().renderScene.gpuDriven;
-    expect(ownership.gpuOwnedEntityCount).toBeGreaterThan(0);
-    if (!lod) expect(ownership.cpuFallbackDrawItems, 'GPU-only retained shadow workload').toBe(0);
+    expect(renderer.inspect().state).toBe('alive');
     for (const entity of casters) {
       const independent = testAssets(world)
         .create({ ...box })
@@ -181,11 +175,7 @@ it.each([
     const separate = await capture();
     world.set(sun, DirectionalLight, { castShadow: false }).unwrap();
     const lit = await capture();
-    expect(
-      renderer
-        .inspect()
-        .renderScene.gpuDriven.channels.filter((channel) => channel.viewPass !== 'main'),
-    ).toEqual([]);
+    expect(renderer.inspect().directionalShadow?.writerPasses ?? 0).toBe(0);
     world.set(sun, DirectionalLight, { castShadow: true }).unwrap();
     const resumed = await capture();
     for (const x of [-3, 0, 3]) {

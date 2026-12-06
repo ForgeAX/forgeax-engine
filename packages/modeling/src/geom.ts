@@ -1,6 +1,5 @@
 import { ok, type Result } from '@forgeax/engine-types';
 import { triangulatePolygonLoop } from '@forgeax/modeling-kernel';
-import { maxOf } from './arrays';
 import { atan2, hypot3 } from './dmath';
 import { invalidArgument, type ModelingError, modelingError } from './errors';
 import type { EditMesh } from './mesh';
@@ -123,75 +122,6 @@ export function triangleAspect(a: Tuple3, b: Tuple3, c: Tuple3): number {
 export function normalize(a: Readonly<Tuple3>): Tuple3 {
   const l = length(a);
   return l > 0 ? [a[0] / l, a[1] / l, a[2] / l] : [0, 0, 0];
-}
-
-/**
- * Least-squares displacement `x` with `dot(n, x) = distance` for every unit normal `n`
- * (minimum norm when the normals span fewer than three directions): exact for up to
- * three independent planes, a compromise on curved neighbourhoods.
- */
-export function planeOffset(normals: readonly Tuple3[], distance: number): Tuple3 {
-  const a = [0, 0, 0, 0, 0, 0, 0, 0, 0];
-  const b: Tuple3 = [0, 0, 0];
-  for (const n of normals) {
-    for (let i = 0; i < 3; i++) {
-      b[i] = (b[i] as number) + distance * (n[i] as number);
-      for (let j = 0; j < 3; j++)
-        a[i * 3 + j] = (a[i * 3 + j] as number) + (n[i] as number) * (n[j] as number);
-    }
-  }
-  const v = [1, 0, 0, 0, 1, 0, 0, 0, 1];
-  for (let sweep = 0; sweep < 32; sweep++) {
-    let off = 0;
-    for (const [p, q] of [
-      [0, 1],
-      [0, 2],
-      [1, 2],
-    ] as const)
-      off += Math.abs(a[p * 3 + q] as number);
-    if (off < 1e-15) break;
-    for (const [p, q] of [
-      [0, 1],
-      [0, 2],
-      [1, 2],
-    ] as const) {
-      const apq = a[p * 3 + q] as number;
-      if (Math.abs(apq) < 1e-300) continue;
-      const theta = ((a[q * 3 + q] as number) - (a[p * 3 + p] as number)) / (2 * apq);
-      const t = Math.sign(theta || 1) / (Math.abs(theta) + Math.sqrt(theta * theta + 1));
-      const c = 1 / Math.sqrt(t * t + 1);
-      const s = t * c;
-      for (let k = 0; k < 3; k++) {
-        const akp = a[k * 3 + p] as number;
-        const akq = a[k * 3 + q] as number;
-        a[k * 3 + p] = c * akp - s * akq;
-        a[k * 3 + q] = s * akp + c * akq;
-      }
-      for (let k = 0; k < 3; k++) {
-        const apk = a[p * 3 + k] as number;
-        const aqk = a[q * 3 + k] as number;
-        a[p * 3 + k] = c * apk - s * aqk;
-        a[q * 3 + k] = s * apk + c * aqk;
-      }
-      for (let k = 0; k < 3; k++) {
-        const vkp = v[k * 3 + p] as number;
-        const vkq = v[k * 3 + q] as number;
-        v[k * 3 + p] = c * vkp - s * vkq;
-        v[k * 3 + q] = s * vkp + c * vkq;
-      }
-    }
-  }
-  const eigen = [a[0] as number, a[4] as number, a[8] as number];
-  const cutoff = maxOf(eigen) * 1e-9;
-  const x: Tuple3 = [0, 0, 0];
-  for (let k = 0; k < 3; k++) {
-    const lambda = eigen[k] as number;
-    if (lambda <= cutoff) continue;
-    const col: Tuple3 = [v[k] as number, v[3 + k] as number, v[6 + k] as number];
-    const coefficient = dot(col, b) / lambda;
-    for (let i = 0; i < 3; i++) x[i] = (x[i] as number) + coefficient * (col[i] as number);
-  }
-  return x;
 }
 
 function accumulateNewell(

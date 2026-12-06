@@ -10,8 +10,46 @@ description = "Zero-copy C-ABI WASM carrier for forgeax-modeling-kernel."
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+default = ["full"]
+runtime-poly = [
+    "forgeax-modeling-kernel/runtime-poly",
+    "forgeax-modeling-kernel-protocol/runtime-poly",
+]
+bake = ["runtime-poly", "forgeax-modeling-kernel/bake"]
+nurbs = [
+    "runtime-poly",
+    "forgeax-modeling-kernel/nurbs",
+    "forgeax-modeling-kernel-protocol/nurbs",
+]
+freeform = [
+    "nurbs",
+    "forgeax-modeling-kernel/freeform",
+    "forgeax-modeling-kernel-protocol/freeform",
+]
+brep = ["nurbs", "quad", "forgeax-modeling-kernel/brep"]
+quad = ["nurbs", "brep", "forgeax-modeling-kernel/quad"]
+drawing = ["runtime-poly", "forgeax-modeling-kernel/drawing"]
+font = [
+    "runtime-poly",
+    "forgeax-modeling-kernel/font",
+    "forgeax-modeling-kernel-protocol/font",
+]
+full = [
+    "runtime-poly",
+    "bake",
+    "nurbs",
+    "freeform",
+    "brep",
+    "quad",
+    "drawing",
+    "font",
+    "forgeax-modeling-kernel-protocol/full",
+]
+
 [dependencies]
-forgeax-modeling-kernel = { path = "../../crates/forgeax-modeling-kernel" }
+forgeax-modeling-kernel = { path = "../modeling-kernel/rust/crates/kernel-core", default-features = false }
+forgeax-modeling-kernel-protocol = { path = "../modeling-kernel/rust/crates/kernel-protocol", default-features = false }
 
 [profile.release]
 opt-level = "s"

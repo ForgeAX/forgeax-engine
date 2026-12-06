@@ -28,6 +28,7 @@ flowchart LR
 | Boundary | Contract |
 | --- | --- |
 | Document | `createBlitzUi` returns a document-local facade. No global `window`, `document`, `WebAssembly` or rendering context is installed. |
+| Native Canvas2D and images | A supplied `nativeCanvas` binding enables canvas drawing and `toDataURL()` with PNG encoding and preserved alpha. Unsupported MIME types use PNG. `createNativeImage` uses the host's resource reader and decoder, and `decode()` waits for the current image's pixels. |
 | Scripting | The native document uses the host's enabled JavaScript capability. Full HTML and live fragments parse `noscript` as raw text; the native UA suppresses its fallback layout and pixels. Template contents use inert parsing/serialization semantics. Detachment and cloning preserve that ownership; insertion adopts the target subtree's semantics, including shadow descendants. |
 | Nodes | Facades wrap exact 64-bit generational Blitz identities. Attributes, children, values and focus are read from the core; weak facade caches do not mirror the tree. |
 | Mutations | Create/insert/remove, inert template content, deep cloning, fragment `innerHTML`, text, attributes, class, dataset and inline style synchronously update the core. Removed nodes remain usable while referenced. |

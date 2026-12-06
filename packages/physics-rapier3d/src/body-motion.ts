@@ -1,13 +1,10 @@
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { mat4, type Vec3, vec3 } from '@forgeax/engine-math';
 import {
-  type BodyMassProperties,
   type BodyMotion,
-  finitePhysicsVector,
   ManagedPhysicsError,
   type ManagedPhysicsFailure,
   PhysicsError,
-  type PhysicsVector,
 } from '@forgeax/engine-physics';
 import { ChildOf, GlobalTransform } from '@forgeax/engine-scene';
 import { err, ok, type Result } from '@forgeax/engine-types';
@@ -76,49 +73,6 @@ export function writeNativeBodyMotion(
   writeBodyVelocities(body, motion, translationAxes, lockRotation ? 0 : rotationAxes);
 }
 
-export function readBodyMassProperties(
-  body: RapierRigidBody,
-): Result<BodyMassProperties, ManagedPhysicsFailure> {
-  try {
-    const center = body.worldCom(),
-      invMass = body.effectiveInvMass(),
-      inertia = body.effectiveWorldInvInertia();
-    return ok({
-      mass: body.mass(),
-      inverseMass: body.invMass(),
-      centerOfMass: [center.x, center.y, center.z],
-      effectiveInverseMass: [invMass.x, invMass.y, invMass.z],
-      inverseInertia: [
-        inertia.m11,
-        inertia.m12,
-        inertia.m13,
-        inertia.m21,
-        inertia.m22,
-        inertia.m23,
-        inertia.m31,
-        inertia.m32,
-        inertia.m33,
-      ],
-    });
-  } catch (cause) {
-    return ManagedPhysicsError.nativeFailure(cause);
-  }
-}
-
-export function readBodyPointVelocity(
-  body: RapierRigidBody,
-  point: PhysicsVector,
-): Result<PhysicsVector, ManagedPhysicsFailure> {
-  if (!finitePhysicsVector(point, 3))
-    return ManagedPhysicsError.invalidMotion('finite world-space point required');
-  try {
-    const v = body.velocityAtPoint(toRapierVec3(point));
-    return ok([v.x, v.y, v.z]);
-  } catch (cause) {
-    return ManagedPhysicsError.nativeFailure(cause);
-  }
-}
-
 /** Convert a physics world position to the entity's authored local Transform. */
 export function localPositionForWorld3D(
   world: World,
@@ -157,31 +111,11 @@ export interface BodyMotionWriteback {
   rotation: { x: number; y: number; z: number; w: number };
 }
 
-/** Motion projection owns its subscribers and current/previous native frontier.
- * Explicit writes retain one following observation, including a kinematic
- * arrival's final zero velocity. No poses or history are retained here. */
+/** Motion projection owns its current/previous native frontier.
+ * Explicit writes retain one following observation. */
 export class BodyMotionReadback {
   private pending = new Set<number>();
   private active = new Set<number>();
-  private readonly listeners = new Set<(entity: number) => void>();
-
-  subscribe(listener: (entity: number) => void): () => void {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  }
-
-  readonly notify = (entity: number): void => {
-    if (!this.listeners.size) return;
-    for (const listener of this.listeners) {
-      try {
-        listener(entity);
-      } catch (cause) {
-        console.error('Physics motion observer failed', cause);
-      }
-    }
-  };
 
   enroll(entity: number, followingStep = false): void {
     this.pending.add(entity);
@@ -204,15 +138,10 @@ export class BodyMotionReadback {
     const results: BodyMotionWriteback[] = [],
       pending = this.pending,
       active = this.active;
-    const observing = this.listeners.size !== 0;
     raw.forEachActiveRigidBody(
       (body: { userData: unknown; handle: number; bodyType(): number }) => {
         const entity = body.userData as number;
         if (entities.get(entity)?.bodyHandle !== body.handle) return;
-        // Preserve the original writeback route when no consumer subscribes.
-        // Position kinematics with observers use explicit current/following writes;
-        // Rapier may report them active indefinitely even while unchanged.
-        if (observing && body.bodyType() === types.KinematicPositionBased) return;
         active.add(entity);
         pending.add(entity);
       },
@@ -222,7 +151,6 @@ export class BodyMotionReadback {
       if (record === undefined) continue;
       const body = raw.bodies.get(record.bodyHandle) as RapierRigidBody | null;
       if (!body) continue;
-      this.notify(entity);
       if (body.bodyType() !== types.Dynamic || body.isSoftFrame?.() === true) continue;
       const translation = body.translation(),
         rotation = body.rotation();
@@ -239,7 +167,6 @@ export class BodyMotionReadback {
   }
 
   clear(): void {
-    this.listeners.clear();
     this.pending.clear();
     this.active.clear();
   }

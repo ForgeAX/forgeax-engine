@@ -28,13 +28,6 @@ interface DerivedShapeBase {
 export interface ConvexCompoundShapeInput extends DerivedShapeBase {
   readonly kind: 'convex-compound';
   readonly pieces: readonly Float32Array[];
-  /** Experimental, default absent. Same geometry, at most eight internal colliders.
-   * Geometry preparation groups only dynamic explicit-mass bodies; unsupported sizes retain one collider.
-   * A later type-only policy change preserves the existing owned layout.
-   * Logical contact transitions are coalesced. A started observation samples a real
-   * contact from the lowest active spatial-group ordinal; its representative point
-   * can differ from the single collider, including the gameplay impact location. */
-  readonly nativeLayout?: 'spatial-groups-16';
 }
 
 /** Finite column-major matrix in the same bounded candidate transaction. */
@@ -77,12 +70,6 @@ export type NormalizedDerivedShapeInput = DerivedShapeInput & {
   readonly rotation: PhysicsQuaternion;
 };
 
-/** Stable producer identity and revision for one constraint endpoint. */
-export interface PhysicsConstraintBodyDependency {
-  readonly sourceKey: string;
-  readonly revision: number;
-}
-
 /** Explicit or density-derived rigid-body mass properties. */
 export type PhysicsMassProperties =
   | {
@@ -104,10 +91,7 @@ export type PhysicsVelocityPolicy = 'preserve' | 'reset';
  * Consumer-visible movement state for one committed derived body.
  *
  * `centerOfMass` is world-space (the same frame as the body's transform),
- * while both velocity vectors are world-space.  Keeping this as one POD
- * value makes snapshot/recovery carry the complete motion boundary instead
- * of exposing Rapier objects or asking consumers to infer velocity from
- * successive transforms.
+ * while both velocity vectors are world-space.
  */
 export interface DerivedPhysicsMotion {
   readonly centerOfMass: PhysicsVector;
@@ -123,36 +107,6 @@ export interface DerivedPhysicsMotion {
 export interface DerivedPhysicsSourceTransform {
   readonly sceneMatrix: readonly number[];
 }
-
-/** Stable, consumer-owned constraint input. */
-export type PhysicsConstraintInput = {
-  readonly id: string;
-  readonly revision: number;
-  readonly bodyA: number;
-  readonly bodyB: number;
-  readonly bodyASource: PhysicsConstraintBodyDependency;
-  readonly bodyBSource: PhysicsConstraintBodyDependency;
-  readonly anchorA: PhysicsVector;
-  readonly anchorB: PhysicsVector;
-} & (
-  | {
-      readonly kind: 'spring';
-      readonly restLength: number;
-      readonly stiffness: number;
-      readonly damping: number;
-    }
-  | {
-      readonly kind: 'hinge';
-      readonly axis: PhysicsVector;
-      readonly limits?: readonly [number, number];
-      /** Native velocity motor. maxForce is torque in N m, not a step impulse. */
-      readonly motor?: {
-        readonly targetVelocity: number;
-        readonly damping: number;
-        readonly maxForce: number;
-      };
-    }
-);
 
 /** All data needed to prepare one body's derived shape replacement. */
 export interface DerivedPhysicsCandidateInput {
@@ -171,18 +125,10 @@ export interface DerivedPhysicsCandidateInput {
    * and cannot also carry motion. */
   readonly motion?: DerivedPhysicsMotion;
   /** When present on a static source, this matrix is the sole pose authority.
-   * Source-owned candidates omit `motion`; snapshots restore pose from here. */
+   * Source-owned candidates omit `motion`. */
   readonly sourceTransform?: DerivedPhysicsSourceTransform;
-  readonly constraints?: readonly PhysicsConstraintInput[];
   /** Optional World identity; it is checked when the backend is ECS-bound. */
   readonly worldIdentity?: object;
-}
-
-/** Reuse the current owned shape publication while changing only native motion type. */
-export interface DerivedBodyTypeCandidateInput {
-  /** The exact current frozen receipt returned by getDerivedPublication, not a reconstructed copy. */
-  readonly publication: DerivedPhysicsPublication;
-  readonly bodyType: RigidBodyType;
 }
 
 /** Detached current Native state, sampled before any member of this batch mutates.
@@ -288,30 +234,6 @@ export interface DerivedShapeState {
   readonly sourceTransform?: DerivedPhysicsSourceTransform;
 }
 
-/** Real backend contact observation, including stable shape identity when known. */
-export interface PhysicsContactObservation {
-  readonly phase: 'started' | 'stopped';
-  readonly fixedStep: number;
-  readonly entityA: number;
-  readonly entityB: number;
-  readonly shapeA?: string;
-  readonly shapeB?: string;
-  /** World-space contact sample from either surface, when available. */
-  readonly point?: PhysicsVector;
-  /** World-space normal oriented from entityA toward entityB, when available. */
-  readonly normal?: PhysicsVector;
-}
-
-/** Portable recovery input produced from a committed derived state. */
-export interface DerivedPhysicsSnapshot {
-  readonly generation: number;
-  readonly fixedStep: number;
-  readonly bodies: readonly (Omit<
-    DerivedPhysicsCandidateInput,
-    'inputDigest' | 'worldIdentity' | 'constraints'
-  > & { readonly constraints: readonly PhysicsConstraintInput[] })[];
-}
-
 const DERIVED_PHYSICS_ERROR_DEFAULTS = {
   'derived-physics-disposed': [
     'an active physics world',
@@ -365,25 +287,13 @@ const DERIVED_PHYSICS_ERROR_DEFAULTS = {
     'finite positive mass properties and non-degenerate inertia frame',
     'provide valid automatic density or explicit mass/inertia properties',
   ],
-  'derived-constraint-invalid': [
-    'valid finite constraint inputs and stable non-negative endpoint dependencies',
-    'repair the constraint parameters or endpoints before retrying',
-  ],
-  'derived-constraint-not-found': [
-    'an existing derived constraint with that identity',
-    'verify the constraint id before updating or removing it',
-  ],
-  'derived-constraint-stale': [
-    'constraint endpoints matching the live committed body revisions',
-    'refresh both endpoint dependencies from current publications and retry',
-  ],
   'derived-backend-failed': [
     'native physics backend operation succeeds cleanly',
     'inspect the cause and rebuild or recover the physics world if required',
   ],
   'derived-recovery-invalid': [
-    'a valid derived-physics snapshot matching the active world contract',
-    'capture or repair the snapshot before restoring derived state',
+    'a healthy physics world matching the active world contract',
+    'rebuild the physics world before resuming derived operations',
   ],
 } as const;
 
@@ -394,7 +304,6 @@ export const DERIVED_PHYSICS_LIMITS = Object.freeze({
   maxCandidates: 32,
   maxBatchCandidates: 4096,
   maxShapesPerCandidate: 64,
-  maxConstraintsPerCandidate: 64,
   maxConvexPiecesPerCandidate: 65_536,
   maxHeightfieldSamples: 262_144,
   maxCandidateBytes: 8 * 1024 * 1024,
@@ -405,7 +314,6 @@ export interface DerivedPhysicsErrorDetail {
   readonly entity?: number;
   readonly candidateId?: string;
   readonly shapeId?: string;
-  readonly constraintId?: string;
   readonly expected?: string;
   readonly actual?: unknown;
   readonly reason?: string;
@@ -543,7 +451,7 @@ const SHAPE_BASE_KEYS = [
   'collisionGroups',
   'solverGroups',
 ];
-const COMPOUND_KEYS = new Set([...SHAPE_BASE_KEYS, 'pieces', 'nativeLayout']);
+const COMPOUND_KEYS = new Set([...SHAPE_BASE_KEYS, 'pieces']);
 const VOXEL_KEYS = new Set([...SHAPE_BASE_KEYS, 'regions', 'voxelSize']);
 const HEIGHTFIELD_KEYS = new Set([...SHAPE_BASE_KEYS, 'rows', 'columns', 'heights', 'scale']);
 const PRIMITIVE_KEYS = {
@@ -565,7 +473,6 @@ const CANDIDATE_KEYS = new Set([
   'velocityPolicy',
   'motion',
   'sourceTransform',
-  'constraints',
   'worldIdentity',
 ]);
 
@@ -591,12 +498,8 @@ function shapeInputBytes(shape: DerivedShapeInput): number {
   if (shape.kind === 'voxels') return 128 + estimateVoxelShapeBytes(shape);
   if (shape.kind === 'trimesh')
     return 128 + shape.vertices.byteLength * 4 + shape.indices.byteLength * 4;
-  if (shape.kind === 'convex-compound') {
-    return shape.pieces.reduce(
-      (bytes, piece) => bytes + piece.byteLength * 4 + 128,
-      128 + (shape.nativeLayout === undefined ? 0 : 8 * 256),
-    );
-  }
+  if (shape.kind === 'convex-compound')
+    return shape.pieces.reduce((bytes, piece) => bytes + piece.byteLength * 4 + 128, 128);
   return 128;
 }
 
@@ -605,13 +508,8 @@ function validateCompoundEnvelope(
   entity: number,
   state: { pieces: number; bytes: number },
 ): Result<void, DerivedPhysicsError> | undefined {
-  if (
-    !declaredKeys(shape, COMPOUND_KEYS) ||
-    !Array.isArray(shape.pieces) ||
-    (shape.nativeLayout !== undefined && shape.nativeLayout !== 'spatial-groups-16')
-  )
+  if (!declaredKeys(shape, COMPOUND_KEYS) || !Array.isArray(shape.pieces))
     return invalidCandidate(entity);
-  if (shape.nativeLayout !== undefined) state.bytes += 8 * 256;
   state.pieces += shape.pieces.length;
   if (state.pieces > DERIVED_PHYSICS_LIMITS.maxConvexPiecesPerCandidate)
     return DerivedPhysicsError.fail('derived-candidate-budget-exceeded', { entity });
@@ -657,18 +555,11 @@ function candidateEnvelopeError(
   input: DerivedPhysicsCandidateInput,
 ): Result<void, DerivedPhysicsError> {
   const entity = input.entity;
-  if (
-    !declaredKeys(input, CANDIDATE_KEYS) ||
-    !Array.isArray(input.shapes) ||
-    !Array.isArray(input.constraints ?? [])
-  )
+  if (!declaredKeys(input, CANDIDATE_KEYS) || !Array.isArray(input.shapes))
     return invalidCandidate(entity);
-  if (
-    input.shapes.length > DERIVED_PHYSICS_LIMITS.maxShapesPerCandidate ||
-    (input.constraints?.length ?? 0) > DERIVED_PHYSICS_LIMITS.maxConstraintsPerCandidate
-  )
+  if (input.shapes.length > DERIVED_PHYSICS_LIMITS.maxShapesPerCandidate)
     return DerivedPhysicsError.fail('derived-candidate-budget-exceeded', { entity });
-  const state = { pieces: 0, samples: 0, bytes: 256 + (input.constraints?.length ?? 0) * 192 };
+  const state = { pieces: 0, samples: 0, bytes: 256 };
   if (input.sourceTransform !== undefined) {
     if (
       !declaredKeys(input.sourceTransform, SOURCE_TRANSFORM_KEYS) ||
@@ -791,24 +682,11 @@ function validateShapeMetadata(
 
 function normalizeDerivedShapeBase(
   input: DerivedShapeInput,
-  opts: {
-    readonly envelope?: boolean;
-    readonly f32?: boolean;
-    readonly checkGroups?: boolean;
-  } = {},
+  opts: { readonly f32?: boolean; readonly checkGroups?: boolean } = {},
 ): Result<
   { readonly origin: PhysicsVector; readonly rotation: PhysicsQuaternion },
   DerivedPhysicsError
 > {
-  if (opts.envelope !== false) {
-    const bounded = candidateEnvelopeError({
-      entity: 0,
-      revision: 0,
-      sourceKey: 'shape',
-      shapes: [input],
-    });
-    if (!bounded.ok) return bounded;
-  }
   const numOk = opts.f32 ? finiteF32 : finite;
   if (!validId(input.id) || !nonNegInt(input.revision)) return invalidShape(input.id, input.id);
   const origin = input.origin ?? [0, 0, 0];
@@ -821,14 +699,11 @@ function normalizeDerivedShapeBase(
   return ok({ origin: [...origin] as PhysicsVector, rotation });
 }
 
-/** Snapshot ordinary convex geometry before native resources are created. */
-export function normalizeConvexCompoundShapeInput(
+function normalizeConvexCompoundShape(
   input: ConvexCompoundShapeInput,
+  base: { readonly origin: PhysicsVector; readonly rotation: PhysicsQuaternion },
 ): Result<NormalizedDerivedShapeInput, DerivedPhysicsError> {
-  const base = normalizeDerivedShapeBase(input);
-  if (!base.ok) return base;
-  if (input.kind !== 'convex-compound' || input.pieces.length === 0)
-    return invalidShape(input.id, input.id);
+  if (input.pieces.length === 0) return invalidShape(input.id, input.id);
   const pieces: Float32Array[] = [];
   let pointCount = 0;
   for (const piece of input.pieces) {
@@ -848,56 +723,19 @@ export function normalizeConvexCompoundShapeInput(
     pieces[index] = copy;
     pointOffset += copy.byteLength;
   }
-  return ok(Object.freeze({ ...input, pieces: Object.freeze(pieces), ...base.value }));
+  return ok(Object.freeze({ ...input, pieces: Object.freeze(pieces), ...base }));
 }
 
-/** Copy native primitive metadata, rejecting dimensions that vanish or overflow in f32. */
-export function normalizePrimitiveShapeInput(
-  input: PrimitiveShapeInput,
-): Result<NormalizedDerivedShapeInput, DerivedPhysicsError> {
-  const base = normalizeDerivedShapeBase(input, { f32: true });
-  if (!base.ok) return base;
-  if (!validPrimitiveDimensions(input)) return invalidShape(input.id);
-  return ok(
-    Object.freeze({
-      ...input,
-      ...(input.kind === 'cuboid'
-        ? { halfExtents: Object.freeze([...input.halfExtents]) as PhysicsVector }
-        : {}),
-      ...base.value,
-    }),
-  );
-}
-
-/** Reject holes and malformed matrices before allocating any native collider. */
-export function normalizeTriangleMeshShapeInput(
-  input: TriangleMeshShapeInput,
-): Result<NormalizedDerivedShapeInput, DerivedPhysicsError> {
-  const base = normalizeDerivedShapeBase(input);
-  if (!base.ok) return base;
-  return ok(
-    Object.freeze({
-      ...input,
-      vertices: new Float32Array(input.vertices),
-      indices: new Uint32Array(input.indices),
-      ...base.value,
-    }),
-  );
-}
-
-/** Reject holes and malformed matrices before allocating any native collider. */
-export function normalizeHeightfieldShapeInput(
+function normalizeHeightfieldShape(
   input: HeightfieldShapeInput,
+  base: { readonly origin: PhysicsVector; readonly rotation: PhysicsQuaternion },
 ): Result<NormalizedDerivedShapeInput, DerivedPhysicsError> {
-  const base = normalizeDerivedShapeBase(input, { envelope: false, checkGroups: false });
-  if (!base.ok) return base;
   if (
     !nonNegInt(input.rows) ||
     !nonNegInt(input.columns) ||
     input.rows < 1 ||
     input.columns < 1 ||
     (input.rows + 1) * (input.columns + 1) > DERIVED_PHYSICS_LIMITS.maxHeightfieldSamples ||
-    !(input.heights instanceof Float32Array) ||
     input.heights.length !== (input.rows + 1) * (input.columns + 1) ||
     input.heights.some((h) => !Number.isFinite(h)) ||
     !tupleMatches(input.scale, 3, (v) => finite(v) && v > 0)
@@ -908,7 +746,7 @@ export function normalizeHeightfieldShapeInput(
       ...input,
       heights: new Float32Array(input.heights),
       scale: [...input.scale] as PhysicsVector,
-      ...base.value,
+      ...base,
     }),
   );
 }
@@ -947,32 +785,54 @@ function estimateVoxelShapeBytes(input: VoxelShapeInput): number {
       for (let y = y0; y <= y1; y++)
         for (let x = x0; x <= x1; x++) {
           if (++visits > 1_000_000) return DERIVED_PHYSICS_LIMITS.maxCandidateBytes + 1;
-          // Exact local ordinals avoid allocating a string for every region/chunk
-          // overlap. Very distant sparse input retains collision-free tuple keys.
           chunks.add(numeric ? x - minX + nx * (y - minY + ny * (z - minZ)) : `${x}/${y}/${z}`);
           if (inputBytes + chunks.size * 2048 > DERIVED_PHYSICS_LIMITS.maxCandidateBytes)
             return inputBytes + chunks.size * 2048;
         }
   }
-  // Region copies are separate from native occupancy. A unique 8^3 chunk gets
-  // an allocation-growth allowance for its cells, spatial headers and BVH.
   return inputBytes + chunks.size * 2048;
 }
 
-export function normalizeVoxelShapeInput(
-  input: VoxelShapeInput,
+function normalizeShapeInput(
+  shape: DerivedShapeInput,
 ): Result<NormalizedDerivedShapeInput, DerivedPhysicsError> {
-  const base = normalizeDerivedShapeBase(input);
+  const base = normalizeDerivedShapeBase(shape, {
+    f32: isNativePrimitiveShape(shape),
+    checkGroups: shape.kind !== 'heightfield',
+  });
   if (!base.ok) return base;
-  if (!tupleMatches(input.voxelSize, 3, positiveF32)) return invalidShape(input.id);
-  for (let i = 0; i < input.regions.length; i++)
-    if (!finiteF32((input.regions[i] as number) * (input.voxelSize[i % 3] as number)))
-      return invalidShape(input.id);
+  if (shape.kind === 'convex-compound') return normalizeConvexCompoundShape(shape, base.value);
+  if (shape.kind === 'heightfield') return normalizeHeightfieldShape(shape, base.value);
+  if (shape.kind === 'trimesh')
+    return ok(
+      Object.freeze({
+        ...shape,
+        vertices: new Float32Array(shape.vertices),
+        indices: new Uint32Array(shape.indices),
+        ...base.value,
+      }),
+    );
+  if (shape.kind === 'voxels') {
+    if (!tupleMatches(shape.voxelSize, 3, positiveF32)) return invalidShape(shape.id);
+    for (let i = 0; i < shape.regions.length; i++)
+      if (!finiteF32((shape.regions[i] as number) * (shape.voxelSize[i % 3] as number)))
+        return invalidShape(shape.id);
+    return ok(
+      Object.freeze({
+        ...shape,
+        regions: new Int32Array(shape.regions),
+        voxelSize: Object.freeze([...shape.voxelSize]) as PhysicsVector,
+        ...base.value,
+      }),
+    );
+  }
+  if (!validPrimitiveDimensions(shape)) return invalidShape(shape.id);
   return ok(
     Object.freeze({
-      ...input,
-      regions: new Int32Array(input.regions),
-      voxelSize: Object.freeze([...input.voxelSize]) as PhysicsVector,
+      ...shape,
+      ...(shape.kind === 'cuboid'
+        ? { halfExtents: Object.freeze([...shape.halfExtents]) as PhysicsVector }
+        : {}),
       ...base.value,
     }),
   );
@@ -1056,16 +916,7 @@ function cloneCandidateShapes(
         entity: input.entity,
         shapeId: shape.id,
       });
-    const normalized =
-      shape.kind === 'heightfield'
-        ? normalizeHeightfieldShapeInput(shape)
-        : shape.kind === 'voxels'
-          ? normalizeVoxelShapeInput(shape)
-          : shape.kind === 'trimesh'
-            ? normalizeTriangleMeshShapeInput(shape)
-            : shape.kind === 'convex-compound'
-              ? normalizeConvexCompoundShapeInput(shape)
-              : normalizePrimitiveShapeInput(shape);
+    const normalized = normalizeShapeInput(shape);
     if (!normalized.ok) return normalized;
     if (seen.has(normalized.value.id))
       return DerivedPhysicsError.fail('derived-shape-duplicate', {
@@ -1076,29 +927,6 @@ function cloneCandidateShapes(
     shapes.push(normalized.value);
   }
   return ok(shapes);
-}
-
-function validateCandidateConstraints(
-  input: DerivedPhysicsCandidateInput,
-): Result<readonly PhysicsConstraintInput[], DerivedPhysicsError> {
-  const constraints = input.constraints ?? [];
-  const seen = new Set<string>();
-  for (const constraint of constraints) {
-    if (seen.has(constraint.id))
-      return DerivedPhysicsError.fail('derived-constraint-invalid', {
-        entity: input.entity,
-        constraintId: constraint.id,
-      });
-    seen.add(constraint.id);
-    for (const dep of [constraint.bodyASource, constraint.bodyBSource]) {
-      if (!validId(dep.sourceKey) || !Number.isInteger(dep.revision) || dep.revision < 0)
-        return DerivedPhysicsError.fail('derived-constraint-invalid', {
-          entity: input.entity,
-          constraintId: constraint.id,
-        });
-    }
-  }
-  return ok(constraints);
 }
 
 function cloneCandidateMotion(
@@ -1156,8 +984,6 @@ export function cloneDerivedPhysicsInput(
   if (!motion.ok) return motion;
   const mass = validateMassProperties(input.massProperties);
   if (!mass.ok) return mass;
-  const constraintResult = validateCandidateConstraints(input);
-  if (!constraintResult.ok) return constraintResult;
   return ok(
     Object.freeze({
       ...input,
@@ -1165,7 +991,6 @@ export function cloneDerivedPhysicsInput(
       ...(mass.value === undefined ? {} : { massProperties: mass.value }),
       ...(motion.value === undefined ? {} : { motion: motion.value }),
       ...(sourceTransform === undefined ? {} : { sourceTransform }),
-      constraints: Object.freeze([...constraintResult.value]),
       velocityPolicy: input.velocityPolicy ?? 'preserve',
     }),
   );
@@ -1174,34 +999,5 @@ export function cloneDerivedPhysicsInput(
 /** Estimate retained private/public copies plus native geometry POD and metadata. */
 export function estimateDerivedPhysicsInputBytes(input: DerivedPhysicsCandidateInput): number {
   const shapeBytes = input.shapes.reduce((sum, shape) => sum + shapeInputBytes(shape), 0);
-  return (
-    shapeBytes +
-    (input.constraints?.length ?? 0) * 192 +
-    (input.sourceTransform === undefined ? 0 : 16 * 4) +
-    256
-  );
-}
-
-const freezeVec3 = (v: PhysicsVector) => Object.freeze([v[0], v[1], v[2]] as const);
-
-/** Immutable owned POD, including nested endpoint, limit and motor facts. */
-export function clonePhysicsConstraintInput(input: PhysicsConstraintInput): PhysicsConstraintInput {
-  const common = {
-    ...input,
-    bodyASource: Object.freeze({ ...input.bodyASource }),
-    bodyBSource: Object.freeze({ ...input.bodyBSource }),
-    anchorA: freezeVec3(input.anchorA),
-    anchorB: freezeVec3(input.anchorB),
-  };
-  if (input.kind === 'spring')
-    return Object.freeze(common as Extract<PhysicsConstraintInput, { kind: 'spring' }>);
-  return Object.freeze({
-    ...common,
-    kind: 'hinge' as const,
-    axis: freezeVec3(input.axis),
-    ...(input.limits === undefined
-      ? {}
-      : { limits: Object.freeze([input.limits[0], input.limits[1]] as const) }),
-    ...(input.motor === undefined ? {} : { motor: Object.freeze({ ...input.motor }) }),
-  });
+  return shapeBytes + (input.sourceTransform === undefined ? 0 : 16 * 4) + 256;
 }

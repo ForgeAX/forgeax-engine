@@ -55,7 +55,7 @@ export interface VideoFrameHost {
 
 const GESTURES = ['pointerdown', 'keydown', 'touchend'] as const;
 
-export function defaultVideoFrameCapture(): FrameCapture | undefined {
+function defaultVideoFrameCapture(): FrameCapture | undefined {
   const { VideoFrame: Frame, createImageBitmap: bitmap } = globalThis as {
     VideoFrame?: typeof VideoFrame;
     createImageBitmap?: typeof createImageBitmap;

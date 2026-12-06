@@ -171,7 +171,7 @@ if (!existsSync(HDR_PATH)) {
 // --- 4. Engine imports + renderer bootstrap ---
 
 const { World } = await import('@forgeax/engine-ecs');
-const { constructRuntimeRendererHost, createPublicationAssets } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { SkyboxBackground, Skylight } = await import('@forgeax/engine-render');
 const { Camera, DirectionalLight, MeshFilter, MeshRenderer, TONEMAP_REINHARD_EXTENDED } = await import('@forgeax/engine-render');
 const { SKYBOX_MODE_CUBEMAP } = await import('@forgeax/engine-render');
@@ -189,7 +189,7 @@ process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
 
 let renderer;
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+  const constructed = await createKernelCompatRenderer(mockCanvas, { bundler: { shaderManifestUrl: MANIFEST_URL } });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   var hostAssets = constructed.value.assets;

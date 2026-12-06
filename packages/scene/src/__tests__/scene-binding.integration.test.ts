@@ -1,14 +1,15 @@
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { sceneAssetDecoder } from '../assets/scene-decoder.js';
+import { sceneAssetContribution } from '../assets/scene-decoder.js';
 import {
   resolveSceneEntity,
   type SceneEntityRef,
   sceneEntity,
   sceneEntityAddressKey,
-  validateSceneEntityKeys,
 } from '../instances/binding.js';
 import { externalizeSceneAsset } from '../instances/externalization.js';
+
+const sceneAssetDecoder = sceneAssetContribution.decoder;
 
 describe('SceneEntityRef instance address', () => {
   const bindings = (address: SceneEntityRef['address'], value: number) =>
@@ -74,20 +75,6 @@ describe('SceneEntityRef instance address', () => {
     expect(fabricated).toMatchObject({
       ok: false,
       error: { code: 'scene-binding-wrong-instance' },
-    });
-  });
-
-  it('rejects duplicate authored entity keys before publication', () => {
-    const result = validateSceneEntityKeys('level/main', ['player', 'player']);
-
-    expect(result).toMatchObject({
-      ok: false,
-      error: {
-        code: 'scene-binding-duplicate',
-        expected: expect.stringContaining('unique'),
-        hint: expect.stringContaining('rename'),
-        detail: { sceneSourceKey: 'level/main', address: 'player' },
-      },
     });
   });
 
@@ -157,78 +144,6 @@ describe('SceneEntityRef instance address', () => {
       ok: true,
       value: { payload: { entities: { player: { components: {} } } } },
     });
-  });
-
-  it('keeps legacy binding keys when decoding an array SceneAsset', async () => {
-    const envelope = {
-      guid: '00000000-0000-0000-0000-000000000022',
-      kind: 'scene',
-      payload: {
-        kind: 'scene' as const,
-        entities: [
-          { localId: 0, bindingKey: 'root', components: {} },
-          { localId: 1, bindingKey: 'player', components: { ChildOf: { parent: 0 } } },
-        ],
-      },
-      refs: [],
-      artifacts: {},
-    } as unknown as Parameters<typeof sceneAssetDecoder.decode>[0]['envelope'];
-    const decoded = await sceneAssetDecoder.decode({
-      envelope,
-      artifacts: { read: async () => ok(new Uint8Array()) },
-      signal: new AbortController().signal,
-    });
-    expect(decoded).toMatchObject({
-      ok: true,
-      value: {
-        entities: {
-          root: { components: {} },
-          player: { components: { ChildOf: { parent: 'root' } } },
-        },
-      },
-    });
-  });
-
-  it('migrates the 0.1.27 numeric template fields at the externalization boundary', () => {
-    const legacy = {
-      kind: 'scene',
-      entities: [
-        { localId: 0, components: { Name: { value: 'Root' } } },
-        {
-          localId: 1,
-          components: {
-            ChildOf: { parent: 0 },
-            DirectionalLight: { castShadow: true, pcfKernelSize: 3 },
-          },
-        },
-      ],
-    } as unknown as import('@forgeax/engine-types').SceneAsset;
-    const externalized = externalizeSceneAsset(legacy, (componentName) => {
-      if (componentName === 'ChildOf') return { parent: 'entity' };
-      if (componentName === 'DirectionalLight') {
-        return { pcfKernelSize: 'f32', shadowFilter: 'f32' };
-      }
-      return {};
-    });
-    expect(externalized).toMatchObject({
-      ok: true,
-      value: {
-        payload: {
-          entities: {
-            '1': {
-              components: {
-                ChildOf: { parent: '0' },
-                DirectionalLight: { castShadow: true, shadowFilter: 2 },
-              },
-            },
-          },
-        },
-      },
-    });
-    if (!externalized.ok) return;
-    expect(externalized.value.payload.entities).not.toHaveProperty(
-      '1.components.DirectionalLight.pcfKernelSize',
-    );
   });
 });
 

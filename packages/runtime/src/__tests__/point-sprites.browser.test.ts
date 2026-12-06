@@ -21,7 +21,7 @@ import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { AssetHandle, MaterialAsset, TextureAsset } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 
 // Three.js `Points` + `PointsMaterial({ size, sizeAttenuation, vertexColors,
 // blending: AdditiveBlending, depthWrite: false })` through the ordinary
@@ -82,7 +82,7 @@ it('draws world-sized, per-point coloured, soft additive point sprites updated f
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = SIZE;
   document.body.append(canvas);
-  const host = await constructRuntimeRendererHost(canvas);
+  const host = await createKernelCompatRenderer(canvas, { width: SIZE, height: SIZE });
   if (!host.ok) throw host.error;
   const { renderer } = host.value;
   const errors: unknown[] = [];

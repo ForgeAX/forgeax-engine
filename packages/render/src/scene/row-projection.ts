@@ -1,11 +1,10 @@
+import type { MaterialFrameLike } from '../graph-types';
 import type { MaterialResource } from '../material-resource';
 import type { RenderResourceScope } from '../publication/resource-scope';
 import { type FrameList, getOrSet, growTypedArray } from './frame-list';
-import { MaterialFrame } from './material-dispatch';
 import { slotContent } from './mesh-draw';
 import { MeshFrame } from './mesh-frame';
 import { effectiveMeshMaterials, meshMaterialGeometry } from './mesh-materials';
-import type { PersistentGpuDrivenState } from './render-scene';
 import type { RenderSceneSlot } from './render-scene-types';
 import { SceneSlotFrame } from './scene-slots';
 
@@ -15,17 +14,25 @@ export interface ProjectedRows {
   /** Monotonic content + asset revision; equal revisions of one identity prove equal rows. */
   readonly revision?: number;
   readonly slots: FrameList<RenderSceneSlot>;
-  readonly materials: MaterialFrame;
+  readonly materials: MaterialFrameLike;
   readonly meshes: MeshFrame;
 }
 
-const NO_MATERIALS = new MaterialFrame(undefined);
+const NO_MATERIALS: MaterialFrameLike = {
+  revision: 0,
+  changedHandles: new Set<number>(),
+  get: () => undefined,
+  changesSince: () => false,
+  with: () => NO_MATERIALS,
+};
 const NO_MESHES = new MeshFrame();
 
 /** A scene state's complete retained composition; a filtered view stands for its own rows. */
-export function projectedRows(
-  scene: Pick<PersistentGpuDrivenState, 'retained' | 'slots' | 'meshes'>,
-): ProjectedRows {
+export function projectedRows(scene: {
+  readonly retained?: ProjectedRows;
+  readonly slots: FrameList<RenderSceneSlot>;
+  readonly meshes?: MeshFrame;
+}): ProjectedRows {
   return (
     scene.retained ?? {
       identity: scene,

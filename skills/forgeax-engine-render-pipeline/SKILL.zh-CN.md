@@ -23,6 +23,8 @@ Standard HDR、单采样 Camera、Atmosphere、DirectionalLight、每 World 一�
 <a id="water"></a>
 ## 水
 
+湖、河、海多水体场景、Single-Layer Water 光学/泡沫/水下、浮力、流体、焦散及 GPU/CPU WaterMesh 切换的完整创作见 [ForgeAX 水体指南](../forgeax-engine-water/SKILL.zh-CN.md)。
+
 湖泊波浪、表面查询、浮力从 Water [Lake Starter](../../packages/water/README.md#start-with-a-lake) 开始，匹配 SDK/npm 均附带。test-experimental Water 工作明确选择它，先验证可见浏览器帧再加交互。单独水观感 mesh 用 stock single-layer-medium 材质。
 
 ## 渲染准备
@@ -84,11 +86,11 @@ RenderFeature plan 明确用 ok({pendingSource:{resource,reason},work:[]}) 等 i
 | 天空 | Pack 生成线性 HDR EquirectAsset，绑 SkyboxBackground/Skylight | 同资产供背景/IBL，物理空气用 Atmosphere |
 | Mesh | Transform+MeshFilter{assetHandle}+MeshRenderer{materials:[handle]} | assets.load(guid,'mesh'|'material') 获取 handle |
 
-材质在 Pack 用 Materials.standard({baseColor,roughness,metallic,emissive,emissiveIntensity}) 或 unlit；CSS/hex 是 sRGB，数字 tuple 线性，见[材质](../forgeax-engine-material/SKILL.zh-CN.md)。Camera tonemap 默认 TONEMAP_NONE；ACES_FILMIC 电影曲线，AGX 是去饱和基础曲线、用于低饱和调色（SDK effects/lighting.md 预设）。exposure 所有曲线下是 Three toneMappingExposure；Three WebGPU 忽略 material.toneMapped。antialias 可 FXAA/MSAA/TAA/SMAA、默认 none，bloom:BLOOM_ENABLED。
+材质在 Pack 用 Materials.standard({baseColor,roughness,metallic,emissive,emissiveIntensity}) 或 unlit；CSS/hex 是 sRGB，数字 tuple 线性，见[材质](../forgeax-engine-material/SKILL.zh-CN.md)。Camera tonemap 默认 TONEMAP_NONE；ACES_FILMIC 电影曲线，AGX 是去饱和基础曲线、用于低饱和调色（SDK effects/lighting.md 预设）。exposure 所有曲线下是 Three toneMappingExposure；Three WebGPU 忽略 material.toneMapped。antialias 可 FXAA/SMAA/MSAA/MSAA_FXAA/TAA/TSR、默认 none，bloom:BLOOM_ENABLED。跨端轻量默认选 `FXAA`/`SMAA`；Forward 追求几何边缘且目标端支持 HDR MSAA 时选 `MSAA`/`MSAA_FXAA`；Deferred 或远距高密微几何闪烁选 `TAA`/`TSR`（并在资产侧用带 mipmap 贴图替代亚像素纯顶点色微面）。
 
-sRGB hex 用 math.color.linearRgb(0xRRGGBB)，同 THREE.Color；definePack 参数默认必须字面线性 [r,g,b]，裸 tuple 已线性。Skylight 是辐亮度非辐照度，同 Unreal SkyLight；Three Hemisphere/Ambient 强度 I 对应 I/π。Atmosphere 下 ambient 随太阳的天空 radiance；Three ambient 固定。
+sRGB hex 用 math.color.linearRgb(0xRRGGBB)，同 THREE.Color；definePack 参数默认必须字面线性 [r,g,b]，裸 tuple 已线性。Skylight 是辐亮度非辐照度，同 Unreal SkyLight；Three Hemisphere/Ambient 强度 I 对应 I/π。Atmosphere 下 ambient 随太阳的天空 radiance；无 Atmosphere 且无 equirect 时，纯色 Skylight 会向全方向辐射常量 `color * intensity`（默认 `color` 为纯白 `[1,1,1]`），同 intensity 下比物理天空亮 5–10 倍——移除 Atmosphere 时须同步下调独立 `Skylight.intensity`（约 0.2–0.4 并带天空色温）与 `DirectionalLight.intensity`（约 2–4）避免场景泛白。Three ambient 固定。
 
-光先 castShadow:true，再 DirectionalShadowFilterValue.<label>，实体用 ShadowParticipation 排除。Standard renderPath 默认 forward；auto 按设备 storage、6 MRT、基础 Deferred attachment byte budget 选 Deferred，否则 Forward；相机/效果不改变此默认，recover 按新设备重选，inspect.profile.renderPath 报具体路径。显式 forward/deferred 保准入。Diffuse GI 需 Deferred；CapsuleShadow 在 WebGL2 Forward 可用 cooked screen-data。Deferred 保后续 Forward-only opaque pass，stock AO 用其之前 GBuffer；全场景 SceneData consumer 仍要完整 producer 覆盖。雾/大气/体积/自定义 pass 按需读；解释不清黑帧先 RHI Debug。
+光先 castShadow:true，再 DirectionalShadowFilterValue.<label>，实体用 ShadowParticipation 排除。Standard renderPath 默认 forward；auto 按设备 storage、6 MRT、基础 Deferred attachment byte budget 选 Deferred，否则 Forward；相机/效果不改变此默认，recover 按新设备重选，inspect.profile.renderPath 报具体路径。显式 forward/deferred 保准入。Diffuse GI（`irradiance-field` / `screen-probe`，目前属实验性特性）需 Deferred；CapsuleShadow 在 WebGL2 Forward 可用 cooked screen-data。Deferred 保后续 Forward-only opaque pass，stock AO 用其之前 GBuffer；全场景 SceneData consumer 仍要完整 producer 覆盖。雾/大气/体积/自定义 pass 按需读；解释不清黑帧先 RHI Debug。
 
 > [!IMPORTANT]
 > RenderPipeline.build 只声明 typed topology。Renderer 独占 compile、LKG 替换、execute、retire、finish() 和每帧一次 queue.submit()。

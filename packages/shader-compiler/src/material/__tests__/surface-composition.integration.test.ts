@@ -49,6 +49,37 @@ const material: MaterialAsset = {
 };
 
 describe('Surface composition owner-cut', () => {
+  it('keeps conditional directives on separate lines when lowering a CRLF template', async () => {
+    const guardedTemplate = template.replace(
+      '#pragma material_slot surface',
+      '#if OPTIONAL_TINT == true\n#import game::optional_tint::{tint}\n#endif\n#pragma material_slot surface\n#pragma material_slot deformation',
+    );
+    const sources = buildMaterialSourceCatalog({
+      engine: [
+        { path: 'standard.wgsl', source: guardedTemplate.replaceAll('\n', '\r\n') },
+        { path: 'surface_v1.wgsl', source: surfaceV1 },
+        {
+          path: 'optional-tint.wgsl',
+          source: '#define_import_path game::optional_tint\nfn tint() -> f32 { return 1.0; }',
+        },
+        { path: 'default.wgsl', source: defaultSurface.replaceAll('\n', '\r\n') },
+      ],
+      project: [],
+    }).unwrap();
+    const composed = composeSurfaceSource({
+      material: 'windows-template',
+      pass: 'forward',
+      templateModule: 'forgeax_material::standard',
+      sources,
+    }).unwrap();
+    expect(composed.source).toMatch(/#endif\r?\n/);
+    const compiled = await compileShader(composed.source, {
+      id: 'windows-template',
+      imports: composed.imports,
+    });
+    expect(compiled.ok, compiled.ok ? '' : compiled.error.message).toBe(true);
+  });
+
   it.each([
     'unreachable',
     'engine',

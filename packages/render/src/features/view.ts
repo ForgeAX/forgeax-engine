@@ -1,5 +1,5 @@
 import { mat4, vec3 } from '@forgeax/engine-math';
-import { computeViewProjectionMatrix } from '../record/helpers';
+import { computeViewProjectionMatrix } from '../camera-projection-matrix';
 import type { CameraSnapshot } from '../render-contract';
 import type { RenderFeatureExtractView } from './types';
 

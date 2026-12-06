@@ -88,23 +88,27 @@ export function draft(
   const ids = options.faces === undefined ? [...mesh.faces()] : options.faces.evaluate(mesh);
   const query = SurfaceQuery.of(mesh, ids);
   if (!query.ok) return query;
-  const faces = ids.map((f) => draftFace(f, faceNormal(mesh, f), direction, warn));
-  const lift = 1e-7;
-  const shadowed = faces
-    .filter((d) => d.class !== 'undercut')
-    .filter((d) => {
+  try {
+    const faces = ids.map((f) => draftFace(f, faceNormal(mesh, f), direction, warn));
+    const lift = 1e-7;
+    const candidates = faces.filter((d) => d.class !== 'undercut');
+    const rays = candidates.map((d) => {
       const n = faceNormal(mesh, d.face);
       const c = faceCentroid(mesh, d.face);
-      const p: Tuple3 = [c[0] + n[0] * lift, c[1] + n[1] * lift, c[2] + n[2] * lift];
-      return query.value.occluded(p, direction, d.face);
-    })
-    .map((d) => d.face);
-  return ok({
-    faces,
-    critical: faces.filter((d) => d.class === 'critical').map((d) => d.face),
-    undercut: faces.filter((d) => d.class === 'undercut').map((d) => d.face),
-    shadowed,
-  });
+      const point: Tuple3 = [c[0] + n[0] * lift, c[1] + n[1] * lift, c[2] + n[2] * lift];
+      return { point, direction, face: d.face };
+    });
+    const occluded = query.value.occludedBatch(rays);
+    const shadowed = candidates.filter((_, i) => occluded[i]).map((d) => d.face);
+    return ok({
+      faces,
+      critical: faces.filter((d) => d.class === 'critical').map((d) => d.face),
+      undercut: faces.filter((d) => d.class === 'undercut').map((d) => d.face),
+      shadowed,
+    });
+  } finally {
+    query.value.dispose();
+  }
 }
 
 export interface ApplyDraftOptions {

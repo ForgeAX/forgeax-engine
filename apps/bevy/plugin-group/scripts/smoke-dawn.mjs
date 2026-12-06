@@ -2,7 +2,7 @@
 import { defineResource as defineEcsResource } from '@forgeax/engine-ecs';
 const ecsM33DawnFirstBuiltResource = defineEcsResource("m33DawnFirstBuilt");
 const ecsM33DawnSecondBuiltResource = defineEcsResource("m33DawnSecondBuilt");
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 let smokeAssets;
 import { createSmokePlatform } from '../../../../scripts/smoke-platform.mjs';
 import { createSmokeRenderer, drawSmokeFrame, rendererBackend, subscribeSmokeErrors } from "../../scripts/renderer-smoke.mjs";
@@ -11,7 +11,6 @@ import { createSmokeRenderer, drawSmokeFrame, rendererBackend, subscribeSmokeErr
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { processShaderManifestUrl } from '../../../../scripts/lib/shader-manifest.mjs';
 
 const SMOKE_MIN_FRAMES = Number.parseInt(process.env.SMOKE_MIN_FRAMES ?? '60', 10);
 const WIDTH = 160;
@@ -89,8 +88,6 @@ const { Camera, perspective } = await import('@forgeax/engine-render');
 const { Transform } = await import('@forgeax/engine-scene');
 const { quat } = await import('@forgeax/engine-math');
 const here = fileURLToPath(new URL('.', import.meta.url));
-const manifestPath = resolve(here, '..', 'dist', 'shaders', 'manifest.json');
-const manifestUrl = processShaderManifestUrl(manifestPath);
 const { createApp } = await import('@forgeax/engine-app');
 const { helloWorldPlugins } = await import(resolve(here, '..', 'src', 'plugin-group.ts'));
 
@@ -100,7 +97,7 @@ console.log = (...args) => consoleLogCalls.push(args.join(' '));
 
 let renderer;
 try {
-  const hostResult = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: manifestUrl });
+  const hostResult = await createKernelCompatRenderer(mockCanvas);
 if (!hostResult.ok) throw hostResult.error;
 ({ renderer, assets: smokeAssets } = hostResult.value);
 } catch (error) {

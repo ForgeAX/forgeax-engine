@@ -6,6 +6,7 @@
 //! - `1`: domain/validation error (`rt.last_blob` holds structured `BevelError` JSON)
 //! - `< 0`: kernel/FFI error (`rt.last_error_*` holds `KernelError`)
 
+use crate::ffi::{BinReader, BinWriter, input_slice};
 use std::fmt::Write as _;
 
 use forgeax_modeling_kernel::error::KernelError;
@@ -69,15 +70,6 @@ const SPLIT_FLAG_HAS_RING: u32 = 1 << 0;
 const SPLIT_FLAG_HAS_CURVE_TOLERANCE: u32 = 1 << 1;
 
 // ---- Low-Level Memory, Error & JSON Formatting Helpers ------------------------------------
-
-#[inline]
-unsafe fn read_bytes<'a>(ptr: u32, len: u32) -> &'a [u8] {
-    if len == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(ptr as *const u8, len as usize)
-    }
-}
 
 fn malformed(field: &'static str) -> KernelError {
     KernelError::invalid_value(field, "malformed binary payload")
@@ -184,141 +176,6 @@ fn finish_status(res: Result<(i32, Vec<u8>), KernelError>) -> i32 {
 }
 
 // ---- Binary Reader & Writer ---------------------------------------------------------------
-
-struct BinReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> BinReader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.buf.len().saturating_sub(self.pos)
-    }
-
-    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
-        let end = self.pos.checked_add(len)?;
-        if end > self.buf.len() {
-            return None;
-        }
-        let slice = &self.buf[self.pos..end];
-        self.pos = end;
-        Some(slice)
-    }
-
-    fn align8(&mut self) -> Option<()> {
-        let rem = self.pos & 7;
-        if rem != 0 {
-            self.take(8 - rem)?;
-        }
-        Some(())
-    }
-
-    fn u32(&mut self) -> Option<u32> {
-        let b = self.take(4)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn i32(&mut self) -> Option<i32> {
-        let b = self.take(4)?;
-        Some(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn f64(&mut self) -> Option<f64> {
-        let b = self.take(8)?;
-        Some(f64::from_bits(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ])))
-    }
-
-    fn f64_vec(&mut self, count: usize) -> Option<Vec<f64>> {
-        let byte_len = count.checked_mul(8)?;
-        let raw = self.take(byte_len)?;
-        let mut out = Vec::with_capacity(count);
-        for c in raw.chunks_exact(8) {
-            out.push(f64::from_bits(u64::from_le_bytes([
-                c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
-            ])));
-        }
-        Some(out)
-    }
-
-    fn p3_vec(&mut self, count: usize) -> Option<Vec<P3>> {
-        let byte_len = count.checked_mul(24)?;
-        let raw = self.take(byte_len)?;
-        let mut out = Vec::with_capacity(count);
-        for c in raw.chunks_exact(24) {
-            let x = f64::from_bits(u64::from_le_bytes(c[0..8].try_into().ok()?));
-            let y = f64::from_bits(u64::from_le_bytes(c[8..16].try_into().ok()?));
-            let z = f64::from_bits(u64::from_le_bytes(c[16..24].try_into().ok()?));
-            out.push([x, y, z]);
-        }
-        Some(out)
-    }
-
-    fn p2_vec(&mut self, count: usize) -> Option<Vec<Point2>> {
-        let byte_len = count.checked_mul(16)?;
-        let raw = self.take(byte_len)?;
-        let mut out = Vec::with_capacity(count);
-        for c in raw.chunks_exact(16) {
-            let x = f64::from_bits(u64::from_le_bytes(c[0..8].try_into().ok()?));
-            let y = f64::from_bits(u64::from_le_bytes(c[8..16].try_into().ok()?));
-            out.push([x, y]);
-        }
-        Some(out)
-    }
-
-    fn utf8_str(&mut self) -> Option<String> {
-        let len = self.u32()? as usize;
-        let raw = self.take(len)?;
-        let s = std::str::from_utf8(raw).ok()?.to_string();
-        self.align8()?;
-        Some(s)
-    }
-}
-
-struct BinWriter {
-    buf: Vec<u8>,
-}
-
-impl BinWriter {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            buf: Vec::with_capacity(cap),
-        }
-    }
-
-    fn push_u32(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn push_f64(&mut self, v: f64) {
-        self.buf.extend_from_slice(&v.to_bits().to_le_bytes());
-    }
-
-    fn push_f64_slice(&mut self, s: &[f64]) {
-        for &v in s {
-            self.push_f64(v);
-        }
-    }
-
-    fn push_p3(&mut self, p: P3) {
-        self.push_f64(p[0]);
-        self.push_f64(p[1]);
-        self.push_f64(p[2]);
-    }
-
-    fn push_bytes(&mut self, s: &[u8]) {
-        self.buf.extend_from_slice(s);
-    }
-
-    fn finish(self) -> Vec<u8> {
-        self.buf
-    }
-}
 
 // ---- Shared Compact NURBS Curve / Surface Wire Codecs (byte-identical to nurbs.rs) --------
 
@@ -549,17 +406,17 @@ fn decode_surface_imprint(
     let _pad = r.u32().ok_or_else(|| malformed(field))?;
     let region = decode_domain_region(r, field)?;
     let role = if (flags & IMPRINT_FLAG_HAS_ROLE) != 0 {
-        Some(r.utf8_str().ok_or_else(|| malformed(field))?)
+        Some(r.padded_str().ok_or_else(|| malformed(field))?)
     } else {
         None
     };
     let tag = if (flags & IMPRINT_FLAG_HAS_TAG) != 0 {
-        Some(r.utf8_str().ok_or_else(|| malformed(field))?)
+        Some(r.padded_str().ok_or_else(|| malformed(field))?)
     } else {
         None
     };
     let material = if (flags & IMPRINT_FLAG_HAS_MATERIAL) != 0 {
-        Some(r.utf8_str().ok_or_else(|| malformed(field))?)
+        Some(r.padded_str().ok_or_else(|| malformed(field))?)
     } else {
         None
     };
@@ -582,7 +439,7 @@ fn decode_surface_patch(
 
     let surface = decode_surface(r).ok_or_else(|| malformed(field))?;
     let name = if (flags & PATCH_FLAG_HAS_NAME) != 0 {
-        Some(r.utf8_str().ok_or_else(|| malformed(field))?)
+        Some(r.padded_str().ok_or_else(|| malformed(field))?)
     } else {
         None
     };
@@ -700,10 +557,33 @@ fn push_seam_report_entry_json(out: &mut String, entry: &SeamReportEntry) {
     out.push('}');
 }
 
-fn encode_append_surface_output(mesh: &EditMesh, result: &AppendSurfaceResult) -> Vec<u8> {
-    let names = FxemNames::from_mesh(mesh);
-    let fxem = encode_fxem_dense(mesh, &names);
+fn push_json_str_array(out: &mut String, items: &[String]) {
+    out.push('[');
+    for (i, s) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(out, s);
+    }
+    out.push(']');
+}
 
+fn push_fxem_names_json(out: &mut String, names: &FxemNames) {
+    out.push_str("{\"labels\":");
+    push_json_str_array(out, &names.labels);
+    out.push_str(",\"materials\":");
+    push_json_str_array(out, &names.materials);
+    out.push_str(",\"tags\":");
+    push_json_str_array(out, &names.tags);
+    out.push_str(",\"roles\":");
+    push_json_str_array(out, &names.roles);
+    let _ = write!(out, ",\"tagWords\":{}}}", names.tag_words);
+}
+
+fn format_append_surface_meta_json(
+    result: &AppendSurfaceResult,
+    names: Option<&FxemNames>,
+) -> String {
     let mut json = String::with_capacity(256);
     json.push_str("{\"counts\":{");
     for (i, (role, count)) in result.counts.iter().enumerate() {
@@ -741,8 +621,19 @@ fn encode_append_surface_output(mesh: &EditMesh, result: &AppendSurfaceResult) -
         }
         push_seam_report_entry_json(&mut json, entry);
     }
-    json.push_str("]}");
+    json.push(']');
+    if let Some(n) = names {
+        json.push_str(",\"names\":");
+        push_fxem_names_json(&mut json, n);
+    }
+    json.push('}');
+    json
+}
 
+fn encode_append_surface_output(mesh: &EditMesh, result: &AppendSurfaceResult) -> Vec<u8> {
+    let names = FxemNames::from_mesh(mesh);
+    let fxem = encode_fxem_dense(mesh, &names);
+    let json = format_append_surface_meta_json(result, None);
     let jb = json.as_bytes();
     let mut w = BinWriter::with_capacity(8 + fxem.len() + jb.len());
     w.push_u32(fxem.len() as u32);
@@ -750,6 +641,11 @@ fn encode_append_surface_output(mesh: &EditMesh, result: &AppendSurfaceResult) -
     w.push_bytes(&fxem);
     w.push_bytes(jb);
     w.finish()
+}
+
+fn encode_append_surface_mesh_output(mesh: &EditMesh, result: &AppendSurfaceResult) -> Vec<u8> {
+    let names = FxemNames::from_mesh(mesh);
+    format_append_surface_meta_json(result, Some(&names)).into_bytes()
 }
 
 fn push_region2_json(out: &mut String, region: &[Shape2]) {
@@ -930,7 +826,7 @@ fn encode_split_along_output(res: &SplitAlongResult) -> Vec<u8> {
 
 // ---- 1. mk_ff_tess_append_surface ---------------------------------------------------------
 
-fn run_append_surface(bytes: &[u8]) -> Result<(i32, Vec<u8>), KernelError> {
+fn decode_append_surface_payload(bytes: &[u8]) -> Result<(&[u8], SurfaceOptions), KernelError> {
     let mut r = BinReader::new(bytes);
     let flags = r.u32().ok_or_else(|| malformed("append_surface"))?;
     let patch_count = r.u32().ok_or_else(|| malformed("append_surface"))? as usize;
@@ -954,15 +850,6 @@ fn run_append_surface(bytes: &[u8]) -> Result<(i32, Vec<u8>), KernelError> {
     let fxem_bytes = r.take(fxem_len).ok_or_else(|| malformed("append_surface"))?;
     r.align8().ok_or_else(|| malformed("append_surface"))?;
 
-    let mut mesh = if fxem_bytes.is_empty() {
-        EditMesh::new()
-    } else {
-        match decode_fxem_lenient(fxem_bytes) {
-            Ok(m) => m,
-            Err(be) => return Ok((1, serialize_bevel_err(&be))),
-        }
-    };
-
     if r.remaining() < patch_count.saturating_mul(48) {
         return Err(malformed("append_surface"));
     }
@@ -977,7 +864,7 @@ fn run_append_surface(bytes: &[u8]) -> Result<(i32, Vec<u8>), KernelError> {
         }
         let mut out = Vec::with_capacity(name_count);
         for _ in 0..name_count {
-            out.push(r.utf8_str().ok_or_else(|| malformed("append_surface"))?);
+            out.push(r.padded_str().ok_or_else(|| malformed("append_surface"))?);
         }
         Some(out)
     } else {
@@ -1031,6 +918,20 @@ fn run_append_surface(bytes: &[u8]) -> Result<(i32, Vec<u8>), KernelError> {
         remove_slivers: (flags & APPEND_FLAG_REMOVE_SLIVERS) != 0,
     };
 
+    Ok((fxem_bytes, options))
+}
+
+fn run_append_surface(bytes: &[u8]) -> Result<(i32, Vec<u8>), KernelError> {
+    let (fxem_bytes, options) = decode_append_surface_payload(bytes)?;
+    let mut mesh = if fxem_bytes.is_empty() {
+        EditMesh::new()
+    } else {
+        match decode_fxem_lenient(fxem_bytes) {
+            Ok(m) => m,
+            Err(be) => return Ok((1, serialize_bevel_err(&be))),
+        }
+    };
+
     match append_surface(&mut mesh, &options) {
         Ok(res) => Ok((0, encode_append_surface_output(&mesh, &res))),
         Err(be) => Ok((1, serialize_bevel_err(&be))),
@@ -1042,8 +943,43 @@ fn run_append_surface(bytes: &[u8]) -> Result<(i32, Vec<u8>), KernelError> {
 #[no_mangle]
 pub extern "C" fn mk_ff_tess_append_surface(payload_ptr: u32, payload_len: u32) -> i32 {
     finish_status(run_append_surface(unsafe {
-        read_bytes(payload_ptr, payload_len)
+        input_slice::<u8>(payload_ptr, payload_len as usize)
     }))
+}
+
+fn run_append_surface_mesh(mesh_handle: u64, bytes: &[u8]) -> i32 {
+    kernel_status(|rt| {
+        rt.clear_error();
+        let (fxem_bytes, options) = decode_append_surface_payload(bytes)?;
+        if !fxem_bytes.is_empty() {
+            return Err(malformed("append_surface_mesh"));
+        }
+        let (status, blob) = {
+            let mesh = rt.mesh_mut(mesh_handle)?;
+            match append_surface(mesh, &options) {
+                Ok(res) => (0, encode_append_surface_mesh_output(mesh, &res)),
+                Err(be) => (1, serialize_bevel_err(&be)),
+            }
+        };
+        rt.last_blob = blob;
+        Ok(status)
+    })
+}
+
+/// Tessellate freeform NURBS patches directly in-place onto a retained `EditMesh` handle.
+///
+/// Uses the same binary payload layout as `mk_ff_tess_append_surface` with `fxem_len == 0`.
+/// On `0`, `rt.last_blob` holds ONLY the UTF-8 JSON metadata (`counts`, `diagnostics`,
+/// `trimLoops`, `seams`, and updated `names` tables). On `1`, `rt.last_blob` holds `BevelError` JSON.
+#[no_mangle]
+pub extern "C" fn mk_ff_tess_append_surface_mesh(
+    mesh_handle: u64,
+    payload_ptr: u32,
+    payload_len: u32,
+) -> i32 {
+    run_append_surface_mesh(mesh_handle, unsafe {
+        input_slice::<u8>(payload_ptr, payload_len as usize)
+    })
 }
 
 // ---- 2. mk_ff_tess_split_along ------------------------------------------------------------
@@ -1058,8 +994,8 @@ fn run_split_along(bytes: &[u8]) -> Result<(i32, Vec<u8>), KernelError> {
     let ring_val = r.f64().ok_or_else(|| malformed("split_along"))?;
     let cut_scalar = r.f64().ok_or_else(|| malformed("split_along"))?;
 
-    let name_a = r.utf8_str().ok_or_else(|| malformed("split_along"))?;
-    let name_b = r.utf8_str().ok_or_else(|| malformed("split_along"))?;
+    let name_a = r.padded_str().ok_or_else(|| malformed("split_along"))?;
+    let name_b = r.padded_str().ok_or_else(|| malformed("split_along"))?;
     let patch = decode_surface_patch(&mut r, "split_along")?;
 
     let cut = match cut_kind {
@@ -1098,7 +1034,7 @@ fn run_split_along(bytes: &[u8]) -> Result<(i32, Vec<u8>), KernelError> {
 #[no_mangle]
 pub extern "C" fn mk_ff_tess_split_along(payload_ptr: u32, payload_len: u32) -> i32 {
     finish_status(run_split_along(unsafe {
-        read_bytes(payload_ptr, payload_len)
+        input_slice::<u8>(payload_ptr, payload_len as usize)
     }))
 }
 
@@ -1613,5 +1549,84 @@ mod tests {
         assert!(run_split_along(&[]).is_err());
         assert!(run_append_surface(&[0u8; 16]).is_err());
         assert!(run_split_along(&[0u8; 16]).is_err());
+    }
+
+    #[test]
+    fn append_surface_mesh_in_place_updates_handle_and_names() {
+        use crate::{mk_mesh_create, mk_mesh_dispose, RT};
+
+        let left = SurfacePatch {
+            surface: flat_surface(
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1.0, 1.0, 0.0],
+            ),
+            name: Some("left".to_string()),
+            trims: Vec::new(),
+            imprints: vec![SurfaceImprint {
+                region: DomainRegion {
+                    kind: DomainRegionKind::Uv(vec![Shape2::new(vec![
+                        [0.2, 0.2],
+                        [0.8, 0.2],
+                        [0.8, 0.8],
+                        [0.2, 0.8],
+                    ])]),
+                    ring: None,
+                },
+                role: Some("badge".to_string()),
+                tag: Some("emblem".to_string()),
+                material: Some("Chrome".to_string()),
+            }],
+            flip: false,
+            inflections: None,
+            transition: None,
+            support: None,
+        };
+        let extra = SurfacePatch {
+            surface: flat_surface(
+                [0.0, 2.0, 0.0],
+                [1.0, 2.0, 0.0],
+                [0.0, 3.0, 0.0],
+                [1.0, 3.0, 0.0],
+            ),
+            name: Some("extra".to_string()),
+            trims: Vec::new(),
+            imprints: Vec::new(),
+            flip: false,
+            inflections: None,
+            transition: None,
+            support: None,
+        };
+
+        let handle = mk_mesh_create();
+        let payload1 = build_append_payload(&[], &[left], None, &[], 0);
+        assert_eq!(run_append_surface_mesh(handle, &payload1), 0);
+        let json1 = RT.with(|rt| String::from_utf8(rt.borrow().last_blob.clone()).unwrap());
+        assert!(json1.contains("\"counts\":{"));
+        assert!(json1.contains("\"badge\":"));
+        assert!(json1.contains("\"names\":{"));
+        assert!(json1.contains("\"Chrome\""));
+        assert!(json1.contains("\"emblem\""));
+        let faces_after_1 = RT.with(|rt| rt.borrow().mesh(handle).unwrap().face_count());
+        assert!(faces_after_1 >= 2);
+
+        // Append second patch in-place onto same handle without FXEM roundtrip
+        let payload2 = build_append_payload(&[], &[extra], None, &[], 0);
+        assert_eq!(run_append_surface_mesh(handle, &payload2), 0);
+        let faces_after_2 = RT.with(|rt| rt.borrow().mesh(handle).unwrap().face_count());
+        assert_eq!(faces_after_2, faces_after_1 + 1);
+
+        // Empty patches returns domain error status 1
+        let empty_payload = build_append_payload(&[], &[], None, &[], 0);
+        assert_eq!(run_append_surface_mesh(handle, &empty_payload), 1);
+
+        // Non-empty fxem_bytes rejected as malformed (< 0)
+        let bad_payload = build_append_payload(&[1, 2, 3, 4], &[], None, &[], 0);
+        assert!(run_append_surface_mesh(handle, &bad_payload) < 0);
+
+        // Invalid handle returns < 0
+        assert_eq!(mk_mesh_dispose(handle), 0);
+        assert!(run_append_surface_mesh(handle, &payload2) < 0);
     }
 }

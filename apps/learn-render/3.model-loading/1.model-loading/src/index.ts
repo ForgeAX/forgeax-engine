@@ -64,7 +64,10 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
   // concurrent loads down to a single gltfImporter pass per meta sidecar).
   const appRes = await createApp(
     target,
-    import.meta.env.DEV && runtimeBinding !== undefined ? { assetRuntimeBinding: runtimeBinding } : {},
+    { ...(import.meta.env.DEV && runtimeBinding !== undefined
+        ? { assetRuntimeBinding: runtimeBinding }
+        : {}),
+    },
     // Host-explicit dev transport (OOS-1): a DDC miss for an unimported Sponza
     // texture triggers an on-demand POST /__import import against the dev server.
     { ...forgeaxBundlerAdapter(), importTransport: createRuntimeAssetImportTransport(runtimeBinding) },

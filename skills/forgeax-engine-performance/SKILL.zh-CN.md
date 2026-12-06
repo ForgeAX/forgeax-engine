@@ -116,6 +116,55 @@ GPU-bound 先 capture，见下节。
 
 pass 归因用真实 Render Worker/local Renderer 既有[GPU timing](../../packages/devkit/README.md#opt-in-gpu-timing-in-a-generated-host)，保留 skipped；probe 改 startup/context/backend 则保失败、关 probe 重跑 ordinary 后再结论。每手机 comparison 只改一 condition，保原 quality window，重验 pixels/backend；低 res/关 work 标 diagnostic ablation。去 pass 定位成本后，改 quality 前先 feature 开着测同 draw 的 alternate native recording。
 
+## 原生宿主、移动端与 UI 性能
+
+### 原生 V8 宿主时间线与渲染线程 X-Ray
+
+用 [native_v8_probe_entry.mjs](scripts/native_v8_probe_entry.mjs) 免改代码包装原生 V8 宿主入口（可选 `--probe-zero-sleep=1` 与 `--probe-per-frame-stats=1`），再用 [native_v8_trace.mjs](scripts/native_v8_trace.mjs) 将 `FRAME_BREAKDOWN_JSON` 日志转为时间线与诊断报告（`report <log> --out-dir <dir>` 生成 `timeline.trace.json`、Perfetto v59.1 `timeline.html` 与 `summary.json`；支持 `compare <a> <b> --out-dir <dir>` 与 `serve <dir>`），并可直接接入 `render_metric_report.mjs --rows-pointer /rustStages --label-pointer /stage --value-pointer /msPerFrame --unit ms`。
+
+- **遮挡 Swapchain 守门**：远程或无头 macOS 主机上窗口模式（`--headless=0`）常因 `CurrentSurfaceTexture::Occluded` 导致 `surfacePresents == 0`，主屏 `SURFACE_SWAPCHAIN_HANDLE` pass 被跳过而把 GPU 压测悄悄变成纯 CPU 测试。引用窗口 FPS 前必须核验 `surfacePresents > 0`；显示被遮挡时改用异步管线的 `--headless=1` 并配 `--capture=1` 像素核验（`avgLuma`、`nonBlack%`）。
+- **事件循环睡眠与 QoS 隔离**：时间线上必须将 `sleepWait` 与 `activeTick` 分列，并用 `--probe-zero-sleep=1` 做对照消融。macOS 下亚 2ms 的 `pthread_cond_timedwait` 会被内核合并至 ~5 ms 并诱发 Apple Silicon P-Core 降频，主 JS 线程需设 `QOS_CLASS_USER_INTERACTIVE` 并对亚 2ms 截止时间做精确让出等待。
+- **渲染线程 5 阶段拆账与 Vello UI 归因**：排查 3D 绘制前先读 `syncGpu` / `encode` / `velloUi` / `submit` / `gpuWait` 及 `velloUiRasterCount / completedFrames`。若静态 UI 帧上 `velloUiRasterCount` 仍接近 100%（例如 `backdrop-filter` 触发每帧全量 Vello compute 光栅化），立刻做 `--ui=1` vs `--ui=0` 消融并配 `footprint --wide`，暴露隐性 `queue.submit()` CPU 阻塞与 Metal `IOAccelerator` 块膨胀。
+- **次级 RenderTarget 异步流水线化**：非回读次级 `RenderTarget` pass 应与主 pass 共用 FIFO 异步提交流（并在相机静止时跳过平面反射），避免同步 `kernelCommitSceneDelta` / `SubmitFrameSync` 排空 `inFlight` 队列造成双峰帧时抖动。
+- **低内存 GC 钩子接线**：核验 `globalThis.gc` 与 `globalThis.__forgeaxLowMemoryNotification` 均指向宿主 GC + OS 分配器 purge 路径，在大块 CPU 几何/贴图回收后主动触发，而非被动等待系统内存压力。
+
+### 原生堆 X-Ray 与 OS 分配器边界
+
+运行 [native_heap_xray.mjs](scripts/native_heap_xray.mjs)（`--vmmap`、`--footprint`、`--malloc-history`、`--android-meminfo`、`--ios-jetsam` 或 macOS `capture --pid`），将原生内存守恒归因至 8 个引擎桶（`V8 ExternalBackingStore`、`wgpu/RenderKernel`、`Shader/Naga IR`、`HWRT`、`Canvas2D/ImageDecode`、`Blitz UI/Vello`、`Allocator Reclaimable`、`Unattributed`），并直接接入 `render_metric_report.mjs --rows-pointer /buckets --label-pointer /label --value-pointer /mib --unit MiB`。
+
+| 平台 | 主指标与采集契约 | 分配器边界 |
+| :-- | :-- | :-- |
+| macOS | 未剥离符号 + `MallocStackLogging=lite`；采集 `vmmap -summary`、`footprint --wide`、`malloc_history --fullStacks --callTree` | 合并 `malloc_history` 与 `vmmap`/`footprint` 时去除 `MALLOC_*` 重复计数 |
+| Android | 汇总多进程树 PSS（`dumpsys meminfo` 覆盖主进程、renderer、GPU/WebView）；单列 `EGL/GL mtrack`、`Gfx dev`、`SwapPss` | 禁止在每帧 staging flush 内同步执行 `mallopt` purge；移至热提交路径外摊销 |
+| iOS | 紧盯 `phys_footprint` 峰值与 Jetsam 余量（`limit - peak`），不以 RSS 替代 | 在首帧预热峰值触及 Jetsam 前回收临时解码与着色器内存 |
+| Windows | 稳态与峰值下分别记录 `WorkingSet` 与 `PrivateBytes` | 区分系统可回收页与真实私有提交内存 |
+
+### RenderKernel 与 wgpu 原生热路径
+
+- **批量实例**：通过 `OP_SET_INSTANCES` 批量提交实例变换，避免逐实例命令。
+- **冷热启动**：磁盘持久化 `VkPipelineCache`；将 Naga 转译耗时与驱动 PSO link 耗时分开归因。
+- **惰性 HWRT 表**：CPU 侧光追索引与法线表仅在首次光追需求时按需物化。
+- **守卫式着色器 IR 回收**：仅在 `has_compiled_pso` 为真且越过空闲帧窗口后回收 `ShaderModule`/Naga IR；未编译的视锥外着色器保持热态，防止重建尖峰。
+- **有界提交与 swapchain 韧性**：限制 staging scratch 与 mipgen 瞬时预算；`in_flight_submissions` 绑定 swapchain present；swapchain `Occluded`/`Timeout` 不得丢弃持久 shadow 或 mipgen pass。
+
+### 原生 UI（`ui-blitz` / Vello / Canvas2D）预算
+
+- 零损伤动画平台期跳过 `paint_scene`；无焦点时避免双重样式与布局 resolve。
+- 高频动态 HUD 提升为独立 canvas 合成层；跨帧精确处理 DPR `clear_rect`，并按内容哈希共享 `@font-face` 与 Canvas2D 字体字节。
+- 移动端 UI 光栅 DPR 封顶 `2x`，同时保留 `backdrop-filter` 视觉指纹。
+
+### 跨端压缩纹理与 CPU 堆及时释放
+
+- 运行时按设备能力门控压缩格式，离线用 [audit_ktx2_formats.mjs](scripts/audit_ktx2_formats.mjs) 门禁（`--target desktop-bc|mobile-astc|mobile-etc2`；拦截桌面 BC `131..146` 漏入移动包与未压缩回退膨胀，违规非零退出；可接入 `render_metric_report.mjs --rows-pointer /families --label-pointer /family --value-pointer /estimatedGpuMiB --unit MiB`）。
+- GPU 上传完成后即通过标准 `BufferAttribute.onUploadCallback` / `texture.onUpdate` 释放 CPU 缓冲，Canvas2D resize 时同步执行 shrink-flush。
+- 原生宿主不得仅依赖 `instanceof HTMLCanvasElement` 判型。
+
+### 核心真实场景与跨渲染器 A/B 验收协议
+
+- 聚焦高资产密度的代表性核心真实场景验收，不以空测试场结论替代。
+- 跨渲染器对比固定同一打包资产、镜头路径与扫视轨迹，隔离渲染器变量。
+- 半分辨率后处理像素中心采样改动必须绑定逐图眼验，视觉不一致即拒收。
+
 <a id="optimize-gpu-frames-from-a-capture"></a>
 ## 从捕获优化 GPU 帧
 
@@ -276,10 +325,10 @@ many-static-light 每帧多为重建未变 snapshot；componentmutationepoch per
 | sparse/local 贡献 | 原 view/compositefootprint | jitter/upscale/filterAA/border/history，pixels+actualraster |
 | batching/welding | author/publication | CPUrow/retainedgeometry/topologycandidate/draw 分计；完整 attribute、primitive-material-corner 序 |
 | shadowprepare/retention | scene/view/physicalowner | 同 bounds 内容变/lightmaterial/perviewfrustum/receiverfilterbiasguard/newgraphdevice |
-| GPUteststartup 重复 | 共 initrenderer/device，freshWorld/asset | requestbudget/leasecleanup，独立 constrained/publication/coldtemporal/freshreplayfalsifier，framespixels 不变；[预算](../../scripts/ci/README.md#native-fixture-workload-budgets) |
+| GPUteststartup 重复 | 共 initrenderer/device，freshWorld/asset | requestbudget/leasecleanup，独立 constrained/publication/coldtemporal/freshreplayfalsifier，framespixels 不变；[预算](../../scripts/ci/README.md) |
 | testreadback/逐 texelassert | harness 复用 unmappedstaging，aggregate exactpredicate 失败 | 每 read/frame/predicate 保，unmap 前 copyownedbytes，extent/device 换，拒 restoreallocation/损坏 finitecoverage |
 | replayprefix | 原 FrameModelmetadata 投影，batch 选 workread | exactpixel-param-depth/provenance/原 framewindow/独立 falsifierdevice/nativebudget |
-| snapshot/referenceassert | sharedbytehelper 全 payload，reference 用 identityoracle | 所有 byte/metadata/provenance/negative，realmatcherguard/fullnative；[工作](../../scripts/ci/README.md#native-payload-and-startup-work) |
+| snapshot/referenceassert | sharedbytehelper 全 payload，reference 用 identityoracle | 所有 byte/metadata/provenance/negative，realmatcherguard/fullnative；[工作](../../scripts/ci/README.md) |
 | materialwirekey | 全 canonicalartifactbyteview+不变 JSONmetadata | realenumeration/serializer/differentbytes 同 claim/subview/metadatacollision/source-decode-adopt；[传输](../../packages/pack/README.md#shared-material-program-transport) |
 | fixturecook | 仅真实 backend 契约 fixture 声明 storageWebGPU 或+rays | 全 programbyte-selectionparity/rayCard/producerID/outputcontextguard/原 portable constrained fallback，digest-wire 后 normalizeview 一次 |
 | gziptransport | Node 包 nativecodec、browserWorkerportable | 全 payload/stored digest/corruption/replay/conditionalpackage/Nodecodeccallbudget 后完整 timing |
@@ -392,6 +441,10 @@ analysis/render 用 Nodebuilt-in 读 local，原名恢复用 caller 固定 TSpar
 | [gpu.mjs](scripts/gpu.mjs) | canonicalRHI→resourceworkquery、离线 ECharts/CytoscapeELK、SVGPNG；rawliveGPUtick→overlapPerfetto |
 | [cpu.mjs](scripts/cpu.mjs) | livegame3d+autoreport/browsercalibration/saved 分析，HTMLSVGJSON、totals-gap/Perfetto |
 | [render_metric_report.mjs](scripts/render_metric_report.mjs) | 显式 JSONPointer，同单位 bar/line、离线 filter-reload-table/source digest/reusableJSON，null unavailable |
+| [native_heap_xray.mjs](scripts/native_heap_xray.mjs) | 原生堆与多端内存 X-Ray；解析 macOS `vmmap`/`footprint`/`malloc_history`（支持 macOS `capture --pid`）、Android 多进程 `dumpsys meminfo` 与 iOS `phys_footprint`/Jetsam 日志，输出 8 桶守恒归因 JSON 与 Top 调用栈 |
+| [native_v8_probe_entry.mjs](scripts/native_v8_probe_entry.mjs) | 免改源码的原生 V8 宿主探针包装器；采集逐帧 `activeTick`/`sleepWait`/`rAF`/`render`、全部 `__forgeaxNative` C-ABI 调用与 `kernelStatsJson` 渲染线程子阶段（`syncGpu`/`encode`/`velloUi`/`submit`/`gpuWait`），支持 `--probe-zero-sleep=1` 与 `--probe-per-frame-stats=1` |
+| [native_v8_trace.mjs](scripts/native_v8_trace.mjs) | 原生 V8 宿主时间线生成与混淆因子审计工具；将 `FRAME_BREAKDOWN_JSON` 转为 Perfetto v59.1 `timeline.html`、`timeline.trace.json` 与 `summary.json`（兼容 `render_metric_report.mjs`），支持 `compare` 对照并自动告警遮挡 swapchain、macOS 定时器合并、Vello 100% 逐帧重光栅、同步 RT 排空与 `kernelFlush` 阻塞 |
+| [audit_ktx2_formats.mjs](scripts/audit_ktx2_formats.mjs) | 跨端打包态 KTX2 格式门禁；直读 KTX2 头部 `vkFormat`/`supercompressionScheme`，拦截桌面 BC（`131..146`）漏进移动包与未压缩回退膨胀，违规非零退出并输出 JSON |
 | [summarize_gpu_timing.mjs](scripts/summarize_gpu_timing.mjs) | observation 语义 passcost/completeness/union/envelope |
 | [analyze_gpu_timeline.mjs](scripts/analyze_gpu_timeline.mjs) | 同 reportcompletionreceipt、overlap/envelope/missingpopulation |
 | [analyze_heap_profile.mjs](scripts/analyze_heap_profile.mjs) | SamplingHeapProfile 守恒 direct/ancestor/unresolved/owner |

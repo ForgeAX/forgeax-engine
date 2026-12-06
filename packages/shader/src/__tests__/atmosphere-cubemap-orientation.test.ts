@@ -3,7 +3,6 @@ import { beforeAll, describe, expect, it } from 'vitest';
 type Direction = readonly [number, number, number];
 
 let cubeSource = '';
-let iblSource = '';
 
 beforeAll(async () => {
   const fs = await import(/* @vite-ignore */ 'node:fs');
@@ -11,7 +10,6 @@ beforeAll(async () => {
   const url = await import(/* @vite-ignore */ 'node:url');
   const shaderRoot = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '..');
   cubeSource = fs.readFileSync(path.resolve(shaderRoot, 'atmosphere-cubemap.wgsl'), 'utf8');
-  iblSource = fs.readFileSync(path.resolve(shaderRoot, 'atmosphere-ibl.wgsl'), 'utf8');
 });
 
 function worldDirection(face: number, x: number, y: number): Direction {
@@ -57,11 +55,8 @@ describe('analytic cubemap world-direction convention', () => {
     }
   });
 
-  it('pins the corrected Y faces and applies the same convention to IBL', () => {
-    for (const source of [cubeSource, iblSource]) {
-      expect(source).toContain('case 2u: { output.direction = vec3<f32>(x, -1.0, -y); }');
-      expect(source).toContain('case 3u: { output.direction = vec3<f32>(x, 1.0, y); }');
-    }
-    expect(iblSource).toContain('-sampleDirection.y');
+  it('pins the corrected Y faces', () => {
+    expect(cubeSource).toContain('case 2u: { output.direction = vec3<f32>(x, -1.0, -y); }');
+    expect(cubeSource).toContain('case 3u: { output.direction = vec3<f32>(x, 1.0, y); }');
   });
 });

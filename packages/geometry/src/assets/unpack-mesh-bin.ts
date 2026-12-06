@@ -431,7 +431,6 @@ function decodeAttributes(
   validateInterleaved: boolean,
 ): Result<VertexAttributeMap, MeshBinAssetError> {
   if (storage !== 'channels') {
-    const declaration: VertexAttributeMap = {};
     const nonfinite = validateInterleaved
       ? storage === 'static-streams'
         ? staticMeshStreamsFiniteFailure(vertices, projection)
@@ -445,9 +444,7 @@ function decodeAttributes(
         header,
         'payload-non-finite',
       );
-    for (const attribute of projection.attributes)
-      Reflect.set(declaration, attribute.key, new (vertexAttributeArrayType(attribute.format))(0));
-    return ok(meshAttributeLayout(declaration));
+    return ok(meshAttributeLayout(projection));
   }
   const attributes = unpackInterleavedVertexAttributes(vertices, projection);
   if (attributes === undefined)

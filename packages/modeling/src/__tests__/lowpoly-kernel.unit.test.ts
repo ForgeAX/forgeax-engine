@@ -1,7 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { type Model, model, type OpReport, type PerspectiveView, silhouetteIoU } from '../index';
-import { EditMesh } from '../mesh';
-import { pairQuads } from '../planar';
 import { sel } from '../selectors';
 
 type Metrics = Record<string, number>;
@@ -130,35 +128,47 @@ describe('cleanup.quads', () => {
   });
 });
 
-describe('pairQuads corner limit', () => {
-  const pair = (apex: [number, number, number]) => {
-    const mesh = new EditMesh();
-    const [a, b, c, d] = [[0, 0, 0], [1, 0, 0], [2, 0.05, 0], apex].map((p) =>
-      mesh.addVertex(p[0] as number, p[1] as number, p[2] as number),
-    ) as [number, number, number, number];
-    mesh.addFace([a, b, d]);
-    mesh.addFace([b, c, d]);
-    const r = pairQuads(mesh, mesh.faces(), {});
-    return r.ok ? r.value : -1;
+describe('cleanup.quads corner limit', () => {
+  const pairTriangles = (
+    triA: readonly [number, number, number][],
+    triB: readonly [number, number, number][],
+  ) => {
+    const m = model();
+    m.polygon({ points: triA });
+    m.polygon({ points: triB });
+    m.weld({ distance: 1e-6 });
+    return m.cleanup.quads();
   };
   it('leaves a pair whose quad has a 177 degree corner (a sliver diagonal) and pairs a square', () => {
-    expect(pair([1, 1, 0])).toBe(0);
-    const mesh = new EditMesh();
-    const [a, b, c, d] = [
-      [0, 0, 0],
-      [1, 0, 0],
-      [1, 1, 0],
-      [0, 1, 0],
-    ].map((p) => mesh.addVertex(p[0] as number, p[1] as number, p[2] as number)) as [
-      number,
-      number,
-      number,
-      number,
-    ];
-    mesh.addFace([a, b, c]);
-    mesh.addFace([a, c, d]);
-    const r = pairQuads(mesh, mesh.faces(), {});
-    expect(r.ok && r.value).toBe(1);
+    const sliver = pairTriangles(
+      [
+        [0, 0, 0],
+        [1, 0, 0],
+        [1, 1, 0],
+      ],
+      [
+        [1, 0, 0],
+        [2, 0.05, 0],
+        [1, 1, 0],
+      ],
+    );
+    expect(sliver.status).toBe('failed');
+    expect(sliver.error?.code).toBe('model-op-no-effect');
+
+    const square = pairTriangles(
+      [
+        [0, 0, 0],
+        [1, 0, 0],
+        [1, 1, 0],
+      ],
+      [
+        [0, 0, 0],
+        [1, 1, 0],
+        [0, 1, 0],
+      ],
+    );
+    expect(square.status, square.error?.message).toBe('ok');
+    expect(square.roles.quads).toBe(1);
   });
 });
 

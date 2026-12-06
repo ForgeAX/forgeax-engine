@@ -1,161 +1,28 @@
 import {
-  ensureModelingKernelWasm,
   getModelingKernelWasm,
   type ModelingKernelWasmExports,
 } from '@forgeax/modeling-kernel-wasm';
+import type { RustEditMesh } from './edit-mesh';
+import {
+  align8,
+  allocScratch,
+  BinWriter,
+  readJsonAndPayload,
+  readLastBlobJson,
+  requireWasm,
+  reviveNumber,
+  textDecoder,
+  writeBytes,
+} from './ffi-codec';
 import type { RustNurbsSurface } from './nurbs';
 import type { RustAtlasBleedReport } from './ops-ext';
 import type { RustFullOpError } from './ops-ext-jobs';
 import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
-
-function align8(n: number): number {
-  return (n + 7) & ~7;
-}
-
-function allocScratch(wasm: ModelingKernelWasmExports, bytes: number): number {
-  return align8(wasm.mk_scratch_ensure(bytes + 16));
-}
-
-function requireWasm(): KernelResult<ModelingKernelWasmExports> {
-  try {
-    ensureModelingKernelWasm();
-  } catch (cause) {
-    return err(new KernelError('kernel-capability-unavailable', 'backend', String(cause)));
-  }
-  const w = getModelingKernelWasm();
-  if (w === undefined) {
-    return err(
-      new KernelError(
-        'kernel-capability-unavailable',
-        'wasm',
-        'call initModelingKernelWasm() before using bake jobs',
-      ),
-    );
-  }
-  return ok(w);
-}
-
-function reviveNumber(_key: string, value: unknown): unknown {
-  if (value === 'Infinity') return Number.POSITIVE_INFINITY;
-  if (value === '-Infinity') return Number.NEGATIVE_INFINITY;
-  if (value === 'NaN') return Number.NaN;
-  return value;
-}
-
-const textDecoder = new TextDecoder();
-const textEncoder = new TextEncoder();
-
-function readLastBlobJson<T>(wasm: ModelingKernelWasmExports): T {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  const bytes = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
-  return JSON.parse(textDecoder.decode(bytes), reviveNumber) as T;
-}
-
-function readJsonAndPayload<T>(wasm: ModelingKernelWasmExports): {
-  readonly meta: T;
-  readonly payload: Uint8Array;
-} {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  const raw = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
-  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-  const jsonLen = dv.getUint32(0, true);
-  const meta = JSON.parse(textDecoder.decode(raw.subarray(4, 4 + jsonLen)), reviveNumber) as T;
-  const payload = raw.slice(4 + jsonLen);
-  return { meta, payload };
-}
-
-function writeBytes(wasm: ModelingKernelWasmExports, ptr: number, data: Uint8Array): void {
-  if (data.byteLength > 0) {
-    new Uint8Array(wasm.memory.buffer, ptr, data.byteLength).set(data);
-  }
-}
+import { copyScratch } from './wasm-io';
 
 function clampBudget(budget: number | undefined): number {
   if (budget === undefined || !Number.isFinite(budget)) return 0xffffffff;
   return Math.max(0, Math.min(0xffffffff, Math.floor(budget)));
-}
-
-class BinWriter {
-  private buf = new Uint8Array(1024);
-  private dv = new DataView(this.buf.buffer);
-  private pos = 0;
-
-  private ensure(extra: number): void {
-    if (this.pos + extra <= this.buf.byteLength) return;
-    let next = this.buf.byteLength * 2;
-    while (next < this.pos + extra) next *= 2;
-    const grown = new Uint8Array(next);
-    grown.set(this.buf.subarray(0, this.pos));
-    this.buf = grown;
-    this.dv = new DataView(this.buf.buffer);
-  }
-
-  u8(v: number): void {
-    this.ensure(1);
-    this.buf[this.pos++] = v & 0xff;
-  }
-
-  u32(v: number): void {
-    this.ensure(4);
-    this.dv.setUint32(this.pos, v >>> 0, true);
-    this.pos += 4;
-  }
-
-  i32(v: number): void {
-    this.ensure(4);
-    this.dv.setInt32(this.pos, v | 0, true);
-    this.pos += 4;
-  }
-
-  f64(v: number): void {
-    this.ensure(8);
-    this.dv.setFloat64(this.pos, v, true);
-    this.pos += 8;
-  }
-
-  bytes(b: Uint8Array): void {
-    if (b.byteLength === 0) return;
-    this.ensure(b.byteLength);
-    this.buf.set(b, this.pos);
-    this.pos += b.byteLength;
-  }
-
-  f32Array(a: Float32Array): void {
-    this.bytes(new Uint8Array(a.buffer, a.byteOffset, a.byteLength));
-  }
-
-  f64Array(a: Float64Array): void {
-    this.bytes(new Uint8Array(a.buffer, a.byteOffset, a.byteLength));
-  }
-
-  u32Array(a: Uint32Array): void {
-    this.bytes(new Uint8Array(a.buffer, a.byteOffset, a.byteLength));
-  }
-
-  i32Array(a: Int32Array): void {
-    this.bytes(new Uint8Array(a.buffer, a.byteOffset, a.byteLength));
-  }
-
-  str(s: string): void {
-    const encoded = textEncoder.encode(s);
-    this.u32(encoded.byteLength);
-    this.bytes(encoded);
-  }
-
-  optStr(s: string | undefined): void {
-    if (s === undefined) {
-      this.u8(0);
-    } else {
-      this.u8(1);
-      this.str(s);
-    }
-  }
-
-  finish(): Uint8Array {
-    return this.buf.slice(0, this.pos);
-  }
 }
 
 export const FULL_BAKE_MAP_CODES: Readonly<Record<string, number>> = {
@@ -491,9 +358,8 @@ export function rustAtlasBleedReport(
   wrapV: boolean,
   protectMip?: number,
 ): KernelResult<RustAtlasBleedReport> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = requireWasm('bake jobs');
+  if (wasm instanceof KernelError) return err(wasm);
   const texels = width * height;
   const oBytes = align8(Math.max(8, texels * 4));
   const cBytes = align8(Math.max(8, texels));
@@ -516,71 +382,6 @@ export function rustAtlasBleedReport(
   );
   if (rc !== 0) return err(readKernelError(wasm));
   return ok(readLastBlobJson<RustAtlasBleedReport>(wasm));
-}
-
-export function rustAtlasDilateF64(options: {
-  readonly width: number;
-  readonly height: number;
-  readonly wrapU: boolean;
-  readonly wrapV: boolean;
-  readonly gutter: number;
-  readonly categorical: readonly boolean[];
-  readonly buffers: readonly Float64Array[];
-  readonly covered: Uint8Array;
-  readonly owner: Int32Array;
-  readonly frame: Int32Array;
-}): KernelResult<void> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const texels = options.width * options.height;
-  const mapCount = options.buffers.length;
-  if (texels === 0 || mapCount === 0 || options.gutter <= 0) return ok(undefined);
-  const catBytes = align8(Math.max(8, mapCount));
-  const bufBytes = align8(Math.max(8, mapCount * texels * 4 * 8));
-  const covBytes = align8(Math.max(8, texels));
-  const ownBytes = align8(Math.max(8, texels * 4));
-  const frmBytes = align8(Math.max(8, texels * 4));
-  const base = allocScratch(wasm, catBytes + bufBytes + covBytes + ownBytes + frmBytes);
-  const catPtr = base;
-  const bufPtr = catPtr + catBytes;
-  const covPtr = bufPtr + bufBytes;
-  const ownPtr = covPtr + covBytes;
-  const frmPtr = ownPtr + ownBytes;
-
-  const catView = new Uint8Array(wasm.memory.buffer, catPtr, mapCount);
-  for (let m = 0; m < mapCount; m++) catView[m] = options.categorical[m] ? 1 : 0;
-  const allBufs = new Float64Array(wasm.memory.buffer, bufPtr, mapCount * texels * 4);
-  for (let m = 0; m < mapCount; m++) {
-    allBufs.set(options.buffers[m] as Float64Array, m * texels * 4);
-  }
-  new Uint8Array(wasm.memory.buffer, covPtr, texels).set(options.covered);
-  new Int32Array(wasm.memory.buffer, ownPtr, texels).set(options.owner);
-  new Int32Array(wasm.memory.buffer, frmPtr, texels).set(options.frame);
-
-  const rc = wasm.mk_atlas_dilate_f64(
-    options.width,
-    options.height,
-    options.wrapU ? 1 : 0,
-    options.wrapV ? 1 : 0,
-    options.gutter,
-    mapCount,
-    catPtr,
-    bufPtr,
-    covPtr,
-    ownPtr,
-    frmPtr,
-  );
-  if (rc !== 0) return err(readKernelError(wasm));
-
-  const outBufs = new Float64Array(wasm.memory.buffer, bufPtr, mapCount * texels * 4);
-  for (let m = 0; m < mapCount; m++) {
-    const start = m * texels * 4;
-    (options.buffers[m] as Float64Array).set(outBufs.subarray(start, start + texels * 4));
-  }
-  options.covered.set(new Uint8Array(wasm.memory.buffer, covPtr, texels));
-  options.owner.set(new Int32Array(wasm.memory.buffer, ownPtr, texels));
-  return ok(undefined);
 }
 
 // ---- Full Bake Jobs ----
@@ -622,6 +423,57 @@ export interface RustBakeCagePlanFull {
   readonly groups: readonly RustBakeCageGroupPlan[];
 }
 
+export interface RustBakeCagePlanMeshesConfig {
+  readonly baseSurface: RustBakeSurfaceInput | undefined;
+  readonly detailSurface: RustBakeSurfaceInput;
+  readonly params: RustBakeFullParams;
+}
+
+export interface RustBakePrepareMeshesConfig extends RustBakeCagePlanMeshesConfig {
+  readonly budgetLimit?: number;
+}
+
+function validateMeshPair(
+  base: RustEditMesh,
+  detail: RustEditMesh,
+): KernelResult<ModelingKernelWasmExports> {
+  if (base.isDisposed || detail.isDisposed) {
+    return err(new KernelError('kernel-invalid-handle', 'handle', 'EditMesh has been disposed'));
+  }
+  if (base.wasm !== detail.wasm) {
+    return err(
+      new KernelError(
+        'kernel-invalid-value',
+        'detail',
+        'base and detail meshes must share the same WASM instance',
+      ),
+    );
+  }
+  return ok(base.wasm);
+}
+
+function encodeBakeSurfacesAndParamsConfig(
+  baseSurface: RustBakeSurfaceInput | undefined,
+  detailSurface: RustBakeSurfaceInput,
+  params: RustBakeFullParams,
+  budgetLimit?: number,
+): Uint8Array {
+  const bSurf = encodeSurface(baseSurface);
+  const dSurf = encodeSurface(detailSurface);
+  const pBytes = encodeParams(params);
+  const w = new BinWriter();
+  if (budgetLimit !== undefined) {
+    w.u32(budgetLimit);
+  }
+  w.u32(bSurf.byteLength);
+  w.bytes(bSurf);
+  w.u32(dSurf.byteLength);
+  w.bytes(dSurf);
+  w.u32(pBytes.byteLength);
+  w.bytes(pBytes);
+  return w.finish();
+}
+
 export function rustBakeCagePlanFull(
   baseFxem: Uint8Array,
   detailFxem: Uint8Array,
@@ -632,9 +484,8 @@ export function rustBakeCagePlanFull(
   | { readonly ok: true; readonly value: RustBakeCagePlanFull }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = requireWasm('bake jobs');
+  if (wasm instanceof KernelError) return err(wasm);
   const bSurf = encodeSurface(baseSurface);
   const dSurf = encodeSurface(detailSurface);
   const pBytes = encodeParams(params);
@@ -666,6 +517,36 @@ export function rustBakeCagePlanFull(
     dSurf.byteLength,
     p4,
     pBytes.byteLength,
+  );
+  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
+  if (rc !== 0) return err(readKernelError(wasm));
+  return ok({ ok: true, value: readLastBlobJson<RustBakeCagePlanFull>(wasm) });
+}
+
+/** Build a full-contract bake cage plan directly from retained `RustEditMesh` handles (zero FXEM roundtrip). */
+export function rustBakeCagePlanMeshes(
+  base: RustEditMesh,
+  detail: RustEditMesh,
+  config: RustBakeCagePlanMeshesConfig,
+): KernelResult<
+  | { readonly ok: true; readonly value: RustBakeCagePlanFull }
+  | { readonly ok: false; readonly error: RustFullOpError }
+> {
+  const wRes = validateMeshPair(base, detail);
+  if (!wRes.ok) return wRes;
+  const wasm = wRes.value;
+  const cfgBytes = encodeBakeSurfacesAndParamsConfig(
+    config.baseSurface,
+    config.detailSurface,
+    config.params,
+  );
+  const cfgPtr = allocScratch(wasm, align8(Math.max(8, cfgBytes.byteLength)));
+  writeBytes(wasm, cfgPtr, cfgBytes);
+  const rc = wasm.mk_bake_cage_plan_meshes(
+    base.rawHandle,
+    detail.rawHandle,
+    cfgPtr,
+    cfgBytes.byteLength,
   );
   if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
   if (rc !== 0) return err(readKernelError(wasm));
@@ -707,76 +588,28 @@ export interface RustBakePreparedSession {
   readonly groups: readonly RustBakePreparedGroup[];
 }
 
-export function rustBakePrepareFull(
-  baseFxem: Uint8Array,
-  detailFxem: Uint8Array,
-  baseSurface: RustBakeSurfaceInput | undefined,
-  detailSurface: RustBakeSurfaceInput,
-  params: RustBakeFullParams,
-  budgetLimit?: number,
-): KernelResult<
-  | { readonly ok: true; readonly value: RustBakePreparedSession }
-  | { readonly ok: false; readonly error: RustFullOpError }
-> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const bSurf = encodeSurface(baseSurface);
-  const dSurf = encodeSurface(detailSurface);
-  const pBytes = encodeParams(params);
-  const s0 = align8(Math.max(8, baseFxem.byteLength));
-  const s1 = align8(Math.max(8, detailFxem.byteLength));
-  const s2 = align8(Math.max(8, bSurf.byteLength));
-  const s3 = align8(Math.max(8, dSurf.byteLength));
-  const s4 = align8(Math.max(8, pBytes.byteLength));
-  const base = allocScratch(wasm, s0 + s1 + s2 + s3 + s4);
-  const p0 = base;
-  const p1 = p0 + s0;
-  const p2 = p1 + s1;
-  const p3 = p2 + s2;
-  const p4 = p3 + s3;
-  writeBytes(wasm, p0, baseFxem);
-  writeBytes(wasm, p1, detailFxem);
-  writeBytes(wasm, p2, bSurf);
-  writeBytes(wasm, p3, dSurf);
-  writeBytes(wasm, p4, pBytes);
+type PrepMeta = {
+  handle: number;
+  workUnits: number;
+  bvhNodes: number;
+  diagonal: number;
+  eps: number;
+  heightRange: [number, number];
+  positionBounds: { min: [number, number, number]; max: [number, number, number] };
+  detailTriangles: number;
+  baseTriCount: number;
+  hardEdgesCount: number;
+  hardRadius: number;
+  hardSegLen: number;
+  raysLen: number;
+  islandsLen: number;
+  chartsLen: number;
+  tiles: number;
+  ids: string[];
+  groups: (RustBakeCageGroupPlan & { mapLen: number; solidMapLen: number })[];
+};
 
-  const rc = wasm.mk_bake_prepare_full(
-    p0,
-    baseFxem.byteLength,
-    p1,
-    detailFxem.byteLength,
-    p2,
-    bSurf.byteLength,
-    p3,
-    dSurf.byteLength,
-    p4,
-    pBytes.byteLength,
-    clampBudget(budgetLimit),
-  );
-  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  if (rc !== 0) return err(readKernelError(wasm));
-
-  type PrepMeta = {
-    handle: number;
-    workUnits: number;
-    bvhNodes: number;
-    diagonal: number;
-    eps: number;
-    heightRange: [number, number];
-    positionBounds: { min: [number, number, number]; max: [number, number, number] };
-    detailTriangles: number;
-    baseTriCount: number;
-    hardEdgesCount: number;
-    hardRadius: number;
-    hardSegLen: number;
-    raysLen: number;
-    islandsLen: number;
-    chartsLen: number;
-    tiles: number;
-    ids: string[];
-    groups: (RustBakeCageGroupPlan & { mapLen: number; solidMapLen: number })[];
-  };
+function decodePreparedSession(wasm: ModelingKernelWasmExports): RustBakePreparedSession {
   const { meta, payload } = readJsonAndPayload<PrepMeta>(wasm);
   let off = 0;
   const takeI32 = (n: number): Int32Array => {
@@ -819,35 +652,114 @@ export function rustBakePrepareFull(
     const solidMap = takeI32(g.solidMapLen);
     return { ...g, map, solidMap };
   });
-  return ok({
-    ok: true,
-    value: {
-      handle: BigInt(meta.handle),
-      workUnits: meta.workUnits,
-      bvhNodes: meta.bvhNodes,
-      diagonal: meta.diagonal,
-      eps: meta.eps,
-      heightRange: meta.heightRange,
-      positionBounds: meta.positionBounds,
-      detailTriangles: meta.detailTriangles,
-      hardEdgesCount: meta.hardEdgesCount,
-      hardRadius: meta.hardRadius,
-      hardSegments,
-      baseTriGroup,
-      baseAveraged,
-      baseShading,
-      baseFace,
-      baseTagged,
-      detailFaceNormals,
-      detailFloater,
-      rays,
-      islands,
-      charts,
-      tiles: meta.tiles,
-      ids: meta.ids,
-      groups,
-    },
-  });
+  return {
+    handle: BigInt(meta.handle),
+    workUnits: meta.workUnits,
+    bvhNodes: meta.bvhNodes,
+    diagonal: meta.diagonal,
+    eps: meta.eps,
+    heightRange: meta.heightRange,
+    positionBounds: meta.positionBounds,
+    detailTriangles: meta.detailTriangles,
+    hardEdgesCount: meta.hardEdgesCount,
+    hardRadius: meta.hardRadius,
+    hardSegments,
+    baseTriGroup,
+    baseAveraged,
+    baseShading,
+    baseFace,
+    baseTagged,
+    detailFaceNormals,
+    detailFloater,
+    rays,
+    islands,
+    charts,
+    tiles: meta.tiles,
+    ids: meta.ids,
+    groups,
+  };
+}
+
+export function rustBakePrepareFull(
+  baseFxem: Uint8Array,
+  detailFxem: Uint8Array,
+  baseSurface: RustBakeSurfaceInput | undefined,
+  detailSurface: RustBakeSurfaceInput,
+  params: RustBakeFullParams,
+  budgetLimit?: number,
+): KernelResult<
+  | { readonly ok: true; readonly value: RustBakePreparedSession }
+  | { readonly ok: false; readonly error: RustFullOpError }
+> {
+  const wasm = requireWasm('bake jobs');
+  if (wasm instanceof KernelError) return err(wasm);
+  const bSurf = encodeSurface(baseSurface);
+  const dSurf = encodeSurface(detailSurface);
+  const pBytes = encodeParams(params);
+  const s0 = align8(Math.max(8, baseFxem.byteLength));
+  const s1 = align8(Math.max(8, detailFxem.byteLength));
+  const s2 = align8(Math.max(8, bSurf.byteLength));
+  const s3 = align8(Math.max(8, dSurf.byteLength));
+  const s4 = align8(Math.max(8, pBytes.byteLength));
+  const base = allocScratch(wasm, s0 + s1 + s2 + s3 + s4);
+  const p0 = base;
+  const p1 = p0 + s0;
+  const p2 = p1 + s1;
+  const p3 = p2 + s2;
+  const p4 = p3 + s3;
+  writeBytes(wasm, p0, baseFxem);
+  writeBytes(wasm, p1, detailFxem);
+  writeBytes(wasm, p2, bSurf);
+  writeBytes(wasm, p3, dSurf);
+  writeBytes(wasm, p4, pBytes);
+
+  const rc = wasm.mk_bake_prepare_full(
+    p0,
+    baseFxem.byteLength,
+    p1,
+    detailFxem.byteLength,
+    p2,
+    bSurf.byteLength,
+    p3,
+    dSurf.byteLength,
+    p4,
+    pBytes.byteLength,
+    clampBudget(budgetLimit),
+  );
+  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
+  if (rc !== 0) return err(readKernelError(wasm));
+  return ok({ ok: true, value: decodePreparedSession(wasm) });
+}
+
+/** Prepare a full-contract bake session directly from retained `RustEditMesh` handles (zero FXEM roundtrip). */
+export function rustBakePrepareMeshes(
+  base: RustEditMesh,
+  detail: RustEditMesh,
+  config: RustBakePrepareMeshesConfig,
+): KernelResult<
+  | { readonly ok: true; readonly value: RustBakePreparedSession }
+  | { readonly ok: false; readonly error: RustFullOpError }
+> {
+  const wRes = validateMeshPair(base, detail);
+  if (!wRes.ok) return wRes;
+  const wasm = wRes.value;
+  const cfgBytes = encodeBakeSurfacesAndParamsConfig(
+    config.baseSurface,
+    config.detailSurface,
+    config.params,
+    clampBudget(config.budgetLimit),
+  );
+  const cfgPtr = allocScratch(wasm, align8(Math.max(8, cfgBytes.byteLength)));
+  writeBytes(wasm, cfgPtr, cfgBytes);
+  const rc = wasm.mk_bake_prepare_meshes(
+    base.rawHandle,
+    detail.rawHandle,
+    cfgPtr,
+    cfgBytes.byteLength,
+  );
+  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
+  if (rc !== 0) return err(readKernelError(wasm));
+  return ok({ ok: true, value: decodePreparedSession(wasm) });
 }
 
 export function rustBakeDisposeFull(handle: bigint): void {
@@ -893,9 +805,8 @@ export function rustBakeRowsFull(
   | { readonly ok: true; readonly value: RustBakeRowsResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = requireWasm('bake jobs');
+  if (wasm instanceof KernelError) return err(wasm);
   const rowsU32 = Uint32Array.from(rows);
   const ovBytes = encodeOverrides(options?.overrides);
   const s0 = align8(Math.max(8, rowsU32.byteLength));
@@ -1024,9 +935,8 @@ export function rustBakeVerticesFull(
   | { readonly ok: true; readonly value: RustBakeVerticesResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = requireWasm('bake jobs');
+  if (wasm instanceof KernelError) return err(wasm);
   const rc = wasm.mk_bake_vertices_full(handle, clampBudget(budgetLimit));
   if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
   if (rc !== 0) return err(readKernelError(wasm));
@@ -1085,9 +995,8 @@ export function rustBakeFinishTextureFull(
   | { readonly ok: true; readonly value: RustBakeFinishTextureResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = requireWasm('bake jobs');
+  if (wasm instanceof KernelError) return err(wasm);
   const evalBytes =
     input.evalParams === undefined ? new Uint8Array(0) : encodeParams(input.evalParams);
   const w = new BinWriter();
@@ -1164,9 +1073,8 @@ export function rustBakeClusterFindingsFull(
   counts: Float64Array,
   findings: Float64Array,
 ): KernelResult<readonly RustBakeGroupReportJson[]> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = requireWasm('bake jobs');
+  if (wasm instanceof KernelError) return err(wasm);
   const s0 = align8(Math.max(8, counts.byteLength));
   const s1 = align8(Math.max(8, findings.byteLength));
   const base = allocScratch(wasm, s0 + s1);
@@ -1198,9 +1106,8 @@ export function rustBakeEncodeMapsFull(options: {
   readonly cavityRange: readonly [number, number];
   readonly fallbackSlot: RustBakeResolvedSlot;
 }): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = requireWasm('bake jobs');
+  if (wasm instanceof KernelError) return err(wasm);
   const w = new BinWriter();
   w.u32(options.maps.length);
   for (const m of options.maps) w.u8(FULL_BAKE_MAP_CODES[m] ?? 255);
@@ -1239,84 +1146,6 @@ export function rustBakeEncodeMapsFull(options: {
   return ok(meta.curvatureRange);
 }
 
-export interface RustBakeProbeQuery {
-  readonly p: readonly [number, number, number];
-  readonly n: readonly [number, number, number];
-  readonly cage: readonly [number, number, number];
-  readonly group: number;
-  readonly averaged: boolean;
-}
-
-export interface RustBakeProbeResult {
-  readonly point: [number, number, number];
-  readonly normal: [number, number, number];
-  readonly height: number;
-  readonly hit: boolean;
-  readonly facet: [number, number, number] | undefined;
-}
-
-export function rustBakeProbeBatchFull(
-  handle: bigint,
-  queries: readonly RustBakeProbeQuery[],
-  budgetLimit?: number,
-): KernelResult<
-  | {
-      readonly ok: true;
-      readonly value: {
-        readonly results: readonly RustBakeProbeResult[];
-        readonly workUnits: number;
-      };
-    }
-  | { readonly ok: false; readonly error: RustFullOpError }
-> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const w = new BinWriter();
-  w.u32(queries.length);
-  for (const q of queries) {
-    w.f64(q.p[0]);
-    w.f64(q.p[1]);
-    w.f64(q.p[2]);
-    w.f64(q.n[0]);
-    w.f64(q.n[1]);
-    w.f64(q.n[2]);
-    w.f64(q.cage[0]);
-    w.f64(q.cage[1]);
-    w.f64(q.cage[2]);
-    w.u32(q.group);
-    w.u8(q.averaged ? 1 : 0);
-  }
-  const bytes = w.finish();
-  const base = allocScratch(wasm, align8(Math.max(8, bytes.byteLength)));
-  writeBytes(wasm, base, bytes);
-  const rc = wasm.mk_bake_probe_batch_full(
-    handle,
-    base,
-    bytes.byteLength,
-    clampBudget(budgetLimit),
-  );
-  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  if (rc !== 0) return err(readKernelError(wasm));
-  const { meta, payload } = readJsonAndPayload<{ count: number; workUnits: number }>(wasm);
-  const f64 = new Float64Array(payload.buffer, payload.byteOffset, meta.count * 12);
-  const results: RustBakeProbeResult[] = [];
-  for (let i = 0; i < meta.count; i++) {
-    const o = i * 12;
-    const hasFacet = f64[o + 8] !== 0;
-    results.push({
-      point: [f64[o] as number, f64[o + 1] as number, f64[o + 2] as number],
-      normal: [f64[o + 3] as number, f64[o + 4] as number, f64[o + 5] as number],
-      height: f64[o + 6] as number,
-      hit: f64[o + 7] !== 0,
-      facet: hasFacet
-        ? [f64[o + 9] as number, f64[o + 10] as number, f64[o + 11] as number]
-        : undefined,
-    });
-  }
-  return ok({ ok: true, value: { results, workUnits: meta.workUnits } });
-}
-
 export function rustBakeStackSampleFull(
   handle: bigint,
   p: readonly [number, number, number],
@@ -1327,9 +1156,8 @@ export function rustBakeStackSampleFull(
   group: number,
   averaged: boolean,
 ): KernelResult<{ readonly normal: [number, number, number]; readonly height: number }> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = requireWasm('bake jobs');
+  if (wasm instanceof KernelError) return err(wasm);
   const base = allocScratch(wasm, 16 * 8 + 8 * 8);
   const qPtr = base;
   const oPtr = base + 16 * 8;
@@ -1377,9 +1205,8 @@ export function rustBakeRasterAnalyticFull(
   rows: readonly number[],
   activeGroups: Uint8Array,
 ): KernelResult<readonly RustAnalyticSubsample[]> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = requireWasm('bake jobs');
+  if (wasm instanceof KernelError) return err(wasm);
   const rowsU32 = Uint32Array.from(rows);
   const s0 = align8(Math.max(8, rowsU32.byteLength));
   const s1 = align8(Math.max(8, activeGroups.byteLength));
@@ -1436,9 +1263,8 @@ export function rustBakeCorrespondFull(
   | { readonly ok: true; readonly value: RustBakeCorrespondFullResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = requireWasm('bake jobs');
+  if (wasm instanceof KernelError) return err(wasm);
   const ovBytes = encodeOverrides(options?.overrides);
   const base = allocScratch(wasm, align8(Math.max(8, ovBytes.byteLength)));
   writeBytes(wasm, base, ovBytes);
@@ -1479,9 +1305,8 @@ export function rustBakeEvalFull(
   | { readonly ok: true; readonly value: RustBakeEvalFullResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = requireWasm('bake jobs');
+  if (wasm instanceof KernelError) return err(wasm);
   const pBytes = encodeParams(evalParams);
   const base = allocScratch(wasm, align8(Math.max(8, pBytes.byteLength)));
   writeBytes(wasm, base, pBytes);
@@ -1529,9 +1354,8 @@ export function rustBakeRunFull(
   | { readonly ok: true; readonly value: RustBakeRunFullResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = requireWasm('bake jobs');
+  if (wasm instanceof KernelError) return err(wasm);
   const bSurf = encodeSurface(baseSurface);
   const dSurf = encodeSurface(detailSurface);
   const pBytes = encodeParams(params);
@@ -1623,15 +1447,14 @@ export function rustBakeRasterActiveFull(
   | { readonly ok: true; readonly value: RustBakeRasterActiveResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = requireWasm('bake jobs');
+  if (wasm instanceof KernelError) return err(wasm);
   const rc = wasm.mk_bake_raster_active_full(handle);
   if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
   if (rc !== 0) return err(readKernelError(wasm));
   const len = wasm.mk_last_blob_len();
   const ptr = wasm.mk_last_blob_ptr();
-  const raw = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
+  const raw = copyScratch(wasm, Uint8Array, ptr, len);
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const jsonLen = dv.getUint32(0, true);
   type Meta = {
@@ -1685,9 +1508,8 @@ export function rustBakeBaseRaysFull(
   | { readonly ok: true; readonly value: readonly RustBakeBaseSurfaceSample[] }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = requireWasm('bake jobs');
+  if (wasm instanceof KernelError) return err(wasm);
   const byteLen = samples.length * 24;
   const base = allocScratch(wasm, align8(Math.max(8, byteLen)));
   if (samples.length > 0) {
@@ -1706,7 +1528,7 @@ export function rustBakeBaseRaysFull(
   if (rc !== 0) return err(readKernelError(wasm));
   const len = wasm.mk_last_blob_len();
   const ptr = wasm.mk_last_blob_ptr();
-  const raw = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
+  const raw = copyScratch(wasm, Uint8Array, ptr, len);
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const stride = 136;
   const count = Math.floor(raw.byteLength / stride);
@@ -1743,15 +1565,14 @@ export function rustBakeSolidOcclusionBvhFull(
   | { readonly ok: true; readonly value: RustBakeSolidOcclusionBvh }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = requireWasm('bake jobs');
+  if (wasm instanceof KernelError) return err(wasm);
   const rc = wasm.mk_bake_solid_occlusion_bvh_full(handle);
   if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
   if (rc !== 0) return err(readKernelError(wasm));
   const len = wasm.mk_last_blob_len();
   const ptr = wasm.mk_last_blob_ptr();
-  const raw = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
+  const raw = copyScratch(wasm, Uint8Array, ptr, len);
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const nodeWords = dv.getUint32(0, true);
   const triFloats = dv.getUint32(4, true);
@@ -1798,6 +1619,15 @@ export interface RustAnalyticPatchInput {
 
 export interface RustBakeAnalyticAttachInput {
   readonly detailFxem: Uint8Array;
+  readonly domain: RustAnalyticChannelName;
+  readonly detailDomain: RustAnalyticChannelName;
+  readonly patches: readonly RustAnalyticPatchInput[];
+  readonly heightBits: number;
+  readonly verify: RustAnalyticVerifyMode;
+  readonly budgetLimit?: number;
+}
+
+export interface RustBakeAnalyticAttachMeshConfig {
   readonly domain: RustAnalyticChannelName;
   readonly detailDomain: RustAnalyticChannelName;
   readonly patches: readonly RustAnalyticPatchInput[];
@@ -1906,23 +1736,38 @@ function writeAnalyticNurbsSurface(w: BinWriter, surface: RustNurbsSurface): voi
   for (const k of surface.knotsV) w.f64(k);
 }
 
-function encodeAnalyticAttachPayload(input: RustBakeAnalyticAttachInput): Uint8Array {
-  const w = new BinWriter();
-  w.u8(ANALYTIC_VERIFY_CODES[input.verify] ?? 255);
-  w.u8(ANALYTIC_CHANNEL_CODES[input.domain] ?? 255);
-  w.u8(ANALYTIC_CHANNEL_CODES[input.detailDomain] ?? 255);
+function writeAnalyticAttachHeader(w: BinWriter, config: RustBakeAnalyticAttachMeshConfig): void {
+  w.u8(ANALYTIC_VERIFY_CODES[config.verify] ?? 255);
+  w.u8(ANALYTIC_CHANNEL_CODES[config.domain] ?? 255);
+  w.u8(ANALYTIC_CHANNEL_CODES[config.detailDomain] ?? 255);
   w.u8(0);
-  w.u32(input.heightBits);
-  w.u32(clampBudget(input.budgetLimit));
-  w.u32(input.detailFxem.byteLength);
-  w.bytes(input.detailFxem);
-  w.u32(input.patches.length);
-  for (const patch of input.patches) {
+  w.u32(config.heightBits);
+  w.u32(clampBudget(config.budgetLimit));
+}
+
+function writeAnalyticPatches(w: BinWriter, patches: readonly RustAnalyticPatchInput[]): void {
+  w.u32(patches.length);
+  for (const patch of patches) {
     w.str(patch.name);
     w.f64(patch.chord);
     w.f64(patch.angle);
     writeAnalyticNurbsSurface(w, patch.surface);
   }
+}
+
+function encodeAnalyticAttachPayload(input: RustBakeAnalyticAttachInput): Uint8Array {
+  const w = new BinWriter();
+  writeAnalyticAttachHeader(w, input);
+  w.u32(input.detailFxem.byteLength);
+  w.bytes(input.detailFxem);
+  writeAnalyticPatches(w, input.patches);
+  return w.finish();
+}
+
+function encodeAnalyticAttachMeshConfig(config: RustBakeAnalyticAttachMeshConfig): Uint8Array {
+  const w = new BinWriter();
+  writeAnalyticAttachHeader(w, config);
+  writeAnalyticPatches(w, config.patches);
   return w.finish();
 }
 
@@ -1990,13 +1835,34 @@ export function rustBakeAnalyticAttachFull(
   | { readonly ok: true; readonly value: RustBakeAnalyticAttachResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = requireWasm('bake jobs');
+  if (wasm instanceof KernelError) return err(wasm);
   const bytes = encodeAnalyticAttachPayload(input);
   const base = allocScratch(wasm, align8(Math.max(8, bytes.byteLength)));
   writeBytes(wasm, base, bytes);
   const rc = wasm.mk_bake_analytic_attach(handle, base, bytes.byteLength);
+  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
+  if (rc !== 0) return err(readKernelError(wasm));
+  return ok({ ok: true, value: readLastBlobJson<RustBakeAnalyticAttachResult>(wasm) });
+}
+
+/** Attach analytic NURBS patches directly using a retained detail `RustEditMesh` handle (zero FXEM roundtrip). */
+export function rustBakeAnalyticAttachMesh(
+  session: bigint,
+  detail: RustEditMesh,
+  config: RustBakeAnalyticAttachMeshConfig,
+): KernelResult<
+  | { readonly ok: true; readonly value: RustBakeAnalyticAttachResult }
+  | { readonly ok: false; readonly error: RustFullOpError }
+> {
+  if (detail.isDisposed) {
+    return err(new KernelError('kernel-invalid-handle', 'handle', 'EditMesh has been disposed'));
+  }
+  const wasm = detail.wasm;
+  const bytes = encodeAnalyticAttachMeshConfig(config);
+  const base = allocScratch(wasm, align8(Math.max(8, bytes.byteLength)));
+  writeBytes(wasm, base, bytes);
+  const rc = wasm.mk_bake_analytic_attach_mesh(session, detail.rawHandle, base, bytes.byteLength);
   if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
   if (rc !== 0) return err(readKernelError(wasm));
   return ok({ ok: true, value: readLastBlobJson<RustBakeAnalyticAttachResult>(wasm) });
@@ -2009,9 +1875,8 @@ export function rustBakeAnalyticSolveSamplesFull(
   | { readonly ok: true; readonly value: readonly RustAnalyticOverride[] }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = requireWasm('bake jobs');
+  if (wasm instanceof KernelError) return err(wasm);
   const bytes = encodeAnalyticSolvePayload(input);
   const base = allocScratch(wasm, align8(Math.max(8, bytes.byteLength)));
   writeBytes(wasm, base, bytes);

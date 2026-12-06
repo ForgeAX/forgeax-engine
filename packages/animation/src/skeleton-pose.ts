@@ -2,7 +2,7 @@ import { ENTITY_NULL_RAW, type EntityHandle, type Query, type World } from '@for
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { type Mat4, mat4, type Quat, quat, type Vec3, vec3 } from '@forgeax/engine-math';
 import { ChildOf, Transform } from '@forgeax/engine-scene';
-import { AnimationBindingError, type AnimationError } from './solver-errors';
+import { AnimationBindingError, type AnimationError } from './errors';
 
 interface TransformRow {
   readonly position: ArrayLike<number>;

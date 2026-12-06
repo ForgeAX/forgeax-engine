@@ -50,8 +50,7 @@ async function start() {
   const app = (
     await createApp(
       canvas,
-      {
-        plugins: [rapier3dPlugin],
+      { plugins: [rapier3dPlugin],
         features: [feature],
         pointerLockAllowed: () => false,
         ...(runtimeBinding ? { assetRuntimeBinding: runtimeBinding } : {}),

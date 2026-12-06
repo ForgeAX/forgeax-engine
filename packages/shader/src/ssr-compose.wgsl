@@ -1,5 +1,5 @@
 #define_import_path forgeax_ssr::compose
-#import forgeax_pbr::gbuffer::{loadStandardNormalRoughness, loadStandardSceneSurfaceValid, loadCompactGBufferRoughness, encodeStandardNormalRoughness}
+#import forgeax_pbr::gbuffer::{loadStandardNormalRoughness, loadStandardSceneSurfaceValid, loadCompactGBufferRoughness}
 
 struct ComposeVertex {
   @builtin(position) position : vec4<f32>,
@@ -10,7 +10,6 @@ struct ComposeVertex {
 @group(0) @binding(2) var response : texture_2d<f32>;
 @group(0) @binding(3) var normalRoughness : texture_2d<u32>;
 @group(0) @binding(7) var defaultGBufferB : texture_2d<u32>;
-@group(0) @binding(8) var forwardReflectionSurface : texture_2d<f32>;
 @group(0) @binding(4) var radianceSampler : sampler;
 #import forgeax_view::common::{View, screenSpaceReflectionRoughnessFade}
 @group(0) @binding(5) var<uniform> view : View;
@@ -20,16 +19,6 @@ fn ssrComposeVertex(index : u32) -> ComposeVertex {
   let x = select(-1.0, 3.0, index == 1u);
   let y = select(-1.0, 3.0, index == 2u);
   return ComposeVertex(vec4<f32>(x, y, 0.0, 1.0));
-}
-
-@vertex fn vs_pack_forward_surface(@builtin(vertex_index) index : u32) -> ComposeVertex {
-  return ssrComposeVertex(index);
-}
-
-@fragment fn fs_pack_forward_surface(in : ComposeVertex) -> @location(0) u32 {
-  let surface = textureLoad(forwardReflectionSurface, vec2<i32>(in.position.xy), 0);
-  if (dot(surface.xyz, surface.xyz) <= 1e-10) { return 0u; }
-  return encodeStandardNormalRoughness(normalize(surface.xyz), surface.w);
 }
 
 #if PORTABLE_FRAGMENT

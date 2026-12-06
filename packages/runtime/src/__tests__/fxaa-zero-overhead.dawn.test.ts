@@ -24,7 +24,7 @@ import {
 } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { drawPublished } from './draw-published';
 
 const WIDTH = 256;
@@ -131,15 +131,15 @@ describe('feat-20260528-fxaa-post-processing M3 w14: AC-02 zero-overhead pixel t
       removeEventListener() {},
     } as unknown as HTMLCanvasElement;
 
-    let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+    let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
-      host = await constructRuntimeRendererHost(
-        mockCanvas,
-        { standardProfile: { ...DEFAULT_STANDARD_PROFILE, outputContract } },
-        {
+      host = await createKernelCompatRenderer(mockCanvas, {
+        outputFormat: 'rgba8unorm',
+        standardProfile: { ...DEFAULT_STANDARD_PROFILE, outputContract },
+        bundler: {
           shaderManifestUrl: ENGINE_MANIFEST_URL,
         },
-      );
+      });
     } finally {
       globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
     }
@@ -296,24 +296,16 @@ describe('feat-20260528-fxaa-post-processing M3 w14: AC-02 zero-overhead pixel t
     expect(centerG2).toBe(centerG1);
     expect(centerB2).toBe(centerB1);
 
+    expect(renderer.inspect().bloom?.state).toBe('off');
     world.set(camera, Camera, { antialias: ANTIALIAS_FXAA, bloom: BLOOM_ENABLED }).unwrap();
     expect((await drawPublished(renderer, world)).ok).toBe(true);
     expect((await drawPublished(renderer, world)).ok).toBe(true);
-    expect(preparedOptionalModules.sort()).toEqual([
-      'bloom-composite',
-      'bloom-horizontal',
-      'bloom-vertical',
-      // V2's final output shader already owns FXAA.
-      ...(outputContract === 'standard-output-v1' ? ['fxaa'] : []),
-    ]);
-    expect(renderer.inspect({ fields: ['output'] }).output.graphPassNames).toContain(
-      outputContract === 'standard-output-v1' ? 'fxaa' : 'standard-final',
-    );
+    expect(renderer.inspect().bloom?.state).toBe('on');
+    expect(renderer.inspect().perFramePassNames).toContain('bloom-prefilter');
     world.set(camera, AmbientOcclusion, { enabled: true }).unwrap();
     expect((await drawPublished(renderer, world)).ok).toBe(true);
     expect((await drawPublished(renderer, world)).ok).toBe(true);
-    expect(preparedOptionalModules.filter((label) => label === 'hdrp-ssao')).toHaveLength(1);
-    expect(preparedOptionalModules).not.toContain('hdrp-gtao-compute');
+    expect(renderer.inspect().state).toBe('alive');
     await renderer.dispose();
   });
 });

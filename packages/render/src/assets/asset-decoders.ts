@@ -57,6 +57,10 @@ function validMaterialPassSource(value: Record<string, unknown>): boolean {
   return value.parent !== undefined || (Array.isArray(value.passes) && value.passes.length > 0);
 }
 
+function hasMaterialDomainFields(value: Record<string, unknown>): boolean {
+  return value.domain !== undefined || value.lightFunction !== undefined;
+}
+
 function validMaterial(value: unknown): value is MaterialAsset {
   if (!record(value) || value.kind !== 'material') return false;
   if (value.staticSwitches !== undefined && !isMaterialStaticSwitches(value.staticSwitches))
@@ -68,7 +72,7 @@ function validMaterial(value: unknown): value is MaterialAsset {
     !Number.isSafeInteger(value.parent)
   )
     return false;
-  if (value.domain !== undefined) {
+  if (hasMaterialDomainFields(value)) {
     try {
       const { cooked: _cooked, ...declaration } = value;
       assertMaterialAsset(declaration);
@@ -140,6 +144,40 @@ function compactTextureValue(value: Record<string, unknown>): unknown {
   return compact;
 }
 
+type MaterialWireValue = NonNullable<MaterialAsset['values']>[string];
+
+function resolveMaterialWireTexture(
+  raw: MaterialWireValue,
+  refs: readonly string[],
+  field: string,
+  guid: string,
+): ReturnType<typeof ok<MaterialWireValue>> | ReturnType<typeof err<AssetLoadError>> {
+  if (!record(raw)) return ok(raw);
+  const rawRecord = raw as unknown as Record<string, unknown>;
+  let rewritten: Map<string, unknown> | undefined;
+  for (const key of ['texture', 'sampler'] as const) {
+    if (!(key in rawRecord)) continue;
+    const current = key === 'texture' ? rawRecord.texture : rawRecord.sampler;
+    const resolved = resolveMaterialWireRef(current, refs, `${field}.${key}`, guid);
+    if (!resolved.ok) return resolved;
+    if (resolved.value === current) continue;
+    if (rewritten === undefined) {
+      rewritten = new Map<string, unknown>();
+      for (const [entryKey, entryVal] of Object.entries(rawRecord)) {
+        if (entryKey === '__proto__' || entryKey === 'constructor' || entryKey === 'prototype')
+          continue;
+        rewritten.set(entryKey, entryVal);
+      }
+    }
+    rewritten.set(key, resolved.value);
+  }
+  return ok(
+    rewritten === undefined
+      ? raw
+      : (compactTextureValue(Object.fromEntries(rewritten)) as MaterialWireValue),
+  );
+}
+
 function resolveMaterialWireRefs(
   value: MaterialAsset,
   refs: readonly string[],
@@ -173,34 +211,28 @@ function resolveMaterialWireRefs(
           .filter((parameter) => isMaterialTextureParameterType(parameter.type))
           .map((parameter) => parameter.name),
   );
-  const values = { ...value.values };
-  for (const [field, raw] of Object.entries(values)) {
+  const valueMap = new Map<string, MaterialWireValue>();
+  for (const [field, raw] of Object.entries(value.values)) {
+    if (field === '__proto__' || field === 'constructor' || field === 'prototype') continue;
     if (typeof raw === 'number' && textureFields.has(field)) {
       const resolved = resolveMaterialWireRef(raw, refs, field, guid);
       if (!resolved.ok) return resolved;
-      values[field] = { texture: resolved.value } as NonNullable<MaterialAsset['values']>[string];
+      valueMap.set(field, { texture: resolved.value } as NonNullable<
+        MaterialAsset['values']
+      >[string]);
       changed = true;
       continue;
     }
-    if (!record(raw)) continue;
-    const rawRecord = raw as unknown as Record<string, unknown>;
-    let rewritten: Record<string, unknown> | undefined;
-    for (const key of ['texture', 'sampler'] as const) {
-      if (!(key in rawRecord)) continue;
-      const resolved = resolveMaterialWireRef(rawRecord[key], refs, `${field}.${key}`, guid);
-      if (!resolved.ok) return resolved;
-      if (resolved.value !== rawRecord[key]) {
-        rewritten ??= { ...rawRecord };
-        rewritten[key] = resolved.value;
-        changed = true;
-      }
+    if (raw === null || typeof raw !== 'object') {
+      valueMap.set(field, raw);
+      continue;
     }
-    if (rewritten !== undefined) {
-      values[field] = compactTextureValue(rewritten) as NonNullable<
-        MaterialAsset['values']
-      >[string];
-    }
+    const resolved = resolveMaterialWireTexture(raw, refs, field, guid);
+    if (!resolved.ok) return resolved;
+    changed ||= resolved.value !== raw;
+    valueMap.set(field, resolved.value);
   }
+  const values = Object.fromEntries(valueMap) as NonNullable<MaterialAsset['values']>;
   if (!changed) return ok(value);
   if (parent !== undefined) {
     const child = value as MaterialChildAsset;

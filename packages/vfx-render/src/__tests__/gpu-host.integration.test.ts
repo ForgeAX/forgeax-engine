@@ -11,10 +11,6 @@ import {
 import { describe, expect, it, vi } from 'vitest';
 import { publishRuntimeAssets } from '../../../assets-runtime/src/__tests__/fixtures/runtime-publication';
 import { resolveFeatureWorkResources } from '../../../render/src/features/frame-plan';
-import {
-  createRenderFeatureHost,
-  type RenderFeatureFrameInput,
-} from '../../../render/src/features/host';
 import { renderFeaturePlanSignature } from '../../../render/src/features/plan';
 import { cookedEffectFixture } from '../../../vfx/src/__tests__/cooked-effect-fixture';
 import { runtimeEffectFixture } from '../../../vfx/src/__tests__/runtime-effect-fixture';
@@ -25,6 +21,7 @@ import {
   PARTICLE_INPUT_SHADER_IDENTIFIERS,
   PARTICLE_SHADER_IDENTIFIERS,
 } from '../index.js';
+import { createVfxTestFeatureHost, type VfxFeatureFrameInput } from './vfx-feature-test-host';
 import {
   gpuParticleRenderFeature,
   planPasses,
@@ -331,7 +328,7 @@ describe('GPU VFX public host', () => {
     const host = createVfxRuntimeHost({ camera: { read: () => selectedView } });
 
     expect(await host.attachWorld({ world, assets })).toMatchObject({ ok: true });
-    const featureHost = createRenderFeatureHost([host.feature]).unwrap();
+    const featureHost = createVfxTestFeatureHost([host.feature]).unwrap();
     const open = featureHost.beginFrame([
       {
         identity: 'main',
@@ -339,7 +336,7 @@ describe('GPU VFX public host', () => {
         world: world,
         frameNumber: 2,
         selectedView,
-        caps: { compute: false, indirectDrawing: false } as RenderFeatureFrameInput['caps'],
+        caps: { compute: false, indirectDrawing: false } as VfxFeatureFrameInput['caps'],
       },
     ]);
     featureHost.prepareFeature(open, host.feature.identity);

@@ -1,0 +1,20 @@
+[package]
+name = "forgeax-modeling-kernel-protocol"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "Apache-2.0"
+publish = false
+description = "Platform-independent FXM1 binary command batch protocol, domain RPCs, and handle store for forgeax-modeling-kernel."
+
+[features]
+default = ["runtime-poly"]
+runtime-poly = ["forgeax-modeling-kernel/runtime-poly"]
+nurbs = ["runtime-poly", "forgeax-modeling-kernel/nurbs"]
+freeform = ["nurbs", "forgeax-modeling-kernel/freeform"]
+font = ["runtime-poly", "forgeax-modeling-kernel/font"]
+runtime-cad = ["forgeax-modeling-kernel/runtime-cad", "nurbs", "freeform"]
+full = ["forgeax-modeling-kernel/default", "nurbs", "freeform", "font"]
+
+[dependencies]
+forgeax-modeling-kernel = { path = "../kernel-core", default-features = false }

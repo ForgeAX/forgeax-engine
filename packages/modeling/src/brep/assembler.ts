@@ -1,8 +1,6 @@
 import { ok, type Result } from '@forgeax/engine-types';
 import type { ModelingError } from '../errors';
-import { curvePoint, pcurveFor, pcurvePoint, shiftPCurve } from './curves';
-import { coedgeEnds, coedgeGreen, UV_TOL } from './faces';
-import { tally } from './ops';
+import { curvePoint, pcurveFor, pcurvePoint, pcurveTangent, shiftPCurve } from './curves';
 import { type SurfaceDomain, surfaceDomain } from './surfaces';
 import { resolveTolerance, type ToleranceOptions } from './tolerance';
 import {
@@ -22,7 +20,53 @@ import {
 import { validate } from './validate';
 import { cross3, dist3, dot3, len3, type P2, type P3, sub3, unit3 } from './vec';
 
+const UV_TOL = 1e-9;
 const CELL_OFFSETS = [0, -1, 1] as const;
+const GL_X = [
+  0.1834346424956498, 0.525532409916329, 0.7966664774136267, 0.9602898564975363,
+] as const;
+const GL_W = [
+  0.362683783378362, 0.3137066458778873, 0.2223810344533745, 0.1012285362903763,
+] as const;
+const PIECE = Math.PI / 4;
+
+function integrate(f: (x: number) => number, a: number, b: number, piece = PIECE): number {
+  const n = Math.max(1, Math.ceil(Math.abs(b - a) / piece));
+  const h = (b - a) / n;
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const mid = a + (i + 0.5) * h;
+    let s = 0;
+    for (let k = 0; k < 4; k++) {
+      const dx = 0.5 * h * (GL_X[k] as number);
+      s += (GL_W[k] as number) * (f(mid - dx) + f(mid + dx));
+    }
+    total += 0.5 * h * s;
+  }
+  return total;
+}
+
+function coedgeEnds(e: Edge, coedge: Coedge): { start: P2; end: P2 } {
+  const a = pcurvePoint(coedge.pcurve, coedge.reversed ? e.t1 : e.t0);
+  const b = pcurvePoint(coedge.pcurve, coedge.reversed ? e.t0 : e.t1);
+  return { start: a, end: b };
+}
+
+function coedgeGreen(e: Edge, coedge: Coedge): number {
+  const ta = coedge.reversed ? e.t1 : e.t0;
+  const tb = coedge.reversed ? e.t0 : e.t1;
+  const p = coedge.pcurve;
+  if (p.kind === 'line') return 0.5 * (p.o[0] * p.d[1] - p.o[1] * p.d[0]) * (tb - ta);
+  return integrate(
+    (t) => {
+      const q = pcurvePoint(p, t);
+      const d = pcurveTangent(p, t);
+      return 0.5 * (q[0] * d[1] - q[1] * d[0]);
+    },
+    ta,
+    tb,
+  );
+}
 
 function near(a: P2, b: P2): boolean {
   return Math.abs(a[0] - b[0]) <= UV_TOL && Math.abs(a[1] - b[1]) <= UV_TOL;
@@ -41,7 +85,7 @@ export interface LoopEdge {
 
 /**
  * Collects entities by index, derives the pcurve of each use in closed form, unwraps periodic
- * parameters along each loop, and returns a validated, frozen Shape.
+ * parameters along each loop, and returns a validated, frozen Shape (used by example/test builders).
  */
 export class ShapeAssembler {
   readonly tol: number;
@@ -79,21 +123,17 @@ export class ShapeAssembler {
   }
 
   vertex(p: P3): number {
-    tally('vertexCalls');
     let best = -1;
     let bestDistance = this.tol;
     const cx = Math.floor(p[0] / this.tol);
     const cy = Math.floor(p[1] / this.tol);
     const cz = Math.floor(p[2] / this.tol);
-    // The containing cell comes first. An exact match cannot have another stored vertex
-    // at the same location; the index tie-breaker below handles all other equidistant pairs.
     for (const dx of CELL_OFFSETS) {
       for (const dy of CELL_OFFSETS) {
         for (const dz of CELL_OFFSETS) {
           const bucket = this.buckets.get(`${cx + dx},${cy + dy},${cz + dz}`);
           if (bucket === undefined) continue;
           for (const i of bucket) {
-            tally('vertexProbes');
             const d = dist3((this.vertices[i] as Vertex).p, p);
             if (d === 0) return i;
             if (d < bestDistance || (d === bestDistance && i > best)) {
@@ -154,7 +194,6 @@ export class ShapeAssembler {
   loop(surface: number, edges: readonly LoopEdge[], outer: boolean): Result<number, ModelingError> {
     const s = this.surfaces[surface] as Surface;
     const domain = surfaceDomain(s);
-    // Keyed by use: a periodic seam used twice may carry a different parameter-space image per use.
     const natural = new Map<LoopEdge, PCurve>();
     for (const spec of edges) {
       const edge = this.edges[spec.edge] as Edge;

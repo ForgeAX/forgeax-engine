@@ -1,4 +1,4 @@
-import { createPublicationAssets } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createPublicationAssets } from '@forgeax/engine-runtime/internal/asset-publication';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { ok } from '@forgeax/engine-types';
 import { createForgeaxAdapter, projectForgeaxSurfaceEvidence } from './adapters/forgeax-adapter';
@@ -39,8 +39,10 @@ import {
 import { World } from '@forgeax/engine-ecs';
 import type { RhiDevice } from '@forgeax/engine-rhi';
 
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
-import type { RendererLegacyHostAdapter } from '@forgeax/engine-render/internal/construct-renderer';
+import {
+  createKernelCompatRenderer,
+  type KernelCompatDebugDrawHost,
+} from '@forgeax/engine-runtime';
 import { Transform } from '@forgeax/engine-scene';
 import {
   Camera,
@@ -367,7 +369,7 @@ async function hashRawBytes(bytes: Uint8Array): Promise<string> {
 }
 
 async function captureDirectEvidence(
-  legacyHost: RendererLegacyHostAdapter,
+  legacyHost: KernelCompatDebugDrawHost,
   device: RhiDevice,
   sceneCase: SceneCase,
   pixels: Uint8Array,
@@ -378,11 +380,12 @@ async function captureDirectEvidence(
   }
   const observationResult = await legacyHost.observeCurrentFrame({
     semantic: 'linear-hdr',
-    readback: (lease) => readbackRgba16float(device, lease),
+    readback: (lease: Parameters<typeof readbackRgba16float>[1]) => readbackRgba16float(device, lease),
   });
   if (!observationResult.ok) {
+    const detail = (observationResult.error as unknown as { detail?: { reason?: string; recovery?: string } }).detail;
     throw new Error(
-      `ForgeAX linear HDR observation failed: ${observationResult.error.code} reason=${observationResult.error.detail.reason} recovery=${observationResult.error.detail.recovery} hint=${observationResult.error.hint} health=${JSON.stringify(legacyHost.health())} renderErrors=${renderErrors.join(' | ') || 'none'}`,
+      `ForgeAX linear HDR observation failed: ${observationResult.error.code} reason=${detail?.reason ?? 'unknown'} recovery=${detail?.recovery ?? 'none'} hint=${observationResult.error.hint} health=${JSON.stringify(legacyHost.health())} renderErrors=${renderErrors.join(' | ') || 'none'}`,
     );
   }
   const linear = observationResult.value;
@@ -445,24 +448,27 @@ async function createForgeaxCaptureContext(
   const options = rendererKind === 'webgpu' && isSingleDirectLightReceiver(initialSceneCase)
     ? { surfaceAlphaMode: 'premultiplied' as const, standardProfile: { ...DEFAULT_STANDARD_PROFILE, gpuOcclusion: false } }
     : { surfaceAlphaMode: 'premultiplied' as const };
-  const constructed = await constructRuntimeRendererHost(canvas, options, forgeaxBundlerAdapter() as never);
+  const constructed = await createKernelCompatRenderer(canvas, {
+    ...options,
+    bundler: forgeaxBundlerAdapter() as never,
+  });
   if (!constructed.ok) {
     const error = constructed.error;
     const code = 'code' in error ? error.code : 'engine-environment-error';
-    const hint = 'hint' in error ? error.hint : error.reason;
+    const hint = 'hint' in error ? error.hint : ('reason' in error ? error.reason : error.message);
     const detail = 'detail' in error ? error.detail : undefined;
     throw new Error(`Forgeax renderer unavailable: ${JSON.stringify({
       code,
       message: error.message,
       hint,
       ...(detail === undefined ? {} : { detail }),
-      ...(detail !== undefined && 'compilerMessages' in detail
-        ? { compilerMessages: detail.compilerMessages }
+      ...(detail !== undefined && detail !== null && typeof detail === 'object' && 'compilerMessages' in detail
+        ? { compilerMessages: (detail as { readonly compilerMessages?: unknown }).compilerMessages }
         : {}),
     })}`);
   }
   const { renderer, debugDrawHost } = constructed.value;
-  const legacyHost = debugDrawHost as unknown as RendererLegacyHostAdapter;
+  const legacyHost = debugDrawHost;
   // The parity fixture compares ForgeAX lighting and tone output against an
   // independent Three.js capture.  Keep the producer policy identical by
   // disabling the production-only final-output dither in this test context;
@@ -839,7 +845,8 @@ async function recordLinearHdrDiagnostics(
   const { legacyHost, debugDrawHost } = context;
   const observation = await legacyHost.observeCurrentFrame({
     semantic: 'linear-hdr',
-    readback: (lease) => readbackRgba16float(debugDrawHost.device, lease),
+    readback: (lease: Parameters<typeof readbackRgba16float>[1]) =>
+      readbackRgba16float(debugDrawHost.device!, lease),
   });
   if (!observation.ok) return;
   const offset = (Math.floor(sceneCase.scene.height / 2) * sceneCase.scene.width + Math.floor(sceneCase.scene.width / 2)) * 8;
@@ -991,7 +998,7 @@ async function captureForgeaxInContext(
     const m2Case = m2AlphaCasesById.get(sceneCase.caseId);
     if (m2Case !== undefined) assertM2AlphaReadback(m2Case, pixels);
     if (directCase !== undefined && rendererKind === 'webgpu') {
-      const capture = await captureDirectEvidence(legacyHost, debugDrawHost.device, sceneCase, pixels, renderErrors);
+      const capture = await captureDirectEvidence(legacyHost, debugDrawHost.device!, sceneCase, pixels, renderErrors);
       directProducerMetadata.set(sceneCase.caseId, capture.metadata);
       return { linear: [], final: Array.from(pixels), config: directReadbackConfig(sceneCase), observations: capture.evidence };
     }

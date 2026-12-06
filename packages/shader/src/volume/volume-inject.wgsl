@@ -163,7 +163,7 @@ fn spot_shadow_visibility_at(world_position : vec3<f32>) -> f32 {
   let shadow_size = vec2<f32>(textureDimensions(spotShadowMap, 0));
   return sample_shadow_2d_punctual(
     spotShadowMap, shadowSampler, local_uv, i32(tile), 1.0 / shadow_size, projected.z + light.auxiliary.x,
-    f32(max(light.metadata.x >> 8u, 1u)), local_uv * shadow_size, vec2<f32>(1.0),
+    f32(max((light.metadata.x >> 8u) & 0xffu, 1u)), local_uv * shadow_size, vec2<f32>(1.0),
   );
 }
 

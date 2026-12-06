@@ -1,7 +1,8 @@
 import { rhi } from '@forgeax/engine-rhi-null';
 import { expect, it, vi } from 'vitest';
-import { renderLifecycleManifestUrl } from '../../../render/src/__tests__/shader-manifest-fixture';
 import { createRenderer } from '../createRenderer';
+
+const MANIFEST_URL = `data:application/json,${encodeURIComponent(JSON.stringify({ entries: [] }))}`;
 
 const MIB = 1024 * 1024;
 const canvas = () =>
@@ -18,7 +19,7 @@ it.each([
       rhi,
       ...(bytes === undefined ? {} : { dynamicGeometryMeshBudgetBytes: bytes }),
     },
-    { shaderManifestUrl: renderLifecycleManifestUrl() },
+    { shaderManifestUrl: MANIFEST_URL },
   );
   const renderer = result.unwrap();
   try {
@@ -43,7 +44,7 @@ it.each([
     const result = await createRenderer(
       canvas(),
       { rhi, dynamicGeometryMeshBudgetBytes: bytes },
-      { shaderManifestUrl: renderLifecycleManifestUrl() },
+      { shaderManifestUrl: MANIFEST_URL },
     );
     if (result.ok) result.value.dispose();
     expect(result.ok).toBe(false);

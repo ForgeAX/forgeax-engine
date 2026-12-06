@@ -204,7 +204,7 @@ export function prepareRuntimeTexture(value: TextureAsset): Result<TextureAsset,
 }
 
 /** The image owner shares complete equirect admission across decode and runtime edits. */
-export function prepareRuntimeEquirect(value: EquirectAsset): Result<EquirectAsset, AssetError> {
+function prepareRuntimeEquirect(value: EquirectAsset): Result<EquirectAsset, AssetError> {
   const valid =
     value !== null &&
     typeof value === 'object' &&

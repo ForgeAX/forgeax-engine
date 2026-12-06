@@ -19,47 +19,12 @@ import type { TextureAsset } from './texture/asset.js';
 import type { ParticleEffectAsset } from './vfx.js';
 import type {
   WaterBodyAsset,
-  WaterBrushRecipeAsset,
   WaterSimulationRecipeAsset,
   WaterWaveSetAsset,
   WaterZoneAsset,
 } from './water-contracts.js';
 
-// === RenderPipelineAsset POD shape =============================================
-//
-// feat-20260601-customizable-render-pipeline-seam-and-dogfood-rend M1 / w5.
-// Asset-layer descriptor that binds a registered render-pipeline logic id to an
-// installable Handle (the MaterialAsset { materialShaderId, params } pattern, scaled to
-// the pipeline layer). `installPipeline(handle)` resolves this POD off the AssetRegistry,
-// looks up `pipelineId` in the pipeline registry, and swaps the per-frame graph.
-//
-// M2 stage (w10): `config.passCount` is the FIRST real config key. The standard pipeline
-// runs with config undefined (default frame byte-identical, AC-01); a custom pipeline can
-// size its declared pass chain from `config.passCount` so its topology varies observably
-// via `renderer.perFramePassNames` (AC-03 / plan-strategy D-C).
-//
-// feat-20260608-cluster-lighting M2 / w8: `config.clusterGrid` is the HDRP cluster grid
-// dimensions config (default {x:16, y:9, z:24}). `pipelineId` is narrowed to a literal
-// union of `'forgeax::urp' | 'forgeax::hdrp' | (string & {})` so TS narrowing on
-// `pipelineId === 'forgeax::hdrp'` narrows `config.clusterGrid`.
-//
-// feat-20260612-hdrp-ssao M4 / w19: `config.ssao` is the SSAO configuration
-// (enabled+radius+bias+intensity). Same shared-config pattern as clusterGrid;
-// HDRP consumes it, URP ignores it at runtime.
-/**
- * Asset-layer descriptor for an installable render pipeline.
- *
- * `pipelineId` references a logic registered via `renderer.registerPipeline(id, impl)`
- * (engine builtins use the `forgeax::` prefix, e.g. `'forgeax::urp'`; user pipelines use
- * `<package>::<id>`). `config` is the per-install tuning the pipeline logic reads at
- * `buildGraph` time; `passCount` is the first real key (a custom pipeline declares that
- * many passes). The URP ignores `config` (its topology is fixed).
- *
- * `config.clusterGrid` sets the Standard cluster grid dimensions. Each axis
- * is an integer in [1, 64] and the default is {16, 9, 24}.
- *
- * `config.ambientOcclusion` configures screen-space ambient occlusion.
- */
+/** Asset-layer descriptor for an installable render pipeline. */
 export interface RenderPipelineAsset {
   readonly kind: 'render-pipeline';
   readonly pipelineId: 'forgeax::urp' | 'forgeax::hdrp' | (string & {});
@@ -103,75 +68,13 @@ export interface RenderPipelineAsset {
     readonly outputDither?: boolean;
     /** Saved assets without this field retain the V1 linear-FXAA output contract. */
     readonly outputContract?: 'standard-output-v1' | 'standard-output-v2';
-    /**
-     * Two-phase GPU instance occlusion for Standard Deferred using a
-     * conservative furthest-depth pyramid. Omission enables it for Deferred.
-     */
+    /** Two-phase GPU instance occlusion for Standard Deferred using a conservative furthest-depth pyramid. */
     readonly gpuOcclusion?: boolean;
-    /**
-     * feat-20260621 M4': ordered registered post-process shader ids the built-in
-     * pipelines composite over the FINAL swap-chain image, after the fxaa pass
-     * and before the debug overlay. Each id must be registered via
-     * `renderer.postProcess.register(id, entry)` first. The effects run in array
-     * order; each samples the current swap-chain (copy) and writes it back, so a
-     * chain composes left-to-right. This is the AUGMENT path: the built-in
-     * Standard chain (shadow cascades, tonemap, multiscale Bloom, fxaa) renders
-     * unchanged and the
-     * effects layer on top — unlike installing a wholly custom pipeline, which
-     * REPLACES the built-in graph (and would drop its shadow passes). `undefined`
-     * or `[]` adds zero passes (default frame byte-identical).
-     *
-     * WebGPU backend only: each effect reads the mid-frame swap-chain (copy +
-     * non-srgb storage-view write), which the WebGL2 fallback swap-chain does not
-     * support (no COPY_SRC, no non-srgb reinterpret view) — same constraint the
-     * built-in FXAA pass already carries. On a non-WebGPU device leave this empty.
-     */
     readonly postEffects?: readonly string[];
   };
 }
 
-/**
- * Asset discriminated union - 13 variants keyed on `.kind`.
- *
- * Variant history:
- *   - feat-20260513-instanced-mesh M1 introduced a 5th `'instanced-buffer-asset'`
- *     variant carrying packed mat4 transforms + a `version` dirty flag.
- *   - feat-20260514-ecs-children-instances-managed-buffer-array M3 (w15)
- *     retired that variant: per-entity instanced transforms are now stored
- *     directly inside the ECS via the `Instances { transforms: 'array<f32>' }`
- *     component (managed by the BufferPool slot column + sidecar count
- *     column). Asset closed-union shrinks 5 -> 4 (evolution major rename
- *     per AGENTS.md `Change stance`); existing exhaustive `switch
- *     (asset.kind)` consumers drop the now-unreachable arm in the same PR.
- *   - feat-20260514-scene-as-world-blueprint w3 added `'scene'` variant
- *     (4 -> 5, minor add per AGENTS.md `Evolution contract`); declarative
- *     SceneEntity list, no overrides at the asset layer.
- *   - feat-20260531-world-space-msdf-text-rendering w5 added `'font'` variant
- *     (11 -> 12, minor add per AGENTS.md `Evolution contract`);
- *     FontAsset with atlas handle + sampler handle + glyph metrics.
- *   - feat-20260601-customizable-render-pipeline-seam-and-dogfood-rend w5 added
- *     `'render-pipeline'` variant (12 -> 13, minor add per AGENTS.md
- *     `Evolution contract`); RenderPipelineAsset with pipelineId + config.
- *   - feat-20260623-world-space-video-asset M1 added `'video'` variant
- *     (14 -> 15, minor add per AGENTS.md `Evolution contract`);
- *     VideoAsset with `{ url }` descriptor, no width/height/duration.
- *
- * Exhaustive `switch (asset.kind)` type-guards against future additions
- * without default fallback (charter proposition 4 + proposition 3).
- *
- * | kind | variant |
- * |:--|:--|
- * | `'mesh'` | `MeshAsset` |
- * | `'texture'` | `TextureAsset` |
- * | `'equirect'` | `EquirectAsset` (single 2D HDR lat-long env map for IBL) |
- * | `'sampler'` | `SamplerAsset` |
- * | `'material'` | `MaterialAsset` (further narrows on `.passes`) |
- * | `'scene'` | `SceneAsset` (declarative SceneEntity list, no overrides) |
- * | `'font'` | `FontAsset` (MSDF atlas handle + glyph metrics) |
- * | `'render-pipeline'` | `RenderPipelineAsset` (installable pipeline logic id + config) |
- * | `'video'` | `VideoAsset` (runtime-only `{ url }` descriptor, no width/height/duration) |
- * | `'animation-graph'` | `AnimationGraph` (Clip/Blend/Add DAG + per-node static weights) |
- */
+/** Asset discriminated union - 13 variants keyed on `.kind`. */
 export type Asset =
   | PluginAsset
   | MeshAsset
@@ -187,21 +90,13 @@ export type Asset =
   | import('./core-contracts.js').FleshAsset
   | SkinAsset
   | AnimationClip
-  // === 1 new variant (feat-20260713-animation-state-machine-plugin M2 / w13) ===
-  // AnimationGraph POD (Clip/Blend/Add DAG); GUID-addressable, serializable
-  // (AC-14 foundation). Closed node union (clip/blend/add), no reserved FSM/Mask
-  // fields (OOS-1..4).
   | AnimationGraph
   | AudioClipAsset
   | SubsurfaceProfileAsset
   | IesProfileAsset
   | FontAsset
   | RenderPipelineAsset
-  // === 1 new variant (feat-20260608-tilemap-object-layer-rendering M0 baseline rebuild) ===
-  // Direct atlases[] form (plan-strategy D-7 one-cut); no intermediate single-`atlas` shape.
   | TilesetAsset
-  // === 1 new variant (feat-20260623-world-space-video-asset M1) ===
-  // runtime-only { url } descriptor; no width/height/duration in payload.
   | VideoAsset
   | ParticleEffectAsset
   | TerrainAsset
@@ -209,7 +104,6 @@ export type Asset =
   | WaterBodyAsset
   | WaterZoneAsset
   | WaterWaveSetAsset
-  | WaterBrushRecipeAsset
   | WaterSimulationRecipeAsset;
 
 /** Optional per-tile collision source in normalized cell coordinates. Runtime physics

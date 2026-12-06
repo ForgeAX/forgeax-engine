@@ -11,8 +11,8 @@ import { MeshFilter, MeshRenderer } from '../../components';
 import type { RenderFeature } from '../../features/types';
 import type { RenderPublication } from '../contract';
 import { createRenderPublisher } from '../publisher';
-import { RenderPublicationReceiver } from '../receiver';
 import {
+  decodeRenderPublication,
   encodeRenderPublication,
   renderPublicationAssetTransfers,
   renderPublicationTransfers,
@@ -85,7 +85,7 @@ it.each(
     undefined,
     3,
   );
-  const receiver = new RenderPublicationReceiver(identity);
+  let metadata: RenderPublication['metadata'] | undefined;
   const packets: RenderPublication[] = [];
   const send = () => {
     const candidate = publisher.prepare(0).unwrap();
@@ -99,7 +99,12 @@ it.each(
     packets.push(packet);
     return packet;
   };
-  const publish = () => receiver.accept(encodeRenderPublication(send())).unwrap();
+  const receive = (packet: RenderPublication) => {
+    const decoded = decodeRenderPublication(encodeRenderPublication(packet), metadata).unwrap();
+    metadata = decoded.metadata;
+    return decoded;
+  };
+  const publish = () => receive(send());
   try {
     let accepted: ReturnType<typeof publish> | undefined;
     for (let index = 0; index < 3; index++) {
@@ -122,10 +127,8 @@ it.each(
       if (value?.kind !== 'mesh') throw new Error('Missing published dynamic mesh');
       return value.vertices[0];
     });
-    const retained = receiver.snapshot(accepted);
-    const retainedMesh = retained.resources.resolveAsset(handle).unwrap();
-    const retainedRows = retained.scene.rows.capture();
-    expect(retainedRows.length).toBeGreaterThan(0);
+    const retainedMesh = accepted.assets.find((row) => row.handle === handle)?.value;
+    expect(retainedMesh?.kind).toBe('mesh');
     expect(submitted).toEqual(deferThird ? [1, 2] : [1, 2, 3]);
     world.update(steps / 60).unwrap();
     const successorTick = world.getResource(FixedTime).tick;
@@ -137,9 +140,6 @@ it.each(
       error: { detail: { reason: 'in-flight' } },
     });
     expect(publisher.inspect().inFlightCount).toBe(3);
-    expect(receiver.acceptedRevision).toBe(deferThird ? 2 : 3);
-    expect(retained.resources.resolveAsset(handle).unwrap()).toBe(retainedMesh);
-    expect(retained.scene.rows.capture()).toBe(retainedRows);
     expect(packets.map(columns)).toEqual(sealedColumns);
     expect(sealedMeshes).toEqual([1, 2, 3]);
     const [first, second] = packets;
@@ -151,8 +151,8 @@ it.each(
     if (deferThird) {
       const third = packets[2];
       if (third === undefined) throw new Error('Missing deferred publication');
-      const received = receiver.accept(encodeRenderPublication(third)).unwrap();
-      expect(received.packet.features[0]?.data).toEqual({ tick: 3 });
+      const received = receive(third);
+      expect(received.features[0]?.data).toEqual({ tick: 3 });
       publisher.acknowledgeFeatures(3, [{ identity: feature.identity, feedback: {} }]).unwrap();
       expect(submitted).toEqual([1, 2, 3]);
     }
@@ -160,8 +160,8 @@ it.each(
     // work. This contract does not turn an early World update into retirement.
     publisher.recycle(1, renderPublicationTransfers(encodeRenderPublication(first))).unwrap();
     const successor = publish();
-    expect(successor.packet.base).toBe(3);
-    expect(successor.packet.features[0]?.data).toEqual({ tick: successorTick });
+    expect(successor.base).toBe(3);
+    expect(successor.features[0]?.data).toEqual({ tick: successorTick });
     expect(extracted).toEqual([1, 2, 3, successorTick]);
     expect(publisher.inspect().inFlightCount).toBe(3);
     expect(submitted).toEqual([1, 2, 3]);
@@ -173,7 +173,6 @@ it.each(
         .unwrap();
     expect(publisher.inspect().inFlightCount).toBe(0);
   } finally {
-    receiver.dispose();
     publisher.dispose();
     assets.dispose();
   }

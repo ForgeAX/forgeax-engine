@@ -22,6 +22,8 @@ export const scene: Plugin.Object<{ readonly scene: string; readonly children: r
         await assets.readPluginDefinition(guid).catch(() => undefined);
         return guid;
       });
+      // `usage: 'render'` releases CPU mesh buffers after upload to save Worker memory.
+      // Omit `usage: 'render'` (or reload target meshes with default usage) if gameplay calls `pickTriangle` / `pickVertex`.
       const loaded = await assets.load(assets.parseGuid(config.scene), 'scene', {
         usage: 'render',
         signal: loading.signal,

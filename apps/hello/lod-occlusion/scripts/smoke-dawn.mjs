@@ -89,9 +89,7 @@ const shim = await setupGpuShim({
 });
 const shaderManifestUrl = `data:application/octet-stream;base64,${Buffer.from(shaderBytes).toString('base64')}`;
 const { createWorldContext, World } = await import('@forgeax/engine-ecs');
-const { constructRuntimeRendererHost } = await import(
-  '@forgeax/engine-runtime/internal/renderer-host'
-);
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const {
   Camera,
   CameraView,
@@ -120,13 +118,9 @@ let cameraIds;
 let finalLodEvidence;
 let lastLodEvidenceFailure;
 try {
-  const constructed = await constructRuntimeRendererHost(
-    shim.mockCanvas,
-    { standardProfile: { ...DEFAULT_STANDARD_PROFILE, renderPath: 'deferred', gpuOcclusion: true } },
-    {
+  const constructed = await createKernelCompatRenderer(shim.mockCanvas, { standardProfile: { ...DEFAULT_STANDARD_PROFILE, renderPath: 'deferred', gpuOcclusion: true }, bundler: {
       shaderManifestUrl,
-    },
-  );
+    } });
   if (!constructed.ok) throw constructed.error;
   ({ assets, renderer } = constructed.value);
   assets.configurePackIndex('/pack-index.json');

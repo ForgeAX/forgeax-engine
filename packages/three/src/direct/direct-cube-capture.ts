@@ -12,6 +12,7 @@ import {
   PerspectiveCamera,
   RenderTarget,
   type Scene,
+  WebGPUCoordinateSystem,
 } from 'three/src/Three.Core.js';
 import { registerDirectEnvironmentIrradiance } from './direct-camera-env';
 import type { ThreeDirectKernelHost } from './direct-renderer-host';
@@ -201,28 +202,51 @@ export async function captureDirectCubeEnvironment(
   shadowMapEnabled: boolean,
   sigma = 0,
 ): Promise<void> {
-  if (camera.parent === null) camera.updateMatrixWorld();
+  if (camera.coordinateSystem !== WebGPUCoordinateSystem) {
+    camera.coordinateSystem = WebGPUCoordinateSystem;
+    camera.updateCoordinateSystem();
+  }
+  camera.updateMatrixWorld(true);
   const pos = camera.position;
   const near = camera.children[0] instanceof PerspectiveCamera ? camera.children[0].near : 0.1;
-  const far = camera.children[0] instanceof PerspectiveCamera ? camera.children[0].far : 100;
-  const size = CUBE_CAPTURE_SIZE;
+  const rawFar = camera.children[0] instanceof PerspectiveCamera ? camera.children[0].far : 100;
+  const far = Math.max(rawFar * 1.05, near + 1);
+  const size = Math.max(1, camera.renderTarget.width | 0) || CUBE_CAPTURE_SIZE;
   const faceRt = new RenderTarget(size, size, { type: HalfFloatType });
   const faceCam = new PerspectiveCamera(90, 1, near, far);
   faceCam.position.copy(pos);
   const faceU16Stride = size * size * 4;
   const cubeU16 = new Uint16Array(faceU16Stride * 6);
+  const rawFaces: Uint16Array[] = new Array<Uint16Array>(6);
   const acc = { skyR: 0, skyG: 0, skyB: 0, skyN: 0, gndR: 0, gndG: 0, gndB: 0, gndN: 0 };
 
   try {
+    const childCams = camera.children;
+    const swapXChildFaces = camera.coordinateSystem === WebGPUCoordinateSystem;
     for (let face = 0; face < 6; face++) {
-      const [dir, up] = CUBE_FACE_BASIS[face] as readonly [
-        readonly [number, number, number],
-        readonly [number, number, number],
-      ];
-      faceCam.up.set(up[0], up[1], up[2]);
-      faceCam.lookAt(pos.x + dir[0], pos.y + dir[1], pos.z + dir[2]);
-      faceCam.updateMatrixWorld();
-      host.render(scene, faceCam, {
+      // Three.js CubeCamera in WebGPUCoordinateSystem aims childCams[0] at -X and childCams[1]
+      // at +X to pair with Three.js's negated-X cubemap sampling. RenderKernel samples standard
+      // right-handed WebGPU cubemap faces (+X, -X, +Y, -Y, +Z, -Z), so remap face 0 <-> 1 for
+      // the IBL cubemap while preserving Three.js child-camera face indexing for CubeRenderTarget
+      // pixel readback (`readRenderTargetPixelsAsync`).
+      const childFace = swapXChildFaces ? (face === 0 ? 1 : face === 1 ? 0 : face) : face;
+      const rawChild = childCams[childFace];
+      const childCam = rawChild instanceof PerspectiveCamera ? rawChild : undefined;
+      let activeCam: PerspectiveCamera;
+      if (childCam !== undefined) {
+        childCam.updateMatrixWorld();
+        activeCam = childCam;
+      } else {
+        const [dir, up] = CUBE_FACE_BASIS[face] as readonly [
+          readonly [number, number, number],
+          readonly [number, number, number],
+        ];
+        faceCam.up.set(up[0], up[1], up[2]);
+        faceCam.lookAt(pos.x + dir[0], pos.y + dir[1], pos.z + dir[2]);
+        faceCam.updateMatrixWorld();
+        activeCam = faceCam;
+      }
+      host.render(scene, activeCam, {
         width: size,
         height: size,
         clearColor,
@@ -232,14 +256,17 @@ export async function captureDirectCubeEnvironment(
         shadowMapEnabled: face === 0 && shadowMapEnabled,
         updateMatrices: face === 0,
         renderTarget: faceRt,
+        isCubeCapturePass: true,
       });
       const px = (await host.readRenderTargetPixelsAsync(faceRt, 0, 0, size, size)) as Uint16Array;
+      rawFaces[childFace] = new Uint16Array(px);
       copyFlippedHalfFace(px, cubeU16, face * faceU16Stride, size);
       accumulateFaceIrradiance(face, size, px, acc);
     }
     if (Number.isFinite(sigma) && sigma > 0) {
       blurCubemapBaseHalfFaces(cubeU16, size, sigma);
     }
+    host.registerCubeRenderTargetFaces(camera.renderTarget, size, rawFaces);
     const cubeBytes = new Uint8Array(cubeU16.buffer, cubeU16.byteOffset, cubeU16.byteLength);
     host.registerEnvironmentCubemap(camera.renderTarget.texture, size, cubeBytes);
     const sInv = acc.skyN > 0 ? 1 / acc.skyN : 0;

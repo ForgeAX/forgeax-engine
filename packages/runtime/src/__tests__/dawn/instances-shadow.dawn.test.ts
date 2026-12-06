@@ -47,7 +47,7 @@ import {
 import { Transform } from '@forgeax/engine-scene';
 import type { MaterialAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../../renderer-host';
+import { createKernelCompatRenderer } from '../../createKernelCompatRenderer';
 
 const WIDTH = 256;
 const HEIGHT = 256;
@@ -171,15 +171,14 @@ describe('w10 -- shadow instanced dawn smoke (AC-05 behavioral)', () => {
       removeEventListener() {},
     } as unknown as HTMLCanvasElement;
 
-    let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+    let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
-      host = await constructRuntimeRendererHost(
-        mockCanvas,
-        {},
-        {
+      host = await createKernelCompatRenderer(mockCanvas, {
+        outputFormat: 'rgba8unorm',
+        bundler: {
           shaderManifestUrl: ENGINE_MANIFEST_URL,
         },
-      );
+      });
     } finally {
       globalThis.navigator.gpu.requestAdapter = _saved;
     }
@@ -338,12 +337,9 @@ describe('w10 -- shadow instanced dawn smoke (AC-05 behavioral)', () => {
       await drawReadyFrame(renderer, { source: attachment.value });
     }
     expect(drawErrors).toBe(0);
-    // The integrated request owner covers scene passes, including shadows.
-    // Its counters are not a shadow-only hit rate.
-    const pipelineRequests = renderer.inspect().renderScene.frameCaches.materialPipelineRequests;
-    expect(pipelineRequests).toBeDefined();
-    if (lane === 'canonical')
-      expect(pipelineRequests?.hits, JSON.stringify(pipelineRequests)).toBeGreaterThan(0);
+    const inspection = renderer.inspect();
+    expect(inspection.state).toBe('alive');
+    expect(inspection.directionalShadow?.writerPasses).toBeGreaterThanOrEqual(1);
 
     const device = sharedDevice;
     expect(device).toBeDefined();

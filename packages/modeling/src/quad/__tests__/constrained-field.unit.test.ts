@@ -1,11 +1,14 @@
-import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { bracket } from '../../../examples/quad-field/models';
 import { holedPlate, wavyPatch } from '../../../examples/trimmed-faces/models';
 import { tessellate, tessellateSampled } from '../../brep/tessellate';
+import { cross as cross3, dot as dot3, sub as sub3, normalize as unit3 } from '../../geom';
 import { constrainedFaceField } from '../constrained-field';
-import { crossField } from '../cross-field';
-import { cross3, dot3, sub3, unit3, type Vec3, vec } from '../trimesh';
+import type { Vec3 } from '../trimesh';
+
+function vec(values: Float64Array, i: number): Vec3 {
+  const o = 3 * i;
+  return [values[o] as number, values[o + 1] as number, values[o + 2] as number];
+}
 
 function must<T>(r: { ok: true; value: T } | { ok: false; error: unknown }): T {
   if (!r.ok) throw new Error(JSON.stringify(r.error));
@@ -125,17 +128,6 @@ describe('constrainedFaceField on a NURBS plate with holes', () => {
     const again = must(constrainedFaceField(shape));
     expect(Array.from(again.field.direction)).toEqual(Array.from(result.field.direction));
     expect(again.report.zoneTriangles).toBe(result.report.zoneTriangles);
-  });
-});
-
-describe('constrainedFaceField is opt-in', () => {
-  it('the default crossField path is unchanged by the pin hook', () => {
-    const base = must(crossField(bracket()));
-    const withHook = must(
-      crossField(bracket(), { pinTriangles: () => ok(new Map<number, Vec3>()) }),
-    );
-    expect(Array.from(withHook.field.direction)).toEqual(Array.from(base.field.direction));
-    expect(withHook.report.constrainedTriangles).toBe(base.report.constrainedTriangles);
   });
 });
 

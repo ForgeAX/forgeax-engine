@@ -1,19 +1,23 @@
-import {
-  ensureModelingKernelWasm,
-  getModelingKernelWasm,
-  type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
-import {
-  encodeFxbr,
-  type RustBrepDomainOutcome,
-  type RustBrepErrorPayload,
-  type RustBrepFeatureConstraintSet,
-  type RustBrepP3,
-  type RustBrepShape,
-  rustBrepAttachHandle,
-  rustBrepGetCachedHandle,
+import type { ModelingKernelWasmExports } from '@forgeax/modeling-kernel-wasm';
+import type {
+  RustBrepDomainOutcome,
+  RustBrepFeatureConstraintSet,
+  RustBrepP3,
+  RustBrepShape,
 } from './brep';
+import { ensureShapeHandle, readLastBlobDomainError } from './brep-ffi';
 import type { RustBrepTessellateOptions } from './brep-ops';
+import { RustEditMesh } from './edit-mesh';
+import {
+  align8,
+  BinWriter,
+  readLastBlobBytes,
+  requireWasm,
+  reviveNumber,
+  stageBytes,
+  textDecoder,
+  textEncoder,
+} from './ffi-codec';
 import type {
   RustComponentSolveReport,
   RustCrossField,
@@ -21,10 +25,8 @@ import type {
   RustSingularity,
   RustZonePinReport,
 } from './quad';
+import type { RustFxemNames } from './query-export';
 import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
-
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
 
 // ---- Wire Constants (matched with packages/modeling-kernel-wasm/src/brep_quad.rs) ----
 
@@ -123,6 +125,15 @@ export interface RustBrepQuadResult {
   readonly curvedDensity: number;
 }
 
+export interface RustBrepQuadMeshResult {
+  readonly mesh: RustEditMesh;
+  readonly names: RustFxemNames;
+  readonly faceRanges: readonly (readonly [number, number])[];
+  readonly report: RustBrepQuadReport;
+  readonly faceQuality: readonly RustBrepFaceQuality[];
+  readonly curvedDensity: number;
+}
+
 export interface RustBrepMatchEdge {
   readonly a: number;
   readonly b: number;
@@ -211,166 +222,29 @@ export interface RustBrepFieldQuadsResult {
   readonly rowQuadCount: number;
 }
 
+export interface RustBrepFieldQuadsMeshResult {
+  readonly mesh: RustEditMesh;
+  readonly names: RustFxemNames;
+  readonly field: RustBrepConstrainedField;
+  readonly report: RustBrepFieldQuadsReport;
+  readonly rowQuadCount: number;
+}
+
 // ---- Low-Level WASM Staging & Binary Helpers --------------------------------
-
-function align8(n: number): number {
-  return (n + 7) & ~7;
-}
-
-function reviveNumber(_key: string, value: unknown): unknown {
-  if (value === 'Infinity') return Number.POSITIVE_INFINITY;
-  if (value === '-Infinity') return Number.NEGATIVE_INFINITY;
-  if (value === 'NaN') return Number.NaN;
-  return value;
-}
-
-function requireBrepQuadWasm(): KernelResult<ModelingKernelWasmExports> {
-  try {
-    ensureModelingKernelWasm();
-  } catch (cause) {
-    return err(new KernelError('kernel-capability-unavailable', 'backend', String(cause)));
-  }
-  const wasm = getModelingKernelWasm();
-  if (wasm === undefined) {
-    return err(
-      new KernelError(
-        'kernel-capability-unavailable',
-        'backend',
-        'Rust WASM modeling kernel is not initialized; call initModelingKernelWasmSync() first',
-      ),
-    );
-  }
-  return ok(wasm);
-}
-
-function stageBytes(wasm: ModelingKernelWasmExports, data: Uint8Array): number {
-  if (data.byteLength === 0) return 0;
-  const ptr = align8(wasm.mk_scratch_ensure(data.byteLength + 8));
-  new Uint8Array(wasm.memory.buffer, ptr, data.byteLength).set(data);
-  return ptr;
-}
-
-function readLastBlobBytes(wasm: ModelingKernelWasmExports): Uint8Array {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  return new Uint8Array(wasm.memory.buffer, ptr, len).slice();
-}
-
-function readLastBlobDomainError(wasm: ModelingKernelWasmExports): RustBrepErrorPayload {
-  return JSON.parse(textDecoder.decode(readLastBlobBytes(wasm))) as RustBrepErrorPayload;
-}
-
-function readU64Le(bytes: Uint8Array, offset = 0): bigint {
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  return dv.getBigUint64(offset, true);
-}
-
-function ensureShapeHandle(
-  wasm: ModelingKernelWasmExports,
-  shape: RustBrepShape,
-): KernelResult<bigint> {
-  const cached = rustBrepGetCachedHandle(shape);
-  if (cached !== undefined) return ok(cached);
-  const fxbr = encodeFxbr(shape);
-  const ptr = stageBytes(wasm, fxbr);
-  const status = wasm.mk_brep_import_fxbr_unchecked(ptr, fxbr.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  const handle = readU64Le(readLastBlobBytes(wasm));
-  rustBrepAttachHandle(shape, handle);
-  return ok(handle);
-}
 
 function invokeWithShape<T>(
   shape: RustBrepShape,
   invoke: (wasm: ModelingKernelWasmExports, handle: bigint) => number,
-  decode: (blob: Uint8Array) => T,
+  decode: (blob: Uint8Array, wasm: ModelingKernelWasmExports) => T,
 ): KernelResult<RustBrepDomainOutcome<T>> {
-  const loaded = requireBrepQuadWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   const handle = ensureShapeHandle(wasm, shape);
-  if (!handle.ok) return handle;
-  const status = invoke(wasm, handle.value);
+  if (handle instanceof KernelError) return err(handle);
+  const status = invoke(wasm, handle);
   if (status < 0) return err(readKernelError(wasm));
   if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  return ok({ ok: true, value: decode(readLastBlobBytes(wasm)) });
-}
-
-class BinWriter {
-  private buf: Uint8Array;
-  private dv: DataView;
-  private pos = 0;
-
-  constructor(initialCapacity = 128) {
-    this.buf = new Uint8Array(initialCapacity);
-    this.dv = new DataView(this.buf.buffer);
-  }
-
-  private ensure(extra: number): void {
-    const needed = this.pos + extra;
-    if (needed <= this.buf.byteLength) return;
-    let next = this.buf.byteLength;
-    while (next < needed) next *= 2;
-    const grown = new Uint8Array(next);
-    grown.set(this.buf.subarray(0, this.pos));
-    this.buf = grown;
-    this.dv = new DataView(this.buf.buffer);
-  }
-
-  u8(v: number): void {
-    this.ensure(1);
-    this.buf[this.pos] = v & 0xff;
-    this.pos += 1;
-  }
-
-  u16(v: number): void {
-    this.ensure(2);
-    this.dv.setUint16(this.pos, v >>> 0, true);
-    this.pos += 2;
-  }
-
-  u32(v: number): void {
-    this.ensure(4);
-    this.dv.setUint32(this.pos, v >>> 0, true);
-    this.pos += 4;
-  }
-
-  i32(v: number): void {
-    this.ensure(4);
-    this.dv.setInt32(this.pos, v | 0, true);
-    this.pos += 4;
-  }
-
-  f64(v: number): void {
-    this.ensure(8);
-    this.dv.setFloat64(this.pos, v, true);
-    this.pos += 8;
-  }
-
-  p3(p: RustBrepP3): void {
-    this.f64(p[0]);
-    this.f64(p[1]);
-    this.f64(p[2]);
-  }
-
-  bytes(data: Uint8Array): void {
-    this.ensure(data.byteLength);
-    this.buf.set(data, this.pos);
-    this.pos += data.byteLength;
-  }
-
-  pad8(): void {
-    const rem = this.pos & 7;
-    if (rem === 0) return;
-    const pad = 8 - rem;
-    this.ensure(pad);
-    this.buf.fill(0, this.pos, this.pos + pad);
-    this.pos += pad;
-  }
-
-  finish(): Uint8Array {
-    return this.buf.slice(0, this.pos);
-  }
+  return ok({ ok: true, value: decode(readLastBlobBytes(wasm), wasm) });
 }
 
 // ---- 1. B-Rep Quadrangulation -----------------------------------------------
@@ -433,6 +307,48 @@ export function rustBrepQuadrangulate(
   );
 }
 
+interface QuadMeshMetaJson extends QuadMetaJson {
+  readonly names: RustFxemNames;
+}
+
+function decodeQuadMeshOutput(
+  blob: Uint8Array,
+  wasm: ModelingKernelWasmExports,
+): RustBrepQuadMeshResult {
+  const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+  const meshHandle = dv.getBigUint64(0, true);
+  const jsonLen = dv.getUint32(8, true);
+  const meta = JSON.parse(
+    textDecoder.decode(blob.subarray(12, 12 + jsonLen)),
+    reviveNumber,
+  ) as QuadMeshMetaJson;
+  return {
+    mesh: new RustEditMesh(wasm, meshHandle),
+    names: meta.names,
+    faceRanges: meta.faceRanges,
+    report: meta.report,
+    faceQuality: meta.faceQuality,
+    curvedDensity: meta.curvedDensity,
+  };
+}
+
+/**
+ * Quadrangulate a B-Rep shape directly into a retained `RustEditMesh` handle without FXEM
+ * encoding/decoding, returning the handle, name tables, and full topology/SJ reports.
+ */
+export function rustBrepQuadrangulateToMesh(
+  shape: RustBrepShape,
+  options: RustBrepQuadOptions,
+): KernelResult<RustBrepDomainOutcome<RustBrepQuadMeshResult>> {
+  const payload = encodeQuadPayload(options);
+  return invokeWithShape(
+    shape,
+    (wasm, h) =>
+      wasm.mk_brep_quad_quadrangulate_to_mesh(h, stageBytes(wasm, payload), payload.byteLength),
+    decodeQuadMeshOutput,
+  );
+}
+
 // ---- 2. Minimum-Cost Perfect Matching (Edmonds' Blossom) --------------------
 
 function isValidMatchVertex(v: number): boolean {
@@ -472,9 +388,8 @@ export function rustBrepMinCostPerfectMatching(
   if (!isValidMatchVertex(n)) return ok({ ok: false, reason: 'bad-edge' });
   const payload = encodeMatchingPayload(n, edges);
   if (payload === null) return ok({ ok: false, reason: 'bad-edge' });
-  const loaded = requireBrepQuadWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   const status = wasm.mk_brep_quad_matching(stageBytes(wasm, payload), payload.byteLength);
   if (status < 0) return err(readKernelError(wasm));
   if (status === 1) {
@@ -831,6 +746,63 @@ export function rustBrepFieldQuads(
   );
 }
 
+interface FieldQuadsMeshMetaJson extends FieldQuadsMetaJson {
+  readonly names: RustFxemNames;
+}
+
+function decodeFieldQuadsMeshOutput(
+  blob: Uint8Array,
+  wasm: ModelingKernelWasmExports,
+): RustBrepFieldQuadsMeshResult {
+  const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+  const meshHandle = dv.getBigUint64(0, true);
+  const jsonLen = dv.getUint32(8, true);
+  const fieldLen = dv.getUint32(12, true);
+
+  const meta = JSON.parse(
+    textDecoder.decode(blob.subarray(16, 16 + jsonLen)),
+    reviveNumber,
+  ) as FieldQuadsMeshMetaJson;
+  const fieldOff = align8(16 + jsonLen);
+  const field = decodeConstrainedFieldOutput(blob.subarray(fieldOff, fieldOff + fieldLen));
+
+  return {
+    mesh: new RustEditMesh(wasm, meshHandle),
+    names: meta.names,
+    field,
+    rowQuadCount: meta.rowQuadCount,
+    report: {
+      ...meta.report,
+      field: field.report,
+    },
+  };
+}
+
+/**
+ * Build a field-aligned quad network on one trimmed NURBS or planar face directly into a retained
+ * `RustEditMesh` handle without FXEM encoding/decoding.
+ */
+export function rustBrepFieldQuadsToMesh(
+  shape: RustBrepShape,
+  face: number,
+  options?: RustBrepFieldQuadsOptions,
+): KernelResult<RustBrepDomainOutcome<RustBrepFieldQuadsMeshResult>> {
+  const invalid = validateFieldQuadsArgs(face, options);
+  if (invalid !== undefined) return ok(invalid);
+  const payload = encodeFieldQuadsPayload(options);
+  return invokeWithShape(
+    shape,
+    (wasm, h) =>
+      wasm.mk_brep_quad_field_quads_to_mesh(
+        h,
+        face >>> 0,
+        stageBytes(wasm, payload),
+        payload.byteLength,
+      ),
+    decodeFieldQuadsMeshOutput,
+  );
+}
+
 // ---- 5. Fail-Closed Owned-Vertex Laplacian Relaxation -----------------------
 
 function collectQuadVertexIds(
@@ -910,9 +882,8 @@ export function rustBrepRelaxOwned(
   owned: readonly number[],
   positions: ReadonlyMap<number, RustBrepP3> | ((id: number) => RustBrepP3),
 ): KernelResult<Map<number, RustBrepP3>> {
-  const loaded = requireBrepQuadWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   const encoded = encodeRelaxOwnedPayload(quads, owned, positions);
   if (!encoded.ok) return encoded;
   const payload = encoded.value;

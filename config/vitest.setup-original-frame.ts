@@ -22,18 +22,17 @@ async function prepareRecorder() {
   }
 }
 
-vi.mock('@forgeax/engine-runtime/internal/renderer-host', async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import('@forgeax/engine-runtime/internal/renderer-host')>();
+vi.mock('@forgeax/engine-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@forgeax/engine-runtime')>();
   const { selectsDawnCapture, DawnOriginalFrameCapture } = await import('./original-frame-capture');
   if (!selectsDawnCapture(process.env.FORGEAX_DAWN_CAPTURE_TEST, expect.getState().testPath))
     return actual;
   return {
     ...actual,
-    constructRuntimeRendererHost: async (
-      ...args: Parameters<typeof actual.constructRuntimeRendererHost>
+    createKernelCompatRenderer: async (
+      ...args: Parameters<typeof actual.createKernelCompatRenderer>
     ) => {
-      const [canvas, options, bundler] = args;
+      const [canvas, options] = args;
       if (
         options?.rhi !== undefined ||
         options?.rhiInstrumentation?.resolveSurfaceDevice !== undefined ||
@@ -44,26 +43,22 @@ vi.mock('@forgeax/engine-runtime/internal/renderer-host', async (importOriginal)
         console.warn(
           '[original-frame] capture unavailable: constructor has an explicit backend or surface resolver',
         );
-        return actual.constructRuntimeRendererHost(...args);
+        return actual.createKernelCompatRenderer(...args);
       }
       const recording = await prepareRecorder();
-      if (recording === undefined) return actual.constructRuntimeRendererHost(...args);
+      if (recording === undefined) return actual.createKernelCompatRenderer(...args);
       const { recorder, ok } = recording;
-      let created: Awaited<ReturnType<typeof actual.constructRuntimeRendererHost>>;
+      let created: Awaited<ReturnType<typeof actual.createKernelCompatRenderer>>;
       try {
-        created = await actual.constructRuntimeRendererHost(
-          canvas,
-          {
-            ...options,
-            rhi: recorder.backend.rhi,
-            rhiInstrumentation: {
-              ...options?.rhiInstrumentation,
-              resolveSurfaceDevice: (device) =>
-                ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
-            },
+        created = await actual.createKernelCompatRenderer(canvas, {
+          ...options,
+          rhi: recorder.backend.rhi,
+          rhiInstrumentation: {
+            ...options?.rhiInstrumentation,
+            resolveSurfaceDevice: (device) =>
+              ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
           },
-          bundler,
-        );
+        });
       } catch (cause) {
         try {
           await recorder.dispose();

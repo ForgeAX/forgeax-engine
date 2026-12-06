@@ -2,12 +2,12 @@ import {
   ktx2ChannelLanes,
   ktx2ColorSpace,
   ktx2IsNative,
-  ktx2NativeTexture,
   parseKtx2,
   selectTranscodeTarget,
   type TranscodeCaps,
   type TranscodeModel,
   transcodeKtx2Packed,
+  unpackKtx2Precompressed,
 } from '@forgeax/engine-codec';
 import {
   CompressedTexture,
@@ -23,9 +23,13 @@ import {
   RED_RGTC1_Format,
   RedFormat,
   RGB_BPTC_UNSIGNED_Format,
+  RGB_ETC2_Format,
   RGBA_ASTC_4x4_Format,
   RGBA_BPTC_Format,
   RGBA_ETC2_EAC_Format,
+  RGBA_S3TC_DXT1_Format,
+  RGBA_S3TC_DXT3_Format,
+  RGBA_S3TC_DXT5_Format,
   RGBAFormat,
   RGFormat,
   SRGBColorSpace,
@@ -69,14 +73,24 @@ type ThreeFormatInfo = readonly [threeFormat: number, compressed: boolean, type:
 const GPU_FORMAT_MAP: Readonly<Record<string, ThreeFormatInfo>> = {
   'bc7-rgba-unorm': [RGBA_BPTC_Format, true, UnsignedByteType],
   'bc7-rgba-unorm-srgb': [RGBA_BPTC_Format, true, UnsignedByteType],
+  'bc1-rgba-unorm': [RGBA_S3TC_DXT1_Format, true, UnsignedByteType],
+  'bc1-rgba-unorm-srgb': [RGBA_S3TC_DXT1_Format, true, UnsignedByteType],
+  'bc2-rgba-unorm': [RGBA_S3TC_DXT3_Format, true, UnsignedByteType],
+  'bc2-rgba-unorm-srgb': [RGBA_S3TC_DXT3_Format, true, UnsignedByteType],
+  'bc3-rgba-unorm': [RGBA_S3TC_DXT5_Format, true, UnsignedByteType],
+  'bc3-rgba-unorm-srgb': [RGBA_S3TC_DXT5_Format, true, UnsignedByteType],
   'bc5-rg-unorm': [RED_GREEN_RGTC2_Format, true, UnsignedByteType],
   'bc4-r-unorm': [RED_RGTC1_Format, true, UnsignedByteType],
   'bc6h-rgb-ufloat': [RGB_BPTC_UNSIGNED_Format, true, HalfFloatType],
   'astc-4x4-unorm': [RGBA_ASTC_4x4_Format, true, UnsignedByteType],
   'astc-4x4-unorm-srgb': [RGBA_ASTC_4x4_Format, true, UnsignedByteType],
+  'etc2-rgb8unorm': [RGB_ETC2_Format, true, UnsignedByteType],
+  'etc2-rgb8unorm-srgb': [RGB_ETC2_Format, true, UnsignedByteType],
   'etc2-rgba8unorm': [RGBA_ETC2_EAC_Format, true, UnsignedByteType],
   'etc2-rgba8unorm-srgb': [RGBA_ETC2_EAC_Format, true, UnsignedByteType],
   rgba16float: [RGBAFormat, false, HalfFloatType],
+  rgba8unorm: [RGBAFormat, false, UnsignedByteType],
+  'rgba8unorm-srgb': [RGBAFormat, false, UnsignedByteType],
   rg8unorm: [RGFormat, false, UnsignedByteType],
   r8unorm: [RedFormat, false, UnsignedByteType],
 };
@@ -141,7 +155,7 @@ export class KTX2Loader extends Loader {
       astcHDRSupported: false,
       etc1Supported: false,
       etc2Supported: has('texture-compression-etc2', 'WEBGL_compressed_texture_etc'),
-      dxtSupported: false,
+      dxtSupported: has('texture-compression-bc', 'WEBGL_compressed_texture_s3tc'),
       bptcSupported: has('texture-compression-bc', 'EXT_texture_compression_bptc'),
       pvrtcSupported: false,
     };
@@ -224,17 +238,33 @@ export class KTX2Loader extends Loader {
     };
   }
 
+  private isPrecompressedFormatSupported(format: GPUTextureFormat): boolean {
+    if (this.workerConfig === null) return true;
+    const caps = this.caps();
+    if (format.startsWith('bc')) {
+      return format.startsWith('bc1-') || format.startsWith('bc2-') || format.startsWith('bc3-')
+        ? caps.bc || Boolean(this.workerConfig?.dxtSupported)
+        : caps.bc;
+    }
+    if (format.startsWith('astc-')) return caps.astc;
+    if (format.startsWith('etc2-') || format.startsWith('eac-')) return caps.etc2;
+    return true;
+  }
+
   private async transcodeBuffer(buffer: ArrayBuffer): Promise<CompressedTexture> {
     const parsedRes = parseKtx2(new Uint8Array(buffer));
     if (!parsedRes.ok) throw new Error(`KTX2Loader: parse failed (${parsedRes.error.code})`);
     const parsed = parsedRes.value;
 
     if (ktx2IsNative(parsed)) {
-      const nativeRes = await ktx2NativeTexture(parsed);
+      const nativeRes = await unpackKtx2Precompressed(parsed);
       if (!nativeRes.ok) {
         throw new Error(`KTX2Loader: native KTX2 unpack failed (${nativeRes.error.code})`);
       }
       const { format, width, height, mips } = nativeRes.value;
+      if (!this.isPrecompressedFormatSupported(format)) {
+        throw new Error(`KTX2Loader: GPU does not support precompressed format ${format}`);
+      }
       return this.buildTexture(
         format,
         width,

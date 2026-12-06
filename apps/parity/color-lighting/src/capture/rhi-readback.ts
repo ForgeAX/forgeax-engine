@@ -1,12 +1,18 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import type { CurrentFrameObservationLease } from '@forgeax/engine-render-graph';
-import type { RhiDevice } from '@forgeax/engine-rhi';
+import type { RhiDevice, Texture } from '@forgeax/engine-rhi';
 import { readbackTexturePixels } from '@forgeax/engine-rhi-debug';
+import { err, ok, type Result } from '@forgeax/engine-types';
+
+export interface Rgba16floatObservationLease {
+  readonly descriptor: {
+    readonly size: { readonly width: number; readonly height: number };
+  };
+  beginReadback(): Result<{ readonly texture: Texture }, { readonly hint: string }>;
+}
 
 /** Read the producer-owned rgba16float observation without exposing its texture handle. */
 export async function readbackRgba16float(
   device: RhiDevice,
-  lease: CurrentFrameObservationLease,
+  lease: Rgba16floatObservationLease,
 ): Promise<Result<Uint8Array, Error>> {
   const sourceResult = lease.beginReadback();
   if (!sourceResult.ok) return err(new Error(sourceResult.error.hint));

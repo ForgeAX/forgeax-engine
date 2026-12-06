@@ -4,7 +4,6 @@ import { afterAll, expect, it } from 'vitest';
 import {
   cappedDistanceSampleError,
   distanceBoxBandLimit,
-  distanceBoxOutsideBand,
   triangleDistanceInterval,
 } from '../triangle-distance-interval';
 import {
@@ -434,31 +433,29 @@ it('proves band-filled boxes from an outward radius and catches the omitted-radi
   ];
   const far = triangleDistanceInterval(center, plane(1)),
     near = triangleDistanceInterval(center, plane(Math.fround(0.6)));
-  expect(distanceBoxOutsideBand(center, box, far, 0.5)).toBe(true);
+  const limit = distanceBoxBandLimit(center, box, 0.5);
+  expect(limit !== null && far.lower >= limit).toBe(true);
   for (const x of [-0.25, 0.25])
     for (const y of [-0.25, 0.25])
       for (const z of [-0.25, 0.25])
         expect(
           compare(exactSquared([x, y, z], plane(1)), times(rational(0.5), rational(0.5))) >= 0n,
         ).toBe(true);
-  expect(distanceBoxOutsideBand(center, box, near, 0.5)).toBe(false);
+  expect(limit !== null && near.lower >= limit).toBe(false);
   // The wrong center-only test certifies clear while a real box corner is in band.
   expect(near.lower >= 0.5).toBe(true);
   const corner = exactSquared([0.25, 0.25, 0.25], plane(Math.fround(0.6)));
   expect(compare(corner, times(rational(0.5), rational(0.5))) < 0n).toBe(true);
-  expect(
-    distanceBoxOutsideBand(center, { min: [-1e308, 0, 0], max: [1e308, 0, 0] }, far, 0.5),
-  ).toBe(false);
-  expect(distanceBoxOutsideBand(center, { min: [1, 0, 0], max: [0, 0, 0] }, far, 0.5)).toBe(false);
+  expect(distanceBoxBandLimit(center, { min: [-1e308, 0, 0], max: [1e308, 0, 0] }, 0.5)).toBeNull();
+  expect(distanceBoxBandLimit(center, { min: [1, 0, 0], max: [0, 0, 0] }, 0.5)).toBeNull();
 });
 
 it('proves exact zero at one-point boundary bricks without collapsing nonzero or wide uncertainty', () => {
   const point: FieldVec3 = [Math.fround(0.17), Math.fround(-0.23), 0],
     box = { min: point, max: point };
   expect(distanceBoxBandLimit(point, box, 0.5)).toBe(0.5);
-  expect(distanceBoxOutsideBand(point, box, { lower: 0.5, upper: 0.5 }, 0.5)).toBe(true);
   const extended = { min: point, max: [point[0] + 2 ** -20, point[1], point[2]] as FieldVec3 };
-  expect(distanceBoxOutsideBand(point, extended, { lower: 0.5, upper: 0.5 }, 0.5)).toBe(false);
+  expect((distanceBoxBandLimit(point, extended, 0.5) ?? 0) > 0.5).toBe(true);
   const origin: FieldVec3 = [0, 0, 0],
     triangle: QueryTriangle = [
       [0, 0, 0],

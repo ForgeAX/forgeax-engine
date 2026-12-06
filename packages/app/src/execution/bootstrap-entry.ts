@@ -11,8 +11,7 @@ import {
   type SubmittedTerrainHeightRequest,
 } from '@forgeax/engine-render';
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { freezeConfiguration } from '../configuration-data';
-import { EngineConfigurationError } from '../configuration-error';
+import { EngineConfigurationError, freezeConfiguration } from '../configuration-core';
 import type { AppError as AppErrorType } from '../errors';
 import type { RuntimePackOptions } from '../runtime-packs.js';
 import type { CanvasDrawingBufferSize } from '../types';
@@ -129,7 +128,7 @@ export function executionBootstrapHostPlugin(
 /** Default export contract for `ExecutionOptions.bootstrap`. */
 export type ExecutionBootstrapEntry = (
   data: ExecutionBootstrapValue | undefined,
-  startup?: import('../configuration-types').EngineStartupPlan,
+  startup?: import('../configuration').EngineStartupPlan,
 ) => PreparedExecutionBootstrap | Promise<PreparedExecutionBootstrap>;
 
 export async function loadBootstrapEntry(
@@ -165,7 +164,7 @@ export async function prepareBootstrapEntry(
   moduleUrl: string,
   data: ExecutionBootstrapValue | undefined,
   localEntry?: ExecutionBootstrapEntry,
-  startup?: import('../configuration-types').EngineStartupPlan,
+  startup?: import('../configuration').EngineStartupPlan,
 ): Promise<Result<PreparedExecutionBootstrap, AppErrorType>> {
   const valid = validateExecutionBootstrapData(data, moduleUrl);
   if (!valid.ok) return valid;

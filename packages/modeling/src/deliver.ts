@@ -3,6 +3,7 @@
 // The exact stage is injected (`options.exact`), so this module never reaches the B-rep bundle.
 import type { MeshAsset, TextureAsset } from '@forgeax/engine-types';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { rustUvMeasureMesh } from '@forgeax/modeling-kernel';
 import { minOf, pushAll } from './arrays';
 import {
   ASSET_OUTPUT_PROFILES,
@@ -15,13 +16,15 @@ import {
   textureBytes,
 } from './asset-budget';
 import { type BakeResult, bakeMaps } from './bake';
-import type { QuadOptions, QuadResult } from './brep/quad';
+import type { QuadOptions, QuadReport, QuadResult, QuadStoreResult } from './brep/quad';
 import type { Shape } from './brep/types';
 import type { BakeGroupReport } from './compute/job';
 import { measureUv } from './compute/uv-ts';
+import type { ModelingError } from './errors';
 import { encodeSnapshot } from './fxem';
 import { lodTopologyReport } from './lod-topology';
 import type { EditMesh } from './mesh';
+import type { RustEditMeshStore } from './mesh-store-rust';
 import { type ExactStage, type Model, model } from './model';
 import type { Issue } from './report';
 import { sel } from './selectors';
@@ -230,7 +233,13 @@ interface PartQuad {
   readonly mode: QuadMode;
   readonly triangles: number;
   readonly tried: readonly QuadTry[];
-  readonly result: QuadResult;
+  readonly report: QuadReport;
+  readonly store?: RustEditMeshStore;
+  readonly result?: QuadResult;
+}
+
+function disposePartQuads(quads: readonly PartQuad[]): void {
+  for (const q of quads) q.store?.dispose();
 }
 
 const round4 = (v: number): number => Math.round(v * 10000) / 10000;
@@ -256,7 +265,7 @@ function score(t: QuadTry): number {
 function defaultMerge(quads: readonly PartQuad[], maxMaterials: number): Record<string, string> {
   const weight = new Map<string, number>();
   for (const q of quads) {
-    weight.set(q.material, (weight.get(q.material) ?? 0) + q.result.report.faces);
+    weight.set(q.material, (weight.get(q.material) ?? 0) + q.report.faces);
   }
   const target = new Map<string, string>();
   const owner = (m: string): string => target.get(m) ?? m;
@@ -278,26 +287,63 @@ function defaultMerge(quads: readonly PartQuad[], maxMaterials: number): Record<
   return merge;
 }
 
+function quadPartRow(mode: QuadMode, rep: QuadReport): QuadTry {
+  return {
+    mode,
+    status: 'ok',
+    triangles: rep.triangles,
+    openEdges: rep.openEdges,
+    nonManifoldEdges: rep.nonManifoldEdges,
+    minScaledJacobian: round4(rep.scaledJacobian.min),
+  };
+}
+
 function quadPart(stage: ExactStage, part: DeliveryPart, size: number): PartQuad | DeliveryError {
+  const toRustStore = (
+    stage.quadrangulate as typeof stage.quadrangulate & {
+      readonly toRustStore?: (
+        shape: Shape,
+        options: QuadOptions,
+      ) => Result<QuadStoreResult, ModelingError>;
+    }
+  ).toRustStore;
   const tried: QuadTry[] = [];
-  let best: { mode: QuadMode; row: QuadTry; result: QuadResult } | undefined;
+  let best:
+    | {
+        mode: QuadMode;
+        row: QuadTry;
+        report: QuadReport;
+        store?: RustEditMeshStore;
+        result?: QuadResult;
+      }
+    | undefined;
   for (const mode of QUAD_MODES) {
+    if (toRustStore !== undefined) {
+      const r = toRustStore(part.shape, quadOptions(mode, size));
+      if (!r.ok) {
+        tried.push({ mode, status: 'refused', code: r.error.code });
+        continue;
+      }
+      const row = quadPartRow(mode, r.value.report);
+      tried.push(row);
+      if (best === undefined || score(row) < score(best.row)) {
+        best?.store?.dispose();
+        best = { mode, row, report: r.value.report, store: r.value.store };
+      } else {
+        r.value.store.dispose();
+      }
+      continue;
+    }
     const r = stage.quadrangulate(part.shape, quadOptions(mode, size));
     if (!r.ok) {
       tried.push({ mode, status: 'refused', code: r.error.code });
       continue;
     }
-    const rep = r.value.report;
-    const row: QuadTry = {
-      mode,
-      status: 'ok',
-      triangles: rep.triangles,
-      openEdges: rep.openEdges,
-      nonManifoldEdges: rep.nonManifoldEdges,
-      minScaledJacobian: round4(rep.scaledJacobian.min),
-    };
+    const row = quadPartRow(mode, r.value.report);
     tried.push(row);
-    if (best === undefined || score(row) < score(best.row)) best = { mode, row, result: r.value };
+    if (best === undefined || score(row) < score(best.row)) {
+      best = { mode, row, report: r.value.report, result: r.value };
+    }
   }
   if (best === undefined) {
     return deliveryError('delivery-part-refused', { part: part.name, tried });
@@ -308,7 +354,9 @@ function quadPart(stage: ExactStage, part: DeliveryPart, size: number): PartQuad
     mode: best.mode,
     triangles: best.row.triangles as number,
     tried,
-    result: best.result,
+    report: best.report,
+    ...(best.store === undefined ? {} : { store: best.store }),
+    ...(best.result === undefined ? {} : { result: best.result }),
   };
 }
 
@@ -353,6 +401,21 @@ interface Assembled {
   readonly steps: readonly DeliveryStepReport[];
 }
 
+function countModelUvIslands(m: Model): Result<number, DeliveryError> {
+  const liveMesh = m._liveRustMesh();
+  if (liveMesh !== undefined) {
+    const measuredUv = rustUvMeasureMesh(liveMesh, 0);
+    if (!measuredUv.ok) return err(kernelFailed('pack', { code: measuredUv.error.code }));
+    if (!measuredUv.value.ok) {
+      return err(kernelFailed('pack', { code: measuredUv.value.error.code }));
+    }
+    return ok(measuredUv.value.value.islands.length);
+  }
+  const island = measureUv(m.editMesh, 'uv0');
+  if (!island.ok) return err(kernelFailed('pack', { code: island.error.code }));
+  return ok(island.value.islands.length);
+}
+
 /** Assemble the quads of one size into a model, run the UV steps and export the measured mesh. */
 function assemble(
   quads: readonly PartQuad[],
@@ -360,7 +423,10 @@ function assemble(
   groups: boolean,
 ): Result<Assembled, DeliveryError> {
   const m = model();
-  for (const q of quads) m.append(encodeSnapshot(q.result.mesh), { tag: q.part });
+  for (const q of quads) {
+    if (q.store !== undefined) m._appendRustStore(q.store, { tag: q.part });
+    else if (q.result !== undefined) m.append(encodeSnapshot(q.result.mesh), { tag: q.part });
+  }
   if (groups) {
     for (const q of quads) {
       const t = m.tag(sel.tag(q.part), `${BAKE_GROUP_PREFIX}${q.part}`);
@@ -416,8 +482,9 @@ function assemble(
       resolveOverlaps: OVERLAP_REPAIR_PASSES,
     },
   });
-  const island = measureUv(m.editMesh, 'uv0');
-  if (!island.ok) return err(kernelFailed('pack', { code: island.error.code }));
+  const islands = countModelUvIslands(m);
+  if (!islands.ok) return islands;
+  const islandsCount = islands.value;
   const exported = m.toMesh({ normals: BASE_CREASE_NORMALS });
   if (!exported.ok) return err(kernelFailed('pack', { code: exported.error.code }));
   const measured = assetStats([{ id: ASSET_PART, mesh: exported.value.mesh }]);
@@ -426,7 +493,7 @@ function assemble(
     model: m,
     mesh: exported.value.mesh,
     stats: measured.value,
-    islands: island.value.islands.length,
+    islands: islandsCount,
     exactOverlapPairs: uvOverlapPairs(m.editMesh, m.editMesh.faces(), 'uv0').length,
     padding: paddingTexels(ATLAS_PADDING),
     steps,
@@ -503,6 +570,23 @@ function partSlot(
   return undefined;
 }
 
+function quadAllParts(
+  stage: ExactStage,
+  parts: readonly DeliveryPart[],
+  size: number,
+): Result<PartQuad[], DeliveryError> {
+  const quads: PartQuad[] = [];
+  for (const part of parts) {
+    const q = quadPart(stage, part, size);
+    if (isDeliveryError(q)) {
+      disposePartQuads(quads);
+      return err(q);
+    }
+    quads.push(q);
+  }
+  return ok(quads);
+}
+
 /**
  * Bakes the detail (same parts, quads at `detailSize`, no merge) onto the delivered base. The kernel's refusal is data:
  * it comes back as `report.refusal` with `pass: false`, and only a detail that cannot be built is a delivery error.
@@ -514,55 +598,63 @@ function bakeDetail(
   detailSize: number,
   bake: DeliverBake,
 ): Result<BakeStep, DeliveryError> {
-  const quads: PartQuad[] = [];
-  for (const part of parts) {
-    const q = quadPart(stage, part, detailSize);
-    if (isDeliveryError(q)) return err(q);
-    quads.push(q);
+  const quadsRes = quadAllParts(stage, parts, detailSize);
+  if (!quadsRes.ok) return quadsRes;
+  let detail: Result<Assembled, DeliveryError>;
+  try {
+    detail = assemble(quadsRes.value, {}, true);
+  } finally {
+    disposePartQuads(quadsRes.value);
   }
-  const detail = assemble(quads, {}, true);
   if (!detail.ok) return detail;
-  const baked = bakeMaps({
-    maps: [...bake.maps],
-    resolution: bake.resolution,
-    mips: false,
-    gutter: paddingTexels(ATLAS_PADDING),
-    normals: BASE_CREASE_NORMALS,
-    tags: { groupPrefix: BAKE_GROUP_PREFIX },
-    base: base.snapshot(),
-    detail: detail.value.model.snapshot(),
-  });
-  if (!baked.ok) {
+  try {
+    const baked = bakeMaps({
+      maps: [...bake.maps],
+      resolution: bake.resolution,
+      mips: false,
+      gutter: paddingTexels(ATLAS_PADDING),
+      normals: BASE_CREASE_NORMALS,
+      tags: { groupPrefix: BAKE_GROUP_PREFIX },
+      base,
+      detail: detail.value.model,
+    });
+    if (!baked.ok) {
+      return ok({
+        report: {
+          maps: bake.maps,
+          detailSize,
+          bytes: 0,
+          pass: false,
+          issues: [],
+          groups: [],
+          baseNormals: BASE_CREASE_NORMALS,
+          refusal: {
+            code: baked.error.code,
+            expected: baked.error.expected,
+            hint: baked.error.hint,
+          },
+        },
+        textures: {},
+      });
+    }
     return ok({
       report: {
         maps: bake.maps,
         detailSize,
-        bytes: 0,
-        pass: false,
-        issues: [],
-        groups: [],
+        bytes: Object.values(baked.value.textures).reduce(
+          (n, t) => n + (t?.data.byteLength ?? 0),
+          0,
+        ),
+        pass: baked.value.pass,
+        issues: baked.value.issues,
+        groups: baked.value.provenance.groups,
         baseNormals: BASE_CREASE_NORMALS,
-        refusal: {
-          code: baked.error.code,
-          expected: baked.error.expected,
-          hint: baked.error.hint,
-        },
       },
-      textures: {},
+      textures: baked.value.textures,
     });
+  } finally {
+    detail.value.model.dispose();
   }
-  return ok({
-    report: {
-      maps: bake.maps,
-      detailSize,
-      bytes: Object.values(baked.value.textures).reduce((n, t) => n + (t?.data.byteLength ?? 0), 0),
-      pass: baked.value.pass,
-      issues: baked.value.issues,
-      groups: baked.value.provenance.groups,
-      baseNormals: BASE_CREASE_NORMALS,
-    },
-    textures: baked.value.textures,
-  });
 }
 
 /**
@@ -602,14 +694,16 @@ function buildLods(
   const meshes: MeshAsset[] = [lod0];
   const rows: LodRow[] = [];
   for (const size of requested) {
-    const quads: PartQuad[] = [];
-    for (const part of parts) {
-      const q = quadPart(options.exact, part, size);
-      if (isDeliveryError(q)) return err(q);
-      quads.push(q);
+    const quadsRes = quadAllParts(options.exact, parts, size);
+    if (!quadsRes.ok) return quadsRes;
+    let built: Result<Assembled, DeliveryError>;
+    try {
+      built = assemble(quadsRes.value, merge, false);
+    } finally {
+      disposePartQuads(quadsRes.value);
     }
-    const built = assemble(quads, merge, false);
     if (!built.ok) return built;
+    built.value.model.dispose();
     meshes.push(built.value.mesh);
     const topo = lodTopologyReport(meshes);
     const mine = topo[meshes.length - 1];
@@ -700,12 +794,9 @@ export function deliverAsset(
   }
   const attempts: DeliveryAttempt[] = [];
   for (const size of sizes) {
-    const quads: PartQuad[] = [];
-    for (const part of source.parts) {
-      const q = quadPart(options.exact, part, size);
-      if (isDeliveryError(q)) return err(q);
-      quads.push(q);
-    }
+    const quadsRes = quadAllParts(options.exact, source.parts, size);
+    if (!quadsRes.ok) return quadsRes;
+    const quads = quadsRes.value;
     const merge = options.merge ?? defaultMerge(quads, limits.maxMaterials);
     const textureEstimate =
       options.bake === undefined
@@ -715,7 +806,12 @@ export function deliverAsset(
               options.bake.maps.length *
               textureBytes(options.bake.resolution, options.bake.resolution, false),
           };
-    const built = assemble(quads, merge, options.bake !== undefined);
+    let built: Result<Assembled, DeliveryError>;
+    try {
+      built = assemble(quads, merge, options.bake !== undefined);
+    } finally {
+      disposePartQuads(quads);
+    }
     if (!built.ok) return built;
     const verdict = checkAssetBudget(built.value.stats, profile, textureEstimate);
     attempts.push({
@@ -725,7 +821,10 @@ export function deliverAsset(
       materials: built.value.stats.materials,
       issues: verdict.issues.map((i) => i.code),
     });
-    if (!verdict.ok) continue;
+    if (!verdict.ok) {
+      built.value.model.dispose();
+      continue;
+    }
     const a = built.value;
     const steps: DeliveryStepReport[] = [...a.steps];
     let bake: BakeStep | undefined;

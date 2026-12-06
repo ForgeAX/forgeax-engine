@@ -39,7 +39,6 @@ export function builtinAssetKinds() {
     'water-body',
     'water-zone',
     'water-wave-set',
-    'water-brush-recipe',
     'water-simulation-recipe',
   ] as const satisfies readonly BuiltinAssetKind[];
   return kinds satisfies Exclude<BuiltinAssetKind, (typeof kinds)[number]> extends never

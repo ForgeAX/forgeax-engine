@@ -1,28 +1,4 @@
 import { alignUp } from './_guards.js';
-import { stripWgslComments } from './wgsl-comments.js';
-import { WGSL_NUMERIC_LAYOUT } from './wgsl-numeric-layout.js';
-
-// derive(schema) — paramSchema -> one DerivedMaterialInterface.
-// feat-20260613-material-paramschema-driven-binding M1 / w3
-//
-// Decision anchors (plan-strategy §2):
-//   - D-2  single pure function, no side effect; one signature consumed by 3
-//          downstream paths (BGL build / UBO record / loader-extract).
-//   - D-3  consecutive numeric entries are run-merged into one UBO entry at
-//          one binding slot (uniform buffer); std140-aligned offsets.
-//   - D-4  every texture* family entry auto-pairs a filtering sampler at
-//          binding-1 (sampler emitted FIRST, then texture); sampler /
-//          sampler_comparison stay user-declared.
-//   - D-7  type set is the 14-literal MaterialParamType union.
-//   - D-12 empty schema is graceful: bglEntries=[] / totalBytes=0 / fields empty.
-//
-// std140 alignment table (WGSL uniform):
-//   - f32 / i32 / u32     size 4   align 4
-//   - vec2<f32>           size 8   align 8
-//   - vec3<f32>           size 12  align 16
-//   - vec4 / color (rgba) size 16  align 16
-//   - struct round-up: totalBytes is rounded up to 16-byte alignment.
-
 import type {
   BindGroupLayoutEntry,
   MaterialParamType,
@@ -31,6 +7,8 @@ import type {
   TextureBindingParamType,
 } from './index.js';
 import { sha256 } from './sha256.js';
+import { stripWgslComments } from './wgsl-comments.js';
+import { WGSL_NUMERIC_LAYOUT } from './wgsl-numeric-layout.js';
 
 const FRAGMENT = 0x2 as GPUShaderStageFlags;
 
@@ -243,11 +221,6 @@ interface OwnedParamSchemaProjection extends ImmutableParamSchemaProjection {
   readonly canonicalSchema: string;
 }
 
-// Runtime consumers can still receive the schema array through older API
-// surfaces. Admission binds that immutable array identity back to the one
-// owner projection, so those compatibility calls return the admitted result
-// without deriving or hashing again. Unregistered schemas keep the pure
-// offline/compiler behavior.
 const ADMITTED_PARAM_SCHEMA_PROJECTIONS = new WeakMap<
   readonly ParamSchemaEntry[],
   ParamSchemaDerivation
@@ -266,11 +239,6 @@ interface ParamSchemaDerivation {
   readonly canonicalSchema?: string;
 }
 
-// Many materials publish equal runtime schemas as separate arrays. Owner
-// admission shares one frozen schema and derivation per exact content, so a
-// schema is copied, frozen and derived once instead of once per material. The
-// key is the JSON spelling, used only when that spelling is lossless (no
-// undefined fields, negative zero or non-finite numbers); the index is weak.
 const ADMITTED_PARAM_SCHEMAS_BY_CONTENT = new Map<string, WeakRef<readonly ParamSchemaEntry[]>>();
 const collectedParamSchemas =
   typeof FinalizationRegistry === 'function'
@@ -302,25 +270,12 @@ function exactSchemaJson(schema: readonly ParamSchemaEntry[]): {
   return { text, exact };
 }
 
-// Runtime compatibility callers do not always carry an owner/revision. Keep
-// that path fast without weakening its mutable-schema contract: the cache is
-// keyed by array identity, while every hit rechecks the only fields consumed by
-// `derivePure` (ordered `name` + `type`). Results are frozen before publication
-// so a caller cannot poison a later hit.
 const UNADMITTED_PARAM_SCHEMA_PROJECTIONS = new WeakMap<
   readonly ParamSchemaEntry[],
   ParamSchemaDerivation
 >();
 
-/**
- * Immutable/revision owner for runtime ParamSchema projections.
- *
- * A new `(ownerId, revision)` derives a caller-owned schema once, or shares
- * facts already admitted for the same immutable schema identity. Repeating the
- * same admission is idempotent when the schema bytes match and fails loud when
- * a revision is reused for different content. Caller-owned schemas are cloned
- * and frozen so their mutation cannot alter a published revision.
- */
+/** Immutable/revision owner for runtime ParamSchema projections. */
 export class ParamSchemaProjectionOwner {
   readonly #projections = new Map<string, OwnedParamSchemaProjection>();
   #admissions = 0;
@@ -401,27 +356,7 @@ export class ParamSchemaProjectionOwner {
   }
 }
 
-/**
- * Deterministic derivation: paramSchema -> BGL entries + UBO byte layout +
- * field maps. Unadmitted schemas are memoized by identity after an exact
- * ordered name/type check; owner-admitted schemas still take precedence.
- *
- * The function has no side effects and is the SSOT for BGL / UBO / loader
- * lookup tables (D-2). Runtime / vite-plugin-shader / loader all call into
- * this single entry point; in particular, `userRegionBindingEnd` is the
- * post-user-region binding index that engine-injected groups (shadow / IBL
- * / transmission, see D-6) must start from.
- * An optional owner-admitted reference can avoid rebuilding a cold transport
- * copy's identical layout. It never skips the copy's ordered field observations;
- * unadmitted references, changed shapes and existing compatibility entries retain
- * their normal validation path.
- *
- * Throws on schema authoring errors:
- *   - duplicate entry name (numeric or non-numeric)
- *   - unrecognised type literal (not in the 14-member union)
- *   - empty entry name
- *   - user-declared name collides with the auto-paired `<tex>_sampler`
- */
+/** Deterministic derivation: paramSchema -> BGL entries + UBO byte layout + field maps. */
 export function derive(
   schema: readonly ParamSchemaEntry[],
   admittedReference?: readonly ParamSchemaEntry[],
@@ -438,14 +373,7 @@ export function getAdmittedParamSchemaInterface(
   return ADMITTED_PARAM_SCHEMA_PROJECTIONS.get(schema)?.derivedInterface;
 }
 
-/**
- * Debug-only observation seam for runtime compatibility consumers.
- *
- * This wrapper records whether the supplied schema identity was admitted by the
- * ParamSchemaProjectionOwner, or reused through the unadmitted identity cache.
- * Keeping the observer out of the normal `derive` signature leaves production
- * callers on the existing zero-argument path.
- */
+/** Debug-only observation seam for runtime compatibility consumers. */
 export function deriveObserved(
   schema: readonly ParamSchemaEntry[],
   observer: ParamSchemaDeriveObserver,
@@ -475,9 +403,6 @@ function deriveUnadmitted(
   readonly derivedInterface: DerivedMaterialInterface;
 } {
   const cached = UNADMITTED_PARAM_SCHEMA_PROJECTIONS.get(schema);
-  // A transport copy can retain an already admitted ABI's exact shape without
-  // retaining its array identity. Reuse that owner's detached evidence only
-  // after every original compatibility observation, and only on a cold input.
   const reference =
     cached === undefined && admittedReference !== undefined
       ? ADMITTED_PARAM_SCHEMA_PROJECTIONS.get(admittedReference)
@@ -487,9 +412,6 @@ function deriveUnadmitted(
     return { cacheHit: true, derivedInterface: cached.derivedInterface };
   }
 
-  // Only publish successful derivations. A legal -> illegal mutation must
-  // still execute the original validation and throw rather than falling back
-  // to a stale result.
   const derivedInterface =
     reference !== undefined && shape === reference.shape
       ? reference.derivedInterface
@@ -697,10 +619,6 @@ function derivePure(
         throw new Error(`derive: invalid texture sample type '${sampleType}' for '${name}'`);
       }
       const viewDimension = textureDescriptor.viewDimension;
-      // Sampler-first per plan §D-4: emit auto-paired filtering sampler at
-      // binding N, then the texture view at binding N+1. Matches the actual
-      // WGSL @binding declaration order in the 5 built-in shaders (sampler
-      // declared on the odd binding, texture on the even+1 binding).
       const samplerName = `${name}_sampler`;
       if (parameterTypes.has(samplerName)) {
         throw new Error(
@@ -735,7 +653,6 @@ function derivePure(
       continue;
     }
 
-    // entry.type === 'storage_buffer'
     bindResource(name, name, 'storage-buffer', { buffer: { type: 'read-only-storage' } });
   }
 
@@ -859,42 +776,12 @@ export function inferMaterialParameterKind(
   return 'sampler';
 }
 
-/**
- * The three user-region material texture fields whose handles flow through the
- * paramSchema-driven extract filter (`validateTextureHandle`). They map to the
- * fixed `@group(1) @binding(2/4/6)` slots in the standard material BGL.
- *
- * `emissiveTexture` / `occlusionTexture` are deliberately EXCLUDED: they are
- * engine-owned Standard textures, are sampled by `default-standard-pbr` without
- * a schema entry, and are never filtered by `validateTextureHandle`. Including them
- * would false-positive the engine's own PBR shader.
- */
 const USER_REGION_TEXTURE_FIELDS: readonly string[] = [
   'baseColorTexture',
   'metallicRoughnessTexture',
   'normalTexture',
 ];
 
-/**
- * Detect user-region material textures a shader actually `textureSample`s but
- * its paramSchema fails to declare as a texture entry.
- *
- * This is the runtime (register-time) counterpart of the build-time superset
- * gate (`compareMaterialBindings`): user shaders registered directly via
- * `ShaderRegistry.installMaterialArtifact` bypass the vite-plugin-shader
- * reflection path, so an under-declared schema would otherwise let the extract
- * stage's `validateTextureHandle` silently drop the sampled texture's handle
- * and fall back to the default white texture (charter P3 violation — the bug
- * that turned the LearnOpenGL 4.3 blending demo's grass + windows opaque white;
- * see docs/handover/2026-06-19-blending-transparency-regression-bisect.md).
- *
- * Returns the field names that are sampled-but-undeclared (empty = consistent).
- * Scan is name-based on the WGSL var passed as the first `textureSample*`
- * argument; comments are stripped first so a commented-out sample never trips
- * the check. Only the three `USER_REGION_TEXTURE_FIELDS` participate, so a
- * shader that merely *declares* the standard binding layout without sampling it
- * (e.g. an outline / depth-viz shader reusing the PBR BGL) is not flagged.
- */
 export function findUndeclaredSampledTextures(
   wgslSource: string,
   schema: readonly ParamSchemaEntry[],

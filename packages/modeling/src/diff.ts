@@ -1,4 +1,5 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { rustFxemDirectedHausdorff } from '@forgeax/modeling-kernel';
 import type { ModelingError } from './errors';
 import { decodeSnapshot, encodeSnapshot } from './fxem';
 import {
@@ -11,10 +12,10 @@ import {
   length,
   sub,
   type Tuple3,
-  triangulateLoop,
   vertexBounds,
 } from './geom';
 import { type EditMesh, NONE } from './mesh';
+import { kernelErrorToModelingError } from './mesh-store-rust';
 
 /** Why two mesh states differ; one entry per fact. */
 export type MeshDiffReason =
@@ -264,80 +265,6 @@ function boundsOf(mesh: EditMesh): number[] {
   return [...min, ...max];
 }
 
-function triangles(mesh: EditMesh): Tuple3[][] {
-  const out: Tuple3[][] = [];
-  for (const f of mesh.faces()) {
-    const points = facePoints(mesh, f);
-    const indices = triangulateLoop(points);
-    if (indices === undefined) continue;
-    for (let i = 0; i < indices.length; i += 3) {
-      out.push([0, 1, 2].map((k) => points[indices[i + k] as number] as Tuple3));
-    }
-  }
-  return out;
-}
-
-/** Squared distance from `p` to triangle `abc` (Ericson, Real-Time Collision Detection 5.1.5). */
-function pointTriangle(p: Tuple3, a: Tuple3, b: Tuple3, c: Tuple3): number {
-  const ab = sub(b, a);
-  const ac = sub(c, a);
-  const ap = sub(p, a);
-  const d1 = dot(ab, ap);
-  const d2 = dot(ac, ap);
-  const sq = (x: Tuple3) => dot(x, x);
-  if (d1 <= 0 && d2 <= 0) return sq(ap);
-  const bp = sub(p, b);
-  const d3 = dot(ab, bp);
-  const d4 = dot(ac, bp);
-  if (d3 >= 0 && d4 <= d3) return sq(bp);
-  const vc = d1 * d4 - d3 * d2;
-  if (vc <= 0 && d1 >= 0 && d3 <= 0) {
-    const v = d1 / (d1 - d3);
-    return sq(sub(ap, [ab[0] * v, ab[1] * v, ab[2] * v]));
-  }
-  const cp = sub(p, c);
-  const d5 = dot(ab, cp);
-  const d6 = dot(ac, cp);
-  if (d6 >= 0 && d5 <= d6) return sq(cp);
-  const vb = d5 * d2 - d1 * d6;
-  if (vb <= 0 && d2 >= 0 && d6 <= 0) {
-    const w = d2 / (d2 - d6);
-    return sq(sub(ap, [ac[0] * w, ac[1] * w, ac[2] * w]));
-  }
-  const va = d3 * d6 - d5 * d4;
-  if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {
-    const w = (d4 - d3) / (d4 - d3 + (d5 - d6));
-    const bc = sub(c, b);
-    return sq(sub(bp, [bc[0] * w, bc[1] * w, bc[2] * w]));
-  }
-  const n = cross(ab, ac);
-  const plane = dot(ap, n);
-  return (plane * plane) / dot(n, n);
-}
-
-/** Largest distance from a vertex of `from` to the surface of `to`, sampling vertices beyond `work`. */
-function directed(
-  from: EditMesh,
-  to: Tuple3[][],
-  work: number,
-): { distance: number; sampled: boolean } {
-  const vertices = from.vertices();
-  if (vertices.length === 0) return { distance: 0, sampled: false };
-  if (to.length === 0) return { distance: Infinity, sampled: false };
-  const stride = Math.max(1, Math.ceil((vertices.length * to.length) / work));
-  let worst = 0;
-  for (let i = 0; i < vertices.length; i += stride) {
-    const p = from.position(vertices[i] as number);
-    let best = Infinity;
-    for (const t of to) {
-      best = Math.min(best, pointTriangle(p, t[0] as Tuple3, t[1] as Tuple3, t[2] as Tuple3));
-      if (best === 0) break;
-    }
-    worst = Math.max(worst, best);
-  }
-  return { distance: Math.sqrt(worst), sampled: stride > 1 };
-}
-
 function signedVolume(mesh: EditMesh): number {
   let volume = 0;
   for (const f of mesh.faces()) {
@@ -382,6 +309,89 @@ function namedDeltas(
       };
     })
     .filter((x) => x.delta.a > 0 || x.delta.b > 0);
+}
+
+function groupFaceInfos(infos: readonly FaceInfo[]): Map<string, FaceInfo[]> {
+  const map = new Map<string, FaceInfo[]>();
+  for (const info of infos) {
+    const list = map.get(info.key);
+    if (list === undefined) map.set(info.key, [info]);
+    else list.push(info);
+  }
+  return map;
+}
+
+function pushNamedDeltas(
+  differences: MeshDifference[],
+  reason: 'tag' | 'material',
+  items: readonly { readonly name: string; readonly delta: Delta }[],
+): void {
+  for (const { name, delta: d } of items) {
+    if (d.delta !== 0) differences.push({ reason, detail: { [reason]: name, ...d } });
+  }
+}
+
+function collectProvenanceDiff(
+  a: EditMesh,
+  b: EditMesh,
+  tolerance: number,
+  differences: MeshDifference[],
+): {
+  readonly provenance: ProvenanceDiff[];
+  readonly faces: { unchanged: number; moved: number; added: number; removed: number };
+  readonly faceFacts: MeshDifference[];
+} {
+  const byKeyA = groupFaceInfos(faceInfos(a, tolerance));
+  const byKeyB = groupFaceInfos(faceInfos(b, tolerance));
+  const keys = [...new Set([...byKeyA.keys(), ...byKeyB.keys()])].sort();
+  const provenance: ProvenanceDiff[] = [];
+  const faces = { unchanged: 0, moved: 0, added: 0, removed: 0 };
+  const faceFacts: MeshDifference[] = [];
+  for (const key of keys) {
+    const [label, role, tags] = JSON.parse(key) as [string, string, string[], string];
+    const groupA = byKeyA.get(key) ?? [];
+    const groupB = byKeyB.get(key) ?? [];
+    const m = match(groupA, groupB);
+    const row: ProvenanceDiff = {
+      label,
+      role,
+      tags,
+      a: groupA.length,
+      b: groupB.length,
+      unchanged: m.unchanged,
+      moved: m.moved.length,
+      added: m.added.length,
+      removed: m.removed.length,
+    };
+    provenance.push(row);
+    faces.unchanged += m.unchanged;
+    faces.moved += m.moved.length;
+    faces.added += m.added.length;
+    faces.removed += m.removed.length;
+    if (row.a !== row.b || m.moved.length + m.added.length + m.removed.length > 0) {
+      differences.push({ reason: 'group', detail: { ...row } });
+    }
+    for (const x of m.removed) {
+      faceFacts.push({ reason: 'face-removed', detail: { label, role }, elementA: element(a, x) });
+    }
+    for (const y of m.added) {
+      faceFacts.push({ reason: 'face-added', detail: { label, role }, elementB: element(b, y) });
+    }
+    for (const pair of m.moved) {
+      faceFacts.push({
+        reason: 'face-moved',
+        detail: {
+          label,
+          role,
+          distance: pair.distance,
+          normalDot: dot(pair.a.normal, pair.b.normal),
+        },
+        elementA: element(a, pair.a),
+        elementB: element(b, pair.b),
+      });
+    }
+  }
+  return { provenance, faces, faceFacts };
 }
 
 /**
@@ -441,89 +451,24 @@ export function diffMeshes(
   if (boxA.some((x, k) => Math.abs(x - (boxB[k] as number)) > tolerance)) {
     differences.push({ reason: 'bounds', detail: { a: boxA, b: boxB } });
   }
-  const infoA = faceInfos(a, tolerance);
-  const infoB = faceInfos(b, tolerance);
-  const grouped = (infos: readonly FaceInfo[]) => {
-    const map = new Map<string, FaceInfo[]>();
-    for (const info of infos) {
-      const list = map.get(info.key);
-      if (list === undefined) map.set(info.key, [info]);
-      else list.push(info);
-    }
-    return map;
-  };
-  const byKeyA = grouped(infoA);
-  const byKeyB = grouped(infoB);
-  const keys = [...new Set([...byKeyA.keys(), ...byKeyB.keys()])].sort();
-  const provenance: ProvenanceDiff[] = [];
-  const faces = { unchanged: 0, moved: 0, added: 0, removed: 0 };
-  const faceFacts: MeshDifference[] = [];
-  for (const key of keys) {
-    const [label, role, tags] = JSON.parse(key) as [string, string, string[], string];
-    const groupA = byKeyA.get(key) ?? [];
-    const groupB = byKeyB.get(key) ?? [];
-    const m = match(groupA, groupB);
-    const row: ProvenanceDiff = {
-      label,
-      role,
-      tags,
-      a: groupA.length,
-      b: groupB.length,
-      unchanged: m.unchanged,
-      moved: m.moved.length,
-      added: m.added.length,
-      removed: m.removed.length,
-    };
-    provenance.push(row);
-    faces.unchanged += m.unchanged;
-    faces.moved += m.moved.length;
-    faces.added += m.added.length;
-    faces.removed += m.removed.length;
-    if (row.a !== row.b || m.moved.length + m.added.length + m.removed.length > 0) {
-      differences.push({ reason: 'group', detail: { ...row } });
-    }
-    for (const x of m.removed) {
-      faceFacts.push({ reason: 'face-removed', detail: { label, role }, elementA: element(a, x) });
-    }
-    for (const y of m.added) {
-      faceFacts.push({ reason: 'face-added', detail: { label, role }, elementB: element(b, y) });
-    }
-    for (const pair of m.moved) {
-      faceFacts.push({
-        reason: 'face-moved',
-        detail: {
-          label,
-          role,
-          distance: pair.distance,
-          normalDot: dot(pair.a.normal, pair.b.normal),
-        },
-        elementA: element(a, pair.a),
-        elementB: element(b, pair.b),
-      });
-    }
-  }
+  const { provenance, faces, faceFacts } = collectProvenanceDiff(a, b, tolerance, differences);
   const tags = namedDeltas(
     a,
     b,
     (m) => m.tagNames,
     (m, f) => m.tagNames.flatMap((_, t) => (m.hasTag(f, t) ? [t] : [])),
   );
-  for (const { name, delta: d } of tags) {
-    if (d.delta !== 0) differences.push({ reason: 'tag', detail: { tag: name, ...d } });
-  }
+  pushNamedDeltas(differences, 'tag', tags);
   const materials = namedDeltas(
     a,
     b,
     (m) => m.materialNames,
     (m, f) => [m.fMaterial[f] as number],
   );
-  for (const { name, delta: d } of materials) {
-    if (d.delta !== 0) differences.push({ reason: 'material', detail: { material: name, ...d } });
-  }
-  const trisA = triangles(a);
-  const trisB = triangles(b);
-  const ab = directed(a, trisB, work);
-  const ba = directed(b, trisA, work);
+  pushNamedDeltas(differences, 'material', materials);
+  const hausdorffRes = rustFxemDirectedHausdorff(bytesA, bytesB, work);
+  if (!hausdorffRes.ok) return err(kernelErrorToModelingError(hausdorffRes.error));
+  const { ab, ba, sampledAb, sampledBa } = hausdorffRes.value;
   for (const fact of faceFacts) differences.push(fact);
   return ok({
     identical,
@@ -533,10 +478,10 @@ export function diffMeshes(
     area,
     bounds: { a: boxA, b: boxB, frame },
     hausdorff: {
-      ab: ab.distance,
-      ba: ba.distance,
-      max: Math.max(ab.distance, ba.distance),
-      sampled: ab.sampled || ba.sampled,
+      ab,
+      ba,
+      max: Math.max(ab, ba),
+      sampled: sampledAb || sampledBa,
     },
     faces,
     provenance,

@@ -10,8 +10,10 @@ import {
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it, vi } from 'vitest';
 import physics from '../plugin.js';
-import { requireRapierPhysicsWorld3D } from '../rapier-physics-world-3d';
-import { createRapier3DPhysicsWorld } from '../rapier-physics-world-3d.js';
+import {
+  createRapier3DPhysicsWorld,
+  type RapierPhysicsWorld3D,
+} from '../rapier-physics-world-3d.js';
 import { loadRapier3D } from '../wasm-loader.js';
 
 it.each([
@@ -46,7 +48,7 @@ it.each([
     },
   ]);
   try {
-    const instance = requireRapierPhysicsWorld3D(world);
+    const instance = world.getResource(PhysicsWorldResource) as RapierPhysicsWorld3D;
     const entity = world
       .spawn(
         { component: Transform, data: { pos: [0, 10, 0] } },
@@ -184,7 +186,7 @@ it('emits each real Rapier step in a multi-substep host update', async () => {
       },
     },
   ]);
-  const instance = requireRapierPhysicsWorld3D(world);
+  const instance = world.getResource(PhysicsWorldResource) as RapierPhysicsWorld3D;
   const samples: Array<{ fixedStep: number; deltaSeconds: number }> = [];
   const stopObserving = instance.observeNativeStepTiming?.((sample) => samples.push(sample));
   try {

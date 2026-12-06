@@ -431,6 +431,55 @@ A GPU-bound frame is attributed from a capture first; see
   pass isolates the cost, test alternate native recording of the same draws
   with the feature enabled before changing the quality settings.
 
+## Native host, mobile and UI performance
+
+### Native V8 host timeline and render-thread X-Ray
+
+Wrap a native V8 host entrypoint without editing source using [native_v8_probe_entry.mjs](scripts/native_v8_probe_entry.mjs) (optional `--probe-zero-sleep=1` and `--probe-per-frame-stats=1`), then convert its `FRAME_BREAKDOWN_JSON` log with [native_v8_trace.mjs](scripts/native_v8_trace.mjs) (`report <log> --out-dir <dir>` → `timeline.trace.json` + Perfetto v59.1 `timeline.html` + `summary.json`; `compare <a> <b> --out-dir <dir>`; `serve <dir>`). Plot stage or C-ABI distributions via `render_metric_report.mjs --rows-pointer /rustStages --label-pointer /stage --value-pointer /msPerFrame --unit ms`.
+
+- **Occluded swapchain guard**: On remote or headless macOS hosts, windowed runs (`--headless=0`) can receive `CurrentSurfaceTexture::Occluded` (`surfacePresents == 0`), skipping `SURFACE_SWAPCHAIN_HANDLE` passes and silently turning a GPU benchmark into a CPU-only measurement. Verify `surfacePresents > 0` before citing windowed FPS; use async-pipelined `--headless=1` with `--capture=1` pixel checks (`avgLuma`, `nonBlack%`) when physical display presentation is occluded.
+- **Event-loop sleep and QoS isolation**: Always separate `sleepWait` from `activeTick` on the timeline and qualify against a `--probe-zero-sleep=1` control. On macOS, `pthread_cond_timedwait` on sub-2 ms timers coalesces to ~5 ms and triggers Apple Silicon P-core DVFS downclocking unless the main JS thread runs at `QOS_CLASS_USER_INTERACTIVE` with precise sub-2 ms waits.
+- **Five-stage render-thread and Vello UI attribution**: Inspect `syncGpu` / `encode` / `velloUi` / `submit` / `gpuWait` alongside `velloUiRasterCount / completedFrames` before chasing 3D draw counts. If `velloUiRasterCount` stays near 100% on static UI frames (e.g., live `backdrop-filter` forcing full Vello compute rasterization every frame), run a `--ui=1` vs `--ui=0` ablation with `footprint --wide` to isolate `queue.submit()` CPU overhead and Metal `IOAccelerator` region bloat.
+- **Secondary RenderTarget async pipelining**: Route non-readback secondary `RenderTarget` passes through the same FIFO async submission queue as the main pass (and skip static-camera planar reflections) so synchronous `kernelCommitSceneDelta` / `SubmitFrameSync` calls do not drain `inFlight` frames into bimodal frame-time oscillation.
+- **Low-memory GC hook wiring**: Verify both `globalThis.gc` and `globalThis.__forgeaxLowMemoryNotification` resolve to the host GC + OS allocator purge path, and trigger reclamation after bulk CPU-side geometry/texture release rather than waiting for late OS pressure.
+
+### Native heap X-Ray and OS allocator boundaries
+
+Run [native_heap_xray.mjs](scripts/native_heap_xray.mjs) (`--vmmap`, `--footprint`, `--malloc-history`, `--android-meminfo`, `--ios-jetsam`, or macOS `capture --pid`) to partition native memory across 8 conserved ownership buckets (`V8 ExternalBackingStore`, `wgpu/RenderKernel`, `Shader/Naga IR`, `HWRT`, `Canvas2D/ImageDecode`, `Blitz UI/Vello`, `Allocator Reclaimable`, `Unattributed`) and plot via `render_metric_report.mjs --rows-pointer /buckets --label-pointer /label --value-pointer /mib --unit MiB`.
+
+| Platform | Primary counters and capture contract | Allocator boundary |
+| --- | --- | --- |
+| macOS | Unstripped symbols + `MallocStackLogging=lite`; capture `vmmap -summary`, `footprint --wide`, `malloc_history --fullStacks --callTree` | Deduplicate `MALLOC_*` dirty bytes when merging `malloc_history` with `vmmap`/`footprint` |
+| Android | Sum multi-process tree PSS (`dumpsys meminfo` across main, renderer, GPU/WebView); track `EGL/GL mtrack`, `Gfx dev`, `SwapPss` | Never run synchronous `mallopt` purge inside per-frame staging flush; amortize outside hot submission |
+| iOS | Track `phys_footprint` peak and Jetsam headroom (`limit - peak`), never RSS alone | Reclaim transient decode/shader memory before first-frame warm spikes hit Jetsam |
+| Windows | Record `WorkingSet` and `PrivateBytes` separately under steady and peak load | Separate OS standby/reclaimable pages from live private commitment |
+
+### RenderKernel and wgpu native hot path
+
+- **Batch instances**: submit instanced transforms via `OP_SET_INSTANCES` rather than per-instance commands.
+- **Cold vs warm startup**: persist `VkPipelineCache` on disk; attribute Naga translation separately from driver PSO link time.
+- **Lazy HWRT tables**: build CPU ray-tracing index/normal tables only on first ray-tracing demand.
+- **Guarded shader IR eviction**: reclaim idle `ShaderModule`/Naga IR only when `has_compiled_pso` is true and the frame window has elapsed; keep uncompiled off-frustum shaders hot to prevent rebuild spikes.
+- **Bounded submission and swapchain resilience**: cap staging scratch and mipgen budgets; bind `in_flight_submissions` to swapchain present; swapchain `Occluded` or `Timeout` must never drop persistent shadow or mipgen passes.
+
+### Native UI (`ui-blitz`, Vello, Canvas2D) budget
+
+- Skip `paint_scene` on zero-damage animation plateaus; avoid double style/layout resolve when unfocused.
+- Promote high-frequency dynamic HUDs to dedicated canvas layers; preserve exact cross-frame DPR `clear_rect` semantics and share `@font-face` / Canvas2D font bytes by content hash.
+- Cap mobile UI raster DPR at `2x` while preserving `backdrop-filter` visual fidelity.
+
+### Compressed textures and CPU heap release
+
+- Gate texture formats at runtime by device capability and offline with [audit_ktx2_formats.mjs](scripts/audit_ktx2_formats.mjs) (`--target desktop-bc|mobile-astc|mobile-etc2`; non-zero exit on desktop BC `131..146` leaked into mobile bundles or uncompressed fallback bloat; plot via `render_metric_report.mjs --rows-pointer /families --label-pointer /family --value-pointer /estimatedGpuMiB --unit MiB`).
+- Release CPU staging buffers immediately after GPU upload via standard `BufferAttribute.onUploadCallback` / `texture.onUpdate`, and shrink-flush Canvas2D backing on resize.
+- Native hosts must not rely solely on `instanceof HTMLCanvasElement` for canvas/surface detection.
+
+### Representative scenes and cross-renderer A/B protocol
+
+- Qualify changes on representative production scenes with real asset density rather than empty test scenes.
+- Hold bundle, camera path, and sweep trajectory identical across renderer arms to isolate renderer cost.
+- Bind half-resolution post-processing pixel-center sampling changes to per-image visual inspection; reject timing wins that break visual parity.
+
 ## Audit shader and pipeline work
 
 Take separate snapshots after Renderer Ready, the first scene draw, and each
@@ -1144,10 +1193,10 @@ builds varied 5.4-9.3 ms per frame, so read per-function self time, not totals.
 | Local smoke or sparse screen contribution | Existing view/composite footprint | Jitter, upsampling, filter/AA support, borders and temporal history; compare pixels and actual raster work |
 | Scene batching or exact vertex welding | Authoring/publication owner | Count CPU rows, retained geometry, topology candidates and executed draws separately; weld complete attributes while preserving primitive/material/corner order |
 | Shadow preparation/retention | Existing scene, view and physical-resource owners | Caster content at unchanged bounds, light/material changes, per-view frusta, receiver/filter/bias guard bands and new graph/device resources |
-| Repeated GPU test startup | Reuse initialized renderer/device preparation across fresh World and asset owners | Actual native request budgets, lease/target cleanup, separate constrained/publication/cold-temporal hosts, fresh replay falsifiers and unchanged frames/pixels; see [CI workload budgets](../../scripts/ci/README.md#native-fixture-workload-budgets) |
+| Repeated GPU test startup | Reuse initialized renderer/device preparation across fresh World and asset owners | Actual native request budgets, lease/target cleanup, separate constrained/publication/cold-temporal hosts, fresh replay falsifiers and unchanged frames/pixels; see [CI workload budgets](../../scripts/ci/README.md) |
 | Repeated test readback allocation and per-texel assertion calls | Reuse unmapped staging storage at the harness lifetime; aggregate exact predicate failures | Preserve every readback, frame and pixel predicate, copy owned bytes before unmapping, replace storage on extent/device changes, and reject restored allocations or corrupted finite/coverage samples |
 | GPU test replay prefixes | Project existing FrameModel metadata and batch actual selected-work reads | Exact pixel/parameter/depth bytes and provenance, original frame windows, independent falsifier devices and actual native submission budgets |
-| GPU snapshot and reference assertions | Compare complete payloads through the shared byte helper; use explicit identity oracles for references | Preserve all bytes, metadata, provenance and negative controls; qualify the real matcher work guard and full native gate through [CI payload work](../../scripts/ci/README.md#native-payload-and-startup-work) |
+| GPU snapshot and reference assertions | Compare complete payloads through the shared byte helper; use explicit identity oracles for references | Preserve all bytes, metadata, provenance and negative controls; qualify the real matcher work guard and full native gate through [CI payload work](../../scripts/ci/README.md) |
 | Material program wire keys | Encode the complete canonical artifact byte view alongside unchanged JSON metadata | Real enumeration and serializer work gates, differing bytes under identical claims, subviews, metadata collisions and real source/decode/adoption; see [Pack transport](../../packages/pack/README.md#shared-material-program-transport) |
 | Material fixture cooking | Declare storage WebGPU or storage WebGPU with rays only for fixtures with that actual backend contract | Full selected-program byte/selection parity, both eligible ray/Card contexts, distinct producer identities, actual output-context guards and unchanged portable/constrained/fallback owners; normalize numeric views once after publication digests and wire encoding |
 | Gzip capture transport | Use the package-owned native codec in Node and portable codec in browsers/Workers | Preserve complete payload bytes, stored-payload digests, corruption failures and real replay; qualify conditional packaging and the actual Node codec-call budget before complete timing |
@@ -1398,6 +1447,10 @@ admission. Tool output alone does not qualify a delivery gate.
 | [gpu.mjs](scripts/gpu.mjs) | Canonical RHI capture to AI resource/work queries, offline ECharts hierarchy and Cytoscape/ELK usage/pipeline graphs, SVG/PNG; raw live GPU timestamps to Perfetto with overlapping lanes |
 | [cpu.mjs](scripts/cpu.mjs) | One CPU entry: live game-3d capture plus automatic report, exact-browser calibration, and saved profile/directory analysis; HTML, SVG, AI JSON, integrated totals/gap analysis and Perfetto trace |
 | [render_metric_report.mjs](scripts/render_metric_report.mjs) | Explicit JSON Pointer selections from measured data; same-unit bar/line SVG, offline HTML with row filtering/reload/table, source digest and reusable report JSON; null stays unavailable |
+| [native_heap_xray.mjs](scripts/native_heap_xray.mjs) | Native heap & multi-platform memory X-Ray; parses macOS `vmmap`/`footprint`/`malloc_history` (plus optional macOS `capture --pid`), Android multi-process `dumpsys meminfo`, and iOS `phys_footprint`/Jetsam logs into 8 conserved ownership buckets and top stacks |
+| [native_v8_probe_entry.mjs](scripts/native_v8_probe_entry.mjs) | Zero-edit native V8 host probe wrapper; captures per-frame `activeTick`/`sleepWait`/`rAF`/`render`, all `__forgeaxNative` C-ABI calls, and `kernelStatsJson` render-thread sub-phases (`syncGpu`/`encode`/`velloUi`/`submit`/`gpuWait`) with optional `--probe-zero-sleep=1` and `--probe-per-frame-stats=1` |
+| [native_v8_trace.mjs](scripts/native_v8_trace.mjs) | Native V8 host timeline builder & confounder auditor; converts `FRAME_BREAKDOWN_JSON` logs into Perfetto v59.1 `timeline.html` + `timeline.trace.json` + `summary.json` (compatible with `render_metric_report.mjs`), `compare` deltas, and automatic warnings for occluded swapchains, macOS timer coalescing, 100% Vello UI re-raster, sync RT pipeline drains, and `kernelFlush` stalls |
+| [audit_ktx2_formats.mjs](scripts/audit_ktx2_formats.mjs) | Cross-platform packaged KTX2 texture format gate; reads KTX2 header `vkFormat`/`supercompressionScheme`, blocks desktop BC (`131..146`) in mobile bundles and uncompressed fallback bloat, exits non-zero on violations with JSON report |
 | [summarize_gpu_timing.mjs](scripts/summarize_gpu_timing.mjs) | Engine GPU observations; semantic pass costs, completeness, interval union and timestamp envelope |
 | [analyze_gpu_timeline.mjs](scripts/analyze_gpu_timeline.mjs) | Existing GPU observations and same-report completion receipts; semantic interval overlap, measured envelopes and missing source population |
 | [analyze_heap_profile.mjs](scripts/analyze_heap_profile.mjs) | SamplingHeapProfile; conserved direct/ancestor/unresolved byte partitions and source owner distribution |

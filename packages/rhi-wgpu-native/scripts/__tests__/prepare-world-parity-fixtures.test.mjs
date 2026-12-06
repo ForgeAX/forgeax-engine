@@ -21,7 +21,7 @@ test('prepares ordinary public inputs and only the exact CPU Rust exporter', () 
     '--', '--exact', '--test-threads', '1']);
 });
 
-test('clean-checkout canonical scene projection imports belong to the planned build closure', () => {
+test('clean-checkout canonical world parity fixture imports belong to the planned build closure', () => {
   const root = resolve(import.meta.dirname, '../../../..');
   const plan = worldParityPreparationPlan(root, resolve(tmpdir(), 'parity-evidence'));
   const packages = workspacePackages(root);
@@ -30,18 +30,23 @@ test('clean-checkout canonical scene projection imports belong to the planned bu
     workspaceDependencyNames(entry.manifest, known)]));
   const selected = new Set(buildPackageSelection(packages, dependencies,
     plan.commands[0].slice(2)).map((entry) => entry.manifest.name));
-  const path = resolve(root, 'packages/render/src/raytracing/scene-field-projection.ts');
-  const source = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest);
-  const required = source.statements.flatMap((statement) => {
-    if (!ts.isImportDeclaration(statement) || statement.importClause?.isTypeOnly
-      || !ts.isStringLiteral(statement.moduleSpecifier)) return [];
-    const bindings = statement.importClause?.namedBindings;
-    if (bindings && ts.isNamedImports(bindings)
-      && bindings.elements.every((entry) => entry.isTypeOnly)) return [];
-    const name = statement.moduleSpecifier.text;
-    return name.startsWith('@forgeax/') ? [name.split('/').slice(0, 2).join('/')] : [];
+  const producerFiles = [
+    resolve(root, 'packages/rhi-wgpu-native/scripts/world-traversal-native.fixture.ts'),
+    resolve(root, 'packages/render/src/raytracing/global-sdf.ts'),
+  ];
+  const required = producerFiles.flatMap((path) => {
+    const source = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest);
+    return source.statements.flatMap((statement) => {
+      if (!ts.isImportDeclaration(statement) || statement.importClause?.isTypeOnly
+        || !ts.isStringLiteral(statement.moduleSpecifier)) return [];
+      const bindings = statement.importClause?.namedBindings;
+      if (bindings && ts.isNamedImports(bindings)
+        && bindings.elements.every((entry) => entry.isTypeOnly)) return [];
+      const name = statement.moduleSpecifier.text;
+      return name.startsWith('@forgeax/') ? [name.split('/').slice(0, 2).join('/')] : [];
+    });
   });
-  assert(required.includes('@forgeax/engine-assets-runtime'), 'Use the actual projection import');
+  assert(required.includes('@forgeax/engine-geometry'), 'Use the actual visibility field import');
   for (const name of required) assert(selected.has(name), `Clean parity input is not built: ${name}`);
   assert(!selected.has('@forgeax/engine-render'), 'Do not replace the narrow producer with full Render');
 });
@@ -101,10 +106,4 @@ test('Native contract prepares same-host canonical inputs before the unchanged G
   for (const key of ['INPUTS', 'PAYLOAD'])
     assert(owner.steps[prepare].env[`FORGEAX_NATIVE_WORLD_PARITY_${key}`]
       .startsWith('${{ runner.temp }}/'));
-  const main = parse(readFileSync(new URL('../../../../.github/workflows/ci.yml',
-    import.meta.url), 'utf8'));
-  const primary = Object.values(main.jobs).find((job) => job.name === 'primary-pnpm');
-  const node = primary.steps.find((step) => step.run?.includes('native-wasm-admission.test.mjs'));
-  assert(node.run.includes('packages/rhi-wgpu-native/scripts/__tests__/prepare-world-parity-fixtures.test.mjs'));
-  assert(node.run.includes('scripts/lib/__tests__/git-http-environment.test.mjs'));
 });

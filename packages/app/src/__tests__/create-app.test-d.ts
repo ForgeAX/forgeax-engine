@@ -24,7 +24,7 @@ import type { RhiError } from '@forgeax/engine-rhi/errors';
 import { createRenderer, type EngineEnvironmentError } from '@forgeax/engine-runtime';
 import type { Result } from '@forgeax/engine-types';
 import { describe, expectTypeOf, it } from 'vitest';
-import type { AssetRuntimeAssemblyError } from '../assets-runtime-assembly';
+import type { AssetRuntimeAssemblyError } from '../asset-runtime-catalog';
 import { createApp as createBrowserApp } from '../browser';
 import {
   type App,

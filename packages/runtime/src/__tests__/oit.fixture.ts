@@ -17,7 +17,11 @@ import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { MaterialRenderState } from '@forgeax/engine-types';
 import { expect } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { type OitFragment, oitComposite, sortedComposite } from '../../../render/src/oit/weight';
+import {
+  type OitFragment,
+  oitComposite,
+  sortedComposite,
+} from '../../../render/src/__tests__/oit-reference.fixture';
 import { testAssets } from './helpers/runtime-assets';
 
 export const OIT_SIZE = 96;

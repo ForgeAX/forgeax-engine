@@ -22,6 +22,7 @@ export type KernelGraphTextureUsage =
   | 'depth-write'
   | 'depth-read'
   | 'sampled-read'
+  | 'storage-write'
   | 'copy-src'
   | 'copy-dst';
 
@@ -46,7 +47,21 @@ export interface KernelGraphTextureDesc {
   readonly sampleCount?: 1 | 4;
   readonly mipLevelCount?: number;
   readonly arrayLayerCount?: number;
+  /** Texture dimensionality (`'3d'` uses `depth ?? arrayLayerCount` as depth slices). */
+  readonly dimension?: '2d' | '3d';
+  /** Explicit depth slice count when `dimension === '3d'`. */
+  readonly depth?: number;
   readonly colorDomain?: number;
+}
+
+export interface KernelGraphImportedTextureDesc {
+  readonly format: GPUTextureFormat;
+  readonly width?: number | undefined;
+  readonly height?: number | undefined;
+  readonly depth?: number | undefined;
+  readonly dimension?: '2d' | '3d' | undefined;
+  readonly arrayLayerCount?: number | undefined;
+  readonly mipLevelCount?: number | undefined;
 }
 
 export interface KernelGraphTextureHandle {
@@ -90,6 +105,7 @@ export type KernelGraphClearColor<Frame> =
 export interface KernelGraphColorAttachment<Frame> {
   readonly target: KernelGraphTextureRef;
   readonly resolveTarget?: KernelGraphTextureRef;
+  readonly mipLevel?: number | ((frame: Frame) => number);
   readonly arrayLayer?: number | ((frame: Frame) => number);
   readonly loadOp: KernelGraphLoadOp<Frame>;
   readonly storeOp?: KernelGraphColorStoreOp;
@@ -102,6 +118,10 @@ export interface KernelGraphDepthAttachment<Frame> {
   readonly storeOp?: 'store' | 'discard';
   readonly readOnly?: boolean;
   readonly clearDepth?: number;
+  readonly stencilLoadOp?: KernelGraphLoadOp<Frame>;
+  readonly stencilStoreOp?: 'store' | 'discard';
+  readonly stencilReadOnly?: boolean;
+  readonly clearStencil?: number;
 }
 
 export interface KernelGraphFrameResources {
@@ -111,6 +131,12 @@ export interface KernelGraphFrameResources {
   beginBindingSet(): BindingSetBuilder;
   /** Binds a graph texture or subresource view (honoring mip/layer/aspect) into `builder`. */
   bindTexture(builder: BindingSetBuilder, slot: number, ref: KernelGraphTextureRef): void;
+  /** Binds the engine-owned scene TLAS (`acceleration_structure`) into `builder`. */
+  bindSceneTlas(builder: BindingSetBuilder, slot: number): void;
+  /** Binds the engine-owned `SceneRtInstance` storage buffer into `builder`. */
+  bindSceneRtInstances(builder: BindingSetBuilder, slot: number): void;
+  /** Binds the engine-owned packed triangle face-normal storage buffer into `builder`. */
+  bindSceneRtTriangles(builder: BindingSetBuilder, slot: number): void;
 }
 
 /** Declarative raster pass encoder lowering directly into `FrameRecorder` (zero JS heap allocs). */
@@ -162,6 +188,7 @@ export interface KernelGraphRasterEncoder {
     maxDepth?: number,
   ): void;
   setScissor(x: number, y: number, width: number, height: number): void;
+  setStencilReference(reference: number): void;
 }
 
 /** Declarative compute pass encoder lowering directly into `FrameRecorder`. */
@@ -201,6 +228,8 @@ export interface KernelGraphRasterPassDesc<Frame> {
 
 export interface KernelGraphComputePassDesc<Frame> {
   readonly textureReads?: readonly KernelGraphTextureRef[];
+  /** Storage textures written via `textureStore` in this compute pass (`STORAGE_BINDING`). */
+  readonly textureWrites?: readonly KernelGraphTextureRef[];
   readonly bufferReads?: readonly KernelGraphBufferHandle[];
   readonly bufferWrites?: readonly KernelGraphBufferHandle[];
   readonly when?: (frame: Frame) => boolean;
@@ -215,10 +244,17 @@ export interface KernelGraphComputePassDesc<Frame> {
 export interface KernelGraphCopyTexturePassDesc<Frame> {
   readonly source: KernelGraphTextureRef;
   readonly destination: KernelGraphTextureRef;
-  readonly width?: number;
-  readonly height?: number;
+  readonly width?: number | ((frame: Frame) => number);
+  readonly height?: number | ((frame: Frame) => number);
   readonly depth?: number;
   readonly when?: (frame: Frame) => boolean;
+}
+
+/** Rasterizes native UI against the specified color before it is composited. */
+export interface KernelGraphNativeUiPassDesc {
+  readonly backdrop: KernelGraphTextureHandle;
+  /** Imported, persistent dynamic texture used by the native UI document. */
+  readonly output: KernelGraphTextureHandle;
 }
 
 export interface KernelGraphCopyBufferPassDesc<Frame> {
@@ -233,6 +269,8 @@ export interface KernelGraphCopyBufferPassDesc<Frame> {
 export interface KernelGraphReadbackPassDesc<Frame> {
   readonly source: KernelGraphTextureRef;
   readonly ticketId: number | ((frame: Frame) => number);
+  readonly mipLevel?: number | ((frame: Frame) => number);
+  readonly arrayLayer?: number | ((frame: Frame) => number);
   readonly when?: (frame: Frame) => boolean;
 }
 
@@ -240,6 +278,7 @@ export type KernelGraphPassKind =
   | 'raster'
   | 'compute'
   | 'copy-texture'
+  | 'native-ui'
   | 'copy-buffer'
   | 'mipgen'
   | 'readback';
@@ -262,6 +301,7 @@ export interface KernelGraphResourceInfo {
   readonly sampleCount: 1 | 4;
   readonly mipLevelCount: number;
   readonly arrayLayerCount: number;
+  readonly dimension?: '2d' | '3d';
   readonly derivedUsage: number;
   readonly firstPass: number;
   readonly lastPass: number;
@@ -314,6 +354,8 @@ export interface KernelPipelineTargets {
   /** Active color texture in the ping-pong chain (defaults to `sceneColor`). */
   readonly currentColor?: KernelGraphTextureHandle;
   readonly outputTarget: KernelGraphTextureHandle;
+  /** Render-domain resolution scale relative to `outputTarget` (e.g. `0.5..1.0` for TSR). */
+  readonly sceneScale?: number;
   readonly extras?: Readonly<Record<string, KernelGraphTextureHandle>>;
   /** Advance the active color texture so subsequent features and output passes read `next`. */
   setCurrentColor?(next: KernelGraphTextureHandle): void;
@@ -329,6 +371,7 @@ export interface MutableKernelPipelineTargets extends KernelPipelineTargets {
   ldrColor?: KernelGraphTextureHandle;
   currentColor: KernelGraphTextureHandle;
   outputTarget: KernelGraphTextureHandle;
+  readonly sceneScale?: number;
   readonly extras: Record<string, KernelGraphTextureHandle>;
   setCurrentColor(next: KernelGraphTextureHandle): void;
   setExtra(name: string, handle: KernelGraphTextureHandle): void;
@@ -363,7 +406,7 @@ export interface KernelRenderGraphBuilderLike<Frame> {
   ): Result<KernelGraphTextureHandle, KernelError>;
   importTexture(
     name: string,
-    desc: { readonly format: GPUTextureFormat; readonly width?: number; readonly height?: number },
+    desc: KernelGraphImportedTextureDesc,
     resolve: (frame: Frame) => TextureOrTempId,
   ): Result<KernelGraphTextureHandle, KernelError>;
   importSurface(
@@ -385,6 +428,7 @@ export interface KernelRenderGraphBuilderLike<Frame> {
     name: string,
     desc: KernelGraphCopyTexturePassDesc<Frame>,
   ): Result<void, KernelError>;
+  addNativeUiPass(name: string, desc: KernelGraphNativeUiPassDesc): Result<void, KernelError>;
   addCopyBufferPass(
     name: string,
     desc: KernelGraphCopyBufferPassDesc<Frame>,

@@ -1,0 +1,781 @@
+:host {
+  display: block;
+  position: relative;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  color: #eaf1fb;
+  font: 500 12px/1.38 ui-sans-serif, system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+
+/* ============================================================================
+ * 左侧：场景状态与 GPU 渲染耗时卡片（参考 vc-ue5 图 2，暗夜水庭深蓝琥珀金风格）
+ * ========================================================================== */
+.telemetry-panel {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  width: 264px;
+  max-height: calc(100vh - 28px);
+  overflow-y: auto;
+  padding: 13px 14px;
+  border-radius: 10px;
+  background: rgb(8 14 26 / 88%);
+  border: 1px solid rgb(178 208 245 / 22%);
+  box-shadow: 0 10px 28px rgb(0 0 0 / 46%);
+  pointer-events: auto;
+  box-sizing: border-box;
+}
+
+.telemetry-eyebrow {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #f3b562;
+  letter-spacing: 0.02em;
+}
+
+.title-dot {
+  flex: none;
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: #f3b562;
+  box-shadow: 0 0 8px rgb(243 181 98 / 85%);
+}
+
+.telemetry-badge {
+  margin-left: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  color: #9bb7d8;
+}
+
+.telemetry-title {
+  margin: 6px 0 3px;
+  font-size: 16px;
+  font-weight: 700;
+  color: #f5f9ff;
+  letter-spacing: 0.02em;
+}
+
+.telemetry-subtitle {
+  font-size: 11px;
+  color: #a6bdd8;
+}
+
+.telemetry-atlas-line {
+  margin: 5px 0 9px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: rgb(18 28 48 / 78%);
+  border: 1px solid rgb(121 184 255 / 20%);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  color: #8cc2ff;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.metric-list,
+.metric-list dd {
+  margin: 0;
+}
+
+.metric-list div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 0;
+  border-top: 1px solid rgb(178 208 245 / 14%);
+  font-size: 11.5px;
+}
+
+.metric-list dt {
+  flex-shrink: 0;
+  color: #9cb4d1;
+}
+
+.metric-list dd {
+  text-align: right;
+  color: #f1f6fd;
+  font-weight: 600;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.metric-list dd[data-status='unavailable'],
+.metric-list dd[data-status='failed'] {
+  color: #f6c982;
+}
+
+.metric-list dd[data-status='warming-up'],
+.metric-list dd[data-status='no-data'] {
+  color: #8fa6c2;
+}
+
+.timing-details {
+  margin-top: 6px;
+  border-top: 1px solid rgb(178 208 245 / 18%);
+}
+
+.timing-details > summary {
+  cursor: pointer;
+  padding: 7px 0 5px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #dbe8f8;
+  list-style: disclosure-closed;
+  list-style-position: inside;
+}
+
+.timing-details[open] > summary {
+  list-style: disclosure-open;
+  list-style-position: inside;
+}
+
+.timing-details > summary:focus-visible {
+  outline: 1px solid #f3b562;
+}
+
+.pass-details {
+  margin-top: 6px;
+  border-top: 1px solid rgb(178 208 245 / 14%);
+}
+
+.pass-details[hidden] {
+  display: none;
+}
+
+.pass-details > summary {
+  cursor: pointer;
+  padding: 6px 0 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #cfe0f5;
+  list-style: disclosure-closed;
+  list-style-position: inside;
+}
+
+.pass-details[open] > summary {
+  list-style: disclosure-open;
+  list-style-position: inside;
+}
+
+.pass-list {
+  margin: 2px 0 0;
+  padding: 0 4px 0 22px;
+  max-height: 156px;
+  overflow-y: auto;
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: #c7daf0;
+}
+
+.pass-list li {
+  padding: 2.5px 0;
+  border-bottom: 1px dashed rgb(178 208 245 / 10%);
+}
+
+.pass-list li.pass-lf {
+  color: #f6c982;
+  font-weight: 600;
+}
+
+.pass-list li.pass-lf-consumer {
+  color: #8cc2ff;
+  font-weight: 600;
+}
+
+/* ============================================================================
+ * 右上角：200x200 GPU 光函数图集画中画对齐框（可点击定位对应纹理抽屉）
+ * ========================================================================== */
+.atlas-pip-overlay {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  width: 200px;
+  pointer-events: none;
+}
+
+.atlas-pip-overlay[hidden] {
+  display: none;
+}
+
+.atlas-pip-grid {
+  width: 200px;
+  height: 200px;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  grid-template-rows: repeat(4, 1fr);
+  border: 1px solid rgb(243 181 98 / 65%);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 48%);
+  box-sizing: border-box;
+}
+
+.atlas-cell {
+  position: relative;
+  border: 1px solid rgb(255 255 255 / 14%);
+  background: transparent;
+  padding: 2px;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: flex-start;
+  text-align: left;
+  overflow: hidden;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+
+.atlas-cell.occupied {
+  border-color: rgb(121 184 255 / 45%);
+}
+
+.atlas-cell.clickable {
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.atlas-cell.clickable:hover {
+  border-color: #f3b562;
+  background: rgb(243 181 98 / 18%);
+}
+
+.slot-idx {
+  font: 700 8.5px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: rgb(255 255 255 / 90%);
+  text-shadow: 0 1px 2px rgb(0 0 0 / 95%);
+}
+
+.slot-tag {
+  font: 600 8px/1.05 ui-sans-serif, system-ui, 'PingFang SC', sans-serif;
+  color: #ffe6b8;
+  text-shadow: 0 1px 3px rgb(0 0 0 / 98%);
+  white-space: nowrap;
+  overflow: hidden;
+  max-width: 100%;
+}
+
+.atlas-pip-telemetry {
+  margin-top: 4px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: rgb(8 14 26 / 90%);
+  border: 1px solid rgb(178 208 245 / 22%);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-weight: 600;
+  font-size: 9px;
+  line-height: 1.2;
+  color: #cfe3fb;
+}
+
+.atlas-pip-telemetry.warn {
+  border-color: rgb(255 130 92 / 75%);
+  color: #ffb08a;
+}
+
+/* ============================================================================
+ * 右侧：参考图 3 下拉式划分控制面板（宽 272px，暗夜水庭深蓝琥珀金风格）
+ * ========================================================================== */
+.control-dock {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  width: 272px;
+  max-height: calc(100vh - 28px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 12px 10px;
+  border-radius: 12px;
+  background: rgb(8 14 26 / 90%);
+  border: 1px solid rgb(178 208 245 / 22%);
+  box-shadow: 0 10px 30px rgb(0 0 0 / 48%);
+  pointer-events: auto;
+  box-sizing: border-box;
+}
+
+.control-dock.pip-open {
+  top: 252px;
+  max-height: calc(100vh - 266px);
+}
+
+.dock-top-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 9px;
+}
+
+.dock-top-header h2 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: #f5f9ff;
+  letter-spacing: 0.02em;
+}
+
+.dock-top-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgb(243 181 98 / 16%);
+  border: 1px solid rgb(243 181 98 / 40%);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  color: #f6c982;
+}
+
+.pinned-toggles {
+  margin-bottom: 8px;
+}
+
+.group-section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 10px 0 4px;
+  padding: 6px 2px 2px;
+  border-top: 1px solid rgb(178 208 245 / 22%);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #8ba8ca;
+  letter-spacing: 0.03em;
+}
+
+.group-count-meta {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  font-weight: 600;
+  color: #f3b562;
+}
+
+/* 图 3 风格的扁平下拉分组 */
+.dock-section {
+  border-top: 1px solid rgb(178 208 245 / 15%);
+  margin: 0;
+}
+
+.dock-section.flash-highlight {
+  background: rgb(243 181 98 / 12%);
+  border-radius: 6px;
+}
+
+.dock-section > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 2px;
+  cursor: pointer;
+  color: #e4eefb;
+  font-size: 12px;
+  font-weight: 600;
+  list-style: none;
+}
+
+.dock-section > summary::before {
+  content: '▸';
+  flex: none;
+  width: 11px;
+  font-size: 10px;
+  color: #8ba5c4;
+}
+
+.dock-section[open] > summary::before {
+  content: '▾';
+  color: #f3b562;
+}
+
+.dock-section > summary:hover {
+  color: #ffffff;
+}
+
+.dock-section > summary:focus-visible {
+  outline: 1px solid #f3b562;
+  border-radius: 4px;
+}
+
+.summary-title {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.summary-meta {
+  flex: none;
+  font-size: 10px;
+  font-weight: 500;
+  color: #7d98b8;
+}
+
+.status-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: rgb(142 165 194 / 35%);
+}
+
+.status-dot.on {
+  background: #f3b562;
+  box-shadow: 0 0 6px rgb(243 181 98 / 75%);
+}
+
+.slot-badge {
+  flex: none;
+  padding: 1.5px 5px;
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 9.5px;
+  font-weight: 700;
+  background: rgb(42 68 106 / 70%);
+  border: 1px solid rgb(121 184 255 / 32%);
+  color: #b7d7fb;
+}
+
+.slot-badge.off {
+  background: rgb(30 39 56 / 60%);
+  border-color: rgb(142 165 194 / 20%);
+  color: #798ea8;
+}
+
+.slot-badge.evicted {
+  background: rgb(96 34 26 / 80%);
+  border-color: rgb(255 130 92 / 60%);
+  color: #ffb08a;
+}
+
+.section-body {
+  display: grid;
+  gap: 7px;
+  padding: 2px 2px 10px;
+}
+
+/* 相机按钮 */
+.camera-list {
+  display: grid;
+  gap: 4px;
+}
+
+.cam-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 7px;
+  border-radius: 7px;
+  border: 1px solid rgb(178 208 245 / 14%);
+  background: rgb(18 28 46 / 72%);
+  color: #d6e4f5;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+
+.cam-btn:hover {
+  background: rgb(31 47 74 / 86%);
+  border-color: rgb(178 208 245 / 34%);
+  color: #ffffff;
+}
+
+.cam-btn.active {
+  background: rgb(45 72 110 / 90%);
+  border-color: rgb(243 181 98 / 78%);
+  color: #ffffff;
+}
+
+.cam-key {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  background: rgb(255 255 255 / 10%);
+  color: #b7cde6;
+}
+
+.cam-btn.active .cam-key {
+  background: #f3b562;
+  color: #101827;
+}
+
+.cam-copy {
+  display: grid;
+  min-width: 0;
+}
+
+.cam-zh {
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.cam-sub {
+  font-size: 9.5px;
+  color: #8aa4c2;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.cam-btn.active .cam-sub {
+  color: #d4e3f6;
+}
+
+/* 通用开关、分段按钮、滑杆 */
+.toggle-group {
+  display: grid;
+  gap: 5px;
+}
+
+.toggle-row-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.toggle-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  padding: 5.5px 8px;
+  border-radius: 7px;
+  border: 1px solid rgb(178 208 245 / 16%);
+  background: rgb(18 28 46 / 74%);
+  color: #d6e4f5;
+  font-family: inherit;
+  font-weight: 600;
+  font-size: 11px;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.toggle-btn:hover {
+  background: rgb(31 47 74 / 86%);
+  border-color: rgb(178 208 245 / 34%);
+}
+
+.toggle-pill {
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 700;
+  background: rgb(142 165 194 / 22%);
+  color: #a8bed8;
+}
+
+.toggle-btn.active .toggle-pill {
+  background: rgb(243 181 98 / 24%);
+  color: #f6c982;
+}
+
+.stress-btn.active {
+  border-color: rgb(255 126 88 / 72%);
+  background: rgb(88 30 24 / 76%);
+}
+
+.stress-btn.active .toggle-pill {
+  background: rgb(255 126 88 / 30%);
+  color: #ffab8c;
+}
+
+/* 纹理抽屉顶部动作栏：灯光开关 + 光函数开关 + 定位视角 */
+.drawer-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 5px;
+}
+
+.mini-toggle,
+.focus-btn {
+  padding: 4.5px 7px;
+  border-radius: 6px;
+  border: 1px solid rgb(178 208 245 / 16%);
+  background: rgb(18 28 46 / 76%);
+  color: #a9bfd8;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.mini-toggle:hover,
+.focus-btn:hover {
+  background: rgb(31 47 74 / 88%);
+  border-color: rgb(178 208 245 / 36%);
+  color: #ffffff;
+}
+
+.mini-toggle.active {
+  background: rgb(243 181 98 / 20%);
+  border-color: rgb(243 181 98 / 65%);
+  color: #f8d497;
+}
+
+.focus-btn {
+  color: #93c5fd;
+  border-color: rgb(121 184 255 / 28%);
+}
+
+.control-block {
+  display: grid;
+  gap: 4px;
+}
+
+.control-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.control-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #9fb8d6;
+}
+
+.seg-group {
+  display: grid;
+  gap: 3px;
+}
+
+.seg-2 {
+  grid-template-columns: repeat(2, 1fr);
+}
+
+.seg-3 {
+  grid-template-columns: repeat(3, 1fr);
+}
+
+.seg-4 {
+  grid-template-columns: repeat(4, 1fr);
+}
+
+.seg-group.mini {
+  width: 126px;
+}
+
+.seg-btn {
+  padding: 4px 5px;
+  border-radius: 6px;
+  border: 1px solid rgb(178 208 245 / 15%);
+  background: rgb(18 28 46 / 72%);
+  color: #b7cde6;
+  font-family: inherit;
+  font-weight: 600;
+  font-size: 10px;
+  line-height: 1.15;
+  cursor: pointer;
+}
+
+.seg-btn:hover {
+  background: rgb(31 47 74 / 88%);
+  color: #ffffff;
+}
+
+.seg-btn.active {
+  background: #f3b562;
+  border-color: #f3b562;
+  color: #101827;
+}
+
+.slider-row {
+  display: grid;
+  grid-template-columns: 56px 1fr 42px;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  color: #b8cde6;
+}
+
+.slider-row input[type='range'] {
+  width: 100%;
+  margin: 0;
+  accent-color: #f3b562;
+  cursor: pointer;
+}
+
+.slider-val {
+  text-align: right;
+  font: 600 10.5px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #f4f8ff;
+}
+
+.check-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+}
+
+.check-pill {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px 5px;
+  border-radius: 6px;
+  border: 1px solid rgb(178 208 245 / 18%);
+  background: rgb(18 28 46 / 74%);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #d6e4f5;
+  cursor: pointer;
+}
+
+.check-pill input {
+  margin: 0;
+  accent-color: #f3b562;
+  cursor: pointer;
+}
+
+.drawer-note {
+  font-size: 10px;
+  color: #8ba5c4;
+  line-height: 1.35;
+}
+
+.nav-hint {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid rgb(178 208 245 / 14%);
+  font-size: 9.5px;
+  color: #7c95b4;
+  text-align: center;
+}
+
+@media (max-width: 720px) {
+  .telemetry-panel {
+    width: 184px;
+    top: 8px;
+    left: 8px;
+    padding: 9px 10px;
+  }
+  .control-dock {
+    width: min(256px, calc(100% - 208px));
+    top: 8px;
+    right: 8px;
+    padding: 9px;
+  }
+}

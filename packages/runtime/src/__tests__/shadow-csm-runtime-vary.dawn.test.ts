@@ -22,9 +22,7 @@ import { Camera, DirectionalLight } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
-import { projectDirectionalShadowInspection } from '../../../render/src/assembly/directional-shadow-inspection';
-import { resolveDirectionalShadowBackendAdmission } from '../../../render/src/render-pipeline';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { drawPublished } from './draw-published';
 
 const ENGINE_MANIFEST = await (async () => {
@@ -35,51 +33,6 @@ const ENGINE_MANIFEST_URL = shaderManifestUrl(ENGINE_MANIFEST);
 
 // biome-ignore lint/suspicious/noExplicitAny: dawn-node detection guard
 const dawnReady = typeof navigator !== 'undefined' && (navigator as any).gpu !== undefined;
-
-describe('M3 RhiNull structural admission', () => {
-  it('requires the structural-only RhiNull projection and explicit no-pixel claim', async () => {
-    const module = (await import('../../../render/src/render-pipeline')) as Record<string, unknown>;
-    const resolver = module.resolveDirectionalShadowBackendAdmission;
-    expect(typeof resolver).toBe('function');
-    const result = (
-      resolver as (input: {
-        backendKind: 'null';
-        requested: 'pcssMedium' | 'pcssHigh';
-        candidate: 'accepted' | 'failed';
-      }) => { effective: string; fallbackReason?: string; pixelEvidence: string }
-    )({ backendKind: 'null', requested: 'pcssMedium', candidate: 'accepted' });
-    expect(result).toMatchObject({
-      effective: 'rhi-null-structural',
-      fallbackReason: 'rhi-null-structural',
-      pixelEvidence: 'not-available',
-    });
-  });
-
-  it('keeps RhiNull recovery structural and generation-scoped', () => {
-    const inspection = projectDirectionalShadowInspection({
-      admission: resolveDirectionalShadowBackendAdmission({
-        backendKind: 'null',
-        requested: 'pcssMedium',
-        candidate: 'accepted',
-      }),
-      cascadeCount: 4,
-      mapSize: 1024,
-      shadowMapBytes: 16_777_216,
-      writerPasses: 4,
-      blockerTaps: 0,
-      filterTapUpperBound: 0,
-      seamTapUpperBound: 0,
-      deviceGeneration: 4,
-      graphGeneration: 9,
-    });
-    expect(inspection).toMatchObject({
-      effective: 'rhi-null-structural',
-      pixelEvidence: 'not-available',
-      deviceGeneration: 4,
-      graphGeneration: 9,
-    });
-  });
-});
 
 const WIDTH = testQuality.viewport.width;
 const HEIGHT = testQuality.viewport.height;
@@ -164,10 +117,9 @@ function buildScene(initialCascadeCount: number, initialMapSize: number): SceneE
 }
 
 async function createRenderer() {
-  const host = await constructRuntimeRendererHost(
+  const host = await createKernelCompatRenderer(
     createMockCanvas() as unknown as HTMLCanvasElement,
-    {},
-    { shaderManifestUrl: ENGINE_MANIFEST_URL },
+    { outputFormat: 'rgba8unorm', bundler: { shaderManifestUrl: ENGINE_MANIFEST_URL } },
   );
   if (!host.ok) throw host.error;
   const { renderer } = host.value;
@@ -225,7 +177,7 @@ describe('CSM runtime cascade + mapSize variation (M5/w26)', () => {
       expect(result?.writerPasses).toBe(count);
       expect(result?.cascadeCount).toBe(count);
       expect(result?.mapSize).toBe(size);
-      expect(result?.shadowMapBytes).toBe(size * size * Math.max(2, count) * 4);
+      expect(result?.shadowMapBytes).toBe(size * size * count * 4);
       generation ??= result?.graphGeneration;
       expect(result?.graphGeneration).toBe(generation);
     }

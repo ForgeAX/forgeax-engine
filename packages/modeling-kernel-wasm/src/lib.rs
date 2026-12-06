@@ -3,10 +3,12 @@
 //! All data transfers happen directly via raw pointers into WASM linear memory
 //! (`exports.memory.buffer`) without serde or JS wrapper allocations.
 
+use self::ffi::{input_slice, output_slice};
 use std::borrow::Cow;
 use std::cell::UnsafeCell;
 use std::ops::{Deref, DerefMut};
 
+mod ffi;
 mod ops_ext;
 pub use ops_ext::*;
 mod ops_ext_jobs;
@@ -15,43 +17,69 @@ mod mesh_ops;
 pub use mesh_ops::*;
 mod uv_jobs;
 pub use uv_jobs::*;
+#[cfg(feature = "bake")]
 mod bake_jobs;
+#[cfg(feature = "bake")]
 pub use bake_jobs::*;
 mod query_export;
 pub use query_export::*;
+#[cfg(feature = "quad")]
 mod quad;
+#[cfg(feature = "quad")]
 pub use quad::*;
 mod compute_jobs;
 pub use compute_jobs::*;
 mod analysis;
 pub use analysis::*;
-mod nurbs;
-pub use nurbs::*;
+#[cfg(feature = "brep")]
 mod brep;
+#[cfg(feature = "brep")]
 pub use brep::*;
+#[cfg(feature = "brep")]
 mod brep_query;
+#[cfg(feature = "brep")]
 pub use brep_query::*;
+#[cfg(feature = "brep")]
 mod brep_ops;
+#[cfg(feature = "brep")]
 pub use brep_ops::*;
+#[cfg(all(feature = "brep", feature = "quad"))]
 mod brep_quad;
+#[cfg(all(feature = "brep", feature = "quad"))]
 pub use brep_quad::*;
-mod freeform_eval;
-pub use freeform_eval::*;
 mod mesh_intersect;
 pub use mesh_intersect::*;
+#[cfg(feature = "freeform")]
 mod freeform_tess;
+#[cfg(feature = "freeform")]
 pub use freeform_tess::*;
-mod freeform_blend;
-pub use freeform_blend::*;
+mod texture_ops;
+pub use texture_ops::*;
+mod sweep_drawing_ops;
+pub use sweep_drawing_ops::*;
+mod boolean_full_ops;
+pub use boolean_full_ops::*;
+mod interference_motion_ops;
+pub use interference_motion_ops::*;
+mod drawing_bvh_ops;
+pub use drawing_bvh_ops::*;
+mod uv_trim_ops;
+pub use uv_trim_ops::*;
 
+use forgeax_modeling_kernel_protocol::{
+    dispatch as dispatch_protocol, ProtocolRuntime,
+};
 use forgeax_modeling_kernel::arena::{Arena, Handle};
+#[cfg(feature = "bake")]
 use forgeax_modeling_kernel::bake::correspond::BakeCorrespondenceData;
+#[cfg(feature = "bake")]
 use forgeax_modeling_kernel::bake::mesh_maps::{bake_mesh_maps_for_slots, BakeOptions};
 use forgeax_modeling_kernel::error::{KernelError, KernelErrorCode};
 use forgeax_modeling_kernel::geometry::{
     decode_tangent_frame32, encode_tangent_frame32, AttributeFormat, AttributeKind, BuiltMesh,
     IndexOutput, MeshBuilderState, OutputMode, PrimitiveTopology, SubmeshInput,
 };
+#[cfg(feature = "bake")]
 use forgeax_modeling_kernel::mesh::bvh::{build_gpu_bake_bvh_groups, GpuBakeBvhPack};
 use forgeax_modeling_kernel::mesh::{CornerChannelKind, EditMesh};
 use forgeax_modeling_kernel::ops::assembly::{
@@ -83,14 +111,17 @@ struct KernelRuntime {
     meshes: Arena<EditMesh>,
     images: Arena<ImageBuffer>,
     surfaces: Arena<PbrSurfaceStack>,
+    #[cfg(feature = "bake")]
     correspondences: Arena<BakeCorrespondenceData>,
     scratch: Vec<u8>,
     last_error_code: u16,
     last_error_field: Vec<u8>,
     last_error_reason: Vec<u8>,
+    #[cfg(feature = "bake")]
     last_bake_bvh: Option<GpuBakeBvhPack>,
     last_blob: Vec<u8>,
     last_i32s: Vec<i32>,
+    protocol: ProtocolRuntime,
 }
 
 // Convert fallible operations to the C ABI once. Each operation retains its own
@@ -126,6 +157,17 @@ fn kernel_status(operation: impl FnOnce(&mut KernelRuntime) -> Result<i32, Kerne
                 -1
             }
         }
+    })
+}
+
+/// Publish a successful ABI packet or domain diagnostic; transport errors use the error channel.
+#[cfg(feature = "brep")]
+fn publish_blob(result: Result<(i32, Vec<u8>), KernelError>) -> i32 {
+    kernel_status(|runtime| {
+        runtime.clear_error();
+        let (status, bytes) = result?;
+        runtime.last_blob = bytes;
+        Ok(status)
     })
 }
 
@@ -179,7 +221,7 @@ impl KernelRuntime {
         ptr: u32,
         count: u32,
     ) -> Result<(&mut EditMesh, Cow<'_, [i32]>), KernelError> {
-        let source = unsafe { read_i32_slice(ptr, count) };
+        let source = unsafe { input_slice::<i32>(ptr, count as usize) };
         let scratch = self.scratch.as_ptr_range();
         let span = source.as_ptr_range();
         // The returned mesh cannot resize the runtime scratch. Other ABI callers can pass the
@@ -206,14 +248,17 @@ impl KernelRuntime {
             meshes: Arena::new(),
             images: Arena::new(),
             surfaces: Arena::new(),
+            #[cfg(feature = "bake")]
             correspondences: Arena::new(),
             scratch: vec![0u8; 4096],
             last_error_code: 0,
             last_error_field: Vec::new(),
             last_error_reason: Vec::new(),
+            #[cfg(feature = "bake")]
             last_bake_bvh: None,
             last_blob: Vec::new(),
             last_i32s: Vec::new(),
+            protocol: ProtocolRuntime::new(),
         }
     }
 
@@ -350,7 +395,7 @@ pub extern "C" fn mk_builder_create(
         let mut rt = rt.borrow_mut();
         rt.clear_error();
         let bytes = unsafe {
-            std::slice::from_raw_parts(layout_ptr as *const u8, (pair_count as usize) * 2)
+            input_slice::<u8>(layout_ptr, (pair_count as usize) * 2)
         };
         let mut declared = Vec::with_capacity(pair_count as usize);
         for i in 0..(pair_count as usize) {
@@ -405,7 +450,7 @@ pub extern "C" fn mk_builder_alloc_verts(handle: u64, count: u32, out_ptrs_ptr: 
             }
         };
         let out_ptrs = unsafe {
-            std::slice::from_raw_parts_mut(out_ptrs_ptr as *mut u32, builder.channels.len())
+            output_slice::<u32>(out_ptrs_ptr, builder.channels.len())
         };
         for (i, ch) in builder.channels.iter_mut().enumerate() {
             let byte_offset = (base as usize) * ch.format.byte_len();
@@ -598,7 +643,7 @@ pub extern "C" fn mk_encode_tangent_frame32(
 #[no_mangle]
 pub extern "C" fn mk_decode_tangent_frame32(word: u32, out_f32_ptr: u32) {
     let vals = decode_tangent_frame32(word);
-    let out = unsafe { std::slice::from_raw_parts_mut(out_f32_ptr as *mut f32, 7) };
+    let out = unsafe { output_slice::<f32>(out_f32_ptr, 7) };
     out.copy_from_slice(&vals);
 }
 
@@ -701,7 +746,7 @@ fn write_built_meta(built: &BuiltMesh, out_meta_ptr: u32) {
         IndexOutput::U16(v) => (1u32, v.as_ptr() as u32, v.len() as u32),
         IndexOutput::U32(v) => (2u32, v.as_ptr() as u32, v.len() as u32),
     };
-    let out = unsafe { std::slice::from_raw_parts_mut(out_meta_ptr as *mut u32, 16) };
+    let out = unsafe { output_slice::<u32>(out_meta_ptr, 16) };
     out[0] = built.vertex_count;
     out[1] = built.layout.array_stride as u32;
     out[2] = built.layout.mask;
@@ -718,18 +763,10 @@ fn write_built_meta(built: &BuiltMesh, out_meta_ptr: u32) {
 }
 
 unsafe fn read_utf8(ptr: u32, len: u32) -> Result<String, KernelError> {
-    let slice = std::slice::from_raw_parts(ptr as *const u8, len as usize);
+    let slice = input_slice::<u8>(ptr, len as usize);
     std::str::from_utf8(slice)
         .map(|s| s.to_string())
         .map_err(|_| KernelError::invalid_value("string", "invalid UTF-8"))
-}
-
-unsafe fn read_i32_slice<'a>(ptr: u32, count: u32) -> &'a [i32] {
-    if count == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(ptr as *const i32, count as usize)
-    }
 }
 
 #[no_mangle]
@@ -786,7 +823,7 @@ pub extern "C" fn mk_mesh_assign(dst_handle: u64, src_handle: u64) -> i32 {
 pub extern "C" fn mk_mesh_counts(handle: u64, out_u32_ptr: u32) -> i32 {
     kernel_status(|rt| {
         let mesh = rt.mesh(handle)?;
-        let out = unsafe { std::slice::from_raw_parts_mut(out_u32_ptr as *mut u32, 8) };
+        let out = unsafe { output_slice::<u32>(out_u32_ptr, 8) };
         out[0] = mesh.vertex_count() as u32;
         out[1] = mesh.face_count() as u32;
         out[2] = mesh.edge_count() as u32;
@@ -807,7 +844,7 @@ pub extern "C" fn mk_mesh_counts(handle: u64, out_u32_ptr: u32) -> i32 {
 pub extern "C" fn mk_mesh_soa_ptrs(handle: u64, out_u32_ptr: u32) -> i32 {
     kernel_status(|rt| {
         let m = rt.mesh(handle)?;
-        let out = unsafe { std::slice::from_raw_parts_mut(out_u32_ptr as *mut u32, 16) };
+        let out = unsafe { output_slice::<u32>(out_u32_ptr, 16) };
         out[0] = m.pos.as_ptr() as u32;
         out[1] = m.v_gen.as_ptr() as u32;
         out[2] = m.h_vert.as_ptr() as u32;
@@ -859,7 +896,7 @@ pub extern "C" fn mk_mesh_set_position(handle: u64, v: i32, x: f64, y: f64, z: f
 pub extern "C" fn mk_mesh_reserve_edges(handle: u64, pairs_ptr: u32, edge_count: u32) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let pairs = unsafe { read_i32_slice(pairs_ptr, edge_count.saturating_mul(2)) }.to_vec();
+        let pairs = unsafe { input_slice::<i32>(pairs_ptr, edge_count.saturating_mul(2) as usize) }.to_vec();
         let m = rt.mesh_mut(handle)?;
         m.reserve_edges(&pairs)
     })
@@ -974,7 +1011,7 @@ pub extern "C" fn mk_mesh_set_corner(
         let Some(kind) = CornerChannelKind::from_id(channel_id) else {
             return -1;
         };
-        let vals = unsafe { std::slice::from_raw_parts(vals_ptr as *const f32, dim as usize) };
+        let vals = unsafe { input_slice::<f32>(vals_ptr, dim as usize) };
         let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
             return -1;
         };
@@ -1000,11 +1037,29 @@ pub extern "C" fn mk_mesh_channel_ptrs(handle: u64, channel_id: u8, out_u32_ptr:
         let Some(ch) = m.channels[kind as usize].as_ref() else {
             return 1;
         };
-        let out = unsafe { std::slice::from_raw_parts_mut(out_u32_ptr as *mut u32, 4) };
+        let out = unsafe { output_slice::<u32>(out_u32_ptr, 4) };
         out[0] = ch.dim as u32;
         out[1] = ch.values.as_ptr() as u32;
         out[2] = ch.set.as_ptr() as u32;
         out[3] = m.half_high_water as u32;
+        0
+    })
+}
+
+/// Remove a corner channel completely from a live mesh handle (bumps shape_stamp if present).
+#[no_mangle]
+pub extern "C" fn mk_mesh_delete_channel(handle: u64, channel_id: u8) -> i32 {
+    RT.with(|rt| {
+        let mut rt = rt.borrow_mut();
+        let Some(kind) = CornerChannelKind::from_id(channel_id) else {
+            return -1;
+        };
+        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
+            return -1;
+        };
+        if m.channels[kind as usize].take().is_some() {
+            m.shape_stamp = m.shape_stamp.wrapping_add(1);
+        }
         0
     })
 }
@@ -1081,7 +1136,7 @@ pub extern "C" fn mk_mesh_eval_fxsl(
     kernel_status(|rt| {
         rt.clear_error();
         let bytes =
-            unsafe { std::slice::from_raw_parts(bytes_ptr as *const u8, byte_len as usize) }
+            unsafe { input_slice::<u8>(bytes_ptr, byte_len as usize) }
                 .to_vec();
         let m = rt.mesh_mut(handle)?;
         let res = if check_cardinality != 0 {
@@ -1091,7 +1146,7 @@ pub extern "C" fn mk_mesh_eval_fxsl(
         };
         let ids = res?;
         m.last_selection = ids;
-        let out = unsafe { std::slice::from_raw_parts_mut(out_meta_ptr as *mut u32, 2) };
+        let out = unsafe { output_slice::<u32>(out_meta_ptr, 2) };
         out[0] = m.last_selection.as_ptr() as u32;
         out[1] = m.last_selection.len() as u32;
         Ok(0)
@@ -1224,7 +1279,7 @@ pub extern "C" fn mk_mesh_extrude(
         let mode = region_mode_from_id(region_mode)?;
         let (m, faces) = rt.mesh_selection(handle, faces_ptr, face_count)?;
         let (top, side) = extrude(m, &faces, distance, mode, label)?;
-        let out = unsafe { std::slice::from_raw_parts_mut(out_counts_ptr as *mut u32, 2) };
+        let out = unsafe { output_slice::<u32>(out_counts_ptr, 2) };
         out[0] = top as u32;
         out[1] = side as u32;
         Ok(0)
@@ -1246,7 +1301,7 @@ pub extern "C" fn mk_mesh_inset(
         let mode = region_mode_from_id(region_mode)?;
         let (m, faces) = rt.mesh_selection(handle, faces_ptr, face_count)?;
         let (inner, rim) = inset(m, &faces, thickness, mode, label)?;
-        let out = unsafe { std::slice::from_raw_parts_mut(out_counts_ptr as *mut u32, 2) };
+        let out = unsafe { output_slice::<u32>(out_counts_ptr, 2) };
         out[0] = inner as u32;
         out[1] = rim as u32;
         Ok(0)
@@ -1348,7 +1403,7 @@ pub extern "C" fn mk_mesh_offset(
         let mode = region_mode_from_id(region_mode)?;
         let (m, faces) = rt.mesh_selection(handle, faces_ptr, face_count)?;
         let (top, side) = offset(m, &faces, distance, mode, label)?;
-        let out = unsafe { std::slice::from_raw_parts_mut(out_counts_ptr as *mut u32, 2) };
+        let out = unsafe { output_slice::<u32>(out_counts_ptr, 2) };
         out[0] = top as u32;
         out[1] = side as u32;
         Ok(0)
@@ -1370,7 +1425,7 @@ pub extern "C" fn mk_mesh_weld(handle: u64, distance: f64, out_counts_ptr: u32) 
         rt.clear_error();
         let m = rt.mesh_mut(handle)?;
         let (merged, collapsed) = weld(m, distance)?;
-        let out = unsafe { std::slice::from_raw_parts_mut(out_counts_ptr as *mut u32, 2) };
+        let out = unsafe { output_slice::<u32>(out_counts_ptr, 2) };
         out[0] = merged as u32;
         out[1] = collapsed as u32;
         Ok(0)
@@ -1504,7 +1559,7 @@ pub extern "C" fn mk_img_meta(handle: u64, out_u32_ptr: u32) -> i32 {
         let Some(img) = rt.images.get(Handle(handle)) else {
             return -1;
         };
-        let out = unsafe { std::slice::from_raw_parts_mut(out_u32_ptr as *mut u32, 5) };
+        let out = unsafe { output_slice::<u32>(out_u32_ptr, 5) };
         out[0] = img.width;
         out[1] = img.height;
         out[2] = img.channels as u32;
@@ -1696,6 +1751,7 @@ pub extern "C" fn mk_img_blend(
 /// Writes 6 u64 handles at `out_handles_ptr`: [ao, curvature, normal, materialMask, position,
 /// worldNormal] (0 if not requested).
 /// Returns covered texel count (>= 0) or -1 on error.
+#[cfg(feature = "bake")]
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn mk_mesh_bake_maps(
@@ -1720,7 +1776,7 @@ pub extern "C" fn mk_mesh_bake_maps(
         let slots: &[i32] = if slots_len == 0 {
             &[]
         } else {
-            unsafe { read_i32_slice(slots_ptr, slots_len) }
+            unsafe { input_slice::<i32>(slots_ptr, slots_len as usize) }
         };
         let res = bake_mesh_maps_for_slots(
             rt.mesh(mesh_handle)?,
@@ -1747,7 +1803,7 @@ pub extern "C" fn mk_mesh_bake_maps(
             res.position,
             res.world_normal,
         ];
-        let out = unsafe { std::slice::from_raw_parts_mut(out_handles_ptr as *mut u64, 6) };
+        let out = unsafe { output_slice::<u64>(out_handles_ptr, 6) };
         for (slot, map) in out.iter_mut().zip(maps) {
             *slot = map.map(|b| rt.images.insert(b).0).unwrap_or(0);
         }
@@ -1911,7 +1967,7 @@ pub extern "C" fn mk_surface_export_meta(surface_handle: u64, out_u32_ptr: u32) 
         let Some(pbr) = surf.last_export.as_ref() else {
             return -1;
         };
-        let out = unsafe { std::slice::from_raw_parts_mut(out_u32_ptr as *mut u32, 10) };
+        let out = unsafe { output_slice::<u32>(out_u32_ptr, 10) };
         out[0] = pbr.width;
         out[1] = pbr.height;
         out[2] = pbr.base_color_rgba8.as_ptr() as u32;
@@ -2046,7 +2102,7 @@ pub extern "C" fn mk_mesh_revolve(
     kernel_status(|rt| {
         rt.clear_error();
         let raw = unsafe {
-            std::slice::from_raw_parts(pts_f64_ptr as *const f64, (pt_count as usize) * 2)
+            input_slice::<f64>(pts_f64_ptr, (pt_count as usize) * 2)
         };
         let pts: Vec<[f64; 2]> = raw.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
         let m = rt.mesh_mut(handle)?;
@@ -2119,7 +2175,7 @@ pub extern "C" fn mk_mesh_array(
     RT.with(|rt| {
         let mut rt = rt.borrow_mut();
         rt.clear_error();
-        let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
+        let faces = unsafe { input_slice::<i32>(faces_ptr, face_count as usize) }.to_vec();
         let prefix = match unsafe { read_utf8(prefix_ptr, prefix_len) } {
             Ok(s) => s,
             Err(e) => {
@@ -2240,10 +2296,10 @@ pub extern "C" fn mk_mesh_sweep_polyline(
     kernel_status(|rt| {
         rt.clear_error();
         let prof_raw = unsafe {
-            std::slice::from_raw_parts(profile_f64_ptr as *const f64, (profile_count as usize) * 2)
+            input_slice::<f64>(profile_f64_ptr, (profile_count as usize) * 2)
         };
         let path_raw = unsafe {
-            std::slice::from_raw_parts(path_f64_ptr as *const f64, (path_count as usize) * 3)
+            input_slice::<f64>(path_f64_ptr, (path_count as usize) * 3)
         };
         let profile: Vec<[f64; 2]> = prof_raw.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
         let path: Vec<[f64; 3]> = path_raw
@@ -2333,7 +2389,7 @@ pub extern "C" fn mk_mesh_bevel(
             tolerance,
         };
         let (bevels, corners) = bevel_edges(m, &edges, &params)?;
-        let out = unsafe { std::slice::from_raw_parts_mut(out_counts_ptr as *mut u32, 2) };
+        let out = unsafe { output_slice::<u32>(out_counts_ptr, 2) };
         out[0] = bevels as u32;
         out[1] = corners as u32;
         Ok(0)
@@ -2355,7 +2411,7 @@ pub extern "C" fn mk_mesh_bevel_in_domain(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let edges = unsafe { read_i32_slice(edges_ptr, edge_count) }.to_vec();
+        let edges = unsafe { input_slice::<i32>(edges_ptr, edge_count as usize) }.to_vec();
         let params = BevelParams {
             width,
             segments,
@@ -2421,6 +2477,7 @@ pub extern "C" fn mk_mesh_uv_auto(
     })
 }
 
+#[cfg(feature = "bake")]
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn mk_bake_build_bvh_groups(
@@ -2445,22 +2502,22 @@ pub extern "C" fn mk_bake_build_bvh_groups(
         let mut rt = rt.borrow_mut();
         rt.clear_error();
         let positions =
-            unsafe { std::slice::from_raw_parts(pos_ptr as *const f32, pos_len as usize) };
+            unsafe { input_slice::<f32>(pos_ptr, pos_len as usize) };
         let normals =
-            unsafe { std::slice::from_raw_parts(norm_ptr as *const f32, norm_len as usize) };
+            unsafe { input_slice::<f32>(norm_ptr, norm_len as usize) };
         let indices =
-            unsafe { std::slice::from_raw_parts(idx_ptr as *const u32, idx_len as usize) };
+            unsafe { input_slice::<u32>(idx_ptr, idx_len as usize) };
         let slots =
-            unsafe { std::slice::from_raw_parts(slots_ptr as *const i32, slots_len as usize) };
+            unsafe { input_slice::<i32>(slots_ptr, slots_len as usize) };
         let floater =
-            unsafe { std::slice::from_raw_parts(floater_ptr as *const u8, floater_len as usize) };
+            unsafe { input_slice::<u8>(floater_ptr, floater_len as usize) };
         let stray =
-            unsafe { std::slice::from_raw_parts(stray_ptr as *const u8, stray_len as usize) };
+            unsafe { input_slice::<u8>(stray_ptr, stray_len as usize) };
         let group_tris = unsafe {
-            std::slice::from_raw_parts(group_tris_ptr as *const u32, group_tris_len as usize)
+            input_slice::<u32>(group_tris_ptr, group_tris_len as usize)
         };
         let group_ranges = unsafe {
-            std::slice::from_raw_parts(group_ranges_ptr as *const u32, group_ranges_len as usize)
+            input_slice::<u32>(group_ranges_ptr, group_ranges_len as usize)
         };
         let pack = build_gpu_bake_bvh_groups(
             positions,
@@ -2477,6 +2534,7 @@ pub extern "C" fn mk_bake_build_bvh_groups(
     })
 }
 
+#[cfg(feature = "bake")]
 #[no_mangle]
 pub extern "C" fn mk_bake_bvh_meta(out_u32_ptr: u32) -> i32 {
     RT.with(|rt| {
@@ -2484,7 +2542,7 @@ pub extern "C" fn mk_bake_bvh_meta(out_u32_ptr: u32) -> i32 {
         let Some(pack) = rt.last_bake_bvh.as_ref() else {
             return -1;
         };
-        let out = unsafe { std::slice::from_raw_parts_mut(out_u32_ptr as *mut u32, 8) };
+        let out = unsafe { output_slice::<u32>(out_u32_ptr, 8) };
         out[0] = pack.nodes.as_ptr() as u32;
         out[1] = pack.nodes.len() as u32;
         out[2] = pack.tris.as_ptr() as u32;
@@ -2497,9 +2555,42 @@ pub extern "C" fn mk_bake_bvh_meta(out_u32_ptr: u32) -> i32 {
     })
 }
 
+#[cfg(feature = "bake")]
 #[no_mangle]
 pub extern "C" fn mk_bake_bvh_clear() {
     RT.with(|rt| {
         rt.borrow_mut().last_bake_bvh = None;
     });
+}
+
+/// Platform-independent `FXM1` protocol invocation over WASM linear memory.
+///
+/// Mirrors `"forgeax.modeling"` in `kernel-native-ext` (`forgeax_ext_abi.h`):
+/// - `0`: succeeded (`rt.last_blob` holds the binary response)
+/// - `< 0`: failed (`rt.last_error_*` holds structured `KernelError`)
+#[no_mangle]
+pub extern "C" fn mk_protocol_invoke(
+    method_ptr: u32,
+    method_len: u32,
+    payload_ptr: u32,
+    payload_len: u32,
+) -> i32 {
+    kernel_status(|rt| {
+        rt.clear_error();
+        let method_bytes = if method_len == 0 {
+            &[]
+        } else {
+            unsafe { input_slice::<u8>(method_ptr, method_len as usize) }
+        };
+        let method = std::str::from_utf8(method_bytes)
+            .map_err(|_| KernelError::invalid_value("method", "invalid UTF-8 method name"))?;
+        let payload = if payload_len == 0 {
+            &[]
+        } else {
+            unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) }
+        };
+        let out = dispatch_protocol(&mut rt.protocol, method, payload)?;
+        rt.last_blob = out;
+        Ok(0)
+    })
 }

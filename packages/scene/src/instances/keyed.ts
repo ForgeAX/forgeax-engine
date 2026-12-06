@@ -8,7 +8,6 @@ import type {
   SceneEntityAddress,
 } from '@forgeax/engine-types';
 import { type AssetHandle, err, ok, type Result, type SceneEntity } from '@forgeax/engine-types';
-import { migrateLegacySceneComponentFields, normalizeLegacySceneAsset } from './legacy.js';
 import type { MountOverride, SceneInstanceMount } from './runtime-types.js';
 import { drainSteps, isPrimitiveScalarFieldType, packErr, primitiveJsType } from './state.js';
 
@@ -187,9 +186,7 @@ function* fieldRemapSteps(
   const schema = componentSchema(token) as Record<string, string>;
   const definition = componentDefinition(token);
   const out: Record<string, unknown> = {};
-  for (const [fieldName, value] of Object.entries(
-    migrateLegacySceneComponentFields(componentName, fields),
-  )) {
+  for (const [fieldName, value] of Object.entries(fields)) {
     if (incremental) yield;
     const fieldType = schema[fieldName];
     if (fieldType === undefined) {
@@ -522,7 +519,6 @@ function* buildKeyedScenePlan(
   incremental: boolean,
 ): Generator<void, Result<CompiledSceneResult, unknown>, void> {
   if (incremental) yield;
-  asset = normalizeLegacySceneAsset(asset);
   if (
     asset.kind !== 'scene' ||
     asset.entities === null ||

@@ -23,16 +23,8 @@ import {
   writeSingleHtml,
 } from './single-html.js';
 import { installedProjectSkillDirectories } from './skill-install.js';
-import { completeCommand, failCommand } from './types.js';
+import { completeCommand, failCommand, hasForbiddenPackageOption, shellArgument } from './types.js';
 
-export {
-  assetAddCommand,
-  assetInspectCommand,
-  assetListCommand,
-  assetResolveCommand,
-  assetVerifyCommand,
-} from './assets.js';
-export type { DoctorReport } from './bootstrap-commands.js';
 export { doctorCommand, initCommand, newCommand } from './bootstrap-commands.js';
 export { browserCaptureCommand } from './browser-capture.js';
 export {
@@ -41,10 +33,6 @@ export {
   engineUnlinkCommand,
   engineUseLocalCommand,
 } from './engine-binding.js';
-export * from './plugin-authoring.js';
-export { projectLintCommand } from './project/lint.js';
-export { createCliRhiDebugOperationContext } from './rhi-debug/cli-context.js';
-export { sdkInstallCommand } from './sdk-install.js';
 export { shaderCheckCommand } from './shader-check.js';
 export { skillInstallCommand, skillVerifyCommand } from './skill-install.js';
 
@@ -71,10 +59,6 @@ function releaseSlug(name: string): string {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '');
   return slug.length > 0 ? slug : 'forgeax-game';
-}
-
-function shellArgument(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 function packageOutput(
@@ -106,21 +90,7 @@ function packageOutput(
 }
 
 function invalidPackageOptions(options: PackageOptions): CommandResult<never> | undefined {
-  const nativeOptions = [
-    options.arch,
-    options.publisher,
-    options.version,
-    options.channel,
-    options.nodeDist,
-    options.vcRuntime,
-    options.signThumbprint,
-    options.signStore,
-    options.timestampUrl,
-    options.bundleId,
-    options.signIdentity,
-    options.notaryKeychainProfile,
-  ];
-  if (options.format !== 'native' && nativeOptions.some((value) => value !== undefined))
+  if (options.format !== 'native' && hasForbiddenPackageOption('non-native', options))
     return failCommand(
       'package-options-invalid',
       'native installer options only with the native format',
@@ -251,13 +221,7 @@ export async function packageCommand(
   }
 }
 
-export async function devCommand(
-  options: ProjectCommandOptions = {},
-): Promise<CommandResult<unknown>> {
-  return startDevProjectWithHost(options);
-}
-
-export { startPreviewProjectWithHost as previewCommand };
+export { startDevProjectWithHost as devCommand, startPreviewProjectWithHost as previewCommand };
 
 export async function testCommand(
   options: ProjectCommandOptions = {},

@@ -58,7 +58,7 @@ import { validateVfxPlayerParameters } from './player-parameters.js';
 
 export const VFX_GPU_RUNTIME_RESOURCE_KEY = defineResource<VfxGpuRuntime>('VfxGpuRuntime');
 
-export interface VfxInspectSnapshotInput {
+interface VfxInspectSnapshotInput {
   readonly layoutFingerprint: string;
   readonly parameterGeneration: number;
   readonly patchCount: number;
@@ -728,72 +728,84 @@ export class VfxGpuRuntime {
     const committedPlayers = new Set<EntityHandle>();
     for (const number of acknowledged) {
       if (typeof sequence === 'number' && !(number <= sequence)) break;
-      let intent = this.#takeIntent(number);
+      const intent = this.#takeIntent(number);
+      const owners = recoveryOwners?.get(number);
       if (intent === undefined) {
-        for (const owner of recoveryOwners?.get(number) ?? []) owner.release();
+        if (owners !== undefined) for (const owner of owners) owner.release();
         continue;
       }
-      const captureCommittedRecovery = (input: VfxGpuTickIntent): VfxGpuTickIntent => {
-        let current = input;
-        const sourceContext = recoveryContexts?.get(current.sequence);
-        if (sourceContext && requiresExactVfxRecovery(current)) {
-          const captured: VfxGpuRecoveryContext = Object.freeze({
-            frameNumber: sourceContext.frameNumber,
-            localToWorld: new Float32Array(sourceContext.localToWorld),
-            ...(sourceContext.error === undefined ? {} : { error: sourceContext.error }),
-            dataInterfaces: Object.freeze(
-              sourceContext.dataInterfaces.map((resource) =>
-                Object.freeze(structuredClone(resource)),
-              ),
-            ),
-          });
-          const previous = current;
-          current = Object.freeze({ ...previous, recoveryContext: captured });
-          this.#recoveryOwners.set(current, recoveryOwners?.get(number) ?? []);
-          const versions = this.#intentVersions.get(previous);
-          if (versions) {
-            this.#intentVersions.set(current, versions);
-            this.#intentVersions.delete(previous);
-          }
-        }
-        if (!sourceContext || !requiresExactVfxRecovery(current))
-          for (const owner of recoveryOwners?.get(number) ?? []) owner.release();
-        return current;
-      };
-      intent = captureCommittedRecovery(intent);
-      const state = this.#players.get(intent.player);
-      committedPlayers.add(intent.player);
-      const publishCommittedEmitter = (intent: VfxGpuTickIntent) => {
-        if (
-          state?.emitterIds.has(intent.emitter.id) &&
-          (published === undefined || published.has(intent.sequence))
-        ) {
-          if (state !== undefined) state.hasCommitted = true;
-          const priorCommitted = this.#lastCommitted.get(intent.player);
-          if (priorCommitted === undefined || priorCommitted.sequence < intent.sequence) {
-            this.#lastCommitted.set(intent.player, intent);
-          }
-          let emitters = this.#lastCommittedByEmitter.get(intent.player);
-          if (emitters === undefined) {
-            emitters = new Map();
-            this.#lastCommittedByEmitter.set(intent.player, emitters);
-          }
-          const priorEmitter = emitters.get(intent.emitter.id);
-          if (priorEmitter === undefined || priorEmitter.sequence < intent.sequence) {
-            if (requiresExactVfxRecovery(intent)) {
-              const captured = this.#recoveryHistory.append(intent);
-              if (!captured.ok) this.#report(captured.error);
-            }
-            if (priorEmitter !== undefined) this.#releaseIntent(priorEmitter);
-            emitters.set(intent.emitter.id, intent);
-          } else this.#releaseIntent(intent);
-        } else this.#releaseIntent(intent);
-      };
-      publishCommittedEmitter(intent);
+      const committed = this.#withCommittedRecovery(intent, recoveryContexts?.get(number), owners);
+      committedPlayers.add(committed.player);
+      this.#publishCommittedEmitter(committed, published);
     }
     for (const player of committedPlayers) {
       this.#clearDiagnostics(player, 'vfx-intent-queue-overflow');
     }
+  }
+
+  #withCommittedRecovery(
+    intent: VfxGpuTickIntent,
+    source: VfxGpuRecoveryContext | undefined,
+    owners: readonly VfxDataInterfaceRecoveryLease[] | undefined,
+  ): VfxGpuTickIntent {
+    if (source === undefined || !requiresExactVfxRecovery(intent)) {
+      if (owners !== undefined) for (const owner of owners) owner.release();
+      return intent;
+    }
+
+    const recoveryContext: VfxGpuRecoveryContext = Object.freeze({
+      frameNumber: source.frameNumber,
+      localToWorld: new Float32Array(source.localToWorld),
+      ...(source.error === undefined ? {} : { error: source.error }),
+      dataInterfaces: Object.freeze(
+        source.dataInterfaces.map((resource) => Object.freeze(structuredClone(resource))),
+      ),
+    });
+    const committed = Object.freeze({ ...intent, recoveryContext });
+    if (owners !== undefined) this.#recoveryOwners.set(committed, owners);
+    const versions = this.#intentVersions.get(intent);
+    if (versions !== undefined) {
+      this.#intentVersions.set(committed, versions);
+      this.#intentVersions.delete(intent);
+    }
+    return committed;
+  }
+
+  #publishCommittedEmitter(
+    intent: VfxGpuTickIntent,
+    published: ReadonlySet<number> | undefined,
+  ): void {
+    const { player, emitter, sequence } = intent;
+    const state = this.#players.get(player);
+    if (
+      !state?.emitterIds.has(emitter.id) ||
+      (published !== undefined && !published.has(sequence))
+    ) {
+      this.#releaseIntent(intent);
+      return;
+    }
+
+    state.hasCommitted = true;
+    const priorCommitted = this.#lastCommitted.get(player);
+    if (priorCommitted === undefined || priorCommitted.sequence < sequence)
+      this.#lastCommitted.set(player, intent);
+    let emitters = this.#lastCommittedByEmitter.get(player);
+    if (emitters === undefined) {
+      emitters = new Map();
+      this.#lastCommittedByEmitter.set(player, emitters);
+    }
+    const priorEmitter = emitters.get(emitter.id);
+    if (priorEmitter !== undefined && priorEmitter.sequence >= sequence) {
+      this.#releaseIntent(intent);
+      return;
+    }
+
+    if (requiresExactVfxRecovery(intent)) {
+      const captured = this.#recoveryHistory.append(intent);
+      if (!captured.ok) this.#report(captured.error);
+    }
+    if (priorEmitter !== undefined) this.#releaseIntent(priorEmitter);
+    emitters.set(emitter.id, intent);
   }
 
   reset(player: EntityHandle): void {

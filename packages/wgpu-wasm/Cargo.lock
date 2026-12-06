@@ -247,6 +247,7 @@ name = "forgeax-render-kernel-wgpu"
 version = "0.0.0"
 dependencies = [
  "forgeax-render-kernel-core",
+ "objc2",
  "pollster",
  "serde",
  "wgpu",

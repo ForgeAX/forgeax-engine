@@ -1,22 +1,16 @@
-import type { Renderer } from '@forgeax/engine-render';
-import { preparePublishedLevel } from '@forgeax/engine-render/internal';
+import type { PublishedLevelPreparation } from '@forgeax/engine-render/internal';
 import { expect, it, vi } from 'vitest';
 import type { ClosedLevelRowIdentity } from '../execution/closed-level-row-protocol';
 import { RenderClosedLevelRows } from '../execution/render-closed-level-rows';
 import { RenderLevelDeviceWork } from '../execution/render-level-device-work';
-
-vi.mock('@forgeax/engine-render/internal', async (original) => ({
-  ...(await original<typeof import('@forgeax/engine-render/internal')>()),
-  preparePublishedLevel: vi.fn(),
-}));
 
 it('services pending work without visiting ready Level owners on the draw lane', async () => {
   const publication = { source: 'render-level', epoch: 1 };
   const rows = new RenderClosedLevelRows(publication, 'world', () => undefined);
   const wake = Promise.withResolvers<void>();
   const reply = vi.fn();
-  const work = new RenderLevelDeviceWork({} as Renderer, rows, reply, wake.resolve);
-  const prepare = vi.mocked(preparePublishedLevel);
+  const prepare = vi.fn<() => PublishedLevelPreparation>();
+  const work = new RenderLevelDeviceWork(rows, reply, wake.resolve, prepare);
   const undo = vi.fn();
   const wait = Promise.withResolvers<void>();
   let current = true;
@@ -26,7 +20,7 @@ it('services pending work without visiting ready Level owners on the draw lane',
     retireStep: vi.fn(() => true),
     select: vi.fn(() => undo),
   };
-  prepare.mockReturnValue(ready as unknown as ReturnType<typeof preparePublishedLevel>);
+  prepare.mockReturnValue(ready as unknown as PublishedLevelPreparation);
   const id = (stream: number): ClosedLevelRowIdentity => ({
     publication,
     worldIdentity: 'world',
@@ -82,13 +76,13 @@ it('keeps retirement off a pending Level preparation’s shared native inputs', 
   const rows = new RenderClosedLevelRows(publication, 'world', () => undefined);
   const wake = Promise.withResolvers<void>();
   const fence = Promise.withResolvers<void>();
-  const work = new RenderLevelDeviceWork({} as Renderer, rows, vi.fn(), wake.resolve);
-  const prepare = vi.mocked(preparePublishedLevel);
+  const prepare = vi.fn<() => PublishedLevelPreparation>();
+  const work = new RenderLevelDeviceWork(rows, vi.fn(), wake.resolve, prepare);
   const old = { step: vi.fn(() => true), retireStep: vi.fn(() => true) };
   const next = { step: vi.fn((): boolean | Promise<void> => true), retireStep: vi.fn(() => true) };
   prepare
-    .mockReturnValueOnce(old as unknown as ReturnType<typeof preparePublishedLevel>)
-    .mockReturnValueOnce(next as unknown as ReturnType<typeof preparePublishedLevel>);
+    .mockReturnValueOnce(old as unknown as PublishedLevelPreparation)
+    .mockReturnValueOnce(next as unknown as PublishedLevelPreparation);
   const send = (stream: number, kind: 'seal' | 'prepare' | 'retire') => {
     const message = {
       kind: 'closed-level-rows',

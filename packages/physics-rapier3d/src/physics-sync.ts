@@ -10,7 +10,11 @@ import {
   physicsSimulationRunning,
   registerPhysicsComponents,
 } from '@forgeax/engine-physics';
-import { definePhysicsStepSystem, registerRapierSystems } from '@forgeax/engine-physics/rapier';
+import {
+  definePhysicsCollisionSyncSystem,
+  definePhysicsStepSystem,
+  registerRapierSystems,
+} from '@forgeax/engine-physics/rapier';
 import { PropagateTransformsFixed, type Transform } from '@forgeax/engine-scene';
 import { getRapierPhysicsWorld3D, type RapierPhysicsWorld3D } from './rapier-physics-world-3d.js';
 
@@ -155,27 +159,13 @@ function publishPoses(state: PoseWriter, poses: readonly BodyPose[], unmatched?:
   }
 }
 
-/**
- * `physicsCollisionSync` system token — writes the drained overlap set into each
- * entity's `CollidingEntities` component (the contact/sensor set-query path).
- *
- * Runs after writeback so the component reflects this step's contacts. Without
- * it the `CollidingEntities` component documented in the physics README never
- * updates (the event queue was drained-on-overflow only), so sensor pickup +
- * proximity queries silently saw an empty set.
- */
-export const PhysicsCollisionSync: System<readonly []> = defineSystem({
-  sets: [PhysicsWritebackPhase],
-  name: PHYSICS_COLLISION_SYNC,
-  queries: [],
-  after: [PhysicsWriteback],
-  fn: (world) => {
-    const pw = getRapierPhysicsWorld3D(world);
-    if (!pw) return;
-    pw.writebackCollidingEntities(world, CollidingEntities as unknown as Component);
-    pw.finalizeDerivedFixedStep();
-  },
-});
+export const PhysicsCollisionSync: System<readonly []> = definePhysicsCollisionSyncSystem(
+  PHYSICS_COLLISION_SYNC,
+  PhysicsWriteback,
+  PhysicsWritebackPhase,
+  CollidingEntities as unknown as Component,
+  getRapierPhysicsWorld3D,
+);
 
 export function registerPhysicsSystems(world: World): () => void {
   return registerRapierSystems(

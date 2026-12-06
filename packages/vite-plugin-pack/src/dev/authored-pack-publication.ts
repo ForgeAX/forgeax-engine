@@ -44,6 +44,7 @@ import {
   canonicalJson,
   type PackIndexEntry,
 } from '@forgeax/engine-types';
+import { logWorkspaceTiming, workspaceTimingEnabled } from '../errors.js';
 import type { PluginPackInternalOptions } from '../plugin-contract.js';
 import { stringifyPluginDiagnostic, structuredPluginError } from '../structured-plugin-error.js';
 import type { PluginServerProjectionState } from './plugin-server.js';
@@ -82,11 +83,11 @@ function emitAuthoredTiming(record: Readonly<Record<string, unknown>>): void {
 }
 
 function publicationTiming(stage: string, startedAt: number, sourcePath?: string): void {
-  if (process.env.FORGEAX_WORKSPACE_TIMING !== '1') return;
-  console.error(
-    '[forgeax.authored-pack.timing]',
-    JSON.stringify({ stage, elapsedMs: elapsedMs(startedAt), sourcePath }),
-  );
+  logWorkspaceTiming('[forgeax.authored-pack.timing]', {
+    stage,
+    elapsedMs: elapsedMs(startedAt),
+    sourcePath,
+  });
 }
 
 /** Observe the existing worklist; phase transitions include its original admission waits. */
@@ -415,9 +416,7 @@ async function publishWithExecutors(
     invoke: () => T | Promise<T>,
   ): T | Promise<T> => {
     assertPublicationOpen(context.signal);
-    return process.env.FORGEAX_WORKSPACE_TIMING === '1'
-      ? timeAuthoredPackRecipe(stage, key, input, invoke)
-      : invoke();
+    return workspaceTimingEnabled() ? timeAuthoredPackRecipe(stage, key, input, invoke) : invoke();
   };
   const cookers = context.opts.cookers?.map((cooker) => {
     const { discover, cacheIdentity } = cooker;
@@ -519,10 +518,7 @@ async function publishWithExecutors(
     );
     const produce = async (sources: readonly ScriptablePackInput[]) => {
       const producingAt = performance.now();
-      const timing =
-        process.env.FORGEAX_WORKSPACE_TIMING === '1'
-          ? createAuthoredPackProgressTiming()
-          : undefined;
+      const timing = workspaceTimingEnabled() ? createAuthoredPackProgressTiming() : undefined;
       try {
         const prepared = await produceScriptablePackProducts({
           sources,

@@ -5,10 +5,10 @@ import { EngineEnvironmentError } from '@forgeax/engine-runtime';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { afterEach, expect, it, vi } from 'vitest';
 
-const { probeAdapter, requestAdapter, constructRuntimeRendererHost } = vi.hoisted(() => ({
+const { probeAdapter, requestAdapter, createKernelCompatRenderer } = vi.hoisted(() => ({
   probeAdapter: vi.fn(),
   requestAdapter: vi.fn(),
-  constructRuntimeRendererHost: vi.fn(),
+  createKernelCompatRenderer: vi.fn(),
 }));
 
 vi.mock('@forgeax/engine-rhi-webgpu', async (importOriginal) => {
@@ -21,9 +21,9 @@ vi.mock('@forgeax/engine-rhi-webgpu', async (importOriginal) => {
   };
 });
 
-vi.mock('@forgeax/engine-runtime/internal/renderer-host', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@forgeax/engine-runtime/internal/renderer-host')>()),
-  constructRuntimeRendererHost,
+vi.mock('@forgeax/engine-runtime', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@forgeax/engine-runtime')>()),
+  createKernelCompatRenderer,
 }));
 
 import { createApp } from '../browser';
@@ -50,7 +50,7 @@ it('keeps debug capture private during construction and consumes the startup ada
   const canvas = { tagName: 'canvas', isConnected: true } as HTMLCanvasElement;
   const options = { powerPreference: 'low-power' } as const;
   const stopped = new EngineEnvironmentError('adapter assembly inspection complete');
-  constructRuntimeRendererHost.mockImplementation(
+  createKernelCompatRenderer.mockImplementation(
     async (_canvas, rendererOptions: { rhi: RhiInstance }) => {
       captureDuringConstruction = (globalThis as { __forgeax?: unknown }).__forgeax;
       observed.push(await rendererOptions.rhi.requestAdapter());

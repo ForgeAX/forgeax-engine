@@ -12,7 +12,7 @@ import { buildPackageSelection } from '../../../scripts/lib/build-package-select
 
 const targets = ['@forgeax/engine-geometry', '@forgeax/engine-shader',
   '@forgeax/engine-assets-runtime'];
-const fixture = 'packages/render/src/__tests__/raytracing/world-traversal-native.fixture.ts';
+const fixture = 'packages/rhi-wgpu-native/scripts/world-traversal-native.fixture.ts';
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 export function worldParityPreparationPlan(root, directory) {

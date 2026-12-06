@@ -1,6 +1,6 @@
+import type { MaterialFrameLike as MaterialFrame } from '../graph-types';
 import { getOpaqueResourceIdentity } from '../opaque-resource-identity';
 import type { RenderableSnapshot } from '../render-system-extract';
-import { MaterialFrame } from './material-dispatch';
 import { boundDisplacementRadius } from './render-scene-snapshots';
 
 /**
@@ -220,7 +220,7 @@ export class RowContents {
     effective: Pick<RowContent, 'materials' | 'material'>,
     materials: MaterialFrame | undefined,
   ): number {
-    const revision = MaterialFrame.cullingRevision(materials);
+    const revision = materials?.cullingRevision ?? 0;
     const entry = revision === 0 ? undefined : this.byContent.get(content);
     if (entry === undefined) return boundDisplacementRadius(effective, materials);
     const binding = effective === content ? 0 : getOpaqueResourceIdentity(effective);

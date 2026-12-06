@@ -18,7 +18,7 @@ export default defineFeature({
   kind: 'visual',
   appOptions: APP_OPTIONS,
   summary: `standardProfile.lightCount = 1024 selects the full Cluster budget (also the default); ${COUNT} small colored point lights share one clustered path.`,
-  expect: `ON: an ${GRID}x${GRID} grid of small rainbow light pools covers the floor. OFF: every light is at intensity 0 and the floor is dim. Checks: ${COUNT} lights requested and admitted on a compute-storage or cpu-storage transport.`,
+  expect: `ON: an ${GRID}x${GRID} grid of small rainbow light pools covers the floor. OFF: every light is at intensity 0 and the floor is dim. Checks: ${COUNT} lights requested and admitted on a cluster-storage or cluster-uniform-table transport.`,
   setup({ world, app }) {
     spawnGround(world);
     spawnCamera(world, { eye: [0, 7, 7], target: [0, 0, 0] });
@@ -61,7 +61,7 @@ export default defineFeature({
         return [
           {
             name: 'clustered transport',
-            ok: transport === 'compute-storage' || transport === 'cpu-storage',
+            ok: transport === 'cluster-storage' || transport === 'cluster-uniform-table',
             detail: `transport=${transport}`,
           },
           {

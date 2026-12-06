@@ -1,27 +1,16 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { rhi } from '@forgeax/engine-rhi-webgpu';
-import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { offscreenCanvas } from './hdr-evidence.fixture';
-import { shaderManifestUrl } from './shader-manifest-url.fixture';
 import { RESPONSE_SIZE, renderResponse, responseSamples } from './skylight-response.fixture';
 import { unwrap } from './specular-aa.fixture';
-
-const manifestUrl = shaderManifestUrl(await buildEngineShaderTemplateManifest());
 
 for (const renderPath of ['forward', 'deferred'] as const) {
   it(`solid Skylight matches uniform panorama BRDF response in ${renderPath}`, {
     timeout: 300_000,
   }, async () => {
     const target = offscreenCanvas(RESPONSE_SIZE);
-    const host = unwrap(
-      await constructRuntimeRendererHost(
-        target.canvas,
-        { rhi },
-        { shaderManifestUrl: manifestUrl },
-      ),
-    );
+    const host = unwrap(await createKernelCompatRenderer(target.canvas));
     try {
       const solid = responseSamples(await renderResponse(host.renderer, 'solid', renderPath));
       const panorama = responseSamples(await renderResponse(host.renderer, 'panorama', renderPath));

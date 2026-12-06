@@ -19,7 +19,7 @@ import {
   type VertexHit,
 } from './pick-vertex';
 
-export interface DisplayVertexPickOptions {
+interface DisplayVertexPickOptions {
   readonly limit?: number;
   /** Maximum distance in displayed physical pixels; omitted keeps all ray hits. */
   readonly radius?: number;

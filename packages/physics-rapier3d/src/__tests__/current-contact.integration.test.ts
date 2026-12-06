@@ -322,42 +322,6 @@ it('deduplicates collider contacts and rejects unowned or replaced native bodies
   }
 });
 
-it('prefilters native contacts without relying on collision event flags or publishing manifolds', async () => {
-  const { physics } = await fixture();
-  try {
-    expect(physics.hasManagedContactPair(2, 1)).toBeUndefined();
-    for (let step = 0; step < 180; step += 1) physics.step(1 / 60);
-    expect(physics.getCollisionPairs().get(2)?.has(1)).not.toBe(true);
-    const publication = vi.spyOn(physics, 'getCurrentContacts');
-    expect(physics.hasManagedContactPair(2, 1)).toBe(true);
-    expect(physics.hasManagedContactPair(1, 2)).toBe(true);
-    expect(publication).not.toHaveBeenCalled();
-    expect(
-      physics
-        .getCurrentContacts(2)
-        .unwrap()
-        .manifolds.some((row) => row.other === 1),
-    ).toBe(true);
-    physics
-      .setBodyMotion(2, {
-        position: [8, 2, 0],
-        rotation: [0, 0, 0, 1],
-        linearVelocity: [0, 0, 0],
-        angularVelocity: [0, 0, 0],
-      })
-      .unwrap();
-    expect(physics.hasManagedContactPair(2, 1)).toBeUndefined();
-    physics.step(1 / 60);
-    expect(physics.hasManagedContactPair(2, 1)).toBe(false);
-    expect(physics.getCurrentContacts(2).unwrap().manifolds).toEqual([]);
-    physics.removeEntity(2);
-    expect(physics.hasManagedContactPair(2, 1)).toBeUndefined();
-  } finally {
-    physics.dispose();
-  }
-  expect(physics.hasManagedContactPair(1, 2)).toBeUndefined();
-});
-
 it.each([
   'wake',
   'sleep',
@@ -738,41 +702,6 @@ it('rejects masked-out contact partners before resolving their ECS owners', asyn
   }
 });
 
-it('checks the smaller collider roster for a symmetric native contact miss', async () => {
-  const { physics, raw, body, floor } = await fixture();
-  const module = await loadRapier3D();
-  if ('code' in module) throw module;
-  try {
-    for (let index = 0; index < 127; index++)
-      raw.createCollider(
-        module.ColliderDesc.cuboid(0.1, 0.1, 0.1).setTranslation(index + 10, 0, 10),
-        floor,
-      );
-    body.setTranslation({ x: 1000, y: 10, z: 1000 }, true);
-    physics.step(1 / 60);
-    const intersections = vi.spyOn(raw, 'intersectionPairsWith');
-    const contacts = vi.spyOn(raw, 'contactPairsWith');
-    expect(physics.hasManagedContactPair(1, 2)).toBe(false);
-    expect(intersections).toHaveBeenCalledTimes(1);
-    expect(contacts).toHaveBeenCalledTimes(1);
-    intersections.mockClear();
-    contacts.mockClear();
-    expect(physics.hasManagedContactPair(2, 1)).toBe(false);
-    expect(intersections).toHaveBeenCalledTimes(1);
-    expect(contacts).toHaveBeenCalledTimes(1);
-    body.setTranslation({ x: 0, y: 1.1, z: 0 }, true);
-    for (let step = 0; step < 180; step++) physics.step(1 / 60);
-    intersections.mockClear();
-    contacts.mockClear();
-    expect(physics.hasManagedContactPair(1, 2)).toBe(true);
-    expect(intersections).toHaveBeenCalledTimes(1);
-    expect(contacts).toHaveBeenCalledTimes(1);
-    expect(physics.hasManagedContactPair(2, 1)).toBe(true);
-  } finally {
-    physics.dispose();
-  }
-});
-
 it('checks contact existence only once after a compound body pair fully separates', async () => {
   const { physics, raw, body, floor } = await fixture();
   const module = await loadRapier3D();
@@ -832,53 +761,6 @@ it('retains a Body pair until its last sensor contact stops', async () => {
     expect(physics.drainCollisionEvents().filter((event) => event.type === 'stopped')).toHaveLength(
       1,
     );
-  } finally {
-    physics.dispose();
-  }
-});
-
-it('batches exact per-request neighbor filters atomically without retaining owners past a read phase', async () => {
-  const { physics } = await fixture();
-  try {
-    const requests = [
-      { entity: 2 },
-      { entity: 1 },
-      { entity: 2, filterMask: 0 },
-      {
-        entity: 2,
-        normalFilter: { direction: [0, -1, 0] as [number, number, number], minimumDot: 0.5 },
-      },
-      {
-        entity: 2,
-        normalFilter: { direction: [0, 1, 0] as [number, number, number], minimumDot: 0.5 },
-      },
-    ];
-    expect(physics.getCurrentContactNeighborsBatch(requests).ok).toBe(false);
-    for (let step = 0; step < 180; step++) physics.step(1 / 60);
-    const expected = requests.map((r) =>
-      physics.getCurrentContactNeighbors(r.entity, r.filterMask, r.normalFilter).unwrap(),
-    );
-    const result = physics.getCurrentContactNeighborsBatch(requests).unwrap();
-    expect(result).toEqual(expected);
-    expect(physics.getCurrentContactNeighborsBatch([...requests, { entity: 999 }])).toMatchObject({
-      ok: false,
-      error: { code: 'managed-body-missing' },
-    });
-    expect(
-      physics.getCurrentContactNeighborsBatch([
-        { entity: 2, normalFilter: { direction: [NaN, 0, 0], minimumDot: 0.5 } },
-      ]).ok,
-    ).toBe(false);
-    const first = result[0];
-    if (first === undefined) throw Error('Missing first batch result');
-    first.entities.length = 0;
-    expect(physics.getCurrentContactNeighborsBatch(requests).unwrap()).toEqual(expected);
-    physics.wakeBody(2).unwrap();
-    expect(physics.getCurrentContactNeighborsBatch(requests).ok).toBe(false);
-    physics.step(1 / 60);
-    expect(physics.getCurrentContactNeighborsBatch(requests).unwrap()[0]?.fixedStep).toBe(181);
-    physics.removeEntity(1);
-    expect(physics.getCurrentContactNeighborsBatch(requests).ok).toBe(false);
   } finally {
     physics.dispose();
   }

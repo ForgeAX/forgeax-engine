@@ -210,7 +210,7 @@ const mockCanvas = {
 
 const { World } = await import('@forgeax/engine-ecs');
 const { ok: okResult } = await import('@forgeax/engine-types');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { TransparentSort, SPRITE_PREMULTIPLIED_ALPHA_BLEND } = await import('@forgeax/engine-render/authoring');
 const { Camera, Layer, MeshFilter, MeshRenderer, TONEMAP_NONE, TONEMAP_REINHARD_EXTENDED } = await import('@forgeax/engine-render');
 const { Transform } = await import('@forgeax/engine-scene');
@@ -297,11 +297,7 @@ const TONEMAP_VALUES = {
 
 let renderer;
 try {
-  const constructed = await constructRuntimeRendererHost(
-    mockCanvas,
-    { surfaceAlphaMode: 'premultiplied' },
-    { shaderManifestUrl: ENGINE_MANIFEST_URL },
-  );
+  const constructed = await createKernelCompatRenderer(mockCanvas, { surfaceAlphaMode: 'premultiplied', bundler: { shaderManifestUrl: ENGINE_MANIFEST_URL } });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   var hostAssets = constructed.value.assets;

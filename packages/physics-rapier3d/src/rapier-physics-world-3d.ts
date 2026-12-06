@@ -10,11 +10,8 @@ import {
 } from '@forgeax/engine-ecs';
 import { type Vec3, vec3 } from '@forgeax/engine-math';
 import {
-  addCollisionPair,
-  type BodyMassProperties,
   type BodyMotion,
   CharacterController,
-  type CharacterSynchronization,
   Collider,
   ColliderShapeValue,
   type ColliderSnapshot,
@@ -28,14 +25,10 @@ import {
   type ManagedPhysicsFailure,
   type MoveAndSlideOptions,
   type NativePhysicsStepTiming,
-  PairIsolationError,
-  type PairIsolationInput,
-  type PairIsolationLease,
   type PhysicsBodyForceInput,
   type PhysicsBodyTorqueInput,
   type PhysicsContactNeighborsSnapshot,
   type PhysicsContactNormalFilter,
-  type PhysicsContactObservation,
   type PhysicsContactSnapshot,
   PhysicsError,
   type PhysicsFixedError,
@@ -70,16 +63,15 @@ import {
   type SoftBodyTopologyResult,
   type SoftBodyTrimeshDesc,
   type SoftBodyVoidResult,
-  snapshotCollisionPairs,
   unitPhysicsQuaternion,
   validateAdditionalSolverIterations,
   validateAsyncResultsInterpolation,
   validateManagedJoints,
   validateProfileNativeStepTimings,
   validateSolverIterations,
-  writebackCollisionPairs,
 } from '@forgeax/engine-physics';
 import {
+  configureRapierRigidBodyDesc,
   type PhysicsRigidBodyConfig,
   RapierCharacterControllers,
   rapierBodyTypeFromString,
@@ -90,8 +82,6 @@ import type { ColliderDesc, Collider as RapierCollider } from '../pkg/rapier.mjs
 import {
   type BodyMotionWriteback,
   localPositionForWorld3D,
-  readBodyMassProperties,
-  readBodyPointVelocity,
   translateAttachedColliders3D,
   validateBodyAxes,
   writeNativeBodyMotion,
@@ -101,25 +91,18 @@ import {
   currentContactOwner,
   queryContactManifolds,
   readContactNeighborSnapshot,
-  readContactNeighborsBatch,
-  readContactObservation,
   readContactQuery,
 } from './contact-query.js';
 import { DeformableManager } from './deformable-manager.js';
 import { createManagedJointData } from './derived-admission-preflight.js';
-import { type DerivedBodyRecord, derivedShapeHandles } from './derived-candidate-records.js';
+import type { DerivedBodyRecord } from './derived-candidate-records.js';
 import type { SourceOwnedTypeRejection } from './derived-collider.js';
 import { RapierDerivedWorld } from './derived-world.js';
-import {
-  restoreStaticContactObservations,
-  StaticContactTransitions,
-} from './grouped-contact-events.js';
+import { restoreStaticContactEvents, StaticContactTransitions } from './grouped-contact-events.js';
 import { EMPTY_OVERLAPS, fixedFailure, publishSensorExits } from './native-query-operations.js';
 import {
   errorMessage,
-  type IsolatedPair,
   isMeshColliderShape,
-  isolationKey,
   type PhysicsEntityRecord,
   type Rapier3DCollisionEvent,
   type Rapier3DKinematicControllerState,
@@ -132,7 +115,6 @@ import {
   authoredColliderChanged,
   authoredColliderDescription,
   characterMovementDeltaTime,
-  characterSynchronizationSource,
   createPhysicsSyncState,
   findSyncQueryRow,
   PHYSICS_DT_MAX,
@@ -185,8 +167,6 @@ const TIMING_FIELDS = [
   'ccdSolver',
 ] as const;
 
-const EMPTY_CONTACT_OBSERVATIONS: readonly PhysicsContactObservation[] = Object.freeze([]);
-
 // biome-ignore lint/suspicious/noExplicitAny: Rapier SoftBody tip API spans dynamic WASM bindings
 type NativeSoftBody = any;
 
@@ -198,17 +178,6 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
   private readonly nativeStepTimingEnabled: boolean;
   private readonly nativeStepTimingListeners = new Set<(timing: NativePhysicsStepTiming) => void>();
   private nativeStepTimingIndex = 0;
-  private isolationLeaseCount = 0;
-  private readonly pairHooks = {
-    filterContactPair: (a: number, b: number) =>
-      this.colliderPairIsolated(a, b) ? null : this.rapierModule.SolverFlags.COMPUTE_IMPULSE,
-    filterIntersectionPair: (a: number, b: number) => !this.colliderPairIsolated(a, b),
-  };
-
-  onBodyMotionChange(listener: (entity: number) => void): () => void {
-    this.assertActive('onBodyMotionChange');
-    return this.motionReadback.subscribe(listener);
-  }
 
   private eventQueue: RapierEventQueue;
 
@@ -295,7 +264,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
           reason: 'native owner is bound to another World',
         }),
       );
-    this.bindIsolationWorld(world);
+    this.bindWorldIdentity(world);
     return this.staticResidency.begin(world, members, guard, sourceParticipants);
   }
 
@@ -456,164 +425,10 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     return created;
   }
 
-  private validateIsolationEntity(world: World, entity: number): boolean {
-    return (
-      Number.isSafeInteger(entity) &&
-      entity >= 0 &&
-      entity <= 0xffffffff &&
-      world.hasComponent(entity as EntityHandle, Entity)
-    );
-  }
-
-  private isolationBodyReady(world: World, entity: number): PhysicsEntityRecord | undefined {
-    const record = this.entityMap.get(entity);
-    if (record?.worldIdentity !== world || world.hasComponent(entity as EntityHandle, Disabled))
-      return undefined;
-    const body = this.raw.getRigidBody(record.bodyHandle);
-    return body?.isEnabled() &&
-      body.numColliders() > 0 &&
-      this.bodyColliders(body).some((collider) => collider.isEnabled())
-      ? record
-      : undefined;
-  }
-
-  acquirePairIsolation(input: PairIsolationInput): Result<PairIsolationLease, PairIsolationError> {
-    const refuse = (
-      code: PairIsolationError['code'],
-      detail: { reason?: string; used?: number; limit?: number } = {},
-    ) =>
-      PairIsolationError.fail(code, { entityA: input.entityA, entityB: input.entityB, ...detail });
-    const world = this.worldIdentity;
-    if (world === undefined || input.worldIdentity !== world)
-      return refuse('pair-isolation-world-mismatch');
-    if (
-      input.entityA === input.entityB ||
-      !this.validateIsolationEntity(world, input.entityA) ||
-      !this.validateIsolationEntity(world, input.entityB)
-    )
-      return refuse('pair-isolation-entity-invalid');
-    if (this.disposed || this.recoveryBlocked())
-      return refuse('pair-isolation-backend-unavailable');
-    if (this.nativeExecuting || this.activeDerivedAdmission !== undefined)
-      return refuse('pair-isolation-busy');
-    const bodyA = this.isolationBodyReady(world, input.entityA),
-      bodyB = this.isolationBodyReady(world, input.entityB);
-    if (bodyA === undefined || bodyB === undefined)
-      return refuse('pair-isolation-body-unavailable');
-    const key = isolationKey(input.entityA, input.entityB);
-    const existing = this.isolatedPairs.get(key);
-    // Preflight is read-only; retiring stale references belongs to lifecycle sync.
-    if (
-      this.isolationLeaseCount >= 512 ||
-      (existing === undefined && this.isolatedPairs.size >= 128)
-    )
-      return refuse(
-        'pair-isolation-budget-exceeded',
-        this.isolationLeaseCount >= 512
-          ? { reason: 'leases', used: this.isolationLeaseCount, limit: 512 }
-          : { reason: 'pairs', used: this.isolatedPairs.size, limit: 128 },
-      );
-    const pair = existing ?? {
-      input: Object.freeze({ ...input }),
-      generation: this.backendGeneration,
-      bodyA,
-      bodyB,
-      leases: new Set<object>(),
-    };
-    const identity = {};
-    const lease: PairIsolationLease = {
-      release: () => {
-        if (!pair.leases.has(identity) || this.isolatedPairs.get(key) !== pair)
-          return ok(undefined);
-        if (this.nativeExecuting || this.activeDerivedAdmission !== undefined)
-          return refuse('pair-isolation-busy');
-        pair.leases.delete(identity);
-        this.isolationLeaseCount -= 1;
-        if (pair.leases.size === 0) this.retireIsolatedPair(key, pair);
-        return ok(undefined);
-      },
-    };
-    pair.leases.add(identity);
-    this.isolationLeaseCount += 1;
-    if (existing === undefined) {
-      this.contactDeltaTime = 0;
-      this.isolatedPairs.set(key, pair);
-      this.markPairPolicyDirty(input.entityA, bodyA);
-      this.markPairPolicyDirty(input.entityB, bodyB);
-    }
-    return ok(lease);
-  }
-
-  private retireIsolatedPair(key: string, pair: IsolatedPair): void {
-    this.contactDeltaTime = 0;
-    this.isolationLeaseCount -= pair.leases.size;
-    pair.leases.clear();
-    this.isolatedPairs.delete(key);
-    this.markPairPolicyDirty(pair.input.entityA, pair.bodyA);
-    this.markPairPolicyDirty(pair.input.entityB, pair.bodyB);
-  }
-
-  private retireIsolatedPairsForEntity(entity: number): void {
-    for (const [key, pair] of this.isolatedPairs)
-      if (pair.input.entityA === entity || pair.input.entityB === entity)
-        this.retireIsolatedPair(key, pair);
-  }
-
-  private clearPairIsolation(): void {
-    for (const [key, pair] of this.isolatedPairs) this.retireIsolatedPair(key, pair);
-  }
-
-  private bindIsolationWorld(world: World): void {
+  private bindWorldIdentity(world: World): void {
     if (this.sharedGeometry !== undefined && this.sharedGeometry.owner !== world.assets)
       this.colliderFailure('a native shared geometry owner cannot move between asset realms');
-    if (this.worldIdentity !== world) this.clearPairIsolation();
     this.worldIdentity = world;
-  }
-
-  private preparePairIsolation(refreshContacts: boolean): void {
-    const world = this.worldIdentity;
-    for (const [key, pair] of this.isolatedPairs) {
-      if (
-        pair.input.worldIdentity !== world ||
-        pair.generation !== this.backendGeneration ||
-        this.entityMap.get(pair.input.entityA) !== pair.bodyA ||
-        this.entityMap.get(pair.input.entityB) !== pair.bodyB ||
-        world === undefined ||
-        !world.hasComponent(pair.input.entityA as EntityHandle, Entity) ||
-        !world.hasComponent(pair.input.entityB as EntityHandle, Entity)
-      )
-        this.retireIsolatedPair(key, pair);
-    }
-    if (!refreshContacts) return;
-    for (const [entity, record] of this.dirtyPairPolicies) {
-      if (this.entityMap.get(entity) !== record) {
-        this.dirtyPairPolicies.delete(entity);
-        continue;
-      }
-      const body = this.raw.getRigidBody(record.bodyHandle);
-      if (body === undefined || body === null) continue;
-      for (const collider of this.bodyColliders(body)) {
-        this.syncIsolationCollider(collider, entity);
-        if (collider.isEnabled()) {
-          // Mark position dirty without changing geometry or authored groups.
-          // Rapier reruns narrow-phase filters for this collider on the next step.
-          collider.setTranslation(collider.translation());
-        }
-      }
-      body.wakeUp();
-      if (this.dirtyPairPolicies.get(entity) === record) this.dirtyPairPolicies.delete(entity);
-    }
-  }
-
-  private colliderPairIsolated(a: number, b: number): boolean {
-    if (this.isolatedPairs.size === 0) return false;
-    const entityA = this.isolationColliderOwners.get(a),
-      entityB = this.isolationColliderOwners.get(b);
-    return (
-      entityA !== undefined &&
-      entityB !== undefined &&
-      this.isolatedPairs.has(isolationKey(entityA, entityB))
-    );
   }
 
   setGravity(gravity: Vec3): void {
@@ -1352,30 +1167,6 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     this.notifyMotion(entity, true);
   }
 
-  synchronizeCharacter(entity: number, character: CharacterSynchronization): void {
-    this.assertActive('synchronizeCharacter');
-    const { state, handle, index, previous } = characterSynchronizationSource(
-      entity,
-      character,
-      this.bodyForEntity(entity),
-      this.syncState,
-      this.rapierModule,
-    );
-    // Reuse the same single-entity owner as PhysicsSyncBackend. Do not accept
-    // its global projection: other pending bodies still belong to normal sync.
-    const sourceOwnedTypeRejections: SourceOwnedTypeRejection[] = [];
-    const descriptor = this.reconcilePhysicsEntity(
-      state,
-      handle,
-      previous,
-      sourceOwnedTypeRejections,
-    );
-    this.normalizeSourceOwnedTypeRejections(state.world, sourceOwnedTypeRejections);
-    if (descriptor) state.accepted.set(index, descriptor);
-    this.teleport(entity, character.position);
-    state.world.set(handle, CharacterController, { grounded: character.grounded }).unwrap();
-  }
-
   step(deltaTime: number): void {
     this.assertActive('step');
     if (!Number.isFinite(deltaTime) || deltaTime <= 0 || deltaTime > PHYSICS_DT_MAX) return;
@@ -1401,7 +1192,6 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
         this.solverWorkerUrl = undefined;
       }
       if (this.solverWorker !== undefined && this.syncState !== undefined) {
-        this.preparePairIsolation(true);
         const solveStep = this.syncState.world.getResource(FixedTime).tick;
         const timestampSeconds = this.solverTimeSeconds;
         const request: import('./solver-worker.js').RapierSolverWorkerRequest = {
@@ -1418,9 +1208,6 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
             handle: record.bodyHandle,
           })),
           tasks: this.solverParticipants.takeWorkerTasks(solveStep),
-          isolatedBodyPairs: [...this.isolatedPairs.values()].map(
-            (pair) => [pair.bodyA.bodyHandle, pair.bodyB.bodyHandle] as const,
-          ),
         };
         this.nativeExecuting = true;
         this.solverPending = true;
@@ -1488,12 +1275,8 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
         traceTerrainDown: () => undefined,
       });
       this.nativeExecuting = true;
-      this.preparePairIsolation(true);
       // biome-ignore lint/suspicious/noExplicitAny: Rapier World.step
-      (this.raw as any).step(
-        this.eventQueue,
-        this.isolatedPairs.size === 0 ? undefined : this.pairHooks,
-      );
+      (this.raw as any).step(this.eventQueue);
       this.publishNativeStepTiming(deltaTime, ++this.nativeStepTimingIndex);
       this.nativeExecuting = false;
       this.finishCompletedStep(this.nextFixedStep(), this.solverTimeSeconds, deltaTime);
@@ -1559,7 +1342,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     return this.bodyColliders(body).filter(
       (collider) =>
         !this.derivedColliderToShape.has(collider.handle) ||
-        shapes?.some((shape) => derivedShapeHandles(shape).includes(collider.handle)),
+        shapes?.some((shape) => shape.colliderHandle === collider.handle),
     ) as RapierCollider[];
   }
 
@@ -1701,13 +1484,12 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     workerEvents?: readonly (readonly [number, number, boolean])[],
   ): void {
     this.collectNativeCollisionEvents(workerEvents);
-    restoreStaticContactObservations(
+    restoreStaticContactEvents(
       this.staticContactTransitions,
       this.raw,
       this.fixedStep,
-      (a, b) => addCollisionPair(this.collisionPairs, a, b),
+      (a, b) => this.collisions.addPair(a, b),
       (handle) => this.derivedColliderToShape.get(handle)?.id,
-      (observation, first, second) => this.recordContactObservation(observation, first, second),
       (event) => this.pushCollisionEvent(event),
     );
     this.retiredColliderOwners.clear();
@@ -1716,40 +1498,22 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
   private collectNativeCollisionEvents(
     workerEvents?: readonly (readonly [number, number, boolean])[],
   ): void {
-    const addPair: (a: number, b: number) => boolean = (a, b) =>
-      addCollisionPair(this.collisionPairs, a, b);
     const consume = (handle1: number, handle2: number, started: boolean) => {
       const a = this.colliderHandleToEntity(handle1);
       const b = this.colliderHandleToEntity(handle2);
+      if (a === undefined || b === undefined) return;
       const shapeA = this.derivedColliderToShape.get(handle1);
       const shapeB = this.derivedColliderToShape.get(handle2);
-      const grouped =
-        this.groupedContactEvents.active || shapeA?.grouped || shapeB?.grouped
-          ? this.groupedContactEvents.consume(
-              handle1,
-              handle2,
-              started,
-              a === undefined ? undefined : { entity: a, ...shapeA },
-              b === undefined ? undefined : { entity: b, ...shapeB },
-            )
-          : false;
-      if (a === undefined || b === undefined) return;
       const shapes = {
         ...(shapeA === undefined ? {} : { shapeA: shapeA.id }),
         ...(shapeB === undefined ? {} : { shapeB: shapeB.id }),
       };
       const phase = started ? ('started' as const) : ('stopped' as const);
-      if (!grouped)
-        this.recordContactObservation(
-          { phase, fixedStep: this.fixedStep, entityA: a, entityB: b, ...shapes },
-          handle1,
-          handle2,
-        );
       const changed = started
-        ? addPair(a, b)
-        : this.collisionPairs.get(a)?.has(b) === true &&
+        ? this.collisions.addPair(a, b)
+        : this.collisions.hasPair(a, b) &&
           !this.bodiesShareCollision(a, b) &&
-          this.removePair(a, b);
+          this.collisions.removePair(a, b);
       if (!changed) return;
       this.pushCollisionEvent({
         type: phase,
@@ -1761,23 +1525,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     };
     if (workerEvents === undefined) this.eventQueue.drainCollisionEvents(consume);
     else for (const [a, b, started] of workerEvents) consume(a, b, started);
-    this.groupedContactEvents.drain(this.fixedStep, (observation, a, b) =>
-      this.recordContactObservation(observation, a, b),
-    );
     this.retiredColliderOwners.clear();
-  }
-
-  private recordContactObservation(
-    observation: PhysicsContactObservation,
-    handleA: number,
-    handleB: number,
-  ): void {
-    this.derivedContacts.push(
-      readContactObservation(this.raw, this.rapierModule, observation, handleA, handleB),
-    );
-    this.derivedContactPublication = undefined;
-    if (this.derivedContacts.length > 256)
-      this.derivedContacts.splice(0, this.derivedContacts.length - 256);
   }
 
   protected colliderHandleToEntity(colliderHandle: number): number | undefined {
@@ -1797,34 +1545,20 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     return body.userData;
   }
 
-  /**
-   * Write the current overlap set into each entity's `CollidingEntities`
-   * component (entities that carry it). Called by the PhysicsCollisionSync
-   * system after writeback. Entities with no current overlaps get an empty set,
-   * so a Core that the player has left clears correctly. Only entities that own
-   * a CollidingEntities component are written (others are skipped).
-   */
   writebackCollidingEntities(world: World, collidingComponent: Component): void {
-    writebackCollisionPairs(this.collisionPairs, world, collidingComponent);
+    this.collisions.writeback(world, collidingComponent);
   }
 
   drainCollisionEvents(): Rapier3DCollisionEvent[] {
-    return this.pendingCollisionEvents.splice(0);
+    return this.collisions.drain();
   }
 
   getCollisionPairs(): Map<number, Set<number>> {
-    return snapshotCollisionPairs(this.collisionPairs);
+    return this.collisions.getPairs();
   }
 
   getCollisionEventHistory(): readonly Rapier3DCollisionEvent[] {
-    return [...this.collisionEventHistory];
-  }
-
-  /** Immutable detached contact publication; no Rapier manifolds or handles escape. */
-  getContactObservations(): readonly PhysicsContactObservation[] {
-    if (this.recoveryBlocked()) return EMPTY_CONTACT_OBSERVATIONS;
-    this.derivedContactPublication ??= Object.freeze([...this.derivedContacts]);
-    return this.derivedContactPublication;
+    return this.collisions.getHistory();
   }
 
   private currentContactStepAvailable(): boolean {
@@ -1836,18 +1570,6 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
       this.derivedPublicationPending ||
       this.contactDeltaTime <= 0 ||
       (this.syncState && this.fixedStep !== this.syncState.world.getResource(FixedTime).tick)
-    );
-  }
-
-  /** Conservative completed-step contact prefilter without detached manifold publication. */
-  hasManagedContactPair(entity: number, other: number): boolean | undefined {
-    if (!this.currentContactStepAvailable()) return undefined;
-    if (!this.entityMap.has(entity) || !this.entityMap.has(other)) return undefined;
-    // Event membership can admit a pair cheaply. Its absence cannot reject raw
-    // native colliders: those may not emit events, so consult native adjacency.
-    return (
-      this.collisionPairs.get(entity)?.has(other) === true ||
-      this.bodiesShareCollision(entity, other)
     );
   }
 
@@ -1901,12 +1623,6 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     return readContactNeighborSnapshot(this.contactQueryHost(), entity, filterMask, normalFilter);
   }
 
-  getCurrentContactNeighborsBatch(
-    requests: Parameters<NonNullable<PhysicsWorld['getCurrentContactNeighborsBatch']>>[0],
-  ): Result<readonly PhysicsContactNeighborsSnapshot[], ManagedPhysicsFailure> {
-    return readContactNeighborsBatch(this.contactQueryHost(), requests);
-  }
-
   private withManagedBody<T>(
     entity: number,
     unavailableReason: string | undefined,
@@ -1940,11 +1656,15 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
   }
 
   wakeBody(entity: number): Result<void, ManagedPhysicsFailure> {
-    return this.bodyActivation(entity, 'wake');
-  }
-
-  sleepBody(entity: number): Result<void, ManagedPhysicsFailure> {
-    return this.bodyActivation(entity, 'sleep');
+    return this.withManagedBody(
+      entity,
+      'body wake requires a healthy PhysicsWorld outside native execution and admission',
+      (body) => {
+        this.contactDeltaTime = 0;
+        body.wakeUp();
+        return ok(undefined);
+      },
+    );
   }
 
   getBodyConstraintCount(entity: number): Result<number, ManagedPhysicsFailure> {
@@ -1963,24 +1683,6 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
         return ok(count);
       },
     );
-  }
-
-  private bodyActivation(
-    entity: number,
-    command: 'wake' | 'sleep',
-  ): Result<void, ManagedPhysicsFailure> {
-    const result = this.withManagedBody(
-      entity,
-      `body ${command} requires a healthy PhysicsWorld outside native execution and admission`,
-      (body) => {
-        this.contactDeltaTime = 0;
-        if (command === 'wake') body.wakeUp();
-        else body.sleep();
-        return ok(undefined);
-      },
-    );
-    if (result.ok) this.motionReadback.notify(entity);
-    return result;
   }
 
   createManagedJoints(
@@ -2057,19 +1759,6 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     return this.motionReadback.read(entity, this.bodyForEntity(entity));
   }
 
-  getBodyMassProperties(entity: number): Result<BodyMassProperties, ManagedPhysicsFailure> {
-    this.assertActive('getBodyMassProperties');
-    return this.withManagedBody(entity, undefined, readBodyMassProperties);
-  }
-
-  getBodyPointVelocity(
-    entity: number,
-    point: PhysicsVector,
-  ): Result<PhysicsVector, ManagedPhysicsFailure> {
-    this.assertActive('getBodyPointVelocity');
-    return this.withManagedBody(entity, undefined, (body) => readBodyPointVelocity(body, point));
-  }
-
   setBodyMotion(
     entity: number,
     motion: Omit<BodyMotion, 'sleeping'>,
@@ -2109,64 +1798,17 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     }
   }
 
-  private mutateDynamicBody(
-    entity: number,
-    operation: string,
-    valid: boolean,
-    invalidReason: string,
-    apply: (body: RapierRigidBody) => void,
-    checkPending = false,
-  ): Result<void, ManagedPhysicsFailure> {
-    if (checkPending) {
-      const pending = this.pendingManagedMutation(operation);
-      if (pending) return err(pending);
-    }
-    this.assertActive(operation);
+  applyBodyImpulse(entity: number, impulse: PhysicsVector): Result<void, ManagedPhysicsFailure> {
+    const pending = this.pendingManagedMutation('applyBodyImpulse');
+    if (pending) return err(pending);
+    this.assertActive('applyBodyImpulse');
     return this.withManagedBody(entity, undefined, (body) => {
-      if (!isRigidDynamic(body) || !valid) return ManagedPhysicsError.invalidMotion(invalidReason);
+      if (!isRigidDynamic(body) || !finitePhysicsVector(impulse, 3))
+        return ManagedPhysicsError.invalidMotion('finite impulse and dynamic body required');
       this.contactDeltaTime = 0;
-      apply(body);
-      this.motionReadback.notify(entity);
+      body.applyImpulse(toRapierVec3(impulse), true);
       return ok(undefined);
     });
-  }
-
-  applyBodyImpulse(entity: number, impulse: PhysicsVector): Result<void, ManagedPhysicsFailure> {
-    return this.mutateDynamicBody(
-      entity,
-      'applyBodyImpulse',
-      finitePhysicsVector(impulse, 3),
-      'finite impulse and dynamic body required',
-      (body) => body.applyImpulse(toRapierVec3(impulse), true),
-      true,
-    );
-  }
-
-  applyBodyImpulseAtPoint(
-    entity: number,
-    impulse: PhysicsVector,
-    point: PhysicsVector,
-  ): Result<void, ManagedPhysicsFailure> {
-    return this.mutateDynamicBody(
-      entity,
-      'applyBodyImpulseAtPoint',
-      finitePhysicsVector(impulse, 3) && finitePhysicsVector(point, 3),
-      'finite impulse, finite world-space point and dynamic body required',
-      (body) => body.applyImpulseAtPoint(toRapierVec3(impulse), toRapierVec3(point), true),
-    );
-  }
-
-  applyBodyAngularImpulse(
-    entity: number,
-    impulse: PhysicsVector,
-  ): Result<void, ManagedPhysicsFailure> {
-    return this.mutateDynamicBody(
-      entity,
-      'applyBodyAngularImpulse',
-      finitePhysicsVector(impulse, 3),
-      'finite angular impulse and dynamic body required',
-      (body) => body.applyTorqueImpulse(toRapierVec3(impulse), true),
-    );
   }
 
   getKinematicControllerStates(): readonly Rapier3DKinematicControllerState[] {
@@ -2182,36 +1824,27 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     this.solverPending = false;
     this.nativeExecuting = false;
     this.assertActive('dispose');
-    this.clearPairIsolation();
-    this.invalidateDerivedShapeCandidates('physics-dispose');
+    this.clearPendingDerivedCandidates();
     for (const collection of [
       this.motionReadback,
-      this.isolationColliderOwners,
       this.derivedCandidates,
       this.pendingDerivedCandidates,
       this.derivedBodies,
       this.derivedBodySources,
       this.derivedPublications,
       this.derivedFailures,
-      this.derivedConstraints,
       this.derivedPoisonedEntities,
       this.derivedColliderToShape,
-      this.groupedContactEvents,
       this.terrainColliders,
       this.nativeStepTimingListeners,
       this.staticContactTransitions,
       this.entityMap,
-      this.dirtyPairPolicies,
-      this.collisionPairs,
+      this.collisions,
       this.retiredColliderOwners,
       this.kccCache,
     ])
       collection.clear();
-    this.derivedContacts.length = 0;
     this.retiredDerivedBodies.length = 0;
-    this.pendingCollisionEvents.length = 0;
-    this.collisionEventHistory.length = 0;
-    this.derivedContactPublication = undefined;
     this.derivedPublicationPending = false;
     this.derivedCandidateBytes = 0;
     this.backendGeneration += 1;
@@ -2245,7 +1878,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
   setMoveContext(world: World, transform: Component): void {
     this.assertActive('setMoveContext');
     this.moveContext = { world, transform };
-    this.bindIsolationWorld(world);
+    this.bindWorldIdentity(world);
   }
 
   /** Release the persistent ECS readers owned by one system registration. */
@@ -2253,7 +1886,6 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     this.staticResidency.detach(world);
     this.assertActive('clearEcsContext');
     this.contactDeltaTime = 0;
-    if (this.worldIdentity === world) this.clearPairIsolation();
     if (this.syncState?.world === world) this.syncState = undefined;
     if (this.terrainSync?.world === world) this.terrainSync = undefined;
     if (this.moveContext?.world === world) this.moveContext = undefined;
@@ -2266,7 +1898,6 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     this.contactDeltaTime = 0;
     if (this.recoveryBlocked())
       throw DerivedPhysicsError.from('derived-recovery-invalid', { entity });
-    this.preparePairIsolation(false);
     return this.withNativeExecution(() =>
       this.computeMove(entity, desiredDelta, options, deltaTime),
     );
@@ -2319,9 +1950,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
         RAPIER.QueryFilterFlags.EXCLUDE_SENSORS,
         collider.collisionGroups(),
         // biome-ignore lint/suspicious/noExplicitAny: Rapier Collider in filter predicate
-        (other: any) =>
-          this.isolationColliderOwners.get(other.handle) !== entity &&
-          !this.colliderPairIsolated(collider.handle, other.handle),
+        (other: any) => other.parent()?.userData !== entity,
       );
     } finally {
       if (deltaTime !== undefined) this.raw.timestep = timestep;
@@ -2603,20 +2232,18 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     const activeCollider = prepared === undefined ? undefined : descriptor.collider;
     const oldColliders = this.bodyColliders(body);
     if (prepared !== undefined && activeCollider !== undefined) {
-      const collider = this.createAuthoredCollider(
+      this.createAuthoredCollider(
         prepared.setDensity(
           committed?.massProperties?.mode === 'explicit' ? 0 : activeCollider.density,
         ),
         body,
         activeCollider,
       );
-      this.syncIsolationCollider(collider, entity);
     }
     let removedAuthoredCollider = false;
     for (const collider of oldColliders) {
       if (!this.isAuthoredCollider(entity, collider.handle)) continue;
       this.retiredColliderOwners.set(collider.handle, entity);
-      this.isolationColliderOwners.delete(collider.handle);
       this.raw.removeCollider(collider, true);
       this.sharedGeometry?.detach(collider.handle);
       removedAuthoredCollider = true;
@@ -2740,7 +2367,6 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     const collider = this.raw.getCollider(previous.collider);
     if (collider !== null && collider !== undefined) this.raw.removeCollider(collider, false);
     this.sharedGeometry?.detach(previous.collider);
-    this.isolationColliderOwners.delete(previous.collider);
     this.terrainColliders.delete(entity);
   }
 
@@ -2766,10 +2392,6 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
               .setDensity(0)
               .setFriction(0.5)
               .setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS)
-              .setActiveHooks(
-                RAPIER.ActiveHooks.FILTER_CONTACT_PAIRS |
-                  RAPIER.ActiveHooks.FILTER_INTERSECTION_PAIRS,
-              )
               .setActiveCollisionTypes(RAPIER.ActiveCollisionTypes.ALL);
             const native = this.attachSharedCollider(desc, body, asset);
             this.removeTerrainCollider(entity);
@@ -2778,7 +2400,6 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
               collider: native.handle,
               body: body.handle,
             });
-            this.isolationColliderOwners.set(native.handle, entity);
           },
         }),
       };
@@ -2793,7 +2414,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
   ): void {
     this.assertActive('syncFromEcs');
     this.contactDeltaTime = 0;
-    this.bindIsolationWorld(world);
+    this.bindWorldIdentity(world);
     this.staticResidency.validateSources(world);
     this.sharedGeometry?.adopt();
     if (globalTransformComponent === undefined) {
@@ -2879,22 +2500,12 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     let createdBody: RapierRigidBody | undefined;
     try {
       const canSleep = rigidBody.canSleep ?? true;
-      const desc = (
-        rbType === 'dynamic'
-          ? RAPIER.RigidBodyDesc.dynamic()
-          : rbType === 'static'
-            ? RAPIER.RigidBodyDesc.fixed().setEnabled(enabled)
-            : RAPIER.RigidBodyDesc.kinematicPositionBased()
-      )
+      const { desc } = configureRapierRigidBodyDesc(RAPIER.RigidBodyDesc, rigidBody);
+      if (rbType === 'static') desc.setEnabled(enabled);
+      desc
         .setTranslation(transform.position.x, transform.position.y, transform.position.z)
-        .setRotation(transform.rotation)
-        .setLinearDamping(rigidBody.linearDamping)
-        .setAngularDamping(rigidBody.angularDamping)
-        .setGravityScale(rigidBody.gravityScale)
-        .setCanSleep(canSleep);
+        .setRotation(transform.rotation);
       const additionalMass = rbType === 'dynamic' ? Math.max(0, rigidBody.mass) : 0;
-      if (additionalMass > 0) desc.setAdditionalMass(additionalMass);
-      if (rigidBody.ccdEnabled) desc.setCcdEnabled(true);
       const body = this.raw.createRigidBody(desc);
       createdBody = body;
       body.setAdditionalSolverIterations(solverIterations);
@@ -2913,7 +2524,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
         rigidBody.rotationAxes ?? 7,
       );
       if (prepared !== undefined && collider !== undefined)
-        this.syncIsolationCollider(this.createAuthoredCollider(prepared, body, collider), entity);
+        this.createAuthoredCollider(prepared, body, collider);
       // Rapier defers descriptor additional mass, including when a collider is
       // already attached. Same-step impulses and derived admission must both see
       // the complete authored mass as soon as synchronization publishes the body.
@@ -3006,11 +2617,6 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     authoredDensity?: number,
   ): void {
     this.contactDeltaTime = 0;
-    this.retireIsolatedPairsForEntity(entity);
-    const oldBody = this.bodyForEntity(entity);
-    if (oldBody !== undefined)
-      for (const collider of this.bodyColliders(oldBody))
-        this.isolationColliderOwners.delete(collider.handle);
     this.entityMap.set(entity, {
       generation: ++this.bodyGeneration,
       motionDiscontinuity: 0,
@@ -3021,13 +2627,6 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
       scale: Object.freeze([1, 1, 1]),
       worldIdentity: this.worldIdentity,
       additionalMass: Math.max(0, additionalMass),
-      // `ensureBody` registers before its authored collider is attached.
-      // Rapier recomputes the body from that collider and clears the
-      // descriptor-only additional mass, so the native baseline is zero.
-      // A later automatic derived admission records the actual additional
-      // contribution after it has been applied. Keeping this separate from
-      // `additionalMass` lets rollback restore native state rather than an
-      // authored value that Rapier has not applied yet.
       automaticAdditionalMass: 0,
       authoredDensity:
         authoredDensity !== undefined && Number.isFinite(authoredDensity) && authoredDensity >= 0
@@ -3038,10 +2637,6 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
       this.derivedBodySources.set(entity, { sourceKey: `entity:${entity}`, revision: 0 });
     }
     this.motionReadback.enroll(entity, true);
-    const body = this.raw.getRigidBody(bodyHandle);
-    if (body !== undefined && body !== null)
-      for (const collider of this.bodyColliders(body)) this.syncIsolationCollider(collider, entity);
-    this.motionReadback.notify(entity);
   }
 
   setKinematicPosition(entity: number, pos: { x: number; y: number; z: number }): void {
@@ -3064,13 +2659,10 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
       this.solverRetiredEntities.add(entity);
       return;
     }
-    this.groupedContactEvents.removeEntity(entity);
-    this.retireIsolatedPairsForEntity(entity);
     const record = this.entityMap.get(entity);
     if (!record) return;
     const removedBody = this.bodyForEntity(entity);
     const removedColliders = removedBody === undefined ? [] : this.bodyColliders(removedBody);
-    for (const collider of removedColliders) this.isolationColliderOwners.delete(collider.handle);
     for (const candidate of this.derivedCandidates.values()) {
       if (
         candidate.input.entity === entity &&
@@ -3088,9 +2680,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     for (const collider of removedColliders) this.sharedGeometry?.detach(collider.handle);
     this.terrainColliders.delete(entity);
     this.entityMap.delete(entity);
-    this.dirtyPairPolicies.delete(entity);
     this.derivedBodySources.delete(entity);
-    this.motionReadback.notify(entity);
   }
 }
 
@@ -3105,10 +2695,4 @@ export function getRapierPhysicsWorld3D(world: World): RapierPhysicsWorld3D | un
   if (!world.hasResource(PhysicsWorldResource)) return undefined;
   const physics = world.getResource(PhysicsWorldResource);
   return physics instanceof RapierPhysicsWorld3D ? physics : undefined;
-}
-
-export function requireRapierPhysicsWorld3D(world: World): RapierPhysicsWorld3D {
-  const physics = getRapierPhysicsWorld3D(world);
-  if (physics === undefined) throw new TypeError('The World uses a different physics backend');
-  return physics;
 }

@@ -155,6 +155,28 @@ export const uiRasterCases: readonly UiRasterCase[] = [
     ],
   },
   {
+    name: 'stacked-descendants-retain-overflow-clips',
+    width: 160,
+    height: 96,
+    html: documentHtml(
+      'main{position:relative}.scroll{width:64px;height:64px;overflow:auto;border-radius:8px}.anchor{position:relative;width:100px;height:100px}.in,.escape{position:absolute;z-index:2;width:40px;height:20px;background:lime;left:48px;top:28px}.escape{background:orange;top:52px;left:68px}',
+      '<main><div class=scroll><div class=anchor><div class=in></div></div><div class=escape></div></div></main>',
+    ),
+    states: [
+      {
+        name: 'initial',
+        time: 0,
+        inspect: (ui) => [52, 76].map((x) => ui.elementFromPoint(x, 36)?.className),
+        expected: ['in', ''],
+      },
+    ],
+    probes: [
+      { x: 52, y: 36, rgba: [0, 255, 0, 255] },
+      { x: 76, y: 36, rgba: [0, 0, 0, 0] },
+      { x: 76, y: 60, rgba: [255, 165, 0, 255] },
+    ],
+  },
+  {
     name: 'transformed-rounded-and-circle-clips',
     width: 224,
     height: 112,

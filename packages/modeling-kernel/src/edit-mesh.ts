@@ -3,11 +3,10 @@ import {
   getModelingKernelWasm,
   type ModelingKernelWasmExports,
 } from '@forgeax/modeling-kernel-wasm';
+import { textEncoder } from './ffi-codec';
 import type { OutputMode, RawMeshData } from './layout';
 import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
 import { readBuiltMesh, stageInput } from './wasm-io';
-
-const textEncoder = new TextEncoder();
 
 export type KernelRegionMode = 'merged' | 'perFace' | 'perIsland';
 export type KernelSubdivisionScheme = 'catmullClark' | 'simple';
@@ -301,6 +300,21 @@ export class RustEditMesh {
     for (let i = 0; i < dim; i++) f32[i] = value[i] ?? 0;
     this.wasm.mk_mesh_set_corner(this.handle, id, h, ptr, dim);
     this.trackBuffer();
+  }
+
+  deleteChannel(name: KernelCornerChannelName): void {
+    if (this.isDisposed) return;
+    const id = KERNEL_CORNER_CHANNELS.indexOf(name);
+    if (id < 0) return;
+    const fn = (
+      this.wasm as {
+        readonly mk_mesh_delete_channel?: (handle: bigint, channelId: number) => number;
+      }
+    ).mk_mesh_delete_channel;
+    if (fn !== undefined) {
+      fn(this.handle, id);
+      this.trackBuffer();
+    }
   }
 
   internTag(name: string, create: boolean): number {
@@ -819,7 +833,7 @@ export class RustEditMesh {
     if (this.isDisposed) return this.disposedError();
     const bytes = options.points.length * 16;
     const ptr = this.wasm.mk_scratch_ensure(Math.max(16, bytes + 8));
-    const aligned = (ptr + 7) & ~7;
+    const aligned = ((ptr + 7) & ~7) >>> 0;
     const view = new Float64Array(this.wasm.memory.buffer, aligned, options.points.length * 2);
     for (let i = 0; i < options.points.length; i++) {
       const p = options.points[i];
@@ -995,7 +1009,7 @@ export class RustEditMesh {
     const profF64 = options.profile.length * 2;
     const pathF64 = options.path.length * 3;
     const base = this.wasm.mk_scratch_ensure((profF64 + pathF64) * 8 + 16);
-    const aligned = (base + 7) & ~7;
+    const aligned = ((base + 7) & ~7) >>> 0;
     const profView = new Float64Array(this.wasm.memory.buffer, aligned, profF64);
     for (let i = 0; i < options.profile.length; i++) {
       const p = options.profile[i];

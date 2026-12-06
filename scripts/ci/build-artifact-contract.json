@@ -113,23 +113,13 @@
       "requiredArtifactClasses": ["engine-dist", "wasm-runtime", "shared-engine-shaders"]
     },
     "smoke-fleet": {
-      "description": "Canonical and Bevy Dawn smokes consume verified app shader and Pack closures; only the omitted Sponza carrier builds in its owning smoke.",
-      "sourceAppRoots": [
-        "apps/hello",
-        "apps/learn-render",
-        "apps/shadertoy",
-        "apps/collectathon",
-        "apps/hello-multi-uv",
-        "apps/perf/10k-cubes-lights",
-        "apps/perf/shadow-stress",
-        "apps/bevy"
-      ],
+      "description": "Canonical and Bevy Dawn smokes consume core-build and shared-app-inputs directly without app-shard intermediates.",
       "requiredArtifactClasses": [
         "engine-dist",
         "wasm-runtime",
-        "app-dist-0",
-        "app-dist-1",
-        "app-dist-2",
+        "wasm-fbx",
+        "wasm-codec",
+        "shared-asset-pack",
         "shared-engine-shaders"
       ]
     },

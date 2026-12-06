@@ -10,8 +10,10 @@ import {
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import physics from '../plugin.js';
-import { requireRapierPhysicsWorld2D } from '../rapier-physics-world-2d';
-import { createRapier2DPhysicsWorld } from '../rapier-physics-world-2d.js';
+import {
+  createRapier2DPhysicsWorld,
+  type RapierPhysicsWorld2D,
+} from '../rapier-physics-world-2d.js';
 import { loadRapier2D } from '../wasm-loader.js';
 
 it.each([
@@ -46,7 +48,7 @@ it.each([
     },
   ]);
   try {
-    const instance = requireRapierPhysicsWorld2D(world);
+    const instance = world.getResource(PhysicsWorld2DResource) as RapierPhysicsWorld2D;
     const entity = world
       .spawn(
         { component: Transform, data: { pos: [0, 10, 0] } },

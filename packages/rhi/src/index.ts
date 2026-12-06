@@ -2364,7 +2364,6 @@ export interface RhiComputePipelineOps {
 // ============================================================================
 
 export {
-  type CreateUnavailableR32FloatReceiptOptions,
   createUnavailableR32FloatReceipt,
   R32FLOAT_MIP_SAMPLED_RENDER_PROFILE,
   R32FLOAT_MIP_SAMPLED_STORAGE_PROFILE,
@@ -2375,7 +2374,6 @@ export {
   type RhiTextureFormatProbeStage,
   type RhiTextureFormatProbeStageReceipt,
   type RhiTextureFormatProbeVerdict,
-  type RhiTextureFormatReadback,
   validateR32FloatReceipt,
 } from './capability/texture-format';
 export type {
@@ -2393,7 +2391,6 @@ export type {
 export {
   commandEncoderFinished,
   err,
-  limitExceeded,
   ok,
   queueSubmitFailed,
   queueWriteBufferOutOfBounds,
@@ -2496,7 +2493,6 @@ export function cubeArrayDepthFaceView(
 
 export { bufferWriteRange, readBufferWriteRange } from './buffer-write-range';
 export * from './capability/multisample-render-probe';
-export { probeR32FloatRenderCapability } from './capability/r32float-render-probe';
 export * from './device-facts.js';
 export { PIPELINE_LIBRARY_LIMITS } from './pipeline-library';
 export * from './pipeline-library-limits';

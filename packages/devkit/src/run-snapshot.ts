@@ -27,7 +27,7 @@ import {
 } from './engine-binding.js';
 import { filesystemPathRelative, hashFile, isFilesystemPathWithin } from './filesystem-path.js';
 import { parsePnpmLockDocuments } from './sdk-bootstrap.js';
-import type { CommandError } from './types.js';
+import { type CommandError, escapeRegExp, isRecord } from './types.js';
 
 const omitted = new Set([
   '.git',
@@ -158,10 +158,6 @@ function stamp(info: BigIntStats): { stamp: string; mode: number; size: number }
     mode: Number(info.mode),
     size: Number(info.size),
   };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 function reasonOf(cause: unknown): string {
@@ -1198,10 +1194,6 @@ async function installedPackage(from: string, name: string): Promise<InstalledPa
       );
     }
   }
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 async function assertPublicPackageExports(

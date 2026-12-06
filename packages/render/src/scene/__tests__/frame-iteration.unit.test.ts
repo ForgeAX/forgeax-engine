@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from 'vitest';
-import { MemberCandidates } from '../../gpu-driven/batch-members';
 import { FrameProjection, RetainedFrameProjection } from '../frame-list';
 import { changes, type Node, nodes, put, remove, treeKind } from '../frame-tree';
 import { TreeFrame } from '../frame-tree-list';
@@ -145,34 +144,5 @@ describe('frame projections', () => {
     expect(second[1]).toBe(first[1]);
     expect(retained.at(1)).toBe(first[1]);
     expect(calls).toBe(5);
-  });
-});
-
-describe('member candidate iteration', () => {
-  it('yields single, small and paged members in member then lane order', () => {
-    const member = (primitiveIndex: number, instanceCount: number) => ({
-      primitiveIndex,
-      generation: 1,
-      entityKey: primitiveIndex,
-      drawItemIndex: 0,
-      instanceCount,
-    });
-    const members = new MemberCandidates()
-      .with(member(3, 2))
-      .with(member(1, 1))
-      .with(member(7, 150));
-    const walked = [...members].map((c) => `${c.primitiveIndex}:${c.instanceOrdinal}`);
-    const expected = [
-      '1:0',
-      '3:0',
-      '3:1',
-      ...Array.from({ length: 150 }, (_, lane) => `7:${lane}`),
-    ];
-    expect(walked).toEqual(expected);
-    expect(walked.length).toBe(members.length);
-    for (let index = 0; index < members.length; index++)
-      expect(`${members.at(index)?.primitiveIndex}:${members.at(index)?.instanceOrdinal}`).toBe(
-        expected[index],
-      );
   });
 });

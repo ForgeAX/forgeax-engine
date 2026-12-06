@@ -10,7 +10,6 @@ import {
 } from '@forgeax/engine-types';
 import {
   dilateAtlasRust,
-  isModelingKernelExplicitlyInitialized,
   type RustAnalyticOverride,
   rustBakeCorrespondFull,
   rustBakeEvalFull,
@@ -36,7 +35,6 @@ import {
   computeAnalyticOverrides,
   diagonalOf,
   emissiveScale,
-  ensureGroupBvhs,
   finishBake,
   finishBakeWithFilter,
   gridOf,
@@ -45,6 +43,8 @@ import {
   prepareBake,
   prepareEvalBake,
   resolveBakeCagePlan,
+  resolveBakeCagePlanMeshes,
+  runBakeJobMeshes,
   tsBakeBackend,
   unpackStackTuple,
 } from './compute/bake-ts';
@@ -91,7 +91,10 @@ import type { Tuple3 } from './geom';
 import type { LowpolyOptions } from './lowpoly';
 import type { TextureReference, TextureSink } from './materials';
 import type { CornerChannelName } from './mesh';
+import { decodeFxemToRustStore, type RustEditMeshStore } from './mesh-store-rust';
 import { Model, model } from './model';
+import { isCanonicalStore } from './model-rust-jobs';
+import { canExportInRust, encodeRustStoreFxem } from './model-rust-queries';
 import type { OpDiagnostic } from './ops';
 import type { Issue } from './report';
 import { sel } from './selectors';
@@ -576,15 +579,34 @@ function diagonal(snapshots: readonly Uint8Array[]): Result<number, ModelingErro
   return ok(d);
 }
 
+const ALIVE = 0x80000000;
+
+function storeDiagonal(stores: readonly RustEditMeshStore[]): Result<number, ModelingError> {
+  const positions: number[][] = [];
+  for (const st of stores) {
+    const v = st.views();
+    const coords: number[] = [];
+    for (let i = 0; i < v.vertexHighWater; i++) {
+      if (((v.vGen[i] ?? 0) & ALIVE) === 0) continue;
+      coords.push(v.pos[i * 3] ?? 0, v.pos[i * 3 + 1] ?? 0, v.pos[i * 3 + 2] ?? 0);
+    }
+    positions.push(coords);
+  }
+  const d = diagonalOf(...positions);
+  if (!(d > 0)) {
+    return err(modelingError('model-precondition', 'the base and detail have extent', {}));
+  }
+  return ok(d);
+}
+
 /** A normal mode as JSON-safe job params: a transfer source travels as base64. */
 function jsonNormals(normals: NormalMode): BakeJobNormals {
   return normals.mode === 'transfer' ? { ...normals, from: toBase64(normals.from) } : normals;
 }
 
-/** Resolve settings against both meshes into the job parameters. */
-function jobParams(
+/** Build `BakeJobParams` without re-decoding snapshots (extent already validated). */
+function buildBakeParams(
   settings: BakeSettings,
-  snapshots: readonly Uint8Array[],
   resample: TextureAsset | undefined,
   analytic?: BakeAnalyticParams,
 ): Result<BakeJobParams, ModelingError> {
@@ -596,8 +618,6 @@ function jobParams(
       }),
     );
   }
-  const extent = diagonal(snapshots);
-  if (!extent.ok) return extent;
   const resolution = settings.resolution ?? 1;
   return ok({
     maps: [...settings.maps],
@@ -656,6 +676,26 @@ function jobParams(
           },
         }),
   });
+}
+
+/** Resolve settings against both meshes into the job parameters. */
+function jobParams(
+  settings: BakeSettings,
+  snapshots: readonly Uint8Array[],
+  resample: TextureAsset | undefined,
+  analytic?: BakeAnalyticParams,
+): Result<BakeJobParams, ModelingError> {
+  const target = settings.target ?? 'texture';
+  if (target === 'texture' && settings.resolution === undefined) {
+    return err(
+      modelingError('model-invalid-argument', 'a texture bake has a resolution', {
+        resolution: settings.resolution,
+      }),
+    );
+  }
+  const extent = diagonal(snapshots);
+  if (!extent.ok) return extent;
+  return buildBakeParams(settings, resample, analytic);
 }
 
 function resampleBytes(texture: TextureAsset): Result<Uint8Array, ModelingError> {
@@ -730,12 +770,99 @@ function textureOf(
 const floats = (bytes: Uint8Array) =>
   new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
 
+function canBakeModelsInRust(
+  options: BakeOptions,
+): { readonly baseStore: RustEditMeshStore; readonly detailStore: RustEditMeshStore } | undefined {
+  if (!(options.base instanceof Model) || !(options.detail instanceof Model)) return undefined;
+  if (options.native !== undefined || options.cache !== undefined) return undefined;
+  if (options.compute === 'native') return undefined;
+  if ((options.target ?? 'texture') !== 'texture') return undefined;
+  const baseStore = options.base._liveRustStore();
+  const detailStore = options.detail._liveRustStore();
+  if (baseStore === undefined || detailStore === undefined) return undefined;
+  const baseMode = options.normals ?? { mode: 'smooth' };
+  const detailMode = options.detailNormals ?? DEFAULT_DETAIL_NORMALS;
+  if (!canExportInRust({ normals: baseMode }) || !canExportInRust({ normals: detailMode })) {
+    return undefined;
+  }
+  return { baseStore, detailStore };
+}
+
+function ensureCanonicalBakeStore(
+  store: RustEditMeshStore,
+  fxem?: Uint8Array,
+): Result<{ readonly store: RustEditMeshStore; readonly owned: boolean }, ModelingError> {
+  if (isCanonicalStore(store)) return ok({ store, owned: false });
+  const decoded = decodeFxemToRustStore(fxem ?? encodeRustStoreFxem(store));
+  if (!decoded.ok) return decoded;
+  return ok({ store: decoded.value, owned: true });
+}
+
+function tryBakeMapsOnRust(options: BakeOptions): Result<BakeResult, ModelingError> | undefined {
+  const stores = canBakeModelsInRust(options);
+  if (stores === undefined) return undefined;
+  const unknown = rejectUnknown(options, OPTIONS_SHAPE);
+  if (unknown !== undefined) return err(unknown);
+  let resampleData: Uint8Array | undefined;
+  if (options.resample !== undefined) {
+    const bytes = resampleBytes(options.resample);
+    if (!bytes.ok) return bytes;
+    resampleData = bytes.value;
+  }
+  const extent = storeDiagonal([stores.baseStore, stores.detailStore]);
+  if (!extent.ok) return extent;
+  const analytic = analyticOf(options, options.base, options.detail)?.params;
+  const params = buildBakeParams(options, options.resample, analytic);
+  if (!params.ok) return params;
+  const baseFxem = encodeRustStoreFxem(stores.baseStore);
+  const detailFxem = encodeRustStoreFxem(stores.detailStore);
+  const baseCanon = ensureCanonicalBakeStore(stores.baseStore, baseFxem);
+  if (!baseCanon.ok) return baseCanon;
+  const detailCanon = ensureCanonicalBakeStore(stores.detailStore, detailFxem);
+  if (!detailCanon.ok) {
+    if (baseCanon.value.owned) baseCanon.value.store.dispose();
+    return detailCanon;
+  }
+  try {
+    const work = new WorkMeter(options.budget ?? DEFAULT_WORK_BUDGET, options.signal);
+    const out = runBakeJobMeshes(
+      baseCanon.value.store,
+      detailCanon.value.store,
+      params.value,
+      resampleData,
+      work,
+      { baseFxem, detailFxem },
+    );
+    if (!out.ok) return out;
+    if (!work.spend(0)) return err(work.failure as ModelingError);
+    const inputs =
+      resampleData === undefined ? [baseFxem, detailFxem] : [baseFxem, detailFxem, resampleData];
+    const syntheticReq: ComputeJobRequest<'bake'> = { kind: 'bake', inputs, params: params.value };
+    const { metrics, ...rest } = out.value;
+    return bakeResult(options, syntheticReq, {
+      ...rest,
+      report: {
+        backend: tsBakeBackend.name,
+        backendIdentity: tsBakeBackend.identity,
+        quality: tsBakeBackend.quality('bake'),
+        cacheKey: computeCacheKey(syntheticReq, tsBakeBackend.identity),
+        metrics: { ...metrics, work: work.units },
+      },
+    });
+  } finally {
+    if (baseCanon.value.owned) baseCanon.value.store.dispose();
+    if (detailCanon.value.owned) detailCanon.value.store.dispose();
+  }
+}
+
 /**
  * Bake `maps` from `detail` onto `base` in place (CPU Rust WASM `bake` job). The texture
  * target returns one texture per map, optionally stored through `texture`; the vertex
  * target returns per-corner colors and the base with the first map as vertex colors.
  */
 export function bakeMaps(options: BakeOptions): Result<BakeResult, ModelingError> {
+  const direct = tryBakeMapsOnRust(options);
+  if (direct !== undefined) return direct;
   const request = bakeRequest(options);
   if (!request.ok) return request;
   const job = runComputeJob(request.value, tsBakeBackend, {
@@ -761,9 +888,7 @@ export async function bakeMapsWithGpu(
   const request = bakeRequest(options);
   if (!request.ok) return request;
   const work = new WorkMeter(options.budget ?? DEFAULT_WORK_BUDGET, options.signal);
-  const prepared = prepareBake(request.value, work, {
-    deferDetailBvh: options.budget === undefined && isModelingKernelExplicitlyInitialized(),
-  });
+  const prepared = prepareBake(request.value, work);
   if (!prepared.ok) return prepared;
   if (options.budget === undefined) {
     const gpuOut = await runBakeCorrespondGpu(device, prepared.value, work, options.mips ?? true);
@@ -789,7 +914,6 @@ export async function bakeMapsWithGpu(
       );
     }
   }
-  ensureGroupBvhs(prepared.value);
   const params = request.value.params;
   const grid = gridOf(params);
   const ao =
@@ -1426,7 +1550,7 @@ export interface BakeCookInput {
 
 /**
  * The `modeling-bake` NativeCooker: decodes a `bakeSources` entry, runs the bake job on
- * the TS backend (one run per distinct base, detail and settings; later maps of the
+ * the bundled Rust/WASM kernel (one run per distinct base, detail and settings; later maps of the
  * same bake reuse it) and returns the map as an ordinary texture payload. An optional
  * row executor shares bakeMapsParallel's exact kernel and returns asynchronously;
  * that path retains the per-cooker map memo, while job ByteCache reuse stays serial. A failed bake
@@ -1571,6 +1695,73 @@ const CAGE_PLAN_SHAPE: OptionShape = {
   backend: true,
 };
 
+function resolveBakeCagesOnRust(
+  baseStore: RustEditMeshStore,
+  detailStore: RustEditMeshStore,
+  synthSettings: BakeSettings,
+): Result<
+  { readonly params: BakeJobParams; readonly plan: ReturnType<typeof resolveBakeCagePlan> },
+  ModelingError
+> {
+  const extent = storeDiagonal([baseStore, detailStore]);
+  if (!extent.ok) return extent;
+  const params = buildBakeParams(synthSettings, undefined, undefined);
+  if (!params.ok) return params;
+  const baseCanon = ensureCanonicalBakeStore(baseStore);
+  if (!baseCanon.ok) return baseCanon;
+  const detailCanon = ensureCanonicalBakeStore(detailStore);
+  if (!detailCanon.ok) {
+    if (baseCanon.value.owned) baseCanon.value.store.dispose();
+    return detailCanon;
+  }
+  try {
+    const plan = resolveBakeCagePlanMeshes(
+      baseCanon.value.store,
+      detailCanon.value.store,
+      params.value,
+      { allowMissingUv: true },
+    );
+    return ok({ params: params.value, plan });
+  } finally {
+    if (baseCanon.value.owned) baseCanon.value.store.dispose();
+    if (detailCanon.value.owned) detailCanon.value.store.dispose();
+  }
+}
+
+function resolveBakeCagePair(
+  options: BakeCageOptions,
+  synthSettings: BakeSettings,
+): Result<
+  { readonly params: BakeJobParams; readonly plan: ReturnType<typeof resolveBakeCagePlan> },
+  ModelingError
+> {
+  const baseStore = options.base instanceof Model ? options.base._liveRustStore() : undefined;
+  const detailStore = options.detail instanceof Model ? options.detail._liveRustStore() : undefined;
+  const baseMode = options.normals ?? { mode: 'smooth' };
+  const detailMode = options.detailNormals ?? DEFAULT_DETAIL_NORMALS;
+  if (
+    baseStore !== undefined &&
+    detailStore !== undefined &&
+    canExportInRust({ normals: baseMode }) &&
+    canExportInRust({ normals: detailMode })
+  ) {
+    return resolveBakeCagesOnRust(baseStore, detailStore, synthSettings);
+  }
+  const base = snapshotOf(options.base, 'base');
+  if (!base.ok) return base;
+  const detail = snapshotOf(options.detail, 'detail');
+  if (!detail.ok) return detail;
+  const params = jobParams(synthSettings, [base.value, detail.value], undefined, undefined);
+  if (!params.ok) return params;
+  return ok({
+    params: params.value,
+    plan: resolveBakeCagePlan(
+      { kind: 'bake', inputs: [base.value, detail.value], params: params.value },
+      { allowMissingUv: true },
+    ),
+  });
+}
+
 /**
  * Preflight cage distances, direction fields, stray floating parts, and steep-wall fractions
  * per bake group before running UV rasterization or raycasting.
@@ -1578,10 +1769,6 @@ const CAGE_PLAN_SHAPE: OptionShape = {
 export function resolveBakeCages(options: BakeCageOptions): Result<BakeCagePlan, ModelingError> {
   const unknown = rejectUnknown(options, CAGE_PLAN_SHAPE);
   if (unknown !== undefined) return err(unknown);
-  const base = snapshotOf(options.base, 'base');
-  if (!base.ok) return base;
-  const detail = snapshotOf(options.detail, 'detail');
-  if (!detail.ok) return detail;
   const synthSettings: BakeSettings = {
     maps: ['normal'],
     resolution: 64,
@@ -1598,12 +1785,10 @@ export function resolveBakeCages(options: BakeCageOptions): Result<BakeCagePlan,
     ...(options.wrap === undefined ? {} : { wrap: options.wrap }),
     ...(options.backend === undefined ? {} : { backend: options.backend }),
   };
-  const params = jobParams(synthSettings, [base.value, detail.value], undefined, undefined);
-  if (!params.ok) return params;
-  const plan = resolveBakeCagePlan(
-    { kind: 'bake', inputs: [base.value, detail.value], params: params.value },
-    { allowMissingUv: true },
-  );
+  const resolved = resolveBakeCagePair(options, synthSettings);
+  if (!resolved.ok) return resolved;
+  const paramsValue = resolved.value.params;
+  const plan = resolved.value.plan;
   if (!plan.ok) return plan;
   const groups: BakeCageGroupPlan[] = plan.value.groups.map((g) => ({
     id: g.id,
@@ -1649,7 +1834,7 @@ export function resolveBakeCages(options: BakeCageOptions): Result<BakeCagePlan,
     diagonal: plan.value.diagonal,
     heightRange: plan.value.encoding.heightRange,
     positionBounds: plan.value.encoding.positionBounds,
-    emissiveScale: emissiveScale(params.value.slots),
+    emissiveScale: emissiveScale(paramsValue.slots),
     uvReady: plan.value.uvReady,
     groups,
     strayParts: groups.reduce((n, g) => n + g.strayParts, 0),
@@ -2043,9 +2228,7 @@ export async function bakeCorrespondWithGpu(
   const request = bakeRequest(bakeOpts);
   if (!request.ok) return request;
   const work = new WorkMeter(options.budget ?? DEFAULT_WORK_BUDGET, options.signal);
-  const prepared = prepareBake(request.value, work, {
-    deferDetailBvh: options.budget === undefined && isModelingKernelExplicitlyInitialized(),
-  });
+  const prepared = prepareBake(request.value, work);
   if (!prepared.ok) return prepared;
   if (options.budget === undefined) {
     const gpu = await bakeCorrespondGpu(device, prepared.value);

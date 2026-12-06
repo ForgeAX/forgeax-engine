@@ -35,9 +35,36 @@ const expectedCodes = [
   'material-surface-forbidden-interface',
   'material-parallax-contract-invalid',
   'material-layer-unsupported',
+  'material-light-function-contract-invalid',
+  'material-light-function-abi-mismatch',
+  'material-light-function-forbidden-interface',
 ] as const;
 
 declare const error: MaterialError;
+
+function renderShaderModuleDiagnostic(
+  error: Extract<
+    MaterialError,
+    {
+      code:
+        | 'shader-module-id-missing'
+        | 'shader-module-id-duplicate'
+        | 'shader-module-not-found'
+        | 'shader-module-namespace-reserved';
+    }
+  >,
+): string {
+  switch (error.code) {
+    case 'shader-module-id-missing':
+      return error.detail.source;
+    case 'shader-module-id-duplicate':
+      return error.detail.module;
+    case 'shader-module-not-found':
+      return error.detail.module;
+    case 'shader-module-namespace-reserved':
+      return error.detail.module;
+  }
+}
 
 function renderDiagnostic(error: MaterialError): string {
   switch (error.code) {
@@ -59,14 +86,6 @@ function renderDiagnostic(error: MaterialError): string {
       return `${error.detail.material}:${error.detail.parameter}:${error.detail.type}`;
     case 'material-contract-program-mismatch':
       return `${error.detail.pass}:${error.detail.program}`;
-    case 'shader-module-id-missing':
-      return error.detail.source;
-    case 'shader-module-id-duplicate':
-      return error.detail.module;
-    case 'shader-module-not-found':
-      return error.detail.module;
-    case 'shader-module-namespace-reserved':
-      return error.detail.module;
     case 'material-reflection-binding-mismatch':
       return error.detail.parameter;
     case 'material-specialization-not-cooked':
@@ -95,9 +114,17 @@ function renderDiagnostic(error: MaterialError): string {
       return `${error.detail.material}:${error.detail.pass}:${error.detail.interface}`;
     case 'material-parallax-contract-invalid':
       return `${error.detail.material}:${error.detail.parameter}:${error.detail.field}`;
-    // The last member narrows here; a new code must still project its detail.
-    default:
+    case 'material-layer-unsupported':
       return `${error.detail.material}:${error.detail.layer}:${error.detail.reason}`;
+    case 'material-light-function-contract-invalid':
+      return `${error.detail.material}:${error.detail.reason}:${error.detail.action}`;
+    case 'material-light-function-abi-mismatch':
+      return `${error.detail.material}:${error.detail.pass}:${error.detail.action}`;
+    case 'material-light-function-forbidden-interface':
+      return `${error.detail.material}:${error.detail.pass}:${error.detail.interface}`;
+    // The remaining members must narrow to the shader-module error family.
+    default:
+      return renderShaderModuleDiagnostic(error);
   }
 }
 

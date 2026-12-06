@@ -12,7 +12,7 @@ export default defineConfig({
     'src/internal.ts',
     'src/temporal/index.ts',
     'src/assembly/backend-contract.ts',
-    'src/construct-renderer.ts',
+    'src/host-contract.ts',
     'src/host-data.ts',
     'src/kernel/index.ts',
     'src/tasks.ts',

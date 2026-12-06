@@ -14,24 +14,7 @@ import {
   STANDARD_PBR_IDENTIFIER,
 } from './standard-template-registry.fixture.js';
 
-const compilerUrl = new URL('../../../shader-compiler/dist/program.mjs', import.meta.url).href;
-const workerSource = `
-const { parentPort, workerData } = require('node:worker_threads');
-const compiler = import(workerData.compilerUrl).then(async ({ prepareShaderProgramCompiler }) =>
-  (await prepareShaderProgramCompiler()).unwrap());
-parentPort.on('message', async (rows) => {
-  try {
-    const prepared = await compiler;
-    const entries = rows.map(({ key, defines }) => {
-      const result = prepared.compile(workerData.template, defines);
-      if (!result.ok) throw Error(key + ': ' + result.error.message);
-      return [key, result.value.manifestEntry.wgsl];
-    });
-    parentPort.postMessage({ entries });
-  } catch (error) {
-    parentPort.postMessage({ error: String(error) });
-  }
-});`;
+const workerUrl = new URL('./standard-transmission-worker.fixture.mjs', import.meta.url);
 
 type Row = Pick<MaterialShaderManifestVariant, 'definesKey' | 'defines'>;
 type Reply = { entries: Array<[string, string]> } | { error: string };
@@ -44,9 +27,8 @@ function createBatchCompiler(template: ShaderProgramTemplate, maxRows: number) {
   const env = { ...process.env };
   delete env.NODE_V8_COVERAGE;
   const workers = Array.from({ length: count }, () => {
-    const worker = new Worker(workerSource, {
-      eval: true,
-      workerData: { compilerUrl, template },
+    const worker = new Worker(workerUrl, {
+      workerData: { template },
       env,
     });
     return { worker, replies: on(worker, 'message', { close: ['exit'] }) };
@@ -84,26 +66,42 @@ function createBatchCompiler(template: ShaderProgramTemplate, maxRows: number) {
   };
 }
 
+const FORWARD_SSR_BINDING_PATTERNS: readonly (readonly [number, RegExp])[] = [
+  [27, /@group\(0\)\s*@binding\(27\)\s*var\s+\w+\s*:\s*texture_2d<f32>/],
+  [28, /@group\(0\)\s*@binding\(28\)\s*var\s+\w+\s*:\s*texture_2d<f32>/],
+];
+
+const EXTENDED_RESOURCE_SAMPLE_PATTERNS: readonly (readonly [string, RegExp])[] = [
+  ['iesProfileTexture', /sampleIesTexture\w*\(\s*iesProfileTexture\w*,/],
+  ['cookieTexture', /(?:textureSampleLevel|sampleSpotCookieTexture\w*)\(\s*cookieTexture\w*,/],
+  ['ltcGgxTexture', /textureSampleLevel\(ltcGgxTexture\w*,/],
+];
+
 function expectResources(row: Row, code: string): void {
   const { defines, definesKey: key } = row;
-  for (const binding of [27, 28]) {
-    expect(
-      new RegExp(
-        `@group\\(0\\)\\s*@binding\\(${binding}\\)\\s*var\\s+\\w+\\s*:\\s*texture_2d<f32>`,
-      ).test(code),
-      `${key}: Forward SSR binding ${binding}`,
-    ).toBe(defines.FORWARD_INLINE_SSR);
+  for (const [binding, pattern] of FORWARD_SSR_BINDING_PATTERNS) {
+    expect(pattern.test(code), `${key}: Forward SSR binding ${binding}`).toBe(
+      defines.FORWARD_INLINE_SSR,
+    );
   }
   const extended = defines.CLUSTER_FORWARD_AVAILABLE && defines.EXTENDED_LIGHTING_AVAILABLE;
-  for (const resource of ['iesProfileTexture', 'cookieTexture', 'ltcGgxTexture']) {
+  for (const [resource, pattern] of EXTENDED_RESOURCE_SAMPLE_PATTERNS) {
     const sampled = Boolean(
       extended && (resource === 'iesProfileTexture' || !defines.LEAN_LIGHTING),
     );
-    expect(
-      new RegExp(`textureSampleLevel\\(${resource}\\w*,`).test(code),
-      `${key}: ${resource}`,
-    ).toBe(sampled);
+    expect(pattern.test(code), `${key}: ${resource}`).toBe(sampled);
   }
+  const hasLfAtlasBinding41 = code
+    .split('@group(0)')
+    .slice(1)
+    .some((segment) => {
+      const compact = segment.split(' ').join('').split('\t').join('').split('\n').join('');
+      if (!compact.startsWith('@binding(41)var')) return false;
+      const colon = compact.indexOf(':', '@binding(41)var'.length);
+      return colon > '@binding(41)var'.length && compact.startsWith(':texture_2d<f32>', colon);
+    });
+  // Standard compatibility Views use the 1408-byte ABI. Kernel Atlas inputs use group 2.
+  expect(hasLfAtlasBinding41, `${key}: Light Function Atlas binding 41`).toBe(false);
   if (defines.CLUSTER_FORWARD_AVAILABLE && !defines.STORAGE_BUFFER_AVAILABLE) {
     expect(code, key).toMatch(/var\s+cluster_data_texture\w*\s*:\s*texture_2d<u32>/);
     expect(code, key).toMatch(/textureLoad\(cluster_data_texture\w*,/);
@@ -255,10 +253,10 @@ export async function testStandardTransmissionOutputs(
           expect(choices.size).toBe(134);
           return;
         }
-        // The complete identity oracle skips the full-shadow lean rows and
-        // admits the unused projector and extended lighting aliases.
+        // The complete identity oracle skips the full-shadow lean rows and admits
+        // unused projector aliases in both the baseline and portable inline SSR rows.
         const fullShadowLeanRows = 96 + 24;
-        const unusedProjectorPairs = 4 * 2 * 2;
+        const unusedProjectorPairs = 16 + 8;
         const unusedExtendedLightingPairs = 420;
         expect(choices.size).toBe(
           rows.length - fullShadowLeanRows - unusedProjectorPairs - unusedExtendedLightingPairs,

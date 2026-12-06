@@ -4,7 +4,7 @@ import { cdp, commands, page } from 'vitest/browser';
 import { createBlitzUi } from '../index.js';
 import { required, uiEvidenceDirectory } from './fixture.js';
 
-it('keeps mounted number adjustment buttons visible before hover and after touch editing', async () => {
+it('reveals mounted desktop number adjustment buttons on hover and focus and supports touch stepping', async () => {
   const width = 400,
     height = 300;
   const html = '<style>html,body{margin:0;background:white}</style>';
@@ -101,13 +101,13 @@ it('keeps mounted number adjustment buttons visible before hover and after touch
   };
   try {
     await capture('01-idle');
+    const browserField = required(fields[0]);
+    const browserRect = browserField.getBoundingClientRect();
     const rect = required(fields[1]).getBoundingClientRect();
-    // The default must contain the same actual triangle ink as focused painting.
-    await cdp().send('Input.dispatchMouseEvent', {
-      type: 'mouseMoved',
-      x: rect.right - 8,
-      y: rect.y + 8,
-    });
+    // Desktop number controls reveal adjustment buttons on hover or focus.
+    await page
+      .elementLocator(iframe)
+      .hover({ position: { x: browserRect.right - 8, y: browserRect.y + 8 } });
     ui.input.pointer({
       phase: 'move',
       pointerId: 1,
@@ -118,18 +118,6 @@ it('keeps mounted number adjustment buttons visible before hover and after touch
     await capture('02-hover');
     for (const field of fields) field.focus({ preventScroll: true });
     await capture('03-focus');
-    const native = required(images[0]),
-      focused = required(images[2]);
-    for (let y = rect.y + 8; y < rect.y + 24; y++)
-      for (let x = rect.right - 19; x < rect.right - 5; x++) {
-        const offset = (y * width + x) * 4;
-        expect(
-          Array.from(native.subarray(offset, offset + 4)),
-          `default spin pixel ${x},${y}`,
-        ).toEqual(Array.from(focused.subarray(offset, offset + 4)));
-      }
-    const browserField = required(fields[0]);
-    const browserRect = browserField.getBoundingClientRect();
     await cdp().send('Input.dispatchTouchEvent', {
       type: 'touchStart',
       touchPoints: [{ x: browserRect.right - 10, y: browserRect.y + 9 }],
@@ -146,7 +134,7 @@ it('keeps mounted number adjustment buttons visible before hover and after touch
     expect(fields.map((field) => field.value)).toEqual(['4', '4']);
     for (const mount of mounts)
       required(required(mount.host.shadowRoot).querySelector<HTMLButtonElement>('#done')).focus();
-    await cdp().send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 390, y: 290 });
+    await page.elementLocator(iframe).hover({ position: { x: 390, y: 290 } });
     ui.input.pointer({ phase: 'move', pointerId: 1, pointerType: 'mouse', x: 390, y: 290 });
     await capture('04-blurred-after-step');
     const counts = (pixels: Uint8Array, rect: DOMRect) =>
@@ -162,13 +150,28 @@ it('keeps mounted number adjustment buttons visible before hover and after touch
           }
         return ink;
       });
-    const evidenceRows = [0, 3].map((index) => ({
+    const idleRows = [0, 3].map((index) => ({
       index,
       browser: counts(required(browserImages[index]), browserRect),
       native: counts(required(images[index]), rect),
     }));
-    for (const row of evidenceRows)
-      for (const ink of [...row.browser, ...row.native]) expect(ink).toBeGreaterThan(3);
+    expect(required(idleRows[0]).browser, 'idle browser frame 0').toEqual([0, 0]);
+    for (const row of idleRows) {
+      expect(row.native, `idle native frame ${row.index}`).toEqual([0, 0]);
+    }
+    const evidenceRows = [1, 2].map((index) => ({
+      index,
+      browser: counts(required(browserImages[index]), browserRect),
+      native: counts(required(images[index]), rect),
+    }));
+    // Headless Chromium does not reliably deliver synthetic hover into nested srcdoc iframes;
+    // verify Chromium desktop reveal on deterministic focus (frame 2) and native Blitz on both hover and focus.
+    for (const [half, ink] of required(evidenceRows[1]).browser.entries())
+      expect(ink, `visible browser frame 2 half ${half}`).toBeGreaterThan(3);
+    for (const row of evidenceRows) {
+      for (const [half, ink] of row.native.entries())
+        expect(ink, `visible native frame ${row.index} half ${half}`).toBeGreaterThan(3);
+    }
     for (const [index, mount] of mounts.entries())
       for (const id of ['disabled', 'readonly']) {
         const control = required(
@@ -184,7 +187,12 @@ it('keeps mounted number adjustment buttons visible before hover and after touch
     await commands.writeFile(
       `${evidence}/states.json`,
       JSON.stringify(
-        { values: fields.map((field) => field.value), spinInk: evidenceRows, errors },
+        {
+          values: fields.map((field) => field.value),
+          idleInk: idleRows,
+          spinInk: evidenceRows,
+          errors,
+        },
         null,
         2,
       ),

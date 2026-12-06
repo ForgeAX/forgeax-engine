@@ -7,6 +7,7 @@
 //! - `1`: domain/validation error (`rt.last_blob` holds `{"code":...,"expected":...,"detail":...,"hint":...}` JSON)
 //! - `< 0`: kernel/FFI error (invalid handle, malformed binary payload)
 
+use crate::ffi::{BinReader, BinWriter, input_slice, json_f64, quote_json};
 use std::fmt::Write as _;
 
 use forgeax_modeling_kernel::error::KernelError;
@@ -28,7 +29,7 @@ use forgeax_modeling_kernel::quad::remesh::{
 use forgeax_modeling_kernel::quad::trimesh::TriMesh;
 use forgeax_modeling_kernel::solve::line_field::build_line_field_with_options;
 
-use crate::{kernel_status, read_i32_slice};
+use crate::{kernel_status};
 
 const CF_FLAG_HAS_SHARP_DEGREES: u32 = 1 << 0;
 const CF_FLAG_CONSTRAIN: u32 = 1 << 1;
@@ -49,217 +50,19 @@ const FD_FLAG_SEGMENTS_MODE: u32 = 1 << 1;
 const LF_FLAG_PRINCIPAL: u32 = 1 << 0;
 const LF_FLAG_HAS_TRI_DATA: u32 = 1 << 1;
 
-#[inline]
-unsafe fn read_bytes<'a>(ptr: u32, len: u32) -> &'a [u8] {
-    if len == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(ptr as *const u8, len as usize)
-    }
-}
-
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn json_f64(v: f64) -> String {
-    if v.is_finite() {
-        format!("{v}")
-    } else if v.is_infinite() {
-        if v.is_sign_positive() {
-            "\"Infinity\"".to_string()
-        } else {
-            "\"-Infinity\"".to_string()
-        }
-    } else {
-        "\"NaN\"".to_string()
-    }
-}
-
 fn serialize_err(be: &BevelError) -> Vec<u8> {
     let hint = match &be.hint {
-        Some(h) => json_escape(h),
+        Some(h) => quote_json(h),
         None => "null".to_string(),
     };
     format!(
         "{{\"code\":{},\"expected\":{},\"detail\":{},\"hint\":{}}}",
-        json_escape(be.code),
-        json_escape(&be.message),
+        quote_json(be.code),
+        quote_json(&be.message),
         be.detail_json,
         hint,
     )
     .into_bytes()
-}
-
-struct BinReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> BinReader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
-        let end = self.pos.checked_add(len)?;
-        if end > self.buf.len() {
-            return None;
-        }
-        let slice = &self.buf[self.pos..end];
-        self.pos = end;
-        Some(slice)
-    }
-
-    fn u32(&mut self) -> Option<u32> {
-        let b = self.take(4)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn i32(&mut self) -> Option<i32> {
-        self.u32().map(|v| v as i32)
-    }
-
-    fn u64(&mut self) -> Option<u64> {
-        let b = self.take(8)?;
-        Some(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    }
-
-    fn f64(&mut self) -> Option<f64> {
-        let b = self.take(8)?;
-        Some(f64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    }
-
-    fn u32_vec(&mut self, count: usize) -> Option<Vec<u32>> {
-        let byte_len = count.checked_mul(4)?;
-        let raw = self.take(byte_len)?;
-        let mut out = Vec::with_capacity(count);
-        for chunk in raw.chunks_exact(4) {
-            out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-        Some(out)
-    }
-
-    fn i32_vec(&mut self, count: usize) -> Option<Vec<i32>> {
-        let byte_len = count.checked_mul(4)?;
-        let raw = self.take(byte_len)?;
-        let mut out = Vec::with_capacity(count);
-        for chunk in raw.chunks_exact(4) {
-            out.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-        Some(out)
-    }
-
-    fn f64_vec(&mut self, count: usize) -> Option<Vec<f64>> {
-        let byte_len = count.checked_mul(8)?;
-        let raw = self.take(byte_len)?;
-        let mut out = Vec::with_capacity(count);
-        for chunk in raw.chunks_exact(8) {
-            out.push(f64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]));
-        }
-        Some(out)
-    }
-
-    fn edge_pairs(&mut self, pair_count: usize) -> Option<Vec<[u32; 2]>> {
-        let byte_len = pair_count.checked_mul(8)?;
-        let raw = self.take(byte_len)?;
-        let mut out = Vec::with_capacity(pair_count);
-        for chunk in raw.chunks_exact(8) {
-            let a = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let b = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-            out.push([a, b]);
-        }
-        Some(out)
-    }
-
-    fn str_owned(&mut self) -> Option<String> {
-        let len = self.u32()? as usize;
-        let bytes = self.take(len)?;
-        std::str::from_utf8(bytes).ok().map(str::to_string)
-    }
-
-    fn vec3(&mut self) -> Option<[f64; 3]> {
-        Some([self.f64()?, self.f64()?, self.f64()?])
-    }
-}
-
-struct BinWriter {
-    buf: Vec<u8>,
-}
-
-impl BinWriter {
-    fn with_json_header(json: &str, align: usize, binary_capacity: usize) -> Self {
-        let jb = json.as_bytes();
-        let header_len = 4 + jb.len();
-        let padded = (header_len + (align - 1)) & !(align - 1);
-        let mut buf = Vec::with_capacity(padded + binary_capacity);
-        buf.extend_from_slice(&(jb.len() as u32).to_le_bytes());
-        buf.extend_from_slice(jb);
-        buf.resize(padded, 0u8);
-        Self { buf }
-    }
-
-    fn push_u64(&mut self, v: u64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn push_f64(&mut self, v: f64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn push_i32(&mut self, v: i32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn push_u8_slice(&mut self, s: &[u8]) {
-        self.buf.extend_from_slice(s);
-    }
-
-    fn push_u32_slice(&mut self, s: &[u32]) {
-        for &v in s {
-            self.buf.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-
-    fn push_i32_slice(&mut self, s: &[i32]) {
-        for &v in s {
-            self.buf.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-
-    fn push_f64_slice(&mut self, s: &[f64]) {
-        for &v in s {
-            self.buf.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-
-    fn finish(self) -> Vec<u8> {
-        self.buf
-    }
 }
 
 fn malformed(field: &'static str) -> KernelError {
@@ -275,7 +78,7 @@ fn decode_constraints(r: &mut BinReader<'_>, count: usize) -> Option<Vec<Feature
         let _byte_check = pt_count.checked_mul(24)?;
         let mut polyline = Vec::with_capacity(pt_count);
         for _ in 0..pt_count {
-            polyline.push(r.vec3()?);
+            polyline.push(r.p3()?);
         }
         out.push(FeatureConstraint {
             id,
@@ -295,8 +98,8 @@ fn decode_constraint_groups(r: &mut BinReader<'_>, count: usize) -> Option<Vec<C
         let _byte_check = seg_count.checked_mul(48)?;
         let mut segments = Vec::with_capacity(seg_count);
         for _ in 0..seg_count {
-            let a = r.vec3()?;
-            let b = r.vec3()?;
+            let a = r.p3()?;
+            let b = r.p3()?;
             segments.push((a, b));
         }
         out.push(ConstraintGroup {
@@ -314,7 +117,7 @@ fn format_string_array(items: &[String]) -> String {
         if idx > 0 {
             out.push(',');
         }
-        out.push_str(&json_escape(item));
+        out.push_str(&quote_json(item));
     }
     out.push(']');
     out
@@ -441,7 +244,7 @@ fn run_quad_cross_field(raw: &[u8]) -> Result<(i32, Vec<u8>), KernelError> {
                 let _ = write!(
                     solves,
                     "{{\"kind\":{},\"triangles\":{},\"iterations\":{},\"residual\":{}}}",
-                    json_escape(solve_kind_str(s.kind)),
+                    quote_json(solve_kind_str(s.kind)),
                     s.triangles,
                     s.iterations,
                     json_f64(s.residual),
@@ -470,7 +273,7 @@ fn run_quad_cross_field(raw: &[u8]) -> Result<(i32, Vec<u8>), KernelError> {
 
             let json = format!(
                 "{{\"site\":{},\"vertexCount\":{},\"faceCount\":{},\"singularities\":{},\"report\":{{\"splitTriangles\":{},\"featureEdges\":{},\"constrainedTriangles\":{},\"components\":{},\"solves\":{},\"energy\":{},\"chi\":{},\"indexSum\":{},\"indexRounding\":{},\"featureAngleError\":{{\"max\":{},\"samples\":{}}}}},\"zonePin\":{}}}",
-                json_escape(site_str),
+                quote_json(site_str),
                 vertex_count,
                 face_count,
                 sings,
@@ -506,10 +309,10 @@ fn run_quad_cross_field(raw: &[u8]) -> Result<(i32, Vec<u8>), KernelError> {
             w.push_f64_slice(&res.field.direction);
             w.push_u32_slice(&res.field.mesh.triangles);
             w.push_u32_slice(&res.report.split_map);
-            w.push_u8_slice(&res.field.fixed);
+            w.push_bytes(&res.field.fixed);
             if let Some(ref zp) = res.report.zone_pin {
-                w.push_u8_slice(&zp.zone);
-                w.push_u8_slice(&zp.added);
+                w.push_bytes(&zp.zone);
+                w.push_bytes(&zp.added);
             }
             Ok((0, w.finish()))
         }
@@ -691,7 +494,7 @@ fn encode_quad_remesh_output(
             }
             let _ = write!(prov_json, "{s}");
         }
-        let _ = write!(prov_json, "],\"kind\":{}}}", json_escape(p.kind.as_str()));
+        let _ = write!(prov_json, "],\"kind\":{}}}", quote_json(p.kind.as_str()));
     }
     prov_json.push(']');
 
@@ -702,7 +505,7 @@ fn encode_quad_remesh_output(
             c_ids.push(',');
             c_unresolved.push(',');
         }
-        c_ids.push_str(&json_escape(id));
+        c_ids.push_str(&quote_json(id));
         c_unresolved.push_str(if entry.unresolved { "true" } else { "false" });
     }
     c_ids.push(']');
@@ -719,7 +522,7 @@ fn encode_quad_remesh_output(
         c_unresolved,
         format_string_array(&report.unresolved_features),
         report.residual_triangles,
-        json_escape(report.scope),
+        quote_json(report.scope),
         report.measured_faces,
     );
 
@@ -779,7 +582,7 @@ fn run_quad_feature_deviation(mesh: &EditMesh, raw: &[u8]) -> Result<Vec<u8>, Ke
             c_ids.push(',');
             c_unresolved.push(',');
         }
-        c_ids.push_str(&json_escape(id));
+        c_ids.push_str(&quote_json(id));
         c_unresolved.push_str(if entry.unresolved { "true" } else { "false" });
     }
     c_ids.push(']');
@@ -897,7 +700,7 @@ fn run_line_field(raw: &[u8]) -> Result<Vec<u8>, KernelError> {
 #[no_mangle]
 pub extern "C" fn mk_quad_cross_field(payload_ptr: u32, payload_len: u32) -> i32 {
     kernel_status(|rt| {
-        let raw = unsafe { read_bytes(payload_ptr, payload_len) };
+        let raw = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
         let (status, blob) = run_quad_cross_field(raw)?;
         rt.last_blob = blob;
         Ok(status)
@@ -908,7 +711,7 @@ pub extern "C" fn mk_quad_cross_field(payload_ptr: u32, payload_len: u32) -> i32
 #[no_mangle]
 pub extern "C" fn mk_quad_min_cost_flow(payload_ptr: u32, payload_len: u32) -> i32 {
     kernel_status(|rt| {
-        let raw = unsafe { read_bytes(payload_ptr, payload_len) };
+        let raw = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
         let (status, blob) = run_quad_min_cost_flow(raw)?;
         rt.last_blob = blob;
         Ok(status)
@@ -919,7 +722,7 @@ pub extern "C" fn mk_quad_min_cost_flow(payload_ptr: u32, payload_len: u32) -> i
 #[no_mangle]
 pub extern "C" fn mk_quad_integer_flow(payload_ptr: u32, payload_len: u32) -> i32 {
     kernel_status(|rt| {
-        let raw = unsafe { read_bytes(payload_ptr, payload_len) };
+        let raw = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
         let (status, blob) = run_quad_integer_flow(raw)?;
         rt.last_blob = blob;
         Ok(status)
@@ -930,7 +733,7 @@ pub extern "C" fn mk_quad_integer_flow(payload_ptr: u32, payload_len: u32) -> i3
 #[no_mangle]
 pub extern "C" fn mk_quad_remesh(mesh_handle: u64, payload_ptr: u32, payload_len: u32) -> i32 {
     kernel_status(|rt| {
-        let raw = unsafe { read_bytes(payload_ptr, payload_len) };
+        let raw = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
         let (faces, options) = decode_quad_remesh_input(raw)?;
         let outcome = {
             let mesh = rt.mesh(mesh_handle)?;
@@ -960,7 +763,7 @@ pub extern "C" fn mk_quad_quality_of(
 ) -> i32 {
     kernel_status(|rt| {
         let face_ids = if has_faces != 0 {
-            Some(unsafe { read_i32_slice(faces_ptr, faces_len) })
+            Some(unsafe { input_slice::<i32>(faces_ptr, faces_len as usize) })
         } else {
             None
         };
@@ -982,7 +785,7 @@ pub extern "C" fn mk_quad_feature_deviation(
     payload_len: u32,
 ) -> i32 {
     kernel_status(|rt| {
-        let raw = unsafe { read_bytes(payload_ptr, payload_len) };
+        let raw = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
         let blob = {
             let mesh = rt.mesh(mesh_handle)?;
             run_quad_feature_deviation(mesh, raw)?
@@ -996,7 +799,7 @@ pub extern "C" fn mk_quad_feature_deviation(
 #[no_mangle]
 pub extern "C" fn mk_line_field(payload_ptr: u32, payload_len: u32) -> i32 {
     kernel_status(|rt| {
-        let raw = unsafe { read_bytes(payload_ptr, payload_len) };
+        let raw = unsafe { input_slice::<u8>(payload_ptr, payload_len as usize) };
         rt.last_blob = run_line_field(raw)?;
         Ok(0)
     })

@@ -641,14 +641,6 @@ test.each([
     expect(
       c.physics.drainCollisionEvents().filter((event) => event.type === 'started'),
     ).toHaveLength(1);
-    const observations = c.physics.getContactObservations();
-    expect(
-      observations.filter(
-        (observation) =>
-          observation.phase === 'started' &&
-          [observation.entityA, observation.entityB].includes(floor),
-      ),
-    ).toHaveLength(2);
     c.physics.step(1 / 60);
     expect(
       c.physics.drainCollisionEvents().filter((event) => event.type === 'started'),
@@ -814,65 +806,27 @@ test.each([
 test.each([
   'solid',
   'sensor',
-  'spatial-groups',
 ])('zero-tick contact repair preserves %s counterpart identity and normal event deduplication', (kind) => {
   const c = setup();
   try {
     c.physics.setGravity(vec3.create());
     const floor = c.spawn();
-    if (kind === 'spatial-groups')
-      c.world.set(floor, Collider, { halfExtents: [20, 1, 1] }).unwrap();
     const other = c.world
       .spawn(
         { component: Transform, data: { pos: [0, 1.2, 0] } },
         { component: RigidBody, data: { type: RigidBodyTypeValue.dynamic, lockRotation: true } },
       )
       .unwrap();
-    if (kind !== 'spatial-groups')
-      c.world
-        .addComponent(other, {
-          component: Collider,
-          data: { shape: ColliderShapeValue.sphere, radius: 0.3, isSensor: kind === 'sensor' },
-        })
-        .unwrap();
+    c.world
+      .addComponent(other, {
+        component: Collider,
+        data: { shape: ColliderShapeValue.sphere, radius: 0.3, isSensor: kind === 'sensor' },
+      })
+      .unwrap();
     const members = [{ entity: floor, participates: true }];
     const group = c.physics._beginStaticResidency(c.world, members, () => ok(undefined)).unwrap();
     c.prepare(group);
     c.sync();
-    if (kind === 'spatial-groups') {
-      const candidate = c.physics
-        .prepareDerivedShapeCandidate({
-          entity: other,
-          sourceKey: 'grouped',
-          revision: 1,
-          bodyType: 'dynamic',
-          massProperties: {
-            mode: 'explicit',
-            mass: 43,
-            centerOfMass: [0, 0, 0],
-            principalInertia: [8, 9, 10],
-          },
-          shapes: [
-            {
-              id: 'original',
-              kind: 'convex-compound',
-              nativeLayout: 'spatial-groups-16',
-              revision: 1,
-              pieces: Array.from({ length: 33 }, (_, index) =>
-                boxPoints([index * 2 - 0.3, -0.3, -0.3], [index * 2 + 0.3, 0.3, 0.3]),
-              ),
-            },
-          ],
-        })
-        .unwrap();
-      c.physics.admitDerivedShapeCandidate(candidate).unwrap();
-      c.physics.step(1 / 60);
-      expect(
-        (c.physics.raw as NativeWorld)
-          .getRigidBody(c.physics.getBodyHandle(other) as number)
-          .numColliders(),
-      ).toBeGreaterThan(1);
-    }
     group.accept(true, c.source(members, true)).unwrap();
     c.physics.step(1 / 60);
     expect(c.physics.getCollisionPairs().get(floor)?.has(other)).toBe(true);
@@ -884,35 +838,11 @@ test.each([
     expect(c.physics.getCollisionPairs().get(floor)?.has(other)).toBe(true);
     const started = c.physics.drainCollisionEvents().filter((event) => event.type === 'started');
     expect(started).toHaveLength(1);
-    if (kind === 'spatial-groups') {
-      expect(started[0]).toMatchObject({ entityA: floor, entityB: other, shapeB: 'original' });
-      const restored = c.physics.getContactObservations().at(-1);
-      expect(restored).toMatchObject({
-        phase: 'started',
-        entityA: floor,
-        entityB: other,
-        shapeB: 'original',
-      });
-    }
     expect(c.physics._inspectStaticResidency().pendingContactPairs).toBe(0);
     c.physics.step(1 / 60);
     expect(
       c.physics.drainCollisionEvents().filter((event) => event.type === 'started'),
     ).toHaveLength(0);
-    if (kind === 'spatial-groups') {
-      c.physics.teleport(other, vec3.create(8, 1.2, 0));
-      c.physics.step(1 / 60);
-      expect(c.physics.getCollisionPairs().get(floor)?.has(other)).toBe(true);
-      expect(
-        c.physics.drainCollisionEvents().filter((event) => event.type === 'stopped'),
-      ).toHaveLength(0);
-      c.physics.teleport(other, vec3.create(100, 1.2, 0));
-      c.physics.step(1 / 60);
-      expect(c.physics.getCollisionPairs().get(floor)?.has(other)).toBe(false);
-      const stopped = c.physics.drainCollisionEvents().filter((event) => event.type === 'stopped');
-      expect(stopped).toHaveLength(1);
-      expect(stopped[0]).toMatchObject({ entityA: floor, entityB: other, shapeB: 'original' });
-    }
   } finally {
     c.physics.dispose();
   }

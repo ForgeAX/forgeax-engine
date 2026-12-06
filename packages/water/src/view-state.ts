@@ -79,12 +79,6 @@ export interface WaterViewState {
     blendWeight: number;
   }>;
 }
-export interface WaterViewAudioTransition {
-  readonly viewId: string;
-  readonly traceGeneration: number;
-  readonly underwater: boolean;
-  readonly immersionDepthM: number;
-}
 export interface WaterViewSelectionInput {
   readonly view: WaterViewInput;
   readonly sceneGeneration: number;

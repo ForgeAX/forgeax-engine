@@ -88,6 +88,26 @@ impl Cursor {
         })
     }
 
+    /// Try to allocate a region on a specific already-existing atlas page in the current round
+    /// without advancing `current_round` or adding a new intermediate texture page.
+    pub(super) fn try_allocate_on_page(
+        &mut self,
+        request: &LayerAllocationRequest,
+        required_page: crate::target::LayerTextureId,
+    ) -> Option<Allocation> {
+        let allocation = self.atlases.allocate_layer_on_page(request, required_page)?;
+        Some(Allocation {
+            allocation,
+            round_idx: self.current_round,
+        })
+    }
+
+    /// Immediately return an unused allocation to its atlas page (used when rolling back a
+    /// speculative multi-allocation batch step before any draw references it).
+    pub(super) fn deallocate_immediately(&mut self, allocation: AllocatedTextureRegion) {
+        self.atlases.deallocate(allocation);
+    }
+
     /// Try to accommodate the given layer allocation request, possibly advancing the round counter
     /// until enough resources have been freed such that the given allocation succeeds, if at all
     /// possible.

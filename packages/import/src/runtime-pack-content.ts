@@ -3,6 +3,8 @@ import {
   decodePackBlob,
   decodePackData,
   type FixedPackPublication,
+  hasText,
+  isSha256Digest,
   validateFixedPackPublication,
   validatePackBlob,
   verifyPackProgram,
@@ -38,10 +40,10 @@ function fields(value: unknown, allowed: readonly string[]) {
 const optionalEntries = (value: unknown) =>
   value === undefined ? [] : Object.entries(record(value));
 function text(value: unknown): asserts value is string {
-  if (typeof value !== 'string' || !value.length) throw new TypeError('expected non-empty text');
+  if (!hasText(value)) throw new TypeError('expected non-empty text');
 }
 function digest(value: unknown): void {
-  if (typeof value !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(value))
+  if (!isSha256Digest(value) || value !== value.toLowerCase())
     throw new TypeError('expected a SHA256 content identity');
 }
 function guid(value: unknown): void {

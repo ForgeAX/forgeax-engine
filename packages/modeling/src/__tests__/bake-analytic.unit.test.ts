@@ -1,7 +1,6 @@
 import type { TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { type BakeExecutor, type BakeOptions, bakeMaps, bakeMapsParallel } from '../bake';
-import { type AnalyticRules, normalStep, solveRay } from '../compute/bake-analytic';
 import { bakePhases } from '../compute/bake-ts';
 import { type AnalyticPatch, WorkMeter } from '../compute/job';
 import { model } from '../model';
@@ -20,7 +19,7 @@ import {
   sphereZone,
   textureBytes,
 } from './bake-analytic-fixtures';
-import { degrees, norm, surfaceOf, texel, texelFrames } from './bake-gates';
+import { degrees, surfaceOf, texel, texelFrames } from './bake-gates';
 
 /**
  * BK63 gates: the analytic bake answers position, normal and height from the exact patches
@@ -151,7 +150,7 @@ describe('analytic bake: a wrong patch never reaches the output (mutation set)',
     const offset = 3 * tolerance;
     // The domain channel feeds the stale-descriptor guard, which would refuse this patch first (audit 7); without it
     // the verifier is the only defence, which is what this test exercises.
-    s.detail.editMesh.channels.delete('uv1');
+    s.detail.store.channelViews('uv1')?.set.fill(0);
     const wrong = patchOf(sphereZone(0.5 + offset, 0, 1.0));
     const caught = bake(options(s, { analytic: { verify: 'sample', patches: [wrong] } }));
     const a = analyticOf(caught);
@@ -170,50 +169,6 @@ describe('analytic bake: a wrong patch never reaches the output (mutation set)',
     const trusted = bake(options(s, { analytic: { verify: 'off', patches: [wrong] } }));
     expect(analyticOf(trusted).mismatches).toEqual([]);
     expect(textureBytes(trusted)).not.toEqual(textureBytes(rays));
-  });
-
-  const rules: AnalyticRules = { lo: -0.02, hi: 0, facingMin: 0.1, residual: 1e-9 };
-  const patch = patchOf(sphereZone(0.5, 0.2, 1.2));
-  const origin: [number, number, number] = [0.3, 0.3, 0.4];
-
-  it('the solve turns the patch normal to the base side; without that orientation a reversed patch reads inward (falsifier)', () => {
-    const outside = norm(origin);
-    // P sits 0.01 m outside the sphere (R 0.5); c is the outward cage direction, the detail lies behind P.
-    const start = outside.map((x) => x * 0.51) as [number, number, number];
-    const reversed = patchOf(nurbs.transpose(sphereZone(0.5, 0.2, 1.2)));
-    const along = (v: readonly number[] | undefined) =>
-      (v?.[0] ?? 0) * outside[0] + (v?.[1] ?? 0) * outside[1] + (v?.[2] ?? 0) * outside[2];
-    const flipped = solveRay(reversed, [0.55, 0.5], start, outside, outside, outside, rules, false);
-    expect(flipped).toBeDefined();
-    expect(along(flipped?.normal)).toBeGreaterThan(0.99);
-    expect(flipped?.height).toBeCloseTo(-0.01, 6);
-    // Without the base side the reversed patch's own normal points inward and the facing rule refuses it.
-    expect(
-      solveRay(reversed, [0.55, 0.5], start, outside, outside, undefined, rules, false),
-    ).toBeUndefined();
-    expect(
-      along(solveRay(patch, [0.5, 0.55], start, outside, outside, outside, rules, false)?.normal),
-    ).toBeGreaterThan(0.99);
-  });
-
-  it('the cage span rejects a hit beyond the ray reach; an unbounded span would accept it (falsifier)', () => {
-    const side = norm(origin);
-    const start = side.map((x) => x * 0.56) as [number, number, number];
-    const near = solveRay(patch, [0.5, 0.55], start, side, side, side, rules, false);
-    // The patch lies 0.06 m behind P; the cage reaches 0.02 m.
-    expect(near).toBeUndefined();
-    const unbounded = solveRay(
-      patch,
-      [0.5, 0.55],
-      start,
-      side,
-      side,
-      side,
-      { ...rules, lo: Number.NEGATIVE_INFINITY, hi: Number.POSITIVE_INFINITY },
-      false,
-    );
-    expect(unbounded?.height).toBeCloseTo(-0.06, 6);
-    expect(normalStep()).toBeCloseTo(0.4498, 3);
   });
 });
 

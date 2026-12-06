@@ -14,8 +14,8 @@ import { type AssetHandle, createStandaloneRuntimeAssetBinding } from '@forgeax/
 import { createServer, loadConfigFromFile } from 'vite';
 import { expect, it } from 'vitest';
 import { surfaceEvidenceGuid } from '../../../../apps/preview/src/surface-standard-evidence-identity';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { createDevImportTransport } from '../dev-import-transport';
-import { constructRuntimeRendererHost } from '../renderer-host';
 import { offscreenCanvas } from './hdr-evidence.fixture';
 import { testAssets } from './helpers/runtime-assets';
 import { type LinearImage, readRgba, renderFogFrames } from './translucent-fog.fixture';
@@ -186,14 +186,12 @@ it.each([
     packageUrlBase: new URL(binding.packageUrlBase, baseUrl).href,
   };
   const target = offscreenCanvas(SIZE);
-  const built = await constructRuntimeRendererHost(
-    target.canvas,
-    {},
-    {
+  const built = await createKernelCompatRenderer(target.canvas, {
+    bundler: {
       shaderManifestUrl: new URL('shaders/manifest.json', baseUrl).href,
       importTransport: createDevImportTransport(liveBinding),
     },
-  );
+  });
   if (!built.ok) throw new Error(JSON.stringify(built.error));
   const host = built.value;
   host.assets.configureRuntimeBinding(liveBinding);

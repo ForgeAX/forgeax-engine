@@ -9,10 +9,13 @@ import { ownPipelineLibrary } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { applyRenderConfiguration, type ConfiguredExecutionControl } from './configuration-apply';
 import { createEngineConfigurationControl } from './configuration-control';
-import { EngineConfigurationError } from './configuration-error';
-import { type ConfiguredAppOptions, prepareConfiguredApp } from './configuration-host';
-import { createEngineConfigurationStore } from './configuration-store';
-import type { HostDeviceFacts } from './configuration-types';
+import type { HostDeviceFacts } from './configuration-core';
+import {
+  type ConfiguredAppOptions,
+  createEngineConfigurationStore,
+  EngineConfigurationError,
+  prepareConfiguredApp,
+} from './configuration-core';
 import { hostAudioBindingError } from './host-audio';
 
 export type { BrowserFrameProgress } from './browser-frame-signal';
@@ -140,7 +143,7 @@ export async function createApp(
 /** An explicit stable project identity prevents saved choices leaking between generated projects. */
 export function createBrowserConfigurationHost(
   projectId: string,
-): import('./configuration-host').EngineConfigurationHost {
+): import('./configuration-core').EngineConfigurationHost {
   const key = `forgeax:quality:${projectId}`;
   return {
     readDeviceFacts: browserDeviceFacts,
@@ -415,4 +418,17 @@ export { createRendererInspectionError } from './errors';
 export { activateExecutionRoot } from './execution/project-root';
 export { gameHostPlugin } from './game-context';
 export { createBrowserGameSaves, createRecordGameSaves } from './game-saves';
+export type { CreateKernelBrowserAppOptions, KernelBrowserApp } from './kernel-browser-app';
 export { assembleRuntimePacks } from './runtime-packs';
+
+/**
+ * Creates a browser-mounted unified RenderKernel app (`KernelRenderHost` + `AssetRegistry` +
+ * ECS `World` + Cordis + `requestAnimationFrame` loop) without loading legacy RenderGraph paths.
+ */
+export async function createKernelBrowserApp(
+  canvas: HTMLCanvasElement,
+  options?: import('./kernel-browser-app').CreateKernelBrowserAppOptions,
+): Promise<Result<import('./kernel-browser-app').KernelBrowserApp, Error>> {
+  const mod = await import('./kernel-browser-app');
+  return mod.createKernelBrowserAppLocal(canvas, options);
+}

@@ -7,6 +7,7 @@ import {
   standardProjectionMask,
 } from '@forgeax/engine-shader';
 import type {
+  LightFunctionAtlasFormat,
   MaterialParameter,
   MaterialPass,
   MaterialProgramAbi,
@@ -27,6 +28,7 @@ import {
   inferMaterialParameterKind,
   isPostProcessBinding,
   isStandardRootModule,
+  LIGHT_FUNCTION_ATLAS_FORMATS,
   MATERIAL_NUMERIC_LAYOUT,
   MATERIAL_SURFACE_MODEL_PASSES,
   MATERIAL_TEXTURE_LAYOUT,
@@ -35,6 +37,7 @@ import {
   type MaterialTable,
   materialPassLightMode,
   ok,
+  projectMaterialParameterSchema,
   resolveMaterialAsset,
   SINGLE_LAYER_WATER_PASS_OUTPUTS,
   selectMaterialStaticContract,
@@ -54,6 +57,7 @@ import {
 import { ShaderError } from '../errors.js';
 import { compareDerivedMaterialInterface, validateSceneIndexStorage } from '../reflection.js';
 import {
+  composeLightFunctionSource,
   composeSurfaceSource,
   digestMaterialSourceClosure,
   hasAuthoredMaterialInterface,
@@ -66,6 +70,12 @@ import {
   engineMaterialForwardFog,
   engineMaterialGBuffer,
 } from './engine-material-contract.js';
+import {
+  LIGHT_FUNCTION_BAKE_FORMAT_DEFINES,
+  LIGHT_FUNCTION_FRAGMENT_ENTRY,
+  LIGHT_FUNCTION_VERTEX_ENTRY,
+  reflectLightFunctionDynamic,
+} from './light-function-contract.js';
 import { materialLightingResources, materialLightingSources } from './lighting-inputs.js';
 import {
   lowerStandardContract,
@@ -84,6 +94,7 @@ import {
   lowerMaterialProgramVariantContext,
   type MaterialVariantContext,
 } from './variant-context.js';
+import { tokenizeWgsl } from './wgsl-tokens.js';
 
 // Compiler-owned template contracts. Runtime never infers this fact from names
 // or vertex inputs. Unknown entry points and project vertex templates get no proof.
@@ -524,10 +535,6 @@ const CANONICAL_VERTEX_SEMANTICS: Readonly<Record<number, string>> = Object.free
   13: 'color',
 });
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[[\]\\]/g, '\\$&');
-}
-
 function firstVertexParameter(parameters: string): string | undefined {
   let depth = 0;
   let start = 0;
@@ -545,11 +552,52 @@ function firstVertexParameter(parameters: string): string | undefined {
   return undefined;
 }
 
+function findVertexEntryOpenParen(source: string, entry: string): number {
+  const tokens = tokenizeWgsl(source);
+  for (let index = 0; index + 4 < tokens.length; index += 1) {
+    if (
+      tokens[index]?.text === '@' &&
+      tokens[index + 1]?.text === 'vertex' &&
+      tokens[index + 2]?.text === 'fn' &&
+      tokens[index + 3]?.kind === 'identifier' &&
+      tokens[index + 3]?.text === entry &&
+      tokens[index + 4]?.text === '('
+    ) {
+      return tokens[index + 4]?.start ?? -1;
+    }
+  }
+  return -1;
+}
+
+function findStructBody(source: string, structName: string): string | undefined {
+  const tokens = tokenizeWgsl(source);
+  for (let index = 0; index + 2 < tokens.length; index += 1) {
+    if (
+      tokens[index]?.text !== 'struct' ||
+      tokens[index + 1]?.kind !== 'identifier' ||
+      tokens[index + 1]?.text !== structName ||
+      tokens[index + 2]?.text !== '{'
+    ) {
+      continue;
+    }
+    const openBrace = tokens[index + 2];
+    if (openBrace === undefined) return undefined;
+    let depth = 1;
+    for (let cursor = index + 3; cursor < tokens.length; cursor += 1) {
+      const token = tokens[cursor];
+      if (token?.text === '{') depth += 1;
+      else if (token?.text === '}') {
+        depth -= 1;
+        if (depth === 0) return source.slice(openBrace.end, token.start);
+      }
+    }
+  }
+  return undefined;
+}
+
 function selectedVertexInputBody(source: string, entry: string): string | undefined {
-  const entryPattern = new RegExp(`@vertex\\s+fn\\s+${escapeRegExp(entry)}\\s*\\(`);
-  const entryMatch = entryPattern.exec(source);
-  if (entryMatch === null) return undefined;
-  const open = entryMatch.index + entryMatch[0].lastIndexOf('(');
+  const open = findVertexEntryOpenParen(source, entry);
+  if (open < 0) return undefined;
   let depth = 0;
   let close = -1;
   for (let index = open; index < source.length; index += 1) {
@@ -572,10 +620,7 @@ function selectedVertexInputBody(source: string, entry: string): string | undefi
   // entry with individual location parameters, keep the whole parameter
   // list so every geometry attribute contributes to the published ABI.
   if (type === undefined) return parameters;
-  return (
-    new RegExp(`\\bstruct\\s+${escapeRegExp(type)}\\s*\\{([\\s\\S]*?)\\}`).exec(source)?.[1] ??
-    parameters
-  );
+  return findStructBody(source, type) ?? parameters;
 }
 
 function canonicalVertexSemantic(location: number, authoredSemantic: string): string {
@@ -828,11 +873,28 @@ function applyModuleSlots(
   )) {
     const selected = sources.resolveSlot(sourceModuleId, slotName, moduleId);
     if (!selected.ok) return err(selected.error);
-    const marker = new RegExp(
-      `(\\#import\\s+forgeax_material::slot::${escapeRegExp(slotName)}::\\{[^\\n]+\\})`,
-      'g',
-    );
-    if (!marker.test(selectedSource)) {
+    const slotPrefix = `forgeax_material::slot::${slotName}`;
+    const slotToken = `${slotPrefix}::{`;
+    let replacedAny = false;
+    const lines = selectedSource.split('\n');
+    for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+      const line = lines[lineIndex];
+      if (line === undefined) continue;
+      const importPos = line.indexOf('#import');
+      if (importPos < 0) continue;
+      const afterImport = line.slice(importPos + '#import'.length);
+      const trimmedAfterImport = afterImport.trimStart();
+      if (
+        trimmedAfterImport.length === afterImport.length ||
+        !trimmedAfterImport.startsWith(slotToken) ||
+        !trimmedAfterImport.includes('}')
+      ) {
+        continue;
+      }
+      replacedAny = true;
+      lines[lineIndex] = line.replace(slotPrefix, selected.value.moduleId);
+    }
+    if (!replacedAny) {
       return err(
         createMaterialError('shader-module-not-found', {
           code: 'shader-module-not-found',
@@ -841,9 +903,7 @@ function applyModuleSlots(
         }),
       );
     }
-    selectedSource = selectedSource.replace(marker, (line) =>
-      line.replace(`forgeax_material::slot::${slotName}`, selected.value.moduleId),
-    );
+    selectedSource = lines.join('\n');
   }
   return ok(selectedSource);
 }
@@ -1800,11 +1860,14 @@ const MEDIUM_BINDING_NAMES = [
 ];
 
 function lowerMediumPhysicalBindings(source: string, start: number): string {
+  // @group(1) @binding(0) is reserved for the material UBO even when paramSchema is empty
+  // (matching single-layer-medium.wgsl, which places mediumSkySh at @binding(1)).
+  const base = Math.max(1, start);
   return source.replace(
     /(@group\(1\)\s*@binding\()\d+(\)\s+var(?:<[^>]+>)?\s+([A-Za-z_]\w*)\b)/g,
     (declaration, prefix: string, suffix: string, name: string) => {
       const index = MEDIUM_BINDING_NAMES.indexOf(name);
-      return index < 0 ? declaration : `${prefix}${start + index}${suffix}`;
+      return index < 0 ? declaration : `${prefix}${base + index}${suffix}`;
     },
   );
 }
@@ -2409,4 +2472,195 @@ function passSourceClosureDigest(
     [cook.sourceRecord.moduleId]: cook.sourceRecord.source,
     ...(directImports ? entry.effectiveClosureImports : entry.compileImports),
   });
+}
+
+export interface LightFunctionCookRequest {
+  readonly material: string;
+  readonly table: MaterialTable;
+  readonly sources: MaterialSourceCatalog;
+  readonly templateModule?: string;
+}
+
+export interface LightFunctionBakeVariant {
+  readonly format: LightFunctionAtlasFormat;
+  readonly vertexEntry: typeof LIGHT_FUNCTION_VERTEX_ENTRY;
+  readonly fragmentEntry: typeof LIGHT_FUNCTION_FRAGMENT_ENTRY;
+  readonly compile: CompileResult;
+  readonly sourceClosure: readonly string[];
+  readonly sourceClosureDigest: string;
+}
+
+export interface CookedLightFunctionMaterial {
+  readonly resolved: ResolvedMaterial;
+  readonly lightFunctionModule: string;
+  readonly parameters: readonly MaterialParameter[];
+  readonly paramSchema: readonly ParamSchemaEntry[];
+  readonly generatedModule: string;
+  readonly layoutIdentity: string;
+  readonly sourceClosure: readonly string[];
+  readonly sourceClosureDigest: string;
+  readonly isDynamic: boolean;
+  readonly readsFrameTime: boolean;
+  readonly usesExternalTexture: boolean;
+  readonly variants: Readonly<Record<LightFunctionAtlasFormat, LightFunctionBakeVariant>>;
+}
+
+function lightFunctionBakeFormatDefines(
+  format: LightFunctionAtlasFormat,
+): Readonly<Record<string, boolean>> {
+  switch (format) {
+    case 'r8unorm':
+      return LIGHT_FUNCTION_BAKE_FORMAT_DEFINES.r8unorm;
+    case 'rgba8unorm':
+      return LIGHT_FUNCTION_BAKE_FORMAT_DEFINES.rgba8unorm;
+    case 'rgba16float':
+      return LIGHT_FUNCTION_BAKE_FORMAT_DEFINES.rgba16float;
+  }
+}
+
+function* lightFunctionCompilation(
+  request: LightFunctionCookRequest,
+): MaterialCompilation<CookedLightFunctionMaterial> {
+  const resolved = resolveMaterialAsset(request.material, request.table);
+  if (!resolved.ok) return err(resolved.error);
+  const asset = selectMaterialStaticContract(resolved.value.asset);
+  if (asset.domain !== 'light-function') {
+    return err(
+      createMaterialError('material-light-function-contract-invalid', {
+        code: 'material-light-function-contract-invalid',
+        material: request.material,
+        reason: 'unsupported-domain',
+        action: 'repair-light-function-contract',
+      }),
+    );
+  }
+  if (asset.lightFunction === undefined) {
+    return err(
+      createMaterialError('material-light-function-contract-invalid', {
+        code: 'material-light-function-contract-invalid',
+        material: request.material,
+        reason: 'invalid-declaration',
+        action: 'repair-light-function-contract',
+      }),
+    );
+  }
+  const parameters = asset.parameters ?? [];
+  const projected = projectMaterialParameterSchema(
+    parameters,
+    request.material,
+    'cook',
+    asset.staticSwitches,
+  );
+  if (!projected.ok) return projected;
+  const schema = projected.value;
+  const derived = derive(schema);
+  const generatedModule = generateParameterModule(schema);
+  const composed = composeLightFunctionSource({
+    material: request.material,
+    ...(request.templateModule === undefined ? {} : { templateModule: request.templateModule }),
+    lightFunctionModule: asset.lightFunction.module,
+    sources: request.sources,
+    generatedParameters: generatedModule,
+  });
+  if (!composed.ok) return composed;
+
+  const authorRecord = request.sources.get(asset.lightFunction.module);
+  const authorSource = authorRecord.ok ? authorRecord.value.source : composed.value.source;
+  const variantEntries = new Map<LightFunctionAtlasFormat, LightFunctionBakeVariant>();
+  let readsFrameTime = false;
+  let usesExternalTexture = false;
+
+  for (const format of LIGHT_FUNCTION_ATLAS_FORMATS) {
+    const compiled = yield [
+      composed.value.source,
+      {
+        id: `${composed.value.templateModule}::${composed.value.lightFunctionModule}::${format}`,
+        imports: { ...composed.value.imports },
+        defines: { ...lightFunctionBakeFormatDefines(format) },
+        valueMemberReads: 'shader-value-member-reads/1',
+        renderEntries: {
+          vertex: LIGHT_FUNCTION_VERTEX_ENTRY,
+          fragment: LIGHT_FUNCTION_FRAGMENT_ENTRY,
+          colorFormats: [format],
+        },
+      },
+    ];
+    if (!compiled.ok) {
+      return err(mapCookErrorToAuthoredSource(compiled.error, authorSource, composed.value.source));
+    }
+    const bindingCheck = compareMaterialBindings(
+      schema,
+      compiled.value.bindings,
+      composed.value.lightFunctionModule,
+    );
+    if (!bindingCheck.ok) return bindingCheck;
+    const interfaceCheck = compareDerivedMaterialInterface(derived, compiled.value.reflection);
+    if (!interfaceCheck.ok) {
+      return err({
+        ...interfaceCheck.error,
+        detail: {
+          ...interfaceCheck.error.detail,
+          material: request.material,
+          pass: `LightFunctionBake:${format}`,
+          module: composed.value.lightFunctionModule,
+          ...(authorRecord.ok ? { source: authorRecord.value.path } : {}),
+        },
+      });
+    }
+    const dynamic = reflectLightFunctionDynamic(compiled.value.reflection, {
+      fragmentEntry: LIGHT_FUNCTION_FRAGMENT_ENTRY,
+      sourceReadsFrameTime: composed.value.readsFrameTime,
+    });
+    readsFrameTime ||= dynamic.readsFrameTime;
+    usesExternalTexture ||= dynamic.usesExternalTexture;
+    variantEntries.set(format, {
+      format,
+      vertexEntry: LIGHT_FUNCTION_VERTEX_ENTRY,
+      fragmentEntry: LIGHT_FUNCTION_FRAGMENT_ENTRY,
+      compile: compiled.value,
+      sourceClosure: composed.value.sourceClosure,
+      sourceClosureDigest: composed.value.sourceClosureDigest,
+    });
+  }
+  const variants = Object.fromEntries(variantEntries) as Record<
+    LightFunctionAtlasFormat,
+    LightFunctionBakeVariant
+  >;
+
+  return ok({
+    resolved: { ...resolved.value, asset },
+    lightFunctionModule: composed.value.lightFunctionModule,
+    parameters,
+    paramSchema: schema,
+    generatedModule,
+    layoutIdentity: derived.layoutIdentity,
+    sourceClosure: composed.value.sourceClosure,
+    sourceClosureDigest: composed.value.sourceClosureDigest,
+    isDynamic: readsFrameTime || usesExternalTexture,
+    readsFrameTime,
+    usesExternalTexture,
+    variants,
+  });
+}
+
+/** Cook a Light Function material into all 3 Atlas bake variants (rgba8unorm, r8unorm, rgba16float). */
+export async function cookLightFunctionMaterial(
+  request: LightFunctionCookRequest,
+  compile: typeof compileShader = compileShader,
+): Promise<Result<CookedLightFunctionMaterial, MaterialCookError>> {
+  const work = lightFunctionCompilation(request);
+  let next = work.next();
+  while (!next.done) next = work.next(await compile(...next.value));
+  return next.value;
+}
+
+/** Synchronously compile a Light Function material using a prepared portable compiler. */
+export function compileLightFunctionMaterial(
+  request: LightFunctionCookRequest,
+  compiler: PreparedShaderCompiler,
+): Result<CookedLightFunctionMaterial, MaterialCookError> {
+  const work = lightFunctionCompilation(request);
+  let next = work.next();
+  while (!next.done) next = work.next(compiler.compile(...next.value));
+  return next.value;
 }

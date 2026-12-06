@@ -1,19 +1,17 @@
 import type { RenderFeature } from '@forgeax/engine-render';
-import type { RendererHostAssembly } from '@forgeax/engine-runtime/internal/renderer-host';
+import type { RendererHostAssembly } from '@forgeax/engine-render/internal/host-contract';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 
-const constructRuntimeRendererHost = vi.hoisted(() => vi.fn());
+const createKernelCompatRenderer = vi.hoisted(() => vi.fn());
 
 vi.mock('@forgeax/engine-runtime', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@forgeax/engine-runtime')>();
-  return actual;
+  return {
+    ...actual,
+    createKernelCompatRenderer,
+  };
 });
-
-vi.mock('@forgeax/engine-runtime/internal/renderer-host', () => ({
-  constructRuntimeRendererHost,
-  loadRhiPack: vi.fn(),
-}));
 
 import { createApp } from '../browser';
 // Load the local fixture graph before the runner starts the assertions.
@@ -42,11 +40,16 @@ describe('createApp features passthrough', () => {
     const first = { identity: 'test.first' } as unknown as RenderFeature<unknown>;
     const second = { identity: 'test.second' } as unknown as RenderFeature<unknown>;
     const features = [first, second] as const;
-    constructRuntimeRendererHost.mockResolvedValue({
+    createKernelCompatRenderer.mockResolvedValue({
       ok: true,
       value: {
         renderer: rendererStub(),
         assets: undefined,
+        featureHost: {
+          installRenderFeature: vi.fn(async () => ok(undefined)),
+          uninstallRenderFeature: vi.fn(async () => ok(undefined)),
+        },
+        debugDrawHost: undefined,
         initialization: Promise.resolve(
           ok(undefined),
         ) satisfies RendererHostAssembly['initialization'],
@@ -65,33 +68,33 @@ describe('createApp features passthrough', () => {
     });
 
     expect(result.ok).toBe(true);
-    expect(constructRuntimeRendererHost).toHaveBeenCalledTimes(1);
-    expect(constructRuntimeRendererHost.mock.calls[0]?.[1]).toMatchObject({
+    expect(createKernelCompatRenderer).toHaveBeenCalledTimes(1);
+    expect(createKernelCompatRenderer.mock.calls[0]?.[1]).toMatchObject({
       features,
       dynamicGeometryMeshBudgetBytes,
       assetBudgetBytes,
       textureMipSkip: 2,
       backgroundPipelineLibraryConcurrency: 4,
     });
-    expect(constructRuntimeRendererHost.mock.calls[0]?.[1].features).toBe(features);
+    expect(createKernelCompatRenderer.mock.calls[0]?.[1].features).toBe(features);
   });
 
   it('rejects an invalid asset budget before any renderer realm is constructed', async () => {
-    constructRuntimeRendererHost.mockClear();
+    createKernelCompatRenderer.mockClear();
     const canvas = { tagName: 'canvas', isConnected: true } as HTMLCanvasElement;
     for (const assetBudgetBytes of [0, -1, 1.5, Number.POSITIVE_INFINITY, Number.NaN])
       await expect(createApp(canvas, { assetBudgetBytes })).rejects.toThrow(
         'assetBudgetBytes must be a positive safe integer',
       );
-    expect(constructRuntimeRendererHost).not.toHaveBeenCalled();
+    expect(createKernelCompatRenderer).not.toHaveBeenCalled();
   });
 
   it('rejects an invalid texture mip skip before any renderer realm is constructed', async () => {
-    constructRuntimeRendererHost.mockClear();
+    createKernelCompatRenderer.mockClear();
     const canvas = { tagName: 'canvas', isConnected: true } as HTMLCanvasElement;
     for (const textureMipSkip of [-1, 0.5, Number.NaN, 64])
       await expect(createApp(canvas, { textureMipSkip })).rejects.toThrow(RangeError);
-    expect(constructRuntimeRendererHost).not.toHaveBeenCalled();
+    expect(createKernelCompatRenderer).not.toHaveBeenCalled();
   });
 });
 

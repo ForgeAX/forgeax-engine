@@ -1,27 +1,18 @@
-import {
-  ensureModelingKernelWasm,
-  getModelingKernelWasm,
-  type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
-import {
-  encodeFxbr,
-  type RustBrepCurve,
-  type RustBrepDomainOutcome,
-  type RustBrepErrorPayload,
-  type RustBrepFrame,
-  type RustBrepP2,
-  type RustBrepP3,
-  type RustBrepPCurve,
-  type RustBrepShape,
-  type RustBrepSurface,
-  rustBrepAttachHandle,
-  rustBrepGetCachedHandle,
+import type { ModelingKernelWasmExports } from '@forgeax/modeling-kernel-wasm';
+import type {
+  RustBrepCurve,
+  RustBrepDomainOutcome,
+  RustBrepFrame,
+  RustBrepP2,
+  RustBrepP3,
+  RustBrepPCurve,
+  RustBrepShape,
+  RustBrepSurface,
 } from './brep';
+import { ensureShapeHandle, readLastBlobDomainError } from './brep-ffi';
+import { BinWriter, domainBlobResult, requireWasm, stageBytes, textEncoder } from './ffi-codec';
 import type { RustNurbsCurve, RustNurbsSurface } from './nurbs';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
-
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
+import { err, KernelError, type KernelResult } from './result';
 
 // ---- Wire Constants (matched with packages/modeling-kernel-wasm/src/brep_query.rs) ----
 
@@ -351,73 +342,12 @@ export interface RustBrepBranchSpans {
 
 // ---- Low-Level WASM Staging & Binary Helpers --------------------------------
 
-function align8(n: number): number {
-  return (n + 7) & ~7;
-}
-
-function requireBrepQueryWasm(): KernelResult<ModelingKernelWasmExports> {
-  try {
-    ensureModelingKernelWasm();
-  } catch (cause) {
-    return err(new KernelError('kernel-capability-unavailable', 'backend', String(cause)));
-  }
-  const wasm = getModelingKernelWasm();
-  if (wasm === undefined) {
-    return err(
-      new KernelError(
-        'kernel-capability-unavailable',
-        'backend',
-        'Rust WASM modeling kernel is not initialized; call initModelingKernelWasmSync() first',
-      ),
-    );
-  }
-  return ok(wasm);
-}
-
-function stageBytes(wasm: ModelingKernelWasmExports, data: Uint8Array): number {
-  if (data.byteLength === 0) return 0;
-  const ptr = align8(wasm.mk_scratch_ensure(data.byteLength + 8));
-  new Uint8Array(wasm.memory.buffer, ptr, data.byteLength).set(data);
-  return ptr;
-}
-
-function readLastBlobBytes(wasm: ModelingKernelWasmExports): Uint8Array {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  return new Uint8Array(wasm.memory.buffer, ptr, len).slice();
-}
-
-function readLastBlobDomainError(wasm: ModelingKernelWasmExports): RustBrepErrorPayload {
-  return JSON.parse(textDecoder.decode(readLastBlobBytes(wasm))) as RustBrepErrorPayload;
-}
-
-function readU64Le(bytes: Uint8Array): bigint {
-  return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(0, true);
-}
-
-function ensureShapeHandle(
-  wasm: ModelingKernelWasmExports,
-  shape: RustBrepShape,
-): KernelResult<bigint> {
-  const cached = rustBrepGetCachedHandle(shape);
-  if (cached !== undefined) return ok(cached);
-  const fxbr = encodeFxbr(shape);
-  const ptr = stageBytes(wasm, fxbr);
-  const status = wasm.mk_brep_import_fxbr_unchecked(ptr, fxbr.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  const handle = readU64Le(readLastBlobBytes(wasm));
-  rustBrepAttachHandle(shape, handle);
-  return ok(handle);
-}
-
 function finishDomain<T>(
   wasm: ModelingKernelWasmExports,
   status: number,
   decode: (blob: Uint8Array) => T,
 ): KernelResult<RustBrepDomainOutcome<T>> {
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  return ok({ ok: true, value: decode(readLastBlobBytes(wasm)) });
+  return domainBlobResult(wasm, status, decode, readLastBlobDomainError);
 }
 
 function runWithShape<T>(
@@ -425,12 +355,11 @@ function runWithShape<T>(
   invoke: (wasm: ModelingKernelWasmExports, handle: bigint) => number,
   decode: (blob: Uint8Array) => T,
 ): KernelResult<RustBrepDomainOutcome<T>> {
-  const loaded = requireBrepQueryWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   const h = ensureShapeHandle(wasm, shape);
-  if (!h.ok) return h;
-  return finishDomain(wasm, invoke(wasm, h.value), decode);
+  if (h instanceof KernelError) return err(h);
+  return finishDomain(wasm, invoke(wasm, h), decode);
 }
 
 function runWithShapes2<T>(
@@ -439,113 +368,22 @@ function runWithShapes2<T>(
   invoke: (wasm: ModelingKernelWasmExports, ha: bigint, hb: bigint) => number,
   decode: (blob: Uint8Array) => T,
 ): KernelResult<RustBrepDomainOutcome<T>> {
-  const loaded = requireBrepQueryWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   const ha = ensureShapeHandle(wasm, a);
-  if (!ha.ok) return ha;
+  if (ha instanceof KernelError) return err(ha);
   const hb = ensureShapeHandle(wasm, b);
-  if (!hb.ok) return hb;
-  return finishDomain(wasm, invoke(wasm, ha.value, hb.value), decode);
+  if (hb instanceof KernelError) return err(hb);
+  return finishDomain(wasm, invoke(wasm, ha, hb), decode);
 }
 
 function runStateless<T>(
   invoke: (wasm: ModelingKernelWasmExports) => number,
   decode: (blob: Uint8Array) => T,
 ): KernelResult<RustBrepDomainOutcome<T>> {
-  const loaded = requireBrepQueryWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   return finishDomain(wasm, invoke(wasm), decode);
-}
-
-class QueryWriter {
-  private buf: Uint8Array;
-  private dv: DataView;
-  private pos = 0;
-
-  constructor(initialCapacity = 256) {
-    this.buf = new Uint8Array(initialCapacity);
-    this.dv = new DataView(this.buf.buffer);
-  }
-
-  private ensure(extra: number): void {
-    const needed = this.pos + extra;
-    if (needed <= this.buf.byteLength) return;
-    let next = this.buf.byteLength;
-    while (next < needed) next *= 2;
-    const grown = new Uint8Array(next);
-    grown.set(this.buf.subarray(0, this.pos));
-    this.buf = grown;
-    this.dv = new DataView(this.buf.buffer);
-  }
-
-  u8(v: number): void {
-    this.ensure(1);
-    this.buf[this.pos] = v & 0xff;
-    this.pos += 1;
-  }
-
-  i8(v: number): void {
-    this.ensure(1);
-    this.dv.setInt8(this.pos, v);
-    this.pos += 1;
-  }
-
-  u16(v: number): void {
-    this.ensure(2);
-    this.dv.setUint16(this.pos, v >>> 0, true);
-    this.pos += 2;
-  }
-
-  u32(v: number): void {
-    this.ensure(4);
-    this.dv.setUint32(this.pos, v >>> 0, true);
-    this.pos += 4;
-  }
-
-  f64(v: number): void {
-    this.ensure(8);
-    this.dv.setFloat64(this.pos, v, true);
-    this.pos += 8;
-  }
-
-  p2(p: RustBrepP2): void {
-    this.f64(p[0]);
-    this.f64(p[1]);
-  }
-
-  p3(p: RustBrepP3): void {
-    this.f64(p[0]);
-    this.f64(p[1]);
-    this.f64(p[2]);
-  }
-
-  frame(f: RustBrepFrame): void {
-    this.p3(f.o);
-    this.p3(f.x);
-    this.p3(f.y);
-    this.p3(f.z);
-  }
-
-  bytes(data: Uint8Array): void {
-    this.ensure(data.byteLength);
-    this.buf.set(data, this.pos);
-    this.pos += data.byteLength;
-  }
-
-  pad8(): void {
-    const rem = this.pos & 7;
-    if (rem === 0) return;
-    const pad = 8 - rem;
-    this.ensure(pad);
-    this.buf.fill(0, this.pos, this.pos + pad);
-    this.pos += pad;
-  }
-
-  finish(): Uint8Array {
-    return this.buf.slice(0, this.pos);
-  }
 }
 
 class QueryReader {
@@ -634,7 +472,7 @@ class QueryReader {
 
 // ---- Shared Geometry Record Codecs (FXBR-compatible) ------------------------
 
-function writeNurbsCurvePayload(w: QueryWriter, nc: RustNurbsCurve): void {
+function writeNurbsCurvePayload(w: BinWriter, nc: RustNurbsCurve): void {
   for (let i = 0; i < nc.points.length; i++) w.p3(nc.points[i] as RustBrepP3);
   if (nc.weights !== undefined) {
     for (let i = 0; i < nc.weights.length; i++) w.f64(nc.weights[i] as number);
@@ -663,7 +501,7 @@ function readNurbsCurveStandalone(r: QueryReader): RustNurbsCurve {
   return readNurbsCurvePayload(r, degree, hasWeights, nPts, nKnots);
 }
 
-function writeCurveRecord(w: QueryWriter, curve: RustBrepCurve): void {
+function writeCurveRecord(w: BinWriter, curve: RustBrepCurve): void {
   switch (curve.kind) {
     case 'line':
       w.u32(0);
@@ -719,7 +557,7 @@ function readCurveRecord(r: QueryReader): RustBrepCurve {
   }
 }
 
-function writeNurbsSurfaceGrid(w: QueryWriter, ns: RustNurbsSurface): void {
+function writeNurbsSurfaceGrid(w: BinWriter, ns: RustNurbsSurface): void {
   const nu = ns.points.length;
   const nv = ns.points[0]?.length ?? 0;
   for (let i = 0; i < nu; i++) {
@@ -734,7 +572,7 @@ function writeNurbsSurfaceGrid(w: QueryWriter, ns: RustNurbsSurface): void {
   }
 }
 
-function writeNurbsSurfaceBody(w: QueryWriter, ns: RustNurbsSurface): void {
+function writeNurbsSurfaceBody(w: BinWriter, ns: RustNurbsSurface): void {
   const nu = ns.points.length;
   const nv = ns.points[0]?.length ?? 0;
   w.u8(5);
@@ -752,7 +590,7 @@ function writeNurbsSurfaceBody(w: QueryWriter, ns: RustNurbsSurface): void {
   for (let i = 0; i < ns.knotsV.length; i++) w.f64(ns.knotsV[i] as number);
 }
 
-function writeSurfaceRecord(w: QueryWriter, surface: RustBrepSurface): void {
+function writeSurfaceRecord(w: BinWriter, surface: RustBrepSurface): void {
   switch (surface.kind) {
     case 'plane':
       w.u32(0);
@@ -790,7 +628,7 @@ function writeSurfaceRecord(w: QueryWriter, surface: RustBrepSurface): void {
   }
 }
 
-function writePCurveStandalone(w: QueryWriter, pc: RustBrepPCurve): void {
+function writePCurveStandalone(w: BinWriter, pc: RustBrepPCurve): void {
   if (pc.kind === 'line') {
     w.u32(0);
     w.u32(0);
@@ -799,7 +637,7 @@ function writePCurveStandalone(w: QueryWriter, pc: RustBrepPCurve): void {
   } else if (pc.kind === 'circle') {
     w.u8(1);
     w.u8(0);
-    w.i8(pc.dir);
+    w.u8(pc.dir);
     w.u8(0);
     w.u32(0);
     w.p2(pc.c);
@@ -822,7 +660,7 @@ function writePCurveStandalone(w: QueryWriter, pc: RustBrepPCurve): void {
 function readPCurveStandalone(r: QueryReader): RustBrepPCurve {
   const tag = r.u8();
   const flags = r.u8();
-  const dir = r.i8();
+  const dir = r.u8();
   r.skip(5);
   switch (tag) {
     case 0:
@@ -847,7 +685,7 @@ function readPCurveStandalone(r: QueryReader): RustBrepPCurve {
   }
 }
 
-function writeBranchPCurve(w: QueryWriter, bp: RustBrepBranchPCurve): void {
+function writeBranchPCurve(w: BinWriter, bp: RustBrepBranchPCurve): void {
   if (bp.kind !== 'lifted') {
     w.u32(0);
     w.u32(0);
@@ -999,7 +837,7 @@ function readFaceCurve(r: QueryReader): RustBrepFaceCurve {
   return { face, uv, points, closed };
 }
 
-function writeFaceCurve(w: QueryWriter, c: RustBrepFaceCurve): void {
+function writeFaceCurve(w: BinWriter, c: RustBrepFaceCurve): void {
   w.u32(c.face);
   w.u32(c.closed ? 1 : 0);
   w.u32(c.uv.length);
@@ -1247,7 +1085,7 @@ function encodeClearanceFlags(options: RustBrepClearanceOptions): number {
 
 function encodeClearancePayload(options?: RustBrepClearanceOptions): Uint8Array {
   if (options === undefined) return new Uint8Array(0);
-  const w = new QueryWriter(40);
+  const w = new BinWriter(40);
   w.u32(encodeClearanceFlags(options));
   w.u32(options.budget ?? 0);
   w.u32(options.sampleDepth ?? 0);
@@ -1262,7 +1100,7 @@ function encodeSectionPayload(plane: RustBrepPlane, options?: RustBrepSectionOpt
   let flags = 0;
   if (options?.resolution !== undefined) flags |= SECTION_FLAG_RESOLUTION;
   if (options?.flatTol !== undefined) flags |= SECTION_FLAG_FLAT_TOL;
-  const w = new QueryWriter(64);
+  const w = new BinWriter(64);
   w.u32(flags);
   w.u32(options?.resolution ?? 0);
   w.p3(plane.origin);
@@ -1278,7 +1116,7 @@ function encodeSilhouettePayload(
   let flags = 0;
   if (options?.resolution !== undefined) flags |= SIL_FLAG_RESOLUTION;
   if (options?.edgeSamples !== undefined) flags |= SIL_FLAG_EDGE_SAMPLES;
-  const w = new QueryWriter(40);
+  const w = new BinWriter(40);
   w.u32(camera.kind === 'orthographic' ? 0 : 1);
   w.u32(flags);
   w.u32(options?.resolution ?? 0);
@@ -1313,7 +1151,7 @@ function encodeContourFacePayload(
   flatTol: number,
 ): Uint8Array {
   const fp = encodeContourFieldParams(field);
-  const w = new QueryWriter(80);
+  const w = new BinWriter(80);
   w.u32(face >>> 0);
   w.u32(resolution >>> 0);
   w.u32(fp.kind);
@@ -1324,7 +1162,7 @@ function encodeContourFacePayload(
   return w.finish();
 }
 
-function writeJoinBranch(w: QueryWriter, b: RustBrepJoinBranch): void {
+function writeJoinBranch(w: BinWriter, b: RustBrepJoinBranch): void {
   const hasStops = b.stops !== undefined;
   const s0 = hasStops ? textEncoder.encode(b.stops[0]) : new Uint8Array(0);
   const s1 = hasStops ? textEncoder.encode(b.stops[1]) : new Uint8Array(0);
@@ -1350,7 +1188,7 @@ function encodeSsiFlags(options?: RustBrepSsiOptions): number {
   return flags;
 }
 
-function writeSsiFace(w: QueryWriter, face: RustBrepSsiFace): void {
+function writeSsiFace(w: BinWriter, face: RustBrepSsiFace): void {
   const b = face.bounds;
   w.u32(b !== undefined ? 1 : 0);
   w.u32(0);
@@ -1366,7 +1204,7 @@ function encodeSsiPayload(
   b: RustBrepSsiFace,
   options?: RustBrepSsiOptions,
 ): Uint8Array {
-  const w = new QueryWriter(512);
+  const w = new BinWriter(512);
   w.u32(encodeSsiFlags(options));
   w.u32(options?.maxSteps ?? 0);
   w.f64(options?.tol ?? 0);
@@ -1387,7 +1225,7 @@ function encodeIntersectSurfacesPayload(
   let flags = 0;
   if (options?.window !== undefined) flags |= INTERSECT_FLAG_WINDOW;
   if (options?.ids !== undefined) flags |= INTERSECT_FLAG_IDS;
-  const w = new QueryWriter(512);
+  const w = new BinWriter(512);
   w.u32(flags);
   w.u32(options?.ids?.[0] ?? 0);
   w.u32(options?.ids?.[1] ?? 1);
@@ -1407,7 +1245,7 @@ function encodeCutBranchPayload(
   tol: number,
   samples?: number,
 ): Uint8Array {
-  const w = new QueryWriter(1024);
+  const w = new BinWriter(1024);
   w.u32(samples !== undefined ? CUT_BRANCH_FLAG_SAMPLES : 0);
   w.u32(samples ?? 0);
   w.f64(tol);
@@ -1570,7 +1408,7 @@ export function rustBrepStitch(
   curves: readonly RustBrepFaceCurve[],
   eps: number,
 ): KernelResult<RustBrepDomainOutcome<readonly RustBrepJoinedCurve[]>> {
-  const w = new QueryWriter(64 + curves.length * 64);
+  const w = new BinWriter(64 + curves.length * 64);
   w.u32(STITCH_OP_STITCH);
   w.u32(curves.length);
   w.f64(eps);
@@ -1587,7 +1425,7 @@ export function rustBrepJoinBranches(
   branches: readonly RustBrepJoinBranch[],
   eps: number,
 ): KernelResult<RustBrepDomainOutcome<readonly RustBrepJoinedChain[]>> {
-  const w = new QueryWriter(64 + branches.length * 80);
+  const w = new BinWriter(64 + branches.length * 80);
   w.u32(STITCH_OP_JOIN_BRANCHES);
   w.u32(branches.length);
   w.f64(eps);

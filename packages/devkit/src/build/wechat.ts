@@ -14,7 +14,7 @@ import {
   nativeConfigurationControlSource,
 } from '../host/engine-configuration';
 import { gameProjectionSource } from '../host/game-projection-source.js';
-import { hostStartupDocument, hostStartupScript } from '../host/startup-source.js';
+import { hostStartupScript, nativeStartupDocument } from '../host/startup-source.js';
 import { type HostVersions, hostVersions } from '../host/versions.js';
 import type { DevKitAppOptions } from '../plugin-build.js';
 import type { BuildOptions, ProjectFacts } from '../types.js';
@@ -484,7 +484,7 @@ async function boot(identity, reload) {
   const uiLifetime = new AbortController(); releases.push(() => uiLifetime.abort());
   ui = await createBlitzUi({
     wasm: uiWasm ??= createWechatWasmHost(native, 'payload/wasm/ui.wasm.br').unwrap(),
-    html: ${JSON.stringify(hostStartupDocument(facts.name, loadingLabels, versions, appOptions.startupUi).replace('</head>', '<link rel="stylesheet" href="ui-fonts/index.css"></head>'))},
+    html: ${JSON.stringify(nativeStartupDocument(facts.name, loadingLabels, versions, appOptions.startupUi))},
     width: canvas.width, height: canvas.height, pixelRatio: display.pixelRatio,
     font: new Uint8Array(await (await fetcher('https://forgeax.package/ui-fonts/files/noto-sans-sc-latin-wght-normal.woff2')).arrayBuffer()), fontFamily: 'Noto Sans SC Variable',
     resources: { baseUrl: 'https://forgeax.package/', read: async (url, signal) => new Uint8Array(await (await fetcher(url, { signal })).arrayBuffer()) },

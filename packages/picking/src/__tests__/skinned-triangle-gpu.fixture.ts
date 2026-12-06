@@ -66,6 +66,53 @@ function delta(a: readonly number[], b: readonly number[]) {
   return a.reduce((m, v, i) => Math.max(m, Math.abs(v - required(b[i]))), 0);
 }
 
+function readBindingFloats(
+  inspected: Awaited<ReturnType<typeof readPickingWork>>,
+  binding: WorkEntry['bindings'][number],
+): Float32Array {
+  const bytes = required(inspected.buffers.get(required(binding.resourceId))).bytes;
+  const offset = (binding.bufferOffset ?? 0) + (binding.dynamicOffset ?? 0);
+  return new Float32Array(
+    bytes.buffer.slice(bytes.byteOffset + offset, bytes.byteOffset + bytes.byteLength),
+  );
+}
+
+function findActiveSkinSlot(objectFloats: Float32Array): number {
+  for (let objOffset = 0; objOffset + 24 <= objectFloats.length; objOffset += 24) {
+    const candidate = Math.round(objectFloats[objOffset + 23] ?? 0);
+    if (candidate > 0) return candidate;
+  }
+  return 0;
+}
+
+function verifyKernelSkinPalette(
+  work: WorkEntry,
+  palette: WorkEntry['bindings'][number],
+  objects: WorkEntry['bindings'][number],
+  inspected: Awaited<ReturnType<typeof readPickingWork>>,
+  model: ReturnType<typeof buildFrameModel>,
+  scene: ReturnType<typeof skinScene>,
+  matrices: number[][],
+): void {
+  expect(work.kind).toBe('drawIndexed');
+  const resource = required(palette.resourceId);
+  const skinSlot = findActiveSkinSlot(readBindingFloats(inspected, objects));
+  expect(skinSlot).toBeGreaterThan(0);
+  const base = skinSlot - 1;
+  const jointFloats = readBindingFloats(inspected, palette);
+  for (const [index, joint] of [scene.root, scene.upper].entries()) {
+    const jointWorld = scene.world.get(joint, GlobalTransform).unwrap().world;
+    const ibm = mat4.identity(mat4.create());
+    if (index === 1) ibm[13] = -0.5;
+    const expected = mat4.multiply(mat4.create(), jointWorld, ibm);
+    const first = (base + index) * 16;
+    const values = Array.from(jointFloats.subarray(first, first + 16));
+    expect(delta(values, Array.from(expected))).toBeLessThan(1e-6);
+    matrices.push(values);
+  }
+  expect(model.unseededResources.some((r) => r.resourceId === resource)).toBe(false);
+}
+
 /** Actual Standard skin draw, CPU pixel queries, palette/VBO inspection and fresh-device replay. */
 export async function verifySkinnedPicking(
   renderer: Renderer,
@@ -194,18 +241,18 @@ export async function verifySkinnedPicking(
               (s.entryPoint === 'fs_main' || s.entryPoint === 'fs_opaque') &&
               (deformation.startsWith('morph')
                 ? w.vertexBuffers.length > 0
-                : s.source?.includes('skinTaskDescriptor')),
+                : s.source?.includes('s_skin_joints')),
           ),
         ),
       );
-      // Skin task ABI: binding 1 holds candidate/descriptor/joint rows and
-      // binding 2 addresses them for this draw.
+      // Kernel skinning ABI: group 2 binding 4 holds the mat4x4 joint palette (`s_skin_joints`)
+      // and binding 0 holds `SceneObjectGpu` rows whose `params1.w` stores the 1-based skin slot.
       const palette = deformation.startsWith('morph')
         ? undefined
-        : required(work.bindings.find((b) => b.groupIndex === 2 && b.binding === 1));
-      const address = deformation.startsWith('morph')
+        : required(work.bindings.find((b) => b.groupIndex === 2 && b.binding === 4));
+      const objects = deformation.startsWith('morph')
         ? undefined
-        : required(work.bindings.find((b) => b.groupIndex === 2 && b.binding === 2));
+        : required(work.bindings.find((b) => b.groupIndex === 2 && b.binding === 0));
       const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
       const device = (
         await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
@@ -221,7 +268,7 @@ export async function verifySkinnedPicking(
       let falsifierDelta = 0;
       try {
         const vertex = required(work.vertexBuffers.find((v) => v.slot === 0));
-        const bufferIds = [vertex.bufferHandleId, palette?.resourceId, address?.resourceId].filter(
+        const bufferIds = [vertex.bufferHandleId, palette?.resourceId, objects?.resourceId].filter(
           (id): id is string => typeof id === 'string',
         );
         const inspected = await readPickingWork(replay, work, bufferIds);
@@ -229,46 +276,18 @@ export async function verifySkinnedPicking(
         replayDelta = delta(live, rgba(attachment.bytes, SKIN_PICK_SIZE * 8));
         expect(replayDelta).toBeLessThanOrEqual(0.05);
         await save(`${name}-replay.rgba16f`, attachment.bytes);
-        if (palette && address) {
-          expect(work.kind).toBe('drawIndexed');
-          const resource = required(palette.resourceId);
-          const read = (binding: typeof palette) => {
-            const bytes = required(inspected.buffers.get(required(binding.resourceId))).bytes;
-            const offset = (binding.bufferOffset ?? 0) + (binding.dynamicOffset ?? 0);
-            return new Uint32Array(
-              bytes.buffer.slice(bytes.byteOffset + offset, bytes.byteOffset + bytes.byteLength),
-            );
-          };
-          const output = read(palette);
-          const [candidateBase, descriptorBase, directCandidate] = read(address);
-          const row = (index: number) => output.subarray(index * 4, index * 4 + 4);
-          const hashSlot = required(row(required(candidateBase) + required(directCandidate))[0]);
-          const [, count, base, flags] = row(required(descriptorBase) + hashSlot);
-          expect(count).toBe(2);
-          expect((required(flags) & 1) === 1).toBe(true);
-          const floats = new Float32Array(output.buffer, output.byteOffset, output.length);
-          for (const [index, joint] of [scene.root, scene.upper].entries()) {
-            const jointWorld = world.get(joint, GlobalTransform).unwrap().world;
-            const ibm = mat4.identity(mat4.create());
-            if (index === 1) ibm[13] = -0.5;
-            const expected = mat4.multiply(mat4.create(), jointWorld, ibm);
-            const first = (required(base) + index * 4) * 4;
-            const values = Array.from(floats.subarray(first, first + 16));
-            expect(delta(values, Array.from(expected))).toBeLessThan(1e-6);
-            matrices.push(values);
-          }
-          expect(model.unseededResources.some((r) => r.resourceId === resource)).toBe(false);
+        if (palette && objects) {
+          verifyKernelSkinPalette(work, palette, objects, inspected, model, scene, matrices);
         }
         const vbo = required(inspected.buffers.get(vertex.bufferHandleId));
         expect(vbo.bytes.byteLength).toBeGreaterThan(0);
         if (deformation !== 'skin') {
           const bytes = new DataView(vbo.bytes.buffer, vbo.bytes.byteOffset, vbo.bytes.byteLength);
-          const stride =
-            scene.mesh.vertices.length /
-            ((scene.mesh.attributes.position as Float32Array).length / 3);
           const source = scene.mesh.attributes.position as Float32Array;
+          const vertexCount = source.length / 3;
+          const stride = vbo.bytes.byteLength / 4 / vertexCount;
           const delta = required(scene.mesh.morphTargets?.[0]?.position);
-          for (let v = 0; v < source.length / 3; v++)
+          for (let v = 0; v < vertexCount; v++)
             for (let axis = 0; axis < 3; axis++)
               expect(bytes.getFloat32((v * stride + axis) * 4, true)).toBeCloseTo(
                 (source[v * 3 + axis] as number) + weight * (delta[v * 3 + axis] as number),

@@ -1,8 +1,8 @@
 import type { World } from '@forgeax/engine-ecs';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { AnimationBindingError, type AnimationError } from './errors';
 import { compileRetarget, type SkeletonRetargetOptions } from './retarget-core';
 import { solverFailure } from './skeleton-pose';
-import { AnimationBindingError, type AnimationError } from './solver-errors';
 
 export interface SkeletonRetargeter {
   retarget(weight?: number): Result<void, AnimationError>;

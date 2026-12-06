@@ -3,8 +3,11 @@ import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { publishFailedPreviewCapture, publishPreviewArtifacts } from '../browser-host.js';
-import type { PreviewHostResult } from '../preview-host.js';
+import {
+  type PreviewHostResult,
+  publishFailedPreviewCapture,
+  publishPreviewArtifacts,
+} from '../browser-host.js';
 
 function dataUri(bytes: Uint8Array, mediaType: string): string {
   return `data:${mediaType};base64,${Buffer.from(bytes).toString('base64')}`;

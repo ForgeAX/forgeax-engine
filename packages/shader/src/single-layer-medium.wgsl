@@ -32,6 +32,7 @@
 #endif
 #import forgeax_pbr::lighting_probe::{evaluateProbeDiffuse}
 #import forgeax_pbr::lighting_directional::{evalDirectionalShadowFactorAtPixel}
+#import forgeax_pbr::lighting_light_function::{evaluatePrimaryLightFunctionAtlas}
 #ifdef CLUSTER_FORWARD_AVAILABLE
 #import forgeax_standard::cluster::{get_ssao_intensity}
 #endif
@@ -739,7 +740,9 @@ fn composeColor(input: SingleLayerMediumSurfaceInput, surface: SingleLayerMedium
   );
   let normalFootprint = fwidth(orientedNormal);
   let footprintVariance = dot(normalFootprint, normalFootprint);
-  let directLight = directionalShadow * max(dot(orientedNormal, lightDirection), 0.0) * view.lightColor;
+  let sunLightFunction = evaluatePrimaryLightFunctionAtlas(input.positionWS);
+  let directSunColor = view.lightColor * sunLightFunction;
+  let directLight = directionalShadow * max(dot(orientedNormal, lightDirection), 0.0) * directSunColor;
   let light = directLight + sampleMediumDiffuse(orientedNormal, pixelPosition, probeIdentity);
   var transmissionColor = background * transmittance + inScatter * light;
 #ifdef SURFACE_MEDIUM_V2
@@ -766,7 +769,7 @@ fn composeColor(input: SingleLayerMediumSurfaceInput, surface: SingleLayerMedium
   let foam = clamp(surface.foam, 0.0, 1.0);
   var foamTint=vec3<f32>(0.9,0.95,1.0);
 #ifdef SURFACE_MEDIUM_V2
-  let foamLight=sampleMediumDiffuse(orientedNormal,pixelPosition,probeIdentity)+(0.5*max(dot(orientedNormal,lightDirection),0.0)+0.3)*view.lightColor*directionalShadow;
+  let foamLight=sampleMediumDiffuse(orientedNormal,pixelPosition,probeIdentity)+(0.5*max(dot(orientedNormal,lightDirection),0.0)+0.3)*directSunColor*directionalShadow;
   foamTint=surface.foamColor*foamLight;
 #endif
   let foamColor = mix(transmissionColor,foamTint,foam);
@@ -779,7 +782,7 @@ fn composeColor(input: SingleLayerMediumSurfaceInput, surface: SingleLayerMedium
   let f0=pow((ior-1.0)/(ior+1.0),2.0);let schlick=f0+(1.0-f0)*pow(1.0-max(dot(halfVector,viewDirection),0.0),5.0);
   let spec=distribution*schlick/(4.0*dotNV+0.1);
   let sparkle=pow(max(dot(reflect(-viewDirection,orientedNormal),lightDirection),0.0),2400.0)*surface.glintStrength;
-  let glint=min((spec+sparkle)*surface.sunSpecular,surface.sunSpecularMax)*(1.0-foam)*view.lightColor*directionalShadow;
+  let glint=min((spec+sparkle)*surface.sunSpecular,surface.sunSpecularMax)*(1.0-foam)*directSunColor*directionalShadow;
   let nl=dot(orientedNormal,lightDirection);let wrap=0.35+0.65*(0.5+0.5*nl);
   let sss=max(0.0,surface.waveHeight+1.5)*pow(max(dot(lightDirection,-viewDirection),0.0),4.0)*pow(0.5-0.5*nl,3.0);
   let nearScatter=0.25*dotNV*dotNV;let bodyDiffuse=(wrap*surface.bodyDiffuse+(sss*surface.sssStrength+nearScatter)*vec3<f32>(0.6,1.5,1.1))

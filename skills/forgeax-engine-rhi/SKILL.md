@@ -46,7 +46,7 @@ Query capability before running acceleration/world-traversal and Renderer GI
 gates. The same Node device with Ray Query withheld supplies the Global SDF
 control. Preserve platform-specific reports; Metal acceptance is not DX12
 acceptance. Local GPU admission uses the existing lease entry on Windows too;
-see [concurrent local sessions](../../scripts/ci/README.md#concurrent-local-sessions-and-the-gpu-lease).
+see [concurrent local sessions](../../scripts/ci/README.md).
 
 For stale or inverted native counters, run the native owner regression
 `packages/rhi-wgpu-native/src/__tests__/timestamps.dawn.test.ts` through the existing
@@ -73,7 +73,7 @@ RHI follows four rules (AGENTS.md RHI form rules owns the contract):
 
 Gate features through `device.caps.X`. Read `RhiCaps` for the field contract rather than duplicating it here.
 
-For Windows native source-pin changes, use the optional [artifact producer](../../scripts/ci/README.md#windows-native-ray-query-artifact-producer): addon loading and the standalone conformance executable qualify separate paths. Keep the complete terminal report, including unsupported features, upstream/performance cases and actual array readbacks; process exit 0 alone is not API qualification.
+For Windows native source-pin changes, use the optional [artifact producer](../../scripts/ci/README.md): addon loading and the standalone conformance executable qualify separate paths. Keep the complete terminal report, including unsupported features, upstream/performance cases and actual array readbacks; process exit 0 alone is not API qualification.
 For optional upstream diagnostics, use the pinned source/fixture bundle and
 `packages/rhi-wgpu-native/scripts/run-wgpu-upstream-prebuilt.mjs` under the local
 GPU lease. Retain every original test name, screenshot threshold and timeout;
@@ -92,7 +92,7 @@ DOM events prove active-queue detection only; see the
 When a Rust-owner PR changes WASM, stable/WebKit compatibility consumers use the
 existing source-qualified preparation action. A missing main-only release asset
 is not a GPU failure; verify or build the current source instead of reusing stale
-bytes. Follow [CI preparation](../../scripts/ci/README.md#pinned-webgpu-compatibility)
+bytes. Follow [CI preparation](../../scripts/ci/README.md)
 and retain each carrier's original assertions and deadlines.
 
 ## Core API quick reference
@@ -477,7 +477,7 @@ display-only. A capture face compiles one graph that includes the Feature passes
 
 ## WebGPU compatibility changes
 
-Read [the CI compatibility contract](../../scripts/ci/README.md#pinned-webgpu-compatibility)
+Read [the CI compatibility contract](../../scripts/ci/README.md)
 when changing native calls, RHI input forms, descriptors/enums, optional behavior,
 WGSL or record/replay conversions. Run `node scripts/ci/check-webgpu-compatibility.mjs`
 and record `WebGPU-Compatibility-Review: <decision>` in the PR description or

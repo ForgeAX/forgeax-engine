@@ -12,7 +12,7 @@ import { buildProjectShaderTemplateManifest } from '@forgeax/engine-vite-plugin-
 import { beforeAll, describe, expect, it, onTestFinished } from 'vitest';
 import { drawReadyFrame } from '../../../../../scripts/test/ready-render-frame.mjs';
 import { publishRuntimeAssets } from '../../../../assets-runtime/src/__tests__/fixtures/runtime-publication';
-import { constructRuntimeRendererHost } from '../../renderer-host';
+import { createKernelCompatRenderer } from '../../createKernelCompatRenderer';
 import { testAssets } from '../helpers/runtime-assets';
 
 type CookedRecord = {
@@ -150,11 +150,9 @@ describe('custom-shader cooked MaterialAsset fixture', () => {
       addEventListener() {},
       removeEventListener() {},
     };
-    const constructed = await constructRuntimeRendererHost(
-      canvas as never,
-      {},
-      { shaderManifestUrl },
-    );
+    const constructed = await createKernelCompatRenderer(canvas as never, {
+      bundler: { shaderManifestUrl },
+    });
     if (!constructed.ok) throw constructed.error;
     const { renderer, assets } = constructed.value;
     const errors: unknown[] = [];

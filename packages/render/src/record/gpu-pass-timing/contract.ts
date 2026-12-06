@@ -8,41 +8,77 @@ export interface GpuPassTimingOptions {
   readonly maxPassesPerFrame?: number | undefined;
   readonly maxFramesInFlight?: number | undefined;
   readonly retentionFrames?: number | undefined;
+  /** Measure copy passes by bracketing them with marker compute passes (default: true). */
+  readonly measureCopyPasses?: boolean | undefined;
 }
 
 export interface NormalizedGpuPassTimingOptions {
   readonly maxPassesPerFrame: number;
   readonly maxFramesInFlight: number;
   readonly retentionFrames: number;
+  readonly measureCopyPasses: boolean;
 }
 
 export const DEFAULT_GPU_PASS_TIMING_OPTIONS: NormalizedGpuPassTimingOptions = Object.freeze({
   maxPassesPerFrame: 256,
   maxFramesInFlight: 3,
   retentionFrames: 8,
+  measureCopyPasses: true,
 });
 
-const OPTION_LIMITS: readonly (readonly [keyof NormalizedGpuPassTimingOptions, number])[] = [
-  ['maxPassesPerFrame', 2048],
-  ['maxFramesInFlight', 8],
-  ['retentionFrames', 8],
-];
+function validateOptionBound(
+  field: 'maxPassesPerFrame' | 'maxFramesInFlight' | 'retentionFrames',
+  value: number,
+  max: number,
+): Result<number, GpuPassTimingError> {
+  if (!Number.isInteger(value) || value < 1 || value > max) {
+    return err({
+      code: 'invalid-timing-options',
+      expected: `${field} is an integer in [1, ${max}]`,
+      hint: `set ${field} to an integer in [1, ${max}]`,
+      detail: { field, value, min: 1, max },
+    });
+  }
+  return ok(value);
+}
 
 export function normalizeGpuPassTimingOptions(
   options: GpuPassTimingOptions = {},
 ): Result<NormalizedGpuPassTimingOptions, GpuPassTimingError> {
-  const normalized = { ...DEFAULT_GPU_PASS_TIMING_OPTIONS };
-  for (const [field, max] of OPTION_LIMITS) {
-    const value = options[field] ?? DEFAULT_GPU_PASS_TIMING_OPTIONS[field];
-    if (!Number.isInteger(value) || value < 1 || value > max) {
+  const maxPassesPerFrame = validateOptionBound(
+    'maxPassesPerFrame',
+    options.maxPassesPerFrame ?? DEFAULT_GPU_PASS_TIMING_OPTIONS.maxPassesPerFrame,
+    2048,
+  );
+  if (!maxPassesPerFrame.ok) return maxPassesPerFrame;
+  const maxFramesInFlight = validateOptionBound(
+    'maxFramesInFlight',
+    options.maxFramesInFlight ?? DEFAULT_GPU_PASS_TIMING_OPTIONS.maxFramesInFlight,
+    8,
+  );
+  if (!maxFramesInFlight.ok) return maxFramesInFlight;
+  const retentionFrames = validateOptionBound(
+    'retentionFrames',
+    options.retentionFrames ?? DEFAULT_GPU_PASS_TIMING_OPTIONS.retentionFrames,
+    8,
+  );
+  if (!retentionFrames.ok) return retentionFrames;
+  const normalized = {
+    maxPassesPerFrame: maxPassesPerFrame.value,
+    maxFramesInFlight: maxFramesInFlight.value,
+    retentionFrames: retentionFrames.value,
+    measureCopyPasses: DEFAULT_GPU_PASS_TIMING_OPTIONS.measureCopyPasses,
+  };
+  if (options.measureCopyPasses !== undefined) {
+    if (typeof options.measureCopyPasses !== 'boolean') {
       return err({
         code: 'invalid-timing-options',
-        expected: `${field} is an integer in [1, ${max}]`,
-        hint: `set ${field} to an integer in [1, ${max}]`,
-        detail: { field, value, min: 1, max },
+        expected: 'measureCopyPasses is a boolean',
+        hint: 'set measureCopyPasses to true or false',
+        detail: { field: 'measureCopyPasses' },
       });
     }
-    normalized[field] = value;
+    normalized.measureCopyPasses = options.measureCopyPasses;
   }
   return ok(Object.freeze(normalized));
 }

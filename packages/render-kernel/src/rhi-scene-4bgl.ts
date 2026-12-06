@@ -7,7 +7,9 @@
 
 import type {
   BindGroup,
+  BindGroupEntry,
   BindGroupLayout,
+  BindGroupLayoutEntry,
   Buffer,
   PipelineLayout,
   RhiDevice,
@@ -15,6 +17,11 @@ import type {
   Texture,
   TextureView,
 } from '@forgeax/engine-rhi';
+import {
+  EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES,
+  type KernelCustomMaterialBinding,
+  type KernelCustomMaterialLayoutEntry,
+} from './contract.js';
 import { VIEW_UNIFORM_SLOT_STRIDE } from './pso-key.js';
 
 export const SCENE_OBJECT_STRIDE_BYTES = 96;
@@ -54,12 +61,127 @@ export interface RhiScene4BglMaterialViews {
   readonly sampler?: Sampler | undefined;
 }
 
+export interface RhiScene4BglCustomResolvers {
+  readonly resolveTexture: (textureId: number) => TextureView | undefined;
+  readonly resolve3dTexture?: (textureId: number) => TextureView | undefined;
+  readonly resolveCubeTexture: (textureId: number) => TextureView | undefined;
+  readonly resolveArrayTexture?: (textureId: number) => TextureView | undefined;
+  readonly resolveSampler: (samplerId: number) => Sampler | undefined;
+  readonly resolveBuffer: (bufferId: number) => Buffer | undefined;
+}
+
+export interface RhiScene4BglCustomLayout {
+  readonly bgl: BindGroupLayout;
+  readonly pipelineLayout: PipelineLayout;
+}
+
+function toStageVisibility(vis: KernelCustomMaterialLayoutEntry['visibility']): number {
+  if (vis === 'vertex') return STAGE_VERTEX;
+  if (vis === 'fragment') return STAGE_FRAGMENT;
+  return STAGE_VERTEX_FRAGMENT;
+}
+
+function toRhiBglEntry(entry: KernelCustomMaterialLayoutEntry): BindGroupLayoutEntry {
+  const visibility = toStageVisibility(entry.visibility);
+  const binding = entry.binding;
+  switch (entry.kind) {
+    case 'uniform-buffer':
+      return { binding, visibility, buffer: { type: 'uniform' } };
+    case 'read-only-storage-buffer':
+      return { binding, visibility, buffer: { type: 'read-only-storage' } };
+    case 'texture-2d':
+      return { binding, visibility, texture: { sampleType: 'float' } };
+    case 'texture-3d':
+      return { binding, visibility, texture: { sampleType: 'float', viewDimension: '3d' } };
+    case 'texture-cube':
+      return { binding, visibility, texture: { sampleType: 'float', viewDimension: 'cube' } };
+    case 'texture-2d-array':
+      return { binding, visibility, texture: { sampleType: 'float', viewDimension: '2d-array' } };
+    case 'texture-depth-2d':
+      return { binding, visibility, texture: { sampleType: 'depth' } };
+    case 'texture-external':
+      return { binding, visibility, externalTexture: {} };
+    case 'sampler-filtering':
+      return { binding, visibility, sampler: { type: 'filtering' } };
+    case 'sampler-non-filtering':
+      return { binding, visibility, sampler: { type: 'non-filtering' } };
+    case 'sampler-comparison':
+      return { binding, visibility, sampler: { type: 'comparison' } };
+  }
+}
+
+function customLayoutCacheKey(entries: readonly KernelCustomMaterialLayoutEntry[]): string {
+  const parts: string[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i] as KernelCustomMaterialLayoutEntry;
+    parts.push(`${e.binding}:${e.visibility}:${e.kind}`);
+  }
+  return parts.join('|');
+}
+
 interface BglBundle {
   readonly bglView: BindGroupLayout;
   readonly bglMaterial: BindGroupLayout;
   readonly bglMeshScene: BindGroupLayout;
   readonly bglInstances: BindGroupLayout;
   readonly pipelineLayout: PipelineLayout;
+}
+
+export function supportsSceneLightFunctionAtlas(device: RhiDevice): boolean {
+  return (
+    device.caps.backendKind !== 'wgpu-webgl2' &&
+    (device.limits.maxSampledTexturesPerShaderStage ?? 0) >=
+      EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES &&
+    (device.limits.maxStorageBuffersPerShaderStage ?? 0) >= 5 &&
+    (device.limits.maxTextureArrayLayers ?? 0) >= 32
+  );
+}
+
+function lightModifierBindGroupEntries(
+  enabled: boolean,
+  arrayView: TextureView,
+  sampler: Sampler,
+  lightBuffer: Buffer,
+  modifiers?: import('./contract.js').KernelLightModifierBindings,
+): BindGroupEntry[] {
+  if (!enabled) return [];
+  return [
+    { binding: 10, resource: { kind: 'textureView', value: modifiers?.iesView ?? arrayView } },
+    { binding: 11, resource: { kind: 'textureView', value: modifiers?.cookieView ?? arrayView } },
+    {
+      binding: 12,
+      resource: {
+        kind: 'buffer',
+        value: {
+          buffer: modifiers?.infoBuffer ?? lightBuffer,
+          size: modifiers?.infoBufferByteSize ?? 64,
+        },
+      },
+    },
+    { binding: 13, resource: { kind: 'sampler', value: modifiers?.sampler ?? sampler } },
+  ];
+}
+
+function lightFunctionBindGroupEntries(
+  enabled: boolean,
+  fallbackView: TextureView,
+  fallbackBuffer: Buffer,
+  bindings?: import('./contract.js').KernelLightFunctionAtlasBindings,
+): BindGroupEntry[] {
+  if (!enabled) return [];
+  return [
+    { binding: 8, resource: { kind: 'textureView', value: bindings?.atlasView ?? fallbackView } },
+    {
+      binding: 9,
+      resource: {
+        kind: 'buffer',
+        value: {
+          buffer: bindings?.infoBuffer ?? fallbackBuffer,
+          size: bindings?.infoBufferByteSize ?? 80,
+        },
+      },
+    },
+  ];
 }
 
 function createFourBindGroupLayouts(device: RhiDevice): BglBundle | undefined {
@@ -103,6 +225,33 @@ function createFourBindGroupLayouts(device: RhiDevice): BglBundle | undefined {
         texture: { sampleType: 'float', viewDimension: 'cube' },
       },
       { binding: 6, visibility: STAGE_FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 7, visibility: STAGE_FRAGMENT, texture: { sampleType: 'float' } },
+      ...(supportsSceneLightFunctionAtlas(device)
+        ? [
+            { binding: 8, visibility: STAGE_FRAGMENT, texture: { sampleType: 'float' as const } },
+            {
+              binding: 9,
+              visibility: STAGE_FRAGMENT,
+              buffer: { type: 'read-only-storage' as const },
+            },
+            {
+              binding: 10,
+              visibility: STAGE_FRAGMENT,
+              texture: { sampleType: 'float' as const, viewDimension: '2d-array' as const },
+            },
+            {
+              binding: 11,
+              visibility: STAGE_FRAGMENT,
+              texture: { sampleType: 'float' as const, viewDimension: '2d-array' as const },
+            },
+            {
+              binding: 12,
+              visibility: STAGE_FRAGMENT,
+              buffer: { type: 'read-only-storage' as const },
+            },
+            { binding: 13, visibility: STAGE_FRAGMENT, sampler: { type: 'filtering' as const } },
+          ]
+        : []),
     ],
   });
   if (!bglSceneRes.ok) return undefined;
@@ -224,6 +373,7 @@ export class RhiScene4BglState {
 
   private readonly defaultWhiteTex: Texture;
   readonly defaultWhiteView: TextureView;
+  readonly defaultWhiteArrayView: TextureView;
   private readonly defaultNormalTex: Texture;
   readonly defaultNormalView: TextureView;
   readonly defaultSampler: Sampler;
@@ -236,7 +386,21 @@ export class RhiScene4BglState {
 
   meshSceneBindGroup: BindGroup;
   instancesBindGroup: BindGroup;
-  private shadowMeshSceneBgs = new WeakMap<TextureView, WeakMap<TextureView, BindGroup>>();
+  private lightFunctionAtlas: import('./contract.js').KernelLightFunctionAtlasBindings | undefined;
+  private lightModifiers: import('./contract.js').KernelLightModifierBindings | undefined;
+  private shadowMeshSceneBgs = new WeakMap<
+    TextureView,
+    WeakMap<TextureView, WeakMap<TextureView, BindGroup>>
+  >();
+  private readonly customMatLayouts = new Map<string, RhiScene4BglCustomLayout>();
+  private defaultStorageBuf: Buffer | undefined;
+  private defaultWhite3dTex: Texture | undefined;
+  private defaultWhite3dView: TextureView | undefined;
+  private layeredNoopShader: import('@forgeax/engine-rhi').ShaderModule | undefined;
+  private readonly layeredNoopPipelines = new Map<
+    string,
+    import('@forgeax/engine-rhi').RenderPipeline
+  >();
 
   private constructor(
     private readonly device: RhiDevice,
@@ -256,6 +420,7 @@ export class RhiScene4BglState {
     defaults: {
       readonly whiteTex: Texture;
       readonly whiteView: TextureView;
+      readonly whiteArrayView: TextureView;
       readonly normalTex: Texture;
       readonly normalView: TextureView;
       readonly sampler: Sampler;
@@ -291,6 +456,7 @@ export class RhiScene4BglState {
 
     this.defaultWhiteTex = defaults.whiteTex;
     this.defaultWhiteView = defaults.whiteView;
+    this.defaultWhiteArrayView = defaults.whiteArrayView;
     this.defaultNormalTex = defaults.normalTex;
     this.defaultNormalView = defaults.normalView;
     this.defaultSampler = defaults.sampler;
@@ -344,6 +510,14 @@ export class RhiScene4BglState {
     if (!fuRes.ok || !objRes.ok || !lgtRes.ok || !skinRes.ok || !instRes.ok) return undefined;
 
     const white = createSolid1x1Texture(device, 'kernel.4bgl.default-white', [255, 255, 255, 255]);
+    const whiteArrayViewRes =
+      white === undefined
+        ? undefined
+        : device.createTextureView(white.texture, {
+            dimension: '2d-array',
+            baseArrayLayer: 0,
+            arrayLayerCount: 1,
+          });
     const normal = createSolid1x1Texture(
       device,
       'kernel.4bgl.default-normal',
@@ -380,6 +554,8 @@ export class RhiScene4BglState {
     });
     if (
       white === undefined ||
+      whiteArrayViewRes === undefined ||
+      !whiteArrayViewRes.ok ||
       normal === undefined ||
       shadow === undefined ||
       envCube === undefined ||
@@ -414,6 +590,18 @@ export class RhiScene4BglState {
         { binding: 4, resource: { kind: 'buffer', value: { buffer: skinRes.value } } },
         { binding: 5, resource: { kind: 'textureView', value: envCube.view } },
         { binding: 6, resource: { kind: 'sampler', value: envSmpRes.value } },
+        { binding: 7, resource: { kind: 'textureView', value: white.view } },
+        ...lightFunctionBindGroupEntries(
+          supportsSceneLightFunctionAtlas(device),
+          white.view,
+          lgtRes.value,
+        ),
+        ...lightModifierBindGroupEntries(
+          supportsSceneLightFunctionAtlas(device),
+          whiteArrayViewRes.value,
+          envSmpRes.value,
+          lgtRes.value,
+        ),
       ],
     });
     const instBg = device.createBindGroup({
@@ -441,6 +629,7 @@ export class RhiScene4BglState {
       {
         whiteTex: white.texture,
         whiteView: white.view,
+        whiteArrayView: whiteArrayViewRes.value,
         normalTex: normal.texture,
         normalView: normal.view,
         sampler: smpRes.value,
@@ -638,15 +827,295 @@ export class RhiScene4BglState {
     return res.ok ? res.value : undefined;
   }
 
+  private getOrCreateDefaultStorageBuffer(): Buffer | undefined {
+    if (this.defaultStorageBuf !== undefined) return this.defaultStorageBuf;
+    const res = this.device.createBuffer({
+      label: 'kernel.4bgl.default-storage',
+      size: 64,
+      usage: BUF_STORAGE | BUF_UNIFORM | BUF_COPY_DST,
+    });
+    if (!res.ok) return undefined;
+    this.defaultStorageBuf = res.value;
+    return res.value;
+  }
+
+  private getOrCreateDefaultWhite3dView(): TextureView {
+    if (this.defaultWhite3dView !== undefined) return this.defaultWhite3dView;
+    const texRes = this.device.createTexture({
+      label: 'kernel.4bgl.default-white-3d',
+      size: { width: 1, height: 1, depthOrArrayLayers: 1 },
+      dimension: '3d',
+      format: 'rgba8unorm',
+      usage: TEX_BINDING | TEX_COPY_DST,
+    });
+    if (texRes.ok) {
+      this.device.queue.writeTexture(
+        { texture: texRes.value },
+        new Uint8Array([255, 255, 255, 255]),
+        { bytesPerRow: 4, rowsPerImage: 1 },
+        { width: 1, height: 1, depthOrArrayLayers: 1 },
+      );
+      const viewRes = this.device.createTextureView(texRes.value, { dimension: '3d' });
+      if (viewRes.ok) {
+        this.defaultWhite3dTex = texRes.value;
+        this.defaultWhite3dView = viewRes.value;
+        return viewRes.value;
+      }
+      this.device.destroyTexture(texRes.value);
+    }
+    return this.defaultWhiteView;
+  }
+
+  getOrCreateLayeredNoopPipeline(
+    colorFormat: GPUTextureFormat,
+    depthFormat: GPUTextureFormat | undefined,
+    compileShader: (
+      label: string,
+      code: string,
+    ) => import('@forgeax/engine-rhi').ShaderModule | undefined,
+  ): import('@forgeax/engine-rhi').RenderPipeline | undefined {
+    const key = `${colorFormat}@${depthFormat ?? 'none'}`;
+    const cached = this.layeredNoopPipelines.get(key);
+    if (cached !== undefined) return cached;
+    const shader =
+      this.layeredNoopShader ??
+      compileShader(
+        'kernel.layered-clear-noop',
+        `@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+      );
+    if (shader === undefined) return undefined;
+    this.layeredNoopShader = shader;
+    const plRes = this.device.createPipelineLayout({
+      label: 'kernel.layered-clear-noop-pl',
+      bindGroupLayouts: [],
+    });
+    if (!plRes.ok) return undefined;
+    const psoRes = this.device.createRenderPipeline({
+      label: `kernel.layered-clear-noop.${key}`,
+      layout: plRes.value,
+      vertex: { module: shader, entryPoint: 'vs_main', buffers: [] },
+      fragment: {
+        module: shader,
+        entryPoint: 'fs_main',
+        targets: [{ format: colorFormat }],
+      },
+      ...(depthFormat === undefined
+        ? {}
+        : {
+            depthStencil: {
+              format: depthFormat,
+              depthWriteEnabled: false,
+              depthCompare: 'always',
+            },
+          }),
+    });
+    if (!psoRes.ok) return undefined;
+    this.layeredNoopPipelines.set(key, psoRes.value);
+    return psoRes.value;
+  }
+
+  getOrCreateCustomMaterialLayout(
+    entries: readonly KernelCustomMaterialLayoutEntry[],
+  ): RhiScene4BglCustomLayout | undefined {
+    const key = customLayoutCacheKey(entries);
+    const cached = this.customMatLayouts.get(key);
+    if (cached !== undefined) return cached;
+    const bglEntries: BindGroupLayoutEntry[] = [
+      { binding: 0, visibility: STAGE_VERTEX_FRAGMENT, buffer: { type: 'uniform' } },
+    ];
+    for (let i = 0; i < entries.length; i++) {
+      bglEntries.push(toRhiBglEntry(entries[i] as KernelCustomMaterialLayoutEntry));
+    }
+    const bglRes = this.device.createBindGroupLayout({
+      label: `kernel.4bgl.custom-mat.${this.customMatLayouts.size}`,
+      entries: bglEntries,
+    });
+    if (!bglRes.ok) return undefined;
+    const plRes = this.device.createPipelineLayout({
+      label: `kernel.4bgl.custom-pl.${this.customMatLayouts.size}`,
+      bindGroupLayouts: [this.bglView, bglRes.value, this.bglMeshScene, this.bglInstances],
+    });
+    if (!plRes.ok) return undefined;
+    const bundle: RhiScene4BglCustomLayout = { bgl: bglRes.value, pipelineLayout: plRes.value };
+    this.customMatLayouts.set(key, bundle);
+    return bundle;
+  }
+
+  private resolveCustomBufferEntry(
+    bindingSlot: number,
+    binding: KernelCustomMaterialBinding | undefined,
+    resolvers: RhiScene4BglCustomResolvers,
+  ): BindGroupEntry | undefined {
+    const b = binding?.kind === 'buffer' ? binding : undefined;
+    const buf =
+      (b?.bufferId !== undefined ? resolvers.resolveBuffer(b.bufferId) : undefined) ??
+      this.getOrCreateDefaultStorageBuffer();
+    if (buf === undefined) return undefined;
+    const offset = b?.offset ?? 0;
+    const size = b?.size;
+    return {
+      binding: bindingSlot,
+      resource: {
+        kind: 'buffer',
+        value: size !== undefined ? { buffer: buf, offset, size } : { buffer: buf, offset },
+      },
+    };
+  }
+
+  private resolveCustomSamplerEntry(
+    entry: KernelCustomMaterialLayoutEntry,
+    binding: KernelCustomMaterialBinding | undefined,
+    resolvers: RhiScene4BglCustomResolvers,
+  ): BindGroupEntry {
+    const smpId = binding?.kind === 'sampler' ? binding.samplerId : undefined;
+    const bound = smpId !== undefined ? resolvers.resolveSampler(smpId) : undefined;
+    const fallback = entry.kind === 'sampler-comparison' ? this.shadowSampler : this.defaultSampler;
+    return { binding: entry.binding, resource: { kind: 'sampler', value: bound ?? fallback } };
+  }
+
+  private resolveCustomTextureEntry(
+    entry: KernelCustomMaterialLayoutEntry,
+    binding: KernelCustomMaterialBinding | undefined,
+    resolvers: RhiScene4BglCustomResolvers,
+  ): BindGroupEntry {
+    const tb = binding?.kind === 'texture' ? binding : undefined;
+    const is3d = entry.kind === 'texture-3d';
+    const isCube = entry.kind === 'texture-cube' || tb?.cubeView === true;
+    const isArray = entry.kind === 'texture-2d-array';
+    const bound =
+      tb?.textureId === undefined
+        ? undefined
+        : is3d
+          ? resolvers.resolve3dTexture?.(tb.textureId)
+          : isCube
+            ? resolvers.resolveCubeTexture(tb.textureId)
+            : isArray
+              ? resolvers.resolveArrayTexture?.(tb.textureId)
+              : resolvers.resolveTexture(tb.textureId);
+    const fallback = is3d
+      ? this.getOrCreateDefaultWhite3dView()
+      : isCube
+        ? this.defaultEnvCubeView
+        : isArray
+          ? this.defaultWhiteArrayView
+          : entry.kind === 'texture-depth-2d'
+            ? this.defaultShadowView
+            : this.defaultWhiteView;
+    return { binding: entry.binding, resource: { kind: 'textureView', value: bound ?? fallback } };
+  }
+
+  private resolveCustomExternalTextureEntry(
+    bindingSlot: number,
+    binding: KernelCustomMaterialBinding | undefined,
+  ): BindGroupEntry {
+    const resolved = binding?.kind === 'external-texture' ? binding.resolve?.() : undefined;
+    if (resolved !== undefined) {
+      return { binding: bindingSlot, resource: resolved };
+    }
+    return {
+      binding: bindingSlot,
+      resource: { kind: 'textureView', value: this.defaultWhiteView },
+    };
+  }
+
+  private resolveCustomEntry(
+    entry: KernelCustomMaterialLayoutEntry,
+    binding: KernelCustomMaterialBinding | undefined,
+    resolvers: RhiScene4BglCustomResolvers,
+  ): BindGroupEntry | undefined {
+    if (entry.kind === 'uniform-buffer' || entry.kind === 'read-only-storage-buffer') {
+      return this.resolveCustomBufferEntry(entry.binding, binding, resolvers);
+    }
+    if (entry.kind === 'texture-external') {
+      return this.resolveCustomExternalTextureEntry(entry.binding, binding);
+    }
+    if (
+      entry.kind === 'sampler-filtering' ||
+      entry.kind === 'sampler-non-filtering' ||
+      entry.kind === 'sampler-comparison'
+    ) {
+      return this.resolveCustomSamplerEntry(entry, binding, resolvers);
+    }
+    return this.resolveCustomTextureEntry(entry, binding, resolvers);
+  }
+
+  createCustomMaterialBindGroup(
+    layoutEntries: readonly KernelCustomMaterialLayoutEntry[],
+    uniformBuffer: Buffer,
+    bindings: readonly KernelCustomMaterialBinding[] | undefined,
+    resolvers: RhiScene4BglCustomResolvers,
+  ): BindGroup | undefined {
+    const customLayout = this.getOrCreateCustomMaterialLayout(layoutEntries);
+    if (customLayout === undefined) return undefined;
+    const bySlot = new Map<number, KernelCustomMaterialBinding>();
+    if (bindings !== undefined) {
+      for (let i = 0; i < bindings.length; i++) {
+        const b = bindings[i] as KernelCustomMaterialBinding;
+        bySlot.set(b.binding, b);
+      }
+    }
+    const bgEntries: BindGroupEntry[] = [
+      { binding: 0, resource: { kind: 'buffer', value: { buffer: uniformBuffer } } },
+    ];
+    for (let i = 0; i < layoutEntries.length; i++) {
+      const entry = layoutEntries[i] as KernelCustomMaterialLayoutEntry;
+      const resolved = this.resolveCustomEntry(entry, bySlot.get(entry.binding), resolvers);
+      if (resolved === undefined) return undefined;
+      bgEntries.push(resolved);
+    }
+    const res = this.device.createBindGroup({
+      label: 'kernel.4bgl.custom-material-bg',
+      layout: customLayout.bgl,
+      entries: bgEntries,
+    });
+    return res.ok ? res.value : undefined;
+  }
+
+  setLightFunctionAtlas(
+    bindings: import('./contract.js').KernelLightFunctionAtlasBindings | undefined,
+  ): void {
+    const previous = this.lightFunctionAtlas;
+    if (
+      previous?.atlasView === bindings?.atlasView &&
+      previous?.infoBuffer === bindings?.infoBuffer &&
+      previous?.infoBufferByteSize === bindings?.infoBufferByteSize
+    )
+      return;
+    this.lightFunctionAtlas = bindings;
+    this.rebuildDefaultMeshSceneBg();
+  }
+
+  setLightModifiers(
+    modifiers: import('./contract.js').KernelLightModifierBindings | undefined,
+  ): void {
+    const previous = this.lightModifiers;
+    if (
+      previous?.iesView === modifiers?.iesView &&
+      previous?.cookieView === modifiers?.cookieView &&
+      previous?.sampler === modifiers?.sampler &&
+      previous?.infoBuffer === modifiers?.infoBuffer &&
+      previous?.infoBufferByteSize === modifiers?.infoBufferByteSize
+    )
+      return;
+    this.lightModifiers = modifiers;
+    this.rebuildDefaultMeshSceneBg();
+  }
+
   createMeshSceneBindGroup(
     shadowView?: TextureView,
     envCubeView?: TextureView,
+    backdropView?: TextureView,
   ): BindGroup | undefined {
-    if (shadowView === undefined && envCubeView === undefined) return this.meshSceneBindGroup;
+    if (shadowView === undefined && envCubeView === undefined && backdropView === undefined) {
+      return this.meshSceneBindGroup;
+    }
     const sh = shadowView ?? this.defaultShadowView;
     const env = envCubeView ?? this.defaultEnvCubeView;
+    const bg = backdropView ?? this.defaultWhiteView;
     let byEnv = this.shadowMeshSceneBgs.get(sh);
-    const cached = byEnv?.get(env);
+    let byBg = byEnv?.get(env);
+    const cached = byBg?.get(bg);
     if (cached !== undefined) return cached;
     const res = this.device.createBindGroup({
       label: 'kernel.4bgl.mesh-scene-shadow-bg',
@@ -659,6 +1128,20 @@ export class RhiScene4BglState {
         { binding: 4, resource: { kind: 'buffer', value: { buffer: this.skinJointsBuf } } },
         { binding: 5, resource: { kind: 'textureView', value: env } },
         { binding: 6, resource: { kind: 'sampler', value: this.envCubeSampler } },
+        { binding: 7, resource: { kind: 'textureView', value: bg } },
+        ...lightFunctionBindGroupEntries(
+          supportsSceneLightFunctionAtlas(this.device),
+          this.defaultWhiteView,
+          this.sceneLightsBuf,
+          this.lightFunctionAtlas,
+        ),
+        ...lightModifierBindGroupEntries(
+          supportsSceneLightFunctionAtlas(this.device),
+          this.defaultWhiteArrayView,
+          this.envCubeSampler,
+          this.sceneLightsBuf,
+          this.lightModifiers,
+        ),
       ],
     });
     if (!res.ok) return undefined;
@@ -666,7 +1149,11 @@ export class RhiScene4BglState {
       byEnv = new WeakMap();
       this.shadowMeshSceneBgs.set(sh, byEnv);
     }
-    byEnv.set(env, res.value);
+    if (byBg === undefined) {
+      byBg = new WeakMap();
+      byEnv.set(env, byBg);
+    }
+    byBg.set(bg, res.value);
     return res.value;
   }
 
@@ -683,6 +1170,20 @@ export class RhiScene4BglState {
         { binding: 4, resource: { kind: 'buffer', value: { buffer: this.skinJointsBuf } } },
         { binding: 5, resource: { kind: 'textureView', value: this.defaultEnvCubeView } },
         { binding: 6, resource: { kind: 'sampler', value: this.envCubeSampler } },
+        { binding: 7, resource: { kind: 'textureView', value: this.defaultWhiteView } },
+        ...lightFunctionBindGroupEntries(
+          supportsSceneLightFunctionAtlas(this.device),
+          this.defaultWhiteView,
+          this.sceneLightsBuf,
+          this.lightFunctionAtlas,
+        ),
+        ...lightModifierBindGroupEntries(
+          supportsSceneLightFunctionAtlas(this.device),
+          this.defaultWhiteArrayView,
+          this.envCubeSampler,
+          this.sceneLightsBuf,
+          this.lightModifiers,
+        ),
       ],
     });
     if (res.ok) this.meshSceneBindGroup = res.value;
@@ -690,6 +1191,18 @@ export class RhiScene4BglState {
 
   dispose(): void {
     this.shadowMeshSceneBgs = new WeakMap();
+    this.customMatLayouts.clear();
+    this.layeredNoopPipelines.clear();
+    this.layeredNoopShader = undefined;
+    if (this.defaultWhite3dTex !== undefined) {
+      this.device.destroyTexture(this.defaultWhite3dTex);
+      this.defaultWhite3dTex = undefined;
+      this.defaultWhite3dView = undefined;
+    }
+    if (this.defaultStorageBuf !== undefined) {
+      this.device.destroyBuffer(this.defaultStorageBuf);
+      this.defaultStorageBuf = undefined;
+    }
     this.device.destroyBuffer(this.frameUniformBuf);
     this.device.destroyBuffer(this.sceneObjectsBuf);
     this.device.destroyBuffer(this.sceneLightsBuf);

@@ -1,68 +1,69 @@
-import { RenderGraphBuilder } from '@forgeax/engine/render-graph';
-import type { RhiCommandEncoder } from '@forgeax/engine/rhi';
-import { rhi } from '@forgeax/engine/rhi-null';
+import { KernelRenderGraphBuilder } from '@forgeax/engine/render-kernel';
 import { defineFeature } from '../../lab/feature';
 
-type Frame = { readonly encoder: RhiCommandEncoder };
+type EmptyFrame = Record<string, never>;
 
 export default defineFeature({
   title: 'RenderGraph dependencies and barriers',
   catalog: 'RenderGraph dependencies and barriers',
   kind: 'headless',
   summary:
-    'Pass order and barriers are derived only from declared access: read-after-write, write-after-read and write-after-write edges appear in inspect() without a caller-owned ledger.',
+    'Pass dependencies and derived GPU texture usages are computed directly from declared resource accesses: RAW, WAR, and WAW edges appear in inspect() without a caller-owned ledger.',
   expect:
-    "All checks pass: consume-x depends on seed-x (RAW), rewrite-x depends on seed-x and consume-x (WAR + WAW), and reading a never-written graph buffer fails compile with 'uninitialized-read'.",
+    "All checks pass: consume-x depends on seed-x (RAW), rewrite-x depends on seed-x and consume-x (WAR + WAW), and reading a never-written transient texture fails compile with 'kernel-pass-resource-conflict'.",
   async run(checks) {
-    const adapter = await rhi.requestAdapter();
-    if (!adapter.ok) return void checks.ok('requestAdapter ok', false, adapter.error.code);
-    const device = await adapter.value.requestDevice();
-    if (!device.ok) return void checks.ok('requestDevice ok', false, device.error.code);
+    const graph = new KernelRenderGraphBuilder<EmptyFrame>();
+    const x = graph.createTexture('x', { format: 'rgba8unorm', width: 4, height: 4 });
+    const y = graph.createTexture('y', { format: 'rgba8unorm', width: 4, height: 4 });
+    if (!x.ok || !y.ok) return void checks.ok('textures declared', false);
 
-    const graph = new RenderGraphBuilder<Frame>();
-    const x = graph.createBuffer('x', { size: 16 });
-    const y = graph.createBuffer('y', { size: 16 });
-    if (!x.ok || !y.ok) return void checks.ok('buffers declared', false);
-    graph.addCopyPass('seed-x', {
-      accesses: [{ resource: x.value, usage: 'copy-dst' }],
+    graph.addRasterPass('seed-x', {
+      colorAttachments: [{ target: x.value, loadOp: 'clear', storeOp: 'store' }],
       encode: () => undefined,
     });
-    graph.addCopyPass('consume-x', {
-      accesses: [
-        { resource: x.value, usage: 'copy-src' },
-        { resource: y.value, usage: 'copy-dst' },
-      ],
-      encode: () => undefined,
+    graph.addCopyTexturePass('consume-x', {
+      source: x.value,
+      destination: y.value,
     });
-    graph.addCopyPass('rewrite-x', {
-      accesses: [
-        { resource: y.value, usage: 'copy-src' },
-        { resource: x.value, usage: 'copy-dst' },
-      ],
-      encode: () => undefined,
+    graph.addCopyTexturePass('rewrite-x', {
+      source: y.value,
+      destination: x.value,
     });
-    const compiled = graph.compile({ device: device.value, surfaceSize: { width: 1, height: 1 } });
+
+    const compiled = graph.compile({ surfaceSize: { width: 4, height: 4 } });
     if (!compiled.ok) return void checks.ok('compile ok', false, compiled.error.code);
-    const deps = Object.fromEntries(
-      compiled.value.inspect().passes.map((pass) => [pass.name, pass.dependencies]),
-    );
-    checks.equal('seed-x has no dependency', deps['seed-x'], []);
-    checks.equal('RAW: consume-x after seed-x', deps['consume-x'], ['seed-x']);
-    checks.equal('WAR + WAW: rewrite-x after seed-x and consume-x', deps['rewrite-x'], [
-      'seed-x',
-      'consume-x',
-    ]);
-    await compiled.value.retire();
+    const deps = compiled.value.inspect().dependencies;
+    const hasEdge = (kind: 'RAW' | 'WAR' | 'WAW', resource: string, from: string, to: string) =>
+      deps.some(
+        (d) => d.kind === kind && d.resource === resource && d.fromPass === from && d.toPass === to,
+      );
 
-    const broken = new RenderGraphBuilder<Frame>();
-    const never = broken.createBuffer('never-written', { size: 16 });
-    if (!never.ok) return void checks.ok('buffer declared', false);
-    broken.addCopyPass('read-only', {
-      accesses: [{ resource: never.value, usage: 'copy-src' }],
-      encode: () => undefined,
+    checks.ok(
+      'seed-x has no incoming dependency',
+      !deps.some((d) => d.toPass === 'seed-x'),
+      JSON.stringify(deps),
+    );
+    checks.ok('RAW: consume-x after seed-x on x', hasEdge('RAW', 'x', 'seed-x', 'consume-x'));
+    checks.ok('RAW: rewrite-x after consume-x on y', hasEdge('RAW', 'y', 'consume-x', 'rewrite-x'));
+    checks.ok('WAW: rewrite-x after seed-x on x', hasEdge('WAW', 'x', 'seed-x', 'rewrite-x'));
+    checks.ok('WAR: rewrite-x after consume-x on x', hasEdge('WAR', 'x', 'consume-x', 'rewrite-x'));
+
+    const broken = new KernelRenderGraphBuilder<EmptyFrame>();
+    const never = broken.createTexture('never-written', {
+      format: 'rgba8unorm',
+      width: 4,
+      height: 4,
     });
-    const refused = broken.compile({ device: device.value, surfaceSize: { width: 1, height: 1 } });
+    const sink = broken.createTexture('sink', { format: 'rgba8unorm', width: 4, height: 4 });
+    if (!never.ok || !sink.ok) return void checks.ok('textures declared', false);
+    broken.addCopyTexturePass('read-only', {
+      source: never.value,
+      destination: sink.value,
+    });
+    const refused = broken.compile({ surfaceSize: { width: 4, height: 4 } });
     checks.ok('uninitialized read refused at compile', !refused.ok);
-    if (!refused.ok) checks.equal('refusal code', refused.error.code, 'uninitialized-read');
+    if (!refused.ok) {
+      checks.equal('refusal code', refused.error.code, 'kernel-pass-resource-conflict');
+    }
   },
 });

@@ -6,6 +6,18 @@
 
 use std::sync::Once;
 
+pub mod draco;
+pub mod meshopt;
+#[cfg(feature = "video")]
+pub mod video;
+pub mod zstd_ktx2;
+
+pub use draco::{
+    decode_draco_geometry, NativeDecodedDraco, NativeDracoAttribute, NativeDracoIndexMeta,
+};
+pub use meshopt::decode_meshopt_buffer;
+pub use zstd_ktx2::{decompress_zstd, unpack_native_ktx2};
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct ForgeaxKtx2MipInfo {
@@ -198,5 +210,95 @@ mod tests {
     fn rejects_unknown_target_format() {
         let err = transcode_ktx2(b"abc", "bogus-format").unwrap_err();
         assert!(err.contains("unsupported-ktx2-target-format"));
+    }
+
+    #[test]
+    fn zstd_and_native_ktx2_unpack_roundtrip() {
+        // Minimal valid uncompressed BC7 sRGB 4x4 KTX2 (16 bytes payload)
+        let mut buf = vec![0u8; 80 + 24 + 16];
+        buf[..12].copy_from_slice(&[
+            0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a,
+        ]);
+        buf[12..16].copy_from_slice(&146u32.to_le_bytes()); // VK_FORMAT_BC7_SRGB_BLOCK
+        buf[16..20].copy_from_slice(&1u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&4u32.to_le_bytes());
+        buf[24..28].copy_from_slice(&4u32.to_le_bytes());
+        buf[36..40].copy_from_slice(&1u32.to_le_bytes());
+        buf[40..44].copy_from_slice(&1u32.to_le_bytes());
+        buf[80..88].copy_from_slice(&104u64.to_le_bytes());
+        buf[88..96].copy_from_slice(&16u64.to_le_bytes());
+        buf[96..104].copy_from_slice(&16u64.to_le_bytes());
+        buf[104..120].fill(0x5a);
+
+        let unpacked = unpack_native_ktx2(&buf).unwrap();
+        assert_eq!(unpacked.format, "bc7-rgba-unorm-srgb");
+        assert_eq!(unpacked.width, 4);
+        assert_eq!(unpacked.height, 4);
+        assert!(unpacked.is_srgb);
+        assert_eq!(unpacked.levels.len(), 1);
+        assert_eq!(unpacked.data, vec![0x5a; 16]);
+
+        // Valid Zstd frame encoding "hello forgeax" (created via standard Zstd frame)
+        let zstd_hello: [u8; 22] = [
+            0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x0d, 0x69, 0x00, 0x00, 0x68, 0x65, 0x6c, 0x6c, 0x6f,
+            0x20, 0x66, 0x6f, 0x72, 0x67, 0x65, 0x61, 0x78,
+        ];
+        let dec = decompress_zstd(&zstd_hello).unwrap();
+        assert_eq!(dec, b"hello forgeax");
+    }
+
+    #[test]
+    fn frames_native_ktx2_with_payload_relative_mips_and_can_retry_after_decode_error() {
+        // Both frames decode to sixteen 0x5a bytes. Only the first advertises its output length.
+        let known = [
+            0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x10, 0x45, 0, 0, 0x10, 0x5a, 0x5a, 1, 0, 0x32, 0xc0, 2,
+        ];
+        let unknown = [
+            0x28, 0xb5, 0x2f, 0xfd, 0, 0x58, 0x45, 0, 0, 0x10, 0x5a, 0x5a, 1, 0, 0x32, 0xc0, 2,
+        ];
+        let mut buf = vec![0u8; 80 + 2 * 24];
+        buf[..12].copy_from_slice(b"\xabKTX 20\xbb\r\n\x1a\n");
+        for (offset, value) in [
+            (12, 146u32),
+            (16, 1),
+            (20, 4),
+            (24, 4),
+            (36, 1),
+            (40, 2),
+            (44, 2),
+        ] {
+            buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (level, frame) in [known, unknown].into_iter().enumerate() {
+            let entry = 80 + level * 24;
+            let offset = buf.len() as u64;
+            buf[entry..entry + 8].copy_from_slice(&offset.to_le_bytes());
+            buf[entry + 8..entry + 16].copy_from_slice(&(frame.len() as u64).to_le_bytes());
+            buf[entry + 16..entry + 24].copy_from_slice(&16u64.to_le_bytes());
+            buf.extend_from_slice(&frame);
+        }
+        let frame = |input: &[u8]| {
+            zstd_ktx2::unpack_native_ktx2_with_prefix(input, |metadata| {
+                assert_eq!(metadata.levels[0].byte_offset, 0);
+                assert_eq!(metadata.levels[1].byte_offset, 16);
+                assert!(metadata.data.is_empty());
+                Ok(b"prefix".to_vec())
+            })
+        };
+        let mut bad = buf.clone();
+        bad[88..96].copy_from_slice(&((known.len() - 1) as u64).to_le_bytes());
+        assert!(frame(&bad).unwrap_err().contains("zstd-decompress-failed"));
+        let actual = frame(&buf).unwrap();
+        assert_eq!(&actual[..6], b"prefix");
+        assert_eq!(&actual[6..], &[0x5a; 32]);
+        assert_eq!(unpack_native_ktx2(&buf).unwrap().data, &actual[6..]);
+    }
+
+    #[test]
+    fn meshopt_and_draco_reject_invalid_inputs_cleanly() {
+        let m_err = decode_meshopt_buffer(4, 12, b"bad", "ATTRIBUTES", "NONE").unwrap_err();
+        assert!(m_err.contains("meshopt-decode-failed"));
+        let d_err = decode_draco_geometry(b"not-draco", "{}").unwrap_err();
+        assert!(d_err.contains("draco-decode-failed"));
     }
 }

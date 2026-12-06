@@ -219,7 +219,7 @@ export function worldSetSceneAssetResolver(world: World, resolver: SceneAssetRes
 }
 
 /** @internal */
-export function worldGetSceneAssetResolver(world: World): SceneAssetResolver | null {
+function worldGetSceneAssetResolver(world: World): SceneAssetResolver | null {
   return sceneWorldState(world).resolver as SceneAssetResolver | null;
 }
 
@@ -228,19 +228,6 @@ export function worldGetSceneAssetResolver(world: World): SceneAssetResolver | n
  * `mounts[]`) into live entities. Returns the synthetic root Entity that
  * carries the `SceneInstance` ECS component (charter P4: instance ==
  * entity-with-SceneInstance).
- *
- * Recursion path is closed inside `_instantiateSceneRec(handle, parent,
- * stack)` (D-3); cycle detection is fail-fast `pack-cyclic-reference +
- * detail.kind:'mount-asset'` (D-1 mirror, plan-strategy §D-3). The
- * caller-supplied `parent` flows to the synthetic root's `ChildOf` so the
- * full sub-tree attaches under the AI user's host entity.
- *
- * @example
- *   const r = worldInstantiateScene(world, handle);
- *   if (!r.ok) return r;
- *   const { root } = r.value;
- *   const inst = world.get(root, SceneInstance).value;
- *   const member = inst.mapping[0]; // first member entity
  */
 export function worldInstantiateScene(
   world: World,
@@ -248,13 +235,16 @@ export function worldInstantiateScene(
   parent?: EntityHandle,
   sceneSourceKey?: string,
 ): Result<SceneInstantiateOk, EcsError> {
-  const r = worldInstantiateSceneRec(
-    world,
-    handle,
-    parent,
-    new Set<number>(),
-    undefined,
-    sceneSourceKey,
+  const r = drainSteps(
+    worldInstantiateSceneSteps(
+      world,
+      handle,
+      synchronousSceneContext(world),
+      parent,
+      new Set<number>(),
+      undefined,
+      sceneSourceKey,
+    ),
   );
   if (!r.ok) return r;
   return ok({ root: r.value });
@@ -262,20 +252,6 @@ export function worldInstantiateScene(
 
 /**
  * Materialise a SceneAsset FLAT — the "edit the scene itself" primitive.
- * Unlike `instantiateScene`, this mints NO synthetic SceneInstance root and
- * forces NO `ChildOf` onto top-level members: the scene's own entities become
- * plain top-level world entities whose hierarchy is exactly their authored
- * `ChildOf` (an entity with no `ChildOf` is a root). Use this to OPEN a scene
- * for editing; use `instantiateScene` (anchor) at runtime / for nested
- * prefabs where an instance boundary + override isolation is wanted.
- *
- * Nested prefabs referenced via `mounts[]` STILL materialise as their own
- * SceneInstance anchors (charter P4 preserved) — only THIS top scene is flat.
- *
- * @example
- *   const r = worldInstantiateSceneFlat(world, handle);
- *   if (!r.ok) return r;
- *   const { roots } = r.value; // roots = top-level handles
  */
 export function worldInstantiateSceneFlat(
   world: World,
@@ -291,31 +267,6 @@ export function worldInstantiateSceneFlat(
   } finally {
     stack.delete(handleKey);
   }
-}
-/**
- * @internal Recursive helper carrying the cycle-detection stack. Sugar /
- * other public callers must not see this mechanic — use `instantiateScene`
- * (D-3 / charter P1).
- */
-export function worldInstantiateSceneRec(
-  world: World,
-  handle: AssetHandle<'scene'>,
-  parent: EntityHandle | undefined,
-  stack: Set<number>,
-  instanceKey?: string,
-  sceneSourceKey?: string,
-): Result<EntityHandle, EcsError> {
-  return drainSteps(
-    worldInstantiateSceneSteps(
-      world,
-      handle,
-      synchronousSceneContext(world),
-      parent,
-      stack,
-      instanceKey,
-      sceneSourceKey,
-    ),
-  );
 }
 
 /** Resume only at an exclusive legal World boundary, after the owner guard. */
@@ -396,25 +347,6 @@ export function worldResolveSceneAsset(
   }
   const result = owner.read(handle);
   return result.ok ? ok(result.value) : err(result.error as EcsError);
-}
-/** Spawn owned members and nested anchors, leaving outer-root attachment to the finisher. */
-export function worldSpawnSceneMembers(
-  world: World,
-  handle: AssetHandle<'scene'>,
-  asset: CompiledSceneAsset,
-  stack: Set<number>,
-  mountKeys?: ReadonlyMap<number, string>,
-): Result<SceneMembersSpawn, EcsError> {
-  return drainSteps(
-    worldSpawnSceneMembersSteps(
-      world,
-      handle,
-      asset,
-      stack,
-      synchronousSceneContext(world),
-      mountKeys,
-    ),
-  );
 }
 
 interface SceneMemberWork extends SceneMembersSpawn {
@@ -747,36 +679,6 @@ function* rebindSceneMembersSteps(
   return ok(undefined);
 }
 
-/**
- * @internal Spawn one SceneAsset's entities + apply mounts recursively, then
- * wrap them in a synthetic SceneInstance root (the anchor). This is the
- * runtime / Play / nested-mount finisher (charter P4: instance ==
- * entity-with-SceneInstance). Caller (`_instantiateSceneRec`) owns cycle
- * bookkeeping.
- */
-export function worldInstantiateSceneAsset(
-  world: World,
-  handle: AssetHandle<'scene'>,
-  asset: SceneAsset,
-  parent: EntityHandle | undefined,
-  stack: Set<number>,
-  instanceKey?: string,
-  sceneSourceKey?: string,
-): Result<EntityHandle, EcsError> {
-  return drainSteps(
-    worldInstantiateSceneAssetSteps(
-      world,
-      handle,
-      asset,
-      parent,
-      stack,
-      synchronousSceneContext(world),
-      instanceKey,
-      sceneSourceKey,
-    ),
-  );
-}
-
 function* worldInstantiateSceneAssetSteps(
   world: World,
   handle: AssetHandle<'scene'>,
@@ -981,15 +883,16 @@ function* attachSceneRootsSteps(
  * always anchored). Returns the top-level handles (own rootless entities +
  * top-level mount carriers).
  */
-export function worldInstantiateSceneAssetFlat(
+function worldInstantiateSceneAssetFlat(
   world: World,
   handle: AssetHandle<'scene'>,
   asset: SceneAsset,
   stack: Set<number>,
 ): Result<{ roots: EntityHandle[]; mountEntities: EntityHandle[] }, EcsError> {
+  const context = synchronousSceneContext(world);
   const compiled = compileKeyedSceneAsset(world, handle, asset, {
-    resolveSource: (source, parentHandle) => worldResolveMountSource(world, source, parentHandle),
-    resolveAsset: (childHandle) => worldResolveSceneAsset(world, childHandle),
+    resolveSource: context.resolveSource,
+    resolveAsset: context.resolveAsset,
     stack,
   });
   if (!compiled.ok) return err(compiled.error as EcsError);
@@ -998,12 +901,15 @@ export function worldInstantiateSceneAssetFlat(
   const sourceReferences = retainSceneSourceReferences(world, asset);
   if (!sourceReferences.ok) return sourceReferences;
   try {
-    const membersRes = worldSpawnSceneMembers(
-      world,
-      handle,
-      compiled.value.asset,
-      stack,
-      compiled.value.mountKeyByLocalId,
+    const membersRes = drainSteps(
+      worldSpawnSceneMembersSteps(
+        world,
+        handle,
+        compiled.value.asset,
+        stack,
+        context,
+        compiled.value.mountKeyByLocalId,
+      ),
     );
     if (!membersRes.ok) return membersRes;
     const { rootEntities, mountEntitiesNeedingRootParent, mountEntities, mountInstances } =
@@ -1071,7 +977,7 @@ function sceneSlotRemap(mapping: Uint32Array): (localId: number) => number {
  * Unknown fields fail before the first entity is spawned, with the component
  * schema's structured error. The source object is never mutated.
  */
-export function worldBuildSceneEntityComponentDatas(
+function worldBuildSceneEntityComponentDatas(
   world: World,
   node: CompiledSceneEntity,
   mapping: Uint32Array,
@@ -1214,7 +1120,7 @@ export function worldApplyMountOverride(
  *    catalog guard inside the override-application loop
  *    will skip the write).
  */
-export function worldValidateMountOverrides(
+function worldValidateMountOverrides(
   world: World,
   mount: SceneInstanceMount,
 ): Result<void, EcsError> {
@@ -1275,7 +1181,7 @@ export function worldValidateMountOverrides(
  * `RhiError(hierarchy-broken)` (verify R1 root cause of the
  * hello-scene-nesting demo black frames).
  */
-export function worldSpawnMountEntity(
+function worldSpawnMountEntity(
   world: World,
   mount: SceneInstanceMount,
   mapping: Uint32Array,
@@ -1315,7 +1221,7 @@ export function worldSpawnMountEntity(
   return materialize(cdRes.value);
 }
 /** @internal Resolve mount.source through the wired SceneAssetResolver. */
-export function worldResolveMountSource(
+function worldResolveMountSource(
   world: World,
   source: number | string,
   parentHandle: AssetHandle<'scene'>,

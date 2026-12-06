@@ -1,13 +1,19 @@
 import {
-  ensureModelingKernelWasm,
   getModelingKernelWasm,
   type ModelingKernelWasmExports,
 } from '@forgeax/modeling-kernel-wasm';
+import { decodeShapeEnvelope, ensureShapeHandle, readLastBlobDomainError } from './brep-ffi';
+import {
+  domainBlobResult,
+  readLastBlobBytes,
+  readU64Le,
+  requireWasm,
+  stageBytes,
+  textDecoder,
+  textEncoder,
+} from './ffi-codec';
 import type { RustNurbsCurve, RustNurbsSurface } from './nurbs';
 import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
-
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
 
 // ---- Wire Constants (matched with packages/modeling-kernel-wasm/src/brep.rs) ----
 
@@ -514,51 +520,6 @@ export interface RustBrepFaceChordSplit {
 }
 
 // ---- Low-Level WASM Staging & Binary Helpers --------------------------------
-
-function align8(n: number): number {
-  return (n + 7) & ~7;
-}
-
-function requireBrepWasm(): KernelResult<ModelingKernelWasmExports> {
-  try {
-    ensureModelingKernelWasm();
-  } catch (cause) {
-    return err(new KernelError('kernel-capability-unavailable', 'backend', String(cause)));
-  }
-  const wasm = getModelingKernelWasm();
-  if (wasm === undefined) {
-    return err(
-      new KernelError(
-        'kernel-capability-unavailable',
-        'backend',
-        'Rust WASM modeling kernel is not initialized; call initModelingKernelWasmSync() first',
-      ),
-    );
-  }
-  return ok(wasm);
-}
-
-function stageBytes(wasm: ModelingKernelWasmExports, data: Uint8Array): number {
-  if (data.byteLength === 0) return 0;
-  const ptr = align8(wasm.mk_scratch_ensure(data.byteLength + 8));
-  new Uint8Array(wasm.memory.buffer, ptr, data.byteLength).set(data);
-  return ptr;
-}
-
-function readLastBlobBytes(wasm: ModelingKernelWasmExports): Uint8Array {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  return new Uint8Array(wasm.memory.buffer, ptr, len).slice();
-}
-
-function readLastBlobDomainError(wasm: ModelingKernelWasmExports): RustBrepErrorPayload {
-  return JSON.parse(textDecoder.decode(readLastBlobBytes(wasm))) as RustBrepErrorPayload;
-}
-
-function readU64Le(bytes: Uint8Array, offset = 0): bigint {
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  return dv.getBigUint64(offset, true);
-}
 
 class FxbrWriter {
   private buf: Uint8Array;
@@ -1311,42 +1272,11 @@ export function rustBrepReleaseShape(shape: object): boolean {
   return true;
 }
 
-/** Explicitly release a raw Rust B-Rep handle from the WASM arena. */
-export function rustBrepFreeHandle(handle: bigint): KernelResult<boolean> {
-  const loaded = requireBrepWasm();
-  if (!loaded.ok) return loaded;
-  return ok(loaded.value.mk_brep_free(handle) === 0);
-}
-
 /** Number of live retained B-Rep shapes currently in the WASM arena. */
 export function rustBrepLiveCount(): KernelResult<number> {
-  const loaded = requireBrepWasm();
-  if (!loaded.ok) return loaded;
-  return ok(loaded.value.mk_brep_live_count());
-}
-
-function ensureShapeHandle(
-  wasm: ModelingKernelWasmExports,
-  shape: RustBrepShape,
-): KernelResult<bigint> {
-  const cached = rustBrepGetCachedHandle(shape);
-  if (cached !== undefined) return ok(cached);
-  const fxbr = encodeFxbr(shape);
-  const ptr = stageBytes(wasm, fxbr);
-  const status = wasm.mk_brep_import_fxbr_unchecked(ptr, fxbr.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  const handle = readU64Le(readLastBlobBytes(wasm));
-  rustBrepAttachHandle(shape, handle);
-  return ok(handle);
-}
-
-function decodeShapeEnvelope(blob: Uint8Array): RustBrepShape {
-  const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
-  const handle = dv.getBigUint64(0, true);
-  const fxbrLen = dv.getUint32(8, true);
-  const shape = decodeFxbr(blob.subarray(16, 16 + fxbrLen));
-  rustBrepAttachHandle(shape, handle);
-  return shape;
+  const loaded = requireWasm();
+  if (loaded instanceof KernelError) return err(loaded);
+  return ok(loaded.mk_brep_live_count());
 }
 
 function decodeEditEnvelope(blob: Uint8Array): RustBrepEditResult {
@@ -1376,15 +1306,12 @@ function runWithShape<T>(
   invoke: (wasm: ModelingKernelWasmExports, handle: bigint) => number,
   decode: (blob: Uint8Array) => T,
 ): KernelResult<RustBrepDomainOutcome<T>> {
-  const loaded = requireBrepWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   const h = ensureShapeHandle(wasm, shape);
-  if (!h.ok) return h;
-  const status = invoke(wasm, h.value);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  return ok({ ok: true, value: decode(readLastBlobBytes(wasm)) });
+  if (h instanceof KernelError) return err(h);
+  const status = invoke(wasm, h);
+  return domainBlobResult(wasm, status, decode, readLastBlobDomainError);
 }
 
 // ---- 1. Wire, JSON & Operation Counters -------------------------------------
@@ -1393,9 +1320,8 @@ function runWithShape<T>(
 export function rustBrepImportFxbr(
   bytes: Uint8Array,
 ): KernelResult<RustBrepDomainOutcome<{ readonly handle: bigint; readonly shape: RustBrepShape }>> {
-  const loaded = requireBrepWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   const ptr = stageBytes(wasm, bytes);
   const status = wasm.mk_brep_import_fxbr(ptr, bytes.byteLength);
   if (status < 0) return err(readKernelError(wasm));
@@ -1408,12 +1334,11 @@ export function rustBrepImportFxbr(
 
 /** Export a `RustBrepShape` from Rust as FXBR v1 bytes. */
 export function rustBrepExportFxbr(shape: RustBrepShape): KernelResult<Uint8Array> {
-  const loaded = requireBrepWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   const h = ensureShapeHandle(wasm, shape);
-  if (!h.ok) return h;
-  const status = wasm.mk_brep_export_fxbr(h.value);
+  if (h instanceof KernelError) return err(h);
+  const status = wasm.mk_brep_export_fxbr(h);
   if (status < 0) return err(readKernelError(wasm));
   return ok(readLastBlobBytes(wasm));
 }
@@ -1422,15 +1347,12 @@ export function rustBrepExportFxbr(shape: RustBrepShape): KernelResult<Uint8Arra
 export function rustBrepDeserializeJson(
   json: string,
 ): KernelResult<RustBrepDomainOutcome<RustBrepShape>> {
-  const loaded = requireBrepWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   const bytes = textEncoder.encode(json);
   const ptr = stageBytes(wasm, bytes);
   const status = wasm.mk_brep_deserialize_json(ptr, bytes.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  return ok({ ok: true, value: decodeShapeEnvelope(readLastBlobBytes(wasm)) });
+  return domainBlobResult(wasm, status, decodeShapeEnvelope, readLastBlobDomainError);
 }
 
 /** Strictly serialize a `RustBrepShape` to canonical `-0`-preserving `forgeax-brep` v1 JSON in Rust. */
@@ -1446,9 +1368,8 @@ export function rustBrepSerializeJson(
 
 /** Snapshot (and optionally reset) the 10 deterministic Rust B-Rep operation counters. */
 export function rustBrepOpsSnapshot(reset = false): KernelResult<RustBrepOpCounts> {
-  const loaded = requireBrepWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   const status = wasm.mk_brep_ops_snapshot(reset ? 1 : 0);
   if (status < 0) return err(readKernelError(wasm));
   const raw = readLastBlobBytes(wasm);
@@ -1485,14 +1406,13 @@ export function rustBrepValidate(
   shape: RustBrepShape,
   options?: RustBrepValidationOptions,
 ): KernelResult<RustBrepValidationReport> {
-  const loaded = requireBrepWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   const h = ensureShapeHandle(wasm, shape);
-  if (!h.ok) return h;
+  if (h instanceof KernelError) return err(h);
   const hasDensity = options?.density !== undefined ? 1 : 0;
   const density = options?.density ?? 0;
-  const status = wasm.mk_brep_validate(h.value, hasDensity, density);
+  const status = wasm.mk_brep_validate(h, hasDensity, density);
   if (status < 0) return err(readKernelError(wasm));
   return ok(JSON.parse(textDecoder.decode(readLastBlobBytes(wasm))) as RustBrepValidationReport);
 }
@@ -1715,14 +1635,11 @@ function runBuild(
   opId: number,
   payload: Uint8Array,
 ): KernelResult<RustBrepDomainOutcome<RustBrepShape>> {
-  const loaded = requireBrepWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   const ptr = stageBytes(wasm, payload);
   const status = wasm.mk_brep_build(opId, ptr, payload.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  return ok({ ok: true, value: decodeShapeEnvelope(readLastBlobBytes(wasm)) });
+  return domainBlobResult(wasm, status, decodeShapeEnvelope, readLastBlobDomainError);
 }
 
 export function rustBrepBuildBox(
@@ -2197,9 +2114,8 @@ export function rustBrepSplitPlanarPolygon(
   j: number,
   tol: number,
 ): KernelResult<RustBrepDomainOutcome<RustBrepPlanarSplit>> {
-  const loaded = requireBrepWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   const w = new FxbrWriter(24 + poly.length * 24);
   w.u32(poly.length);
   w.u32(i);

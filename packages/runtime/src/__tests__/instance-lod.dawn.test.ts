@@ -1,6 +1,6 @@
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { INSTANCE_LOD_SIZE, verifyInstanceLod } from './instance-lod.fixture';
 import { value } from './lod-transition.fixture';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
@@ -33,10 +33,12 @@ it.each([
     }),
   };
   const host = value(
-    await constructRuntimeRendererHost(canvas, {}, { shaderManifestUrl: manifestUrl }),
+    await createKernelCompatRenderer(canvas as unknown as HTMLCanvasElement, {
+      bundler: { shaderManifestUrl: manifestUrl },
+    }),
   );
   try {
-    await verifyInstanceLod(host, options);
+    await verifyInstanceLod(host as never, options);
   } finally {
     value(await host.renderer.dispose());
     target?.destroy();

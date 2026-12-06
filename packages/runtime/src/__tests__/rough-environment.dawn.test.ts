@@ -10,18 +10,13 @@ import {
   Skylight,
   TONEMAP_LINEAR,
 } from '@forgeax/engine-render';
-import { rhi } from '@forgeax/engine-rhi-webgpu';
 import { Transform } from '@forgeax/engine-scene';
-import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { offscreenCanvas } from './hdr-evidence.fixture';
 import { testAssets } from './helpers/runtime-assets';
-import { shaderManifestUrl } from './shader-manifest-url.fixture';
 import { RESPONSE_SIZE, renderWorldResponse, responsePanorama } from './skylight-response.fixture';
 import { unwrap } from './specular-aa.fixture';
-
-const manifestUrl = shaderManifestUrl(await buildEngineShaderTemplateManifest());
 
 // A fully rough white conductor reduces to cosine-weighted environment light.
 // Looking at the same flat patch from the front or a grazing angle must not
@@ -105,13 +100,7 @@ for (const path of ['forward', 'deferred'] as const)
     timeout: 300_000,
   }, async () => {
     const target = offscreenCanvas(RESPONSE_SIZE);
-    const host = unwrap(
-      await constructRuntimeRendererHost(
-        target.canvas,
-        { rhi },
-        { shaderManifestUrl: manifestUrl },
-      ),
-    );
+    const host = unwrap(await createKernelCompatRenderer(target.canvas));
     try {
       const front = center(await renderWorldResponse(host.renderer, planeWorld(0), path));
       const grazing = center(
@@ -140,13 +129,7 @@ for (const path of ['forward', 'deferred'] as const)
     timeout: 300_000,
   }, async () => {
     const target = offscreenCanvas(RESPONSE_SIZE);
-    const host = unwrap(
-      await constructRuntimeRendererHost(
-        target.canvas,
-        { rhi },
-        { shaderManifestUrl: manifestUrl },
-      ),
-    );
+    const host = unwrap(await createKernelCompatRenderer(target.canvas));
     try {
       // Switching managed source identities and resource scopes must replace
       // image radiance; returning to solid must not retain a prior image.
@@ -178,9 +161,7 @@ it('keeps independent skybox and Skylight images in the same frame', {
   timeout: 300_000,
 }, async () => {
   const target = offscreenCanvas(RESPONSE_SIZE);
-  const host = unwrap(
-    await constructRuntimeRendererHost(target.canvas, { rhi }, { shaderManifestUrl: manifestUrl }),
-  );
+  const host = unwrap(await createKernelCompatRenderer(target.canvas));
   try {
     const world = planeWorld(0);
     world

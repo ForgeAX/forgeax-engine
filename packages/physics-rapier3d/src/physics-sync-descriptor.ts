@@ -7,7 +7,6 @@ import {
 import { mat4, quat, vec3 } from '@forgeax/engine-math';
 import {
   CharacterController,
-  type CharacterSynchronization,
   Collider,
   type ColliderData,
   ColliderShapeValue,
@@ -16,27 +15,19 @@ import {
   type MoveAndSlideOptions,
   PhysicsError,
   RigidBody,
-  RigidBodyTypeValue,
   rigidBodyTypeFromF32,
   snapshotCollider,
 } from '@forgeax/engine-physics';
 import {
   PHYSICS_DT_MAX,
   type PhysicsRigidBodyConfig,
-  rapierBodyTypeToString,
   STATIC_RIGID_BODY_DEFAULTS,
 } from '@forgeax/engine-physics/rapier';
 import { ChildOf } from '@forgeax/engine-scene';
-import { type RigidBodyType, unpackSlot } from '@forgeax/engine-types';
+import type { RigidBodyType } from '@forgeax/engine-types';
 import type { ColliderDesc } from '../pkg/rapier.mjs';
 import type { DerivedBodyRecord } from './derived-candidate-records.js';
-import {
-  isFiniteVec3,
-  isMeshColliderShape,
-  type RapierRigidBody,
-  toRapierQuat,
-  toRapierVec3,
-} from './physics-entity-records.js';
+import { isMeshColliderShape, toRapierQuat, toRapierVec3 } from './physics-entity-records.js';
 import type { Rapier3DModule } from './wasm-loader.js';
 
 export { PHYSICS_DT_MAX };
@@ -429,50 +420,6 @@ export function authoredColliderDescription(
 
 function invalidOption(field: string, value: unknown, expected: string, hint?: string): never {
   throw PhysicsError.fromDetail(expected, { code: 'invalid-body-config', field, value }, hint);
-}
-
-/** Borrow the existing per-entity sync receipt without accepting the global cursor. */
-export function characterSynchronizationSource(
-  entity: number,
-  character: CharacterSynchronization,
-  body: RapierRigidBody | undefined,
-  state: PhysicsSyncState | undefined,
-  rapier: Rapier3DModule,
-) {
-  if (!body)
-    throw PhysicsError.fromDetail('a registered character body', {
-      code: 'body-not-found',
-      entity,
-    });
-  if (!isFiniteVec3(character.position) || typeof character.grounded !== 'boolean')
-    invalidOption('character', character, 'a finite character center and boolean grounded state');
-  const handle = entity as EntityHandle;
-  const row = findSyncQueryRow(state, handle);
-  if (!state || !row?.has(state.transformComponent) || !row.has(CharacterController))
-    invalidOption(
-      'CharacterController',
-      entity,
-      'a live CharacterController registered with physics systems',
-    );
-  if (!row.has(Collider))
-    throw PhysicsError.fromDetail('an authored character Collider', {
-      code: 'collider-not-found',
-      entity,
-    });
-  const index = unpackSlot(entity),
-    accepted = state.accepted.get(index),
-    previous = accepted?.entity === handle ? accepted : undefined;
-  const current = readPhysicsSyncDescriptor(row, state, previous);
-  if (
-    body.bodyType() !== rapier.RigidBodyType.KinematicPositionBased ||
-    current?.rigidBody.type !== RigidBodyTypeValue.kinematic
-  )
-    throw PhysicsError.fromDetail('an authored kinematic character', {
-      code: 'controller-requires-kinematic',
-      entity,
-      bodyType: rapierBodyTypeToString(rapier, body.bodyType()),
-    });
-  return { state, handle, index, previous };
 }
 
 /** Validate call policy before any native preparation or character mutation. */

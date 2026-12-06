@@ -118,11 +118,18 @@ it('legacy two-sided Water PNO retains the unflipped original tangent basis', as
   const normalStart = color.indexOf('  let normal =');
   const normal = color.slice(normalStart, color.indexOf('\n', normalStart));
   const refractionStart = color.indexOf('  let rightRow =');
-  const refractionEnd = color.indexOf('  let thicknessM =', refractionStart);
+  const refractionEnd = color.indexOf('  let originalDepthM =', refractionStart);
   expect(normalStart).toBeGreaterThan(0);
+  expect(refractionStart).toBeGreaterThan(normalStart);
   expect(refractionEnd).toBeGreaterThan(refractionStart);
   // Execute the production normal and PNO expressions, including their face selection.
   const refraction = color.slice(refractionStart, refractionEnd);
+  const backdropSize = [8, 4] as const;
+  const depth = device.createTexture({
+    size: backdropSize,
+    format: 'r32float',
+    usage: GPUTextureUsage.TEXTURE_BINDING,
+  });
   const output = device.createBuffer({
     size: 6 * 16,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
@@ -138,11 +145,13 @@ struct Surface { normalWS: vec3<f32>, refractionPixelNormalStrength: f32 }
 struct Input { originalNormalWS: vec3<f32> }
 struct View { temporalCurrentViewProj: mat4x4<f32>, viewportWidth: f32, viewportHeight: f32 }
 @group(0) @binding(0) var<storage, read_write> result: array<vec4<f32>>;
+@group(0) @binding(1) var surfaceRawDepthTexture: texture_2d<f32>;
 @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let frontFacing = id.x % 2u == 0u;
   let perturbed = select(vec3<f32>(0.0, 1.0, 0.0), normalize(vec3<f32>(0.2, 1.0, -0.1)), id.x >= 2u);
   let surface = Surface(perturbed, select(1.1, 1.0, id.x >= 4u));
   let input = Input(vec3<f32>(0.0, 1.0, 0.0));
+  let ior = 1.31;
   let view = View(mat4x4<f32>(vec4<f32>(1.36, 0.66, 0.0, 0.0), vec4<f32>(0.0, 1.905255888, 0.0, 0.0), vec4<f32>(-1.02, 0.88, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0)), 1600.0, 938.0);
 ${normal}
 ${refraction}
@@ -150,7 +159,9 @@ ${refraction}
 }`,
     });
     expect(
-      (await module.getCompilationInfo()).messages.filter((message) => message.type === 'error'),
+      (await module.getCompilationInfo()).messages
+        .filter((message) => message.type === 'error')
+        .map((message) => message.message),
     ).toEqual([]);
     const pipeline = await device.createComputePipelineAsync({
       layout: 'auto',
@@ -158,7 +169,10 @@ ${refraction}
     });
     const bindings = device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
-      entries: [{ binding: 0, resource: { buffer: output } }],
+      entries: [
+        { binding: 0, resource: { buffer: output } },
+        { binding: 1, resource: depth.createView() },
+      ],
     });
     const encoder = device.createCommandEncoder();
     const pass = encoder.beginComputePass();
@@ -182,10 +196,11 @@ ${refraction}
     ];
     for (const [index, offset] of expected.entries())
       for (const [axis, value] of offset.entries())
-        expect(values[index * 4 + axis]).toBeCloseTo(value, 6);
+        expect(values[index * 4 + axis]).toBeCloseTo(value * (backdropSize[axis] ?? 1), 6);
     expect(errors).toEqual([]);
     readback.unmap();
   } finally {
+    depth.destroy();
     output.destroy();
     readback.destroy();
     device.destroy();

@@ -1,3 +1,4 @@
+import { checkBake } from './bake-checks';
 import type { ResolvedDrawing } from './drawing';
 import { checkDrawings } from './drawing-check';
 import { checkEdgeFlow } from './edge-flow';
@@ -7,8 +8,9 @@ import type { EditMesh } from './mesh';
 import type { JournalEntry } from './model-helpers';
 import { qualityPoint } from './model-helpers';
 import type { NurbsSurface } from './nurbs';
-import type { Issue } from './report';
+import type { Coverage, Issue } from './report';
 import { measureShutLines, shutLineChecks } from './shut-lines';
+import { checkSurface } from './surface-contract';
 import { checkSurfaceQuality, type FeatureLine, type NamedSurface } from './surface-quality';
 import {
   CoverageLedger,
@@ -39,6 +41,12 @@ export interface ValidationInputs {
   readonly qualitySources: ReadonlyMap<string, number>;
   readonly layouts: readonly DeclaredLayout[];
 }
+
+/** Session-scoped validation inputs independent of a materialized TypeScript `EditMesh` mirror. */
+export type ValidationSessionInputs = Omit<ValidationInputs, 'mesh'>;
+
+const CAGE_CLIP = 'cage-clip';
+const MESH_SUBJECT: readonly string[] = ['mesh'];
 
 interface SessionChecks {
   ledger: CoverageLedger;
@@ -265,6 +273,54 @@ function validateSurfaceQuality(
     ...inputs.featureLines.map((l) => l.name),
   ];
   checks.ledger.run('surface-quality', subjects.length === 0 ? ['mesh'] : subjects);
+}
+
+/**
+ * Run only the mirror-requiring mesh-stage TS add-ons (`bake`, `surface`) and merge
+ * their issues and coverage onto a Rust-computed core `ValidationReport`.
+ */
+export function applyTsMeshAddonsValidation(
+  mesh: EditMesh,
+  base: ValidationReport,
+  options: ValidateOptions,
+): ValidationReport {
+  if (options.bake === undefined && options.surface === undefined) return base;
+  const ledger = new CoverageLedger();
+  const extraIssues: Issue<ValidationCode>[] = [];
+  const replaced = new Set<ValidationCode>();
+
+  if (options.bake !== undefined) {
+    replaced.add('bake');
+    checkBake(mesh, options.bake, extraIssues);
+    const outcome = options.bake === true ? undefined : options.bake.outcome;
+    ledger.run(
+      'bake',
+      ['mesh', CAGE_CLIP],
+      new Set(outcome === undefined ? ['mesh'] : ['mesh', CAGE_CLIP]),
+    );
+    if (outcome === undefined) ledger.skip('bake', CAGE_CLIP, 'missing-input');
+  }
+
+  if (options.surface !== undefined) {
+    replaced.add('surface');
+    checkSurface(mesh, options.surface, extraIssues);
+    ledger.run('surface', MESH_SUBJECT);
+  }
+
+  const baseCoverage: Coverage<ValidationCode> = {
+    checked: base.coverage.checked,
+    unchecked: base.coverage.unchecked.filter(
+      (entry) => !(replaced.has(entry.code) && entry.reason === 'not-requested'),
+    ),
+  };
+  const coverage = mergeCoverage(baseCoverage, ledger.coverage());
+  const issues = extraIssues.length > 0 ? [...base.issues, ...extraIssues] : base.issues;
+  return {
+    ...base,
+    coverage,
+    pass: coverage.checked.length > 0 && issues.every((issue) => issue.severity !== 'error'),
+    issues,
+  };
 }
 
 /** Run every validation check requested on the session's current mesh and annotations. */

@@ -1,5 +1,9 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import { encodeClosedLevelRows, RenderPublicationReceiver } from '@forgeax/engine-render/internal';
+import {
+  type ClosedLevelAssetHold,
+  type ClosedLevelAssetPublication,
+  encodeClosedLevelRows,
+} from '@forgeax/engine-render/internal';
 import { ShaderRegistry } from '@forgeax/engine-shader';
 import { ok, type ResultOk } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
@@ -15,6 +19,27 @@ import { SourceClosedLevelRows } from '../execution/source-closed-level-rows';
 import { closedLevelWorld } from './fixtures/closed-level-world';
 
 const publication = { source: 'streamed-level', epoch: 3 };
+// Custody is injected into the row protocol by its owner. Keep the protocol
+// tests independent of how the renderer stores each exact asset revision.
+function holdAssets() {
+  const retained = new Map<string, ClosedLevelAssetHold>();
+  return (asset: ClosedLevelAssetPublication): ClosedLevelAssetHold | undefined => {
+    const key = JSON.stringify([asset.handle, asset.revision]);
+    const value = 'value' in asset ? asset.value : retained.get(key)?.value;
+    if (value === undefined) return undefined;
+    let current = true;
+    const hold: ClosedLevelAssetHold = {
+      value,
+      isCurrent: () => current,
+      release() {
+        current = false;
+        if (retained.get(key) === hold) retained.delete(key);
+      },
+    };
+    retained.set(key, hold);
+    return hold;
+  };
+}
 const level = { instance: 1, generation: 2, request: 4, attempt: 2 };
 
 describe('closed Level row custody', () => {
@@ -138,11 +163,7 @@ describe('closed Level row custody', () => {
 
   it('seals exact complete chunks and cannot revive a retired stream', () => {
     const f = closedLevelWorld();
-    const publicationReceiver = new RenderPublicationReceiver(publication);
-    const receiver = new RenderClosedLevelRows(publication, f.world.identity, (asset) => {
-      const result = publicationReceiver.retainClosedLevelAsset(publication, asset);
-      return result.ok ? result.value : undefined;
-    });
+    const receiver = new RenderClosedLevelRows(publication, f.world.identity, holdAssets());
     const id = { publication, worldIdentity: f.world.identity, stream: 1, level };
     let serial = 0;
     const send = (operation: ClosedLevelRowOperation, target: ClosedLevelRowIdentity = id) =>
@@ -226,18 +247,13 @@ describe('closed Level row custody', () => {
       });
     } finally {
       receiver.dispose();
-      publicationReceiver.dispose();
       f.assets.dispose();
     }
   });
 
   it('releases the original attempt on cancellation, ignoring its delayed receipt', async () => {
     const f = closedLevelWorld();
-    const publicationReceiver = new RenderPublicationReceiver(publication);
-    const receiver = new RenderClosedLevelRows(publication, f.world.identity, (asset) => {
-      const result = publicationReceiver.retainClosedLevelAsset(publication, asset);
-      return result.ok ? result.value : undefined;
-    });
+    const receiver = new RenderClosedLevelRows(publication, f.world.identity, holdAssets());
     const abort = new AbortController();
     let held: ClosedLevelRowReceipt | undefined;
     const source = new SourceClosedLevelRows(() => ({
@@ -271,7 +287,6 @@ describe('closed Level row custody', () => {
     } finally {
       source.invalidate();
       receiver.dispose();
-      publicationReceiver.dispose();
       f.assets.dispose();
     }
   });
@@ -291,7 +306,6 @@ describe('closed Level row custody', () => {
         },
         true,
       );
-    const publicationReceiver = new RenderPublicationReceiver(publication);
     const receivingAssets = new AssetRegistry({
       shaderRegistry: new ShaderRegistry({ manifestUrl: undefined }),
     });
@@ -305,10 +319,7 @@ describe('closed Level row custody', () => {
     const receiver = new RenderClosedLevelRows(
       publication,
       f.world.identity,
-      (asset) => {
-        const retained = publicationReceiver.retainClosedLevelAsset(publication, asset);
-        return retained.ok ? retained.value : undefined;
-      },
+      holdAssets(),
       install,
     );
     const source = new SourceClosedLevelRows(
@@ -340,7 +351,6 @@ describe('closed Level row custody', () => {
     } finally {
       source.invalidate();
       receiver.dispose();
-      publicationReceiver.dispose();
       receivingAssets.dispose();
       f.assets.dispose();
     }
@@ -348,11 +358,7 @@ describe('closed Level row custody', () => {
 
   it('shares exact asset custody across sealed Levels and retries a missing retained version', async () => {
     const f = closedLevelWorld();
-    const publicationReceiver = new RenderPublicationReceiver(publication);
-    const receiver = new RenderClosedLevelRows(publication, f.world.identity, (asset) => {
-      const result = publicationReceiver.retainClosedLevelAsset(publication, asset);
-      return result.ok ? result.value : undefined;
-    });
+    const receiver = new RenderClosedLevelRows(publication, f.world.identity, holdAssets());
     const assetPayloads: number[] = [];
     const source = new SourceClosedLevelRows(() => ({
       publication,
@@ -389,7 +395,6 @@ describe('closed Level row custody', () => {
     } finally {
       source.invalidate();
       receiver.dispose();
-      publicationReceiver.dispose();
       f.assets.dispose();
     }
   });

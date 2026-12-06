@@ -1,13 +1,16 @@
-import {
-  ensureModelingKernelWasm,
-  getModelingKernelWasm,
-  type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
 import type { RustEditMesh } from './edit-mesh';
+import {
+  align8,
+  BinReader,
+  BinWriter,
+  readLastBlobBytes,
+  readLastBlobText,
+  requireWasm,
+  stageBytes,
+  textDecoder,
+  textEncoder,
+} from './ffi-codec';
 import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
-
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
 
 const FMEX_MAGIC = 0x5845_4d46; // "FMEX" LE
 const FMEX_VERSION = 1;
@@ -30,46 +33,6 @@ const SEC_FACE_ROLE = 25;
 const SEC_FACE_FLAGS = 26;
 const SEC_FACE_TAGS = 27;
 const SEC_EDGE_FLAGS = 28;
-
-function align8(n: number): number {
-  return (n + 7) & ~7;
-}
-
-function requireBundledWasm(): KernelResult<ModelingKernelWasmExports> {
-  try {
-    ensureModelingKernelWasm();
-  } catch (cause) {
-    return err(new KernelError('kernel-capability-unavailable', 'backend', String(cause)));
-  }
-  const wasm = getModelingKernelWasm();
-  if (wasm === undefined) {
-    return err(
-      new KernelError(
-        'kernel-capability-unavailable',
-        'backend',
-        'Rust WASM modeling kernel is not initialized; call initModelingKernelWasmSync() first',
-      ),
-    );
-  }
-  return ok(wasm);
-}
-
-function readLastBlobBytes(wasm: ModelingKernelWasmExports): Uint8Array {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  return new Uint8Array(wasm.memory.buffer, ptr, len).slice();
-}
-
-function readLastBlobText(wasm: ModelingKernelWasmExports): string {
-  return textDecoder.decode(readLastBlobBytes(wasm));
-}
-
-function stageBytes(wasm: ModelingKernelWasmExports, bytes: Uint8Array): number {
-  if (bytes.byteLength === 0) return 0;
-  const ptr = align8(wasm.mk_scratch_ensure(bytes.byteLength + 8));
-  new Uint8Array(wasm.memory.buffer, ptr, bytes.byteLength).set(bytes);
-  return ptr;
-}
 
 export interface RustFxemNames {
   readonly tags: readonly string[];
@@ -123,14 +86,26 @@ export type RustMeshExportOutcome =
   | { readonly ok: true; readonly packet: RustExportPacket }
   | { readonly ok: false; readonly error: RustStructuredErrorPayload };
 
+export interface RustMeshExportWithSurfaceOptions {
+  /** Optional raw FXEM snapshot bytes for `normals.mode === 'transfer'`. */
+  readonly transferFrom?: Uint8Array;
+  /** Optional live Rust transfer source mesh handle (bypasses FXEM decode). */
+  readonly transferMesh?: RustEditMesh;
+  /** Optional separate JSON array of recorded NURBS patches for `normals.mode === 'surface'`. */
+  readonly surfacesJson?: string;
+}
+
+export type RustEdgeKindsOutcome =
+  | { readonly ok: true; readonly kinds: Uint8Array }
+  | { readonly ok: false; readonly error: RustStructuredErrorPayload };
+
 /** Encode a live Rust EditMesh handle directly into FXEM v1 binary bytes. */
 export function rustMeshEncodeFxem(
   mesh: RustEditMesh,
   names?: RustFxemNames,
 ): KernelResult<Uint8Array> {
-  const loaded = requireBundledWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   const namesBytes =
     names === undefined ? new Uint8Array(0) : textEncoder.encode(JSON.stringify(names));
   const ptr = stageBytes(wasm, namesBytes);
@@ -144,9 +119,8 @@ export function rustMeshDecodeFxem(
   target: RustEditMesh,
   bytes: Uint8Array,
 ): KernelResult<RustFxemDecodeOutcome> {
-  const loaded = requireBundledWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   const ptr = stageBytes(wasm, bytes);
   const status = wasm.mk_mesh_decode_fxem(target.rawHandle, ptr, bytes.byteLength);
   if (status < 0) return err(readKernelError(wasm));
@@ -163,9 +137,8 @@ export function rustMeshQualityReport(
   faces: readonly number[] | undefined,
   limitsJson: string,
 ): KernelResult<RustJsonQueryOutcome> {
-  const loaded = requireBundledWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   const limitsBytes = limitsJson.length === 0 ? new Uint8Array(0) : textEncoder.encode(limitsJson);
   const useAll = faces === undefined ? 1 : 0;
   const faceCount = faces?.length ?? 0;
@@ -191,6 +164,25 @@ export function rustMeshQualityReport(
     limitsPtr,
     limitsBytes.byteLength,
   );
+  return readJsonQueryOutcome(wasm, status);
+}
+
+function runJsonMeshQuery(
+  mesh: RustEditMesh,
+  optionsJson: string,
+  op: 'mk_mesh_validate_core' | 'mk_mesh_audit_visibility' | 'mk_mesh_seam_visibility',
+): KernelResult<RustJsonQueryOutcome> {
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
+  const bytes = textEncoder.encode(optionsJson);
+  const status = wasm[op](mesh.rawHandle, stageBytes(wasm, bytes), bytes.byteLength);
+  return readJsonQueryOutcome(wasm, status);
+}
+
+function readJsonQueryOutcome(
+  wasm: RustEditMesh['wasm'],
+  status: number,
+): KernelResult<RustJsonQueryOutcome> {
   if (status < 0) return err(readKernelError(wasm));
   const text = readLastBlobText(wasm);
   return status === 0 ? ok({ ok: true, json: text }) : ok({ ok: false, errorText: text });
@@ -201,15 +193,7 @@ export function rustMeshValidateCore(
   mesh: RustEditMesh,
   optionsJson: string,
 ): KernelResult<RustJsonQueryOutcome> {
-  const loaded = requireBundledWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const optBytes = optionsJson.length === 0 ? new Uint8Array(0) : textEncoder.encode(optionsJson);
-  const ptr = stageBytes(wasm, optBytes);
-  const status = wasm.mk_mesh_validate_core(mesh.rawHandle, ptr, optBytes.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  const text = readLastBlobText(wasm);
-  return status === 0 ? ok({ ok: true, json: text }) : ok({ ok: false, errorText: text });
+  return runJsonMeshQuery(mesh, optionsJson, 'mk_mesh_validate_core');
 }
 
 /** Run `auditVisibility` directly on a Rust EditMesh handle. */
@@ -217,15 +201,7 @@ export function rustMeshAuditVisibility(
   mesh: RustEditMesh,
   optionsJson: string,
 ): KernelResult<RustJsonQueryOutcome> {
-  const loaded = requireBundledWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const optBytes = optionsJson.length === 0 ? new Uint8Array(0) : textEncoder.encode(optionsJson);
-  const ptr = stageBytes(wasm, optBytes);
-  const status = wasm.mk_mesh_audit_visibility(mesh.rawHandle, ptr, optBytes.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  const text = readLastBlobText(wasm);
-  return status === 0 ? ok({ ok: true, json: text }) : ok({ ok: false, errorText: text });
+  return runJsonMeshQuery(mesh, optionsJson, 'mk_mesh_audit_visibility');
 }
 
 /** Run `seamVisibility` directly on a Rust EditMesh handle. */
@@ -233,15 +209,7 @@ export function rustMeshSeamVisibility(
   mesh: RustEditMesh,
   optionsJson: string,
 ): KernelResult<RustJsonQueryOutcome> {
-  const loaded = requireBundledWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const optBytes = optionsJson.length === 0 ? new Uint8Array(0) : textEncoder.encode(optionsJson);
-  const ptr = stageBytes(wasm, optBytes);
-  const status = wasm.mk_mesh_seam_visibility(mesh.rawHandle, ptr, optBytes.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  const text = readLastBlobText(wasm);
-  return status === 0 ? ok({ ok: true, json: text }) : ok({ ok: false, errorText: text });
+  return runJsonMeshQuery(mesh, optionsJson, 'mk_mesh_seam_visibility');
 }
 
 interface MutableExportPacket {
@@ -398,9 +366,8 @@ export function rustMeshExport(
   optionsJson: string,
   transferFrom?: Uint8Array,
 ): KernelResult<RustMeshExportOutcome> {
-  const loaded = requireBundledWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
   const optBytes = optionsJson.length === 0 ? new Uint8Array(0) : textEncoder.encode(optionsJson);
   const transferLen = transferFrom?.byteLength ?? 0;
   const totalBytes = align8(optBytes.byteLength) + transferLen + 16;
@@ -432,4 +399,183 @@ export function rustMeshExport(
   const packet = decodeExportPacket(readLastBlobBytes(wasm));
   if (!packet.ok) return packet;
   return ok({ ok: true, packet: packet.value });
+}
+
+function encodeOptionalText(text: string | undefined): Uint8Array {
+  return text === undefined || text.length === 0 ? new Uint8Array(0) : textEncoder.encode(text);
+}
+
+/**
+ * Run full `exportMesh` (`toMesh` / `finish`) with optional live transfer source mesh handle
+ * and/or separate recorded NURBS patches JSON (`surfacesJson`).
+ */
+export function rustMeshExportWithSurface(
+  mesh: RustEditMesh,
+  optionsJson: string,
+  extra?: RustMeshExportWithSurfaceOptions,
+): KernelResult<RustMeshExportOutcome> {
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
+  const fnExport = wasm.mk_mesh_export_with_surface;
+  if (typeof fnExport !== 'function') {
+    return err(
+      new KernelError(
+        'kernel-capability-unavailable',
+        'mk_mesh_export_with_surface',
+        'bundled WASM does not export mk_mesh_export_with_surface; rebuild WASM first',
+      ),
+    );
+  }
+  const optBytes = encodeOptionalText(optionsJson);
+  const transferFrom = extra?.transferFrom;
+  const transferLen = transferFrom?.byteLength ?? 0;
+  const surfacesBytes = encodeOptionalText(extra?.surfacesJson);
+  const totalBytes =
+    align8(optBytes.byteLength) + align8(transferLen) + surfacesBytes.byteLength + 24;
+  const base = align8(wasm.mk_scratch_ensure(totalBytes));
+  let cursor = base;
+  let optPtr = 0;
+  if (optBytes.byteLength > 0) {
+    optPtr = cursor;
+    new Uint8Array(wasm.memory.buffer, optPtr, optBytes.byteLength).set(optBytes);
+    cursor += align8(optBytes.byteLength);
+  }
+  let transferPtr = 0;
+  if (transferFrom !== undefined && transferLen > 0) {
+    transferPtr = cursor;
+    new Uint8Array(wasm.memory.buffer, transferPtr, transferLen).set(transferFrom);
+    cursor += align8(transferLen);
+  }
+  let surfacesPtr = 0;
+  if (surfacesBytes.byteLength > 0) {
+    surfacesPtr = cursor;
+    new Uint8Array(wasm.memory.buffer, surfacesPtr, surfacesBytes.byteLength).set(surfacesBytes);
+  }
+  const transferHandle = extra?.transferMesh === undefined ? 0n : extra.transferMesh.rawHandle;
+  const status = fnExport(
+    mesh.rawHandle,
+    optPtr,
+    optBytes.byteLength,
+    transferPtr,
+    transferLen,
+    transferHandle,
+    surfacesPtr,
+    surfacesBytes.byteLength,
+  );
+  if (status < 0) return err(readKernelError(wasm));
+  if (status === 1) {
+    return ok({
+      ok: false,
+      error: JSON.parse(readLastBlobText(wasm)) as RustStructuredErrorPayload,
+    });
+  }
+  const packet = decodeExportPacket(readLastBlobBytes(wasm));
+  if (!packet.ok) return packet;
+  return ok({ ok: true, packet: packet.value });
+}
+
+/** Compute derived per-edge `EDGE_KIND` bitmask bytes (`edgeKinds` from `finish.ts`). */
+export function rustMeshEdgeKinds(
+  mesh: RustEditMesh,
+  normalsJson: string,
+): KernelResult<RustEdgeKindsOutcome> {
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
+  const fnEdgeKinds = wasm.mk_mesh_edge_kinds;
+  if (typeof fnEdgeKinds !== 'function') {
+    return err(
+      new KernelError(
+        'kernel-capability-unavailable',
+        'mk_mesh_edge_kinds',
+        'bundled WASM does not export mk_mesh_edge_kinds; rebuild WASM first',
+      ),
+    );
+  }
+  const normalsBytes = encodeOptionalText(normalsJson);
+  const ptr = stageBytes(wasm, normalsBytes);
+  const status = fnEdgeKinds(mesh.rawHandle, ptr, normalsBytes.byteLength);
+  if (status < 0) return err(readKernelError(wasm));
+  if (status === 1) {
+    return ok({
+      ok: false,
+      error: JSON.parse(readLastBlobText(wasm)) as RustStructuredErrorPayload,
+    });
+  }
+  return ok({ ok: true, kinds: readLastBlobBytes(wasm) });
+}
+
+/**
+ * Compute exact wall thickness `(face -> distance)` within `(minimum, maxWidth]`
+ * on a live `RustEditMesh`.
+ */
+export function rustMeshFaceThickness(
+  mesh: RustEditMesh,
+  maxWidth: number,
+  minimum = 1e-12,
+): KernelResult<Map<number, number>> {
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
+  const fnThickness = wasm.mk_mesh_face_thickness;
+  if (typeof fnThickness !== 'function') {
+    return err(
+      new KernelError(
+        'kernel-capability-unavailable',
+        'mk_mesh_face_thickness',
+        'bundled WASM does not export mk_mesh_face_thickness; rebuild WASM first',
+      ),
+    );
+  }
+  const status = fnThickness(mesh.rawHandle, maxWidth, minimum);
+  if (status < 0) return err(readKernelError(wasm));
+  const reader = new BinReader(readLastBlobBytes(wasm));
+  const count = reader.u32();
+  reader.skip(4);
+  const out = new Map<number, number>();
+  for (let i = 0; i < count; i++) {
+    const face = reader.i32();
+    reader.skip(4);
+    out.set(face, reader.f64());
+  }
+  return ok(out);
+}
+
+/**
+ * Compute exact 2D UV triangle interior overlap pairs `[loFace, hiFace]`
+ * on a live `RustEditMesh`.
+ */
+export function rustMeshUvOverlapPairs(
+  mesh: RustEditMesh,
+  faces: readonly number[] | undefined,
+  channelId: number,
+): KernelResult<[number, number][]> {
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
+  const fnOverlap = wasm.mk_mesh_uv_overlap_pairs;
+  if (typeof fnOverlap !== 'function') {
+    return err(
+      new KernelError(
+        'kernel-capability-unavailable',
+        'mk_mesh_uv_overlap_pairs',
+        'bundled WASM does not export mk_mesh_uv_overlap_pairs; rebuild WASM first',
+      ),
+    );
+  }
+  const useAll = faces === undefined ? 1 : 0;
+  let facesPtr = 0;
+  let faceCount = 0;
+  if (faces !== undefined && faces.length > 0) {
+    faceCount = faces.length;
+    const writer = new BinWriter(faceCount * 4);
+    writer.i32Array(faces);
+    facesPtr = stageBytes(wasm, writer.finish());
+  }
+  const status = fnOverlap(mesh.rawHandle, facesPtr, faceCount, useAll, channelId & 0xff);
+  if (status < 0) return err(readKernelError(wasm));
+  const reader = new BinReader(readLastBlobBytes(wasm));
+  const count = reader.u32();
+  const pairs: [number, number][] = new Array(count);
+  for (let i = 0; i < count; i++) {
+    pairs[i] = [reader.i32(), reader.i32()];
+  }
+  return ok(pairs);
 }

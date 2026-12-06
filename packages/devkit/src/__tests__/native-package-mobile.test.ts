@@ -23,9 +23,10 @@ describe('mobile native package planning & Zero-WASM staging', () => {
     expect(androidPlan.ok).toBe(true);
     if (androidPlan.ok) {
       expect(androidPlan.value.platform).toBe('android');
+      expect(androidPlan.value.runtime).toBe('v8-host');
       expect(androidPlan.value.zeroWasm).toBe(true);
       expect(androidPlan.value.textureCompression).toBe('astc');
-      expect(androidPlan.value.addonFileName).toBe('libforgeax_render_kernel_napi.so');
+      expect(androidPlan.value.addonFileName).toBe('forgeax-runtime.aar');
     }
 
     const iosPlan = planMobileNativePackage(sampleFacts, {
@@ -37,8 +38,21 @@ describe('mobile native package planning & Zero-WASM staging', () => {
     expect(iosPlan.ok).toBe(true);
     if (iosPlan.ok) {
       expect(iosPlan.value.platform).toBe('ios');
+      expect(iosPlan.value.runtime).toBe('v8-host');
       expect(iosPlan.value.arch).toBe('arm64');
-      expect(iosPlan.value.addonFileName).toBe('ForgeaxKernelNative.framework/ForgeaxKernelNative');
+      expect(iosPlan.value.addonFileName).toBe('ForgeaxRuntime.xcframework');
+    }
+
+    const legacyAndroidPlan = planMobileNativePackage(sampleFacts, {
+      format: 'native',
+      platform: 'android',
+      bundleId: 'com.forgeax.sample',
+      nodeDist: 'vendor/nodejs-mobile-android',
+    });
+    expect(legacyAndroidPlan.ok).toBe(true);
+    if (legacyAndroidPlan.ok) {
+      expect(legacyAndroidPlan.value.runtime).toBe('node-legacy');
+      expect(legacyAndroidPlan.value.addonFileName).toBe('libforgeax_render_kernel_napi.so');
     }
   });
 
@@ -81,8 +95,8 @@ describe('mobile native package planning & Zero-WASM staging', () => {
         {
           format: 'native',
           platform: 'android',
-          bundleId: 'com.forgeax.redname',
-          output: 'release/redname-android',
+          bundleId: 'com.forgeax.sample',
+          output: 'release/sample-android',
         },
       );
       expect(planned.ok).toBe(true);
@@ -97,19 +111,19 @@ describe('mobile native package planning & Zero-WASM staging', () => {
       if (!staged.ok) return;
 
       expect(staged.value.zeroWasm).toBe(true);
+      expect(staged.value.runtime).toBe('v8-host');
       expect(staged.value.strippedWasmFiles).toEqual(['assets/legacy.wasm']);
-      expect(staged.value.nativeAddon.path).toBe('native/libforgeax_render_kernel_napi.so');
+      expect(staged.value.nativeAddon.path).toBe('native/forgeax-runtime.aar');
       expect(staged.value.nativeAddon.sha256).toMatch(/^[0-9a-f]{64}$/);
       expect(staged.value.files.map((f) => f.path)).toEqual([
         'game/assets/hero.ktx2',
         'game/game.mjs',
-        'game/mobile-preload.cjs',
       ]);
 
       const onDisk = JSON.parse(
         await readFile(join(planned.value.outputDir, 'mobile-package-manifest.json'), 'utf8'),
       );
-      expect(onDisk.bundleId).toBe('com.forgeax.redname');
+      expect(onDisk.bundleId).toBe('com.forgeax.sample');
     } finally {
       await rm(root, { recursive: true, force: true });
     }

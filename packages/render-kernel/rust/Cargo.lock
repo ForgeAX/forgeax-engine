@@ -358,6 +358,8 @@ name = "forgeax-render-kernel-wgpu"
 version = "0.0.0"
 dependencies = [
  "forgeax-render-kernel-core",
+ "naga 30.0.1",
+ "objc2",
  "pollster",
  "serde",
  "vello_common",

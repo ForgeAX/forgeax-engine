@@ -199,7 +199,7 @@ const ecsPkg = await import('@forgeax/engine-ecs');
 const { World } = ecsPkg;
 const inputPkg = await import('@forgeax/engine-input');
 const { INPUT_BACKEND_KEY, InputFrameStartScan, INPUT_SNAPSHOT_RESOURCE_KEY } = inputPkg;
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { Materials } = await import('@forgeax/engine-render');
 const { Camera, MeshFilter, MeshRenderer } = await import('@forgeax/engine-render');
 const { Transform } = await import('@forgeax/engine-scene');
@@ -216,7 +216,7 @@ process.once('exit', () => URL.revokeObjectURL(EMPTY_MANIFEST_URL));
 let renderer;
 let assets;
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: EMPTY_MANIFEST_URL });
+  const constructed = await createKernelCompatRenderer(mockCanvas, { bundler: { shaderManifestUrl: EMPTY_MANIFEST_URL } });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;

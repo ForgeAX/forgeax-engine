@@ -131,8 +131,9 @@ fn spotConeReaches(
 }
 
 // The publication without point shadows uses the compact fixed Spot filter.
+// Mask bits 8..15 so high 16 bits (lightFunctionAtlasLightIndex) never pollute PCF.
 fn spotDefaultShadowParams(metadata : u32) -> vec4<f32> {
-  return vec4<f32>(f32(max(metadata >> 8u, 1u)), 0.0, 6.0, 1.0);
+  return vec4<f32>(f32(max((metadata >> 8u) & 0xffu, 1u)), 0.0, 6.0, 1.0);
 }
 
 // Shared surface parameters for punctual direct-lighting evaluators.
@@ -148,6 +149,40 @@ struct DirectSurface {
   ms              : DirectSpecularView,
   useDirectDfgLut : bool,
 };
+
+// Exact-zero front-hemisphere gate for 3D punctual lights (Point, Spot, and
+// Cluster Directional with toLight = -lightDir).
+// When a punctual source has zero sphere/tube extent (all(source == 0)) and
+// the shading model carries no back-hemisphere lobe (Hair, Eye, Subsurface, or
+// Diffuse Transmission), dot(surface.normal, toLight) <= 0 guarantees both
+// nDotL == 0 and specularNDotL == 0 so evalPunctualBodyLobes is identically 0.
+// NaN-preserving (!(dot(...) <= 0.0)) keeps degenerate inputs on the evaluator.
+fn punctualSurfaceHemisphereReaches(
+  toLight : vec3<f32>,
+  source  : vec4<f32>,
+  surface : DirectSurface,
+) -> bool {
+#ifdef HAIR_SHADING_MODEL
+  return true;
+#else
+#ifdef EYE_SHADING_MODEL
+  return true;
+#else
+  if (subsurfaceMaterial.enabled) {
+    return true;
+  }
+#ifdef DIFFUSE_TRANSMISSION_AVAILABLE
+  if (any(surface.transmission > vec3<f32>(0.0))) {
+    return true;
+  }
+#endif
+  if (!all(source == vec4<f32>(0.0))) {
+    return true;
+  }
+  return !(dot(surface.normal, toLight) <= 0.0);
+#endif
+#endif
+}
 
 // Shared punctual BRDF body returning brdf *
 // colorTimesIntensity * nDotL * attenuation. Each caller prepares its incident

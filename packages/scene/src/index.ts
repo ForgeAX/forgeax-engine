@@ -34,12 +34,10 @@ export {
 } from './errors';
 export {
   resolveSceneEntity,
-  type SceneBindingDeclarationError,
   type SceneBindingError,
   type SceneEntityRef,
   sceneEntity,
   sceneEntityAddressKey,
-  validateSceneEntityKeys,
 } from './instances/binding';
 export * from './instances/externalization';
 export * from './instances/field-write';
@@ -59,34 +57,24 @@ export {
   type SceneInstantiateOk,
   type SceneMembersSpawn,
   worldApplyMountOverride,
-  worldBuildSceneEntityComponentDatas,
   worldDespawnDescendants,
   worldDespawnScene,
   worldDetachSceneMember,
   worldGetSceneAssetForInstance,
-  worldGetSceneAssetResolver,
   worldGetSceneInstanceState,
   worldInstantiateScene,
-  worldInstantiateSceneAsset,
-  worldInstantiateSceneAssetFlat,
   worldInstantiateSceneFlat,
-  worldInstantiateSceneRec,
   worldReattachSceneMember,
   worldRemoveSceneOverride,
-  worldResolveMountSource,
   worldResolveSceneAsset,
   worldResolveSceneEntity,
   worldSetSceneAssetResolver,
   worldSetSceneOverride,
-  worldSpawnMountEntity,
-  worldSpawnSceneMembers,
-  worldValidateMountOverrides,
 } from './instances/scene-instances';
 export { setTransformLookAt } from './look-at';
 export * from './mobility-diagnostics';
 export { scenePlugin } from './plugin';
 export {
-  copyPresentationWorldMatrix,
   readPresentationWorldMatrix,
   resetTransformInterpolation,
   TransformInterpolation,

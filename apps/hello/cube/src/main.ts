@@ -173,7 +173,14 @@ if (!app.ok) {
       __forgeaxM7DeviceRecovery: {
         health: () => renderer.inspect().state,
         recover: async () => {
+          const wasLost = renderer.inspect().state === 'device-lost';
+          if (wasLost) {
+            healthTransitions.push({ state: 'recovering', previous: 'device-lost' });
+          }
           const result = await renderer.recover();
+          if (wasLost && !result.ok) {
+            healthTransitions.push({ state: 'device-lost', previous: 'recovering' });
+          }
           return result.ok
             ? result
             : (() => {

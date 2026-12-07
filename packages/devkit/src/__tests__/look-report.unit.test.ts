@@ -1,67 +1,19 @@
+import { encodePng } from '@forgeax/engine-image/png';
 import { describe, expect, it } from 'vitest';
 import { hostStartupDocument } from '../host/startup-source.js';
 import {
   LOOK_HIDDEN_UI_SELECTORS,
   LookRequestError,
-  lookFindings,
   parseLookRequest,
-  summarizeLook,
+  pngExtent,
 } from '../live-look.js';
 
-const WIDTH = 64;
-const HEIGHT = 32;
-type Rgb = readonly [number, number, number];
-
-/** A frame whose centre box (middle half of each axis) and surround have their own colours. */
-function frame(surround: Rgb, centre: Rgb = surround): Uint8Array {
-  const rgba = new Uint8Array(WIDTH * HEIGHT * 4);
-  for (let y = 0; y < HEIGHT; y++)
-    for (let x = 0; x < WIDTH; x++) {
-      const inside =
-        x >= WIDTH / 4 && x < (WIDTH * 3) / 4 && y >= HEIGHT / 4 && y < (HEIGHT * 3) / 4;
-      const [r, g, b] = inside ? centre : surround;
-      rgba.set([r, g, b, 255], (y * WIDTH + x) * 4);
-    }
-  return rgba;
-}
-
-const look = (surround: Rgb, centre?: Rgb) => summarizeLook(frame(surround, centre), WIDTH, HEIGHT);
-
-describe('summarizeLook', () => {
-  it('reports the size and calls one flat colour flat whatever the colour', () => {
-    expect(look([0, 0, 0], [255, 255, 255])).toEqual({ width: WIDTH, height: HEIGHT, flat: false });
-    expect(look([255, 255, 255]).flat).toBe(true);
-    expect(look([12, 80, 30]).flat).toBe(true);
-  });
-});
-
-describe('lookFindings', () => {
-  it('says nothing about how a rendered frame looks', () => {
-    // Washed out, dark or saturated: the picture is judged by opening the PNG.
-    for (const [surround, centre] of [
-      [
-        [200, 205, 198],
-        [194, 199, 193],
-      ],
-      [
-        [4, 4, 8],
-        [20, 18, 30],
-      ],
-      [
-        [60, 120, 50],
-        [250, 190, 90],
-      ],
-    ] as const)
-      expect(lookFindings(look(surround, centre), null)).toEqual([]);
-  });
-
-  it('reports a flat frame, and a recent renderer error before it', () => {
-    expect(lookFindings(look([255, 255, 255]), null)).toEqual([
-      'flat frame: one colour, so nothing rendered or an overlay covers the canvas',
-    ]);
-    expect(lookFindings(look([255, 255, 255]), { code: 'render-publication-invalid' })).toEqual([
-      'renderer error render-publication-invalid: the frame is not the scene; repair it first',
-    ]);
+describe('pngExtent', () => {
+  it('reads the pixel size from the PNG header and rejects other bytes', () => {
+    const png = encodePng(3, 2, new Uint8Array(3 * 2 * 4));
+    expect(pngExtent(png)).toEqual({ width: 3, height: 2 });
+    expect(() => pngExtent(png.subarray(0, 16))).toThrow('live-look-invalid-capture');
+    expect(() => pngExtent(new Uint8Array(64))).toThrow('live-look-invalid-capture');
   });
 });
 
@@ -93,11 +45,33 @@ describe('parseLookRequest', () => {
     expect(parseLookRequest({})).toEqual({});
   });
 
+  it('accepts samples as pixel pairs of the view PNG', () => {
+    expect(
+      parseLookRequest({
+        samples: [
+          [640, 360],
+          [0, 0],
+        ],
+      }),
+    ).toEqual({
+      samples: [
+        { x: 640, y: 360 },
+        { x: 0, y: 0 },
+      ],
+    });
+  });
+
   it.each([
     [{ viewports: '390' }, 'live-look-invalid-viewports'],
     [{ cameras: [] }, 'live-look-invalid-cameras'],
     [{ cameras: [{ position: [0, 1, 2] }] }, 'live-look-invalid-camera'],
     [{ hideUi: 'yes' }, 'live-look-invalid-hide-ui'],
+    [{ samples: [] }, 'live-look-invalid-samples'],
+    [{ samples: [[1]] }, 'live-look-invalid-samples'],
+    [{ samples: [[1.5, 2]] }, 'live-look-invalid-samples'],
+    [{ samples: [[-1, 2]] }, 'live-look-invalid-samples'],
+    [{ samples: [{ x: 1, y: 2 }] }, 'live-look-invalid-samples'],
+    [{ samples: Array.from({ length: 33 }, () => [1, 1]) }, 'live-look-too-many-samples'],
     [
       {
         viewports: '400x400,500x500,600x600',

@@ -95,6 +95,7 @@ export interface RawWasmWgpuKernel {
     mipmapFilter?: string | null,
     compare?: string | null,
     label?: string | null,
+    maxAnisotropy?: number | null,
   ): number;
   destroy_sampler(id: number): void;
   register_shader_program(
@@ -372,6 +373,7 @@ export class WasmWgpuRenderKernel
             desc.mipmapFilter ?? null,
             desc.compare ?? null,
             desc.label ?? null,
+            desc.maxAnisotropy ?? null,
           ),
         );
         if (!idRes.ok) return idRes;

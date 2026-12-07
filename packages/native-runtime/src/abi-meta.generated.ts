@@ -1,10 +1,10 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x495b29960caa1f3b
+// ABI_HASH: 0x109ca7a77bd3d621
 
-export const FORGEAX_NATIVE_ABI_VERSION = 1 as const;
-export const FORGEAX_NATIVE_ABI_HASH = 5285864312083717947n as const;
-export const FORGEAX_NATIVE_ABI_HASH_HEX = '0x495b29960caa1f3b' as const;
+export const FORGEAX_NATIVE_ABI_VERSION = 2 as const;
+export const FORGEAX_NATIVE_ABI_HASH = 1197015938752566817n as const;
+export const FORGEAX_NATIVE_ABI_HASH_HEX = '0x109ca7a77bd3d621' as const;
 
 export const HANDLE_TAG = {
   Kernel: 1,
@@ -96,3 +96,50 @@ export const UI_OP = {
   SET_CANVAS_TEXTURE: 24,
   SYNC_CANVAS_NODE: 25,
 } as const;
+
+export const EVENT_BATCH_MAGIC = 'FXE1' as const;
+export const EVENT_BATCH_VERSION = 1 as const;
+/** Event kind names indexed by wire opcode; opcode 0 carries its own name. */
+export const EVENT_KIND_NAMES = [
+  '',
+  'close-requested',
+  'resized',
+  'scale-changed',
+  'redraw',
+  'focus',
+  'visibility',
+  'key-down',
+  'key-up',
+  'pointer-move',
+  'pointer-down',
+  'pointer-up',
+  'pointer-wheel',
+  'pointer-pinch',
+  'pointer-leave',
+  'pointer-relative',
+  'ime-preedit',
+  'ime-commit',
+  'ime-cancel',
+] as const;
+/** Optional event fields in presence-mask bit order. */
+export const EVENT_FIELDS = [
+  ['width', 'u32'],
+  ['height', 'u32'],
+  ['scaleFactor', 'f64'],
+  ['focused', 'bool'],
+  ['visible', 'bool'],
+  ['code', 'str'],
+  ['key', 'str'],
+  ['text', 'str'],
+  ['repeat', 'bool'],
+  ['shiftKey', 'bool'],
+  ['ctrlKey', 'bool'],
+  ['altKey', 'bool'],
+  ['metaKey', 'bool'],
+  ['x', 'f64'],
+  ['y', 'f64'],
+  ['dx', 'f64'],
+  ['dy', 'f64'],
+  ['button', 'str'],
+  ['generation', 'u32'],
+] as const;

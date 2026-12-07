@@ -2,7 +2,8 @@
 // Byte-for-byte mirror of Rust `kernel-wgpu/src/scene_gpu.rs` (`LAYOUT_FAMILY_SCENE_4BGL = 2`):
 //   @group(0) @binding(0): var<uniform> view (dynamic offset, VIEW_UNIFORM_SLOT_STRIDE = 1536)
 //   @group(1) @binding(0..6): material UBO + baseColor, sampler, normal, metallicRoughness, emissive, occlusion
-//   @group(2) @binding(0..4): scene_objects (96B/row), scene_lights (64B/light), shadow depth tex, shadow cmp sampler, skin_joints
+//   @group(2) @binding(0..4): scene_objects (96B/row), scene_lights (96B/light), shadow depth tex, shadow cmp sampler, skin_joints
+//   @group(2) @binding(14): scene_light_tree (32B/node point-query tree packed by kernel-core `light_bvh`)
 //   @group(3) @binding(0): instance_rows (array<u32>)
 
 import type {
@@ -25,7 +26,8 @@ import {
 import { VIEW_UNIFORM_SLOT_STRIDE } from './pso-key.js';
 
 export const SCENE_OBJECT_STRIDE_BYTES = 96;
-export const SCENE_LIGHT_STRIDE_BYTES = 64;
+export const SCENE_LIGHT_STRIDE_BYTES = 96;
+export const SCENE_LIGHT_TREE_NODE_BYTES = 32;
 
 const STAGE_VERTEX = 0x1;
 const STAGE_FRAGMENT = 0x2;
@@ -52,7 +54,10 @@ function nextPow2(minValue: number, floor: number): number {
 }
 
 export interface RhiScene4BglMaterialViews {
+  /** Buffer holding the parameter block; draws select the block with a dynamic offset. */
   readonly uniformBuffer: Buffer;
+  /** Bytes of one parameter block. */
+  readonly uniformSize: number;
   readonly baseColor?: TextureView | undefined;
   readonly normal?: TextureView | undefined;
   readonly metallicRoughness?: TextureView | undefined;
@@ -132,7 +137,8 @@ export function supportsSceneLightFunctionAtlas(device: RhiDevice): boolean {
     device.caps.backendKind !== 'wgpu-webgl2' &&
     (device.limits.maxSampledTexturesPerShaderStage ?? 0) >=
       EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES &&
-    (device.limits.maxStorageBuffersPerShaderStage ?? 0) >= 5 &&
+    // Object rows, light rows, light tree, two modifier tables and instance rows share a stage.
+    (device.limits.maxStorageBuffersPerShaderStage ?? 0) >= 6 &&
     (device.limits.maxTextureArrayLayers ?? 0) >= 32
   );
 }
@@ -200,7 +206,11 @@ function createFourBindGroupLayouts(device: RhiDevice): BglBundle | undefined {
   const bglMatRes = device.createBindGroupLayout({
     label: 'kernel.4bgl.material',
     entries: [
-      { binding: 0, visibility: STAGE_VERTEX_FRAGMENT, buffer: { type: 'uniform' } },
+      {
+        binding: 0,
+        visibility: STAGE_VERTEX_FRAGMENT,
+        buffer: { type: 'uniform', hasDynamicOffset: true },
+      },
       { binding: 1, visibility: STAGE_FRAGMENT, texture: { sampleType: 'float' } },
       { binding: 2, visibility: STAGE_FRAGMENT, sampler: { type: 'filtering' } },
       { binding: 3, visibility: STAGE_FRAGMENT, texture: { sampleType: 'float' } },
@@ -252,6 +262,7 @@ function createFourBindGroupLayouts(device: RhiDevice): BglBundle | undefined {
             { binding: 13, visibility: STAGE_FRAGMENT, sampler: { type: 'filtering' as const } },
           ]
         : []),
+      { binding: 14, visibility: STAGE_FRAGMENT, buffer: { type: 'read-only-storage' } },
     ],
   });
   if (!bglSceneRes.ok) return undefined;
@@ -351,6 +362,42 @@ function createDefaultEnvCubemap(
   return { texture: texRes.value, view: viewRes.value };
 }
 
+type InitialSceneBufferSizes = Record<
+  'view' | 'objects' | 'lights' | 'lightTree' | 'skin' | 'instances',
+  number
+>;
+
+/** The view ring and the scene storage buffers at their starting capacities, or none of them. */
+function createInitialSceneBuffers(
+  device: RhiDevice,
+  sizes: InitialSceneBufferSizes,
+): Record<keyof InitialSceneBufferSizes, Buffer> | undefined {
+  const make = (label: string, size: number, usage: number) => {
+    const created = device.createBuffer({ label, size, usage });
+    return created.ok ? created.value : undefined;
+  };
+  const view = make('kernel.4bgl.view-ring', sizes.view, BUF_UNIFORM | BUF_COPY_DST);
+  const objects = make('kernel.4bgl.scene-objects', sizes.objects, BUF_STORAGE | BUF_COPY_DST);
+  const lights = make('kernel.4bgl.scene-lights', sizes.lights, BUF_STORAGE | BUF_COPY_DST);
+  const lightTree = make(
+    'kernel.4bgl.scene-light-tree',
+    sizes.lightTree,
+    BUF_STORAGE | BUF_COPY_DST,
+  );
+  const skin = make('kernel.4bgl.skin-joints', sizes.skin, BUF_STORAGE | BUF_COPY_DST);
+  const instances = make('kernel.4bgl.instance-rows', sizes.instances, BUF_STORAGE | BUF_COPY_DST);
+  if (
+    view === undefined ||
+    objects === undefined ||
+    lights === undefined ||
+    lightTree === undefined ||
+    skin === undefined ||
+    instances === undefined
+  )
+    return undefined;
+  return { view, objects, lights, lightTree, skin, instances };
+}
+
 export class RhiScene4BglState {
   readonly bglView: BindGroupLayout;
   readonly bglMaterial: BindGroupLayout;
@@ -366,6 +413,8 @@ export class RhiScene4BglState {
   private sceneObjectsCapBytes: number;
   private sceneLightsBuf: Buffer;
   private sceneLightsCapBytes: number;
+  private sceneLightTreeBuf: Buffer;
+  private sceneLightTreeCapBytes: number;
   private skinJointsBuf: Buffer;
   private skinJointsCapBytes: number;
   private instanceRowsBuf: Buffer;
@@ -386,6 +435,19 @@ export class RhiScene4BglState {
 
   meshSceneBindGroup: BindGroup;
   instancesBindGroup: BindGroup;
+  currentViewUniformBase = 0;
+  private batchActive = false;
+  private viewUniformCursor = 0;
+  private instanceRowsCursor = 0;
+  private sceneLightsCursor = 0;
+  private currentLightsSlice:
+    | { readonly buffer: Buffer; readonly offset: number; readonly size: number }
+    | undefined;
+  private sceneLightTreeCursor = 0;
+  private currentLightTreeSlice:
+    | { readonly buffer: Buffer; readonly offset: number; readonly size: number }
+    | undefined;
+  private readonly retiredBatchBuffers: Buffer[] = [];
   private lightFunctionAtlas: import('./contract.js').KernelLightFunctionAtlasBindings | undefined;
   private lightModifiers: import('./contract.js').KernelLightModifierBindings | undefined;
   private shadowMeshSceneBgs = new WeakMap<
@@ -412,6 +474,8 @@ export class RhiScene4BglState {
       readonly sceneObjectsCapBytes: number;
       readonly sceneLightsBuf: Buffer;
       readonly sceneLightsCapBytes: number;
+      readonly sceneLightTreeBuf: Buffer;
+      readonly sceneLightTreeCapBytes: number;
       readonly skinJointsBuf: Buffer;
       readonly skinJointsCapBytes: number;
       readonly instanceRowsBuf: Buffer;
@@ -449,6 +513,8 @@ export class RhiScene4BglState {
     this.sceneObjectsCapBytes = buffers.sceneObjectsCapBytes;
     this.sceneLightsBuf = buffers.sceneLightsBuf;
     this.sceneLightsCapBytes = buffers.sceneLightsCapBytes;
+    this.sceneLightTreeBuf = buffers.sceneLightTreeBuf;
+    this.sceneLightTreeCapBytes = buffers.sceneLightTreeCapBytes;
     this.skinJointsBuf = buffers.skinJointsBuf;
     this.skinJointsCapBytes = buffers.skinJointsCapBytes;
     this.instanceRowsBuf = buffers.instanceRowsBuf;
@@ -479,35 +545,19 @@ export class RhiScene4BglState {
     const frameUniformCap = 4096;
     const sceneObjectsCapBytes = 256 * SCENE_OBJECT_STRIDE_BYTES;
     const sceneLightsCapBytes = 16 * SCENE_LIGHT_STRIDE_BYTES;
+    const sceneLightTreeCapBytes = 32 * SCENE_LIGHT_TREE_NODE_BYTES;
     const skinJointsCapBytes = 64 * 64;
     const instanceRowsCapBytes = 1024 * 4;
 
-    const fuRes = device.createBuffer({
-      label: 'kernel.4bgl.view-ring',
-      size: frameUniformCap,
-      usage: BUF_UNIFORM | BUF_COPY_DST,
+    const buffers = createInitialSceneBuffers(device, {
+      view: frameUniformCap,
+      objects: sceneObjectsCapBytes,
+      lights: sceneLightsCapBytes,
+      lightTree: sceneLightTreeCapBytes,
+      skin: skinJointsCapBytes,
+      instances: instanceRowsCapBytes,
     });
-    const objRes = device.createBuffer({
-      label: 'kernel.4bgl.scene-objects',
-      size: sceneObjectsCapBytes,
-      usage: BUF_STORAGE | BUF_COPY_DST,
-    });
-    const lgtRes = device.createBuffer({
-      label: 'kernel.4bgl.scene-lights',
-      size: sceneLightsCapBytes,
-      usage: BUF_STORAGE | BUF_COPY_DST,
-    });
-    const skinRes = device.createBuffer({
-      label: 'kernel.4bgl.skin-joints',
-      size: skinJointsCapBytes,
-      usage: BUF_STORAGE | BUF_COPY_DST,
-    });
-    const instRes = device.createBuffer({
-      label: 'kernel.4bgl.instance-rows',
-      size: instanceRowsCapBytes,
-      usage: BUF_STORAGE | BUF_COPY_DST,
-    });
-    if (!fuRes.ok || !objRes.ok || !lgtRes.ok || !skinRes.ok || !instRes.ok) return undefined;
+    if (buffers === undefined) return undefined;
 
     const white = createSolid1x1Texture(device, 'kernel.4bgl.default-white', [255, 255, 255, 255]);
     const whiteArrayViewRes =
@@ -574,7 +624,7 @@ export class RhiScene4BglState {
           binding: 0,
           resource: {
             kind: 'buffer',
-            value: { buffer: fuRes.value, offset: 0, size: VIEW_UNIFORM_SLOT_STRIDE },
+            value: { buffer: buffers.view, offset: 0, size: VIEW_UNIFORM_SLOT_STRIDE },
           },
         },
       ],
@@ -583,31 +633,32 @@ export class RhiScene4BglState {
       label: 'kernel.4bgl.mesh-scene-bg',
       layout: bgls.bglMeshScene,
       entries: [
-        { binding: 0, resource: { kind: 'buffer', value: { buffer: objRes.value } } },
-        { binding: 1, resource: { kind: 'buffer', value: { buffer: lgtRes.value } } },
+        { binding: 0, resource: { kind: 'buffer', value: { buffer: buffers.objects } } },
+        { binding: 1, resource: { kind: 'buffer', value: { buffer: buffers.lights } } },
         { binding: 2, resource: { kind: 'textureView', value: shadow.view } },
         { binding: 3, resource: { kind: 'sampler', value: shSmpRes.value } },
-        { binding: 4, resource: { kind: 'buffer', value: { buffer: skinRes.value } } },
+        { binding: 4, resource: { kind: 'buffer', value: { buffer: buffers.skin } } },
         { binding: 5, resource: { kind: 'textureView', value: envCube.view } },
         { binding: 6, resource: { kind: 'sampler', value: envSmpRes.value } },
         { binding: 7, resource: { kind: 'textureView', value: white.view } },
         ...lightFunctionBindGroupEntries(
           supportsSceneLightFunctionAtlas(device),
           white.view,
-          lgtRes.value,
+          buffers.lights,
         ),
         ...lightModifierBindGroupEntries(
           supportsSceneLightFunctionAtlas(device),
           whiteArrayViewRes.value,
           envSmpRes.value,
-          lgtRes.value,
+          buffers.lights,
         ),
+        { binding: 14, resource: { kind: 'buffer', value: { buffer: buffers.lightTree } } },
       ],
     });
     const instBg = device.createBindGroup({
       label: 'kernel.4bgl.instances-bg',
       layout: bgls.bglInstances,
-      entries: [{ binding: 0, resource: { kind: 'buffer', value: { buffer: instRes.value } } }],
+      entries: [{ binding: 0, resource: { kind: 'buffer', value: { buffer: buffers.instances } } }],
     });
     if (!viewBg.ok || !meshSceneBg.ok || !instBg.ok) return undefined;
 
@@ -615,15 +666,17 @@ export class RhiScene4BglState {
       device,
       bgls,
       {
-        frameUniformBuf: fuRes.value,
+        frameUniformBuf: buffers.view,
         frameUniformCap,
-        sceneObjectsBuf: objRes.value,
+        sceneObjectsBuf: buffers.objects,
         sceneObjectsCapBytes,
-        sceneLightsBuf: lgtRes.value,
+        sceneLightsBuf: buffers.lights,
         sceneLightsCapBytes,
-        skinJointsBuf: skinRes.value,
+        sceneLightTreeBuf: buffers.lightTree,
+        sceneLightTreeCapBytes,
+        skinJointsBuf: buffers.skin,
         skinJointsCapBytes,
-        instanceRowsBuf: instRes.value,
+        instanceRowsBuf: buffers.instances,
         instanceRowsCapBytes,
       },
       {
@@ -648,8 +701,52 @@ export class RhiScene4BglState {
     );
   }
 
+  beginBatch(): void {
+    this.batchActive = true;
+    this.viewUniformCursor = 0;
+    this.currentViewUniformBase = 0;
+    this.instanceRowsCursor = 0;
+    this.sceneLightsCursor = 0;
+    this.currentLightsSlice = undefined;
+    this.sceneLightTreeCursor = 0;
+    this.currentLightTreeSlice = undefined;
+  }
+
+  endBatch(): void {
+    const hadLightsSlice = this.currentLightsSlice !== undefined;
+    const hadInstCursor = this.instanceRowsCursor > 0;
+    this.batchActive = false;
+    this.viewUniformCursor = 0;
+    this.currentViewUniformBase = 0;
+    this.instanceRowsCursor = 0;
+    this.sceneLightsCursor = 0;
+    this.currentLightsSlice = undefined;
+    this.sceneLightTreeCursor = 0;
+    this.currentLightTreeSlice = undefined;
+    if (hadLightsSlice) this.rebuildDefaultMeshSceneBg();
+    if (hadInstCursor) {
+      const bgRes = this.device.createBindGroup({
+        label: 'kernel.4bgl.instances-bg',
+        layout: this.bglInstances,
+        entries: [
+          { binding: 0, resource: { kind: 'buffer', value: { buffer: this.instanceRowsBuf } } },
+        ],
+      });
+      if (bgRes.ok) this.instancesBindGroup = bgRes.value;
+    }
+    for (const buf of this.retiredBatchBuffers) this.device.destroyBuffer(buf);
+    this.retiredBatchBuffers.length = 0;
+  }
+
+  private retireOrDestroyBuffer(buf: Buffer): void {
+    if (this.batchActive) this.retiredBatchBuffers.push(buf);
+    else this.device.destroyBuffer(buf);
+  }
+
   uploadViewUniforms(uniformData: Uint8Array): void {
-    const needed = ((uniformData.byteLength + 255) & ~255) + VIEW_UNIFORM_SLOT_STRIDE;
+    let offset = this.batchActive ? (this.viewUniformCursor + 255) & ~255 : 0;
+    const alignedSpan = (uniformData.byteLength + 255) & ~255;
+    const needed = offset + alignedSpan + VIEW_UNIFORM_SLOT_STRIDE;
     if (needed > this.frameUniformCap) {
       const nextCap = nextPow2(needed, 4096);
       const nextRes = this.device.createBuffer({
@@ -672,15 +769,18 @@ export class RhiScene4BglState {
           ],
         });
         if (bgRes.ok) {
-          this.device.destroyBuffer(this.frameUniformBuf);
+          this.retireOrDestroyBuffer(this.frameUniformBuf);
           this.frameUniformBuf = nextRes.value;
           this.frameUniformCap = nextCap;
           this.viewBindGroup = bgRes.value;
+          offset = 0;
         }
       }
     }
+    this.currentViewUniformBase = offset;
+    if (this.batchActive) this.viewUniformCursor = offset + Math.max(256, alignedSpan);
     if (uniformData.byteLength > 0) {
-      this.device.queue.writeBuffer(this.frameUniformBuf, 0, align4Bytes(uniformData));
+      this.device.queue.writeBuffer(this.frameUniformBuf, offset, align4Bytes(uniformData));
     }
   }
 
@@ -694,7 +794,7 @@ export class RhiScene4BglState {
       usage: BUF_STORAGE | BUF_COPY_DST,
     });
     if (!res.ok) return false;
-    this.device.destroyBuffer(this.sceneObjectsBuf);
+    this.retireOrDestroyBuffer(this.sceneObjectsBuf);
     this.sceneObjectsBuf = res.value;
     this.sceneObjectsCapBytes = nextCap;
     this.rebuildDefaultMeshSceneBg();
@@ -712,25 +812,84 @@ export class RhiScene4BglState {
     this.device.queue.writeBuffer(this.sceneObjectsBuf, 0, align4Bytes(packedBytes));
   }
 
-  uploadSceneLights(packedBytes: Uint8Array): void {
-    if (packedBytes.byteLength === 0) return;
-    let rebind = false;
-    if (packedBytes.byteLength > this.sceneLightsCapBytes) {
-      const nextCap = nextPow2(packedBytes.byteLength, 16 * SCENE_LIGHT_STRIDE_BYTES);
-      const res = this.device.createBuffer({
-        label: 'kernel.4bgl.scene-lights',
-        size: nextCap,
-        usage: BUF_STORAGE | BUF_COPY_DST,
-      });
-      if (res.ok) {
+  /** Replaces the light rows and their point-query tree; `treeBytes` is never empty. */
+  uploadSceneLights(rowBytes: Uint8Array, treeBytes: Uint8Array): void {
+    if (!this.batchActive) {
+      let rebind = false;
+      if (rowBytes.byteLength > this.sceneLightsCapBytes) {
+        const nextCap = nextPow2(rowBytes.byteLength, 16 * SCENE_LIGHT_STRIDE_BYTES);
+        const res = this.device.createBuffer({
+          label: 'kernel.4bgl.scene-lights',
+          size: nextCap,
+          usage: BUF_STORAGE | BUF_COPY_DST,
+        });
+        if (!res.ok) return;
         this.device.destroyBuffer(this.sceneLightsBuf);
         this.sceneLightsBuf = res.value;
         this.sceneLightsCapBytes = nextCap;
         rebind = true;
       }
+      if (treeBytes.byteLength > this.sceneLightTreeCapBytes) {
+        const nextCap = nextPow2(treeBytes.byteLength, 32 * SCENE_LIGHT_TREE_NODE_BYTES);
+        const res = this.device.createBuffer({
+          label: 'kernel.4bgl.scene-light-tree',
+          size: nextCap,
+          usage: BUF_STORAGE | BUF_COPY_DST,
+        });
+        if (!res.ok) return;
+        this.device.destroyBuffer(this.sceneLightTreeBuf);
+        this.sceneLightTreeBuf = res.value;
+        this.sceneLightTreeCapBytes = nextCap;
+        rebind = true;
+      }
+      if (rowBytes.byteLength > 0) this.device.queue.writeBuffer(this.sceneLightsBuf, 0, rowBytes);
+      this.device.queue.writeBuffer(this.sceneLightTreeBuf, 0, treeBytes);
+      if (rebind) this.rebuildDefaultMeshSceneBg();
+      return;
     }
-    this.device.queue.writeBuffer(this.sceneLightsBuf, 0, align4Bytes(packedBytes));
-    if (rebind) this.rebuildDefaultMeshSceneBg();
+    // In a batch every World keeps its own rows and tree until the batch is submitted, so each
+    // upload takes the next slice of both buffers and the bind group is rebuilt over them.
+    let offset = (this.sceneLightsCursor + 255) & ~255;
+    const sliceSize = Math.max(SCENE_LIGHT_STRIDE_BYTES, rowBytes.byteLength);
+    if (offset + sliceSize > this.sceneLightsCapBytes) {
+      const nextCap = nextPow2(offset + sliceSize, 16 * SCENE_LIGHT_STRIDE_BYTES);
+      const res = this.device.createBuffer({
+        label: 'kernel.4bgl.scene-lights',
+        size: nextCap,
+        usage: BUF_STORAGE | BUF_COPY_DST,
+      });
+      if (!res.ok) return;
+      this.retireOrDestroyBuffer(this.sceneLightsBuf);
+      this.sceneLightsBuf = res.value;
+      this.sceneLightsCapBytes = nextCap;
+      offset = 0;
+    }
+    let treeOffset = (this.sceneLightTreeCursor + 255) & ~255;
+    if (treeOffset + treeBytes.byteLength > this.sceneLightTreeCapBytes) {
+      const nextCap = nextPow2(treeOffset + treeBytes.byteLength, 32 * SCENE_LIGHT_TREE_NODE_BYTES);
+      const res = this.device.createBuffer({
+        label: 'kernel.4bgl.scene-light-tree',
+        size: nextCap,
+        usage: BUF_STORAGE | BUF_COPY_DST,
+      });
+      if (!res.ok) return;
+      this.retireOrDestroyBuffer(this.sceneLightTreeBuf);
+      this.sceneLightTreeBuf = res.value;
+      this.sceneLightTreeCapBytes = nextCap;
+      treeOffset = 0;
+    }
+    if (rowBytes.byteLength > 0)
+      this.device.queue.writeBuffer(this.sceneLightsBuf, offset, rowBytes);
+    this.device.queue.writeBuffer(this.sceneLightTreeBuf, treeOffset, treeBytes);
+    this.currentLightsSlice = { buffer: this.sceneLightsBuf, offset, size: sliceSize };
+    this.currentLightTreeSlice = {
+      buffer: this.sceneLightTreeBuf,
+      offset: treeOffset,
+      size: treeBytes.byteLength,
+    };
+    this.sceneLightsCursor = offset + sliceSize;
+    this.sceneLightTreeCursor = treeOffset + treeBytes.byteLength;
+    this.rebuildDefaultMeshSceneBg();
   }
 
   uploadSkinJoints(slotOffset: number, jointMatrices: Float32Array): void {
@@ -747,7 +906,7 @@ export class RhiScene4BglState {
         usage: BUF_STORAGE | BUF_COPY_DST,
       });
       if (res.ok) {
-        this.device.destroyBuffer(this.skinJointsBuf);
+        this.retireOrDestroyBuffer(this.skinJointsBuf);
         this.skinJointsBuf = res.value;
         this.skinJointsCapBytes = nextCap;
         rebind = true;
@@ -764,32 +923,70 @@ export class RhiScene4BglState {
   uploadInstanceRows(rows: Uint32Array): void {
     if (rows.length === 0) return;
     const needed = rows.byteLength;
-    if (needed > this.instanceRowsCapBytes) {
-      const nextCap = nextPow2(needed, 1024 * 4);
+    if (!this.batchActive) {
+      if (needed > this.instanceRowsCapBytes) {
+        const nextCap = nextPow2(needed, 1024 * 4);
+        const res = this.device.createBuffer({
+          label: 'kernel.4bgl.instance-rows',
+          size: nextCap,
+          usage: BUF_STORAGE | BUF_COPY_DST,
+        });
+        if (res.ok) {
+          const bgRes = this.device.createBindGroup({
+            label: 'kernel.4bgl.instances-bg',
+            layout: this.bglInstances,
+            entries: [{ binding: 0, resource: { kind: 'buffer', value: { buffer: res.value } } }],
+          });
+          if (bgRes.ok) {
+            this.device.destroyBuffer(this.instanceRowsBuf);
+            this.instanceRowsBuf = res.value;
+            this.instanceRowsCapBytes = nextCap;
+            this.instancesBindGroup = bgRes.value;
+          }
+        }
+      }
+      this.device.queue.writeBuffer(
+        this.instanceRowsBuf,
+        0,
+        new Uint8Array(rows.buffer, rows.byteOffset, needed),
+      );
+      return;
+    }
+    let offset = (this.instanceRowsCursor + 255) & ~255;
+    if (offset + needed > this.instanceRowsCapBytes) {
+      const nextCap = nextPow2(offset + needed, 4096);
       const res = this.device.createBuffer({
         label: 'kernel.4bgl.instance-rows',
         size: nextCap,
         usage: BUF_STORAGE | BUF_COPY_DST,
       });
       if (res.ok) {
-        const bgRes = this.device.createBindGroup({
-          label: 'kernel.4bgl.instances-bg',
-          layout: this.bglInstances,
-          entries: [{ binding: 0, resource: { kind: 'buffer', value: { buffer: res.value } } }],
-        });
-        if (bgRes.ok) {
-          this.device.destroyBuffer(this.instanceRowsBuf);
-          this.instanceRowsBuf = res.value;
-          this.instanceRowsCapBytes = nextCap;
-          this.instancesBindGroup = bgRes.value;
-        }
+        this.retireOrDestroyBuffer(this.instanceRowsBuf);
+        this.instanceRowsBuf = res.value;
+        this.instanceRowsCapBytes = nextCap;
+        offset = 0;
       }
     }
     this.device.queue.writeBuffer(
       this.instanceRowsBuf,
-      0,
+      offset,
       new Uint8Array(rows.buffer, rows.byteOffset, needed),
     );
+    const bgRes = this.device.createBindGroup({
+      label: 'kernel.4bgl.instances-slice-bg',
+      layout: this.bglInstances,
+      entries: [
+        {
+          binding: 0,
+          resource: {
+            kind: 'buffer',
+            value: { buffer: this.instanceRowsBuf, offset, size: needed },
+          },
+        },
+      ],
+    });
+    if (bgRes.ok) this.instancesBindGroup = bgRes.value;
+    this.instanceRowsCursor = offset + needed;
   }
 
   createMaterialBindGroup(views: RhiScene4BglMaterialViews): BindGroup | undefined {
@@ -797,7 +994,13 @@ export class RhiScene4BglState {
       label: 'kernel.4bgl.material-bg',
       layout: this.bglMaterial,
       entries: [
-        { binding: 0, resource: { kind: 'buffer', value: { buffer: views.uniformBuffer } } },
+        {
+          binding: 0,
+          resource: {
+            kind: 'buffer',
+            value: { buffer: views.uniformBuffer, offset: 0, size: views.uniformSize },
+          },
+        },
         {
           binding: 1,
           resource: { kind: 'textureView', value: views.baseColor ?? this.defaultWhiteView },
@@ -1042,7 +1245,7 @@ export class RhiScene4BglState {
 
   createCustomMaterialBindGroup(
     layoutEntries: readonly KernelCustomMaterialLayoutEntry[],
-    uniformBuffer: Buffer,
+    uniform: { readonly buffer: Buffer; readonly offset: number; readonly size: number },
     bindings: readonly KernelCustomMaterialBinding[] | undefined,
     resolvers: RhiScene4BglCustomResolvers,
   ): BindGroup | undefined {
@@ -1056,7 +1259,7 @@ export class RhiScene4BglState {
       }
     }
     const bgEntries: BindGroupEntry[] = [
-      { binding: 0, resource: { kind: 'buffer', value: { buffer: uniformBuffer } } },
+      { binding: 0, resource: { kind: 'buffer', value: uniform } },
     ];
     for (let i = 0; i < layoutEntries.length; i++) {
       const entry = layoutEntries[i] as KernelCustomMaterialLayoutEntry;
@@ -1122,7 +1325,13 @@ export class RhiScene4BglState {
       layout: this.bglMeshScene,
       entries: [
         { binding: 0, resource: { kind: 'buffer', value: { buffer: this.sceneObjectsBuf } } },
-        { binding: 1, resource: { kind: 'buffer', value: { buffer: this.sceneLightsBuf } } },
+        {
+          binding: 1,
+          resource: {
+            kind: 'buffer',
+            value: this.currentLightsSlice ?? { buffer: this.sceneLightsBuf },
+          },
+        },
         { binding: 2, resource: { kind: 'textureView', value: sh } },
         { binding: 3, resource: { kind: 'sampler', value: this.shadowSampler } },
         { binding: 4, resource: { kind: 'buffer', value: { buffer: this.skinJointsBuf } } },
@@ -1142,6 +1351,13 @@ export class RhiScene4BglState {
           this.sceneLightsBuf,
           this.lightModifiers,
         ),
+        {
+          binding: 14,
+          resource: {
+            kind: 'buffer',
+            value: this.currentLightTreeSlice ?? { buffer: this.sceneLightTreeBuf },
+          },
+        },
       ],
     });
     if (!res.ok) return undefined;
@@ -1164,7 +1380,13 @@ export class RhiScene4BglState {
       layout: this.bglMeshScene,
       entries: [
         { binding: 0, resource: { kind: 'buffer', value: { buffer: this.sceneObjectsBuf } } },
-        { binding: 1, resource: { kind: 'buffer', value: { buffer: this.sceneLightsBuf } } },
+        {
+          binding: 1,
+          resource: {
+            kind: 'buffer',
+            value: this.currentLightsSlice ?? { buffer: this.sceneLightsBuf },
+          },
+        },
         { binding: 2, resource: { kind: 'textureView', value: this.defaultShadowView } },
         { binding: 3, resource: { kind: 'sampler', value: this.shadowSampler } },
         { binding: 4, resource: { kind: 'buffer', value: { buffer: this.skinJointsBuf } } },
@@ -1184,6 +1406,13 @@ export class RhiScene4BglState {
           this.sceneLightsBuf,
           this.lightModifiers,
         ),
+        {
+          binding: 14,
+          resource: {
+            kind: 'buffer',
+            value: this.currentLightTreeSlice ?? { buffer: this.sceneLightTreeBuf },
+          },
+        },
       ],
     });
     if (res.ok) this.meshSceneBindGroup = res.value;
@@ -1206,6 +1435,7 @@ export class RhiScene4BglState {
     this.device.destroyBuffer(this.frameUniformBuf);
     this.device.destroyBuffer(this.sceneObjectsBuf);
     this.device.destroyBuffer(this.sceneLightsBuf);
+    this.device.destroyBuffer(this.sceneLightTreeBuf);
     this.device.destroyBuffer(this.skinJointsBuf);
     this.device.destroyBuffer(this.instanceRowsBuf);
     this.device.destroyTexture(this.defaultWhiteTex);

@@ -11,7 +11,7 @@ import {
   TEXTURE_FORMAT_RGBA8_UNORM,
   type TextureFormatCode,
 } from '../dynamic-texture.js';
-import type { KernelError, Result } from '../errors.js';
+import { type KernelError, ok, type Result } from '../errors.js';
 import type { MaterialId, MeshId, SamplerId, ShaderProgramId, TextureId } from '../handles.js';
 import {
   LAYOUT_FAMILY_SCENE_4BGL,
@@ -45,6 +45,7 @@ import {
   WGSL_KERNEL_DEPTH_PREPASS_SKINNED,
   WGSL_KERNEL_DEPTH_RESOLVE_MSAA,
   WGSL_KERNEL_ENV_BACKGROUND,
+  WGSL_KERNEL_ENV_BACKGROUND_CUBE,
   WGSL_KERNEL_FALLBACK_DEPTH,
   WGSL_KERNEL_FALLBACK_DEPTH_SKINNED,
   WGSL_KERNEL_FXAA,
@@ -52,6 +53,7 @@ import {
   WGSL_KERNEL_SHADOW_DEPTH,
   WGSL_KERNEL_SHADOW_MASKED,
   WGSL_KERNEL_SHADOW_MASKED_SKINNED,
+  WGSL_KERNEL_SHADOW_TILE_EXTRACT,
   WGSL_KERNEL_SKYBOX,
   WGSL_KERNEL_SSAO,
   WGSL_KERNEL_SSAO_MSAA,
@@ -110,7 +112,7 @@ export interface CachedMaterialRecord {
   readonly masked: boolean;
   readonly unlit: boolean;
   readonly skinned: boolean;
-  readonly queue: number;
+  queue: number;
   readonly baseColor: [number, number, number, number];
   readonly emissive: [number, number, number];
   roughness: number;
@@ -159,7 +161,8 @@ export function tonemapModeToCode(mode: KernelTonemapMode | undefined): number {
 
 export const DEFAULT_SKY = [0.2, 0.22, 0.25] as const;
 export const DEFAULT_GROUND = [0.1, 0.1, 0.12] as const;
-export const MAX_SHADOW_SLOTS = 10;
+/** Up to 4 directional/spot cascades + 4 simultaneous 6-face point-light cube shadows (UE 5.8.1 ShadowSetup). */
+export const MAX_SHADOW_SLOTS = 28;
 
 export const POINT_CUBE_FACES: readonly {
   readonly dir: readonly [number, number, number];
@@ -181,6 +184,31 @@ export interface ShadowAtlasLayout {
   readonly height: number;
 }
 
+export function resolveEffectiveShadowTileDim(
+  lights: readonly {
+    readonly kind?: string | undefined;
+    readonly castShadow?: boolean | undefined;
+    readonly intensity?: number | undefined;
+    readonly shadowMapSize?: number | undefined;
+  }[],
+  defaultShadowMapSize: number,
+  hasPointShadow: boolean,
+): number {
+  if (hasPointShadow) return defaultShadowMapSize;
+  let requested = defaultShadowMapSize;
+  for (let i = 0; i < lights.length; i++) {
+    const l = lights[i];
+    if (l === undefined || l.castShadow !== true || (l.intensity ?? 0) <= 0) continue;
+    if (l.kind === 'point') continue;
+    const sz = l.shadowMapSize;
+    if (sz !== undefined && Number.isFinite(sz) && sz > requested) {
+      requested = sz;
+    }
+  }
+  const maxDim = Math.max(defaultShadowMapSize, 2048);
+  return Math.max(256, Math.min(maxDim, Math.round(requested)));
+}
+
 export function computeShadowAtlasLayout(
   totalSlots: number,
   hasPointShadow: boolean,
@@ -193,6 +221,15 @@ export function computeShadowAtlasLayout(
         rows: 1,
         tileDim: baseShadowMapSize,
         width: baseShadowMapSize,
+        height: baseShadowMapSize,
+      };
+    }
+    if (totalSlots === 2) {
+      return {
+        cols: 2,
+        rows: 1,
+        tileDim: baseShadowMapSize,
+        width: baseShadowMapSize * 2,
         height: baseShadowMapSize,
       };
     }
@@ -211,7 +248,19 @@ export function computeShadowAtlasLayout(
   if (totalSlots <= 8) {
     return { cols: 4, rows: 2, tileDim, width: tileDim * 4, height: tileDim * 2 };
   }
-  return { cols: 4, rows: 3, tileDim, width: tileDim * 4, height: tileDim * 3 };
+  if (totalSlots <= 12) {
+    return { cols: 4, rows: 3, tileDim, width: tileDim * 4, height: tileDim * 3 };
+  }
+  if (totalSlots <= 16) {
+    return { cols: 4, rows: 4, tileDim, width: tileDim * 4, height: tileDim * 4 };
+  }
+  if (totalSlots <= 20) {
+    return { cols: 5, rows: 4, tileDim, width: tileDim * 5, height: tileDim * 4 };
+  }
+  if (totalSlots <= 24) {
+    return { cols: 6, rows: 4, tileDim, width: tileDim * 6, height: tileDim * 4 };
+  }
+  return { cols: 7, rows: 4, tileDim, width: tileDim * 7, height: tileDim * 4 };
 }
 
 export function isCameraClipCapsActive(camera: KernelStandardCameraInput): boolean {
@@ -493,6 +542,7 @@ export function standardPrograms(
       label: 'standard.4bgl-gbuffer-skinned',
     }),
     envBackground: screen(WGSL_KERNEL_ENV_BACKGROUND, hdr, 'standard.env-background'),
+    envBackgroundCube: screen(WGSL_KERNEL_ENV_BACKGROUND_CUBE, hdr, 'standard.env-background-cube'),
     skybox: builtin.fullscreen(WGSL_KERNEL_SKYBOX, hdr, 'standard.skybox', {
       vertexEntryPoint: 'vs_main',
       fragmentEntryPoint: 'skybox_fs',
@@ -503,13 +553,25 @@ export function standardPrograms(
       code: WGSL_KERNEL_DEPTH_RESOLVE_MSAA,
       ...RENDER_ENTRY_POINTS,
       layoutFamilyId: 0,
-      colorFormats: [],
+      colorTargets: [{ format: 'r8unorm', writeMask: 0 }],
       depthStencil: {
         format: 'depth32float',
         depthWriteEnabled: true,
         depthCompare: 'always',
       },
       label: 'standard.depth-resolve-msaa',
+    }),
+    shadowTileExtract: builtin.shader({
+      code: WGSL_KERNEL_SHADOW_TILE_EXTRACT,
+      ...RENDER_ENTRY_POINTS,
+      layoutFamilyId: 0,
+      colorTargets: [{ format: 'r8unorm', writeMask: 0 }],
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: true,
+        depthCompare: 'always',
+      },
+      label: 'standard.shadow-tile-extract',
     }),
     bloomExtractH: screen(WGSL_KERNEL_BLOOM_EXTRACT_H, hdr, 'standard.bloom-extract-h'),
     bloomBlurV: screen(WGSL_KERNEL_BLOOM_BLUR_V, hdr, 'standard.bloom-blur-v'),
@@ -873,4 +935,52 @@ export function createStandardResources(
       ...programs,
     };
   });
+}
+
+/** Manages a persistent resized auxiliary render-attachment texture slot. */
+export class CachedDepthTextureSlot {
+  textureId: TextureId | undefined;
+  width = 0;
+  height = 0;
+
+  ensure(
+    assets: KernelAssetApi,
+    width: number,
+    height: number,
+    label: string,
+    format: TextureFormatCode = TEXTURE_FORMAT_DEPTH32_FLOAT as TextureFormatCode,
+    usage: number = GPU_TEX_TEXTURE_BINDING | GPU_TEX_RENDER_ATTACHMENT,
+  ): Result<TextureId, KernelError> {
+    const w = Math.max(1, width | 0);
+    const h = Math.max(1, height | 0);
+    if (this.textureId !== undefined && this.width === w && this.height === h) {
+      return ok(this.textureId);
+    }
+    this.destroy(assets);
+    const created = assets.createTexture({
+      width: w,
+      height: h,
+      format,
+      usage,
+      label,
+    });
+    if (!created.ok) return created;
+    this.textureId = created.value;
+    this.width = w;
+    this.height = h;
+    return created;
+  }
+
+  destroy(assets: KernelAssetApi): void {
+    if (this.textureId !== undefined) {
+      assets.destroyTexture(this.textureId);
+      this.reset();
+    }
+  }
+
+  reset(): void {
+    this.textureId = undefined;
+    this.width = 0;
+    this.height = 0;
+  }
 }

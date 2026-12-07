@@ -289,7 +289,7 @@ test('workflow shell and native descendants inherit a zero core limit', {
   skip: process.platform !== 'linux',
 }, () => {
   const workflow = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
-  for (const file of ['sdk-pr-preflight.yml', 'webgpu-compatibility.yml']) {
+  for (const file of ['webgpu-compatibility.yml']) {
     const sibling = parse(readFileSync(`.github/workflows/${file}`, 'utf8'));
     assert.equal(sibling.defaults.run.shell, workflow.defaults.run.shell);
   }

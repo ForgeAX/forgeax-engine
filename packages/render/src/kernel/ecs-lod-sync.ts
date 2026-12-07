@@ -11,6 +11,7 @@ import { CAMERA_PROJECTION_ORTHOGRAPHIC, Camera } from '../components/camera';
 import { lodDraws, sphereProjectedHeight } from '../scene/visibility/lod-selector';
 import type { EcsAssetSync } from './ecs-asset-sync';
 import { writePoseMatrixAt } from './ecs-extract';
+import type { KernelObjectIdRanges } from './kernel-object-id-ranges';
 
 export interface MeshLodChainLevel {
   readonly screenSize: number;
@@ -212,10 +213,12 @@ const EMPTY_LOD_STATS: EcsLodSyncStats = Object.freeze({
  */
 export class EcsLodSync {
   private readonly records = new Map<EntityHandle, TrackedLodRecord>();
-  private nextSyntheticId = 0x2000_0000;
   private readonly camScratch = new Float32Array(16);
   private readonly rowMatScratch = new Float32Array(16);
   private stats: EcsLodSyncStats = EMPTY_LOD_STATS;
+
+  /** Object ids come from the owning scene source, which also clears them with `clear()`/`removeAll()`. */
+  constructor(private readonly objectIds: KernelObjectIdRanges) {}
 
   get hasTrackedEntities(): boolean {
     return this.records.size > 0;
@@ -240,8 +243,8 @@ export class EcsLodSync {
     const subCount = input.materials.length;
     if (rowCount <= 0 || subCount <= 0) return;
     const slotCount = rowCount * 2;
-    const baseId = this.nextSyntheticId;
-    this.nextSyntheticId += slotCount * subCount;
+    const baseId = this.objectIds.allocate(slotCount * subCount);
+    if (baseId === undefined) return;
     const slots: ActiveSlotState[] = new Array(slotCount);
     for (let i = 0; i < slotCount; i++) {
       slots[i] = { meshKey: 0, fade: 0, active: false };
@@ -277,6 +280,7 @@ export class EcsLodSync {
     const rec = this.records.get(entity);
     if (rec === undefined) return false;
     this.emitRemovals(rec, removedOut);
+    this.objectIds.release(rec.baseId, rec.rowCount * 2 * rec.subCount);
     this.records.delete(entity);
     return true;
   }

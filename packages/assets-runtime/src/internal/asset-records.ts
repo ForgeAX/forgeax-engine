@@ -189,6 +189,11 @@ export interface AssetRetirementStatus {
 /** Engine-only fixed closure plus real holds; borrowed values must not be edited or outlive retirement. */
 export interface AssetContentLease extends Omit<AssetRevisionGuard, 'dispose'> {
   readonly handles: readonly number[];
+  /**
+   * CPU bytes of the sealed closure: mesh vertex and index data, texture pixels and the other
+   * asset data, as the owner accounts them. Leases sharing one copy report the same value.
+   */
+  readonly bytes: number;
   read<T>(handle: number): Result<T, AssetError>;
   retire(): Result<AssetRetirement, AssetError>;
 }
@@ -216,6 +221,7 @@ interface FixedSnapshotData {
 
 interface SharedContentSnapshot {
   readonly root: number;
+  readonly bytes: number;
   readonly data: FixedSnapshotData;
   holders: number;
 }
@@ -2638,7 +2644,12 @@ export class AssetRecords implements AssetReferenceOwner {
   ): AssetContentLease {
     if (shared === undefined) {
       const root = capture.handle;
-      shared = { root, data: this.fixedSnapshot(root, capture.values, capture.bytes), holders: 0 };
+      shared = {
+        root,
+        bytes: capture.bytes,
+        data: this.fixedSnapshot(root, capture.values, capture.bytes),
+        holders: 0,
+      };
       this.contentSnapshots.set(root, shared);
     } else {
       // A concurrent closed acquisition can adopt the copy already sealed by its peer.
@@ -2691,6 +2702,7 @@ export class AssetRecords implements AssetReferenceOwner {
     let retirement: AssetRetirement | undefined;
     return {
       handles,
+      bytes: shared.bytes,
       read: <T>(reference: number) =>
         readable
           ? borrow<T>(reference)

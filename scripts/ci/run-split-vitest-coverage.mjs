@@ -1210,7 +1210,7 @@ export function scheduledGroupOrder(
   // Local native admission remains last so queued GPU work cannot hold up CPU work.
   const phase = (index) => {
     if (localGpuLease && isNative(index)) return 2;
-    if (!coverage) return 0;
+    if (!coverage) return isExclusiveUnitGroup(groups[index]) ? -1 : 0;
     const group = groups[index];
     const file = group.files?.[0];
     if (file === materialStandardAliasFile || file === materialSchemaReuseFile) return -1;
@@ -2874,7 +2874,7 @@ async function main(options) {
   const runsTypecheck = options.coverage && options.typecheck && options.shardIndex === 0;
   const resources = runnerResources();
   const groupConcurrency = groupExecutionConcurrency(options, resources);
-  const scheduling = `${options.coverage ? 'weighted-longest-first' : 'stable'}${localGpuLease ? '+native-last' : ''}`;
+  const scheduling = `${options.coverage ? 'weighted-longest-first' : 'exclusive-first+weighted'}${localGpuLease ? '+native-last' : ''}`;
   const plan = `[vitest] group concurrency=${groupConcurrency}, scheduling=${scheduling}, shard=${options.shardIndex + 1}/${options.shardCount}, groups=${selectedGroups.length}/${groups.length} (requested=${options.groupConcurrency}, typecheck=${runsTypecheck ? 'on' : 'off'}, cpus=${resources.cpus}, memoryBytes=${resources.memoryBytes})\n`;
   if (options.dryRun) {
     process.stderr.write(plan);

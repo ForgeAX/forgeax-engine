@@ -12,4 +12,5 @@ export {
   UI_OP,
 } from './abi-meta.generated.js';
 export { Canvas2DBatchEncoder } from './canvas2d-batch.js';
+export { decodeWindowEventBatch, type NativeWindowEventRecord } from './event-batch.js';
 export { UiMutationBatchEncoder } from './ui-batch.js';

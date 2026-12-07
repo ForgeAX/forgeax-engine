@@ -239,15 +239,68 @@ function packFromReflection(
   return bytes;
 }
 
+function extractWgslFnBodies(wgsl: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const re = /\bfn\s+(\w+)\s*\(/g;
+  let m = re.exec(wgsl);
+  while (m !== null) {
+    const name = m[1] ?? '';
+    let idx = wgsl.indexOf('{', m.index);
+    if (idx >= 0) {
+      let depth = 1;
+      const start = idx + 1;
+      idx += 1;
+      while (idx < wgsl.length && depth > 0) {
+        const ch = wgsl[idx];
+        if (ch === '{') depth += 1;
+        else if (ch === '}') depth -= 1;
+        idx += 1;
+      }
+      out.set(name, wgsl.slice(start, idx - 1));
+    }
+    m = re.exec(wgsl);
+  }
+  return out;
+}
+
+function entryReferencesUniform0(
+  wgsl: string,
+  fragmentEntry: string,
+  uniformIdent?: string,
+): boolean {
+  const varMatch = /@group\(0\)\s*@binding\(0\)\s*var<uniform>\s+(\w+)/.exec(wgsl);
+  const ident = uniformIdent ?? varMatch?.[1];
+  if (ident === undefined || ident.length === 0) return false;
+  const fnBodies = extractWgslFnBodies(wgsl);
+  if (!fnBodies.has(fragmentEntry)) return true;
+  const identRe = new RegExp(`\\b${ident}\\b`);
+  const visited = new Set<string>();
+  const queue: string[] = [fragmentEntry];
+  while (queue.length > 0) {
+    const cur = queue.pop() as string;
+    if (visited.has(cur)) continue;
+    visited.add(cur);
+    const body = fnBodies.get(cur);
+    if (body === undefined) continue;
+    if (identRe.test(body)) return true;
+    for (const [callee] of fnBodies) {
+      if (!visited.has(callee) && new RegExp(`\\b${callee}\\s*\\(`).test(body)) {
+        queue.push(callee);
+      }
+    }
+  }
+  return false;
+}
+
 function packFromWgslStruct(
   wgsl: string,
   values: TextureGeneratorAsset['values'],
   width: number,
   height: number,
   layer: number,
-): Uint8Array {
+): Uint8Array | undefined {
   const bindingMatch = /@group\(0\)\s*@binding\(0\)\s*var<uniform>\s+\w+\s*:\s*(\w+)/.exec(wgsl);
-  if (bindingMatch === null) return new Uint8Array(16);
+  if (bindingMatch === null) return undefined;
   const structName = bindingMatch[1];
   const structRe = new RegExp(`struct\\s+${structName}\\s*\\{([^}]*)\\}`, 's');
   const structMatch = structRe.exec(wgsl);
@@ -511,12 +564,18 @@ export class EcsGpuTextureSync {
     const uniform = shaderInfo.globals?.find(
       (global) => global.group === 0 && global.binding === 0,
     );
-    const struct = uniform?.typeDescriptor;
+    const usesUniform0 = entryReferencesUniform0(
+      shaderInfo.code,
+      shaderInfo.fragmentEntry,
+      uniform?.name,
+    );
+    const struct = usesUniform0 ? uniform?.typeDescriptor : undefined;
     const layerCount =
       destination.dimension === '3d'
         ? mipDimension(destination.arrayLayerCount, mipLevel)
         : destination.arrayLayerCount;
     const layerUniforms = Array.from({ length: layerCount }, (_, layer) => {
+      if (!usesUniform0) return undefined;
       if (struct?.kind === 'struct') {
         return packFromReflection(
           struct.members,
@@ -635,6 +694,23 @@ export class EcsGpuTextureSync {
       }
     }
     for (const pass of previous.passes) this.host.assets.destroyShaderProgram(pass.programId);
+  }
+
+  syncRevisions(registry: GpuTextureBakeRegistryLike): boolean {
+    let changed = false;
+    for (const [key, previous] of this.groups) {
+      const handle = key as unknown as AssetHandle;
+      const rev = registry.revision(handle);
+      if (!rev.ok || rev.value === previous.revision) continue;
+      const recipe = readGeneratorAsset(registry, handle);
+      if (recipe === undefined) continue;
+      const next = this.createGroup(registry, recipe, key, rev.value, previous);
+      if (next !== undefined && next !== previous) {
+        this.replaceGroup(next, previous);
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   notifyFrameSubmitted(): void {

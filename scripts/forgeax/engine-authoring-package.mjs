@@ -3,7 +3,7 @@ import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { filesUnder, writePackageArchive } from './sdk-lib.mjs';
+import { filesUnder, packageSkillLinks, writePackageArchive } from './engine-package-lib.mjs';
 
 /** Compressed Engine tarball, exclusive of package-manager registry dependencies. */
 export const ENGINE_AUTHORING_PACKAGE_LIMIT = 64_000_000;
@@ -36,6 +36,12 @@ export async function packEngineAuthoring({
     await mkdir(authoring);
     for (const name of ['templates', 'skills', 'build-cache', 'tools/view', 'licenses'])
       await cp(resolve(authoringStage, name), resolve(authoring, name), { recursive: true });
+    for (const file of await filesUnder(resolve(authoring, 'skills'))) {
+      if (!file.endsWith('.md')) continue;
+      const text = await readFile(file, 'utf8');
+      const linked = packageSkillLinks(text);
+      if (linked !== text) await writeFile(file, linked);
+    }
     const manifestPath = resolve(packageRoot, 'package.json');
     const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
     const view = JSON.parse(await readFile(resolve(authoring, 'tools/view/package.json'), 'utf8'));
@@ -84,7 +90,7 @@ export async function packEngineAuthoring({
       }),
     );
     const inventory = {
-      sdkVersion: version,
+      engineVersion: version,
       engineCommit,
       requirements: { node: manifest.engines.node, pnpm: pnpmVersion, pnpmStoreFormat: 'registry' },
       packages: [

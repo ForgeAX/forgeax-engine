@@ -347,7 +347,7 @@ try {
   if (recordedOnStage === undefined || offStage === undefined || resizeStage === undefined || reenabledStage === undefined || recoveryStageEvidence === undefined) {
     throw new Error('Bloom lifecycle stages are incomplete');
   }
-  const validBloomStage = (stage) => stage.inspection.bloom.enabled === true && stage.inspection.bloom.graphStatus === 'valid' && stage.inspection.bloom.passCount === 12 && stage.inspection.passes.includes('standard-grade');
+  const validBloomStage = (stage) => stage.inspection.bloom.state === 'on' && stage.inspection.bloom.graphStatus === 'valid' && stage.inspection.bloom.passCount === 12 && stage.inspection.passes.includes('standard-grade');
   const assertContribution = (label, diff) => {
     if (diff.diffPixelCount < ROI_MIN_DIFF_PIXELS || diff.maxDelta < ROI_MIN_MAX_DELTA || diff.meanDelta < ROI_MIN_MEAN_DELTA) {
       throw new Error(`Bloom ${label} scene ROI did not meet predeclared RGB thresholds: ${JSON.stringify(diff)}`);
@@ -376,7 +376,7 @@ try {
     compositorReadback: baselineRepeat.compositorReadback,
   };
   const visibleStages = evidence.stages.filter((stage) => stage.readback.nonBlackPixels > 0);
-  const bloomOnStages = evidence.stages.filter((stage) => stage.inspection.bloom.enabled);
+  const bloomOnStages = evidence.stages.filter((stage) => stage.inspection.bloom.state === 'on');
   const zeroBloomFields = ['targetCount', 'resourceCount', 'targetBytes', 'passCount', 'encodeCount', 'bindGroupCount', 'uploadCount', 'residentChildBytes'];
   const isZeroBloom = (stage) => zeroBloomFields.every((field) => stage.inspection.bloom[field] === 0);
   if (evidence.successfulSubmittedFrames < frames) throw new Error(`successful Renderer submits=${evidence.successfulSubmittedFrames} < ${frames}`);

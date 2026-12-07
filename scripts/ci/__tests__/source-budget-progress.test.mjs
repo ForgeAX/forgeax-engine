@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, resolve } from 'node:path';
 import test from 'node:test';
@@ -124,31 +124,6 @@ test('source coverage observes exact module/case identity and streams before fai
     args.filter((arg) => arg.includes('source-compilation-phase-reporter.mjs')).length,
     1,
   );
-});
-
-test('SDK source preparation streams original build output through the supported verifier process', async () => {
-  const verifier = await readFile(new URL('../../forgeax/verify-sdk.mjs', import.meta.url), 'utf8');
-  const start = verifier.indexOf('const sourceBuildPnpm =');
-  const end = verifier.indexOf("if (selected('source'))", start);
-  const invoke = new Function(
-    'sourcePnpm',
-    'sourceRoot',
-    'sourceEnv',
-    `${verifier.slice(start, end)}return sourceBuildPnpm;`,
-  );
-  const env = { CI: 'true', NODE_OPTIONS: '--max-old-space-size=8192' };
-  let actual;
-  await invoke(
-    (args, options) => {
-      actual = { args, options };
-    },
-    '/source',
-    env,
-  )(['build:engine']);
-  assert.deepEqual(actual.args, ['build:engine']);
-  assert.equal(actual.options.streamOutput, true);
-  assert.equal(actual.options.env, env);
-  assert.equal(actual.options.maxBuffer, 128 * 1024 * 1024);
 });
 
 test('public Vitest reporter preserves a real failed assertion while recording case lifecycle', async () => {

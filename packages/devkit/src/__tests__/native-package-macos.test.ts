@@ -1,12 +1,13 @@
 import { resolve } from 'node:path';
 import { expect, it } from 'vitest';
-import { planNativePackage } from '../native-package.js';
+import { nativePackageGameRequest, planNativePackage } from '../native-package.js';
 import {
   macosInfoPlist,
+  macosNativeTarget,
   nativeMacosLauncherSource,
   planMacosNativePackage,
 } from '../native-package-macos.js';
-import type { PackageOptions } from '../types.js';
+import type { PackageOptions, ProjectFacts } from '../types.js';
 
 const facts = {
   root: resolve('fixtures/game'),
@@ -98,4 +99,30 @@ it('plans zero-Node V8 Host single-track macOS DMG without requiring nodeDist', 
   expect(nativeMacosLauncherSource('com.example.game', 'v8-host')).toContain(
     '../Helpers/forgeax-v8-host',
   );
+});
+
+it('builds a Player game directory for the V8 host track and the Node entry otherwise', () => {
+  const player = nativePackageGameRequest(
+    facts as unknown as ProjectFacts,
+    '/stage/game',
+    { player: true },
+    undefined,
+  );
+  expect(player.build).toEqual({
+    root: facts.root,
+    target: 'native',
+    player: true,
+    outDir: '/stage/game',
+    base: './',
+  });
+  expect(player.required).toEqual(['game.mjs', 'player.json']);
+  const node = nativePackageGameRequest(
+    facts as unknown as ProjectFacts,
+    '/stage/game',
+    macosNativeTarget,
+    undefined,
+  );
+  expect(node.build).toMatchObject({ target: 'native', platform: 'macos', arch: 'arm64' });
+  expect(node.build).not.toHaveProperty('player');
+  expect(node.required).toEqual(['game.mjs', ...macosNativeTarget.addons]);
 });

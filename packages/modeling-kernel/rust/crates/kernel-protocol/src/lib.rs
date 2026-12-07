@@ -12,7 +12,20 @@ pub mod surface_rpc;
 pub mod wire;
 
 use forgeax_modeling_kernel::arena::{Arena, Handle};
+#[cfg(feature = "bake")]
+use forgeax_modeling_kernel::bake::full::FullBakeSession;
+#[cfg(feature = "brep")]
+use forgeax_modeling_kernel::brep::ops::OpCounts;
+#[cfg(feature = "brep")]
+use forgeax_modeling_kernel::brep::query::pieces::Piece;
+#[cfg(feature = "brep")]
+use forgeax_modeling_kernel::brep::types::BrepShape;
 use forgeax_modeling_kernel::error::{KernelError, KernelErrorCode};
+use forgeax_modeling_kernel::mesh::EditMesh;
+#[cfg(feature = "rpc-mesh")]
+use forgeax_modeling_kernel::query::interference::PartSet;
+#[cfg(feature = "rpc-mesh")]
+use forgeax_modeling_kernel::query::tri_bvh::TriangleBvh;
 
 use crate::exec::{exec_fxm1, exec_fxm1_parallel, SessionState};
 use crate::rpc::dispatch_rpc;
@@ -37,20 +50,67 @@ pub fn feature_mask() -> u32 {
     mask
 }
 
-/// Retained modeling session handle store.
+/// Extensible arena entry for a retained [`BrepShape`] and optional derived analytic pieces.
+#[cfg(feature = "brep")]
+pub struct BrepEntry {
+    pub shape: BrepShape,
+    pub pieces: Option<Vec<Piece>>,
+}
+
+/// Retained modeling session & unified generational handle store.
+///
+/// Serves as the single authority for `EditMesh`, `BrepShape`, `TriangleBvh`, `PartSet`,
+/// and `OwnedSurfaceLocator` handles across both the Native Extension SPI (`"forgeax.modeling"`)
+/// and WebAssembly (`modeling-kernel-wasm`).
 pub struct ProtocolRuntime {
     sessions: Arena<SessionState>,
+    pub meshes: Arena<EditMesh>,
     #[cfg(feature = "nurbs")]
     pub(crate) nurbs_locators: Arena<crate::rpc::nurbs::OwnedSurfaceLocator>,
+    #[cfg(feature = "brep")]
+    pub brep_shapes: Arena<BrepEntry>,
+    #[cfg(feature = "brep")]
+    pub brep_ops_accum: OpCounts,
+    #[cfg(feature = "rpc-mesh")]
+    pub tri_bvhs: Arena<TriangleBvh>,
+    #[cfg(feature = "rpc-mesh")]
+    pub part_sets: Arena<PartSet>,
+    #[cfg(feature = "bake")]
+    pub bake_sessions: Arena<FullBakeSession>,
 }
 
 impl ProtocolRuntime {
     pub fn new() -> Self {
         Self {
             sessions: Arena::new(),
+            meshes: Arena::new(),
             #[cfg(feature = "nurbs")]
             nurbs_locators: Arena::new(),
+            #[cfg(feature = "brep")]
+            brep_shapes: Arena::new(),
+            #[cfg(feature = "brep")]
+            brep_ops_accum: OpCounts::default(),
+            #[cfg(feature = "rpc-mesh")]
+            tri_bvhs: Arena::new(),
+            #[cfg(feature = "rpc-mesh")]
+            part_sets: Arena::new(),
+            #[cfg(feature = "bake")]
+            bake_sessions: Arena::new(),
         }
+    }
+
+    #[inline]
+    pub fn mesh(&self, handle: u64) -> Result<&EditMesh, KernelError> {
+        self.meshes
+            .get(Handle(handle))
+            .ok_or_else(KernelError::invalid_handle)
+    }
+
+    #[inline]
+    pub fn mesh_mut(&mut self, handle: u64) -> Result<&mut EditMesh, KernelError> {
+        self.meshes
+            .get_mut(Handle(handle))
+            .ok_or_else(KernelError::invalid_handle)
     }
 
     pub fn create_session(&mut self) -> u64 {
@@ -67,9 +127,24 @@ impl ProtocolRuntime {
 
     pub fn reset(&mut self) {
         self.sessions = Arena::new();
+        self.meshes = Arena::new();
         #[cfg(feature = "nurbs")]
         {
             self.nurbs_locators = Arena::new();
+        }
+        #[cfg(feature = "brep")]
+        {
+            self.brep_shapes = Arena::new();
+            self.brep_ops_accum = OpCounts::default();
+        }
+        #[cfg(feature = "rpc-mesh")]
+        {
+            self.tri_bvhs = Arena::new();
+            self.part_sets = Arena::new();
+        }
+        #[cfg(feature = "bake")]
+        {
+            self.bake_sessions = Arena::new();
         }
     }
 
@@ -199,7 +274,11 @@ mod tests {
         push_op(&mut w, OP_UV_AUTO, &uv_p.finish());
 
         // 4. export FMEX
-        push_op(&mut w, OP_EXPORT_FMEX, br#"{"key":"crate","normals":{"mode":"weighted"}}"#);
+        push_op(
+            &mut w,
+            OP_EXPORT_FMEX,
+            br#"{"key":"crate","normals":{"mode":"weighted"}}"#,
+        );
 
         // 5. export FXEM
         push_op(&mut w, OP_EXPORT_FXEM, &[]);
@@ -231,7 +310,10 @@ mod tests {
         let k0 = r.read_u32().unwrap();
         let b0 = r.read_blob().unwrap();
         assert_eq!(k0, BLOB_FMEX);
-        assert_eq!(u32::from_le_bytes(b0[0..4].try_into().unwrap()), EXPORT_PACKET_MAGIC);
+        assert_eq!(
+            u32::from_le_bytes(b0[0..4].try_into().unwrap()),
+            EXPORT_PACKET_MAGIC
+        );
 
         let k1 = r.read_u32().unwrap();
         let b1 = r.read_blob().unwrap();

@@ -1790,9 +1790,10 @@ export class WasmWgpuRenderKernel {
      * @param {string | null} [mipmap_filter]
      * @param {string | null} [compare]
      * @param {string | null} [label]
+     * @param {number | null} [max_anisotropy]
      * @returns {number}
      */
-    create_sampler(hash, address_mode_u, address_mode_v, address_mode_w, mag_filter, min_filter, mipmap_filter, compare, label) {
+    create_sampler(hash, address_mode_u, address_mode_v, address_mode_w, mag_filter, min_filter, mipmap_filter, compare, label, max_anisotropy) {
         var ptr0 = isLikeNone(address_mode_u) ? 0 : passStringToWasm0(address_mode_u, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         var len0 = WASM_VECTOR_LEN;
         var ptr1 = isLikeNone(address_mode_v) ? 0 : passStringToWasm0(address_mode_v, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
@@ -1809,7 +1810,7 @@ export class WasmWgpuRenderKernel {
         var len6 = WASM_VECTOR_LEN;
         var ptr7 = isLikeNone(label) ? 0 : passStringToWasm0(label, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         var len7 = WASM_VECTOR_LEN;
-        const ret = wasm.wasmwgpurenderkernel_create_sampler(this.__wbg_ptr, hash, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5, ptr6, len6, ptr7, len7);
+        const ret = wasm.wasmwgpurenderkernel_create_sampler(this.__wbg_ptr, hash, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5, ptr6, len6, ptr7, len7, isLikeNone(max_anisotropy) ? 0xFFFFFF : max_anisotropy);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
@@ -3790,13 +3791,13 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("Event")], shim_idx: 11, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h5c88546b78fd415b);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("Event")], shim_idx: 13, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h8396c05d7f95af96);
             return ret;
         },
         __wbindgen_generic_0000000000000003: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 13, ret: RustStruct { name: "RhiWgpuCompletionRequest", unique_crate_identifier: "wgpu-wasm-be790ca1f18a4bd9" }, inner_ret: Some(RustStruct { name: "RhiWgpuCompletionRequest", unique_crate_identifier: "wgpu-wasm-be790ca1f18a4bd9" }) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h9bae32077513d7d9);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 11, ret: RustStruct { name: "RhiWgpuCompletionRequest", unique_crate_identifier: "wgpu-wasm-be790ca1f18a4bd9" }, inner_ret: Some(RustStruct { name: "RhiWgpuCompletionRequest", unique_crate_identifier: "wgpu-wasm-be790ca1f18a4bd9" }) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h2b8d6aaaafbf380e);
             return ret;
         },
         __wbindgen_generic_0000000000000004: function(arg0) {
@@ -3865,13 +3866,13 @@ function __wbg_get_imports() {
     };
 }
 
-function wasm_bindgen__convert__closures_____invoke__h9bae32077513d7d9(arg0, arg1) {
-    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h9bae32077513d7d9(arg0, arg1);
+function wasm_bindgen__convert__closures_____invoke__h2b8d6aaaafbf380e(arg0, arg1) {
+    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h2b8d6aaaafbf380e(arg0, arg1);
     return RhiWgpuCompletionRequest.__wrap(ret);
 }
 
-function wasm_bindgen__convert__closures_____invoke__h5c88546b78fd415b(arg0, arg1, arg2) {
-    wasm.wasm_bindgen__convert__closures_____invoke__h5c88546b78fd415b(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h8396c05d7f95af96(arg0, arg1, arg2) {
+    wasm.wasm_bindgen__convert__closures_____invoke__h8396c05d7f95af96(arg0, arg1, arg2);
 }
 
 function wasm_bindgen__convert__closures_____invoke__h9a8e4b1067196a8b(arg0, arg1, arg2) {

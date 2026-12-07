@@ -1,6 +1,6 @@
 //! Explicit swapchain `PresentMode` configuration for native surfaces.
 //! Defaults to `wgpu::PresentMode::Fifo` (zero tearing) while allowing host options
-//! (`NativeWindowOptions.presentMode`) or `FORGEAX_PRESENT_MODE` to request `Immediate`
+//! (`NativeWindowOptions.presentMode` or the host configuration) to request `Immediate`
 //! or `Mailbox` for uncapped frame-rate A/B benchmarking across macOS, Windows, Linux,
 //! Android, and iOS.
 
@@ -39,18 +39,13 @@ pub fn set_preferred_present_mode_str(raw: Option<&str>) {
     }
 }
 
-/// Resolves the requested present mode: explicit host setting -> `FORGEAX_PRESENT_MODE` env -> `Fifo`.
+/// Resolves the requested present mode: explicit host setting, otherwise `Fifo`.
 pub fn resolve_preferred_present_mode() -> wgpu::PresentMode {
     if let Some(mode) = *PREFERRED_PRESENT_MODE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
     {
         return mode;
-    }
-    if let Ok(raw) = std::env::var("FORGEAX_PRESENT_MODE") {
-        if let Some(mode) = parse_present_mode(&raw) {
-            return mode;
-        }
     }
     wgpu::PresentMode::Fifo
 }

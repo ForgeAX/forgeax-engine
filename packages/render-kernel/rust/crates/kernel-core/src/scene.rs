@@ -5,7 +5,7 @@ use crate::pso::FastBuildHasher;
 use std::collections::HashMap;
 
 pub const SCENE_DELTA_MAGIC: u32 = 0x4658_4B31; // "FXK1"
-pub const SCENE_DELTA_VERSION: u32 = 1;
+pub const SCENE_DELTA_VERSION: u32 = 2;
 pub const SCENE_DELTA_HEADER_BYTES: usize = 64;
 
 pub const DELTA_FLAG_BASELINE: u32 = 1 << 0;
@@ -62,7 +62,7 @@ pub const LIGHT_KIND_POINT: u8 = 1;
 pub const LIGHT_KIND_SPOT: u8 = 2;
 
 pub const UPSERT_RECORD_WORDS: usize = 14;
-pub const LIGHT_RECORD_WORDS: usize = 16;
+pub const LIGHT_RECORD_WORDS: usize = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeltaError {
@@ -138,6 +138,10 @@ pub struct LightRecord {
     pub intensity: f32,
     pub color: [f32; 3],
     pub outer_cone_cos: f32,
+    /// Rect: unit half-height axis and length. Others: `[inner_cone_cos, decay, shadow_intensity, 0]`.
+    pub extra: [f32; 4],
+    /// Emitting source half axis and radius.
+    pub source_ext: [f32; 4],
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -638,13 +642,19 @@ impl RetainedRenderScene {
                         return Err(DeltaError::MalformedPayload);
                     }
                     let mat_base = cursor + id_bytes;
-                    for i in 0..count_or_len {
-                        let object_id = read_u32(bytes, cursor + i * 4);
+                    // Bounds were checked for the whole op above; slice once so the row
+                    // loop reads ids and matrices without per-element checks.
+                    let ids = &bytes[cursor..mat_base];
+                    let mats = &bytes[mat_base..mat_base + mat_bytes];
+                    // Only instanced objects own a batch; most scenes have none.
+                    let has_batches = !self.instance_batches.is_empty();
+                    for (i, id) in ids.chunks_exact(4).enumerate() {
+                        let object_id = u32::from_le_bytes([id[0], id[1], id[2], id[3]]);
                         if let Some(&row) = self.object_to_row.get(&object_id) {
-                            let m_off = mat_base + i * 64;
+                            let src = &mats[i * 64..i * 64 + 64];
                             let m = &mut self.transforms[row];
-                            for k in 0..16 {
-                                m[k] = read_f32(bytes, m_off + k * 4);
+                            for (dst, value) in m.iter_mut().zip(src.chunks_exact(4)) {
+                                *dst = f32::from_le_bytes([value[0], value[1], value[2], value[3]]);
                             }
                             let (wmin, wmax) = transform_aabb(
                                 self.local_aabb_min[row],
@@ -654,9 +664,11 @@ impl RetainedRenderScene {
                             self.world_aabb_min[row] = wmin;
                             self.world_aabb_max[row] = wmax;
                             self.mark_row_dirty(row);
-                            if let Some(batch) = self.instance_batches.get_mut(&object_id) {
-                                if batch.matrices_local {
-                                    batch.dirty = true;
+                            if has_batches {
+                                if let Some(batch) = self.instance_batches.get_mut(&object_id) {
+                                    if batch.matrices_local {
+                                        batch.dirty = true;
+                                    }
                                 }
                             }
                         }
@@ -751,6 +763,18 @@ impl RetainedRenderScene {
                             intensity,
                             color,
                             outer_cone_cos,
+                            extra: [
+                                read_f32(bytes, base + 64),
+                                read_f32(bytes, base + 68),
+                                read_f32(bytes, base + 72),
+                                read_f32(bytes, base + 76),
+                            ],
+                            source_ext: [
+                                read_f32(bytes, base + 80),
+                                read_f32(bytes, base + 84),
+                                read_f32(bytes, base + 88),
+                                read_f32(bytes, base + 92),
+                            ],
                         });
                     }
                     cursor += needed;

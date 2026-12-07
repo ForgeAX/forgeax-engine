@@ -9,6 +9,7 @@ import {
   createLiveSyncProjectDirectory,
   prepareLiveSyncSharedInputs,
 } from '../../scripts/live-sync-inputs.mjs';
+import { pngExtent } from '../live-look.js';
 import type { PlayReport } from '../play.js';
 
 // The detached owner runs the built CLI next to the library it is loaded from.
@@ -133,8 +134,14 @@ interface LookValue {
   readonly views: readonly {
     readonly name: string;
     readonly screenshot: string;
-    readonly metrics: { readonly width: number; readonly flat: boolean };
-    readonly findings: readonly string[];
+    readonly width: number;
+    readonly height: number;
+    readonly samples?: readonly {
+      readonly x: number;
+      readonly y: number;
+      readonly hdr: { readonly luminance: number };
+      readonly entity?: { readonly ref: string };
+    }[];
   }[];
 }
 
@@ -300,11 +307,18 @@ it(
     const dark = await look();
     expect(dark.views).toHaveLength(1);
     expect(dark.views[0]?.name).toBe('01-current-game');
-    expect(dark.views[0]?.metrics.flat).toBe(false);
-    expect(dark.views[0]?.findings.some((finding) => finding.startsWith('flat frame:'))).toBe(
-      false,
-    );
+    // A look is the capture and its facts; it carries no verdict on the picture.
+    expect(Object.keys(dark.views[0] ?? {}).sort()).toEqual([
+      'height',
+      'name',
+      'screenshot',
+      'width',
+    ]);
     const darkPng = await readFile(dark.views[0]?.screenshot ?? '');
+    expect(pngExtent(darkPng)).toEqual({
+      width: dark.views[0]?.width,
+      height: dark.views[0]?.height,
+    });
     const dependencyHash = await devDependencyHash();
 
     // No status polling: the look itself waits for the edited revision.
@@ -329,9 +343,32 @@ it(
       hideUi: true,
     });
     expect(presets.revision).toBe(bright.revision);
-    expect(presets.views.map((view) => [view.name, view.metrics.width])).toEqual([
+    expect(presets.views.map((view) => [view.name, view.width])).toEqual([
       ['01-400x300-side', 400],
     ]);
+    // One look samples each view through that view's own camera: the same pixel is the
+    // box from the front and the clear colour when the camera faces away from it.
+    const sampled = await look({
+      viewports: '400x300',
+      cameras: [
+        { name: 'front', position: [0, 0, 4], target: [0, 0, 0] },
+        { name: 'away', position: [0, 0, 4], target: [0, 0, 8] },
+      ],
+      hideUi: true,
+      samples: [[200, 150]],
+    });
+    const [front, away] = sampled.views.map((view) => view.samples?.[0]);
+    expect(sampled.views.map((view) => view.samples?.length)).toEqual([1, 1]);
+    expect(front).toMatchObject({ x: 200, y: 150 });
+    expect(front?.entity?.ref.startsWith(`${sampled.revision}/`)).toBe(true);
+    expect(away?.entity).toBeUndefined();
+    // The edited clear colour is brighter than the lit box.
+    expect(away?.hdr.luminance).toBeGreaterThan((front?.hdr.luminance ?? Number.NaN) * 2);
+    const outside = (await liveDevControl(root, 'look', { samples: [[100_000, 0]] })) as {
+      readonly ok: boolean;
+      readonly error?: { readonly code: string };
+    };
+    expect(outside).toMatchObject({ ok: false, error: { code: 'live-look-sample-outside-view' } });
     const camera = (await liveDevControl(root, 'camera/get', {})) as {
       readonly value: { readonly control: string };
     };

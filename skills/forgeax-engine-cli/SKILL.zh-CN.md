@@ -18,8 +18,8 @@
 | 运行时验收 | `dev verify [--revision <rev>] [--require-ui]` | 验收门禁；阻塞即失败 |
 | 脚本游玩 | `project play <script>` | 独立运行时中真实输入及同一门禁 |
 | 截图 | `dev capture [--output <png>] [--checkpoint <name>]` | 必须打开 PNG；路径本身不是证据 |
-| 视觉迭代 | `dev look [--hide-ui true] [--viewports WxH,...] [--cameras '[…]']` | 每次灯光/材质/相机修改后等待新版本，生成 PNG 并检查渲染错误/平帧 |
-| Bloom/HDR | `dev look --view luminance`、`dev pick --x <px> --y <py>` | 色调映射前亮度相对 bloom 阈值的档位热图；像素 HDR 与最前表面 |
+| 视觉迭代 | `dev look [--hide-ui true] [--viewports WxH,...] [--cameras '[…]']` | 每次灯光/材质/相机修改后等待新版本，返回 PNG 及其尺寸 |
+| Bloom/HDR | `dev look --view luminance`、`dev look --samples '[[x,y]]'` | 色调映射前亮度相对 bloom 阈值的档位热图；所返回视图中像素的 HDR 与最前表面 |
 | 实时状态 | `dev eval --revision <rev> --code '<js>'` | 必须指定 revision；用 _import() 导入 token |
 | 观察 | `dev find --name <n>`、`dev focus --name <n>`、`dev camera set/release` | 临时相机，不编辑场景 |
 | 重载/停止 | `dev reload`、`dev stop` | 重载使 revision 与引用失效 |
@@ -81,13 +81,13 @@ App 桥属于 owner 启动的页面。owner 为每页生成 token，只放该页
 
 ### 视觉迭代：dev look
 
-灯光、材质、雾、后处理、相机工作保留一个 dev start --headless true owner，每次编辑后 dev look --hide-ui true --json；project play 用于游戏交互验收。look 等编辑后的 revision（waitedMs）、启动淡出、两个新帧，在常驻 owner 页面截图：--viewports（WxH[,WxH...]，仅 headless）× --cameras（固定 {name?, position, target, up?, lens?}，结束后释放）。每视图返回 PNG、metrics（width/height/flat）、findings；只判断渲染错误和平帧，不以阈值评判美观。打开 PNG，编辑后再 look。
+灯光、材质、雾、后处理、相机工作保留一个 dev start --headless true owner，每次编辑后 dev look --hide-ui true --json；project play 用于游戏交互验收。look 等编辑后的 revision（waitedMs）、启动淡出、两个新帧，在常驻 owner 页面截图：--viewports（WxH[,WxH...]，仅 headless）× --cameras（固定 {name?, position, target, up?, lens?}，结束后释放）。每视图返回 name、PNG 路径（screenshot）和像素 width/height。look 只截图，不评判画面，也不报告渲染器状态；打开 PNG，编辑后再 look。没有新帧时以 live-look-frame-stalled 失败；运行时与渲染器状态用 dev status 或 dev verify 读取。
 
---view luminance 额外写 <view>-luminance.png/.json，显示曝光和色调映射前、用于 bloom 阈值的线性 HDR 帧：相机阈值周围整档假彩色、smoothstep knee 阴影线及 min/max/mean、低于/位于 knee/高于的比例。dev pick --x --y 对这些 PNG 像素返回 HDR rgb、luminance、ev、bloom 类别和权重，以及最前表面的实体、路径、mesh、含 emissive 的材质槽、世界坐标。HDR 是合成像素；实体仅为最近表面，烟/玻璃后可能命中透明层而非光源。
+--view luminance 额外写 <view>-luminance.png/.json，显示曝光和色调映射前、用于 bloom 阈值的线性 HDR 帧：相机阈值周围整档假彩色、smoothstep knee 阴影线及 min/max/mean、低于/位于 knee/高于的比例。--samples '[[x,y],...]'（最多 32 个）取每个返回视图 PNG 的像素，并在该视图的 samples 中返回（采样使用与该 PNG 相同的相机和尺寸：带 --cameras 时采样这些相机，否则采样当前视图） HDR rgb、luminance、ev、bloom 类别和权重，以及最前表面的实体、路径、mesh、含 emissive 的材质槽、世界坐标。HDR 是合成像素；实体仅为最近表面，烟/玻璃后可能命中透明层而非光源。
 
 dev capture 返回带绝对路径和摘要的 PNG/JSON 报告引用。默认产物在用户数据目录，停止或删除临时项目后仍保留。--output 指定 PNG，相对路径基于项目。--checkpoint 等待游戏给出的精确就绪标记，不是图片标签，普通截图无需使用。帧号证明截图前有提交，不代表 PNG 精确对应帧。验证截图在截止前等待启动遮罩隐藏再接受 DOM 像素；观察截图保留当前启动/失败诊断表面。
 
-HUD 正常而 Canvas 白/透明通常是渲染错误；JSON 带 rendererError（code/message/frame/framesAgo/count）、pixels.rendered:false、pixels.reason:"renderer-error"、单行 hint。开发 host 对每种渲染错误只 console.warn 一次（dev logs）。按 RHI Debug 排查，不能猜材质/灯光。
+HUD 正常而 Canvas 白/透明通常是渲染错误；JSON 带 rendererError（code/message/frame/framesAgo/count）、pixels.rendered:false、pixels.reason:"renderer-error"、单行 hint。开发 host 对每种渲染错误只 console.warn 一次。按 RHI Debug 排查，不能猜材质/灯光。
 
 --backend auto 优先硬件，可软件回退；status 报请求策略、实际 backend、回退原因。显式 hardware/software 必须匹配适配器。改变浏览器选项前停 owner。有窗口 live 使用原生显示密度，固定尺寸截图保留声明分辨率。
 

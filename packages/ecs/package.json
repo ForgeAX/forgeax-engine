@@ -24,6 +24,10 @@
       "types": "./dist/projection/index.d.ts",
       "import": "./dist/projection/index.mjs"
     },
+    "./replica": {
+      "types": "./dist/replica/index.d.ts",
+      "import": "./dist/replica/index.mjs"
+    },
     "./shared": {
       "types": "./dist/shared.d.ts",
       "import": "./dist/shared.mjs"

@@ -397,8 +397,8 @@ fn decode_curve(r: &mut BinReader<'_>) -> Option<NurbsCurve> {
 
 fn surface_encoded_bytes(s: &NurbsSurface) -> usize {
     let expected = s.nu.saturating_mul(s.nv);
-    let explicit = s.points.len() != expected
-        || s.weights.as_ref().is_some_and(|ws| ws.len() != expected);
+    let explicit =
+        s.points.len() != expected || s.weights.as_ref().is_some_and(|ws| ws.len() != expected);
     let extra_hdr = if explicit { 8 } else { 0 };
     let w_bytes = s.weights.as_ref().map_or(0, |ws| ws.len() * 8);
     32 + extra_hdr + s.points.len() * 24 + w_bytes + (s.knots_u.len() + s.knots_v.len()) * 8
@@ -406,8 +406,8 @@ fn surface_encoded_bytes(s: &NurbsSurface) -> usize {
 
 fn write_surface(w: &mut BinWriter, s: &NurbsSurface) {
     let expected = s.nu.saturating_mul(s.nv);
-    let explicit = s.points.len() != expected
-        || s.weights.as_ref().is_some_and(|ws| ws.len() != expected);
+    let explicit =
+        s.points.len() != expected || s.weights.as_ref().is_some_and(|ws| ws.len() != expected);
     let mut flags = 0u32;
     if s.weights.is_some() {
         flags |= SURFACE_FLAG_HAS_WEIGHTS;
@@ -800,7 +800,9 @@ fn decode_feature_line(r: &mut BinReader<'_>) -> Result<FeatureLine, KernelError
         None
     };
     let inflections = if (flags & FEATURE_FLAG_HAS_INFLECTIONS) != 0 {
-        let ranges = r.p2_vec(range_count).ok_or_else(|| malformed("featureLine"))?;
+        let ranges = r
+            .p2_vec(range_count)
+            .ok_or_else(|| malformed("featureLine"))?;
         Some(ranges)
     } else {
         None
@@ -1446,9 +1448,7 @@ fn push_diagnostic_json(out: &mut String, diag: &OpDiagnosticMsg) {
 }
 
 fn encode_blend_result(res: &BlendResult) -> Vec<u8> {
-    let cap = 40
-        + (res.trim_a.len() + res.trim_b.len()) * 16
-        + surface_encoded_bytes(&res.blend);
+    let cap = 40 + (res.trim_a.len() + res.trim_b.len()) * 16 + surface_encoded_bytes(&res.blend);
     let mut w = BinWriter::with_capacity(cap);
     w.push_u32(encode_side(res.sides[0]));
     w.push_u32(encode_side(res.sides[1]));
@@ -1737,7 +1737,11 @@ fn run_check_layout(bytes: &[u8]) -> Result<(i32, Vec<u8>), KernelError> {
     }
 
     let built = if (state_flags & LSTATE_HAS_BUILT) != 0 {
-        Some(decode_named_surface_map(&mut r, built_count, "state.built")?)
+        Some(decode_named_surface_map(
+            &mut r,
+            built_count,
+            "state.built",
+        )?)
     } else {
         None
     };
@@ -1830,6 +1834,7 @@ fn run_check_layout(bytes: &[u8]) -> Result<(i32, Vec<u8>), KernelError> {
 
 // ---- Protocol RPC Dispatch (`rpc.ff_bl.*`) ------------------------------------------------
 
+#[inline(never)]
 pub fn dispatch(submethod: &str, payload: &[u8]) -> Result<Vec<u8>, KernelError> {
     match submethod {
         "blend_surfaces" => finish_rpc(run_blend_surfaces(payload)),
@@ -2288,7 +2293,10 @@ mod tests {
         let (chk_status, chk_blob) = run_check_layout(&wchk.finish()).unwrap();
         assert_eq!(chk_status, 0);
         let chk_json = std::str::from_utf8(&chk_blob).unwrap();
-        assert!(chk_json.contains("\"pass\":true"), "unexpected report: {chk_json}");
+        assert!(
+            chk_json.contains("\"pass\":true"),
+            "unexpected report: {chk_json}"
+        );
         assert!(chk_json.contains("\"issues\":[]"));
     }
 

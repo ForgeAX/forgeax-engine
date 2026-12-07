@@ -103,9 +103,81 @@ impl<'a> BinReader<'a> {
         Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    pub fn skip_pad8(&mut self) -> Result<(), KernelError> {
+        let rem = self.pos & 7;
+        if rem != 0 {
+            let _ = self.read_bytes(8 - rem)?;
+        }
+        Ok(())
+    }
+
     pub fn read_u32(&mut self) -> Result<u32, KernelError> {
         let b = self.read_bytes(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    pub fn read_i32(&mut self) -> Result<i32, KernelError> {
+        let b = self.read_bytes(4)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    pub fn read_f32(&mut self) -> Result<f32, KernelError> {
+        let b = self.read_bytes(4)?;
+        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    pub fn read_u32_vec(&mut self, count: usize) -> Result<Vec<u32>, KernelError> {
+        let nbytes = count
+            .checked_mul(4)
+            .ok_or_else(|| malformed("payload", "u32 slice length overflow"))?;
+        let raw = self.read_bytes(nbytes)?;
+        let mut out = Vec::with_capacity(count);
+        for chunk in raw.chunks_exact(4) {
+            out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        Ok(out)
+    }
+
+    pub fn read_i32_vec(&mut self, count: usize) -> Result<Vec<i32>, KernelError> {
+        let nbytes = count
+            .checked_mul(4)
+            .ok_or_else(|| malformed("payload", "i32 slice length overflow"))?;
+        let raw = self.read_bytes(nbytes)?;
+        let mut out = Vec::with_capacity(count);
+        for chunk in raw.chunks_exact(4) {
+            out.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        Ok(out)
+    }
+
+    pub fn read_f32_vec(&mut self, count: usize) -> Result<Vec<f32>, KernelError> {
+        let nbytes = count
+            .checked_mul(4)
+            .ok_or_else(|| malformed("payload", "f32 slice length overflow"))?;
+        let raw = self.read_bytes(nbytes)?;
+        let mut out = Vec::with_capacity(count);
+        for chunk in raw.chunks_exact(4) {
+            out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        Ok(out)
+    }
+
+    pub fn read_f64_vec(&mut self, count: usize) -> Result<Vec<f64>, KernelError> {
+        let nbytes = count
+            .checked_mul(8)
+            .ok_or_else(|| malformed("payload", "f64 slice length overflow"))?;
+        let raw = self.read_bytes(nbytes)?;
+        let mut out = Vec::with_capacity(count);
+        for chunk in raw.chunks_exact(8) {
+            out.push(f64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]));
+        }
+        Ok(out)
     }
 
     pub fn read_u64(&mut self) -> Result<u64, KernelError> {
@@ -149,7 +221,34 @@ impl BinWriter {
         }
     }
 
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    pub fn pad8(&mut self) {
+        let rem = self.buf.len() & 7;
+        if rem != 0 {
+            self.buf.resize(self.buf.len() + (8 - rem), 0);
+        }
+    }
+
+    pub fn push_u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    pub fn push_u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
     pub fn push_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn push_i32(&mut self, v: i32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -157,8 +256,53 @@ impl BinWriter {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
+    pub fn push_f32(&mut self, v: f32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn push_f64(&mut self, v: f64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
     pub fn push_bytes(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
+    }
+
+    pub fn push_blob(&mut self, bytes: &[u8]) {
+        self.push_u32(bytes.len() as u32);
+        self.push_bytes(bytes);
+    }
+
+    pub fn push_str(&mut self, s: &str) {
+        self.push_blob(s.as_bytes());
+    }
+
+    pub fn push_u32_slice(&mut self, values: &[u32]) {
+        self.buf.reserve(values.len() * 4);
+        for &v in values {
+            self.buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    pub fn push_i32_slice(&mut self, values: &[i32]) {
+        self.buf.reserve(values.len() * 4);
+        for &v in values {
+            self.buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    pub fn push_f32_slice(&mut self, values: &[f32]) {
+        self.buf.reserve(values.len() * 4);
+        for &v in values {
+            self.buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    pub fn push_f64_slice(&mut self, values: &[f64]) {
+        self.buf.reserve(values.len() * 8);
+        for &v in values {
+            self.buf.extend_from_slice(&v.to_le_bytes());
+        }
     }
 
     pub fn finish(self) -> Vec<u8> {

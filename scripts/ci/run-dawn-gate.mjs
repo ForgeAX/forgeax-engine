@@ -266,7 +266,12 @@ export function dawnOrdinaryInvocations(group, env, ordinaryWorkers) {
       label: `Dawn ${group.id} exclusive`,
       // The exclusive phase runs a single Vitest worker (--maxWorkers=1); give
       // its sole Lavapipe instance 6 raster threads instead of the 2-worker cap.
-      env: { ...env, FORGEAX_DAWN_ORDINARY_MEMORY_PHASE: 'exclusive', LP_NUM_THREADS: '6' },
+      env: {
+        ...env,
+        FORGEAX_DAWN_ORDINARY_MEMORY_PHASE: 'exclusive',
+        LP_NUM_THREADS: '6',
+        FORGEAX_SHADER_COMPILE_WORKERS: '2',
+      },
     },
     {
       group: { ...group, serialOrdinary: false },

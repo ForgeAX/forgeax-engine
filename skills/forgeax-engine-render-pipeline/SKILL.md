@@ -283,7 +283,7 @@ Import components from `@forgeax/engine/render` and `Transform` from
 |:--|:--|:--|
 | Camera | `Transform` + `Camera { fov }` (vertical radians strictly in `(0, Math.PI)`; convert degrees with `degrees * Math.PI / 180`; `near` 0.1, `far` 2000, aspect follows the canvas) | One active `Camera` per World; extra cameras raise `render-system-multi-camera` (use `CameraView` for simultaneous views) |
 | Sun | `DirectionalLight { direction, intensity, castShadow }`; `direction` is required, `intensity` is lux (default 1), `castShadow` defaults false | Any number: the first with `castShadow` (else the first) owns CSM shadows and the View sun lane; later ones are unshadowed lights (Three.js semantics) shaded in their own loop outside the light grid and not counted in `lightCount`; no `Transform` needed. `Atmosphere` needs exactly one |
-| Local lights | `Transform` + `PointLight` / `SpotLight` (`intensity` candela, `range` Infinity, Point `decay` 2; Spot `direction`, `innerConeDeg`/`outerConeDeg` 60) | `StandardProfile.lightCount` (integer 1..1024, default 1024) local lights share one cluster path; past it the first lights by (kind, world, entity) are kept and the renderer warns once instead of rejecting the frame; point shadows need `PointLightShadow` plus the shader entry noted in the shadow section |
+| Local lights | `Transform` + `PointLight` / `SpotLight` (`intensity` candela, a surface `d` m away receives `intensity / d²`; set sky, `Skylight` and camera exposure first, because the lamp value that reads well depends on them, then tune the lamp from a low value (60 clips a surface 1-2 m away at the template's exposure); `range` Infinity, Point `decay` 2; Spot `direction`, `innerConeDeg`/`outerConeDeg` 60) | `StandardProfile.lightCount` (integer 1..1024, default 1024) local lights share one cluster path; past it the first lights by (kind, world, entity) are kept and the renderer warns once instead of rejecting the frame; point shadows need `PointLightShadow` plus the shader entry noted in the shadow section |
 | Ambient | `Skylight { color, intensity }` (or an `equirect` for IBL); `groundColor` adds a Three-style hemisphere | With no light and no Skylight, Standard surfaces render black |
 | Sky | Generate a linear HDR `EquirectAsset` in a Pack; bind it to `SkyboxBackground` and `Skylight` | One asset supplies the background and IBL. Use `Atmosphere` for physical air. |
 | Mesh | `Transform` + `MeshFilter { assetHandle }` + `MeshRenderer { materials: [handle] }` | Handles come from `assets.load(guid, 'mesh' \| 'material')` |
@@ -437,7 +437,10 @@ output transform; it does not enable or disable the medium.
 
 `Fog.mode` selects the law: `exp` (default, density and height falloff, no start
 distance), `exp2` (Three.js `FogExp2`) or `linear` (`near`/`far`, Three.js `Fog`);
-`exp2` and `linear` use view depth, so Three.js values transfer. `Fog` fogs the opaque scene in place (`analytic-fog`, before transmission and
+`exp2` and `linear` use view depth, so Three.js values transfer. `exp` defaults are a faint
+distance haze (`density` about 0.001 per metre, `heightFalloff` about 0.014); visible ground fog
+over tens of metres starts near `density` 0.02-0.05 with `heightFalloff` 0.3-0.8. Give the fog a `color`
+near the horizon's; plain `Fog` has a fixed colour and is not lit by local lights. `Fog` fogs the opaque scene in place (`analytic-fog`, before transmission and
 translucent draws); every blended writer fogs itself at its own depth through
 `translucent_fog` and the View copy selected by its blend composition. Do not add
 a post-translucency fog pass or composite particles before fog. The

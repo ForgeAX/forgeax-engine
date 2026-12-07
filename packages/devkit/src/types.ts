@@ -118,6 +118,11 @@ export interface BuildOptions extends ProjectCommandOptions {
   /** Validation-only storage-capable WebGPU raster programs; omitted publishes portable variants. */
   readonly materialProfile?: 'webgpu-storage';
   readonly target?: 'browser' | 'wechat' | 'tauri' | 'native';
+  /**
+   * With the native target: build the OS-independent game directory for the ForgeaX
+   * Player instead of the Node desktop entry. Opt-in until the Player replaces that route.
+   */
+  readonly player?: boolean;
   /** Native addon destination. Defaults to the current build machine. */
   readonly platform?: 'windows' | 'macos' | 'linux';
   readonly arch?: 'x64' | 'arm64';

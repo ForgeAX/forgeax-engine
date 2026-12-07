@@ -1,7 +1,8 @@
 // 60-completed-frame full-stack 3D Metal + UI Blitz + Canvas2D + platform-native GPU smoke
 // running 100% natively inside `forgeax-v8-host` (ZERO Node.js, ZERO N-API, ZERO `node:*`).
 import { createCabiNativeAddon } from '../../dist/cabi.mjs';
-import { createV8HostSpi, installNativeGlobals } from '../../../platform-native/dist/index.mjs';
+import { createV8HostSpi } from '../../../platform-native/dist/index.mjs';
+import { installNativeGlobals } from '../../../platform-native/dist/web-compat.mjs';
 import { createNativeRenderKernel } from '../../../render-kernel/dist/native-cabi.mjs';
 
 function assert(cond, msg) {

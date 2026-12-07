@@ -31,7 +31,6 @@ import {
   syncTsToRust,
 } from './mesh-store-rust';
 import { poisonedOperand } from './model-helpers';
-import { liveFaceIds } from './model-rust-jobs';
 import {
   type Attribution,
   type OpDiagnostic,
@@ -70,14 +69,15 @@ export function resolveRustFaces(
   faces: FaceSelector | undefined,
 ): Result<number[], ModelingError> {
   if (faces !== undefined) return resolveAuthorSelector(store, faces);
-  return ok(liveFaceIds(store));
+  const v = store.views();
+  const ids: number[] = [];
+  for (let f = 0; f < v.faceHighWater; f++) {
+    if (((v.fGen[f] ?? 0) & 0x80000000) !== 0) ids.push(f);
+  }
+  return ok(ids);
 }
 
-export function internRoles(
-  store: RustEditMeshStore,
-  attribution: Attribution,
-  roles: readonly string[],
-) {
+function internRoles(store: RustEditMeshStore, attribution: Attribution, roles: readonly string[]) {
   if (attribution.label === 0) return;
   for (const role of roles) store.internRole(role);
 }

@@ -6,6 +6,7 @@
 import type { ForgeaxNativeCAbiHost } from './abi.generated.js';
 import { FORGEAX_NATIVE_ABI_HASH, FORGEAX_NATIVE_ABI_VERSION } from './abi-meta.generated.js';
 import { Canvas2DBatchEncoder } from './canvas2d-batch.js';
+import { decodeWindowEventBatch } from './event-batch.js';
 import { UiMutationBatchEncoder } from './ui-batch.js';
 
 export const FORGEAX_NATIVE_HANDLE = Symbol.for('forgeax.native.handle');
@@ -646,8 +647,9 @@ export function createCabiNativeAddon(hostOverride?: ForgeaxNativeCAbiHost): Cab
     }
 
     pollWindowEvents(): unknown[] {
-      const raw = requireFn(host, 'kernelPollWindowEventsJson')(this[FORGEAX_NATIVE_HANDLE]);
-      return raw ? (JSON.parse(raw) as unknown[]) : [];
+      return decodeWindowEventBatch(
+        requireFn(host, 'kernelPollWindowEvents')(this[FORGEAX_NATIVE_HANDLE]),
+      );
     }
 
     resizeWindow(width: number, height: number): void {

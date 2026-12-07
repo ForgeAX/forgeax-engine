@@ -1,19 +1,26 @@
-import {
-  copyFile,
-  cp,
-  mkdir,
-  mkdtemp,
-  readdir,
-  readFile,
-  realpath,
-  rm,
-  writeFile,
-} from 'node:fs/promises';
+import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { basename, dirname, resolve } from 'node:path';
 import { UI_AUTHORING_PROFILE, type UiAuthoringProfile } from '@forgeax/engine-ui/authoring';
-import { parseDocument } from 'yaml';
 import { execFileCommand } from './child-process.js';
+import {
+  checkEngineUpdate,
+  configureEngineBuildCache,
+  type EngineAuthoringContext,
+  type EngineOfflineBundle,
+  findEngineAuthoringContext,
+  findEngineOfflineBundle,
+} from './engine-authoring.js';
 import { engineDoctorCommand, readEngineBinding } from './engine-binding.js';
+import {
+  agentOnboarding,
+  configureOfflineStore,
+  MINIMUM_SUPPORTED_PNPM,
+  offlineProjectInstallArgs,
+  pnpmRequirement,
+  pnpmVersionAtLeast,
+  projectInstallArgs,
+  readPnpmVersion,
+} from './engine-bootstrap.js';
 import {
   directoryOccupancy,
   isFilesystemPathWithin,
@@ -22,24 +29,18 @@ import {
 } from './filesystem-path.js';
 import { applyInitPlan, createInitPlan } from './init.js';
 import { registerKnownProject } from './known-projects.js';
+import { withLocalEngineSource } from './local-engine-source.js';
 import { commandError, readProjectFacts } from './project.js';
 import {
   hasLocalEngineDependencyOverride,
   inspectRunDependencyClosure,
   localDependencyProtocol,
 } from './run-snapshot.js';
-import { checkSdkUpdate, configureSdkBuildCache, findSdkContext, type SdkContext } from './sdk.js';
 import {
-  agentOnboarding,
-  MINIMUM_SUPPORTED_PNPM,
-  pnpmVersionAtLeast,
-  readPnpmVersion,
-  requireSdkInitialization,
-  sdkInitCommand,
-  sdkPnpmRequirement,
-  sdkProjectInstallArgs,
-} from './sdk-bootstrap.js';
-import { copySdkSkills, installProjectSkills, PROJECT_SKILL_MOUNT_ROOTS } from './skill-install.js';
+  copyEngineSkills,
+  installProjectSkills,
+  PROJECT_SKILL_MOUNT_ROOTS,
+} from './skill-install.js';
 import {
   readTemplateDescriptor,
   resolveProjectIdentity,
@@ -62,15 +63,6 @@ async function canonicalProspectivePath(path: string): Promise<string> {
       cursor = parent;
     }
   }
-}
-
-async function configureSdkStore(root: string, store: string | undefined): Promise<void> {
-  if (store === undefined) return;
-  const path = resolve(root, 'pnpm-workspace.yaml');
-  const settings = parseDocument(await readFile(path, 'utf8'));
-  if (settings.errors.length > 0) throw settings.errors[0];
-  settings.set('storeDir', store);
-  await writeFile(path, settings.toString());
 }
 
 export interface DoctorReport {
@@ -138,7 +130,7 @@ export async function doctorCommand(
     return failCommand(
       'pnpm-unavailable',
       'pnpm to be available on PATH',
-      'Install the SDK-supported pnpm version and retry.',
+      'Install the Engine-supported pnpm version and retry.',
       { reason: cause instanceof Error ? cause.message : String(cause) },
     );
   }
@@ -152,7 +144,7 @@ export async function doctorCommand(
   if (!pnpmVersionAtLeast(pnpm, MINIMUM_SUPPORTED_PNPM))
     return failCommand(
       'pnpm-version-unsupported',
-      `pnpm ${sdkPnpmRequirement(MINIMUM_SUPPORTED_PNPM)}`,
+      `pnpm ${pnpmRequirement(MINIMUM_SUPPORTED_PNPM)}`,
       'Enable the packageManager-declared pnpm version with Corepack and retry.',
       { actual: pnpm },
     );
@@ -197,6 +189,54 @@ const runPnpmInstall = (cwd: string, args: readonly string[]) =>
     maxBuffer: 16 * 1024 * 1024,
   });
 
+async function hasReadableFile(path: string): Promise<boolean> {
+  try {
+    await readFile(path);
+    return true;
+  } catch (cause) {
+    if (isMissingPathError(cause)) return false;
+    throw cause;
+  }
+}
+
+async function applyOfflineBundleTemplate(
+  staging: string,
+  templateId: string,
+  offlineBundle: EngineOfflineBundle | undefined,
+): Promise<void> {
+  if (offlineBundle === undefined) return;
+  const templateLock = resolve(offlineBundle.templateLocksDir, `${templateId}.pnpm-lock.yaml`);
+  if (await hasReadableFile(templateLock)) {
+    await copyFile(templateLock, resolve(staging, 'pnpm-lock.yaml'));
+  }
+  await configureOfflineStore(staging, offlineBundle.storeDir);
+}
+
+/** An installed Engine supplies itself locally or installs fully offline from its portable bundle store. */
+async function installProjectPackages(
+  engine: EngineAuthoringContext,
+  root: string,
+  offlineBundle?: EngineOfflineBundle,
+): Promise<void> {
+  if (offlineBundle !== undefined) {
+    const hasLockfile = await hasReadableFile(resolve(root, 'pnpm-lock.yaml'));
+    if (hasLockfile) {
+      await runPnpmInstall(root, offlineProjectInstallArgs(offlineBundle.storeDir, true));
+      return;
+    }
+    const args = offlineProjectInstallArgs(offlineBundle.storeDir, false);
+    await withLocalEngineSource(dirname(engine.root), (source) =>
+      runPnpmInstall(root, [...args, ...source]),
+    );
+    return;
+  }
+  const args = projectInstallArgs();
+  // The authoring directory sits directly inside the installed package.
+  await withLocalEngineSource(dirname(engine.root), (source) =>
+    runPnpmInstall(root, [...args, ...source]),
+  );
+}
+
 async function registerInitializedProject(
   root: string,
   result: CommandResult<unknown>,
@@ -205,11 +245,12 @@ async function registerInitializedProject(
   return registered.ok ? result : registered;
 }
 
-async function prepareInitializedProject(sdk: SdkContext, root: string): Promise<void> {
-  const template = sdk.templates.get('empty');
-  if (template === undefined) throw new Error('sdk-bootstrap-template-missing');
-  if (!sdk.embedded)
-    await copyFile(resolve(template, 'pnpm-lock.yaml'), resolve(root, 'pnpm-lock.yaml'));
+async function prepareInitializedProject(
+  engine: EngineAuthoringContext,
+  root: string,
+): Promise<void> {
+  const template = engine.templates.get('empty');
+  if (template === undefined) throw new Error('engine-bootstrap-template-missing');
   await copyFile(resolve(template, 'pnpm-workspace.yaml'), resolve(root, 'pnpm-workspace.yaml'));
   try {
     await readFile(resolve(root, '.npmrc'), 'utf8');
@@ -221,60 +262,53 @@ async function prepareInitializedProject(sdk: SdkContext, root: string): Promise
       if (!isMissingPathError(templateCause)) throw templateCause;
     }
   }
-  await copySdkSkills(sdk, root);
-  await configureSdkBuildCache(sdk.root, root);
-  await installProjectSkills(root, sdk.manifest);
-  await configureSdkStore(
-    root,
-    sdk.store === undefined ? undefined : await canonicalProspectivePath(sdk.store),
-  );
+  await copyEngineSkills(engine, root);
+  await configureEngineBuildCache(engine.root, root);
+  await installProjectSkills(root, engine.manifest);
 }
 
 export async function initCommand(options: InitOptions = {}): Promise<CommandResult<unknown>> {
   try {
-    const sdk = await findSdkContext();
+    const engine = await findEngineAuthoringContext();
     const root = await canonicalProspectivePath(options.root ?? process.cwd());
-    if (sdk !== undefined && !sdk.embedded && root === (await canonicalProspectivePath(sdk.root)))
-      return sdkInitCommand(sdk, options);
     const facts = await readProjectFacts(root);
     if (!facts.ok) return facts;
-    const plan = createInitPlan(facts.value, sdk?.manifest, sdk?.embedded);
+    const plan = createInitPlan(facts.value, engine?.manifest);
     if (!plan.ok) return plan;
-    if (sdk !== undefined && !sdk.embedded && options.dryRun !== true) {
-      const initialized = await requireSdkInitialization(sdk);
-      if (!initialized.ok) return initialized;
-    }
     const applied = await applyInitPlan(facts.value, plan.value, options);
     if (!applied.ok || options.dryRun === true) return applied;
-    if (sdk !== undefined) await prepareInitializedProject(sdk, facts.value.root);
+    if (engine !== undefined) await prepareInitializedProject(engine, facts.value.root);
+    const offlineBundle =
+      engine === undefined ? undefined : await findEngineOfflineBundle(engine.root);
+    if (offlineBundle !== undefined)
+      await configureOfflineStore(facts.value.root, offlineBundle.storeDir);
     if (options.install === false)
       return await registerInitializedProject(facts.value.root, applied);
-    const store = sdk?.store === undefined ? undefined : await canonicalProspectivePath(sdk.store);
-    await runPnpmInstall(
-      facts.value.root,
-      sdk === undefined
-        ? ['install', '--no-frozen-lockfile']
-        : sdkProjectInstallArgs(store, sdk.embedded === true),
-    );
+    if (engine === undefined)
+      await runPnpmInstall(facts.value.root, ['install', '--no-frozen-lockfile']);
+    else await installProjectPackages(engine, facts.value.root, offlineBundle);
     return await registerInitializedProject(facts.value.root, applied);
   } catch (cause) {
     return { ok: false, error: commandError(cause, 'project-init-failed') };
   }
 }
 
-async function selectInstalledTemplate(sdk: SdkContext, requested: NewOptions['template']) {
-  const available = [...sdk.templates.keys()].sort();
+async function selectInstalledTemplate(
+  engine: EngineAuthoringContext,
+  requested: NewOptions['template'],
+) {
+  const available = [...engine.templates.keys()].sort();
   if (requested === undefined)
     return failCommand(
-      'sdk-template-required',
+      'engine-template-required',
       'forgeax project new to select exactly one template with --template',
       `Choose one of: ${available.join(', ')}.`,
       { templates: available },
     );
-  const template = sdk.templates.get(requested);
+  const template = engine.templates.get(requested);
   if (template === undefined)
     return failCommand(
-      'sdk-template-not-found',
+      'engine-template-not-found',
       'a template ID provided by the installed Engine',
       `Choose one of: ${available.join(', ')}.`,
       { template: requested },
@@ -293,28 +327,28 @@ async function selectInstalledTemplate(sdk: SdkContext, requested: NewOptions['t
 
 export async function newCommand(options: NewOptions = {}): Promise<CommandResult<unknown>> {
   try {
-    const sdk = await findSdkContext();
-    if (sdk === undefined)
+    const engine = await findEngineAuthoringContext();
+    if (engine === undefined)
       return failCommand(
-        'sdk-context-missing',
+        'engine-context-missing',
         'a packaged ForgeAX Engine with project templates',
-        'Install @forgeax/engine globally and rerun forgeax project new. For a previous offline release use its bin/forgeax.mjs entry.',
+        'Install @forgeax/engine globally and rerun forgeax project new.',
         {},
       );
     const root = resolve(options.root ?? process.cwd());
     if (
       isFilesystemPathWithin(
-        await canonicalProspectivePath(sdk.embedded ? dirname(sdk.root) : sdk.root),
+        await canonicalProspectivePath(dirname(engine.root)),
         await canonicalProspectivePath(root),
       )
     )
       return failCommand(
-        'project-target-inside-sdk',
+        'project-target-inside-engine',
         'forgeax project new target to be outside the Engine installation',
         'Choose a sibling directory or an absolute path outside the Engine installation.',
-        { root, sdkRoot: sdk.root },
+        { root, engineRoot: engine.root },
       );
-    const selected = await selectInstalledTemplate(sdk, options.template);
+    const selected = await selectInstalledTemplate(engine, options.template);
     if (!selected.ok) return selected;
     const { templateId, template, descriptor } = selected.value;
     const occupancy = await directoryOccupancy(root);
@@ -340,14 +374,8 @@ export async function newCommand(options: NewOptions = {}): Promise<CommandResul
         root,
         template: templateId,
         identity: identity.value,
-        ...(sdk.embedded
-          ? { engineVersion: sdk.manifest.sdkVersion }
-          : { sdkVersion: sdk.manifest.sdkVersion }),
+        engineVersion: engine.manifest.engineVersion,
       });
-    if (!sdk.embedded) {
-      const initialized = await requireSdkInitialization(sdk);
-      if (!initialized.ok) return initialized;
-    }
     const parent = dirname(root);
     await mkdir(parent, { recursive: true });
     const staging = await mkdtemp(resolve(parent, `.${basename(root)}.forgeax-staging-`));
@@ -359,29 +387,28 @@ export async function newCommand(options: NewOptions = {}): Promise<CommandResul
           force: false,
         });
       await writeProjectIdentity(staging, identity.value);
-      await copySdkSkills(sdk, staging);
-      await configureSdkBuildCache(sdk.root, staging);
-      const store = sdk.store === undefined ? undefined : await canonicalProspectivePath(sdk.store);
-      await configureSdkStore(staging, store);
+      const offlineBundle = await findEngineOfflineBundle(engine.root);
+      await applyOfflineBundleTemplate(staging, templateId, offlineBundle);
+      await copyEngineSkills(engine, staging);
+      await configureEngineBuildCache(engine.root, staging);
       return await publishPreparedDirectory(
         staging,
         root,
         occupancy,
         async () => {
           // Create junctions and install packages only at the final project path.
-          await installProjectSkills(root, sdk.manifest);
-          await runPnpmInstall(root, sdkProjectInstallArgs(store, sdk.embedded === true));
-          const update = await checkSdkUpdate(sdk.manifest.sdkVersion, sdk.embedded === true);
+          await installProjectSkills(root, engine.manifest);
+          await installProjectPackages(engine, root, offlineBundle);
+          const update = await checkEngineUpdate(engine.manifest.engineVersion);
           return registerInitializedProject(
             root,
             completeCommand({
               root,
               template: templateId,
               identity: identity.value,
-              ...(sdk.embedded
-                ? { engineVersion: sdk.manifest.sdkVersion, engineUpdate: update }
-                : { sdkVersion: sdk.manifest.sdkVersion, sdkUpdate: update }),
-              onboarding: agentOnboarding(sdk, root),
+              engineVersion: engine.manifest.engineVersion,
+              engineUpdate: update,
+              onboarding: agentOnboarding(engine, root),
             }),
           );
         },

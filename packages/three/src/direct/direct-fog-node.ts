@@ -111,6 +111,13 @@ export class DirectFogNodeController {
   private readonly assets: KernelAssetApi;
   private readonly hdrFormat: GPUTextureFormat;
   private readonly cache = new WeakMap<object, CompiledFogProgram>();
+  private readonly liveShaders = new Map<
+    number,
+    { readonly shaderId: ShaderProgramId; readonly shaderMsaaId: ShaderProgramId }
+  >();
+  private readonly gcRegistry: FinalizationRegistry<number> | undefined;
+  private nextProgramId = 1;
+  private disposed = false;
   private active: CompiledFogProgram | undefined;
   private liveCamera: Camera | undefined;
   private readonly invProjScratch = new Float32Array(16);
@@ -119,6 +126,13 @@ export class DirectFogNodeController {
   constructor(assets: KernelAssetApi, hdrFormat: GPUTextureFormat) {
     this.assets = assets;
     this.hdrFormat = hdrFormat;
+    this.gcRegistry =
+      typeof FinalizationRegistry === 'function'
+        ? new FinalizationRegistry<number>((programId) => {
+            if (this.disposed) return;
+            this.destroyShaderPair(programId);
+          })
+        : undefined;
     this.feature = {
       name: DIRECT_FOG_NODE_FEATURE_NAME,
       stage: 'after-transparent',
@@ -178,7 +192,10 @@ export class DirectFogNodeController {
       colorFormats: [this.hdrFormat],
       label: 'three.direct.fog-node.msaa',
     });
-    if (!regMsaa.ok) return undefined;
+    if (!regMsaa.ok) {
+      this.assets.destroyShaderProgram(reg.value);
+      return undefined;
+    }
 
     const prog: CompiledFogProgram = {
       fogNode,
@@ -191,8 +208,23 @@ export class DirectFogNodeController {
       invProjUniform,
       invViewProjUniform,
     };
+    const programId = this.nextProgramId++;
+    this.liveShaders.set(programId, { shaderId: reg.value, shaderMsaaId: regMsaa.value });
+    this.gcRegistry?.register(fogNode, programId);
     this.cache.set(fogNode, prog);
     return prog;
+  }
+
+  private destroyShaderPair(programId: number): void {
+    const pair = this.liveShaders.get(programId);
+    if (pair === undefined) return;
+    this.liveShaders.delete(programId);
+    this.assets.destroyShaderProgram(pair.shaderId);
+    this.assets.destroyShaderProgram(pair.shaderMsaaId);
+  }
+
+  get liveProgramCount(): number {
+    return this.liveShaders.size;
   }
 
   /**
@@ -207,6 +239,7 @@ export class DirectFogNodeController {
     if (fogNode == null || typeof fogNode !== 'object') {
       const changed = this.active !== undefined;
       this.active = undefined;
+      this.liveCamera = undefined;
       return { enabled: false, changed };
     }
     this.liveCamera = camera;
@@ -219,6 +252,7 @@ export class DirectFogNodeController {
     if (prog === undefined) {
       const changed = this.active !== undefined;
       this.active = undefined;
+      this.liveCamera = undefined;
       return { enabled: false, changed };
     }
     const changed = this.active !== prog;
@@ -296,7 +330,20 @@ export class DirectFogNodeController {
     return ok(undefined);
   }
 
+  clearLiveRefs(): void {
+    if (this.active === undefined) {
+      this.liveCamera = undefined;
+    }
+  }
+
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const id of Array.from(this.liveShaders.keys())) {
+      this.destroyShaderPair(id);
+    }
+    this.liveShaders.clear();
     this.active = undefined;
+    this.liveCamera = undefined;
   }
 }

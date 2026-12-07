@@ -377,7 +377,7 @@ export class EcsDerivedGeometrySync {
     text: string,
     fontSize: number,
     layoutSig: string,
-    atlasKey: number,
+    atlasKey: KernelResourceKey,
     color: readonly [number, number, number, number],
   ): boolean {
     if (entry.layoutSig !== layoutSig) {

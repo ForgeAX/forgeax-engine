@@ -119,6 +119,85 @@ The result retains the failure and its owning cause.
 Render recovery requalifies retained Level targets. After an explicit World
 rebuild, the new gameplay plugin instance creates its own Level handles.
 
+### World streaming
+
+`worldStreamingPlugin` keeps the cells of a `WorldPartition` loaded around every
+entity that carries `StreamingAnchor`. Each cell names one Scene and the
+world-space bounds it fills; the plugin drives one Level per cell.
+
+```ts
+import { StreamingAnchor, worldStreamingPlugin } from '@forgeax/engine-app';
+
+const streaming = worldStreamingPlugin({
+  partition: {
+    layers: [
+      { name: 'detail', activeRadius: 150, preparedRadius: 300, hysteresis: 40 },
+      { name: 'proxy', activeRadius: 4000, preparedRadius: 4500, hysteresis: 200 },
+    ],
+    cells: [
+      { id: 'block-3', scene: blockProxyGuid, bounds: blockBounds, layer: 'proxy' },
+      { id: 'block-3/a', scene: aGuid, bounds: aBounds, replaces: 'block-3' },
+      { id: 'block-3/b', scene: bGuid, bounds: bBounds, replaces: 'block-3' },
+    ],
+  },
+  maxPreparing: 2,
+  maxActivationsPerUpdate: 1,
+});
+world.addComponent(camera, { component: StreamingAnchor, data: {} });
+```
+
+A cell's distance is measured from the nearest anchor to its bounds. A cell is
+made `active` at or inside its layer's `activeRadius` and kept `prepared` at or
+inside `preparedRadius`; it keeps either state for a further `hysteresis`
+meters after leaving. Cells beyond that unload. Put content that needs
+different distances, such as collision-only scenes, in its own layer.
+
+`maxPreparing` bounds the cells loading at once and admits the nearest first.
+`maxActivationsPerUpdate` bounds the prepared cells shown per update.
+
+A layer's optional `contentByteBudget` bounds what its cells hold, in bytes of
+`LevelStatus.contentBytes`: the CPU size of a Level's asset closure (mesh
+vertex and index data, texture pixels, other asset data) as the asset owner
+accounts it. It is the uploaded payload, not the device allocation, and an
+asset shared by two cells counts in both. Cells that must be active, or are
+held for a group swap, always stay; `inspect().budgets` reports `overBudget`
+when they alone exceed it. Cells that are only kept prepared stay nearest first
+while they fit, and the rest are unloaded and marked `cell(id).evicted`; they
+return when they fit or must be shown. `inspect().evictions` counts loaded
+cells unloaded this way. A cell's size is known after its first load, so an
+unmeasured cell may be loaded once and then evicted.
+
+Cells that name the same `replaces` cell form its replacement group. When any
+of them comes inside its active radius, all of them are prepared while the
+proxy stays visible, and the whole group is then swapped with
+`LevelService.exchangeVisual` at one visual boundary. Leaving reverses the
+swap once the proxy is prepared. A cell that fails keeps the proxy visible and
+is reported in `cell(id).failure` until it leaves range. On an execution route
+without visual exchange the new side is shown before the old one is hidden,
+counted in `inspect().overlapExchanges`. A proxy cannot itself replace another
+cell.
+
+`partitionScene` splits one authored Scene into cell Scenes at build time. A root
+entity and everything parented under it stay together and go to the grid cell
+under the root's position; root entities without a `Transform` are returned
+as `persistent`. Publish each cell's Scene, then pass the GUIDs to
+`worldCellsOf`.
+
+```ts
+const split = partitionScene(authoredScene, {
+  layers: [
+    { name: 'proxy', cellSize: 512, select: (key) => key.startsWith('proxy/') },
+    { name: 'detail', cellSize: 128, replaces: 'proxy' },
+  ],
+  extentOf: (key, entity) => meshRadius(entity),
+});
+const cells = worldCellsOf(split, (cellId) => publishedGuid[cellId]);
+```
+
+Inject `worldStreaming` to read `inspect()` and `cell(id)`. Without the plugin,
+`createWorldStreaming({ levels, partition })` returns the same owner; call
+`update(anchorPositions)` once per frame with `[x, y, z]` per anchor.
+
 Renderer inspection field selection reaches the Render owner before inventory
 production and structured cloning. Use `execution.inspectRenderer({ fields:
 ['state', 'frame'] })` for status; omission preserves the full detached export.

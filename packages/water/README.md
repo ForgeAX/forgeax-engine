@@ -321,6 +321,43 @@ frame is submitted; discard retries them, pause holds them, and reset/retirement
 clears them. Future inputs wait for their native time. This linear approximation
 does not establish nonlinear impact, cavity or breaking-wave fidelity.
 
+On the kernel renderer this model runs on the ocean FFT feature as a spectral step:
+each mode turns exactly through its finite-depth frequency at `referenceDepthM` and
+decays at `waveDampingPerSecond`; an impulse is the profile
+`v (1 - r^2 / 2R^2) exp(-r^2 / 2R^2)` scaled by `entryWaveMultiplier`, entered with
+its age. The query region is copied to one r32float tile, read back and passed to
+`acceptQueryReadback`. The waves of up to two receivers are evolved beside the
+complete field, and such a receiver's plane leaves its own waves out; other planes
+equal the complete plane. A receiver field is released once its last impulse has
+decayed by exp(-12). A further receiver that sends an impulse has no field: frames
+that query it are reported `readback-unavailable` with the renderer issue
+`query-receiver-waves-unsupported`. A `periodic` boundary wraps the field. An
+`absorbing` boundary damps heights and rates in a band of `widthM` along the domain
+edge, by `exp(-dampingPerSecond dt d^2)` per step with d rising from 0 at the band's
+inner edge to 1 at the domain edge; it is applied in physical space, which costs two
+more transforms of the state per step (four while a second receiver field is in use).
+A band shorter than the waves reflects them, so make it at least a wavelength wide.
+With `foam.emissionPerSecond` above zero the field keeps foam per cell in [0, 1]: each
+second a cell steeper than `slopeThreshold` gains `emissionPerSecond` and every cell
+keeps `exp(-decayPerSecond)`. It is published as the `foam` output; a surface material
+that names it as `waterShallowFoamTexture`, beside the same patch as
+`waterShallowNormalTexture`, adds it to its foam coverage. A `WaterShallowCollider`
+body with a cuboid, sphere, capsule, cylinder or cone collider is a wave source: it
+presses the surface down by its draft below `baseHeightM`, in the profile of an
+impulse whose radius is the mean of its horizontal half extents. Each frame the
+depression is carried from where the body was to where it is, scaled by
+`surfaceTransportMultiplier`, and with full displacement deepened by the change of
+draft, scaled by `entryWaveMultiplier`. At most eight bodies, two impulses each within
+the 64 of a frame; the rest are reported as `collider-sources-ignored`. These waves are
+in the whole field only, so a queried receiver that is also such a body meets them.
+On the water surface this field, its heights and its foam are drawn only inside the
+patch domain; outside it the surface is as without the patch.
+A version 2 recipe's `visualNormalDetailFft` runs as a second, wind-spectrum field of
+its own feature and is published as `visualNormal`. A surface material whose
+`waterVisualNormalDetail` switch is on and whose `NormalDetailTex` names it adds that
+normal over the whole body, tiled at `normalDomainSizeM`. Source slabs are not
+produced there.
+
 `WaterShallowCollider.dispersiveMotion` explicitly selects full entry displacement
 or conservative facing-boundary transport; see the [Scene source contract](../scene/README.md#saved-water-displacement-source).
 The optional recipe `entryWaveMultiplier` defaults to 1. A finite nonnegative
@@ -353,6 +390,42 @@ creating an owner; `WaterSystem` owns the lifecycle and Render owns GPU resource
 - `createAdvancedSimulation(recipe, bodyGuid)` binds shallow simulation to the
   current mounted Body generation. Its WaterBody/River stage profiles, impacts,
   source/sink boxes, frame inputs and capture requests belong to that owner.
+  The kernel renderer steps it on the shallow solver of the fluid feature
+  (`kernel.water-fluid`), one grid per simulation, and the Body's surface reads
+  that grid's field. A frame's stage list maps onto the solver as follows:
+  `River Source and Sink`, `Pre Sim` and `Distribute Overlap Volume` are
+  the source, sink, impact and non-negative depth handling inside each step; the
+  five core stages of a substep are one solver step, counted by `Advect Water`
+  and run with its `deltaSeconds`; `Post Sim`, `Compute Normals`, `Foam` and
+  the presentation stages are the field pass. All stages of a frame are reported
+  submitted together. A source box holds the surface inside its XZ footprint at
+  or above the top of the box, and its velocity replaces the footprint's
+  velocity, or accelerates it with `additiveVelocity`; a sink removes depth at
+  `sinkDissipationPerSecond`. An impact lowers or raises the surface within its
+  radius by its vertical travel in the frame, at most half the radius. The grid
+  sits on the world texel lattice: a moving centre scrolls it by whole texels and
+  water stays where it is in the world. With `rigidMeshCollisions` enabled, each
+  entity with an enabled `WaterShallowCollider`, a `Collider` and a world
+  transform displaces water as an upright column over the world bounds of its
+  collider (an ellipse for a sphere): water is pushed out from under the part
+  below the surface and returns when the body leaves, and volume is kept. At most
+  eight bodies; hull and mesh colliders are not taken (`colliders-ignored`). The
+  body's velocity is not given to the water, and `accurate`,
+  `useWaterHeightForCollision`, collision groups and the distance-field path are
+  not read. A recipe with `waterInfoRequired` is bound each frame to the
+  terrain bed of its Body (`ready` once the Zone's WaterInfo or the Body's
+  bathymetry is available, `pending` until then); the binding describes that
+  bed, an 8-bit depth encoding from 4 m above to 60 m below the Body's level,
+  and its `targetFormat` and `zoneGeneration` are nominal. A bake request with
+  a valid capture adds one pass to the frame that writes the pair on the grid's
+  lattice, RGBA16F: grid = surface height above the rest level (the ground
+  where dry), depth, world X and Z velocity at the cell centre; normal = the
+  surface normal as (along X, along Z, up). The pixels are read back with that
+  frame and given to `acceptReadbacks`; without a capture, or when the copy
+  fails, the request ends `water-advanced-bake-unavailable`. Only
+  `normalRtFormat: 'rgba16float'` is produced. Not yet on the kernel renderer:
+  stage captures (`requestStageCapture`) and the named output textures of
+  `waterAdvancedOutputNames`.
 - `prepareWaterRiverBake` consumes a completed current River capture and creates
   ordinary recipe plus grid and direct solver-normal texture Pack outputs. The
   `/2` recipe includes both texture GUIDs in its ordinary closure and identifies

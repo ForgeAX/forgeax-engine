@@ -1090,7 +1090,7 @@
       "packages/shader/src/__tests__/standard-output-v2.dawn.test.ts": 1.668,
       "packages/shader/src/__tests__/standard-receiver-codec.dawn.test.ts": 0.301,
       "packages/shader/src/__tests__/standard-varying-budget.dawn.test.ts": 0.228,
-      "packages/shader/src/__tests__/tsr-sources-compile.dawn.test.ts": 0.357,
+      "packages/render-kernel/src/__tests__/tsr-sources-compile.dawn.test.ts": 0.357,
       "packages/shader/src/__tests__/unlit-mode-evaluation.dawn.test.ts": 1.926,
       "packages/shader/src/__tests__/water-crest-compression.dawn.test.ts": 0.153,
       "packages/shader/src/__tests__/water-foam-power.dawn.test.ts": 0.187,

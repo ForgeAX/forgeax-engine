@@ -103,6 +103,8 @@ export interface LevelCandidateStatus {
   readonly needsStop: boolean;
   readonly phase: LevelCandidatePhase;
   readonly members: number;
+  /** Bytes of the content closure the Level holds; 0 before it holds one. */
+  readonly contentBytes: number;
   readonly failure: LevelCandidateError | undefined;
   readonly cleanupFailure: LevelCandidateError | undefined;
 }
@@ -149,6 +151,7 @@ export function createLevelCandidate(options: {
   let memberObservation: readonly EntityHandle[] = Object.freeze([]);
   const custody: { ready: boolean; retirement: AssetRetirement }[] = [];
   let content: AssetContentLease | undefined;
+  let contentBytes = 0;
   let publication: ReturnType<typeof createSceneContentPublicationTask> | undefined;
   let schema: LevelSourceSchemaGuard | undefined;
   let proof: SceneContentPublicationGuard | undefined;
@@ -184,6 +187,7 @@ export function createLevelCandidate(options: {
       needsStop: domains?.needsStop === true,
       collisionAccepted: domains?.collisionAccepted === true,
       members: members.length,
+      contentBytes,
       ...(renderSelection === undefined ? {} : { renderSelection }),
       reusableSource,
       current: reusableSource && domains?.viewsCurrent() === true,
@@ -208,6 +212,7 @@ export function createLevelCandidate(options: {
       content = capture.step(1).unwrap();
       yield;
     }
+    contentBytes = content.bytes;
     phase = 'publication';
     publication = createSceneContentPublicationTask(assets, content, scene);
     while (proof === undefined) {
@@ -409,6 +414,7 @@ export function createLevelCandidate(options: {
     sceneRetirement = undefined;
     capture = undefined;
     content = undefined;
+    contentBytes = 0;
     publication = undefined;
     schema = undefined;
     proof = undefined;

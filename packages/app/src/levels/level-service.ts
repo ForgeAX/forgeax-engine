@@ -91,6 +91,12 @@ export interface LevelStatus {
   /** Whether the observed active or prepared state is valid now. */
   readonly current: boolean;
   readonly members: number;
+  /**
+   * CPU bytes of the asset closure this Level holds, as the asset owner accounts them: mesh
+   * vertex and index data, texture pixels and the other asset data. Present while it holds one.
+   * An asset shared with another Level counts in both.
+   */
+  readonly contentBytes?: number;
   /** Current request has crossed the source participation boundary. */
   readonly sourceAccepted: boolean;
   /** Current request has crossed the Render participation boundary. */
@@ -123,7 +129,10 @@ export interface LevelService {
     readonly scene: AssetGuid | string;
     readonly releaseCache?: boolean;
   }): Result<Level, LevelError>;
-  /** Replace one prepared visual representation at a single participation boundary. */
+  /**
+   * Replace one prepared representation at a single participation boundary. Static collision of
+   * the Levels switches at that boundary with their render source.
+   */
   exchangeVisual(input: LevelVisualExchange): Result<Promise<Result<void, LevelError>>, LevelError>;
 }
 
@@ -371,6 +380,9 @@ class ManagedLevel implements Level {
       phase: this.phase(state),
       current,
       members: state?.members ?? 0,
+      ...(state !== undefined && state.contentBytes > 0
+        ? { contentBytes: state.contentBytes }
+        : {}),
       sourceAccepted:
         this.target === 'active' &&
         !this.resetActivation &&

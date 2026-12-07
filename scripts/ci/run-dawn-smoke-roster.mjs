@@ -330,7 +330,7 @@ const defaultSmokeGateSeconds = 11;
 // Reserve the fixed steps so the longest job improves in each complete replay
 // (45609245746, 45814612938 and 45859608750). Retain this flexible work
 // assignment when moving the complete Bloom and M7 owners to lane 1.
-const smokeFixedSeconds = [580, 677, 815, 501];
+const smokeFixedSeconds = [90, 0, 0, 0];
 const bevySmokeSeconds = new Map([
   ['clearcoat', 26],
   ['fog', 169],

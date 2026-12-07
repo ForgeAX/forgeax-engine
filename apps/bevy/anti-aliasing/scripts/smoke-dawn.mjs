@@ -188,7 +188,7 @@ if (framesObserved < SMOKE_MIN_FRAMES) failures.push(`(b) frames=${framesObserve
 if (errors.length > 0) failures.push(`(c) Renderer.onError fired ${errors.length} times: [${errors.map((err) => err.code).join(', ')}]`);
 if (drawErrors > 0) failures.push(`(c) draw returned ${drawErrors} errors`);
 if (distinctModes < 2) failures.push(`(d) fewer than 2 antialias modes changed pixels: ${distinctModes}`);
-const finalPass = Math.max(passNames.indexOf('standard-final'), passNames.indexOf('standard-fxaa'));
+const finalPass = Math.max(passNames.indexOf('standard-final'), passNames.indexOf('standard-fxaa'), passNames.indexOf('fxaa'));
 const gradePass = Math.max(passNames.indexOf('standard-grade'), passNames.indexOf('standard-tonemap'));
 if (gradePass < 0 || finalPass <= gradePass) failures.push(`(e) missing FXAA Final after Grade; actual=${passNames.join(',')}`);
 

@@ -48,6 +48,7 @@ import {
   LF_TEXTURE_REFS,
   SAMPLER_REFS,
 } from '../shared/asset-refs.ts';
+import { LOCAL_LIGHT_FUNCTION_FADE_DISTANCE } from '../shared/scene-layout.ts';
 import {
   DEFAULT_COURTYARD_LIGHTS_STATE,
   parseCorridorCurvePreset,
@@ -551,7 +552,7 @@ export async function installLightFunctionController(
     material: AssetHandle<'material'> | undefined,
     data: {
       readonly scale: [number, number, number];
-      readonly fadeDistance: number;
+      readonly fadeDistance?: number;
       readonly disabledBrightness: number;
       readonly uvMode: number;
       readonly rollDeg: number;
@@ -567,11 +568,12 @@ export async function installLightFunctionController(
       }
       return;
     }
+    const fadeDistance = data.fadeDistance ?? LOCAL_LIGHT_FUNCTION_FADE_DISTANCE;
     if (hasLf) {
       world.set(entity, LightFunction, {
         ...(material !== undefined ? { material } : {}),
         scale: data.scale,
-        fadeDistance: data.fadeDistance,
+        fadeDistance,
         disabledBrightness: data.disabledBrightness,
         uvMode: data.uvMode,
         rollDeg: data.rollDeg,
@@ -584,7 +586,7 @@ export async function installLightFunctionController(
         data: {
           material,
           scale: data.scale,
-          fadeDistance: data.fadeDistance,
+          fadeDistance,
           disabledBrightness: data.disabledBrightness,
           uvMode: data.uvMode,
           rollDeg: data.rollDeg,
@@ -652,7 +654,7 @@ export async function installLightFunctionController(
           data: {
             material: matHandle,
             scale: [0.72, 0.72, 1.0],
-            fadeDistance: 60,
+            fadeDistance: LOCAL_LIGHT_FUNCTION_FADE_DISTANCE,
             disabledBrightness: 0.35,
             uvMode: LIGHT_FUNCTION_UV_MODE_VALUE.clamp,
             rollDeg: 0,
@@ -725,7 +727,6 @@ export async function installLightFunctionController(
     }
     syncLightFunctionComponent(lightLA1, next.lfEnabled, matA1, {
       scale: [next.scale, next.scale, 1.0],
-      fadeDistance: 45,
       disabledBrightness: 0.25,
       uvMode: uvModeValue(next.uvMode),
       rollDeg: next.rollDeg,
@@ -758,7 +759,6 @@ export async function installLightFunctionController(
     }
     syncLightFunctionComponent(lightLA2, next.lfEnabled, matA2, {
       scale: [next.scale, next.scale, 1.0],
-      fadeDistance: 45,
       disabledBrightness: 0.25,
       uvMode: uvModeValue(next.uvMode),
       rollDeg: next.rollDeg,
@@ -798,7 +798,6 @@ export async function installLightFunctionController(
     }
     syncLightFunctionComponent(lightLA3, next.lfEnabled, matA3, {
       scale: [next.scale, next.scale, 1.0],
-      fadeDistance: 45,
       disabledBrightness: 0.25,
       uvMode: uvModeValue(next.uvMode),
       rollDeg: next.rollDeg,
@@ -827,7 +826,6 @@ export async function installLightFunctionController(
     }
     syncLightFunctionComponent(lightLB1, next.lfEnabled, matB1, {
       scale: [1.0, 1.0, 1.0],
-      fadeDistance: 45,
       disabledBrightness: 0.25,
       uvMode: LIGHT_FUNCTION_UV_MODE_VALUE.repeat,
       rollDeg: 0,
@@ -860,7 +858,6 @@ export async function installLightFunctionController(
     }
     syncLightFunctionComponent(lightLC1, next.lfEnabled, matC1, {
       scale: [3.2 * next.scale, 2.2 * next.scale, 1.0],
-      fadeDistance: 45,
       disabledBrightness: 0.25,
       uvMode: LIGHT_FUNCTION_UV_MODE_VALUE.clamp,
       rollDeg: 0,
@@ -891,7 +888,6 @@ export async function installLightFunctionController(
     }
     syncLightFunctionComponent(lightLC2, next.lfEnabled, matC2Live, {
       scale: [next.scale, next.scale, 1.0],
-      fadeDistance: 45,
       disabledBrightness: 0.25,
       uvMode: uvModeValue(next.uvMode),
       rollDeg: next.rollDeg,
@@ -920,7 +916,6 @@ export async function installLightFunctionController(
     }
     syncLightFunctionComponent(lightLC3, next.lfEnabled, matC3, {
       scale: [1.0, 1.0, 1.0],
-      fadeDistance: 40,
       disabledBrightness: 0.25,
       uvMode: LIGHT_FUNCTION_UV_MODE_VALUE.repeat,
       rollDeg: 0,
@@ -957,7 +952,6 @@ export async function installLightFunctionController(
       }
       syncLightFunctionComponent(sconce, next.lfEnabled, matE16, {
         scale: [next.scale, next.scale, 1.0],
-        fadeDistance: 45,
         disabledBrightness: 0.3,
         uvMode: LIGHT_FUNCTION_UV_MODE_VALUE.clamp,
         rollDeg: 0,
@@ -1000,7 +994,6 @@ export async function installLightFunctionController(
     }
     syncLightFunctionComponent(lightLE7, next.lfEnabled, matE7, {
       scale: [next.scale, next.scale, 1.0],
-      fadeDistance: 40,
       disabledBrightness: 0.3,
       uvMode: LIGHT_FUNCTION_UV_MODE_VALUE.clamp,
       rollDeg: next.rollDeg,

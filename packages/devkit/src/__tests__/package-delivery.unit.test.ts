@@ -15,7 +15,7 @@ vi.mock('../host.js', () => ({
 vi.mock('../engine-binding.js', () => ({
   engineStatusCommand: async () => ({
     ok: true,
-    value: { mode: 'sdk', resolved: { version: '1.2.3' }, workspace: null },
+    value: { mode: 'installed', resolved: { version: '1.2.3' }, workspace: null },
   }),
 }));
 

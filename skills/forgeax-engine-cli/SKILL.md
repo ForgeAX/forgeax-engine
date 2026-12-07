@@ -25,8 +25,8 @@ game root as `pnpm exec forgeax <path> ... --json`. Exact flags come from
 | Accept runtime | `dev verify [--revision <rev>] [--require-ui]` | The acceptance gate; blocked means fail |
 | Scripted playthrough | `project play <script>` | Same gate on a real-input run in its own runtime |
 | Screenshot | `dev capture [--output <png>] [--checkpoint <name>]` | Open the PNG; a path is not evidence |
-| Look-dev loop | `dev look [--hide-ui true] [--viewports WxH,...] [--cameras '[…]']` | After each light/material/camera edit: waits for the edit, PNG + renderer-error/flat-frame check |
-| Bloom / HDR | `dev look --view luminance`, `dev pick --x <px> --y <py>` | Pre-tonemap luminance heat map in stops vs the bloom threshold; one pixel's HDR value + frontmost surface |
+| Look-dev loop | `dev look [--hide-ui true] [--viewports WxH,...] [--cameras '[…]']` | After each light/material/camera edit: waits for the edit, returns the PNG and its size |
+| Bloom / HDR | `dev look --view luminance`, `dev look --samples '[[x,y]]'` | Pre-tonemap luminance heat map in stops vs the bloom threshold; HDR value + frontmost surface under pixels of the returned view |
 | Inspect live state | `dev eval --revision <rev> --code '<js>'` | Revision required; `_import()` for tokens |
 | Observe | `dev find --name <n>`, `dev focus --name <n>`, `dev camera set/release` | Temporary camera, no scene edits |
 | Reload / stop | `dev reload`, `dev stop` | Reload invalidates revisions and refs |
@@ -179,18 +179,21 @@ for gameplay acceptance. The look waits for the edited revision (`waitedMs`), th
 startup fade and two fresh frames, then captures in the owner's warm page: one view
 per `--viewports` (`WxH[,WxH...]`, headless only) x `--cameras` (fixed
 `{name?, position, target, up?, lens?}` poses, released afterwards). Each view
-returns its PNG path, `metrics` (`width`, `height`, `flat`) and `findings`, which only
-say when the frame is not the scene: a renderer error or a flat frame. How the scene
-looks is not judged by threshold; open the PNG, then edit and look again.
+returns its `name`, PNG path (`screenshot`) and pixel `width` and `height`. A look only
+captures: it does not judge the picture or report renderer state, so open the PNG, then
+edit and look again. When no new frame arrives the look fails with
+`live-look-frame-stalled`; read runtime and renderer state from `dev status` or `dev verify`.
 
 `--view luminance` also writes `<view>-luminance.png` and `.json`: the Renderer's
 linear HDR frame before exposure and tonemapping (the values bloom thresholds),
 false-coloured in whole stops around the camera bloom threshold, the smoothstep knee
 hatched, plus min/max/mean and the shares below, in the knee and above. Use it to
-see which surfaces actually feed bloom. `dev pick --x --y` takes a pixel of those
-PNGs and returns its HDR `rgb`, `luminance`, `ev`, bloom class and weight, and the
-frontmost surface under it (entity, path, mesh, material slot with emissive values,
-world point). The HDR value is the composited pixel; the entity is only the
+see which surfaces actually feed bloom. `--samples '[[x,y],...]'` (up to 32) takes pixels
+of each returned view PNG and adds `samples` to that view: each pixel's HDR `rgb`,
+`luminance`, `ev`, bloom class and weight, and the frontmost surface under it (entity,
+path, mesh, material slot with emissive values, world point). Samples are read through
+the same camera and size as the PNG they belong to, so a look with `--cameras` samples
+those cameras and a look without samples the current view. The HDR value is the composited pixel; the entity is only the
 nearest surface, so behind smoke or glass it names the transparent layer, not the
 light source.
 
@@ -207,7 +210,7 @@ surface, including startup or failure diagnostics.
 A white or transparent canvas under a working HUD is usually a renderer error: the JSON
 then carries `rendererError` (`code`, `message`, `frame`, `framesAgo`, `count`),
 `pixels.rendered: false` with `pixels.reason: "renderer-error"` and a one-line `hint`; the
-development host also logs each distinct renderer error once as a console warning (`dev logs`). Follow
+development host also logs each distinct renderer error once as a console warning. Follow
 `forgeax-engine-rhi-debug` from that error instead of guessing at materials or lights.
 
 The default `--backend auto` prefers hardware and allows software fallback;

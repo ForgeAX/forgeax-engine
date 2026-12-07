@@ -63,6 +63,11 @@ const waterVisibilityPackRoot = resolve(
   rootDir,
   'packages/runtime/src/__tests__/fixtures/water-mesh-visibility.pack.ts',
 );
+// The tiers fixture and the engine impulse-noise texture its fluid recipe names.
+const waterTiersPackRoots = [
+  resolve(rootDir, 'packages/engine/src/__tests__/fixtures/water-tiers.pack.ts'),
+  resolve(rootDir, 'packages/content/assets/water/impulse-noise.pack.ts'),
+];
 const surfaceEvidencePackRoots = [
   resolve(rootDir, 'templates/game-3d/assets/materials.pack.ts'),
   resolve(rootDir, 'apps/preview/assets/surface-standard-evidence.pack.ts'),
@@ -152,6 +157,9 @@ function browserFixtureSources(include: readonly string[]): string[] {
   return [
     ...include,
     ...(include.some((file) => file.startsWith('apps/preview/')) ? [templateAssetRoot] : []),
+    ...(include.some((file) => file.startsWith('packages/engine/src/__tests__/water-tiers'))
+      ? [resolve(rootDir, 'packages/content/assets/water')]
+      : []),
     ...(include.some((file) => file.startsWith('packages/runtime/src/__tests__/subsurface'))
       ? [resolve(rootDir, 'apps/hello/foliage-transmission/src')]
       : []),
@@ -231,6 +239,7 @@ export function createBrowserProject() {
             ),
             ...templatePackRoots,
             waterVisibilityPackRoot,
+            ...waterTiersPackRoots,
             ...surfaceEvidencePackRoots,
             ...previewExternalRoots,
           ],
@@ -302,6 +311,8 @@ export function createBrowserProject() {
         '@forgeax/engine-pack > acorn',
         '@forgeax/engine-render > @forgeax/engine-water > clipper2-ts',
         '@forgeax/engine-geometry > earcut',
+        // The plugin context is first reached by a render test's late material imports.
+        '@forgeax/engine-app > @forgeax/engine-plugin > @deepseek-ai/cordis',
         ...(parityComparison ? ['ajv/dist/2020.js'] : []),
       ],
       entries: [

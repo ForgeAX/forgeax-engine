@@ -6,6 +6,7 @@ use forgeax_render_kernel_core::batch_accel::{
     batch_cull_world_aabbs, batch_sort_transparent_into, batch_transform_and_cull,
 };
 use forgeax_render_kernel_core::cull::CullParams;
+use forgeax_render_kernel_core::light_bvh::LightGpuTable;
 use forgeax_render_kernel_core::scene::{DirtyRange, MaterialMeta, MeshMeta, RetainedRenderScene};
 use forgeax_render_kernel_core::{KernelCoreError, RenderKernelCore};
 use wasm_bindgen::prelude::*;
@@ -26,12 +27,12 @@ pub struct WasmRenderKernel {
     cull_lights_words: Vec<u32>,
     // Flat output receipt buffer for submit_frame() (10 u32 words)
     receipt_words: [u32; 10],
-    // Packed GPU buffers for 4-BGL RHI replay (96B/object, 64B/light)
+    // Packed GPU buffers for 4-BGL RHI replay (96B/object, light rows and light tree)
     scene_objects_gpu: Vec<u8>,
     scene_objects_gpu_dirty: Vec<u8>,
     dirty_ranges_scratch: Vec<DirtyRange>,
     dirty_ranges_words: Vec<u32>,
-    scene_lights_gpu: Vec<u8>,
+    scene_lights_gpu: LightGpuTable,
 }
 
 #[inline]
@@ -72,7 +73,7 @@ impl WasmRenderKernel {
             scene_objects_gpu_dirty: Vec::new(),
             dirty_ranges_scratch: Vec::with_capacity(32),
             dirty_ranges_words: Vec::with_capacity(96),
-            scene_lights_gpu: Vec::new(),
+            scene_lights_gpu: LightGpuTable::new(),
         }
     }
 
@@ -418,45 +419,24 @@ impl WasmRenderKernel {
         self.core.scene.lights_dirty
     }
 
-    /// Packs live scene lights into 64-byte GPU records matching `kernel-wgpu/src/scene_gpu.rs`.
+    /// Packs live scene lights into GPU rows and rebuilds the light tree. Returns the row bytes.
     pub fn pack_scene_lights_gpu(&mut self) -> usize {
-        let lights = &self.core.scene.lights;
-        self.scene_lights_gpu.clear();
-        self.scene_lights_gpu.reserve(lights.len() * 64);
-        for l in lights {
-            let floats = [
-                l.position[0],
-                l.position[1],
-                l.position[2],
-                l.range,
-                l.direction[0],
-                l.direction[1],
-                l.direction[2],
-                l.intensity,
-                l.color[0],
-                l.color[1],
-                l.color[2],
-                l.outer_cone_cos,
-            ];
-            for v in floats {
-                self.scene_lights_gpu.extend_from_slice(&v.to_le_bytes());
-            }
-            let meta = [
-                l.kind as u32,
-                u32::from(l.cast_shadow),
-                l.cascade_count as u32,
-                l.layer_mask,
-            ];
-            for m in meta {
-                self.scene_lights_gpu.extend_from_slice(&m.to_le_bytes());
-            }
-        }
+        self.scene_lights_gpu.rebuild(&self.core.scene.lights);
         self.core.scene.lights_dirty = false;
-        self.scene_lights_gpu.len()
+        self.scene_lights_gpu.rows().len()
     }
 
     pub fn scene_lights_gpu_ptr(&self) -> *const u8 {
-        self.scene_lights_gpu.as_ptr()
+        self.scene_lights_gpu.rows().as_ptr()
+    }
+
+    /// Light tree bytes produced by the last `pack_scene_lights_gpu`. Never zero after a pack.
+    pub fn scene_light_tree_gpu_len(&self) -> usize {
+        self.scene_lights_gpu.nodes().len()
+    }
+
+    pub fn scene_light_tree_gpu_ptr(&self) -> *const u8 {
+        self.scene_lights_gpu.nodes().as_ptr()
     }
 }
 

@@ -113,8 +113,8 @@ cause took a bisect that one-at-a-time changes would have made unnecessary.
 - Wait after a reload before capturing. Programs that are selected per frame compile on
   first use; a capture a second after start can be missing an effect that is present ten
   seconds later.
-- Open every PNG. `findings: []` only means the frame is not flat and no renderer error
-  fired; a black terrain under a correct sky passes that check.
+- Open every PNG. A successful look only means a frame was captured; a black terrain
+  under a correct sky is still a successful look.
 - Answer the visual self-review in `forgeax-engine-authoring`, then the
   [quality bar](#quality-bar) below.
 
@@ -295,7 +295,7 @@ distance. Build branches as alpha-masked **cards** carrying a generated branch t
   roughness: 0.9, specular: 0.25, renderState: { cullMode: 'none' } })`. Without
   `alphaMode: 'opaque'` the texture's alpha is kept in the output, the canvas becomes
   partly transparent there, and the page behind shows through: the fronds come out white
-  on a white page while `dev pick` still reports a correct HDR colour. With default specular, fronds seen at grazing angles mirror the sky
+  on a white page while `dev look --samples` still reports a correct HDR colour. With default specular, fronds seen at grazing angles mirror the sky
   and the forest turns blue-grey.
 - **Cards:** per branch, one strip that rises then droops, two or three segments long,
   plus a second strip rolled about the branch axis so the branch has volume from the
@@ -372,10 +372,10 @@ Without diffuse GI nothing bounces sunlight into shadows, so the sky fill is the
 light there and shaded ground reads as black. Measure it instead of judging by eye:
 
 ```bash
-pnpm exec forgeax dev pick --x <px> --y <px> --json   # value.hdr.luminance, pre-tonemap
+pnpm exec forgeax dev look --samples '[[<px>,<py>],[<px>,<py>]]' --json   # views[].samples[].hdr.luminance, pre-tonemap
 ```
 
-Pick the same material in sun and in shade. Daylight photographs sit near 1:6 to 1:8.
+Sample the same material in sun and in shade. Daylight photographs sit near 1:6 to 1:8.
 A ratio beyond 1:12 crushes the shade; raise `Skylight.intensity` (it stands in for the
 missing bounce) until the ratio is in range, then check that shaded foliage has not turned
 blue. If raising it changes one material much less than another, compare their albedo
@@ -536,7 +536,7 @@ Extinction near 0.01 per metre gives bright tops and grey bases. Parameters use 
 | A water surface is flat white or haze-coloured when fog is on | Before Engine commit "Bind the frame atmosphere to the single-layer medium colour pass", the water pass fogged from a white fallback sky | Update the Engine; to confirm, compare the pass's atmosphere bindings with the main pass |
 | Instanced meshes with LODs show sky-coloured or black holes under TAA, away from the start position | Before Engine commit "Draw cooked Standard materials in the GPU depth-and-velocity prepass", the prepass drew LOD0 while the colour pass drew the selected level | Update the Engine |
 | `rhi timing` reports the same few milliseconds for every pass | Another process is using the GPU | Use the control comparison; time passes only when `valid` is true |
-| Alpha-tested cards render white while `dev pick` reports a normal HDR colour | The material keeps texture alpha in its output (the default, as in Three.js), so the canvas is partly transparent and the page shows through | `alphaMode: 'opaque'` on the material |
+| Alpha-tested cards render white while `dev look --samples` reports a normal HDR colour | The material keeps texture alpha in its output (the default, as in Three.js), so the canvas is partly transparent and the page shows through | `alphaMode: 'opaque'` on the material |
 | Trees are poles with a few fronds at distance | Generated LODs removed whole cards, or the mask lost coverage in the mips | Author the LOD chain; pass `alphaCutoff` to `textureFrom` |
 | An interior is uniformly pale and flat | `Skylight {}` with no `Atmosphere` is a white environment | `Skylight: { intensity: 0, ambientIrradiance }` |
 | A `triplanar` material is stretched on boxes or flat on generated meshes | Before Engine commit "Honour triplanar and object-space normals in cooked Standard materials", a Pack-cooked Standard material sampled by mesh UV | Update the Engine; never write constant UVs into a generated mesh |

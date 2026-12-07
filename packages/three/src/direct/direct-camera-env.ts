@@ -14,9 +14,13 @@ import {
   type AmbientLight,
   type Camera,
   Color,
+  CubeReflectionMapping,
+  CubeRefractionMapping,
   CubeTexture,
   DataUtils,
   type DirectionalLight,
+  EquirectangularReflectionMapping,
+  EquirectangularRefractionMapping,
   Euler,
   Fog,
   FogExp2,
@@ -397,11 +401,44 @@ export function extractDirectFogInput(
   };
 }
 
-export function extractDirectBackgroundTexture(
+export interface DirectBackgroundTextureInfo {
+  readonly texture: Texture | undefined;
+  readonly isEnvironment: boolean;
+  readonly intensity: number;
+  readonly blurriness: number;
+  /** Row-major 3x3 transpose (= inverse) of `makeRotationFromEuler(scene.backgroundRotation)`, or `undefined` when identity. */
+  readonly rotationRows?: EnvRotationMatrix3Rows | undefined;
+}
+
+const CUBE_UV_REFLECTION_MAPPING = 306;
+
+function isEnvironmentBackgroundTexture(texture: Texture): boolean {
+  if (
+    texture instanceof CubeTexture ||
+    (texture as { readonly isCubeTexture?: boolean }).isCubeTexture === true
+  ) {
+    return true;
+  }
+  if (filteredEnvironmentSource(texture) !== undefined) {
+    return true;
+  }
+  const mapping = Number(texture.mapping);
+  return (
+    mapping === EquirectangularReflectionMapping ||
+    mapping === EquirectangularRefractionMapping ||
+    mapping === CubeReflectionMapping ||
+    mapping === CubeRefractionMapping ||
+    mapping === CUBE_UV_REFLECTION_MAPPING
+  );
+}
+
+export function extractDirectBackgroundInfo(
   scene: Object3D,
   ledger?: DirectCompatibilityLedger,
-): Texture | undefined {
-  if (!(scene instanceof Scene)) return undefined;
+): DirectBackgroundTextureInfo {
+  if (!(scene instanceof Scene)) {
+    return { texture: undefined, isEnvironment: false, intensity: 1, blurriness: 0 };
+  }
   const bgNode = (scene as unknown as { readonly backgroundNode?: object | null }).backgroundNode;
   if (bgNode != null && typeof bgNode === 'object') {
     ledger?.recordOnce(bgNode, {
@@ -413,10 +450,48 @@ export function extractDirectBackgroundTexture(
     });
   }
   if (scene.background == null || scene.background instanceof Color) {
-    return undefined;
+    return { texture: undefined, isEnvironment: false, intensity: 1, blurriness: 0 };
   }
   const bg = scene.background as unknown as { isTexture?: boolean };
-  return bg.isTexture === true ? (scene.background as Texture) : undefined;
+  if (bg.isTexture !== true) {
+    return { texture: undefined, isEnvironment: false, intensity: 1, blurriness: 0 };
+  }
+  const texture = scene.background as Texture;
+  const rawInt = (scene as Scene & { readonly backgroundIntensity?: number }).backgroundIntensity;
+  const intensity = typeof rawInt === 'number' && Number.isFinite(rawInt) ? Math.max(0, rawInt) : 1;
+  const rawBlur = (scene as Scene & { readonly backgroundBlurriness?: number })
+    .backgroundBlurriness;
+  const blurriness =
+    typeof rawBlur === 'number' && Number.isFinite(rawBlur) ? Math.max(0, Math.min(1, rawBlur)) : 0;
+  const isEnvironment = isEnvironmentBackgroundTexture(texture);
+  const rot = isEnvironment
+    ? extractEulerRotationRows(
+        (
+          scene as Scene & {
+            readonly backgroundRotation?: {
+              readonly x?: number;
+              readonly y?: number;
+              readonly z?: number;
+              readonly order?: string;
+            };
+          }
+        ).backgroundRotation,
+      )
+    : {};
+  return {
+    texture,
+    isEnvironment,
+    intensity,
+    blurriness,
+    ...(rot.rotationRows === undefined ? {} : { rotationRows: rot.rotationRows }),
+  };
+}
+
+export function extractDirectBackgroundTexture(
+  scene: Object3D,
+  ledger?: DirectCompatibilityLedger,
+): Texture | undefined {
+  return extractDirectBackgroundInfo(scene, ledger).texture;
 }
 
 export type EnvRotationMatrix3Rows = readonly [
@@ -442,20 +517,20 @@ export interface DirectEnvironmentTextureInfo {
 const tempEnvRotMat4 = new Matrix4();
 const tempEnvRotEuler = new Euler();
 
-function extractEnvironmentRotation(scene: Scene): {
-  readonly rotationRows?: EnvRotationMatrix3Rows | undefined;
-  readonly rotationKey?: string | undefined;
-} {
-  const rot = (
-    scene as Scene & {
-      readonly environmentRotation?: {
+function extractEulerRotationRows(
+  rot:
+    | {
         readonly x?: number;
         readonly y?: number;
         readonly z?: number;
         readonly order?: string;
-      };
-    }
-  ).environmentRotation;
+      }
+    | null
+    | undefined,
+): {
+  readonly rotationRows?: EnvRotationMatrix3Rows | undefined;
+  readonly rotationKey?: string | undefined;
+} {
   if (rot === undefined || rot === null) return {};
   const rx = Number.isFinite(rot.x) ? (rot.x as number) : 0;
   const ry = Number.isFinite(rot.y) ? (rot.y as number) : 0;
@@ -465,7 +540,7 @@ function extractEnvironmentRotation(scene: Scene): {
   }
   const order = typeof rot.order === 'string' && rot.order.length === 3 ? rot.order : 'XYZ';
   tempEnvRotEuler.set(rx, ry, rz, order as Euler['order']);
-  // Match Three.js `materialEnvRotation`: transpose (= inverse) of `makeRotationFromEuler(rotation)`.
+  // Match Three.js `materialEnvRotation` / `backgroundRotation`: transpose (= inverse) of `makeRotationFromEuler(rotation)`.
   tempEnvRotMat4.makeRotationFromEuler(tempEnvRotEuler).transpose();
   const e = tempEnvRotMat4.elements;
   if (
@@ -488,6 +563,24 @@ function extractEnvironmentRotation(scene: Scene): {
   ];
   const key = rows.map((v) => Math.round(v * 1e5)).join(',');
   return { rotationRows: rows, rotationKey: key };
+}
+
+function extractEnvironmentRotation(scene: Scene): {
+  readonly rotationRows?: EnvRotationMatrix3Rows | undefined;
+  readonly rotationKey?: string | undefined;
+} {
+  return extractEulerRotationRows(
+    (
+      scene as Scene & {
+        readonly environmentRotation?: {
+          readonly x?: number;
+          readonly y?: number;
+          readonly z?: number;
+          readonly order?: string;
+        };
+      }
+    ).environmentRotation,
+  );
 }
 
 export function extractDirectEnvironmentTexture(scene: Object3D): DirectEnvironmentTextureInfo {
@@ -901,13 +994,146 @@ function packDirectionalCascades(
   };
 }
 
-function resolveDirectionalShadowBiasFields(
-  dir: DirectionalLight,
-): { shadowBias: number; shadowNormalBias: number } | undefined {
-  const rawBias = dir.shadow?.bias ?? 0;
-  const rawNormalBias = dir.shadow?.normalBias ?? 0;
+function resolveShadowBiasFields(light: {
+  readonly shadow?: { readonly bias?: number; readonly normalBias?: number } | undefined;
+}): { shadowBias: number; shadowNormalBias: number } | undefined {
+  const rawBias = light.shadow?.bias ?? 0;
+  const rawNormalBias = light.shadow?.normalBias ?? 0;
   if (rawBias === 0 && rawNormalBias === 0) return undefined;
   return { shadowBias: -rawBias, shadowNormalBias: rawNormalBias };
+}
+
+function preparePrimaryDirectionalCascadeState(
+  cascadePlan: NonNullable<ReturnType<typeof collectDirectionalCascadePlan>>,
+  state: { nextShadowSlot: number },
+  cameraLayerMask?: number,
+): {
+  readonly auxSet: ReadonlySet<DirectionalLight>;
+  readonly primaryShadowVp: Float32Array | undefined;
+  readonly primaryPackedCascades: ReturnType<typeof packDirectionalCascades>;
+} {
+  const auxSet = new Set<DirectionalLight>();
+  for (const aux of cascadePlan.auxiliaries) auxSet.add(aux.light);
+  const pDir = cascadePlan.primary;
+  const pAxis = readDirectionalLightAxis(pDir, tempVecA, tempVecB);
+  const pEye: [number, number, number] = [tempVecA.x, tempVecA.y, tempVecA.z];
+  const pCam = pDir.shadow?.camera;
+  const primaryShadowVp =
+    pCam !== undefined && pAxis.len > 1e-5
+      ? buildDirectionalShadowViewProj(
+          pCam,
+          tempVecA,
+          tempVecB,
+          pAxis.direction[1],
+          dirShadowCascadeVpScratches[0],
+        )
+      : undefined;
+  const pLayerMask = resolveShadowLayerMask(pCam, cameraLayerMask);
+  const primaryPackedCascades =
+    primaryShadowVp !== undefined
+      ? packDirectionalCascades(pEye, primaryShadowVp, pLayerMask, cascadePlan, cameraLayerMask)
+      : undefined;
+  state.nextShadowSlot =
+    primaryPackedCascades !== undefined ? primaryPackedCascades.cascadeCount : 1;
+  return { auxSet, primaryShadowVp, primaryPackedCascades };
+}
+
+function canCastSecondaryDirectionalShadow(
+  dir: DirectionalLight,
+  shadowMapEnabled: boolean,
+  isPrimaryCaster: boolean,
+  auxSet: ReadonlySet<DirectionalLight>,
+  nextShadowSlot: number,
+): boolean {
+  if (!shadowMapEnabled || isPrimaryCaster || nextShadowSlot >= 4) return false;
+  if (!dir.castShadow || dir.intensity <= 0 || auxSet.has(dir)) return false;
+  return !isShadowOnlyDirectionalLight(dir) && !isDynamicOnlyShadowLight(dir);
+}
+
+function resolveDirectionalShadowAssignment(
+  dir: DirectionalLight,
+  axis: { readonly direction: [number, number, number]; readonly len: number },
+  shadowMapEnabled: boolean,
+  isPrimaryCaster: boolean,
+  primaryShadowVp: Float32Array | undefined,
+  auxSet: ReadonlySet<DirectionalLight>,
+  state: { nextShadowSlot: number },
+): {
+  readonly secondarySlot: number;
+  readonly shadowViewProj: Float32Array | undefined;
+  readonly castShadow: boolean;
+  readonly shadowMapSize: number;
+} {
+  const cam = dir.shadow?.camera;
+  let secondarySlot = -1;
+  let shadowViewProj: Float32Array | undefined;
+  if (isPrimaryCaster) {
+    shadowViewProj = primaryShadowVp;
+  } else if (
+    canCastSecondaryDirectionalShadow(
+      dir,
+      shadowMapEnabled,
+      isPrimaryCaster,
+      auxSet,
+      state.nextShadowSlot,
+    )
+  ) {
+    secondarySlot = state.nextShadowSlot;
+    state.nextShadowSlot += 1;
+    shadowViewProj =
+      cam !== undefined && axis.len > 1e-5
+        ? buildDirectionalShadowViewProj(
+            cam,
+            tempVecA,
+            tempVecB,
+            axis.direction[1],
+            dirShadowCascadeVpScratches[secondarySlot] as Float32Array,
+          )
+        : undefined;
+  }
+  const castShadow = isPrimaryCaster || secondarySlot >= 0;
+  const rawMapSize = dir.shadow?.mapSize;
+  const shadowMapSize =
+    castShadow && rawMapSize !== undefined ? Math.max(rawMapSize.x ?? 0, rawMapSize.y ?? 0) : 0;
+  return { secondarySlot, shadowViewProj, castShadow, shadowMapSize };
+}
+
+const tempShadowBiasMat4 = new Matrix4().set(
+  0.5,
+  0,
+  0,
+  0.5,
+  0,
+  0.5,
+  0,
+  0.5,
+  0,
+  0,
+  1,
+  0,
+  0,
+  0,
+  0,
+  1,
+);
+const tempShadowVpMat4 = new Matrix4();
+
+function resolveLightChannelsForOverride(
+  light: object,
+  channelMap: ReadonlyMap<object, number> | undefined,
+): number | undefined {
+  if (channelMap === undefined) return undefined;
+  return (1 | (channelMap.get(light) ?? 0)) >>> 0;
+}
+
+function syncDirectionalLightShadowMatrix(
+  dir: DirectionalLight,
+  castShadow: boolean,
+  shadowViewProj: ArrayLike<number> | undefined,
+): void {
+  if (!castShadow || shadowViewProj === undefined || dir.shadow?.matrix === undefined) return;
+  tempShadowVpMat4.fromArray(shadowViewProj);
+  dir.shadow.matrix.multiplyMatrices(tempShadowBiasMat4, tempShadowVpMat4);
 }
 
 function appendDirectionalLights(
@@ -916,11 +1142,20 @@ function appendDirectionalLights(
   lights: KernelStandardLightInput[],
   state: { nextId: number; nextShadowSlot: number },
   cameraLayerMask?: number,
-): void {
+  lightChannelMap?: ReadonlyMap<object, number>,
+): DirectionalLight | undefined {
   const cascadePlan =
     shadowMapEnabled && state.nextShadowSlot === 0
       ? collectDirectionalCascadePlan(directional)
       : undefined;
+  // Reserve the primary directional caster's cascade slots first so secondary shadow-casting
+  // directional lights can allocate remaining atlas slots (1..3) regardless of scene graph order.
+  const primaryState =
+    cascadePlan !== undefined
+      ? preparePrimaryDirectionalCascadeState(cascadePlan, state, cameraLayerMask)
+      : undefined;
+  const auxSet: ReadonlySet<DirectionalLight> = primaryState?.auxSet ?? new Set<DirectionalLight>();
+  let primaryShadowLight: DirectionalLight | undefined;
   for (const dir of directional) {
     const axis = readDirectionalLightAxis(dir, tempVecA, tempVecB);
     const eye: [number, number, number] = [tempVecA.x, tempVecA.y, tempVecA.z];
@@ -931,31 +1166,24 @@ function appendDirectionalLights(
         ? Math.max(4, Math.abs(cam.right - cam.left), Math.abs(cam.top - cam.bottom))
         : 24;
     const isPrimaryCaster = cascadePlan !== undefined && dir === cascadePlan.primary;
-    const shadowViewProj =
-      isPrimaryCaster && cam !== undefined && axis.len > 1e-5
-        ? buildDirectionalShadowViewProj(
-            cam,
-            tempVecA,
-            tempVecB,
-            axis.direction[1],
-            dirShadowCascadeVpScratches[0],
-          )
-        : undefined;
-    const shadowLayerMask = resolveShadowLayerMask(cam, cameraLayerMask);
-    const packedCascades =
-      isPrimaryCaster && shadowViewProj !== undefined
-        ? packDirectionalCascades(
-            eye,
-            shadowViewProj,
-            shadowLayerMask,
-            cascadePlan,
-            cameraLayerMask,
-          )
-        : undefined;
-    if (isPrimaryCaster) {
-      state.nextShadowSlot = packedCascades !== undefined ? packedCascades.cascadeCount : 1;
+    const { secondarySlot, shadowViewProj, castShadow, shadowMapSize } =
+      resolveDirectionalShadowAssignment(
+        dir,
+        axis,
+        shadowMapEnabled,
+        isPrimaryCaster,
+        primaryState?.primaryShadowVp,
+        auxSet,
+        state,
+      );
+    syncDirectionalLightShadowMatrix(dir, castShadow, shadowViewProj);
+    if (isPrimaryCaster && castShadow && shadowViewProj !== undefined) {
+      primaryShadowLight = dir;
     }
-    const biasFields = resolveDirectionalShadowBiasFields(dir);
+    const shadowLayerMask = resolveShadowLayerMask(cam, cameraLayerMask);
+    const packedCascades = isPrimaryCaster ? primaryState?.primaryPackedCascades : undefined;
+    const biasFields = resolveShadowBiasFields(dir);
+    const lightingChannels = resolveLightChannelsForOverride(dir, lightChannelMap);
     lights.push({
       id: state.nextId++,
       kind: 'directional',
@@ -963,16 +1191,20 @@ function appendDirectionalLights(
       direction: axis.direction,
       color: [dir.color.r, dir.color.g, dir.color.b],
       intensity: dir.intensity,
-      castShadow: isPrimaryCaster,
+      castShadow,
+      ...(secondarySlot >= 0 ? { cascadeCount: secondarySlot + 1 } : {}),
       shadowDistance: shadowDist,
       shadowTarget: target,
       shadowIntensity: dir.shadow?.intensity ?? 1.0,
+      ...(shadowMapSize > 0 ? { shadowMapSize } : {}),
       ...(shadowViewProj !== undefined ? { shadowViewProj } : {}),
       ...(shadowLayerMask !== undefined ? { shadowLayerMask } : {}),
       ...(packedCascades !== undefined ? packedCascades : {}),
       ...(biasFields ?? {}),
+      ...(lightingChannels === undefined ? {} : { lightingChannels }),
     });
   }
+  return primaryShadowLight;
 }
 
 interface RankedLocalLight {
@@ -1007,10 +1239,13 @@ function pushPointLightInput(
   lights: KernelStandardLightInput[],
   state: { nextId: number; nextShadowSlot: number },
   cameraLayerMask?: number,
+  lightChannelMap?: ReadonlyMap<object, number>,
 ): void {
   tempVecA.setFromMatrixPosition(pt.matrixWorld);
   const castShadow = shadowMapEnabled && pt.castShadow && pt.intensity > 0;
   const shadowLayerMask = resolveShadowLayerMask(pt.shadow?.camera, cameraLayerMask);
+  const biasFields = resolveShadowBiasFields(pt);
+  const lightingChannels = resolveLightChannelsForOverride(pt, lightChannelMap);
   lights.push({
     id: state.nextId++,
     kind: 'point',
@@ -1026,6 +1261,8 @@ function pushPointLightInput(
     shadowDistance: pt.shadow?.camera?.far ?? (pt.distance > 0 ? pt.distance : 30),
     shadowIntensity: pt.shadow?.intensity ?? 1.0,
     ...(shadowLayerMask !== undefined ? { shadowLayerMask } : {}),
+    ...(biasFields ?? {}),
+    ...(lightingChannels === undefined ? {} : { lightingChannels }),
   });
 }
 
@@ -1035,6 +1272,7 @@ function pushSpotLightInput(
   lights: KernelStandardLightInput[],
   state: { nextId: number; nextShadowSlot: number },
   cameraLayerMask?: number,
+  lightChannelMap?: ReadonlyMap<object, number>,
 ): void {
   const spExt = sp as SpotLight & { readonly iesMap?: Texture | null };
   if (sp.map != null && sp.map.magFilter !== LinearFilter) {
@@ -1064,6 +1302,7 @@ function pushSpotLightInput(
   const outerCos = Math.cos(sp.angle);
   const innerCos = Math.cos(sp.angle * (1 - sp.penumbra));
   const shadowLayerMask = resolveShadowLayerMask(sp.shadow?.camera, cameraLayerMask);
+  const lightingChannels = resolveLightChannelsForOverride(sp, lightChannelMap);
   lights.push({
     id: state.nextId++,
     kind: 'spot',
@@ -1082,6 +1321,7 @@ function pushSpotLightInput(
     shadowDistance: sp.shadow?.camera?.far ?? (sp.distance > 0 ? sp.distance : 40),
     shadowIntensity: sp.shadow?.intensity ?? 1.0,
     ...(shadowLayerMask !== undefined ? { shadowLayerMask } : {}),
+    ...(lightingChannels === undefined ? {} : { lightingChannels }),
   });
 }
 
@@ -1093,15 +1333,16 @@ function appendLocalLights(
   state: { nextId: number; nextShadowSlot: number },
   cameraMatrixWorld?: ArrayLike<number>,
   cameraLayerMask?: number,
+  lightChannelMap?: ReadonlyMap<object, number>,
 ): void {
   const total = point.length + spot.length;
   if (total === 0) return;
   if (cameraMatrixWorld === undefined || total <= 1) {
     for (const pt of point) {
-      pushPointLightInput(pt, shadowMapEnabled, lights, state, cameraLayerMask);
+      pushPointLightInput(pt, shadowMapEnabled, lights, state, cameraLayerMask, lightChannelMap);
     }
     for (const sp of spot) {
-      pushSpotLightInput(sp, shadowMapEnabled, lights, state, cameraLayerMask);
+      pushSpotLightInput(sp, shadowMapEnabled, lights, state, cameraLayerMask, lightChannelMap);
     }
     return;
   }
@@ -1141,9 +1382,23 @@ function appendLocalLights(
   ranked.sort((a, b) => Number(b.castShadow) - Number(a.castShadow) || b.score - a.score);
   for (const item of ranked) {
     if (item.kind === 'point' && item.pt !== undefined) {
-      pushPointLightInput(item.pt, shadowMapEnabled, lights, state, cameraLayerMask);
+      pushPointLightInput(
+        item.pt,
+        shadowMapEnabled,
+        lights,
+        state,
+        cameraLayerMask,
+        lightChannelMap,
+      );
     } else if (item.sp !== undefined) {
-      pushSpotLightInput(item.sp, shadowMapEnabled, lights, state, cameraLayerMask);
+      pushSpotLightInput(
+        item.sp,
+        shadowMapEnabled,
+        lights,
+        state,
+        cameraLayerMask,
+        lightChannelMap,
+      );
     }
   }
 }
@@ -1220,6 +1475,7 @@ function extractDirectSkylight(
         skyColor: [skyR, skyG, skyB],
         groundColor: [gndR, gndG, gndB],
         intensity: 1.0,
+        ...(hasEnv ? {} : { irradianceOnly: true }),
         ...(direction === undefined ? {} : { direction }),
       }
     : { skyColor: [0, 0, 0], groundColor: [0, 0, 0], intensity: 0 };
@@ -1229,6 +1485,7 @@ function appendRectAreaLights(
   rects: readonly RectAreaLightLike[],
   lights: KernelStandardLightInput[],
   state: { nextId: number },
+  lightChannelMap?: ReadonlyMap<object, number>,
 ): void {
   for (let i = 0; i < rects.length && lights.length < 48; i++) {
     const r = rects[i] as RectAreaLightLike;
@@ -1242,6 +1499,7 @@ function appendRectAreaLights(
     const uy = e[5] as number;
     const uz = e[6] as number;
     const uLen = Math.hypot(ux, uy, uz) || 1;
+    const lightingChannels = resolveLightChannelsForOverride(r, lightChannelMap);
     lights.push({
       id: state.nextId++,
       kind: 'rect',
@@ -1252,8 +1510,25 @@ function appendRectAreaLights(
       color: [r.color.r, r.color.g, r.color.b],
       intensity: r.intensity,
       castShadow: false,
+      ...(lightingChannels === undefined ? {} : { lightingChannels }),
     });
   }
+}
+
+const tempLightsNodeCollected: CollectedThreeLights = createCollectedThreeLights();
+
+/** Extracts the ambient/hemisphere skylight terms belonging strictly to a `NodeMaterial.lightsNode` subset. */
+export function extractDirectLightsNodeSkylight(
+  lightsList: readonly unknown[],
+): KernelStandardSkylightInput {
+  resetCollectedThreeLights(tempLightsNodeCollected);
+  for (let i = 0; i < lightsList.length; i++) {
+    const light = lightsList[i];
+    if (light != null && typeof light === 'object') {
+      classifyThreeLight(light as Object3D, tempLightsNodeCollected);
+    }
+  }
+  return extractDirectSkylight(tempLightsNodeCollected, undefined, true);
 }
 
 export function extractDirectLighting(
@@ -1263,13 +1538,22 @@ export function extractDirectLighting(
   cameraMatrixWorld?: ArrayLike<number>,
   skipEnvIrradianceFallback = false,
   cameraLayerMask?: number,
+  lightChannelMap?: ReadonlyMap<object, number>,
 ): {
   readonly lights: readonly KernelStandardLightInput[];
   readonly skylight: KernelStandardSkylightInput;
+  readonly primaryShadowLight?: DirectionalLight | undefined;
 } {
   const lights: KernelStandardLightInput[] = [];
   const state = { nextId: 1, nextShadowSlot: 0 };
-  appendDirectionalLights(collected.directional, shadowMapEnabled, lights, state, cameraLayerMask);
+  const primaryShadowLight = appendDirectionalLights(
+    collected.directional,
+    shadowMapEnabled,
+    lights,
+    state,
+    cameraLayerMask,
+    lightChannelMap,
+  );
   appendLocalLights(
     collected.point,
     collected.spot,
@@ -1278,11 +1562,13 @@ export function extractDirectLighting(
     state,
     cameraMatrixWorld,
     cameraLayerMask,
+    lightChannelMap,
   );
-  appendRectAreaLights(collected.rect, lights, state);
+  appendRectAreaLights(collected.rect, lights, state, lightChannelMap);
   return {
     lights,
     skylight: extractDirectSkylight(collected, scene, skipEnvIrradianceFallback),
+    ...(primaryShadowLight === undefined ? {} : { primaryShadowLight }),
   };
 }
 
@@ -1333,7 +1619,15 @@ function scanDirectionalShadowLights(
     if (light === undefined || !light.castShadow || (light.intensity ?? 1) <= 0) continue;
     const sh = light.shadow;
     if (sh?.needsUpdate === true) outPending.push(light);
-    if (!slotted.has(light)) continue;
+    if (!slotted.has(light)) {
+      // Dynamic-only shadow overlays (e.g. dynSun) share the primary sun's casters
+      // in DirectKernel, so their needsUpdate signal must refresh the shadow atlas instead of
+      // keeping static autoUpdate=false shadows frozen on stale pre-spawn frames.
+      if (isDynamicOnlyShadowLight(light) && sh?.needsUpdate === true) {
+        acc.slottedNeedsUpdate = true;
+      }
+      continue;
+    }
     acc.hasCaster = true;
     if (sh === undefined || sh.autoUpdate !== false) acc.anyAuto = true;
     if (sh?.needsUpdate === true) acc.slottedNeedsUpdate = true;

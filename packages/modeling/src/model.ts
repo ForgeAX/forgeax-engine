@@ -3138,23 +3138,6 @@ export class Model {
     );
   }
 
-  private prepareRustSelection(
-    selector: Selector<Domain>,
-    accept: (store: RustEditMeshStore, ids: number[]) => void,
-  ): Result<RustEditMeshStore, ModelingError> {
-    const log: SelectorLog = { uses: [], truncated: false };
-    this.selectorLog = log;
-    return recordSelectors(log, () => {
-      const ensured = this.ensureRustStore();
-      if (!ensured.ok) return ensured;
-      const store = ensured.value;
-      const selected = resolveOnRustStore(store, selector, log);
-      if (!selected.ok) return selected;
-      accept(store, selected.value);
-      return ensured;
-    });
-  }
-
   private runRustVertices(
     op: string,
     target: FaceSelector | VertSelector,
@@ -3171,25 +3154,35 @@ export class Model {
       { selector: target.description, ...args },
       {},
       (store, _attr, diagnostics) => body(store, verts, diagnostics),
-      () =>
-        this.prepareRustSelection(target, (store, facesOrVerts) => {
+      () => {
+        const log: SelectorLog = { uses: [], truncated: false };
+        this.selectorLog = log;
+        return recordSelectors(log, () => {
+          const ensured = this.ensureRustStore();
+          if (!ensured.ok) return ensured;
+          const store = ensured.value;
+          const selector = target as Selector<'face' | 'vert'>;
+          const selected = resolveOnRustStore(store, selector, log);
+          if (!selected.ok) return selected;
           if (target.domain === 'vert') {
-            verts = facesOrVerts;
-            return;
+            verts = selected.value;
+          } else {
+            const v = store.views();
+            const seen = new Set<number>();
+            for (const f of selected.value) {
+              const start = v.fHalf[f] ?? -1;
+              let h = start;
+              if (h < 0) continue;
+              do {
+                seen.add(v.hVert[h] ?? 0);
+                h = v.hNext[h] ?? -1;
+              } while (h >= 0 && h !== start);
+            }
+            verts = [...seen].sort((a, b) => a - b);
           }
-          const v = store.views();
-          const seen = new Set<number>();
-          for (const f of facesOrVerts) {
-            const start = v.fHalf[f] ?? -1;
-            let h = start;
-            if (h < 0) continue;
-            do {
-              seen.add(v.hVert[h] ?? 0);
-              h = v.hNext[h] ?? -1;
-            } while (h >= 0 && h !== start);
-          }
-          verts = [...seen].sort((a, b) => a - b);
-        }),
+          return ok(store);
+        });
+      },
     );
   }
 
@@ -3211,10 +3204,19 @@ export class Model {
       { selector: selector.description, ...args },
       args as Placement,
       (store, attr, diagnostics, repair) => body(store, ids, diagnostics, attr, repair),
-      () =>
-        this.prepareRustSelection(selector, (_store, selected) => {
-          ids = selected;
-        }),
+      () => {
+        const log: SelectorLog = { uses: [], truncated: false };
+        this.selectorLog = log;
+        return recordSelectors(log, () => {
+          const ensured = this.ensureRustStore();
+          if (!ensured.ok) return ensured;
+          const store = ensured.value;
+          const selected = resolveOnRustStore(store, selector, log);
+          if (!selected.ok) return selected;
+          ids = selected.value;
+          return ok(store);
+        });
+      },
     );
   }
 

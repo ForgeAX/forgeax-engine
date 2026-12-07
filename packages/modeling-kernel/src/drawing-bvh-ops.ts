@@ -1,20 +1,13 @@
-import type { ModelingKernelWasmExports } from '@forgeax/modeling-kernel-wasm';
 import type { RustEditMesh } from './edit-mesh';
+import { BinReader, BinWriter, reviveNumber, textDecoder, textEncoder } from './ffi-codec';
 import {
-  align8,
-  allocScratch,
-  BinReader,
-  BinWriter,
-  readLastBlobBytes,
-  readLastBlobJson,
-  requireWasm,
-  stageBytes,
-  textDecoder,
-  textEncoder,
-} from './ffi-codec';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
-
-// ---- Wire Constants (matched with packages/modeling-kernel-wasm/src/drawing_bvh_ops.rs) ----
+  createModelingProtocolClient,
+  invokeModelingRpc,
+  invokeModelingRpcRaw,
+  type ModelingProtocolTransport,
+  prependU64,
+} from './protocol';
+import { err, KernelError, type KernelResult, ok } from './result';
 
 const FLAG_BVH_MEDIAN = 1 << 0;
 const FLAG_BVH_FLAT_TRIANGLES = 1 << 1;
@@ -179,19 +172,21 @@ export interface RustPerspectiveView {
   readonly pixels?: number;
 }
 
-// ---- Low-Level Staging & Codec Helpers --------------------------------------
+function parseJson<T>(bytes: Uint8Array): T {
+  return JSON.parse(textDecoder.decode(bytes), reviveNumber) as T;
+}
 
-function requireDrawingBvhWasm(): ModelingKernelWasmExports | KernelError {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return wasm;
-  if (typeof wasm.mk_tri_bvh_create !== 'function') {
-    return new KernelError(
-      'kernel-capability-unavailable',
-      'wasm',
-      'loaded WASM kernel does not export drawing_bvh_ops symbols',
-    );
+function invokeTransportRaw(
+  transport: ModelingProtocolTransport,
+  method: `rpc.bvh_draw.${string}`,
+  payload?: Uint8Array,
+): KernelResult<Uint8Array> {
+  try {
+    return ok(transport.invoke(method, payload));
+  } catch (cause) {
+    if (cause instanceof KernelError) return err(cause);
+    return err(new KernelError('kernel-internal', method, String(cause)));
   }
-  return wasm;
 }
 
 function disposedBvhError(): KernelResult<never> {
@@ -200,22 +195,6 @@ function disposedBvhError(): KernelResult<never> {
 
 function disposedMeshError(): KernelResult<never> {
   return err(new KernelError('kernel-invalid-handle', 'handle', 'EditMesh has been disposed'));
-}
-
-function stageTwoBytes(
-  wasm: ModelingKernelWasmExports,
-  a: Uint8Array,
-  b: Uint8Array,
-): readonly [number, number] {
-  const srcA = a.buffer === wasm.memory.buffer ? a.slice() : a;
-  const srcB = b.buffer === wasm.memory.buffer ? b.slice() : b;
-  const lenA = align8(Math.max(8, srcA.byteLength));
-  const total = lenA + Math.max(8, srcB.byteLength) + 16;
-  const ptrA = align8(wasm.mk_scratch_ensure(total));
-  const ptrB = ptrA + lenA;
-  if (srcA.byteLength > 0) new Uint8Array(wasm.memory.buffer, ptrA, srcA.byteLength).set(srcA);
-  if (srcB.byteLength > 0) new Uint8Array(wasm.memory.buffer, ptrB, srcB.byteLength).set(srcB);
-  return [srcA.byteLength > 0 ? ptrA : 0, srcB.byteLength > 0 ? ptrB : 0];
 }
 
 function writeVec3(dv: DataView, off: number, v: RustBvhVec3): number {
@@ -260,8 +239,8 @@ function readNearestRecord(dv: DataView, off: number): RustTriBvhNearest {
   };
 }
 
-function readMaskIoUAt(wasm: ModelingKernelWasmExports, ptr: number): RustMaskIoU {
-  const dv = new DataView(wasm.memory.buffer, ptr, 24);
+function decodeMaskIoU(bytes: Uint8Array): RustMaskIoU {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   return {
     iou: dv.getFloat64(0, true),
     onlyA: dv.getFloat64(8, true),
@@ -273,22 +252,28 @@ function readMaskIoUAt(wasm: ModelingKernelWasmExports, ptr: number): RustMaskIo
 
 const bvhLeakRegistry =
   typeof FinalizationRegistry !== 'undefined'
-    ? new FinalizationRegistry<{ wasm: ModelingKernelWasmExports; handle: bigint }>((entry) => {
-        entry.wasm.mk_tri_bvh_dispose(entry.handle);
-      })
+    ? new FinalizationRegistry<{ transport: ModelingProtocolTransport; handle: bigint }>(
+        (entry) => {
+          try {
+            entry.transport.invoke('rpc.bvh_draw.tri_bvh_dispose', prependU64(entry.handle));
+          } catch {
+            // Ignore finalization errors after host runtime teardown.
+          }
+        },
+      )
     : undefined;
 
-/** Arena-managed standalone 16-bin SAH `TriangleBvh` handle backed by Rust/WASM. */
+/** Arena-managed standalone 16-bin SAH `TriangleBvh` handle backed by Rust protocol runtime. */
 export class RustTriangleBvh {
   private handle: bigint;
   private disposed = false;
 
   constructor(
-    readonly wasm: ModelingKernelWasmExports,
+    private readonly transport: ModelingProtocolTransport,
     handle: bigint,
   ) {
     this.handle = handle;
-    bvhLeakRegistry?.register(this, { wasm, handle }, this);
+    bvhLeakRegistry?.register(this, { transport, handle }, this);
   }
 
   get rawHandle(): bigint {
@@ -303,7 +288,11 @@ export class RustTriangleBvh {
     if (this.disposed) return;
     this.disposed = true;
     bvhLeakRegistry?.unregister(this);
-    this.wasm.mk_tri_bvh_dispose(this.handle);
+    try {
+      this.transport.invoke('rpc.bvh_draw.tri_bvh_dispose', prependU64(this.handle));
+    } catch {
+      // Ignore dispose errors if host runtime was already reset.
+    }
     this.handle = 0n;
   }
 
@@ -313,11 +302,13 @@ export class RustTriangleBvh {
 
   info(): KernelResult<RustTriBvhInfo> {
     if (this.disposed) return disposedBvhError();
-    const outPtr = align8(this.wasm.mk_scratch_ensure(32));
-    if (this.wasm.mk_tri_bvh_info(this.handle, outPtr) < 0) {
-      return err(readKernelError(this.wasm));
-    }
-    const dv = new DataView(this.wasm.memory.buffer, outPtr, 24);
+    const res = invokeTransportRaw(
+      this.transport,
+      'rpc.bvh_draw.tri_bvh_info',
+      prependU64(this.handle),
+    );
+    if (!res.ok) return res;
+    const dv = new DataView(res.value.buffer, res.value.byteOffset, res.value.byteLength);
     return ok({
       nodes: Number(dv.getBigUint64(0, true)),
       triangles: Number(dv.getBigUint64(8, true)),
@@ -327,9 +318,12 @@ export class RustTriangleBvh {
 
   resetVisits(): KernelResult<void> {
     if (this.disposed) return disposedBvhError();
-    if (this.wasm.mk_tri_bvh_reset_visits(this.handle) < 0) {
-      return err(readKernelError(this.wasm));
-    }
+    const res = invokeTransportRaw(
+      this.transport,
+      'rpc.bvh_draw.tri_bvh_reset_visits',
+      prependU64(this.handle),
+    );
+    if (!res.ok) return res;
     return ok(undefined);
   }
 
@@ -345,23 +339,17 @@ export class RustTriangleBvh {
       (options.anyHit ? FLAG_RAY_ANY_HIT : 0) |
       (options.cullBackface ? FLAG_RAY_CULL_BACKFACE : 0) |
       (hasMinT ? FLAG_RAY_HAS_MIN_T : 0);
-    const outPtr = align8(this.wasm.mk_scratch_ensure(96));
-    const status = this.wasm.mk_tri_bvh_raycast(
-      this.handle,
-      origin[0],
-      origin[1],
-      origin[2],
-      dir[0],
-      dir[1],
-      dir[2],
-      options.minT ?? 0,
-      maxT,
-      flags,
-      outPtr,
-    );
-    if (status < 0) return err(readKernelError(this.wasm));
-    if (status === 0) return ok(undefined);
-    const dv = new DataView(this.wasm.memory.buffer, outPtr, 80);
+    const w = new BinWriter(76);
+    w.u64(this.handle);
+    w.p3(origin);
+    w.vec3(dir);
+    w.f64(options.minT ?? 0);
+    w.f64(maxT);
+    w.u32(flags);
+    const res = invokeTransportRaw(this.transport, 'rpc.bvh_draw.tri_bvh_raycast', w.finish());
+    if (!res.ok) return res;
+    if (res.value.byteLength === 0) return ok(undefined);
+    const dv = new DataView(res.value.buffer, res.value.byteOffset, res.value.byteLength);
     return ok(readRayHitRecord(dv, 0));
   }
 
@@ -372,11 +360,13 @@ export class RustTriangleBvh {
   ): KernelResult<(RustTriBvhRayHit | undefined)[]> {
     if (this.disposed) return disposedBvhError();
     const packet = encodeRaycastBatchPayload(rays, options, triGroups);
-    const ptr = stageBytes(this.wasm, packet);
-    if (this.wasm.mk_tri_bvh_raycast_batch(this.handle, ptr, packet.byteLength) < 0) {
-      return err(readKernelError(this.wasm));
-    }
-    return ok(decodeRaycastBatchOutput(readLastBlobBytes(this.wasm), rays.length));
+    const res = invokeTransportRaw(
+      this.transport,
+      'rpc.bvh_draw.tri_bvh_raycast_batch',
+      prependU64(this.handle, packet),
+    );
+    if (!res.ok) return res;
+    return ok(decodeRaycastBatchOutput(res.value, rays.length));
   }
 
   nearest(
@@ -384,18 +374,14 @@ export class RustTriangleBvh {
     maxDist2 = Number.POSITIVE_INFINITY,
   ): KernelResult<RustTriBvhNearest | undefined> {
     if (this.disposed) return disposedBvhError();
-    const outPtr = align8(this.wasm.mk_scratch_ensure(64));
-    const status = this.wasm.mk_tri_bvh_nearest(
-      this.handle,
-      point[0],
-      point[1],
-      point[2],
-      maxDist2,
-      outPtr,
-    );
-    if (status < 0) return err(readKernelError(this.wasm));
-    if (status === 0) return ok(undefined);
-    const dv = new DataView(this.wasm.memory.buffer, outPtr, 56);
+    const w = new BinWriter(40);
+    w.u64(this.handle);
+    w.p3(point);
+    w.f64(maxDist2);
+    const res = invokeTransportRaw(this.transport, 'rpc.bvh_draw.tri_bvh_nearest', w.finish());
+    if (!res.ok) return res;
+    if (res.value.byteLength === 0) return ok(undefined);
+    const dv = new DataView(res.value.buffer, res.value.byteOffset, res.value.byteLength);
     return ok(readNearestRecord(dv, 0));
   }
 
@@ -415,25 +401,24 @@ export class RustTriangleBvh {
       );
     }
     const packet = encodeNearestBatchPayload(points, maxDist2, refNormals);
-    const ptr = stageBytes(this.wasm, packet);
-    if (this.wasm.mk_tri_bvh_nearest_batch(this.handle, ptr, packet.byteLength) < 0) {
-      return err(readKernelError(this.wasm));
-    }
-    return ok(decodeNearestBatchOutput(readLastBlobBytes(this.wasm), points.length));
+    const res = invokeTransportRaw(
+      this.transport,
+      'rpc.bvh_draw.tri_bvh_nearest_batch',
+      prependU64(this.handle, packet),
+    );
+    if (!res.ok) return res;
+    return ok(decodeNearestBatchOutput(res.value, points.length));
   }
 
   /** Attach per-triangle group ids (e.g., source face ids) used by group-filtered queries. */
   setGroups(groups: Int32Array | readonly number[]): KernelResult<void> {
     if (this.disposed) return disposedBvhError();
-    const fn = this.wasm.mk_tri_bvh_set_groups;
-    if (typeof fn !== 'function') return missingBvhExportError('mk_tri_bvh_set_groups');
-    const writer = new BinWriter(groups.length * 4);
-    writer.i32Array(groups);
-    const bytes = writer.finish();
-    const ptr = stageBytes(this.wasm, bytes);
-    if (fn(this.handle, ptr, groups.length >>> 0) < 0) {
-      return err(readKernelError(this.wasm));
-    }
+    const w = new BinWriter(12 + groups.length * 4);
+    w.u64(this.handle);
+    w.u32(groups.length >>> 0);
+    w.i32Array(groups);
+    const res = invokeTransportRaw(this.transport, 'rpc.bvh_draw.tri_bvh_set_groups', w.finish());
+    if (!res.ok) return res;
     return ok(undefined);
   }
 
@@ -447,35 +432,31 @@ export class RustTriangleBvh {
     options: RustTriBvhRaycastOptions = {},
   ): KernelResult<RustTriBvhRayHitExclude | undefined> {
     if (this.disposed) return disposedBvhError();
-    const fn = this.wasm.mk_tri_bvh_raycast_exclude;
-    if (typeof fn !== 'function') return missingBvhExportError('mk_tri_bvh_raycast_exclude');
     const hasMinT = options.minT !== undefined;
     const flags =
       (options.anyHit ? FLAG_RAY_ANY_HIT : 0) |
       (options.cullBackface ? FLAG_RAY_CULL_BACKFACE : 0) |
       (hasMinT ? FLAG_RAY_HAS_MIN_T : 0);
-    const outPtr = allocScratch(this.wasm, 32);
-    const status = fn(
-      this.handle,
-      origin[0],
-      origin[1],
-      origin[2],
-      dir[0],
-      dir[1],
-      dir[2],
-      options.minT ?? 0,
-      maxT,
-      flags,
-      excludeA | 0,
-      excludeB | 0,
-      outPtr,
+    const w = new BinWriter(84);
+    w.u64(this.handle);
+    w.p3(origin);
+    w.vec3(dir);
+    w.f64(options.minT ?? 0);
+    w.f64(maxT);
+    w.u32(flags);
+    w.i32(excludeA | 0);
+    w.i32(excludeB | 0);
+    const res = invokeTransportRaw(
+      this.transport,
+      'rpc.bvh_draw.tri_bvh_raycast_exclude',
+      w.finish(),
     );
-    if (status < 0) return err(readKernelError(this.wasm));
-    const dv = new DataView(this.wasm.memory.buffer, outPtr, 32);
-    if (dv.getInt32(0, true) === 0) return ok(undefined);
+    if (!res.ok) return res;
+    if (res.value.byteLength === 0) return ok(undefined);
+    const dv = new DataView(res.value.buffer, res.value.byteOffset, res.value.byteLength);
     return ok({
       hit: true,
-      triIndex: dv.getInt32(4, true),
+      triIndex: dv.getInt32(0, true),
       t: dv.getFloat64(8, true),
       u: dv.getFloat64(16, true),
       v: dv.getFloat64(24, true),
@@ -490,15 +471,15 @@ export class RustTriangleBvh {
     options: RustTriBvhVisibilityBatchOptions = {},
   ): KernelResult<RustTriBvhVisibilityBatchResult> {
     if (this.disposed) return disposedBvhError();
-    const fn = this.wasm.mk_tri_bvh_visibility_batch;
-    if (typeof fn !== 'function') return missingBvhExportError('mk_tri_bvh_visibility_batch');
     const encoded = encodeVisibilityBatchPayload(eyes, queries, facingCos, options);
     if (!encoded.ok) return encoded;
-    const ptr = stageBytes(this.wasm, encoded.value);
-    if (fn(this.handle, ptr, encoded.value.byteLength) < 0) {
-      return err(readKernelError(this.wasm));
-    }
-    return ok(decodeVisibilityBatchOutput(readLastBlobBytes(this.wasm)));
+    const res = invokeTransportRaw(
+      this.transport,
+      'rpc.bvh_draw.tri_bvh_visibility_batch',
+      prependU64(this.handle, encoded.value),
+    );
+    if (!res.ok) return res;
+    return ok(decodeVisibilityBatchOutput(res.value));
   }
 
   /** Vectorized surface-nearest batch query returning angle-weighted barycentric normals. */
@@ -506,51 +487,39 @@ export class RustTriangleBvh {
     points: Float64Array | readonly RustBvhVec3[],
   ): KernelResult<(RustTriBvhSurfaceNearestHit | undefined)[]> {
     if (this.disposed) return disposedBvhError();
-    const fn = this.wasm.mk_tri_bvh_surface_nearest_batch;
-    if (typeof fn !== 'function') return missingBvhExportError('mk_tri_bvh_surface_nearest_batch');
     const enc = encodePoints3Bytes(points);
     if (!enc.ok) return enc;
-    const ptr = stageBytes(this.wasm, enc.value.bytes);
-    if (fn(this.handle, ptr, enc.value.count >>> 0) < 0) {
-      return err(readKernelError(this.wasm));
-    }
-    return ok(decodeSurfaceNearestBatchOutput(readLastBlobBytes(this.wasm), enc.value.count));
+    const w = new BinWriter(12 + enc.value.bytes.byteLength);
+    w.u64(this.handle);
+    w.u32(enc.value.count >>> 0);
+    w.bytes(enc.value.bytes);
+    const res = invokeTransportRaw(
+      this.transport,
+      'rpc.bvh_draw.tri_bvh_surface_nearest_batch',
+      w.finish(),
+    );
+    if (!res.ok) return res;
+    return ok(decodeSurfaceNearestBatchOutput(res.value, enc.value.count));
   }
 
   /** Maximum nearest-surface distance across `points` (directed Hausdorff helper). */
   maxNearestDist(points: Float64Array | readonly RustBvhVec3[]): KernelResult<number> {
     if (this.disposed) return disposedBvhError();
-    const fn = this.wasm.mk_tri_bvh_max_nearest_dist;
-    if (typeof fn !== 'function') return missingBvhExportError('mk_tri_bvh_max_nearest_dist');
     const enc = encodePoints3Bytes(points);
     if (!enc.ok) return enc;
-    const raw =
-      enc.value.bytes.buffer === this.wasm.memory.buffer
-        ? enc.value.bytes.slice()
-        : enc.value.bytes;
-    const bytesAligned = align8(Math.max(8, raw.byteLength));
-    const base = allocScratch(this.wasm, bytesAligned + 8);
-    let ptsPtr = 0;
-    if (raw.byteLength > 0) {
-      ptsPtr = base;
-      new Uint8Array(this.wasm.memory.buffer, ptsPtr, raw.byteLength).set(raw);
-    }
-    const outPtr = base + bytesAligned;
-    if (fn(this.handle, ptsPtr, enc.value.count >>> 0, outPtr) < 0) {
-      return err(readKernelError(this.wasm));
-    }
-    return ok(new DataView(this.wasm.memory.buffer, outPtr, 8).getFloat64(0, true));
+    const w = new BinWriter(12 + enc.value.bytes.byteLength);
+    w.u64(this.handle);
+    w.u32(enc.value.count >>> 0);
+    w.bytes(enc.value.bytes);
+    const res = invokeTransportRaw(
+      this.transport,
+      'rpc.bvh_draw.tri_bvh_max_nearest_dist',
+      w.finish(),
+    );
+    if (!res.ok) return res;
+    const dv = new DataView(res.value.buffer, res.value.byteOffset, res.value.byteLength);
+    return ok(dv.getFloat64(0, true));
   }
-}
-
-function missingBvhExportError(name: string): KernelResult<never> {
-  return err(
-    new KernelError(
-      'kernel-capability-unavailable',
-      name,
-      `bundled WASM does not export ${name}; rebuild WASM first`,
-    ),
-  );
 }
 
 function encodePoints3Bytes(
@@ -777,22 +746,25 @@ export function createRustTriangleBvh(
   indices: Uint32Array | Int32Array | readonly number[],
   options: RustTriBvhOptions = {},
 ): KernelResult<RustTriangleBvh> {
-  const wasm = requireDrawingBvhWasm();
-  if (wasm instanceof KernelError) return err(wasm);
   const posEnc = encodePositionsBytes(positions);
   const idxBytes = encodeIndicesBytes(indices);
-  const [posPtr, idxPtr] = stageTwoBytes(wasm, posEnc.bytes, idxBytes);
   const flags =
     (options.median ? FLAG_BVH_MEDIAN : 0) | (posEnc.isF32 ? FLAG_BVH_POSITIONS_F32 : 0);
-  const handle = wasm.mk_tri_bvh_create(
-    posPtr,
-    positions.length >>> 0,
-    idxPtr,
-    indices.length >>> 0,
-    flags,
-  );
-  if (handle === 0n) return err(readKernelError(wasm));
-  return ok(new RustTriangleBvh(wasm, handle));
+  const w = new BinWriter(12 + posEnc.bytes.byteLength + idxBytes.byteLength);
+  w.u32(flags);
+  w.u32(positions.length >>> 0);
+  w.u32(indices.length >>> 0);
+  w.bytes(posEnc.bytes);
+  w.bytes(idxBytes);
+  try {
+    const transport = createModelingProtocolClient().transport;
+    const raw = transport.invoke('rpc.bvh_draw.tri_bvh_create', w.finish());
+    const handle = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getBigUint64(0, true);
+    return ok(new RustTriangleBvh(transport, handle));
+  } catch (cause) {
+    if (cause instanceof KernelError) return err(cause);
+    return err(new KernelError('kernel-internal', 'rpc.bvh_draw.tri_bvh_create', String(cause)));
+  }
 }
 
 /** Create a retained Rust 16-bin SAH `TriangleBvh` from flat triangle vertices (`n * 9` scalars). */
@@ -800,24 +772,33 @@ export function createRustTriangleBvhFromFlat(
   flatVertices: Float64Array | Float32Array | readonly number[],
   options: RustTriBvhOptions = {},
 ): KernelResult<RustTriangleBvh> {
-  const wasm = requireDrawingBvhWasm();
-  if (wasm instanceof KernelError) return err(wasm);
   const posEnc = encodePositionsBytes(flatVertices);
-  const posPtr = stageBytes(wasm, posEnc.bytes);
   const flags =
     FLAG_BVH_FLAT_TRIANGLES |
     (options.median ? FLAG_BVH_MEDIAN : 0) |
     (posEnc.isF32 ? FLAG_BVH_POSITIONS_F32 : 0);
-  const handle = wasm.mk_tri_bvh_create(posPtr, flatVertices.length >>> 0, 0, 0, flags);
-  if (handle === 0n) return err(readKernelError(wasm));
-  return ok(new RustTriangleBvh(wasm, handle));
+  const w = new BinWriter(12 + posEnc.bytes.byteLength);
+  w.u32(flags);
+  w.u32(flatVertices.length >>> 0);
+  w.u32(0);
+  w.bytes(posEnc.bytes);
+  try {
+    const transport = createModelingProtocolClient().transport;
+    const raw = transport.invoke('rpc.bvh_draw.tri_bvh_create', w.finish());
+    const handle = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getBigUint64(0, true);
+    return ok(new RustTriangleBvh(transport, handle));
+  } catch (cause) {
+    if (cause instanceof KernelError) return err(cause);
+    return err(new KernelError('kernel-internal', 'rpc.bvh_draw.tri_bvh_create', String(cause)));
+  }
 }
 
-/** Return the number of live Rust `TriangleBvh` handles in the WASM arena. */
+/** Return the number of live Rust `TriangleBvh` handles in the protocol runtime arena. */
 export function liveRustTriangleBvhCount(): KernelResult<number> {
-  const wasm = requireDrawingBvhWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  return ok(wasm.mk_tri_bvh_live_count());
+  const res = invokeModelingRpcRaw('rpc.bvh_draw.tri_bvh_live_count');
+  if (!res.ok) return res;
+  const dv = new DataView(res.value.buffer, res.value.byteOffset, res.value.byteLength);
+  return ok(dv.getUint32(0, true));
 }
 
 // ---- 2. Hidden-Line Removal Wrappers ----------------------------------------
@@ -876,16 +857,17 @@ export function rustDrawingHlrMeshViewLines(
   options: RustHlrOptions,
 ): KernelResult<RustDrawingOutcome<RustHlrLine[]>> {
   if (mesh.isDisposed) return disposedMeshError();
-  const wasm = requireDrawingBvhWasm();
-  if (wasm instanceof KernelError) return err(wasm);
   const packet = encodeHlrPayload(frame, options);
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_drawing_hlr_mesh_view_lines(mesh.rawHandle, ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) {
-    return ok({ ok: false, error: readLastBlobJson<RustDrawingErrorPayload>(wasm) });
+  const res = invokeModelingRpc(
+    'rpc.bvh_draw.hlr_mesh_view_lines',
+    prependU64(mesh.rawHandle, packet),
+    mesh.wasm,
+  );
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustDrawingErrorPayload>(res.value.bytes) });
   }
-  return ok({ ok: true, value: decodeHlrLines(readLastBlobBytes(wasm), options.id) });
+  return ok({ ok: true, value: decodeHlrLines(res.value.bytes, options.id) });
 }
 
 function encodeSegmentsBytes(
@@ -928,21 +910,19 @@ export function rustDrawingHlrWithoutCovered(
 ): KernelResult<[[number, number], [number, number]][]> {
   const enc = encodeSegmentsBytes(visible);
   if (!enc.ok) return enc;
-  const wasm = requireDrawingBvhWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  const ptr = stageBytes(wasm, enc.value.bytes);
   const [a, b] = segment;
-  const status = wasm.mk_drawing_hlr_without_covered(
-    a[0],
-    a[1],
-    b[0],
-    b[1],
-    ptr,
-    enc.value.count >>> 0,
-    tolerance,
-  );
-  if (status < 0) return err(readKernelError(wasm));
-  const blob = readLastBlobBytes(wasm);
+  const w = new BinWriter(44 + enc.value.bytes.byteLength);
+  w.f64(a[0]);
+  w.f64(a[1]);
+  w.f64(b[0]);
+  w.f64(b[1]);
+  w.f64(tolerance);
+  w.u32(enc.value.count >>> 0);
+  w.bytes(enc.value.bytes);
+
+  const res = invokeModelingRpcRaw('rpc.bvh_draw.hlr_without_covered', w.finish());
+  if (!res.ok) return res;
+  const blob = res.value;
   const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
   const count = blob.byteLength / 32;
   const out: [[number, number], [number, number]][] = new Array(count);
@@ -990,31 +970,6 @@ function encodeFillRingsPayload(
   return packet;
 }
 
-function runInPlaceRgbaOp(
-  rgba: Uint8ClampedArray | Uint8Array,
-  payload: Uint8Array | undefined,
-  invoke: (
-    wasm: ModelingKernelWasmExports,
-    rgbaPtr: number,
-    payloadPtr: number,
-    payloadLen: number,
-  ) => number,
-): KernelResult<void> {
-  const wasm = requireDrawingBvhWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  const rgbaBytes = new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
-  const [rgbaPtr, payloadPtr] =
-    payload !== undefined
-      ? stageTwoBytes(wasm, rgbaBytes, payload)
-      : [stageBytes(wasm, rgbaBytes), 0];
-  const status = invoke(wasm, rgbaPtr, payloadPtr, payload?.byteLength ?? 0);
-  if (status < 0) return err(readKernelError(wasm));
-  if (rgba.byteLength > 0) {
-    rgba.set(new Uint8Array(wasm.memory.buffer, rgbaPtr, rgba.byteLength));
-  }
-  return ok(undefined);
-}
-
 /** Even-odd anti-aliased fill of polygon rings into an RGBA8 canvas buffer. */
 export function rustRaster2dFillRings(
   rgba: Uint8ClampedArray | Uint8Array,
@@ -1024,9 +979,18 @@ export function rustRaster2dFillRings(
   color: RustRasterRgba,
 ): KernelResult<void> {
   const payload = encodeFillRingsPayload(rings, color);
-  return runInPlaceRgbaOp(rgba, payload, (wasm, rgbaPtr, payloadPtr, payloadLen) =>
-    wasm.mk_raster2d_fill_rings(rgbaPtr, width >>> 0, height >>> 0, payloadPtr, payloadLen),
-  );
+  const rgbaView = new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+  const w = new BinWriter(12 + rgbaView.byteLength + payload.byteLength);
+  w.u32(width >>> 0);
+  w.u32(height >>> 0);
+  w.bytesWithU32Len(rgbaView);
+  w.bytes(payload);
+  const res = invokeModelingRpcRaw('rpc.bvh_draw.raster2d_fill_rings', w.finish());
+  if (!res.ok) return res;
+  if (res.value.byteLength > 0 && rgba.byteLength > 0) {
+    rgba.set(res.value.subarray(0, rgba.byteLength));
+  }
+  return ok(undefined);
 }
 
 function encodeStrokePolylinePayload(
@@ -1076,9 +1040,18 @@ export function rustRaster2dStrokePolyline(
   closed: boolean,
 ): KernelResult<void> {
   const payload = encodeStrokePolylinePayload(points, strokeWidth, color, dash, closed);
-  return runInPlaceRgbaOp(rgba, payload, (wasm, rgbaPtr, payloadPtr, payloadLen) =>
-    wasm.mk_raster2d_stroke_polyline(rgbaPtr, width >>> 0, height >>> 0, payloadPtr, payloadLen),
-  );
+  const rgbaView = new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+  const w = new BinWriter(12 + rgbaView.byteLength + payload.byteLength);
+  w.u32(width >>> 0);
+  w.u32(height >>> 0);
+  w.bytesWithU32Len(rgbaView);
+  w.bytes(payload);
+  const res = invokeModelingRpcRaw('rpc.bvh_draw.raster2d_stroke_polyline', w.finish());
+  if (!res.ok) return res;
+  if (res.value.byteLength > 0 && rgba.byteLength > 0) {
+    rgba.set(res.value.subarray(0, rgba.byteLength));
+  }
+  return ok(undefined);
 }
 
 /** Fill an anti-aliased disk into an RGBA8 canvas buffer. */
@@ -1091,20 +1064,24 @@ export function rustRaster2dFillDisk(
   radius: number,
   color: RustRasterRgba,
 ): KernelResult<void> {
-  return runInPlaceRgbaOp(rgba, undefined, (wasm, rgbaPtr) =>
-    wasm.mk_raster2d_fill_disk(
-      rgbaPtr,
-      width >>> 0,
-      height >>> 0,
-      cx,
-      cy,
-      radius,
-      color.r,
-      color.g,
-      color.b,
-      color.a,
-    ),
-  );
+  const rgbaView = new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+  const w = new BinWriter(68 + rgbaView.byteLength);
+  w.u32(width >>> 0);
+  w.u32(height >>> 0);
+  w.f64(cx);
+  w.f64(cy);
+  w.f64(radius);
+  w.f64(color.r);
+  w.f64(color.g);
+  w.f64(color.b);
+  w.f64(color.a);
+  w.bytesWithU32Len(rgbaView);
+  const res = invokeModelingRpcRaw('rpc.bvh_draw.raster2d_fill_disk', w.finish());
+  if (!res.ok) return res;
+  if (res.value.byteLength > 0 && rgba.byteLength > 0) {
+    rgba.set(res.value.subarray(0, rgba.byteLength));
+  }
+  return ok(undefined);
 }
 
 /** Stroke an anti-aliased circle ring into an RGBA8 canvas buffer. */
@@ -1118,21 +1095,25 @@ export function rustRaster2dStrokeRing(
   strokeWidth: number,
   color: RustRasterRgba,
 ): KernelResult<void> {
-  return runInPlaceRgbaOp(rgba, undefined, (wasm, rgbaPtr) =>
-    wasm.mk_raster2d_stroke_ring(
-      rgbaPtr,
-      width >>> 0,
-      height >>> 0,
-      cx,
-      cy,
-      radius,
-      strokeWidth,
-      color.r,
-      color.g,
-      color.b,
-      color.a,
-    ),
-  );
+  const rgbaView = new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+  const w = new BinWriter(76 + rgbaView.byteLength);
+  w.u32(width >>> 0);
+  w.u32(height >>> 0);
+  w.f64(cx);
+  w.f64(cy);
+  w.f64(radius);
+  w.f64(strokeWidth);
+  w.f64(color.r);
+  w.f64(color.g);
+  w.f64(color.b);
+  w.f64(color.a);
+  w.bytesWithU32Len(rgbaView);
+  const res = invokeModelingRpcRaw('rpc.bvh_draw.raster2d_stroke_ring', w.finish());
+  if (!res.ok) return res;
+  if (res.value.byteLength > 0 && rgba.byteLength > 0) {
+    rgba.set(res.value.subarray(0, rgba.byteLength));
+  }
+  return ok(undefined);
 }
 
 /** Box-average a supersampled RGBA8 buffer down to `outWidth x outHeight`. */
@@ -1143,19 +1124,14 @@ export function rustRaster2dDownsample(
   outHeight: number,
   factor: number,
 ): KernelResult<Uint8Array> {
-  const wasm = requireDrawingBvhWasm();
-  if (wasm instanceof KernelError) return err(wasm);
   const srcBytes = new Uint8Array(srcRgba.buffer, srcRgba.byteOffset, srcRgba.byteLength);
-  const srcPtr = stageBytes(wasm, srcBytes);
-  const status = wasm.mk_raster2d_downsample(
-    srcPtr,
-    srcWidth >>> 0,
-    outWidth >>> 0,
-    outHeight >>> 0,
-    factor >>> 0,
-  );
-  if (status < 0) return err(readKernelError(wasm));
-  return ok(readLastBlobBytes(wasm));
+  const w = new BinWriter(20 + srcBytes.byteLength);
+  w.u32(srcWidth >>> 0);
+  w.u32(outWidth >>> 0);
+  w.u32(outHeight >>> 0);
+  w.u32(factor >>> 0);
+  w.bytesWithU32Len(srcBytes);
+  return invokeModelingRpcRaw('rpc.bvh_draw.raster2d_downsample', w.finish());
 }
 
 // ---- 4. Drawing-Check Mask & Silhouette IoU Wrappers ------------------------
@@ -1170,29 +1146,23 @@ export function rustDrawingMaskFill(
   cell: number,
   poly: readonly RustDrawingPoint2[],
 ): KernelResult<void> {
-  const wasm = requireDrawingBvhWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  const polyBytes = new Uint8Array(poly.length * 16);
-  const dv = new DataView(polyBytes.buffer);
+  const w = new BinWriter(40 + mask.byteLength + poly.length * 16);
+  w.u32(width >>> 0);
+  w.u32(height >>> 0);
+  w.f64(u0);
+  w.f64(v0);
+  w.f64(cell);
+  w.u32(poly.length >>> 0);
+  w.bytesWithU32Len(mask);
   for (let i = 0; i < poly.length; i++) {
     const p = poly[i] as RustDrawingPoint2;
-    dv.setFloat64(i * 16, p[0], true);
-    dv.setFloat64(i * 16 + 8, p[1], true);
+    w.f64(p[0]);
+    w.f64(p[1]);
   }
-  const [maskPtr, polyPtr] = stageTwoBytes(wasm, mask, polyBytes);
-  const status = wasm.mk_drawing_mask_fill(
-    maskPtr,
-    width >>> 0,
-    height >>> 0,
-    u0,
-    v0,
-    cell,
-    polyPtr,
-    poly.length >>> 0,
-  );
-  if (status < 0) return err(readKernelError(wasm));
-  if (mask.byteLength > 0) {
-    mask.set(new Uint8Array(wasm.memory.buffer, maskPtr, mask.byteLength));
+  const res = invokeModelingRpcRaw('rpc.bvh_draw.mask_fill', w.finish());
+  if (!res.ok) return res;
+  if (res.value.byteLength > 0 && mask.byteLength > 0) {
+    mask.set(res.value.subarray(0, mask.byteLength));
   }
   return ok(undefined);
 }
@@ -1202,29 +1172,15 @@ export function rustDrawingMaskIoU(
   a: Uint8Array,
   b: Uint8Array,
 ): KernelResult<RustDrawingOutcome<RustMaskIoU>> {
-  const wasm = requireDrawingBvhWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  const srcA = a.buffer === wasm.memory.buffer ? a.slice() : a;
-  const srcB = b.buffer === wasm.memory.buffer ? b.slice() : b;
-  const lenA = align8(Math.max(8, srcA.byteLength));
-  const lenB = align8(Math.max(8, srcB.byteLength));
-  const ptrA = align8(wasm.mk_scratch_ensure(lenA + lenB + 32));
-  const ptrB = ptrA + lenA;
-  const outPtr = ptrB + lenB;
-  if (srcA.byteLength > 0) new Uint8Array(wasm.memory.buffer, ptrA, srcA.byteLength).set(srcA);
-  if (srcB.byteLength > 0) new Uint8Array(wasm.memory.buffer, ptrB, srcB.byteLength).set(srcB);
-  const status = wasm.mk_drawing_mask_iou(
-    srcA.byteLength > 0 ? ptrA : 0,
-    srcA.byteLength >>> 0,
-    srcB.byteLength > 0 ? ptrB : 0,
-    srcB.byteLength >>> 0,
-    outPtr,
-  );
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) {
-    return ok({ ok: false, error: readLastBlobJson<RustDrawingErrorPayload>(wasm) });
+  const w = new BinWriter(8 + a.byteLength + b.byteLength);
+  w.bytesWithU32Len(a);
+  w.bytesWithU32Len(b);
+  const res = invokeModelingRpc('rpc.bvh_draw.mask_iou', w.finish());
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustDrawingErrorPayload>(res.value.bytes) });
   }
-  return ok({ ok: true, value: readMaskIoUAt(wasm, outPtr) });
+  return ok({ ok: true, value: decodeMaskIoU(res.value.bytes) });
 }
 
 function encodeSilhouettePayload(
@@ -1270,25 +1226,17 @@ export function rustDrawingSilhouetteIoU(
   otherMesh?: RustEditMesh,
 ): KernelResult<RustDrawingOutcome<RustMaskIoU>> {
   if (mesh.isDisposed || otherMesh?.isDisposed) return disposedMeshError();
-  const wasm = requireDrawingBvhWasm();
-  if (wasm instanceof KernelError) return err(wasm);
   const packet = encodeSilhouettePayload(frame, otherMesh ? [] : outlines, cell);
-  const lenP = align8(Math.max(8, packet.byteLength));
-  const ptrP = align8(wasm.mk_scratch_ensure(lenP + 32));
-  const outPtr = ptrP + lenP;
-  new Uint8Array(wasm.memory.buffer, ptrP, packet.byteLength).set(packet);
-  const status = wasm.mk_drawing_silhouette_iou(
-    mesh.rawHandle,
-    otherMesh ? otherMesh.rawHandle : 0n,
-    ptrP,
-    packet.byteLength,
-    outPtr,
-  );
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) {
-    return ok({ ok: false, error: readLastBlobJson<RustDrawingErrorPayload>(wasm) });
+  const w = new BinWriter(16 + packet.byteLength);
+  w.u64(mesh.rawHandle);
+  w.u64(otherMesh ? otherMesh.rawHandle : 0n);
+  w.bytes(packet);
+  const res = invokeModelingRpc('rpc.bvh_draw.silhouette_iou', w.finish(), mesh.wasm);
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustDrawingErrorPayload>(res.value.bytes) });
   }
-  return ok({ ok: true, value: readMaskIoUAt(wasm, outPtr) });
+  return ok({ ok: true, value: decodeMaskIoU(res.value.bytes) });
 }
 
 /** Perspective silhouette IoU of `meshA` (subject) against `meshB` (reference). */
@@ -1298,29 +1246,18 @@ export function rustDrawingPerspectiveIoU(
   view: RustPerspectiveView,
 ): KernelResult<RustDrawingOutcome<RustMaskIoU>> {
   if (meshA.isDisposed || meshB.isDisposed) return disposedMeshError();
-  const wasm = requireDrawingBvhWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  const packet = new Uint8Array(84);
-  const dv = new DataView(packet.buffer);
-  let off = 0;
-  off = writeVec3(dv, off, view.eye);
-  off = writeVec3(dv, off, view.target);
-  off = writeVec3(dv, off, view.up ?? [0, 1, 0]);
-  dv.setFloat64(off, view.fovY ?? 50, true);
-  dv.setUint32(off + 8, (view.pixels ?? 256) >>> 0, true);
-  const ptrP = align8(wasm.mk_scratch_ensure(128));
-  const outPtr = ptrP + 88;
-  new Uint8Array(wasm.memory.buffer, ptrP, packet.byteLength).set(packet);
-  const status = wasm.mk_drawing_perspective_iou(
-    meshA.rawHandle,
-    meshB.rawHandle,
-    ptrP,
-    packet.byteLength,
-    outPtr,
-  );
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) {
-    return ok({ ok: false, error: readLastBlobJson<RustDrawingErrorPayload>(wasm) });
+  const w = new BinWriter(100);
+  w.u64(meshA.rawHandle);
+  w.u64(meshB.rawHandle);
+  w.p3(view.eye);
+  w.p3(view.target);
+  w.p3(view.up ?? [0, 1, 0]);
+  w.f64(view.fovY ?? 50);
+  w.u32((view.pixels ?? 256) >>> 0);
+  const res = invokeModelingRpc('rpc.bvh_draw.perspective_iou', w.finish(), meshA.wasm);
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustDrawingErrorPayload>(res.value.bytes) });
   }
-  return ok({ ok: true, value: readMaskIoUAt(wasm, outPtr) });
+  return ok({ ok: true, value: decodeMaskIoU(res.value.bytes) });
 }

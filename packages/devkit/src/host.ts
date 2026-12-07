@@ -86,6 +86,7 @@ import {
   executionBootstrapEntry,
   executionWorkerEntries,
 } from './build/execution-workers.js';
+import { preparePlayerBuild } from './build/player.js';
 import {
   assertPluginSourceInputs,
   discoverPluginAssets,
@@ -114,6 +115,7 @@ import {
   verifyDist,
   writeDistManifest,
 } from './dist.js';
+import { readEngineBuildCache } from './engine-authoring.js';
 import {
   type EngineWorkspacePackage,
   enginePackageManifests,
@@ -160,7 +162,6 @@ import { createPlayClock } from './play-clock.js';
 import type { DevKitAppOptions } from './plugin-build.js';
 import { commandError, readProjectFacts, readProjectStartupTimeoutMs } from './project.js';
 import { projectSourceRoots, scanProjectSources } from './project-source-scan.js';
-import { readSdkBuildCache } from './sdk.js';
 import { DEV_PREPARATION_TIMEOUT_MS } from './startup-budget.js';
 import { traceDevStartup } from './startup-timing.js';
 import { readProjectToolContracts } from './tools/project-tools.js';
@@ -384,7 +385,7 @@ async function engineWorkspacePackages(): Promise<ReadonlyMap<string, EngineWork
   if (packageRoot === undefined) return new Map<string, EngineWorkspacePackage>();
   // A generated game is a pnpm workspace too, but it does not own a local
   // `packages/` tree. Its installed Engine packages are resolved by Node;
-  // the workspace resolver is only an SDK/source-checkout fallback. A packaged
+  // the workspace resolver is only a local source-checkout fallback. A packaged
   // desktop DevKit has no pnpm workspace, so its staged node_modules/@forgeax
   // dependency closure is the equivalent immutable package root.
   if (!existsSync(packageRoot)) return new Map<string, EngineWorkspacePackage>();
@@ -1699,6 +1700,28 @@ async function prepareProjectBuildOutput(
   return { ok: true, value: manifest };
 }
 
+function projectBuildViteOptions(
+  outDir: string,
+  options: BuildOptions,
+  initialSources?: PluginSourceInventory,
+  programDelivery?: 'native',
+): Parameters<typeof createViteConfig>[3] {
+  return {
+    outDir,
+    ...(programDelivery === undefined ? {} : { programDelivery }),
+    ...(initialSources === undefined ? {} : { initialSources }),
+    ...(options.platform === undefined ? {} : { platform: options.platform }),
+    ...(options.arch === undefined ? {} : { arch: options.arch }),
+    ...(options.target === undefined ? {} : { target: options.target }),
+    ...(options.player === true ? { player: true } : {}),
+    ...(options.animation === undefined ? {} : { animation: options.animation }),
+    ...(options.sourcemap === undefined ? {} : { sourcemap: options.sourcemap }),
+    ...(options.htmlHead === undefined ? {} : { htmlHead: options.htmlHead }),
+    ...(options.materialProfile === undefined ? {} : { materialProfile: options.materialProfile }),
+    ...(options.viewportDebugView === true ? { viewportDebugView: true } : {}),
+  };
+}
+
 /** Await one build command; producer plugins retain their own lifecycle owners. */
 export async function buildProject(
   options: BuildOptions = {},
@@ -1718,21 +1741,12 @@ export async function buildProject(
     // Cooking is command work, not readiness of a persistent Host service.
     // Await the actual operation and its producer cleanup before returning.
     await viteBuild(
-      await createViteConfig(facts.value, 'build', base, {
-        outDir,
-        ...(programDelivery === undefined ? {} : { programDelivery }),
-        ...(initialSources === undefined ? {} : { initialSources }),
-        ...(options.platform === undefined ? {} : { platform: options.platform }),
-        ...(options.arch === undefined ? {} : { arch: options.arch }),
-        ...(options.target === undefined ? {} : { target: options.target }),
-        ...(options.animation === undefined ? {} : { animation: options.animation }),
-        ...(options.sourcemap === undefined ? {} : { sourcemap: options.sourcemap }),
-        ...(options.htmlHead === undefined ? {} : { htmlHead: options.htmlHead }),
-        ...(options.materialProfile === undefined
-          ? {}
-          : { materialProfile: options.materialProfile }),
-        ...(options.viewportDebugView === true ? { viewportDebugView: true } : {}),
-      }),
+      await createViteConfig(
+        facts.value,
+        'build',
+        base,
+        projectBuildViteOptions(outDir, options, initialSources, programDelivery),
+      ),
     );
     return await prepareProjectBuildOutput(facts.value, options, base, outDir);
   } catch (cause) {
@@ -2600,7 +2614,7 @@ export async function createViteConfig(
       ),
     ).versions();
     const ddc = devKitDdcRoots(facts.root);
-    const buildCacheSeedRoot = await readSdkBuildCache(facts.root);
+    const buildCacheSeedRoot = await readEngineBuildCache(facts.root);
     const productCache = await createProjectPackProductCache(buildCacheSeedRoot, {
       root: ddc.buildCacheRoot,
       identityRoot: facts.root,
@@ -3299,7 +3313,8 @@ function isCookedAssetSource(
 type PlatformBuild =
   | { readonly kind: 'browser' }
   | (Awaited<ReturnType<typeof prepareWechatBuild>> & { readonly kind: 'wechat' })
-  | (Awaited<ReturnType<typeof prepareDesktopBuild>> & { readonly kind: 'native' });
+  | (Awaited<ReturnType<typeof prepareDesktopBuild>> & { readonly kind: 'native' })
+  | (Awaited<ReturnType<typeof preparePlayerBuild>> & { readonly kind: 'player' });
 
 async function preparePlatformBuild(
   facts: ProjectFacts,
@@ -3311,12 +3326,18 @@ async function preparePlatformBuild(
     readonly target?: BuildOptions['target'];
     readonly platform?: BuildOptions['platform'];
     readonly arch?: BuildOptions['arch'];
+    readonly player?: BuildOptions['player'];
   },
 ): Promise<PlatformBuild> {
   if (options.target === 'wechat')
     return {
       kind: 'wechat',
       ...(await prepareWechatBuild(facts, generated, inventory, appOptions, options.authoredPacks)),
+    };
+  if (options.target === 'native' && options.player === true)
+    return {
+      kind: 'player',
+      ...(await preparePlayerBuild(facts, generated, inventory, appOptions, options)),
     };
   if (options.target === 'native')
     return {
@@ -3334,7 +3355,8 @@ function viteBuildOptions(
   localBootstrap = false,
 ): NonNullable<InlineConfig['build']> {
   const wechat = platform.kind === 'wechat';
-  const desktop = platform.kind === 'native';
+  // The Node desktop route and the Player emit the same ES module layout; only Node keeps builtins.
+  const desktop = platform.kind === 'native' || platform.kind === 'player';
   return {
     target: wechat ? 'chrome70' : 'esnext',
     sourcemap: output.sourcemap ?? false,
@@ -3344,7 +3366,7 @@ function viteBuildOptions(
     ...(desktop ? { assetsInlineLimit: 0 } : {}),
     rollupOptions: {
       preserveEntrySignatures: wechat || desktop ? 'strict' : 'allow-extension',
-      ...(desktop ? { external: isBuiltin } : {}),
+      ...(platform.kind === 'native' ? { external: isBuiltin } : {}),
       input:
         platform.kind !== 'browser'
           ? { game: platform.entry }

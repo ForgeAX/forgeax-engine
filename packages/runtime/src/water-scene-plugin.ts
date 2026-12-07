@@ -313,6 +313,46 @@ export function waterScenePlugin(options: WaterScenePluginOptions = {}): Plugin 
   };
 }
 
+export interface WaterRenderWorld {
+  /** Brings the water system up to date with the World's current authored water rows. */
+  reconcile(): void;
+  dispose(): Promise<void> | undefined;
+}
+
+/**
+ * A render World that receives authored water components by replication owns its own water
+ * system: the same reconcile as the Scene plugin's, run by the receiver after each applied
+ * delta. Gameplay systems (collision, buoyancy, contact probes) stay with the source World.
+ */
+export function installWaterRenderWorld(world: World, assets: AssetRegistry): WaterRenderWorld {
+  const status = {
+    duplicateZoneAssetGuids: Object.freeze([]) as readonly string[],
+    invalidBodyTransforms: Object.freeze([]) as readonly string[],
+    invalidZoneTransforms: Object.freeze([]) as readonly string[],
+    invalidExclusionTransforms: Object.freeze([]) as readonly string[],
+    invalidExclusionBodyEntities: Object.freeze([]) as readonly string[],
+    unsupportedCustomParticipation: Object.freeze([]) as readonly string[],
+    waterGeometryRecookRequired: Object.freeze(
+      [],
+    ) as WaterSceneStatus['waterGeometryRecookRequired'],
+    waterGeometryMeshFailures: Object.freeze([]) as readonly WaterSceneGeometryMeshFailure[],
+    waterDependencyFailures: Object.freeze([]) as readonly WaterSceneDependencyFailure[],
+    waterCollisionFailures: Object.freeze([]) as WaterSceneStatus['waterCollisionFailures'],
+  };
+  const assetAccess = registryAccess(assets, status);
+  const system = createWaterSystem(world, assetAccess);
+  const lifecycle = states.get(world);
+  if (lifecycle) lifecycle.assetRegistry = assets;
+  world.insertResource(WATER_SYSTEM_RESOURCE, system);
+  world.insertResource(WATER_SCENE_STATUS_RESOURCE, status);
+  return {
+    reconcile: () => {
+      if (!states.get(world)?.disposing) reconcileWaterScene(world, assetAccess, system, status);
+    },
+    dispose: () => beginWaterSceneDisposal(world, system),
+  };
+}
+
 function currentWaterProfileObserver(world: World): WaterOperationObserver | undefined {
   return hasScheduleRunObservers(world)
     ? { begin: (work) => beginScheduleWork(world, work) }

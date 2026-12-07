@@ -207,6 +207,23 @@ export class TemporalHistoryPool {
     this.entries.delete(key);
   }
 
+  /**
+   * Releases all currently allocated temporal history texture pairs without marking the pool
+   * disposed. Subsequent frames transparently re-acquire fresh history textures with
+   * `historyValid = false`.
+   */
+  releaseAll(): number {
+    if (this.isDisposed || this.entries.size === 0) return 0;
+    let released = 0;
+    for (const entry of this.entries.values()) {
+      this.assets.destroyTexture(entry.texA);
+      this.assets.destroyTexture(entry.texB);
+      released += 2;
+    }
+    this.entries.clear();
+    return released;
+  }
+
   dispose(): void {
     if (this.isDisposed) return;
     this.isDisposed = true;

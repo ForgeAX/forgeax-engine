@@ -5,9 +5,9 @@ use crate::scene_accel::{estimate_texture_avg_linear_rgb, SceneAccelerationState
 use crate::scene_gpu::{Scene4BglState, SceneSyncStats};
 use crate::types::{
     bytes_per_pixel, decode_format_code, format_to_webgpu_str, parse_address_mode,
-    parse_compare_function, parse_filter_mode, parse_mipmap_filter_mode, NativeBufferDesc,
-    NativeKernelError, NativeMaterialDesc, NativeSamplerDesc, NativeShaderProgramDesc,
-    NativeTextureDesc,
+    parse_compare_function, parse_filter_mode, parse_mipmap_filter_mode,
+    resolve_sampler_anisotropy_clamp, NativeBufferDesc, NativeKernelError, NativeMaterialDesc,
+    NativeSamplerDesc, NativeShaderProgramDesc, NativeTextureDesc,
 };
 use forgeax_render_kernel_core::planner::{
     PHYS_BEGIN_COMPUTE_PASS, PHYS_BEGIN_RENDER_PASS, PHYS_COPY_BUFFER, PHYS_COPY_TEXTURE,
@@ -1507,15 +1507,25 @@ impl WgpuKernelExecutor {
     }
 
     pub fn create_sampler(&mut self, sampler_id: u32, desc: &NativeSamplerDesc) {
+        let mag_filter = parse_filter_mode(desc.mag_filter.as_deref());
+        let min_filter = parse_filter_mode(desc.min_filter.as_deref());
+        let mipmap_filter = parse_mipmap_filter_mode(desc.mipmap_filter.as_deref());
+        let anisotropy_clamp = resolve_sampler_anisotropy_clamp(
+            desc.max_anisotropy,
+            mag_filter,
+            min_filter,
+            mipmap_filter,
+        );
         let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
             label: desc.label.as_deref().or(Some("kernel.sampler")),
             address_mode_u: parse_address_mode(desc.address_mode_u.as_deref()),
             address_mode_v: parse_address_mode(desc.address_mode_v.as_deref()),
             address_mode_w: parse_address_mode(desc.address_mode_w.as_deref()),
-            mag_filter: parse_filter_mode(desc.mag_filter.as_deref()),
-            min_filter: parse_filter_mode(desc.min_filter.as_deref()),
-            mipmap_filter: parse_mipmap_filter_mode(desc.mipmap_filter.as_deref()),
+            mag_filter,
+            min_filter,
+            mipmap_filter,
             compare: parse_compare_function(desc.compare.as_deref()),
+            anisotropy_clamp,
             ..Default::default()
         });
         self.samplers.insert(sampler_id, sampler);
@@ -1652,20 +1662,15 @@ impl WgpuKernelExecutor {
     out
 }
 
-/// Opt-in WGSL harvester activated only when `FORGEAX_HARVEST_WGSL_DIR` is set.
+/// Opt-in WGSL harvester, active only after the host calls `set_wgsl_harvest_dir`.
 /// Records every unique 4-BGL scene shader (built-in PBR, shadow, post-process, and TSL)
 /// with its exact runtime entry points for offline AOT `.spvpack` baking.
     #[cfg(not(target_arch = "wasm32"))]
     fn harvest_wgsl_if_enabled(raw_label: &str, desc: &NativeShaderProgramDesc) {
-    use std::sync::OnceLock;
-    static HARVEST_DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
-    let dir = HARVEST_DIR.get_or_init(|| {
-        std::env::var("FORGEAX_HARVEST_WGSL_DIR")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from)
-    });
+    let dir = WGSL_HARVEST_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let Some(dir) = dir.as_ref() else {
         return;
     };
@@ -4026,3 +4031,13 @@ mod vello_ui_pass_tests;
 #[cfg(test)]
 #[path = "executor_memory_tests.rs"]
 mod memory_reclamation_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+static WGSL_HARVEST_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// Sets (or clears) the directory that receives harvested scene WGSL for offline AOT baking.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_wgsl_harvest_dir(dir: Option<std::path::PathBuf>) {
+    *WGSL_HARVEST_DIR.lock().unwrap_or_else(|e| e.into_inner()) =
+        dir.filter(|path| !path.as_os_str().is_empty());
+}

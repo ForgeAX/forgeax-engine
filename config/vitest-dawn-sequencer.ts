@@ -219,7 +219,7 @@ function partitionFiles(
         : [],
     );
     const firstWave = new Set(spreadFirstWave ? bins.filter((bin) => !occupied.has(bin)) : []);
-    const exclusiveWave = new Set(workers === 2 && bins.length === 2 ? exclusiveBins : []);
+    const exclusiveWave = new Set(workers === 2 ? exclusiveBins : []);
     for (const file of cohort) {
       const target = selectPartitionTarget(
         file.exclusive,

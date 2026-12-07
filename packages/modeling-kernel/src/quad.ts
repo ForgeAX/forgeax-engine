@@ -1,17 +1,7 @@
-import type { ModelingKernelWasmExports } from '@forgeax/modeling-kernel-wasm';
 import { RustEditMesh } from './edit-mesh';
-import {
-  align4,
-  align8,
-  domainBlobResult,
-  readLastBlobBytes,
-  requireWasm,
-  reviveNumber,
-  stageBytes,
-  textDecoder,
-  textEncoder,
-} from './ffi-codec';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
+import { align4, align8, BinWriter, reviveNumber, textDecoder, textEncoder } from './ffi-codec';
+import { invokeModelingRpc, invokeModelingRpcRaw, prependU64 } from './protocol';
+import { err, KernelError, type KernelResult, ok } from './result';
 
 const CF_FLAG_HAS_SHARP_DEGREES = 1 << 0;
 const CF_FLAG_CONSTRAIN = 1 << 1;
@@ -44,9 +34,12 @@ function disposedMeshError(): KernelResult<never> {
   return err(new KernelError('kernel-invalid-handle', 'handle', 'EditMesh has been disposed'));
 }
 
-function readLastBlobError(wasm: ModelingKernelWasmExports): RustQuadErrorPayload {
-  const text = textDecoder.decode(readLastBlobBytes(wasm));
-  return JSON.parse(text) as RustQuadErrorPayload;
+function parseErrorJson(bytes: Uint8Array): RustQuadErrorPayload {
+  return JSON.parse(textDecoder.decode(bytes)) as RustQuadErrorPayload;
+}
+
+function ensureAligned8(raw: Uint8Array): Uint8Array {
+  return (raw.byteOffset & 7) === 0 ? raw : raw.slice();
 }
 
 function toArray(values: ArrayLike<number> | Iterable<number>): readonly number[] {
@@ -314,7 +307,8 @@ function encodeQuadCrossFieldPacket(
   return packet;
 }
 
-function decodeQuadCrossFieldOutput(raw: Uint8Array): RustCrossFieldResult {
+function decodeQuadCrossFieldOutput(rawIn: Uint8Array): RustCrossFieldResult {
+  const raw = ensureAligned8(rawIn);
   const outDv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const jsonLen = outDv.getUint32(0, true);
   const meta = JSON.parse(
@@ -376,12 +370,11 @@ export function rustQuadCrossField(
   mesh: RustTriMeshInput,
   options: RustQuadCrossFieldOptions = {},
 ): KernelResult<RustQuadDomainOutcome<RustCrossFieldResult>> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
   const packet = encodeQuadCrossFieldPacket(mesh, options);
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_quad_cross_field(ptr, packet.byteLength);
-  return domainBlobResult(wasm, status, decodeQuadCrossFieldOutput, readLastBlobError);
+  const res = invokeModelingRpc('rpc.quad.cross_field', packet);
+  if (!res.ok) return res;
+  if (res.value.status === 1) return ok({ ok: false, error: parseErrorJson(res.value.bytes) });
+  return ok({ ok: true, value: decodeQuadCrossFieldOutput(res.value.bytes) });
 }
 
 // ---- 2. Min-Cost Flow -------------------------------------------------------
@@ -434,9 +427,6 @@ export function rustQuadMinCostFlow(
     });
   }
 
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-
   const fromLen = problem.from.length;
   const toLen = problem.to.length;
   const capLen = problem.capacity.length;
@@ -482,12 +472,11 @@ export function rustQuadMinCostFlow(
     off += 4;
   }
 
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_quad_min_cost_flow(ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobError(wasm) });
+  const res = invokeModelingRpc('rpc.quad.min_cost_flow', packet);
+  if (!res.ok) return res;
+  if (res.value.status === 1) return ok({ ok: false, error: parseErrorJson(res.value.bytes) });
 
-  const raw = readLastBlobBytes(wasm);
+  const raw = ensureAligned8(res.value.bytes);
   const outDv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const jsonLen = outDv.getUint32(0, true);
   const meta = JSON.parse(textDecoder.decode(raw.subarray(4, 4 + jsonLen))) as MinCostFlowMetaJson;
@@ -561,9 +550,6 @@ export function rustQuadIntegerFlow(
   field: RustPositionFieldInput,
   options: RustIntegerFlowOptions = {},
 ): KernelResult<RustQuadDomainOutcome<RustIntegerFlowResult>> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-
   const ori = field.orientation;
   let flags = 0;
   if (options.flowDisabled) flags |= IF_FLAG_FLOW_DISABLED;
@@ -612,12 +598,11 @@ export function rustQuadIntegerFlow(
   off = writeU32Array(dv, off, ori.mesh.triangles);
   writeU32Array(dv, off, field.vertexSource);
 
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_quad_integer_flow(ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobError(wasm) });
+  const res = invokeModelingRpc('rpc.quad.integer_flow', packet);
+  if (!res.ok) return res;
+  if (res.value.status === 1) return ok({ ok: false, error: parseErrorJson(res.value.bytes) });
 
-  const raw = readLastBlobBytes(wasm);
+  const raw = ensureAligned8(res.value.bytes);
   const outDv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const jsonLen = outDv.getUint32(0, true);
   const meta = JSON.parse(textDecoder.decode(raw.subarray(4, 4 + jsonLen))) as IntegerFlowMetaJson;
@@ -657,25 +642,17 @@ export function rustQuadQualityOf(
   faceIds?: ArrayLike<number> | Iterable<number>,
 ): KernelResult<RustQuadQuality> {
   if (mesh.isDisposed) return disposedMeshError();
-  const wasm = mesh.wasm;
+  const hasFaces = faceIds !== undefined;
+  const list = hasFaces ? toArray(faceIds) : [];
+  const w = new BinWriter(16 + list.length * 4);
+  w.u64(mesh.rawHandle);
+  w.u8(hasFaces ? 1 : 0);
+  w.u32(list.length >>> 0);
+  if (list.length > 0) w.i32Array(list);
 
-  let facesPtr = 0;
-  let faceCount = 0;
-  const hasFaces = faceIds === undefined ? 0 : 1;
-  if (faceIds !== undefined) {
-    const list = toArray(faceIds);
-    faceCount = list.length;
-    if (faceCount > 0) {
-      facesPtr = align8(wasm.mk_scratch_ensure(faceCount * 4 + 8));
-      const view = new Int32Array(wasm.memory.buffer, facesPtr, faceCount);
-      for (let i = 0; i < faceCount; i++) view[i] = (list[i] ?? 0) | 0;
-    }
-  }
-
-  const status = wasm.mk_quad_quality_of(mesh.rawHandle, facesPtr, faceCount, hasFaces);
-  if (status < 0) return err(readKernelError(wasm));
-  const text = textDecoder.decode(readLastBlobBytes(wasm));
-  return ok(JSON.parse(text, reviveNumber) as RustQuadQuality);
+  const res = invokeModelingRpcRaw('rpc.quad.quality_of', w.finish(), mesh.wasm);
+  if (!res.ok) return res;
+  return ok(JSON.parse(textDecoder.decode(res.value), reviveNumber) as RustQuadQuality);
 }
 
 // ---- 5. Certified Feature Deviation -----------------------------------------
@@ -757,7 +734,8 @@ function writeConstraintItems(
   return off;
 }
 
-function decodeFeatureDeviationBlob(raw: Uint8Array): RustFeatureDeviation {
+function decodeFeatureDeviationBlob(rawIn: Uint8Array): RustFeatureDeviation {
+  const raw = ensureAligned8(rawIn);
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const jsonLen = dv.getUint32(0, true);
   // Do NOT use reviveNumber here so constraint IDs like "NaN" or "Infinity" stay strings.
@@ -784,7 +762,6 @@ export function rustQuadFeatureDeviation(
   options: RustFeatureDeviationOptions = {},
 ): KernelResult<RustFeatureDeviation> {
   if (mesh.isDisposed) return disposedMeshError();
-  const wasm = mesh.wasm;
 
   const hasFaces = options.faceIds !== undefined;
   const faces = hasFaces ? toArray(options.faceIds as ArrayLike<number> | Iterable<number>) : [];
@@ -802,10 +779,13 @@ export function rustQuadFeatureDeviation(
   off = writeI32Array(dv, off, faces);
   writeConstraintItems(packet, dv, off, encoded.items);
 
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_quad_feature_deviation(mesh.rawHandle, ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  return ok(decodeFeatureDeviationBlob(readLastBlobBytes(wasm)));
+  const res = invokeModelingRpcRaw(
+    'rpc.quad.feature_deviation',
+    prependU64(mesh.rawHandle, packet),
+    mesh.wasm,
+  );
+  if (!res.ok) return res;
+  return ok(decodeFeatureDeviationBlob(res.value));
 }
 
 /** Certified feature deviation of pre-expanded segment groups against a live Rust EditMesh. */
@@ -815,7 +795,6 @@ export function rustQuadFeatureDeviationGroups(
   options: RustFeatureDeviationOptions = {},
 ): KernelResult<RustFeatureDeviation> {
   if (mesh.isDisposed) return disposedMeshError();
-  const wasm = mesh.wasm;
 
   const hasFaces = options.faceIds !== undefined;
   const faces = hasFaces ? toArray(options.faceIds as ArrayLike<number> | Iterable<number>) : [];
@@ -864,10 +843,13 @@ export function rustQuadFeatureDeviationGroups(
     }
   }
 
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_quad_feature_deviation(mesh.rawHandle, ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  return ok(decodeFeatureDeviationBlob(readLastBlobBytes(wasm)));
+  const res = invokeModelingRpcRaw(
+    'rpc.quad.feature_deviation',
+    prependU64(mesh.rawHandle, packet),
+    mesh.wasm,
+  );
+  if (!res.ok) return res;
+  return ok(decodeFeatureDeviationBlob(res.value));
 }
 
 // ---- 6. Quad Remesh ---------------------------------------------------------
@@ -946,12 +928,11 @@ export function rustQuadRemesh(
   off = writeI32Array(dv, off, faceList);
   writeConstraintItems(packet, dv, off, encoded.items);
 
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_quad_remesh(mesh.rawHandle, ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobError(wasm) });
+  const res = invokeModelingRpc('rpc.quad.remesh', prependU64(mesh.rawHandle, packet), wasm);
+  if (!res.ok) return res;
+  if (res.value.status === 1) return ok({ ok: false, error: parseErrorJson(res.value.bytes) });
 
-  const raw = readLastBlobBytes(wasm);
+  const raw = ensureAligned8(res.value.bytes);
   const outDv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const jsonLen = outDv.getUint32(0, true);
   // Do NOT use reviveNumber here so constraint IDs like "NaN" or "Infinity" stay strings.
@@ -1100,18 +1081,14 @@ export function rustLineField(
   triangles: Int32Array | ArrayLike<number>,
   options: RustLineFieldOptions = {},
 ): KernelResult<RustLineFieldResult> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-
   const validationError = validateLineFieldTriData(Math.floor(triangles.length / 3), options);
   if (validationError !== null) return err(validationError);
 
   const packet = encodeLineFieldPacket(positions, triangles, options);
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_line_field(ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
+  const res = invokeModelingRpcRaw('rpc.quad.line_field', packet);
+  if (!res.ok) return res;
 
-  const raw = readLastBlobBytes(wasm);
+  const raw = ensureAligned8(res.value);
   const outDv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const jsonLen = outDv.getUint32(0, true);
   const meta = JSON.parse(

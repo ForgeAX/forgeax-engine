@@ -1,3 +1,4 @@
+import { deviceOptionsForAdapter } from '@forgeax/engine-render/internal';
 // Unified RenderKernel runtime renderer entry point (`createKernelRenderer`).
 // Selects WebGPU (with automatic WebGL2 WASM fallback) via Runtime's backend policy,
 // wires browser/canvas swapchain presentation + AssetRegistry with default decoders,
@@ -13,10 +14,7 @@ import {
   type OutputColorSpaceReport,
   type RendererOptions,
 } from '@forgeax/engine-render';
-import {
-  EngineEnvironmentError,
-  EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES,
-} from '@forgeax/engine-render/internal/backend-contract';
+import { EngineEnvironmentError } from '@forgeax/engine-render/internal/backend-contract';
 import {
   createKernelRenderHost,
   createKernelRenderHostFromDevice,
@@ -322,6 +320,10 @@ function resolveSurfaceUsage(ctx: RhiCanvasContext, isWebGl2: boolean): number {
   );
 }
 
+function recordConfiguredSwapChainFormat(format: TextureFormat): void {
+  (globalThis as { __forgeaxSwapChainFormat?: TextureFormat }).__forgeaxSwapChainFormat = format;
+}
+
 function negotiateSurfaceColorSpace(
   ctx: RhiCanvasContext,
   baseDescriptor: {
@@ -339,13 +341,18 @@ function negotiateSurfaceColorSpace(
       ? observeDisplayP3SurfaceConfig(ctx.getConfiguration?.())
       : makeOutputColorSpaceFallback('configure-rejected', wide.error.code);
     if (report.effective === 'display-p3') {
+      recordConfiguredSwapChainFormat(baseDescriptor.format);
       return ok(report);
     }
     const fallbackCfg = ctx.configure(baseDescriptor);
-    return fallbackCfg.ok ? ok(report) : err(fallbackCfg.error);
+    if (!fallbackCfg.ok) return err(fallbackCfg.error);
+    recordConfiguredSwapChainFormat(baseDescriptor.format);
+    return ok(report);
   }
   const srgbCfg = ctx.configure(baseDescriptor);
-  return srgbCfg.ok ? ok(appliedOutputColorSpace('srgb')) : err(srgbCfg.error);
+  if (!srgbCfg.ok) return err(srgbCfg.error);
+  recordConfiguredSwapChainFormat(baseDescriptor.format);
+  return ok(appliedOutputColorSpace('srgb'));
 }
 
 function headlessCanvasResult(
@@ -627,32 +634,24 @@ async function acquireBackendDevice(
       ),
     );
   }
-  const requiredFeatures: GPUFeatureName[] = [];
-  for (const feature of [
-    'texture-compression-bc',
-    'texture-compression-etc2',
-    'texture-compression-astc',
-  ] as const) {
-    if (adapterRes.value.features?.has(feature) === true) requiredFeatures.push(feature);
-  }
-  if (wantsTimestampQuery && adapterRes.value.features?.has('timestamp-query') === true) {
-    requiredFeatures.push('timestamp-query');
-  }
-  const requestedLightingLimit =
-    (adapterRes.value.limits?.maxSampledTexturesPerShaderStage ?? 0) >=
-    EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES;
-  const deviceRes =
-    requiredFeatures.length > 0 || requestedLightingLimit
-      ? await adapterRes.value.requestDevice({
+  const admitted = deviceOptionsForAdapter(adapterRes.value);
+  const adapterFeatures = adapterRes.value.features;
+  const requiredFeatures = (admitted?.requiredFeatures ?? []).filter((feature) => {
+    if (feature === 'timestamp-query' && !wantsTimestampQuery) return false;
+    return adapterFeatures?.has(feature) === true;
+  });
+  const reqOpts =
+    requiredFeatures.length > 0 || admitted?.requiredLimits !== undefined
+      ? {
           ...(requiredFeatures.length > 0 ? { requiredFeatures } : {}),
-          ...(requestedLightingLimit
-            ? {
-                requiredLimits: {
-                  maxSampledTexturesPerShaderStage: EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES,
-                },
-              }
-            : {}),
-        })
+          ...(admitted?.requiredLimits === undefined
+            ? {}
+            : { requiredLimits: admitted.requiredLimits }),
+        }
+      : undefined;
+  const deviceRes =
+    reqOpts !== undefined
+      ? await adapterRes.value.requestDevice(reqOpts)
       : await adapterRes.value.requestDevice();
   if (!deviceRes.ok) {
     return err(

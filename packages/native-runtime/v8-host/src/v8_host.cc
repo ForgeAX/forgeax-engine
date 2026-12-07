@@ -2223,12 +2223,8 @@ bool V8Host::Initialize(std::string* out_error) {
   isolate_->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
   isolate_->SetPromiseRejectCallback(&V8Host::OnPromiseReject);
   if (!config_.is_worker) {
-    if (const char* env_ms = std::getenv("FORGEAX_TRACE_PUMP_MS")) {
-      char* endp = nullptr;
-      const double parsed = std::strtod(env_ms, &endp);
-      if (endp != env_ms && parsed > 0.0 && std::isfinite(parsed)) {
-        SetPumpTraceThresholdMs(parsed);
-      }
+    if (config_.pump_trace_threshold_ms > 0.0 && std::isfinite(config_.pump_trace_threshold_ms)) {
+      SetPumpTraceThresholdMs(config_.pump_trace_threshold_ms);
     }
   }
 

@@ -4,6 +4,7 @@ export function renderGraphCompileCount(): number {
   return 0;
 }
 
+export { deviceOptionsForAdapter } from './assembly/device-feature-admission';
 export {
   createDynamicGeometrySourceHost,
   type DynamicGeometryResidencyPort,
@@ -30,6 +31,7 @@ export {
 } from './features/prepared-gpu-work';
 export { sourceMaterialProgramDemand } from './material-program-selection';
 export { resolveMeshMaterialBindings } from './mesh-material-bindings';
+export { prepareAssetPatch } from './publication/asset-patch';
 export { encodeClosedLevelRows, sameClosedLevelRows } from './publication/closed-level-rows';
 export type {
   MeshPipelinePreparation,
@@ -50,6 +52,13 @@ export {
 } from './publication/packed-rows-mesh';
 export { captureLevelMaterialPrograms, installPublicationPrograms } from './publication/programs';
 export {
+  applyReceivedActiveCamera,
+  applyReceivedAssetPatch,
+  receivedAssetRank,
+  remapReceivedAsset,
+  samplesReceivedTarget,
+} from './publication/received-assets';
+export {
   adoptWorkerPublicationMaterials,
   ownReceivedPublicationMaterials,
 } from './publication/received-materials';
@@ -66,6 +75,7 @@ export {
   publicationAssetPayloadTransfers,
   renderPublicationTiming,
 } from './publication/record';
+export { RENDER_WORLD_COMPONENTS } from './publication/render-world-components';
 export {
   type GpuPassTimingIntervalSummary,
   summarizeGpuPassTimingIntervals,

@@ -1,0 +1,133 @@
+import type { PlatformEvent } from '@forgeax/engine-platform';
+import { expect, test, vi } from 'vitest';
+import { createNativePlatform } from '../platform.js';
+import {
+  createNativeFramePump,
+  createNativeWindowRouter,
+  type NativeWindowFacts,
+  nativeWindowDisplay,
+} from '../player-window.js';
+import type { NativeHostSpi } from '../spi.js';
+
+function setup(overrides: { setFullscreen?: (value: boolean) => boolean } = {}) {
+  let facts: NativeWindowFacts = { width: 800, height: 600, scaleFactor: 2, visible: true };
+  const platform = createNativePlatform({
+    spi: { nowMs: () => 0 } as NativeHostSpi,
+    initialDisplay: nativeWindowDisplay(facts),
+  });
+  const seen: PlatformEvent[] = [];
+  platform.subscribe((event) => seen.push(event)).unwrap();
+  const input = vi.fn();
+  const close = vi.fn();
+  const router = createNativeWindowRouter({
+    platform,
+    facts: () => facts,
+    input,
+    close,
+    ...overrides,
+  });
+  return { platform, seen, input, close, router, set: (next: NativeWindowFacts) => (facts = next) };
+}
+
+test('publishes display changes in logical units and keeps the viewport while minimized', () => {
+  const { platform, seen, router, set } = setup();
+  set({ width: 1000, height: 500, scaleFactor: 2, visible: true });
+  expect(router.route([{ kind: 'redraw' }])).toEqual({ closed: false, redraw: true });
+  expect(seen).toEqual([
+    {
+      kind: 'display',
+      display: {
+        width: 500,
+        height: 250,
+        drawingWidth: 1000,
+        drawingHeight: 500,
+        pixelRatio: 2,
+        safeArea: { x: 0, y: 0, width: 500, height: 250 },
+      },
+    },
+  ]);
+  set({ width: 0, height: 0, scaleFactor: 2, visible: true });
+  router.route([]);
+  expect(seen.at(-1)).toEqual({ kind: 'visibility', visible: false });
+  expect(platform.visible()).toBe(false);
+  expect(platform.display().unwrap().drawingWidth).toBe(1000);
+  set({ width: 1000, height: 500, scaleFactor: 2, visible: true });
+  router.route([]);
+  expect(seen.at(-1)).toEqual({ kind: 'visibility', visible: true });
+  expect(seen.filter((event) => event.kind === 'display')).toHaveLength(1);
+});
+
+test('stops at a close request and forwards surface loss and input', () => {
+  const { seen, input, close, router } = setup();
+  const move = { kind: 'pointer-move', x: 4, y: 6 } as const;
+  router.route([move, { kind: 'surface-lost' }]);
+  expect(input).toHaveBeenCalledWith(move, 2);
+  expect(seen.map((event) => event.kind)).toEqual(['surface-lost']);
+  expect(router.route([{ kind: 'close-requested' }, move])).toEqual({
+    closed: true,
+    redraw: false,
+  });
+  expect(close).toHaveBeenCalledTimes(1);
+  expect(input).toHaveBeenCalledTimes(1);
+});
+
+test('toggles fullscreen on F11 and Alt+Enter without passing the shortcut to the game', () => {
+  const setFullscreen = vi.fn((value: boolean) => value);
+  const { input, router } = setup({ setFullscreen });
+  router.route([
+    { kind: 'key-down', code: 'F11', repeat: false },
+    { kind: 'key-down', code: 'F11', repeat: true },
+    { kind: 'key-down', code: 'Enter', altKey: true, repeat: false },
+    { kind: 'key-down', code: 'Enter', repeat: false },
+  ]);
+  expect(setFullscreen.mock.calls).toEqual([[true], [false]]);
+  expect(input).toHaveBeenCalledTimes(1);
+  const plain = setup();
+  plain.router.route([{ kind: 'key-down', code: 'F11', repeat: false }]);
+  expect(plain.input).toHaveBeenCalledTimes(1);
+});
+
+test('runs a pending frame on redraw, retries a missed redraw and stops cleanly', () => {
+  vi.useFakeTimers();
+  try {
+    let now = 0;
+    let events: { kind: 'redraw' }[] = [];
+    const requestRedraw = vi.fn();
+    const pump = createNativeFramePump({
+      poll: () => events.splice(0),
+      requestRedraw,
+      now: () => now,
+      fail: (error) => {
+        throw error;
+      },
+    });
+    const { router } = setup();
+    const stop = pump.start(router);
+    const frame = vi.fn();
+    pump.requestHostFrame(frame);
+    expect(requestRedraw).toHaveBeenCalledTimes(1);
+    expect(() => pump.requestHostFrame(frame)).toThrow('already pending');
+    now = 10;
+    vi.advanceTimersByTime(4);
+    expect(frame).not.toHaveBeenCalled();
+    expect(requestRedraw).toHaveBeenCalledTimes(1);
+    now = 40;
+    vi.advanceTimersByTime(4);
+    expect(requestRedraw).toHaveBeenCalledTimes(2);
+    events = [{ kind: 'redraw' }];
+    vi.advanceTimersByTime(4);
+    expect(frame).toHaveBeenCalledTimes(1);
+    const cancelled = vi.fn();
+    pump.requestHostFrame(cancelled)();
+    events = [{ kind: 'redraw' }];
+    vi.advanceTimersByTime(4);
+    expect(cancelled).not.toHaveBeenCalled();
+    pump.requestHostFrame(cancelled);
+    stop();
+    events = [{ kind: 'redraw' }];
+    vi.advanceTimersByTime(40);
+    expect(cancelled).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});

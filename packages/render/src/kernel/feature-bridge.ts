@@ -25,7 +25,11 @@ import type {
   RenderFeatureResourceDeclaration,
   RenderFeatureWork,
 } from '../features/plan';
-import type { RenderFeature, RenderFeaturePlacement } from '../features/types';
+import type {
+  RenderFeature,
+  RenderFeatureDiagnostics,
+  RenderFeaturePlacement,
+} from '../features/types';
 import {
   type AdaptedTextureReadbackTicket,
   type CompiledFullscreenProgramState,
@@ -43,6 +47,8 @@ import {
   isKernelAdaptableRenderFeature,
   isKernelAdaptableRenderFeaturePlan,
   KERNEL_ADAPTABLE_FEATURE_KEY,
+  resolveShaderFromRegistry,
+  type WorldShaderRegistryLike,
 } from './feature-bridge-predicates';
 import {
   FeatureBridgeResourceRegistry,
@@ -55,6 +61,8 @@ export interface AdaptedRenderFeatureRuntime {
   readonly kernelFeature: KernelRenderFeature<KernelStandardPipelineFrame>;
   prepareForFrame(world: World, frameNumber: number, width: number, height: number): boolean;
   notifySubmitted(): void;
+  isFailed(): boolean;
+  getDiagnostics(order: number): RenderFeatureDiagnostics;
   getBufferId?(name: string): BufferId | undefined;
   getTextureId?(name: string): TextureId | undefined;
   getMaterialTextureId?(name: string): TextureId | undefined;
@@ -282,29 +290,6 @@ function buildLivePlanMaps(
   };
 }
 
-interface WorldShaderRegistryLike {
-  programTemplate?(identifier: string): { readonly axes?: readonly string[] } | undefined;
-  resolveProgramTemplate?(
-    identifier: string,
-    selection: Readonly<Record<string, boolean>>,
-  ):
-    | {
-        readonly ok: true;
-        readonly value: {
-          readonly source?: string;
-          readonly manifestEntry?: { readonly wgsl?: string };
-          readonly program?: { readonly source?: string };
-        };
-      }
-    | { readonly ok: false };
-  entries?(): IterableIterator<{
-    readonly identifier?: string;
-    readonly name?: string;
-    readonly wgsl?: string;
-    readonly source?: string;
-  }>;
-}
-
 function readWorldFeatureFog(world: World): LiveFeatureFogState | undefined {
   let out: LiveFeatureFogState | undefined;
   const q = world.query({ read: [Fog] });
@@ -325,37 +310,46 @@ function readWorldFeatureFog(world: World): LiveFeatureFogState | undefined {
 function resolveShaderFromWorldAssets(world: World, identifier: string): string | undefined {
   const reg = (world.assets as { readonly shaderRegistry?: WorldShaderRegistryLike } | undefined)
     ?.shaderRegistry;
-  if (reg === undefined) return undefined;
-  const tpl = reg.programTemplate?.(identifier);
-  const selection: Record<string, boolean> =
-    tpl?.axes !== undefined
-      ? Object.fromEntries(tpl.axes.map((axis) => [axis, axis === 'STORAGE_BUFFER_AVAILABLE']))
-      : { ATMOSPHERE_AVAILABLE: false, STORAGE_BUFFER_AVAILABLE: true };
-  const resolved = reg.resolveProgramTemplate?.(identifier, selection);
-  if (resolved?.ok) {
-    const wgsl =
-      resolved.value.manifestEntry?.wgsl ?? resolved.value.program?.source ?? resolved.value.source;
-    if (typeof wgsl === 'string' && wgsl.length > 0) return wgsl;
-  }
-  if (typeof reg.entries === 'function') {
-    let bestWgsl: string | undefined;
-    let bestBindingCount = Number.POSITIVE_INFINITY;
-    for (const entry of reg.entries()) {
-      if (entry.identifier !== identifier && entry.name !== identifier) continue;
-      const wgsl =
-        typeof entry.source === 'string' && entry.source.length > 0
-          ? entry.source
-          : typeof entry.wgsl === 'string' && entry.wgsl.length > 0
-            ? entry.wgsl
-            : undefined;
-      if (wgsl === undefined) continue;
-      const count = (wgsl.match(/@group\s*\(\s*0\s*\)\s*@binding\s*\(/g) ?? []).length;
-      if (count < bestBindingCount) {
-        bestBindingCount = count;
-        bestWgsl = wgsl;
+  return resolveShaderFromRegistry(reg, identifier);
+}
+
+function validateFeatureWorkPlan(
+  works: readonly RenderFeatureWork[],
+  resolveShaderSource: (identifier: string) => string | undefined,
+):
+  | {
+      readonly code: string;
+      readonly shader?: string;
+      readonly program?: string;
+      readonly message: string;
+    }
+  | undefined {
+  const declaredGraphics = new Set<string>();
+  for (const w of works) {
+    for (const r of w.resources) {
+      if (r.kind !== 'graphics-program') continue;
+      declaredGraphics.add(r.name);
+      const inline = r.program.shader.includes('@vertex') || r.program.shader.includes('@fragment');
+      if (!inline && resolveShaderSource(r.program.shader) === undefined) {
+        return {
+          code: 'material-shader-not-found',
+          shader: r.program.shader,
+          message: `material shader not found: ${r.program.shader}`,
+        };
       }
     }
-    if (bestWgsl !== undefined) return bestWgsl;
+    for (const p of w.passes) {
+      if (p.kind !== 'raster') continue;
+      for (const d of p.draws) {
+        if (d.enabled !== false && !declaredGraphics.has(d.program)) {
+          return {
+            code: 'render-feature-stage-failed',
+            program: d.program,
+            message: `undeclared graphics program: ${d.program}`,
+          };
+        }
+      }
+    }
   }
   return undefined;
 }
@@ -387,6 +381,8 @@ function adaptRenderFeatureToKernelImpl<FrameData>(
   let lastSourceFeedback: unknown;
   let lastFullscreenSignature = '';
   let lastGeneralSignature = '';
+  let featureFailed = false;
+  let latestError: unknown;
   let lastPlanReadbacks: readonly { readonly resource: string; readonly tag: unknown }[] = [];
   const outputFormat: GPUTextureFormat = options?.outputFormat ?? 'bgra8unorm';
   const compiledPrograms = new Map<string, CompiledFullscreenProgramState>();
@@ -477,9 +473,26 @@ function adaptRenderFeatureToKernelImpl<FrameData>(
     const targetFormat = resolveStageColorFormat(nextStage, hdrFormat);
     const stageChanged = nextStage !== activeStage;
 
-    const fsChanged = syncFullscreen(fsDecls, nextStage, targetFormat, worldParams);
     const resolveShaderSource = (identifier: string): string | undefined =>
       options?.resolveShaderSource?.(identifier) ?? resolveShaderFromWorldAssets(world, identifier);
+    const planError = validateFeatureWorkPlan(works, resolveShaderSource);
+    if (planError !== undefined) {
+      const wasFailed = featureFailed;
+      featureFailed = true;
+      latestError = planError;
+      orderedPrograms = [];
+      liveGeneral.works = [];
+      options?.onError?.({
+        code: 'device-operation-failed',
+        message: planError.message,
+        detail: { cause: planError },
+      });
+      return !wasFailed;
+    }
+    const recovered = featureFailed;
+    featureFailed = false;
+    latestError = undefined;
+    const fsChanged = syncFullscreen(fsDecls, nextStage, targetFormat, worldParams);
     const resChanged = registry.sync(works, {
       featureIdentity: feature.identity,
       defaultColorFormat: targetFormat,
@@ -523,7 +536,7 @@ function adaptRenderFeatureToKernelImpl<FrameData>(
     lastPlanReadbacks = plan.readbacks ?? [];
     lastSourceFeedback = plan.sourceFeedback;
 
-    return stageChanged || fsChanged || resChanged || generalChanged;
+    return recovered || stageChanged || fsChanged || resChanged || generalChanged;
   };
 
   const resolveBufferReadbacks = async (reader: FeatureBridgeBufferReader): Promise<void> => {
@@ -644,6 +657,17 @@ function adaptRenderFeatureToKernelImpl<FrameData>(
       if (!planRes.ok) return false;
       const worldParams = readWorldPostProcessParams(world, feature.identity);
       return syncPlan(planRes.value, worldParams, world);
+    },
+    isFailed(): boolean {
+      return featureFailed;
+    },
+    getDiagnostics(order: number): RenderFeatureDiagnostics {
+      return {
+        identity: feature.identity,
+        order,
+        status: featureFailed ? 'failed' : 'active',
+        latestError: latestError as RenderFeatureDiagnostics['latestError'],
+      };
     },
     notifySubmitted(): void {
       if (lastData !== undefined) {

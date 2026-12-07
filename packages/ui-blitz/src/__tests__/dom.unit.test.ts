@@ -781,3 +781,111 @@ it('supports ShadowRoot.getElementById, DocumentFragment.getElementById, documen
   const ta = required(ui.document.getElementById('ta')) as HTMLTextAreaElement;
   expect(ta.rows).toBe(5);
 });
+
+it('supports standard HTML IDL event handler properties including onsubmit, oninput, keyboard, focus, pointer, mouse, and wheel', async () => {
+  const ui = await create(
+    '<form id="f"><input id="nick" value="Runner01" /><button id="go" type="submit">Continue</button></form>',
+  );
+  const form = required(ui.document.getElementById('f')) as HTMLFormElement;
+  const input = required(ui.document.getElementById('nick')) as HTMLInputElement;
+  const button = required(ui.document.getElementById('go')) as HTMLButtonElement;
+
+  const log: string[] = [];
+  expect(form.onsubmit).toBeNull();
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    log.push(`submit:${input.value}`);
+  };
+  input.oninput = () => {
+    log.push(`input:${input.value}`);
+  };
+  input.onkeydown = (e) => {
+    log.push(`keydown:${(e as KeyboardEvent).code}`);
+  };
+  input.onkeyup = (e) => {
+    log.push(`keyup:${(e as KeyboardEvent).code}`);
+  };
+  input.onkeypress = (e) => {
+    log.push(`keypress:${(e as KeyboardEvent).code}`);
+  };
+  input.onfocus = () => {
+    log.push('focus');
+  };
+  input.onblur = () => {
+    log.push('blur');
+  };
+  button.onpointerdown = () => {
+    log.push('pointerdown');
+  };
+  button.onpointermove = () => {
+    log.push('pointermove');
+  };
+  button.onpointerup = () => {
+    log.push('pointerup');
+  };
+  button.onpointercancel = () => {
+    log.push('pointercancel');
+  };
+  button.onmousedown = () => {
+    log.push('mousedown');
+  };
+  button.onmouseup = () => {
+    log.push('mouseup');
+  };
+  button.onmousemove = () => {
+    log.push('mousemove');
+  };
+  button.onwheel = () => {
+    log.push('wheel');
+    return false;
+  };
+
+  // Click submit button -> triggers form.onsubmit
+  button.click();
+  // Text input via Blitz input -> triggers input.oninput
+  input.focus();
+  ui.input.text('UbpaTest');
+  input.blur();
+  // Direct event dispatches for keyboard, pointer, mouse, and wheel
+  input.dispatchEvent(Object.assign(new Event('keydown'), { code: 'Enter' }));
+  input.dispatchEvent(Object.assign(new Event('keypress'), { code: 'Enter' }));
+  input.dispatchEvent(Object.assign(new Event('keyup'), { code: 'Enter' }));
+  button.dispatchEvent(new Event('pointerdown'));
+  button.dispatchEvent(new Event('pointermove'));
+  button.dispatchEvent(new Event('pointerup'));
+  button.dispatchEvent(new Event('pointercancel'));
+  button.dispatchEvent(new Event('mousedown'));
+  button.dispatchEvent(new Event('mousemove'));
+  button.dispatchEvent(new Event('mouseup'));
+  const wheelEvent = new Event('wheel', { cancelable: true });
+  button.dispatchEvent(wheelEvent);
+  expect(wheelEvent.defaultPrevented).toBe(true);
+
+  expect(log).toEqual([
+    'submit:Runner01',
+    'focus',
+    'input:UbpaTest',
+    'blur',
+    'keydown:Enter',
+    'keypress:Enter',
+    'keyup:Enter',
+    'pointerdown',
+    'pointermove',
+    'pointerup',
+    'pointercancel',
+    'mousedown',
+    'mousemove',
+    'mouseup',
+    'wheel',
+  ]);
+
+  // Replacement and null removal work cleanly
+  form.onsubmit = () => {
+    log.push('submit:replaced');
+  };
+  button.click();
+  form.onsubmit = null;
+  expect(form.onsubmit).toBeNull();
+  button.click();
+  expect(log.slice(-2)).toEqual(['wheel', 'submit:replaced']);
+});

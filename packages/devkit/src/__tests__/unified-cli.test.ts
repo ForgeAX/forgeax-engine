@@ -416,7 +416,6 @@ describe('unified CLI', () => {
       'profile',
       'project',
       'rhi',
-      'sdk',
     ]);
     expect(nodes.every((node) => !('children' in node))).toBe(true);
 

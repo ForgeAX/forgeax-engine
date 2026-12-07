@@ -812,11 +812,22 @@ export async function runtimeWitness(
       const shadowHosts = [...(uiRoot?.querySelectorAll('*') ?? [])].filter(
         (element) => element.shadowRoot?.childElementCount !== 0,
       );
-      let adapter: Readonly<Record<string, unknown>> | null = null;
+      const adapterCacheHolder = globalThis as typeof globalThis & {
+        __forgeaxCachedGpuAdapter?: Readonly<Record<string, unknown>>;
+      };
+      let adapter: Readonly<Record<string, unknown>> | null = probeAdapter
+        ? (adapterCacheHolder.__forgeaxCachedGpuAdapter ?? null)
+        : null;
       let adapterError: string | null = null;
-      if (probeAdapter) {
+      if (probeAdapter && adapter === null) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-          const gpuAdapter = await navigator.gpu?.requestAdapter();
+          const gpuAdapter = await Promise.race([
+            navigator.gpu?.requestAdapter(),
+            new Promise<typeof undefined>((resolveTimeout) => {
+              timer = setTimeout(() => resolveTimeout(undefined), 5_000);
+            }),
+          ]);
           if (gpuAdapter === null || gpuAdapter === undefined) {
             adapterError = 'navigator.gpu.requestAdapter() returned null';
           } else {
@@ -827,9 +838,12 @@ export async function runtimeWitness(
               device: info.device,
               description: info.description,
             };
+            adapterCacheHolder.__forgeaxCachedGpuAdapter = adapter;
           }
         } catch (cause) {
           adapterError = String(cause);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
         }
       }
       const frameId = progress?.submitted?.frameId;

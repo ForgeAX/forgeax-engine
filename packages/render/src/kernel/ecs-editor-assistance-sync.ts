@@ -18,7 +18,10 @@ import {
   type SubmittedEditorAssistanceFrame,
 } from '../features/editor-assistance/picking';
 import { projectEditorAssistance } from '../features/editor-assistance/projection';
-import { extractEditorAssistance } from '../features/editor-assistance/source';
+import {
+  type EditorAssistanceSourceFrame,
+  extractEditorAssistance,
+} from '../features/editor-assistance/source';
 import { readEditorAssistance } from '../features/editor-assistance/state';
 import type { RenderFeaturePlanView } from '../features/plan';
 
@@ -107,6 +110,18 @@ export class EcsEditorAssistanceSync {
   private enabled = false;
   private lastSubmitted: SubmittedEditorAssistanceFrame | undefined;
   private lastActive = false;
+  private publishedSource: EditorAssistanceSourceFrame | undefined;
+  private publishedAssetResolver:
+    | ((handle: number, revision?: number) => MeshAsset | undefined)
+    | undefined;
+
+  setPublishedSource(
+    source: EditorAssistanceSourceFrame | undefined,
+    resolveAsset?: (handle: number, revision?: number) => MeshAsset | undefined,
+  ): void {
+    this.publishedSource = source;
+    this.publishedAssetResolver = resolveAsset;
+  }
 
   sync(
     world: World,
@@ -116,20 +131,24 @@ export class EcsEditorAssistanceSync {
       readonly height: number;
       readonly camera: KernelStandardCameraInput;
       readonly frameId: number;
+      readonly deviceGeneration?: number | undefined;
       readonly viewIdentity?: string | undefined;
     },
   ): void {
     const state = readEditorAssistance(world);
-    if (state === undefined || !state.options.enabled) {
+    const localEnabled = state?.options.enabled === true;
+    if (!localEnabled && this.publishedSource === undefined) {
       this.disableOverlay(host);
       this.lastSubmitted = undefined;
       return;
     }
 
-    const source = extractEditorAssistance({
-      world,
-      views: [{ identity: input.viewIdentity ?? 'main', render: true }],
-    } as never);
+    const source = localEnabled
+      ? extractEditorAssistance({
+          world,
+          views: [{ identity: input.viewIdentity ?? 'main', render: true }],
+        } as never)
+      : this.publishedSource;
     if (source === undefined) {
       this.disableOverlay(host);
       this.lastSubmitted = undefined;
@@ -147,9 +166,13 @@ export class EcsEditorAssistanceSync {
       },
     } as unknown as RenderFeaturePlanView;
 
+    const usePublished = !localEnabled && this.publishedSource !== undefined;
+    const publishedResolver = this.publishedAssetResolver;
     const geometry = projectEditorAssistance(source, planView, {
-      resolveAsset: ((handle: number) => {
-        const mesh = readMeshAsset(registry, Number(handle));
+      resolveAsset: ((handle: number, revision?: number) => {
+        const mesh =
+          (usePublished ? publishedResolver?.(Number(handle), revision) : undefined) ??
+          readMeshAsset(registry, Number(handle));
         return mesh === undefined ? { ok: false } : { ok: true, value: mesh };
       }) as never,
     });
@@ -184,7 +207,7 @@ export class EcsEditorAssistanceSync {
     this.lastActive = hasGeometry;
     this.lastSubmitted = freezeSubmittedEditorAssistanceFrame({
       frameId: input.frameId,
-      deviceGeneration: 1,
+      deviceGeneration: input.deviceGeneration ?? 1,
       sourceIdentity: source.sourceIdentity,
       sourceMutationEpoch: source.sourceMutationEpoch,
       revision: source.revision,
@@ -222,5 +245,7 @@ export class EcsEditorAssistanceSync {
     this.enabled = false;
     this.lastActive = false;
     this.lastSubmitted = undefined;
+    this.publishedSource = undefined;
+    this.publishedAssetResolver = undefined;
   }
 }

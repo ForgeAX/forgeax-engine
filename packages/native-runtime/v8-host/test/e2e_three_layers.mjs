@@ -10,13 +10,15 @@ import {
   UiMutationBatchEncoder,
 } from '../../dist/batch.mjs';
 import {
-  createNativeIndexedDB,
   createNativePlatform,
   createV8HostSpi,
-  installNativeGlobals,
   NativeBridge,
-  NativeLocalStorage,
 } from '../../../platform-native/dist/index.mjs';
+import {
+  createNativeIndexedDB,
+  installNativeGlobals,
+  NativeLocalStorage,
+} from '../../../platform-native/dist/web-compat.mjs';
 
 const t0 = performance.now();
 const native = globalThis.__forgeaxNative;

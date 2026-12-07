@@ -9,74 +9,35 @@ import {
   assertChannelAdvance,
   assertRcAboveStable,
   assertReleaseSource,
-  assertSuccessfulCandidateRun,
   developmentVersion,
-  publicationController,
+  engineReleaseNotes,
+  parseReleaseTag,
   releasePolicy,
+  releaseTag,
+  releaseTagCandidates,
   stableVersionOf,
 } from '../release-policy.mjs';
 
-test('publication repair controllers must be exact Main ancestors and never replace the Candidate', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'forgeax-publication-controller-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const git = (...args) =>
-    execFileSync(
-      'git',
-      [
-        '-c',
-        'user.name=Fixture',
-        '-c',
-        'user.email=fixture@example.com',
-        '-c',
-        'commit.gpgsign=false',
-        ...args,
-      ],
-      { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
-    ).trim();
-  git('init', '--initial-branch=main');
-  git('commit', '--allow-empty', '-m', 'Candidate controller');
-  const candidate = git('rev-parse', 'HEAD');
-  git('commit', '--allow-empty', '-m', 'Reviewed publication repair');
-  const reviewed = git('rev-parse', 'HEAD');
-  git('update-ref', 'refs/remotes/origin/main', reviewed);
-  git('checkout', '--detach', candidate);
-  git('commit', '--allow-empty', '-m', 'Unmerged controller');
-  const unmerged = git('rev-parse', 'HEAD');
-  assert.equal(publicationController(candidate, '', join(root, 'absent')), candidate);
-  assert.equal(publicationController(candidate, reviewed, root), reviewed);
-  assert.equal(publicationController(candidate, candidate, root), candidate);
-  assert.throws(() => publicationController(candidate, unmerged, root), /not-on-main/);
-  assert.throws(() => publicationController(candidate, 'f'.repeat(40), root), /not-on-main/);
-  for (const invalid of ['main', reviewed.slice(0, 12), '--all', `${reviewed}; false`])
-    assert.throws(() => publicationController(candidate, invalid, root), /sha-invalid/);
-  assert.throws(() => publicationController('invalid', reviewed, root), /sha-invalid/);
-});
+test('release tags use v<version> for writes and retain read-only compatibility for historical sdk-v tags', () => {
+  assert.equal(releaseTag('0.7.0'), 'v0.7.0');
+  assert.equal(releaseTag('0.8.0-dev.5.abcdef123456'), 'v0.8.0-dev.5.abcdef123456');
+  assert.equal(releaseTag('0.7.0-rc.4'), 'v0.7.0-rc.4');
+  assert.throws(() => releaseTag('invalid'), /release-version-invalid/);
 
-test('retained failed or active Candidate artifacts never authorize Promotion', () => {
-  const run = {
-    id: 123,
-    path: '.github/workflows/sdk-release-candidate.yml',
-    status: 'completed',
-    conclusion: 'success',
-  };
-  assert.doesNotThrow(() => assertSuccessfulCandidateRun(run, '123'));
-  for (const change of [
-    { id: 124 },
-    { path: '.github/workflows/ci.yml' },
-    { status: 'in_progress' },
-    { status: 'queued' },
-    { conclusion: 'failure' },
-    { conclusion: 'cancelled' },
-    { conclusion: null },
-  ])
-    assert.throws(
-      () => assertSuccessfulCandidateRun({ ...run, ...change }, '123'),
-      /release-candidate-run-not-successful/,
-    );
-  assert.throws(
-    () => assertSuccessfulCandidateRun(undefined, '123'),
-    /release-candidate-run-not-successful/,
-  );
+  assert.equal(parseReleaseTag('v0.7.0'), '0.7.0');
+  assert.equal(parseReleaseTag('sdk-v0.6.0'), '0.6.0');
+  assert.equal(parseReleaseTag('sdk-v0.7.0-rc.3'), '0.7.0-rc.3');
+  assert.equal(parseReleaseTag('v0.8.0-dev.5.abcdef123456'), '0.8.0-dev.5.abcdef123456');
+  assert.equal(parseReleaseTag('0.7.0'), undefined);
+  assert.equal(parseReleaseTag('v01.2.3'), undefined);
+  assert.equal(parseReleaseTag(undefined), undefined);
+
+  assert.deepEqual(releaseTagCandidates('0.7.0-rc.3'), ['v0.7.0-rc.3', 'sdk-v0.7.0-rc.3']);
+
+  const notes = engineReleaseNotes('0.8.0-dev.5.abcdef123456');
+  assert.match(notes, /npm install -g @forgeax\/engine@0\.8\.0-dev\.5\.abcdef123456/);
+  assert.match(notes, /npm install -g \.\/forgeax-engine-0\.8\.0-dev\.5\.abcdef123456\.tgz/);
+  assert.match(notes, /Source code \(zip\)/);
 });
 
 test('stable, rc and development identities select disjoint branch, tag and mirror policies', () => {

@@ -30,6 +30,7 @@ function fixture() {
       current: false,
       reusableSource: false,
       members: 0,
+      contentBytes: 0,
       needsStop: false,
       render: undefined,
       failure: undefined,

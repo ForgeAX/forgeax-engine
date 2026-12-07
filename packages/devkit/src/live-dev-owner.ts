@@ -32,7 +32,7 @@ const identities = new Map<string, Promise<string>>();
 
 /**
  * Identity of the DevKit code that runs an owner: Node, the CLI entry and the
- * metadata of every file beside it. A rebuilt or upgraded SDK changes it, so
+ * metadata of every file beside it. A rebuilt or upgraded Engine changes it, so
  * an owner never serves results from code the caller no longer runs.
  */
 export function liveDevBuildIdentity(entry: string): Promise<string> {

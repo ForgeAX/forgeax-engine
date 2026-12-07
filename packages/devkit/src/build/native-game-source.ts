@@ -47,7 +47,7 @@ export function nativeWasmPackages(physics: readonly ('2' | '3')[]) {
 }
 
 export function nativeGameSource(
-  target: 'wechat' | 'desktop',
+  target: 'wechat' | 'desktop' | 'player',
   physics: readonly ('2' | '3')[],
   facts: ProjectFacts,
 ): string {
@@ -81,7 +81,7 @@ export async function activate({ app, graphics, ui, canvas, gameProjection, gene
     if (failures.length) throw new AggregateError(failures, ${JSON.stringify(`${target} game cleanup failed`)});
   };
   try {
-    for (const plugin of [renderComponentsPlugin(), scenePlugin(), skinningPlugin(), animationPlugin(), statePlugin(), gameHostPlugin({ app, assets, canvas, drawingBufferSize: () => ({ width: canvas.width, height: canvas.height }), renderer: app.renderer, port: channel.port1, uiRoot: ui.document.querySelector('#game-ui'), gameProjection, startupTimeoutMs: ${startupTimeout}, ...(saves === undefined ? {} : { saves }), ...(files === undefined ? {} : { files }), ...(audio === undefined ? {} : { audio }), ...(fullscreen === undefined ? {} : { fullscreen }), ...(caseCapture === undefined ? {} : { caseCapture }), controlMode: ${target === 'desktop' ? 'input.controlMode' : "{ read: () => 'touch', subscribe: () => () => {} }"}, setPointerLockAllowed: allowed => input?.setPointerLockAllowed?.(allowed) })]) { const fiber = app.pluginContext.plugin(plugin); fibers.push(fiber); await fiber.await(); }
+    for (const plugin of [renderComponentsPlugin(), scenePlugin(), skinningPlugin(), animationPlugin(), statePlugin(), gameHostPlugin({ app, assets, canvas, drawingBufferSize: () => ({ width: canvas.width, height: canvas.height }), renderer: app.renderer, port: channel.port1, uiRoot: ui.document.querySelector('#game-ui'), gameProjection, startupTimeoutMs: ${startupTimeout}, ...(saves === undefined ? {} : { saves }), ...(files === undefined ? {} : { files }), ...(audio === undefined ? {} : { audio }), ...(fullscreen === undefined ? {} : { fullscreen }), ...(caseCapture === undefined ? {} : { caseCapture }), controlMode: ${target === 'wechat' ? "{ read: () => 'touch', subscribe: () => () => {} }" : 'input.controlMode'}, setPointerLockAllowed: allowed => input?.setPointerLockAllowed?.(allowed) })]) { const fiber = app.pluginContext.plugin(plugin); fibers.push(fiber); await fiber.await(); }
     if (engineRoot !== null) fibers.push((await activateExecutionRoot(app.pluginContext, { guid: engineRoot }, { signal: lifetime.signal, timeoutMs: ${startupTimeout} })).fiber);
     if (frontendRoot !== null && active()) {
       const frontend = app.pluginContext.isolate('assets').isolate('gameHost').isolate('pluginPrograms');
@@ -116,17 +116,30 @@ async function releaseNativePlayer(releases, message, failures = []) {
 /** Shared startup wiring emitted inline so native players keep their own lifecycle and imports. */
 export function nativeHostSource(
   options: DevKitAppOptions,
-  platform: { target: 'desktop' } | { target: 'wechat'; rhiDebug: boolean; cpuProfile: boolean },
+  platform:
+    | { target: 'desktop' | 'player' }
+    | { target: 'wechat'; rhiDebug: boolean; cpuProfile: boolean },
 ) {
+  // The Node desktop route and the Player share everything except the renderer input,
+  // the package URL constant, audio and Pack tasks.
   const desktop = platform.target === 'desktop';
-  const extension = desktop ? '.ts' : '';
-  const packageUrl = desktop ? 'desktopPackageUrl' : "'https://forgeax.package/'";
-  const rhi = desktop
-    ? 'rhi: window.rhi,'
-    : platform.rhiDebug
-      ? 'rhi: recorder.backend.rhi, rhiInstrumentation: createRhiInstrumentation(recorder),'
-      : 'rhi,';
-  const readShaderManifest = desktop
+  const player = platform.target === 'player';
+  const native = desktop || player;
+  const extension = native ? '.ts' : '';
+  const packageUrl = desktop
+    ? 'desktopPackageUrl'
+    : player
+      ? 'nativePackageUrl'
+      : "'https://forgeax.package/'";
+  const rhi =
+    platform.target === 'wechat'
+      ? platform.rhiDebug
+        ? 'rhi: recorder.backend.rhi, rhiInstrumentation: createRhiInstrumentation(recorder),'
+        : 'rhi,'
+      : desktop
+        ? 'rhi: window.rhi,'
+        : 'kernel, outputFormat,';
+  const readShaderManifest = native
     ? `async url => {
       const response = await fetcher(url);
       if (!response.ok) throw new Error('Cannot read shader resource: ' + url);
@@ -137,6 +150,15 @@ export function nativeHostSource(
   const audioPlugins = desktop
     ? 'webAudioPlugin(audio, plan.settings.audio)'
     : 'audioBackendPlugin(audio)';
+  const enginePlugins = desktop
+    ? `${audioPlugins}, audioPlugin(), ${inputPlugins}`
+    : player
+      ? inputPlugins
+      : `${inputPlugins}, ${audioPlugins}, audioPlugin()`;
+  const programIdentity =
+    platform.target === 'wechat'
+      ? "'wechat-' + identity, 'engine', identity"
+      : `'${platform.target}-1', 'engine', 1`;
   return {
     imports: `import { createApp${desktop ? '' : ', createRecordGameSaves'}, inputPlugin, canvasAspectPlugin, createEngineConfigurationControl, createEngineConfigurationStore, EngineConfigurationError, prepareEngineStartup, projectEngineStartup } from '@forgeax/engine/app';
 import { World } from '@forgeax/engine/ecs';
@@ -156,7 +178,7 @@ import { createGameRenderFeatures } from './game-render-features${extension}';
 const value = result => { if (!result.ok) throw result.error; return result.value; };`,
     graphics: `const gameFeatures = createGameRenderFeatures();
   const gameVfx = createGameVfx({ dependencies: ${JSON.stringify(options.vfxDependencies ?? [])}, providers: gameFeatures.vfxProviders, providersForWorld: gameFeatures.vfxProvidersForWorld });
-  ${desktop ? 'const ' : ''}graphics = value(await createKernelCompatRenderer(canvas, {
+  ${native ? 'const ' : ''}graphics = value(await createKernelCompatRenderer(canvas, {
     ${rhi}
     standardProfile: configured.standardProfile,
     assetBudgetBytes: configured.assetBudgetBytes,
@@ -169,7 +191,7 @@ const value = result => { if (!result.ok) throw result.error; return result.valu
     backgroundPipelineLibrary: ${JSON.stringify(options.backgroundPipelineLibrary)},
     backgroundPipelineLibraryConcurrency: ${JSON.stringify(options.backgroundPipelineLibraryConcurrency)},
     features: [gameVfx.feature, ...gameFeatures.features],
-    ${!desktop && platform.cpuProfile ? 'profiler,' : ''}
+    ${platform.target === 'wechat' && platform.cpuProfile ? 'profiler,' : ''}
     ui: { kind: 'sparse-strips', shaders: gpuShaders, paint: time => ui.paintGpu(time) },
     bundler: {
       ...forgeaxBundlerAdapter({ shaderManifestUrl: ${packageUrl} + 'shaders/manifest.json' }),
@@ -181,8 +203,8 @@ const value = result => { if (!result.ok) throw result.error; return result.valu
     world.insertResource(PHYSICS_STARTUP_OPTIONS, plan.settings.simulation.physics);`,
     catalog: `const catalog = createCatalogSource({ url: ${packageUrl} + 'pack-index.json', fetch: fetcher });`,
     app: `platform, renderer: graphics.renderer, world, assets: graphics.assets, assetCatalog: catalog,
-    pluginPrograms: enginePrograms(${desktop ? "'desktop-1', 'engine', 1" : "'wechat-' + identity, 'engine', identity"}),
+    pluginPrograms: enginePrograms(${programIdentity}),
     runtimePacks: { scopeId: runtimeBinding.scopeId, authored, imports, programHost${desktop ? ', tasks' : ''}, cache: runtimePackCache },
-    plugins: [...(configured.animation === undefined ? [] : [animationPlugin(configured.animation)]), ${desktop ? `${audioPlugins}, audioPlugin(), ${inputPlugins}` : `${inputPlugins}, ${audioPlugins}, audioPlugin()`}, canvasAspectPlugin(() => canvas), gameVfx.plugin, ...gameFeatures.plugins],`,
+    plugins: [...(configured.animation === undefined ? [] : [animationPlugin(configured.animation)]), ${enginePlugins}, canvasAspectPlugin(() => canvas), gameVfx.plugin, ...gameFeatures.plugins],`,
   };
 }

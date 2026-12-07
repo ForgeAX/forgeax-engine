@@ -106,6 +106,8 @@ const decompress = promisify(brotliDecompress);
 interface CookerDependencies {
   readonly kinds: readonly string[];
   readonly nativeFree: boolean;
+  /** Per scoping cooker, the sources this product used; see NativeCooker.cacheScope. */
+  readonly scopes?: Readonly<Record<string, readonly string[]>>;
   readonly outputs?: readonly string[];
   readonly reads?: readonly string[];
   readonly sourceFiles?: readonly string[];
@@ -587,10 +589,58 @@ export async function createScriptablePackProductCache(options: {
       (asset) =>
         !cookerIdentities.has(asset.kind) || cookerIdentities.get(asset.kind) !== undefined,
     );
+  const scopedCookers = new Map(
+    options.cookers.flatMap((cooker) =>
+      cooker.cacheScope === undefined ? [] : [[cooker.key, cooker.cacheScope] as const],
+    ),
+  );
+  // A product keeps the identity of every registered cooker, because one cooker may run
+  // another. A cooker that declares a scope narrows only its own contribution.
+  const productScopes = async (
+    product: ScriptablePackBuildProduct,
+  ): Promise<Record<string, readonly string[]>> => {
+    const scopes: Record<string, readonly string[]> = {};
+    for (const [key, cooker] of [...scopedCookers].sort(([a], [b]) => a.localeCompare(b))) {
+      const scope = await Promise.resolve()
+        .then(() =>
+          cooker.of(
+            product.product.assets.flatMap((asset) =>
+              asset.kind === key ? [{ payload: asset.payload, artifacts: asset.artifacts }] : [],
+            ),
+          ),
+        )
+        .catch(() => undefined);
+      if (scope !== undefined) scopes[key] = [...new Set(scope)].sort();
+    }
+    return scopes;
+  };
+  const scopeIdentities = new Map<string, Promise<string | undefined>>();
+  /** Identities that replace a cooker's complete one for this product's scopes. */
+  const scopedIdentities = async (
+    dependencies: CookerDependencies | undefined,
+  ): Promise<ReadonlyMap<string, string>> => {
+    const resolved = new Map<string, string>();
+    for (const [key, scope] of Object.entries(dependencies?.scopes ?? {})) {
+      const cooker = scopedCookers.get(key);
+      if (cooker === undefined) continue;
+      const memo = `${key}\0${JSON.stringify(scope)}`;
+      let pending = scopeIdentities.get(memo);
+      if (pending === undefined) {
+        pending = Promise.resolve()
+          .then(() => cooker.identity(scope))
+          .catch(() => undefined);
+        scopeIdentities.set(memo, pending);
+      }
+      const value = await pending;
+      if (value !== undefined) resolved.set(key, value);
+    }
+    return resolved;
+  };
   const identity = (
     subject: PackBuildCacheSubject,
     schema: typeof CACHE_SCHEMA | typeof KINDS_SCHEMA,
     dependencies?: CookerDependencies,
+    scoped: ReadonlyMap<string, string> = new Map(),
   ) => {
     const guid = PackageId.format(subject.subjectPackageId ?? subject.definition.packageId);
     return {
@@ -610,9 +660,14 @@ export async function createScriptablePackProductCache(options: {
             ? {}
             : {
                 cookerIdentity:
-                  dependencies?.nativeFree !== true
-                    ? cookerIdentity
-                    : dependencies.kinds.map((kind) => [kind, cookerIdentities.get(kind) ?? null]),
+                  dependencies?.nativeFree === true
+                    ? dependencies.kinds.map((kind) => [
+                        kind,
+                        scoped.get(kind) ?? cookerIdentities.get(kind) ?? null,
+                      ])
+                    : scoped.size === 0
+                      ? cookerIdentity
+                      : cookerIdentity.map(([key, full]) => [key, scoped.get(key) ?? full]),
               }),
         },
         sourceBytes: (
@@ -648,7 +703,12 @@ export async function createScriptablePackProductCache(options: {
     resolve: ScriptablePackDependencyResolver | undefined,
     dependencies: CookerDependencies,
   ) => {
-    const { key, guid } = identity(subject, CACHE_SCHEMA, dependencies);
+    const { key, guid } = identity(
+      subject,
+      CACHE_SCHEMA,
+      dependencies,
+      await scopedIdentities(dependencies),
+    );
     try {
       const entry = await store.read(key);
       if (entry === null) return { reason: 'entry-not-found', key };
@@ -665,6 +725,12 @@ export async function createScriptablePackProductCache(options: {
         !cacheable(product) ||
         JSON.stringify(productKinds(product)) !== JSON.stringify(dependencies.kinds) ||
         nativeFreeProduct(product) !== dependencies.nativeFree
+      )
+        return { reason: 'product-invalid', key };
+      // The row that selected this key must describe the product it selected.
+      if (
+        dependencies.scopes !== undefined &&
+        JSON.stringify(await productScopes(product)) !== JSON.stringify(dependencies.scopes)
       )
         return { reason: 'product-invalid', key };
       const failure = await contentDependencyFailure(product, resolve);
@@ -691,9 +757,13 @@ export async function createScriptablePackProductCache(options: {
   ) => {
     const entry = await store.read(id.key).catch(() => null);
     if (!matchesHeader(entry, id.guid, KINDS_SCHEMA, subject.sourcePath)) return undefined;
-    const { kinds, nativeFree, outputs, reads, sourceFiles } = entry.payload as Partial<
+    const { kinds, nativeFree, outputs, reads, sourceFiles, scopes } = entry.payload as Partial<
       Record<keyof CookerDependencies, unknown>
     >;
+    const scopeRows =
+      scopes !== null && typeof scopes === 'object' && !Array.isArray(scopes)
+        ? Object.entries(scopes as Record<string, unknown>)
+        : undefined;
     if (
       typeof nativeFree !== 'boolean' ||
       !stringList(kinds) ||
@@ -704,6 +774,9 @@ export async function createScriptablePackProductCache(options: {
       kinds,
       nativeFree,
       ...defined({
+        scopes: scopeRows?.every((row): row is [string, string[]] => stringList(row[1]))
+          ? Object.fromEntries(scopeRows)
+          : undefined,
         outputs: stringList(outputs) ? outputs : undefined,
         reads: stringList(reads) ? reads : undefined,
         sourceFiles: stringList(sourceFiles) ? sourceFiles : undefined,
@@ -754,6 +827,7 @@ export async function createScriptablePackProductCache(options: {
       const dependencies = {
         kinds: productKinds(product),
         nativeFree: nativeFreeProduct(product),
+        scopes: await productScopes(product),
         ...(subject.discoverySourceClosure === undefined
           ? {}
           : {
@@ -768,7 +842,12 @@ export async function createScriptablePackProductCache(options: {
           .filter((row) => row.usage !== 'reference')
           .map((row) => row.guid.toLowerCase()),
       };
-      const id = identity(subject, CACHE_SCHEMA, dependencies);
+      const id = identity(
+        subject,
+        CACHE_SCHEMA,
+        dependencies,
+        await scopedIdentities(dependencies),
+      );
       await writePackCacheEntry(
         local.products,
         id,

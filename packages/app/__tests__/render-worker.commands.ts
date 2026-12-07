@@ -4,6 +4,21 @@ import type { PlaywrightBrowserProvider } from '@vitest/browser-playwright';
 import type { BrowserCommandContext } from 'vitest/node';
 
 export const renderWorkerCommands = {
+  async openWorldStreamingFixture() {
+    return (await import('./world-streaming.server.mjs')).openWorldStreamingFixture();
+  },
+  async holdWorldStreamingDownloads(_context: BrowserCommandContext, origin: string) {
+    (await import('./world-streaming.server.mjs')).holdWorldStreamingDownloads(origin);
+  },
+  async heldWorldStreamingDownloads(_context: BrowserCommandContext, origin: string) {
+    return (await import('./world-streaming.server.mjs')).heldWorldStreamingDownloads(origin);
+  },
+  async releaseWorldStreamingDownloads(_context: BrowserCommandContext, origin: string) {
+    return (await import('./world-streaming.server.mjs')).releaseWorldStreamingDownloads(origin);
+  },
+  async closeWorldStreamingFixture(_context: BrowserCommandContext, origin: string) {
+    await (await import('./world-streaming.server.mjs')).closeWorldStreamingFixture(origin);
+  },
   async openLevelRuntimeFixture() {
     return (await import('./level-runtime-split.server.mjs')).openLevelRuntimeFixture();
   },

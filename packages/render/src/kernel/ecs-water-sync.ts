@@ -2,10 +2,13 @@
 // entities onto `KernelSceneSource` using UE5-aligned Single-Layer Water optics, cooked
 // Gerstner `WaveSet` displacement/normals, graded `WaterZone` meshes, and `Terrain` bathymetry.
 
+import { runtimeAssetReference } from '@forgeax/engine-assets-runtime/internal';
 import type { World } from '@forgeax/engine-ecs';
 import type {
   KernelSceneSource,
+  KernelStandardMaterialCustomBinding,
   KernelStandardRenderObjectInput,
+  TextureId,
 } from '@forgeax/engine-render-kernel';
 import {
   GlobalTransform,
@@ -24,6 +27,7 @@ import { Layer } from '../components/layer';
 import { MeshFilter } from '../components/mesh-filter';
 import { MeshRenderer } from '../components/mesh-renderer';
 import { Visibility, VisibilityStateValue } from '../components/visibility';
+import type { WaterFluidBed, WaterFluidField } from '../water/fluid-kernel-feature';
 import { writePoseMatrixAt } from './ecs-extract';
 import {
   type BakedWaterBathymetry,
@@ -66,6 +70,13 @@ interface TrackedWaterEntry {
   readonly farBounds: readonly [number, number, number, number];
   readonly uniformScratch: Float32Array;
   bathy: BakedWaterBathymetry | undefined;
+  /** World Y the bathymetry depths are measured from. */
+  bathyLevelY: number;
+  /** The bed of the body's Zone capture, which replaces the bake while it is published. */
+  capturedBed: WaterFluidBed | undefined;
+  zoneGuid: string | undefined;
+  /** The waves the body's surface was last drawn with. */
+  waves: ReturnType<typeof resolveBodyCookedWaves>['waves'];
 }
 
 function packInterleavedWaterVertices(
@@ -382,14 +393,96 @@ function matricesEqual(a: Float32Array, b: Float32Array): boolean {
   return true;
 }
 
+/** The name a material value carries when it is a render feature texture source. */
+function featureTextureName(value: unknown): string | undefined {
+  const source = (value as { readonly source?: unknown } | null | undefined)?.source as
+    | { readonly source?: unknown; readonly name?: unknown; readonly owner?: unknown }
+    | undefined;
+  if (source?.source !== 'feature') return undefined;
+  const name = source.name ?? source.owner;
+  return typeof name === 'string' ? name : undefined;
+}
+
+type FieldTexture = { readonly texture: TextureId } | undefined;
+
+/** Bindings 7..11 of the water surface: bed, fluid field, ocean field, its foam and its detail. */
+function waterSurfaceBindings(
+  entry: TrackedWaterEntry,
+  fluid: FieldTexture,
+  oceanField: FieldTexture,
+  oceanFoam: FieldTexture,
+  oceanDetail: FieldTexture,
+): readonly KernelStandardMaterialCustomBinding[] {
+  return [
+    entry.capturedBed === undefined
+      ? {
+          binding: 7,
+          kind: 'texture',
+          textureKey: entry.bathy?.textureKey ?? WATER_DEFAULT_BATHY_TEX_KEY,
+        }
+      : { binding: 7, kind: 'texture', textureId: entry.capturedBed.texture },
+    fluid === undefined
+      ? { binding: 8, kind: 'texture', textureKey: WATER_DEFAULT_NORMAL_TEX_KEY }
+      : { binding: 8, kind: 'texture', textureId: fluid.texture },
+    oceanField === undefined
+      ? { binding: 9, kind: 'texture', textureKey: WATER_DEFAULT_NORMAL_TEX_KEY }
+      : { binding: 9, kind: 'texture', textureId: oceanField.texture },
+    oceanFoam === undefined
+      ? { binding: 10, kind: 'texture', textureKey: WATER_DEFAULT_NORMAL_TEX_KEY }
+      : { binding: 10, kind: 'texture', textureId: oceanFoam.texture },
+    oceanDetail === undefined
+      ? { binding: 11, kind: 'texture', textureKey: WATER_DEFAULT_NORMAL_TEX_KEY }
+      : { binding: 11, kind: 'texture', textureId: oceanDetail.texture },
+  ];
+}
+
 export class EcsWaterSync {
   private readonly source: KernelSceneSource;
   private readonly tracked = new Map<number, TrackedWaterEntry>();
   private readonly uploadedTexRevs = new Map<number, number>();
   private shaderRegistered = false;
+  /** The fluid simulation field of a water body entity, when one is running. */
+  fluidField: ((bodyEntity: number) => WaterFluidField | undefined) | undefined;
+  /** The bed of a Zone's published WaterInfo capture. */
+  zoneBed: ((zoneGuid: string) => WaterFluidBed | undefined) | undefined;
+  /** The World ocean patch field published under a feature texture name, when it is current. */
+  oceanField:
+    | ((name: string) =>
+        | {
+            readonly texture: TextureId;
+            readonly domainLengthM: number;
+            readonly originXZ?: readonly [number, number] | undefined;
+          }
+        | undefined)
+    | undefined;
 
   constructor(source: KernelSceneSource) {
     this.source = source;
+  }
+
+  /** The waves a water body entity's surface was last drawn with. */
+  bodyWaves(bodyEntity: number): TrackedWaterEntry['waves'] | undefined {
+    return this.tracked.get(bodyEntity)?.waves;
+  }
+
+  /**
+   * The bed under a water body entity: the bed of its Zone's WaterInfo capture, or its baked
+   * terrain bathymetry and the level that is measured from.
+   */
+  bathymetry(
+    bodyEntity: number,
+  ):
+    | { readonly captured: WaterFluidBed }
+    | { readonly bathy: BakedWaterBathymetry; readonly levelY: number }
+    | undefined {
+    const entry = this.tracked.get(bodyEntity);
+    // Asked now, not remembered: the capture may have been published or retired since the
+    // surface last looked, and the surface drops its bake in the frame it switches.
+    const captured = entry?.zoneGuid === undefined ? undefined : this.zoneBed?.(entry.zoneGuid);
+    if (captured !== undefined) return { captured };
+    return entry?.bathy === undefined
+      ? undefined
+      : { bathy: entry.bathy, levelY: entry.bathyLevelY };
   }
 
   get hasActiveWater(): boolean {
@@ -433,14 +526,64 @@ export class EcsWaterSync {
   }
 
   private resolveSurfaceMaterialAsset(
+    world: World,
     registry: WaterRegistryLike,
     asset: WaterBodyAsset,
   ): MaterialAsset | undefined {
-    if (!asset.surfaceMaterialGuid || registry.findByGuid === undefined) return undefined;
-    const handle = registry.findByGuid(asset.surfaceMaterialGuid);
+    if (!asset.surfaceMaterialGuid) return undefined;
+    // A published registry answers by GUID itself; the game's own registry holds loaded
+    // content under its runtime reference.
+    const owner = (world as { readonly assets?: Parameters<typeof runtimeAssetReference>[0] })
+      .assets;
+    const handle =
+      registry.findByGuid?.(asset.surfaceMaterialGuid) ??
+      (owner === undefined ? undefined : runtimeAssetReference(owner, asset.surfaceMaterialGuid));
     if (handle === undefined) return undefined;
     const mat = readWaterRegistryAsset<MaterialAsset>(registry, handle);
     return mat !== undefined && mat.kind === 'material' ? mat : undefined;
+  }
+
+  /** The ocean patch outputs a surface material names, and how the surface uses them. */
+  private resolveOceanFields(matAsset: MaterialAsset | undefined) {
+    // A material selects the patch by naming its output as `waterOceanPatchTexture`, which
+    // tiles it at the material's own length and raises the surface only when the material's
+    // `waterOceanDisplacement` switch is on, or as `waterShallowNormalTexture`, the slot of a
+    // field that stays where the patch is in the world.
+    const tiledName = featureTextureName(matAsset?.values?.waterOceanPatchTexture);
+    const oceanName = tiledName ?? featureTextureName(matAsset?.values?.waterShallowNormalTexture);
+    const oceanField = oceanName === undefined ? undefined : this.oceanField?.(oceanName);
+    const oceanValues = matAsset?.values ?? {};
+    // Foam of the same patch, for a field that has a place in the world.
+    const foamName =
+      oceanField === undefined || tiledName !== undefined
+        ? undefined
+        : featureTextureName(oceanValues.waterShallowFoamTexture);
+    const oceanFoam = foamName === undefined ? undefined : this.oceanField?.(foamName);
+    const ocean =
+      oceanField === undefined
+        ? undefined
+        : {
+            tileLengthM:
+              tiledName !== undefined && typeof oceanValues.oceanPatchDomainM === 'number'
+                ? oceanValues.oceanPatchDomainM
+                : oceanField.domainLengthM,
+            originXZ: tiledName === undefined ? oceanField.originXZ : undefined,
+            foam: oceanFoam !== undefined,
+            displaces:
+              tiledName === undefined || matAsset?.staticSwitches?.waterOceanDisplacement === true,
+            normalStrength:
+              typeof oceanValues.oceanPatchNormalStrength === 'number'
+                ? oceanValues.oceanPatchNormalStrength
+                : 1,
+          };
+    // A tiled normal detail field beside it, the visual detail of a version 2 patch, for a
+    // material whose `waterVisualNormalDetail` switch is on.
+    const detailName =
+      matAsset?.staticSwitches?.waterVisualNormalDetail === true
+        ? featureTextureName(oceanValues.NormalDetailTex)
+        : undefined;
+    const oceanDetail = detailName === undefined ? undefined : this.oceanField?.(detailName);
+    return { ocean, oceanField, oceanFoam, oceanDetail };
   }
 
   private syncBodyMaterial(
@@ -449,8 +592,9 @@ export class EcsWaterSync {
     entry: TrackedWaterEntry,
     asset: WaterBodyAsset,
     elapsedSeconds: number,
+    entity: number,
   ): void {
-    const matAsset = this.resolveSurfaceMaterialAsset(registry, asset);
+    const matAsset = this.resolveSurfaceMaterialAsset(world, registry, asset);
     const values = matAsset?.values ?? {};
     const foamTexKey =
       ensureWaterTextureRef(this.source, registry, values.waterFoamTexture, this.uploadedTexRevs) ??
@@ -477,24 +621,43 @@ export class EcsWaterSync {
       firstDepth && firstDepth > 0
         ? firstDepth
         : (asset.fixedWaterDepthM ?? WATER_BODY_DEFAULT_FIXED_WATER_DEPTH_M);
-    entry.bathy = bakeTerrainBathymetryIfNeeded(
-      world,
-      registry,
-      this.source,
-      entry.bathyKey,
-      waterLevelY,
-      fixedWaterDepthM,
-      entry.bathy,
-    );
+    entry.bathyLevelY = waterLevelY;
+    // The capture of the body's Zone holds the real ground; the bake is the path without one.
+    entry.zoneGuid = asset.zoneGuid;
+    entry.capturedBed = asset.zoneGuid === undefined ? undefined : this.zoneBed?.(asset.zoneGuid);
+    if (entry.capturedBed === undefined) {
+      entry.bathy = bakeTerrainBathymetryIfNeeded(
+        world,
+        registry,
+        this.source,
+        entry.bathyKey,
+        waterLevelY,
+        fixedWaterDepthM,
+        entry.bathy,
+      );
+    } else if (entry.bathy !== undefined) {
+      this.source.removeTexture(entry.bathyKey);
+      entry.bathy = undefined;
+    }
     const waveInfo = resolveBodyCookedWaves(registry, asset);
+    entry.waves = waveInfo.waves;
+    const fluid = this.fluidField?.(entity);
+    const { ocean, oceanField, oceanFoam, oceanDetail } = this.resolveOceanFields(matAsset);
     packWaterSlwUniforms(entry.uniformScratch, {
+      fluid,
+      ocean,
+      oceanDetail:
+        oceanDetail === undefined
+          ? undefined
+          : { tileLengthM: oceanDetail.domainLengthM, normalStrength: 1 },
       elapsedSeconds,
       waterLevelY,
       fixedWaterDepthM,
       waves: waveInfo.waves,
       depthMaskM: waveInfo.depthMaskM,
       matAsset,
-      bathy: entry.bathy,
+      bathy: entry.capturedBed ?? entry.bathy,
+      bedLevelOffsetM: entry.capturedBed === undefined ? 0 : waterLevelY - entry.capturedBed.levelY,
       farBounds: entry.farBounds,
     });
 
@@ -512,13 +675,7 @@ export class EcsWaterSync {
       emissiveTextureKey: foamNormalTexKey,
       customShaderKey: WATER_SHADER_KEY,
       extraParams: entry.uniformScratch,
-      customBindings: [
-        {
-          binding: 7,
-          kind: 'texture',
-          textureKey: entry.bathy?.textureKey ?? WATER_DEFAULT_BATHY_TEX_KEY,
-        },
-      ],
+      customBindings: waterSurfaceBindings(entry, fluid, oceanField, oceanFoam, oceanDetail),
     });
   }
 
@@ -565,7 +722,7 @@ export class EcsWaterSync {
       prev.layerMask !== layerMask;
 
     if (prev !== undefined && !assetChanged && !transformChanged) {
-      this.syncBodyMaterial(world, registry, prev, asset, elapsedSeconds);
+      this.syncBodyMaterial(world, registry, prev, asset, elapsedSeconds, entity);
       return;
     }
 
@@ -588,9 +745,13 @@ export class EcsWaterSync {
       farBounds,
       uniformScratch: prev?.uniformScratch ?? new Float32Array(WATER_SLW_EXTRA_VEC4_COUNT * 4),
       bathy: prev?.bathy,
+      bathyLevelY: prev?.bathyLevelY ?? 0,
+      capturedBed: prev?.capturedBed,
+      zoneGuid: prev?.zoneGuid,
+      waves: prev?.waves ?? [],
     };
     this.tracked.set(entity, entry);
-    this.syncBodyMaterial(world, registry, entry, asset, elapsedSeconds);
+    this.syncBodyMaterial(world, registry, entry, asset, elapsedSeconds, entity);
     upsertsOut.push({
       entityId: syntheticId,
       meshKey,

@@ -3,8 +3,11 @@
 
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import {
+  ANTIALIAS_TAA,
+  ANTIALIAS_TSR,
   Camera,
   CameraView,
+  type CameraViewInspection,
   type FramebufferSnapshotData,
   type FramebufferSnapshotFailedDetail,
   type FramebufferSnapshotRegion,
@@ -90,6 +93,7 @@ export interface OffscreenTargetCameraPass {
   readonly layer: number;
   readonly readbackTicketId?: number | undefined;
   readonly excludedEntities?: ReadonlySet<EntityHandle> | undefined;
+  markRendered(): void;
 }
 
 export interface CameraViewSnapshotPass {
@@ -135,6 +139,16 @@ interface DisplayViewScratch {
   renderedFrame: number | undefined;
 }
 
+interface CameraViewRuntimeRecord {
+  renderedFrames: number;
+  lastRenderedFrameId: number | undefined;
+  lastHistoryVersion: number | undefined;
+  lastWidth: number;
+  lastHeight: number;
+  temporalStatus: 'off' | 'first-frame' | 'stable' | 'reset';
+  resetReason: string | undefined;
+}
+
 export interface PreparedCompatTargetFrame {
   readonly offscreenPasses: readonly OffscreenTargetCameraPass[];
   readonly cameraViewSnapshotPasses: readonly CameraViewSnapshotPass[];
@@ -172,8 +186,15 @@ export function inspectWorldCameraViews(
     const cv = row.get(CameraView);
     if (!cv.enabled) return;
     const vp = cv.viewport ?? [0, 0, 1, 1];
-    const vw = Math.max(1, Math.round(canvasWidth * (vp[2] ?? 1)));
-    const vh = Math.max(1, Math.round(canvasHeight * (vp[3] ?? 1)));
+    let vw = Math.max(1, Math.round(canvasWidth * (vp[2] ?? 1)));
+    let vh = Math.max(1, Math.round(canvasHeight * (vp[3] ?? 1)));
+    try {
+      const ext = cameraViewExtent(cv, Math.max(1, canvasWidth), Math.max(1, canvasHeight));
+      vw = ext.renderWidth;
+      vh = ext.renderHeight;
+    } catch {
+      // Keep raw rounded extent if layout validation fails during inspection.
+    }
     views.push({
       entityKey: Number(row.entity),
       width: vw,
@@ -417,18 +438,24 @@ function findWorldOffscreenTargetCameras(
   readonly target: RenderTarget;
   readonly entry: BackingTargetEntry;
   readonly layer: number;
+  readonly order: number;
+  readonly updateInterval: number;
 }[] {
   const out: {
     readonly cameraEntity: EntityHandle;
     readonly target: RenderTarget;
     readonly entry: BackingTargetEntry;
     readonly layer: number;
+    readonly order: number;
+    readonly updateInterval: number;
   }[] = [];
-  const q = world.query({ read: [Camera] });
+  const q = world.query({ read: [Camera], optional: [CameraView] });
   if (!q.ok) return out;
   q.value.forEach((row) => {
     const cam = row.get(Camera);
     if (cam.target === undefined || cam.target === 0) return;
+    const cv = row.get(CameraView);
+    if (cv !== undefined && !cv.enabled) return;
     const refRes = world.sharedRefs.resolve<'RenderTarget', RenderTarget>(cam.target as never);
     if (!refRes.ok) return;
     const target = refRes.value;
@@ -439,8 +466,11 @@ function findWorldOffscreenTargetCameras(
       target,
       entry,
       layer: Math.max(0, (cam.targetLayer ?? 0) | 0),
+      order: cv?.order ?? 0,
+      updateInterval: Math.max(1, cv?.updateInterval ?? 1),
     });
   });
+  out.sort((a, b) => a.order - b.order || Number(a.cameraEntity) - Number(b.cameraEntity));
   return out;
 }
 
@@ -470,6 +500,7 @@ export class KernelCompatTargetRegistry {
       }
     | undefined;
   private readonly displayScratch = new Map<number, DisplayViewScratch>();
+  private readonly viewRuntimeRecords = new Map<number, CameraViewRuntimeRecord>();
   private displayWorld: World | undefined;
   private nextTargetId = 1;
   private host: KernelRenderHost;
@@ -504,36 +535,203 @@ export class KernelCompatTargetRegistry {
     this.armedSnapshots.length = 0;
     this.viewScratch = undefined;
     this.displayScratch.clear();
+    this.viewRuntimeRecords.clear();
     this.displayWorld = undefined;
   }
 
-  ensureViewScratchTexture(
+  recordCameraRendered(
+    world: World,
+    cameraEntity: EntityHandle,
     width: number,
     height: number,
-    format: GPUTextureFormat,
-  ): OwnedTextureId | undefined {
-    if (
-      this.viewScratch !== undefined &&
-      this.viewScratch.width === width &&
-      this.viewScratch.height === height &&
-      this.viewScratch.format === format
-    ) {
-      return this.viewScratch.textureId;
+    frameId: number,
+  ): void {
+    const entityKey = Number(cameraEntity);
+    const camRes = world.get(cameraEntity, Camera);
+    const antialias = camRes.ok ? camRes.value.antialias : 0;
+    const isTemporal = antialias === ANTIALIAS_TAA || antialias === ANTIALIAS_TSR;
+    const historyVersion = camRes.ok ? (camRes.value.historyVersion ?? 0) : 0;
+    const prev = this.viewRuntimeRecords.get(entityKey);
+    if (prev === undefined) {
+      this.viewRuntimeRecords.set(entityKey, {
+        renderedFrames: 1,
+        lastRenderedFrameId: frameId,
+        lastHistoryVersion: historyVersion,
+        lastWidth: width,
+        lastHeight: height,
+        temporalStatus: isTemporal ? 'first-frame' : 'off',
+        resetReason: undefined,
+      });
+      return;
     }
-    if (this.viewScratch !== undefined) {
-      this.host.destroyOwnedTexture(this.viewScratch.textureId);
-      this.viewScratch = undefined;
+    prev.renderedFrames += 1;
+    prev.lastRenderedFrameId = frameId;
+    if (!isTemporal) {
+      prev.temporalStatus = 'off';
+      prev.resetReason = undefined;
+    } else if (prev.lastHistoryVersion !== historyVersion) {
+      prev.temporalStatus = 'reset';
+      prev.resetReason = 'history-version';
+    } else if (prev.lastWidth !== width || prev.lastHeight !== height) {
+      prev.temporalStatus = 'reset';
+      prev.resetReason = 'resize';
+    } else {
+      prev.temporalStatus = prev.renderedFrames <= 1 ? 'first-frame' : 'stable';
+      prev.resetReason = undefined;
     }
-    const created = this.host.createOwnedTexture({
-      width: Math.max(1, width | 0),
-      height: Math.max(1, height | 0),
-      format,
-      usage: GPU_RT_USAGE,
-      label: `compat.view-scratch.${width}x${height}`,
+    prev.lastHistoryVersion = historyVersion;
+    prev.lastWidth = width;
+    prev.lastHeight = height;
+  }
+
+  private resolveInspectedViewExtent(
+    world: World,
+    cam: import('@forgeax/engine-ecs').ShapeOf<
+      import('@forgeax/engine-ecs').SchemaOf<typeof Camera>
+    >,
+    cv: import('@forgeax/engine-ecs').ShapeOf<
+      import('@forgeax/engine-ecs').SchemaOf<typeof CameraView>
+    >,
+    canvasWidth: number,
+    canvasHeight: number,
+  ):
+    | {
+        readonly output: 'screen' | 'texture';
+        readonly width: number;
+        readonly height: number;
+        readonly viewport: readonly [number, number, number, number];
+      }
+    | undefined {
+    if (cam.target !== undefined && cam.target !== 0) {
+      const refRes = world.sharedRefs.resolve<'RenderTarget', RenderTarget>(cam.target as never);
+      if (!refRes.ok) return undefined;
+      const entry = this.entries.get(refRes.value);
+      if (entry === undefined) return undefined;
+      return {
+        output: 'texture',
+        width: entry.descriptor.width,
+        height: entry.descriptor.height,
+        viewport: [0, 0, 1, 1],
+      };
+    }
+    const vp = cv.viewport ?? [0, 0, 1, 1];
+    const viewport: readonly [number, number, number, number] = [
+      vp[0] ?? 0,
+      vp[1] ?? 0,
+      vp[2] ?? 1,
+      vp[3] ?? 1,
+    ];
+    try {
+      const ext = cameraViewExtent(cv, Math.max(1, canvasWidth), Math.max(1, canvasHeight));
+      return { output: 'screen', width: ext.renderWidth, height: ext.renderHeight, viewport };
+    } catch {
+      return {
+        output: 'screen',
+        width: Math.max(1, Math.round(canvasWidth * viewport[2])),
+        height: Math.max(1, Math.round(canvasHeight * viewport[3])),
+        viewport,
+      };
+    }
+  }
+
+  private buildViewTemporalInspection(
+    entityKey: number,
+    antialias: number,
+    width: number,
+    height: number,
+    deviceGeneration: number,
+    rec: CameraViewRuntimeRecord | undefined,
+  ): CameraViewInspection['temporal'] {
+    const renderedFrames = rec?.renderedFrames ?? 0;
+    const mode =
+      antialias === ANTIALIAS_TAA
+        ? ('taa' as const)
+        : antialias === ANTIALIAS_TSR
+          ? ('tsr' as const)
+          : ('off' as const);
+    const status =
+      mode === 'off'
+        ? ('off' as const)
+        : (rec?.temporalStatus ?? (renderedFrames <= 1 ? 'first-frame' : 'stable'));
+    const historyValid = mode !== 'off' && status === 'stable';
+    const historyAttempt =
+      mode === 'off'
+        ? ('idle' as const)
+        : status === 'stable'
+          ? ('accepted' as const)
+          : ('priming' as const);
+    return Object.freeze({
+      mode,
+      status,
+      historyValid,
+      historyAttempt,
+      epoch: deviceGeneration,
+      viewIdentity: `camera:${entityKey}`,
+      resetReason: rec?.resetReason,
+      frameIndex: renderedFrames,
+      sampleIndex: renderedFrames,
+      historyBytes: mode === 'off' ? 0 : width * height * 8,
+      coverage: Object.freeze({ width, height }),
+      deviceGeneration,
+    }) as unknown as CameraViewInspection['temporal'];
+  }
+
+  inspectCameraViews(
+    world: World | undefined,
+    canvasWidth: number,
+    canvasHeight: number,
+    deviceGeneration: number,
+    passes: readonly string[],
+    explicitlyHidden: number,
+  ): readonly CameraViewInspection[] {
+    if (world === undefined) return [];
+    const q = world.query({ read: [Camera, CameraView] });
+    if (!q.ok) return [];
+    const rows: Array<{ readonly order: number; readonly view: CameraViewInspection }> = [];
+    q.value.forEach((row) => {
+      const cv = row.get(CameraView);
+      if (!cv.enabled) return;
+      const cam = row.get(Camera);
+      const ext = this.resolveInspectedViewExtent(world, cam, cv, canvasWidth, canvasHeight);
+      if (ext === undefined) return;
+      const entityKey = Number(row.entity);
+      const rec = this.viewRuntimeRecords.get(entityKey);
+      const renderedFrames = rec?.renderedFrames ?? 0;
+      rows.push({
+        order: cv.order ?? 0,
+        view: Object.freeze({
+          entityKey,
+          viewport: ext.viewport,
+          width: ext.width,
+          height: ext.height,
+          renderedFrames,
+          output: ext.output,
+          passes,
+          bloom: Object.freeze({
+            enabled: cam.bloom === 1,
+            levels: 0,
+            passes: Object.freeze([]),
+          }) as unknown as CameraViewInspection['bloom'],
+          ssr: Object.freeze({
+            enabled: false,
+            active: false,
+          }) as unknown as CameraViewInspection['ssr'],
+          dynamicResolution: undefined,
+          temporal: this.buildViewTemporalInspection(
+            entityKey,
+            cam.antialias,
+            ext.width,
+            ext.height,
+            deviceGeneration,
+            rec,
+          ),
+          frustum: Object.freeze({ total: 0, culled: 0 }),
+          visibility: Object.freeze({ explicitlyHidden }),
+        }),
+      });
     });
-    if (!created.ok) return undefined;
-    this.viewScratch = { textureId: created.value, width, height, format };
-    return created.value;
+    rows.sort((a, b) => a.order - b.order || a.view.entityKey - b.view.entityKey);
+    return rows.map((r) => r.view);
   }
 
   prepareDisplayViews(
@@ -545,6 +743,7 @@ export class KernelCompatTargetRegistry {
   ): Result<PreparedDisplayViews, RenderError> {
     if (world !== this.displayWorld) {
       this.releaseDisplayViews();
+      this.viewRuntimeRecords.clear();
       this.displayWorld = world;
     }
     const views = inspectWorldCameraViews(world, width, height);
@@ -624,8 +823,9 @@ export class KernelCompatTargetRegistry {
       needsRender:
         scratch.renderedFrame === undefined ||
         frameId - scratch.renderedFrame >= layout.value.updateInterval,
-      markRendered() {
+      markRendered: () => {
         scratch.renderedFrame = frameId;
+        this.recordCameraRendered(world, cameraEntity, scratch.width, scratch.height, frameId);
       },
     });
   }
@@ -663,6 +863,28 @@ export class KernelCompatTargetRegistry {
   private releaseDisplayViews(): void {
     for (const view of this.displayScratch.values()) this.host.destroyOwnedTexture(view.textureId);
     this.displayScratch.clear();
+  }
+
+  ensureViewScratchTexture(
+    width: number,
+    height: number,
+    format: GPUTextureFormat,
+  ): OwnedTextureId | undefined {
+    const cur = this.viewScratch;
+    if (cur?.width === width && cur.height === height && cur.format === format) {
+      return cur.textureId;
+    }
+    const created = this.host.createOwnedTexture({
+      width,
+      height,
+      format,
+      usage: GPU_RT_USAGE,
+      label: 'camera-view.snapshot-scratch',
+    });
+    if (!created.ok) return undefined;
+    if (cur !== undefined) this.host.destroyOwnedTexture(cur.textureId);
+    this.viewScratch = { textureId: created.value, width, height, format };
+    return created.value;
   }
 
   createRenderTarget(descriptor: RenderTargetDescriptor): Result<RenderTarget, RenderError> {
@@ -775,6 +997,7 @@ export class KernelCompatTargetRegistry {
     consumedReadbacks: Set<ArmedReadbackEntry>,
     pendingReadbackRecords: Omit<SubmittedReadbackEntry, 'frameId' | 'deviceGeneration'>[],
     allocateTicketId: () => number,
+    frameId: number,
   ): OffscreenTargetCameraPass[] {
     const offscreenCameras =
       world !== undefined ? findWorldOffscreenTargetCameras(world, this.entries) : [];
@@ -795,6 +1018,12 @@ export class KernelCompatTargetRegistry {
           rb.mipLevel === 0 &&
           !consumedReadbacks.has(rb),
       );
+      const rec = this.viewRuntimeRecords.get(Number(cam.cameraEntity));
+      const due =
+        matchingRb !== undefined ||
+        rec?.lastRenderedFrameId === undefined ||
+        frameId - rec.lastRenderedFrameId >= cam.updateInterval;
+      if (!due) continue;
       let ticketId: number | undefined;
       if (matchingRb !== undefined) {
         consumedReadbacks.add(matchingRb);
@@ -819,6 +1048,17 @@ export class KernelCompatTargetRegistry {
         layer: cam.layer,
         readbackTicketId: ticketId,
         ...(excludedEntities === undefined ? {} : { excludedEntities }),
+        markRendered: () => {
+          if (world !== undefined) {
+            this.recordCameraRendered(
+              world,
+              cam.cameraEntity,
+              cam.entry.descriptor.width,
+              cam.entry.descriptor.height,
+              frameId,
+            );
+          }
+        },
       });
     }
     return offscreenPasses;
@@ -998,6 +1238,7 @@ export class KernelCompatTargetRegistry {
     sourceWidth: number,
     sourceHeight: number,
     allocateTicketId: () => number,
+    frameId = 1,
   ): PreparedCompatTargetFrame {
     const readbacks = this.armedReadbacks.splice(0, this.armedReadbacks.length);
     const snapshots = this.armedSnapshots.splice(0, this.armedSnapshots.length);
@@ -1013,6 +1254,7 @@ export class KernelCompatTargetRegistry {
       consumedReadbacks,
       pendingReadbackRecords,
       allocateTicketId,
+      frameId,
     );
     const extraReadbacks = this.planExtraReadbacks(
       readbacks,

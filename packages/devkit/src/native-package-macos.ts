@@ -1,6 +1,7 @@
 import { copyFile, lstat, mkdir, readFile, rename, symlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { sha256 } from '@forgeax/engine-types';
+import { desktopGameAddons, NATIVE_GAME_ENTRY } from './build/native-layout.js';
 import { DIST_MANIFEST_FILE } from './dist.js';
 import { scanBundleForNodeImports } from './native-host-scaffold.js';
 import {
@@ -21,11 +22,12 @@ import {
   xmlEscape,
 } from './types.js';
 
-const target = {
+export const macosNativeTarget = {
   platform: 'macos',
   arch: 'arm64',
-  addons: ['native/forgeax-native.darwin-arm64.node', 'audio/node-web-audio-api.darwin-arm64.node'],
+  addons: desktopGameAddons('darwin', 'arm64'),
 } as const;
+const target = macosNativeTarget;
 const developerIdRequirement =
   '=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists';
 
@@ -339,7 +341,12 @@ export async function packageMacosNativeProject(
       nodeVersionValue = nodeVersion.value;
     }
     progress.phase = 'game-build';
-    const built = await buildNativePackageGame(facts, game, target, options.json);
+    const built = await buildNativePackageGame(
+      facts,
+      game,
+      job.runtimeTrack === 'v8-host' ? { player: true } : target,
+      options.json,
+    );
     if (!built.ok) return built;
     if (job.runtimeTrack === 'v8-host') {
       const scan = await scanBundleForNodeImports(game);
@@ -455,7 +462,7 @@ int main(void) {
     char executable[PATH_MAX], directory[PATH_MAX], runtime[PATH_MAX], entry[PATH_MAX]; uint32_t size = sizeof executable;
     if (_NSGetExecutablePath(executable, &size) || !realpath(executable, directory)) { fputs("Could not resolve the app launcher\n", stderr); return 1; }
     char *slash = strrchr(directory, '/'); if (!slash) return 1; *slash = '\0';
-    if (!join_path(runtime, directory, "${helperRel}") || !join_path(entry, directory, "../Resources/game/game.mjs")) { fputs("The app path is too long\n", stderr); return 1; }
+    if (!join_path(runtime, directory, "${helperRel}") || !join_path(entry, directory, "../Resources/game/${NATIVE_GAME_ENTRY}")) { fputs("The app path is too long\n", stderr); return 1; }
     unsetenv("NODE_OPTIONS"); unsetenv("NODE_PATH");
     if (getenv("FORGEAX_DESKTOP_TRACE")) fprintf(stderr, "[app-launcher] exec pid=%d\n", getpid());
     char *const args[] = {runtime, entry, NULL}; execv(runtime, args);

@@ -1,5 +1,5 @@
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
-import { defineSystem, Update, type World } from '@forgeax/engine-ecs';
+import { defineSystem, type EntityHandle, Update, type World } from '@forgeax/engine-ecs';
 import { createApp, createKernelBrowserApp } from '@forgeax/engine-app/browser';
 
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
@@ -345,12 +345,14 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
     })
     .unwrap();
 
+  // `movingLights=1`: every punctual light is moved through its Transform each frame.
+  const movingLights: { entity: EntityHandle; base: readonly [number, number, number] }[] = [];
   const lightRandom = mulberry32(PERF_WORKLOAD_SEED ^ 0x9e3779b9);
   for (let index = 0; index < options.pointLightCount; index++) {
     const x = -18 + lightRandom() * 36;
     const y = -10 + lightRandom() * 20;
     const z = -18 + lightRandom() * 36;
-    world
+    const light = world
       .spawn(
         { component: Transform, data: { pos: [x, y, z], quat: [0, 0, 0, 1] } },
         {
@@ -367,13 +369,14 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
         },
       )
       .unwrap();
+    movingLights.push({ entity: light, base: [x, y, z] });
   }
   for (let index = 0; index < options.spotLightCount; index++) {
     const x = -18 + lightRandom() * 36;
     const y = -10 + lightRandom() * 20;
     const z = -18 + lightRandom() * 36;
     const length = Math.hypot(x, y, z) || 1;
-    world
+    const light = world
       .spawn(
         { component: Transform, data: { pos: [x, y, z], quat: [0, 0, 0, 1] } },
         {
@@ -394,6 +397,7 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
         },
       )
       .unwrap();
+    movingLights.push({ entity: light, base: [x, y, z] });
   }
 
   world
@@ -445,6 +449,7 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
     console.error(`[perf-10k-cubes-lights] profiler ${errorText(capture.error)}`);
     return;
   }
+  const moveLights = params.get('movingLights') === '1';
   let elapsed = 0;
   let lastFrameAt: number | undefined;
   const systemToken1 = defineSystem({
@@ -474,6 +479,17 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
             processed += 1;
           }
         }
+        if (moveLights)
+          for (const [index, { entity, base }] of movingLights.entries())
+            world
+              .set(entity, Transform, {
+                pos: [
+                  base[0] + Math.sin(elapsed * 1.3 + index) * 2,
+                  base[1] + Math.cos(elapsed * 0.9 + index) * 2,
+                  base[2],
+                ],
+              })
+              .unwrap();
         evidence.frameProgress += 1;
         evidence.processedCubeCount = processed;
         evidence.processedCubeTotal += processed;

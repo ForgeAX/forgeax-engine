@@ -35,11 +35,15 @@ import {
   type BufferGeometry,
   type Camera,
   type Color,
+  DepthTexture,
+  type DirectionalLight,
   FloatType,
   HalfFloatType,
+  LessEqualCompare,
+  LinearFilter,
   type Material,
   type Object3D,
-  type RenderTarget,
+  RenderTarget,
   type Scene,
   type Texture,
   type ToneMapping,
@@ -51,7 +55,7 @@ import { ThreeDirectAssetCache } from './direct-asset-cache';
 import {
   clearPendingShadowUpdates,
   type EnvRotationMatrix3Rows,
-  extractDirectBackgroundTexture,
+  extractDirectBackgroundInfo,
   extractDirectCameraInput,
   extractDirectEnvironmentTexture,
   extractDirectFogInput,
@@ -167,6 +171,11 @@ interface RotatedEnvCubeCache {
   readonly textureId: TextureId;
 }
 
+interface DirectRenderTargetGcHandles {
+  readonly textureIds: readonly TextureId[];
+  readonly depthTextureId: TextureId | undefined;
+}
+
 function resolveEnvCubeFaceSize(texture: Texture, mipCount: number, prefiltered: boolean): number {
   if (!prefiltered) {
     const img = texture.image as
@@ -204,6 +213,8 @@ export interface DirectKernelHostOptions {
   readonly canvas?: HTMLCanvasElement | OffscreenCanvas | undefined;
   readonly alpha?: boolean | undefined;
   readonly headless?: boolean | undefined;
+  /** Flip V when sampling external RenderTarget baseColor textures (WebGLRenderer bottom-left FBO convention). */
+  readonly flipYRenderTargetBaseColor?: boolean | undefined;
   readonly outputFormat?: GPUTextureFormat | undefined;
   readonly shadowMapSize?: number | undefined;
   readonly features?: readonly KernelRenderFeature<KernelStandardPipelineFrame>[] | undefined;
@@ -276,6 +287,9 @@ export class ThreeDirectKernelHost {
     { readonly size: number; readonly faces: readonly Uint16Array[] }
   >();
   private readonly disposeBoundTargets = new WeakSet<RenderTarget>();
+  private readonly rtGcTokens = new WeakMap<RenderTarget, object>();
+  private readonly rtGcRegistry: FinalizationRegistry<DirectRenderTargetGcHandles> | undefined;
+  private liveRenderTargetCount = 0;
   private deviceLostFlag = false;
   private deviceLostNotified = false;
   private uncapturedErrorCleanup: (() => void) | undefined;
@@ -302,9 +316,167 @@ export class ThreeDirectKernelHost {
   private readonly options: DirectKernelHostOptions;
 
   private readonly compatLedger = new DirectCompatibilityLedger();
+  private primaryShadowProxy:
+    | {
+        readonly light: DirectionalLight;
+        readonly rt: RenderTarget;
+        readonly depthTex: DepthTexture;
+        boundTextureId: TextureId;
+      }
+    | undefined;
+  private activePassWidth = 0;
+  private activePassHeight = 0;
 
   constructor(options: DirectKernelHostOptions) {
     this.options = options;
+    this.rtGcRegistry =
+      typeof FinalizationRegistry === 'function'
+        ? new FinalizationRegistry<DirectRenderTargetGcHandles>((handles) => {
+            this.handleRenderTargetGcCleanup(handles);
+          })
+        : undefined;
+  }
+
+  private handleRenderTargetGcCleanup(handles: DirectRenderTargetGcHandles): void {
+    if (this.disposed) return;
+    const assets = this.kernel?.assets as KernelAssetApi | undefined;
+    if (assets === undefined) return;
+    for (let i = 0; i < handles.textureIds.length; i++) {
+      const id = handles.textureIds[i] as TextureId;
+      if (this.liveTargetTextureIds.delete(id)) assets.destroyTexture(id);
+    }
+    if (
+      handles.depthTextureId !== undefined &&
+      this.liveTargetTextureIds.delete(handles.depthTextureId)
+    ) {
+      assets.destroyTexture(handles.depthTextureId);
+    }
+    if (this.liveRenderTargetCount > 0) this.liveRenderTargetCount -= 1;
+  }
+
+  /** Releases regenerable host-owned transient GPU/CPU caches during `trimPoolTextures()`. */
+  trimTransientResources(): void {
+    if (this.disposed) return;
+    const assets = this.kernel?.assets as KernelAssetApi | undefined;
+    if (assets !== undefined && this.rotatedEnvCube !== undefined) {
+      assets.destroyTexture(this.rotatedEnvCube.textureId);
+      this.rotatedEnvCube = undefined;
+    }
+    this.assetCache?.trimScratchBuffers();
+    this.assetCache?.clearViewportDepthBindings();
+    this.fogNodeCtrl?.clearLiveRefs();
+    this.clearPrimaryShadowProxy();
+  }
+
+  private ensureOpaqueDepthSnapshotForActivePass(): TextureId | undefined {
+    const renderer = this.standardRenderer;
+    if (renderer === undefined) {
+      return undefined;
+    }
+    const w = this.activePassWidth > 0 ? this.activePassWidth : 1;
+    const h = this.activePassHeight > 0 ? this.activePassHeight : 1;
+    const res = renderer.ensureOpaqueDepthSnapshotTexture?.(w, h);
+    return res?.ok ? res.value : undefined;
+  }
+
+  private ensureOpaqueColorSnapshotForActivePass(): TextureId | undefined {
+    const renderer = this.standardRenderer;
+    if (renderer === undefined) {
+      return undefined;
+    }
+    const w = this.activePassWidth > 0 ? this.activePassWidth : 1;
+    const h = this.activePassHeight > 0 ? this.activePassHeight : 1;
+    const res = renderer.ensureOpaqueColorSnapshotTexture?.(w, h);
+    return res?.ok ? res.value : undefined;
+  }
+
+  private clearPrimaryShadowProxy(): void {
+    const proxy = this.primaryShadowProxy;
+    if (proxy === undefined) return;
+    this.primaryShadowProxy = undefined;
+    this.assetCache?.unbindRenderTargetTexture(proxy.depthTex);
+    if (proxy.light.shadow.map === proxy.rt) {
+      proxy.light.shadow.map = null;
+    }
+  }
+
+  private syncPrimaryDirectionalShadowMap(light: DirectionalLight | undefined): void {
+    const shadowInfo = this.standardRenderer?.getPrimaryDirShadowTexture?.();
+    if (light === undefined || !light.castShadow || shadowInfo === undefined) {
+      return;
+    }
+    const existing = this.primaryShadowProxy;
+    if (existing !== undefined && existing.light === light && light.shadow.map === existing.rt) {
+      if (
+        existing.boundTextureId !== shadowInfo.textureId ||
+        existing.rt.width !== shadowInfo.width ||
+        existing.rt.height !== shadowInfo.height
+      ) {
+        existing.rt.width = shadowInfo.width;
+        existing.rt.height = shadowInfo.height;
+        existing.depthTex.image = { width: shadowInfo.width, height: shadowInfo.height, depth: 1 };
+        this.assetCache?.bindRenderTargetTexture(existing.depthTex, shadowInfo.textureId, true, 1);
+        existing.boundTextureId = shadowInfo.textureId;
+      }
+      return;
+    }
+    if (existing !== undefined) {
+      this.clearPrimaryShadowProxy();
+    }
+    const depthTex = new DepthTexture(shadowInfo.width, shadowInfo.height);
+    depthTex.compareFunction = LessEqualCompare;
+    depthTex.minFilter = LinearFilter;
+    depthTex.magFilter = LinearFilter;
+    const rt = new RenderTarget(shadowInfo.width, shadowInfo.height, {
+      depthBuffer: true,
+      depthTexture: depthTex,
+    });
+    this.assetCache?.bindRenderTargetTexture(depthTex, shadowInfo.textureId, true, 1);
+    light.shadow.map = rt;
+    this.primaryShadowProxy = {
+      light,
+      rt,
+      depthTex,
+      boundTextureId: shadowInfo.textureId,
+    };
+  }
+
+  /** Evicts a disposed `RenderPipeline`'s compiled TSL post-processing plan and GPU resources. */
+  evictTslPostPlan(plan: DirectTslPostGraphPlan): void {
+    if (this.disposed || this.tslPost === undefined) return;
+    const wasActive = this.tslPost.evictPlan(plan);
+    if (wasActive) {
+      this.tslPostFeatureEnabled = false;
+      this.standardRenderer?.setFeatureEnabled(TSL_POST_FEATURE_NAME, false);
+    }
+  }
+
+  /** Returns live GPU resource counts for `renderer.info.memory`. */
+  memoryStats(): {
+    readonly geometries: number;
+    readonly textures: number;
+    readonly programs: number;
+    readonly renderTargets: number;
+    readonly total: number;
+  } {
+    if (this.disposed || this.standardRenderer === undefined) {
+      return { geometries: 0, textures: 0, programs: 0, renderTargets: 0, total: 0 };
+    }
+    const stats = this.standardRenderer.stats();
+    const geometries = stats.meshCount;
+    const textures = stats.textureCount + this.liveTargetTextureIds.size;
+    const programs =
+      (stats.customShaderCount ?? 0) +
+      (this.tslPost?.liveProgramCount ?? 0) +
+      (this.fogNodeCtrl?.liveProgramCount ?? 0);
+    const renderTargets = this.liveRenderTargetCount;
+    return {
+      geometries,
+      textures,
+      programs,
+      renderTargets,
+      total: geometries + textures + programs + renderTargets,
+    };
   }
 
   get compatibilityLedger(): DirectCompatibilityLedger {
@@ -426,6 +598,9 @@ export class ThreeDirectKernelHost {
     try {
       this.registerBuiltInFeatures(rendererRes.value, assetsApi);
       const assetCache = new ThreeDirectAssetCache(rendererRes.value, this.compatLedger, assetsApi);
+      if (this.options.flipYRenderTargetBaseColor === true) {
+        assetCache.setFlipYRenderTargetBaseColor(true);
+      }
       const sceneSink = new ThreeDirectSceneSink(
         target,
         rendererRes.value,
@@ -434,6 +609,13 @@ export class ThreeDirectKernelHost {
       );
       this.kernel = target;
       this.standardRenderer = rendererRes.value;
+      this.standardRenderer.setTrimHook(() => this.trimTransientResources());
+      assetCache.setOpaqueDepthSnapshotProvider(() =>
+        this.ensureOpaqueDepthSnapshotForActivePass(),
+      );
+      assetCache.setOpaqueColorSnapshotProvider(() =>
+        this.ensureOpaqueColorSnapshotForActivePass(),
+      );
       this.assetCache = assetCache;
       this.sceneSink = sceneSink;
     } catch (error) {
@@ -658,6 +840,29 @@ export class ThreeDirectKernelHost {
     if (entry.depthTextureId !== undefined) {
       this.releaseRenderTargetTexture(assets, entry.depthTextureId, entry.depthTextureRef);
     }
+    if (this.liveRenderTargetCount > 0) this.liveRenderTargetCount -= 1;
+  }
+
+  private trackRenderTargetGc(
+    target: RenderTarget,
+    textureIds: readonly TextureId[],
+    depthTextureId: TextureId | undefined,
+  ): void {
+    const registry = this.rtGcRegistry;
+    if (registry === undefined) return;
+    const prev = this.rtGcTokens.get(target);
+    if (prev !== undefined) registry.unregister(prev);
+    const token = {};
+    this.rtGcTokens.set(target, token);
+    registry.register(target, { textureIds: [...textureIds], depthTextureId }, token);
+  }
+
+  private untrackRenderTargetGc(target: RenderTarget): void {
+    const prev = this.rtGcTokens.get(target);
+    if (prev !== undefined) {
+      this.rtGcRegistry?.unregister(prev);
+      this.rtGcTokens.delete(target);
+    }
   }
 
   private releaseRenderTargetTexture(
@@ -727,6 +932,7 @@ export class ThreeDirectKernelHost {
 
     const assets = this.getAssets();
     if (existing !== undefined) {
+      this.untrackRenderTargetGc(target);
       this.targetTextures.delete(target);
       this.destroyRenderTargetEntry(existing);
     }
@@ -773,6 +979,8 @@ export class ThreeDirectKernelHost {
       height: h,
     };
     this.targetTextures.set(target, entry);
+    this.liveRenderTargetCount += 1;
+    this.trackRenderTargetGc(target, textureIds, depthTextureId);
     this.bindRenderTargetDispose(target);
     return entry;
   }
@@ -785,6 +993,7 @@ export class ThreeDirectKernelHost {
       target.removeEventListener('dispose', onDispose);
       this.disposeBoundTargets.delete(target);
       if (this.disposed) return;
+      this.untrackRenderTargetGc(target);
       const entry = this.targetTextures.get(target);
       if (entry === undefined) return;
       this.targetTextures.delete(target);
@@ -1127,11 +1336,9 @@ export class ThreeDirectKernelHost {
     if (envCube === undefined) return {};
     let textureId = envCube.textureId;
     if (envInfo.rotationRows !== undefined && envInfo.rotationKey !== undefined) {
-      const faceSize = resolveEnvCubeFaceSize(
-        envInfo.texture,
-        envCube.mipCount,
-        envCube.prefiltered,
-      );
+      const faceSize =
+        envCube.faceSize ??
+        resolveEnvCubeFaceSize(envInfo.texture, envCube.mipCount, envCube.prefiltered);
       const rotated = this.rotateEnvironmentCubemap(
         envCube.textureId,
         envInfo.texture.version,
@@ -1232,8 +1439,7 @@ export class ThreeDirectKernelHost {
     finalCamInput: KernelStandardCameraInput,
     sync: DirectSceneSyncOutput,
     fogInput: KernelStandardFogInput | undefined,
-    backgroundTextureId: TextureId | undefined,
-    backgroundIntensity: number | undefined,
+    bgFields: ReturnType<ThreeDirectKernelHost['resolveSceneBackground']>,
     envFields: ReturnType<ThreeDirectKernelHost['resolveEnvironmentCube']>,
     options: DirectKernelRenderOptions,
     skipShadowRender: boolean,
@@ -1247,8 +1453,7 @@ export class ThreeDirectKernelHost {
       camera: finalCamInput,
       skylight: sync.skylight,
       ...(fogInput === undefined ? {} : { fog: fogInput }),
-      ...(backgroundTextureId === undefined ? {} : { backgroundTextureId }),
-      ...(backgroundIntensity === undefined ? {} : { backgroundIntensity }),
+      ...bgFields,
       ...(sync.stencilRef === undefined ? {} : { stencilRef: sync.stencilRef }),
       ...envFields,
       ...(sync.skipScene4BglDraw ? { skipScene4BglDraw: true } : {}),
@@ -1274,6 +1479,8 @@ export class ThreeDirectKernelHost {
       ...(options.readbackTicketId === undefined
         ? {}
         : { readbackTicketId: options.readbackTicketId }),
+      ...(this.assetCache?.usedViewportDepthThisFrame ? { needOpaqueDepthSnapshot: true } : {}),
+      ...(this.assetCache?.usedViewportColorThisFrame ? { needOpaqueColorSnapshot: true } : {}),
       userData: options.userData,
     };
   }
@@ -1323,6 +1530,20 @@ export class ThreeDirectKernelHost {
     return camInput;
   }
 
+  private applyCanvasCustomBlendAlpha(
+    camInput: KernelStandardCameraInput,
+    isOffscreen: boolean,
+    hasCustomBlend: boolean | undefined,
+  ): KernelStandardCameraInput {
+    if (isOffscreen || this.options.alpha === false || hasCustomBlend !== true) {
+      return camInput;
+    }
+    return {
+      ...camInput,
+      outputEffects: { ...camInput.outputEffects, propagateAlpha: true },
+    };
+  }
+
   private applySyncCameraBuckets(
     camInput: KernelStandardCameraInput,
     options: DirectKernelRenderOptions,
@@ -1355,17 +1576,37 @@ export class ThreeDirectKernelHost {
   }
 
   private resolveSceneBackground(scene: Object3D): {
-    readonly backgroundTextureId: TextureId | undefined;
-    readonly backgroundIntensity: number | undefined;
+    readonly backgroundTextureId?: TextureId | undefined;
+    readonly backgroundCubeTextureId?: TextureId | undefined;
+    readonly backgroundRotationRows?: EnvRotationMatrix3Rows | undefined;
+    readonly backgroundBlurriness?: number | undefined;
+    readonly backgroundCubeMipCount?: number | undefined;
+    readonly backgroundCubePrefiltered?: boolean | undefined;
+    readonly backgroundIntensity?: number | undefined;
   } {
-    const bgTex = extractDirectBackgroundTexture(scene, this.compatLedger);
-    const backgroundTextureId =
-      bgTex !== undefined ? this.assetCache?.ensureTexture(bgTex)?.textureId : undefined;
-    const rawBgInt = (scene as Object3D & { readonly backgroundIntensity?: number })
-      .backgroundIntensity;
-    const backgroundIntensity =
-      typeof rawBgInt === 'number' && Number.isFinite(rawBgInt) ? rawBgInt : undefined;
-    return { backgroundTextureId, backgroundIntensity };
+    const bgInfo = extractDirectBackgroundInfo(scene, this.compatLedger);
+    if (bgInfo.texture === undefined) return {};
+    if (bgInfo.isEnvironment) {
+      const envCube = this.assetCache?.ensureEnvironmentCubemap(bgInfo.texture);
+      if (envCube !== undefined) {
+        return {
+          backgroundCubeTextureId: envCube.textureId,
+          backgroundCubeMipCount: envCube.mipCount,
+          backgroundCubePrefiltered: envCube.prefiltered,
+          backgroundIntensity: bgInfo.intensity,
+          ...(bgInfo.blurriness > 0 ? { backgroundBlurriness: bgInfo.blurriness } : {}),
+          ...(bgInfo.rotationRows === undefined
+            ? {}
+            : { backgroundRotationRows: bgInfo.rotationRows }),
+        };
+      }
+    }
+    const backgroundTextureId = this.assetCache?.ensureTexture(bgInfo.texture)?.textureId;
+    if (backgroundTextureId === undefined) return {};
+    return {
+      backgroundTextureId,
+      backgroundIntensity: bgInfo.intensity,
+    };
   }
 
   private computeExtraSyncLayerMask(
@@ -1403,6 +1644,8 @@ export class ThreeDirectKernelHost {
     const sink = this.sceneSink as ThreeDirectSceneSink;
 
     const passCtx = this.resolvePassContext(options);
+    this.activePassWidth = passCtx.width;
+    this.activePassHeight = passCtx.height;
     this.assetCache?.setFrameTime(
       renderer.stats().framesSubmitted * 0.016,
       camera,
@@ -1453,7 +1696,11 @@ export class ThreeDirectKernelHost {
     const sync = syncRes.value;
     let receipt: FrameSubmitReceipt;
     try {
-      const baseCamInput = this.applySyncCameraBuckets(camInput, options, sync);
+      const baseCamInput = this.applyCanvasCustomBlendAlpha(
+        this.applySyncCameraBuckets(camInput, options, sync),
+        passCtx.isOffscreen,
+        sync.hasCustomBlend,
+      );
       const finalCamInput = this.withReflectorReceiverCullMask(
         baseCamInput,
         renderer.supportsScene4Bgl,
@@ -1468,7 +1715,7 @@ export class ThreeDirectKernelHost {
         passCtx.allowPostEffects,
       );
       const fogInput = fogNodeActive ? undefined : extractDirectFogInput(scene, this.compatLedger);
-      const { backgroundTextureId, backgroundIntensity } = this.resolveSceneBackground(scene);
+      const bgFields = this.resolveSceneBackground(scene);
       this.syncVolumetricFogFeature(
         renderer,
         passCtx.allowPostEffects ? options.volumetricFog : undefined,
@@ -1480,8 +1727,7 @@ export class ThreeDirectKernelHost {
         finalCamInput,
         sync,
         fogInput,
-        backgroundTextureId,
-        backgroundIntensity,
+        bgFields,
         envFields,
         options,
         skipShadowRender,
@@ -1518,6 +1764,9 @@ export class ThreeDirectKernelHost {
   }
 
   private finalizeShadowUpdates(skipShadowRender: boolean, sync: DirectSceneSyncOutput): void {
+    if (!sync.skipScene4BglDraw) {
+      this.syncPrimaryDirectionalShadowMap(sync.primaryShadowLight);
+    }
     if (skipShadowRender || sync.skipScene4BglDraw || sync.pendingShadowLights.length === 0) return;
     clearPendingShadowUpdates(sync.pendingShadowLights);
   }
@@ -1789,6 +2038,8 @@ export class ThreeDirectKernelHost {
     if (camera.parent === null && camera.matrixWorldAutoUpdate === true) {
       camera.updateMatrixWorld();
     }
+    this.activePassWidth = Math.max(1, Math.floor(width));
+    this.activePassHeight = Math.max(1, Math.floor(height));
     const syncRes = sink.syncScene(scene, {
       shadowMapEnabled: false,
       shadowMapAutoUpdate: false,
@@ -1877,15 +2128,23 @@ export class ThreeDirectKernelHost {
         assets.destroyTexture(this.rotatedEnvCube.textureId);
         this.rotatedEnvCube = undefined;
       }
-      this.envRotateShaderId = undefined;
-      this.envRotateSamplerId = undefined;
+      if (this.envRotateShaderId !== undefined) {
+        assets.destroyShaderProgram(this.envRotateShaderId);
+        this.envRotateShaderId = undefined;
+      }
+      if (this.envRotateSamplerId !== undefined) {
+        assets.destroySampler(this.envRotateSamplerId);
+        this.envRotateSamplerId = undefined;
+      }
       for (const texId of this.liveTargetTextureIds) assets.destroyTexture(texId);
     }
     this.liveTargetTextureIds.clear();
+    this.liveRenderTargetCount = 0;
     this.volumetricFog = undefined;
     this.fogNodeCtrl?.dispose();
     this.fogNodeCtrl = undefined;
     this.fogNodeEnabled = false;
+    this.clearPrimaryShadowProxy();
     this.tslPost = undefined;
     this.tslPostFeatureEnabled = false;
     this.sceneSink?.dispose();

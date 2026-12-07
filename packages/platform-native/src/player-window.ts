@@ -1,0 +1,190 @@
+// Routes one poll of window events to the platform lifecycle and the input
+// backend. Frame scheduling is not here: the host's frame request owns it.
+import type { DisplayFacts } from '@forgeax/engine-platform';
+import type { NativePlatform } from './platform.js';
+import type { NativeWindowInputEvent } from './player-input.js';
+
+export interface NativeWindowFacts {
+  readonly width: number;
+  readonly height: number;
+  readonly scaleFactor: number;
+  readonly visible: boolean;
+  readonly fullscreen?: boolean;
+}
+
+export interface NativeWindowRouterOptions {
+  readonly platform: NativePlatform;
+  readonly facts: () => NativeWindowFacts;
+  readonly input: (event: NativeWindowInputEvent, pixelRatio: number) => void;
+  readonly close: () => void;
+  /** Absent on hosts without a fullscreen switch; the shortcut then reaches the game. */
+  readonly setFullscreen?: (fullscreen: boolean) => boolean;
+}
+
+export interface NativeWindowRouter {
+  /** Returns whether the window asked to close and whether a redraw arrived. */
+  route(events: readonly NativeWindowInputEvent[]): { closed: boolean; redraw: boolean };
+  visible(): boolean;
+}
+
+function displayOf(facts: NativeWindowFacts): DisplayFacts {
+  const width = facts.width / facts.scaleFactor;
+  const height = facts.height / facts.scaleFactor;
+  return {
+    width,
+    height,
+    drawingWidth: facts.width,
+    drawingHeight: facts.height,
+    pixelRatio: facts.scaleFactor,
+    safeArea: { x: 0, y: 0, width, height },
+  };
+}
+
+/** Display facts for the platform's initial state. */
+export function nativeWindowDisplay(facts: NativeWindowFacts): DisplayFacts {
+  return displayOf(facts);
+}
+
+function isFullscreenToggle(
+  event: Extract<NativeWindowInputEvent, { readonly kind: 'key-down' | 'key-up' }>,
+): boolean {
+  if (event.code === 'F11')
+    return !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey;
+  return event.code === 'Enter' && Boolean(event.altKey) && !event.ctrlKey && !event.metaKey;
+}
+
+export function createNativeWindowRouter(options: NativeWindowRouterOptions): NativeWindowRouter {
+  const { platform, setFullscreen } = options;
+  let facts = options.facts();
+  // A minimized window may report a zero extent. Keep its last drawable viewport.
+  let shown = facts;
+  let fullscreen = facts.fullscreen ?? false;
+  const drawable = () => facts.width > 0 && facts.height > 0;
+  const visible = () => facts.visible && drawable();
+  const syncFacts = () => {
+    const wasVisible = visible();
+    facts = options.facts();
+    const changed =
+      drawable() &&
+      (shown.width !== facts.width ||
+        shown.height !== facts.height ||
+        shown.scaleFactor !== facts.scaleFactor);
+    if (changed) shown = facts;
+    if (wasVisible !== visible()) platform.pushEvent({ kind: 'visibility', visible: visible() });
+    if (changed) platform.pushEvent({ kind: 'display', display: displayOf(shown) });
+  };
+  return {
+    visible,
+    route(events) {
+      syncFacts();
+      let redraw = false;
+      for (const event of events) {
+        if (event.kind === 'close-requested') {
+          options.close();
+          return { closed: true, redraw };
+        }
+        if (event.kind === 'redraw') redraw = true;
+        else if (event.kind === 'surface-lost')
+          platform.pushEvent({ kind: 'surface-lost', cause: event });
+        else if (event.kind === 'key-down' && setFullscreen && isFullscreenToggle(event)) {
+          if (!event.repeat) fullscreen = setFullscreen(!fullscreen);
+        } else options.input(event, facts.scaleFactor);
+      }
+      return { closed: false, redraw };
+    },
+  };
+}
+
+export interface NativeFramePumpOptions {
+  readonly poll: () => readonly NativeWindowInputEvent[];
+  readonly requestRedraw: () => void;
+  readonly now: () => number;
+  readonly fail: (error: unknown) => void;
+}
+
+export interface NativeFramePump {
+  /** The platform's host frame request: one pending frame, run when the window redraws. */
+  readonly requestHostFrame: (callback: () => void) => () => void;
+  /** Starts polling; returns the stop function. */
+  start(router: NativeWindowRouter): () => void;
+}
+
+/**
+ * Runs frames from window redraw events and keeps polling while hidden. It
+ * exists until the host offers a presentation-driven frame request.
+ */
+export function createNativeFramePump(options: NativeFramePumpOptions): NativeFramePump {
+  let router: NativeWindowRouter | undefined;
+  let pending: (() => void) | undefined;
+  let retryRedrawAt = 0;
+  let immediate: ReturnType<typeof setTimeout> | undefined;
+  let inPump = false;
+  let stopped = false;
+  const scheduleImmediate = () => {
+    if (immediate !== undefined || stopped) return;
+    immediate = setTimeout(() => {
+      immediate = undefined;
+      pumpOnce();
+    }, 0);
+  };
+  const requestRedraw = (now: number) => {
+    options.requestRedraw();
+    retryRedrawAt = now + 32;
+  };
+  const pumpOnce = () => {
+    if (stopped || inPump || router === undefined) return;
+    inPump = true;
+    try {
+      const { closed, redraw } = router.route(options.poll());
+      if (closed) return;
+      const visible = router.visible();
+      if (redraw || !visible) retryRedrawAt = 0;
+      if (redraw && visible && pending !== undefined) {
+        const frame = pending;
+        pending = undefined;
+        frame();
+      }
+      // A compositor can coalesce a request without delivering another redraw event.
+      const now = options.now();
+      if (visible && pending !== undefined && now >= retryRedrawAt) {
+        requestRedraw(now);
+        if (redraw) scheduleImmediate();
+      }
+    } catch (error) {
+      stopped = true;
+      options.fail(error);
+    } finally {
+      inPump = false;
+    }
+  };
+  return {
+    requestHostFrame(callback) {
+      if (pending !== undefined) throw new Error('A native frame is already pending');
+      pending = callback;
+      if (!inPump && router?.visible()) {
+        try {
+          const now = options.now();
+          if (now >= retryRedrawAt) requestRedraw(now);
+          scheduleImmediate();
+        } catch (error) {
+          stopped = true;
+          options.fail(error);
+        }
+      }
+      return () => {
+        if (pending === callback) pending = undefined;
+      };
+    },
+    start(target) {
+      router = target;
+      const interval = setInterval(pumpOnce, 4);
+      return () => {
+        stopped = true;
+        clearInterval(interval);
+        if (immediate !== undefined) clearTimeout(immediate);
+        immediate = undefined;
+        pending = undefined;
+      };
+    },
+  };
+}

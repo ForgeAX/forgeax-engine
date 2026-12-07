@@ -35,6 +35,10 @@
       "types": "./dist/tasks.d.ts",
       "import": "./dist/tasks.mjs"
     },
+    "./internal/water-render-world": {
+      "types": "./dist/water-render-world.d.ts",
+      "import": "./dist/water-render-world.mjs"
+    },
     "./package.json": "./package.json"
   },
   "main": "./dist/index.mjs",

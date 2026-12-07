@@ -6,7 +6,11 @@ import { loadEngineShaderEntries } from '../../../../../vite-plugin-shader/src/e
 import type { CloudMaterialAsset } from '../../contracts';
 import { cloudMaterialDecoder, createCloudCookers } from '../assets';
 import { cloudIdentity } from '../identity';
-import { cloudRendererProgram, encodeCloudRendererParameters } from '../renderer-program';
+import {
+  cloudMediumModule,
+  cloudRendererParameterSlots,
+  encodeCloudRendererParameters,
+} from '../renderer-program';
 
 const parameters = {
   centerMeters: { kind: 'scalar', default: 0, unit: 'm' },
@@ -19,24 +23,6 @@ const source = `fn evaluateCloudMedium(context: CloudMediumContext, parameters: 
 }`;
 
 describe('generic cooked cloud renderer', () => {
-  it('uses the shared stable Beer kernel for scattering and emission segment integrals', async () => {
-    const program = cloudRendererProgram(source, parameters, {});
-    expect(program).toContain('#import forgeax_cloud::trace::{cloud_one_minus_beer}');
-    expect(
-      program.match(/cloud_one_minus_beer\(opticalDepth, exp\(-opticalDepth\)\)/g),
-    ).toHaveLength(2);
-    expect(program).not.toMatch(/1\.0 - exp\(-.*ds\)/);
-    const engine = await loadEngineShaderEntries();
-    const compiled = await compileShader(program, {
-      id: 'test-cloud-stable-beer.wgsl',
-      imports: engine.imports,
-    });
-    if (!compiled.ok) throw compiled.error;
-    expect(compiled.value.reflection.entryPoints?.some((entry) => entry.name === 'fs_main')).toBe(
-      true,
-    );
-  }, 30000);
-
   it('keeps atmosphere resources out of the stock raw entries and in the air entries', async () => {
     const engine = await loadEngineShaderEntries();
     const sampled = engine.cloudAtmosphere.filter((entry) =>
@@ -82,49 +68,39 @@ describe('generic cooked cloud renderer', () => {
     }
   }, 30000);
 
-  it('composes actual authored textureless medium in both primary and shadow entries', async () => {
-    const engine = await loadEngineShaderEntries();
-    const result = await compileShader(cloudRendererProgram(source, parameters, {}), {
-      id: 'test-cloud-renderer.wgsl',
-      imports: engine.imports,
-    });
-    if (!result.ok) throw result.error;
-    expect(result.value.wgsl).toContain('fs_shadow');
-    expect(result.value.wgsl).toContain('fs_main');
-    expect(
-      result.value.bindings
-        .filter((_group, index) => index === 1)
-        .flatMap((group) => group.entries)
-        .filter((entry) => entry.texture?.viewDimension === '3d'),
-    ).toEqual([]);
-    const entries = result.value.reflection.entryPoints;
-    const raw = entries?.find((entry) => entry.name === 'fs_trace_mode_zero');
-    const air = entries?.find((entry) => entry.name === 'fs_trace_mode_zero_air');
-    if (raw === undefined || air === undefined) throw new Error('Missing cloud fog entry points');
-    const atmosphereSlots = (entry: NonNullable<typeof raw>) =>
-      entry.bindings
-        .filter((binding) => binding.group === 0 && [18, 19, 20, 21].includes(binding.binding))
-        .map((binding) => binding.binding)
-        .sort((a, b) => a - b);
-    expect(atmosphereSlots(raw)).toEqual([]);
-    expect(atmosphereSlots(air)).toEqual([18, 19, 20, 21]);
-  }, 30000);
-
-  it('compiles the production shadow entry together with the camera-limit GPU witness', async () => {
-    const engine = await loadEngineShaderEntries();
-    const compiled = await compileShader(
-      `${cloudRendererProgram(source, parameters, {})}
-@group(2) @binding(0) var<storage, read_write> cameraInterval: array<f32>;
-@compute @workgroup_size(1) fn camera_probe() {
-  let interval = renderer_interval(vec3f(0.0), vec3f(0.0,1.0,0.0), 200000.0);
-  cameraInterval[0] = interval.x; cameraInterval[1] = interval.y;
-}`,
-      { id: 'cloud-shadow-coverage-compile-test.wgsl', imports: engine.imports },
+  it('emits the authored medium as a kernel module with explicit parameter slots', async () => {
+    const mixed = {
+      tint: { kind: 'vector', default: [1, 1, 1] },
+      amount: { kind: 'scalar', default: 1 },
+      offset: { kind: 'vector', default: [0, 0] },
+      detail: { kind: 'static', default: false },
+    } as const;
+    expect(cloudRendererParameterSlots(mixed)).toEqual([
+      { name: 'amount', offset: 0, width: 1 },
+      { name: 'offset', offset: 4, width: 2 },
+      { name: 'tint', offset: 8, width: 3 },
+    ]);
+    const module = cloudMediumModule(
+      'fn evaluateCloudMedium(context: CloudMediumContext, p: CloudParameters) -> CloudMediumSample { return CloudMediumSample(select(p.amount, p.offset.x, detail), p.tint, vec3f(0.0), 1.0); }',
+      mixed,
+      { detail: true },
     );
+    expect(module).toContain('const detail = true;');
+    expect(module).toContain('return CloudParameters(data[0].x, data[1].xy, data[2].xyz);');
+    expect(module).not.toMatch(/@binding|@fragment|@compute|@vertex/);
+    const compiled = await compileShader(module, { id: 'test-cloud-medium-module.wgsl' });
     if (!compiled.ok) throw compiled.error;
-    expect(compiled.value.reflection.entryPoints?.map((entry) => entry.name)).toEqual(
-      expect.arrayContaining(['fs_shadow', 'camera_probe', 'fs_main']),
+    // No entry point reaches them, and the kernel trace calls both by name.
+    expect(compiled.value.wgsl).toContain('fn evaluateCloudMedium(');
+    expect(compiled.value.wgsl).toContain('fn cloud_program_parameters(');
+    expect(compiled.value.wgsl).toContain('struct CloudMediumSample');
+    const tooMany = Object.fromEntries(
+      Array.from({ length: 9 }, (_, index) => [
+        `v${index}`,
+        { kind: 'vector', default: [0, 0, 0, 0] } as const,
+      ]),
     );
+    expect(() => cloudMediumModule(source, tooMany, {})).toThrow(/8 vec4f slots/);
   }, 30000);
 
   it('packs resolved instance values without changing the authored program', () => {
@@ -190,7 +166,9 @@ describe('generic cooked cloud renderer', () => {
     const accepted = await decode(false);
     expect(accepted.ok).toBe(true);
     if (accepted.ok && variant !== undefined)
-      expect(accepted.value.rendererPrograms?.[variant.programIdentity]).toContain('fs_shadow');
+      expect(accepted.value.rendererPrograms?.[variant.programIdentity]).toContain(
+        'fn evaluateCloudMedium(',
+      );
     expect((await decode(true)).ok).toBe(false);
     const { cookIdentity: _cookIdentity, ...facts } = draft.payload;
     const legacyFacts = {

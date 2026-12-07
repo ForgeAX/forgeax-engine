@@ -117,8 +117,13 @@ function copyWorldIfChanged(row: SceneTransformRow, src: ArrayLike<number>): boo
 }
 
 /** Tracks the admitted entity rows for both full and incremental kernel scene publication. */
+// Source ids below this bound are also indexed by position; larger ids stay in the Map only.
+const DENSE_ROW_LIMIT = 1 << 20;
+
 export class KernelSceneObjects {
   readonly rows = new Map<number, SceneObjectRecord>();
+  /** Rows whose source id is a small integer, for the per-row lookups of a transform batch. */
+  private readonly denseRows: (SceneObjectRecord | undefined)[] = [];
   readonly upserts: UpsertObjectInput[] = [];
   readonly removed: RenderObjectId[] = [];
   private readonly matrices = new KernelSceneMatrixPages<Float32Array>(Float32Array);
@@ -171,6 +176,7 @@ export class KernelSceneObjects {
   clear(): void {
     this.begin();
     this.rows.clear();
+    this.denseRows.length = 0;
     this.matrices.clear();
     this.nextId = 1;
     this.transparent = this.skinned = 0;
@@ -217,6 +223,7 @@ export class KernelSceneObjects {
       });
       this.seen++;
       this.rows.set(entityId, row);
+      if (entityId >= 0 && entityId < DENSE_ROW_LIMIT) this.denseRows[entityId] = row;
       this.upserts.push(row);
       copyWorldIfChanged(row, obj.worldMatrix);
       this.transforms.push(row);
@@ -324,6 +331,7 @@ export class KernelSceneObjects {
     this.removed.push(row.objectId);
     this.onRemoveFn?.(row.objectId);
     this.rows.delete(entityId);
+    if (entityId >= 0 && entityId < DENSE_ROW_LIMIT) this.denseRows[entityId] = undefined;
     this.matrices.remove(row);
   }
 
@@ -333,6 +341,7 @@ export class KernelSceneObjects {
       this.onRemoveFn?.(row.objectId);
     }
     this.rows.clear();
+    this.denseRows.length = 0;
     this.matrices.clear();
     this.transparent = 0;
     this.skinned = 0;
@@ -348,7 +357,8 @@ export class KernelSceneObjects {
   moveBatch(ids: ArrayLike<number>, matrices: Float32Array, count: number): void {
     const start = this.transforms.length;
     for (let i = 0; i < count; i++) {
-      const row = this.rows.get(ids[i] as number);
+      const id = ids[i] as number;
+      const row = id >= 0 && id < DENSE_ROW_LIMIT ? this.denseRows[id] : this.rows.get(id);
       if (row === undefined) continue;
       const offset = i * 16;
       for (let k = 0; k < 16; k++) row.world[row.offset + k] = matrices[offset + k] as number;

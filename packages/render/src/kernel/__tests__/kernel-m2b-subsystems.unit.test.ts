@@ -5,7 +5,7 @@
 //     WBOIT, StereoCamera (side-by-side / top-bottom / anaglyph), and PCSS contact shadows.
 
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import { World } from '@forgeax/engine-ecs';
+import { type EntityHandle, World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import {
   type KernelAssetApi,
@@ -16,7 +16,6 @@ import {
   type StereoCompositeRuntimeParams,
   type SubsurfaceScatterRuntimeParams,
   type TextureId,
-  type VolumetricCloudRuntimeParams,
   type WaterAdvancedRuntimeParams,
 } from '@forgeax/engine-render-kernel';
 import { Transform, WaterBodyInstance } from '@forgeax/engine-scene';
@@ -28,6 +27,7 @@ import {
   type WaterBodyAsset,
 } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
+import type { CloudKernelLayer } from '../../cloud/kernel-feature';
 import {
   Camera,
   perspective,
@@ -54,6 +54,7 @@ import {
   collectSubmittedTerrainSectionsWithLod,
   computeTerrainSectionLodPlan,
 } from '../ecs-terrain-lod-sync';
+import { MaterialUseIndex } from '../material-use-index';
 
 function makeMultiSectionTerrainAsset(
   layerMaterials: readonly [unknown, unknown, unknown],
@@ -156,7 +157,7 @@ function makeMockAssets() {
 
 function makeMockHost() {
   let waterParams: WaterAdvancedRuntimeParams | undefined;
-  let cloudParams: VolumetricCloudRuntimeParams | undefined;
+  let cloudParams: CloudKernelLayer | undefined;
   let sssParams: SubsurfaceScatterRuntimeParams | undefined;
   let oitVertices = 0;
   let stereoParams: StereoCompositeRuntimeParams | undefined;
@@ -183,15 +184,31 @@ function makeMockHost() {
         dispose() {},
       });
     },
-    enableVolumetricCloud() {
+    enableCloudLayer() {
       return ok({
-        feature: dummyFeature('kernel.volumetric-cloud'),
-        featureName: 'kernel.volumetric-cloud',
-        setParams(p) {
-          cloudParams = p;
+        feature: dummyFeature('kernel.cloud-layer'),
+        shadowFeature: dummyFeature('kernel.cloud-layer.shadow'),
+        setLayer(layer) {
+          cloudParams = layer;
+          return ok(undefined);
+        },
+        resetHistory() {},
+        inspect() {
+          return {
+            active: cloudParams !== undefined,
+            medium: cloudParams?.medium,
+            traceSize: [0, 0] as const,
+            historyUsed: false,
+            historyResets: 0,
+            frames: 0,
+            shadow: undefined,
+          };
         },
         dispose() {},
       });
+    },
+    resolveCloudTexture() {
+      return undefined;
     },
     enableSubsurfaceScatter() {
       return ok({
@@ -261,7 +278,22 @@ function makeMockHost() {
   };
 }
 
-function makeFrameCtx(): SubsystemsFrameContext {
+/** The index `EcsSceneSource` maintains, built here for a world it never synchronized. */
+function indexMaterialUse(world: World): MaterialUseIndex {
+  const index = new MaterialUseIndex();
+  world
+    .query({ read: [MeshRenderer] })
+    .unwrap()
+    .forEach((row) => {
+      index.set(row.entity, row.get(MeshRenderer).materials);
+    });
+  return index;
+}
+
+function makeFrameCtx(
+  materialUse: MaterialUseIndex,
+  oitClaimedEntities?: ReadonlySet<EntityHandle>,
+): SubsystemsFrameContext {
   const proj = kernelMat4Perspective(Math.PI / 3, 1, 0.1, 100, new Float32Array(16));
   const view = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -5, 1]);
   return {
@@ -276,6 +308,8 @@ function makeFrameCtx(): SubsystemsFrameContext {
     },
     lights: [],
     envBinding: {},
+    materialUse,
+    oitClaimedEntities,
   };
 }
 
@@ -415,7 +449,20 @@ describe('Terrain LOD & Material-IDs + EcsSubsystemsSync (Wave M2B-3)', () => {
       )
       .unwrap();
 
-    const rightCam = sync.sync(world, mockAssets, host, makeFrameCtx());
+    // As the render host does: claimed entities leave the scene source and its index.
+    const claimed = collectOitClaimedEntities(world);
+    const materialUse = indexMaterialUse(world);
+    for (const entity of claimed ?? []) materialUse.remove(entity);
+    // Material-driven features read the index: no frame walks every MeshRenderer row.
+    const meshRendererQueries: unknown[] = [];
+    const query = world.query.bind(world);
+    world.query = ((spec: Parameters<World['query']>[0]) => {
+      const named = [...(spec.read ?? []), ...(spec.write ?? [])] as readonly unknown[];
+      if (named.includes(MeshRenderer)) meshRendererQueries.push(spec);
+      return query(spec);
+    }) as World['query'];
+    const rightCam = sync.sync(world, mockAssets, host, makeFrameCtx(materialUse, claimed));
+    expect(meshRendererQueries).toEqual([]);
     const st = getState();
     const status = sync.getStatus();
 
@@ -426,6 +473,8 @@ describe('Terrain LOD & Material-IDs + EcsSubsystemsSync (Wave M2B-3)', () => {
     expect(status.volumetricCloudActive).toBe(true);
     expect(st.cloudParams?.bottomMeters).toBe(1200);
     expect(st.cloudParams?.coverageBias).toBeCloseTo(0.25, 4);
+    expect(st.cloudParams?.medium).toBe('procedural');
+    expect(status.volumetricCloud.issue).toBeUndefined();
 
     expect(status.subsurfaceActive).toBe(true);
     expect(st.sssParams?.active).toBe(true);
@@ -450,7 +499,12 @@ describe('Terrain LOD & Material-IDs + EcsSubsystemsSync (Wave M2B-3)', () => {
     // Switching transparency back to sorted clears OIT cleanly.
     const cam = world.get(camEntity, Camera).unwrap();
     world.set(camEntity, Camera, { ...cam, transparency: TRANSPARENCY_SORTED }).unwrap();
-    sync.sync(world, mockAssets, host, makeFrameCtx());
+    expect(collectOitClaimedEntities(world)).toBeUndefined();
+    // Nothing is claimed now, so the scene source renders and indexes every entity.
+    const sortedUse = indexMaterialUse(world);
+    meshRendererQueries.length = 0;
+    sync.sync(world, mockAssets, host, makeFrameCtx(sortedUse));
+    expect(meshRendererQueries).toEqual([]);
     expect(sync.getStatus().oitActive).toBe(false);
     expect(sync.getStatus().oitRequestedMode).toBe('sorted');
     expect(sync.getStatus().oitAccumulatedDrawCount).toBe(0);

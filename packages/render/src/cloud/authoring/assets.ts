@@ -35,7 +35,7 @@ import {
   resolveCloudParameters,
   validateCloudMaterial,
 } from './material';
-import { cloudRendererParameterNames, cloudRendererProgram } from './renderer-program';
+import { cloudMediumModule, cloudRendererParameterNames } from './renderer-program';
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8', { fatal: true });
@@ -291,6 +291,55 @@ function validateReferenceKernel(
     );
 }
 
+/** Compiles one variant's production renderer module and records its artifact. */
+async function cookProductionRenderer(
+  options: CloudCookOptions,
+  loadRendererModules: NonNullable<CloudCookOptions['loadRendererModules']>,
+  program: {
+    readonly source: string;
+    readonly programName: string;
+    readonly parameters: Parameters<typeof cloudMediumModule>[1];
+    readonly staticValues: Parameters<typeof cloudMediumModule>[2];
+    readonly location: { readonly guid: string; readonly source: string };
+  },
+  out: {
+    readonly artifacts: Record<string, NativeCookArtifact>;
+    readonly dependencies: string[];
+    readonly index: number;
+  },
+): Promise<NonNullable<CloudMaterialAsset['variants'][number]['renderer']>> {
+  const modules = await loadRendererModules();
+  out.dependencies.push(...modules.sourcePaths);
+  let mediumModule: string;
+  try {
+    mediumModule = cloudMediumModule(program.source, program.parameters, program.staticValues);
+  } catch (cause) {
+    return failCook('cloud-program-invalid', program.location, 'program.parameters', String(cause));
+  }
+  const production = await options.compile(
+    mediumModule,
+    `${program.programName}.renderer`,
+    modules.imports,
+  );
+  if (!production.ok)
+    failCook(
+      'cloud-program-invalid',
+      program.location,
+      'renderer',
+      JSON.stringify(production.error),
+    );
+  const artifact = `renderer-${out.index}.wgsl`;
+  const bytes = textEncoder.encode(production.value.wgsl);
+  out.artifacts[artifact] = { mediaType: 'text/wgsl', bytes };
+  return {
+    uniformAbiVersion: CLOUD_RENDERER_UNIFORM_ABI_VERSION,
+    artifact,
+    programDigest: digestCloudBytes(bytes),
+    bindings: production.value.bindings,
+    parameterNames: cloudRendererParameterNames(program.parameters),
+  };
+}
+
 async function cookMaterial(
   input: CookInput,
   options: CloudCookOptions,
@@ -324,32 +373,17 @@ async function cookMaterial(
     const compiler = await options.compilerIdentity();
     const declarations = declareCloudParameters(parameters, densityKernelIdentity !== undefined);
     for (const staticValues of variantsOf(parameters)) {
-      let renderer: CloudMaterialAsset['variants'][number]['renderer'];
-      if (
+      const renderer =
         densityKernelIdentity === undefined &&
         refs.length === 0 &&
         options.loadRendererModules !== undefined
-      ) {
-        const modules = await options.loadRendererModules();
-        dependencies.push(...modules.sourcePaths);
-        const production = await options.compile(
-          cloudRendererProgram(loaded.source, parameters, staticValues),
-          `${programName}.renderer`,
-          modules.imports,
-        );
-        if (!production.ok)
-          failCook('cloud-program-invalid', location, 'renderer', JSON.stringify(production.error));
-        const artifact = `renderer-${variants.length}.wgsl`;
-        const bytes = textEncoder.encode(production.value.wgsl);
-        artifacts[artifact] = { mediaType: 'text/wgsl', bytes };
-        renderer = {
-          uniformAbiVersion: CLOUD_RENDERER_UNIFORM_ABI_VERSION,
-          artifact,
-          programDigest: digestCloudBytes(bytes),
-          bindings: production.value.bindings,
-          parameterNames: cloudRendererParameterNames(parameters),
-        };
-      }
+          ? await cookProductionRenderer(
+              options,
+              options.loadRendererModules,
+              { source: loaded.source, programName, parameters, staticValues, location },
+              { artifacts, dependencies, index: variants.length },
+            )
+          : undefined;
       const compiled = await options.compile(
         wrapProgram(
           densityKernelIdentity === undefined ? loaded.source : REFERENCE_PROBE_WGSL,

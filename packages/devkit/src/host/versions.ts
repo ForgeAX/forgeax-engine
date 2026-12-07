@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { execFileCommand } from '../child-process.js';
-import { findSdkContext } from '../sdk.js';
+import { findEngineAuthoringContext } from '../engine-authoring.js';
 import type { ProjectFacts } from '../types.js';
 
 export interface HostVersions {
@@ -40,14 +40,15 @@ export async function hostVersions(
   let engine = releaseLabel(manifest.version);
   if (engine === undefined) {
     const sourceRoot = resolve(dirname(manifestPath), '../..');
-    // Never attribute an installed SDK to a consuming game's ancestor Git repository.
+    // Never attribute an installed Engine package to a consuming game's ancestor Git repository.
     if (existsSync(resolve(sourceRoot, '.git'))) engine = await commitLabel(sourceRoot);
     else {
-      const sdk = await findSdkContext();
+      const authoring = await findEngineAuthoringContext();
       engine =
-        sdk === undefined
+        authoring === undefined
           ? 'unversioned'
-          : (releaseLabel(sdk.manifest.sdkVersion) ?? sdk.manifest.engineCommit.slice(0, 12));
+          : (releaseLabel(authoring.manifest.engineVersion) ??
+            authoring.manifest.engineCommit.slice(0, 12));
     }
   }
   return {

@@ -11,11 +11,14 @@ import type {
   InterleavedBufferAttribute,
 } from 'three/src/Three.Core.js';
 
+import type { DirectMeshRefToken } from './direct-asset-cache-gc';
+
 export type ThreeAttribute = BufferAttribute | InterleavedBufferAttribute;
 
 export interface DirectMeshEntry {
   readonly key: string;
   readonly record: NonNullable<ReturnType<KernelStandardSceneRenderer['getMeshRecord']>>;
+  readonly refToken?: DirectMeshRefToken | undefined;
   posVersion: number;
   normVersion: number;
   uvVersion: number;
@@ -30,7 +33,7 @@ export interface DirectMeshEntry {
   drawRangeCount: number;
   refCount: number;
   lastCheckedEpoch: number;
-  stagingVertices?: Float32Array;
+  stagingVertices?: Float32Array | undefined;
   sharedAttrs?: readonly unknown[] | undefined;
 }
 

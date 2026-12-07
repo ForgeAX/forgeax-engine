@@ -87,7 +87,7 @@ function colliderShape(workload, index) {
     if (index < end) return name;
   }
 }
-function childScene(workload, group, size, withInstances) {
+function childScene(workload, group, size, withInstances, origin) {
   return {
     kind: 'scene',
     entities: Object.fromEntries([
@@ -98,7 +98,12 @@ function childScene(workload, group, size, withInstances) {
           `n${local}`,
           {
             components: {
-              Transform: { pos: [local % 8, 0, Math.floor(local / 8)] },
+              Transform: {
+                pos:
+                  local === 0 && origin !== undefined
+                    ? origin
+                    : [local % 8, 0, Math.floor(local / 8)],
+              },
               Mobility: { kind: 0 },
               MeshFilter: { assetHandle: guidText(`mesh/${index % workload.meshAssets}`) },
               MeshRenderer: {
@@ -161,7 +166,10 @@ function instanceTransforms(count) {
 }
 
 /** Real producer route; construction/validation is outside consumer load timing. */
-export async function createLevelStreamingPack(profile, { withInstances = false, baseUrl } = {}) {
+export async function createLevelStreamingPack(
+  profile,
+  { withInstances = false, baseUrl, cellOrigins } = {},
+) {
   const workload = profile.streetBlock,
     outputs = {},
     size = workload.meshEntities / workload.nestedInstances;
@@ -194,7 +202,13 @@ export async function createLevelStreamingPack(profile, { withInstances = false,
       alphaCutoff: i < maskedMaterials ? 0.5 : 0,
     });
   for (let group = 0; group < workload.nestedInstances; group++)
-    outputs[`scene/${group}`] = childScene(workload, group, size, withInstances);
+    outputs[`scene/${group}`] = childScene(
+      workload,
+      group,
+      size,
+      withInstances,
+      cellOrigins?.[group],
+    );
   outputs['scene/root'] = {
     kind: 'scene',
     entities: Object.fromEntries(
@@ -228,6 +242,7 @@ export async function createLevelStreamingPack(profile, { withInstances = false,
   return {
     producer,
     rootGuid: guidText('scene/root'),
+    cellGuids: Array.from({ length: workload.nestedInstances }, (_, i) => guidText(`scene/${i}`)),
     guids: receipt.rows.map((row) => row.guid),
     facts: {
       workloadCase: withInstances ? 'street-block-plus-instances' : 'street-block',

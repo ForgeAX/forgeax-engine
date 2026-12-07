@@ -9,60 +9,6 @@ import { nativeActionSteps } from './native-action.fixture.mjs';
 
 const steps = nativeActionSteps('ui-blitz');
 
-for (const [owner, command] of [
-  ['build-sdk', 'pnpm sdk:build'],
-  ['reproducibility', 'pnpm sdk:build'],
-  ['collision', 'pnpm build:engine'],
-]) {
-  test(`SDK Candidate ${owner} prepares the current UI payload before source production`, () => {
-    const workflow = parse(readFileSync('.github/workflows/sdk-release-candidate.yml', 'utf8'));
-    const job = workflow.jobs[owner];
-    assert.ok(job, `missing ${owner} producer`);
-    assert.ok(job.needs.includes('native-inputs'));
-    const preparation = job.steps.findIndex((step) => step.name === 'Prepare current Blitz UI');
-    const build = job.steps.findIndex((step) => step.run?.includes(command));
-    assert.ok(preparation >= 0 && build > preparation, 'prepare UI before building release bytes');
-    const install = job.steps.findIndex((step) =>
-      step.run?.includes('pnpm install --frozen-lockfile --ignore-scripts'),
-    );
-    assert.ok(install >= 0 && preparation > install);
-    const step = job.steps[preparation];
-    assert.equal(step.uses, './.github/actions/prepare-ui-blitz');
-    assert.equal(
-      step.if.trim(),
-      "needs.native-inputs.outputs.ui-artifact-name == '' && hashFiles('packages/ui-blitz/Cargo.toml') != ''",
-    );
-    assert.equal(step.with['cache-scope'], `sdk-candidate-\${{ runner.os }}-\${{ runner.arch }}`);
-    const names = [
-      'Remove stale receiver Blitz UI payload',
-      'Download source-verified Blitz UI payload',
-      'Verify source-verified Blitz UI payload',
-    ];
-    let previous = install;
-    for (const name of names) {
-      const index = job.steps.findIndex((candidate) => candidate.name === name);
-      assert.ok(index > previous && index < preparation, `${name} before fallback or production`);
-      assert.equal(job.steps[index].if, "needs.native-inputs.outputs.ui-artifact-name != ''");
-      previous = index;
-    }
-    const [remove, download, verify] = names.map((name) =>
-      job.steps.find((candidate) => candidate.name === name),
-    );
-    assert.equal(remove.run.trim(), 'rm -rf packages/ui-blitz/pkg');
-    assert.match(download.run, /download-artifact-with-retry\.mjs/);
-    assert.match(
-      download.run,
-      /--artifact-pattern "\$\{\{ needs\.native-inputs\.outputs\.ui-artifact-name \}\}"/,
-    );
-    assert.match(
-      download.run,
-      /--expected-count 1 --merge-multiple --path packages\/ui-blitz\/pkg/,
-    );
-    assert.equal(download.env.GITHUB_TOKEN, `\${{ github.token }}`);
-    assert.equal(verify.run.trim(), 'node packages/ui-blitz/scripts/verify-current.mjs');
-  });
-}
-
 test('Native GI prepares the current UI payload before its full Engine package build', () => {
   const workflow = readFileSync('.github/workflows/native-ray-query.yml', 'utf8');
   const build = workflow.indexOf('      - name: Build engine packages\n');

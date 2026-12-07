@@ -4,6 +4,7 @@ import type { ToneMapping } from 'three/src/Three.Core.js';
 import type { DirectTslPostGraphPlan } from './direct/direct-tsl-post-compiler';
 
 export const renderThreePostProcessing = Symbol('renderThreePostProcessing');
+export const disposeThreePostProcessing = Symbol('disposeThreePostProcessing');
 export const getDirectCompatibilityLedger = Symbol('getDirectCompatibilityLedger');
 
 export interface ThreePostProcessing {

@@ -11,6 +11,7 @@ import {
   type KernelResourceKey,
   type KernelSceneSource,
   type KernelStencilFaceState,
+  kernelLightWalkOpen,
 } from '@forgeax/engine-render-kernel';
 import { type MaterialAsset, type MaterialValue, RenderQueue } from '@forgeax/engine-types';
 import type { CustomSurfaceResolution } from './ecs-custom-surface-sync';
@@ -187,10 +188,8 @@ const DIFFUSE_TRANSMISSION_FS_WGSL = /* wgsl */ `
   }
   base = base * (1.0 - _dt_factor);
   let _dt_back_n = -n;
-  let _dt_count = min(u_view.light_meta.x, 48u);
   var _dt_direct = vec3<f32>(0.0);
-  for (var _dt_i: u32 = 0u; _dt_i < _dt_count; _dt_i = _dt_i + 1u) {
-    let _dt_lt = s_lights[_dt_i];
+${kernelLightWalkOpen('_dt_i', '_dt_lt', 'in.world_pos')}
     let _dt_kind = _dt_lt.flags_meta.x;
     var _dt_l = normalize(-_dt_lt.direction_intensity.xyz);
     var _dt_atten = 1.0;
@@ -199,7 +198,7 @@ const DIFFUSE_TRANSMISSION_FS_WGSL = /* wgsl */ `
       let _dt_d2 = max(dot(_dt_to, _dt_to), 0.0025);
       let _dt_d = sqrt(_dt_d2);
       _dt_l = _dt_to / _dt_d;
-      let _dt_decay = u_view.light_extra[_dt_i].y;
+      let _dt_decay = _dt_lt.extra.y;
       _dt_atten = select(1.0 / pow(_dt_d, _dt_decay), 1.0 / _dt_d2, abs(_dt_decay - 2.0) < 1e-4);
       let _dt_rng = _dt_lt.position_range.w;
       if (_dt_rng > 0.0 && _dt_rng < 1e8) {
@@ -211,7 +210,7 @@ const DIFFUSE_TRANSMISSION_FS_WGSL = /* wgsl */ `
         let _dt_sdir = normalize(_dt_lt.direction_intensity.xyz);
         let _dt_cos = dot(-_dt_l, _dt_sdir);
         let _dt_outer = _dt_lt.color_outer_cos.w;
-        let _dt_inner = max(_dt_outer + 0.001, u_view.light_extra[_dt_i].x);
+        let _dt_inner = max(_dt_outer + 0.001, _dt_lt.extra.x);
         let _dt_t = clamp((_dt_cos - _dt_outer) / max(_dt_inner - _dt_outer, 1e-4), 0.0, 1.0);
         _dt_atten = _dt_atten * _dt_t * _dt_t * (3.0 - 2.0 * _dt_t);
       }

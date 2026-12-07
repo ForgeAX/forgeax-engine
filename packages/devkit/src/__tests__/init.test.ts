@@ -47,7 +47,7 @@ describe('createInitPlan', () => {
     const result = createInitPlan(
       facts({ devDependencies: { typescript: '5.0.0', '@types/node': '18.0.0' } }),
       {
-        sdkVersion: '0.1.0',
+        engineVersion: '0.1.0',
         packages: [],
         requirements: { node: '>=22.13.0', pnpm: '12.10.1', pnpmStoreFormat: 'v11' },
       },
@@ -64,7 +64,7 @@ describe('createInitPlan', () => {
 
   it('keeps the archive-backed Vitest toolchain on the supported version', () => {
     const result = createInitPlan(facts({}), {
-      sdkVersion: '0.1.0',
+      engineVersion: '0.1.0',
       packages: [],
       requirements: { node: '>=22.13.0', pnpm: '12.10.1', pnpmStoreFormat: 'v11' },
     });
@@ -77,7 +77,7 @@ describe('createInitPlan', () => {
 
   it('accepts the public Engine umbrella dependency in an archive-backed project', () => {
     const result = createInitPlan(facts({ dependencies: { '@forgeax/engine': 'workspace:*' } }), {
-      sdkVersion: '0.1.0',
+      engineVersion: '0.1.0',
       packages: [
         {
           name: '@forgeax/engine',

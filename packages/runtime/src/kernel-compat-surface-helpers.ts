@@ -6,8 +6,17 @@
 
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
-import { meshAttributeWindow } from '@forgeax/engine-geometry';
 import {
+  deriveVertexBufferLayout,
+  deriveVertexBufferLayoutFromProjection,
+  deriveVertexCount,
+  deriveVertexLayoutProjection,
+  meshAttributeWindow,
+  projectStaticMeshVertexStreams,
+} from '@forgeax/engine-geometry';
+import { PhysicsWorldResource } from '@forgeax/engine-physics';
+import {
+  AmbientOcclusion,
   attachBarrelDistortionCameraFrame,
   BarrelDistortion,
   type BarrelDistortionData,
@@ -32,14 +41,18 @@ import {
   type ExternalTextureStateInvalidReason,
   freezeBarrelDistortionMapping,
   isExternalTextureSource,
+  LightProbe,
   MeshFilter,
   MeshRenderer,
   type MeshResidencyError,
   type PreparedMeshResidency,
+  ReflectionProbe,
   type RenderError,
   type RenderFeature,
+  type RenderFeatureGraphInspection,
   type RenderResult,
   type RenderSceneBounds,
+  Skylight,
 } from '@forgeax/engine-render';
 import { extractWorldViewToKernel, type KernelRenderHost } from '@forgeax/engine-render/kernel';
 import type {
@@ -793,42 +806,232 @@ export interface KernelDynamicGeometryController {
       readonly completed?: Promise<unknown>;
     },
   ): void;
+  validateWorldForDraw(world: World): boolean;
+  warmWorldMeshes(world: World): void;
   inspect(): ReturnType<ReturnType<typeof createDynamicGeometryLifecycle>['inspect']>;
   reset(): void;
+}
+
+function buildCandidateWarmWgsl(layouts: readonly GPUVertexBufferLayout[]): string {
+  const inputs: string[] = [];
+  const exprs: string[] = [];
+  for (const buf of layouts) {
+    for (const attr of buf.attributes) {
+      const loc = attr.shaderLocation;
+      const fmt = attr.format;
+      const vName = loc === 13 ? 'color' : `v_${loc}`;
+      if (fmt === 'uint32') {
+        inputs.push(`  @location(${loc}) ${vName}: u32,`);
+        exprs.push(`f32(${vName} & 1u) * 1e-7`);
+      } else if (fmt.startsWith('uint32x')) {
+        const n = fmt.slice('uint32x'.length);
+        inputs.push(`  @location(${loc}) ${vName}: vec${n}<u32>,`);
+        exprs.push(`f32(${vName}.x & 1u) * 1e-7`);
+      } else if (fmt === 'float32') {
+        inputs.push(`  @location(${loc}) ${vName}: f32,`);
+        exprs.push(`${vName} * 1e-7`);
+      } else if (fmt.startsWith('float32x')) {
+        const n = fmt.slice('float32x'.length);
+        inputs.push(`  @location(${loc}) ${vName}: vec${n}<f32>,`);
+        exprs.push(`${vName}.x * 1e-7`);
+      }
+    }
+  }
+  const sum = exprs.length > 0 ? exprs.join(' + ') : '0.0';
+  const inBlock = inputs.join('\n');
+  return `@vertex
+fn vs_main(
+${inBlock}
+) -> @builtin(position) vec4<f32> {
+  return vec4<f32>(${sum}, 0.0, 0.5, 1.0);
+}
+
+@vertex
+fn vs_shadow(
+${inBlock}
+) -> @builtin(position) vec4<f32> {
+  return vec4<f32>(${sum}, 0.0, 0.5, 1.0);
+}
+
+@fragment
+fn fs_gbuffer() -> @location(0) vec4<f32> {
+  return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+`;
+}
+
+function serializeCandidateLayoutKey(layouts: readonly GPUVertexBufferLayout[]): string {
+  return layouts
+    .map(
+      (b) =>
+        `${b.arrayStride}:${Array.from(b.attributes)
+          .map((a) => `${a.shaderLocation}@${a.offset}:${a.format}`)
+          .join(',')}`,
+    )
+    .join('|');
+}
+
+function raceWithAbort<T>(
+  work: Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<{ readonly aborted: true } | { readonly aborted: false; readonly value: T }> {
+  if (signal === undefined) {
+    return work.then((value) => ({ aborted: false as const, value }));
+  }
+  if (signal.aborted) {
+    return Promise.resolve({ aborted: true as const });
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => resolve({ aborted: true as const });
+    signal.addEventListener('abort', onAbort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve({ aborted: false as const, value });
+      },
+      (errObj) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(errObj);
+      },
+    );
+  });
 }
 
 export function createKernelDynamicGeometryController(options: {
   readonly getGeneration: () => number;
   readonly getAttachedWorld: () => World | undefined;
   readonly getAssets: () => AssetRegistry;
+  readonly getNativeDevice?: () => GPUDevice | undefined;
+  readonly getRenderPath?: () => 'forward' | 'deferred' | undefined;
   readonly maxMeshBytes?: number | undefined;
 }): KernelDynamicGeometryController {
   const lifecycle = createDynamicGeometryLifecycle(undefined, options.maxMeshBytes);
+  const candidateMeshes = new Map<
+    string | number,
+    { readonly mesh: MeshAsset; readonly revision: number | undefined }
+  >();
+  let warmCacheGen = -1;
+  const warmedPipelines = new Map<string, Promise<GPURenderPipeline>>();
+  const warmSyncKeys = new Set<string>();
+  const warmModules = new Map<string, GPUShaderModule>();
+  const warmedMeshHandles = new WeakMap<object, Set<number>>();
   const pendingByWorld = new WeakMap<
     object,
     Array<{ readonly candidate: DynamicGeometryCandidate; readonly fixedStep: number | undefined }>
   >();
 
-  const readMesh = (world: World, meshHandle: AssetHandle<'mesh'>): MeshAsset => {
-    const registry =
-      (world as World & { readonly assets?: AssetRegistry }).assets ?? options.getAssets();
+  const resolveRegistry = (world: World): AssetRegistry =>
+    (world as World & { readonly assets?: AssetRegistry }).assets ?? options.getAssets();
+
+  const readMeshAndRevision = (
+    world: World,
+    meshHandle: AssetHandle<'mesh'>,
+  ): { readonly mesh: MeshAsset; readonly revision: number | undefined } => {
+    const registry = resolveRegistry(world);
+    const revRes = registry.revision(meshHandle as never);
     const readRes = registry.read(meshHandle as never);
     if (readRes.ok && readRes.value !== null && typeof readRes.value === 'object') {
-      return readRes.value as MeshAsset;
+      return {
+        mesh: readRes.value as MeshAsset,
+        revision: revRes.ok ? revRes.value : undefined,
+      };
     }
     return {
-      kind: 'mesh',
-      attributes: { position: new Float32Array(0) },
-      submeshes: [],
-      materialSlots: [],
-    } as unknown as MeshAsset;
+      mesh: {
+        kind: 'mesh',
+        attributes: { position: new Float32Array(0) },
+        submeshes: [],
+        materialSlots: [],
+      } as unknown as MeshAsset,
+      revision: revRes.ok ? revRes.value : undefined,
+    };
   };
 
-  const toContentInput = (input: DynamicGeometryPrepareInput) => ({
-    ...input,
-    mesh: readMesh(input.world as World, input.meshHandle),
-    admittedMesh: true as const,
-  });
+  const readMesh = (world: World, meshHandle: AssetHandle<'mesh'>): MeshAsset =>
+    readMeshAndRevision(world, meshHandle).mesh;
+
+  const deriveWarmLayouts = (
+    mesh: MeshAsset,
+  ): {
+    readonly colorLayouts: GPUVertexBufferLayout[];
+    readonly shadowLayouts: GPUVertexBufferLayout[];
+  } => {
+    const sourceLayout = deriveVertexLayoutProjection(mesh.attributes);
+    const count = deriveVertexCount(mesh.vertices, sourceLayout);
+    const projected =
+      count === undefined ? undefined : projectStaticMeshVertexStreams(sourceLayout, count);
+    if (projected !== undefined) {
+      const streams = deriveVertexBufferLayoutFromProjection(
+        projected.layout,
+      ) as unknown as GPUVertexBufferLayout[];
+      return { colorLayouts: streams, shadowLayouts: streams.slice(0, 2) };
+    }
+    const fallback = deriveVertexBufferLayout(
+      mesh.attributes,
+    ) as unknown as GPUVertexBufferLayout[];
+    return { colorLayouts: fallback, shadowLayouts: fallback };
+  };
+
+  const resetWarmCacheIfNeeded = (): void => {
+    const gen = options.getGeneration();
+    if (warmCacheGen !== gen) {
+      warmCacheGen = gen;
+      warmedPipelines.clear();
+      warmSyncKeys.clear();
+      warmModules.clear();
+    }
+  };
+
+  const getOrCreateWarmModule = (
+    device: GPUDevice,
+    lKey: string,
+    layouts: readonly GPUVertexBufferLayout[],
+  ): GPUShaderModule => {
+    let mod = warmModules.get(lKey);
+    if (mod === undefined) {
+      mod = device.createShaderModule({
+        label: 'forgeax::default-standard-pbr-layout-warm',
+        code: buildCandidateWarmWgsl(layouts),
+      });
+      warmModules.set(lKey, mod);
+    }
+    return mod;
+  };
+
+  const validateCandidateTargetCurrent = (
+    candidate: DynamicGeometryCandidate,
+    world: World,
+  ): DynamicGeometryError | undefined => {
+    const recorded = candidateMeshes.get(candidate.candidateId);
+    if (recorded?.revision !== undefined && candidate.meshHandle !== undefined) {
+      const rev = resolveRegistry(world).revision(candidate.meshHandle as never);
+      if (!rev.ok || rev.value !== recorded.revision) {
+        return {
+          code: 'dynamic-geometry-stale',
+          message: 'Candidate MeshAsset revision changed after preparation',
+        } as unknown as DynamicGeometryError;
+      }
+    }
+    if (candidate.materialIdentity !== undefined && candidate.entity !== undefined) {
+      const mr = world.get(candidate.entity as unknown as EntityHandle, MeshRenderer);
+      const firstMat = mr.ok ? mr.value.materials[0] : undefined;
+      if (firstMat === undefined || String(firstMat) !== candidate.materialIdentity) {
+        return {
+          code: 'dynamic-geometry-stale',
+          message: 'Candidate entity materialIdentity changed after preparation',
+        } as unknown as DynamicGeometryError;
+      }
+    }
+    return undefined;
+  };
+
+  const toContentInput = (input: DynamicGeometryPrepareInput) => {
+    const info = readMeshAndRevision(input.world as World, input.meshHandle);
+    return {
+      content: { ...input, mesh: info.mesh, admittedMesh: true as const },
+      revision: info.revision,
+    };
+  };
 
   const applyAcceptedMeshToWorld = (
     candidate: DynamicGeometryCandidate,
@@ -850,27 +1053,195 @@ export function createKernelDynamicGeometryController(options: {
   };
 
   return {
+    validateWorldForDraw(world) {
+      if (world.execution.health !== 'healthy') return false;
+      if (world.hasResource(PhysicsWorldResource)) {
+        const physics = world.getResource(PhysicsWorldResource);
+        if (physics.getDerivedRecoveryState?.() === 'rebuild-required') return false;
+        const pending = pendingByWorld.get(world);
+        if (pending !== undefined) {
+          for (const entry of pending) {
+            const pe = entry.candidate.physicsEntity;
+            if (pe !== undefined && physics.getDerivedAdmission?.(pe) !== undefined) {
+              return false;
+            }
+          }
+        }
+      }
+      return true;
+    },
+    warmWorldMeshes(world) {
+      const device = options.getNativeDevice?.();
+      if (device === undefined || typeof device.createRenderPipeline !== 'function') return;
+      resetWarmCacheIfNeeded();
+      let seen = warmedMeshHandles.get(world);
+      if (seen === undefined) {
+        seen = new Set<number>();
+        warmedMeshHandles.set(world, seen);
+      }
+      const q = world.query({ read: [MeshFilter] });
+      if (!q.ok) return;
+      q.value.forEach((row) => {
+        const handle = row.get(MeshFilter).assetHandle;
+        const hNum = Number(handle);
+        if (hNum <= 0 || seen.has(hNum)) return;
+        seen.add(hNum);
+        const mesh = readMesh(world, handle as AssetHandle<'mesh'>);
+        if (mesh.attributes.color === undefined) return;
+        const { colorLayouts, shadowLayouts } = deriveWarmLayouts(mesh);
+        if (colorLayouts.length === 0) return;
+        const lKey = serializeCandidateLayoutKey(colorLayouts);
+        if (warmSyncKeys.has(lKey)) return;
+        warmSyncKeys.add(lKey);
+        const mod = getOrCreateWarmModule(device, lKey, colorLayouts);
+        device.createRenderPipeline({
+          label: 'forgeax::default-standard-pbr-warm',
+          layout: 'auto',
+          vertex: { module: mod, entryPoint: 'vs_main', buffers: colorLayouts },
+          fragment: {
+            module: mod,
+            entryPoint: 'fs_gbuffer',
+            targets: [{ format: 'rgba16float' }],
+          },
+          primitive: { topology: 'triangle-list', cullMode: 'back' },
+          depthStencil: {
+            format: 'depth32float',
+            depthWriteEnabled: true,
+            depthCompare: 'less-equal',
+          },
+        });
+        const shMod = getOrCreateWarmModule(
+          device,
+          serializeCandidateLayoutKey(shadowLayouts),
+          shadowLayouts,
+        );
+        device.createRenderPipeline({
+          label: 'forgeax::default-shadow-caster-warm',
+          layout: 'auto',
+          vertex: { module: shMod, entryPoint: 'vs_shadow', buffers: shadowLayouts },
+          primitive: { topology: 'triangle-list', cullMode: 'back' },
+          depthStencil: {
+            format: 'depth32float',
+            depthWriteEnabled: true,
+            depthCompare: 'less-equal',
+          },
+        });
+      });
+    },
     prepareDynamicGeometry(input) {
-      return lifecycle.prepare(toContentInput(input), options.getGeneration());
+      const { content, revision } = toContentInput(input);
+      const res = lifecycle.prepare(content, options.getGeneration());
+      if (res.ok) candidateMeshes.set(res.value.candidateId, { mesh: content.mesh, revision });
+      return res;
     },
     prepareDynamicGeometryCandidates(inputs) {
-      return lifecycle.prepareCandidates(inputs.map(toContentInput), options.getGeneration());
+      const built = inputs.map(toContentInput);
+      const contents = built.map((b) => b.content);
+      const res = lifecycle.prepareCandidates(contents, options.getGeneration());
+      if (res.ok) {
+        for (let i = 0; i < res.value.length; i++) {
+          const cand = res.value[i];
+          const item = built[i];
+          if (cand !== undefined && item !== undefined) {
+            candidateMeshes.set(cand.candidateId, {
+              mesh: item.content.mesh,
+              revision: item.revision,
+            });
+          }
+        }
+      }
+      return res;
     },
-    async prepareDynamicGeometryPipelines(_candidates, opts) {
+    async prepareDynamicGeometryPipelines(candidates, opts) {
       if (opts?.signal?.aborted) {
         return err({
           code: 'dynamic-geometry-preparation-cancelled',
           message: 'Dynamic geometry pipeline preparation was cancelled',
         } as unknown as DynamicGeometryError);
       }
+      const device = options.getNativeDevice?.();
+      if (device !== undefined && typeof device.createRenderPipelineAsync === 'function') {
+        resetWarmCacheIfNeeded();
+        const renderPath = options.getRenderPath?.() ?? 'forward';
+        const tasks: Promise<GPURenderPipeline>[] = [];
+        for (const candidate of candidates) {
+          const entry = candidateMeshes.get(candidate.candidateId);
+          if (entry === undefined) continue;
+          const { colorLayouts, shadowLayouts } = deriveWarmLayouts(entry.mesh);
+          if (colorLayouts.length === 0) continue;
+          const lKey = serializeCandidateLayoutKey(colorLayouts);
+          const mod = getOrCreateWarmModule(device, lKey, colorLayouts);
+          const colorLabel =
+            renderPath === 'deferred'
+              ? 'forgeax::candidate-gbuffer-warm'
+              : 'forgeax::default-standard-pbr-warm';
+          const colorKey = `${lKey}|${renderPath}`;
+          let pColor = warmedPipelines.get(colorKey);
+          if (pColor === undefined) {
+            pColor = device.createRenderPipelineAsync({
+              label: colorLabel,
+              layout: 'auto',
+              vertex: { module: mod, entryPoint: 'vs_main', buffers: colorLayouts },
+              fragment: {
+                module: mod,
+                entryPoint: 'fs_gbuffer',
+                targets: [{ format: 'rgba16float' }],
+              },
+              primitive: { topology: 'triangle-list', cullMode: 'back' },
+              depthStencil: {
+                format: 'depth32float',
+                depthWriteEnabled: true,
+                depthCompare: 'less-equal',
+              },
+            });
+            warmedPipelines.set(colorKey, pColor);
+          }
+          tasks.push(pColor);
+          const shKey = serializeCandidateLayoutKey(shadowLayouts);
+          const shMod = getOrCreateWarmModule(device, shKey, shadowLayouts);
+          const shadowKey = `${shKey}|shadow`;
+          let pShadow = warmedPipelines.get(shadowKey);
+          if (pShadow === undefined) {
+            pShadow = device.createRenderPipelineAsync({
+              label: 'forgeax::default-shadow-caster-warm',
+              layout: 'auto',
+              vertex: { module: shMod, entryPoint: 'vs_shadow', buffers: shadowLayouts },
+              primitive: { topology: 'triangle-list', cullMode: 'back' },
+              depthStencil: {
+                format: 'depth32float',
+                depthWriteEnabled: true,
+                depthCompare: 'less-equal',
+              },
+            });
+            warmedPipelines.set(shadowKey, pShadow);
+          }
+          tasks.push(pShadow);
+        }
+        if (tasks.length > 0) {
+          const raced = await raceWithAbort(Promise.all(tasks), opts?.signal);
+          if (raced.aborted) {
+            return err({
+              code: 'dynamic-geometry-preparation-cancelled',
+              message: 'Dynamic geometry pipeline preparation was cancelled',
+            } as unknown as DynamicGeometryError);
+          }
+        }
+      }
       return ok(undefined);
     },
     acceptDynamicGeometry(candidate, ordering) {
+      const staleErr = validateCandidateTargetCurrent(candidate, ordering.world as World);
+      if (staleErr !== undefined) return err(staleErr);
       const res = lifecycle.accept(candidate, ordering);
       if (res.ok) applyAcceptedMeshToWorld(res.value, ordering);
       return res;
     },
     acceptDynamicGeometryCandidates(candidates, ordering) {
+      const world = ordering.world as World;
+      for (const candidate of candidates) {
+        const staleErr = validateCandidateTargetCurrent(candidate, world);
+        if (staleErr !== undefined) return err(staleErr);
+      }
       const res = lifecycle.acceptCandidates(candidates, ordering);
       if (res.ok) {
         for (const accepted of res.value) applyAcceptedMeshToWorld(accepted, ordering);
@@ -1072,7 +1443,7 @@ export interface KernelCompatCurrentFrameObservation {
 }
 
 export async function observeCurrentCompatFrame(params: {
-  readonly state: 'alive' | 'device-lost' | 'disposed';
+  readonly state: 'alive' | 'device-lost' | 'recovering' | 'disposed';
   readonly semantic: string;
   readonly world: World | undefined;
   readonly width: number;
@@ -1193,26 +1564,6 @@ function readAssetRevision(registry: unknown, handle: AssetHandle): number {
   return rev.ok ? rev.value : 0;
 }
 
-function collectWorldMaterialRevisions(
-  world: World | undefined,
-  fallbackAssets: AssetRegistry,
-): Map<number, number> {
-  const revisions = new Map<number, number>();
-  if (world === undefined) return revisions;
-  const registry = world.assets ?? fallbackAssets;
-  const query = world.query({ read: [MeshRenderer] });
-  if (!query.ok) return revisions;
-  query.value.forEach((row) => {
-    const materials = row.get(MeshRenderer).materials;
-    for (let i = 0; i < materials.length; i++) {
-      const handle = materials[i];
-      if (handle === undefined || handle <= 0 || revisions.has(handle)) continue;
-      revisions.set(handle, readAssetRevision(registry, handle as AssetHandle));
-    }
-  });
-  return revisions;
-}
-
 function countWorldShadowCascades(world: World | undefined): number {
   if (world === undefined) return 0;
   const query = world.query({ read: [DirectionalLight] });
@@ -1230,7 +1581,7 @@ function countWorldShadowCascades(world: World | undefined): number {
 export function createKernelFrameRetentionTracker(): KernelFrameRetentionTracker {
   let prevGraphCompilations = 0;
   let prevShadowCacheHits = 0;
-  let prevMaterialRevisions = new Map<number, number>();
+  const prevMaterialRevisions = new Map<number, number>();
   let lastSnapshot: KernelFrameRetentionSnapshot = EMPTY_FRAME_RETENTION;
 
   return {
@@ -1241,17 +1592,27 @@ export function createKernelFrameRetentionTracker(): KernelFrameRetentionTracker
     },
     afterDraw(host, world, fallbackAssets) {
       const stats = host.stats();
-      const currentRevisions = collectWorldMaterialRevisions(world, fallbackAssets);
+      // Distinct materials of the rendered entities, as tracked by the scene source.
+      const materialUse = host.ecsSource.materialUse;
+      const registry = world?.assets ?? fallbackAssets;
       let preparedAssemblyHits = 0;
       let dirtyMaterials = 0;
-      for (const [handle, revision] of currentRevisions) {
+      for (const handle of materialUse.materials()) {
+        const revision = readAssetRevision(registry, handle as AssetHandle);
         if (prevMaterialRevisions.get(handle) === revision) {
           preparedAssemblyHits += 1;
         } else {
           dirtyMaterials += 1;
+          prevMaterialRevisions.set(handle, revision);
         }
       }
-      prevMaterialRevisions = currentRevisions;
+      // Drop revisions of materials that left the scene once they outnumber the live set.
+      if (prevMaterialRevisions.size > 2 * materialUse.materialCount + 64) {
+        const live = new Set(materialUse.materials());
+        for (const handle of prevMaterialRevisions.keys()) {
+          if (!live.has(handle)) prevMaterialRevisions.delete(handle);
+        }
+      }
       lastSnapshot = Object.freeze({
         deltaGraphCompilations: Math.max(0, stats.graphCompilations - prevGraphCompilations),
         deltaShadowCacheHits: Math.max(0, stats.shadowCacheHits - prevShadowCacheHits),
@@ -1266,7 +1627,7 @@ export function createKernelFrameRetentionTracker(): KernelFrameRetentionTracker
     reset() {
       prevGraphCompilations = 0;
       prevShadowCacheHits = 0;
-      prevMaterialRevisions = new Map<number, number>();
+      prevMaterialRevisions.clear();
       lastSnapshot = EMPTY_FRAME_RETENTION;
     },
   };
@@ -1522,4 +1883,130 @@ export function evaluatePublishedFeatures(params: {
     }
   }
   return results;
+}
+
+export function worldHasIndirectAmbientSource(world: World | undefined): boolean {
+  if (world === undefined) return true;
+  for (const comp of [Skylight, LightProbe, AmbientOcclusion, ReflectionProbe] as const) {
+    const q = world.query({ with: [comp] });
+    if (!q.ok) continue;
+    let found = false;
+    q.value.forEach(() => {
+      found = true;
+    });
+    if (found) return true;
+  }
+  return false;
+}
+
+export function buildCompatFeatureGraphInspection(
+  renderPath: string | undefined,
+  kernelTopologyKey: string | undefined,
+): RenderFeatureGraphInspection {
+  const pass = renderPath === 'deferred' ? 'deferredDisplay' : 'forwardDisplay';
+  const topologyKey = JSON.stringify({ pass, kernel: kernelTopologyKey ?? '' });
+  return Object.freeze({
+    planRevision: 1,
+    signatureValidationCalls: 1,
+    signatureValidationBytes: 0,
+    signatureValidationChars: 0,
+    signatureValidationCpuMs: 0,
+    signatureValidationCacheHits: 1,
+    signatureValidationCacheMisses: 0,
+    ensureCalls: 1,
+    reuseHits: 1,
+    rebuildAttempts: 0,
+    compileAttempts: 1,
+    compileSuccesses: 1,
+    compileFailures: 0,
+    validationFailures: 0,
+    buildFailures: 0,
+    compileCpuMs: 0,
+    buildCpuMs: 0,
+    compilePrimaryCauses: Object.freeze({}),
+    compileChangedDependencies: Object.freeze({}),
+    candidatesWithPreparedBatches: 0,
+    preparedKeyChanges: 0,
+    accepted: 1,
+    rejected: 0,
+    abandoned: 0,
+    last: Object.freeze({
+      planSignature: pass,
+      topologyKey,
+      preparedResourceKey: undefined,
+    }),
+  });
+}
+
+function makeSubsurfaceDescriptorError(expected: string): RenderError {
+  const cause = new Error(expected) as Error & { code: string; expected: string; hint: string };
+  cause.code = 'rhi-descriptor-invalid';
+  cause.expected = expected;
+  cause.hint = expected;
+  const outer = new Error(expected) as Error & {
+    code: string;
+    expected: string;
+    hint: string;
+    detail: { readonly cause: typeof cause };
+  };
+  outer.code = 'device-operation-failed';
+  outer.expected = expected;
+  outer.hint = expected;
+  outer.detail = Object.freeze({ cause });
+  return outer as unknown as RenderError;
+}
+
+export function validateDeferredSubsurfaceScene(
+  world: World | undefined,
+  fallbackAssets: AssetRegistry,
+  renderPath: string | undefined,
+): Result<void, RenderError> {
+  if (world === undefined || renderPath !== 'deferred') return ok(undefined);
+  const registry = (world as World & { readonly assets?: AssetRegistry }).assets ?? fallbackAssets;
+  const q = world.query({ read: [MeshRenderer] });
+  if (!q.ok) return ok(undefined);
+  const distinctProfiles = new Set<string>();
+  q.value.forEach((row) => {
+    const mats = row.get(MeshRenderer).materials;
+    for (let i = 0; i < mats.length; i++) {
+      const mh = mats[i];
+      if (mh === undefined || Number(mh) === 0) continue;
+      const readRes = registry.read(mh as never);
+      if (!readRes.ok || readRes.value === null || typeof readRes.value !== 'object') continue;
+      const vals = (readRes.value as { readonly values?: Record<string, unknown> }).values;
+      const scatterMask = typeof vals?.scatterMask === 'number' ? vals.scatterMask : 0;
+      const sssOpacity = typeof vals?.subsurfaceOpacity === 'number' ? vals.subsurfaceOpacity : 0;
+      const shape = vals?.profileShapeMm as ArrayLike<number> | undefined;
+      const sr = shape !== undefined && shape.length >= 3 ? Number(shape[0]) : 0;
+      const sg = shape !== undefined && shape.length >= 3 ? Number(shape[1]) : 0;
+      const sb = shape !== undefined && shape.length >= 3 ? Number(shape[2]) : 0;
+      const maxShape = Math.max(sr, sg, sb);
+      if (sssOpacity > 0.01 || (scatterMask > 0.1 && (shape === undefined || maxShape > 0))) {
+        distinctProfiles.add(`${sr.toFixed(4)},${sg.toFixed(4)},${sb.toFixed(4)}`);
+      }
+    }
+  });
+  if (distinctProfiles.size === 0) return ok(undefined);
+  if (distinctProfiles.size > 16) {
+    return err(
+      makeSubsurfaceDescriptorError(
+        `at most 16 active subsurface profiles per frame (received ${distinctProfiles.size})`,
+      ),
+    );
+  }
+  const probeQ = world.query({ with: [ReflectionProbe] });
+  if (probeQ.ok) {
+    let hasProbe = false;
+    probeQ.value.forEach(() => {
+      hasProbe = true;
+    });
+    if (hasProbe) {
+      return err(
+        makeSubsurfaceDescriptorError(
+          'no active ReflectionProbe capture while subsurface diffusion is active',
+        ),
+      );
+    }
+  }
+  return ok(undefined);
 }

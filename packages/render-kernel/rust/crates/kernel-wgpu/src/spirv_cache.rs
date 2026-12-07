@@ -56,12 +56,17 @@ pub const SPV_CAP_MULTIVIEW: u64 = 1 << 4;
 static AOT_SPIRV_PACK_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 static AOT_SPIRV_PACK_BYTES: OnceLock<Mutex<Vec<Arc<[u8]>>>> = OnceLock::new();
 
-/// Registers a read-only filesystem path to a build-time AOT `.spvpack` shader library.
-pub fn set_aot_spirv_pack_path(path: PathBuf) {
+/// Registers or clears a read-only filesystem path to a build-time AOT `.spvpack` shader library.
+pub fn set_aot_spirv_pack_path_opt(path: Option<PathBuf>) {
     let lock = AOT_SPIRV_PACK_PATH.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = lock.lock() {
-        *guard = Some(path);
+        *guard = path;
     }
+}
+
+/// Registers a read-only filesystem path to a build-time AOT `.spvpack` shader library.
+pub fn set_aot_spirv_pack_path(path: PathBuf) {
+    set_aot_spirv_pack_path_opt(Some(path));
 }
 
 /// Registers an in-memory read-only build-time AOT `.spvpack` shader library (e.g. from APK assets / VFS).
@@ -698,13 +703,8 @@ fn load_default_aot_packs(
         }
     }
 
-    // 2. Explicit env / host path / sibling default `shaders.spvpack`.
+    // 2. Host path / sibling default `shaders.spvpack`.
     let mut candidate_paths = Vec::new();
-    if let Ok(env_path) = std::env::var("FORGEAX_SPIRV_PACK_PATH") {
-        if !env_path.trim().is_empty() {
-            candidate_paths.push(PathBuf::from(env_path));
-        }
-    }
     if let Some(lock) = AOT_SPIRV_PACK_PATH.get() {
         if let Ok(guard) = lock.lock() {
             if let Some(ref path) = *guard {

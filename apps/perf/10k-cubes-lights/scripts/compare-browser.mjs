@@ -24,6 +24,7 @@ const config = {
   port: integerEnv('PERF_PREVIEW_PORT', 5207),
   timeoutMs: integerEnv('PERF_TIMEOUT_MS', 180_000),
   cpuProfile: process.env.PERF_CPU_PROFILE === '1',
+  movingLights: process.env.PERF_MOVING_LIGHTS === '1',
 };
 const outputPath = resolve(
   process.env.PERF_COMPARE_OUTPUT ?? resolve(appRoot, 'artifacts', 'three-forgeax-comparison.json'),
@@ -84,6 +85,7 @@ function queryString() {
     pointLights: String(config.pointLights),
     spotLights: String(config.spotLights),
     profile: process.env.PERF_PROFILE ?? '0',
+    ...(config.movingLights ? { movingLights: '1' } : {}),
     // The producer must outlive warmup, measurement and the completion sentinel.
     frameLimit: String(config.warmupFrames + config.measureFrames + 2),
   });

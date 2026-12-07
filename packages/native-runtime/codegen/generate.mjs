@@ -238,6 +238,29 @@ function generateRustAbi() {
   }
   lines.push('');
 
+  const ev = schema.batchProtocols.events;
+  lines.push(`pub const EVENT_BATCH_MAGIC: [u8; 4] = *b"${ev.magic}";`);
+  lines.push(`pub const EVENT_BATCH_VERSION: u8 = ${ev.version};`);
+  for (const [k, v] of Object.entries(ev.opcodes)) {
+    lines.push(`pub const EVENT_KIND_${k}: u8 = ${v};`);
+  }
+  ev.fields.forEach((field, bit) => {
+    lines.push(`pub const EVENT_FIELD_${field.name.toUpperCase()}: u32 = 1 << ${bit};`);
+  });
+  lines.push(
+    '',
+    '/// Wire opcode of a window event kind; unknown kinds travel as `EVENT_KIND_OTHER` with their name.',
+    'pub fn event_kind_opcode(kind: &str) -> u8 {',
+    '    match kind {',
+    ...Object.entries(ev.opcodes)
+      .filter(([k]) => k !== 'OTHER')
+      .map(([k, v]) => `        "${eventKindName(k)}" => ${v},`),
+    '        _ => EVENT_KIND_OTHER,',
+    '    }',
+    '}',
+    '',
+  );
+
   lines.push(
     '#[no_mangle]',
     'pub extern "C" fn forgeax_native_abi_version() -> u32 {',
@@ -570,9 +593,18 @@ function generateCppV8Source() {
   return lines.join('\n');
 }
 
+function eventKindName(opcodeKey) {
+  return opcodeKey.toLowerCase().replaceAll('_', '-');
+}
+
 function generateTsMeta() {
   const c2d = schema.batchProtocols.canvas2d;
   const ui = schema.batchProtocols.ui;
+  const ev = schema.batchProtocols.events;
+  const eventKinds = Object.entries(ev.opcodes).sort((a, b) => a[1] - b[1]);
+  eventKinds.forEach(([key, opcode], index) => {
+    if (opcode !== index) throw new Error(`events opcode ${key} must be ${index}`);
+  });
   const lines = [
     HEADER_BANNER,
     `export const FORGEAX_NATIVE_ABI_VERSION = ${schema.abiVersion} as const;`,
@@ -594,6 +626,17 @@ function generateTsMeta() {
     'export const UI_OP = {',
     ...Object.entries(ui.opcodes).map(([k, v]) => `  ${k}: ${v},`),
     '} as const;',
+    '',
+    `export const EVENT_BATCH_MAGIC = '${ev.magic}' as const;`,
+    `export const EVENT_BATCH_VERSION = ${ev.version} as const;`,
+    '/** Event kind names indexed by wire opcode; opcode 0 carries its own name. */',
+    'export const EVENT_KIND_NAMES = [',
+    ...eventKinds.map(([k]) => `  '${k === 'OTHER' ? '' : eventKindName(k)}',`),
+    '] as const;',
+    '/** Optional event fields in presence-mask bit order. */',
+    'export const EVENT_FIELDS = [',
+    ...ev.fields.map((field) => `  ['${toCamel(field.name)}', '${field.type}'],`),
+    '] as const;',
     '',
   ];
   return lines.join('\n');

@@ -110,6 +110,8 @@ mod wire_descriptors {
         pub address_mode_v: Option<String>,
         pub address_mode_w: Option<String>,
         pub compare: Option<String>,
+        #[serde(default)]
+        pub max_anisotropy: Option<u16>,
         pub label: Option<String>,
     }
 
@@ -680,4 +682,122 @@ pub fn format_has_stencil(format: wgpu::TextureFormat) -> bool {
             | wgpu::TextureFormat::Depth32FloatStencil8
             | wgpu::TextureFormat::Stencil8
     )
+}
+
+/// Resolves `wgpu::SamplerDescriptor::anisotropy_clamp` from a `NativeSamplerDesc`.
+/// Matches UE 5.8.1 `RHIUtilities.h::ComputeAnisotropyRT` (`Clamp(..., 1, 16)`) and
+/// `RHI.h::FSamplerStateInitializerRHI::MaxAnisotropy`, plus the WebGPU/wgpu rule that
+/// `anisotropy_clamp > 1` requires mag, min and mipmap filters to all be Linear.
+pub fn resolve_sampler_anisotropy_clamp(
+    max_anisotropy: Option<u16>,
+    mag_filter: wgpu::FilterMode,
+    min_filter: wgpu::FilterMode,
+    mipmap_filter: wgpu::MipmapFilterMode,
+) -> u16 {
+    let requested = max_anisotropy.unwrap_or(1).clamp(1, 16);
+    if requested > 1
+        && mag_filter == wgpu::FilterMode::Linear
+        && min_filter == wgpu::FilterMode::Linear
+        && mipmap_filter == wgpu::MipmapFilterMode::Linear
+    {
+        requested
+    } else {
+        1
+    }
+}
+
+#[cfg(test)]
+mod sampler_anisotropy_tests {
+    use super::*;
+    use serde::de::value::{Error as DeError, MapDeserializer};
+    use serde::de::{Deserialize, Deserializer, IntoDeserializer, Visitor};
+    use serde::forward_to_deserialize_any;
+
+    struct OptU16Val(u16);
+
+    impl<'de> Deserializer<'de> for OptU16Val {
+        type Error = DeError;
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            visitor.visit_u16(self.0)
+        }
+        fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            visitor.visit_some(self.0.into_deserializer())
+        }
+        forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
+            unit unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier ignored_any
+        }
+    }
+
+    impl<'de> IntoDeserializer<'de, DeError> for OptU16Val {
+        type Deserializer = Self;
+        fn into_deserializer(self) -> Self::Deserializer {
+            self
+        }
+    }
+
+    #[test]
+    fn deserializes_max_anisotropy_from_camel_case_key() {
+        let with_aniso = NativeSamplerDesc::deserialize(MapDeserializer::<_, DeError>::new(
+            vec![("maxAnisotropy", OptU16Val(8))].into_iter(),
+        ))
+        .expect("deserialize camelCase maxAnisotropy");
+        assert_eq!(with_aniso.max_anisotropy, Some(8));
+
+        let omitted = NativeSamplerDesc::deserialize(MapDeserializer::<_, DeError>::new(
+            std::iter::empty::<(&str, OptU16Val)>(),
+        ))
+        .expect("deserialize with default max_anisotropy");
+        assert_eq!(omitted.max_anisotropy, None);
+    }
+
+    #[test]
+    fn gates_and_clamps_anisotropy_per_webgpu_filter_contract() {
+        assert_eq!(
+            resolve_sampler_anisotropy_clamp(
+                Some(16),
+                wgpu::FilterMode::Linear,
+                wgpu::FilterMode::Linear,
+                wgpu::MipmapFilterMode::Linear,
+            ),
+            16
+        );
+        assert_eq!(
+            resolve_sampler_anisotropy_clamp(
+                Some(64),
+                wgpu::FilterMode::Linear,
+                wgpu::FilterMode::Linear,
+                wgpu::MipmapFilterMode::Linear,
+            ),
+            16
+        );
+        assert_eq!(
+            resolve_sampler_anisotropy_clamp(
+                Some(0),
+                wgpu::FilterMode::Linear,
+                wgpu::FilterMode::Linear,
+                wgpu::MipmapFilterMode::Linear,
+            ),
+            1
+        );
+        // Nearest mag/min/mipmap must clamp anisotropy back to 1 per WebGPU spec.
+        assert_eq!(
+            resolve_sampler_anisotropy_clamp(
+                Some(8),
+                wgpu::FilterMode::Nearest,
+                wgpu::FilterMode::Linear,
+                wgpu::MipmapFilterMode::Linear,
+            ),
+            1
+        );
+        assert_eq!(
+            resolve_sampler_anisotropy_clamp(
+                Some(8),
+                wgpu::FilterMode::Linear,
+                wgpu::FilterMode::Linear,
+                wgpu::MipmapFilterMode::Nearest,
+            ),
+            1
+        );
+    }
 }

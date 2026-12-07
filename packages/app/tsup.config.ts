@@ -18,6 +18,7 @@ export default defineConfig({
     'task-worker-runtime': 'src/execution/task-worker-runtime.ts',
   },
   external: [
+    '@forgeax/engine-graphics-extras',
     // Keep the renderer package boundary intact. The app shell must not inline
     // runtime -> rhi-wgpu -> engine-wgpu-wasm, because the wasm owner resolves
     // its sibling `pkg/` asset relative to its own dist entry.

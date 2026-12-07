@@ -34,36 +34,49 @@ export function createTextureGeneratorPackCooker(
       options.sourceSnapshot ?? collectMaterialSources([...roots, ...engineRoots], engineRoots)
     );
   };
+  /** With `scoped`, project module text is left out; module ids still count. */
+  const sourceIdentity = async (scoped: boolean): Promise<string> => {
+    const snapshot = await sources();
+    const native = (await getCompilerFingerprint()).unwrap();
+    const implementation = await Promise.all(
+      [
+        import.meta.url,
+        import.meta.resolve('@forgeax/engine-naga'),
+        import.meta.resolve('@forgeax/engine-shader'),
+        import.meta.resolve('@forgeax/engine-types'),
+      ].map(async (url) =>
+        createHash('sha256')
+          .update(await readFile(fileURLToPath(url)))
+          .digest('hex'),
+      ),
+    );
+    return `sha256:${sha256(
+      canonicalJson({
+        implementation,
+        format: 'texture-generator-programs/3',
+        volume: TEXTURE_GENERATOR_VOLUME_SOURCE,
+        native,
+        vertex: TEXTURE_GENERATOR_VERTEX_SOURCE,
+        ...(scoped ? { scoped: true } : {}),
+        sources: [
+          ...snapshot.engine.map((row) => ({ module: row.moduleId, source: row.source })),
+          ...snapshot.project.map((row) => ({
+            module: row.moduleId,
+            source: scoped ? '' : row.source,
+          })),
+        ].sort((a, b) => a.module.localeCompare(b.module)),
+      }),
+    )}`;
+  };
   return {
     key: 'texture-generator',
     concurrency: 'parallel',
-    async cacheIdentity() {
-      const snapshot = await sources();
-      const native = (await getCompilerFingerprint()).unwrap();
-      const implementation = await Promise.all(
-        [
-          import.meta.url,
-          import.meta.resolve('@forgeax/engine-naga'),
-          import.meta.resolve('@forgeax/engine-shader'),
-          import.meta.resolve('@forgeax/engine-types'),
-        ].map(async (url) =>
-          createHash('sha256')
-            .update(await readFile(fileURLToPath(url)))
-            .digest('hex'),
-        ),
-      );
-      return `sha256:${sha256(
-        canonicalJson({
-          implementation,
-          format: 'texture-generator-programs/3',
-          volume: TEXTURE_GENERATOR_VOLUME_SOURCE,
-          native,
-          vertex: TEXTURE_GENERATOR_VERTEX_SOURCE,
-          sources: [...snapshot.engine, ...snapshot.project]
-            .map((row) => ({ module: row.moduleId, source: row.source }))
-            .sort((a, b) => a.module.localeCompare(b.module)),
-        }),
-      )}`;
+    cacheIdentity: () => sourceIdentity(false),
+    // Project shader text reaches a product only through a texture-generator output. A
+    // product that has one keeps the complete identity.
+    cacheScope: {
+      of: (outputs) => (outputs.length === 0 ? [] : undefined),
+      identity: () => sourceIdentity(true),
     },
     async cook(raw) {
       const input = raw as { readonly guid: string; readonly source: unknown };

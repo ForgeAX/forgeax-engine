@@ -12,11 +12,6 @@ import {
   publishCanonicalKit,
 } from '../packages/preview/scripts/build-canonical-kit.mjs';
 import { readPnpmVersion } from './forgeax/pnpm-version.mjs';
-import {
-  sdkCoreBuildRoot,
-  seedSdkDeclarations,
-  seedSdkPackageBuilds,
-} from './forgeax/sdk-shader-inputs.mjs';
 import { runnerResources, shaderProducerHeapSize } from './lib/runner-resources.mjs';
 
 const root = resolve('.');
@@ -180,19 +175,6 @@ async function writeEngineBuildProvenance() {
 persist();
 if (clean) await runStage('clean', process.execPath, ['scripts/clean-build-outputs.mjs']);
 
-const coreBuildInput = process.env.FORGEAX_SDK_CORE_INPUT;
-const reuseSdkBuild = process.argv.includes('--reuse-core-build');
-if (reuseSdkBuild && (mode !== 'engine' || !coreBuildInput))
-  throw new Error('--reuse-core-build requires the admitted PR Core archive and the Engine build');
-const sdkCore = reuseSdkBuild ? sdkCoreBuildRoot(root, coreBuildInput) : null;
-if (sdkCore !== null) {
-  seedSdkPackageBuilds(root, sdkCore);
-  await runStage('restore-modeling-kernel', process.execPath, [
-    'packages/modeling-kernel-wasm/scripts/ensure-dist-wasm.mjs',
-    '--from-core-dist',
-    join(sdkCore, 'packages/modeling-kernel-wasm/dist'),
-  ]);
-}
 await runStage(
   'packages',
   process.execPath,
@@ -206,9 +188,6 @@ await runStage(
     FORGEAX_REPO_ROOT: root,
     FORGEAX_PACKAGE_FACTS_PATH: packageFactsPath,
     FORGEAX_CANONICAL_KIT_OUTPUT: canonicalKitOutput,
-    ...(sdkCore === null
-      ? {}
-      : { FORGEAX_THREE_PROGRAM_INPUT: join(sdkCore, 'packages/three/dist') }),
   },
 );
 await ensureCanonicalKitStage();
@@ -230,7 +209,6 @@ async function buildTypes() {
 
 // The Engine build can start declarations immediately. The full build shares
 // its summary with the app child and records declarations after app output.
-if (sdkCore !== null) seedSdkDeclarations(root, sdkCore);
 const engineTypes = mode === 'engine' ? buildTypes() : null;
 
 let sharedManifest;

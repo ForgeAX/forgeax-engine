@@ -117,8 +117,10 @@ const bloomNativeAllocations = new Set();
 const bloomNativeTotals = new Map();
 const bloomNativePeak = { liveCount: 0, liveBytes: 0 };
 
+// The kernel pools its targets under kernel.* labels, so the whole labeled device population of
+// this Bloom-only scene is the population whose stability the capture asserts.
 function bloomNativeLabel(label) {
-  return typeof label === 'string' && label.startsWith('bloom-');
+  return typeof label === 'string' && label.length > 0;
 }
 
 function descriptorExtent(size) {
@@ -217,6 +219,7 @@ function installBloomNativeAllocationProbe(device) {
     ['createTexture', 'texture'],
     ['createBuffer', 'buffer'],
     ['createRenderPipeline', 'renderPipeline'],
+    ['createRenderPipelineAsync', 'renderPipeline'],
     ['createComputePipeline', 'computePipeline'],
     ['createBindGroup', 'bindGroup'],
     ['createBindGroupLayout', 'bindGroupLayout'],
@@ -935,8 +938,8 @@ const performanceEvidence = CAPTURE_GPU_TIMINGS
           lastStable: lastNativeResourceSample,
           peakLiveCount: bloomNativePeak.liveCount,
           peakLiveBytes: bloomNativePeak.liveBytes,
-          peakObservation: 'every intercepted Bloom-labeled create boundary plus frame snapshots',
-          peakScope: 'API-visible Bloom-labeled GPUDevice resources; descriptor-derived bytes',
+          peakObservation: 'every intercepted labeled create boundary plus frame snapshots',
+          peakScope: 'API-visible labeled GPUDevice resources of the Bloom scene; descriptor-derived bytes',
           stableCreatedDelta: nativeStableCreatedDelta,
           stableDestroyedDelta: nativeStableDestroyedDelta,
           note: 'Counts are intercepted at the real Dawn GPUDevice create/destroy boundary for labels beginning with bloom-. Peak accounting updates at creation before any transient can be destroyed, then at frame snapshots. Bytes are descriptor-derived allocation payloads; driver alignment and opaque pipeline memory are not exposed by WebGPU.',

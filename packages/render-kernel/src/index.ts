@@ -60,7 +60,6 @@ export * from './pipeline/features/subsurface-scatter-feature.js';
 export * from './pipeline/features/taa-feature.js';
 export * from './pipeline/features/tsr-feature.js';
 export * from './pipeline/features/vfx-feature.js';
-export * from './pipeline/features/volumetric-cloud-feature.js';
 export * from './pipeline/features/volumetric-fog-feature.js';
 export * from './pipeline/features/volumetric-media-feature.js';
 export * from './pipeline/features/water-advanced-feature.js';
@@ -74,6 +73,7 @@ export {
   packKernelMeshChannels,
   packKernelMeshVertices,
   packKernelSkinnedMeshChannels,
+  packViewUnprojectParams,
 } from './pipeline/math.js';
 export {
   KernelSceneSource,
@@ -99,6 +99,7 @@ export {
   WGSL_KERNEL_BLOOM_EXTRACT_H,
   WGSL_KERNEL_DEBUG_LINES,
   WGSL_KERNEL_ENV_BACKGROUND,
+  WGSL_KERNEL_ENV_BACKGROUND_CUBE,
   WGSL_KERNEL_FXAA,
   WGSL_KERNEL_SHADOW_DEPTH,
   WGSL_KERNEL_SHADOW_SKINNED,
@@ -111,8 +112,9 @@ export {
   WGSL_KERNEL_UI_OVERLAY_STRAIGHT,
   WGSL_KERNEL_UNIFORM_PBR,
 } from './pipeline/shaders.js';
+export { kernelLightWalkOpen } from './pipeline/shared-shaders.js';
 export * from './pipeline/standard-graph.js';
-export { KernelStandardSceneRenderer, MAX_KERNEL_LIGHTS } from './pipeline/standard-renderer.js';
+export { KernelStandardSceneRenderer } from './pipeline/standard-renderer.js';
 export type * from './pipeline/types.js';
 export * from './pso-key.js';
 export * from './rhi-replay.js';

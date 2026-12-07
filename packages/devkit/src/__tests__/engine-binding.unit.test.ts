@@ -206,11 +206,11 @@ describe('engine binding commands', () => {
     const unlinked = await engineUnlinkCommand({ root: game });
     expect(unlinked).toMatchObject({
       ok: true,
-      value: { mode: 'sdk', binding: null },
+      value: { mode: 'installed', binding: null },
     });
     await expect(engineStatusCommand({ root: game })).resolves.toMatchObject({
       ok: true,
-      value: { mode: 'sdk', healthy: false },
+      value: { mode: 'installed', healthy: false },
     });
   });
 

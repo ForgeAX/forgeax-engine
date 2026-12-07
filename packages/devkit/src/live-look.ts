@@ -2,10 +2,6 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { sha256 as contentSha256 } from '@forgeax/engine-types';
 import {
-  type CaptureRendererError,
-  RENDERER_ERROR_RECENT_FRAMES,
-} from './capture-render-failure.js';
-import {
   type LuminanceObservation,
   legendLines,
   renderLuminanceHeatmap,
@@ -14,57 +10,6 @@ import { parsePlayViewports } from './play-input-page.js';
 import type { BrowserExecutionTarget } from './tools/display-carrier.js';
 
 /** A fixed observation camera for one look, in `dev camera set` form. */
-/**
- * Frame facts for one composed game frame (`forgeax dev look`): its size and whether
- * it is one flat colour. Judging the picture is left to opening the PNG.
- */
-
-export interface LookMetrics {
-  readonly width: number;
-  readonly height: number;
-  /** One flat colour: nothing rendered, or a full-screen overlay. */
-  readonly flat: boolean;
-}
-
-/** A frame whose luma standard deviation (0-255) is below this is one flat colour. */
-export const FLAT_FRAME_CONTRAST = 2;
-
-/** Summarize an RGBA8 frame; alpha is ignored because a composed screenshot is opaque. */
-export function summarizeLook(rgba: Uint8Array, width: number, height: number): LookMetrics {
-  let sum = 0;
-  let squares = 0;
-  const pixels = width * height;
-  for (let offset = 0; offset < pixels * 4; offset += 4) {
-    const luma =
-      0.2126 * (rgba[offset] ?? 0) +
-      0.7152 * (rgba[offset + 1] ?? 0) +
-      0.0722 * (rgba[offset + 2] ?? 0);
-    sum += luma;
-    squares += luma * luma;
-  }
-  const count = Math.max(1, pixels);
-  const mean = sum / count;
-  const contrast = Math.sqrt(Math.max(0, squares / count - mean * mean));
-  return { width, height, flat: contrast < FLAT_FRAME_CONTRAST };
-}
-
-/**
- * Findings that make the frame not the scene: a renderer error, else a flat frame.
- * Nothing is said about how the scene looks.
- */
-export function lookFindings(
-  metrics: LookMetrics,
-  rendererError: { readonly code?: unknown } | null | undefined,
-): readonly string[] {
-  if (rendererError != null)
-    return [
-      `renderer error ${String(rendererError.code ?? 'unknown')}: the frame is not the scene; repair it first`,
-    ];
-  if (metrics.flat)
-    return ['flat frame: one colour, so nothing rendered or an overlay covers the canvas'];
-  return [];
-}
-
 export interface LookCamera {
   readonly name?: string;
   readonly position: readonly number[];
@@ -83,14 +28,25 @@ export interface LookRequest {
   readonly cameras?: readonly LookCamera[];
   /** Omit to keep the page's current viewport. */
   readonly viewports?: readonly LookViewport[];
-  /** Hide the game's DOM UI and the host status strip so the image and metrics show the scene alone. */
+  /** Hide the game's DOM UI and the host status strip so the image shows the scene alone. */
   readonly hideUi?: boolean;
   /**
    * `luminance` also writes a pre-tonemap HDR luminance heat map per view,
    * banded in whole stops around the camera bloom threshold. Default `final`.
    */
   readonly view?: LookViewMode;
+  /** Pixels of each requested view to sample, in that view's PNG coordinates. */
+  readonly samples?: readonly LookSamplePoint[];
 }
+
+/** A pixel of one captured view: column from the left, row from the top. */
+export interface LookSamplePoint {
+  readonly x: number;
+  readonly y: number;
+}
+
+/** The point with the Renderer's HDR value and frontmost surface under it. */
+export type LookSample = LookSamplePoint & Readonly<Record<string, unknown>>;
 
 export type LookViewMode = 'final' | 'luminance';
 
@@ -112,15 +68,16 @@ export interface LookView {
   readonly name: string;
   readonly screenshot: string;
   readonly digest: string;
-  readonly metrics: LookMetrics;
-  readonly findings: readonly string[];
+  /** Pixel size of the captured PNG. */
+  readonly width: number;
+  readonly height: number;
   readonly luminance?: LookLuminance;
+  /** One entry per requested sample point, taken through this view's camera. */
+  readonly samples?: readonly LookSample[];
 }
 
 export interface LookResult {
   readonly views: readonly LookView[];
-  /** The latest renderer error when it is recent enough to explain the frame. */
-  readonly rendererError: CaptureRendererError | null;
 }
 
 /** Live-owner operations a look needs; the owner keeps the bridge and revision checks. */
@@ -134,6 +91,8 @@ export interface LookDriver {
   releaseCamera(): Promise<void>;
   /** Classify the next presented frame's HDR luminance (`simulation.observation.luminance()`). */
   luminance?(): Promise<LuminanceObservation>;
+  /** HDR value and frontmost surface under one pixel of the current view (`simulation.observation.pick()`). */
+  sample?(point: LookSamplePoint): Promise<Readonly<Record<string, unknown>>>;
 }
 
 export class LookRequestError extends Error {
@@ -147,6 +106,7 @@ export class LookRequestError extends Error {
 }
 
 const MAX_VIEWS = 8;
+const MAX_SAMPLES = 32;
 const FRAME_WAIT_MS = 10_000;
 
 function isVector(value: unknown): value is readonly number[] {
@@ -171,6 +131,19 @@ function parseList<T>(value: unknown, name: string, parse: (item: unknown) => T)
   return value.map(parse);
 }
 
+function parseSample(value: unknown): LookSamplePoint {
+  if (
+    !Array.isArray(value) ||
+    value.length !== 2 ||
+    !value.every((item) => Number.isInteger(item) && item >= 0)
+  )
+    throw new LookRequestError(
+      'live-look-invalid-samples',
+      'Each sample is [x, y]: a pixel column and row of the view PNG.',
+    );
+  return { x: value[0], y: value[1] };
+}
+
 /** The `project play` viewport form, `WxH[,WxH...]`. */
 function parseViewports(value: unknown): readonly LookViewport[] | undefined {
   if (value === undefined) return undefined;
@@ -188,6 +161,12 @@ export function parseLookRequest(input: Readonly<Record<string, unknown>>): Look
       'live-look-too-many-views',
       `cameras x viewports is at most ${MAX_VIEWS}; split the look.`,
     );
+  const samples = parseList(input.samples, 'samples', parseSample);
+  if ((samples?.length ?? 0) > MAX_SAMPLES)
+    throw new LookRequestError(
+      'live-look-too-many-samples',
+      `A look samples at most ${MAX_SAMPLES} pixels per view; split the look.`,
+    );
   if (input.hideUi !== undefined && typeof input.hideUi !== 'boolean')
     throw new LookRequestError('live-look-invalid-hide-ui', '--hide-ui expects true or false.');
   if (input.view !== undefined && input.view !== 'final' && input.view !== 'luminance')
@@ -197,6 +176,7 @@ export function parseLookRequest(input: Readonly<Record<string, unknown>>): Look
     ...(viewports ? { viewports } : {}),
     ...(input.hideUi === true ? { hideUi: true } : {}),
     ...(input.view === 'luminance' ? { view: 'luminance' as const } : {}),
+    ...(samples ? { samples } : {}),
   };
 }
 
@@ -210,10 +190,6 @@ function viewName(
   const lens = camera === undefined ? 'game' : (camera.name ?? `camera-${cameraIndex + 1}`);
   const slug = `${size}-${lens}`.replace(/[^A-Za-z0-9._-]+/g, '-');
   return `${String(index).padStart(2, '0')}-${slug}`;
-}
-
-function recentRendererError(error: CaptureRendererError | null): CaptureRendererError | null {
-  return error !== null && error.framesAgo <= RENDERER_ERROR_RECENT_FRAMES ? error : null;
 }
 
 /** Default wait for a starting game to clear its startup overlay (the capture budget starts after it). */
@@ -262,6 +238,38 @@ async function awaitStartupOverlayGone(driver: LookDriver, waitMs: number): Prom
   }
 }
 
+/**
+ * Two submissions: the first may predate a resize or camera change. Without them
+ * the page still shows an earlier frame, so the requested view cannot be captured.
+ */
+async function awaitFreshFrames(driver: LookDriver): Promise<void> {
+  try {
+    await driver.nextFrame(FRAME_WAIT_MS);
+    await driver.nextFrame(FRAME_WAIT_MS);
+  } catch (error) {
+    // A closed page or a lost bridge must surface as itself.
+    if (!(error instanceof Error) || error.name !== 'TimeoutError') throw error;
+    throw Object.assign(new Error('live-look-frame-stalled: no new frame was submitted'), {
+      code: 'live-look-frame-stalled',
+      hint: `The game submitted no new frame within ${FRAME_WAIT_MS} ms, so the requested view was not captured; read dev status for the runtime state.`,
+    });
+  }
+}
+
+const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10] as const;
+
+/** Pixel size from the PNG header: the capture is in device pixels, not the CSS viewport. */
+export function pngExtent(png: Uint8Array): LookViewport {
+  if (
+    png.byteLength < 24 ||
+    PNG_SIGNATURE.some((byte, index) => png[index] !== byte) ||
+    String.fromCharCode(...png.subarray(12, 16)) !== 'IHDR'
+  )
+    throw new Error('live-look-invalid-capture: the browser returned no PNG');
+  const header = new DataView(png.buffer, png.byteOffset, png.byteLength);
+  return { width: header.getUint32(16), height: header.getUint32(20) };
+}
+
 async function captureView(
   driver: LookDriver,
   name: string,
@@ -269,47 +277,51 @@ async function captureView(
   deadline: number,
   hideUi: boolean,
   mode: LookViewMode = 'final',
-): Promise<{ readonly view: LookView; readonly rendererError: CaptureRendererError | null }> {
-  // Two submissions: the first may predate a resize or camera change. A
-  // stalled frame loop still yields the image, flagged as possibly stale.
-  const fresh = await driver
-    .nextFrame(FRAME_WAIT_MS)
-    .then(() => driver.nextFrame(FRAME_WAIT_MS))
-    .then(
-      () => true,
-      () => false,
-    );
+  points: readonly LookSamplePoint[] = [],
+): Promise<LookView> {
+  await awaitFreshFrames(driver);
   // Loaded on use, like every browser owner the live daemon reaches.
-  const [{ captureBrowserExecutionSurface, runtimeWitness }, { parseImage }] = await Promise.all([
-    import('./browser-capture.js'),
-    import('@forgeax/engine-image/parse-image'),
-  ]);
+  const { captureBrowserExecutionSurface } = await import('./browser-capture.js');
   const png = await withUiHidden(driver.execution.realm, hideUi, () =>
     captureBrowserExecutionSurface(driver.execution, deadline, extent),
   );
-  const runtime = await runtimeWitness(driver.execution.realm, false);
-  const decoded = parseImage(png, 'image/png', { mipmap: false });
-  if (!decoded.ok) throw decoded.error;
-  const metrics = summarizeLook(decoded.value.bytes, decoded.value.width, decoded.value.height);
-  const rendererError = recentRendererError(runtime.rendererError);
-  const blockers = [
-    ...(runtime.fatalError === null ? [] : [`fatal startup page: ${runtime.fatalError}`]),
-    ...(fresh ? [] : [`stalled: no new frame within ${FRAME_WAIT_MS} ms; the image may be stale`]),
-  ];
+  const size = pngExtent(png);
   const screenshot = resolve(driver.outputDir, `${name}.png`);
   await writeFile(screenshot, png);
   const luminance = mode === 'luminance' ? await captureLuminance(driver, name) : undefined;
+  const samples = await sampleView(driver, size, points);
   return {
-    view: {
-      name,
-      screenshot,
-      digest: `sha256:${contentSha256(png)}`,
-      metrics,
-      findings: [...blockers, ...lookFindings(metrics, rendererError)],
-      ...(luminance === undefined ? {} : { luminance }),
-    },
-    rendererError,
+    name,
+    screenshot,
+    digest: `sha256:${contentSha256(png)}`,
+    width: size.width,
+    height: size.height,
+    ...(luminance === undefined ? {} : { luminance }),
+    ...(samples.length === 0 ? {} : { samples }),
   };
+}
+
+/** Sample while the view's camera and size are still held, so each value belongs to this PNG. */
+async function sampleView(
+  driver: LookDriver,
+  size: LookViewport,
+  points: readonly LookSamplePoint[],
+): Promise<LookSample[]> {
+  if (points.length === 0) return [];
+  if (driver.sample === undefined)
+    throw new LookRequestError(
+      'live-look-samples-unavailable',
+      'This live owner cannot sample pixels; update the engine or omit --samples.',
+    );
+  const outside = points.find((point) => point.x >= size.width || point.y >= size.height);
+  if (outside !== undefined)
+    throw new LookRequestError(
+      'live-look-sample-outside-view',
+      `Sample [${outside.x}, ${outside.y}] is outside the ${size.width}x${size.height} view.`,
+    );
+  const samples: LookSample[] = [];
+  for (const point of points) samples.push({ ...(await driver.sample(point)), ...point });
+  return samples;
 }
 
 /** Write the heat map and a plane-free JSON summary beside the final-frame PNG. */
@@ -411,7 +423,6 @@ export async function lookAtLive(
   // Headed native windows (viewport null) are only captured at their own size.
   const original = page.viewportSize() ?? (await currentViewport(page));
   const views: LookView[] = [];
-  let rendererError: CaptureRendererError | null = null;
   try {
     for (const viewport of request.viewports ?? [undefined]) {
       if (viewport !== undefined) await page.setViewportSize(viewport);
@@ -420,16 +431,17 @@ export async function lookAtLive(
         if (camera !== undefined) await driver.setCamera(camera);
         const name = viewName(views.length + 1, viewport, camera, cameraIndex);
         const extent = viewport ?? original;
-        const captured = await captureView(
-          driver,
-          name,
-          extent,
-          deadline,
-          request.hideUi === true,
-          request.view,
+        views.push(
+          await captureView(
+            driver,
+            name,
+            extent,
+            deadline,
+            request.hideUi === true,
+            request.view,
+            request.samples,
+          ),
         );
-        views.push(captured.view);
-        rendererError ??= captured.rendererError;
       }
     }
   } finally {
@@ -437,7 +449,7 @@ export async function lookAtLive(
     if (request.viewports !== undefined)
       await page.setViewportSize(original).catch(() => undefined);
   }
-  return { views, rendererError };
+  return { views };
 }
 
 async function currentViewport(page: BrowserExecutionTarget['ownerPage']): Promise<LookViewport> {

@@ -1,6 +1,6 @@
 {
-  "schemaVersion": "forgeax-native-abi/1",
-  "abiVersion": 1,
+  "schemaVersion": "forgeax-native-abi/2",
+  "abiVersion": 2,
   "handleKinds": [
     { "name": "Kernel", "tag": 1 },
     { "name": "UiDoc", "tag": 2 },
@@ -93,17 +93,64 @@
         "SET_CANVAS_TEXTURE": 24,
         "SYNC_CANVAS_NODE": 25
       }
+    },
+    "events": {
+      "magic": "FXE1",
+      "version": 1,
+      "opcodes": {
+        "OTHER": 0,
+        "CLOSE_REQUESTED": 1,
+        "RESIZED": 2,
+        "SCALE_CHANGED": 3,
+        "REDRAW": 4,
+        "FOCUS": 5,
+        "VISIBILITY": 6,
+        "KEY_DOWN": 7,
+        "KEY_UP": 8,
+        "POINTER_MOVE": 9,
+        "POINTER_DOWN": 10,
+        "POINTER_UP": 11,
+        "POINTER_WHEEL": 12,
+        "POINTER_PINCH": 13,
+        "POINTER_LEAVE": 14,
+        "POINTER_RELATIVE": 15,
+        "IME_PREEDIT": 16,
+        "IME_COMMIT": 17,
+        "IME_CANCEL": 18
+      },
+      "fields": [
+        { "name": "width", "type": "u32" },
+        { "name": "height", "type": "u32" },
+        { "name": "scale_factor", "type": "f64" },
+        { "name": "focused", "type": "bool" },
+        { "name": "visible", "type": "bool" },
+        { "name": "code", "type": "str" },
+        { "name": "key", "type": "str" },
+        { "name": "text", "type": "str" },
+        { "name": "repeat", "type": "bool" },
+        { "name": "shift_key", "type": "bool" },
+        { "name": "ctrl_key", "type": "bool" },
+        { "name": "alt_key", "type": "bool" },
+        { "name": "meta_key", "type": "bool" },
+        { "name": "x", "type": "f64" },
+        { "name": "y", "type": "f64" },
+        { "name": "dx", "type": "f64" },
+        { "name": "dy", "type": "f64" },
+        { "name": "button", "type": "str" },
+        { "name": "generation", "type": "u32" }
+      ]
     }
   },
   "functions": [
     { "name": "runtime_version", "workerSafe": true, "params": [], "returns": "str" },
     { "name": "runtime_features_json", "workerSafe": true, "params": [], "returns": "str" },
+    { "name": "runtime_configure", "workerSafe": false, "params": [{ "name": "config_json", "type": "str" }], "returns": "void" },
 
     { "name": "kernel_create", "workerSafe": false, "params": [{ "name": "max_in_flight", "type": "u32" }, { "name": "window_options_json", "type": "str" }], "returns": "u64" },
     { "name": "kernel_create_offscreen", "workerSafe": false, "params": [{ "name": "kernel", "type": "u64" }], "returns": "u64" },
     { "name": "kernel_import_offscreen_texture", "workerSafe": false, "params": [{ "name": "kernel", "type": "u64" }, { "name": "source", "type": "u64" }, { "name": "texture", "type": "u32" }], "returns": "u32" },
     { "name": "kernel_dispose", "workerSafe": false, "params": [{ "name": "kernel", "type": "u64" }], "returns": "void" },
-    { "name": "kernel_poll_window_events_json", "workerSafe": false, "params": [{ "name": "kernel", "type": "u64" }], "returns": "str" },
+    { "name": "kernel_poll_window_events", "workerSafe": false, "params": [{ "name": "kernel", "type": "u64" }], "returns": "bytes" },
     { "name": "kernel_resize_window", "workerSafe": false, "params": [{ "name": "kernel", "type": "u64" }, { "name": "width", "type": "u32" }, { "name": "height", "type": "u32" }], "returns": "void" },
     { "name": "kernel_window_facts_json", "workerSafe": false, "params": [{ "name": "kernel", "type": "u64" }], "returns": "str" },
     { "name": "kernel_set_window_fullscreen", "workerSafe": false, "params": [{ "name": "kernel", "type": "u64" }, { "name": "enabled", "type": "bool" }], "returns": "bool" },

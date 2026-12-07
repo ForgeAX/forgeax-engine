@@ -139,3 +139,51 @@ it('does not renumber shader roots when an empty SDK asset root moves across the
   await source(join(afterRoot, 'surface.wgsl'), '#define_import_path sdk::surface\n');
   expect(await identity([...roots, afterRoot])).not.toBe(before);
 });
+
+it('scopes a product to the project modules its cooked materials list', async () => {
+  const roots = await checkout('first');
+  const scope = createMaterialPackCooker(roots).cacheScope;
+  if (scope === undefined) throw new Error('material cooker must scope its project sources');
+  const surface = join(roots[0], 'surface.wgsl');
+  // A closure names files and modules; the scope is the project modules among them.
+  const output = (payload: unknown, artifacts = {}) => ({ payload, artifacts });
+  const used = await scope.of([
+    output({ cooked: { sourceClosure: [surface, 'forgeax_material::fixture'] } }),
+  ]);
+  expect(used).toEqual(['game::surface']);
+  expect(
+    await scope.of([output({ cooked: { sourceClosure: ['forgeax_material::fixture'] } })]),
+  ).toEqual([]);
+  // A template names the sources it was resolved with in its source artifact.
+  const sources = { engine: { 'forgeax_material::fixture': '' }, project: { 'game::helper': '' } };
+  const template = { template: { sourceArtifact: { path: 'material-sources/a.json' } } };
+  expect(
+    await scope.of([
+      output(template, {
+        'material-sources/a.json': {
+          mediaType: 'application/json',
+          bytes: new TextEncoder().encode(JSON.stringify(sources)),
+        },
+      }),
+    ]),
+  ).toEqual(['game::helper']);
+  expect(await scope.of([output(template)])).toBeUndefined();
+
+  const scoped = () => createMaterialPackCooker(roots).cacheScope?.identity(['game::surface']);
+  const engineOnly = () => createMaterialPackCooker(roots).cacheScope?.identity([]);
+  const [beforeScoped, beforeEngineOnly] = [await scoped(), await engineOnly()];
+  // Text of a project module outside the scope does not reach either product.
+  await source(
+    join(roots[1], 'nested/helper.wgsl'),
+    '#define_import_path game::helper\nconst k = 1;\n',
+  );
+  expect(await scoped()).toBe(beforeScoped);
+  expect(await engineOnly()).toBe(beforeEngineOnly);
+  // Text of a module in scope reaches only the product that used it.
+  await source(surface, `${projectSource}const value = 3.0;\n`);
+  expect(await scoped()).not.toBe(beforeScoped);
+  expect(await engineOnly()).toBe(beforeEngineOnly);
+  // A renamed module can shadow an import, so it reaches every product.
+  await source(surface, projectSource.replace('game::surface', 'game::renamed'));
+  expect(await engineOnly()).not.toBe(beforeEngineOnly);
+});

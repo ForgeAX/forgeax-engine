@@ -702,6 +702,17 @@ export function installWaterBuoyancy(
         ? world.getResource<PhysicsWorld>(PhysicsWorldResource)
         : undefined;
       const time = world.getResource(FixedTime);
+      // The gravity-wave ocean patch issues frames on the solver's completed-step clock, the same
+      // clock its wave impulses and residual queries are stamped with.
+      const patch = water.oceanPatch();
+      if (
+        physics?.getSolverClock &&
+        patch?.recipe.asset.oceanPatchConfig.algorithm === 'mode-projected-gravity/1'
+      ) {
+        const clock = physics.getSolverClock();
+        // Refused only for a retired patch, which has no frames left to issue.
+        patch.bindNativeSourceTime(physics, clock.simulationTimeSeconds, clock.completedStep);
+      }
       // Cancellation must precede the native participant's pre-integration boundary.
       for (const task of pendingTasks.values())
         if (task.bodies.some((body) => bodyStateStale(body, observe))) cancelEntity(task.entity);

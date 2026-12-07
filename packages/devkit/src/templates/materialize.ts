@@ -122,7 +122,7 @@ export function resolveProjectIdentity(
   return ok({ id, name, packageName });
 }
 
-/** Read and validate the descriptor copied with one SDK template. */
+/** Read and validate the descriptor copied with one Engine template. */
 export async function readTemplateDescriptor(templateRoot: string): Promise<TemplateValidation> {
   try {
     const parsed = JSON.parse(

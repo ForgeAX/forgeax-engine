@@ -6,6 +6,7 @@ export default defineConfig({
   entry: {
     index: 'src/index.ts',
     'node-host-spi': 'src/node-host-spi.ts',
+    'web-compat': 'src/web-compat.ts',
     vite: 'src/vite.ts',
   },
 });

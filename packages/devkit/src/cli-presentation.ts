@@ -1,5 +1,6 @@
 import { realpathSync } from 'node:fs';
 import { isAbsolute, relative, resolve } from 'node:path';
+import { NATIVE_GAME_ENTRY } from './build/native-layout.js';
 import { DIST_MANIFEST_FILE } from './dist.js';
 import { isRecord } from './types.js';
 import type { UnifiedCliResult } from './unified-cli.js';
@@ -49,7 +50,7 @@ function physicalPath(path: string): string {
 }
 
 function buildEntry(target: unknown): string {
-  if (target === 'native') return 'game.mjs';
+  if (target === 'native') return NATIVE_GAME_ENTRY;
   return target === 'wechat' ? 'game.js' : target === 'tauri' ? 'web/index.html' : 'index.html';
 }
 

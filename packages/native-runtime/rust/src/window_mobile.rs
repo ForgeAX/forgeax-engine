@@ -48,31 +48,7 @@ pub struct JsWindowFacts {
     pub safe_area_left: Option<f64>,
 }
 
-#[cfg_attr(feature = "napi-binding", napi_derive::napi(object))]
-#[derive(Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JsWindowEvent {
-    pub kind: String,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    pub scale_factor: Option<f64>,
-    pub focused: Option<bool>,
-    pub visible: Option<bool>,
-    pub code: Option<String>,
-    pub key: Option<String>,
-    pub text: Option<String>,
-    pub repeat: Option<bool>,
-    pub shift_key: Option<bool>,
-    pub ctrl_key: Option<bool>,
-    pub alt_key: Option<bool>,
-    pub meta_key: Option<bool>,
-    pub x: Option<f64>,
-    pub y: Option<f64>,
-    pub dx: Option<f64>,
-    pub dy: Option<f64>,
-    pub button: Option<String>,
-    pub generation: Option<u32>,
-}
+pub use crate::events::JsWindowEvent;
 
 #[cfg(target_os = "android")]
 #[link(name = "android")]
@@ -309,7 +285,7 @@ impl KernelNativeWindow {
     }
 
     /// Opens the mobile surface and spawns the dedicated render thread.
-    /// On Android without an explicit `FORGEAX_WGPU_BACKEND` override, applies
+    /// On Android without a configured graphics backend, applies
     /// the dual-policy (`conservative` for WebGLRenderer, `permissive` for
     /// WebGPURenderer) with disk crash-watchdog and 1-frame offscreen self-test,
     /// falling back cleanly to OpenGL ES 3.2 (`wgpu::Backends::GL`).
@@ -334,11 +310,12 @@ impl KernelNativeWindow {
             opts.height.max(1)
         };
 
-        let explicit = match std::env::var("FORGEAX_WGPU_BACKEND").ok().as_deref() {
-            Some("gles") | Some("gl") => Some(wgpu::Backends::GL),
-            Some("vulkan") => Some(wgpu::Backends::VULKAN),
-            Some("metal") => Some(wgpu::Backends::METAL),
-            _ => None,
+        let config = crate::config::current();
+        let explicit = match config.graphics_backend {
+            crate::config::GraphicsBackend::Gles => Some(wgpu::Backends::GL),
+            crate::config::GraphicsBackend::Vulkan => Some(wgpu::Backends::VULKAN),
+            crate::config::GraphicsBackend::Metal => Some(wgpu::Backends::METAL),
+            crate::config::GraphicsBackend::Auto => None,
         };
         if let Some(backends) = explicit {
             let (win, instance, surface, w, h) =
@@ -373,10 +350,15 @@ impl KernelNativeWindow {
         {
             let policy = opts
                 .android_backend_policy
-                .or_else(|| match std::env::var("FORGEAX_ANDROID_BACKEND_POLICY").ok().as_deref() {
-                    Some("conservative") => Some(AndroidBackendPolicy::Conservative),
-                    Some("permissive") => Some(AndroidBackendPolicy::Permissive),
-                    _ => None,
+                .or_else(|| {
+                    config.android_backend_policy.as_ref().map(|policy| match policy {
+                        crate::config::AndroidBackendPolicy::Conservative => {
+                            AndroidBackendPolicy::Conservative
+                        }
+                        crate::config::AndroidBackendPolicy::Permissive => {
+                            AndroidBackendPolicy::Permissive
+                        }
+                    })
                 })
                 .unwrap_or(AndroidBackendPolicy::Permissive);
             let watchdog = Self::resolve_probe_cache_dir(&opts)

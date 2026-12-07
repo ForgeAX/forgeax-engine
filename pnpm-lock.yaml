@@ -12956,9 +12956,6 @@ importers:
 
   packages/codec:
     dependencies:
-      '@bokuweb/zstd-wasm':
-        specifier: 0.0.27
-        version: 0.0.27
       '@forgeax/engine-types':
         specifier: workspace:*
         version: link:../types
@@ -13219,9 +13216,6 @@ importers:
       magic-string:
         specifier: 0.30.21
         version: 0.30.21
-      node-web-audio-api:
-        specifier: 2.2.0
-        version: 2.2.0
       parse5:
         specifier: 7.3.0
         version: 7.3.0
@@ -13234,9 +13228,6 @@ importers:
       vite:
         specifier: 8.3.5
         version: 8.3.5(@types/node@20.19.43)(esbuild@0.28.2)(jiti@1.21.7)(tsx@4.20.6)(yaml@2.9.1)
-      vitest:
-        specifier: 4.1.12
-        version: 4.1.12(patch_hash=496c76f1a8b4ec26f15bbb22059308e3036d6a15d89e123b0ced97dd45534cf2)(@types/node@20.19.43)(@vitest/browser-playwright@4.1.12)(@vitest/coverage-v8@4.1.12)(jsdom@26.1.0(supports-color@7.2.0))(vite@8.3.5(@types/node@20.19.43)(esbuild@0.28.2)(jiti@1.21.7)(tsx@4.20.6)(yaml@2.9.1))
       ws:
         specifier: ^8.23.1
         version: 8.23.1
@@ -13268,6 +13259,12 @@ importers:
       '@types/ws':
         specifier: ^8.18.1
         version: 8.18.2
+      node-web-audio-api:
+        specifier: 2.2.0
+        version: 2.2.0
+      vitest:
+        specifier: 4.1.12
+        version: 4.1.12(patch_hash=496c76f1a8b4ec26f15bbb22059308e3036d6a15d89e123b0ced97dd45534cf2)(@types/node@20.19.43)(@vitest/browser-playwright@4.1.12)(@vitest/coverage-v8@4.1.12)(jsdom@26.1.0(supports-color@7.2.0))(vite@8.3.5(@types/node@20.19.43)(esbuild@0.28.2)(jiti@1.21.7)(tsx@4.20.6)(yaml@2.9.1))
 
   packages/ecs:
     dependencies:
@@ -14251,6 +14248,9 @@ importers:
       '@forgeax/engine-codec':
         specifier: workspace:*
         version: link:../codec
+      '@forgeax/engine-input':
+        specifier: workspace:*
+        version: link:../input
       '@forgeax/engine-native-runtime':
         specifier: workspace:*
         version: link:../native-runtime
@@ -16262,9 +16262,6 @@ packages:
 
   '@blazediff/core@1.9.1':
     resolution: {integrity: sha512-ehg3jIkYKulZh+8om/O25vkvSsXXwC+skXmyA87FFx6A/45eqOkZsBltMw/TVteb0mloiGT8oGRTcjRAz66zaA==}
-
-  '@bokuweb/zstd-wasm@0.0.27':
-    resolution: {integrity: sha512-GDm2uOTK3ESjnYmSeLQifJnBsRCWajKLvN32D2ZcQaaCIJI/Hse9s74f7APXjHit95S10UImsRGkTsbwHmrtmg==}
 
   '@cfworker/json-schema@4.1.6':
     resolution: {integrity: sha512-YzVGTHXf4bzlyAL5KAvHYCdNbbt6zM5cYkAgxqxQPDQM6aZ4ShIIN5yJ+6q7YeonnevxT8k/LmD2tJi/jOiKkg==}
@@ -20476,8 +20473,6 @@ snapshots:
     optional: true
 
   '@blazediff/core@1.9.1': {}
-
-  '@bokuweb/zstd-wasm@0.0.27': {}
 
   '@cfworker/json-schema@4.1.6': {}
 

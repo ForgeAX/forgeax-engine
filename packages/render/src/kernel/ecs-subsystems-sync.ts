@@ -21,6 +21,8 @@ import {
   kernelMat4Multiply,
   type LightShaftsKernelFeatureHandle,
   type LightShaftsKernelFeatureOptions,
+  MAX_WATER_ADVANCED_BODIES,
+  MAX_WATER_ADVANCED_WAVES,
   type OitCompositeKernelFeatureHandle,
   type OitCompositeKernelFeatureOptions,
   type PcssContactShadowKernelFeatureHandle,
@@ -32,8 +34,6 @@ import {
   type SubsurfaceScatterKernelFeatureOptions,
   TEXTURE_FORMAT_RGBA8_UNORM,
   type TextureId,
-  type VolumetricCloudKernelFeatureHandle,
-  type VolumetricCloudKernelFeatureOptions,
   type WaterAdvancedKernelFeatureHandle,
   type WaterAdvancedKernelFeatureOptions,
 } from '@forgeax/engine-render-kernel';
@@ -65,9 +65,10 @@ import { MeshRenderer } from '../components/mesh-renderer';
 import { StereoCamera, StereoLayoutValue, stereoFrustumShift } from '../components/stereo-camera';
 import { sunSourceRadiusOf } from '../components/sun-source-radius';
 import { Visibility, VisibilityStateValue } from '../components/visibility';
-import { VolumetricCloudLayer } from '../components/volumetric-cloud-layer';
+import { type CloudSyncHostAdapter, type CloudSyncStatus, EcsCloudSync } from './ecs-cloud-sync';
 import type { EcsEnvFrameBinding } from './ecs-env-sync';
 import { writePoseMatrixAt } from './ecs-extract';
+import type { MaterialUseIndex } from './material-use-index';
 
 const GPU_TEX_USAGE_RENDER_SAMPLE = 0x10 | 0x04 | 0x02 | 0x01;
 const OIT_VERTEX_FLOATS = 7;
@@ -103,6 +104,50 @@ function readAsset<T>(registry: AssetRegistryLike, handle: AssetHandle): T | und
   }
 }
 
+/** Mean sky radiance of the frame's skylight, as the cloud lighting environment defines it. */
+function skylightRadiance(
+  sky: KernelStandardSkylightInput | undefined,
+): readonly [number, number, number] | undefined {
+  if (sky === undefined) return undefined;
+  const intensity = sky.intensity ?? 1;
+  const ground = sky.groundColor;
+  const hemisphere = ground?.some((value) => value !== 0) ?? false;
+  const channel = (index: 0 | 1 | 2) =>
+    (hemisphere ? (sky.skyColor[index] + (ground?.[index] ?? 0)) * 0.5 : sky.skyColor[index]) *
+    intensity;
+  return [channel(0), channel(1), channel(2)];
+}
+
+interface SyncedWaterBody {
+  priority: number;
+  ocean: boolean;
+  level: number;
+  waveAmplitude: number;
+  /** Five numbers a wave, as `WaterAdvancedBody.waves`. */
+  waves: Float32Array;
+  waveCount: number;
+  flowX: number;
+  flowZ: number;
+  minX: number;
+  minZ: number;
+  maxX: number;
+  maxZ: number;
+}
+
+const EMPTY_WATER_BODY: Omit<SyncedWaterBody, 'waves'> = {
+  priority: 0,
+  ocean: false,
+  level: 0,
+  waveAmplitude: 0,
+  waveCount: 0,
+  flowX: 0,
+  flowZ: 0,
+  minX: 0,
+  minZ: 0,
+  maxX: 0,
+  maxZ: 0,
+};
+
 export interface SubsystemsFrameContext {
   readonly width: number;
   readonly height: number;
@@ -112,18 +157,29 @@ export interface SubsystemsFrameContext {
   readonly fog?: KernelStandardFogInput | undefined;
   readonly skybox?: KernelStandardSkyboxInput | undefined;
   readonly envBinding: EcsEnvFrameBinding;
+  /** Materials of the entities the scene source renders this frame. */
+  readonly materialUse: MaterialUseIndex;
+  /** Entities `collectOitClaimedEntities` moved from the sorted pass to weighted blending. */
+  readonly oitClaimedEntities?: ReadonlySet<EntityHandle> | undefined;
+  readonly renderPath?: 'forward' | 'deferred' | undefined;
   readonly deltaSeconds?: number | undefined;
   readonly elapsedSeconds?: number | undefined;
 }
 
-export interface SubsystemsHostAdapter {
+export interface SubsystemsHostAdapter extends CloudSyncHostAdapter {
   readonly outputFormat: GPUTextureFormat;
   enableWaterAdvanced(
     options?: WaterAdvancedKernelFeatureOptions,
   ): Result<WaterAdvancedKernelFeatureHandle, KernelError>;
-  enableVolumetricCloud(
-    options?: VolumetricCloudKernelFeatureOptions,
-  ): Result<VolumetricCloudKernelFeatureHandle, KernelError>;
+  /** The waves a water body entity's surface is drawn with, when the host draws that surface. */
+  waterBodyWaves?(entity: number):
+    | readonly {
+        readonly directionXZ: readonly [number, number];
+        readonly amplitudeM: number;
+        readonly kPerM: number;
+        readonly omegaPerSec: number;
+      }[]
+    | undefined;
   enableSubsurfaceScatter(
     options?: SubsurfaceScatterKernelFeatureOptions,
   ): Result<SubsurfaceScatterKernelFeatureHandle, KernelError>;
@@ -157,8 +213,13 @@ export interface SubsystemsHostAdapter {
 
 export interface SubsystemsSyncStatus {
   readonly waterAdvancedActive: boolean;
+  /** Level of the body first in overlap order. */
   readonly waterLevel: number;
+  readonly waterBodies: number;
+  /** Visible bodies beyond the per-frame limit of the water optics pass. */
+  readonly waterBodiesDropped: number;
   readonly volumetricCloudActive: boolean;
+  readonly volumetricCloud: CloudSyncStatus;
   readonly subsurfaceActive: boolean;
   readonly oitActive: boolean;
   readonly oitTriangleCount: number;
@@ -464,6 +525,88 @@ function readSubsurfaceMaterialParams(mat: MaterialAsset):
   return { radiusPx, profileRgb, strength };
 }
 
+type WaterBodyWaves = NonNullable<ReturnType<NonNullable<SubsystemsHostAdapter['waterBodyWaves']>>>;
+
+/** The largest waves of those the surface is drawn with, largest first. */
+function writeLargestWaves(body: SyncedWaterBody, waves: WaterBodyWaves): void {
+  body.waveCount = Math.min(MAX_WATER_ADVANCED_WAVES, waves.length);
+  let below = Number.POSITIVE_INFINITY;
+  let belowIndex = -1;
+  for (let slot = 0; slot < body.waveCount; slot++) {
+    let pick = -1;
+    for (let index = 0; index < waves.length; index++) {
+      const amplitude = (waves[index] as (typeof waves)[number]).amplitudeM;
+      // Equal amplitudes are taken in list order.
+      if (amplitude > below || (amplitude === below && index <= belowIndex)) continue;
+      if (pick < 0 || amplitude > (waves[pick] as (typeof waves)[number]).amplitudeM) pick = index;
+    }
+    const wave = waves[pick] as (typeof waves)[number];
+    below = wave.amplitudeM;
+    belowIndex = pick;
+    body.waves[slot * 5] = wave.directionXZ[0];
+    body.waves[slot * 5 + 1] = wave.directionXZ[1];
+    body.waves[slot * 5 + 2] = wave.amplitudeM;
+    body.waves[slot * 5 + 3] = wave.kPerM;
+    body.waves[slot * 5 + 4] = wave.omegaPerSec;
+  }
+}
+
+function writeWaterBodyFlow(body: SyncedWaterBody, asset: WaterBodyAsset): void {
+  // A river flows along its course at the mean of its authored speeds.
+  body.flowX = 0;
+  body.flowZ = 0;
+  const points = asset.spline.points;
+  const first = points[0];
+  const last = points[points.length - 1];
+  if (asset.type === 'river' && first !== undefined && last !== undefined) {
+    const dx = last.positionM[0] - first.positionM[0];
+    const dz = last.positionM[2] - first.positionM[2];
+    const length = Math.hypot(dx, dz);
+    let speed = 0;
+    for (const point of points) speed += point.velocityMPerSec;
+    if (length > 0) {
+      body.flowX = (dx / length) * (speed / points.length);
+      body.flowZ = (dz / length) * (speed / points.length);
+    }
+  }
+}
+
+/** World-space XZ bounds: the body's own footprint, or its ocean square around (x, z). */
+function writeWaterBodyBounds(
+  body: SyncedWaterBody,
+  asset: WaterBodyAsset,
+  x: number,
+  z: number,
+): void {
+  const extent = asset.oceanExtentM;
+  if (extent === undefined && asset.queryFootprint.length > 0) {
+    // A lake or river covers its own footprint, not a default ocean square.
+    let minX = Number.POSITIVE_INFINITY;
+    let minZ = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let maxZ = Number.NEGATIVE_INFINITY;
+    for (const point of asset.queryFootprint) {
+      minX = Math.min(minX, point[0]);
+      maxX = Math.max(maxX, point[0]);
+      minZ = Math.min(minZ, point[1]);
+      maxZ = Math.max(maxZ, point[1]);
+    }
+    body.minX = minX + x;
+    body.maxX = maxX + x;
+    body.minZ = minZ + z;
+    body.maxZ = maxZ + z;
+  } else {
+    const halfX = (extent?.[0] ?? 512) * 0.5;
+    const halfZ = (extent?.[1] ?? 512) * 0.5;
+    const cx = (asset.oceanCenterM?.[0] ?? 0) + x;
+    const cz = (asset.oceanCenterM?.[1] ?? 0) + z;
+    body.minX = cx - halfX;
+    body.maxX = cx + halfX;
+    body.minZ = cz - halfZ;
+    body.maxZ = cz + halfZ;
+  }
+}
+
 /**
  * Coordinates Wave M2B-3 advanced render subsystems on `KernelRenderHost`:
  * WaterAdvanced, VolumetricCloud, SubsurfaceScatter, OIT, StereoComposite, and PCSS.
@@ -472,9 +615,20 @@ export class EcsSubsystemsSync {
   private waterHandle: WaterAdvancedKernelFeatureHandle | undefined;
   private waterEnabled = false;
   private waterLevel = 0;
+  private waterBodyCount = 0;
+  private waterBodiesDropped = 0;
+  private readonly waterBodies: SyncedWaterBody[] = [];
+  private readonly publishedWaterBodies: Array<{
+    level: number;
+    waveAmplitude: number;
+    waves: Float32Array;
+    waveCount: number;
+    flowXZ: [number, number];
+    boundsMinXZ: [number, number];
+    boundsMaxXZ: [number, number];
+  }> = [];
 
-  private cloudHandle: VolumetricCloudKernelFeatureHandle | undefined;
-  private cloudEnabled = false;
+  private cloudSync = new EcsCloudSync();
 
   private sssHandle: SubsurfaceScatterKernelFeatureHandle | undefined;
   private sssEnabled = false;
@@ -532,8 +686,8 @@ export class EcsSubsystemsSync {
       const registry = getWorldRegistry(world);
       const sun = extractPrimarySun(world);
       this.syncWaterAdvanced(world, registry, host, sun.towardSun);
-      this.syncVolumetricCloud(world, host, sun);
-      this.syncSubsurface(world, registry, host);
+      this.cloudSync.sync(world, host, sun, skylightRadiance(ctx.skylight));
+      this.syncSubsurface(registry, host, ctx.materialUse, ctx.renderPath);
       this.syncOit(world, registry, host, ctx);
       this.syncPcss(host, sun);
       this.syncLightShafts(world, host, sun);
@@ -554,50 +708,101 @@ export class EcsSubsystemsSync {
     host: SubsystemsHostAdapter,
     towardSun: readonly [number, number, number],
   ): void {
-    let found = false;
-    let levelY = 0;
-    let maxWave = 0.2;
-    let minX = -256;
-    let minZ = -256;
-    let maxX = 256;
-    let maxZ = 256;
-
+    const bodies = this.waterBodies;
+    let count = 0;
+    let visible = 0;
     const q = world.query({ read: [WaterBodyInstance], optional: [Transform, GlobalTransform] });
     if (q.ok && registry !== undefined) {
       q.value.forEach((row) => {
-        if (found) return;
         const asset = readAsset<WaterBodyAsset>(registry, row.get(WaterBodyInstance).body);
         if (asset === undefined || asset.renderOptions?.visible === false) return;
+        visible++;
+        if (count === MAX_WATER_ADVANCED_BODIES) return;
         writePoseMatrixAt(row.get(GlobalTransform), row.get(Transform), this.matScratch, 0);
-        found = true;
-        levelY = asset.baseHeightM + (asset.heightOffsetM ?? 0) + Number(this.matScratch[13]);
-        maxWave = Math.max(0.02, Math.min(1.5, asset.maxWaveHeightM ?? 0.2));
-        const halfX = (asset.oceanExtentM?.[0] ?? 512) * 0.5;
-        const halfZ = (asset.oceanExtentM?.[1] ?? 512) * 0.5;
-        const cx = (asset.oceanCenterM?.[0] ?? 0) + Number(this.matScratch[12]);
-        const cz = (asset.oceanCenterM?.[1] ?? 0) + Number(this.matScratch[14]);
-        minX = cx - halfX;
-        maxX = cx + halfX;
-        minZ = cz - halfZ;
-        maxZ = cz + halfZ;
+        const x = Number(this.matScratch[12]);
+        const z = Number(this.matScratch[14]);
+        const body = bodies[count] ?? {
+          ...EMPTY_WATER_BODY,
+          waves: new Float32Array(MAX_WATER_ADVANCED_WAVES * 5),
+        };
+        bodies[count] = body;
+        count++;
+        body.priority = asset.overlapPriority;
+        body.ocean = asset.type === 'ocean';
+        body.level = asset.baseHeightM + (asset.heightOffsetM ?? 0) + Number(this.matScratch[13]);
+        body.waveAmplitude = Math.max(0.02, Math.min(1.5, asset.maxWaveHeightM ?? 0.2)) * 0.35;
+        const waves = host.waterBodyWaves?.(Number(row.entity)) ?? [];
+        writeLargestWaves(body, waves);
+        writeWaterBodyFlow(body, asset);
+        writeWaterBodyBounds(body, asset, x, z);
       });
     }
+    const found = count > 0;
 
     if (found && registry !== undefined) {
+      // An ocean fills its water zone, and so does a body that is alone in the scene.
       const zq = world.query({ read: [WaterZoneInstance] });
       if (zq.ok) {
         zq.value.forEach((row) => {
           const z = readAsset<WaterZoneAsset>(registry, row.get(WaterZoneInstance).zone);
           if (z === undefined) return;
-          minX = Math.min(minX, -z.extentM.spanXM * 0.5);
-          maxX = Math.max(maxX, z.extentM.spanXM * 0.5);
-          minZ = Math.min(minZ, -z.extentM.spanZM * 0.5);
-          maxZ = Math.max(maxZ, z.extentM.spanZM * 0.5);
+          for (let index = 0; index < count; index++) {
+            const body = bodies[index] as SyncedWaterBody;
+            if (!body.ocean && count > 1) continue;
+            body.minX = Math.min(body.minX, -z.extentM.spanXM * 0.5);
+            body.maxX = Math.max(body.maxX, z.extentM.spanXM * 0.5);
+            body.minZ = Math.min(body.minZ, -z.extentM.spanZM * 0.5);
+            body.maxZ = Math.max(body.maxZ, z.extentM.spanZM * 0.5);
+          }
         });
       }
     }
+    // Overlap order: higher priority first, then the higher surface, so a lake above sea level
+    // wins inside an ocean's bounds. Insertion sort over at most eight rows.
+    for (let index = 1; index < count; index++) {
+      const body = bodies[index] as SyncedWaterBody;
+      let at = index;
+      while (at > 0) {
+        const before = bodies[at - 1] as SyncedWaterBody;
+        if (
+          before.priority > body.priority ||
+          (before.priority === body.priority && before.level >= body.level)
+        )
+          break;
+        bodies[at] = before;
+        at--;
+      }
+      bodies[at] = body;
+    }
+    const published = this.publishedWaterBodies;
+    published.length = count;
+    for (let index = 0; index < count; index++) {
+      const body = bodies[index] as SyncedWaterBody;
+      const row = published[index] ?? {
+        level: 0,
+        waveAmplitude: 0,
+        waves: body.waves,
+        waveCount: 0,
+        flowXZ: [0, 0],
+        boundsMinXZ: [0, 0],
+        boundsMaxXZ: [0, 0],
+      };
+      published[index] = row;
+      row.level = body.level;
+      row.waveAmplitude = body.waveAmplitude;
+      row.waves = body.waves;
+      row.waveCount = body.waveCount;
+      row.flowXZ[0] = body.flowX;
+      row.flowXZ[1] = body.flowZ;
+      row.boundsMinXZ[0] = body.minX;
+      row.boundsMinXZ[1] = body.minZ;
+      row.boundsMaxXZ[0] = body.maxX;
+      row.boundsMaxXZ[1] = body.maxZ;
+    }
 
-    this.waterLevel = levelY;
+    this.waterLevel = found ? (bodies[0] as SyncedWaterBody).level : 0;
+    this.waterBodyCount = count;
+    this.waterBodiesDropped = visible - count;
     if (found && this.waterHandle === undefined) {
       const created = host.enableWaterAdvanced({ enabled: true });
       if (created.ok) {
@@ -608,10 +813,7 @@ export class EcsSubsystemsSync {
     if (this.waterHandle === undefined) return;
     this.waterHandle.setParams({
       active: found,
-      waterLevel: levelY,
-      waveAmplitude: maxWave * 0.35,
-      boundsMinXZ: [minX, minZ],
-      boundsMaxXZ: [maxX, maxZ],
+      bodies: published,
       sunDirection: towardSun,
       aboveWaterSurfaceHandled: true,
     });
@@ -621,84 +823,11 @@ export class EcsSubsystemsSync {
     }
   }
 
-  private syncVolumetricCloud(
-    world: World,
-    host: SubsystemsHostAdapter,
-    sun: ReturnType<typeof extractPrimarySun>,
-  ): void {
-    let found = false;
-    let bottom = 5000;
-    let thickness = 10000;
-    let extinction = 0.0012;
-    let coverage = 0.15;
-    let stopT = 0.005;
-    let wind: readonly [number, number, number] = [0, 0, 0];
-    let phaseG = 0.15;
-    let phaseG2 = -0.2;
-    let phaseBlend = 0;
-    let msContrib = 0.5;
-    let msOcc = 0.5;
-
-    const q = world.query({ read: [VolumetricCloudLayer] });
-    if (q.ok) {
-      q.value.forEach((row) => {
-        if (found) return;
-        const c = row.get(VolumetricCloudLayer);
-        if (!c.enabled) return;
-        found = true;
-        bottom = c.bottomMeters;
-        thickness = c.thicknessMeters;
-        extinction = c.extinctionOverridePerMeter > 0 ? c.extinctionOverridePerMeter : 0.0012;
-        coverage = c.coverageBias >= -1 && c.coverageBias <= 1 ? c.coverageBias : 0.15;
-        stopT = c.stopTransmittance;
-        wind = [
-          Number(c.windOffsetMeters[0]),
-          Number(c.windOffsetMeters[1]),
-          Number(c.windOffsetMeters[2]),
-        ];
-        phaseG = c.phaseG;
-        phaseG2 = c.phaseG2;
-        phaseBlend = c.phaseBlend;
-        msContrib = c.msContribution;
-        msOcc = c.msOcclusion;
-      });
-    }
-
-    if (found && this.cloudHandle === undefined) {
-      const created = host.enableVolumetricCloud({ enabled: true });
-      if (created.ok) {
-        this.cloudHandle = created.value;
-        this.cloudEnabled = true;
-      }
-    }
-    if (this.cloudHandle === undefined) return;
-    this.cloudHandle.setParams({
-      active: found,
-      bottomMeters: bottom,
-      thicknessMeters: thickness,
-      extinction,
-      coverageBias: coverage,
-      stopTransmittance: stopT,
-      windOffsetMeters: wind,
-      phaseG,
-      phaseG2,
-      phaseBlend,
-      msContribution: msContrib,
-      msOcclusion: msOcc,
-      sunDirection: sun.towardSun,
-      sunColor: sun.color,
-      sunIntensity: sun.intensity,
-    });
-    if (this.cloudEnabled !== found) {
-      host.setFeatureEnabled(this.cloudHandle.featureName, found);
-      this.cloudEnabled = found;
-    }
-  }
-
   private syncSubsurface(
-    world: World,
     registry: AssetRegistryLike | undefined,
     host: SubsystemsHostAdapter,
+    materialUse: MaterialUseIndex,
+    renderPath?: 'forward' | 'deferred',
   ): void {
     let found:
       | {
@@ -707,25 +836,13 @@ export class EcsSubsystemsSync {
           readonly strength: number;
         }
       | undefined;
-    if (registry !== undefined) {
-      const q = world.query({ read: [MeshRenderer] });
-      if (q.ok) {
-        q.value.forEach((row) => {
-          if (found !== undefined) return;
-          const mats = row.get(MeshRenderer).materials;
-          for (let i = 0; i < mats.length; i++) {
-            const mh = mats[i];
-            if (mh === undefined || Number(mh) === 0) continue;
-            const mat = this.readFrameMaterial(registry, mh as unknown as AssetHandle);
-            if (mat !== undefined) {
-              const params = readSubsurfaceMaterialParams(mat);
-              if (params !== undefined) {
-                found = params;
-                return;
-              }
-            }
-          }
-        });
+    if (registry !== undefined && renderPath !== 'forward') {
+      // The first rendered material with a subsurface profile drives the shared pass.
+      for (const key of materialUse.materials()) {
+        const mat = this.readFrameMaterial(registry, key as unknown as AssetHandle);
+        if (mat === undefined) continue;
+        found = readSubsurfaceMaterialParams(mat);
+        if (found !== undefined) break;
       }
     }
 
@@ -754,6 +871,54 @@ export class EcsSubsystemsSync {
     }
   }
 
+  /**
+   * Translucent entities left in the sorted pass: every one when no camera asks for weighted
+   * blending, otherwise those with additive or special blending.
+   */
+  private countSortedTranslucent(
+    registry: AssetRegistryLike,
+    materialUse: MaterialUseIndex,
+    wantOit: boolean,
+  ): number {
+    let sortedDraws = 0;
+    for (const key of materialUse.materials()) {
+      const users = materialUse.usersOfFirstSlot(key);
+      if (users.size === 0) continue;
+      const mat = this.readFrameMaterial(registry, key as unknown as AssetHandle);
+      if (mat === undefined || readMaterialTranslucentColor(mat) === undefined) continue;
+      if (!wantOit || isAdditiveOrSpecialBlend(mat)) sortedDraws += users.size;
+    }
+    return sortedDraws;
+  }
+
+  /** Weighted blending draws exactly the entities claimed away from the sorted pass. */
+  private accumulateClaimedTriangles(
+    world: World,
+    registry: AssetRegistryLike,
+    claimed: ReadonlySet<EntityHandle> | undefined,
+    packed: number[],
+  ): number {
+    if (claimed === undefined) return 0;
+    let accumulatedDraws = 0;
+    for (const entity of claimed) {
+      const renderer = world.get(entity, MeshRenderer);
+      const filter = world.get(entity, MeshFilter);
+      const local = world.get(entity, Transform);
+      if (!renderer.ok || !filter.ok || !local.ok) continue;
+      const matHandle = renderer.value.materials[0];
+      if (matHandle === undefined) continue;
+      const mat = this.readFrameMaterial(registry, matHandle as unknown as AssetHandle);
+      const rgba = mat === undefined ? undefined : readMaterialTranslucentColor(mat);
+      const mesh = readAsset<MeshAsset>(registry, filter.value.assetHandle);
+      if (rgba === undefined || mesh === undefined) continue;
+      accumulatedDraws += 1;
+      const global = world.get(entity, GlobalTransform);
+      writePoseMatrixAt(global.ok ? global.value : undefined, local.value, this.matScratch, 0);
+      appendWorldTrianglesForOit(mesh, this.matScratch, rgba, packed);
+    }
+    return accumulatedDraws;
+  }
+
   private syncOit(
     world: World,
     registry: AssetRegistryLike | undefined,
@@ -775,33 +940,13 @@ export class EcsSubsystemsSync {
     let accumulatedDraws = 0;
     let sortedDraws = 0;
     if (registry !== undefined) {
-      const meshQ = world.query({
-        read: [MeshFilter, MeshRenderer, Transform],
-        optional: [GlobalTransform, Visibility],
-      });
-      if (meshQ.ok) {
-        meshQ.value.forEach((row) => {
-          const vis = row.get(Visibility);
-          if (vis !== undefined && vis.state === VisibilityStateValue.hidden) return;
-          const matHandle = row.get(MeshRenderer).materials[0];
-          if (matHandle === undefined || Number(matHandle) === 0) return;
-          const mat = this.readFrameMaterial(registry, matHandle as unknown as AssetHandle);
-          if (mat === undefined) return;
-          const rgba = readMaterialTranslucentColor(mat);
-          if (rgba === undefined) return;
-          const meshHandle = row.get(MeshFilter).assetHandle;
-          if (Number(meshHandle) === 0) return;
-          if (!wantOit || isAdditiveOrSpecialBlend(mat)) {
-            sortedDraws += 1;
-            return;
-          }
-          const mesh = readAsset<MeshAsset>(registry, meshHandle);
-          if (mesh === undefined) return;
-          accumulatedDraws += 1;
-          writePoseMatrixAt(row.get(GlobalTransform), row.get(Transform), this.matScratch, 0);
-          appendWorldTrianglesForOit(mesh, this.matScratch, rgba, packed);
-        });
-      }
+      sortedDraws = this.countSortedTranslucent(registry, ctx.materialUse, wantOit);
+      accumulatedDraws = this.accumulateClaimedTriangles(
+        world,
+        registry,
+        ctx.oitClaimedEntities,
+        packed,
+      );
     }
 
     this.oitAccumulatedDrawCount = accumulatedDraws;
@@ -1065,7 +1210,10 @@ export class EcsSubsystemsSync {
     return {
       waterAdvancedActive: this.waterEnabled,
       waterLevel: this.waterLevel,
-      volumetricCloudActive: this.cloudEnabled,
+      waterBodies: this.waterBodyCount,
+      waterBodiesDropped: this.waterBodiesDropped,
+      volumetricCloudActive: this.cloudSync.status().active,
+      volumetricCloud: this.cloudSync.status(),
       subsurfaceActive: this.sssEnabled,
       oitActive: this.oitEnabled,
       oitTriangleCount: this.oitTriangleCount,
@@ -1089,8 +1237,7 @@ export class EcsSubsystemsSync {
     this.stereoLeftH = 0;
     this.waterHandle = undefined;
     this.waterEnabled = false;
-    this.cloudHandle = undefined;
-    this.cloudEnabled = false;
+    this.cloudSync = new EcsCloudSync();
     this.sssHandle = undefined;
     this.sssEnabled = false;
     this.oitHandle = undefined;

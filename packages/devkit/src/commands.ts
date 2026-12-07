@@ -1,7 +1,9 @@
 import { readFile, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { AssetGuid, PackageId } from '@forgeax/engine-pack';
-import { startVitest } from 'vitest/node';
+import type { startVitest as StartVitestFn } from 'vitest/node';
 import {
   createZip,
   GAME_PACKAGE_DOCUMENT_PATHS,
@@ -223,12 +225,38 @@ export async function packageCommand(
 
 export { startDevProjectWithHost as devCommand, startPreviewProjectWithHost as previewCommand };
 
+async function loadStartVitest(projectRoot: string): Promise<typeof StartVitestFn | undefined> {
+  try {
+    const resolved = createRequire(resolve(projectRoot, 'package.json')).resolve('vitest/node');
+    const mod = (await import(pathToFileURL(resolved).href)) as {
+      startVitest?: typeof StartVitestFn;
+    };
+    if (typeof mod.startVitest === 'function') return mod.startVitest;
+  } catch {
+    // Fall back to the workspace/ambient installation when running inside a monorepo.
+  }
+  try {
+    const mod = (await import('vitest/node')) as { startVitest?: typeof StartVitestFn };
+    return typeof mod.startVitest === 'function' ? mod.startVitest : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function testCommand(
   options: ProjectCommandOptions = {},
 ): Promise<CommandResult<unknown>> {
   const facts = await readProjectFacts(options.root);
   if (!facts.ok) return facts;
   try {
+    const startVitest = await loadStartVitest(facts.value.root);
+    if (startVitest === undefined)
+      return failCommand(
+        'test-runner-unavailable',
+        'Vitest to be installed in the project',
+        'Install vitest in the project (pnpm add -D vitest) and retry.',
+        { root: facts.value.root },
+      );
     const context = await startVitest(
       'test',
       [],

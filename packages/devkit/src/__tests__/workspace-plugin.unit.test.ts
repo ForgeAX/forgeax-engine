@@ -189,7 +189,7 @@ describe('Engine workspace capability plugin', () => {
     const api = backend.context.get('toolApi');
     if (!api) throw new Error('workspace must install ToolApi');
     try {
-      for (const operation of ['start', 'stop', 'reload', 'capture', 'eval', 'camera.set']) {
+      for (const operation of ['start', 'stop', 'reload', 'capture', 'eval']) {
         const args = { root: '/nonexistent-observer-run' };
         await expect(
           client.request('engine.workspace.call', { operation: `engine.run.${operation}`, args }),

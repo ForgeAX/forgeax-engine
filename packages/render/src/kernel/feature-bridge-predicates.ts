@@ -42,6 +42,7 @@ export interface AdaptRenderFeatureOptions {
   readonly readBuffer?: FeatureBridgeBufferReader;
   /** Effective display/swapchain texture format (defaults to `'bgra8unorm'`). */
   readonly outputFormat?: GPUTextureFormat;
+  readonly onError?: ((error: unknown) => void) | undefined;
 }
 
 /**
@@ -97,4 +98,81 @@ export function isKernelAdaptableRenderFeature(feature: unknown): boolean {
 export function canAdaptRenderFeaturesToKernel(features: readonly unknown[] | undefined): boolean {
   if (features === undefined || features.length === 0) return true;
   return features.every((f) => isKernelAdaptableRenderFeature(f));
+}
+
+export interface WorldShaderRegistryLike {
+  programTemplate?(identifier: string): { readonly axes?: readonly string[] } | undefined;
+  resolveProgramTemplate?(
+    identifier: string,
+    selection: Readonly<Record<string, boolean>>,
+  ):
+    | {
+        readonly ok: true;
+        readonly value: {
+          readonly source?: string;
+          readonly manifestEntry?: { readonly wgsl?: string };
+          readonly program?: { readonly source?: string };
+        };
+      }
+    | { readonly ok: false };
+  entries?(): IterableIterator<{
+    readonly identifier?: string;
+    readonly name?: string;
+    readonly wgsl?: string;
+    readonly source?: string;
+  }>;
+}
+
+function resolveSingleShaderIdentifier(
+  reg: WorldShaderRegistryLike,
+  identifier: string,
+): string | undefined {
+  const tpl = reg.programTemplate?.(identifier);
+  const selection: Record<string, boolean> =
+    tpl?.axes !== undefined
+      ? Object.fromEntries(tpl.axes.map((axis) => [axis, axis === 'STORAGE_BUFFER_AVAILABLE']))
+      : { ATMOSPHERE_AVAILABLE: false, STORAGE_BUFFER_AVAILABLE: true };
+  const resolved = reg.resolveProgramTemplate?.(identifier, selection);
+  if (resolved?.ok) {
+    const wgsl =
+      resolved.value.manifestEntry?.wgsl ?? resolved.value.program?.source ?? resolved.value.source;
+    if (typeof wgsl === 'string' && wgsl.length > 0) return wgsl;
+  }
+  if (typeof reg.entries === 'function') {
+    let bestWgsl: string | undefined;
+    let bestBindingCount = Number.POSITIVE_INFINITY;
+    for (const entry of reg.entries()) {
+      if (entry.identifier !== identifier && entry.name !== identifier) continue;
+      const wgsl =
+        typeof entry.source === 'string' && entry.source.length > 0
+          ? entry.source
+          : typeof entry.wgsl === 'string' && entry.wgsl.length > 0
+            ? entry.wgsl
+            : undefined;
+      if (wgsl === undefined) continue;
+      const count = (wgsl.match(/@group\s*\(\s*0\s*\)\s*@binding\s*\(/g) ?? []).length;
+      if (count < bestBindingCount) {
+        bestBindingCount = count;
+        bestWgsl = wgsl;
+      }
+    }
+    if (bestWgsl !== undefined) return bestWgsl;
+  }
+  return undefined;
+}
+
+export function resolveShaderFromRegistry(
+  reg: WorldShaderRegistryLike | undefined,
+  identifier: string,
+): string | undefined {
+  if (reg === undefined) return undefined;
+  const direct = resolveSingleShaderIdentifier(reg, identifier);
+  if (direct !== undefined) return direct;
+  if (identifier.startsWith('forgeax::')) {
+    return resolveSingleShaderIdentifier(
+      reg,
+      `forgeax_view::${identifier.slice('forgeax::'.length)}`,
+    );
+  }
+  return undefined;
 }

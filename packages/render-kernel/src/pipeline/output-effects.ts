@@ -161,6 +161,8 @@ function writeVignetteGrainAndGrade(
   out: Float32Array,
   fx: KernelStandardCameraInput['outputEffects'],
   outputColorSpace?: 'srgb' | 'display-p3' | undefined,
+  propagateAlpha = false,
+  whitePoint?: number | undefined,
 ): void {
   const vc = fx?.vignetteColor;
   out[16] = vc !== undefined ? vc[0] : 0;
@@ -170,14 +172,18 @@ function writeVignetteGrainAndGrade(
 
   out[20] = fx?.grainSize ?? 1.0;
   out[21] = fx?.elapsedSeconds ?? 0;
+  const wp =
+    whitePoint !== undefined && Number.isFinite(whitePoint) && whitePoint > 0 ? whitePoint : 4.0;
   out[22] = outputColorSpace === 'display-p3' ? 1 : 0;
-  out[23] = 0;
+  // UE 5.8.1 PostProcessTonemap.usf (FLAG_ALPHA_CHANNEL): only propagate SceneColor.a when
+  // the camera clears with alpha < 1.0; opaque backbuffers force OutColor.a = 1.0.
+  out[23] = propagateAlpha ? 1 : 0;
 
   const st = fx?.shadowTint;
   out[24] = st !== undefined ? st[0] : 0;
   out[25] = st !== undefined ? st[1] : 0;
   out[26] = st !== undefined ? st[2] : 0;
-  out[27] = 0;
+  out[27] = wp * wp;
 
   writeBarrelAndLutParams(out, fx);
 }
@@ -190,6 +196,13 @@ export function packTonemapOutputUbo(
 ): void {
   const fx = camera.outputEffects;
   const vig = resolveVignetteParams(camera);
+  const clearAlpha = camera.clearColor?.[3] ?? 1.0;
+  // Preserve alpha when the caller explicitly requests straight-alpha output (ECS post chain)
+  // or clears with alpha < 1.0; otherwise force opaque backbuffer alpha = 1.0 (UE FLAG_ALPHA_CHANNEL).
+  const propagateAlpha =
+    fx?.propagateAlpha === true ||
+    fx?.straightAlphaOutput === true ||
+    (Number.isFinite(clearAlpha) && clearAlpha < 0.999);
 
   out[0] = tonemapCode;
   out[1] = vig.intensity;
@@ -200,5 +213,5 @@ export function packTonemapOutputUbo(
   out[7] = vig.radius;
   out[11] = fx?.saturation ?? 1.0;
   out[15] = fx?.contrast ?? 0.0;
-  writeVignetteGrainAndGrade(out, fx, camera.outputColorSpace);
+  writeVignetteGrainAndGrade(out, fx, camera.outputColorSpace, propagateAlpha, camera.whitePoint);
 }

@@ -1221,9 +1221,85 @@ export function isInert(node: UiNode | null): boolean {
   return modal != null;
 }
 
-type ElementEventType = 'click' | 'change' | 'cancel' | 'close';
+const ELEMENT_IDL_EVENT_TYPES = [
+  'click',
+  'dblclick',
+  'contextmenu',
+  'change',
+  'input',
+  'submit',
+  'reset',
+  'cancel',
+  'close',
+  'keydown',
+  'keyup',
+  'keypress',
+  'focus',
+  'blur',
+  'pointerdown',
+  'pointermove',
+  'pointerup',
+  'pointercancel',
+  'pointerenter',
+  'pointerleave',
+  'mousedown',
+  'mouseup',
+  'mousemove',
+  'mouseenter',
+  'mouseleave',
+  'wheel',
+  'scroll',
+  'touchstart',
+  'touchmove',
+  'touchend',
+  'touchcancel',
+  'load',
+  'error',
+] as const;
+type ElementEventType = (typeof ELEMENT_IDL_EVENT_TYPES)[number];
 type ElementEventHandler<E extends Event = Event> = (this: UiElement, event: E) => unknown;
 type ElementEventHandlerSlot = { handler: ElementEventHandler; listener: EventListener };
+const elementEventHandlers = new WeakMap<
+  UiElement,
+  Map<ElementEventType, ElementEventHandlerSlot>
+>();
+
+function getElementEventHandler(
+  element: UiElement,
+  type: ElementEventType,
+): ElementEventHandler | null {
+  return elementEventHandlers.get(element)?.get(type)?.handler ?? null;
+}
+
+function setElementEventHandler(
+  element: UiElement,
+  type: ElementEventType,
+  handler: ElementEventHandler | null,
+): void {
+  const existingMap = elementEventHandlers.get(element);
+  const previous = existingMap?.get(type);
+  if (typeof handler !== 'function') {
+    if (previous) {
+      element.removeEventListener(type, previous.listener);
+      existingMap?.delete(type);
+    }
+    return;
+  }
+  if (previous) {
+    previous.handler = handler;
+    return;
+  }
+  const slot: ElementEventHandlerSlot = {
+    handler,
+    listener: (event) => {
+      if (slot.handler.call(element, event) === false) event.preventDefault();
+    },
+  };
+  const handlers = existingMap ?? new Map<ElementEventType, ElementEventHandlerSlot>();
+  if (!existingMap) elementEventHandlers.set(element, handlers);
+  handlers.set(type, slot);
+  element.addEventListener(type, slot.listener);
+}
 
 function isCacheableAttr(name: string): boolean {
   return name !== 'value' && name !== 'checked' && name !== 'open' && name === name.toLowerCase();
@@ -1266,7 +1342,6 @@ export class UiElement extends UiNode {
   private resetting = false;
   private dialogReturnValue = '';
   private dialogPreviousFocus: WeakRef<UiElement> | undefined;
-  private eventHandlers?: Map<ElementEventType, ElementEventHandlerSlot>;
   private canvasBacking: NativeCanvas2DHandle | undefined;
   private canvasCtx2d: NativeCanvasRenderingContext2D | undefined;
   private attrCache: Map<string, string | null> | undefined;
@@ -1555,54 +1630,39 @@ export class UiElement extends UiNode {
   get nativeCanvasHandle(): NativeCanvas2DHandle | undefined {
     return this.canvasBacking;
   }
-  private setEventHandler(type: ElementEventType, handler: ElementEventHandler | null): void {
-    const previous = this.eventHandlers?.get(type);
-    if (typeof handler !== 'function') {
-      if (previous) {
-        this.removeEventListener(type, previous.listener);
-        this.eventHandlers?.delete(type);
-      }
-      return;
-    }
-    if (previous) {
-      previous.handler = handler;
-      return;
-    }
-    const slot: ElementEventHandlerSlot = {
-      handler,
-      listener: (event) => {
-        if (slot.handler.call(this, event) === false) event.preventDefault();
-      },
-    };
-    const handlers = this.eventHandlers ?? new Map<ElementEventType, ElementEventHandlerSlot>();
-    this.eventHandlers = handlers;
-    handlers.set(type, slot);
-    this.addEventListener(type, slot.listener);
-  }
-  get onclick(): ElementEventHandler<MouseEvent> | null {
-    return this.eventHandlers?.get('click')?.handler ?? null;
-  }
-  set onclick(handler: ElementEventHandler<MouseEvent> | null) {
-    this.setEventHandler('click', handler as ElementEventHandler | null);
-  }
-  get onchange(): ElementEventHandler | null {
-    return this.eventHandlers?.get('change')?.handler ?? null;
-  }
-  set onchange(handler: ElementEventHandler | null) {
-    this.setEventHandler('change', handler);
-  }
-  get oncancel(): ElementEventHandler | null {
-    return this.eventHandlers?.get('cancel')?.handler ?? null;
-  }
-  set oncancel(handler: ElementEventHandler | null) {
-    this.setEventHandler('cancel', handler);
-  }
-  get onclose(): ElementEventHandler | null {
-    return this.eventHandlers?.get('close')?.handler ?? null;
-  }
-  set onclose(handler: ElementEventHandler | null) {
-    this.setEventHandler('close', handler);
-  }
+  declare onclick: ElementEventHandler<MouseEvent> | null;
+  declare ondblclick: ElementEventHandler<MouseEvent> | null;
+  declare oncontextmenu: ElementEventHandler<MouseEvent> | null;
+  declare onchange: ElementEventHandler | null;
+  declare oninput: ElementEventHandler | null;
+  declare onsubmit: ElementEventHandler | null;
+  declare onreset: ElementEventHandler | null;
+  declare oncancel: ElementEventHandler | null;
+  declare onclose: ElementEventHandler | null;
+  declare onkeydown: ElementEventHandler<KeyboardEvent> | null;
+  declare onkeyup: ElementEventHandler<KeyboardEvent> | null;
+  declare onkeypress: ElementEventHandler<KeyboardEvent> | null;
+  declare onfocus: ElementEventHandler<FocusEvent> | null;
+  declare onblur: ElementEventHandler<FocusEvent> | null;
+  declare onpointerdown: ElementEventHandler<PointerEvent> | null;
+  declare onpointermove: ElementEventHandler<PointerEvent> | null;
+  declare onpointerup: ElementEventHandler<PointerEvent> | null;
+  declare onpointercancel: ElementEventHandler<PointerEvent> | null;
+  declare onpointerenter: ElementEventHandler<PointerEvent> | null;
+  declare onpointerleave: ElementEventHandler<PointerEvent> | null;
+  declare onmousedown: ElementEventHandler<MouseEvent> | null;
+  declare onmouseup: ElementEventHandler<MouseEvent> | null;
+  declare onmousemove: ElementEventHandler<MouseEvent> | null;
+  declare onmouseenter: ElementEventHandler<MouseEvent> | null;
+  declare onmouseleave: ElementEventHandler<MouseEvent> | null;
+  declare onwheel: ElementEventHandler<WheelEvent> | null;
+  declare onscroll: ElementEventHandler | null;
+  declare ontouchstart: ElementEventHandler<TouchEvent> | null;
+  declare ontouchmove: ElementEventHandler<TouchEvent> | null;
+  declare ontouchend: ElementEventHandler<TouchEvent> | null;
+  declare ontouchcancel: ElementEventHandler<TouchEvent> | null;
+  declare onload: ElementEventHandler | null;
+  declare onerror: ElementEventHandler | null;
   get [NATIVE_CANVAS_HANDLE](): NativeCanvas2DHandle | undefined {
     return this.canvasBacking;
   }
@@ -2344,4 +2404,17 @@ export class UiElement extends UiNode {
     this.realm.markDetachedDirty();
     return this.realm.wrap(id) as UiShadowRoot;
   }
+}
+
+for (const type of ELEMENT_IDL_EVENT_TYPES) {
+  Object.defineProperty(UiElement.prototype, `on${type}`, {
+    configurable: true,
+    enumerable: true,
+    get(this: UiElement) {
+      return getElementEventHandler(this, type);
+    },
+    set(this: UiElement, handler: ElementEventHandler | null) {
+      setElementEventHandler(this, type, handler);
+    },
+  });
 }

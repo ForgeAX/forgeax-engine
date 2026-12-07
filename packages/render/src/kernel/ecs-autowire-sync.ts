@@ -24,6 +24,7 @@ import {
   type SsrKernelFeatureOptions,
   type TaaKernelFeatureHandle,
   type TaaKernelFeatureOptions,
+  type TextureId,
   type VolumetricFogKernelFeatureHandle,
   type VolumetricFogKernelFeatureOptions,
 } from '@forgeax/engine-render-kernel';
@@ -76,6 +77,7 @@ export interface EcsAutowireHostAdapter {
     options?: Omit<LumenHwrtKernelFeatureOptions, 'historyPool'>,
   ): Result<LumenHwrtKernelFeatureHandle, KernelError>;
   setFeatureEnabled(name: string, enabled: boolean): boolean;
+  resolveVolumeTextureId?(world: World, handle: number): TextureId | undefined;
 }
 
 interface PrimarySunState {
@@ -95,6 +97,19 @@ interface PrimarySkyState {
 interface AutowireDesiredState {
   hasAtmosphere: boolean;
   mieAnisotropy: number;
+  turbidity: number;
+  sunAngularRadius: number;
+  planetRadius: number;
+  atmosphereHeight: number;
+  readonly rayleighScattering: [number, number, number];
+  rayleighScaleHeight: number;
+  mieScattering: number;
+  mieAbsorption: number;
+  mieScaleHeight: number;
+  readonly absorption: [number, number, number];
+  absorptionPeakHeight: number;
+  absorptionHalfWidth: number;
+  multipleScattering: number;
   readonly groundColor: [number, number, number];
   hasAo: boolean;
   aoRadius: number;
@@ -169,6 +184,7 @@ interface ResolvedVolumeLight {
   readonly lightDecay: number;
   readonly lightOuterCos: number;
   readonly lightInnerCos: number;
+  readonly castShadow?: boolean | undefined;
 }
 
 function resolveSpotLightForVolume(
@@ -213,6 +229,7 @@ function resolveDirectionalLightForVolume(
     lightDecay: 0,
     lightOuterCos: 0,
     lightInnerCos: 1,
+    castShadow: dl.castShadow === true,
   };
 }
 
@@ -298,7 +315,84 @@ function resolveLightForVolume(
     lightDecay: 0,
     lightOuterCos: 0,
     lightInnerCos: 1,
+    castShadow: fallbackSun.castShadow,
   };
+}
+
+function normalizeVolumeSamplingLane(sampling: number): 0 | 1 | 2 | 3 {
+  if (
+    sampling === VolumetricFogSamplingValue.density ||
+    sampling === VolumetricFogSamplingValue.densityAlbedo ||
+    sampling === VolumetricFogSamplingValue.uniform
+  ) {
+    return sampling;
+  }
+  return VolumetricFogSamplingValue.noise;
+}
+
+function buildBoundedVolumetricMedium(
+  world: World,
+  host: EcsAutowireHostAdapter,
+  v: {
+    readonly light: EntityHandle | null;
+    readonly spotLight: EntityHandle | null;
+    readonly density?: unknown;
+    readonly generatedDensity?: unknown;
+    readonly sampling: number;
+    readonly boundsMin: ArrayLike<number>;
+    readonly boundsMax: ArrayLike<number>;
+    readonly extinction: ArrayLike<number>;
+    readonly albedo: ArrayLike<number>;
+    readonly emission: ArrayLike<number>;
+    readonly anisotropy: number;
+    readonly maxDistance: number;
+  },
+  fallbackSun: PrimarySunState,
+  scratch: Float32Array,
+): BoundedVolumetricMediumInput {
+  const resolved = resolveLightForVolume(world, v.light, v.spotLight, fallbackSun, scratch);
+  const rawExt = readVec3Clamped(v.extinction, 0.04, 0.04, 0.04, 0);
+  const genH = Number(v.generatedDensity ?? 0);
+  const densityHandle = genH > 0 ? genH : Number(v.density ?? 0);
+  const samp = normalizeVolumeSamplingLane(v.sampling);
+  const densityTextureId =
+    samp === VolumetricFogSamplingValue.uniform || densityHandle <= 0
+      ? undefined
+      : host.resolveVolumeTextureId?.(world, densityHandle);
+  const densityScale =
+    densityTextureId !== undefined ? 1 : resolveVolumeDensityScale(world, densityHandle, samp);
+  return {
+    boundsMin: [v.boundsMin[0] ?? 0, v.boundsMin[1] ?? 0, v.boundsMin[2] ?? 0],
+    boundsMax: [v.boundsMax[0] ?? 1, v.boundsMax[1] ?? 1, v.boundsMax[2] ?? 1],
+    extinction: [rawExt[0] * densityScale, rawExt[1] * densityScale, rawExt[2] * densityScale],
+    albedo: readVec3Clamped(v.albedo, 0.85, 0.85, 0.85, 0),
+    emission: readVec3Clamped(v.emission, 0, 0, 0, 0),
+    anisotropy: clampNum(v.anisotropy, -0.95, 0.95, 0),
+    maxDistance: clampNum(v.maxDistance, 0.5, 10_000, 100),
+    animatedDensity: densityTextureId === undefined && densityHandle > 0,
+    ...(densityTextureId === undefined ? {} : { densityTextureId }),
+    samplingMode: samp,
+    ...resolved,
+  };
+}
+
+function recordGlobalVolumetricFogState(
+  s: AutowireDesiredState,
+  v: {
+    readonly extinction: ArrayLike<number>;
+    readonly albedo: ArrayLike<number>;
+    readonly anisotropy: number;
+    readonly maxDistance: number;
+  },
+): void {
+  s.hasGlobalVolFog = true;
+  const ext = ((v.extinction[0] ?? 0) + (v.extinction[1] ?? 0) + (v.extinction[2] ?? 0)) / 3;
+  s.volFogDensity = clampNum(ext > 0 ? ext : 0.04, 0.001, 4, 0.04);
+  s.volFogAlbedo[0] = clampNum(v.albedo[0] ?? 0.85, 0, 1, 0.85);
+  s.volFogAlbedo[1] = clampNum(v.albedo[1] ?? 0.88, 0, 1, 0.88);
+  s.volFogAlbedo[2] = clampNum(v.albedo[2] ?? 0.92, 0, 1, 0.92);
+  s.volFogAnisotropy = clampNum(v.anisotropy, -0.95, 0.95, 0.5);
+  s.volFogFar = clampNum(v.maxDistance, 1, 10_000, 100);
 }
 
 /**
@@ -330,6 +424,19 @@ export class EcsAutowireSync {
   private readonly state: AutowireDesiredState = {
     hasAtmosphere: false,
     mieAnisotropy: 0.76,
+    turbidity: 2.2,
+    sunAngularRadius: 0.004675,
+    planetRadius: 6_360_000,
+    atmosphereHeight: 60_000,
+    rayleighScattering: [5.802e-6, 13.558e-6, 33.1e-6],
+    rayleighScaleHeight: 8_000,
+    mieScattering: 3.996e-6,
+    mieAbsorption: 0.444e-6,
+    mieScaleHeight: 1_200,
+    absorption: [0.65e-6, 1.881e-6, 0.085e-6],
+    absorptionPeakHeight: 25_000,
+    absorptionHalfWidth: 15_000,
+    multipleScattering: 1,
     groundColor: [0.4, 0.4, 0.4],
     hasAo: false,
     aoRadius: 0.75,
@@ -379,14 +486,18 @@ export class EcsAutowireSync {
     }
   }
 
-  sync(world: World, host: EcsAutowireHostAdapter): void {
+  sync(
+    world: World,
+    host: EcsAutowireHostAdapter,
+    cameraSelection?: import('@forgeax/engine-ecs').EntityHandle | 'composite-only',
+  ): void {
     this.collectLightAndSkyState(world);
     this.collectSurfaceEffectState(world);
-    this.collectCameraAndVolumeState(world);
+    this.collectCameraAndVolumeState(world, host, cameraSelection);
     this.applyAtmosphere(host);
     this.applyGtao(host);
     this.applySsr(host);
-    this.applyTemporalAndSmaa(host);
+    this.applyTemporalAndSmaa(host, cameraSelection);
     this.applyVolumetrics(host);
     this.applyLumenHwrt(host);
   }
@@ -445,6 +556,25 @@ export class EcsAutowireSync {
         const a = row.get(Atmosphere);
         s.hasAtmosphere = true;
         s.mieAnisotropy = clampNum(a.mieAnisotropy, -0.95, 0.99, 0.76);
+        s.turbidity = clampNum(1 + (a.mieScattering / 3.996e-6) * 1.2, 1, 10, 2.2);
+        s.sunAngularRadius = Number.isFinite(a.sunAngularRadius)
+          ? Math.max(0, a.sunAngularRadius)
+          : 0.004675;
+        s.planetRadius = clampNum(a.planetRadius, 1_000, 1e9, 6_360_000);
+        s.atmosphereHeight = clampNum(a.atmosphereHeight, 100, 1e7, 60_000);
+        s.rayleighScattering[0] = clampNum(a.rayleighScattering[0] ?? 5.802e-6, 0, 1, 5.802e-6);
+        s.rayleighScattering[1] = clampNum(a.rayleighScattering[1] ?? 13.558e-6, 0, 1, 13.558e-6);
+        s.rayleighScattering[2] = clampNum(a.rayleighScattering[2] ?? 33.1e-6, 0, 1, 33.1e-6);
+        s.rayleighScaleHeight = clampNum(a.rayleighScaleHeight, 1, 1e6, 8_000);
+        s.mieScattering = clampNum(a.mieScattering, 0, 1, 3.996e-6);
+        s.mieAbsorption = clampNum(a.mieAbsorption, 0, 1, 0.444e-6);
+        s.mieScaleHeight = clampNum(a.mieScaleHeight, 1, 1e6, 1_200);
+        s.absorption[0] = clampNum(a.absorption[0] ?? 0.65e-6, 0, 1, 0.65e-6);
+        s.absorption[1] = clampNum(a.absorption[1] ?? 1.881e-6, 0, 1, 1.881e-6);
+        s.absorption[2] = clampNum(a.absorption[2] ?? 0.085e-6, 0, 1, 0.085e-6);
+        s.absorptionPeakHeight = clampNum(a.absorptionPeakHeight, 0, 1e6, 25_000);
+        s.absorptionHalfWidth = clampNum(a.absorptionHalfWidth, 1, 1e6, 15_000);
+        s.multipleScattering = clampNum(a.multipleScattering, 0, 10, 1);
         s.groundColor[0] = clampNum(a.groundAlbedo[0] ?? 0.4, 0, 1, 0.4);
         s.groundColor[1] = clampNum(a.groundAlbedo[1] ?? 0.4, 0, 1, 0.4);
         s.groundColor[2] = clampNum(a.groundAlbedo[2] ?? 0.4, 0, 1, 0.4);
@@ -478,24 +608,32 @@ export class EcsAutowireSync {
     }
   }
 
-  private collectCameraAndVolumeState(world: World): void {
+  private collectCameraAndVolumeState(
+    world: World,
+    host: EcsAutowireHostAdapter,
+    cameraSelection?: import('@forgeax/engine-ecs').EntityHandle | 'composite-only',
+  ): void {
     const s = this.state;
     s.temporalMode = 'none';
     s.wantSmaa = false;
     s.hasGlobalVolFog = false;
     s.boundedMedia.length = 0;
 
-    const camQ = world.query({ read: [Camera] });
-    if (camQ.ok) {
-      camQ.value.forEach((row) => {
-        const cam = row.get(Camera);
-        if (cam.postProcessing === false) return;
-        if (cam.antialias === ANTIALIAS_TSR) s.temporalMode = 'tsr';
-        else if (cam.antialias === ANTIALIAS_TAA && s.temporalMode === 'none') {
-          s.temporalMode = 'taa';
-        }
-        if (cam.antialias === ANTIALIAS_SMAA) s.wantSmaa = true;
-      });
+    if (cameraSelection !== 'composite-only') {
+      const camQ = world.query({ read: [Camera] });
+      if (camQ.ok) {
+        camQ.value.forEach((row) => {
+          if (cameraSelection !== undefined && row.entity !== cameraSelection) return;
+          const cam = row.get(Camera);
+          if (cameraSelection === undefined && (cam.target ?? 0) !== 0) return;
+          if (cam.postProcessing === false) return;
+          if (cam.antialias === ANTIALIAS_TSR) s.temporalMode = 'tsr';
+          else if (cam.antialias === ANTIALIAS_TAA && s.temporalMode === 'none') {
+            s.temporalMode = 'taa';
+          }
+          if (cam.antialias === ANTIALIAS_SMAA) s.wantSmaa = true;
+        });
+      }
     }
 
     const volQ = world.query({ read: [VolumetricFog] });
@@ -503,35 +641,14 @@ export class EcsAutowireSync {
     volQ.value.forEach((row) => {
       const v = row.get(VolumetricFog);
       if (hasValidBounds(v.boundsMin, v.boundsMax)) {
-        if (s.boundedMedia.length >= MAX_BOUNDED_VOLUMETRIC_MEDIA) return;
-        const resolved = resolveLightForVolume(world, v.light, v.spotLight, s.sun, this.matScratch);
-        const rawExt = readVec3Clamped(v.extinction, 0.04, 0.04, 0.04, 0);
-        const densityScale = resolveVolumeDensityScale(world, Number(v.density ?? 0), v.sampling);
-        s.boundedMedia.push({
-          boundsMin: [v.boundsMin[0] ?? 0, v.boundsMin[1] ?? 0, v.boundsMin[2] ?? 0],
-          boundsMax: [v.boundsMax[0] ?? 1, v.boundsMax[1] ?? 1, v.boundsMax[2] ?? 1],
-          extinction: [
-            rawExt[0] * densityScale,
-            rawExt[1] * densityScale,
-            rawExt[2] * densityScale,
-          ],
-          albedo: readVec3Clamped(v.albedo, 0.85, 0.85, 0.85, 0),
-          emission: readVec3Clamped(v.emission, 0, 0, 0, 0),
-          anisotropy: clampNum(v.anisotropy, -0.95, 0.95, 0),
-          maxDistance: clampNum(v.maxDistance, 0.5, 10_000, 100),
-          ...resolved,
-        });
+        if (s.boundedMedia.length < MAX_BOUNDED_VOLUMETRIC_MEDIA) {
+          s.boundedMedia.push(buildBoundedVolumetricMedium(world, host, v, s.sun, this.matScratch));
+        }
         return;
       }
-      if (s.hasGlobalVolFog) return;
-      s.hasGlobalVolFog = true;
-      const ext = ((v.extinction[0] ?? 0) + (v.extinction[1] ?? 0) + (v.extinction[2] ?? 0)) / 3;
-      s.volFogDensity = clampNum(ext > 0 ? ext : 0.04, 0.001, 4, 0.04);
-      s.volFogAlbedo[0] = clampNum(v.albedo[0] ?? 0.85, 0, 1, 0.85);
-      s.volFogAlbedo[1] = clampNum(v.albedo[1] ?? 0.88, 0, 1, 0.88);
-      s.volFogAlbedo[2] = clampNum(v.albedo[2] ?? 0.92, 0, 1, 0.92);
-      s.volFogAnisotropy = clampNum(v.anisotropy, -0.95, 0.95, 0.5);
-      s.volFogFar = clampNum(v.maxDistance, 1, 10_000, 100);
+      if (!s.hasGlobalVolFog) {
+        recordGlobalVolumetricFogState(s, v);
+      }
     });
   }
 
@@ -539,7 +656,25 @@ export class EcsAutowireSync {
     const s = this.state;
     if (s.hasAtmosphere && this.atmosphereHandle === undefined) {
       const res = host.enableAtmosphereSky({
+        physical: true,
         mieAnisotropy: s.mieAnisotropy,
+        turbidity: s.turbidity,
+        sunAngularRadius: s.sunAngularRadius,
+        planetRadius: s.planetRadius,
+        atmosphereHeight: s.atmosphereHeight,
+        rayleighScattering: [
+          s.rayleighScattering[0],
+          s.rayleighScattering[1],
+          s.rayleighScattering[2],
+        ],
+        rayleighScaleHeight: s.rayleighScaleHeight,
+        mieScattering: s.mieScattering,
+        mieAbsorption: s.mieAbsorption,
+        mieScaleHeight: s.mieScaleHeight,
+        absorption: [s.absorption[0], s.absorption[1], s.absorption[2]],
+        absorptionPeakHeight: s.absorptionPeakHeight,
+        absorptionHalfWidth: s.absorptionHalfWidth,
+        multipleScattering: s.multipleScattering,
         groundColor: [s.groundColor[0], s.groundColor[1], s.groundColor[2]],
         ...(s.sun.found
           ? {
@@ -556,12 +691,44 @@ export class EcsAutowireSync {
       return;
     }
     if (this.atmosphereHandle === undefined) return;
-    if (s.hasAtmosphere && s.sun.found) {
-      this.atmosphereHandle.setSunDirection([
-        s.sun.towardSun[0],
-        s.sun.towardSun[1],
-        s.sun.towardSun[2],
-      ]);
+    if (s.hasAtmosphere) {
+      if (typeof this.atmosphereHandle.setParams === 'function') {
+        this.atmosphereHandle.setParams({
+          physical: true,
+          mieAnisotropy: s.mieAnisotropy,
+          turbidity: s.turbidity,
+          sunAngularRadius: s.sunAngularRadius,
+          planetRadius: s.planetRadius,
+          atmosphereHeight: s.atmosphereHeight,
+          rayleighScattering: [
+            s.rayleighScattering[0],
+            s.rayleighScattering[1],
+            s.rayleighScattering[2],
+          ],
+          rayleighScaleHeight: s.rayleighScaleHeight,
+          mieScattering: s.mieScattering,
+          mieAbsorption: s.mieAbsorption,
+          mieScaleHeight: s.mieScaleHeight,
+          absorption: [s.absorption[0], s.absorption[1], s.absorption[2]],
+          absorptionPeakHeight: s.absorptionPeakHeight,
+          absorptionHalfWidth: s.absorptionHalfWidth,
+          multipleScattering: s.multipleScattering,
+          groundColor: [s.groundColor[0], s.groundColor[1], s.groundColor[2]],
+          ...(s.sun.found
+            ? {
+                sunDirection: [s.sun.towardSun[0], s.sun.towardSun[1], s.sun.towardSun[2]],
+                sunColor: [s.sun.color[0], s.sun.color[1], s.sun.color[2]],
+                sunIntensity: s.sun.intensity,
+              }
+            : {}),
+        });
+      } else if (s.sun.found) {
+        this.atmosphereHandle.setSunDirection([
+          s.sun.towardSun[0],
+          s.sun.towardSun[1],
+          s.sun.towardSun[2],
+        ]);
+      }
     }
     if (this.atmosphereEnabled !== s.hasAtmosphere) {
       host.setFeatureEnabled(FEATURE_ATMOSPHERE, s.hasAtmosphere);
@@ -608,7 +775,10 @@ export class EcsAutowireSync {
     }
   }
 
-  private applyTemporalAndSmaa(host: EcsAutowireHostAdapter): void {
+  private applyTemporalAndSmaa(
+    host: EcsAutowireHostAdapter,
+    cameraSelection?: import('@forgeax/engine-ecs').EntityHandle | 'composite-only',
+  ): void {
     const mode = this.state.temporalMode;
     const wantTaa = mode !== 'none';
     const targetBlend = mode === 'tsr' ? TSR_DEFAULT_BLEND : TAA_DEFAULT_BLEND;
@@ -628,7 +798,7 @@ export class EcsAutowireSync {
         this.taaBlend = targetBlend;
       }
       if (this.taaEnabled !== wantTaa) {
-        if (wantTaa) this.taaHandle.resetHistory();
+        if (wantTaa && cameraSelection === undefined) this.taaHandle.resetHistory();
         host.setFeatureEnabled(FEATURE_TAA, wantTaa);
         this.taaEnabled = wantTaa;
       }
@@ -727,6 +897,10 @@ export class EcsAutowireSync {
       };
       this.lumenHandle.setParams(params);
     }
+  }
+
+  notifyTopologyChanged(): void {
+    this.taaHandle?.resetHistory();
   }
 
   reset(): void {

@@ -453,7 +453,7 @@ export class WasmWgpuRenderKernel {
     create_dynamic_texture(width: number, height: number, format_code: number): number;
     create_material(shader_program_id: number, layout_family_id: number, render_state_bits: number, variant_flags: number, queue: number, param_bytes: Uint8Array, base_color_texture_id: number, normal_texture_id: number, metallic_roughness_texture_id: number, emissive_texture_id: number, occlusion_texture_id: number, sampler_id: number, label?: string | null): number;
     create_mesh(vertex_layout_id: number, vertex_data: Uint8Array, index_data: Uint8Array | null | undefined, index_count: number, vertex_count: number, is_uint32_index: boolean, topology: number, label?: string | null): number;
-    create_sampler(hash: number, address_mode_u?: string | null, address_mode_v?: string | null, address_mode_w?: string | null, mag_filter?: string | null, min_filter?: string | null, mipmap_filter?: string | null, compare?: string | null, label?: string | null): number;
+    create_sampler(hash: number, address_mode_u?: string | null, address_mode_v?: string | null, address_mode_w?: string | null, mag_filter?: string | null, min_filter?: string | null, mipmap_filter?: string | null, compare?: string | null, label?: string | null, max_anisotropy?: number | null): number;
     create_texture(width: number, height: number, format_code: number, usage: number, data: Uint8Array | null | undefined, mip_level_count: number, array_layer_count: number, sample_count: number, label?: string | null): number;
     cull(cam_x: number, cam_y: number, cam_z: number, layer_mask: number, flags: number, lod_bias: number): number;
     cull_lights_ptr(): number;
@@ -715,7 +715,7 @@ export interface InitOutput {
     readonly wasmwgpurenderkernel_create_dynamic_texture: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wasmwgpurenderkernel_create_material: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number) => [number, number, number];
     readonly wasmwgpurenderkernel_create_mesh: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number];
-    readonly wasmwgpurenderkernel_create_sampler: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number) => [number, number, number];
+    readonly wasmwgpurenderkernel_create_sampler: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number) => [number, number, number];
     readonly wasmwgpurenderkernel_create_texture: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number];
     readonly wasmwgpurenderkernel_cull: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly wasmwgpurenderkernel_cull_lights_ptr: (a: number) => number;
@@ -752,8 +752,8 @@ export interface InitOutput {
     readonly wasmwgpurenderkernel_write_buffer: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly wasm_bindgen__convert__closures_____invoke__h1312d179d1d9248b: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__h9a8e4b1067196a8b: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen__convert__closures_____invoke__h5c88546b78fd415b: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h9bae32077513d7d9: (a: number, b: number) => number;
+    readonly wasm_bindgen__convert__closures_____invoke__h8396c05d7f95af96: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__h2b8d6aaaafbf380e: (a: number, b: number) => number;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;

@@ -75,7 +75,7 @@ import {
   type RustEditMeshStore,
   resolveAuthorSelector,
 } from './mesh-store-rust';
-import { internRoles, resolveRustFaces } from './model-rust';
+import { resolveRustFaces } from './model-rust';
 import {
   type Attribution,
   type OpDiagnostic,
@@ -105,6 +105,11 @@ const SIGNED_AXIS_ID: Record<SignedAxis, number> = {
 
 function axisId(axis: Axis): number {
   return axis === 'x' ? 0 : axis === 'y' ? 1 : 2;
+}
+
+function internRoles(store: RustEditMeshStore, attribution: Attribution, roles: readonly string[]) {
+  if (attribution.label === 0) return;
+  for (const role of roles) store.internRole(role);
 }
 
 function appendSurfaceTriangles(positions: number[], indices: number[], loop: number[]): void {

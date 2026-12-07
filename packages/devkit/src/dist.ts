@@ -1,6 +1,7 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { sha256 } from '@forgeax/engine-types';
+import { NATIVE_GAME_ENTRY } from './build/native-layout.js';
 import {
   fileHashScratch,
   hashFile,
@@ -110,7 +111,7 @@ export function publishDistManifest(root: string, manifest: DistManifest): Promi
 
 const DIST_LAYOUTS = {
   browser: { entries: ['index.html'], root: '', codec: '' },
-  native: { entries: ['game.mjs'], root: '', codec: '' },
+  native: { entries: [NATIVE_GAME_ENTRY], root: '', codec: '' },
   tauri: { entries: ['web/index.html', 'src-tauri/tauri.conf.json'], root: 'web/', codec: '' },
   wechat: {
     entries: ['game.js', 'game.json', 'project.config.json', 'payload/game.js'],

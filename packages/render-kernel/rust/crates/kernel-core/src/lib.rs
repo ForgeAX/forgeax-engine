@@ -5,6 +5,7 @@ pub mod batch_accel;
 pub mod cull;
 pub mod draw_list;
 pub mod handles;
+pub mod light_bvh;
 pub mod planner;
 pub mod pso;
 pub mod scene;

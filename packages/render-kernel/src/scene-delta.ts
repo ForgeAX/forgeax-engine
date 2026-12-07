@@ -5,7 +5,7 @@ import type { LightId, MaterialId, MeshId, RenderObjectId, TextureId } from './h
 import type { KernelStandardLightInput } from './pipeline/types.js';
 
 export const SCENE_DELTA_MAGIC = 0x4658_4b31; // "FXK1"
-export const SCENE_DELTA_VERSION = 1;
+export const SCENE_DELTA_VERSION = 2;
 export const SCENE_DELTA_HEADER_BYTES = 64;
 
 export const DELTA_FLAG_BASELINE = 1 << 0;
@@ -41,7 +41,7 @@ export const LIGHT_KIND_SPOT = 2;
 export const LIGHT_KIND_RECT = 3;
 
 export const UPSERT_RECORD_WORDS = 14;
-export const LIGHT_RECORD_WORDS = 16;
+export const LIGHT_RECORD_WORDS = 24;
 
 export interface UpsertObjectInput {
   readonly objectId: RenderObjectId;
@@ -463,6 +463,64 @@ export class SceneDeltaWriter {
     return this;
   }
 
+  private writeLightDirectionOrPointBias(
+    p: number,
+    l: SceneLight,
+    direction: readonly [number, number, number],
+  ): void {
+    const biasLight =
+      l.kind === 'point'
+        ? (l as SceneLight & {
+            readonly shadowBias?: number | undefined;
+            readonly shadowNormalBias?: number | undefined;
+          })
+        : undefined;
+    const hasPointBias =
+      biasLight !== undefined &&
+      (biasLight.shadowBias !== undefined || biasLight.shadowNormalBias !== undefined);
+    this.dv.setFloat32(
+      p + 32,
+      hasPointBias ? (biasLight.shadowBias ?? 0.0025) : direction[0],
+      true,
+    );
+    this.dv.setFloat32(
+      p + 36,
+      hasPointBias ? Math.max(0, biasLight.shadowNormalBias ?? 0.04) : direction[1],
+      true,
+    );
+    this.dv.setFloat32(p + 40, hasPointBias ? 1.0 : direction[2], true);
+  }
+
+  /** Words 16..23 of a light record: cone or rect shape, then the emitting source. */
+  private writeLightShape(p: number, l: SceneLight): void {
+    // Words 16..19: rect half-height axis and length, or [innerConeCos, decay, shadowIntensity, 0].
+    const outerCos = l.outerConeCos ?? 0.5;
+    const std = 'lightId' in l ? undefined : l;
+    const rectHalfHeight = std?.kind === 'rect' ? std.rectHalfHeight : undefined;
+    if (std?.kind === 'rect') {
+      this.dv.setFloat32(p + 64, rectHalfHeight?.[0] ?? 0, true);
+      this.dv.setFloat32(p + 68, rectHalfHeight?.[1] ?? 1, true);
+      this.dv.setFloat32(p + 72, rectHalfHeight?.[2] ?? 0, true);
+      this.dv.setFloat32(p + 76, rectHalfHeight?.[3] ?? 0.5, true);
+    } else {
+      const innerCos =
+        std?.innerConeCos !== undefined
+          ? Math.max(outerCos, Math.min(1.0, std.innerConeCos))
+          : Math.min(1.0, outerCos + (1.0 - outerCos) * 0.35);
+      this.dv.setFloat32(p + 64, innerCos, true);
+      this.dv.setFloat32(p + 68, std?.decay ?? 2.0, true);
+      this.dv.setFloat32(p + 72, Math.max(0, Math.min(1, std?.shadowIntensity ?? 1.0)), true);
+      this.dv.setFloat32(p + 76, 0, true);
+    }
+    // Words 20..23: emitting source half axis and radius.
+    const axis = std?.sourceHalfAxis;
+    const radius = std?.sourceRadius;
+    this.dv.setFloat32(p + 80, axis?.[0] ?? 0, true);
+    this.dv.setFloat32(p + 84, axis?.[1] ?? 0, true);
+    this.dv.setFloat32(p + 88, axis?.[2] ?? 0, true);
+    this.dv.setFloat32(p + 92, radius !== undefined && radius > 0 ? radius : 0, true);
+  }
+
   setLights(lights: readonly SceneLight[]): this {
     const count = lights.length;
     const bytes = 8 + count * LIGHT_RECORD_WORDS * 4;
@@ -495,14 +553,13 @@ export class SceneDeltaWriter {
       this.dv.setFloat32(p + 20, position[1], true);
       this.dv.setFloat32(p + 24, position[2], true);
       this.dv.setFloat32(p + 28, l.intensity, true);
-      this.dv.setFloat32(p + 32, direction[0], true);
-      this.dv.setFloat32(p + 36, direction[1], true);
-      this.dv.setFloat32(p + 40, direction[2], true);
+      this.writeLightDirectionOrPointBias(p, l, direction);
       this.dv.setFloat32(p + 44, l.outerConeCos ?? 0.5, true);
       this.dv.setFloat32(p + 48, l.color[0], true);
       this.dv.setFloat32(p + 52, l.color[1], true);
       this.dv.setFloat32(p + 56, l.color[2], true);
       this.dv.setUint32(p + 60, 0, true);
+      this.writeLightShape(p, l);
       p += LIGHT_RECORD_WORDS * 4;
     }
     this.byteCursor = p;

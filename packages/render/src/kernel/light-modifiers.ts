@@ -1,10 +1,9 @@
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import type { World } from '@forgeax/engine-ecs';
 import { routeWorldError } from '@forgeax/engine-ecs/projection';
-import {
-  type KernelSceneLightFunctions,
-  type KernelStandardLightInput,
-  MAX_KERNEL_LIGHTS,
+import type {
+  KernelSceneLightFunctions,
+  KernelStandardLightInput,
 } from '@forgeax/engine-render-kernel';
 import type { Buffer, RhiDevice, Sampler, Texture, TextureView } from '@forgeax/engine-rhi';
 import type { IesProfileAsset, TextureAsset } from '@forgeax/engine-types';
@@ -28,6 +27,7 @@ import { prepareCookieProjection } from '../prepare/extended-lighting/spot-modif
 import { KernelLightCookieResampler } from './light-cookie-resample';
 
 const MODIFIER_STRIDE_WORDS = 16;
+const MODIFIER_INITIAL_ROWS = 64;
 const DEFAULT_AXIS_X = [1, 0, 0] as const;
 const DEFAULT_AXIS_Y = [0, 1, 0] as const;
 
@@ -81,8 +81,9 @@ function createArray(
 
 /** Device texture arrays shared by lights that refer to the same authored modifier. */
 export class KernelLightModifiers {
-  private readonly payload = new Float32Array((MAX_KERNEL_LIGHTS + 1) * MODIFIER_STRIDE_WORDS);
-  private readonly words = new Uint32Array(this.payload.buffer);
+  /** One row per light plus the leading identity row; grows by doubling with the light table. */
+  private payload = new Float32Array(MODIFIER_INITIAL_ROWS * MODIFIER_STRIDE_WORDS);
+  private words = new Uint32Array(this.payload.buffer);
   private readonly byLight = new Map<number, KernelLightModifierCandidate>();
   private readonly iesSlices = new Map<number, number>();
   private readonly cookieSlices = new Map<number, number>();
@@ -109,8 +110,19 @@ export class KernelLightModifiers {
     }
     this.rhi.flush();
     const records = runtimeAssets(world.assets);
-    const count = Math.min(lights.length, MAX_KERNEL_LIGHTS);
+    const count = lights.length;
     const end = (count + 1) * MODIFIER_STRIDE_WORDS;
+    if (end > this.payload.length) {
+      let rows = this.payload.length / MODIFIER_STRIDE_WORDS;
+      while (rows < count + 1) rows *= 2;
+      this.payload = new Float32Array(rows * MODIFIER_STRIDE_WORDS);
+      this.words = new Uint32Array(this.payload.buffer);
+      if (this.info !== undefined) {
+        this.rhi.setModifiers(undefined);
+        this.rhi.device.destroyBuffer(this.info);
+        this.info = undefined;
+      }
+    }
     this.payload.fill(0, 0, end);
     this.byLight.clear();
     this.iesSlices.clear();
@@ -307,6 +319,15 @@ export class KernelLightModifiers {
     return { slice, aspectCorrection: projection.matrix[0] ?? 1 };
   }
 
+  get resourceCount(): number {
+    return (
+      (this.ies !== undefined ? 1 : 0) +
+      (this.cookies !== undefined ? 1 : 0) +
+      (this.info !== undefined ? 1 : 0) +
+      (this.sampler !== undefined ? 1 : 0)
+    );
+  }
+
   dispose(): void {
     this.rhi.setModifiers(undefined);
     const device = this.rhi.device;
@@ -314,5 +335,12 @@ export class KernelLightModifiers {
     if (this.cookies !== undefined) device.destroyTexture(this.cookies.texture);
     if (this.info !== undefined) device.destroyBuffer(this.info);
     this.resampler?.dispose();
+    this.ies = undefined;
+    this.cookies = undefined;
+    this.info = undefined;
+    this.sampler = undefined;
+    this.resampler = undefined;
+    this.uploadedProfiles.length = 0;
+    this.uploadedCookies.length = 0;
   }
 }

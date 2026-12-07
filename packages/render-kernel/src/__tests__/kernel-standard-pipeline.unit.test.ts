@@ -22,6 +22,10 @@ import {
   ok,
   packKernelMeshVertices,
 } from '../index.js';
+import {
+  computeShadowAtlasLayout,
+  resolveEffectiveShadowTileDim,
+} from '../pipeline/standard-renderer-resources.js';
 
 function makeBoxGeometry(
   halfX: number,
@@ -812,5 +816,72 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
       true,
     );
     expect(ok(true).ok).toBe(true);
+  });
+
+  it('honors 2048 directional shadowMapSize with 2x1 atlas layout and allocates >12 custom shadow queues', async () => {
+    const dir2048 = [
+      {
+        id: 1,
+        kind: 'directional' as const,
+        direction: [0, -1, 0] as const,
+        color: [1, 1, 1] as const,
+        intensity: 1,
+        castShadow: true,
+        shadowMapSize: 2048,
+      },
+    ];
+    expect(resolveEffectiveShadowTileDim(dir2048, 1024, false)).toBe(2048);
+    expect(resolveEffectiveShadowTileDim(dir2048, 1024, true)).toBe(1024);
+
+    const layout2 = computeShadowAtlasLayout(2, false, 2048);
+    expect(layout2).toEqual({
+      cols: 2,
+      rows: 1,
+      tileDim: 2048,
+      width: 4096,
+      height: 2048,
+    });
+
+    if (!isNativeRenderKernelAvailable()) return;
+    const { kernel, renderer } = createNativeStandardSceneRenderer({
+      width: 64,
+      height: 64,
+    }).unwrap();
+    try {
+      const assign = renderer as unknown as {
+        customShaders: Map<string, { shaderId: number }>;
+        assignCustomShadowQueue(key: string, transparent?: boolean): number | undefined;
+      };
+      const opaqueQueues = new Set<number>();
+      for (let i = 0; i < 16; i++) {
+        const key = `opaque-shadow-${i}`;
+        assign.customShaders.set(key, { shaderId: 100 + i });
+        const q = assign.assignCustomShadowQueue(key, false);
+        expect(q).toBeDefined();
+        expect(q).toBeGreaterThanOrEqual(2350);
+        expect(q).toBeLessThanOrEqual(2500);
+        opaqueQueues.add(q as number);
+      }
+      expect(opaqueQueues.size).toBe(16);
+      expect(opaqueQueues.has(2491)).toBe(true);
+      expect(opaqueQueues.has(2350)).toBe(true);
+
+      const transQueues = new Set<number>();
+      for (let i = 0; i < 16; i++) {
+        const key = `trans-shadow-${i}`;
+        assign.customShaders.set(key, { shaderId: 200 + i });
+        const q = assign.assignCustomShadowQueue(key, true);
+        expect(q).toBeDefined();
+        expect(q).toBeGreaterThanOrEqual(3900);
+        expect(q).toBeLessThanOrEqual(3999);
+        transQueues.add(q as number);
+      }
+      expect(transQueues.size).toBe(16);
+      expect(transQueues.has(3990)).toBe(true);
+      expect(transQueues.has(3900)).toBe(true);
+    } finally {
+      renderer.dispose();
+      kernel.dispose();
+    }
   });
 });

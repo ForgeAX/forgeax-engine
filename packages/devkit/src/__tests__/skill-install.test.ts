@@ -29,7 +29,7 @@ describe('project-local skill installation', () => {
     const root = await projectFixture();
 
     const installed = await installProjectSkills(root, {
-      sdkVersion: '0.0.0-test',
+      engineVersion: '0.0.0-test',
       engineCommit: '0123456789012345678901234567890123456789',
     });
 

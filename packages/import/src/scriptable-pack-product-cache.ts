@@ -395,10 +395,37 @@ function identityPath(roots: readonly string[], path: string): string {
 
 const ROOT_TOKEN_PREFIX = '\u0000forgeax-project-root/';
 
+interface RelocationToken {
+  readonly root: string;
+  readonly token: string;
+  readonly separator: '\\' | '/';
+  readonly pattern: RegExp;
+}
+
+function restoreRelocatedString(value: string, tokens: readonly RelocationToken[]): string {
+  if (!value.includes(ROOT_TOKEN_PREFIX)) return value;
+  // Cross-OS cache reuse (e.g. a Linux-built seed cache read on Windows) must
+  // restore path strings with the reader root's native separator so exact path
+  // lookups match the local filesystem spelling.
+  for (const { token, root, separator } of tokens) {
+    if (value === token) return root;
+    if (
+      (value.startsWith(`${token}/`) || value.startsWith(`${token}\\`)) &&
+      !value.includes(ROOT_TOKEN_PREFIX, token.length)
+    ) {
+      return `${root}${value.slice(token.length).replaceAll(/[\\/]/g, separator)}`;
+    }
+  }
+  let restored = value;
+  for (const { token, root } of tokens) restored = restored.split(token).join(root);
+  return restored;
+}
+
 export function createProductRelocation(roots: readonly string[]) {
-  const tokens = roots.map((root, index) => ({
+  const tokens: RelocationToken[] = roots.map((root, index) => ({
     root,
     token: `${ROOT_TOKEN_PREFIX}${index}\u0000`,
+    separator: root.includes('\\') && !root.includes('/') ? '\\' : '/',
     pattern: new RegExp(`${root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=[\\\\/]|$)`, 'g'),
   }));
   const longestFirst = [...tokens].sort((a, b) => b.root.length - a.root.length);
@@ -409,12 +436,7 @@ export function createProductRelocation(roots: readonly string[]) {
   const toView = (bytes: Uint8Array) =>
     Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const restore = (value: unknown, seen: Set<object>): unknown => {
-    if (typeof value === 'string') {
-      if (!value.includes(ROOT_TOKEN_PREFIX)) return value;
-      let restored = value;
-      for (const { token, root } of tokens) restored = restored.split(token).join(root);
-      return restored;
-    }
+    if (typeof value === 'string') return restoreRelocatedString(value, tokens);
     if (value === null || typeof value !== 'object' || ArrayBuffer.isView(value) || seen.has(value))
       return value;
     seen.add(value);
@@ -523,6 +545,22 @@ export function bindScriptablePackMaterialGeneration(
     } else assets?.push(asset);
   }
   return assets === undefined ? product : { ...product, product: { ...product.product, assets } };
+}
+
+function alignCachedSourceKey(
+  product: ScriptablePackBuildProduct | undefined,
+  sourcePath: string,
+  sourceIdentity: (path: string) => string,
+): ScriptablePackBuildProduct | undefined {
+  if (product === undefined) return undefined;
+  const cachedKey = product.product.sourceKey;
+  if (
+    cachedKey === undefined ||
+    cachedKey === sourcePath ||
+    sourceIdentity(cachedKey) !== sourceIdentity(sourcePath)
+  )
+    return product;
+  return { ...product, product: { ...product.product, sourceKey: sourcePath } };
 }
 
 /** Immutable Pack products are optional DDC evidence, never author authority. */
@@ -740,9 +778,13 @@ export async function createScriptablePackProductCache(options: {
         subject.publicationGeneration ?? 1,
         (cooked, at) => rebindMaterialPublicationGeneration(cooked as CookedMaterialRecord, at),
       );
-      return rebound === undefined
+      // Seed caches written with equal canonical/configured roots restore to
+      // roots[0]; align product.sourceKey when the caller passed an aliased
+      // (symlink or Windows short-name) spelling of the same source path.
+      const aligned = alignCachedSourceKey(rebound, subject.sourcePath, sourceIdentity);
+      return aligned === undefined
         ? { reason: 'generation-invalid', key }
-        : { product: rebound, reason: 'hit', key };
+        : { product: aligned, reason: 'hit', key };
     } catch {
       return { reason: 'entry-read-invalid', key };
     }
